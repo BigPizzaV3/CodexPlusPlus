@@ -7,6 +7,45 @@ mod windows_process_tree;
 #[cfg(windows)]
 use windows_process_tree::CodexInstanceProcessTree;
 
+/// 托盘恢复持有监听者的进程句柄，不能使用 worker 的 PID 或客户端传来的 PID。
+#[cfg(windows)]
+pub struct CodexWindow(crate::windows_integration::TrackedWindowsProcess);
+
+#[cfg(windows)]
+impl CodexWindow {
+    pub fn capture(
+        port: u16,
+        app_dir: Option<&Path>,
+        identity: Option<&CodexInstanceIdentity>,
+    ) -> Option<Self> {
+        let executable = match identity {
+            Some(id) => id.executable.clone(),
+            None => crate::app_paths::build_codex_executable(
+                &crate::app_paths::resolve_codex_app_dir(app_dir)?,
+            ),
+        };
+        let process = crate::windows_integration::capture_debug_listener(port, &executable).ok()??;
+        if let Some(id) = identity
+            && (id.debug_port != port
+                || id.process_id != process.process_id
+                || id.process_birth_id != process.birth_id)
+        {
+            return None;
+        }
+        Some(Self(process))
+    }
+
+    /// Windows FILETIME 超过 JS 安全整数范围。该字符串只用于比较，永不解析成 PID。
+    pub fn key(&self) -> String {
+        format!("{}-{}", self.0.process_id, self.0.birth_id)
+    }
+
+    pub fn restore(&self) -> bool {
+        self.0.is_alive().unwrap_or(false)
+            && crate::windows_integration::activate_process_window(self.0.process_id)
+    }
+}
+
 /// 仅在多开 worker 启动时调用：把管道留在不继承的句柄，标准流改接空设备。
 #[cfg(unix)]
 pub fn detach_remote_control_stdio() -> anyhow::Result<(std::fs::File, std::fs::File)> {

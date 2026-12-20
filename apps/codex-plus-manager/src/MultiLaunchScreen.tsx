@@ -1,5 +1,5 @@
 // Codex 多开页。
-import { Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
+import { AppWindow, Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AGENT_ICONS, Avatar } from "./gateway-ui";
@@ -15,6 +15,7 @@ import {
   multiLaunchInstanceLabel as formatMultiLaunchInstanceLabel,
   multiLaunchInstanceRunning,
   multiLaunchInstanceStatus,
+  restoreWindowRequest,
   runningInstancesForProfile,
 } from "./multi-launch-model";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
@@ -127,7 +128,11 @@ export function CodexMultiLaunchScreen({
           </button>
         )}
       />
-      <CxSection count={instances.length} title={t("运行中的实例")}>
+      <CxSection
+        aside={windows ? t("最小化后实例仍在后台运行，可从托盘的「Codex 窗口」恢复。") : undefined}
+        count={instances.length}
+        title={t("运行中的实例")}
+      >
         <CxCard className="multi-launch-running-panel">
           {instances.length ? instances.map((instance) => {
             const status = multiLaunchInstanceStatus(instance);
@@ -165,6 +170,18 @@ export function CodexMultiLaunchScreen({
                   icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <i aria-hidden="true" className="gw-agent-mono multi-launch-main-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
                   title={label}
                 >
+                  {windows && running ? (
+                    <button
+                      className="cx-secondary"
+                      disabled={!restoreWindowRequest(instance) || !!actions.multiLaunchActionPending}
+                      onClick={() => void actions.restoreMultiLaunchInstance(instance)}
+                      title={instance.windowId ? t("恢复窗口") : t("无法确认窗口所属进程，请刷新后重试。")}
+                      type="button"
+                    >
+                      <AppWindow />
+                      {t("恢复")}
+                    </button>
+                  ) : null}
                   <span title={(!canRestart || pending || mainInstance) ? restartTitle : undefined}>
                     <button
                       className="cx-secondary"

@@ -8,6 +8,8 @@ export type MultiLaunchLaunchResult = {
 
 export type MultiLaunchInstance = {
   instanceId: string;
+  generation?: number;
+  windowId?: string;
   profileId?: string;
   profileName?: string;
   label?: string;
@@ -39,6 +41,15 @@ export function multiLaunchInstanceStatus(instance: MultiLaunchInstance): string
 export function multiLaunchInstanceRunning(instance: MultiLaunchInstance): boolean {
   if (typeof instance.running === "boolean") return instance.running;
   return ["running", "running_degraded", "ready", "connected", "ok"].includes(multiLaunchInstanceStatus(instance));
+}
+
+/** 主实例和 worker 的恢复共用列表快照。只传比较字段，不能让客户端指定进程。 */
+export function restoreWindowRequest(instance: MultiLaunchInstance) {
+  const { instanceId, isMain, generation, startedAtMs, debugPort, windowId } = instance;
+  if (!multiLaunchInstanceRunning(instance) || !instanceId || !windowId || !debugPort
+    || !Number.isSafeInteger(generation) || !Number.isSafeInteger(startedAtMs)
+    || isMain !== (instanceId === "main")) return null;
+  return { instanceId, isMain, generation, startedAtMs, debugPort, windowId };
 }
 
 export function multiLaunchInstanceVisible(instance: MultiLaunchInstance): boolean {

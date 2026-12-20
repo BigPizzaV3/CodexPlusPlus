@@ -289,6 +289,11 @@ pub async fn tray_panel_action<R: Runtime>(app: AppHandle<R>, action: String) {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || crate::show_main_window_from(&handle));
         }
+        "windows" if cfg!(windows) => {
+            hide(&app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || crate::show_codex_windows(&handle));
+        }
         "quit" => {
             crate::request_app_exit(&app);
         }

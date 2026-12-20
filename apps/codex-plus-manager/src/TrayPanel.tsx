@@ -1,3 +1,4 @@
+import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
 /**
@@ -16,6 +17,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   ChartColumn,
   Radio,
   Check,
@@ -361,7 +363,7 @@ export function TrayPanel() {
     void invoke("tray_panel_action", { action: "open" });
   };
 
-  const action = (name: "open" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
+  const action = (name: "open" | "windows" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
 
   // 面板靠失焦收起；没拿到焦点时不会失焦，就一直置顶关不掉（#3213）。给一个收起按钮，Esc 也收起。
   // 面板里的弹层后登记、排在上面，Esc 先关它们。
@@ -459,6 +461,12 @@ export function TrayPanel() {
           <Settings aria-hidden="true" />
           {t("设置")}
         </button>
+        {!confirmingQuit && enhancementPlatformFromUserAgent(navigator.userAgent) === "windows" ? (
+          <button className="tp-foot-button" onClick={() => action("windows")} type="button">
+            <AppWindow aria-hidden="true" />
+            {t("Codex 窗口")}
+          </button>
+        ) : null}
         <span />
         {confirmingQuit ? (
           <div className="tp-quit-confirm" role="group" aria-label={t("确认退出")}>

@@ -1182,6 +1182,8 @@ pub struct CodexMultiInstance {
     #[serde(default)]
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<codex_plus_core::multi_worker::CodexInstanceIdentity>,
     pub profile_id: String,
     pub profile_name: String,
@@ -1242,6 +1244,17 @@ pub struct CodexMultiInstancesPayload {
 #[serde(rename_all = "camelCase")]
 pub struct CodexMultiInstanceRequest {
     pub instance_id: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreCodexWindowRequest {
+    pub instance_id: String,
+    pub is_main: bool,
+    pub generation: u64,
+    pub started_at_ms: u64,
+    pub debug_port: u16,
+    pub window_id: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1432,6 +1445,13 @@ pub fn startup_options() -> CommandResult<StartupPayload> {
 #[tauri::command]
 pub fn consume_pending_manager_navigation()
 -> Result<Option<codex_plus_core::manager_navigation::ManagerNavigationIntent>, String> {
+    // 轻量模式可能要重建 WebView，保留意图直到主窗口拿到它。
+    if crate::PENDING_CODEX_WINDOWS.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Ok(Some(codex_plus_core::manager_navigation::ManagerNavigationIntent {
+            page: "multiLaunch".into(),
+            section: None,
+        }));
+    }
     codex_plus_core::manager_navigation::consume_pending_manager_navigation()
         .map_err(|error| error.to_string())
 }
@@ -1961,6 +1981,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     let instance = CodexMultiInstance {
         instance_id: instance_id.clone(),
         generation,
+        window_id: None,
         identity: None,
         profile_id: profile_id.clone(),
         profile_name: profile.name.clone(),
@@ -2033,6 +2054,10 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
     let _operation = multi_instance_mutation_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    collect_codex_multi_instances()
+}
+
+fn collect_codex_multi_instances() -> CommandResult<CodexMultiInstancesPayload> {
     let mut instances = Vec::new();
     if let Ok(settings) = SettingsStore::default().load()
         && let Ok(Some(latest)) = StatusStore::default().load_latest()
@@ -2049,6 +2074,7 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
             instances.push(CodexMultiInstance {
                 instance_id: "main".to_string(),
                 generation: 0,
+                window_id: None,
                 identity: None,
                 profile_id: settings.active_relay_id.clone(),
                 profile_name: profile
@@ -2092,6 +2118,18 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
             instances.push(current);
         }
     }
+    #[cfg(windows)]
+    {
+        // 主实例的状态文件可能已过时。端口现归已验证的 worker 时不得重复显示为主窗口。
+        if instances.first().is_some_and(|main| main.is_main && instances.iter().any(|worker| {
+            !worker.is_main && worker.running && worker.debug_port == main.debug_port
+        })) {
+            instances.remove(0);
+        }
+        for instance in &mut instances {
+            instance.window_id = capture_instance_window(instance).map(|window| window.key());
+        }
+    }
     instances.sort_by(|left, right| {
         left.is_main
             .cmp(&right.is_main)
@@ -2102,6 +2140,72 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
         "Codex 运行实例已加载。",
         CodexMultiInstancesPayload { instances },
     )
+}
+
+#[cfg(windows)]
+fn capture_instance_window(
+    instance: &CodexMultiInstance,
+) -> Option<codex_plus_core::multi_worker::CodexWindow> {
+    if !instance.running || (!instance.is_main && instance.identity.is_none()) {
+        return None;
+    }
+    codex_plus_core::multi_worker::CodexWindow::capture(
+        instance.debug_port,
+        instance.app_path.as_deref().map(Path::new),
+        instance.identity.as_ref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn requested_codex_window<'a>(
+    instances: &'a [CodexMultiInstance],
+    request: &RestoreCodexWindowRequest,
+) -> Option<&'a CodexMultiInstance> {
+    let mut candidates = instances.iter().filter(|instance| {
+        instance.running && (instance.debug_port == request.debug_port
+            || instance.instance_id == request.instance_id)
+    });
+    let current = candidates.next()?;
+    (candidates.next().is_none()
+        && !request.window_id.is_empty()
+        && current.instance_id == request.instance_id
+        && current.is_main == request.is_main
+        && current.is_main == (request.instance_id == "main")
+        && current.generation == request.generation
+        && current.started_at_ms == request.started_at_ms
+        && current.debug_port == request.debug_port
+        && current.window_id.as_deref() == Some(request.window_id.as_str()))
+        .then_some(current)
+}
+
+#[tauri::command]
+pub async fn restore_codex_multi_instance(
+    request: RestoreCodexWindowRequest,
+) -> CommandResult<Value> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let _operation = multi_instance_mutation_lock()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let snapshot = collect_codex_multi_instances().payload;
+            let window = requested_codex_window(&snapshot.instances, &request)
+                .and_then(capture_instance_window)
+                .filter(|window| window.key() == request.window_id);
+            match window {
+                None => failed("窗口已变化或已退出，请刷新后重试。", json!({})),
+                Some(window) if window.restore() => ok("已恢复 Codex 窗口。", json!({})),
+                Some(_) => failed("未能激活窗口，请查看任务栏或刷新实例列表。", json!({})),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| failed("未能激活窗口，请查看任务栏或刷新实例列表。", json!({})));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = request;
+        failed("当前系统不支持恢复窗口。", json!({}))
+    }
 }
 
 #[tauri::command]
@@ -15119,12 +15223,18 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
-    fn tray_menu_only_has_show_and_quit_in_both_languages() {
+    fn tray_menu_adds_window_list_only_on_windows_in_all_languages() {
         let source =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
 
-        assert!(source.contains("Menu::with_items(app, &[&show_item, &quit_item])"));
-        assert!(source.contains("Menu::with_items(&app, &[&show, &quit])"));
+        let menu = source.split_once("fn tray_menu_items").unwrap().1
+            .split_once("fn show_codex_windows").unwrap().0;
+        assert!(menu.contains("if cfg!(windows)"));
+        assert!(menu.contains("Menu::with_items(app, &[&show, &windows, &quit])"));
+        assert!(menu.contains("Menu::with_items(app, &[&show, &quit])"));
+        assert_eq!(source.matches("tray_menu_items(").count(), 2);
+        assert!(source.contains("TRAY_MENU_WINDOWS => show_codex_windows(app)"));
+        assert!(source.contains("commands::restore_codex_multi_instance,"));
         assert!(!source.contains("tray_apply_dream_skin"));
         assert!(!source.contains("apply_dream_skin_from_tray"));
     }
@@ -17438,6 +17548,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: "zhipu".to_string(),
             generation: 99,
+            window_id: None,
             identity: None,
             profile_id: "profile-zhipu".to_string(),
             profile_name: "Zhipu GLM".to_string(),
@@ -17495,6 +17606,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: "fixture".into(),
             generation: 7,
+            window_id: None,
             identity: None,
             profile_id: "p".into(),
             profile_name: "Fixture".into(),
@@ -17608,6 +17720,7 @@ model_reasoning_effort = "high"
         let instance = CodexMultiInstance {
             instance_id: identity.instance_id.clone(),
             generation: identity.generation,
+            window_id: None,
             identity: Some(identity),
             profile_id: "fixture".into(),
             profile_name: "Fixture".into(),
@@ -17675,6 +17788,50 @@ model_reasoning_effort = "high"
         )
         .unwrap();
         instance
+    }
+
+    #[test]
+    fn restore_window_requires_a_unique_live_generation_including_main() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut worker = ready_multi_instance_fixture(temp.path());
+        worker.running = true;
+        worker.window_id = Some("123-133999999999999999".to_string());
+        let mut main = worker.clone();
+        main.instance_id = "main".into();
+        main.is_main = true;
+        main.generation = 0;
+        main.debug_port += 1;
+        main.window_id = Some("222-133999999999999990".into());
+        let instances = [worker.clone(), main.clone()];
+        for instance in &instances {
+            let request = RestoreCodexWindowRequest {
+                instance_id: instance.instance_id.clone(),
+                is_main: instance.is_main,
+                generation: instance.generation,
+                started_at_ms: instance.started_at_ms,
+                debug_port: instance.debug_port,
+                window_id: instance.window_id.clone().unwrap(),
+            };
+            assert_eq!(
+                requested_codex_window(&instances, &request).unwrap().instance_id,
+                instance.instance_id
+            );
+            for stale in [
+                RestoreCodexWindowRequest { is_main: !request.is_main, ..request.clone() },
+                RestoreCodexWindowRequest { generation: request.generation + 1, ..request.clone() },
+                RestoreCodexWindowRequest { started_at_ms: request.started_at_ms + 1, ..request.clone() },
+                RestoreCodexWindowRequest { debug_port: request.debug_port + 1, ..request.clone() },
+                RestoreCodexWindowRequest { window_id: "123-133999999999999998".into(), ..request.clone() },
+            ] {
+                assert!(requested_codex_window(&instances, &stale).is_none());
+            }
+            let mut stopped = instance.clone();
+            stopped.running = false;
+            assert!(requested_codex_window(&[stopped], &request).is_none());
+            let mut duplicate = instance.clone();
+            duplicate.instance_id = "another".into();
+            assert!(requested_codex_window(&[instance.clone(), duplicate], &request).is_none());
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ import {
   multiLaunchInstanceRunning,
   multiLaunchInstanceStatus,
   multiLaunchInstanceVisible,
+  restoreWindowRequest,
   runningInstancesForProfile,
   type MultiLaunchInstance,
 } from "./multi-launch-model.ts";
@@ -164,5 +165,21 @@ describe("多开页主 Codex 的停止和重启接到真实入口", () => {
     assert.match(commands, /主 Codex 请使用顶部的「重启 Codex」。/);
     assert.doesNotMatch(commands, /主进程请使用重启 Codex 或退出管理器来结束/);
     assert.doesNotMatch(commands, /主进程请使用顶部的重启 Codex/);
+  });
+});
+
+describe("从托盘恢复指定窗口 #3843", () => {
+  it("主实例、worker 各自保留代次和无损的窗口标识，不信任客户端 PID", () => {
+    for (const isMain of [true, false]) {
+      const row = instance({ instanceId: isMain ? "main" : "worker", isMain, generation: isMain ? 0 : 33,
+        startedAtMs: 1234, debugPort: 19401, windowId: "777-133999999999999999", pid: 42 });
+      assert.deepEqual(restoreWindowRequest(row), {
+        instanceId: row.instanceId, isMain, generation: row.generation, startedAtMs: 1234,
+        debugPort: 19401, windowId: "777-133999999999999999",
+      });
+      for (const bad of [{ isMain: !isMain }, { windowId: "" }, { running: false }, { generation: undefined }]) {
+        assert.equal(restoreWindowRequest({ ...row, ...bad }), null);
+      }
+    }
   });
 });

@@ -993,6 +993,7 @@ export type Actions = {
   multiLaunchInstancesLoading: boolean;
   multiLaunchActionPending: string | null;
   refreshMultiLaunchInstances: (silent?: boolean) => Promise<MultiLaunchInstancesResult | null>;
+  restoreMultiLaunchInstance: (instance: MultiLaunchInstance) => Promise<void>;
   restartMultiLaunchInstance: (instance: MultiLaunchInstance) => Promise<void>;
   stopMultiLaunchInstance: (instance: MultiLaunchInstance) => Promise<void>;
   restart: (syncActiveRelay?: boolean) => Promise<boolean>;

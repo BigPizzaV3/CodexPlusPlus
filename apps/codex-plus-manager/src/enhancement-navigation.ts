@@ -1,5 +1,5 @@
 export type ManagerNavigationIntent = {
-  page: "settings" | "enhance" | "pluginMarket" | "weixin" | "sessions" | "userScripts";
+  page: "settings" | "enhance" | "pluginMarket" | "weixin" | "sessions" | "multiLaunch" | "userScripts";
   /** 旧版悬浮球 / Codex 设置页发出的分节（stepwise / dictation）；管理器忽略它，服务配置在 Codex 里编辑。 */
   section?: string;
 };

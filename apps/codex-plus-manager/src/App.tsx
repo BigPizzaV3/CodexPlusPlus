@@ -71,6 +71,7 @@ import {
   multiLaunchInstanceLabel as formatMultiLaunchInstanceLabel,
   multiLaunchInstanceRunning,
   multiLaunchInstanceVisible,
+  restoreWindowRequest,
   type MultiLaunchInstance,
 } from "./multi-launch-model";
 import type {
@@ -1690,7 +1691,7 @@ export function App() {
       const destination = managerNavigationDestination(navigation);
       if (destination.publishId) setPublishExtensionId(destination.publishId);
       if (destination.route === "gateway") setFocusSearch(true);
-      if (destination.route === "enhance" || destination.route === "pluginMarket" || destination.route === "weixin" || destination.route === "sessions") {
+      if (destination.route === "enhance" || destination.route === "pluginMarket" || destination.route === "weixin" || destination.route === "sessions" || destination.route === "multiLaunch") {
         setActiveTool("codex");
       }
       if (destination.route === "sessions") {
@@ -1778,6 +1779,21 @@ export function App() {
     } finally {
       multiLaunchInstancesRequestRef.current = false;
       if (!silent) setMultiLaunchInstancesLoading(false);
+    }
+  };
+
+  const restoreMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
+    const request = restoreWindowRequest(instance);
+    if (!request || multiLaunchActionPending) return;
+    setMultiLaunchActionPending(instance.instanceId);
+    try {
+      const result = await run(() => call<MultiLaunchResult>("restore_codex_multi_instance", { request }));
+      if (result && !isSuccessStatus(result.status)) {
+        showNotice(t("恢复窗口"), t(result.message), result.status);
+        await refreshMultiLaunchInstances(true);
+      }
+    } finally {
+      setMultiLaunchActionPending(null);
     }
   };
 
@@ -3118,10 +3134,11 @@ export function App() {
   usePolling(() => refreshMultiLaunchInstances(true), 3_000, { enabled: route === "multiLaunch" });
 
   useEffect(() => {
-    if (getLanguage() === "en") {
+    if (getLanguage() !== "zh") {
       void invoke("update_tray_labels", {
-        showLabel: "Show window",
-        quitLabel: "Quit",
+        showLabel: t("显示主窗口"),
+        windowsLabel: t("Codex 窗口"),
+        quitLabel: t("退出程序"),
         windowTitle: "Codex++",
       });
     }
@@ -3301,6 +3318,7 @@ export function App() {
       launch,
       launchMultiInstance,
       refreshMultiLaunchInstances,
+      restoreMultiLaunchInstance,
       restartMultiLaunchInstance,
       stopMultiLaunchInstance,
       restart,

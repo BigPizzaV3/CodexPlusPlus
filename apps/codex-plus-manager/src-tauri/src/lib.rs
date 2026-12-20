@@ -53,11 +53,13 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 const MAIN_WINDOW_URL: &str = "/index.html";
 
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
+static PENDING_CODEX_WINDOWS: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
+const TRAY_MENU_WINDOWS: &str = "tray_codex_windows";
 const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
 /// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
@@ -458,6 +460,7 @@ pub fn run() {
             commands::launch_codex_plus,
             commands::launch_codex_multi_instance,
             commands::list_codex_multi_instances,
+            commands::restore_codex_multi_instance,
             commands::stop_codex_multi_instance,
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
@@ -1030,10 +1033,30 @@ pub fn handle_dream_skin_url(url: &str) -> bool {
     }
 }
 
+fn tray_menu_items<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    show_label: &str,
+    windows_label: &str,
+    quit_label: &str,
+) -> tauri::Result<Menu<R>> {
+    let show = MenuItem::with_id(app, TRAY_MENU_SHOW, show_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_MENU_QUIT, quit_label, true, None::<&str>)?;
+    if cfg!(windows) {
+        let windows = MenuItem::with_id(app, TRAY_MENU_WINDOWS, windows_label, true, None::<&str>)?;
+        Menu::with_items(app, &[&show, &windows, &quit])
+    } else {
+        Menu::with_items(app, &[&show, &quit])
+    }
+}
+
+fn show_codex_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    PENDING_CODEX_WINDOWS.store(true, Ordering::Release);
+    show_main_window(app);
+    let _ = app.emit(MANAGER_NAVIGATION_EVENT, ());
+}
+
 fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, TRAY_MENU_SHOW, "显示主窗口", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT, "退出程序", true, None::<&str>)?;
-    let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let tray_menu = tray_menu_items(app.handle(), "显示主窗口", "Codex 窗口", "退出程序")?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&tray_menu)
@@ -1042,6 +1065,7 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
             TRAY_MENU_SHOW => {
                 show_main_window(app);
             }
+            TRAY_MENU_WINDOWS => show_codex_windows(app),
             TRAY_MENU_QUIT => {
                 record_shutdown_entry("app.tray_quit", shutdown_entry_snapshot(None));
                 APP_EXITING.store(true, Ordering::SeqCst);
@@ -1355,16 +1379,13 @@ pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
 fn update_tray_labels<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     show_label: String,
+    windows_label: String,
     quit_label: String,
     window_title: String,
 ) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let show_item = MenuItem::with_id(&app, TRAY_MENU_SHOW, &show_label, true, None::<&str>);
-        let quit_item = MenuItem::with_id(&app, TRAY_MENU_QUIT, &quit_label, true, None::<&str>);
-        if let (Ok(show), Ok(quit)) = (show_item, quit_item) {
-            if let Ok(menu) = Menu::with_items(&app, &[&show, &quit]) {
-                let _ = tray.set_menu(Some(menu));
-            }
+        if let Ok(menu) = tray_menu_items(&app, &show_label, &windows_label, &quit_label) {
+            let _ = tray.set_menu(Some(menu));
         }
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
