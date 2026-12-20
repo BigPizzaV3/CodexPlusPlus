@@ -795,6 +795,12 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
             if chat_completions && model["tool_mode"] == "code_mode_only" {
                 model["tool_mode"] = Value::Null;
             }
+            // Chat Completions 协议由代理把 tool_search 转成标准 function 工具，不受 DeepSeek / Kimi
+            // 官方 Responses 不支持原生 tool_search 限制（#3809）。只恢复内置模板借来的 false，
+            // 后续用户 model_metadata 覆写与 disable_tool_search 开关仍优先。
+            if chat_completions && model["supports_search_tool"] == json!(false) {
+                model["supports_search_tool"] = json!(true);
+            }
             let metadata_window = model.get("context_window").and_then(Value::as_u64);
             let context_window = entry
                 .suffix_window
