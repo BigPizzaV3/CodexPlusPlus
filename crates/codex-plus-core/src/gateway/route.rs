@@ -1231,6 +1231,158 @@ fn claude_alias_target(
         .find(|model| alias_number(model) == digits)
 }
 
+/// Codex 传输层纯 ASCII 路由别名前缀（#3830）。
+///
+/// Codex 客户端会把当前选中的模型 `slug` 写入 `x-codex-routing-hint` 等 HTTP 请求头，
+/// Rust `http::HeaderValue::to_str()` 仅接受可见 ASCII 字节（`0x20..=0x7E`）；当供应商 ID
+/// 或模型组 ID 含中文等非 ASCII 字符（如 `catalog(本地分组)/model-name`、`group/本地分组`）
+/// 时，WebSocket 预热或远程压缩会直接报 `failed to convert header to a str` 断开。
+/// 交给 Codex 传输层的标识用稳定纯 ASCII 别名（尽量保留纯 ASCII 上游模型段），
+/// 原始可读名称保留在 `display_name` 里；请求回到网关后再还原成逻辑模型名。
+pub const CODEX_TRANSPORT_ALIAS_PREFIX: &str = "cpx-route-";
+
+/// 判断模型标识是否可安全写入 HTTP 请求头且通过 `HeaderValue::to_str()`。
+pub fn is_codex_header_safe_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    !trimmed.is_empty() && trimmed.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
+}
+
+fn codex_alias_hex(model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = model.trim().to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 逻辑模型名 → Codex 传输层安全标识：
+/// - 纯可见 ASCII 模型名原样返回，零影响；
+/// - 含非 ASCII 或控制字符的模型名映射为确定性纯 ASCII 别名：
+///   若形如 `<前缀>/<ASCII 模型段>` 且合法不超长，生成 `cpx-route-<16 hex>/<ASCII 模型段>`，
+///   否则生成 `cpx-route-<16 hex>`。
+///   输入基于持久化逻辑 ID（`<relay.id>/<model>` / `group/<group.id>`），改展示名不漂移。
+pub fn codex_transport_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || is_codex_header_safe_model(trimmed) {
+        return trimmed.to_string();
+    }
+    let hash_only = format!("{CODEX_TRANSPORT_ALIAS_PREFIX}{}", codex_alias_hex(trimmed));
+    if let Some((_, rest)) = trimmed.split_once('/') {
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'\\') {
+            let candidate = format!("{hash_only}/{rest}");
+            if crate::relay_config::sanitize_relay_model_name(&candidate).is_some() {
+                return candidate;
+            }
+        }
+    }
+    hash_only
+}
+
+/// 从 `cpx-route-<16 hex>/<upstream>` 剥掉传输别名前缀，便于价格表等处提取上游模型名。
+pub fn strip_codex_transport_alias_prefix(slug: &str) -> Option<&str> {
+    let rest = slug
+        .get(..CODEX_TRANSPORT_ALIAS_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(CODEX_TRANSPORT_ALIAS_PREFIX))
+        .map(|_| &slug[CODEX_TRANSPORT_ALIAS_PREFIX.len()..])?;
+    let (hex, upstream) = rest.split_once('/')?;
+    (hex.len() == 16
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !upstream.trim().is_empty())
+    .then_some(upstream)
+}
+
+/// 把 Codex 发来的纯 ASCII 传输别名还原成网关逻辑模型名；不是传输别名或对不上候选时 None。
+pub fn codex_alias_target(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    requested: &str,
+) -> Option<String> {
+    let (requested_slug, _) = crate::model_suffix::parse_model_suffix(requested.trim());
+    let rest_after_prefix = requested_slug
+        .get(..CODEX_TRANSPORT_ALIAS_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(CODEX_TRANSPORT_ALIAS_PREFIX))
+        .map(|_| &requested_slug[CODEX_TRANSPORT_ALIAS_PREFIX.len()..])?;
+    let requested_upstream = rest_after_prefix
+        .split_once('/')
+        .map(|(_, upstream)| upstream.trim())
+        .filter(|upstream| !upstream.is_empty());
+
+    let matches = |candidate: &str| {
+        let trimmed = candidate.trim();
+        !trimmed.is_empty()
+            && !is_codex_header_safe_model(trimmed)
+            && codex_transport_model(trimmed).eq_ignore_ascii_case(&requested_slug)
+    };
+
+    let (current, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
+    let configured_specials = [
+        binding.title_model.as_str(),
+        binding.auto_review_model.as_str(),
+        binding.compaction_model.as_str(),
+        binding.memory_extract_model.as_str(),
+        binding.memory_consolidation_model.as_str(),
+    ]
+    .into_iter()
+    .map(|raw| crate::model_suffix::parse_model_suffix(raw.trim()).0)
+    .filter(|model| !model.is_empty());
+
+    let direct_candidates = codex_binding_models(gateway, binding)
+        .into_iter()
+        .chain(codex_pinned_default_alias(gateway, binding))
+        .chain((!current.is_empty()).then_some(current))
+        .chain(
+            binding
+                .model_selections
+                .iter()
+                .map(|selection| selection.model_name()),
+        )
+        .chain(
+            binding
+                .default_model_selection
+                .iter()
+                .map(|selection| selection.model_name()),
+        )
+        .chain(binding.declared_models())
+        .chain(configured_specials)
+        .chain(gateway.groups.iter().map(GatewayGroup::model_id));
+
+    if let Some(found) = direct_candidates.into_iter().find(|candidate| matches(candidate)) {
+        return Some(found);
+    }
+
+    // 覆盖关闭/排除的供应商以及历史手写模型：先用请求尾部 `<upstream>` 精确拼 `<provider.id>/<upstream>`，
+    // 再回退扫描供应商声明模型及历史 `known_models`（让已停用/已关闭/已退役拦截照常生效）。
+    if let Some(upstream) = requested_upstream {
+        for provider in &gateway.providers {
+            let qualified = format!("{}/{upstream}", provider.relay.id);
+            if matches(&qualified) {
+                return Some(qualified);
+            }
+        }
+    }
+    for provider in &gateway.providers {
+        for model in relay_models(&provider.relay) {
+            if matches(&model) {
+                return Some(model);
+            }
+            let qualified = format!("{}/{model}", provider.relay.id);
+            if matches(&qualified) {
+                return Some(qualified);
+            }
+        }
+    }
+    binding
+        .known_models
+        .iter()
+        .find(|candidate| matches(candidate))
+        .cloned()
+}
+
 /// Codex 0.177+ / 26.1209 在 `client_metadata` 中附带的起名/摘要来源标记。
 const CODEX_TITLE_TURN_TRIGGERS: &[&str] = &[
     "thread_title",
@@ -1368,8 +1520,10 @@ fn effective_model_detailed(
     if requested.is_empty() {
         return (default_model.to_string(), false);
     }
-    // Claude Desktop 选的非 Claude 模型带的是数字别名，先还原成真实名字再走下面的规则。
-    let aliased = claude_alias_target(gateway, binding, requested);
+    // Claude Desktop 选的非 Claude 模型带的是数字别名；Codex 非 ASCII 别名走纯 ASCII 传输标识。
+    // 先还原成逻辑模型名再走下面的规则。
+    let aliased = claude_alias_target(gateway, binding, requested)
+        .or_else(|| codex_alias_target(gateway, binding, requested));
     let requested = aliased.as_deref().unwrap_or(requested);
     // 审批模型（#2703）：codex-auto-review 改发到绑定指定的模型，优先于目录匹配与未知模型策略
     // （池里的 ChatGPT 账号可能把 codex-auto-review 列进模型表，那样会直接落到订阅额度上）。
@@ -5280,5 +5434,49 @@ mod tests {
         let again = resolve_plan(&gateway, &ToolId::Claude, "deepseek-v4-pro", None).unwrap();
         assert_eq!(again.candidates.len(), 2, "并发满了也不算冷却");
         assert_eq!(again.cooling, None);
+    }
+
+    #[test]
+    fn codex_transport_model_preserves_ascii_and_encodes_non_ascii_deterministically() {
+        use reqwest::header::HeaderValue;
+
+        // 纯 ASCII 模型名（含限定名、路由组、常见符号）原样保留。
+        for ascii in [
+            "gpt-6.3-astra",
+            "deepseek/deepseek-v4-pro",
+            "group/daily",
+            "catalog(local)/model-name",
+        ] {
+            assert!(is_codex_header_safe_model(ascii));
+            assert_eq!(codex_transport_model(ascii), ascii);
+        }
+
+        // 非 ASCII 供应商限定名：保留 ASCII 上游模型段，整体请求头安全且大小写稳定。
+        let provider_alias = codex_transport_model("catalog(本地分组)/model-name");
+        assert!(provider_alias.starts_with(CODEX_TRANSPORT_ALIAS_PREFIX));
+        assert!(provider_alias.ends_with("/model-name"));
+        assert_eq!(
+            codex_transport_model("CATALOG(本地分组)/MODEL-NAME"),
+            provider_alias
+                .split_once('/')
+                .map(|(head, _)| format!("{head}/MODEL-NAME"))
+                .unwrap()
+        );
+        assert_eq!(
+            strip_codex_transport_alias_prefix(&provider_alias),
+            Some("model-name")
+        );
+        let hv = HeaderValue::from_str(&provider_alias).unwrap();
+        assert_eq!(hv.to_str().unwrap(), provider_alias);
+
+        // 非 ASCII 模型组与非 ASCII 上游模型名：生成纯哈希标识，同样请求头安全。
+        for non_ascii in ["group/本地分组", "中文模型", "catalog(本地分组)/中文模型"] {
+            assert!(!is_codex_header_safe_model(non_ascii));
+            let alias = codex_transport_model(non_ascii);
+            assert!(alias.starts_with(CODEX_TRANSPORT_ALIAS_PREFIX));
+            assert!(!alias.contains('/'));
+            let hv = HeaderValue::from_str(&alias).unwrap();
+            assert_eq!(hv.to_str().unwrap(), alias);
+        }
     }
 }

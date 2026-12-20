@@ -1618,9 +1618,10 @@ fn codex_accepts_writable_pinned_defaults_at_the_byte_boundary() {
         enable_binding(&fixture.ctx, &ToolId::Codex, selected.clone()).unwrap();
         let config = std::fs::read_to_string(fixture.ctx.codex_home.join("config.toml")).unwrap();
         let config: toml::Value = toml::from_str(&config).unwrap();
+        let expected_model = codex_plus_core::gateway::route::codex_transport_model(&selected.model);
         assert_eq!(
             config.get("model").and_then(toml::Value::as_str),
-            Some(selected.model.as_str())
+            Some(expected_model.as_str())
         );
     }
 }
@@ -1749,7 +1750,9 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
     let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
-    let second = model(&format!("{second_id}/deepseek-v4-pro"));
+    let second_slug =
+        codex_plus_core::gateway::route::codex_transport_model(&format!("{second_id}/deepseek-v4-pro"));
+    let second = model(&second_slug);
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
     assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
@@ -1839,7 +1842,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let metadata: Value = serde_json::from_str(&profile.model_metadata).unwrap();
     let names: Vec<String> = [
         format!("{deepseek_id}/deepseek-v4-pro"),
-        format!("{second_id}/deepseek-v4-pro"),
+        second_slug,
         "deepseek-v4-pro".to_string(),
     ]
     .iter()
@@ -6963,4 +6966,223 @@ fn direct_custom_provider_switch_preserves_virtual_login_while_official_clears_i
     let official_auth: Value =
         serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
     assert!(official_auth.pointer("/tokens/account_id").is_none());
+}
+
+/// #3830：非 ASCII 供应商 / 模型组别名写进 Codex 的 config.toml、model_catalog_json 时
+/// 必须输出可安全写入 x-codex-routing-hint 请求头的纯 ASCII 传输标识，同时保留非 ASCII
+/// 展示名、自动压缩阈值与分组归属；改展示名不影响传输标识与上游路由，停用/关闭后仍能精确拦截。
+#[test]
+fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
+    use codex_plus_core::gateway::route::resolve_plan;
+    use reqwest::header::HeaderValue;
+
+    let fixture = fixture(29730);
+    let ctx = &fixture.ctx;
+    let mut seeded = BackendSettings::default();
+    seeded.relay_profiles_enabled = true;
+    ctx.settings.save(&seeded).unwrap();
+
+    let local_input = ProviderInput {
+        name: "catalog(本地分组)".into(),
+        base_url: "https://api.local-group.test/v1".into(),
+        protocol: RelayProtocol::Responses,
+        keys: vec!["sk-local".into()],
+        model: "model-name".into(),
+        model_list: "model-name[200k]".into(),
+        ..deepseek_input()
+    };
+    let (_, local_id) = create_provider(&ctx.gateway, &local_input, "custom", None).unwrap();
+    assert_eq!(local_id, "catalog(本地分组)");
+
+    let other_input = ProviderInput {
+        name: "Other ASCII".into(),
+        base_url: "https://api.other-ascii.test/v1".into(),
+        protocol: RelayProtocol::Responses,
+        keys: vec!["sk-other".into()],
+        model: "model-name".into(),
+        model_list: "model-name[200k]".into(),
+        ..deepseek_input()
+    };
+    create_provider(&ctx.gateway, &other_input, "custom", None).unwrap();
+
+    // 给中文供应商下的 model-name 单独设置自动压缩百分比，验证改用传输别名后阈值不丢。
+    ctx.gateway
+        .update(|gateway| {
+            let provider = gateway
+                .providers
+                .iter_mut()
+                .find(|item| item.relay.id == local_id)
+                .unwrap();
+            provider.auto_compact.models.insert("model-name".into(), 80.0);
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, group_id) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "本地分组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(group_id, "本地分组");
+
+    let mut codex_binding = binding();
+    codex_binding.model = format!("{local_id}/model-name");
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+
+    // 1. config.toml 的 model 必须能安全写入 HTTP 请求头（x-codex-routing-hint）。
+    let config_text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+    let config_doc: toml::Value = toml::from_str(&config_text).unwrap();
+    let config_model = config_doc["model"].as_str().unwrap().to_string();
+    let header_value = HeaderValue::from_str(&config_model)
+        .expect("config.toml 的默认模型必须能安全写入 HTTP 请求头");
+    assert_eq!(
+        header_value.to_str().expect("请求头值必须是有效 ASCII"),
+        config_model
+    );
+
+    // 2. model_catalog_json 中所有条目的 slug 都必须请求头安全，同时保留非 ASCII 展示名与元数据。
+    let catalog = codex_catalog(ctx);
+    let models = catalog["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    for entry in models {
+        let slug = entry["slug"].as_str().unwrap();
+        let hv = HeaderValue::from_str(slug)
+            .unwrap_or_else(|err| panic!("catalog slug 含不安全请求头字符 {slug:?}: {err}"));
+        assert_eq!(
+            hv.to_str().unwrap_or_else(|err| panic!("catalog slug 无法转为请求头 str {slug:?}: {err}")),
+            slug
+        );
+    }
+
+    let provider_entry = models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!(local_id))
+        .expect("应存在非 ASCII 供应商的模型条目");
+    let provider_slug = provider_entry["slug"].as_str().unwrap().to_string();
+    assert_eq!(provider_slug, config_model);
+    assert_eq!(provider_entry["codex_plus_agent_default"], json!(true));
+    assert!(
+        provider_entry["display_name"]
+            .as_str()
+            .unwrap()
+            .contains("本地分组"),
+        "供应商条目的 display_name 应保留非 ASCII 展示名：{}",
+        provider_entry["display_name"]
+    );
+    assert_eq!(provider_entry["auto_compact_token_limit"], json!(160_000));
+
+    let group_entry = models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!("codex-plus-gateway-groups"))
+        .expect("应存在非 ASCII 模型组条目");
+    let group_slug = group_entry["slug"].as_str().unwrap().to_string();
+    assert_eq!(group_entry["display_name"], json!("本地分组"));
+
+    // 3. 用传输别名路由能够准确还原到对应的上游供应商与真实模型。
+    let gateway = ctx.gateway.load().unwrap();
+    let provider_plan = resolve_plan(&gateway, &ToolId::Codex, &provider_slug, None).unwrap();
+    assert_eq!(provider_plan.model, format!("{local_id}/model-name"));
+    assert_eq!(provider_plan.candidates.len(), 1);
+    assert_eq!(provider_plan.candidates[0].relay.id, local_id);
+    assert_eq!(provider_plan.candidates[0].upstream_model, "model-name");
+
+    let group_plan = resolve_plan(&gateway, &ToolId::Codex, &group_slug, None).unwrap();
+    assert_eq!(group_plan.model, format!("group/{group_id}"));
+    assert_eq!(group_plan.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(group_plan.candidates[0].relay.id, local_id);
+    assert_eq!(group_plan.candidates[0].upstream_model, "model-name");
+
+    // 4. 修改供应商名称与模型组名称（展示名变化），传输层 slug 不变、路由不变，仅 display_name 更新。
+    update_provider(
+        &ctx.gateway,
+        &local_id,
+        &ProviderInput {
+            name: "改名后的本地分组".into(),
+            ..local_input
+        },
+    )
+    .unwrap();
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: group_id.clone(),
+            name: "改名后的组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    refresh_enabled(ctx).unwrap();
+
+    let renamed_catalog = codex_catalog(ctx);
+    let renamed_models = renamed_catalog["models"].as_array().unwrap();
+    let renamed_provider = renamed_models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!(local_id))
+        .unwrap();
+    assert_eq!(renamed_provider["slug"], json!(provider_slug));
+    assert!(
+        renamed_provider["display_name"]
+            .as_str()
+            .unwrap()
+            .contains("改名后的本地分组")
+    );
+    let renamed_group = renamed_models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!("codex-plus-gateway-groups"))
+        .unwrap();
+    assert_eq!(renamed_group["slug"], json!(group_slug));
+    assert_eq!(renamed_group["display_name"], json!("改名后的组"));
+
+    let renamed_gateway = ctx.gateway.load().unwrap();
+    let renamed_plan = resolve_plan(&renamed_gateway, &ToolId::Codex, &provider_slug, None).unwrap();
+    assert_eq!(renamed_plan.candidates[0].relay.id, local_id);
+    assert_eq!(renamed_plan.candidates[0].upstream_model, "model-name");
+
+    // 5. 停用中文模型组后，旧传输别名应精准识别为停用组并报错，不能静默回退。
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: group_id.clone(),
+            name: "改名后的组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            disabled: Some(true),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    let disabled_err = resolve_plan(&ctx.gateway.load().unwrap(), &ToolId::Codex, &group_slug, None)
+        .expect_err("停用的非 ASCII 模型组应按原逻辑拒绝");
+    assert!(disabled_err.to_string().contains("已停用"), "{disabled_err:#}");
+
+    // 6. 关闭中文供应商后，无其它供应商提供该模型时应明确报该供应商已关闭。
+    set_provider_enabled(&ctx.gateway, &local_id, false).unwrap();
+    let closed_gateway = ctx.gateway.load().unwrap();
+    // 排除 other-ascii 确保没有其他池内供应商可回退。
+    let mut isolated = closed_gateway.clone();
+    isolated
+        .bindings
+        .get_mut("codex")
+        .unwrap()
+        .pool_exclude
+        .push("other-ascii".into());
+    let closed_err = resolve_plan(&isolated, &ToolId::Codex, &provider_slug, None)
+        .expect_err("关闭的非 ASCII 供应商应被精确识别并报错");
+    assert!(closed_err.to_string().contains("已关闭"), "{closed_err:#}");
 }

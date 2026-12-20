@@ -490,7 +490,7 @@ pub fn codex_gateway_profile_on(
         &base_url,
         &binding.token,
         RelayProtocol::Responses,
-        &binding_default_model(gateway, binding),
+        &route::codex_transport_model(&binding_default_model(gateway, binding)),
         &catalog.model_list,
         &[],
     )?;
@@ -538,15 +538,40 @@ fn codex_gateway_model_catalog_for_identity(
     binding: &AgentBinding,
     signed_in: bool,
 ) -> CodexGatewayModelCatalog {
-    let model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
+    let logical_model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
     let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
-    let model_metadata = codex_model_metadata(gateway, binding, &model_list, use_review_route);
-    let model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
+    let model_metadata =
+        codex_model_metadata(gateway, binding, &logical_model_list, use_review_route);
+    let model_auto_compact = codex_model_auto_compact(gateway, binding, &logical_model_list);
+    let model_list = codex_transport_model_list(&logical_model_list);
     CodexGatewayModelCatalog {
         model_list,
         model_metadata,
         model_auto_compact,
     }
+}
+
+/// 将 Codex 网关逻辑模型列表（可带 `[window]` 后缀）逐行转换为请求头安全的纯 ASCII 传输标识（#3830）。
+fn codex_transport_model_list(logical_model_list: &str) -> String {
+    logical_model_list
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (model, window) = crate::model_suffix::parse_model_suffix(trimmed);
+            if model.is_empty() {
+                return None;
+            }
+            let transport = route::codex_transport_model(&model);
+            Some(match window {
+                Some(window) => format!("{transport}[{window}]"),
+                None => transport,
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Codex 模型列表里每项的自动压缩百分比（#3100），键是 Codex 看到的模型名（含 `<供应商 id>/`、
@@ -560,7 +585,8 @@ fn codex_model_auto_compact(
     let mut map = BTreeMap::new();
     for line in model_list.lines() {
         let (model, _) = crate::model_suffix::parse_model_suffix(line);
-        if model.is_empty() || map.contains_key(&model) {
+        let transport = route::codex_transport_model(&model);
+        if model.is_empty() || map.contains_key(&transport) {
             continue;
         }
         let Some(percent) = route::model_entry_auto_compact(gateway, binding, &model) else {
@@ -568,7 +594,7 @@ fn codex_model_auto_compact(
         };
         let token = format!("{}%", (percent * 100.0).round() / 100.0);
         if crate::model_suffix::parse_compact_percent(&token).is_some() {
-            map.insert(model, token);
+            map.insert(transport, token);
         }
     }
     if map.is_empty() {
@@ -676,6 +702,19 @@ fn codex_model_metadata(
     let mut seen_visible_provider_models: std::collections::HashSet<(usize, String)> =
         std::collections::HashSet::new();
     let mut metadata = Map::new();
+    let insert_metadata = |metadata: &mut Map<String, Value>, model: String, mut fields: Map<String, Value>| {
+        let transport = route::codex_transport_model(&model);
+        if transport != model
+            && fields
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            fields.insert("display_name".into(), json!(model));
+        }
+        metadata.insert(transport, Value::Object(fields));
+    };
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
         // 纯 API 下 Codex 可能在发请求前就回退到主模型。只给可作主模型的条目补审批别名，
         // 具体目标仍由网关路由决定；成员显式指定的审批模型优先（#3753）。
@@ -715,7 +754,7 @@ fn codex_model_metadata(
             fields.insert("codex_plus_group_id".into(), Value::Null);
             fields.remove("codex_plus_group");
             fields.remove("codex_plus_favorite");
-            metadata.insert(model, Value::Object(fields));
+            insert_metadata(&mut metadata, model, fields);
             continue;
         }
         if let Some(id) = model
@@ -811,7 +850,7 @@ fn codex_model_metadata(
             if group_rejects_search {
                 fields.insert("supports_search_tool".into(), json!(false));
             }
-            metadata.insert(model, Value::Object(fields));
+            insert_metadata(&mut metadata, model, fields);
             continue;
         }
         // 限定名归指定的供应商；裸名用自动组的目录首选，未设置排序时沿用池顺序。
@@ -896,7 +935,7 @@ fn codex_model_metadata(
             if codex_favorite(gateway, &relays, &model) {
                 fields.insert("codex_plus_favorite".into(), json!(true));
             }
-            metadata.insert(model, Value::Object(fields));
+            insert_metadata(&mut metadata, model, fields);
             continue;
         };
         let relay = relays[index];
@@ -1014,7 +1053,7 @@ fn codex_model_metadata(
             if rejects {
                 fields.insert("supports_search_tool".into(), json!(false));
             }
-            metadata.insert(model, Value::Object(fields));
+            insert_metadata(&mut metadata, model, fields);
             continue;
         }
         // 分组名和描述会显示在 Codex 的模型选择器里：账号名要打码。
@@ -1068,9 +1107,10 @@ fn codex_model_metadata(
         {
             fields.insert("visibility".into(), json!("hide"));
         }
-        metadata.insert(model, Value::Object(fields));
+        insert_metadata(&mut metadata, model, fields);
     }
-    if let Some(fields) = metadata.get_mut(&binding_default_model(gateway, binding)) {
+    let default_transport = route::codex_transport_model(&binding_default_model(gateway, binding));
+    if let Some(fields) = metadata.get_mut(&default_transport) {
         fields["codex_plus_agent_default"] = json!(true);
     }
     if metadata.is_empty() {
@@ -2300,8 +2340,10 @@ fn validate_codex_model(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
 ) -> anyhow::Result<()> {
-    if crate::relay_config::sanitize_relay_model_name(&binding_default_model(gateway, binding))
-        .is_none()
+    let logical_default = binding_default_model(gateway, binding);
+    let transport_default = route::codex_transport_model(&logical_default);
+    if crate::relay_config::sanitize_relay_model_name(&logical_default).is_none()
+        || crate::relay_config::sanitize_relay_model_name(&transport_default).is_none()
     {
         bail!("默认模型无法写入 Codex 配置：模型 ID 过长或包含不支持的内容");
     }
