@@ -2721,7 +2721,7 @@ pub(crate) async fn handle_helper_connection_on(
             .map(|entry| {
                 serde_json::json!({
                     "id": entry.id,
-                    "model": entry.model,
+                    "model": entry.display_model(),
                     "threadId": entry.thread_id,
                     "relayName": entry.relay_name,
                     "startedAtMs": entry.started_at_ms,
