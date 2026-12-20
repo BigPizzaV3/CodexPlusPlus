@@ -661,6 +661,7 @@ pub(crate) async fn open_responses_for_agent(
     let mut dynamic_notes = Vec::new();
     let mut effective_target_model: Option<String> = None;
     if gateway.dynamic_routing.enabled
+        && !route::is_claude_review(agent, model)
         && conversation_request
         && !super::subagent_models::pinned_child(&gateway, agent, session_headers, model)
         && !super::dynamic_route::is_websocket_continuation(&request)
@@ -1258,7 +1259,7 @@ async fn handle_claude_messages(
     let cache_session =
         dsh_chat_cache_session(&agent, &dialect, session_header, &request, session.as_deref());
     let mut routed_model: Option<String> = None;
-    if gateway.dynamic_routing.enabled {
+    if gateway.dynamic_routing.enabled && !route::is_claude_review(&agent, &client_model) {
         let signals = super::dynamic_route::RequestSignals::extract(&request, path, &client_model);
         let matched = match super::dynamic_route::evaluate_rules(
             &gateway.dynamic_routing,

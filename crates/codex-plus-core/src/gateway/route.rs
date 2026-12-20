@@ -22,6 +22,13 @@ use crate::gateway::store::{
 use crate::settings::RelayProfile;
 use crate::tools::ToolId;
 
+/// Claude Code 主动发出的本机分类器请求专用。不能被未知模型策略或意图路由改派。
+pub(crate) const CLAUDE_REVIEW_MODEL: &str = "cpx-claude/auto-review";
+
+pub(super) fn is_claude_review(agent: &ToolId, model: &str) -> bool {
+    *agent == ToolId::Claude && model.trim().eq_ignore_ascii_case(CLAUDE_REVIEW_MODEL)
+}
+
 /// 嵌套模型组最多展开几层，防止组互相引用时死循环。
 const MAX_GROUP_DEPTH: usize = 4;
 /// 「缓存有效期内固定」：上次回答后这么久内，同一会话继续先试那个成员。上游的提示词缓存一般保留几分钟到一小时。
@@ -2342,6 +2349,17 @@ fn expand_strict_memory_target(
     let unavailable = || anyhow::anyhow!(
         "记忆{stage_label}模型 {target} 的原目标不可用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
     );
+    expand_strict_target(gateway, binding, target, selection, advance, unavailable)
+}
+
+fn expand_strict_target(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    target: &str,
+    selection: Option<&MemoryTarget>,
+    advance: bool,
+    unavailable: impl Fn() -> anyhow::Error + Copy,
+) -> anyhow::Result<(String, Option<GatewayGroup>, Vec<(RelayProfile, String)>)> {
     // 固定选择绝不交给 qualified_provider 或 group_for 推断。其他供应商可能恰好声明了整个限定名。
     let group = match selection {
         Some(MemoryTarget::Provider { selection, .. }) => {
@@ -2789,7 +2807,16 @@ fn resolve_plan_with(
 
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
     let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
-        if let Some(stage) = memory_stage {
+        if is_claude_review(agent, requested_model) {
+            let (name, _) = crate::model_suffix::parse_model_suffix(binding.claude_auto_mode_model.trim());
+            let (target, group, relays) = expand_strict_target(
+                gateway, binding, name.trim(), binding.claude_auto_mode_target.as_ref(), advance,
+                || anyhow::anyhow!("Claude 自动模式判定模型未配置或已不可用，没有改发给主模型。请在 Claude 高级设置中重新选择。"),
+            )?;
+            let group_id = group.as_ref().map(|group| group.id.clone());
+            // 判定请求不读写主对话的会话固定记录。
+            (target, false, group, group_id, None, None, relays)
+        } else if let Some(stage) = memory_stage {
             // 全局聚合记忆模型（#3718）：严格按该阶段配置的目标路由，不可用时直接报错，
             // 不走「未知模型 → 默认模型」也不剥离供应商前缀回退给其他供应商。
             let (target, group, relays) = expand_strict_memory_target(

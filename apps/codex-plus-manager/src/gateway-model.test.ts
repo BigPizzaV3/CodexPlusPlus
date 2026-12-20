@@ -106,6 +106,17 @@ test("Claude 模型选择器只在主动开启后写入绑定", () => {
   assert.equal(bindingFromDraft(draft, enabled).claudeModelPicker, false);
 });
 
+test("Claude 本机判定目标与 Codex 审批模型独立保存，默认不指定", () => {
+  const draft = draftFromBinding(blankBinding());
+  assert.equal(draft.claudeAutoModeModel, "");
+  const configured = bindingFromDraft({
+    ...draft, claudeAutoModeModel: " group/review ", claudeAutoModeTarget: { kind: "group" },
+  }, undefined);
+  assert.equal(configured.autoReviewModel, "");
+  assert.equal(draftFromBinding(configured).claudeAutoModeModel, "group/review");
+  assert.deepEqual(draftFromBinding(configured).claudeAutoModeTarget, { kind: "group" });
+});
+
 test("表单与绑定互转：挑选、token 与恢复现场沿用", () => {
   const previous = { ...blankBinding(), enabled: true, token: "cpx-gw-claude-x", restore: { claudePreviousProviderId: "kimi" } };
   const draft = { ...draftFromBinding(previous), model: " group/daily ", haiku: "deepseek-v4-flash", contextWindow: "1M", poolExclude: ["glm"] };

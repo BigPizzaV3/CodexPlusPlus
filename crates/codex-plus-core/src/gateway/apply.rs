@@ -210,7 +210,12 @@ pub fn claude_gateway_provider(
     };
     // 选到池中第三方模型时也不能假设它实现了 Anthropic 服务端检查。
     target_models.extend(picker_models.iter().map(String::as_str));
-    if claude_binding_needs_auto_mode_server_disabled(gateway, binding, &target_models) {
+    let local_review = !binding.claude_auto_mode_model.trim().is_empty();
+    if local_review {
+        // 使用客户端自己的分类器请求。旧进程仍持有别名时，即使已清空配置也不得回退到主模型。
+        env.insert("CLAUDE_CODE_AUTO_MODE_MODEL".into(), json!(route::CLAUDE_REVIEW_MODEL));
+    }
+    if local_review || claude_binding_needs_auto_mode_server_disabled(gateway, binding, &target_models) {
         env.insert("CLAUDE_CODE_AUTO_MODE_SERVER".to_string(), json!("0"));
     }
     let mut settings_config = json!({ "env": env });
@@ -2556,7 +2561,7 @@ pub fn enable_binding_deferred(
 }
 
 /// 只在保存时兼容旧选择器传入的字符串。已落盘的目标不按变化后的供应商池重新解释。
-fn memory_target_for_save(
+fn strict_target_for_save(
     gateway: &GatewaySettings,
     model: &str,
     target: Option<MemoryTarget>,
@@ -2612,13 +2617,19 @@ fn enable_binding_inner(
         validate_codex_model(&ctx.settings.load()?, &gateway.for_agent(agent), &binding)?;
     }
     let previous = gateway.binding(agent).cloned();
-    binding.memory_extract_target = memory_target_for_save(
+    binding.claude_auto_mode_target = strict_target_for_save(
+        &gateway,
+        &binding.claude_auto_mode_model,
+        binding.claude_auto_mode_target.take(),
+        previous.as_ref().map(|old| (old.claude_auto_mode_model.as_str(), old.claude_auto_mode_target.as_ref())),
+    );
+    binding.memory_extract_target = strict_target_for_save(
         &gateway,
         &binding.memory_extract_model,
         binding.memory_extract_target.take(),
         previous.as_ref().map(|old| (old.memory_extract_model.as_str(), old.memory_extract_target.as_ref())),
     );
-    binding.memory_consolidation_target = memory_target_for_save(
+    binding.memory_consolidation_target = strict_target_for_save(
         &gateway,
         &binding.memory_consolidation_model,
         binding.memory_consolidation_target.take(),
@@ -5368,7 +5379,11 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
         };
         for binding in gateway.bindings.values_mut() {
             // 保留托管 slug，继续明确报错，不能清空后回落到 Codex 默认模型。
-            for target in [&mut binding.memory_extract_target, &mut binding.memory_consolidation_target] {
+            for target in [
+                &mut binding.memory_extract_target,
+                &mut binding.memory_consolidation_target,
+                &mut binding.claude_auto_mode_target,
+            ] {
                 if let Some(MemoryTarget::Provider { selection, .. }) = target
                     && selection.provider_id == id
                 {

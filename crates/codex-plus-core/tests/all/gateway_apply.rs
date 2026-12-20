@@ -338,6 +338,38 @@ fn claude_picker_tracks_exposed_models_preserves_roles_and_restores_user_lineup(
 }
 
 #[test]
+fn claude_auto_mode_classifier_is_pinned_and_fails_closed_when_missing() {
+    use codex_plus_core::gateway::route::resolve_plan;
+    let fixture = fixture(57394);
+    let ctx = &fixture.ctx;
+    let mut judge = deepseek_input();
+    judge.name = "Judge".into();
+    judge.model = "reviewer".into();
+    judge.model_list = "reviewer".into();
+    let (_, id) = create_provider(&ctx.gateway, &judge, "custom", None).unwrap();
+    let mut selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert!(read_settings_json(ctx)["env"].get("CLAUDE_CODE_AUTO_MODE_MODEL").is_none());
+    selected.claude_auto_mode_model = format!("{id}/reviewer");
+    let gateway = enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    let live = read_settings_json(ctx);
+    let alias = live["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"].as_str().unwrap();
+    assert_eq!(live["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0");
+    assert_eq!(live["env"]["ANTHROPIC_MODEL"], "deepseek-v4-pro");
+    let plan = resolve_plan(&gateway, &ToolId::Claude, alias, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].upstream_model, "reviewer");
+    assert_eq!(plan.candidates[0].relay.id, id);
+    assert!(plan.sticky_ttl.is_none());
+    let disabled = set_provider_enabled(&ctx.gateway, &id, false).unwrap();
+    assert!(resolve_plan(&disabled, &ToolId::Claude, alias, None).is_err());
+    selected.claude_auto_mode_model.clear();
+    let cleared = enable_binding(ctx, &ToolId::Claude, selected).unwrap();
+    assert!(read_settings_json(ctx)["env"].get("CLAUDE_CODE_AUTO_MODE_MODEL").is_none());
+    assert!(resolve_plan(&cleared, &ToolId::Claude, alias, None).is_err());
+}
+
+#[test]
 fn claude_with_nothing_configured_is_cleared_on_disable() {
     let fixture = fixture(57397);
     let ctx = &fixture.ctx;

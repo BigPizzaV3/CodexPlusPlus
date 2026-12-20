@@ -863,6 +863,25 @@ function AgentDetail({
           />
         </SetLine>
         {agent.agent === "claude" ? (
+          <SetLine
+            title={t("自动模式判定模型")}
+            hint={t("仅在 Claude Code 发起本机判定时生效。所选模型会收到待审操作和上下文，可能额外计费。")}
+            tooltip={t("需要 Claude Code 2.1.302 或更新版本。配置后请新开会话。若客户端要求服务端判定，仍需人工确认或拒绝。")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.claudeAutoModeTarget}
+              onPick={(model, target) => onSave({ ...draft, claudeAutoModeModel: model, claudeAutoModeTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.claudeAutoModeModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "claude" ? (
           <SetLine title={t("在 /model 中显示聚合模型")} hint={t("保留内置档位，追加此 Agent 可用的模型和路由组。需要 Claude Code 2.1.242 或更新版本。")}>
             <Switch pending={busy !== null} label={t("在 /model 中显示聚合模型")} on={draft.claudeModelPicker} onToggle={() => onSave({ ...draft, claudeModelPicker: !draft.claudeModelPicker })} />
           </SetLine>

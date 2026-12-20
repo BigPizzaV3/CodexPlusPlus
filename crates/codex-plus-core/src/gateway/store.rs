@@ -801,7 +801,7 @@ impl DefaultModelSelection {
     }
 }
 
-/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+/// 记忆阶段和 Claude 本机分类器各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MemoryTarget {
@@ -888,6 +888,11 @@ pub struct AgentBinding {
     /// 将当前绑定实际暴露的模型追加到 Claude Code 的 /model 菜单。
     #[serde(default)]
     pub claude_model_picker: bool,
+    /// Claude Code 本机分类器的可选目标。独立于 Codex 审批模型，不代替上游返回安全判定。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_auto_mode_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_auto_mode_target: Option<MemoryTarget>,
     /// 这个 Agent 不使用的池内供应商（「挑选」里取消勾选的）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_exclude: Vec<String>,
@@ -927,6 +932,8 @@ impl Default for AgentBinding {
             context_window: None,
             claude_enable_effort: false,
             claude_model_picker: false,
+            claude_auto_mode_model: String::new(),
+            claude_auto_mode_target: None,
             pool_exclude: Vec::new(),
             auto_join_providers: true,
             token: String::new(),
