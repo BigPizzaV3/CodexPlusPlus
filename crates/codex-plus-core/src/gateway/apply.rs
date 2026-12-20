@@ -6381,8 +6381,8 @@ mod tests {
         let mixed = catalog(&gateway);
         assert_eq!(mixed["official/gpt-6.3-astra"]["tool_mode"], "code_mode_only");
         assert_eq!(mixed["official/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
-        assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
-        assert_eq!(mixed["gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(mixed["gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
         assert!(mixed["gpt-6.3-astra"].get("tool_mode").is_none());
     }
 
