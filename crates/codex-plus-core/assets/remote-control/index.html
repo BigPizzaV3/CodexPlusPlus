@@ -40,6 +40,8 @@
   .toast.show { opacity: .92; }
   .load-earlier { display: block; border: 0; margin: 5px auto 12px; padding: 8px 14px; border-radius: 18px; background: transparent; color: var(--muted); font-size: 13px; }
   .load-earlier:hover:not(:disabled) { background: var(--code); color: var(--text); }
+  .offline-send { display: block; width: 100%; padding: 6px 0 10px; border: 0; background: none;
+    color: var(--m-blue, var(--cx-blue)); font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
   .sync-note { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 52px); left: 50%; transform: translateX(-50%); border: 1px solid var(--line); border-radius: 18px; background: var(--panel); color: var(--muted); font-size: 12px; padding: 5px 13px; z-index: 12; white-space: nowrap; }
   /* ================= Codex 样式：照 Codex 桌面版（图标栏 + 侧栏「新聊天 / 项目 / 最近」+ 居中对话 + 输入卡片）================= */
   :root {
@@ -911,6 +913,7 @@
     <div class="requests" id="requests"></div>
     <footer>
       <div class="cx-composer" id="compose">
+        <button class="offline-send" type="button" id="cxOfflineSend" hidden>联网后待发 · 点按取消</button>
         <div class="m-attach cx-attach" id="cxAttach" hidden></div>
         <textarea id="input" rows="1" placeholder="和 Codex 一起工作"></textarea>
         <div class="cx-bar" id="controls"></div>
@@ -961,6 +964,7 @@
     </header>
     <div class="m-log" id="mLog"></div>
     <footer class="m-composer" id="mComposer">
+      <button class="offline-send" type="button" id="mOfflineSend" hidden>联网后待发 · 点按取消</button>
       <div class="m-attach" id="mAttach" hidden></div>
       <div class="m-pill">
         <button class="plus" id="mPlus" aria-label="发图片或文件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
@@ -1050,6 +1054,7 @@
 
   /** 未配对 / 被移除：盖住整个页面，引导扫码或输入配对码。 */
   function showGate(title, text, { pairing = false, code = "" } = {}) {
+    cancelOfflineSend();
     closeSocket();
     $("gate").hidden = false;
     $("mSheetMask")?.remove();
@@ -1124,6 +1129,69 @@
     if (response.status === 401) unauthorized(payload.error);
     if (!payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     return payload.data;
+  }
+
+  // 一次只暂存当前输入框里尚未尝试发送的纯文字。已发出但结果未知的请求绝不能重放。
+  let offlineSend = null;
+  function cancelOfflineSend(notice = "") {
+    if (!offlineSend) return;
+    const item = offlineSend;
+    offlineSend = null;
+    clearTimeout(item.timer);
+    $(item.inputId).removeEventListener("input", item.edited);
+    $(item.buttonId).hidden = true;
+    $(item.buttonId).onclick = null;
+    if (notice) toast(notice);
+  }
+
+  function holdOfflineSend(inputId, text, pending, send) {
+    if (offlineSend) {
+      cancelOfflineSend("已取消待发，文字保留在输入框");
+      return true;
+    }
+    if (navigator.onLine !== false || state.me?.kind !== "device") return false;
+    if (!state.current || pending.length || !text || text.length > 65536 || !can("message") || state.currentArchived) {
+      toast("网络已断开，请联网后手动发送。仅支持在已有会话暂存纯文字。");
+      return true;
+    }
+    if (!confirm("网络已断开。要在 5 分钟内联网并回到本页时，向当前会话发送这条消息吗？修改文字、添加附件或切换会话将取消待发。")) return true;
+    const buttonId = inputId === "mInput" ? "mOfflineSend" : "cxOfflineSend";
+    const edited = () => cancelOfflineSend("已修改草稿，取消待发");
+    const timer = setTimeout(() => cancelOfflineSend("待发已过期，请检查草稿后手动发送"), 300000);
+    offlineSend = {
+      inputId, buttonId, text, target: state.current, deviceId: state.me.id, style: styleNow(),
+      send, edited, timer, expires: Date.now() + 300000, checking: false,
+    };
+    $(inputId).addEventListener("input", edited);
+    $(buttonId).hidden = false;
+    $(buttonId).onclick = () => cancelOfflineSend("已取消待发，文字保留在输入框");
+    if (navigator.onLine !== false) void flushOfflineSend();
+    return true;
+  }
+
+  async function flushOfflineSend() {
+    const item = offlineSend;
+    if (!item || item.checking || document.hidden || navigator.onLine === false) return;
+    const valid = () => Date.now() < item.expires && state.current === item.target && !state.currentArchived
+      && styleNow() === item.style && !state.busy && $("gate").hidden && can("message")
+      && state.me?.id === item.deviceId && $(item.inputId).value.trim() === item.text && !m.pending().length;
+    if (!valid()) return cancelOfflineSend("会话或草稿已变化，请检查后手动发送");
+    item.checking = true;
+    try {
+      const me = await api("GET", "/me");
+      if (offlineSend !== item) return;
+      if (!valid() || me.kind !== "device" || !item.deviceId || me.id !== item.deviceId || !["message", "full"].includes(me.role)) {
+        return cancelOfflineSend("会话或权限已变化，请检查后手动发送");
+      }
+      if (document.hidden || navigator.onLine === false) return;
+      // 先出队再调用原有发送逻辑。失败时原输入框保留草稿，由用户核对回执后手动决定。
+      cancelOfflineSend();
+      await item.send();
+    } catch {
+      if (offlineSend === item) cancelOfflineSend("连接校验失败，未自动发送。请检查草稿后手动发送。");
+    } finally {
+      item.checking = false;
+    }
   }
 
   /** 页面不在前台时提醒：标题、振动、系统通知（用户允许过才发）。 */
@@ -1394,6 +1462,7 @@
 
   /** 新聊天：和 Codex 桌面一样先停在空白页，选好项目、打第一句话再建会话。 */
   function newChat(cwd) {
+    cancelOfflineSend();
     closeSocket();
     state.current = null;
     state.view = null;
@@ -1424,6 +1493,7 @@
   }
 
   async function selectThread(id) {
+    if (offlineSend && offlineSend.target !== id) cancelOfflineSend();
     const thread = state.threads.find((item) => item.id === id);
     // 归档后当前会话会从原列表消失，在对话内刷新仍应提供恢复操作。
     state.currentArchived = thread?.archived ?? (state.view?.threadId === id && !!state.currentArchived);
@@ -1664,6 +1734,7 @@
     if (document.hidden || navigator.onLine === false) return stopChanges();
     if (!token || !$("gate").hidden) return;
     if (refreshPending) loadThreads();
+    void flushOfflineSend();
     watchChanges();
     scheduleRead();
     clearTimeout(resumeTimer);
@@ -1674,6 +1745,7 @@
   }
   document.addEventListener("visibilitychange", onWake);
   window.addEventListener("pagehide", stopChanges);
+  window.addEventListener("pagehide", () => cancelOfflineSend());
   window.addEventListener("offline", () => {
     stopChanges();
     closeSocket();
@@ -3572,6 +3644,7 @@
     if (pending.some((entry) => entry.status === "uploading")) return toast("附件还在上传…");
     const attachments = pending.filter((entry) => entry.status === "ready").map(({ path, name, kind }) => ({ path, name, kind }));
     if ((!text && !attachments.length) || state.busy) return;
+    if (holdOfflineSend("input", text, pending, send)) return;
     if (!state.current) return createAndSend(text, attachments);
     state.busy = true;
     state.stickNext = true;
@@ -3652,6 +3725,7 @@
   $("cxArchived").onclick = () => setScope(state.query, !state.archived);
   // 窄屏：会话页「‹」回侧栏（项目 / 最近）。
   $("back").onclick = () => {
+    cancelOfflineSend();
     $("app").classList.remove("viewing");
     closeSocket();
     state.current = null;
@@ -4321,6 +4395,7 @@
     }
 
     async function addPending(original) {
+      cancelOfflineSend("已添加附件，取消待发");
       if (ui.pending.length >= 9) return toast("一次最多带 9 个附件");
       const isImage = original.type.startsWith("image/");
       const entry = { key: Math.random().toString(36).slice(2), name: original.name || "文件", kind: isImage ? "image" : "file", status: "uploading", progress: 0,
@@ -4675,6 +4750,7 @@
         return;
       }
       if (!state.current || state.busy) return;
+      if (holdOfflineSend("mInput", text, ui.pending, send)) return;
       state.busy = true;
       ui.stick = true;
       $("mGo").disabled = true;
@@ -5736,6 +5812,7 @@
 
     // ---------- 导航 ----------
     function show(screen) {
+      if (screen !== "chat") cancelOfflineSend();
       ui.screen = screen;
       if (screen !== "chat" && screen !== "bot") ui.side = screen;
       const wideNow = wide();
@@ -5777,6 +5854,7 @@
       renderAttach();
     }
     function leaveChat() {
+      cancelOfflineSend();
       clearPending();
       closeSocket();
       state.current = null;
@@ -5806,6 +5884,7 @@
     window.addEventListener("popstate", popped);
 
     function setStyle(next) {
+      if (styleNow() !== next) cancelOfflineSend();
       if (next === "mirror" && !can("full")) return toast("桌面镜像需要「完全控制」权限");
       const previous = document.documentElement.dataset.style;
       if (next === "mirror" && previous !== "mirror") localStorage.setItem(MIRROR_BACK_KEY, previous || "codex");

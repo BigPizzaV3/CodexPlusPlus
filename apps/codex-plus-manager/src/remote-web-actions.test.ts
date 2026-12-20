@@ -502,3 +502,104 @@ test("移动端换源后重新订阅当前会话，关闭的连接不能再触�
   assert.equal(pending, undefined);
   assert.equal(state.socket, null);
 });
+
+function offlineFixture() {
+  const me = { kind: "device", id: "paired-device", role: "message" };
+  const state = { current: "original", me, busy: false, currentArchived: false };
+  const navigator = { onLine: false };
+  const document = { hidden: false };
+  const pending: unknown[] = [];
+  const calls: string[] = [];
+  let timer: (() => void) | undefined;
+  let inputListener: (() => void) | undefined;
+  const button = { hidden: true, onclick: null as (() => void) | null };
+  const input = {
+    value: "draft",
+    addEventListener(type: string, handler: () => void) { assert.equal(type, "input"); inputListener = handler; },
+    removeEventListener() { inputListener = undefined; },
+  };
+  const controls = new Map<string, unknown>([
+    ["input", input], ["mInput", input], ["cxOfflineSend", button], ["mOfflineSend", button], ["gate", { hidden: true }],
+  ]);
+  const options = { confirm: true, api: async () => me, style: "chat", sendFails: false };
+  const { holdOfflineSend, flushOfflineSend } = new Function(
+    "state", "$", "navigator", "document", "api", "toast", "can", "styleNow", "m", "confirm", "setTimeout", "clearTimeout",
+    section("let offlineSend = null;", "/** 页面不在前台时提醒") + "\nreturn { holdOfflineSend, flushOfflineSend };",
+  )(state, (id: string) => controls.get(id), navigator, document,
+    async (method: string, path: string) => { calls.push(method + " " + path); return options.api(); },
+    noop, () => me.role !== "view", () => options.style, { pending: () => pending }, () => options.confirm,
+    (fn: () => void, delay: number) => { assert.equal(delay, 300000); timer = fn; }, () => { timer = undefined; });
+  const hold = () => holdOfflineSend(options.style === "chat" ? "mInput" : "input", input.value, pending, async () => {
+    calls.push("POST " + state.current);
+    if (options.sendFails) throw new Error("unknown delivery");
+  });
+  return { state, navigator, document, pending, calls, options, input, hold, button, flush: flushOfflineSend,
+    edit: () => inputListener?.(), expire: () => timer?.() };
+}
+
+test("两种会话视图仅在确认后暂存一条纯文字，前台联网并复核设备后只发送一次", async () => {
+  for (const style of ["chat", "codex"]) {
+    const f = offlineFixture();
+    f.options.style = style;
+    assert.equal(f.hold(), true);
+    assert.equal(f.button.hidden, false);
+    await f.flush();
+    f.navigator.onLine = true;
+    f.document.hidden = true;
+    await f.flush();
+    assert.deepEqual(f.calls, []);
+    f.document.hidden = false;
+    await Promise.all([f.flush(), f.flush()]);
+    assert.equal(f.button.hidden, true);
+    f.expire();
+    await f.flush();
+    assert.deepEqual(f.calls, ["GET /me", "POST original"]);
+  }
+  assert.match(script, /holdOfflineSend\("input", text, pending, send\)/);
+  assert.match(script, /holdOfflineSend\("mInput", text, ui.pending, send\)/);
+  assert.match(script, /function onWake\(\) \{[\s\S]*?void flushOfflineSend\(\)/);
+});
+
+test("离线待发在编辑、取消、过期、切换会话或权限变化时撤销，不能借机发送附件", async () => {
+  type Fixture = ReturnType<typeof offlineFixture>;
+  const cases: ((f: Fixture) => void)[] = [
+    f => f.edit(), f => f.expire(), f => f.button.onclick!(), f => { f.state.current = "other"; },
+    f => { f.state.currentArchived = true; }, f => { f.input.value = "changed"; }, f => { f.options.style = "mirror"; },
+    f => { f.pending.push({ path: "file" }); }, f => { f.state.busy = true; },
+    f => { f.options.api = async () => ({ ...f.state.me, role: "view" }); },
+    f => { f.options.api = async () => ({ ...f.state.me, id: "another" }); },
+    f => { f.options.api = async () => { f.edit(); return f.state.me; }; },
+    f => { f.options.api = async () => { throw new Error("offline"); }; },
+  ];
+  for (const change of cases) {
+    const f = offlineFixture();
+    f.hold();
+    change(f);
+    f.navigator.onLine = true;
+    await f.flush();
+    assert.equal(f.button.hidden, true);
+    assert.ok(f.calls.every(call => call === "GET /me"));
+  }
+  for (const condition of ["cancel", "file", "new", "readonly"]) {
+    const f = offlineFixture();
+    if (condition === "cancel") f.options.confirm = false;
+    if (condition === "file") f.pending.push({});
+    if (condition === "new") f.state.current = "";
+    if (condition === "readonly") f.state.me.role = "view";
+    assert.ok(f.hold());
+    assert.equal(f.button.hidden, true);
+  }
+});
+
+test("已发出但结果未知的文字不因再次联网而重试，保留原输入框", async () => {
+  const f = offlineFixture();
+  f.options.sendFails = true;
+  f.hold();
+  f.navigator.onLine = true;
+  await f.flush();
+  await f.flush();
+  assert.deepEqual(f.calls, ["GET /me", "POST original"]);
+  assert.equal(f.input.value, "draft");
+  assert.equal(f.button.hidden, true);
+  assert.equal(f.hold(), false, "正常联网时由原发送逻辑处理");
+});
