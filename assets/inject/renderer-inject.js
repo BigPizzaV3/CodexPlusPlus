@@ -1455,6 +1455,7 @@
     "再开一个 Codex 对话": "Open another Codex chat",
     "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。": "Sign in with another account to add to this provider and rotate across quotas. Opens your browser to sign in.",
     "写 stdin 需审批": "Approve Stdin Writes",
+    "写入兼容账号推理偏好失败": "Failed to save compat account reasoning preference",
     "决定将网页批注发给模型时何时自动附带对应区域截图。": "Choose when to automatically attach a region screenshot when sending web annotations to the model.",
     "决定点击其他应用时，Mini 浮窗是始终保持可见还是按需自动隐身。": "Choose whether the Mini overlay stays always visible or auto-hides when clicking other apps.",
     "冷却中": "Cooling down",
@@ -1931,6 +1932,7 @@
     "已安装": "Installed",
     "已安装（停用）": "Installed (Disabled)",
     "已导入": "Imported",
+    "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Reset virtual account Available Reasoning Efforts to defaults and verified (reload Codex if new chats in this window do not update immediately).",
     "已弃用": "Deprecated",
     "已归档": "Archived",
     "已打开": "Open",
@@ -1939,6 +1941,7 @@
     "已按 prompt 展开参数，按回车发送": "Arguments expanded from prompt; press Enter to send",
     "已收藏（在 Codex++ 里收藏的模型）": "Starred (models starred in Codex++)",
     "已断开本地服务，Codex 改回直连。": "Disconnected from Local Service; Codex switched back to Direct.",
+    "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Updated virtual account Available Reasoning Efforts and verified (reload Codex if new chats in this window do not update immediately).",
     "已添加消息书签": "Message bookmarked",
     "已添加的项目目录": "Added project directories",
     "已生效": "Active",
@@ -2004,6 +2007,8 @@
     "当前 Codex 构建没有可用的 Statsig 刷新接口": "This Codex build has no available Statsig refresh interface",
     "当前 Codex 版本无法登记项目归属，原旁支已保留": "This Codex version cannot register project ownership; original branch kept",
     "当前 Codex 版本的旁支接口尚未就绪": "Branch API is not ready in this Codex version",
+    "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "Virtual account mode active, but compat account preferences could not be loaded. Adjust this in native Settings → General → Persistent mode instead of editing unused local hidden settings.",
+    "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "Virtual account mode active: new chats read the compat account preference (model_picker_reasoning_effort_visibility). Changes here read and update that preference only; reload Codex or use native Settings → General → Persistent mode if this window does not refresh immediately.",
     "当前主题": "Current theme",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "The skin engine used by the current theme does not support wallpaper translucency.",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "The session provider does not match Local Service. This message will be handled by the native session and may still use the previous provider.",
@@ -2018,6 +2023,7 @@
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "No native Save As API is available in this client; recovery log is still saved locally.",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "No file-save API is available in this client to export the recovery log.",
     "当前宿主未启用会话上下文设置": "Session context settings are not enabled on this host",
+    "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "Signed in to a ChatGPT account: new chats use account-level preferences instead of local hidden settings. Adjust this in native Settings → General → Persistent mode or the reasoning effort menu.",
     "当前文件": "Current file",
     "当前无法安全还原，请先处理上面的文件问题。": "Restoration is blocked. Resolve the file issues above first.",
     "当前时间提醒": "Current Time Hint",
@@ -2036,6 +2042,7 @@
     "当前纯 API 供应商不可用": "The current API-only provider is unavailable.",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "Page is not connected to the Codex desktop bridge (electronBridge unavailable)",
     "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "This page is not connected to the Codex desktop bridge (settings, applicationState, and electronBridge are all unavailable)",
+    "当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）": "Page is not connected to the Codex++ bridge (cannot update compat account reasoning preference)",
     "当前项目已不在项目列表中，请重新选择。": "Current project is no longer in the list. Please choose another.",
     "当前默认成员不是官方登录账号，无法把登录同步到 Codex；只有「官方登录」类型的成员才有 ChatGPT 凭据。": "The current default member is not an official-login account, so its login cannot be synced into Codex; only official-login members carry ChatGPT credentials.",
     "录制你在 Mac 上的鼠标点击、输入和窗口交互（最长 30 分钟），自动提炼成可复用 Skill。纯本地 stdio MCP。": "Record mouse clicks, typing, and window actions on your Mac (up to 30 min) and distill them into reusable Skills. Fully local stdio MCP.",
@@ -2559,6 +2566,7 @@
     "正在导入…": "Importing…",
     "正在导出…": "Exporting…",
     "正在接入…": "Connecting…",
+    "正在更新虚拟账号推理档位偏好…": "Updating virtual account reasoning effort preference…",
     "正在查询本地内置插件状态…": "Checking local bundled Plugin status…",
     "正在检查…": "Checking…",
     "正在检查后端": "Checking backend",
@@ -2886,6 +2894,7 @@
     "获取": "Fetch",
     "获取中…": "Fetching…",
     "虚拟账号": "Virtual account",
+    "虚拟账号偏好": "Virtual account preference",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
@@ -3016,6 +3025,7 @@
     "调用随包内置的 Tectonic 引擎本地编译 LaTeX/PDF，自动回退系统 TeX Live / MacTeX。": "Compile LaTeX/PDF locally with the bundled Tectonic engine, falling back to system TeX Live / MacTeX.",
     "账号": "Account",
     "账号与订阅": "Accounts & subscriptions",
+    "账号偏好控制": "Account preference",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",
@@ -49807,6 +49817,99 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     throw new Error("当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）");
   }
 
+  /** 从 Statsig 上下文识别当前窗口是否处于账号登录态（含虚拟账号 acc-local 与真实 ChatGPT 账号）。 */
+  function codexPlusFeatureLabDetectAccountId() {
+    const root = (typeof window !== "undefined" && window.__STATSIG__) || (typeof globalThis !== "undefined" && globalThis.__STATSIG__) || null;
+    if (!root || typeof root !== "object") return null;
+    const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+    if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
+    for (const client of clients) {
+      if (!client || typeof client.getContext !== "function") continue;
+      try {
+        const accountId = client.getContext()?.user?.customIDs?.account_id;
+        if (typeof accountId === "string" && accountId.trim()) return accountId.trim();
+      } catch {}
+    }
+    return null;
+  }
+
+  /** 读取虚拟账号兼容后端当前实际生效的 model_picker_reasoning_effort_visibility。 */
+  async function codexPlusFeatureLabReadAccountReasoningEffortVisibility() {
+    if (typeof postJson !== "function") return null;
+    try {
+      const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/get", {});
+      if (!result || result.status !== "ok") return null;
+      return {
+        active: result.active === true,
+        visibility: result.visibility && typeof result.visibility === "object" ? result.visibility : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 局部更新或重置虚拟账号兼容后端的 model_picker_reasoning_effort_visibility 并返回回读结果。 */
+  async function codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch = null, reset = false } = {}) {
+    if (typeof postJson !== "function") {
+      throw new Error("当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）");
+    }
+    const body = reset ? { reset: true } : { patch };
+    const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/set", body);
+    if (!result || result.status !== "ok" || !Array.isArray(result.visibility?.enabled)) {
+      throw new Error(result?.message || "写入兼容账号推理偏好失败");
+    }
+    return result.visibility;
+  }
+
+  /**
+   * 判定「可用推理强度档位」实际受哪份存储控制：
+   * 1. 虚拟账号生效时：读写兼容账号偏好（model_picker_reasoning_effort_visibility），不写无效的本地 atom；
+   * 2. 真实 ChatGPT 登录态：新会话同样走账号偏好而非本地 atom，禁用此处本地开关并引导至原生设置；
+   * 3. 纯 API Key / 非登录态：沿用本地 persisted-atom / host.settings。
+   */
+  function codexPlusFeatureLabResolveReasoningEffortControl({ atoms, spec, accountVisibility, accountId }) {
+    const hasLocal = atoms && Object.prototype.hasOwnProperty.call(atoms, spec.key) && atoms[spec.key] !== undefined;
+    const localValue = hasLocal ? atoms[spec.key] : spec.defaultValue;
+    if (accountVisibility?.active === true && Array.isArray(accountVisibility.visibility?.enabled)) {
+      return {
+        mode: "virtual-account",
+        value: accountVisibility.visibility.enabled,
+        custom: accountVisibility.visibility.source === "user",
+        disabled: false,
+        badge: "虚拟账号偏好",
+        hint: "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
+      };
+    }
+    if (accountId && accountId !== "acc-local") {
+      return {
+        mode: "real-account",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。",
+      };
+    }
+    if (codexPlusStatsigLabBackendSettings().chatgptCompatEnabled === true && accountId === "acc-local") {
+      return {
+        mode: "virtual-account-unavailable",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
+      };
+    }
+    return {
+      mode: "local",
+      value: localValue,
+      custom: hasLocal,
+      disabled: false,
+      badge: "",
+      hint: spec.hint || "",
+    };
+  }
+
   /** 查询 Mini / 刘海浮窗当前是否打开。 */
   async function codexPlusFeatureLabQueryMiniState() {
     const bridge = window.electronBridge;
@@ -49884,6 +49987,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         border-color: var(--codex-plus-switch-on) !important;
         background: color-mix(in srgb, var(--codex-plus-switch-on) 14%, transparent) !important;
         color: var(--codex-plus-text) !important; font-weight: 500;
+      }
+      .codex-plus-feature-lab .cpl-chip:disabled {
+        opacity: .48; cursor: not-allowed;
       }
       .codex-plus-feature-lab p { margin: 0; }
       .codex-plus-feature-lab .cpl-sub { color: var(--codex-plus-text-secondary); }
@@ -50595,7 +50701,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const status = root.querySelector(".cpl-status");
     const groupsEl = root.querySelector(".cpl-hidden-groups");
 
-    const state = { atoms: {}, query: "", loading: false, miniOpen: null };
+    const state = {
+      atoms: {},
+      query: "",
+      loading: false,
+      miniOpen: null,
+      accountVisibility: null,
+      accountId: null,
+    };
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -50643,6 +50756,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return { value, custom: !codexPlusFeatureLabValueEquals(value, spec.defaultValue) };
       }
       return { value: spec.defaultValue, custom: false };
+    };
+
+    const updateAccountReasoningEfforts = async ({ patch = null, reset = false } = {}) => {
+      setStatus("正在更新虚拟账号推理档位偏好…");
+      try {
+        const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch, reset });
+        state.accountVisibility = { active: true, visibility };
+        setStatus(
+          reset
+            ? "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
+            : "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
+          "ok",
+        );
+      } catch (error) {
+        setStatus(`写入失败：${error?.message || error}`, "error");
+      } finally {
+        draw();
+      }
     };
 
     const updateAtom = async (spec, nextValue, { deleted = false } = {}) => {
@@ -50694,7 +50825,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         list.className = "cpl-list";
 
         for (const spec of specs) {
-          const { value, custom } = readSpecValue(spec);
+          const base = readSpecValue(spec);
+          const effortsControl = spec.kind === "efforts"
+            ? codexPlusFeatureLabResolveReasoningEffortControl({
+                atoms: state.atoms,
+                spec,
+                accountVisibility: state.accountVisibility,
+                accountId: state.accountId,
+              })
+            : null;
+          const value = effortsControl ? effortsControl.value : base.value;
+          const custom = effortsControl ? effortsControl.custom : base.custom;
+          const effectiveHint = effortsControl ? effortsControl.hint : (spec.hint || "");
           const row = document.createElement("div");
           row.className = "cpl-row";
           row.dataset.atomKey = spec.key;
@@ -50709,6 +50851,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           keyEl.className = "cpl-name";
           keyEl.textContent = spec.key;
           head.append(titleEl, keyEl);
+          if (effortsControl?.badge) {
+            const scopeTag = document.createElement("span");
+            scopeTag.className = "cpl-stage";
+            scopeTag.dataset.tone = effortsControl.disabled ? "dev" : "stable";
+            scopeTag.textContent = effortsControl.badge;
+            head.appendChild(scopeTag);
+          }
           if (custom) {
             const tag = document.createElement("span");
             tag.className = "cpl-stage";
@@ -50722,10 +50871,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           desc.textContent = spec.description;
           main.append(head, desc);
 
-          if (spec.hint) {
+          if (effectiveHint) {
             const hint = document.createElement("div");
             hint.className = "cpl-hint";
-            hint.textContent = spec.hint;
+            hint.textContent = effectiveHint;
             main.appendChild(hint);
           }
 
@@ -50733,6 +50882,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             const chips = document.createElement("div");
             chips.className = "cpl-chips";
             const active = new Set(Array.isArray(value) ? value : spec.defaultValue);
+            const visibleActiveCount = codexPlusFeatureLabReasoningEfforts.filter((item) => active.has(item.id)).length;
             for (const effort of codexPlusFeatureLabReasoningEfforts) {
               const pressed = active.has(effort.id);
               const chip = document.createElement("button");
@@ -50740,10 +50890,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
               chip.className = "cpl-chip";
               chip.textContent = effort.label;
               chip.setAttribute("aria-pressed", pressed ? "true" : "false");
-              chip.addEventListener("click", () => {
-                const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
-                void updateAtom(spec, next);
-              });
+              if (effortsControl?.disabled) {
+                chip.disabled = true;
+                chip.setAttribute("aria-disabled", "true");
+              } else {
+                chip.addEventListener("click", () => {
+                  if (effortsControl?.mode === "virtual-account") {
+                    if (pressed && visibleActiveCount <= 1) return;
+                    void updateAccountReasoningEfforts({ patch: { [effort.id]: !pressed } });
+                    return;
+                  }
+                  const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
+                  void updateAtom(spec, next);
+                });
+              }
               chips.appendChild(chip);
             }
             main.appendChild(chips);
@@ -50783,7 +50943,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             const reset = document.createElement("button");
             reset.type = "button";
             reset.textContent = "恢复默认";
-            reset.addEventListener("click", () => void updateAtom(spec, undefined, { deleted: true }));
+            reset.addEventListener("click", () => {
+              if (effortsControl?.mode === "virtual-account") {
+                void updateAccountReasoningEfforts({ reset: true });
+                return;
+              }
+              void updateAtom(spec, undefined, { deleted: true });
+            });
             actions.appendChild(reset);
           }
 
@@ -50802,12 +50968,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       setStatus("正在读取客户端隐藏设置…");
       draw();
       try {
-        const [atoms, miniOpen] = await Promise.all([
+        const [atoms, miniOpen, accountVisibility] = await Promise.all([
           codexPlusFeatureLabReadPersistedAtoms(),
           codexPlusFeatureLabQueryMiniState(),
+          codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
         state.miniOpen = miniOpen;
+        state.accountVisibility = accountVisibility;
+        state.accountId = codexPlusFeatureLabDetectAccountId();
         state.loading = false;
         setStatus("");
       } catch (error) {

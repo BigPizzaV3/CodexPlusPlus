@@ -117,6 +117,18 @@ pub trait BridgeSettingsService: Send + Sync {
     fn extension_route_declared(&self, route: &str) -> bool {
         cached_route_declared(route)
     }
+
+    /// 虚拟账号（本地 ChatGPT 兼容后端）当前是否实际生效；测试可覆盖。
+    fn chatgpt_compat_active(&self) -> bool {
+        crate::chatgpt_compat_apply::enabled()
+    }
+
+    /// 虚拟账号的账号级设置存储；测试可覆盖到临时目录。
+    fn chatgpt_account_settings_store(
+        &self,
+    ) -> crate::chatgpt_compat::account_settings::AccountSettingsStore {
+        crate::chatgpt_compat::account_settings::store()
+    }
 }
 
 /// [`BridgeSettingsService::extension_route_declared`] 的默认实现：按默认拓展目录判断，3 秒缓存。
@@ -585,6 +597,53 @@ pub async fn handle_bridge_request(
         // 只读：设置项清单（标题、说明、分组等），注入页据此生成设置行。
         "/settings/catalog" => crate::settings_catalog::enhancement_settings_catalog(),
         "/settings/usage-history-storage" => ctx.data.usage_history_storage_info().await,
+        // Feature Lab 读写虚拟账号推理强度可见性（model_picker_reasoning_effort_visibility）；不放进拓展路由白名单。
+        "/chatgpt-compat/reasoning-effort-visibility/get" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let active = settings.chatgpt_compat_enabled && ctx.settings.chatgpt_compat_active();
+                let store = ctx.settings.chatgpt_account_settings_store();
+                let visibility = crate::chatgpt_compat::account_settings::effective_reasoning_effort_visibility(
+                    crate::chatgpt_compat::settings_user_baseline_body(),
+                    &store,
+                );
+                Ok(json!({
+                    "status": "ok",
+                    "active": active,
+                    "visibility": visibility,
+                }))
+            }
+            Err(error) => Err(error),
+        },
+        "/chatgpt-compat/reasoning-effort-visibility/set" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let active = settings.chatgpt_compat_enabled && ctx.settings.chatgpt_compat_active();
+                if !active {
+                    Err(anyhow::anyhow!("当前未启用虚拟账号，无法写入兼容账号推理偏好"))
+                } else {
+                    let store = ctx.settings.chatgpt_account_settings_store();
+                    let baseline = crate::chatgpt_compat::settings_user_baseline_body();
+                    let visibility = if payload.get("reset") == Some(&Value::Bool(true)) {
+                        crate::chatgpt_compat::account_settings::reset_reasoning_effort_visibility(
+                            baseline, &store,
+                        )
+                    } else if let Some(patch) = payload.get("patch").and_then(Value::as_object) {
+                        crate::chatgpt_compat::account_settings::patch_reasoning_effort_visibility(
+                            patch, baseline, &store,
+                        )
+                    } else {
+                        Err(anyhow::anyhow!("缺少 patch 参数"))
+                    };
+                    visibility.map(|visibility| {
+                        json!({
+                            "status": "ok",
+                            "active": true,
+                            "visibility": visibility,
+                        })
+                    })
+                }
+            }
+            Err(error) => Err(error),
+        },
         // 只读：Codex 自定义 prompt（<CODEX_HOME>/prompts/*.md），给「prompt 参数展开」发送前展开占位符。
         "/custom-prompts/list" => Ok(json!({
             "status": "ok",
@@ -2554,5 +2613,119 @@ mod dictation_disabled_route_tests {
         let snapshot = fetch_proxy_status(1, Some(1)).await.unwrap();
         assert_eq!(snapshot["status"], "ok");
         assert!(snapshot["requests"].is_array());
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_compat_visibility_route_tests {
+    use super::*;
+
+    struct CompatSettings {
+        settings: BackendSettings,
+        active: bool,
+        store_path: PathBuf,
+    }
+
+    #[async_trait]
+    impl BridgeSettingsService for CompatSettings {
+        async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
+            Ok(self.settings.clone())
+        }
+        async fn set_settings(&self, _payload: Value) -> anyhow::Result<BackendSettings> {
+            anyhow::bail!("read-only test")
+        }
+        fn chatgpt_compat_active(&self) -> bool {
+            self.active
+        }
+        fn chatgpt_account_settings_store(
+            &self,
+        ) -> crate::chatgpt_compat::account_settings::AccountSettingsStore {
+            crate::chatgpt_compat::account_settings::AccountSettingsStore::at(&self.store_path)
+        }
+    }
+
+    fn make_ctx(enabled: bool, active: bool, store_path: PathBuf) -> BridgeContext {
+        BridgeContext::new(
+            Arc::new(CompatSettings {
+                settings: BackendSettings {
+                    chatgpt_compat_enabled: enabled,
+                    ..Default::default()
+                },
+                active,
+                store_path,
+            }),
+            Arc::new(CoreRuntimeService::new(
+                0,
+                StatusStore::new(PathBuf::from("unused-test-status.json")),
+            )),
+            Arc::new(UnavailableDataService),
+        )
+    }
+
+    #[tokio::test]
+    async fn virtual_account_reasoning_effort_visibility_routes_read_patch_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("account-settings.json");
+        let ctx = make_ctx(true, true, store_path.clone());
+
+        let initial = handle_bridge_request(
+            ctx.clone(),
+            "/chatgpt-compat/reasoning-effort-visibility/get",
+            json!({}),
+        )
+        .await;
+        assert_eq!(initial["status"], "ok");
+        assert_eq!(initial["active"], true);
+        let initial_enabled = initial["visibility"]["enabled"].as_array().unwrap();
+        assert!(!initial_enabled.iter().any(|v| v == "persistent"));
+
+        let patched = handle_bridge_request(
+            ctx.clone(),
+            "/chatgpt-compat/reasoning-effort-visibility/set",
+            json!({ "patch": { "persistent": true } }),
+        )
+        .await;
+        assert_eq!(patched["status"], "ok");
+        assert_eq!(patched["visibility"]["source"], "user");
+        assert!(patched["visibility"]["enabled"].as_array().unwrap().iter().any(|v| v == "persistent"));
+
+        // 同步验证 GET /backend-api/settings/user 回放读到同一份持久化结果。
+        let store = crate::chatgpt_compat::account_settings::AccountSettingsStore::at(&store_path);
+        let settings_user: Value = serde_json::from_str(
+            &crate::chatgpt_compat::account_settings::with_saved_settings(
+                crate::chatgpt_compat::settings_user_baseline_body(),
+                &store,
+            ),
+        )
+        .unwrap();
+        assert!(settings_user["settings"]["model_picker_reasoning_effort_visibility"]["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "persistent"));
+
+        let reset = handle_bridge_request(
+            ctx,
+            "/chatgpt-compat/reasoning-effort-visibility/set",
+            json!({ "reset": true }),
+        )
+        .await;
+        assert_eq!(reset["status"], "ok");
+        assert_eq!(reset["visibility"]["source"], "default");
+        assert!(!reset["visibility"]["enabled"].as_array().unwrap().iter().any(|v| v == "persistent"));
+    }
+
+    #[tokio::test]
+    async fn virtual_account_visibility_set_rejects_when_compat_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(false, false, dir.path().join("account-settings.json"));
+        let res = handle_bridge_request(
+            ctx,
+            "/chatgpt-compat/reasoning-effort-visibility/set",
+            json!({ "patch": { "persistent": true } }),
+        )
+        .await;
+        assert_eq!(res["status"], "failed");
+        assert!(res["message"].as_str().unwrap().contains("虚拟账号"));
     }
 }

@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3170
+      "lines": 3180
     },
     {
       "name": "01-registry.js",
@@ -243,7 +243,7 @@
     {
       "name": "96-feature-lab.js",
       "description": "内置拓展 Feature Lab：原生实验开关列表与启停",
-      "lines": 2460
+      "lines": 2619
     },
     {
       "name": "96-hooks-editor.js",

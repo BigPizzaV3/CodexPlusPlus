@@ -35,9 +35,117 @@ function loadFeatureLab(overrides = {}) {
     }
   }
 
+  const makeFakeDom = () => {
+    class FakeNode {
+      constructor(tag) {
+        this.tagName = String(tag || "").toUpperCase();
+        this.children = [];
+        this.attrs = new Map();
+        this.dataset = {};
+        this.listeners = new Map();
+        this.className = "";
+        this.textContent = "";
+        this.disabled = false;
+        this.type = "";
+        this.value = "";
+        this.isConnected = true;
+      }
+      set innerHTML(html) {
+        this._innerHTML = String(html || "");
+        this.children = [];
+        // 为 hidden settings 根模板建立最小占位元素映射。
+        const classes = [...this._innerHTML.matchAll(/class="([^"]+)"/g)].map((m) => m[1]);
+        for (const cls of classes) {
+          const el = new FakeNode("div");
+          el.className = cls;
+          this.children.push(el);
+        }
+      }
+      get innerHTML() {
+        return this._innerHTML || "";
+      }
+      setAttribute(name, val) {
+        this.attrs.set(name, String(val));
+      }
+      getAttribute(name) {
+        return this.attrs.has(name) ? this.attrs.get(name) : null;
+      }
+      appendChild(child) {
+        if (child && child._isFragment) {
+          for (const item of child.children) this.children.push(item);
+          child.children = [];
+        } else if (child) {
+          this.children.push(child);
+        }
+        return child;
+      }
+      append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+      }
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      click() {
+        if (this.disabled) return;
+        for (const fn of this.listeners.get("click") || []) fn({ target: this });
+      }
+      _matches(selector) {
+        if (selector.startsWith(".")) {
+          const cls = selector.slice(1);
+          return this.className.split(/\s+/).includes(cls);
+        }
+        const attrMatch = selector.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attrMatch) {
+          const [, name, val] = attrMatch;
+          if (name.startsWith("data-")) {
+            const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+            return this.dataset[camel] === val || this.getAttribute(name) === val;
+          }
+          return this.getAttribute(name) === val;
+        }
+        return this.tagName === selector.toUpperCase();
+      }
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children || []) {
+            if (child._matches && child._matches(selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+      }
+    }
+    return {
+      FakeNode,
+      document: {
+        getElementById: () => null,
+        createElement: (tag) => new FakeNode(tag),
+        createDocumentFragment: () => {
+          const frag = new FakeNode("#fragment");
+          frag._isFragment = true;
+          return frag;
+        },
+        head: { appendChild() {} },
+      },
+    };
+  };
+
+  const fakeDom = makeFakeDom();
+  if (overrides.statsig) win.__STATSIG__ = overrides.statsig;
+
   const sandbox = {
     window: win,
-    document: { getElementById: () => null, createElement: () => ({}), head: { appendChild() {} } },
+    document: fakeDom.document,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -56,6 +164,15 @@ function loadFeatureLab(overrides = {}) {
     codexHostServices: overrides.codexHostServices,
     getCodexGlobalState: overrides.getCodexGlobalState,
     setCodexGlobalState: overrides.setCodexGlobalState,
+    codexPlusBackendSettings: overrides.backendSettings,
+    postJson: overrides.postJson,
+    codexPlusCreateSelectMenu: ({ value, options }) => {
+      const el = fakeDom.document.createElement("div");
+      el.className = "codex-plus-menu-mock";
+      el.dataset.value = String(value ?? "");
+      el.dataset.options = String(options?.length ?? 0);
+      return { element: el };
+    },
   };
   vm.createContext(sandbox);
   vm.runInContext(
@@ -74,11 +191,12 @@ function loadFeatureLab(overrides = {}) {
       `    writePersistedAtom: codexPlusFeatureLabWritePersistedAtom,\n` +
       `    queryMiniState: codexPlusFeatureLabQueryMiniState,\n` +
       `    sendHostMessage: codexPlusFeatureLabSendHostMessage,\n` +
+      `    renderHiddenSettings: codexPlusFeatureLabRenderClientSettings,\n` +
       `  };\n` +
       `})();`,
     sandbox,
   );
-  return { lab: sandbox.__lab, sentMessages, emitMessage };
+  return { lab: sandbox.__lab, sentMessages, emitMessage, createContainer: () => fakeDom.document.createElement("div") };
 }
 
 test("0.174 experimental feature catalog and 26.1201 pushed allowlist are populated", () => {
@@ -444,4 +562,144 @@ test("bundled plugin indexer merges plugin/list and plugin/installed for openai-
   assert.equal(indexed.plugins.get("visualize")?.enabled, false);
   assert.ok(lab.bundledSpecs.some((s) => s.name === "record-and-replay"));
   assert.ok(lab.bundledSpecs.some((s) => s.name === "computer-history"));
+});
+
+const flushAsync = async (turns = 6) => {
+  for (let i = 0; i < turns; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
+test("virtual account hidden settings reads/writes compat account reasoning effort visibility instead of local atom (#3859)", async () => {
+  const localAtomWrites = [];
+  const bridgeCalls = [];
+  // 模拟兼容账号偏好：基线含 none/max 且已自定义关闭 ultra，不含 persistent（与本地默认含 persistent 相反）。
+  let accountVisibility = {
+    enabled: ["none", "low", "medium", "high", "xhigh", "max"],
+    source: "migrated",
+    uses_defaults: false,
+  };
+  const { lab, createContainer } = loadFeatureLab({
+    backendSettings: { chatgptCompatEnabled: true },
+    statsig: { firstInstance: { getContext: () => ({ user: { customIDs: { account_id: "acc-local" } } }) } },
+    codexHostServices: async () => ({
+      applicationState: {
+        read: async () => ({ value: { "enabled-reasoning-efforts": ["low", "medium", "high", "xhigh", "ultra", "persistent"] } }),
+        updatePersistedAtom: async (key, value) => {
+          localAtomWrites.push([key, value]);
+        },
+      },
+    }),
+    onHostMessage(msg, emit) {
+      if (msg.type === "avatar-overlay-open-state-request") {
+        emit({ type: "avatar-overlay-open-state-changed", isOpen: false });
+      }
+    },
+    postJson: async (route, payload) => {
+      bridgeCalls.push([route, plain(payload)]);
+      if (route === "/chatgpt-compat/reasoning-effort-visibility/get") {
+        return { status: "ok", active: true, visibility: plain(accountVisibility) };
+      }
+      if (route === "/chatgpt-compat/reasoning-effort-visibility/set") {
+        const next = new Set(accountVisibility.enabled);
+        for (const [effort, val] of Object.entries(payload.patch || {})) {
+          if (val === true) next.add(effort);
+          else if (val === false) next.delete(effort);
+        }
+        accountVisibility = { enabled: [...next], source: "user", uses_defaults: false };
+        return { status: "ok", active: true, visibility: plain(accountVisibility) };
+      }
+      throw new Error(`unexpected route: ${route}`);
+    },
+  });
+
+  const container = createContainer();
+  lab.renderHiddenSettings({ container });
+  await flushAsync();
+
+  const effortsRow = container.querySelector('[data-atom-key="enabled-reasoning-efforts"]');
+  assert.ok(effortsRow, "enabled-reasoning-efforts row should render");
+  const findChip = (label) =>
+    effortsRow.querySelectorAll(".cpl-chip").find((chip) => chip.textContent === label);
+
+  // 即使本地 atom 已含 persistent，虚拟账号模式下必须以实际生效的账号偏好为准：Persistent=false、Ultra=false。
+  assert.equal(findChip("Persistent")?.getAttribute("aria-pressed"), "false");
+  assert.equal(findChip("Ultra")?.getAttribute("aria-pressed"), "false");
+
+  // 点击 Persistent 开启：只对 persistent 发局部 patch，不写本地 atom，也不覆盖 Ultra=false 等其他档位。
+  findChip("Persistent").click();
+  await flushAsync();
+  assert.equal(localAtomWrites.length, 0, "should not write local enabled-reasoning-efforts in virtual account mode");
+  const setCall1 = bridgeCalls.find(([route]) => route === "/chatgpt-compat/reasoning-effort-visibility/set");
+  assert.deepEqual(setCall1, [
+    "/chatgpt-compat/reasoning-effort-visibility/set",
+    { patch: { persistent: true } },
+  ]);
+  assert.deepEqual(accountVisibility.enabled, ["none", "low", "medium", "high", "xhigh", "max", "persistent"]);
+  const refreshedRow1 = container.querySelector('[data-atom-key="enabled-reasoning-efforts"]');
+  assert.equal(
+    refreshedRow1.querySelectorAll(".cpl-chip").find((c) => c.textContent === "Persistent")?.getAttribute("aria-pressed"),
+    "true",
+  );
+  assert.equal(
+    refreshedRow1.querySelectorAll(".cpl-chip").find((c) => c.textContent === "Ultra")?.getAttribute("aria-pressed"),
+    "false",
+  );
+
+  // 再次点击 Persistent 关闭：显式保存 persistent=false 并回读。
+  refreshedRow1.querySelectorAll(".cpl-chip").find((c) => c.textContent === "Persistent").click();
+  await flushAsync();
+  const setCalls = bridgeCalls.filter(([route]) => route === "/chatgpt-compat/reasoning-effort-visibility/set");
+  assert.deepEqual(setCalls[1], [
+    "/chatgpt-compat/reasoning-effort-visibility/set",
+    { patch: { persistent: false } },
+  ]);
+  const refreshedRow2 = container.querySelector('[data-atom-key="enabled-reasoning-efforts"]');
+  assert.equal(
+    refreshedRow2.querySelectorAll(".cpl-chip").find((c) => c.textContent === "Persistent")?.getAttribute("aria-pressed"),
+    "false",
+  );
+});
+
+test("real ChatGPT login disables ineffective local reasoning effort chips with native settings hint (#3859)", async () => {
+  const localAtomWrites = [];
+  const { lab, createContainer } = loadFeatureLab({
+    backendSettings: { chatgptCompatEnabled: false },
+    statsig: { firstInstance: { getContext: () => ({ user: { customIDs: { account_id: "acct_real_user" } } }) } },
+    codexHostServices: async () => ({
+      applicationState: {
+        read: async () => ({ value: {} }),
+        updatePersistedAtom: async (key, value) => {
+          localAtomWrites.push([key, value]);
+        },
+      },
+    }),
+    onHostMessage(msg, emit) {
+      if (msg.type === "avatar-overlay-open-state-request") {
+        emit({ type: "avatar-overlay-open-state-changed", isOpen: false });
+      }
+    },
+    postJson: async (route) => {
+      if (route === "/chatgpt-compat/reasoning-effort-visibility/get") {
+        return { status: "ok", active: false, visibility: null };
+      }
+      throw new Error(`unexpected route: ${route}`);
+    },
+  });
+
+  const container = createContainer();
+  lab.renderHiddenSettings({ container });
+  await flushAsync();
+
+  const effortsRow = container.querySelector('[data-atom-key="enabled-reasoning-efforts"]');
+  const chips = effortsRow.querySelectorAll(".cpl-chip");
+  assert.ok(chips.length > 0);
+  for (const chip of chips) {
+    assert.equal(chip.disabled, true, `${chip.textContent} should be disabled under real account`);
+  }
+  const hint = effortsRow.querySelector(".cpl-hint")?.textContent || "";
+  assert.ok(hint.includes("设置 → 常规 → 持续模式"), `expected native settings hint, got: ${hint}`);
+  chips[0].click();
+  await flushAsync();
+  assert.equal(localAtomWrites.length, 0);
 });
