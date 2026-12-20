@@ -34,7 +34,7 @@ const source = ts.transpileModule(page, {
 const label = "自动批准后续任务";
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-async function mount() {
+async function mount(isWindowVisible = () => true) {
   const hooks: any[] = [];
   const effects: Array<() => void> = [];
   const controls: Record<string, any> = {};
@@ -63,13 +63,14 @@ async function mount() {
       },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
-    "./i18n": { t: String, tf: String, getLanguage: () => "zh" },
+    "./i18n": { t: String, tf: String, getLanguage: () => "zh", intlLocale: () => "zh-CN" },
     "./lib/utils": { errorText: String },
     "./gateway-store": { useGatewayPayload: () => null },
     "./gateway-model": { groupsForAgent: () => [], groupDisplayName: () => null },
     "./agent-collaboration-auto-approve": { AutoApproveSession },
     "./agent-collaboration-queue": queue,
     "./use-polling": { usePolling: (fn: typeof poll) => { poll = fn; } },
+    "./window-visibility": { isWindowVisible },
     "@tauri-apps/api/core": {
       invoke: (_command: string, { action, payload }: any) => new Promise((resolve, reject) => {
         requests.push({ action, id: payload.id, resolve, reject });
@@ -118,6 +119,34 @@ test("点击前轮询未返回，基线排除漏看的旧任务，同毫秒内�
   h.poll();
   await h.respond(snapshot("visible", "missed", "new"));
   assert.equal(h.request("approve").id, "new");
+});
+
+test("窗口隐藏后，在途轮询和批准回包不会触发下一次自动批准", async () => {
+  let visible = true;
+  const h = await mount(() => visible);
+  h.toggle();
+  await h.respond(snapshot());
+  h.poll();
+  visible = false;
+  await h.respond(snapshot("a", "b"));
+  assert.equal(h.requests.length, 0);
+
+  // 重新可见时 usePolling 立即刷新，按新快照处理，隐藏期间不能把任务记为已尝试。
+  visible = true;
+  h.poll();
+  await h.respond(snapshot("a", "b"));
+  const first = h.request("approve");
+  assert.equal(first.id, "a");
+  h.render();
+  visible = false;
+  first.resolve(snapshot("b"));
+  await flush();
+  h.render();
+  assert.equal(h.requests.length, 0);
+  visible = true;
+  h.poll();
+  await h.respond(snapshot("b"));
+  assert.equal(h.request("approve").id, "b");
 });
 
 test("关闭再开启后丢弃上轮迟到的轮询，失败的审批下一次轮询不重试", async () => {

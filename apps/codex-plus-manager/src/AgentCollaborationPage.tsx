@@ -15,6 +15,7 @@ import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { getLanguage, t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
 import { usePolling } from "./use-polling";
+import { isWindowVisible } from "./window-visibility";
 import "./AgentCollaborationPage.css";
 
 // maxConcurrentTasks：同一 Agent 最多同时运行的任务数（1–4，默认 1），超出时排队（#2800）。
@@ -371,7 +372,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   };
   useEffect(() => {
     const session = approval.current;
-    if (!session || !autoApproveActive || busy || busyRef.current || !snapshot) return;
+    // 隐藏时轮询会暂停，已经发出的快照或批准请求仍可能返回。恢复可见后再按新快照领取。
+    if (!session || !autoApproveActive || busy || busyRef.current || !snapshot || !isWindowVisible()) return;
     const id = session.takeNext(snapshot, dirtyRef.current);
     if (!id) return;
     void mutate("approve", { id }, () => setNotice(t("已自动批准任务，正在排队启动。")), session);
