@@ -475,6 +475,37 @@ fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
     extras
 }
 
+/// DSH `@deepseek-ai/dsh-llm-pi-ai` 当前 schema 仅接受的输入模态（#3814）。
+/// 写入 `audio`、`video` 等未收录模态会让整个 `llm-pi-ai` 插件配置校验失败。
+const DSH_SUPPORTED_INPUT_MODALITIES: &[&str] = &["text", "image"];
+
+/// 把目录声明的输入模态裁剪到 DSH `llm-pi-ai` 允许的集合内（#3814）：
+/// - 上游未声明（或全为空白）时保持 #3042 回退「文本+图片」，不把能收图的模型降成纯文本；
+/// - 声明非空时仅保留 `text` / `image`（忽略大小写与首尾空白，并去重保序）；
+/// - 若声明的模态全部不被 DSH 受理（例如仅 `audio` / `video`），回退 `["text"]`，避免写出空数组。
+fn dsh_input_modalities(declared: &[String]) -> Vec<String> {
+    if !declared.iter().any(|modality| !modality.trim().is_empty()) {
+        return vec!["text".to_string(), "image".to_string()];
+    }
+    let mut filtered: Vec<String> = Vec::new();
+    for modality in declared {
+        let normalized = modality.trim().to_ascii_lowercase();
+        if let Some(&supported) = DSH_SUPPORTED_INPUT_MODALITIES
+            .iter()
+            .find(|&&item| item == normalized)
+        {
+            if !filtered.iter().any(|existing| existing == supported) {
+                filtered.push(supported.to_string());
+            }
+        }
+    }
+    if filtered.is_empty() {
+        vec!["text".to_string()]
+    } else {
+        filtered
+    }
+}
+
 fn dsh_block_with(
     wiring: &Wiring,
     user_config: Option<&str>,
@@ -486,13 +517,7 @@ fn dsh_block_with(
         .iter()
         .zip(display_names)
         .map(|(model, name)| {
-            // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
-            // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
-            let modalities: Vec<String> = if model.input_modalities.is_empty() {
-                vec!["text".to_string(), "image".to_string()]
-            } else {
-                model.input_modalities.clone()
-            };
+            let modalities = dsh_input_modalities(&model.input_modalities);
             let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
@@ -2831,6 +2856,52 @@ mod tests {
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// DSH `llm-pi-ai` schema 只接受 `text` 与 `image`（#3814）：目录里的 `audio`、`video`
+    /// 等模态原样写入会导致整个 `llm-pi-ai` 插件配置校验失败（模型列表清空且供应商入口置灰）。
+    #[test]
+    fn dsh_block_filters_unsupported_input_modalities() {
+        let mut model = wiring("dsh");
+        model.models[0].id = "gpt-6.3-astra".to_string();
+        model.models[0].display_name = "gpt-6.3-astra".to_string();
+        model.models[0].input_modalities =
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()];
+        model.models[1].id = "multimodal-future".to_string();
+        model.models[1].display_name = "multimodal-future".to_string();
+        model.models[1].input_modalities = vec![
+            " TEXT ".to_string(),
+            "video".to_string(),
+            "Image".to_string(),
+            "text".to_string(),
+            "audio".to_string(),
+        ];
+
+        let block = dsh_block(&model, None);
+        assert!(block.contains("id: \"gpt-6.3-astra\""), "{block}");
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(block.contains("- \"image\""), "{block}");
+        assert!(!block.contains("- \"audio\""), "DSH 不接受 audio 模态：{block}");
+        assert!(!block.contains("- \"video\""), "DSH 不接受 video 模态：{block}");
+        // 每个模型都只有 text 和 image 两项，共 2 次 text、2 次 image，不出现大小写变体或重复项。
+        assert_eq!(block.matches("- \"text\"").count(), 2, "{block}");
+        assert_eq!(block.matches("- \"image\"").count(), 2, "{block}");
+
+        // 若某模型只声明了 DSH 不支持的模态，回退 ["text"] 避免写出空数组或误报 image。
+        let mut unsupported_only = wiring("dsh");
+        unsupported_only.models[0].input_modalities = vec!["audio".to_string(), "video".to_string()];
+        unsupported_only.models[1].input_modalities = vec!["text".to_string()];
+        let fallback_block = dsh_block(&unsupported_only, None);
+        assert!(!fallback_block.contains("- \"audio\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"video\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"image\""), "{fallback_block}");
+        assert_eq!(fallback_block.matches("- \"text\"").count(), 2, "{fallback_block}");
+        assert!(!fallback_block.contains("input: []"), "{fallback_block}");
+
+        // 上游未声明模态（空数组）时保持既有 text + image 回退行为。
+        let empty_declared = dsh_block(&wiring("dsh"), None);
+        assert_eq!(empty_declared.matches("- \"text\"").count(), 2, "{empty_declared}");
+        assert_eq!(empty_declared.matches("- \"image\"").count(), 2, "{empty_declared}");
     }
 
     /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
