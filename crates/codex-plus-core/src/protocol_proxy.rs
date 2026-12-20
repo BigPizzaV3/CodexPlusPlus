@@ -9618,6 +9618,66 @@ fn web_search_failure_response(
     }
 }
 
+/// 上游对 `Content-Encoding: zstd` 的负向能力记忆：relay.id -> 记录时刻。
+/// TTL 内不再先发一次必然失败的压缩请求；供应商配置变化（如改 Base URL/关开关）靠 TTL 过期自然失效。
+fn zstd_unsupported_relays() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static RELAYS: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    RELAYS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+const ZSTD_UNSUPPORTED_TTL: Duration = Duration::from_secs(10 * 60);
+/// 400 invalid_json 判定允许读取的错误正文上限，防止超大响应拖慢回退。
+const ZSTD_400_PROBE_LIMIT: usize = 64 * 1024;
+
+fn zstd_recently_unsupported(relay_id: &str) -> bool {
+    let mut map = zstd_unsupported_relays().lock().expect("zstd relay cache poisoned");
+    map.retain(|_, at| at.elapsed() < ZSTD_UNSUPPORTED_TTL);
+    map.contains_key(relay_id)
+}
+
+fn remember_zstd_unsupported(relay_id: &str) {
+    zstd_unsupported_relays()
+        .lock()
+        .expect("zstd relay cache poisoned")
+        .insert(relay_id.to_string(), Instant::now());
+}
+
+/// 上游把 zstd 二进制正文当 JSON 解析失败时的结构化错误正文特征：
+/// `error.code`/`error.type`/`error.message`（或顶层同名字段）为 `invalid_json`，
+/// 或明确写 request body must be valid JSON。普通参数校验 400 不匹配。
+fn upstream_rejects_compressed_body_json(body: &[u8]) -> bool {
+    if body.len() > ZSTD_400_PROBE_LIMIT {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let fields = [
+        error.get("code").and_then(|v| v.as_str()).unwrap_or(""),
+        error.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+        error.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ];
+    fields.iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("invalid_json") || lower.contains("valid json")
+    })
+}
+
+/// 压缩请求被非标准方式拒绝时，把响应按需重建回调用方（保持状态码与响应头，
+/// 正文为已缓冲的错误正文）。只用于 400 探测未命中 invalid_json 的路径。
+fn rebuild_response_from_buffered(
+    response: reqwest::Response,
+    body: Vec<u8>,
+) -> reqwest::Response {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut http_response = http::Response::new(body);
+    *http_response.status_mut() = status;
+    *http_response.headers_mut() = headers;
+    reqwest::Response::from(http_response)
+}
+
 async fn send_responses_upstream_request(
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
@@ -9632,31 +9692,56 @@ async fn send_responses_upstream_request(
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
     let want_zstd = relay.compresses_zstd_request_body()
-        && (official_credential.is_none() || official_responses_endpoint(endpoint));
+        && (official_credential.is_none() || official_responses_endpoint(endpoint))
+        && !zstd_recently_unsupported(&relay.id);
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
-    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
-    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+    // 部分上游（如 OpenDesign）不回 415，而是把 zstd 二进制正文当 JSON 解析、
+    // 在应用层返回 400 invalid_json：此时同样进入一次未压缩重发（#3804）。
+    let mut fallback_reason: Option<&'static str> = None;
+    let mut buffered_400: Option<Vec<u8>> = None;
+    if compressed {
+        let status = response.status();
+        if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            fallback_reason = Some("415");
+        } else if status == reqwest::StatusCode::BAD_REQUEST {
+            match read_limited_upstream_body(&mut response, ZSTD_400_PROBE_LIMIT).await {
+                Ok(body) if upstream_rejects_compressed_body_json(&body) => {
+                    fallback_reason = Some("400-invalid_json");
+                }
+                Ok(body) => buffered_400 = Some(body),
+                // 正文超限或读取失败：不回退，原始响应原样交还调用方。
+                Err(_) => {}
+            }
+        }
+    }
+    if let Some(reason) = fallback_reason {
+        remember_zstd_unsupported(&relay.id);
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
             json!({
                 "relayId": relay.id,
                 "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
-                "status": 415,
+                "triggerStatus": fallback_reason.map(|r| if r == "415" { 415 } else { 400 }),
+                "reason": reason,
+                "status": if reason == "415" { 415 } else { 400 },
             }),
         );
-        drop(response);
         let (fallback_builder, _) = build_responses_upstream_request_with_zstd(
             relay, endpoint, upstream_body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, official_credential,
             false,
         )?;
         return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+    }
+    if let Some(body) = buffered_400 {
+        return Ok(rebuild_response_from_buffered(response, body));
     }
     Ok(response)
 }
@@ -18001,6 +18086,149 @@ mod relay_custom_header_tests {
         // 收到 415 后自动回退未压缩 JSON 重发一次并成功。
         assert!(!seen[1].0);
         assert_eq!(serde_json::from_slice::<Value>(&seen[1].1).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn send_responses_upstream_request_zstd_and_400_invalid_json_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).await.unwrap();
+                let raw = &buf[..n];
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+                let body = raw[split + 4..].to_vec();
+                let has_zstd = headers.contains("content-encoding: zstd");
+                seen.push((has_zstd, body));
+                let resp = if attempt == 0 {
+                    // OpenDesign 式的非标准拒绝：应用层把 zstd 正文当 JSON 解析，返回 400 invalid_json。
+                    let error_body = r#"{"error":{"code":"invalid_json","message":"[code=invalid_json] The request body must be valid JSON.","type":"invalid_json"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error_body.len(),
+                        error_body
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "opendesign-3804".into();
+        relay.name = "OpenDesign".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = format!("http://{addr}/v1");
+        relay.api_key = "sk-test".into();
+        relay.zstd_request_compression = true;
+
+        let payload = serde_json::json!({ "model": "gpt-5", "input": "compress-me" });
+        let response = send_responses_upstream_request(
+            &relay,
+            &format!("http://{addr}/v1/chat/completions"),
+            &payload,
+            UpstreamWireApi::ChatCompletions,
+            false,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0);
+        assert!(!seen[1].0);
+        assert_eq!(serde_json::from_slice::<Value>(&seen[1].1).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn send_responses_upstream_request_plain_400_does_not_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = &buf[..n];
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let body = raw[split + 4..].to_vec();
+            // 普通参数校验 400：不触发回退，原样返回。
+            let error_body = r#"{"error":{"code":"invalid_model","message":"unknown model","type":"invalid_request_error"}}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error_body.len(),
+                        error_body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            body
+        });
+
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "plain-400-3804".into();
+        relay.name = "Plain400".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = format!("http://{addr}/v1");
+        relay.api_key = "sk-test".into();
+        relay.zstd_request_compression = true;
+
+        let payload = serde_json::json!({ "model": "bad-model", "input": "hi" });
+        let response = send_responses_upstream_request(
+            &relay,
+            &format!("http://{addr}/v1/chat/completions"),
+            &payload,
+            UpstreamWireApi::ChatCompletions,
+            false,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("unknown model"), "普通 400 错误正文应原样保留: {text}");
+        // 只收到一次请求（未回退）。
+        let sent = server.await.unwrap();
+        assert!(zstd::stream::decode_all(std::io::Cursor::new(&sent)).is_ok());
+    }
+
+    #[test]
+    fn upstream_rejects_compressed_body_json_matches_invalid_json_signals() {
+        let hit = |body: &str| upstream_rejects_compressed_body_json(body.as_bytes());
+        assert!(hit(
+            r#"{"error":{"code":"invalid_json","message":"[code=invalid_json] The request body must be valid JSON.","type":"invalid_json"}}"#
+        ));
+        assert!(hit(r#"{"error":{"message":"request body must be valid JSON"}}"#));
+        assert!(hit(r#"{"code":"invalid_json"}"#));
+        assert!(!hit(r#"{"error":{"code":"invalid_model","message":"unknown model"}}"#));
+        assert!(!hit("not json at all"));
+        assert!(!hit(""));
     }
 
     #[test]
