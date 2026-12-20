@@ -2546,6 +2546,21 @@ body.gw-sorting * {
   white-space: nowrap;
 }
 
+:is(.shell, .gw-portal) .gw-quota-window i:has(.quota-time-marker) {
+  overflow: visible;
+}
+
+.gw-quota-window i > .quota-time-marker {
+  position: absolute;
+  z-index: 1;
+  top: -3px;
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: hsl(var(--foreground) / 0.75);
+  transform: translateX(-50%);
+}
+
 :is(.shell, .gw-portal) .gw-quota-badge i,
 :is(.shell, .gw-portal) .gw-quota-window i {
   position: relative;
