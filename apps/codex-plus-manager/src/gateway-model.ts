@@ -165,6 +165,7 @@ export type GatewayPoolEntry = {
   subscriptionBlockReason?: string | null;
   /** 订阅账号的套餐，如「ChatGPT Pro」「Copilot Pro+」。 */
   plan?: string;
+  subscriptionUntilMs?: number | null;
   /** 后台检查时上游有、列表里没有的模型。 */
   upstreamNew?: string[];
   /** 后台检查时列表里有、上游已经没有的模型。 */
@@ -360,6 +361,7 @@ export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: 
 /** 订阅账号的一个额度窗口：windowMinutes 300 是 5 小时、10080 是每周，null 是按月（Copilot 高级请求）。 */
 export type QuotaWindow = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs?: number | null };
 export type ProviderQuota = {
+  planType?: string | null;
   windows: QuotaWindow[];
   updatedAtMs: number;
   windowsComplete?: boolean;
