@@ -199,7 +199,8 @@
       const elementId = codexPlusExtensionRailElementId(entry);
       let wrapper = document.getElementById(elementId);
       // 注销并立即用同一个 id 注册时，刷新会被合并。旧按钮的点击闭包仍指向旧回调，需按注册项身份重建。
-      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry) {
+      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry
+          || (rail && template && wrapper.__codexPlusTemplateClass !== (template.className ?? null))) {
         wrapper?.remove();
         const spec = {
           id: elementId,

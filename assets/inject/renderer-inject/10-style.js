@@ -795,20 +795,20 @@
         position: relative;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon svg {
-        width: 19px;
-        height: 19px;
+        width: var(--codex-plus-rail-icon-size, 19px);
+        height: var(--codex-plus-rail-icon-size, 19px);
         display: block;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon .codex-plus-rail-logo {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: block;
         pointer-events: none;
         user-select: none;

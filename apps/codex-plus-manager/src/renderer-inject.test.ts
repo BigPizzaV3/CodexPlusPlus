@@ -941,6 +941,8 @@ describe("renderer injection header compatibility", () => {
   it("mounts mutually exclusive rail and legacy entries and strips native selection and peek attributes", () => {
     const entries = new Map<string, NavNode>();
     class NavNode {
+      className = "";
+      getAttributeNames() { return [...this.attrs.keys()]; }
       id = "";
       dataset: Record<string, string> = {};
       attrs = new Map<string, string>();
@@ -964,7 +966,8 @@ describe("renderer injection header compatibility", () => {
     }
     const rail = new NavNode(), sidebar = new NavNode(), plugin = new NavNode(), other = new NavNode();
     rail.setAttribute("data-app-navigation-rail", "");
-    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title"]) plugin.setAttribute(name, "native");
+    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title",
+      "id", "data-testid", "data-sidebar-cycle-item", "data-app-action-sidebar-project-create"]) plugin.setAttribute(name, "native");
     plugin.setAttribute("aria-label", "Plugins");
     plugin.parentElement = new NavNode();
     other.setAttribute("aria-label", "New chat");
@@ -982,13 +985,13 @@ describe("renderer injection header compatibility", () => {
     const events: unknown[] = [];
     const api = new Function("document", "HTMLElement", "events", "template", `
       ${rendererSource("installCodexPlusNavigationEntries", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation",
-        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton",
+        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton", "codexPlusNavEntryReusable",
         "codexPlusPageIcons", "codexPlusNavEntrySpecs", "createCodexPlusSidebarButton", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
         "setCodexPlusSidebarNavActive", "codexPlusRailSelector", "codexPlusMenuId", "codexPlusPageClass", "selectors", "codexPlusSidebarNavId",
         "codexPlusRailPluginMarketId", "codexPlusSidebarPluginMarketId", "codexPlusRailNavId", "codexPlusRailTasksId", "codexPlusRailSponsorId",
         "codexPlusRailExtensionsId", "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailPeekSpec",
         "codexPlusExtensionsTab", "codexPlusPageTitle", "escapeHtml")}
-      const codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
+      const window = { __codexPlusBackendGeneration: 1 }, codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
       const codexPlusRailTemplateButton = () => template, codexPlusRailPrimaryAnchor = () => null, codexPlusActiveEntry = () => null;
       const syncCodexPlusRailNativeSelection = () => {}, refreshCodexPlusPagePosition = () => {}, attachCodexPlusRailTooltip = () => {};
       const installCodexPlusNavPeek = () => events.push("peek"), refreshCodexPlusRailNavigation = () => events.push("extensions");
@@ -1023,6 +1026,13 @@ describe("renderer injection header compatibility", () => {
     api.peek(ids[0]).pick({ getAttribute: (key: string) => key === "data-codex-plus-settings-nav" ? "tools" : null });
     api.peek(ids[0]).pick({ getAttribute: () => "provider" });
     assert.deepEqual(events.slice(-3), ["home", "tools", "provider"]);
+    const previous = entries.get(ids[0]);
+    plugin.className = "native-after-loading";
+    api.install();
+    const refreshed = entries.get(ids[0]);
+    assert.notEqual(refreshed, previous, "原生模板加载后要恢复实际样式");
+    api.install();
+    assert.equal(entries.get(ids[0]), refreshed, "普通滚动不重建入口");
     assert.equal(api.peek(ids[2]).items, "scripts");
     for (const id of ["remote", "weixin", "sponsor"]) assert.equal(api.peek(`codex-plus-rail-${id}`), null);
     hasRail = false;

@@ -8884,20 +8884,20 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         position: relative;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon svg {
-        width: 19px;
-        height: 19px;
+        width: var(--codex-plus-rail-icon-size, 19px);
+        height: var(--codex-plus-rail-icon-size, 19px);
         display: block;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon .codex-plus-rail-logo {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: block;
         pointer-events: none;
         user-select: none;
@@ -19542,6 +19542,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current", "data-sidebar-cycle-item",
       "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "disabled", "aria-disabled", "aria-expanded",
       "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) button.removeAttribute(attribute);
+    button.removeAttribute("data-testid");
+    for (const key of button.getAttributeNames?.() || []) {
+      if (key.startsWith("data-app-action-")) button.removeAttribute(key);
+    }
     button.setAttribute("aria-label", label);
     button.innerHTML = `<span class="flex min-w-0 items-center gap-nav-row-content text-base flex-1"><span class="codex-plus-sidebar-nav-icon" aria-hidden="true">${iconMarkup}</span><span class="truncate">${escapeHtml(label)}</span></span>`
       + (withStatus ? `<span class="codex-plus-sidebar-nav-status" data-status="${codexPlusBackendStatus.status || "checking"}" aria-hidden="true"></span>` : "");
@@ -19809,13 +19813,25 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const wrapper = document.createElement("div");
     wrapper.id = id;
     wrapper.__codexPlusGeneration = codexPlusBackendGeneration;
+    // 慢启动时可能先装上无模板的按钮。记样式值而非 DOM 引用，等原生栏就绪后再对齐。
+    wrapper.__codexPlusTemplateClass = template?.className ?? null;
+    const icon = template?.querySelector?.("svg");
+    if (icon && typeof getComputedStyle === "function") {
+      const width = Number.parseFloat(getComputedStyle(icon).width);
+      if (width >= 12 && width <= 32) wrapper.style.setProperty("--codex-plus-rail-icon-size", width + "px");
+    }
     wrapper.dataset.codexPlusRail = id === codexPlusRailExtensionsId ? "extensions" : id === codexPlusRailProviderId ? "provider" : "home";
     // 模板拿不到时不回退到旧模式，而是自建一个按钮：rail 上 destination 可能在
     // 登录态/接口就绪前还是空的，那只是暂时状态，不该让入口整个消失。
     const button = template
-      ? template.cloneNode(true)
+      ? template.cloneNode(false)
       : document.createElement("button");
     if (!(button instanceof HTMLElement)) return null;
+    for (const key of ["id", "data-sidebar-cycle-item", "aria-controls", "aria-describedby",
+      "aria-haspopup", "tabindex", "data-testid"]) button.removeAttribute(key);
+    for (const key of button.getAttributeNames?.() || []) {
+      if (key.startsWith("data-app-action-")) button.removeAttribute(key);
+    }
     button.type = "button";
     // 留着 data-sidebar-destination 会被 Codex 的自定义/排序逻辑当成真的 destination。
     button.removeAttribute("data-sidebar-destination");
@@ -20059,18 +20075,20 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     let cursor = anchor;
     specs.forEach((spec) => {
       let wrapper = document.getElementById(spec.id);
-      if (!wrapper || wrapper.parentElement !== host || !codexPlusNavEntryReusable(wrapper)) {
+      if (!wrapper || wrapper.parentElement !== host
+          || (template && wrapper.__codexPlusTemplateClass !== (template.className ?? null))
+          || !codexPlusNavEntryReusable(wrapper)) {
         wrapper?.remove();
         wrapper = createCodexPlusRailButton({ ...spec, template });
         if (!wrapper) return;
       }
       // 顺序：Codex++ 在前，「拓展」在后；紧跟在 primary 区锚点后面。
-      if (cursor?.nextSibling) {
-        host.insertBefore(wrapper, cursor.nextSibling);
-      } else if (cursor) {
-        host.appendChild(wrapper);
-      } else {
-        host.insertBefore(wrapper, host.firstElementChild);
+      // 即使是 insertBefore(node, node)，部分宿主也会触发移除和插入记录。
+      // 顺序没变时不移动按钮，避免丢焦点或在滚动中反复触发布局。
+      const next = cursor ? cursor.nextSibling : host.firstElementChild;
+      if (next !== wrapper) {
+        if (next) host.insertBefore(wrapper, next);
+        else if (wrapper.parentElement !== host || wrapper !== host.lastElementChild) host.appendChild(wrapper);
       }
       cursor = wrapper;
     });
@@ -31813,6 +31831,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     void codexPlusTaskRun("list");
   }
   function installCodexPlusNavigationEntries() {
+    if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) return;
     // 插件入口沿用原生按钮，清理旧注入留下的重复商店入口。
     document.getElementById(codexPlusRailPluginMarketId)?.remove();
     document.getElementById(codexPlusSidebarPluginMarketId)?.remove();
@@ -49219,7 +49238,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const elementId = codexPlusExtensionRailElementId(entry);
       let wrapper = document.getElementById(elementId);
       // 注销并立即用同一个 id 注册时，刷新会被合并。旧按钮的点击闭包仍指向旧回调，需按注册项身份重建。
-      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry) {
+      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry
+          || (rail && template && wrapper.__codexPlusTemplateClass !== (template.className ?? null))) {
         wrapper?.remove();
         const spec = {
           id: elementId,
