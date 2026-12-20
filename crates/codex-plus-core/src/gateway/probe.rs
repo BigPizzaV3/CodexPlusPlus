@@ -12,6 +12,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use base64::Engine;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -50,6 +51,9 @@ pub struct ProbeResult {
     pub http_status: Option<u16>,
     /// 发给上游的模型名。
     pub model: String,
+    /// 仅记录上游实际返回的标识；不要用请求模型名兜底。
+    pub reported_models: Vec<ReportedModel>,
+    pub audio: bool,
     /// 实际和上游说的协议：`responses` / `chat` / `anthropic`。
     pub wire_api: String,
     /// 从开始测试到收到第一段输出（文字或思考）的毫秒数；没收到输出时为空。
@@ -74,6 +78,51 @@ pub struct ProbeResult {
     pub key_tail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportedModel {
+    pub source: &'static str,
+    pub model: String,
+}
+
+fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &str) {
+    let model = model.trim();
+    if model.is_empty() || model.len() > 512 || model.chars().any(char::is_control)
+        || models.len() >= 12 || models.iter().any(|item| item.source == source && item.model == model)
+    {
+        return;
+    }
+    models.push(ReportedModel { source, model: model.to_owned() });
+}
+
+fn observe_payload(models: &mut Vec<ReportedModel>, value: &Value) {
+    for (source, pointer) in [("response.headers", "/response/headers"), ("headers", "/headers")] {
+        if let Some(headers) = value.pointer(pointer).and_then(Value::as_object) {
+            for (name, header) in headers {
+                if (name.eq_ignore_ascii_case("openai-model") || name.eq_ignore_ascii_case("x-openai-model"))
+                    && let Some(model) = header.as_str().or_else(|| header.get(0)?.as_str())
+                {
+                    observe_model(models, source, model);
+                }
+            }
+        }
+    }
+    for (source, pointer) in [
+        ("response.model", "/response/model"), ("model", "/model"),
+        ("message.model", "/message/model"), ("modelVersion", "/modelVersion"),
+    ] {
+        if let Some(model) = value.pointer(pointer).and_then(Value::as_str) {
+            observe_model(models, source, model);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ProbeOptions<'a> {
+    pub key_id: Option<&'a str>,
+    pub account_id: Option<&'a str>,
+    pub audio: bool,
+}
+
 /// 测试池里的一家供应商：`model` 为空时用它的默认模型；`key_id` 给了就只用这个 Key。
 ///
 /// `Err` 只表示没法测（供应商或 Key 不在了、没有模型）；上游答不上来、超时等都在结果里。
@@ -96,14 +145,44 @@ pub async fn probe_provider_with_timeout(
     key_id: Option<&str>,
     timeout: Duration,
 ) -> anyhow::Result<ProbeResult> {
+    probe_with_options(
+        settings, gateway, relay_id, model, ProbeOptions { key_id, ..Default::default() }, timeout,
+    ).await
+}
+
+pub async fn probe_with_options(
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    relay_id: &str,
+    model: &str,
+    options: ProbeOptions<'_>,
+    timeout: Duration,
+) -> anyhow::Result<ProbeResult> {
     let provider = gateway
         .provider(relay_id)
         .with_context(|| format!("供应商不存在：{relay_id}"))?;
     let mut relay = provider.relay.clone();
     let model = pick_model(&relay, model)?;
-    let used_key = select_key(&mut relay, key_id)?;
+    let used_key = if let Some(id) = options.account_id {
+        if options.key_id.is_some() || !crate::official_login::member_uses_official_login_transport(&relay) {
+            bail!("仅 ChatGPT 订阅支持指定账号测试");
+        }
+        relay = key_pool::expand_keys(&relay).into_iter()
+            .find(|candidate| candidate.key.key_id == id)
+            .context("测试账号已变更，请刷新供应商列表")?.relay;
+        String::new()
+    } else {
+        select_key(&mut relay, options.key_id)?
+    };
+    if options.audio && (!model.eq_ignore_ascii_case("gpt-6.3-astra")
+        || !crate::official_login::member_uses_official_login_transport(&relay)
+        || relay.protocol_for_model(&model) != RelayProtocol::Responses)
+    {
+        bail!("音频测试仅适用于 ChatGPT 订阅的 GPT-6.3-Astra");
+    }
     let mut result = ProbeResult {
         model: model.clone(),
+        audio: options.audio,
         wire_api: protocol_label(&relay).to_string(),
         ..ProbeResult::default()
     };
@@ -210,7 +289,7 @@ async fn run(
     let candidate = GatewayCandidate {
         key: KeyRef {
             relay_id: prepared.id.clone(),
-            key_id: result.key_id.clone(),
+            key_id: if relay.account_id.is_empty() { result.key_id.clone() } else { relay.account_id.clone() },
             fingerprint: 0,
         },
         relay: prepared,
@@ -219,7 +298,7 @@ async fn run(
         limits: KeyLimits::default(),
     };
     let request = GatewayRequest {
-        responses_body: probe_body(model),
+        responses_body: if result.audio { audio_probe_body(model) } else { probe_body(model) },
         anthropic: None,
         user_agent: None,
         session_headers: ProxySessionHeaders::default(),
@@ -240,10 +319,20 @@ async fn run(
             );
         }
         Ok((mut response, class)) => {
+            if let Some(inner) = response.response.as_ref() {
+                for name in ["openai-model", "x-openai-model"] {
+                    if let Some(model) = inner.headers().get(name).and_then(|value| value.to_str().ok()) {
+                        observe_model(&mut result.reported_models, name, model);
+                    }
+                }
+            }
             result.http_status = Some(response.status_code);
             result.wire_api = wire_label(response.wire_api).to_string();
             if class.is_some() || !response.is_success() {
                 let body = response.read_body().await.unwrap_or_default();
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    observe_payload(&mut result.reported_models, &value);
+                }
                 let category = failure_category(response.status_code, class.as_ref(), &body);
                 let text = String::from_utf8_lossy(&body);
                 let text = if text.trim().is_empty() {
@@ -255,11 +344,16 @@ async fn run(
                 return;
             }
             let read = read_reply(&mut response, started).await;
+            result.reported_models.extend(read.reported_models);
             result.first_token_ms = read.first_token_ms;
             result.saw_reasoning = read.saw_reasoning;
             result.reasoning_tokens = read.reasoning_tokens;
             if let Some(error) = read.error {
                 fail(result, stream_error_category(&error), &error);
+                return;
+            }
+            if result.audio && !read.completed {
+                fail(result, "stream", "未收到完整的音频测试响应");
                 return;
             }
             result.ok = true;
@@ -268,6 +362,23 @@ async fn run(
             result.reply_truncated = read.reply_truncated;
         }
     }
+}
+
+/// 与普通可用性测试互斥。仅使用本地合成的半秒单音，不读取录音或会话内容。
+fn audio_probe_body(model: &str) -> Value {
+    let pcm: Vec<u8> = (0..8000)
+        .flat_map(|i| {
+            let phase = std::f32::consts::TAU * 440.0 * i as f32 / 16000.0;
+            ((phase.sin() * 4096.0) as i16).to_le_bytes()
+        })
+        .collect();
+    let wav = crate::dictation::pcm16_mono_16khz_wav(&pcm);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(wav);
+    let mut body = probe_body(model);
+    body["input"][0]["content"].as_array_mut().expect("probe content array").push(json!({
+        "type": "input_audio", "audio_url": format!("data:audio/wav;base64,{encoded}")
+    }));
+    body
 }
 
 /// 测试请求体（Responses 格式，网关按供应商协议转换）：一句话、流式、输出上限很小。
@@ -287,6 +398,8 @@ fn probe_body(model: &str) -> Value {
 /// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹。
 #[derive(Default)]
 struct ReplyRead {
+    reported_models: Vec<ReportedModel>,
+    completed: bool,
     reply: String,
     reply_truncated: bool,
     first_token_ms: Option<u64>,
@@ -322,6 +435,7 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
                 Err(error) => {
                     let error = anyhow::Error::new(error);
                     return ReplyRead {
+                        reported_models: text.reported_models,
                         first_token_ms: first,
                         error: Some(format!(
                             "回复读到一半断开：{}",
@@ -340,6 +454,10 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
     // 上游没按流式答（整段 JSON）：按网关的非流式转换读出回复。
     if !text.saw_event {
         let raw = std::mem::take(&mut text.raw);
+        if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
+            observe_payload(&mut text.reported_models, &value);
+            text.completed = value["status"] == "completed";
+        }
         match crate::launcher::non_stream_body_to_responses(response.wire_api, &raw, None) {
             Ok((value, _usage)) => {
                 if let Some(message) = error_message(&value) {
@@ -375,6 +493,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
     }
     let (reply, truncated) = truncate(text.reply.trim(), REPLY_LIMIT);
     ReplyRead {
+        reported_models: text.reported_models,
+        completed: text.completed,
         reply,
         reply_truncated: truncated,
         first_token_ms: first,
@@ -776,7 +896,13 @@ fn response_has_reasoning(response: &Value) -> bool {
 
 fn fail(result: &mut ProbeResult, category: &str, error: &str) {
     result.ok = false;
-    result.category = category.to_string();
+    result.category = if result.audio && matches!(result.http_status, Some(400 | 200))
+        && error.to_ascii_lowercase().contains("audio input is not supported by this model")
+    {
+        "audio_unsupported".to_string()
+    } else {
+        category.to_string()
+    };
     result.error = truncate(error.trim(), ERROR_LIMIT).0;
 }
 
@@ -899,6 +1025,8 @@ fn transport_category(error: &anyhow::Error) -> &'static str {
 /// 网关把 Chat、Anthropic 上游的流原样交回，转换在转发给 Agent 时才做。
 #[derive(Default)]
 struct StreamText {
+    reported_models: Vec<ReportedModel>,
+    completed: bool,
     raw: Vec<u8>,
     pending: Vec<u8>,
     reply: String,
@@ -959,6 +1087,7 @@ impl StreamText {
     }
 
     fn event(&mut self, value: &Value) {
+        observe_payload(&mut self.reported_models, value);
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -982,6 +1111,8 @@ impl StreamText {
                 );
             }
             "response.completed" | "response.incomplete" | "response.done" => {
+                self.completed = kind != "response.incomplete"
+                    && value.pointer("/response/status").is_none_or(|status| status == "completed");
                 if self.reply.is_empty()
                     && let Some(response) = value.get("response")
                 {
@@ -1184,6 +1315,42 @@ mod tests {
         text.feed(right);
         text.finish();
         text
+    }
+
+    #[test]
+    fn probe_keeps_reported_variants_without_guessing_from_the_request() {
+        let read = parse(concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"alias\"}}\n\n",
+            "data: {\"type\":\"response.metadata\",\"headers\":{\"X-OpenAI-Model\":[\"variant-A\"]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"alias\",\"headers\":{\"OpenAI-Model\":\"variant-B\"}}}\n\n"
+        ));
+        assert!(read.completed);
+        assert_eq!(read.reported_models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+            ["alias", "variant-A", "variant-B"]);
+        let empty = parse("data: [DONE]\n\n");
+        assert!(empty.reported_models.is_empty() && !empty.completed);
+        assert!(!parse("data: {\"type\":\"response.incomplete\"}\n\n").completed);
+    }
+
+    #[test]
+    fn audio_probe_sends_only_a_short_synthetic_wav_and_requires_specific_rejection() {
+        let model = "gpt-6.3-astra";
+        let plain = probe_body(model);
+        assert_eq!(plain["input"][0]["content"].as_array().unwrap().len(), 1);
+        let audio = audio_probe_body(model);
+        let url = audio["input"][0]["content"][1]["audio_url"].as_str().unwrap();
+        let wav = base64::engine::general_purpose::STANDARD
+            .decode(url.strip_prefix("data:audio/wav;base64,").unwrap()).unwrap();
+        assert_eq!(wav.len(), 16044);
+        assert_eq!(&wav[..4], b"RIFF");
+        let mut result = ProbeResult { audio: true, http_status: Some(400), ..Default::default() };
+        fail(&mut result, "client", "Invalid audio format");
+        assert_eq!(result.category, "client");
+        fail(&mut result, "client", "Audio input is not supported by this model.");
+        assert_eq!(result.category, "audio_unsupported");
+        result.http_status = Some(429);
+        fail(&mut result, "rate_limited", "Audio input is not supported by this model.");
+        assert_eq!(result.category, "rate_limited");
     }
 
     #[test]

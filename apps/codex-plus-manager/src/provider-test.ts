@@ -16,6 +16,8 @@ export type ProviderProbeResult = {
   /** 上游的 HTTP 状态码；没收到响应时为空。 */
   httpStatus: number | null;
   model: string;
+  audio?: boolean;
+  reportedModels?: { source: string; model: string }[];
   /** 实际和上游说的协议：responses / chat / anthropic。 */
   wireApi: string;
   firstTokenMs: number | null;
@@ -60,6 +62,8 @@ export function probeHints(result: ProviderProbeResult, account = false): ProbeH
       : [];
   }
   switch (result.category) {
+    case "audio_unsupported":
+      return [hint("上游明确拒绝了音频输入。仅凭这一结果无法确认是否切换了模型。")];
     case "subscription_policy":
       return [hint("订阅额度策略阻止了测试：请检查使用上限和官方额度是否已刷新。")];
     case "auth": {

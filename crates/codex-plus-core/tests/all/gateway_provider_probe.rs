@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use codex_plus_core::gateway::apply::{ProviderInput, create_provider, set_provider_limits};
 use codex_plus_core::gateway::key_pool::{self, KeyLimitState, KeyRef};
 use codex_plus_core::gateway::probe::{
-    probe_provider, probe_provider_with_timeout, probe_reasoning_levels,
+    ProbeOptions, probe_provider, probe_provider_with_timeout, probe_reasoning_levels, probe_with_options,
 };
 use codex_plus_core::gateway::speed;
 use codex_plus_core::gateway::store::{GatewaySettings, GatewayStore, KeyRotationMode};
@@ -537,13 +537,43 @@ async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_n
         let upstream = tokio::spawn(serve(listener, vec![
             reply(200, "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"),
             reply(200, "application/json", json!({"models": [{"slug": "gpt-6.1-sol"}]}).to_string()),
+            reply(400, "application/json\r\nOpenAI-Model: astra-pro1-exp", json!({
+                "error":{"message":"Audio input is not supported by this model."}
+            }).to_string()),
+            reply(200, "text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"astra-long-suffix\"}}\n\n"),
         ]));
         // The first gateway request must not rely on model discovery to prepare the cache.
         let result = probe_provider(&BackendSettings::default(), &gateway, &relay.id, "gpt-6.1-sol", None).await.unwrap();
         assert!(result.ok, "{result:?}");
         let (models, _) = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay).await.unwrap();
         assert_eq!(models, ["gpt-6.1-sol"]);
+        let mut extra = serde_json::from_str::<Value>(&relay.auth_contents).unwrap();
+        extra["tokens"]["account_id"] = json!("synthetic-secondary");
+        gateway.providers[0].relay.accounts.push(codex_plus_core::settings::RelayAccount {
+            id: "additional".into(),
+            name: "Additional".into(),
+            auth_contents: extra.to_string(),
+        });
+        store.save(&gateway).unwrap();
+        let settings = BackendSettings::default();
+        let probe = |account| probe_with_options(
+            &settings, &gateway, &relay.id, "gpt-6.3-astra",
+            ProbeOptions { audio: true, account_id: Some(account), ..Default::default() },
+            Duration::from_secs(10),
+        );
+        assert!(probe("missing").await.is_err());
+        let denied = probe("official").await.unwrap();
+        assert_eq!(denied.category, "audio_unsupported");
+        assert_eq!(denied.reported_models[0].model, "astra-pro1-exp");
+        let accepted = probe("additional").await.unwrap();
+        assert!(accepted.ok && accepted.audio);
+        assert_eq!(accepted.reported_models[0].model, "astra-long-suffix");
         let seen = tokio::time::timeout(Duration::from_secs(5), upstream).await.unwrap().unwrap();
+        assert_eq!(seen.len(), 4);
+        for request in &seen[2..] {
+            assert_eq!(request.body["input"][0]["content"][1]["type"], "input_audio");
+        }
+        assert_eq!(seen[3].header("chatgpt-account-id").as_deref(), Some("synthetic-secondary"));
         let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path()).await;
         // 本机安装的 Codex 更新时会取安装版本（#3178），所以缓存版本只是下限。
         if cached_version == "0.124.0" {
@@ -556,7 +586,7 @@ async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_n
             );
         }
         assert!(seen[1].request_line.contains(&format!("client_version={version}")));
-        for request in &seen {
+        for request in &seen[..3] {
             assert_eq!(request.header("version").as_deref(), Some(version.as_str()));
             assert!(request.header("user-agent").unwrap().starts_with(&format!("codex_cli_rs/{version} ")));
             assert_eq!(request.header("chatgpt-account-id").as_deref(), Some("synthetic-workspace"));

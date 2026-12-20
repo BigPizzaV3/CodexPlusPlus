@@ -1009,7 +1009,7 @@ async fn transcribe_local_recording_with_guard(
     Ok(json!({ "text": text }))
 }
 
-fn pcm16_mono_16khz_wav(pcm: &[u8]) -> Vec<u8> {
+pub(crate) fn pcm16_mono_16khz_wav(pcm: &[u8]) -> Vec<u8> {
     let mut wav = Vec::with_capacity(PCM_WAV_HEADER_BYTES + pcm.len());
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36u32 + pcm.len() as u32).to_le_bytes());

@@ -66,7 +66,7 @@ test("供应商测试：详情底栏有测试按钮，Key 列表每个 Key 可�
   assert.match(keys, /aria-label=\{tf\("测试 Key \{0\}", \[key\.masked\]\)\}/);
   assert.match(keys, /onClick=\{\(\) => onTest\(key\.id\)\}/, "按标识测，不碰 Key 原文");
   const dialog = read("./ProviderTestDialog.tsx");
-  assert.match(dialog, /invoke<ProbeResponse>\("test_gateway_provider", \{ id: entry\.id, model, keyId: key \|\| null \}\)/);
+  assert.match(dialog, /invoke<ProbeResponse>\("test_gateway_provider", \{\s*id: entry\.id, model, keyId: key \|\| null, accountId: accountId \|\| null, audio: canTestAudio && audio,/);
   assert.match(dialog, /invoke\("cancel_gateway_provider_test"\)/);
   assert.match(dialog, /if \(current !== seq\.current\) return;/, "取消或关掉后回来的旧结果不显示");
   // 命令已注册。

@@ -2127,16 +2127,24 @@ pub async fn test_gateway_provider(
     id: String,
     model: Option<String>,
     key_id: Option<String>,
+    account_id: Option<String>,
+    audio: Option<bool>,
 ) -> CommandResult<Option<codex_plus_core::gateway::probe::ProbeResult>> {
     let handle = tauri::async_runtime::spawn(async move {
         let settings = SettingsStore::default().load().unwrap_or_default();
         let gateway = GatewayStore::default().load()?;
-        codex_plus_core::gateway::probe::probe_provider(
+        use codex_plus_core::gateway::probe::{PROBE_TIMEOUT, ProbeOptions, probe_with_options};
+        probe_with_options(
             &settings,
             &gateway,
             &id,
             model.as_deref().unwrap_or_default(),
-            key_id.as_deref(),
+            ProbeOptions {
+                key_id: key_id.as_deref(),
+                account_id: account_id.as_deref(),
+                audio: audio.unwrap_or_default(),
+            },
+            PROBE_TIMEOUT,
         )
         .await
     });
@@ -4737,6 +4745,8 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "id")?,
                 arg(&args, "model")?,
                 arg(&args, "keyId")?,
+                arg(&args, "accountId")?,
+                arg(&args, "audio")?,
             ))),
             "cancel_gateway_provider_test" => to_value(cancel_gateway_provider_test()),
             "fetch_provider_models" => to_value(tauri::async_runtime::block_on(crate::provider_lookup_commands::fetch_provider_models(

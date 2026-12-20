@@ -860,6 +860,25 @@ async fn attempt_pipeline(
     has_more: bool,
     cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
+    let mut response = send_pipeline(settings, candidate, request, has_more, cache_session).await?;
+    if response.is_success() {
+        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
+    }
+    let class = buffer_failure(&mut response).await;
+    response.response = None;
+    Ok(Attempt::Failed {
+        upstream: GatewayUpstream::Pipeline(response),
+        class,
+    })
+}
+
+async fn send_pipeline(
+    settings: &BackendSettings,
+    candidate: &GatewayCandidate,
+    request: &GatewayRequest<'_>,
+    has_more: bool,
+    cache_session: Option<&str>,
+) -> Result<UpstreamProxyResponse, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.relay.protocol == RelayProtocol::Responses {
         anthropic_inbound::strip_unreplayable_reasoning(&mut body);
@@ -986,7 +1005,7 @@ async fn attempt_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let mut response = match Box::pin(
+    let response = match Box::pin(
         crate::protocol_proxy::open_responses_proxy_request_for_relay(
             &body,
             settings.clone(),
@@ -1003,9 +1022,10 @@ async fn attempt_pipeline(
         Err(error) if is_request_rejection(&error) => return Err(AttemptError::Fatal(error)),
         Err(error) => return Err(AttemptError::Transport(error)),
     };
-    if response.is_success() {
-        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
-    }
+    Ok(response)
+}
+
+async fn buffer_failure(response: &mut UpstreamProxyResponse) -> FailureClass {
     let headers = response
         .response
         .as_ref()
@@ -1018,13 +1038,9 @@ async fn attempt_pipeline(
         None => response.read_body().await.unwrap_or_default(),
     };
     let class = key_pool::classify_failure(response.status_code, &headers, &body);
-    response.response = None;
     response.stream_prefix.clear();
     response.buffered_body = Some(body);
-    Ok(Attempt::Failed {
-        upstream: GatewayUpstream::Pipeline(response),
-        class,
-    })
+    class
 }
 
 /// 只发一次、只发给这个候选（共享供应商的「测试」用，见 [`crate::gateway::probe`]）。
@@ -1046,15 +1062,14 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false, None).await {
-        Ok(Attempt::Success(upstream)) => (upstream, None),
-        Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
-        Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
-    };
-    match upstream {
-        (GatewayUpstream::Pipeline(response), class) => Ok((response, class)),
-        _ => anyhow::bail!("测试请求只走协议代理链路"),
-    }
+    let mut response = send_pipeline(settings, candidate, request, false, None)
+        .await
+        .map_err(|e| match e {
+            AttemptError::Fatal(error) | AttemptError::Transport(error) => error,
+        })?;
+    // 单次测试即使收到 400 也需要读取模型响应头，错误正文仍从缓冲区读取。
+    let class = if response.is_success() { None } else { Some(buffer_failure(&mut response).await) };
+    Ok((response, class))
 }
 
 /// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、共享供应商显示用）。
