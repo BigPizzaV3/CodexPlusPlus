@@ -230,7 +230,7 @@ export function routeSubtitle(route: Route) {
     claudeExtensions: t("Claude Desktop 的拓展：往 Claude 页面加的页面扩展，以及 Code 会话里的按钮和工具"),
     pluginMarket: t("Codex 官方插件目录：检索插件，按需下载并安装到 Codex"),
     agentCache: t("扫描 Codex、Claude 与 Codex++ 的已知缓存目录，由你选择清理项目。"),
-    agentCollaboration: t("连接 Codex、DeepSeek Harness、Claude Code 与 Google Antigravity，派发任务并查看结果。"),
+    agentCollaboration: t("连接 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 与 TRAE CLI，派发任务并查看结果。"),
     computerUse: t("复用 ChatGPT.app 的 Computer Use 与 Chrome 控制，通过 MCP 接给 Claude Code、BaoCode、Antigravity、Claude Desktop、DeepSeek Harness、ZCode、WorkBuddy 与 Devin。"),
     remoteControl: t("在浏览器里查看和操控 Codex 桌面的会话：发消息、停止、审批命令、回答提问"),
     hub: t("任意 Agent 经 Codex++ 接入任意供应商：谁在用、走哪家、是否健康，一屏看全"),

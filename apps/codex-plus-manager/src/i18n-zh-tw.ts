@@ -5308,7 +5308,7 @@ export const TW_PLAIN: Record<string, string> = {
   "当前正在使用该供应商，请先切换到其他供应商后再删除。": "當前正在使用該供應商，請先切換到其他供應商後再刪除。",
   "Codex 与 Claude 启动台、本地服务与今日状态概览": "Codex 與 Claude 啟動臺、本機服務與今日狀態概覽",
   "启动原版 Claude Desktop，选择 3p 或完整功能模式": "啟動原版 Claude Desktop，選擇 3p 或完整功能模式",
-  "连接 Codex、DeepSeek Harness、Claude Code 与 Google Antigravity，派发任务并查看结果。": "連線 Codex、DeepSeek Harness、Claude Code 與 Google Antigravity，派發任務並檢視結果。",
+  "连接 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 与 TRAE CLI，派发任务并查看结果。": "連線 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 與 TRAE CLI，派發任務並檢視結果。",
   "CU server": "CU server",
   "Computer Use": "Computer Use",
   "Local User": "Local User",

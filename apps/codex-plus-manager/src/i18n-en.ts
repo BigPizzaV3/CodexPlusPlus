@@ -5455,7 +5455,7 @@ export const EN_PLAIN: Record<string, string> = {
   "当前正在使用该供应商，请先切换到其他供应商后再删除。": "This provider is currently in use. Switch to another provider before deleting it.",
   "Codex 与 Claude 启动台、本地服务与今日状态概览": "Codex & Claude launcher, local service, and today's overview",
   "启动原版 Claude Desktop，选择 3p 或完整功能模式": "Launch official Claude Desktop in 3p or Full mode",
-  "连接 Codex、DeepSeek Harness、Claude Code 与 Google Antigravity，派发任务并查看结果。": "Connect Codex, DeepSeek Harness, Claude Code, and Google Antigravity to dispatch tasks and view results.",
+  "连接 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 与 TRAE CLI，派发任务并查看结果。": "Connect Codex, DeepSeek Harness, Claude Code, Google Antigravity, WorkBuddy Code, and TRAE CLI to dispatch tasks and view results.",
   "CU server": "CU server",
   "Computer Use": "Computer Use",
   "Local User": "Local User",
