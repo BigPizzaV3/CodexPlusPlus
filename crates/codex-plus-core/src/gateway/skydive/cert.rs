@@ -1,25 +1,28 @@
 //! Skydive 官方应用本地桥接证书管理（纯 Rust `rcgen` + `rustls`，零外部命令生成）。
 //!
 //! - 根证书（`ca.pem` / `ca-key.pem`）保存在状态目录 `skydive-bridge-certs/`，一旦生成不覆盖，
-//!   避免每次重启让钥匙串信任失效。
-//! - `chatgpt.com` 叶子证书有效期 90 天（低于 Apple SecTrust 398 天上限），剩余不足 7 天时
-//!   用既有根证书自动重签，无需重新授权。
-//! - macOS 信任写入用户级 `login.keychain-db`（无需 root），并支持一键取消信任。
+//!   避免每次重启让钥匙串信任失效；附加 `BasicConstraints(CA, pathLen=0)` 与 `NameConstraints`
+//!   （仅允许 `chatgpt.com` 与 `localhost`），最大限度收窄本地 CA 信任边界。
+//! - `chatgpt.com` 叶子证书有效期 90 天（低于 Apple SecTrust 398 天上限），携带 AKI 扩展、
+//!   ECDSA 专用 `DigitalSignature` 与随机 16 字节正整数序列号，剩余不足 7 天时自动用已有 CA 重签。
+//! - macOS 信任写入当前用户的登录钥匙串（无需 root），查询结果带 5 秒短时缓存，并支持一键撤销与清理。
 
+use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha1::Digest as _;
 use tokio_rustls::TlsAcceptor;
 
 pub const CERT_SUBDIR: &str = "skydive-bridge-certs";
@@ -33,6 +36,7 @@ pub const CA_COMMON_NAME: &str = "Codex++ Skydive Local CA";
 pub const LEAF_VALIDITY_DAYS: i64 = 90;
 pub const MAX_ACCEPTED_LEAF_VALIDITY_DAYS: i64 = 180;
 const MIN_REMAINING_VALIDITY_SECS: i64 = 7 * 86_400;
+const TRUST_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct BridgeCertBundle {
@@ -68,12 +72,15 @@ pub fn ensure_local_certs(cert_dir: &Path) -> Result<BridgeCertBundle> {
     if ca_cert_path.is_file() && ca_key_path.is_file() {
         let ca_cert_pem = fs::read_to_string(&ca_cert_path)?;
         let ca_key_pem = fs::read_to_string(&ca_key_path)?;
-        if parse_cert_chain_pem(&ca_cert_pem).is_ok() && KeyPair::from_pem(&ca_key_pem).is_ok() {
+        if let Ok(ca_chain) = parse_cert_chain_pem(&ca_cert_pem)
+            && KeyPair::from_pem(&ca_key_pem).is_ok()
+        {
             if leaf_cert_path.is_file() && leaf_key_path.is_file() {
                 let leaf_cert_pem = fs::read_to_string(&leaf_cert_path)?;
                 let leaf_key_pem = fs::read_to_string(&leaf_key_path)?;
                 if build_tls_acceptor(&leaf_cert_pem, &leaf_key_pem).is_ok()
                     && is_leaf_validity_compliant(&leaf_cert_pem, now_unix)
+                    && leaf_chain_matches_ca(&leaf_cert_pem, &ca_chain[0])
                 {
                     return Ok(BridgeCertBundle {
                         cert_dir: cert_dir.to_path_buf(),
@@ -95,12 +102,38 @@ pub fn ensure_local_certs(cert_dir: &Path) -> Result<BridgeCertBundle> {
     generate_fresh_bundle(cert_dir)
 }
 
+fn leaf_chain_matches_ca(leaf_cert_pem: &str, ca_der: &CertificateDer<'_>) -> bool {
+    parse_cert_chain_pem(leaf_cert_pem)
+        .ok()
+        .is_some_and(|chain| chain.len() >= 2 && chain[1].as_ref() == ca_der.as_ref())
+}
+
+fn random_positive_serial() -> SerialNumber {
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    // ASN.1 INTEGER 正数：最高位清 0，保证非零。
+    bytes[0] = (bytes[0] & 0x7F) | 0x01;
+    SerialNumber::from_slice(&bytes)
+}
+
 fn ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, CA_COMMON_NAME);
-    params.distinguished_name.push(DnType::OrganizationName, "CodexPlusPlus");
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, CA_COMMON_NAME);
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "CodexPlusPlus");
+    // pathLen=0 禁止签发中间 CA；NameConstraints 严格限定仅允许 chatgpt.com 与 localhost。
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.name_constraints = Some(NameConstraints {
+        permitted_subtrees: vec![
+            GeneralSubtree::DnsName("chatgpt.com".to_string()),
+            GeneralSubtree::DnsName("localhost".to_string()),
+        ],
+        excluded_subtrees: Vec::new(),
+    });
+    params.serial_number = Some(random_positive_serial());
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
     params.not_after = now + time::Duration::days(3650);
@@ -109,17 +142,22 @@ fn ca_params() -> CertificateParams {
 
 fn leaf_params() -> Result<CertificateParams> {
     let mut params = CertificateParams::default();
-    params.distinguished_name.push(DnType::CommonName, "chatgpt.com");
-    params.distinguished_name.push(DnType::OrganizationName, "CodexPlusPlus Local Bridge");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "chatgpt.com");
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "CodexPlusPlus Local Bridge");
     params.is_ca = IsCa::NoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+    // ECDSA P-256 服务端证书遵循 RFC 8813，仅设置 DigitalSignature，并强制写入 AKI。
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    params.serial_number = Some(random_positive_serial());
+    // 仅精确覆盖 chatgpt.com（与本地测试用 localhost），绝不签发通配 *.chatgpt.com 避免误拦 ab.chatgpt.com。
     params.subject_alt_names = vec![
         SanType::DnsName("chatgpt.com".try_into().context("无效 SAN")?),
-        SanType::DnsName("*.chatgpt.com".try_into().context("无效 SAN")?),
         SanType::DnsName("localhost".try_into().context("无效 SAN")?),
-        SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
     ];
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::days(1);
@@ -160,7 +198,6 @@ fn issue_leaf_with_existing_ca(
         .signed_by(&leaf_key, &issuer)
         .context("签发 chatgpt.com 叶子证书失败")?;
 
-    // 叶子证书文件附带 CA 证书链，便于客户端构建完整验证路径。
     let leaf_cert_pem = format!("{}{}", leaf_cert.pem(), ca_cert_pem);
     let leaf_key_pem = leaf_key.serialize_pem();
 
@@ -197,12 +234,24 @@ fn restrict_dir_permissions(dir: &Path) {
     }
 }
 
+/// 原子创建 `0600` 私钥文件，消除写入到 chmod 之间的权限暴露窗口。
 fn write_private_key(path: &Path, pem: &str) -> Result<()> {
-    fs::write(path, pem)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(pem.as_bytes())?;
+        file.sync_all()?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, pem)?;
     }
     Ok(())
 }
@@ -365,6 +414,9 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
     let s = std::str::from_utf8(bytes)
         .map_err(|_| anyhow!("ASN.1 时间非 UTF-8"))?
         .trim_end_matches('Z');
+    if !s.is_ascii() {
+        bail!("ASN.1 时间包含非 ASCII 字符");
+    }
     let (year, rest) = match tag {
         0x17 => {
             if s.len() < 12 {
@@ -381,6 +433,9 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
         }
         _ => bail!("未知 ASN.1 时间标记 0x{tag:02x}"),
     };
+    if rest.len() < 10 {
+        bail!("ASN.1 时间字段不完整");
+    }
     let month: u8 = rest[0..2].parse()?;
     let day: u8 = rest[2..4].parse()?;
     let hour: i64 = rest[4..6].parse()?;
@@ -389,8 +444,19 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
     Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
-/// 检查本机系统是否已信任该目录下的 `chatgpt.com` 叶子证书（只读、零副作用）。
-pub fn is_ca_trusted(cert_dir: &Path) -> bool {
+fn trust_cache() -> &'static Mutex<HashMap<PathBuf, (bool, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invalidate_trust_cache(cert_dir: &Path) {
+    trust_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(cert_dir);
+}
+
+fn check_ca_trusted_uncached(cert_dir: &Path) -> bool {
     let leaf = cert_dir.join(LEAF_CERT_FILE);
     let ca = cert_dir.join(CA_CERT_FILE);
     if !leaf.is_file() || !ca.is_file() {
@@ -414,6 +480,50 @@ pub fn is_ca_trusted(cert_dir: &Path) -> bool {
     }
 }
 
+/// 检查本机系统是否已信任该目录下的 `chatgpt.com` 叶子证书（5 秒短时缓存，避免轮询频繁 fork）。
+pub fn is_ca_trusted(cert_dir: &Path) -> bool {
+    if let Some((trusted, exp)) = trust_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cert_dir)
+        .copied()
+        && Instant::now() < exp
+    {
+        return trusted;
+    }
+    let trusted = check_ca_trusted_uncached(cert_dir);
+    trust_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cert_dir.to_path_buf(), (trusted, Instant::now() + TRUST_CACHE_TTL));
+    trusted
+}
+
+#[cfg(target_os = "macos")]
+fn default_user_keychain() -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["default-keychain", "-d", "user"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    crate::user_dirs::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().join("Library/Keychains/login.keychain-db"))
+}
+
+#[cfg(target_os = "macos")]
+fn ca_sha1_hex(ca_path: &Path) -> Option<String> {
+    let pem = fs::read_to_string(ca_path).ok()?;
+    let certs = parse_cert_chain_pem(&pem).ok()?;
+    let digest = sha1::Sha1::digest(certs[0].as_ref());
+    Some(digest.iter().map(|b| format!("{b:02X}")).collect())
+}
+
 /// 将本地 Root CA 加入当前用户的 macOS 登录钥匙串信任列表（无需 sudo，会触发系统原生确认框）。
 pub fn trust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
@@ -424,29 +534,37 @@ pub fn trust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(target_os = "macos")]
     {
         let bundle = ensure_local_certs(cert_dir).map_err(|_| "cert_generate_failed")?;
-        if is_ca_trusted(cert_dir) {
+        invalidate_trust_cache(cert_dir);
+        if check_ca_trusted_uncached(cert_dir) {
             return Ok(());
         }
-        let home = crate::user_dirs::BaseDirs::new()
-            .map(|dirs| dirs.home_dir().to_path_buf())
-            .ok_or("cert_trust_failed")?;
-        let keychain = home.join("Library/Keychains/login.keychain-db");
-        let ok = std::process::Command::new("/usr/bin/security")
+        let keychain = default_user_keychain().ok_or("cert_trust_failed")?;
+        let out = std::process::Command::new("/usr/bin/security")
             .args(["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k"])
             .arg(&keychain)
             .arg(&bundle.ca_cert_path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok || !is_ca_trusted(cert_dir) {
+            .output()
+            .map_err(|_| "cert_trust_failed")?;
+        invalidate_trust_cache(cert_dir);
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("canceled")
+                || stderr.contains("cancelled")
+                || stderr.contains("-128")
+                || stderr.contains("user interaction")
+            {
+                return Err("auth_cancelled");
+            }
+            return Err("cert_trust_failed");
+        }
+        if !check_ca_trusted_uncached(cert_dir) {
             return Err("cert_trust_failed");
         }
         Ok(())
     }
 }
 
-/// 从 macOS 钥匙串撤销本地 Root CA 的信任。
+/// 从 macOS 钥匙串撤销本地 Root CA 信任，并按 SHA-1 指纹清理登录钥匙串中的旧证书实体。
 pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -456,17 +574,27 @@ pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(target_os = "macos")]
     {
         let ca = cert_dir.join(CA_CERT_FILE);
+        invalidate_trust_cache(cert_dir);
         if !ca.is_file() {
             return Ok(());
         }
-        // 先撤用户登录钥匙串，再尝试 -d（管理员设置）以兼容可能存在系统级信任的情况。
         let _ = std::process::Command::new("/usr/bin/security")
             .args(["remove-trusted-cert"])
             .arg(&ca)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        if is_ca_trusted(cert_dir) {
+        if let Some(sha1_hex) = ca_sha1_hex(&ca)
+            && let Some(keychain) = default_user_keychain()
+        {
+            let _ = std::process::Command::new("/usr/bin/security")
+                .args(["delete-certificate", "-Z", &sha1_hex])
+                .arg(&keychain)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        if check_ca_trusted_uncached(cert_dir) {
             let _ = std::process::Command::new("/usr/bin/security")
                 .args(["remove-trusted-cert", "-d"])
                 .arg(&ca)
@@ -474,7 +602,8 @@ pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
-        if is_ca_trusted(cert_dir) {
+        invalidate_trust_cache(cert_dir);
+        if check_ca_trusted_uncached(cert_dir) {
             return Err("cert_untrust_failed");
         }
         Ok(())
@@ -500,18 +629,21 @@ mod tests {
         let days = (na - nb) / 86_400;
         assert!((88..=92).contains(&days), "叶子有效期应约 90 天，实际 {days}");
 
-        // 再次调用复用 CA 与叶子，不重新生成。
         let second = ensure_local_certs(dir.path()).unwrap();
         assert!(!second.newly_generated);
         assert_eq!(second.ca_cert_pem, first.ca_cert_pem);
         assert_eq!(second.leaf_cert_pem, first.leaf_cert_pem);
 
-        // 删除叶子证书后仅重签叶子，CA 保持不变（钥匙串信任不受影响）。
         fs::remove_file(&first.leaf_cert_path).unwrap();
         let reissued = ensure_local_certs(dir.path()).unwrap();
         assert!(!reissued.newly_generated);
         assert_eq!(reissued.ca_cert_pem, first.ca_cert_pem);
         assert_ne!(reissued.leaf_cert_pem, first.leaf_cert_pem);
         assert!(reissued.build_tls_acceptor().is_ok());
+    }
+
+    #[test]
+    fn rejects_non_ascii_asn1_time_without_panicking() {
+        assert!(parse_asn1_time_unix(0x17, "中文时间测试".as_bytes()).is_err());
     }
 }

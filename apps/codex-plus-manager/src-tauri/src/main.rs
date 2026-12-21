@@ -20,6 +20,10 @@ fn main() {
             .and_then(|arg| arg.to_str())
             .and_then(|text| text.parse::<u16>().ok())
             .unwrap_or(codex_plus_core::gateway::skydive::bridge::DEFAULT_SPLIT_PORT);
+        let allowed_uid = args
+            .get(4)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u32>().ok());
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -34,6 +38,7 @@ fn main() {
             codex_plus_core::gateway::skydive::route_watchdog::run_watchdog_daemon(
                 &socket,
                 split_port,
+                allowed_uid,
             ),
         ) {
             eprintln!("Skydive 透明路由守护进程退出：{error:#}");
@@ -103,6 +108,8 @@ fn main() {
     // 卸载器在删除主程序前调用：config.toml 仍指向本机代理时恢复官方配置（issue #406）。
     // 结果只写诊断日志，失败也以 0 退出，不能让卸载器卡住。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-uninstall-cleanup") {
+        // 若此前异常退出遗留了 Skydive Tasks 隔离指向，卸载前恢复为官方目录。
+        codex_plus_core::gateway::skydive::vault::recover_stale_relay_profile();
         // 先把走网关的 Agent（Codex / Claude Code / Grok）恢复成直连：卸载后网关不在了。
         // 失败只记日志，万一 panic 也接住，不影响下面的清理。
         let _ = std::panic::catch_unwind(codex_plus_manager_lib::restore_gateway_for_uninstall);

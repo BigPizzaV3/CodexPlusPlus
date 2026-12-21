@@ -144,7 +144,7 @@ async fn closed_by_default_and_rejects_invalid_offers_before_spending() {
         assert!(!status.contains(hidden));
     }
     assert_eq!(dispatch(Some(&binding), true, "POST", "/v1/skydive", headers, b"").await, Err(DENIED));
-    assert_eq!(Offer::parse(&vec![b' '; protocol::MAX_BODY + 1], Protocol::CliProxyApi).err().unwrap().0, 413);
+    assert_eq!(Offer::parse(&vec![b' '; 10 * protocol::MAX_BODY + 1], Protocol::CliProxyApi).err().unwrap().0, 413);
     for (pointer, wrong) in [("/session/type", json!("other")), ("/transport/type", json!("http")), ("/transport/dcid", json!(1)), ("/transport/sdp", json!("bad"))] {
         let mut invalid = offer();
         *invalid.pointer_mut(pointer).unwrap() = wrong;
@@ -366,7 +366,8 @@ fn skybridge_optional_session_type_and_larger_snapshots_are_opt_in() {
     payload["session"]["state_snapshot"] = json!({"data":"x".repeat(protocol::MAX_BODY)});
     let bytes = payload.to_string();
     assert!(Offer::parse(bytes.as_bytes(), Protocol::SkyBridge).is_ok());
-    assert_eq!(Offer::parse(bytes.as_bytes(), Protocol::RealtimeSd).err().unwrap().0, 413);
+    assert!(Offer::parse(bytes.as_bytes(), Protocol::RealtimeSd).is_ok());
+    assert_eq!(Offer::parse(bytes.as_bytes(), Protocol::RawRoute).err().unwrap().0, 413);
     payload["session"]["state_snapshot"] = json!("x".repeat(8 * protocol::MAX_BODY));
     assert_eq!(Offer::parse(payload.to_string().as_bytes(), Protocol::SkyBridge).err().unwrap().0, 413);
     assert_eq!(Offer::parse(&vec![0; 10 * protocol::MAX_BODY + 1], Protocol::SkyBridge).err().unwrap().0, 413);
@@ -614,6 +615,7 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
         proxy_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         bind_ipv6_loopback: false,
         intercept_processes: Vec::new(),
+        require_official_signature: false,
         intercept_pids: [std::process::id()].into_iter().collect(),
         passthrough_upstream_host: "chatgpt.com".to_string(),
         passthrough_upstream_port: 443,
@@ -642,7 +644,7 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
         }
     });
 
-    // 模拟真实 chatgpt.com：确认 /backend-api/wham/usage 原样转发并保留官方 OAuth 头。
+    // 模拟真实 chatgpt.com：确认 /backend-api/wham/usage 原样转发官方业务头，并完整透传多值 Set-Cookie 等响应头。
     let real_task = tokio::spawn(async move {
         let (mut socket, _) = real_chatgpt_http.accept().await.unwrap();
         let mut reader = BufReader::new(&mut socket);
@@ -651,12 +653,14 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
             assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
         }
         let lower = head.to_ascii_lowercase();
-        assert!(lower.starts_with("get /backend-api/wham/usage http/1.1"));
+        assert!(lower.starts_with("get /backend-api/wham/usage?source=skydive http/1.1"));
         assert!(lower.contains("authorization: bearer official-chatgpt-oauth-secret"));
+        assert!(lower.contains("x-openai-codex-pricing-chooser: 1"));
+        assert!(lower.contains("originator: codex desktop"));
         respond(
             socket,
             "200 OK",
-            "Content-Type: application/json\r\n",
+            "Content-Type: application/json\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nX-Upstream-Trace: ok\r\n",
             r#"{"plan_type":"real_official","rate_limit":{"allowed":true}}"#,
         )
         .await;
@@ -700,14 +704,18 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
         assert_eq!(answer["session"]["id"], "bridged-session-1");
         assert_eq!(answer["transport"]["sdp"], SDP);
 
-        // /backend-api/wham/usage（验证透明转发至真实 chatgpt.com）
+        // /backend-api/wham/usage（验证官方业务请求头与多值 Set-Cookie 响应头完整透传）
         tls.write_all(
-            b"GET /backend-api/wham/usage HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer official-chatgpt-oauth-secret\r\nConnection: close\r\n\r\n",
+            b"GET /backend-api/wham/usage?source=skydive HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer official-chatgpt-oauth-secret\r\nx-openai-codex-pricing-chooser: 1\r\noriginator: Codex Desktop\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
         let (head, body) = read_raw_http_response(&mut tls).await;
         assert!(head.starts_with("HTTP/1.1 200"));
+        let lower_head = head.to_ascii_lowercase();
+        assert!(lower_head.contains("set-cookie: a=1; path=/"));
+        assert!(lower_head.contains("set-cookie: b=2; path=/"));
+        assert!(lower_head.contains("x-upstream-trace: ok"));
         let usage: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(usage["plan_type"], "real_official");
     }
@@ -771,16 +779,37 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
     assert_eq!(snap.intercepted_connections, 3);
     assert_eq!(snap.answered_offers, 3);
     assert_eq!(snap.failed_offers, 0);
+    // 确认桥接请求独立统计，不污染外部客户端 SignalActivity 计数！
+    assert_eq!(binding.snapshot().activity.answered, 0);
 
-    // D. 关闭拦截或非目标进程 -> L4 原始字节直通透传，不触碰 TLS 握手！
-    running.set_intercept_enabled(false);
+    // D. 验证 ab.chatgpt.com（Statsig 准入校验）绝不被拦截，经代理端口直接 L4 透传！
+    assert!(!bridge::is_chatgpt_host("ab.chatgpt.com"));
+    assert!(bridge::is_chatgpt_host("chatgpt.com"));
     let passthrough_task = tokio::spawn(async move {
-        let (mut sock, _) = raw_passthrough.accept().await.unwrap();
-        let mut buf = [0u8; 16];
-        let n = sock.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"RAW-L4-BYTES");
-        sock.write_all(b"RAW-L4-REPLY").await.unwrap();
+        for expected in [b"AB-STATSIG-RAW".as_slice(), b"RAW-L4-BYTES".as_slice()] {
+            let (mut sock, _) = raw_passthrough.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], expected);
+            sock.write_all(b"RAW-L4-REPLY").await.unwrap();
+        }
     });
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(b"CONNECT ab.chatgpt.com:443 HTTP/1.1\r\nHost: ab.chatgpt.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut line = vec![0u8; 64];
+        let n = s.read(&mut line).await.unwrap();
+        assert!(std::str::from_utf8(&line[..n]).unwrap().contains("200 Connection Established"));
+        s.write_all(b"AB-STATSIG-RAW").await.unwrap();
+        let mut reply = [0u8; 16];
+        let n = s.read(&mut reply).await.unwrap();
+        assert_eq!(&reply[..n], b"RAW-L4-REPLY");
+    }
+
+    // E. 关闭拦截后 Split-TLS 也走 L4 原始字节直通透传，不触碰 TLS 握手！
+    running.set_intercept_enabled(false);
     {
         let mut tcp = tokio::net::TcpStream::connect(running.split_addr).await.unwrap();
         tcp.write_all(b"RAW-L4-BYTES").await.unwrap();
@@ -788,9 +817,9 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
         let n = tcp.read(&mut reply).await.unwrap();
         assert_eq!(&reply[..n], b"RAW-L4-REPLY");
     }
-    assert_eq!(running.stats.snapshot().passthrough_connections, 1);
+    assert_eq!(running.stats.snapshot().passthrough_connections, 2);
 
-    // 验证配置不包含当前 PID 时也不会拦截
+    // 验证配置不包含当前 PID 时也不会拦截，且开启签名要求时伪造路径被拒
     cfg.intercept_pids.clear();
     assert!(!cfg.should_intercept(Some(&bridge::ProcessIdentity {
         pid: std::process::id(),
@@ -803,10 +832,34 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
         exe_path: "/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive".to_string(),
         process_name: "Skydive".to_string(),
     })));
+    cfg.require_official_signature = true;
+    assert!(!cfg.should_intercept(Some(&bridge::ProcessIdentity {
+        pid: 99998,
+        exe_path: "/tmp/Skydive".to_string(),
+        process_name: "Skydive".to_string(),
+    })));
 
     timeout(Duration::from_secs(5), relay_task).await.unwrap().unwrap();
     timeout(Duration::from_secs(5), real_task).await.unwrap().unwrap();
     timeout(Duration::from_secs(5), passthrough_task).await.unwrap().unwrap();
     running.abort();
+}
+
+#[test]
+fn non_skybridge_json_protocols_accept_large_official_state_snapshot() {
+    let mut big = offer();
+    big["session"]["state_snapshot"] = json!({"blob": "a".repeat(2 * 1024 * 1024)});
+    big["session"]["context"] = Value::Null;
+    let bytes = big.to_string().into_bytes();
+    assert!(bytes.len() > 2 * 1024 * 1024);
+    for proto in [
+        Protocol::CliProxyApi,
+        Protocol::CodexPool,
+        Protocol::RealtimeSd,
+        Protocol::SkyBridge,
+    ] {
+        assert!(Offer::parse(&bytes, proto).is_ok(), "protocol {proto:?} should accept >1 MiB official snapshot");
+    }
+    assert_eq!(Offer::parse(&bytes, Protocol::RawRoute).err().map(|e| e.0), Some(413));
 }
 

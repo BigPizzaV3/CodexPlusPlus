@@ -25,6 +25,10 @@ pub async fn skydive_official_open(
     generation: Option<String>,
 ) -> Result<official::Status, &'static str> {
     main_window(&window)?;
+    if let (official::Target::Launch, Some(id)) = (target, generation.as_deref()) {
+        // 先优雅释放透明路由租约并等待 Watchdog 确认清理完毕，避免新拉起的官方应用撞上残余路由。
+        skydive::bridge_disable_if_generation(id).await;
+    }
     tauri::async_runtime::spawn_blocking(move || match (target, generation) {
         (official::Target::Launch, Some(id)) => skydive::switch_to_official(&id),
         (official::Target::Settings, Some(_)) => Err("official_open_failed"),
@@ -133,5 +137,7 @@ pub async fn skydive_bridge_enable(
 pub async fn skydive_bridge_disable(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
     main_window(&window)?;
     skydive::bridge_disable().await;
-    Ok(skydive::bridge_status())
+    tauri::async_runtime::spawn_blocking(skydive::bridge_status)
+        .await
+        .map_err(|_| "bridge_status_failed")
 }

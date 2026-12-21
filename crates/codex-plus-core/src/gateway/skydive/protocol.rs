@@ -103,7 +103,9 @@ pub(super) struct Offer(Value);
 impl Offer {
     pub(super) fn parse(body: &[u8], protocol: Protocol) -> Result<Self> {
         let bridge = protocol == Protocol::SkyBridge;
-        let limit = if bridge { BRIDGE_MAX_OFFER } else { MAX_BODY };
+        // 官方 Skydive.app 的 state_snapshot 最大 7 MiB、session 最大 8 MiB、总 offer 最大 10 MiB。
+        // 所有 JSON 透传协议均放宽至 10 MiB，避免官方应用恢复任务时被 413 误杀；RawRoute 仍保持 1 MiB。
+        let limit = if protocol == Protocol::RawRoute { MAX_BODY } else { BRIDGE_MAX_OFFER };
         if body.len() > limit {
             return Err(Error(413, "offer_too_large"));
         }
@@ -114,13 +116,16 @@ impl Offer {
         if !session.is_object()
             || !(session["type"] == "skydive" || (bridge && session.get("type").is_none()))
             || transport["type"] != "webrtc"
-            || transport.get("dcid").is_some_and(|v| v != 0)
+            || transport.get("dcid").is_some_and(|v| !v.is_null() && v != 0)
             || !transport["sdp"].as_str().is_some_and(is_sdp)
-            || session.get("context").is_some_and(|v| !v.is_string())
+            || session.get("context").is_some_and(|v| !v.is_null() && !v.is_string())
         {
             return Err(INVALID);
         }
-        if bridge && body.len() > 8 * MAX_BODY && session.to_string().len() > 8 * MAX_BODY {
+        if protocol != Protocol::RawRoute
+            && body.len() > 8 * MAX_BODY
+            && session.to_string().len() > 8 * MAX_BODY
+        {
             return Err(Error(413, "offer_too_large"));
         }
         Ok(Self(value))
@@ -175,7 +180,7 @@ impl Offer {
 fn raw_session(session: &Value) -> Result<Value> {
     let computer = &session["computer"];
     if session.as_object().is_none_or(|obj| obj.keys().any(|key|
-        !matches!(key.as_str(), "type" | "computer" | "context" | "input")))
+        !matches!(key.as_str(), "type" | "computer" | "context" | "input" | "model" | "dot_id" | "frame_telemetry")))
         || session.get("computer").is_some_and(|v| !v.is_object())
         || computer.get("platform").is_some_and(|v| v != "macos")
     {
@@ -188,10 +193,12 @@ fn raw_session(session: &Value) -> Result<Value> {
         "instructions": session["context"].as_str().unwrap_or_default()
     });
     if let Some(effort) = computer.get("reasoning_effort") {
-        if !matches!(effort.as_str(), Some("none" | "xlow" | "low" | "medium" | "high")) {
-            return Err(UNSUPPORTED);
-        }
-        out["reasoning_effort"] = effort.clone();
+        let normalized = match effort.as_str() {
+            Some("none" | "xlow" | "low" | "medium" | "high") => effort.as_str().unwrap(),
+            Some("xhigh" | "2xhigh" | "3xhigh" | "max") => "high",
+            _ => return Err(UNSUPPORTED),
+        };
+        out["reasoning_effort"] = json!(normalized);
     }
     if let Some(drawing) = computer.get("drawing") {
         out["drawing"] = json!(match drawing {

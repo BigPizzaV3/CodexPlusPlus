@@ -3,6 +3,9 @@
 //! 官方 Skydive.app 在连接时上传 `~/Library/Application Support/com.openai.sky.dive/Tasks`
 //! 里的状态快照与 revision。切换至第三方中转和切回官方 OpenAI 时分别指向独立目录，
 //! 避免本地状态 revision 漂移导致官方会话被拒；不触碰 Keychain 登录态。
+//! - 严格禁止在 `Skydive.app` 运行时热切 `Tasks` 符号链接，避免损坏正在打开的 SQLite WAL/SHM；
+//! - 迁移失败时自动回滚原 `Tasks` 目录；
+//! - 应用启动与卸载清理时若检测到残留的 `relay_*` 指向且 `Skydive.app` 未运行，自动恢复 `official`。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,10 @@ pub fn profile_key(official: bool, provider_id: &str) -> String {
         return "official".to_string();
     }
     let digest = Sha256::digest(provider_id.as_bytes());
-    format!("relay_{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3])
+    format!(
+        "relay_{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 pub fn current_profile(support_dir: &Path) -> String {
@@ -35,7 +41,36 @@ pub fn current_profile(support_dir: &Path) -> String {
     "default".to_string()
 }
 
-/// 将 `Tasks` 原子切换到 `Tasks.vault/<key>`（首次迁移时保留原有 `Tasks` 到 `official`）。
+/// 仅当 `Skydive.app` 未运行时安全切换 `Tasks` 隔离目录；若应用正在运行返回 `Ok(false)` 避免损坏 SQLite。
+pub fn switch_profile_safe(official: bool, provider_id: &str) -> Result<bool> {
+    if super::official::is_running() {
+        return Ok(false);
+    }
+    let Some(dir) = default_skydive_support_dir() else {
+        return Ok(false);
+    };
+    if official && !dir.join(VAULT_DIR).is_dir() {
+        return Ok(true);
+    }
+    let key = profile_key(official, provider_id);
+    switch_profile_in_dir(&dir, &key)?;
+    Ok(true)
+}
+
+/// 启动与卸载自愈：若上次异常退出导致 `Tasks` 滞留在 `relay_*` 且 `Skydive.app` 未运行，自动切回 `official`。
+pub fn recover_stale_relay_profile() {
+    if super::official::is_running() {
+        return;
+    }
+    let Some(dir) = default_skydive_support_dir() else {
+        return;
+    };
+    if current_profile(&dir).starts_with("relay_") {
+        let _ = switch_profile_in_dir(&dir, "official");
+    }
+}
+
+/// 将 `Tasks` 原子切换到 `Tasks.vault/<key>`（首次迁移保留原有 `Tasks` 到 `official`，失败时回滚）。
 #[cfg(unix)]
 pub fn switch_profile_in_dir(support_dir: &Path, key: &str) -> Result<PathBuf> {
     use std::os::unix::fs::symlink;
@@ -47,12 +82,14 @@ pub fn switch_profile_in_dir(support_dir: &Path, key: &str) -> Result<PathBuf> {
     let official_dir = vault_root.join("official");
     let tasks_path = support_dir.join("Tasks");
 
+    let mut migrated_real_tasks = false;
     if let Ok(meta) = fs::symlink_metadata(&tasks_path)
         && !meta.file_type().is_symlink()
         && meta.is_dir()
     {
         if !official_dir.exists() {
             fs::rename(&tasks_path, &official_dir)?;
+            migrated_real_tasks = true;
         } else {
             let backup = vault_root.join(format!("backup_{}", std::process::id()));
             fs::rename(&tasks_path, &backup)?;
@@ -66,8 +103,13 @@ pub fn switch_profile_in_dir(support_dir: &Path, key: &str) -> Result<PathBuf> {
     let tmp_link = support_dir.join(format!(".Tasks.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_link);
     let rel = Path::new(VAULT_DIR).join(key);
-    symlink(&rel, &tmp_link)?;
-    fs::rename(&tmp_link, &tasks_path)?;
+    if let Err(err) = symlink(&rel, &tmp_link).and_then(|()| fs::rename(&tmp_link, &tasks_path)) {
+        let _ = fs::remove_file(&tmp_link);
+        if migrated_real_tasks && !tasks_path.exists() && official_dir.exists() {
+            let _ = fs::rename(&official_dir, &tasks_path);
+        }
+        return Err(err.into());
+    }
     Ok(target_dir)
 }
 
@@ -98,7 +140,6 @@ mod tests {
                 .is_file()
         );
 
-        // 切回 official 时原有状态完整存在。
         switch_profile_in_dir(dir.path(), "official").unwrap();
         assert_eq!(current_profile(dir.path()), "official");
         assert_eq!(

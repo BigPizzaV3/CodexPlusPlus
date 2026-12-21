@@ -1,11 +1,13 @@
 //! 按需租约式 macOS 透明路由守护进程（`/etc/hosts` + `pf` 锚点）。
 //!
-//! 核心不变式（参考 SkyBridge Route Watchdog）：
+//! 核心不变式（参考 SkyBridge Route Watchdog，并强化权限与容错）：
 //! - `/etc/hosts`（`chatgpt.com -> 127.0.0.1 / ::1`）与 `pf` 锚点（`lo0 :443 -> :<split_port>`）
 //!   **仅在** Codex++ 持有活跃 Unix Domain Socket 租约期间生效；
-//! - 关闭桥接、切回官方应用、退出 Codex++，或进程崩溃 / `kill -9`（内核立即关闭 socket 触发 EOF）
-//!   均会在毫秒内自动删除 `/etc/hosts` 标记行、刷新 DNS 缓存、清空独立 `pf` 锚点并归还 `-E` 引用；
-//! - LaunchDaemon 开机自启时先清理历史残留，再进入待机监听，确保绝不留下脏路由。
+//! - `pfctl -E` 从 `stderr` 与 `stdout` 联合解析引用 `Token` 并原子持久化到
+//!   `/var/run/codex-plus-skydive-pf.token`（`0600`），崩溃或卸载时必定 `-X` 归还引用，绝不泄漏；
+//! - 控制 Socket 绑定到安装用户（`0600` + `chown`），每次连接通过内核 `LOCAL_PEERPID` /
+//!   `LOCAL_PEERCRED` 校验真实对端 UID 与 PID，拒绝非授权本机进程与伪造 PID；
+//! - 关闭桥接、切回官方应用、退出 Codex++ 或进程崩溃（EOF + 1 秒 PID 存活巡检）均自动清理。
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,7 +23,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
 pub const WATCHDOG_FLAG: &str = "--codex-plus-skydive-route-watchdog";
+pub const WATCHDOG_PROTO_VERSION: u32 = 2;
+pub const WATCHDOG_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/codex-plus-skydive-route.sock";
+pub const PF_TOKEN_FILE: &str = "/var/run/codex-plus-skydive-pf.token";
 pub const HOSTS_FILE_PATH: &str = "/etc/hosts";
 pub const HOSTS_TAG: &str = "# codex-plus-skydive-route";
 pub const PF_ANCHOR: &str = "com.codexplusplus.skydive";
@@ -53,6 +58,62 @@ fn is_pid_alive(pid: i32) -> bool {
 #[cfg(not(unix))]
 fn is_pid_alive(_pid: i32) -> bool {
     true
+}
+
+/// 通过 macOS 内核 `LOCAL_PEERPID` / `LOCAL_PEERCRED` 获取 Unix Socket 真实对端 `(pid, uid)`。
+#[cfg(target_os = "macos")]
+fn peer_credentials(stream: &tokio::net::UnixStream) -> Option<(i32, u32)> {
+    use std::os::fd::AsRawFd;
+    const SOL_LOCAL: libc::c_int = 0;
+    const LOCAL_PEERCRED: libc::c_int = 1;
+    const LOCAL_PEERPID: libc::c_int = 2;
+    const XUCRED_SIZE: usize = 76;
+    const CR_UID_OFFSET: usize = 4;
+
+    let fd = stream.as_raw_fd();
+    let mut pid: libc::pid_t = 0;
+    let mut pid_len: libc::socklen_t = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r_pid = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
+            &mut pid_len,
+        )
+    };
+    if r_pid != 0 || pid <= 0 {
+        return None;
+    }
+
+    let mut cred = [0u8; XUCRED_SIZE];
+    let mut cred_len: libc::socklen_t = XUCRED_SIZE as libc::socklen_t;
+    let r_cred = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERCRED,
+            cred.as_mut_ptr().cast::<libc::c_void>(),
+            &mut cred_len,
+        )
+    };
+    if r_cred != 0 || (cred_len as usize) < CR_UID_OFFSET + 4 {
+        return None;
+    }
+    let uid = u32::from_ne_bytes(
+        cred[CR_UID_OFFSET..CR_UID_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
+    Some((pid as i32, uid))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn peer_credentials(stream: &tokio::net::UnixStream) -> Option<(i32, u32)> {
+    stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid().map(|p| (p, c.uid())))
 }
 
 // ---------------------------------------------------------------------------
@@ -94,13 +155,19 @@ pub fn hosts_has_route_entry(content: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 pub(crate) trait Pf: Send + Sync {
-    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String>;
+    /// 返回 `(stdout, stderr)`，确保 `pfctl -E` 输出在 `stderr` 的 `Token` 也能被准确解析。
+    fn run_output(&self, args: &[&str], stdin: Option<&str>) -> Result<(String, String)>;
+
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        let (stdout, _stderr) = self.run_output(args, stdin)?;
+        Ok(stdout)
+    }
 }
 
 struct Pfctl;
 
 impl Pf for Pfctl {
-    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+    fn run_output(&self, args: &[&str], stdin: Option<&str>) -> Result<(String, String)> {
         let mut cmd = Command::new("/sbin/pfctl");
         cmd.args(args)
             .stdout(Stdio::piped())
@@ -117,12 +184,24 @@ impl Pf for Pfctl {
             handle.write_all(input.as_bytes())?;
         }
         let out = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("pfctl {:?} 失败：{}", args, stderr.trim());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok((stdout, stderr))
     }
+}
+
+pub(crate) fn parse_pf_enable_token(stdout: &str, stderr: &str) -> Option<u64> {
+    // 实机反汇编 `/sbin/pfctl` 证实 `pfctl -E` 将 `Token : <u64>` 写入 stderr，同时兼容 stdout。
+    stderr.lines().chain(stdout.lines()).find_map(|line| {
+        let (label, value) = line.split_once(':')?;
+        if label.trim() != "Token" {
+            return None;
+        }
+        value.trim().parse::<u64>().ok()
+    })
 }
 
 fn pf_hook(nat_table: &str) -> Result<&'static str> {
@@ -191,35 +270,72 @@ pub(crate) fn verify_pf_rules(table: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+fn persist_pf_token(token_path: &Path, token: u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(token_path)
+        {
+            let _ = write!(f, "{token}\n");
+            let _ = f.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (token_path, token);
+    }
+}
+
+fn clear_persisted_pf_token(token_path: &Path, pf: &impl Pf) {
+    if let Ok(text) = fs::read_to_string(token_path)
+        && let Ok(token) = text.trim().parse::<u64>()
+    {
+        let _ = pf.run_output(&["-X", &token.to_string()], None);
+    }
+    let _ = fs::remove_file(token_path);
+}
+
 #[derive(Debug)]
 struct PfLease {
     anchor: &'static str,
     reference: u64,
+    token_path: PathBuf,
 }
 
 impl PfLease {
-    fn acquire(pf: &impl Pf, port: u16) -> Result<Self> {
+    fn acquire(pf: &impl Pf, port: u16, token_path: PathBuf) -> Result<Self> {
         ensure!(port != 0 && port != 443, "无效本地分流端口");
+        // 若存在上次异常崩溃遗留的 token，先归还再申请。
+        clear_persisted_pf_token(&token_path, pf);
         let anchor = ensure_pf_hook(pf)?;
         let text = pf_rules(port);
         pf.run(&["-a", anchor, "-nf", "-"], Some(&text))?;
-        let response = pf.run(&["-E"], None)?;
-        let reference = response
-            .lines()
-            .find_map(|line| {
-                let (label, value) = line.split_once(':')?;
-                if label.trim() != "Token" {
-                    return None;
-                }
-                value.trim().parse::<u64>().ok()
-            })
+        let (stdout, stderr) = pf.run_output(&["-E"], None)?;
+        let reference = parse_pf_enable_token(&stdout, &stderr)
             .context("pfctl -E 未返回引用 Token")?;
-        let lease = Self { anchor, reference };
+        persist_pf_token(&token_path, reference);
+        let lease = Self {
+            anchor,
+            reference,
+            token_path,
+        };
         if let Err(err) = lease.load(pf, port, &text) {
             let _ = lease.release(pf);
             return Err(err);
         }
         Ok(lease)
+    }
+
+    fn reload(&self, pf: &impl Pf, port: u16) -> Result<()> {
+        ensure!(port != 0 && port != 443, "无效本地分流端口");
+        let text = pf_rules(port);
+        pf.run(&["-a", self.anchor, "-nf", "-"], Some(&text))?;
+        self.load(pf, port, &text)
     }
 
     fn load(&self, pf: &impl Pf, port: u16, text: &str) -> Result<()> {
@@ -235,12 +351,14 @@ impl PfLease {
 
     fn release(self, pf: &impl Pf) -> Result<()> {
         let flush = pf.run(&["-a", self.anchor, "-F", "nat"], None);
-        pf.run(&["-X", &self.reference.to_string()], None)?;
+        let release = pf.run_output(&["-X", &self.reference.to_string()], None);
+        let _ = fs::remove_file(&self.token_path);
+        release?;
         flush.map(|_| ())
     }
 }
 
-fn clean_stale_pf(pf: &impl Pf) -> Result<()> {
+fn clean_stale_pf(pf: &impl Pf, token_path: &Path) -> Result<()> {
     for anchor in [PF_ANCHOR, PF_CHILD_ANCHOR] {
         if let Ok(nat) = pf.run(&["-a", anchor, "-s", "nat"], None)
             && !nat.trim().is_empty()
@@ -248,6 +366,7 @@ fn clean_stale_pf(pf: &impl Pf) -> Result<()> {
             let _ = pf.run(&["-a", anchor, "-F", "nat"], None);
         }
     }
+    clear_persisted_pf_token(token_path, pf);
     Ok(())
 }
 
@@ -263,6 +382,7 @@ pub trait RouteApplier: Send + Sync {
 
 pub struct MacOsRouteApplier {
     hosts_path: PathBuf,
+    token_path: PathBuf,
     pf_lease: Arc<std::sync::Mutex<Option<PfLease>>>,
 }
 
@@ -270,14 +390,17 @@ impl Default for MacOsRouteApplier {
     fn default() -> Self {
         Self {
             hosts_path: PathBuf::from(HOSTS_FILE_PATH),
+            token_path: PathBuf::from(PF_TOKEN_FILE),
             pf_lease: Arc::default(),
         }
     }
 }
 
 impl MacOsRouteApplier {
+    /// 解析 symlink 目标路径（兼容 SwitchHosts 等工具在 `/etc/hosts` 建的软链）后原子替换。
     fn write_hosts_atomic(&self, content: &str) -> Result<()> {
-        let parent = self.hosts_path.parent().unwrap_or_else(|| Path::new("/etc"));
+        let target = fs::canonicalize(&self.hosts_path).unwrap_or_else(|_| self.hosts_path.clone());
+        let parent = target.parent().unwrap_or_else(|| Path::new("/etc"));
         let tmp = parent.join(format!(".hosts.codexplus.tmp.{}", std::process::id()));
         {
             let mut file = fs::File::create(&tmp)?;
@@ -289,9 +412,9 @@ impl MacOsRouteApplier {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
         }
-        fs::rename(&tmp, &self.hosts_path).map_err(|err| {
+        fs::rename(&tmp, &target).map_err(|err| {
             let _ = fs::remove_file(&tmp);
-            anyhow!("替换 {} 失败：{err}", self.hosts_path.display())
+            anyhow!("替换 {} 失败：{err}", target.display())
         })
     }
 
@@ -312,23 +435,25 @@ impl MacOsRouteApplier {
 impl RouteApplier for MacOsRouteApplier {
     fn activate(&self, split_port: u16) -> Result<()> {
         let mut active = self.pf_lease.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = active.take() {
-            let _ = old.release(&Pfctl);
-        }
-        let lease = PfLease::acquire(&Pfctl, split_port)?;
-        let update = || -> Result<()> {
-            let current = fs::read_to_string(&self.hosts_path)?;
-            let updated = hosts_with_route_enabled(&current);
-            if updated != current {
-                self.write_hosts_atomic(&updated)?;
+        if let Some(existing) = active.as_ref() {
+            // 原地重载端口规则，避免先 release 再 acquire 造成 PF 抖动。
+            existing.reload(&Pfctl, split_port)?;
+        } else {
+            let lease = PfLease::acquire(&Pfctl, split_port, self.token_path.clone())?;
+            let update = || -> Result<()> {
+                let current = fs::read_to_string(&self.hosts_path)?;
+                let updated = hosts_with_route_enabled(&current);
+                if updated != current {
+                    self.write_hosts_atomic(&updated)?;
+                }
+                Ok(())
+            };
+            if let Err(err) = update() {
+                let _ = lease.release(&Pfctl);
+                return Err(err);
             }
-            Ok(())
-        };
-        if let Err(err) = update() {
-            let _ = lease.release(&Pfctl);
-            return Err(err);
+            *active = Some(lease);
         }
-        *active = Some(lease);
         Self::flush_dns_cache();
         Ok(())
     }
@@ -345,7 +470,7 @@ impl RouteApplier for MacOsRouteApplier {
         if let Some(lease) = active.take() {
             lease.release(&Pfctl)?;
         } else {
-            let _ = clean_stale_pf(&Pfctl);
+            let _ = clean_stale_pf(&Pfctl, &self.token_path);
         }
         Ok(())
     }
@@ -367,7 +492,7 @@ impl RouteApplier for MacOsRouteApplier {
 
 #[cfg(unix)]
 struct WatchdogState {
-    leases: HashMap<u64, (Option<i32>, u16)>,
+    leases: HashMap<u64, (i32, u16)>,
     active_port: Option<u16>,
 }
 
@@ -395,16 +520,55 @@ fn install_termination_handlers() {
 }
 
 #[cfg(unix)]
-pub async fn run_watchdog_daemon(socket_path: &Path, default_split_port: u16) -> Result<()> {
+pub async fn run_watchdog_daemon(
+    socket_path: &Path,
+    default_split_port: u16,
+    allowed_uid: Option<u32>,
+) -> Result<()> {
     install_termination_handlers();
     let applier = Arc::new(MacOsRouteApplier::default());
-    serve_watchdog_with_applier(socket_path, default_split_port, applier, None).await
+    serve_watchdog_with_applier(socket_path, default_split_port, allowed_uid, applier, None).await
+}
+
+#[cfg(unix)]
+async fn reconcile_leases(
+    state: &Arc<Mutex<WatchdogState>>,
+    applier: &Arc<dyn RouteApplier>,
+) {
+    let action = {
+        let mut g = state.lock().await;
+        if g.leases.is_empty() {
+            if g.active_port.is_some() {
+                g.active_port = None;
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            let next_port = g.leases.values().next().map(|(_, p)| *p);
+            if next_port != g.active_port {
+                g.active_port = next_port;
+                Some(next_port)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(target_port) = action {
+        let ap = Arc::clone(applier);
+        let _ = tokio::task::spawn_blocking(move || match target_port {
+            Some(port) => ap.activate(port),
+            None => ap.deactivate(),
+        })
+        .await;
+    }
 }
 
 #[cfg(unix)]
 pub async fn serve_watchdog_with_applier(
     socket_path: &Path,
     default_split_port: u16,
+    allowed_uid: Option<u32>,
     applier: Arc<dyn RouteApplier>,
     external_shutdown: Option<Arc<Notify>>,
 ) -> Result<()> {
@@ -412,7 +576,10 @@ pub async fn serve_watchdog_with_applier(
     use tokio::net::UnixListener;
 
     // 启动不变式：先清空任何历史残留，确保默认系统网络干净。
-    let _ = applier.deactivate();
+    {
+        let ap = Arc::clone(&applier);
+        let _ = tokio::task::spawn_blocking(move || ap.deactivate()).await;
+    }
 
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
@@ -422,7 +589,18 @@ pub async fn serve_watchdog_with_applier(
     }
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("监听 Watchdog socket 失败：{}", socket_path.display()))?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o666))?;
+
+    // 权限加固：若指定了安装用户 UID，则将 socket 属主设给该用户并限制为 `0600`（不再全局 `0666`）。
+    if let Some(uid) = allowed_uid {
+        let c_path = std::ffi::CString::new(socket_path.to_string_lossy().as_bytes())
+            .context("socket 路径包含 NUL")?;
+        unsafe {
+            libc::chown(c_path.as_ptr(), uid, u32::MAX);
+        }
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+    } else {
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+    }
 
     let state = Arc::new(Mutex::new(WatchdogState {
         leases: HashMap::new(),
@@ -430,7 +608,7 @@ pub async fn serve_watchdog_with_applier(
     }));
     let next_id = Arc::new(AtomicU64::new(1));
 
-    // 二次保险：1 秒巡检持有租约的客户端 PID 是否存活。
+    // 二次保险：1 秒巡检持有租约的内核真实客户端 PID 是否存活。
     let guard_state = Arc::clone(&state);
     let guard_applier = Arc::clone(&applier);
     let guard_task = tokio::spawn(async move {
@@ -438,20 +616,14 @@ pub async fn serve_watchdog_with_applier(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let mut g = guard_state.lock().await;
-            if g.leases.is_empty() {
-                if g.active_port.is_some() {
-                    let _ = guard_applier.deactivate();
-                    g.active_port = None;
-                }
-                continue;
-            }
-            let before = g.leases.len();
-            g.leases
-                .retain(|_, (pid_opt, _)| pid_opt.is_none_or(is_pid_alive));
-            if g.leases.len() < before && g.leases.is_empty() && g.active_port.is_some() {
-                let _ = guard_applier.deactivate();
-                g.active_port = None;
+            let changed = {
+                let mut g = guard_state.lock().await;
+                let before = g.leases.len();
+                g.leases.retain(|_, (pid, _)| is_pid_alive(*pid));
+                g.leases.len() < before
+            };
+            if changed {
+                reconcile_leases(&guard_state, &guard_applier).await;
             }
         }
     });
@@ -478,11 +650,20 @@ pub async fn serve_watchdog_with_applier(
             _ = shutdown.notified() => break,
             accept = listener.accept() => {
                 let Ok((stream, _)) = accept else { break };
+                let Some((peer_pid, peer_uid)) = peer_credentials(&stream) else {
+                    continue;
+                };
+                if let Some(expected_uid) = allowed_uid
+                    && peer_uid != expected_uid
+                    && peer_uid != 0
+                {
+                    continue;
+                }
                 let st = Arc::clone(&state);
                 let ap = Arc::clone(&applier);
                 let id = next_id.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
-                    handle_watchdog_conn(stream, id, default_split_port, st, ap).await;
+                    handle_watchdog_conn(stream, id, peer_pid, default_split_port, st, ap).await;
                 });
             }
         }
@@ -490,7 +671,10 @@ pub async fn serve_watchdog_with_applier(
 
     guard_task.abort();
     signal_task.abort();
-    let _ = applier.deactivate();
+    {
+        let ap = Arc::clone(&applier);
+        let _ = tokio::task::spawn_blocking(move || ap.deactivate()).await;
+    }
     let _ = fs::remove_file(socket_path);
     Ok(())
 }
@@ -499,6 +683,7 @@ pub async fn serve_watchdog_with_applier(
 async fn handle_watchdog_conn(
     stream: tokio::net::UnixStream,
     lease_id: u64,
+    kernel_peer_pid: i32,
     default_split_port: u16,
     state: Arc<Mutex<WatchdogState>>,
     applier: Arc<dyn RouteApplier>,
@@ -521,22 +706,29 @@ async fn handle_watchdog_conn(
         let cmd = parts.first().copied().unwrap_or("");
         let reply = match cmd {
             "ENABLE" => {
-                let pid = parts.get(1).and_then(|s| s.parse::<i32>().ok());
+                // 强制使用内核 LOCAL_PEERPID，绝不信任客户端文本协议自报的 PID。
                 let port = parts
                     .get(2)
+                    .or_else(|| parts.get(1))
                     .and_then(|s| s.parse::<u16>().ok())
-                    .filter(|&p| p != 0 && p != 443)
+                    .filter(|&p| p >= 1024)
                     .unwrap_or(default_split_port);
-                let mut g = state.lock().await;
-                let need_apply = g.active_port != Some(port);
+                let need_apply = {
+                    let g = state.lock().await;
+                    g.active_port != Some(port)
+                };
                 let res = if need_apply {
-                    applier.activate(port)
+                    let ap = Arc::clone(&applier);
+                    tokio::task::spawn_blocking(move || ap.activate(port))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow!("watchdog 任务异常：{e}")))
                 } else {
                     Ok(())
                 };
                 match res {
                     Ok(()) => {
-                        g.leases.insert(lease_id, (pid, port));
+                        let mut g = state.lock().await;
+                        g.leases.insert(lease_id, (kernel_peer_pid, port));
                         g.active_port = Some(port);
                         holding = true;
                         format!("OK ACTIVE {port}\n")
@@ -545,20 +737,22 @@ async fn handle_watchdog_conn(
                 }
             }
             "DISABLE" => {
-                let mut g = state.lock().await;
-                g.leases.remove(&lease_id);
-                holding = false;
-                if g.leases.is_empty() && g.active_port.is_some() {
-                    let _ = applier.deactivate();
-                    g.active_port = None;
+                {
+                    let mut g = state.lock().await;
+                    g.leases.remove(&lease_id);
+                    holding = false;
                 }
+                reconcile_leases(&state, &applier).await;
                 "OK CLEAN\n".to_string()
             }
             "STATUS" => {
                 let g = state.lock().await;
                 let active = usize::from(g.active_port.is_some());
                 let port = g.active_port.unwrap_or(0);
-                format!("OK ACTIVE={active} LEASES={} PORT={port}\n", g.leases.len())
+                format!(
+                    "OK ACTIVE={active} LEASES={} PORT={port} VER={WATCHDOG_VERSION} PROTO={WATCHDOG_PROTO_VERSION}\n",
+                    g.leases.len()
+                )
             }
             _ => "ERR unknown_command\n".to_string(),
         };
@@ -567,20 +761,25 @@ async fn handle_watchdog_conn(
         }
     }
 
-    // 关键不变式：连接断开（正常关闭、崩溃、kill -9）立即回收该租约。
+    // 关键不变式：连接断开（正常关闭、崩溃、kill -9）立即回收该租约并重新对账剩余租约。
     if holding {
-        let mut g = state.lock().await;
-        g.leases.remove(&lease_id);
-        if g.leases.is_empty() && g.active_port.is_some() {
-            let _ = applier.deactivate();
-            g.active_port = None;
+        {
+            let mut g = state.lock().await;
+            g.leases.remove(&lease_id);
         }
+        reconcile_leases(&state, &applier).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 客户端租约句柄（由 Codex++ 管理器持有）
+// 客户端租约句柄与版本探针（由 Codex++ 管理器持有）
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchdogProbe {
+    pub ready: bool,
+    pub outdated: bool,
+}
 
 #[cfg(unix)]
 pub struct RouteLeaseGuard {
@@ -601,7 +800,7 @@ impl RouteLeaseGuard {
         stream.write_all(cmd.as_bytes()).await?;
         let mut reader = BufReader::new(&mut stream);
         let mut reply = String::new();
-        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut reply))
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut reply))
             .await
             .map_err(|_| anyhow!("等待透明路由激活响应超时"))??;
         if !reply.starts_with("OK ") {
@@ -619,7 +818,7 @@ impl RouteLeaseGuard {
             let _ = stream.write_all(b"DISABLE\n").await;
             let mut reader = BufReader::new(&mut stream);
             let mut reply = String::new();
-            let _ = tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut reply)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut reply)).await;
         }
     }
 
@@ -629,25 +828,38 @@ impl RouteLeaseGuard {
 }
 
 #[cfg(unix)]
-pub fn watchdog_ready(socket_path: &Path) -> bool {
+pub fn probe_watchdog(socket_path: &Path) -> WatchdogProbe {
     use std::io::{BufRead, BufReader as StdBufReader};
     use std::os::unix::net::UnixStream;
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
+        return WatchdogProbe::default();
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     if stream.write_all(b"STATUS\n").is_err() {
-        return false;
+        return WatchdogProbe::default();
     }
     let mut line = String::new();
     let mut reader = StdBufReader::new(stream);
-    reader.read_line(&mut line).is_ok() && line.starts_with("OK ")
+    if reader.read_line(&mut line).is_err() || !line.starts_with("OK ") {
+        return WatchdogProbe::default();
+    }
+    let expected_ver = format!("VER={WATCHDOG_VERSION}");
+    let expected_proto = format!("PROTO={WATCHDOG_PROTO_VERSION}");
+    let outdated = !line.contains(&expected_ver) || !line.contains(&expected_proto);
+    WatchdogProbe {
+        ready: true,
+        outdated,
+    }
 }
 
 #[cfg(not(unix))]
-pub fn watchdog_ready(_socket_path: &Path) -> bool {
-    false
+pub fn probe_watchdog(_socket_path: &Path) -> WatchdogProbe {
+    WatchdogProbe::default()
+}
+
+pub fn watchdog_ready(socket_path: &Path) -> bool {
+    probe_watchdog(socket_path).ready
 }
 
 pub fn watchdog_installed() -> bool {
@@ -661,10 +873,10 @@ pub fn watchdog_installed() -> bool {
     }
 }
 
-/// 通过 macOS 原生管理员认证弹窗安装按需透明路由 LaunchDaemon。
+/// 通过 macOS 原生管理员认证弹窗安装/升级按需透明路由 LaunchDaemon。
 ///
-/// 守护进程复用当前已签名的 Codex++ 主二进制（`--codex-plus-skydive-route-watchdog`），
-/// 开机及空闲时自动保持 `/etc/hosts` 和 `pf` 干净，仅在桥接开启并持有租约时生效。
+/// 全程在 root shell 内联生成 plist（消除用户目录临时文件 TOCTOU 风险），
+/// 并将当前桌面用户的 UID 写入 LaunchDaemon 参数以将控制 Socket 权限收窄为 `0600`。
 pub fn install_watchdog_interactive() -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -674,14 +886,8 @@ pub fn install_watchdog_interactive() -> std::result::Result<(), &'static str> {
     {
         let exe = std::env::current_exe().map_err(|_| "route_install_failed")?;
         let exe_str = exe.to_str().ok_or("route_install_failed")?;
-        let plist = render_launch_daemon_plist(super::bridge::DEFAULT_SPLIT_PORT);
-        let tmp_plist = crate::paths::default_app_state_dir()
-            .join(format!("skydive-route-{}.plist", std::process::id()));
-        if let Some(parent) = tmp_plist.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&tmp_plist, plist).map_err(|_| "route_install_failed")?;
-        let tmp_str = tmp_plist.to_str().ok_or("route_install_failed")?;
+        let owner_uid = unsafe { libc::getuid() };
+        let plist = render_launch_daemon_plist(super::bridge::DEFAULT_SPLIT_PORT, owner_uid);
 
         let script_body = format!(
             "set -e\n\
@@ -689,28 +895,29 @@ pub fn install_watchdog_interactive() -> std::result::Result<(), &'static str> {
              if [ -f '{LAUNCH_DAEMON_PLIST}' ]; then /bin/launchctl bootout system '{LAUNCH_DAEMON_PLIST}' >/dev/null 2>&1 || true; fi\n\
              /bin/rm -f '{DEFAULT_SOCKET_PATH}'\n\
              /usr/bin/install -o root -g wheel -m 0755 {} '{WATCHDOG_BIN}'\n\
-             /usr/bin/install -o root -g wheel -m 0644 {} '{LAUNCH_DAEMON_PLIST}'\n\
+             /bin/cat <<'CODEX_PLUS_PLIST_EOF' > '{LAUNCH_DAEMON_PLIST}'\n\
+{plist}\
+CODEX_PLUS_PLIST_EOF\n\
+             /usr/sbin/chown root:wheel '{LAUNCH_DAEMON_PLIST}'\n\
+             /bin/chmod 0644 '{LAUNCH_DAEMON_PLIST}'\n\
              /bin/launchctl bootstrap system '{LAUNCH_DAEMON_PLIST}'\n\
              /bin/launchctl kickstart -k system/{LAUNCH_DAEMON_LABEL} >/dev/null 2>&1 || true\n",
             shell_quote(exe_str),
-            shell_quote(tmp_str),
         );
-        let result = run_applescript_admin(&script_body);
-        let _ = fs::remove_file(&tmp_plist);
-        result.map_err(|_| "route_install_failed")?;
+        run_applescript_admin(&script_body, "route_install_failed")?;
 
-        // 最多等 3 秒待 Unix Socket 就绪。
-        for _ in 0..15 {
-            if watchdog_ready(Path::new(DEFAULT_SOCKET_PATH)) {
+        for _ in 0..20 {
+            let probe = probe_watchdog(Path::new(DEFAULT_SOCKET_PATH));
+            if probe.ready && !probe.outdated {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(150));
         }
         Err("route_watchdog_unavailable")
     }
 }
 
-/// 通过 macOS 原生管理员认证弹窗彻底卸载透明路由 LaunchDaemon 并恢复系统 `/etc/hosts` 与 `pf`。
+/// 通过 macOS 原生管理员认证弹窗彻底卸载透明路由 LaunchDaemon，等待守护进程退出后归还 PF Token 并清理 `/etc/hosts`。
 pub fn uninstall_watchdog_interactive() -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -721,17 +928,28 @@ pub fn uninstall_watchdog_interactive() -> std::result::Result<(), &'static str>
         let script_body = format!(
             "set -e\n\
              if [ -f '{LAUNCH_DAEMON_PLIST}' ]; then /bin/launchctl bootout system '{LAUNCH_DAEMON_PLIST}' >/dev/null 2>&1 || true; fi\n\
+             for _ in 1 2 3 4 5 6 7 8 9 10; do\n\
+               /usr/bin/pgrep -f '{WATCHDOG_BIN}' >/dev/null 2>&1 || break\n\
+               /bin/sleep 0.1\n\
+             done\n\
              /bin/rm -f '{LAUNCH_DAEMON_PLIST}' '{WATCHDOG_BIN}' '{DEFAULT_SOCKET_PATH}'\n\
              /sbin/pfctl -a '{PF_ANCHOR}' -F nat >/dev/null 2>&1 || true\n\
              /sbin/pfctl -a '{PF_CHILD_ANCHOR}' -F nat >/dev/null 2>&1 || true\n\
-             if /usr/bin/grep -q '{HOSTS_TAG}' '{HOSTS_FILE_PATH}' 2>/dev/null; then\n\
-               /usr/bin/sed -i.codexplus.bak '/{HOSTS_TAG}/d' '{HOSTS_FILE_PATH}'\n\
-               /bin/rm -f '{HOSTS_FILE_PATH}.codexplus.bak'\n\
+             if [ -f '{PF_TOKEN_FILE}' ]; then\n\
+               tok=$(/bin/cat '{PF_TOKEN_FILE}' 2>/dev/null | /usr/bin/tr -dc '0-9')\n\
+               if [ -n \"$tok\" ]; then /sbin/pfctl -X \"$tok\" >/dev/null 2>&1 || true; fi\n\
+               /bin/rm -f '{PF_TOKEN_FILE}'\n\
+             fi\n\
+             if /usr/bin/grep -qF '{HOSTS_TAG}' '{HOSTS_FILE_PATH}' 2>/dev/null; then\n\
+               tmp=$(/usr/bin/mktemp /etc/.hosts.codexplus.XXXXXX)\n\
+               /usr/bin/grep -vF '{HOSTS_TAG}' '{HOSTS_FILE_PATH}' > \"$tmp\" || true\n\
+               /bin/chmod 0644 \"$tmp\"\n\
+               /bin/mv -f \"$tmp\" '{HOSTS_FILE_PATH}'\n\
                /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true\n\
                /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true\n\
              fi\n"
         );
-        run_applescript_admin(&script_body).map_err(|_| "route_uninstall_failed")
+        run_applescript_admin(&script_body, "route_uninstall_failed")
     }
 }
 
@@ -741,23 +959,30 @@ fn shell_quote(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn run_applescript_admin(shell_script: &str) -> Result<()> {
+fn run_applescript_admin(
+    shell_script: &str,
+    default_err: &'static str,
+) -> std::result::Result<(), &'static str> {
+    if shell_script.contains('\0') || shell_script.contains('\r') {
+        return Err(default_err);
+    }
     let escaped = shell_script.replace('\\', r"\\").replace('"', r#"\""#);
     let apple_script = format!("do shell script \"{escaped}\" with administrator privileges");
     let out = Command::new("/usr/bin/osascript")
         .args(["-e", &apple_script])
         .output()
-        .context("调用 osascript 授权失败")?;
+        .map_err(|_| default_err)?;
     if !out.status.success() {
-        bail!(
-            "管理员授权取消或失败：{}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if stderr.contains("-128") || stderr.contains("user canceled") || stderr.contains("cancelled") {
+            return Err("auth_cancelled");
+        }
+        return Err(default_err);
     }
     Ok(())
 }
 
-pub fn render_launch_daemon_plist(split_port: u16) -> String {
+pub fn render_launch_daemon_plist(split_port: u16, owner_uid: u32) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -771,6 +996,7 @@ pub fn render_launch_daemon_plist(split_port: u16) -> String {
     <string>{WATCHDOG_FLAG}</string>
     <string>{DEFAULT_SOCKET_PATH}</string>
     <string>{split_port}</string>
+    <string>{owner_uid}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -830,11 +1056,23 @@ mod tests {
         assert!(hosts_has_route_entry(&enabled));
         assert!(enabled.contains("127.0.0.1 chatgpt.com # codex-plus-skydive-route"));
         assert!(enabled.contains("::1 chatgpt.com # codex-plus-skydive-route"));
-        // 幂等
         assert_eq!(hosts_with_route_enabled(&enabled), enabled);
         let removed = hosts_with_route_removed(&enabled);
         assert!(!hosts_has_route_entry(&removed));
         assert_eq!(removed, original);
+    }
+
+    #[test]
+    fn parses_pfctl_enable_token_from_stderr_as_well_as_stdout() {
+        assert_eq!(
+            parse_pf_enable_token("", "pf enabled\nToken : 12345678901234\n"),
+            Some(12345678901234)
+        );
+        assert_eq!(
+            parse_pf_enable_token("Token : 42\n", ""),
+            Some(42)
+        );
+        assert_eq!(parse_pf_enable_token("pf enabled\n", ""), None);
     }
 
     #[test]
@@ -846,7 +1084,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn watchdog_lease_auto_cleans_on_drop_and_disable() {
+    async fn watchdog_lease_auto_cleans_on_drop_and_reconciles_multi_port_leases() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("watchdog.sock");
         let applier = Arc::new(FakeApplier::new());
@@ -854,11 +1092,13 @@ mod tests {
         let server_sock = sock.clone();
         let server_applier = Arc::clone(&applier);
         let server_shutdown = Arc::clone(&shutdown);
+        let uid = unsafe { libc::getuid() };
 
         let handle = tokio::spawn(async move {
             let _ = serve_watchdog_with_applier(
                 &server_sock,
                 8443,
+                Some(uid),
                 server_applier,
                 Some(server_shutdown),
             )
@@ -871,21 +1111,22 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(watchdog_ready(&sock));
+        let probe = probe_watchdog(&sock);
+        assert!(probe.ready && !probe.outdated);
         assert!(!applier.is_active(), "启动后默认系统路由必须干净");
 
-        // 1. 获取租约激活路由
+        // 1. 租约 1 申请 8443
         let lease1 = RouteLeaseGuard::acquire(&sock, 8443).await.unwrap();
-        assert!(applier.is_active());
         assert_eq!(*applier.active_port.lock().unwrap(), Some(8443));
 
-        // 2. 第二个租约进来，第一个显式释放后路由仍保持活跃
-        let lease2 = RouteLeaseGuard::acquire(&sock, 8443).await.unwrap();
-        lease1.release().await;
-        assert!(applier.is_active());
+        // 2. 租约 2 申请 9443；租约 2 释放后应自动回切回租约 1 的 8443
+        let lease2 = RouteLeaseGuard::acquire(&sock, 9443).await.unwrap();
+        assert_eq!(*applier.active_port.lock().unwrap(), Some(9443));
+        lease2.release().await;
+        assert_eq!(*applier.active_port.lock().unwrap(), Some(8443));
 
-        // 3. 模拟崩溃（直接 drop 不发 DISABLE）：内核关闭 socket -> EOF 自动清理
-        drop(lease2);
+        // 3. 模拟崩溃直接 drop 租约 1：内核 EOF 自动清空系统路由
+        drop(lease1);
         for _ in 0..40 {
             if !applier.is_active() {
                 break;

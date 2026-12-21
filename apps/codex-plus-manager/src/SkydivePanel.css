@@ -8,10 +8,18 @@
   overflow-wrap: anywhere;
   -webkit-line-clamp: unset;
 }
+.cu-skydive .cx-row-controls > button {
+  white-space: nowrap;
+  flex: none;
+}
 .cu-skydive .app-select { max-width: min(230px, 32vw); }
-.cu-skydive [role="alert"] { color: var(--danger, #ba4939); }
+.cu-skydive [role="alert"] { color: hsl(var(--status-error)); }
 @media (max-width: 720px) {
   :root .shell .cu-skydive .cx-row { flex-wrap: wrap; }
-  :root .shell .cu-skydive .cx-row-controls { margin-left: auto; }
+  :root .shell .cu-skydive .cx-row-controls {
+    margin-left: auto;
+    flex-wrap: wrap;
+    padding-bottom: 4px;
+  }
   .cu-skydive .app-select { max-width: min(250px, 55vw); }
 }

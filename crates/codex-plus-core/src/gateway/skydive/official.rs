@@ -23,8 +23,18 @@ pub fn inspect_or_open(_target: Option<Target>) -> Result<Status, &'static str> 
     Err("official_unsupported")
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn is_running() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn verify_executable(_exe_path: &str) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
-pub use macos::inspect_or_open;
+pub use macos::{inspect_or_open, is_running, verify_executable};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -120,6 +130,42 @@ mod macos {
             .args(["read", BUNDLE_ID, "skydive.onboardingStep"])
             .output()
             .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"complete")
+    }
+
+    pub fn is_running() -> bool {
+        running_bundle().is_some()
+    }
+
+    /// 校验可执行文件路径所属 bundle 确为 OpenAI 签名的官方 `com.openai.sky.dive`，
+    /// 按路径缓存结果，防止本机未授权程序改名为 `Skydive` 绕过鉴权。
+    pub fn verify_executable(exe_path: &str) -> bool {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((ok, exp)) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(exe_path)
+            .copied()
+            && Instant::now() < exp
+        {
+            return ok;
+        }
+        let path = Path::new(exe_path);
+        // 路径形如 `.../Skydive.app/Contents/MacOS/Skydive` -> 回溯三级得到 `.app` bundle
+        let bundle = path
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.file_name().is_some_and(|n| n == "Contents"))
+            .and_then(|p| p.parent());
+        let ok = bundle.is_some_and(|app| verified(app, NATIVE));
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(exe_path.to_string(), (ok, Instant::now() + Duration::from_secs(60)));
+        ok
     }
 
     pub fn inspect_or_open(target: Option<Target>) -> Result<Status, &'static str> {

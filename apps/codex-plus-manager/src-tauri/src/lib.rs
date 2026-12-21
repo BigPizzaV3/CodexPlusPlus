@@ -897,6 +897,10 @@ pub fn run() {
                     claude_auto_takeover::stop_supervisor();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        // 最先释放 Skydive 透明路由租约并恢复系统网络，避免被后续慢任务拖入 10s 强杀。
+                        tauri::async_runtime::block_on(
+                            codex_plus_core::gateway::skydive::shutdown(),
+                        );
                         session_retention::wait_for_mutations();
                         // 退出前先等待自有 CLI 任务清理，避免进程退出后遗留执行器。
                         tauri::async_runtime::block_on(
@@ -919,6 +923,9 @@ pub fn run() {
                         app.exit(0);
                     });
                 }
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                codex_plus_core::gateway::skydive::disable();
             }
             #[cfg(target_os = "macos")]
             match event {

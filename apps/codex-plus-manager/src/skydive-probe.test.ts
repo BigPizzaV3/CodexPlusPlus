@@ -323,12 +323,14 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
     caTrusted: false,
     watchdogInstalled: false,
     watchdogReady: false,
+    watchdogOutdated: false,
     active: false,
     generation: null,
     transparentRouteActive: false,
     splitAddr: null,
     proxyAddr: null,
     vaultProfile: "default",
+    vaultRestartRecommended: false,
     activity: {
       interceptedConnections: 0,
       passthroughConnections: 0,
@@ -348,7 +350,31 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   assert.match(unready, /未安装/);
   assert.match(unready, /信任证书/);
   assert.match(unready, /安装透明路由/);
+  assert.match(unready, /刷新桥接状态/);
   assert.match(unready, /请先开启上方「本机信令服务」并完成「本地根证书」信任/);
+
+  // 前置条件均已就绪但尚未开启桥接：不再误导提示「请先开启」
+  const readyIdle = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: { ...base, caReady: true, caTrusted: true, watchdogInstalled: true, watchdogReady: false },
+    relayActive: true, busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(readyIdle, /未就绪/);
+  assert.match(readyIdle, /重新安装/);
+  assert.match(readyIdle, /卸载路由/);
+  assert.match(readyIdle, /前置条件已就绪/);
+  assert.doesNotMatch(readyIdle, /未安装/);
+
+  // 守护进程版本过期：显示「需更新」并提供「更新路由」入口
+  const outdated = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: { ...base, caReady: true, caTrusted: true, watchdogInstalled: true, watchdogReady: true, watchdogOutdated: true },
+    relayActive: true, busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(outdated, /需更新/);
+  assert.match(outdated, /更新路由/);
 
   const proxyMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: {
@@ -363,8 +389,8 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
         interceptedConnections: 2,
         passthroughConnections: 5,
         answeredOffers: 1,
-        failedOffers: 0,
-        lastError: null,
+        failedOffers: 1,
+        lastError: "relay_failed",
       },
     },
     relayActive: true,
@@ -375,10 +401,12 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   assert.match(proxyMode, /已信任/);
   assert.match(proxyMode, /移除信任/);
   assert.match(proxyMode, /代理模式运行中/);
+  assert.match(proxyMode, /本机代理入口（SOCKS5 \/ HTTP）/);
   assert.match(proxyMode, /127\.0\.0\.1:18443/);
   assert.match(proxyMode, /已拦截连接 2/);
   assert.match(proxyMode, /已透传连接 5/);
   assert.match(proxyMode, /官方信令应答 1/);
+  assert.match(proxyMode, /中转服务返回异常/);
 
   const transparentMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: {
@@ -390,6 +418,7 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
       active: true,
       generation: "gen-1",
       transparentRouteActive: true,
+      vaultRestartRecommended: true,
       splitAddr: "127.0.0.1:8443",
       proxyAddr: "127.0.0.1:18443",
     },
@@ -400,5 +429,28 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   }));
   assert.match(transparentMode, /已激活/);
   assert.match(transparentMode, /卸载路由/);
-  assert.match(transparentMode, /透明路由已激活/);
+  assert.match(transparentMode, /备用本机代理（SOCKS5 \/ HTTP）/);
+  assert.match(transparentMode, /检测到 Skydive\.app 正在运行/);
+});
+
+test("Rust 后端返回的全部 Skydive 与桥接错误码均在前端显式映射", () => {
+  const panelSource = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
+  const expectedCodes = [
+    "provider_unavailable", "helper_unavailable", "key_unavailable",
+    "connector_disabled", "connector_active", "relay_unauthorized",
+    "relay_forbidden", "relay_unsupported", "relay_rate_limited",
+    "relay_rejected_offer", "relay_failed", "invalid_offer",
+    "offer_too_large", "unsupported_session", "context_too_large",
+    "redirect_blocked", "control_failed", "invalid_answer",
+    "relay_timeout", "relay_unreachable",
+    "official_unsupported", "official_missing", "official_unverified",
+    "official_open_failed", "official_not_ready", "official_check_failed",
+    "bridge_unsupported", "bridge_status_failed", "cert_generate_failed",
+    "cert_not_trusted", "cert_trust_failed", "cert_untrust_failed",
+    "route_install_failed", "route_watchdog_unavailable", "route_uninstall_failed",
+    "bridge_start_failed", "route_activate_failed", "auth_cancelled",
+  ];
+  for (const code of expectedCodes) {
+    assert.ok(panelSource.includes(`case "${code}":`), `前端缺失错误码映射: ${code}`);
+  }
 });
