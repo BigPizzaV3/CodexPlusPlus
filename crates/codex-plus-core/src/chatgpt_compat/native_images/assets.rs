@@ -57,7 +57,8 @@ pub(super) fn error() -> Reply {
     Reply(422,"application/json",json!({"detail":{"code":"native_image_error","message":"本地图片不可用","retryable":false},"retryable":false}).to_string().into_bytes())
 }
 fn url(id: &str) -> String {
-    format!("https://localhost:8000{DOWNLOAD}{id}")
+    let file = request::to_internal_file(id).unwrap_or_else(|| id.to_string());
+    format!("https://localhost:8000{DOWNLOAD}{file}")
 }
 fn query(q: &str, key: &str) -> Option<String> {
     reqwest::Url::parse(&format!("https://localhost/?{q}"))
@@ -78,6 +79,154 @@ fn entries(row: &Value) -> Vec<Value> {
             "width":p["width"],"height":p["height"],"create_time":row["time"],"created_at":row["time"],
             "is_archived":false,"total_image_count":parts.len(),"title":if row["model"]=="offline-test" {"TEST"}else{"API 生图"}})
     }).collect()
+}
+
+fn library_page(db: &Store, body: &[u8], q: &str) -> Result<Value> {
+    library_items(db, body, q, false)
+}
+
+fn favorite_page(db: &Store, q: &str) -> Result<Value> {
+    let page = library_items(db, &[], q, true)?;
+    let items = page["items"]
+        .as_array()
+        .context("favorite items")?
+        .iter()
+        .map(|item| {
+            json!({
+                "availability":"available",
+                "favorite_id":item["favorite_id"],
+                "target_ref":item["target_ref"],
+                "item":item
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "items":items,
+        "cursor":page["cursor"],
+        "total":page["total"],
+        "limit":page["limit"],
+        "offset":page["offset"]
+    }))
+}
+
+fn library_items(db: &Store, body: &[u8], q: &str, favorites_only: bool) -> Result<Value> {
+    let request = parse(body);
+    let cursor = request["cursor"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| query(q, "cursor"));
+    let offset = request["offset"]
+        .as_u64()
+        .or_else(|| query(q, "offset").and_then(|value| value.parse().ok()))
+        .or_else(|| cursor.as_deref().and_then(|value| value.parse().ok()))
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let limit = request["limit"]
+        .as_u64()
+        .or_else(|| query(q, "limit").and_then(|value| value.parse().ok()))
+        .unwrap_or(30)
+        .clamp(1, 60) as u32;
+    let (mut items, total) = if favorites_only {
+        db.favorite_library(offset, limit)?
+    } else {
+        db.library(offset, limit)?
+    };
+    for item in &mut items {
+        let file = item["id"].as_str().context("library file")?.to_string();
+        let asset_url = url(&file);
+        item["url"] = json!(asset_url);
+        item["download_url"] = json!(asset_url);
+        item["thumbnail_url"] = json!(asset_url);
+        item["total_image_count"] = json!(total);
+        if favorites_only {
+            item["target_ref"] = json!({
+                "type":"library_file",
+                "library_file_id":file
+            });
+        }
+    }
+    let next =
+        (offset.saturating_add(limit) < total).then(|| offset.saturating_add(limit).to_string());
+    Ok(json!({
+        "items":items,
+        "cursor":next,
+        "total":total,
+        "limit":limit,
+        "offset":offset
+    }))
+}
+
+fn library_node_page(db: &Store, q: &str) -> Result<Value> {
+    let parent = query(q, "parent_directory_id");
+    let root_listing = parent.as_deref().is_none_or(|parent| parent == "null");
+    let parent = parent
+        .filter(|parent| parent != "null")
+        .unwrap_or_else(|| super::LIBRARY_COLLECTION.to_string());
+    let cursor = query(q, "cursor")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let limit = query(q, "limit")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(30)
+        .clamp(1, 60);
+    let directories = db.library_directories()?;
+    if !directories.iter().any(|node| node["id"] == parent) {
+        return Ok(json!({"items":[],"cursor":Value::Null}));
+    }
+    let mut child_directories = directories
+        .into_iter()
+        .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
+        .collect::<Vec<_>>();
+    if root_listing {
+        child_directories.insert(0, db.local_library_node());
+    }
+    let directory_count = child_directories.len().min(u32::MAX as usize) as u32;
+    let include_files = !root_listing || query(q, "include_files").as_deref() == Some("true");
+    let total_files = if include_files {
+        db.library_in_directory(&parent, 0, 0)?.1
+    } else {
+        0
+    };
+    let total = directory_count.saturating_add(total_files);
+    let end = cursor.saturating_add(limit).min(total);
+    let mut items = child_directories
+        .into_iter()
+        .skip(cursor.min(directory_count) as usize)
+        .take(
+            end.min(directory_count)
+                .saturating_sub(cursor.min(directory_count)) as usize,
+        )
+        .collect::<Vec<_>>();
+    if include_files && end > directory_count {
+        let file_offset = cursor.saturating_sub(directory_count);
+        let file_limit = end.saturating_sub(cursor.max(directory_count));
+        let (files, _) = db.library_in_directory(&parent, file_offset, file_limit)?;
+        items.extend(files.into_iter().map(|mut file| {
+            let id = file["id"].as_str().unwrap_or_default().to_string();
+            let mime = file["mime_type"]
+                .as_str()
+                .unwrap_or("image/png")
+                .to_string();
+            let name = file["file_name"]
+                .as_str()
+                .unwrap_or("image.png")
+                .to_string();
+            let asset_url = url(&id);
+            file["kind"] = json!("file");
+            file["name"] = json!(name);
+            file["file_name"] = json!(name);
+            file["file_extension"] = json!(if mime == "image/jpeg" { "jpg" } else { "png" });
+            file["file_size_bytes"] = file["file_size"].clone();
+            file["parent_directory_id"] = json!(parent);
+            file["is_shared"] = json!(false);
+            file["content_url"] = json!(asset_url);
+            file["download_url"] = json!(asset_url);
+            file["thumbnail_url"] = json!(asset_url);
+            file
+        }));
+    }
+    let next = (end < total).then(|| end.to_string());
+    Ok(json!({"items":items,"cursor":next}))
 }
 
 fn detail(mut rows: Vec<Value>) -> Result<Reply> {
@@ -106,6 +255,182 @@ fn detail(mut rows: Vec<Value>) -> Result<Reply> {
 pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result<Option<Reply>> {
     let (p, q) = path.split_once('?').unwrap_or((path, ""));
     let reply = match (method, p) {
+        ("GET", super::LIBRARY_DIRECTORY_PATH) => {
+            let directory = query(q, "directory_id");
+            if let Some(directory) = directory {
+                let path = db.library_directory_path(&directory)?;
+                json_reply(json!({"items":path.into_iter().map(|mut node| {
+                    node["display_path"] = node["name"].clone();
+                    node
+                }).collect::<Vec<_>>()}))
+            } else {
+                json_reply(json!({"items":[db.local_library_node()]}))
+            }
+        }
+        ("GET", super::LIBRARY_NODES) => json_reply(library_node_page(db, q)?),
+        ("GET", super::LIBRARY_FAVORITES) => json_reply(favorite_page(db, q)?),
+        ("POST", super::LIBRARY) => json_reply(library_page(db, body, q)?),
+        ("POST", super::LIBRARY_FAVORITES_STATUS) => {
+            let request = parse(body);
+            let targets = request["target_refs"].as_array().context("target refs")?;
+            ensure!(targets.len() <= 50, "target count");
+            let mut items = Vec::with_capacity(targets.len());
+            for target in targets {
+                let target_ref = target.clone();
+                let file = target_ref["library_file_id"].as_str();
+                let mut item = json!({
+                    "target_ref":target_ref,
+                    "availability":"unavailable"
+                });
+                if target_ref["type"] == "library_file"
+                    && let Some(file) = file.filter(|file| request::owned_library(file))
+                    && let Some(favorite) = db.library_favorite_status(file)?
+                {
+                    item["availability"] = json!("available");
+                    if let Some(favorite_id) = favorite {
+                        item["favorite"] = json!({"favorite_id":favorite_id});
+                    }
+                }
+                items.push(item);
+            }
+            json_reply(json!({"items":items}))
+        }
+        ("POST", super::LIBRARY_FAVORITES) => {
+            let request = parse(body);
+            let target = &request["target_ref"];
+            ensure!(target["type"] == "library_file", "favorite target type");
+            let file = target["library_file_id"]
+                .as_str()
+                .context("favorite file")?;
+            let favorite_id = db.add_library_favorite(file)?;
+            json_reply(json!({
+                "favorite_id":favorite_id,
+                "target_ref":target
+            }))
+        }
+        ("DELETE", p) if p.starts_with("/backend-api/files/library/favorites/") => {
+            let favorite_id = p
+                .strip_prefix("/backend-api/files/library/favorites/")
+                .context("favorite id")?;
+            ensure!(request::owned_library_favorite(favorite_id), "favorite id");
+            ensure!(
+                db.remove_library_favorite(favorite_id)?,
+                "favorite not found"
+            );
+            json_reply(json!({"success":true}))
+        }
+        ("POST", super::LIBRARY_DIRECTORIES) => {
+            let request = parse(body);
+            let name = request["name"].as_str().context("directory name")?;
+            let parent = request["parent_directory_id"].as_str();
+            let id = db.create_library_directory(name, parent)?;
+            let node = db
+                .library_directories()?
+                .into_iter()
+                .find(|node| node["id"] == id)
+                .context("created directory")?;
+            json_reply(node)
+        }
+        ("PATCH", p) if p.starts_with(super::LIBRARY_FILES) => {
+            let file = p
+                .strip_prefix(super::LIBRARY_FILES)
+                .and_then(|tail| tail.strip_suffix("/move"))
+                .context("library move file")?;
+            let request = parse(body);
+            let directory = match request.get("directory_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(directory)) => Some(directory.as_str()),
+                _ => anyhow::bail!("directory id"),
+            };
+            db.move_library_file(file, directory)?;
+            json_reply(json!({"success":true}))
+        }
+        ("GET", super::LIBRARY_REFERENCES) => {
+            let mut page = library_page(db, &[], q)?;
+            if let Some(items) = page["items"].as_array_mut() {
+                for item in items {
+                    item["entity_type"] = json!("self");
+                    item["entity_name"] = json!("本机");
+                    let library_file = item["library_file_id"]
+                        .as_str()
+                        .context("library reference id")?;
+                    let internal = request::to_internal_file(library_file)
+                        .context("library reference mapping")?;
+                    item["id"] = json!(internal);
+                    item["reference_image_id"] = json!(internal);
+                    item["file_id"] = json!(internal);
+                    item["thumbnail_url"] = item["url"].clone();
+                    item["content_url"] = item["url"].clone();
+                    item["asset_pointer"] = json!(format!("sediment://{internal}"));
+                    item["thumbnail_asset_pointer"] = json!(format!("sediment://{internal}"));
+                }
+            }
+            json_reply(json!({
+                "items":page["items"],
+                "reference_images":page["items"],
+                "images":page["items"],
+                "cursor":page["cursor"],
+                "next_cursor":page["cursor"]
+            }))
+        }
+        ("POST", p) if p.starts_with(super::LIBRARY_FILES) => {
+            let tail = &p[super::LIBRARY_FILES.len()..];
+            let (id, action) = tail.split_once('/').unwrap_or((tail, ""));
+            ensure!(action == "opened", "library action");
+            let _ = db.library_file(id)?;
+            json_reply(json!({"success":true}))
+        }
+        ("GET", p) if p.starts_with(super::LIBRARY_FILES) => {
+            let tail = &p[super::LIBRARY_FILES.len()..];
+            let (id, action) = tail.split_once('/').unwrap_or((tail, ""));
+            let library = db.library_file(id)?;
+            match action {
+                "content_url" | "download_url" | "thumbnail_url" => json_reply(json!({
+                    "content_url":url(id),
+                    "download_url":url(id),
+                    "thumbnail_url":url(id),
+                    "mime_type":library["mime_type"],
+                    "file_name":library["file_name"],
+                    "file_size_bytes":library["file_size_bytes"]
+                })),
+                "node" | "" => {
+                    let mut node = library;
+                    node["kind"] = json!("file");
+                    node["content_url"] = json!(url(id));
+                    node["download_url"] = json!(url(id));
+                    node["thumbnail_url"] = json!(url(id));
+                    json_reply(node)
+                }
+                "sharing-state" => json_reply(json!({
+                    "is_shared":false,
+                    "share_id":Value::Null,
+                    "share_url":Value::Null
+                })),
+                _ => return Ok(None),
+            }
+        }
+        ("GET", p) if p.starts_with(super::LIBRARY_REFERENCES) => {
+            let tail = p
+                .strip_prefix(super::LIBRARY_REFERENCES)
+                .unwrap_or_default();
+            let id = tail
+                .strip_prefix('/')
+                .and_then(|tail| tail.strip_suffix("/thumbnail_url"))
+                .context("reference image path")?;
+            let file = request::to_internal_file(id).unwrap_or_else(|| id.to_string());
+            let (_, bytes) = db.file(&file)?;
+            let (mime, width, height) = store::inspect(&bytes)?;
+            json_reply(json!({
+                "thumbnail_url":url(id),
+                "content_url":url(id),
+                "mime_type":mime,
+                "width":width,
+                "height":height
+            }))
+        }
+        ("GET", super::LIBRARY_CAPABILITIES) => {
+            json_reply(json!({"supported":false,"capabilities":[],"mounts":[]}))
+        }
         ("POST", super::STOP) => {
             let v = parse(body);
             let cid = v["conversation_id"].as_str().context("cid")?;

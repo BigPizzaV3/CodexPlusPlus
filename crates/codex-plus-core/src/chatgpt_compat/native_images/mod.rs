@@ -22,6 +22,16 @@ const RESUME: &str = "/backend-api/f/conversation/resume";
 const STOP: &str = "/backend-api/stop_conversation";
 const SERVICE: &str = "nativeImageRoute.policy.v1";
 const HISTORY: &str = "/backend-api/my/recent/image_gen";
+const LIBRARY: &str = "/backend-api/files/library";
+const LIBRARY_FAVORITES: &str = "/backend-api/files/library/favorites";
+const LIBRARY_FAVORITES_STATUS: &str = "/backend-api/files/library/favorites/status";
+const LIBRARY_NODES: &str = "/backend-api/files/library/nodes";
+const LIBRARY_DIRECTORY_PATH: &str = "/backend-api/files/library/directories/path";
+const LIBRARY_DIRECTORIES: &str = "/backend-api/files/library/directories";
+const LIBRARY_FILES: &str = "/backend-api/files/library/files/";
+const LIBRARY_COLLECTION: &str = "libdir_local_generated_images";
+const LIBRARY_REFERENCES: &str = "/backend-api/files/library/reference-images";
+const LIBRARY_CAPABILITIES: &str = "/backend-api/files/library/mounted/capabilities";
 const UPLOAD: &str = "/backend-api/native-images/upload/";
 const DOWNLOAD: &str = "/backend-api/native-images/content/";
 const DOWNLOAD_META: &str = "/backend-api/files/download/";
@@ -43,8 +53,43 @@ fn is_upload(v: &Value) -> bool {
             | (Some("image_edit_mask"), Some("dalle_agent"))
     )
 }
+fn library_move_file(path: &str) -> Option<&str> {
+    path.strip_prefix(LIBRARY_FILES)
+        .and_then(|tail| tail.strip_suffix("/move"))
+        .filter(|file| request::owned_library(file))
+}
+fn library_favorite_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/backend-api/files/library/favorites/")
+        .filter(|favorite| request::owned_library_favorite(favorite))
+}
+fn library_write_route(method: &str, path: &str) -> bool {
+    match method {
+        "POST" => matches!(
+            path,
+            LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES
+        ),
+        "PATCH" => library_move_file(path).is_some(),
+        "DELETE" => library_favorite_id(path).is_some(),
+        _ => false,
+    }
+}
 pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
     match (method, path) {
+        ("OPTIONS", p)
+            if p == "/backend-api/files"
+                || p == "/backend-api/files/process_upload_stream"
+                || p == LIBRARY
+                || p.strip_prefix(LIBRARY_FILES)
+                    .is_some_and(|tail| tail.ends_with("/opened"))
+                || p == LIBRARY_FAVORITES
+                || p == LIBRARY_FAVORITES_STATUS
+                || p == LIBRARY_DIRECTORIES
+                || library_move_file(p).is_some()
+                || library_favorite_id(p).is_some()
+                || p.strip_prefix(UPLOAD).is_some_and(request::owned) =>
+        {
+            true
+        }
         ("POST", CONVERSATION) => request::explicit(&parse(body)),
         ("POST", RESUME | STOP) => parse(body)["conversation_id"]
             .as_str()
@@ -53,12 +98,38 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
         ("POST", "/backend-api/files/process_upload_stream") => {
             parse(body)["file_id"].as_str().is_some_and(request::owned)
         }
-        ("PUT" | "OPTIONS", p) => p.strip_prefix(UPLOAD).is_some_and(request::owned),
+        ("POST", LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES) => true,
+        ("PATCH", p) if library_move_file(p).is_some() => true,
+        ("DELETE", p) if library_favorite_id(p).is_some() => true,
+        ("POST", p) if p.starts_with(LIBRARY_FILES) => p
+            .strip_prefix(LIBRARY_FILES)
+            .and_then(|tail| tail.strip_suffix("/opened"))
+            .is_some_and(request::owned_library),
+        ("PUT", p) => p.strip_prefix(UPLOAD).is_some_and(request::owned),
         ("GET", HISTORY | "/backend-api/my/recent/image_gen/conversation") => true,
+        ("POST", LIBRARY) => true,
+        ("GET", LIBRARY_FAVORITES) => true,
+        (
+            "GET",
+            LIBRARY_REFERENCES | LIBRARY_CAPABILITIES | LIBRARY_NODES | LIBRARY_DIRECTORY_PATH,
+        ) => true,
+        ("GET", p) if p.starts_with(LIBRARY_REFERENCES) => p
+            .strip_prefix("/backend-api/files/library/reference-images/")
+            .is_some_and(|tail| {
+                tail.strip_suffix("/thumbnail_url")
+                    .is_some_and(|file| request::owned(file) || request::owned_library(file))
+            }),
+        ("GET", p) if p.starts_with(LIBRARY_FILES) => p[LIBRARY_FILES.len()..]
+            .split('/')
+            .next()
+            .is_some_and(request::owned_library),
         ("GET", p) => {
             p.strip_prefix(DOWNLOAD)
                 .or_else(|| p.strip_prefix(DOWNLOAD_META))
                 .is_some_and(request::owned)
+                || p.strip_prefix(LIBRARY_FILES)
+                    .map(|tail| tail.split('/').next().unwrap_or_default())
+                    .is_some_and(request::owned_library)
                 || p.strip_prefix(DETAIL)
                     .is_some_and(|cid| uuid::Uuid::parse_str(cid).is_ok())
         }
@@ -77,25 +148,160 @@ pub(super) fn upload_headers(headers: &str) -> bool {
     method == "PUT" && candidate(method, path, &[]) && allowed_headers_for(method, path, headers)
 }
 
-pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bool {
-    for name in ["host", "origin", "sec-fetch-site", "sec-fetch-dest", "access-control-request-method", "access-control-request-headers"] {
-        if headers.lines().skip(1).filter_map(|l| l.split_once(':'))
-            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).count() > 1 { return false; }
+fn library_file_read(path: &str) -> bool {
+    path.strip_prefix(LIBRARY_FILES).is_some_and(|tail| {
+        let (file, action) = tail.split_once('/').unwrap_or((tail, ""));
+        request::owned_library(file)
+            && matches!(
+                action,
+                "" | "node" | "content_url" | "download_url" | "thumbnail_url" | "sharing-state"
+            )
+    })
+}
+
+fn response_cors_headers(method: &str, path: &str) -> &'static str {
+    if method == "GET" && path.starts_with(DOWNLOAD) {
+        "Access-Control-Allow-Origin: app://-\r\nCross-Origin-Resource-Policy: cross-origin\r\nVary: Origin\r\n"
+    } else if method == "GET" && library_file_read(path) {
+        "Access-Control-Allow-Origin: app://-\r\nCross-Origin-Resource-Policy: cross-origin\r\nVary: Origin\r\n"
+    } else if method == "GET" && path.starts_with(DOWNLOAD_META) {
+        "Access-Control-Allow-Origin: app://-\r\nVary: Origin\r\n"
+    } else if method == "POST"
+        && matches!(
+            path,
+            "/backend-api/files" | "/backend-api/files/process_upload_stream"
+        )
+        || method == "PUT" && path.starts_with(UPLOAD)
+    {
+        "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: POST, PUT, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
+    } else if library_write_route(method, path) {
+        match method {
+            "POST" => {
+                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
+            }
+            "PATCH" => {
+                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: PATCH, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
+            }
+            "DELETE" => {
+                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: DELETE, OPTIONS\r\nVary: Origin\r\n"
+            }
+            _ => "",
+        }
+    } else if method == "POST" && (path == LIBRARY || path.starts_with(LIBRARY_FILES))
+        || method == "GET"
+            && (path == HISTORY
+                || path == "/backend-api/my/recent/image_gen/conversation"
+                || path == LIBRARY_FAVORITES
+                || path == LIBRARY_REFERENCES
+                || path == LIBRARY_CAPABILITIES
+                || path == LIBRARY_NODES
+                || path == LIBRARY_DIRECTORY_PATH
+                || path.starts_with(LIBRARY_REFERENCES)
+                || path.starts_with(DETAIL))
+    {
+        "Access-Control-Allow-Origin: app://-\r\nVary: Origin\r\n"
+    } else {
+        ""
     }
-    if !matches!(super::request_header(headers, "host"), Some("localhost:8000" | "127.0.0.1:8000" | "[::1]:8000")) { return false; }
+}
+
+pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bool {
+    for name in [
+        "host",
+        "origin",
+        "sec-fetch-site",
+        "sec-fetch-dest",
+        "access-control-request-method",
+        "access-control-request-headers",
+    ] {
+        if headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .count()
+            > 1
+        {
+            return false;
+        }
+    }
+    if !matches!(
+        super::request_header(headers, "host"),
+        Some("localhost:8000" | "127.0.0.1:8000" | "[::1]:8000")
+    ) {
+        return false;
+    }
     let origin = super::request_header(headers, "origin");
-    if method == "GET" && path.strip_prefix(DOWNLOAD).is_some_and(request::owned)
-        && super::request_header(headers, "sec-fetch-dest") == Some("image") {
+    let fetch_site = super::request_header(headers, "sec-fetch-site");
+    let fetch_dest = super::request_header(headers, "sec-fetch-dest");
+    let cross_site_image_get = method == "GET"
+        && path.strip_prefix(DOWNLOAD).is_some_and(request::owned)
+        && fetch_site == Some("cross-site")
+        && fetch_dest == Some("image");
+    if cross_site_image_get {
         return matches!(origin, None | Some("app://-" | "https://localhost:8000"));
     }
-    if !matches!(origin, Some("app://-" | "https://localhost:8000")) { return false; }
-    if matches!(method, "OPTIONS" | "PUT") {
-        return path.strip_prefix(UPLOAD).is_some_and(request::owned) && (method == "PUT" ||
-            (super::request_header(headers, "access-control-request-method") == Some("PUT") &&
-             super::request_header(headers, "access-control-request-headers").is_none_or(|names|
-                 names.split(',').all(|name| name.trim().eq_ignore_ascii_case("content-type")))));
+    if !matches!(origin, Some("app://-" | "https://localhost:8000")) {
+        return false;
     }
-    super::request_header(headers, "sec-fetch-site") != Some("cross-site") || origin == Some("app://-")
+    if method == "PUT" && path.strip_prefix(UPLOAD).is_some_and(request::owned) {
+        return fetch_site != Some("cross-site") || origin == Some("app://-");
+    }
+    if method == "GET" && library_file_read(path) {
+        return fetch_site != Some("cross-site")
+            || (origin == Some("app://-") && fetch_dest == Some("empty"));
+    }
+    if method == "POST" && path == LIBRARY {
+        return fetch_site != Some("cross-site")
+            || (origin == Some("app://-")
+                && fetch_dest == Some("empty")
+                && super::request_header(headers, "content-type")
+                    .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json")));
+    }
+    if library_write_route(method, path) {
+        return fetch_site != Some("cross-site")
+            || (origin == Some("app://-")
+                && fetch_dest == Some("empty")
+                && (method == "DELETE"
+                    || super::request_header(headers, "content-type")
+                        .is_some_and(|value| {
+                            value.to_ascii_lowercase().starts_with("application/json")
+                        })));
+    }
+    if method == "OPTIONS" {
+        let requested_method = super::request_header(headers, "access-control-request-method");
+        let preflight_route = match requested_method {
+            Some("POST") => matches!(
+                path,
+                "/backend-api/files"
+                    | "/backend-api/files/process_upload_stream"
+                    | LIBRARY
+                    | LIBRARY_FAVORITES
+                    | LIBRARY_FAVORITES_STATUS
+                    | LIBRARY_DIRECTORIES
+            ) || path
+                .strip_prefix(LIBRARY_FILES)
+                .is_some_and(|tail| tail.ends_with("/opened")),
+            Some("PATCH") => library_move_file(path).is_some(),
+            Some("DELETE") => library_favorite_id(path).is_some(),
+            Some("PUT") => path.strip_prefix(UPLOAD).is_some_and(request::owned),
+            _ => false,
+        };
+        return fetch_site == Some("cross-site")
+            && origin == Some("app://-")
+            && matches!(fetch_dest, None | Some("empty"))
+            && preflight_route
+            && matches!(
+                super::request_header(headers, "access-control-request-headers"),
+                None | Some("content-type")
+            )
+            && (!matches!(requested_method, Some("POST" | "PATCH" | "PUT"))
+                || matches!(
+                    super::request_header(headers, "access-control-request-headers"),
+                    None | Some("content-type")
+                ));
+    }
+    fetch_site != Some("cross-site") || origin == Some("app://-")
 }
 
 #[cfg(test)]
@@ -133,8 +339,23 @@ pub(super) async fn handle<S: AsyncWrite + Unpin>(
 ) -> Result<bool> {
     let p = path.split('?').next().unwrap_or(path);
     if !session.current() { return Ok(false); }
-    if method == "OPTIONS" && p.starts_with(UPLOAD) {
-        s.write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: Content-Type\r\nVary: Origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await?;
+    if method == "OPTIONS" {
+        let methods = if p.starts_with(UPLOAD) {
+            "PUT"
+        } else if library_move_file(p).is_some() {
+            "PATCH"
+        } else if library_favorite_id(p).is_some() {
+            "DELETE"
+        } else {
+            "POST"
+        };
+        s.write_all(
+            format!(
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: {methods}, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
         return Ok(true);
     }
     if method == "POST" && p == CONVERSATION {
@@ -175,11 +396,7 @@ pub(super) async fn handle<S: AsyncWrite + Unpin>(
     };
     let assets::Reply(code, mime, bytes) = reply;
     let reason = if code < 300 { "OK" } else { "Invalid image" };
-    let cors_headers = if (method == "GET" && p.starts_with(DOWNLOAD)) || (method == "PUT" && p.starts_with(UPLOAD)) {
-        "Access-Control-Allow-Origin: app://-\r\nCross-Origin-Resource-Policy: cross-origin\r\nVary: Origin\r\n"
-    } else {
-        ""
-    };
+    let cors_headers = response_cors_headers(method, p);
     s.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{cors_headers}Connection: close\r\n\r\n",bytes.len()).as_bytes()).await?;
     s.write_all(&bytes).await?;
     Ok(true)
