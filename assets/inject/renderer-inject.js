@@ -528,7 +528,7 @@
   const codexPlusWindowZoomVar = "--codex-window-zoom";
   const codexDeleteVersion = "7";
   const codexExportVersion = "1";
-  const codexActionGroupVersion = "8";
+  const codexActionGroupVersion = "9";
   const codexArchiveRowActionsVersion = "1";
   const codexArchiveDeleteAllVersion = "2";
   const codexConversationViewVersion = "1";
@@ -42785,7 +42785,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     row?.classList?.remove("codex-session-more-open");
     const button = menu.__codexSessionMoreGroup?.querySelector?.(`.${moreButtonClass}`);
     button?.setAttribute("aria-expanded", "false");
-    if (refocus && button?.isConnected) button.focus({ preventScroll: true });
+    if (!refocus || !button?.isConnected) return;
+    button.focus({ preventScroll: true });
+    // 原生 Esc 处理会在下一帧又把焦点移到输入框。只纠正这一次，
+    // 用户已经点击、按键、切窗或者行被重建时，不再主动切回。
+    const guard = new AbortController();
+    const cancel = () => guard.abort();
+    const capture = { capture: true, signal: guard.signal };
+    window.addEventListener("pointerdown", cancel, capture);
+    window.addEventListener("keydown", cancel, capture);
+    window.addEventListener("blur", cancel, { signal: guard.signal });
+    window.setTimeout(() => {
+      if (guard.signal.aborted) return;
+      cancel();
+      if (menu.hidden && menu.isConnected && button.isConnected
+        && document.activeElement?.matches?.('[data-codex-composer-root] .ProseMirror[contenteditable="true"]')) {
+        button.focus({ preventScroll: true });
+      }
+    }, 48);
   }
 
   function disposeSessionMoreMenu(menu) {

@@ -477,6 +477,28 @@ test("当前会话只为可能命中的行解析标题和主机，保留旧版�
   assert.equal(f.context.currentSessionRef().host_id, "local");
 });
 
+test("Esc 关闭更多菜单时只纠正紧随其后的原生输入框抢焦点，尊重后续操作", () => {
+  for (const interrupt of ["", "pointerdown", "keydown", "blur", "removed", "reopened", "other"]) {
+    const target = new EventTarget();
+    const editor = { matches: () => true };
+    const doc = { activeElement: null as unknown };
+    const button = { isConnected: true, setAttribute() {}, focus() { doc.activeElement = button; } };
+    const menu = { hidden: false, isConnected: true, __codexSessionMoreGroup: { querySelector: () => button } };
+    let expire!: () => void;
+    const win = Object.assign(target, { setTimeout(fn: () => void) { expire = fn; return 1; }, clearTimeout() {} });
+    const ctx = vm.createContext({ document: doc, window: win, moreButtonClass: "more", AbortController });
+    vm.runInContext(singleFunction(actionGroups, "closeSessionMoreMenu"), ctx);
+    ctx.closeSessionMoreMenu(menu, { refocus: true });
+    assert.equal(doc.activeElement, button);
+    if (interrupt === "removed") button.isConnected = false;
+    else if (interrupt === "reopened") menu.hidden = false;
+    else if (interrupt) target.dispatchEvent(new Event(interrupt));
+    doc.activeElement = interrupt === "other" ? { matches: () => false } : editor;
+    expire();
+    assert.equal(doc.activeElement === button, !interrupt);
+  }
+});
+
 test("native new-chat affordances never trigger a reload", async () => {
   for (const ambiguous of [false, true]) {
     const f = deleteFixture();
