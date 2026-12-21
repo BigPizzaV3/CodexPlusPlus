@@ -2262,6 +2262,9 @@ fn default_user_script_manager() -> UserScriptManager {
     codex_plus_core::user_scripts::default_user_script_manager()
 }
 
+#[cfg(test)]
+mod idle_bridge;
+
 #[cfg(all(test, target_os = "macos"))]
 mod isolated_injection;
 

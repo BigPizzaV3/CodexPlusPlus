@@ -36,6 +36,15 @@ cargo test --release -p codex-plus-core --test resident_helper -- --nocapture
 
 在管理器前端目录运行 `node --test src/read-scheduler.test.ts`。用固定时钟、同一会话和同一批只读路由运行十分钟，分别统计传统轮询和错峰调度的桥接次数。覆盖暂停、恢复、热重载以及桥接请求慢于轮询间隔的情况。只在隔离调试窗口中，可以在重新注入前设置 `window.__CODEX_PLUS_ADAPTIVE_POLLING__ = false` 作为对照。该开关不写入用户配置，不影响写操作和模型转发。
 
+在仓库根目录可用 Node 24 和真实墙钟复测。以下命令各预热 30 秒、采样 600 秒，生成临时家目录、SQLite 会话和含 1,000 条消息的合成日志。测试运行实际的只读调度器、两个状态拓展、会话监听、后端心跳和 Rust 桥接处理器。Node 通过标准输入输出连接测试宿主，跳过 CDP 和界面绘制，不向供应商发请求。
+
+```sh
+CODEX_PLUS_IDLE_TEST_LEGACY=1 cargo test --locked -p codex-plus-launcher --lib idle_bridge::idle_bridge_request_budget -- --ignored --exact --nocapture
+cargo test --locked -p codex-plus-launcher --lib idle_bridge::idle_bridge_request_budget -- --ignored --exact --nocapture
+```
+
+`CODEX_PLUS_IDLE_TEST_SECONDS=10` 可短测路由连通性。仅足十分钟的采样才断言五条路由、六种操作都在计量窗口内实际执行，以及自适应模式不超过 300 次。输出中的 PID 对应 Rust 测试进程，包含同进程 helper，不能把该进程的总 CPU 时间解释成某个线程的耗时。
+
 侧栏渲染有独立对照开关。在隔离窗口注入前设置 `window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ = false` 会恢复侧栏滚动的原始事件处理、扫描节拍和透明图标绘制，轮询策略不变。删除该属性或设为 `true` 后重新注入即可恢复优化。键盘聚焦可见、保留拓展挂载的原始按钮等交互修复在两组中都生效。
 
 用同一客户端、相同窗口大小和相同会话数量独立测量滚动。保留主题、缩放和 GPU 设置，记录滚轮事件数、帧间隔 P95、最大值和超过 50 毫秒的次数。合成列表不能代表真实大型会话，桥接次数也不能当成 CPU 百分比。
