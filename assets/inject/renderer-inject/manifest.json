@@ -288,7 +288,7 @@
     {
       "name": "96-project-picker.js",
       "description": "Windows 原生创建项目对话框的本机目录备用入口",
-      "lines": 60
+      "lines": 125
     },
     {
       "name": "96-paste-fix.js",
