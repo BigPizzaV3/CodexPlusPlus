@@ -1162,7 +1162,7 @@
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
               if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
-                window.__codexPlusReadScheduler?.noteTurn();
+                window.__codexPlusReadScheduler?.noteTurn(method);
               }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}

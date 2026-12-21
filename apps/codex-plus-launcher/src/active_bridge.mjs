@@ -13,7 +13,7 @@ async function streamTurn(port, sessionId, turn, window) {
     ],
   });
   const started = performance.now();
-  window.__codexPlusReadScheduler?.noteTurn();
+  window.__codexPlusReadScheduler?.noteTurn("turn/started");
   return new Promise((resolve, reject) => {
     const socket = request({
       host: "127.0.0.1", port, method: "POST", path: "/v1/responses",
@@ -33,7 +33,9 @@ async function streamTurn(port, sessionId, turn, window) {
       response.on("error", reject);
       response.on("end", () => {
         assert.ok(first && text.includes("response.completed") && text.includes("resp_" + turn));
-        resolve({ started, first, end: performance.now() });
+        const end = performance.now();
+        window.__codexPlusReadScheduler?.noteTurn("turn/completed");
+        resolve({ started, first, end });
       });
     });
     socket.on("error", reject);
@@ -88,5 +90,10 @@ export async function exerciseTurns({ port, sessionId, adaptive, document, windo
     restoredMs: restored.length ? Math.round(restored[0].received - visible) : null,
   }));
   assert.equal(hiddenReads, 0);
-  if (adaptive) assert.equal(restored.length, 1);
+  if (adaptive) {
+    assert.equal(restored.length, 1);
+    for (const turn of results) {
+      assert.ok(turn.busyMs < 1500 && turn.idleMs < 1500, "连续轮次未及时更新代理状态");
+    }
+  }
 }

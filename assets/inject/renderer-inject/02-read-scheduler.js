@@ -4,6 +4,9 @@
     const jobs = new Set();
     let timer = null;
     let activeUntil = 0;
+    let statusVersion = 0;
+    let lastBoundary = "";
+    let lastBoundaryAt = 0;
     let disposed = false;
     let earliest = 0;
     const now = () => Date.now();
@@ -52,8 +55,8 @@
           : done(result), () => done(30000, true));
       arm();
     };
-    const watch = (read, { initialMs = 0, hiddenMs = 0 } = {}) => {
-      const job = { read, busy: false, retryAt: 0, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
+    const watch = (read, { initialMs = 0, hiddenMs = 0, onTurn = false } = {}) => {
+      const job = { read, onTurn, busy: false, retryAt: 0, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
       if (!disposed) jobs.add(job);
       arm();
       return {
@@ -68,28 +71,45 @@
     };
     const wake = () => {
       const at = now();
+      if (!document.hidden) statusVersion++;
       for (const job of jobs) {
         if (!document.hidden) job.due = at;
         else if (job.hiddenMs) job.hiddenDue = at + job.hiddenMs;
       }
       arm();
     };
-    const noteTurn = () => {
+    const noteTurn = (method) => {
       const wasActive = active();
-      activeUntil = now() + 15000;
-      if (!wasActive && !document.hidden) wake();
+      const at = now();
+      activeUntil = at + 15000;
+      const boundary = method === "turn/started" || method === "turn/completed";
+      // 键盘提交、点击和同轮通知可能重复；item 流量只续期，不触发逐条刷新。
+      if (boundary && lastBoundary === method && at - lastBoundaryAt < 350) return;
+      if (boundary) {
+        lastBoundary = method;
+        lastBoundaryAt = at;
+      }
+      if (document.hidden) return;
+      if (!wasActive) return wake();
+      if (!boundary) return;
+      statusVersion++;
+      // 给请求留一点进入代理的时间。只补查代理状态，仍走可见性、在途与退避控制。
+      for (const job of jobs) {
+        if (job.onTurn) job.due = Math.min(job.due, at + (method === "turn/started" ? 150 : 0));
+      }
+      arm();
     };
     const onSubmit = (event) => {
       if (event.type === "keydown" && (event.key !== "Enter" || event.shiftKey || event.isComposing)) return;
       if (!event.target?.closest?.("[data-codex-composer-root], [data-composer-surface-variant]")) return;
       if (event.type === "click" && !event.target.closest("button[type=submit], [data-testid=send-button]")) return;
-      noteTurn();
+      noteTurn("turn/started");
     };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("keydown", onSubmit, true);
     window.addEventListener("click", onSubmit, true);
     return {
-      watch, active, noteTurn,
+      watch, active, noteTurn, statusVersion: () => statusVersion,
       dispose() {
         disposed = true;
         clearTimeout(timer);

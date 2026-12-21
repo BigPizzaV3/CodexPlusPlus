@@ -174,13 +174,21 @@
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, payload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, payload, options, bridge);
     const now = Date.now();
+    const scheduler = route === "/proxy-status" ? window.__codexPlusReadScheduler : null;
+    const statusVersion = scheduler?.statusVersion?.();
     let entry = codexPlusExtensionCallCache.get(cacheKey);
-    if (!entry || now - entry.at >= windowMs) {
-      const fresh = { at: now, windowMs, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
+    // 活动时 1.2 秒的状态轮询需要新结果。轮次切换和重新可见也只淘汰已完成的旧状态。
+    const staleStatus = scheduler && entry?.settled &&
+      (entry.statusVersion !== statusVersion || (scheduler.active() && now - entry.at >= 1000));
+    if (!entry || now - entry.at >= windowMs || staleStatus) {
+      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
       entry = fresh;
       codexPlusExtensionCallCacheStore(cacheKey, fresh);
       // 失败不留在缓存里：否则一次偶发错误会在一个窗口内被放大给所有轮询者。
-      fresh.request.catch(() => codexPlusExtensionCallCacheDrop(cacheKey, fresh));
+      fresh.request.then(
+        () => { fresh.settled = true; },
+        () => codexPlusExtensionCallCacheDrop(cacheKey, fresh),
+      );
     }
     const shared = entry;
     return codexPlusExtensionAwaitRequest(shared.request, route, options, {

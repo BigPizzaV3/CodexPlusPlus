@@ -23,7 +23,7 @@
     {
       "name": "02-read-scheduler.js",
       "description": "内置只读轮询的可见性、轮次唤醒与错峰调度",
-      "lines": 108
+      "lines": 128
     },
     {
       "name": "09-extension-presentation.generated.js",
@@ -198,7 +198,7 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 597
+      "lines": 605
     },
     {
       "name": "91-extension-runtime.js",

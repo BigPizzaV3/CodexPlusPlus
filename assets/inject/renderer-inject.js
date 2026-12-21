@@ -7763,6 +7763,9 @@
     const jobs = new Set();
     let timer = null;
     let activeUntil = 0;
+    let statusVersion = 0;
+    let lastBoundary = "";
+    let lastBoundaryAt = 0;
     let disposed = false;
     let earliest = 0;
     const now = () => Date.now();
@@ -7811,8 +7814,8 @@
           : done(result), () => done(30000, true));
       arm();
     };
-    const watch = (read, { initialMs = 0, hiddenMs = 0 } = {}) => {
-      const job = { read, busy: false, retryAt: 0, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
+    const watch = (read, { initialMs = 0, hiddenMs = 0, onTurn = false } = {}) => {
+      const job = { read, onTurn, busy: false, retryAt: 0, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
       if (!disposed) jobs.add(job);
       arm();
       return {
@@ -7827,28 +7830,45 @@
     };
     const wake = () => {
       const at = now();
+      if (!document.hidden) statusVersion++;
       for (const job of jobs) {
         if (!document.hidden) job.due = at;
         else if (job.hiddenMs) job.hiddenDue = at + job.hiddenMs;
       }
       arm();
     };
-    const noteTurn = () => {
+    const noteTurn = (method) => {
       const wasActive = active();
-      activeUntil = now() + 15000;
-      if (!wasActive && !document.hidden) wake();
+      const at = now();
+      activeUntil = at + 15000;
+      const boundary = method === "turn/started" || method === "turn/completed";
+      // 键盘提交、点击和同轮通知可能重复；item 流量只续期，不触发逐条刷新。
+      if (boundary && lastBoundary === method && at - lastBoundaryAt < 350) return;
+      if (boundary) {
+        lastBoundary = method;
+        lastBoundaryAt = at;
+      }
+      if (document.hidden) return;
+      if (!wasActive) return wake();
+      if (!boundary) return;
+      statusVersion++;
+      // 给请求留一点进入代理的时间。只补查代理状态，仍走可见性、在途与退避控制。
+      for (const job of jobs) {
+        if (job.onTurn) job.due = Math.min(job.due, at + (method === "turn/started" ? 150 : 0));
+      }
+      arm();
     };
     const onSubmit = (event) => {
       if (event.type === "keydown" && (event.key !== "Enter" || event.shiftKey || event.isComposing)) return;
       if (!event.target?.closest?.("[data-codex-composer-root], [data-composer-surface-variant]")) return;
       if (event.type === "click" && !event.target.closest("button[type=submit], [data-testid=send-button]")) return;
-      noteTurn();
+      noteTurn("turn/started");
     };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("keydown", onSubmit, true);
     window.addEventListener("click", onSubmit, true);
     return {
-      watch, active, noteTurn,
+      watch, active, noteTurn, statusVersion: () => statusVersion,
       dispose() {
         disposed = true;
         clearTimeout(timer);
@@ -44150,13 +44170,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, payload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, payload, options, bridge);
     const now = Date.now();
+    const scheduler = route === "/proxy-status" ? window.__codexPlusReadScheduler : null;
+    const statusVersion = scheduler?.statusVersion?.();
     let entry = codexPlusExtensionCallCache.get(cacheKey);
-    if (!entry || now - entry.at >= windowMs) {
-      const fresh = { at: now, windowMs, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
+    // 活动时 1.2 秒的状态轮询需要新结果。轮次切换和重新可见也只淘汰已完成的旧状态。
+    const staleStatus = scheduler && entry?.settled &&
+      (entry.statusVersion !== statusVersion || (scheduler.active() && now - entry.at >= 1000));
+    if (!entry || now - entry.at >= windowMs || staleStatus) {
+      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
       entry = fresh;
       codexPlusExtensionCallCacheStore(cacheKey, fresh);
       // 失败不留在缓存里：否则一次偶发错误会在一个窗口内被放大给所有轮询者。
-      fresh.request.catch(() => codexPlusExtensionCallCacheDrop(cacheKey, fresh));
+      fresh.request.then(
+        () => { fresh.settled = true; },
+        () => codexPlusExtensionCallCacheDrop(cacheKey, fresh),
+      );
     }
     const shared = entry;
     return codexPlusExtensionAwaitRequest(shared.request, route, options, {
@@ -45735,7 +45763,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
               if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
-                window.__codexPlusReadScheduler?.noteTurn();
+                window.__codexPlusReadScheduler?.noteTurn(method);
               }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
