@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
+pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
 
@@ -2699,13 +2700,17 @@ fn chat_completion_to_response_with_context(
         output.push(reasoning);
     }
     let tool_items = chat_tool_calls_to_response_output_items(message, tool_context);
-    if let Some(mut message) = chat_message_to_response_output_item(message, &response_id) {
-        // 与流式转换一致：无工具调用的消息即本轮最终回答（issue #2659，设置里打开才补）。
-        if message_phase_fill_enabled() {
-            let text = response_message_item_text(&message);
-            message["phase"] = json!(filled_message_phase(&text, !tool_items.is_empty()));
+    if let Some(message) = chat_message_to_response_output_item(message, &response_id) {
+        let items = inline_reasoning::split_message(&message, output.len() as u64)
+            .unwrap_or_else(|| vec![message]);
+        for mut item in items {
+            // 与流式转换一致：只给拆分后的可见消息补阶段标记（#2659）。
+            if item["type"] == "message" && message_phase_fill_enabled() {
+                let text = response_message_item_text(&item);
+                item["phase"] = json!(filled_message_phase(&text, !tool_items.is_empty()));
+            }
+            output.push(item);
         }
-        output.push(message);
     }
     output.extend(tool_items);
 
@@ -10250,6 +10255,16 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
         } else {
             upstream_body.to_vec()
         };
+        let body = if is_stream && inline_reasoning::is_deepseek(request_json.get("model")) {
+            let mut transformer = ResponsesSseTransformer::for_request(Some(&request_json));
+            let mut bytes = transformer.push_bytes(&body);
+            bytes.extend(transformer.flush_eof());
+            bytes
+        } else if is_stream {
+            body
+        } else {
+            inline_reasoning::normalize_bytes(body, Some(&request_json))
+        };
         let (body, invalid_native_web_search) =
             reject_invalid_native_web_search_response(&body, &upstream_content_type)?;
         return Ok(ProxyHttpResponse {
@@ -10648,19 +10663,7 @@ struct ReasoningItemState {
     done: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum InlineThinkMode {
-    #[default]
-    Detecting,
-    Reasoning,
-    Text,
-}
-
-#[derive(Debug, Default)]
-struct InlineThinkState {
-    mode: InlineThinkMode,
-    buffer: String,
-}
+type InlineThinkState = inline_reasoning::Prefix;
 
 #[derive(Debug, Default)]
 struct ToolCallState {
@@ -10807,12 +10810,16 @@ impl ChatSseState {
                 }
             }
 
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array)
+                && !tool_calls.is_empty()
+            {
                 self.flush_inline_think_at_boundary_into(output);
                 self.finalize_reasoning_into(output);
                 for tool_call in tool_calls {
                     self.push_tool_call_delta_into(tool_call, output);
                 }
+                // 遇到工具后的正文属于新的消息，不能复用已结束的文本项或推理项。
+                self.finalize_text_into(output);
             }
         }
 
@@ -10824,79 +10831,41 @@ impl ChatSseState {
     }
 
     fn push_content_delta_into(&mut self, delta: &str, output: &mut String) {
-        match self.inline_think.mode {
-            InlineThinkMode::Text => {
-                self.finalize_reasoning_into(output);
-                self.push_text_delta_into(delta, output);
-            }
-            InlineThinkMode::Detecting => {
-                self.inline_think.buffer.push_str(delta);
-                match leading_think_prefix_decision(&self.inline_think.buffer) {
-                    ThinkPrefixDecision::NeedMore => {}
-                    ThinkPrefixDecision::Reasoning => {
-                        self.inline_think.mode = InlineThinkMode::Reasoning;
-                        self.drain_complete_inline_think_into(output);
-                    }
-                    ThinkPrefixDecision::Text => {
-                        self.inline_think.mode = InlineThinkMode::Text;
-                        let text = std::mem::take(&mut self.inline_think.buffer);
-                        self.finalize_reasoning_into(output);
-                        self.push_text_delta_into(&text, output);
-                    }
-                }
-            }
-            InlineThinkMode::Reasoning => {
-                self.inline_think.buffer.push_str(delta);
-                self.drain_complete_inline_think_into(output);
-            }
-        }
-    }
-
-    fn drain_complete_inline_think_into(&mut self, output: &mut String) {
-        let Some((reasoning, answer)) = split_leading_think_block(&self.inline_think.buffer) else {
+        if self.inline_think.plain {
+            self.finalize_reasoning_into(output);
+            self.push_text_delta_into(delta, output);
             return;
-        };
-        self.inline_think.mode = InlineThinkMode::Text;
-        self.inline_think.buffer.clear();
-        if !reasoning.is_empty() {
-            self.push_reasoning_delta_into(&reasoning, output);
+        }
+        self.inline_think.push(delta);
+        for text in std::mem::take(&mut self.inline_think.blocks) {
+            self.finalize_reasoning_into(output);
+            self.push_reasoning_delta_into(&text, output);
             self.finalize_reasoning_into(output);
         }
-        if !answer.is_empty() {
-            self.push_text_delta_into(&answer, output);
+        if self.inline_think.plain {
+            let text = self.inline_think.remainder().to_string();
+            self.inline_think.buffer.clear();
+            if !text.is_empty() {
+                self.finalize_reasoning_into(output);
+                self.push_text_delta_into(&text, output);
+            }
         }
     }
 
     fn flush_inline_think_at_boundary_into(&mut self, output: &mut String) {
-        match self.inline_think.mode {
-            InlineThinkMode::Text => {}
-            InlineThinkMode::Detecting => {
-                self.inline_think.mode = InlineThinkMode::Text;
-                let text = std::mem::take(&mut self.inline_think.buffer);
-                if !text.is_empty() {
-                    self.finalize_reasoning_into(output);
-                    self.push_text_delta_into(&text, output);
-                }
+        let prefix = std::mem::take(&mut self.inline_think);
+        let text = prefix.remainder();
+        if text.is_empty() { return; }
+        // 沿用 Chat 对截断思考的处理，不能把未完成的推理误报成答案。
+        if prefix.unclosed() {
+            let reasoning = text.trim_start().strip_prefix(THINK_OPEN_TAG).unwrap_or(text).trim();
+            if !reasoning.is_empty() {
+                self.push_reasoning_delta_into(reasoning, output);
+                self.finalize_reasoning_into(output);
             }
-            InlineThinkMode::Reasoning => {
-                let buffered = std::mem::take(&mut self.inline_think.buffer);
-                self.inline_think.mode = InlineThinkMode::Text;
-                if let Some((reasoning, answer)) = split_leading_think_block(&buffered) {
-                    if !reasoning.is_empty() {
-                        self.push_reasoning_delta_into(&reasoning, output);
-                        self.finalize_reasoning_into(output);
-                    }
-                    if !answer.is_empty() {
-                        self.push_text_delta_into(&answer, output);
-                    }
-                    return;
-                }
-                let reasoning = strip_leading_think_open_tag(&buffered).unwrap_or(buffered);
-                if !reasoning.is_empty() {
-                    self.push_reasoning_delta_into(&reasoning, output);
-                    self.finalize_reasoning_into(output);
-                }
-            }
+        } else {
+            self.finalize_reasoning_into(output);
+            self.push_text_delta_into(text, output);
         }
     }
 
@@ -10924,9 +10893,14 @@ impl ChatSseState {
     }
 
     fn push_reasoning_delta_into(&mut self, delta: &str, output: &mut String) {
-        if !self.reasoning.added {
+        if !self.reasoning.added || self.reasoning.done {
             let output_index = self.next_output_index();
-            let item_id = format!("rs_{}", self.response_id);
+            let item_id = if self.reasoning.done {
+                self.reasoning = ReasoningItemState::default();
+                format!("rs_{}_{output_index}", self.response_id)
+            } else {
+                format!("rs_{}", self.response_id)
+            };
             self.reasoning.output_index = Some(output_index);
             self.reasoning.item_id = item_id.clone();
             self.reasoning.added = true;
@@ -10975,9 +10949,14 @@ impl ChatSseState {
     }
 
     fn push_text_delta_into(&mut self, delta: &str, output: &mut String) {
-        if !self.text.added {
+        if !self.text.added || self.text.done {
             let output_index = self.next_output_index();
-            let item_id = format!("msg_{}", response_id_body(&self.response_id));
+            let item_id = if self.text.done {
+                self.text = TextItemState::default();
+                format!("msg_{}_{output_index}", response_id_body(&self.response_id))
+            } else {
+                format!("msg_{}", response_id_body(&self.response_id))
+            };
             self.text.output_index = Some(output_index);
             self.text.item_id = item_id.clone();
             self.text.added = true;
@@ -11751,26 +11730,6 @@ fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
 
 fn chat_delta_reasoning_text(delta: &Value) -> Option<String> {
     extract_reasoning_field_text(delta)
-}
-
-enum ThinkPrefixDecision {
-    NeedMore,
-    Reasoning,
-    Text,
-}
-
-fn leading_think_prefix_decision(buffer: &str) -> ThinkPrefixDecision {
-    let trimmed = buffer.trim_start();
-    if trimmed.is_empty() {
-        return ThinkPrefixDecision::NeedMore;
-    }
-    if trimmed.starts_with(THINK_OPEN_TAG) {
-        return ThinkPrefixDecision::Reasoning;
-    }
-    if THINK_OPEN_TAG.starts_with(trimmed) {
-        return ThinkPrefixDecision::NeedMore;
-    }
-    ThinkPrefixDecision::Text
 }
 
 fn extract_chat_sse_error(value: &Value) -> (String, Option<String>) {
@@ -14371,7 +14330,7 @@ fn responses_tool_choice_to_chat(
 }
 
 fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
-    let reasoning = chat_reasoning_text(message)?;
+    let reasoning = extract_reasoning_field_text(message)?;
     if reasoning.is_empty() {
         return None;
     }
@@ -14383,28 +14342,9 @@ fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) ->
     }))
 }
 
-fn chat_reasoning_text(message: &Value) -> Option<String> {
-    if let Some(reasoning) = extract_reasoning_field_text(message) {
-        return Some(reasoning);
-    }
-
-    if let Some(content) = message.get("content").and_then(Value::as_str) {
-        if let Some((reasoning, _answer)) = split_leading_think_block(content) {
-            if !reasoning.is_empty() {
-                return Some(reasoning);
-            }
-        }
-    }
-
-    None
-}
-
 fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
     let mut content = Vec::new();
     if let Some(text) = message.get("content").and_then(Value::as_str) {
-        let text = split_leading_think_block(text)
-            .map(|(_reasoning, answer)| answer)
-            .unwrap_or_else(|| text.to_string());
         if !text.is_empty() {
             content.push(json!({ "type": "output_text", "text": text, "annotations": [] }));
         }
@@ -14991,31 +14931,8 @@ fn tool_call_item_id(call_id: &str, name: &str, tool_context: &CodexToolContext)
 }
 
 fn split_leading_think_block(text: &str) -> Option<(String, String)> {
-    let leading_ws_len = text.len() - text.trim_start().len();
-    let after_ws = &text[leading_ws_len..];
-    if !after_ws.starts_with(THINK_OPEN_TAG) {
-        return None;
-    }
-    let body_start = leading_ws_len + THINK_OPEN_TAG.len();
-    let close_relative = text[body_start..].find(THINK_CLOSE_TAG)?;
-    let close_start = body_start + close_relative;
-    let answer_start = close_start + THINK_CLOSE_TAG.len();
-    Some((
-        text[body_start..close_start].trim().to_string(),
-        strip_think_answer_separator(&text[answer_start..]).to_string(),
-    ))
-}
-
-fn strip_leading_think_open_tag(text: &str) -> Option<String> {
-    let leading_ws_len = text.len() - text.trim_start().len();
-    let after_ws = &text[leading_ws_len..];
-    after_ws
-        .strip_prefix(THINK_OPEN_TAG)
-        .map(|value| value.trim().to_string())
-}
-
-fn strip_think_answer_separator(text: &str) -> &str {
-    text.trim_start_matches(['\r', '\n', '\t', ' '])
+    let (blocks, answer) = inline_reasoning::split(text)?;
+    Some((blocks.join("\n"), answer))
 }
 
 fn extract_reasoning_field_text(value: &Value) -> Option<String> {
@@ -19644,6 +19561,7 @@ mod compaction_probe_body_limit_tests {
 }
 #[derive(Default)]
 pub(crate) struct ResponsesSseTransformer {
+    inline_reasoning: Option<Box<inline_reasoning::Stream>>,
     buf: Vec<u8>,
     saw_done_marker: bool,
     event_tail: [u8; 4],
@@ -20037,6 +19955,8 @@ impl ResponsesSseTransformer {
             });
         Self {
             apply_patch_declared_as_function,
+            inline_reasoning: inline_reasoning::is_deepseek(request.and_then(|body| body.get("model")))
+                .then(Box::default),
             ..Self::default()
         }
     }
@@ -20049,11 +19969,16 @@ impl ResponsesSseTransformer {
 
     /// 只给缺 `phase` 的助手消息补阶段标记，不做其它改写、不判定成败：
     /// 接在 exec 兼容等自带完整 SSE 转换的链路后面（#2761），那些链路自己负责终态与失败。
+    #[cfg(test)]
     pub(crate) fn phase_fill_only() -> Self {
+        Self::for_adapted_stream(None, true)
+    }
+
+    pub(crate) fn for_adapted_stream(request: Option<&Value>, fill: bool) -> Self {
         Self {
-            phase_fill: Some(MessagePhaseFill::default()),
+            phase_fill: fill.then(MessagePhaseFill::default),
             phase_only: true,
-            ..Self::default()
+            ..Self::for_request(request)
         }
     }
 
@@ -20079,11 +20004,24 @@ impl ResponsesSseTransformer {
 
     /// 上游结束时取出仍在暂存的消息事件（原样，不补阶段）。
     /// 正常流会在 `response.completed` 时放行，这里只兜底断流的情况。
+    fn flush_reasoning(&mut self) -> Vec<u8> {
+        let frames = self.inline_reasoning.as_mut().map(|state| state.flush()).unwrap_or_default();
+        self.normalized_frames(frames)
+    }
+
+    fn normalized_frames(&mut self, frames: Vec<String>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for frame in frames {
+            bytes.extend(self.process_event_inner(frame.as_bytes(), false));
+            if self.failed { break; }
+        }
+        bytes
+    }
+
     pub(crate) fn flush_pending(&mut self) -> Vec<u8> {
-        self.phase_fill
-            .as_mut()
-            .map(|fill| fill.release(None))
-            .unwrap_or_default()
+        let mut out = self.flush_reasoning();
+        if let Some(fill) = self.phase_fill.as_mut() { out.extend(fill.release(None)); }
+        out
     }
 
     /// Push upstream bytes; returns bytes ready to write to the client.
@@ -20126,6 +20064,7 @@ impl ResponsesSseTransformer {
             } else if self.buf.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
                 // 超大事件：识别类型后把已缓冲部分连同后续字节原样转发到事件边界。
                 let event_type = sse_event_type_from_prefix(&self.buf);
+                out.extend(self.flush_reasoning());
                 // 暂存的消息必须先于超大事件写出，按该事件类型决定阶段。
                 if let Some(fill) = self.phase_fill.as_mut() {
                     out.extend(fill.observe("", &event_type, &Value::Null).0);
@@ -20219,6 +20158,10 @@ impl ResponsesSseTransformer {
     }
 
     fn process_event(&mut self, event_bytes: &[u8]) -> Vec<u8> {
+        self.process_event_inner(event_bytes, true)
+    }
+
+    fn process_event_inner(&mut self, event_bytes: &[u8], normalize: bool) -> Vec<u8> {
         let event_str = match std::str::from_utf8(event_bytes) {
             Ok(s) => s,
             Err(_) => {
@@ -20230,7 +20173,7 @@ impl ResponsesSseTransformer {
         if let Some((event, marker)) = split_joined_done(event_str, true) {
             let mut frame = event.as_bytes().to_vec();
             frame.push(b'\n');
-            let mut output = self.process_event(&frame);
+            let mut output = self.process_event_inner(&frame, normalize);
             if !self.failed {
                 output.extend_from_slice(marker.as_bytes());
             }
@@ -20253,6 +20196,11 @@ impl ResponsesSseTransformer {
             Err(_) => {
                 if data_json_str.trim() == "[DONE]" {
                     self.saw_done_marker = true;
+                    if normalize && self.inline_reasoning.is_some() {
+                        let mut out = self.flush_reasoning();
+                        out.extend_from_slice(event_bytes);
+                        return out;
+                    }
                 } else {
                     self.final_response_invalid = true;
                 }
@@ -20272,6 +20220,19 @@ impl ResponsesSseTransformer {
         };
         if self.strip_backend_events && is_backend_private_event(event_type) {
             return Vec::new();
+        }
+
+        if normalize {
+            if self.inline_reasoning.is_none()
+                && inline_reasoning::is_deepseek(data_json.pointer("/response/model"))
+            {
+                self.inline_reasoning = Some(Box::default());
+            }
+            if let Some(inline) = self.inline_reasoning.as_mut()
+                && let Some(frames) = inline.handle(event_str, event_type, &data_json)
+            {
+                return self.normalized_frames(frames);
+            }
         }
 
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。

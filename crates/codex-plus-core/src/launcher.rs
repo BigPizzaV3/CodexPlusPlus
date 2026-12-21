@@ -3734,8 +3734,13 @@ async fn handle_protocol_proxy_connection_inner(
             let mut converter =
                 crate::responses_exec_sse::ExecSseAdapter::for_adaptation(upstream.tool_adaptation());
             // exec 兼容链路不经过 ResponsesSseTransformer，阶段标记要在它的输出上单独补（#2761）。
-            let mut phase = (crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client)
-                .then(crate::protocol_proxy::ResponsesSseTransformer::phase_fill_only);
+            let fill = crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client;
+            let deepseek = crate::protocol_proxy::inline_reasoning::is_deepseek(
+                request_json.as_ref().and_then(|v| v.get("model")),
+            );
+            let mut phase = (fill || deepseek).then(|| {
+                crate::protocol_proxy::ResponsesSseTransformer::for_adapted_stream(request_json.as_ref(), fill)
+            });
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
             let idle_timeout = upstream_stream_idle_timeout();
             let mut stream_error = None;
@@ -3896,6 +3901,7 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
                 &upstream.tool_adaptation(),
             );
+            let body = crate::protocol_proxy::inline_reasoning::normalize_bytes(body, request_json.as_ref());
             write_http_response_with_usage(stream, "200 OK", "application/json; charset=utf-8", &body, usage_headers).await?;
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(valid);
@@ -3903,7 +3909,7 @@ async fn handle_protocol_proxy_connection_inner(
             stream.shutdown().await?;
             return Ok(());
         } else {
-            upstream_body
+            crate::protocol_proxy::inline_reasoning::normalize_bytes(upstream_body, request_json.as_ref())
         };
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
@@ -3975,13 +3981,15 @@ pub(crate) fn non_stream_body_to_responses(
 ) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
         // ChatGPT 订阅后端只回流式结果：客户端要非流式时，从 response.completed 里取完整响应。
-        if let Ok(upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
+        if let Ok(mut upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
+            crate::protocol_proxy::inline_reasoning::normalize(&mut upstream_json, request_json);
             let usage = upstream_json.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((upstream_json, usage));
         }
-        if let Some(response) =
+        if let Some(mut response) =
             crate::gateway::chatgpt_backend::responses_json_from_sse(upstream_body)
         {
+            crate::protocol_proxy::inline_reasoning::normalize(&mut response, request_json);
             let usage = response.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((response, usage));
         }
@@ -11924,6 +11932,30 @@ mod proxy_stream_tests {
                 .contains("完成事件")
         );
         assert_eq!(output, body);
+    }
+
+    #[tokio::test]
+    async fn deepseek_native_rewrites_think_across_prefetch_and_http_chunks() {
+        let prefix = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"deepseek-v4.1-flash-1214\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"<th"
+        );
+        let body = concat!(
+            "ink>步骤</thi\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"nk>回答\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"role\":\"assistant\",\"id\":\"msg_a\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>步骤</think>回答\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":42,\"output_tokens\":5}}}\n\n"
+        );
+        let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+            prefix.as_bytes(), body, false, UpstreamWireApi::Responses, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(usage.unwrap().input_tokens,42);
+        assert!(output.contains("response.reasoning_summary_text.delta"));
+        assert!(output.contains("\"delta\":\"步骤\""));
+        assert!(output.contains("\"delta\":\"回答\""));
+        assert!(!output.contains("<th"));
+        assert!(!output.contains("</th"));
     }
 
     #[tokio::test]
