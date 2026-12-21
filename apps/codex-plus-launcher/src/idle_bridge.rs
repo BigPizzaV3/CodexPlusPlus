@@ -35,7 +35,10 @@ async fn idle_bridge_request_budget() -> Result<()> {
         Arc::new(LauncherDataService::default()),
     )
     .with_helper_port(port);
-    let mut child = tokio::process::Command::new("node")
+    let mut command = tokio::process::Command::new("node");
+    #[cfg(windows)]
+    command.creation_flags(codex_plus_core::windows_create_no_window());
+    let mut child = command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/idle_bridge.mjs"))
         .arg(database)
         .stdin(Stdio::piped())
