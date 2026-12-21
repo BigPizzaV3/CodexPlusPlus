@@ -58,7 +58,7 @@ export const COMPAT_TOGGLE_OPTIONS: CompatToggleOption[] = [
   {
     key: "imageCompress",
     title: "大图压缩",
-    description: "长任务里 Codex 自动截图可能把请求体撑过上游上限（413）。开启后转发前把超过 256KB 的 base64 图片缩放到最长边 1600px 并转成 JPEG（质量 60），压缩失败或非图片时原样放行；不影响外部图片 URL。",
+    description: "长会话或切换供应商后，Codex 自动截图历史可能把请求体撑过上游中转的大小上限，返回 HTTP 413（Request Entity Too Large）。开启后转发前把超过 256KB 的 base64 图片缩放到最长边 1600px 并转成 JPEG（质量 60），压缩失败或非图片时原样放行；不影响外部图片 URL。",
     directNote: "请求改走本地代理。",
     fieldClass: "relay-field-image-compress",
     protocols: ["responses", "chatCompletions"],
@@ -66,7 +66,7 @@ export const COMPAT_TOGGLE_OPTIONS: CompatToggleOption[] = [
   {
     key: "zstdRequestCompression",
     title: "上游 Zstd 请求体压缩",
-    description: "转发 HTTP JSON 请求体到上游前以 Zstd（Level 3）无损压缩并附带 Content-Encoding: zstd，可减少长上下文上传流量与耗时；仅对支持 Zstd 的上游（如 Sub2API）开启。遇上游返回 415 不支持时自动回退未压缩重发，不影响 SSE 流式响应与 WebSocket。",
+    description: "转发 HTTP JSON 请求体到上游前以 Zstd（Level 3）无损压缩并附带 Content-Encoding: zstd，可减少长上下文上传流量与耗时，也能缓解长会话、切换供应商后因请求体过大导致的上游 HTTP 413；仅对支持 Zstd 的上游（如 Sub2API）开启。遇上游返回 415 不支持时自动回退未压缩重发，不影响 SSE 流式响应与 WebSocket。",
     directNote: "请求改走本地代理。",
     fieldClass: "relay-field-zstd-request-compression",
     protocols: ["responses", "chatCompletions", "anthropicMessages", "gemini"],

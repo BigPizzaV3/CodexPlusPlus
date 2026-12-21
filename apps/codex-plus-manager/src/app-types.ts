@@ -528,6 +528,14 @@ export type RequestLogEntry = {
   cost?: UsageCost | null;
   /** 本条请求是否在内存抓包缓存里有完整报文（用于检视与重放）。 */
   hasCapture?: boolean;
+  /** 转发给上游的请求体字节数（#3879）；旧日志没有该字段。 */
+  requestBodyBytes?: number;
+  /** 请求体里内联（base64）图片的数量。 */
+  inlineImageCount?: number;
+  /** 请求体里内联图片的总字节数。 */
+  inlineImageBytes?: number;
+  /** 是否因体积过大自动压缩后重试过。 */
+  payloadShrunk?: boolean;
 };
 
 export type SettingsResult = CommandResult<SettingsPayload>;
