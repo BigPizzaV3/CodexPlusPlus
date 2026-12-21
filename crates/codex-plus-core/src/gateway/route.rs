@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-use crate::gateway::key_pool::{self, KeyLimits, KeyRef};
+use crate::gateway::key_pool::{self, KeyLimits, KeyRef, RequestPurpose};
 use crate::gateway::quota::{ResetRank, best_reset_priority_rank};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
@@ -2755,7 +2755,7 @@ pub fn resolve_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, false)
+    resolve_plan_with(gateway, agent, requested_model, conversation, true, false, None)
 }
 
 /// 同 [`resolve_plan`]，再看请求体里有没有图片：模型组设了图像输入模型、请求上下文又带图片时，
@@ -2768,7 +2768,7 @@ pub fn resolve_plan_for_request(
     request: &serde_json::Value,
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, true, images)
+    resolve_plan_with(gateway, agent, requested_model, conversation, true, images, request.get("model").and_then(serde_json::Value::as_str))
 }
 
 /// 只预览：和 [`resolve_plan`] 选出同样的第一个候选，但不推进模型组轮换 / 权重和 Key 轮询的进度。
@@ -2779,7 +2779,7 @@ pub fn preview_plan(
     requested_model: &str,
     conversation: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, false)
+    resolve_plan_with(gateway, agent, requested_model, conversation, false, false, None)
 }
 
 /// 同 [`preview_plan`]，带图片的请求按图像输入模型预览（与 [`resolve_plan_for_request`] 一致）。
@@ -2791,7 +2791,12 @@ pub fn preview_plan_for_request(
     request: &serde_json::Value,
 ) -> anyhow::Result<RoutePlan> {
     let images = request_has_images(request);
-    resolve_plan_with(gateway, agent, requested_model, conversation, false, images)
+    resolve_plan_with(gateway, agent, requested_model, conversation, false, images, request.get("model").and_then(serde_json::Value::as_str))
+}
+
+fn is_codex_review(model: &str) -> bool {
+    let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+    slug.rsplit('/').next().is_some_and(|name| name == crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL)
 }
 
 fn resolve_plan_with(
@@ -2801,6 +2806,7 @@ fn resolve_plan_with(
     conversation: Option<&str>,
     advance: bool,
     images: bool,
+    source_model: Option<&str>,
 ) -> anyhow::Result<RoutePlan> {
     // 路由组按 Agent 各自一份（#2972）：只按这个 Agent 的路由组展开。
     let scoped = gateway.for_agent(agent);
@@ -2816,6 +2822,14 @@ fn resolve_plan_with(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    // #3871 在绑定、动态规则或模型组改写之前记住用途。不能把所有直接请求判定模型的对话都当成审批。
+    let purpose = if *agent == ToolId::Codex
+        && (is_codex_review(requested_model) || source_model.is_some_and(is_codex_review))
+    {
+        RequestPurpose::AutoReview
+    } else {
+        RequestPurpose::General
+    };
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
     let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
         if is_claude_review(agent, requested_model) {
@@ -2922,8 +2936,11 @@ fn resolve_plan_with(
             }
             (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
         };
+    if purpose == RequestPurpose::AutoReview {
+        sticky_ttl = None;
+    }
     // 只有 Codex 的依次自动组参与。先按原顺序检查额度，连会话记住的 API 也不能越过 Stop / NextPermitted。
-    let check_reset_order = *agent == ToolId::Codex
+    let check_reset_order = purpose == RequestPurpose::General && *agent == ToolId::Codex
         && binding.subscription_reset_priority
         && memory_stage.is_none()
         && image_group.is_none()
@@ -2955,7 +2972,7 @@ fn resolve_plan_with(
         // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
         let mut verdict = Ok(());
         for view in relay.credential_views() {
-            verdict = gate.check(gateway, &view);
+            verdict = gate.check_for(gateway, &view, purpose);
             if verdict.is_ok() {
                 break;
             }
@@ -3055,14 +3072,15 @@ fn resolve_plan_with(
             .unwrap_or_default();
         // 带上上游模型：只因别的模型被限流而冷却的 Key 照常可用（#3229）。
         let no_credentials = crate::gateway::store::ProviderCredentials::default();
-        let order = key_pool::order_credentials(
+        let order = key_pool::order_credentials_for(
             &relay,
             &upstream_model,
             provider.map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
-            conversation.as_deref(),
+            conversation.as_deref().filter(|_| purpose == RequestPurpose::General),
             now,
             advance,
+            purpose,
         );
         if let Some(soonest) = order.soonest {
             cooling = Some(cooling.map_or(soonest, |current| current.min(soonest)));
@@ -3090,7 +3108,7 @@ fn resolve_plan_with(
             let bypass = match key.reason {
                 // 自己在冷却的 Key 可能同时赶上供应商熔断：熔断没关掉时仍按熔断拦着。
                 key_pool::WaitReason::Cooling => {
-                    cooldown_off && (breaker_off || !key_pool::breaker_open(&key.candidate.key.relay_id, now))
+                    cooldown_off && (breaker_off || !key_pool::breaker_open_for(&key.candidate.key, &upstream_model, now))
                 }
                 key_pool::WaitReason::Breaker => breaker_off,
             };
@@ -3152,7 +3170,7 @@ fn resolve_plan_with(
     }
     Ok(RoutePlan {
         agent: agent.clone(),
-        source_model: requested_model.trim().to_string(),
+        source_model: source_model.filter(|_| purpose == RequestPurpose::AutoReview).unwrap_or(requested_model).trim().to_string(),
         model,
         group_id,
         conversation,
@@ -5631,6 +5649,44 @@ mod tests {
 
     fn reset_ids(plan: &RoutePlan) -> Vec<&str> {
         plan.candidates.iter().map(|candidate| candidate.relay.id.as_str()).collect()
+    }
+
+    #[test]
+    fn approval_quota_and_subscription_policy_are_independent_of_the_ordinary_pool() {
+        use crate::gateway::{pipeline, quota, store::SubscriptionPolicy};
+        use key_pool::FailureClass;
+        let id = "review-route-isolated";
+        let mut official = reset_subscription(id, "shared-review", 100_000);
+        official.subscription_policy = Some(SubscriptionPolicy::default());
+        let mut settings = reset_gateway("shared-review", vec![official]);
+        settings.bindings.get_mut("codex").unwrap().auto_review_model = format!("{id}/shared-review");
+        let plan = |settings: &GatewaySettings, model| {
+            resolve_plan(settings, &ToolId::Codex, model, Some("same-session"))
+        };
+        let quota_error = FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(3600)) };
+        let review = plan(&settings, "codex-auto-review").unwrap().candidates.remove(0);
+        assert_eq!(review.key.purpose, RequestPurpose::AutoReview);
+        assert_eq!(review.upstream_model, "shared-review");
+        pipeline::record_candidate_failure(&review, &quota_error, true);
+        assert_ne!(quota::quota_for_relay(&review.relay).unwrap().official_allowed, Some(false));
+        assert!(plan(&settings, "codex-auto-review").unwrap().cooling.is_some());
+        let normal = plan(&settings, "shared-review").unwrap().candidates.remove(0);
+        assert_eq!(normal.key.purpose, RequestPurpose::General);
+        assert!(key_pool::retry_blocked(&normal.key, "shared-review", Instant::now()).is_none());
+        key_pool::reset(id);
+        pipeline::record_candidate_failure(&normal, &quota_error, true);
+        assert!(plan(&settings, "shared-review").is_err());
+        assert_eq!(plan(&settings, "codex-auto-review").unwrap().candidates.len(), 1);
+        let routed = resolve_plan_for_request(
+            &settings, &ToolId::Codex, "shared-review", None,
+            &serde_json::json!({"model":"codex-auto-review"}),
+        ).unwrap();
+        assert_eq!(routed.candidates[0].key.purpose, RequestPurpose::AutoReview);
+        assert_eq!(routed.source_model, "codex-auto-review");
+        settings.providers[0].subscription_policy.as_mut().unwrap().default_used_percent_limit = Some(0);
+        assert!(plan(&settings, "codex-auto-review").is_err(), "显式停用仍生效");
+        key_pool::reset(id);
+        quota::forget(id);
     }
 
     #[test]

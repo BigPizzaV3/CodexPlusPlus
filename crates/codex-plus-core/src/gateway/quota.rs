@@ -367,6 +367,15 @@ impl DispatchGate {
         gateway: &GatewaySettings,
         relay: &RelayProfile,
     ) -> Result<(), SubscriptionBlocked> {
+        self.check_for(gateway, relay, super::key_pool::RequestPurpose::General)
+    }
+
+    pub(super) fn check_for(
+        &mut self,
+        gateway: &GatewaySettings,
+        relay: &RelayProfile,
+        purpose: super::key_pool::RequestPurpose,
+    ) -> Result<(), SubscriptionBlocked> {
         if self.subscription_only
             && !crate::official_login::member_uses_official_login_transport(relay)
         {
@@ -376,7 +385,7 @@ impl DispatchGate {
                 message: "订阅账号的回退策略仅允许下一个订阅账号，未允许 API 回退".to_string(),
             });
         }
-        let result = dispatch_decision(gateway, relay);
+        let result = dispatch_decision_for(gateway, relay, purpose);
         if result.as_ref().is_err_and(|blocked| {
             matches!(&blocked.action, &SubscriptionLimitAction::NextPermitted)
         }) {
@@ -442,7 +451,16 @@ pub fn dispatch_decision(
     gateway: &GatewaySettings,
     relay: &RelayProfile,
 ) -> Result<(), SubscriptionBlocked> {
-    dispatch_decision_at(gateway, relay, now_ms())
+    dispatch_decision_for(gateway, relay, super::key_pool::RequestPurpose::General)
+}
+
+/// 普通订阅的自动耗尽标记不代表自动审批容量也已耗尽。手动停用、显式限额和未知额度策略仍然有效。
+pub(super) fn dispatch_decision_for(
+    gateway: &GatewaySettings,
+    relay: &RelayProfile,
+    purpose: super::key_pool::RequestPurpose,
+) -> Result<(), SubscriptionBlocked> {
+    dispatch_for_at(gateway, relay, now_ms(), purpose)
 }
 
 fn dispatch_decision_at(
@@ -450,6 +468,16 @@ fn dispatch_decision_at(
     relay: &RelayProfile,
     now: u64,
 ) -> Result<(), SubscriptionBlocked> {
+    dispatch_for_at(gateway, relay, now, super::key_pool::RequestPurpose::General)
+}
+
+fn dispatch_for_at(
+    gateway: &GatewaySettings,
+    relay: &RelayProfile,
+    now: u64,
+    purpose: super::key_pool::RequestPurpose,
+) -> Result<(), SubscriptionBlocked> {
+    let auto_review = purpose == super::key_pool::RequestPurpose::AutoReview;
     if !crate::official_login::member_uses_official_login_transport(relay) {
         return Ok(());
     }
@@ -487,7 +515,7 @@ fn dispatch_decision_at(
             || quota
                 .official_limit_resets_at_ms
                 .is_some_and(|reset| reset > now));
-    if official_limit_active && (quota.official_allowed == Some(false)
+    if !auto_review && official_limit_active && (quota.official_allowed == Some(false)
         || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true)))
     {
         return Err(denied(policy.on_limit.clone(), 429, "官方订阅额度受限，请等待重置或刷新额度"));
@@ -510,7 +538,11 @@ fn dispatch_decision_at(
         }
         let cap = window.window_minutes
             .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
-            .or(policy.default_used_percent_limit).unwrap_or(100).min(100);
+            .or(policy.default_used_percent_limit);
+        if auto_review && cap.is_none() {
+            continue;
+        }
+        let cap = cap.unwrap_or(100).min(100);
         if window.used_percent >= f64::from(cap) {
             let label = window.window_minutes.map(|minutes| format!("{minutes} 分钟窗口"))
                 .unwrap_or_else(|| "官方窗口".to_string());

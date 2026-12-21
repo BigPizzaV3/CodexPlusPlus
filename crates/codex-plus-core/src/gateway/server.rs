@@ -792,11 +792,16 @@ pub(crate) async fn open_responses_for_agent(
     }
 }
 
-fn cooling_message(wait: std::time::Duration) -> String {
-    format!(
-        "本地服务的所有上游 Key 都在冷却或熔断中，约 {} 秒后恢复",
-        wait.as_secs().max(1)
-    )
+fn cooling_message(wait: std::time::Duration, trace: &crate::request_log::RequestTrace) -> String {
+    let target = if trace.model == crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL {
+        "自动审批通道"
+    } else {
+        "当前模型"
+    };
+    // 只返回目标模型，不暴露账号名、凭据、供应商内网地址。
+    let model: String = trace.upstream_model.chars().filter(|c| !c.is_control()).take(96).collect();
+    let label = if model.is_empty() { String::new() } else { format!("「{model}」") };
+    format!("{target}{label}的可用凭据正在冷却，约 {} 秒后恢复", wait.as_secs().max(1))
 }
 
 /// 本地回的 429：带上候选循环的 trace，请求日志才看得出本来要发给哪家、哪个模型（#3229）。
@@ -815,7 +820,7 @@ fn cooling_response(
         upstream_reasoning_included: false,
         buffered_body: Some(
             serde_json::to_vec(&json!({
-                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait) }
+                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait, &trace) }
             }))
             .unwrap_or_default(),
         ),
@@ -1410,8 +1415,8 @@ async fn handle_claude_messages(
     match outcome.upstream {
         GatewayUpstream::Cooling(wait) => {
             request_log.record_trace(&trace, 429, false);
-            request_log.record_error("429 Too Many Requests", cooling_message(wait));
-            let body = serde_json::to_vec(&dialect.error_body(429, &cooling_message(wait)))?;
+            request_log.record_error("429 Too Many Requests", cooling_message(wait, &trace));
+            let body = serde_json::to_vec(&dialect.error_body(429, &cooling_message(wait, &trace)))?;
             write_with_retry_after(
                 stream,
                 429,
@@ -2143,6 +2148,24 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn cooling_response_identifies_requested_channel_without_disclosing_provider() {
+        for (model, expected) in [("codex-auto-review", "自动审批通道"), ("chat", "当前模型")] {
+            let trace = crate::request_log::RequestTrace {
+                model: model.into(),
+                upstream_model: "target".into(),
+                relay_name: "private-account".into(),
+                ..Default::default()
+            };
+            let response = cooling_response(std::time::Duration::from_secs(4694), trace);
+            let value: serde_json::Value = serde_json::from_slice(response.buffered_body.as_deref().unwrap()).unwrap();
+            let message = value["error"]["message"].as_str().unwrap();
+            assert_eq!(value["error"]["code"], "gateway_keys_cooling");
+            assert!(message.contains(expected) && message.contains("target") && message.contains("4694"));
+            assert!(!message.contains("private-account") && !message.contains("所有上游"));
+        }
+    }
 
     #[test]
     fn dsh_chat_cache_scopes_fallback_to_the_conversation_prefix() {

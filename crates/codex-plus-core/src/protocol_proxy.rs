@@ -18915,6 +18915,7 @@ mod proxy_auto_retry_tests {
         let key = KeyRef {
             relay_id: "auto-retry-cooling-unit".to_string(),
             key_id: "a".to_string(),
+            purpose: Default::default(),
             fingerprint: 1,
         };
         let mut state = ProxyAutoRetry::from_settings(&enabled_settings()).unwrap();
@@ -18936,7 +18937,7 @@ mod proxy_auto_retry_tests {
             Instant::now(),
         );
         assert_eq!(state.blocked(), Some("cooling"));
-        // 额度耗尽冷却整个 Key：别的模型也不再重试。
+        // 额度耗尽也只拦截对应模型的重试。
         let mut other = ProxyAutoRetry::from_settings(&enabled_settings()).unwrap();
         other.gateway_key = Some((key.clone(), "model-c".to_string()));
         assert_eq!(other.blocked(), None);

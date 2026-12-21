@@ -245,7 +245,7 @@ async fn open_candidates(
             } else {
                 crate::gateway::store::GatewaySettings::default()
             };
-            if let Err(blocked) = dispatch_gate.check(&gateway, &candidate.relay) {
+            if let Err(blocked) = dispatch_gate.check_for(&gateway, &candidate.relay, candidate.key.purpose) {
                 match &blocked.action {
                     &crate::gateway::store::SubscriptionLimitAction::ApiFallback
                     | &crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
@@ -371,7 +371,9 @@ async fn open_candidates(
                             key_conversation: conversation.map(str::to_string),
                             remember_route: deferred.is_empty(),
                         });
-                        observe_quota_headers(&candidate.relay, &ready.headers);
+                        if candidate.key.purpose == key_pool::RequestPurpose::General {
+                            observe_quota_headers(&candidate.relay, &ready.headers);
+                        }
                         return Ok(GatewayOutcome {
                             upstream,
                             trace,
@@ -397,7 +399,9 @@ async fn open_candidates(
                     if deferred.is_empty() {
                         crate::gateway::route::remember_answer(plan, candidate);
                     }
-                    observe_quota(&candidate.relay, &upstream);
+                    if candidate.key.purpose == key_pool::RequestPurpose::General {
+                        observe_quota(&candidate.relay, &upstream);
+                    }
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
@@ -533,6 +537,7 @@ pub(crate) fn record_candidate_failure(
         disable_on_auth_error,
     );
     if let FailureClass::QuotaExhausted { reset_after } = class
+        && candidate.key.purpose == key_pool::RequestPurpose::General
         && !crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
     {
         crate::gateway::quota::record_official_limit_reached(&candidate.relay, *reset_after);
@@ -676,7 +681,7 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
         watch.disable_on_auth_error,
     );
     crate::gateway::speed::record_failure(&watch.key.relay_id, &watch.upstream_model);
-    if let Some(conversation) = watch.key_conversation.as_deref() {
+    if watch.key.purpose == key_pool::RequestPurpose::General && let Some(conversation) = watch.key_conversation.as_deref() {
         key_pool::unpin_conversation(&watch.key, conversation);
     }
     if let Some((group, conversation)) = &watch.group {
@@ -1104,7 +1109,7 @@ pub(crate) async fn attempt_once(
         let gateway = crate::gateway::store::GatewayStore::default()
             .load()
             .context("读取本地服务额度策略失败")?;
-        crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
+        crate::gateway::quota::dispatch_decision_for(&gateway, &candidate.relay, candidate.key.purpose)?;
     }
     let mut response = send_pipeline(settings, candidate, request, false, None)
         .await
@@ -1373,6 +1378,7 @@ mod window_tests {
             key: KeyRef {
                 relay_id: id.to_string(),
                 key_id: String::new(),
+                purpose: Default::default(),
                 fingerprint: 0,
             },
             upstream_model: "m".to_string(),
@@ -1451,6 +1457,7 @@ mod limit_tests {
             key: KeyRef {
                 relay_id: "slow".to_string(),
                 key_id: "a".to_string(),
+                purpose: Default::default(),
                 fingerprint: 0,
             },
             upstream_model: "m".to_string(),
@@ -1515,6 +1522,7 @@ mod stream_watch_tests {
         let key = KeyRef {
             relay_id: relay.to_string(),
             key_id: "k1".to_string(),
+            purpose: Default::default(),
             fingerprint: 0,
         };
         stream_watches().lock().unwrap().insert(

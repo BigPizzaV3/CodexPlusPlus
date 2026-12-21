@@ -219,6 +219,7 @@ async fn success_reports_reply_and_timings_without_touching_routing_state() {
     let key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     let limits = gateway(&store).provider(&id).unwrap().key_limits();
@@ -272,6 +273,7 @@ async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let first_key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     key_pool::record_success(&first_key, "", Some("probe-conversation"));

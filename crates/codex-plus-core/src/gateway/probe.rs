@@ -298,6 +298,7 @@ async fn run(
         key: KeyRef {
             relay_id: prepared.id.clone(),
             key_id: if relay.account_id.is_empty() { result.key_id.clone() } else { relay.account_id.clone() },
+            purpose: Default::default(),
             fingerprint: 0,
         },
         relay: prepared,
@@ -652,6 +653,7 @@ pub async fn probe_reasoning_levels(
         key: KeyRef {
             relay_id: prepared.id.clone(),
             key_id: used_key,
+            purpose: Default::default(),
             fingerprint: 0,
         },
         relay: prepared,
