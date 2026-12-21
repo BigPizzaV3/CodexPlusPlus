@@ -815,6 +815,9 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
             if !has_model_metadata {
                 model["display_name"] = json!(entry.display_name);
                 model["description"] = json!(entry.display_name);
+                // 借用通用模板不能证明未知/第三方模型支持 Responses 原图细节（detail: "original"）；
+                // 仅精确内置元数据或用户 model_metadata 覆写才有此权威（#3878）。
+                model["supports_image_detail_original"] = json!(false);
             }
             model["context_window"] = json!(context_window);
             // 受管目录的窗口可在会话冷恢复时覆盖；固定 max 会把后续调大的值截回启动时窗口。

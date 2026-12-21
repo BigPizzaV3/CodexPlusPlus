@@ -1206,6 +1206,13 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     } else {
         catalog_json
     };
+    // 成员开启「移除 Responses 图片 detail 字段」时同样在目录里关闭 supports_image_detail_original，
+    // 让网关单供应商与多成员能力交集同步生效（#3878）。
+    let catalog_json = if profile.strips_responses_image_detail() {
+        crate::relay_config::disable_image_detail_original_in_catalog(&catalog_json)?
+    } else {
+        catalog_json
+    };
     Ok(serde_json::from_str(&catalog_json)?)
 }
 

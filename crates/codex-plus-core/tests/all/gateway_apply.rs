@@ -7440,3 +7440,109 @@ fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
         .expect_err("关闭的非 ASCII 供应商应被精确识别并报错");
     assert!(closed_err.to_string().contains("已关闭"), "{closed_err:#}");
 }
+
+/// #3878：网关目录对未命中内置元数据的第三方模型（如 Opengateway 的
+/// `deepseek/deepseek-v4.1-flash-eco`）不应从通用模板借来 `supports_image_detail_original: true`；
+/// 同时，网关供应商开启「移除 Responses 图片 detail 字段」后，其单供应商条目、共享裸名及模型组
+/// 都应在 `codex-plus-gateway.json` 中关闭 `supports_image_detail_original`。
+#[test]
+fn gateway_catalog_disables_image_detail_original_for_unknown_models_and_strip_toggle() {
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture(57449);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+
+    let (_, og) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "OpenGateway".into(),
+            base_url: "https://apis.opengateway.ai/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "deepseek/deepseek-v4.1-flash-eco".into(),
+            model_list: "deepseek/deepseek-v4.1-flash-eco\nkimi-k2.5".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    let (_, strict) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "StrictGateway".into(),
+            base_url: "https://strict.opengateway.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "kimi-k2.5".into(),
+            model_list: "kimi-k2.5".into(),
+            strip_responses_image_detail: Some(true),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    // 即使已保存的模型元数据显式写了 true，开启 strip_responses_image_detail 后也必须关掉。
+    set_provider_metadata(
+        &ctx.gateway,
+        &strict,
+        &json!({"kimi-k2.5": {"supports_image_detail_original": true}}).to_string(),
+    )
+    .unwrap();
+    let (_, group_id) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "VisionGroup".into(),
+            members: vec![
+                GroupMember { model: format!("{og}/kimi-k2.5"), weight: 1 },
+                GroupMember { model: format!("{strict}/kimi-k2.5"), weight: 1 },
+            ],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+
+    let catalog = codex_catalog(ctx);
+    let find = |slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == slug)
+            .unwrap_or_else(|| panic!("codex-plus-gateway.json 缺少 {slug}: {catalog}"))
+            .clone()
+    };
+
+    // 1. 未知第三方模型不得从 GPT 模板借来 supports_image_detail_original = true。
+    let eco = find("deepseek/deepseek-v4.1-flash-eco");
+    assert_eq!(
+        eco["supports_image_detail_original"], false,
+        "未知模型不应宣称支持 detail=original: {eco}"
+    );
+    // 2. 未开 strip 的供应商上，内置声明支持的 kimi-k2.5 仍保持 true。
+    let og_kimi = find(&format!("{og}/kimi-k2.5"));
+    assert_eq!(og_kimi["supports_image_detail_original"], true, "{og_kimi}");
+    // 3. 开启 strip_responses_image_detail 的供应商必须关闭 supports_image_detail_original。
+    let strict_kimi = find(&format!("{strict}/kimi-k2.5"));
+    assert_eq!(
+        strict_kimi["supports_image_detail_original"], false,
+        "开启 strip_responses_image_detail 的网关供应商应关闭 supports_image_detail_original: {strict_kimi}"
+    );
+    // 4. 共享裸名入口与模型组只要包含开启 strip 的成员，就必须收敛为 false。
+    let shared_kimi = find("kimi-k2.5");
+    assert_eq!(
+        shared_kimi["supports_image_detail_original"], false,
+        "共享裸名包含 strip 成员时应收敛为 false: {shared_kimi}"
+    );
+    let group_kimi = find(&format!("group/{group_id}"));
+    assert_eq!(
+        group_kimi["supports_image_detail_original"], false,
+        "模型组包含 strip 成员时应收敛为 false: {group_kimi}"
+    );
+}

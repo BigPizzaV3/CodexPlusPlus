@@ -8389,6 +8389,65 @@ base_url = "https://api.agent.space/v1"
     }
 }
 
+/// #3878：Responses 供应商开启 `strip_responses_image_detail` 后，生成受管目录时应把
+/// `supports_image_detail_original` 置为 false（即使内置元数据或已保存覆写为 true），
+/// 避免 Codex 继续按原图细节发 `detail: "original"`；关闭开关后恢复。
+#[test]
+fn apply_strip_responses_image_detail_disables_image_detail_original_in_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = RelayProfile {
+        id: "opengateway-direct".to_string(),
+        name: "OpenGateway".to_string(),
+        model: "kimi-k2.5".to_string(),
+        upstream_base_url: "https://apis.opengateway.ai/v1".to_string(),
+        protocol: RelayProtocol::Responses,
+        relay_mode: RelayMode::PureApi,
+        strip_responses_image_detail: true,
+        model_metadata: serde_json::json!({
+            "kimi-k2.5": { "supports_image_detail_original": true }
+        })
+        .to_string(),
+        config_contents: r#"model = "kimi-k2.5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = false
+base_url = "https://apis.opengateway.ai/v1"
+"#
+        .to_string(),
+        model_list: "kimi-k2.5".to_string(),
+        ..RelayProfile::default()
+    };
+
+    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
+    let catalog_path = temp
+        .path()
+        .join("model-catalogs")
+        .join("opengateway-direct.json");
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(
+            model["supports_image_detail_original"], false,
+            "开启 strip_responses_image_detail 后应关闭 supports_image_detail_original: {model}"
+        );
+    }
+
+    // 关闭开关后恢复模板与用户覆写的 true。
+    let off = RelayProfile {
+        strip_responses_image_detail: false,
+        ..profile
+    };
+    apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(model["supports_image_detail_original"], true, "{model}");
+    }
+}
+
 /// 其他 Responses 上游不受影响：没有窗口/元数据时仍保持「不落 catalog」。
 #[test]
 fn apply_other_responses_upstream_keeps_catalog_unmanaged() {

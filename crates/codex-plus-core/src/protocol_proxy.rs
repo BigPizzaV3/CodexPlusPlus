@@ -8453,14 +8453,6 @@ async fn upstream_request_parts(
     ) {
         request_json["model"] = json!(auto_review_model);
     }
-    // 部分 Responses 上游不认 Codex 的 input_image.detail（#2870），收到会返回
-    // 泛化的 invalid_request。供应商级开关打开后在转发前剥离。
-    if relay.strips_responses_image_detail() && strip_input_image_details(&mut request_json) {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.strip_responses_image_detail",
-            json!({ "relayId": relay.id }),
-        );
-    }
     let request_model = request_json
         .get("model")
         .and_then(Value::as_str)
@@ -8482,6 +8474,15 @@ async fn upstream_request_parts(
         }
     };
     let relay = effective_relay_owned.as_ref().unwrap_or(relay);
+    // 部分 Responses 上游不认 Codex 的 input_image.detail（#2870 / #3878），收到会返回
+    // 泛化的 invalid_request。供应商级开关打开后在转发前剥离（放在按模型解析协议之后，
+    // 使单模型覆盖为 Responses 的场景同样生效）。
+    if relay.strips_responses_image_detail() && strip_input_image_details(&mut request_json) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.strip_responses_image_detail",
+            json!({ "relayId": relay.id }),
+        );
+    }
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled { relay.model_reasoning_parameters(model) } else { "auto" }.to_string();
     let requested_effort = request_json.pointer("/reasoning/effort").cloned();
@@ -13024,11 +13025,19 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
         return None;
     }
     let raw = part.get("image_url")?;
-    let image_url = if raw.is_object() {
+    let mut image_url = if raw.is_object() {
         raw.clone()
     } else {
         json!({ "url": raw.as_str().unwrap_or_default() })
     };
+    // Chat Completions 只接受 auto / low / high；遇到 Responses 独有的 original 时规范化为 high（#3878）。
+    if image_url
+        .get("detail")
+        .and_then(Value::as_str)
+        .is_some_and(|detail| detail.eq_ignore_ascii_case("original"))
+    {
+        image_url["detail"] = json!("high");
+    }
     if image_url
         .get("url")
         .and_then(Value::as_str)
@@ -21957,6 +21966,79 @@ mod parallel_tool_call_pairing_tests {
         assert_eq!(
             body["messages"][0]["content"][1]["image_url"]["detail"],
             "high"
+        );
+    }
+
+    /// #3878：Responses 转 Chat Completions 时，若 `image_url` 对象携带 Chat 协议不认的
+    /// `detail: "original"`，应规范化为 `"high"`，不能原样透传给严格校验的 Chat/SGLang 上游。
+    #[test]
+    fn chat_conversion_normalizes_image_url_object_detail_original() {
+        let part = json!({
+            "type": "image_url",
+            "image_url": {
+                "url": "data:image/png;base64,iVBORw0KGgo=",
+                "detail": "original"
+            }
+        });
+        let converted = image_part_to_chat(&part).expect("应转换为 Chat image_url");
+        assert_eq!(converted["image_url"]["detail"], "high", "{converted}");
+
+        // 合法的 Chat detail 值保持不变。
+        for valid in ["auto", "low", "high"] {
+            let part = json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,AA==", "detail": valid }
+            });
+            let converted = image_part_to_chat(&part).unwrap();
+            assert_eq!(converted["image_url"]["detail"], valid);
+        }
+    }
+
+    /// #3878：按模型覆盖协议为 Responses（供应商默认协议为 ChatCompletions）且开启
+    /// `strip_responses_image_detail` 时，实际走 Responses 的模型同样应剥离 `input_image.detail`。
+    #[tokio::test]
+    async fn responses_strips_per_model_responses_image_detail() {
+        let mut model_protocols = std::collections::BTreeMap::new();
+        model_protocols.insert(
+            "deepseek/deepseek-v4.1-flash-eco".to_string(),
+            RelayProtocol::Responses,
+        );
+        let relay = crate::settings::RelayProfile {
+            protocol: RelayProtocol::ChatCompletions,
+            relay_mode: crate::settings::RelayMode::PureApi,
+            base_url: "https://apis.opengateway.ai/v1".into(),
+            api_key: "sk-test".into(),
+            strip_responses_image_detail: true,
+            model_protocols,
+            ..Default::default()
+        };
+        let body = json!({
+            "model": "deepseek/deepseek-v4.1-flash-eco",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                ]
+            }]
+        });
+        let (_, out, wire_api, _) = upstream_request_parts(
+            &relay,
+            body,
+            "/v1/responses",
+            None,
+            false,
+            None,
+            ProxySessionHeaders::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire_api, UpstreamWireApi::Responses);
+        assert!(
+            out["input"][0]["content"][1].get("detail").is_none(),
+            "按模型覆盖为 Responses 时也应剥离 detail: {out}"
         );
     }
 

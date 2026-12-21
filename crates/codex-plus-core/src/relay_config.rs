@@ -5448,6 +5448,7 @@ fn apply_model_catalog_to_config_with_live_policy(
         fallback.is_some() && !model_list.trim().is_empty(),
     ) && provider_multi_agent.is_none()
         && !upstream_rejects_tool_search(profile)
+        && !profile.strips_responses_image_detail()
         && !existing_managed_catalog
     {
         let mut doc = parse_toml_document(&config_text)?;
@@ -5484,6 +5485,11 @@ fn apply_model_catalog_to_config_with_live_policy(
         crate::gateway::opencode::apply_hy4_catalog_json_metadata(profile, &catalog_json)?;
     let catalog_json = if upstream_rejects_tool_search(profile) {
         disable_search_tool_in_catalog(&catalog_json)?
+    } else {
+        catalog_json
+    };
+    let catalog_json = if profile.strips_responses_image_detail() {
+        disable_image_detail_original_in_catalog(&catalog_json)?
     } else {
         catalog_json
     };
@@ -6165,6 +6171,24 @@ pub(crate) fn disable_search_tool_in_catalog(catalog_json: &str) -> anyhow::Resu
     };
     for model in models.iter_mut().filter(|model| model.is_object()) {
         model["supports_search_tool"] = json!(false);
+    }
+    Ok(serde_json::to_string_pretty(&catalog)?)
+}
+
+/// 把 catalog 里所有模型的 `supports_image_detail_original` 置为 false（#3878）。
+/// 须在 `apply_model_metadata_overrides` 之后调用：供应商开启「移除 Responses 图片 detail 字段」
+/// 表示该上游不接受 `detail: "original"`，目录侧同步关闭后 Codex 不会再按原图细节发送，
+/// 已保存的整份元数据覆写也不能把它重新打开。
+pub(crate) fn disable_image_detail_original_in_catalog(
+    catalog_json: &str,
+) -> anyhow::Result<String> {
+    let mut catalog: Value = serde_json::from_str(catalog_json)
+        .map_err(|error| anyhow::anyhow!("catalog JSON 解析失败：{error}"))?;
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return Ok(catalog_json.to_string());
+    };
+    for model in models.iter_mut().filter(|model| model.is_object()) {
+        model["supports_image_detail_original"] = json!(false);
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
