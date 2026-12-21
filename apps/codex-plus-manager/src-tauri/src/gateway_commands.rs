@@ -600,7 +600,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 default_model,
                 default_selection_status,
                 default_model_differs,
-                models: codex_plus_core::gateway::server::exposed_models(&gateway, agent),
+                // 与默认模型、独立 Claude 窗口和 /models 使用同一次运行时供应商合并。
+                models: codex_plus_core::gateway::server::exposed_models(&runtime_gateway, agent),
                 drift: binding
                     .filter(|binding| binding.enabled)
                     .and_then(|_| codex_plus_core::gateway::drift::check(&drift_ctx, agent))
@@ -3554,6 +3555,14 @@ mod tests {
             "providers": [{ "id": "b", "baseUrl": "http://127.0.0.1:9000/v1", "models": ["fallback"] }]
         }).to_string()).unwrap();
         let added = disabled.clone().with_extension_providers_from(&manager);
+        let mut runtime = added.clone();
+        let agent = codex_plus_core::tools::ToolId::Unknown("vscode".into());
+        runtime.bindings.insert(agent.as_str().into(), AgentBinding {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(codex_plus_core::gateway::server::exposed_models(&runtime, &agent)
+            .iter().any(|model| model == "fallback"));
         assert_eq!(super::default_model_view(&disabled, &added, &binding), ("fallback".into(), Some("fallback"), true));
 
         let empty: AgentBinding = serde_json::from_value(json!({ "model": "" })).unwrap();

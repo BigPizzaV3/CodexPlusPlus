@@ -246,3 +246,21 @@ test("内置 Claude 只在确认后携带本行 Agent 和所选模型，取消�
     assert.equal(one(render(), "button").disabled, true);
   }
 });
+
+test("内置 Claude 模型组展示本 Agent 的组名，提交仍使用原始 ID", async () => {
+  const { row, components, calls, renderLauncher } = mount("vscode", undefined, {}, {
+    groups: [{ id: "chat", name: "日常编码", members: [{ model: "a" }] }],
+  }, true);
+  const detail = components.AgentDetail(one(row, components.AgentDetail));
+  const props = one(detail, components.VsCodeClaudeLauncher);
+  const agent = { ...props.agent, defaultModel: "group/chat", models: ["group/chat", "custom/name"] };
+  const launcher = renderLauncher({ ...props, agent });
+  assert.deepEqual(one(launcher, "AppSelect").options, [
+    { value: "group/chat", label: "日常编码" },
+    { value: "custom/name", label: "custom/name" },
+  ]);
+  one(launcher, "button").onClick();
+  await setImmediate();
+  assert.match(calls[0][1], /日常编码/);
+  assert.deepEqual(calls[1], ["launch_vscode_claude", { agent: "vscode", model: "group/chat" }]);
+});

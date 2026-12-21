@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use codex_plus_core::gateway::{
-    apply, server,
+    apply, route, server,
     store::{GatewaySettings, GatewayStore},
 };
 use codex_plus_core::tools::ToolId;
@@ -92,6 +92,7 @@ fn editor_command(
     port: u16,
     token: &str,
     model: &str,
+    gateway: &GatewaySettings,
 ) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -104,6 +105,11 @@ fn editor_command(
             cmd.env_remove(key);
         }
     }
+    // VS Code 会规范化部分 Claude ID（点号版本、日期等）。与 SDK 发现列表共用不变的
+    // 传输名，界面继续显示用户选择的模型名，原始名称由网关在本机还原。
+    let sdk_model = server::vscode_claude_model(model);
+    let scoped = gateway.for_agent(tool);
+    let display_name = route::model_display_name(&scoped, model);
     cmd.current_dir(root)
         .args(["--new-window", "--user-data-dir"])
         .arg(root.join("user-data"))
@@ -113,14 +119,17 @@ fn editor_command(
         .env("ANTHROPIC_BASE_URL", apply::gateway_base_url(port, tool))
         .env("ANTHROPIC_AUTH_TOKEN", token)
         .env("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1")
-        .env("ANTHROPIC_CUSTOM_MODEL_OPTION", model)
-        .env("ANTHROPIC_MODEL", model)
-        .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", model)
-        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", model)
-        .env("ANTHROPIC_DEFAULT_OPUS_MODEL", model)
+        .env("ANTHROPIC_CUSTOM_HEADERS", format!("{}: 1", server::VSCODE_CLAUDE_HEADER))
+        .env("ANTHROPIC_CUSTOM_MODEL_OPTION", &sdk_model)
+        .env("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME", display_name)
+        .env("ANTHROPIC_MODEL", &sdk_model)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for family in ["HAIKU", "SONNET", "OPUS"] {
+        let key = format!("ANTHROPIC_DEFAULT_{family}_MODEL");
+        cmd.env(&key, &sdk_model).env(format!("{key}_NAME"), display_name);
+    }
     cmd
 }
 
@@ -140,7 +149,7 @@ fn launch(agent: String, model: String) -> Result<(), LaunchStatus> {
         .join("vscode-claude").join(tool.as_str());
     std::fs::create_dir_all(root.join("claude")).map_err(|_| LaunchStatus::StartFailed)?;
     // 只传本机绑定令牌，不从前端接受路径、网址、参数或凭据。绝不记录子进程环境。
-    let mut child = editor_command(&editor, &root, &tool, port, token, &model)
+    let mut child = editor_command(&editor, &root, &tool, port, token, &model, &gateway)
         .spawn().map_err(|_| LaunchStatus::StartFailed)?;
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -206,7 +215,15 @@ mod tests {
         assert!(!conflicting_env("PATH"));
         let tool = ToolId::Unknown("vscode-insiders".into());
         let root = Path::new("private profile");
-        let cmd = editor_command(Path::new("code"), root, &tool, 4567, "local-only", "group/chat");
+        let gateway: GatewaySettings = serde_json::from_value(serde_json::json!({
+            "groups": [{ "id": "chat", "name": "共享组", "members": [] }],
+            "agentGroups": {
+                "vscode-insiders": [{ "id": "chat", "name": "日常编码", "members": [] }]
+            }
+        })).unwrap();
+        let cmd = editor_command(
+            Path::new("code"), root, &tool, 4567, "local-only", "group/chat", &gateway,
+        );
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args.len(), 5);
         assert_eq!(args[2], root.join("user-data"));
@@ -217,8 +234,20 @@ mod tests {
         assert_eq!(env("CLAUDE_CONFIG_DIR").unwrap(), root.join("claude"));
         assert_eq!(env("ANTHROPIC_AUTH_TOKEN").unwrap(), "local-only");
         assert_eq!(env("ANTHROPIC_API_KEY"), None);
-        assert_eq!(env("ANTHROPIC_CUSTOM_MODEL_OPTION").unwrap(), "group/chat");
-        assert_eq!(env("ANTHROPIC_MODEL").unwrap(), "group/chat");
+        assert_eq!(env("ANTHROPIC_CUSTOM_HEADERS").unwrap(), "x-codex-plus-vscode-claude: 1");
+        assert_eq!(env("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME").unwrap(), "日常编码");
+        let model = env("ANTHROPIC_MODEL").unwrap().to_str().unwrap();
+        assert!(model.starts_with("claude-cpx-vscode-"));
+        assert_eq!(model, server::vscode_claude_model("group/chat"));
+        for key in [
+            "ANTHROPIC_CUSTOM_MODEL_OPTION",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        ] {
+            assert_eq!(env(key).unwrap(), model);
+            assert_eq!(env(&format!("{key}_NAME")).unwrap(), "日常编码");
+        }
         assert_eq!(env("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY").unwrap(), "1");
     }
 }

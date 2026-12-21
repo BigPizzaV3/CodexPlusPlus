@@ -133,6 +133,8 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 - [专用用户目录](https://code.visualstudio.com/docs/configure/command-line#_isolating-vs-code-instances)按版本复用，扩展目录和 Claude 配置目录也独立。切换模型或轮换令牌后先退出此前的专用窗口，再从这里启动。普通窗口、独立 Claude Code 配置和网关默认模型保持原样。支持标准安装路径。
 - 启动环境传给[原生 SDK](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts)的是对应 VS Code 的回环地址、本机绑定令牌和[所选模型](https://code.claude.com/docs/en/model-config)，并开启[网关模型发现](https://code.claude.com/docs/en/llm-gateway)。网关处理 Messages 和 Chat Completions 的转换。选择支持工具调用的模型。窗口、扩展和集成终端可能继承令牌，请只打开受信任的项目。断开接入会停用该绑定。
 
+- 独立窗口通过 `ANTHROPIC_CUSTOM_HEADERS` 标识[网关模型发现](https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery)请求，通过 `ANTHROPIC_AUTH_TOKEN` 传递[本机绑定令牌](https://code.claude.com/docs/en/authentication)。VS Code 的原生 SDK 会关闭非必要流量，完整的网关发现需要其内置的 Claude Code 至少为 2.1.257。列表受组织策略和 SDK 本地缓存影响，请在 Anthropic 分组核对实际选择。网关将模型名映射为稳定的 Claude 传输名，避免 [VS Code 规范化点号、日期后缀](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeModelId.ts)后指向其他模型。模型组显示当前 Agent 的组名，普通 Copilot 仍用原名。消息和 Token 计数都按调用方绑定选择上游，并在向外发送时遵守已启用的脱敏规则。已从该绑定移除的传输名会被拒绝，请刷新模型列表后重选。
+
 按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
 
 **让其他 Agent 按次指定模型。** 从已接入协作 MCP 的 Codex 或 Claude Code 调用 [`ask_model`](agent-collaboration.md#从另一个-agent-指定模型提问3779)，传入目标 CLI、模型 ID 和文字。每次在管理器核对问题、目标及计费后批准。此操作不会更改默认模型，也不会把当前项目作为工作目录。

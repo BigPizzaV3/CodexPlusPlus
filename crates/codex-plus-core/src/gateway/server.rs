@@ -39,6 +39,45 @@ use crate::tools::ToolId;
 
 const JSON: &str = "application/json; charset=utf-8";
 
+/// #3839：同一绑定也供 Copilot 使用，只有独立 Claude 窗口请求另一套发现列表。
+pub const VSCODE_CLAUDE_HEADER: &str = "x-codex-plus-vscode-claude";
+const VSCODE_CLAUDE_PREFIX: &str = "claude-cpx-vscode-";
+
+/// SDK 只发现名称中带 claude 或 anthropic 的模型；VS Code 还会去掉 Claude 版本的
+/// 日期并替换点号。传输名按原始 ID 生成，组改名、列表换序、重启均不受影响。
+pub fn vscode_claude_model(model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{VSCODE_CLAUDE_PREFIX}{:x}", Sha256::digest(model.as_bytes()))
+}
+
+fn is_vscode(agent: &ToolId) -> bool {
+    matches!(agent.as_str(), "vscode" | "vscode-insiders")
+}
+
+fn restore_vscode_claude_model(
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    request: &mut Value,
+) -> Result<(), &'static str> {
+    if is_vscode(agent)
+        && let Some(Value::String(id)) = request.get_mut("model")
+        && id.trim_start().starts_with(VSCODE_CLAUDE_PREFIX)
+    {
+        let (alias, _) = crate::model_suffix::parse_model_suffix(id);
+        // 仅处理本机生成的完整传输名，供应商模型也可能恰好以同一前缀开头。
+        let suffix = &alias[VSCODE_CLAUDE_PREFIX.len()..];
+        if suffix.len() != 64 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        // SDK 会缓存发现结果。已移除的别名不能按未知模型策略偷偷落到默认模型。
+        *id = exposed_models(gateway, agent)
+            .into_iter()
+            .find(|model| vscode_claude_model(model).eq_ignore_ascii_case(&alias))
+            .ok_or("VS Code 的网关模型已不可用，请刷新列表后重新选择")?;
+    }
+    Ok(())
+}
+
 /// 把 `/gw/claude/v1/messages` 拆成 (Agent, `/messages`)：去掉 `/v1` 前缀，兼容不带版本的写法。
 pub fn split_gateway_path(path: &str) -> Option<(ToolId, String)> {
     let rest = path.strip_prefix("/gw/")?;
@@ -258,9 +297,9 @@ pub(crate) async fn handle(
             .await
         }
         (ToolId::Claude | ToolId::Unknown(_), "POST", "/messages/count_tokens") => {
-            handle_claude_count_tokens(stream, &gateway, headers, body).await
+            handle_claude_count_tokens(stream, &gateway, &agent, headers, body).await
         }
-        (_, "GET", "/models") => handle_models(stream, &gateway, &agent).await,
+        (_, "GET", "/models") => handle_models(stream, &gateway, &agent, headers).await,
         (ToolId::Codex, "POST", "/files") => {
             let result = super::responses_files::upload(&gateway, headers, body).await;
             write_files_response(stream, result).await
@@ -1191,6 +1230,12 @@ async fn handle_claude_messages(
             .await;
         }
     };
+    let mut request = request;
+    if matches!(dialect, Dialect::Anthropic)
+        && let Err(reason) = restore_vscode_claude_model(gateway, &agent, &mut request)
+    {
+        return write_dialect_error(stream, &dialect, 400, reason).await;
+    }
     // Gemini 的模型名和是否流式在路径里，不在请求体里。
     let (client_model, wants_stream) = match &dialect {
         Dialect::Gemini { model, stream } => (model.clone(), *stream),
@@ -1213,7 +1258,6 @@ async fn handle_claude_messages(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
-    let mut request = request;
     // DSH 会将会话头补进已脱敏的正文，所有来源都要先检查。单独匹配，避免把
     // 只存在于请求头的原值加入模型回复的占位符还原表。
     let mut cache_redaction = if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. }) {
@@ -1934,36 +1978,52 @@ impl AnthropicSseObserver {
     }
 }
 
-/// count_tokens：第一个候选是 Anthropic 上游时原样问它，否则本地估算。
+/// count_tokens 也包含完整上下文，只能使用当前已鉴权的 Agent 绑定。
+/// 第一个候选是 Anthropic 上游时按相同的脱敏策略询问，否则本地估算。
 async fn handle_claude_count_tokens(
     stream: &mut tokio::net::TcpStream,
     gateway: &GatewaySettings,
+    agent: &ToolId,
     headers: &str,
     body: &[u8],
 ) -> anyhow::Result<()> {
-    let agent = ToolId::Claude;
-    let mut request: Value = match serde_json::from_slice(body) {
-        Ok(value) => value,
-        Err(error) => {
-            return write_error(
-                stream,
-                &agent,
-                400,
-                &format!("请求体不是有效的 JSON：{error}"),
-            )
-            .await;
-        }
+    let mut request: Value = match decode_protocol_proxy_request_body(
+        body,
+        header_value_from_headers(headers, "content-encoding").as_deref(),
+    ) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) => {
+                return write_dialect_error(stream, &Dialect::Anthropic, 400, "请求体必须是 JSON 对象").await;
+            }
+            Err(error) => {
+                return write_dialect_error(
+                    stream,
+                    &Dialect::Anthropic,
+                    400,
+                    &format!("请求体不是有效的 JSON：{error}"),
+                )
+                .await;
+            }
+        },
+        Err(error) => return write_dialect_error(stream, &Dialect::Anthropic, 400, &error.to_string()).await,
     };
+    if let Err(reason) = restore_vscode_claude_model(gateway, agent, &mut request) {
+        return write_dialect_error(stream, &Dialect::Anthropic, 400, reason).await;
+    }
     let model = request
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     // 只是数 token，不真正发请求：用预览，别推进模型组轮换和 Key 轮询的进度。
-    if let Ok(plan) = route::preview_plan_for_request(gateway, &agent, &model, None, &request)
+    if let Ok(plan) = route::preview_plan_for_request(gateway, agent, &model, None, &request)
         && let Some(candidate) = plan.candidates.first()
         && candidate.relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
     {
+        if let Some(mut session) = super::redaction::RedactionSession::from_settings(&gateway.redaction) {
+            session.redact_json_value(&mut request);
+        }
         request["model"] = Value::String(candidate.upstream_model.clone());
         anthropic_inbound::sanitize_for_native_anthropic(&mut request);
         let relay = &candidate.relay;
@@ -1999,8 +2059,13 @@ async fn handle_models(
     stream: &mut tokio::net::TcpStream,
     gateway: &GatewaySettings,
     agent: &ToolId,
+    headers: &str,
 ) -> anyhow::Result<()> {
     let models = exposed_models(gateway, agent);
+    let sdk_ids = (is_vscode(agent)
+        && header_value_from_headers(headers, VSCODE_CLAUDE_HEADER).as_deref() == Some("1"))
+        .then(|| models.iter().map(|model| vscode_claude_model(model)).collect::<Vec<_>>());
+    let ids = sdk_ids.as_ref().unwrap_or(&models);
     let body = match agent {
         ToolId::Claude => json!({
             "data": models.iter().map(|model| json!({
@@ -2057,9 +2122,9 @@ async fn handle_models(
         // 通用 Agent 不知道用哪种协议来问：一份同时符合 OpenAI 与 Anthropic 格式的列表。
         ToolId::Unknown(_) => json!({
             "object": "list",
-            "data": models.iter().map(|model| {
+            "data": models.iter().zip(ids).map(|(model, id)| {
                 let mut row = json!({
-                    "id": model,
+                    "id": id,
                     "object": "model",
                     "type": "model",
                     "display_name": route::model_display_name(gateway, model),
@@ -2075,8 +2140,8 @@ async fn handle_models(
                 row
             }).collect::<Vec<_>>(),
             "has_more": false,
-            "first_id": models.first(),
-            "last_id": models.last()
+            "first_id": ids.first(),
+            "last_id": ids.last()
         }),
         ToolId::Codex => json!({
             "object": "list",
@@ -2148,6 +2213,33 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn vscode_claude_only_interprets_complete_transport_aliases() {
+        let gateway = GatewaySettings::default();
+        let tool = ToolId::Unknown("vscode".into());
+        for model in ["claude-cpx-vscode-local".to_owned(), format!("{VSCODE_CLAUDE_PREFIX}{}", "z".repeat(64))] {
+            let mut request = json!({"model": model});
+            restore_vscode_claude_model(&gateway, &tool, &mut request).unwrap();
+            assert_eq!(request["model"], model);
+        }
+        use sha2::Digest;
+        let mut gateway = gateway;
+        gateway.bindings.insert("vscode".into(), AgentBinding {
+            enabled: true,
+            model: "test".into(),
+            ..Default::default()
+        });
+        let id = format!("{VSCODE_CLAUDE_PREFIX}{:X}", sha2::Sha256::digest(b"test"));
+        let mut spaced = json!({"model": format!("  {id}[1M]  ")});
+        restore_vscode_claude_model(&gateway, &tool, &mut spaced).unwrap();
+        assert_eq!(spaced["model"], "test");
+        let removed = vscode_claude_model("no-longer-available");
+        let mut request = json!({"model": format!("{removed}[1M]")});
+        assert!(restore_vscode_claude_model(&gateway, &tool, &mut request).is_err());
+        restore_vscode_claude_model(&gateway, &ToolId::Claude, &mut request).unwrap();
+        assert_eq!(request["model"], format!("{removed}[1M]"));
+    }
 
     #[test]
     fn cooling_response_identifies_requested_channel_without_disclosing_provider() {
@@ -2420,7 +2512,7 @@ mod tests {
                 .await
                 .unwrap();
         } else {
-            handle_models(&mut server, gateway, agent).await.unwrap();
+            handle_models(&mut server, gateway, agent, "").await.unwrap();
         }
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();

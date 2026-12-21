@@ -204,18 +204,37 @@ async fn vscode_native_claude_roundtrips(port: u16) {
     for agent in ["vscode", "vscode-insiders"] {
         let token = format!("cpx-gw-{agent}-test");
         let (base, seen) = mock_upstream(vec![(200, "text/event-stream", chat_sse("editor"))]).await;
+        let (other, other_seen) = mock_upstream(vec![
+            (200, "application/json", json!({"input_tokens": 98765}).to_string()),
+        ]).await;
+        // VS Code 会把点号版本和带日期的模型归一成同一个 SDK 名。必须能分别命中。
+        let available = [
+            "editor-model",
+            "claude-sonnet-4.5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-5",
+        ];
+        let list = format!("primary-model\n{}", available.join("\n"));
         let mut gateway = GatewaySettings {
-            providers: providers(vec![relay(
-                "editor-provider",
-                &base,
-                "sk-upstream",
-                RelayProtocol::ChatCompletions,
-                "primary-model\neditor-model",
-            )]),
+            providers: providers(vec![
+                relay("editor-provider", &base, "sk-upstream", RelayProtocol::ChatCompletions, &list),
+                relay("other-provider", &other, "sk-other", RelayProtocol::AnthropicMessages, &list),
+            ]),
             ..GatewaySettings::default()
         };
-        gateway.bindings.insert(agent.into(), binding("primary-model", &token));
-        gateway.bindings.insert("claude".into(), binding("primary-model", "claude-only"));
+        let mut editor = binding("primary-model", &token);
+        editor.pool_exclude.push("other-provider".into());
+        let mut dsh = editor.clone();
+        dsh.token = "dsh-only".into();
+        gateway.bindings.insert("dsh".into(), dsh);
+        gateway.bindings.insert(agent.into(), editor);
+        let mut claude = binding("primary-model", "claude-only");
+        claude.pool_exclude.push("editor-provider".into());
+        gateway.bindings.insert("claude".into(), claude);
+        gateway.redaction = serde_json::from_value(json!({
+            "enabled": true, "builtinPatterns": false,
+            "rules": [{ "id": "test", "pattern": "private-test-string" }]
+        })).unwrap();
         save(&gateway);
         let api = format!("http://127.0.0.1:{port}/gw/{agent}/v1");
         let client = reqwest::Client::new();
@@ -226,6 +245,14 @@ async fn vscode_native_claude_roundtrips(port: u16) {
         }), "{models}");
         let mut request = claude_request(true);
         request["model"] = json!("editor-model");
+        // VS Code 和其他通用 Agent 走 Chat 上游，计数应在本机估算，不发送给独立 Claude。
+        for (id, key) in [(agent, token.as_str()), ("dsh", "dsh-only")] {
+            let counts = client.post(format!("http://127.0.0.1:{port}/gw/{id}/v1/messages/count_tokens"))
+                .bearer_auth(key).json(&request).send().await.unwrap()
+                .error_for_status().unwrap().json::<Value>().await.unwrap();
+            assert!(other_seen.lock().unwrap().is_empty(), "{id} 的计数请求越过了绑定");
+            assert!(counts["input_tokens"].as_u64().unwrap() > 0);
+        }
         for (key, expected) in [("claude-only", 401), (token.as_str(), 200)] {
             let reply = client.post(format!("{api}/messages")).bearer_auth(key)
                 .header("anthropic-version", "2023-06-01").json(&request).send().await.unwrap();
@@ -238,8 +265,83 @@ async fn vscode_native_claude_roundtrips(port: u16) {
                 assert_eq!(events.last().unwrap()["type"], "message_stop");
             }
         }
+        // 只有 SDK 的发现请求使用兼容别名，普通 Copilot 的目录不受影响。
+        let sdk_models = client.get(format!("{api}/models?limit=1000")).bearer_auth(&token)
+            .header("x-codex-plus-vscode-claude", "1")
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        // 同一个发现头也不能改变其他绑定的目录。
+        let standalone = client.get(format!("http://127.0.0.1:{port}/gw/claude/v1/models"))
+            .bearer_auth("claude-only").header("x-codex-plus-vscode-claude", "1")
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert!(standalone["data"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-4.5"));
+        let rows = sdk_models["data"].as_array().unwrap();
+        assert_eq!(sdk_models["first_id"], rows.first().unwrap()["id"]);
+        assert_eq!(sdk_models["last_id"], rows.last().unwrap()["id"]);
+        for original in available {
+            assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == original));
+            let row = rows.iter().find(|m| m["display_name"] == original).unwrap();
+            let alias = row["id"].as_str().unwrap();
+            assert_eq!(alias, codex_plus_core::gateway::server::vscode_claude_model(original));
+            assert!(alias.starts_with("claude-cpx-vscode-"), "{row}");
+            request["model"] = json!(alias);
+            let reply = client.post(format!("{api}/messages")).bearer_auth(&token)
+                .header("x-codex-plus-vscode-claude", "1")
+                .header("anthropic-version", "2023-06-01").json(&request).send().await.unwrap();
+            let body = reply.error_for_status().unwrap().text().await.unwrap();
+            assert_eq!(sse_events(&body).last().unwrap()["type"], "message_stop");
+            assert_eq!(seen.lock().unwrap().last().unwrap().1["model"], original);
+        }
+        // 缓存内的旧别名不能错误地转给绑定的默认模型。
+        request["model"] = json!(codex_plus_core::gateway::server::vscode_claude_model("removed-model"));
+        for endpoint in ["messages", "messages/count_tokens"] {
+            let stale = client.post(format!("{api}/{endpoint}")).bearer_auth(&token)
+                .json(&request).send().await.unwrap();
+            assert_eq!(stale.status(), 400);
+        }
+        assert!(other_seen.lock().unwrap().is_empty());
+        // 同一上游对独立 Claude 确实可用。网关鉴权及本机发现头不能随计数请求外发。
+        request["model"] = json!("editor-model");
+        let counts = client.post(format!("http://127.0.0.1:{port}/gw/claude/v1/messages/count_tokens"))
+            .bearer_auth("claude-only").header("x-codex-plus-vscode-claude", "1")
+            .json(&request).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(counts["input_tokens"], 98765);
+        // 计数请求带有同一份上下文。切换到 Anthropic 上游后实测压缩、脱敏和错误格式。
+        let editor = gateway.bindings.get_mut(agent).unwrap();
+        editor.pool_exclude = vec!["editor-provider".into()];
+        save(&gateway);
+        let url = format!("{api}/messages/count_tokens");
+        request["model"] = json!(codex_plus_core::gateway::server::vscode_claude_model("editor-model"));
+        request["messages"][0]["content"] = json!("before private-test-string after");
+        for compressed in [false, true] {
+            let query = client.post(&url).bearer_auth(&token);
+            let query = if compressed {
+                let bytes = zstd::encode_all(serde_json::to_vec(&request).unwrap().as_slice(), 1).unwrap();
+                query.header("content-encoding", "zstd").body(bytes)
+            } else {
+                query.json(&request)
+            };
+            let counts = query.send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            assert_eq!(counts["input_tokens"], 98765);
+            let other = other_seen.lock().unwrap();
+            let body = &other.last().unwrap().1;
+            assert_eq!(body["model"], "editor-model");
+            assert!(!body.to_string().contains("private-test-string"));
+            assert!(body["messages"][0]["content"].to_string().contains("before "));
+        }
+        for encoding in ["identity", "zstd"] {
+            let bad = client.post(&url).bearer_auth(&token).header("content-encoding", encoding)
+                .body("{").send().await.unwrap();
+            assert_eq!(bad.status(), 400);
+            assert_eq!(bad.json::<Value>().await.unwrap()["type"], "error");
+        }
+        let other = other_seen.lock().unwrap();
+        assert_eq!(other.len(), 3);
+        assert!(other[0].0.starts_with("POST /v1/messages/count_tokens"));
+        assert!(!other[0].0.to_ascii_lowercase().contains("x-codex-plus-vscode-claude"));
+        assert!(!other[0].0.contains("claude-only"));
         let captured = seen.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.len(), available.len() + 1);
+        assert!(captured.iter().all(|(head, _)| !head.to_ascii_lowercase().contains("x-codex-plus-vscode-claude")));
         let (head, body) = &captured[0];
         assert!(head.starts_with("POST /v1/chat/completions"));
         assert!(!head.contains(&token));
