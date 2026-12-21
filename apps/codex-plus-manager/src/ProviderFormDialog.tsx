@@ -28,6 +28,8 @@ import { lookupPublicPrices } from "./ProviderExtrasDialog";
 import {
   addModel,
   autoFetchModelsKey,
+  externalApiEndpoint,
+  type modelClientSearch,
   defaultModel,
   draftKeys,
   draftModels,
@@ -47,7 +49,7 @@ import { providerHeaderInputs } from "./relay-headers";
 
 export type ProviderFormState =
   | { mode: "preset"; preset: GatewayPreset }
-  | { mode: "custom" }
+  | { mode: "custom"; client?: ReturnType<typeof modelClientSearch> }
   /** focus：从详情里「请求头」的编辑进来时，打开就滚到请求头一节。 */
   | { mode: "edit"; entry: GatewayPoolEntry; focus?: "headers" };
 
@@ -273,7 +275,10 @@ export function ProviderFormDialog({
   };
 
   // 新建供应商填好地址和 Key 后停顿 700ms 自动获取一次模型，同组配置只触发一次且不抢输入焦点。
+  const client = form.mode === "custom" ? form.client : null;
+  const endpoint = client ? externalApiEndpoint(draft.baseUrl) : null;
   const autoFetchSignature = autoFetchModelsKey({
+    manualOnly: Boolean(client),
     editing,
     subscriptionEditing,
     baseUrl: draft.baseUrl,
@@ -351,6 +356,7 @@ export function ProviderFormDialog({
           {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
+            {client ? <p className="pf-note">{tf("请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。", [client])}</p> : null}
             <div className="pf-grid">
               <label className="pf-field">
                 <span>{t("名称")}</span>
@@ -378,6 +384,11 @@ export function ProviderFormDialog({
                 value={draft.baseUrl}
               />
             </label>
+            {endpoint ? (
+              <button className="pf-link" type="button" disabled={fetching} onClick={() => update(endpoint)}>
+                {tf("从完整地址提取基础地址，并切换为 {0} 协议", [PROTOCOLS.find((item) => item.id === endpoint.protocol)!.label])}
+              </button>
+            ) : null}
             <div className="pf-field">
               <div className="pf-field-head">
                 <span>{t("API Key")} <small>{keyHint}</small></span>

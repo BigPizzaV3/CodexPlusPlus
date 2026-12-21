@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProviderDraft } from "./gateway-model.ts";
-import { addModel, defaultModel, draftKeys, draftWithPrice, formatPrice, hasPrice, removeModel, withModels } from "./provider-form-model.ts";
+import { addModel, autoFetchModelsKey, externalApiEndpoint, modelClientSearch, defaultModel, draftKeys, draftWithPrice, formatPrice, hasPrice, removeModel, withModels } from "./provider-form-model.ts";
 
 const draft = (patch: Partial<ProviderDraft> = {}): ProviderDraft => ({
   name: "X", baseUrl: "https://x", keys: "", protocol: "chatCompletions", model: "", modelList: "",
@@ -35,4 +35,37 @@ test("价格：按匹配结果填美元，数字最多四位小数", () => {
   assert.equal(hasPrice(next), true);
   assert.equal(hasPrice(draft({ priceInput: "0" })), false);
   assert.equal(formatPrice(3), "3");
+});
+
+test("客户端积分名称只引导至用户自带的 API，普通供应商搜索和获取方式不变", () => {
+  for (const search of [" WorkBuddy ", "workbuddy-ai", "work buddy code"]) {
+    assert.equal(modelClientSearch(search), "WorkBuddy");
+  }
+  for (const search of ["TRAE", "trae cn", "Trae-IDE", "TRAE CLI", "trae solo"]) {
+    assert.equal(modelClientSearch(search), "TRAE");
+  }
+  for (const search of ["", "buddy", "SuperTRAE", "WorkBuddy API Service", "https://trae.cn"]) {
+    assert.equal(modelClientSearch(search), null);
+  }
+  const valid = {
+    editing: false, subscriptionEditing: false, baseUrl: "https://api.example.com/v1",
+    protocol: "chatCompletions", firstKey: "fixture-key", initialFirstKey: "",
+  };
+  assert.ok(autoFetchModelsKey(valid));
+  assert.equal(autoFetchModelsKey({ ...valid, manualOnly: true }), null);
+});
+
+test("只从自定义模型的 HTTPS 完整端点识别协议和基础地址，不提取账户、查询串或本机网关配置", () => {
+  const baseUrl = "https://api.example.com:8443/prefix/v1";
+  const suffixes = [["chat/completions", "chatCompletions"], ["messages", "anthropicMessages"], ["responses", "responses"]];
+  for (const [suffix, protocol] of suffixes) {
+    assert.deepEqual(externalApiEndpoint(baseUrl + "/" + suffix + "/"), { baseUrl, protocol });
+  }
+  for (const invalid of [
+    baseUrl, baseUrl + "/messages/list", baseUrl + "/responses?apiKey=test", baseUrl + "/responses#test",
+    "https://user:password@api.example.com/v1/messages", "http://example.com/v1/responses",
+    "https://127.0.0.1:57321/gw/claude/v1/messages", "https://localhost/v1/messages",
+    "https://[::1]/v1/messages", "https://127.1/responses", "https://bad host/messages",
+    '{"url":"https://api.example.com/v1/responses"}', "login-token",
+  ]) assert.equal(externalApiEndpoint(invalid), null);
 });

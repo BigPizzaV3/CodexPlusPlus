@@ -5,6 +5,8 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。": "If your API provider allows external use, you can connect multiple agents to that provider. The provider’s API billing terms apply.",
+  "接入独立 API": "Connect a separate API",
   "框架设置": "Harness settings",
   "仅编辑默认配置，保存后生效。Copilot 自备模型为实验功能。切换到 Codex 扩展需先安装并启用 OpenAI 扩展，再重启 VS Code。": "Changes apply to the default profile when saved. Copilot BYOK is experimental. To use the Codex extension, install and enable the OpenAI extension, then restart VS Code.",
   "Copilot 自备模型恢复默认": "Reset Copilot BYOK",
@@ -5581,6 +5583,9 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "暂不支持使用 {0} 的内置模型积分。": "Using {0} built-in model credits is currently unsupported.",
+  "请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。": "Use only the URL and key issued by your API provider. Do not paste {0} sign-in credentials. Separate API charges apply. Fetch or enter models manually.",
+  "从完整地址提取基础地址，并切换为 {0} 协议": "Extract the base URL and use the {0} protocol",
   "将临时修改 {0} 上的 ~/.codex/config.toml 并在远端备份。连接期间，能读取远端配置的人可使用本机模型额度。只连接可信的独享服务器。本机 Key 和登录信息不会复制过去。首次使用或断开后可能需要重新连接 Codex。": "Temporarily update ~/.codex/config.toml on {0} and keep a backup on that host. Anyone who can read that file can use your model allowance while connected. Only use a trusted private server. Your local keys and sign-in details stay on this computer. You may need to reconnect Codex after starting or stopping.",
   "{0} 的新请求跟随本机当前供应商和默认模型。请保持管理器运行。": "New requests from {0} use the current local provider and default model. Keep the manager running.",
   "当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。": "The model list comes from model-catalogs/{0}. Comment out only model_catalog_json in config.toml and keep the catalog file, current model and sign-in details. Restart Codex to load models from the provider as usual.",
