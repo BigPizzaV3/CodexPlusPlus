@@ -1,533 +1,701 @@
-//! Windows-only, opt-in bridge for the local Images surface.
-use crate::gateway::native_images as gateway;
-use crate::user_scripts::{self, UserScriptManager};
-use anyhow::{Context, Result, ensure};
-use request::Job;
-use serde_json::{Value, json};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::{Claim, Store};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-mod assets;
-mod session;
-pub(super) use session::Session;
-mod request;
-mod store;
-mod stream;
-#[cfg(test)]
-mod tests;
+use super::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
 
-const KEY: &str = "user:native-image-route";
-const CONVERSATION: &str = "/backend-api/f/conversation";
-const RESUME: &str = "/backend-api/f/conversation/resume";
-const STOP: &str = "/backend-api/stop_conversation";
-const SERVICE: &str = "nativeImageRoute.policy.v1";
-const HISTORY: &str = "/backend-api/my/recent/image_gen";
-const LIBRARY: &str = "/backend-api/files/library";
-const LIBRARY_FAVORITES: &str = "/backend-api/files/library/favorites";
-const LIBRARY_FAVORITES_STATUS: &str = "/backend-api/files/library/favorites/status";
-const LIBRARY_NODES: &str = "/backend-api/files/library/nodes";
-const LIBRARY_DIRECTORY_PATH: &str = "/backend-api/files/library/directories/path";
-const LIBRARY_DIRECTORIES: &str = "/backend-api/files/library/directories";
-const LIBRARY_FILES: &str = "/backend-api/files/library/files/";
-const LIBRARY_COLLECTION: &str = "libdir_local_generated_images";
-const LIBRARY_REFERENCES: &str = "/backend-api/files/library/reference-images";
-const LIBRARY_CAPABILITIES: &str = "/backend-api/files/library/mounted/capabilities";
-const UPLOAD: &str = "/backend-api/native-images/upload/";
-const DOWNLOAD: &str = "/backend-api/native-images/content/";
-const DOWNLOAD_META: &str = "/backend-api/files/download/";
-const DETAIL: &str = "/backend-api/conversation/";
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-fn parse(body: &[u8]) -> Value {
-    serde_json::from_slice(body).unwrap_or_default()
-}
-fn is_upload(v: &Value) -> bool {
-    matches!(
-        (v["entry_surface"].as_str(), v["use_case"].as_str()),
-        (Some("image_gen_upload_input"), Some("image_tag"))
-            | (Some("image_edit_mask"), Some("dalle_agent"))
-    )
-}
-fn library_move_file(path: &str) -> Option<&str> {
-    path.strip_prefix(LIBRARY_FILES)
-        .and_then(|tail| tail.strip_suffix("/move"))
-        .filter(|file| request::owned_library(file))
-}
-fn library_opened_file(path: &str) -> Option<&str> {
-    path.strip_prefix(LIBRARY_FILES)
-        .and_then(|tail| tail.strip_suffix("/opened"))
-        .filter(|file| request::owned_library(file))
-}
-fn library_favorite_id(path: &str) -> Option<&str> {
-    path.strip_prefix("/backend-api/files/library/favorites/")
-        .filter(|favorite| request::owned_library_favorite(favorite))
-}
-fn library_write_route(method: &str, path: &str) -> bool {
-    match method {
-        "POST" => matches!(
-            path,
-            LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES
-        ),
-        "PATCH" => library_move_file(path).is_some(),
-        "DELETE" => library_favorite_id(path).is_some(),
-        _ => false,
-    }
-}
-pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
-    match (method, path) {
-        ("OPTIONS", p)
-            if p == "/backend-api/files"
-                || p == "/backend-api/files/process_upload_stream"
-                || p == LIBRARY
-                || library_opened_file(p).is_some()
-                || p == LIBRARY_FAVORITES
-                || p == LIBRARY_FAVORITES_STATUS
-                || p == LIBRARY_DIRECTORIES
-                || library_move_file(p).is_some()
-                || library_favorite_id(p).is_some()
-                || p.strip_prefix(UPLOAD).is_some_and(request::owned) =>
-        {
-            true
-        }
-        ("POST", CONVERSATION) => request::explicit(&parse(body)),
-        ("POST", RESUME | STOP) => parse(body)["conversation_id"]
-            .as_str()
-            .is_some_and(|v| uuid::Uuid::parse_str(v).is_ok()),
-        ("POST", "/backend-api/files") => is_upload(&parse(body)),
-        ("POST", "/backend-api/files/process_upload_stream") => {
-            parse(body)["file_id"].as_str().is_some_and(request::owned)
-        }
-        ("POST", LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES) => true,
-        ("PATCH", p) if library_move_file(p).is_some() => true,
-        ("DELETE", p) if library_favorite_id(p).is_some() => true,
-        ("POST", p) if library_opened_file(p).is_some() => true,
-        ("PUT", p) => p.strip_prefix(UPLOAD).is_some_and(request::owned),
-        ("GET", HISTORY | "/backend-api/my/recent/image_gen/conversation") => true,
-        ("POST", LIBRARY) => true,
-        ("GET", LIBRARY_FAVORITES) => true,
-        (
-            "GET",
-            LIBRARY_REFERENCES | LIBRARY_CAPABILITIES | LIBRARY_NODES | LIBRARY_DIRECTORY_PATH,
-        ) => true,
-        ("GET", p) if p.starts_with(LIBRARY_REFERENCES) => p
-            .strip_prefix("/backend-api/files/library/reference-images/")
-            .is_some_and(|tail| {
-                tail.strip_suffix("/thumbnail_url")
-                    .is_some_and(|file| request::owned(file) || request::owned_library(file))
-            }),
-        ("GET", p) if library_file_read(p) => true,
-        ("GET", p) => {
-            p.strip_prefix(DOWNLOAD)
-                .or_else(|| p.strip_prefix(DOWNLOAD_META))
-                .is_some_and(request::owned)
-                || p.strip_prefix(DETAIL)
-                    .is_some_and(|cid| uuid::Uuid::parse_str(cid).is_ok())
-        }
-        _ => false,
-    }
-}
-#[cfg(any(test, debug_assertions))]
-pub(super) fn diagnostic_flags(body: &[u8]) -> Value {
-    request::diagnostic_flags(&parse(body))
+pub(super) struct Store(Connection);
+pub(super) enum Claim {
+    Fresh,
+    Existing(Value),
+    Pending,
 }
 
-pub(super) fn upload_headers(headers: &str) -> bool {
-    let mut words = headers.lines().next().unwrap_or_default().split_whitespace();
-    let method = words.next().unwrap_or_default();
-    let path = words.next().unwrap_or_default();
-    method == "PUT" && candidate(method, path, &[]) && allowed_headers_for(method, path, headers)
-}
-
-fn library_file_read(path: &str) -> bool {
-    path.strip_prefix(LIBRARY_FILES).is_some_and(|tail| {
-        let (file, action) = tail.split_once('/').unwrap_or((tail, ""));
-        request::owned_library(file)
-            && matches!(
-                action,
-                "" | "node" | "content_url" | "download_url" | "thumbnail_url" | "sharing-state"
-            )
-    })
-}
-
-fn preflight_content_type_only(headers: &str) -> bool {
-    super::request_header(headers, "access-control-request-headers")
-        .is_none_or(|names| {
-            names
-                .split(',')
-                .all(|name| name.trim().eq_ignore_ascii_case("content-type"))
-        })
-}
-
-fn response_cors_headers(method: &str, path: &str) -> &'static str {
-    if method == "GET" && path.starts_with(DOWNLOAD) {
-        "Access-Control-Allow-Origin: app://-\r\nCross-Origin-Resource-Policy: cross-origin\r\nVary: Origin\r\n"
-    } else if method == "GET" && library_file_read(path) {
-        "Access-Control-Allow-Origin: app://-\r\nCross-Origin-Resource-Policy: cross-origin\r\nVary: Origin\r\n"
-    } else if method == "GET" && path.starts_with(DOWNLOAD_META) {
-        "Access-Control-Allow-Origin: app://-\r\nVary: Origin\r\n"
-    } else if method == "POST"
-        && matches!(
-            path,
-            "/backend-api/files" | "/backend-api/files/process_upload_stream"
-        )
-        || method == "PUT" && path.starts_with(UPLOAD)
-    {
-        "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: POST, PUT, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
-    } else if library_write_route(method, path) {
-        match method {
-            "POST" => {
-                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
-            }
-            "PATCH" => {
-                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: PATCH, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"
-            }
-            "DELETE" => {
-                "Access-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: DELETE, OPTIONS\r\nVary: Origin\r\n"
-            }
-            _ => "",
-        }
-    } else if method == "POST" && (path == LIBRARY || path.starts_with(LIBRARY_FILES))
-        || method == "GET"
-            && (path == HISTORY
-                || path == "/backend-api/my/recent/image_gen/conversation"
-                || path == LIBRARY_FAVORITES
-                || path == LIBRARY_REFERENCES
-                || path == LIBRARY_CAPABILITIES
-                || path == LIBRARY_NODES
-                || path == LIBRARY_DIRECTORY_PATH
-                || path.starts_with(LIBRARY_REFERENCES)
-                || path.starts_with(DETAIL))
-    {
-        "Access-Control-Allow-Origin: app://-\r\nVary: Origin\r\n"
-    } else {
-        ""
-    }
-}
-
-pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bool {
-    for name in [
-        "host",
-        "origin",
-        "sec-fetch-site",
-        "sec-fetch-dest",
-        "access-control-request-method",
-        "access-control-request-headers",
-    ] {
-        if headers
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-            .count()
-            > 1
-        {
-            return false;
-        }
-    }
-    if !matches!(
-        super::request_header(headers, "host"),
-        Some("localhost:8000" | "127.0.0.1:8000" | "[::1]:8000")
-    ) {
-        return false;
-    }
-    let origin = super::request_header(headers, "origin");
-    let fetch_site = super::request_header(headers, "sec-fetch-site");
-    let fetch_dest = super::request_header(headers, "sec-fetch-dest");
-    let cross_site_image_get = method == "GET"
-        && path.strip_prefix(DOWNLOAD).is_some_and(request::owned)
-        && fetch_site == Some("cross-site")
-        && fetch_dest == Some("image");
-    if cross_site_image_get {
-        return matches!(origin, None | Some("app://-" | "https://localhost:8000"));
-    }
-    if !matches!(origin, Some("app://-" | "https://localhost:8000")) {
-        return false;
-    }
-    if method == "PUT" && path.strip_prefix(UPLOAD).is_some_and(request::owned) {
-        return fetch_site != Some("cross-site") || origin == Some("app://-");
-    }
-    if method == "GET" && library_file_read(path) {
-        return fetch_site != Some("cross-site")
-            || (origin == Some("app://-") && fetch_dest == Some("empty"));
-    }
-    if method == "POST" && path == LIBRARY {
-        return fetch_site != Some("cross-site")
-            || (origin == Some("app://-")
-                && fetch_dest == Some("empty")
-                && super::request_header(headers, "content-type")
-                    .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json")));
-    }
-    if library_write_route(method, path) {
-        return fetch_site != Some("cross-site")
-            || (origin == Some("app://-")
-                && fetch_dest == Some("empty")
-                && (method == "DELETE"
-                    || super::request_header(headers, "content-type")
-                        .is_some_and(|value| {
-                            value.to_ascii_lowercase().starts_with("application/json")
-                        })));
-    }
-    if method == "OPTIONS" {
-        let requested_method = super::request_header(headers, "access-control-request-method");
-        let preflight_route = match requested_method {
-            Some("POST") => matches!(
-                path,
-                "/backend-api/files"
-                    | "/backend-api/files/process_upload_stream"
-                    | LIBRARY
-                    | LIBRARY_FAVORITES
-                    | LIBRARY_FAVORITES_STATUS
-                    | LIBRARY_DIRECTORIES
-            ) || library_opened_file(path).is_some(),
-            Some("PATCH") => library_move_file(path).is_some(),
-            Some("DELETE") => library_favorite_id(path).is_some(),
-            Some("PUT") => path.strip_prefix(UPLOAD).is_some_and(request::owned),
-            _ => false,
-        };
-        return fetch_site == Some("cross-site")
-            && origin == Some("app://-")
-            && matches!(fetch_dest, None | Some("empty"))
-            && preflight_route
-            && preflight_content_type_only(headers);
-    }
-    fetch_site != Some("cross-site") || origin == Some("app://-")
-}
-
-#[cfg(test)]
-pub(super) fn allowed_headers(headers: &str) -> bool {
-    allowed_headers_for("", "", headers)
-}
-
-fn mode(manager: &UserScriptManager) -> Option<String> {
-    let config = manager.load_config();
-    if !config.enabled || config.extensions_skipped() || config.scripts.get(KEY) == Some(&false) {
-        return None;
-    }
-    let (id, _, settings) = manager.enabled_extension_backend(KEY).ok()?;
-    if id != "native-image-route" {
-        return None;
-    }
-    settings["mode"]
-        .as_str()
-        .filter(|s| matches!(*s, "inspect" | "fixture" | "route"))
-        .map(str::to_owned)
-}
-pub(super) fn enabled() -> bool {
-    user_scripts::default_user_scripts_config_dir()
-        .join("user_scripts/native-image-route/codexpp.json")
-        .is_file()
-        && matches!(mode(&user_scripts::default_user_script_manager()).as_deref(), Some("fixture" | "route"))
-}
-pub(super) async fn handle<S: AsyncWrite + Unpin>(
-    session: &Session,
-    s: &mut S,
-    method: &str,
-    path: &str,
-    body: &[u8],
-    too_large: bool,
-) -> Result<bool> {
-    let p = path.split('?').next().unwrap_or(path);
-    if !session.current() { return Ok(false); }
-    if method == "OPTIONS" {
-        let methods = if p.starts_with(UPLOAD) {
-            "PUT"
-        } else if library_move_file(p).is_some() {
-            "PATCH"
-        } else if library_favorite_id(p).is_some() {
-            "DELETE"
-        } else {
-            "POST"
-        };
-        s.write_all(
-            format!(
-                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: app://-\r\nAccess-Control-Allow-Methods: {methods}, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await?;
-        return Ok(true);
-    }
-    if method == "POST" && p == CONVERSATION {
-        ensure!(!too_large, "image body too large");
-        generate(session, s, body).await?;
-        return Ok(true);
-    }
-    if method == "POST" && p == RESUME {
-        let raw = parse(body);
-        let cid = raw["conversation_id"].as_str().context("cid")?;
-        let Some((parent, _, record)) = session.db()?.state(cid)? else {
-            return Ok(false);
-        };
-        stream::open(s).await?;
-        if let Some(record) = record {
-            stream::success(s, &record).await?;
-        } else {
-            stream::failed(
-                s,
-                cid,
-                &request::id(),
-                &request::id(),
-                &parent,
-                "当前任务还没有可恢复的图片。未再次发送，请稍后查看图片历史。",
-            )
-            .await?;
-        }
-        return Ok(true);
-    }
-    let reply = if too_large {
-        assets::error()
-    } else {
-        match session.db().and_then(|db| assets::serve(&db, method, path, body)) {
-            Ok(Some(reply)) => reply,
-            Ok(None) => return Ok(false),
-            Err(_) => assets::error(),
-        }
+pub(super) fn inspect(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
+    ensure!(!bytes.is_empty() && bytes.len() <= 20 * 1024 * 1024, "size");
+    let mime = match image::guess_format(bytes)? {
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::Png => "image/png",
+        _ => anyhow::bail!("format"),
     };
-    let assets::Reply(code, mime, bytes) = reply;
-    let reason = if code < 300 { "OK" } else { "Invalid image" };
-    let cors_headers = response_cors_headers(method, p);
-    s.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{cors_headers}Connection: close\r\n\r\n",bytes.len()).as_bytes()).await?;
-    s.write_all(&bytes).await?;
-    Ok(true)
-}
-
-async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value> {
-    let manager = user_scripts::default_user_script_manager();
-    let state = mode(&manager).context("disabled")?;
-    ensure!(state == session.mode() && session.current(), "disabled");
-    let files = session.db()?.inputs(j)?;
-    let mut summary = j.summary.clone();
-    summary["gateway"] = if state == "fixture" {
-        json!({"selection":"","defaultModel":"gpt-image-2","options":[{"providerId":"test-api","model":"gpt-image-2","id":"test-api/gpt-image-2","vendorPicks":false}]})
-    } else {
-        gateway::catalog(&gateway::snapshot()?)
-    };
-    let plan = crate::extension_backend::call(
-        &manager,
-        KEY,
-        "__service",
-        json!({"name":SERVICE,"method":"plan","args":[summary]}),
-        Duration::from_secs(12),
-        None,
-    )
-    .await?;
-    if state == "inspect" || plan["decision"] == "inspect" {
-        anyhow::bail!("inspect");
-    }
-    ensure!(plan["decision"] == state, "policy");
-    let fields = j.fields(&plan)?;
-    let provider_id = plan["providerId"].as_str().context("provider")?;
-    let model = plan["model"].as_str().context("model")?;
-    let n = fields["n"].as_u64().context("count")?;
-    if state == "fixture" {
-        ensure!(
-            mode(&manager).as_deref() == Some("fixture") && session.db()?.mark_sent(&j.key)?,
-            "disabled"
-        );
-        let sample = assets::fixture(&fields)?;
-        return session.db()?.finish(j, "offline-test", sample, n, mid, turn);
-    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_dimensions()?;
     ensure!(
-        state == "route" && gateway::selected(&gateway::snapshot()?, provider_id, model),
-        "binding"
+        w > 0 && h > 0 && w <= 8192 && h <= 8192 && w as u64 * h as u64 <= 32_000_000,
+        "dimensions"
     );
-    let target = gateway::destination(&gateway::snapshot()?, provider_id, model, !files.is_empty())?;
-    let message = format!("将向第三方 API 发送提示词，可能产生费用。\n供应商 {provider_id} · {}\n模型 {model} · {n} 张\n参考图 {} 张 · 蒙版 {} 张。上传图片会重新编码以去除附加元数据。",
-        target.origin().ascii_serialization(), j.images.len(), usize::from(j.mask.is_some()));
-    session.approve(message).await?;
-    let answer = gateway::submit(provider_id, model, &target, fields, &files, || {
-        session.current() && mode(&manager).as_deref() == Some("route")
-            && session.db().and_then(|db| db.mark_sent(&j.key)).unwrap_or(false)
-    }).await?;
-    ensure!(session.current(), "disabled");
-    session.db()?.finish(j, model, answer, n, mid, turn)
+    // 只读取文件头无法确认像素完整性，截断图片不得计作已成功交付。
+    image::load_from_memory(bytes)?;
+    Ok((mime, w, h))
 }
 
-async fn generate<S: AsyncWrite + Unpin>(session: &Session, s: &mut S, body: &[u8]) -> Result<()> {
-    let raw = parse(body);
-    let mid = request::id();
-    let turn = request::id();
-    stream::open(s).await?;
-    let Ok(j) = Job::parse(&raw) else {
-        let parent = raw["messages"]
-            .as_array()
-            .and_then(|a| a.last())
-            .and_then(|m| m["id"].as_str())
-            .and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .unwrap_or_default()
-            .to_string();
-        return stream::failed(
-            s,
-            &request::id(),
-            &mid,
-            &turn,
-            &parent,
-            "图片参数或附件无法安全识别，未发送。",
-        )
-        .await;
-    };
-    let claim = session.db().and_then(|db| db.claim(&j));
-    match claim {
-        Ok(Claim::Existing(r)) => return stream::success(s, &r).await,
-        Ok(Claim::Fresh) => {}
-        _ => {
-            return stream::failed(
-                s,
-                &j.conversation,
-                &mid,
-                &turn,
-                &j.message,
-                "重复请求或任务状态未知，未再次发送。",
+pub(super) fn timestamp_string(timestamp: u64) -> String {
+    let days = (timestamp / 86_400) as i64;
+    let day_seconds = timestamp % 86_400;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_seconds / 3_600,
+        day_seconds % 3_600 / 60,
+        day_seconds % 60
+    )
+}
+
+pub(super) fn library_filename(prompt: &str, mime: &str) -> String {
+    let mut stem = String::new();
+    for character in prompt.chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
             )
-            .await;
+        {
+            stem.push(' ');
+        } else {
+            stem.push(character);
         }
     }
-    stream::event(s, stream::waiting(&j, &mid, &turn)).await?;
-    let key = j.key.clone();
-    let result = until_complete(s, run(session, &j, &mid, &turn), Duration::from_secs(12), || {
-        // If sending won the race, this update is a no-op. Keep reading the paid result.
-        let _ = session.db().and_then(|db| db.cancel_pending(&key));
-    })
-    .await?;
-    match result {
-        Ok(value) => stream::success(s, &value).await,
-        Err(err) => {
-            let _ = session.db().and_then(|db| db.fail(&j.key));
-            let text = match err.to_string().as_str() {
-                "inspect" => "原生图片路由处于仅检查模式，未发送付费请求。",
-                "cancelled" | "disabled" => "已取消本次生图，未发送。",
-                "policy" | "binding" | "provider" | "selection" => {
-                    "请检查当前 API 生图模型、图片数量和风格设置。未发送。"
-                }
-                _ => "生图未完成，未自动重试。若请求已发送，请先核实 API 侧记录。",
-            };
-            stream::failed(s, &j.conversation, &mid, &turn, &j.message, text).await
-        }
+    stem = stem.split_whitespace().collect::<Vec<_>>().join(" ");
+    stem = stem.trim_matches([' ', '.']).chars().take(80).collect();
+    if stem.is_empty() {
+        stem = "本机生成图片".to_string();
     }
+    format!(
+        "{stem}.{}",
+        if mime == "image/jpeg" { "jpg" } else { "png" }
+    )
 }
 
-async fn until_complete<S: AsyncWrite + Unpin, T>(
-    s: &mut S,
-    task: impl std::future::Future<Output = T>,
-    period: Duration,
-    on_disconnect: impl FnOnce(),
-) -> Result<T> {
-    tokio::pin!(task);
-    loop {
-        tokio::select! {
-            value=&mut task=>return Ok(value),
-            _=tokio::time::sleep(period)=>{
-                let ping=async {s.write_all(b"event: ping\ndata: {}\n\n").await?;s.flush().await};
-                if !matches!(tokio::time::timeout(Duration::from_secs(5),ping).await,Ok(Ok(()))) {
-                    on_disconnect();
-                    return Ok(task.await);
-                }
-            }
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA synchronous=FULL;
+          PRAGMA temp_store=MEMORY;
+          PRAGMA max_page_count=65536;
+          CREATE TABLE IF NOT EXISTS jobs(k TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, cid TEXT NOT NULL, state TEXT NOT NULL,
+          result TEXT, temporary INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE INDEX IF NOT EXISTS by_conversation ON jobs(cid,created);
+          CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, kind TEXT NOT NULL, expected INTEGER, bytes BLOB,
+          job TEXT, created INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE INDEX IF NOT EXISTS by_job ON files(job);
+          CREATE TABLE IF NOT EXISTS library_favorites(file_id TEXT PRIMARY KEY,
+          favorite_id TEXT UNIQUE,created INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE TABLE IF NOT EXISTS library_directories(id TEXT PRIMARY KEY,name TEXT NOT NULL,
+          parent_directory_id TEXT,created INTEGER NOT NULL DEFAULT(unixepoch()),
+          updated INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE INDEX IF NOT EXISTS by_library_directory_parent ON library_directories(parent_directory_id);
+          CREATE TABLE IF NOT EXISTS library_locations(file_id TEXT PRIMARY KEY,directory_id TEXT NOT NULL,
+          updated INTEGER NOT NULL DEFAULT(unixepoch()));
+          INSERT OR IGNORE INTO library_directories(id,name,parent_directory_id)
+          VALUES('libdir_local_generated_images','本机资料库',NULL);")?;
+        let has_favorite_id: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('library_favorites') WHERE name='favorite_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_favorite_id {
+            db.execute(
+                "ALTER TABLE library_favorites ADD COLUMN favorite_id TEXT",
+                [],
+            )?;
         }
+        db.execute_batch(
+            "UPDATE library_favorites SET favorite_id='libfav_'||lower(hex(randomblob(16))) \
+             WHERE favorite_id IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS by_library_favorite_id ON library_favorites(favorite_id);",
+        )?;
+        let store = Self(db);
+        store.expire()?;
+        Ok(store)
+    }
+    pub fn expire(&self) -> Result<()> {
+        self.0.execute_batch("DELETE FROM files WHERE (job IS NULL AND created<unixepoch()-3600) OR job IN
+             (SELECT k FROM jobs WHERE temporary=1 AND created<unixepoch()-3600);
+          DELETE FROM library_favorites WHERE file_id NOT IN (SELECT id FROM files);
+          DELETE FROM library_locations WHERE file_id NOT IN (SELECT id FROM files);
+          UPDATE jobs SET result=NULL,state='expired' WHERE temporary=1 AND result IS NOT NULL AND created<unixepoch()-3600;")?;
+        Ok(())
+    }
+    pub fn claim(&self, j: &Job) -> Result<Claim> {
+        let n=self.0.execute("INSERT OR IGNORE INTO jobs(k,fingerprint,cid,state,temporary) VALUES(?,?,?,'pending',?)",params![j.key,j.fingerprint,j.conversation,j.temporary])?;
+        if n == 1 {
+            return Ok(Claim::Fresh);
+        }
+        let (hash, state, answer): (String, String, Option<String>) = self.0.query_row(
+            "SELECT fingerprint,state,result FROM jobs WHERE k=?",
+            [&j.key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        ensure!(hash == j.fingerprint, "conflict");
+        match (state.as_str(), answer) {
+            ("done", Some(answer)) => Ok(Claim::Existing(serde_json::from_str(&answer)?)),
+            _ => Ok(Claim::Pending),
+        }
+    }
+    pub fn fail(&self, key: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET state='failed' WHERE k=? AND state IN ('pending','sent')",
+            [key],
+        )?;
+        Ok(())
+    }
+    pub fn mark_sent(&self, key: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "UPDATE jobs SET state='sent' WHERE k=? AND state='pending'",
+            [key],
+        )? == 1)
+    }
+    pub fn stop(&self, cid: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "UPDATE jobs SET state='cancelled' WHERE cid=? AND state='pending'",
+            [cid],
+        )? > 0)
+    }
+    pub fn cancel_pending(&self, key: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET state='cancelled' WHERE k=? AND state='pending'",
+            [key],
+        )?;
+        Ok(())
+    }
+    pub fn state(&self, cid: &str) -> Result<Option<(String, String, Option<Value>)>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT k,state,result FROM jobs WHERE cid=? ORDER BY rowid DESC LIMIT 1",
+                [cid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(k, state, json)| {
+            Ok((
+                k,
+                state,
+                json.map(|v| serde_json::from_str(&v)).transpose()?,
+            ))
+        })
+        .transpose()
+    }
+    pub fn reserve(&self, kind: &str, size: u64) -> Result<String> {
+        ensure!(
+            (1..=20 * 1024 * 1024).contains(&size) && matches!(kind, "mask" | "input"),
+            "upload"
+        );
+        let file = request::file_id();
+        let n=self.0.execute("INSERT INTO files(id,kind,expected) SELECT ?,?,? WHERE (SELECT count(*) FROM files WHERE job IS NULL)<64",params![file,kind,size])?;
+        ensure!(n == 1, "too many uploads");
+        Ok(file)
+    }
+    pub fn upload(&self, file: &str, bytes: &[u8]) -> Result<()> {
+        let (mime, _, _) = inspect(bytes)?;
+        let n=self.0.execute("UPDATE files SET bytes=? WHERE id=? AND bytes IS NULL AND expected=? AND (kind='input' OR (kind='mask' AND ?='image/png'))",params![bytes,file,bytes.len(),mime])?;
+        ensure!(n == 1, "upload");
+        Ok(())
+    }
+    pub fn file(&self, file: &str) -> Result<(String, Vec<u8>)> {
+        ensure!(request::owned(file), "file");
+        Ok(self.0.query_row(
+            "SELECT kind,bytes FROM files WHERE id=? AND bytes IS NOT NULL",
+            [file],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    pub fn inputs(&self, j: &Job) -> Result<Vec<gateway::Upload>> {
+        let mut result = Vec::new();
+        let mut total = 0;
+        let mut first = None;
+        for file in j.images.iter().chain(j.mask.iter()) {
+            let mask = j.mask.as_ref() == Some(file);
+            let (kind, bytes) = self.file(file)?;
+            ensure!((kind == "mask") == mask, "kind");
+            total += bytes.len();
+            ensure!(total <= 40 * 1024 * 1024, "size");
+            let (mime, w, h) = inspect(&bytes)?;
+            if mask {
+                ensure!(
+                    first == Some((w, h)) && mime == "image/png",
+                    "mask dimensions"
+                );
+            }
+            first.get_or_insert((w, h));
+            // 只传像素，避免将 EXIF、地点等元信息发送至第三方。
+            let image = image::load_from_memory(&bytes)?;
+            let mut sanitized = std::io::Cursor::new(Vec::new());
+            let format = if mime == "image/png" { image::ImageFormat::Png } else { image::ImageFormat::Jpeg };
+            image.write_to(&mut sanitized, format)?;
+            let bytes = sanitized.into_inner();
+            ensure!(bytes.len() <= 20 * 1024 * 1024, "size");
+            result.push(gateway::Upload { bytes, mime, mask });
+        }
+        ensure!(result.iter().map(|file| file.bytes.len()).sum::<usize>() <= 40 * 1024 * 1024, "size");
+        Ok(result)
+    }
+    pub fn finish(
+        &mut self,
+        j: &Job,
+        model: &str,
+        answer: Value,
+        n: u64,
+        mid: &str,
+        turn: &str,
+    ) -> Result<Value> {
+        use base64::Engine;
+        let rows = answer["data"].as_array().context("images")?;
+        ensure!(
+            (1..=4).contains(&n) && rows.len() == n as usize,
+            "count"
+        );
+        let tx = self.0.transaction()?;
+        let mut parts = Vec::new();
+        for row in rows {
+            let b64 = row["b64_json"].as_str().context("base64")?;
+            ensure!(b64.len() <= 28 * 1024 * 1024, "image size");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+            let (mime, w, h) = inspect(&bytes)?;
+            let file = request::file_id();
+            let generation = request::id();
+            tx.execute(
+                "INSERT INTO files(id,kind,bytes,job) VALUES(?,'output',?,?)",
+                params![file, bytes, j.key],
+            )?;
+            parts.push(json!({"content_type":"image_asset_pointer","asset_pointer":format!("sediment://{file}"),
+                "width":w,"height":h,"size_bytes":bytes.len(),"mime_type":mime,
+                "metadata":{"generation":{"width":w,"height":h,"gen_id":generation},"dalle":{"gen_id":generation}}}));
+        }
+        let value = json!({"cid":j.conversation,"user":j.message,"id":mid,"turn":turn,"parts":parts,"model":model,"time":now(),
+            "prompt":if j.temporary {""} else {&j.prompt}});
+        ensure!(
+            tx.execute(
+                "UPDATE jobs SET result=?,state='done' WHERE k=? AND state='sent'",
+                params![value.to_string(), j.key]
+            )? == 1,
+            "state"
+        );
+        for id in j.images.iter().chain(j.mask.iter()) {
+            tx.execute("DELETE FROM files WHERE id=? AND job IS NULL AND kind IN ('input','mask')", [id])?;
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+    pub fn history(&self, cid: Option<&str>, offset: u32, limit: u32) -> Result<Vec<Value>> {
+        let mut stmt=self.0.prepare("SELECT result FROM jobs WHERE state='done' AND ((?1 IS NULL AND temporary=0) OR cid=?1) ORDER BY created DESC,rowid DESC LIMIT ?2 OFFSET ?3")?;
+        let rows = stmt.query_map(params![cid, limit, offset], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn library(&self, offset: u32, limit: u32) -> Result<(Vec<Value>, u32)> {
+        self.library_page(offset, limit, "all", None)
+    }
+    pub fn favorite_library(&self, offset: u32, limit: u32) -> Result<(Vec<Value>, u32)> {
+        self.library_page(offset, limit, "favorites", None)
+    }
+    pub fn library_in_directory(
+        &self,
+        directory: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<Value>, u32)> {
+        self.library_page(offset, limit, "all", Some(directory))
+    }
+    fn library_page(
+        &self,
+        offset: u32,
+        limit: u32,
+        filter: &str,
+        directory: Option<&str>,
+    ) -> Result<(Vec<Value>, u32)> {
+        let favorites_only = filter == "favorites";
+        let total = self.0.query_row(
+            "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
+             LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+             LEFT JOIN library_locations loc ON loc.file_id=f.id \
+             WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
+               AND (?1=0 OR fav.file_id IS NOT NULL) \
+               AND (?2 IS NULL OR coalesce(loc.directory_id,'libdir_local_generated_images')=?2)",
+            params![favorites_only, directory],
+            |row| row.get::<_, u32>(0),
+        )?;
+        let mut stmt = self.0.prepare(
+            "SELECT f.id,f.bytes,j.result,f.created FROM files f JOIN jobs j ON j.k=f.job \
+             LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+             LEFT JOIN library_locations loc ON loc.file_id=f.id \
+             WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
+               AND (?1=0 OR fav.file_id IS NOT NULL) \
+               AND (?2 IS NULL OR coalesce(loc.directory_id,'libdir_local_generated_images')=?2) \
+             ORDER BY CASE WHEN ?1=1 THEN fav.created ELSE f.created END DESC,f.rowid DESC \
+             LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(params![favorites_only, directory, limit, offset], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u64>(3)?,
+            ))
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (file, bytes, result, created) = row?;
+            let library_id = request::library_id(&file).context("library file id")?;
+            let result: Value = serde_json::from_str(&result)?;
+            let part = result["parts"]
+                .as_array()
+                .and_then(|parts| {
+                    parts.iter().find(|part| {
+                        part["asset_pointer"].as_str()
+                            == Some(format!("sediment://{file}").as_str())
+                    })
+                })
+                .cloned()
+                .unwrap_or_default();
+            let (mime, width, height) = inspect(&bytes)?;
+            let filename = library_filename(result["prompt"].as_str().unwrap_or_default(), mime);
+            let title = if result["model"] == "offline-test" {
+                "TEST"
+            } else {
+                "API 生图"
+            };
+            let favorite_id: Option<String> = self
+                .0
+                .query_row(
+                    "SELECT favorite_id FROM library_favorites WHERE file_id=?",
+                    [&file],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let directory_id: String = self.0.query_row(
+                "SELECT coalesce((SELECT directory_id FROM library_locations WHERE file_id=?), 'libdir_local_generated_images')",
+                [&file],
+                |row| row.get(0),
+            )?;
+            items.push(json!({
+                "id":library_id,
+                "library_file_id":library_id,
+                "file_id":library_id,
+                "asset_pointer":format!("sediment://{file}"),
+                "name":filename,
+                "file_name":filename,
+                "mime_type":mime,
+                "library_artifact_type":"image",
+                "library_file_category":"image",
+                "state":"ready",
+                "access_kind":"owned",
+                "library_provider":"native",
+                "source":"generated_image",
+                "type":"image",
+                "file_size":bytes.len(),
+                "file_size_bytes":bytes.len(),
+                "size_bytes":bytes.len(),
+                "width":width,
+                "height":height,
+                "create_time":created,
+                "created_at":created,
+                "file_upload_time":timestamp_string(created),
+                "record_creation_time":timestamp_string(created),
+                "updated_at":timestamp_string(created),
+                "conversation_id":result["cid"],
+                "message_id":result["id"],
+                "transformation_id":part["metadata"]["generation"]["gen_id"],
+                "title":title,
+                "is_archived":false,
+                "is_favorite":favorite_id.is_some(),
+                "is_starred":favorite_id.is_some(),
+                "favorite_id":favorite_id,
+                "parent_directory_id":directory_id
+            }));
+        }
+        Ok((items, total))
+    }
+    pub fn library_file(&self, file: &str) -> Result<Value> {
+        let internal_file = request::to_internal_file(file).context("library file")?;
+        let (bytes, result, created): (Vec<u8>, String, u64) = self.0.query_row(
+            "SELECT f.bytes,j.result,f.created FROM files f JOIN jobs j ON j.k=f.job \
+             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0",
+            [&internal_file],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let result: Value = serde_json::from_str(&result)?;
+        let (mime, width, height) = inspect(&bytes)?;
+        let filename = library_filename(result["prompt"].as_str().unwrap_or_default(), mime);
+        let part = result["parts"]
+            .as_array()
+            .and_then(|parts| {
+                parts.iter().find(|part| {
+                    part["asset_pointer"].as_str()
+                        == Some(format!("sediment://{internal_file}").as_str())
+                })
+            })
+            .cloned()
+            .unwrap_or_default();
+        let favorite_id: Option<String> = self
+            .0
+            .query_row(
+                "SELECT favorite_id FROM library_favorites WHERE file_id=?",
+                [&internal_file],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let directory_id: String = self.0.query_row(
+            "SELECT coalesce((SELECT directory_id FROM library_locations WHERE file_id=?), 'libdir_local_generated_images')",
+            [&internal_file],
+            |row| row.get(0),
+        )?;
+        Ok(json!({
+            "id":file,
+            "file_id":file,
+            "library_file_id":file,
+            "asset_pointer":format!("sediment://{internal_file}"),
+            "name":filename,
+            "file_name":filename,
+            "mime_type":mime,
+            "library_artifact_type":"image",
+            "library_file_category":"image",
+            "library_provider":"native",
+            "state":"ready",
+            "access_kind":"owned",
+            "type":"image",
+            "file_size":bytes.len(),
+            "file_size_bytes":bytes.len(),
+            "size_bytes":bytes.len(),
+            "width":width,
+            "height":height,
+            "create_time":created,
+            "created_at":created,
+            "file_upload_time":timestamp_string(created),
+            "record_creation_time":timestamp_string(created),
+            "updated_at":timestamp_string(created),
+            "conversation_id":result["cid"],
+            "message_id":result["id"],
+            "transformation_id":part["metadata"]["generation"]["gen_id"],
+            "source":"generated_image",
+            "title":if result["model"]=="offline-test" {"TEST"}else{"API 生图"},
+            "is_archived":false,
+            "is_favorite":favorite_id.is_some(),
+            "is_starred":favorite_id.is_some(),
+            "favorite_id":favorite_id,
+            "parent_directory_id":directory_id
+        }))
+    }
+    pub fn local_library_node(&self) -> Value {
+        let updated = timestamp_string(now());
+        let total = self
+            .0
+            .query_row(
+                "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
+                 LEFT JOIN library_locations loc ON loc.file_id=f.id \
+                 WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
+                   AND coalesce(loc.directory_id,'libdir_local_generated_images')='libdir_local_generated_images'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap_or(0);
+        let folder_count = self
+            .0
+            .query_row(
+                "SELECT count(*) FROM library_directories \
+                 WHERE parent_directory_id='libdir_local_generated_images'",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap_or(0);
+        json!({
+            "id":"libdir_local_generated_images",
+            "kind":"directory",
+            "name":"本机资料库",
+            "parent_directory_id":Value::Null,
+            "is_root":true,
+            "is_local_generated_images":true,
+            "updated_at":updated,
+            "record_creation_time":updated,
+            "file_count":total,
+            "item_count":total,
+            "folder_count":folder_count,
+            "access_kind":"owned",
+            "is_shared":false
+        })
+    }
+    pub fn add_library_favorite(&self, file: &str) -> Result<String> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN jobs j ON j.k=f.job \
+             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0)",
+            [&internal],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "library file");
+        self.0.execute(
+            "INSERT OR IGNORE INTO library_favorites(file_id,favorite_id) VALUES(?,?)",
+            params![
+                internal,
+                format!("libfav_{}", uuid::Uuid::new_v4().simple())
+            ],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT favorite_id FROM library_favorites WHERE file_id=?",
+            [&internal],
+            |row| row.get::<_, String>(0),
+        )?)
+    }
+    pub fn library_favorite_status(&self, file: &str) -> Result<Option<Option<String>>> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        Ok(self
+            .0
+            .query_row(
+                "SELECT fav.favorite_id FROM files f JOIN jobs j ON j.k=f.job \
+                 LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+                 WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0",
+                [&internal],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?)
+    }
+    pub fn remove_library_favorite(&self, favorite_id: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM library_favorites WHERE favorite_id=?",
+            [favorite_id],
+        )? == 1)
+    }
+    pub fn create_library_directory(&self, name: &str, parent: Option<&str>) -> Result<String> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 120 && !name.chars().any(char::is_control),
+            "directory name"
+        );
+        let parent = parent.unwrap_or("libdir_local_generated_images");
+        let parent_exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_directories WHERE id=?)",
+            [parent],
+            |row| row.get(0),
+        )?;
+        ensure!(parent_exists, "directory parent");
+        let id = format!("libdir_local_{}", uuid::Uuid::new_v4().simple());
+        self.0.execute(
+            "INSERT INTO library_directories(id,name,parent_directory_id) VALUES(?,?,?)",
+            params![id, name, parent],
+        )?;
+        Ok(id)
+    }
+    pub fn library_directories(&self) -> Result<Vec<Value>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id,name,parent_directory_id,created,updated FROM library_directories ORDER BY created,id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, u64>(3)?,
+                row.get::<_, u64>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, name, parent, created, updated) = row?;
+            let count: u32 = self.0.query_row(
+                "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
+                 LEFT JOIN library_locations loc ON loc.file_id=f.id \
+                 WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
+                 AND coalesce(loc.directory_id,'libdir_local_generated_images')=?",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let folder_count: u32 = self.0.query_row(
+                "SELECT count(*) FROM library_directories WHERE parent_directory_id=?",
+                [&id],
+                |row| row.get(0),
+            )?;
+            Ok(json!({
+                "id":id,
+                "kind":"directory",
+                "name":name,
+                "parent_directory_id":parent,
+                "is_root":parent.is_none(),
+                "file_count":count,
+                "item_count":count,
+                "folder_count":folder_count,
+                "record_creation_time":timestamp_string(created),
+                "updated_at":timestamp_string(updated),
+                "access_kind":"owned",
+                "is_shared":false
+            }))
+        })
+        .collect()
+    }
+    pub fn library_directory_path(&self, directory: &str) -> Result<Vec<Value>> {
+        let directories = self.library_directories()?;
+        let mut path = Vec::new();
+        let mut current = directories
+            .iter()
+            .find(|node| node["id"] == directory)
+            .cloned()
+            .context("directory")?;
+        loop {
+            let parent = current["parent_directory_id"].as_str().map(str::to_owned);
+            path.push(current);
+            let Some(parent) = parent else {
+                break;
+            };
+            current = directories
+                .iter()
+                .find(|node| node["id"] == parent)
+                .cloned()
+                .context("directory parent")?;
+            ensure!(path.len() <= directories.len(), "directory cycle");
+        }
+        path.reverse();
+        Ok(path)
+    }
+    pub fn move_library_file(&self, file: &str, directory: Option<&str>) -> Result<()> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f JOIN jobs j ON j.k=f.job \
+             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0)",
+            [&internal],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "library file");
+        let directory = directory.unwrap_or("libdir_local_generated_images");
+        let directory_exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_directories WHERE id=?)",
+            [directory],
+            |row| row.get(0),
+        )?;
+        ensure!(directory_exists, "directory");
+        if directory == "libdir_local_generated_images" {
+            self.0
+                .execute("DELETE FROM library_locations WHERE file_id=?", [&internal])?;
+        } else {
+            self.0.execute(
+                "INSERT INTO library_locations(file_id,directory_id,updated) VALUES(?,?,unixepoch()) \
+                 ON CONFLICT(file_id) DO UPDATE SET directory_id=excluded.directory_id,updated=excluded.updated",
+                params![internal, directory],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn latest(&self, cid: &str) -> Result<Option<Value>> {
+        let result: Option<String> = self
+            .0
+            .query_row(
+                "SELECT result FROM jobs WHERE state='done' AND cid=? ORDER BY rowid DESC LIMIT 1",
+                [cid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(result.map(|s| serde_json::from_str(&s)).transpose()?)
     }
 }
