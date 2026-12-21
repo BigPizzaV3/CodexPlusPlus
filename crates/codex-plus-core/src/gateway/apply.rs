@@ -2418,15 +2418,76 @@ fn validate_codex_model(
     Ok(())
 }
 
+fn live_custom_supports_websockets(live_config: Option<&str>) -> Option<bool> {
+    let doc = live_config?.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("model_providers")
+        .and_then(|providers| providers.get("custom"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("supports_websockets"))
+        .and_then(toml_edit::Item::as_bool)
+}
+
+fn apply_managed_codex_websocket_flag(
+    contents: &str,
+    live_supports_websockets: Option<bool>,
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    force_enable: bool,
+) -> anyhow::Result<String> {
+    let desired = if force_enable {
+        Some(true)
+    } else if live_supports_websockets == Some(false) {
+        // 常规写入/刷新永不覆盖用户在 live config.toml 里显式写下的 `supports_websockets = false`。
+        Some(false)
+    } else if gateway.responses_websocket
+        && crate::protocol_proxy::websocket_protocol_pool_compatible(settings, gateway)
+    {
+        Some(true)
+    } else {
+        None
+    };
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .context("托管供应商配置不是合法 TOML")?;
+    if let Some(table) = doc
+        .get_mut("model_providers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut("custom"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        match desired {
+            Some(flag) => {
+                table.insert("supports_websockets", toml_edit::value(flag));
+            }
+            None => {
+                table.remove("supports_websockets");
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
 fn write_codex(
     ctx: &ApplyContext,
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     reapply: bool,
 ) -> anyhow::Result<bool> {
+    write_codex_with_websocket_override(ctx, gateway, binding, reapply, false)
+}
+
+fn write_codex_with_websocket_override(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    reapply: bool,
+    force_enable_websocket: bool,
+) -> anyhow::Result<bool> {
     let mut settings = ctx.settings.load()?;
     validate_codex_model(&settings, gateway, binding)?;
     let connection_before = codex_connection_state(&ctx.codex_home)?;
+    let live_config = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[0])).ok();
+    let live_supports_websockets = live_custom_supports_websockets(live_config.as_deref());
     // Codex 在 WSL 里运行：网关额外监听 WSL 网卡，地址写成它（#2773）；拿不到时保持回环。
     let wsl_host = crate::wsl_network::codex_gateway_wsl_host(&ctx.codex_home, ctx.port).address();
     // Codex 自己没登录、池里有网关登录的 ChatGPT 账号：借给 Codex，让它以官方身份接入。
@@ -2444,12 +2505,19 @@ fn write_codex(
         wsl_host,
         signed_in || lend.is_some(),
     )?;
+    profile.config_contents = apply_managed_codex_websocket_flag(
+        &profile.config_contents,
+        live_supports_websockets,
+        &settings,
+        gateway,
+        force_enable_websocket,
+    )?;
     // 用户写在实时配置里、与路由无关的根级设置跟着托管供应商走（#2771）：
     // 刚接入时来自上一个供应商写下的配置，已在网关上时来自用户之后的改动。
-    if let Some(live) = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[0])).ok()
+    if let Some(live) = live_config.as_deref()
         && let Some(carried) = carry_codex_user_root_settings(
             &profile.config_contents,
-            &live,
+            live,
             &codex_common_root_keys(&settings),
             false,
         )
@@ -2546,6 +2614,7 @@ fn codex_connection_state(
                     "requires_openai_auth",
                     "experimental_bearer_token",
                     "env_key",
+                    "supports_websockets",
                 ] {
                     if let Some(value) = table.get(key) {
                         selected.insert(key.to_string(), value.clone());
@@ -2563,6 +2632,38 @@ fn codex_connection_state(
             "tokens": auth.get("tokens")
         })));
     Ok((config, auth))
+}
+
+/// 用户主动点击「同步 Codex WebSocket 配置」时调用：
+/// 校验 Codex 已接入网关、WebSocket 开关已开启且协议池均为原生 Responses，
+/// 然后把托管的 `[model_providers.custom].supports_websockets = true` 写入配置（显式覆盖缺失或 `false`）
+/// 并在连接状态变化时发布连接代际。
+pub fn force_enable_codex_websocket(ctx: &ApplyContext) -> anyhow::Result<bool> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let raw_gateway = ctx.gateway.load()?;
+    let binding = raw_gateway
+        .binding(&ToolId::Codex)
+        .filter(|binding| binding.enabled)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Codex 尚未接入本地服务，无法同步 WebSocket 配置"))?;
+    if taken_over(ctx, &ToolId::Codex).is_some() {
+        bail!("Codex 配置已被外部修改，请先重新接入本地服务");
+    }
+    if !raw_gateway.responses_websocket {
+        bail!("请先打开「Codex 用 WebSocket 连接」开关");
+    }
+    let settings = ctx.settings.load()?;
+    if !crate::protocol_proxy::websocket_protocol_pool_compatible(&settings, &raw_gateway) {
+        bail!("当前包含非原生 Responses 协议的供应商，无法为 Codex 启用 WebSocket");
+    }
+    let gateway = raw_gateway
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
+    let changed = write_codex_with_websocket_override(ctx, &gateway, &binding, false, true)?;
+    if changed {
+        crate::gateway::connection_generation::publish(&ctx.codex_home)?;
+    }
+    Ok(changed)
 }
 
 /// 开启（或更新）一个 Agent 的网关绑定，并把它的配置指向网关。

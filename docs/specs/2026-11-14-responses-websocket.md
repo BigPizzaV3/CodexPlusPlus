@@ -30,7 +30,7 @@ response.create
 - `response.steer` 等回合中控制事件不在本次范围，明确返回请求错误；不声明完整 steering / 自动 successor 生命周期支持。
 - Chat Completions、Anthropic 兼容路由和 HTTP 专用 exec / 合成压缩转换继续使用 HTTP。
 - `/responses/compact` 保持 HTTP POST。普通生成请求中的原生上游工具事件正常透传。
-- 不自动修改客户端 `supports_websockets`。自定义 provider 在应用配置后显式设置此项为 true 才选择 WS；既有 false 选择保留。
+- 当「Codex 用 WebSocket 连接」开启且协议池全为原生 Responses 时，接入或刷新网关托管的 Codex `[model_providers.custom]` 会自动写入 `supports_websockets = true`；既有显式 `supports_websockets = false` 在常规刷新中保留（仅用户主动点击一键同步时覆盖），关闭开关或存在混合协议时移除托管写入的 `true`，不触碰非网关自定义 provider。
 - 混合协议供应商池不要整体声明 WS 可用。配置 HTTP-only 路由时继续选择 HTTP。
 - 路由池里只要有一位不是原生 Responses，握手阶段直接回 426，客户端继续走 HTTP/SSE。
 - 本地代理可同时接受 HTTP/SSE 与 WS，不增加独立的子代理 WS API。

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gateway::activity::{ActivitySnapshot, RouteRecord};
@@ -17,6 +17,7 @@ use crate::gateway::agents::{self, AgentSpec};
 use crate::gateway::apply::{ApplyContext, CODEX_GATEWAY_RELAY_ID, gateway_base_url};
 use crate::gateway::restore;
 use crate::gateway::store::{AgentBinding, GatewaySettings};
+use crate::settings::BackendSettings;
 use crate::tools::ToolId;
 
 const RECENT_TRAFFIC_MS: u64 = 5 * 60 * 1000;
@@ -25,6 +26,98 @@ const MARKER_TOKEN: &str = "cpx-diagnostics-placeholder";
 /// Claude Desktop（3P 网关模式）启动时把明文网关凭据交给系统安全存储（Windows DPAPI 等）
 /// 封存，原地写回成这个前缀的密文（#2927）。
 const HOST_SEALED_PREFIX: &str = "__seal";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexWebsocketStatus {
+    pub gateway_enabled: bool,
+    pub codex_connected: bool,
+    pub active_provider: String,
+    pub custom_provider_supports_websockets: Option<bool>,
+    pub custom_points_to_gateway: bool,
+    pub block_reason: Option<String>,
+    pub effective_state: String,
+    pub can_sync_config: bool,
+}
+
+/// 只读检查 Codex 的 WebSocket 实际生效状态（结合网关总开关、协议池兼容性、
+/// 临时 HTTP 回退窗口与 `codex_home/config.toml` 中 `[model_providers.custom].supports_websockets`）。
+pub fn codex_websocket_status(
+    codex_home: &Path,
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    codex_connected: bool,
+) -> CodexWebsocketStatus {
+    let gateway_enabled = gateway.responses_websocket;
+    let block_reason =
+        crate::protocol_proxy::websocket_upgrade_block_reason_for(settings, gateway)
+            .map(str::to_string);
+
+    let config_path = codex_home.join("config.toml");
+    let parsed = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| restore::toml_value(Some(&text)).ok());
+
+    let (
+        config_unreadable,
+        active_provider,
+        custom_provider_supports_websockets,
+        custom_points_to_gateway,
+    ) = match parsed {
+        Some(value) => {
+            let active_provider = value
+                .get("model_provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or("openai")
+                .to_string();
+            let custom = value
+                .get("model_providers")
+                .and_then(|providers| providers.get("custom"));
+            let supports = custom
+                .and_then(|table| table.get("supports_websockets"))
+                .and_then(Value::as_bool);
+            let points_to_gateway = custom
+                .and_then(|table| table.get("base_url"))
+                .and_then(Value::as_str)
+                .is_some_and(crate::relay_config::is_local_codex_gateway_or_proxy_url);
+            (false, active_provider, supports, points_to_gateway)
+        }
+        None => (true, String::new(), None, false),
+    };
+
+    let (effective_state, can_sync_config) = if !gateway_enabled {
+        ("off", false)
+    } else if !codex_connected {
+        ("notConnected", false)
+    } else if config_unreadable {
+        ("unreadableConfig", false)
+    } else if block_reason.as_deref() == Some("mixed_protocol_relays") {
+        ("blockedMixedProtocol", false)
+    } else if custom_points_to_gateway && custom_provider_supports_websockets == Some(false) {
+        ("explicitlyDisabled", true)
+    } else if custom_points_to_gateway && custom_provider_supports_websockets.is_none() {
+        ("missingConfig", true)
+    } else if !custom_points_to_gateway {
+        ("missingConfig", false)
+    } else if block_reason.as_deref() == Some("upstream_requires_http") {
+        ("upstreamHttpFallback", false)
+    } else {
+        ("ready", false)
+    };
+
+    CodexWebsocketStatus {
+        gateway_enabled,
+        codex_connected,
+        active_provider,
+        custom_provider_supports_websockets,
+        custom_points_to_gateway,
+        block_reason,
+        effective_state: effective_state.to_string(),
+        can_sync_config,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

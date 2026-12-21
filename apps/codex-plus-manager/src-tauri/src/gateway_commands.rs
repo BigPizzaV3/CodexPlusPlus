@@ -268,6 +268,8 @@ pub struct GatewayPayload {
     pub image_options: Vec<codex_plus_core::gateway::images::ImageOption>,
     /// 生图选「自动」时先用的那一项。
     pub image_auto: Option<codex_plus_core::gateway::images::ImageOption>,
+    /// Codex WebSocket 连接的实际配置与就绪状态。
+    pub codex_websocket_status: codex_plus_core::gateway::diagnostics::CodexWebsocketStatus,
 }
 
 const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok];
@@ -670,14 +672,24 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             }
         })
         .collect();
-    // 生图选项要在清掉供应商之前算。
+    // 生图选项和 Codex WebSocket 状态都要在清掉供应商之前算。
     let image_options = codex_plus_core::gateway::images::options(&gateway);
     let image_auto = codex_plus_core::gateway::images::auto_choice(&gateway);
+    let codex_connected = gateway
+        .binding(&ToolId::Codex)
+        .is_some_and(|binding| binding.enabled);
+    let codex_websocket_status = codex_plus_core::gateway::diagnostics::codex_websocket_status(
+        &drift_ctx.codex_home,
+        settings,
+        &gateway,
+        codex_connected,
+    );
     let mut gateway = gateway;
     gateway.providers.clear();
     GatewayPayload {
         image_options,
         image_auto,
+        codex_websocket_status,
         gateway,
         port,
         helper_running,
@@ -1736,14 +1748,35 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
-/// 「Codex 用 WebSocket 连接」开关（默认关）：只改握手判断，已建立的 WS 连接用到断开为止。
+/// 「Codex 用 WebSocket 连接」开关（默认关）：保存后立即刷新已接入的 Agent 配置（保留用户显式 `false`）。
 #[tauri::command]
 pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result = GatewayStore::default().update(|gateway| {
-        gateway.responses_websocket = enabled;
-        Ok(())
-    });
+    let result = GatewayStore::default()
+        .update(|gateway| {
+            gateway.responses_websocket = enabled;
+            Ok(())
+        })
+        .and_then(|saved| {
+            if let Err(error) = apply::refresh_enabled_coalesced_wait(&context()) {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "gateway.refresh_agents_failed",
+                    serde_json::json!({ "message": format!("{error:#}") }),
+                );
+            }
+            Ok(saved)
+        });
     respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
+/// 一键把 `supports_websockets = true` 写入已接入网关的 Codex 托管 `[model_providers.custom]` 配置。
+#[tauri::command]
+pub fn sync_codex_websocket_config() -> CommandResult<Option<GatewayPayload>> {
+    let result = apply::force_enable_codex_websocket(&context());
+    respond(
+        "已同步 Codex WebSocket 配置，重启或新建 Codex 会话后生效。",
+        "同步 Codex WebSocket 配置失败",
+        result,
+    )
 }
 
 #[tauri::command]

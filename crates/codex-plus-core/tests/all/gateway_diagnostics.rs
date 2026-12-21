@@ -729,3 +729,149 @@ fn claude_desktop_sealed_gateway_key_is_not_reported_as_changed() {
         assert!(!has_code(&changed, "credential_sealed"), "{other}");
     }
 }
+
+#[test]
+fn codex_websocket_status_covers_all_effective_states_and_contract_fields() {
+    use codex_plus_core::gateway::diagnostics::{CodexWebsocketStatus, codex_websocket_status};
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture();
+    let config_path = fixture.ctx.codex_home.join("config.toml");
+    let settings = BackendSettings {
+        relay_profiles_enabled: true,
+        ..BackendSettings::default()
+    };
+    let mut gateway = fixture.ctx.gateway.load().unwrap();
+
+    // 1. off: 网关 WebSocket 开关关闭。
+    gateway.responses_websocket = false;
+    write(
+        &config_path,
+        r#"model_provider = "custom"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+wire_api = "responses"
+"#,
+    );
+    let off = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(off.effective_state, "off");
+    assert!(!off.gateway_enabled);
+    assert!(off.codex_connected);
+    assert_eq!(off.block_reason.as_deref(), Some("websocket_disabled"));
+    assert!(!off.can_sync_config);
+
+    // 验证序列化字段名与前端约定严格一致（camelCase）。
+    let encoded: Value = serde_json::to_value(&off).unwrap();
+    for key in [
+        "gatewayEnabled",
+        "codexConnected",
+        "activeProvider",
+        "customProviderSupportsWebsockets",
+        "customPointsToGateway",
+        "blockReason",
+        "effectiveState",
+        "canSyncConfig",
+    ] {
+        assert!(encoded.get(key).is_some(), "缺少约定字段 {key}: {encoded}");
+    }
+    let decoded: CodexWebsocketStatus = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, off);
+
+    // 2. notConnected: 开关开启但 Codex 未接入网关。
+    gateway.responses_websocket = true;
+    let not_connected = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, false);
+    assert_eq!(not_connected.effective_state, "notConnected");
+    assert!(not_connected.gateway_enabled);
+    assert!(!not_connected.codex_connected);
+    assert!(!not_connected.can_sync_config);
+
+    // 3. missingConfig: [model_providers.custom] 指向网关但未声明 supports_websockets。
+    let missing = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(missing.effective_state, "missingConfig");
+    assert_eq!(missing.active_provider, "custom");
+    assert!(missing.custom_points_to_gateway);
+    assert_eq!(missing.custom_provider_supports_websockets, None);
+    assert!(missing.can_sync_config);
+
+    // 4. explicitlyDisabled: 显式写了 supports_websockets = false，允许用户一键同步。
+    write(
+        &config_path,
+        r#"model_provider = "openai"
+openai_base_url = "http://127.0.0.1:57321/v1"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+wire_api = "responses"
+supports_websockets = false
+"#,
+    );
+    let disabled = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(disabled.effective_state, "explicitlyDisabled");
+    assert_eq!(disabled.active_provider, "openai");
+    assert!(disabled.custom_points_to_gateway);
+    assert_eq!(disabled.custom_provider_supports_websockets, Some(false));
+    assert!(disabled.can_sync_config);
+
+    // 5. ready: 显式写了 supports_websockets = true 且协议池全为原生 Responses。
+    write(
+        &config_path,
+        r#"model_provider = "openai"
+openai_base_url = "http://127.0.0.1:57321/v1"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+wire_api = "responses"
+supports_websockets = true
+"#,
+    );
+    let ready = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(ready.effective_state, "ready");
+    assert_eq!(ready.block_reason, None);
+    assert_eq!(ready.custom_provider_supports_websockets, Some(true));
+    assert!(!ready.can_sync_config);
+
+    // 6. blockedMixedProtocol: 启用中的网关供应商池包含 ChatCompletions。
+    let mut mixed_gateway = gateway.clone();
+    let mut chat_provider = mixed_gateway.providers[0].clone();
+    chat_provider.relay.id = "chat-provider".into();
+    chat_provider.relay.protocol = RelayProtocol::ChatCompletions;
+    mixed_gateway.providers.push(chat_provider);
+    let mixed = codex_websocket_status(&fixture.ctx.codex_home, &settings, &mixed_gateway, true);
+    assert_eq!(mixed.effective_state, "blockedMixedProtocol");
+    assert_eq!(mixed.block_reason.as_deref(), Some("mixed_protocol_relays"));
+    assert!(!mixed.can_sync_config);
+
+    // 7. unreadableConfig: 配置文件损坏或缺失。
+    write(&config_path, "model_provider = [invalid toml");
+    let invalid = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(invalid.effective_state, "unreadableConfig");
+    assert!(!invalid.can_sync_config);
+
+    std::fs::remove_file(&config_path).unwrap();
+    let absent = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(absent.effective_state, "unreadableConfig");
+    assert!(!absent.can_sync_config);
+
+    // 8. upstreamHttpFallback: 当前进程刚触发 30 分钟上游 HTTP 回退窗口。
+    write(
+        &config_path,
+        r#"model_provider = "custom"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+wire_api = "responses"
+supports_websockets = true
+"#,
+    );
+    codex_plus_core::diagnostic_log::append_diagnostic_log(
+        "helper.responses_websocket_http_fallback",
+        json!({ "reason": "upstream_404", "windowSecs": 1800 }),
+    )
+    .unwrap();
+    codex_plus_core::diagnostic_log::flush_diagnostic_log().unwrap();
+    let fallback = codex_websocket_status(&fixture.ctx.codex_home, &settings, &gateway, true);
+    assert_eq!(fallback.effective_state, "upstreamHttpFallback");
+    assert_eq!(fallback.block_reason.as_deref(), Some("upstream_requires_http"));
+    assert!(!fallback.can_sync_config);
+}

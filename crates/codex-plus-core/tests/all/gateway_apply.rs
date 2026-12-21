@@ -7546,3 +7546,272 @@ fn gateway_catalog_disables_image_detail_original_for_unknown_models_and_strip_t
         "模型组包含 strip 成员时应收敛为 false: {group_kimi}"
     );
 }
+
+fn responses_only_fixture(port: u16) -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let ctx = ApplyContext {
+        gateway: GatewayStore::at(state.join("gateway.json")),
+        claude: ClaudeContext {
+            store_path: state.join("claude-providers.json"),
+            claude_home: temp.path().join("claude"),
+            backup_root: state.join("backups"),
+        },
+        grok_home: temp.path().join("grok"),
+        codex_home: temp.path().join("codex"),
+        settings: codex_plus_core::settings::SettingsStore::new(state.join("settings.json")),
+        backup_root: state.join("backups"),
+        port,
+        agent_env: codex_plus_core::gateway::agents::AgentEnv::at(temp.path().join("home")),
+    };
+    std::fs::create_dir_all(&ctx.claude.claude_home).unwrap();
+    std::fs::create_dir_all(&ctx.grok_home).unwrap();
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "ResponsesRelay".into(),
+            base_url: "https://responses.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-resp".into()],
+            model: "gpt-5.4".into(),
+            model_list: "gpt-5.4".into(),
+            ..deepseek_input()
+        },
+        "custom",
+        None,
+    )
+    .unwrap();
+    Fixture { _temp: temp, ctx }
+}
+
+fn read_codex_custom_supports_websockets(codex_home: &std::path::Path) -> Option<bool> {
+    let text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+    let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+    doc.get("model_providers")
+        .and_then(|providers| providers.get("custom"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("supports_websockets"))
+        .and_then(toml_edit::Item::as_bool)
+}
+
+#[test]
+fn codex_websocket_flag_is_managed_for_signed_out_and_signed_in_and_updates_generation() {
+    use codex_plus_core::gateway::connection_generation;
+
+    let _state = crate::common::IsolatedTestState::new();
+    for signed_in in [false, true] {
+        let fixture = responses_only_fixture(57451);
+        let ctx = &fixture.ctx;
+        if signed_in {
+            std::fs::write(
+                ctx.codex_home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x","access_token":"at-codex","refresh_token":"rt","account_id":"acc"}}"#,
+            )
+            .unwrap();
+            // 模拟曾存在历史聚合会话留下的 codex_plus_managed 表：开启/关闭 WS 时应同步跟随。
+            std::fs::write(
+                ctx.codex_home.join("config.toml"),
+                "[model_providers.codex_plus_managed]\nname = \"OpenAI\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+            )
+            .unwrap();
+        }
+        let mut codex_binding = binding();
+        codex_binding.model = "gpt-5.4".into();
+        enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+        // 默认开关关闭：不应自动写入 supports_websockets。
+        assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), None);
+        let gen_before = connection_generation::read(&ctx.codex_home).unwrap();
+
+        // 打开开关 + 纯 Responses 池：refresh_enabled 写入 supports_websockets = true 并推进连接代际。
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = true;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(
+            read_codex_custom_supports_websockets(&ctx.codex_home),
+            Some(true),
+            "signed_in={signed_in} 应写入 supports_websockets = true"
+        );
+        let gen_enabled = connection_generation::read(&ctx.codex_home).unwrap();
+        assert_ne!(
+            gen_enabled, gen_before,
+            "supports_websockets 变化应推进 connection_generation"
+        );
+
+        let text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(toml_edit::Item::as_str),
+            Some(if signed_in { "openai" } else { "custom" })
+        );
+
+        // signed_in 模式下若存在 codex_plus_managed，sync_managed_session_provider 也应同步 supports_websockets = true。
+        if signed_in {
+            assert_eq!(
+                doc["model_providers"]["codex_plus_managed"]
+                    .get("supports_websockets")
+                    .and_then(toml_edit::Item::as_bool),
+                Some(true),
+                "signed_in 模式下 codex_plus_managed 应继承本地网关 custom 的 supports_websockets = true"
+            );
+        }
+
+        // 关闭开关：移除托管写入的 supports_websockets = true 并再次推进连接代际。
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = false;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(
+            read_codex_custom_supports_websockets(&ctx.codex_home),
+            None,
+            "关闭开关后应移除托管写入的 supports_websockets = true"
+        );
+        if signed_in {
+            let disabled_text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+            let disabled_doc = disabled_text.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(
+                disabled_doc["model_providers"]["codex_plus_managed"]
+                    .get("supports_websockets")
+                    .and_then(toml_edit::Item::as_bool),
+                None,
+                "关闭开关后 codex_plus_managed 也应移除 supports_websockets = true"
+            );
+        }
+        let gen_disabled = connection_generation::read(&ctx.codex_home).unwrap();
+        assert_ne!(gen_disabled, gen_enabled);
+    }
+}
+
+#[test]
+fn codex_websocket_flag_respects_mixed_protocol_pool_explicit_false_and_force_sync() {
+    use codex_plus_core::gateway::apply::force_enable_codex_websocket;
+    use codex_plus_core::gateway::connection_generation;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = responses_only_fixture(57452);
+    let ctx = &fixture.ctx;
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = true;
+            Ok(())
+        })
+        .unwrap();
+    let mut codex_binding = binding();
+    codex_binding.model = "gpt-5.4".into();
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+
+    // 加入 ChatCompletions 供应商形成混合协议池：refresh_enabled 移除 supports_websockets = true，一键同步也拒绝。
+    let (_, chat_id) = create_provider(&ctx.gateway, &deepseek_input(), "preset:deepseek", None).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        None,
+        "混合协议池下不应保留 supports_websockets = true"
+    );
+    assert!(
+        force_enable_codex_websocket(ctx).is_err(),
+        "混合协议池下一键同步应报错拒绝"
+    );
+
+    // 停用非 Responses 供应商后恢复纯 Responses 池。
+    set_provider_enabled(&ctx.gateway, &chat_id, false).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+
+    // 用户手动写入 explicit `supports_websockets = false`：常规 refresh_enabled 必须保留 false，
+    // 关闭总开关后也继续保留 false。
+    let config_path = ctx.codex_home.join("config.toml");
+    let mut doc = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    doc["model_providers"]["custom"]["supports_websockets"] = toml_edit::value(false);
+    std::fs::write(&config_path, doc.to_string()).unwrap();
+
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        Some(false),
+        "常规刷新必须保留用户显式写入的 supports_websockets = false"
+    );
+
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = false;
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        Some(false),
+        "关闭开关也必须保留用户显式写入的 supports_websockets = false"
+    );
+    assert!(
+        force_enable_codex_websocket(ctx).is_err(),
+        "开关关闭时一键同步应拒绝"
+    );
+
+    // 重新打开开关：常规刷新仍保留 explicit false，只有点击一键同步（force_enable_codex_websocket）才覆盖为 true。
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = true;
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(false));
+
+    let gen_before_force = connection_generation::read(&ctx.codex_home).unwrap();
+    let changed = force_enable_codex_websocket(ctx).unwrap();
+    assert!(changed);
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+    assert_ne!(
+        connection_generation::read(&ctx.codex_home).unwrap(),
+        gen_before_force,
+        "一键同步应推进 connection_generation"
+    );
+}
+
+#[test]
+fn turning_responses_websocket_off_never_touches_unconnected_non_gateway_provider() {
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = responses_only_fixture(57453);
+    let ctx = &fixture.ctx;
+    let original = r#"model_provider = "third_party"
+
+[model_providers.third_party]
+name = "Third Party"
+base_url = "https://relay.example.com/v1"
+wire_api = "responses"
+supports_websockets = true
+"#;
+    let config_path = ctx.codex_home.join("config.toml");
+    std::fs::write(&config_path, original).unwrap();
+
+    // Codex 未接入网关时切换 responses_websocket 开关并刷新：绝不修改非网关用户配置。
+    for enabled in [true, false] {
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = enabled;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    }
+}

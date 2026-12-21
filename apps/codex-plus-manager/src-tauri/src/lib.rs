@@ -591,6 +591,7 @@ pub fn run() {
             gateway_commands::save_gateway_model_suffix,
             gateway_commands::save_gateway_local_login_discovery,
             gateway_commands::save_gateway_responses_websocket,
+            gateway_commands::sync_codex_websocket_config,
             gateway_commands::save_gateway_redaction,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,

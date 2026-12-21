@@ -508,6 +508,22 @@ fn sync_managed_session_provider(doc: &mut DocumentMut, needed: bool) -> bool {
         if let Some(url) = doc.get(OPENAI_BASE_URL_KEY).and_then(Item::as_str) {
             provider["base_url"] = toml_edit::value(url);
         }
+        // 当 active == "openai" 且托管的 [model_providers.custom] 指向本地网关/代理并显式启用了
+        // supports_websockets = true 时，同步到 [model_providers.codex_plus_managed]（不影响 official_http）。
+        let propagate_ws = doc
+            .get("model_providers")
+            .and_then(|providers| providers.get(RELAY_PROVIDER))
+            .and_then(Item::as_table_like)
+            .is_some_and(|custom| {
+                custom.get("supports_websockets").and_then(Item::as_bool) == Some(true)
+                    && custom
+                        .get("base_url")
+                        .and_then(Item::as_str)
+                        .is_some_and(is_local_codex_gateway_or_proxy_url)
+            });
+        if propagate_ws {
+            provider["supports_websockets"] = toml_edit::value(true);
+        }
     }
     if doc
         .get("model_providers")
@@ -1719,6 +1735,46 @@ fn is_managed_codex_gateway_url(value: &str) -> bool {
         .is_some_and(|origin| {
             crate::protocol_proxy::is_managed_protocol_proxy_base_url(&format!("{origin}/v1"))
         })
+}
+
+/// 判断 `base_url` 是否指向本地 Codex 网关（含 WSL 网卡地址的 `/gw/codex`）或本地协议代理（回环 `/v1`）。
+pub(crate) fn is_local_codex_gateway_or_proxy_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    if crate::protocol_proxy::is_managed_protocol_proxy_base_url(trimmed)
+        || is_managed_codex_gateway_url(trimmed)
+    {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized_host = host.trim_start_matches('[').trim_end_matches(']');
+    let parsed_ip = normalized_host.parse::<std::net::IpAddr>().ok();
+    let host_is_loopback = normalized_host.eq_ignore_ascii_case("localhost")
+        || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let host_is_private_v4 = matches!(
+        parsed_ip,
+        Some(std::net::IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local()
+    );
+    let path = url.path().trim_end_matches('/');
+    if matches!(path, "/gw/codex" | "/gw/codex/v1") {
+        host_is_loopback || host_is_private_v4
+    } else if path == "/v1" {
+        host_is_loopback && url.port().is_some()
+    } else {
+        false
+    }
 }
 
 fn is_local_chatgpt_compat_endpoint(endpoint: &str) -> bool {

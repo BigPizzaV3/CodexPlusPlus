@@ -1236,3 +1236,4 @@
 }
 :root .shell .gateway-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
 :root .shell .gateway-page .cx-set-summary-hint { white-space: normal; }
+:root .shell .gw-ws-row .cx-row-detail { white-space: normal; overflow-wrap: anywhere; }

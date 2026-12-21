@@ -1015,6 +1015,8 @@
     "Codex App Tools（跨会话操控 MCP）": "Codex App Tools (Cross-Thread MCP)",
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop ships with the full suite of official Local Plugins (",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "All experimental flags exposed by Codex App Server. Changes are written to config.toml under",
+    "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "WebSocket long-lived connections between Codex and Codex++ are enabled. Already-running Codex sessions need to be restarted or reloaded to switch to WebSocket.",
+    "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex talks to Codex++ over a long-lived WebSocket for lower latency. Only recommended when the upstream is a ChatGPT account or the OpenAI API; third-party relays often don't keep per-connection context, which loses context after tool calls. When off, Codex uses HTTP as in 2.6. Applies to new connections.",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex will restore the settings from before connecting to Local Service. Changes to be reverted are shown below.",
     "Codex 会话身份": "Codex session identity",
     "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here.",
@@ -1200,6 +1202,8 @@
     "trigger 是一个符号开头的短前缀，例如 \"#\"、\"%\"、\"#issue\"": "trigger must be a short prefix starting with a symbol, e.g. \"#\", \"%\", \"#issue\"",
     "zsh fork 优化": "Zsh Fork Optimization",
     "{0} 秒": "{0} s",
+    "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。": "[model_providers.custom] in ~/.codex/config.toml explicitly sets supports_websockets = false, so Codex will keep using HTTP POST (preserving your choice).",
+    "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。": "[model_providers.custom] in ~/.codex/config.toml is missing supports_websockets = true, so existing sessions synced to custom or non-login mode will keep using HTTP POST.",
     "· 使用中": "· Active",
     "· 已停用": "· Disabled",
     "· 已接管原生倒计时": "· Native countdown taken over",
@@ -1532,6 +1536,7 @@
     "再开一个 Codex 对话": "Open another Codex chat",
     "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。": "Sign in with another account to add to this provider and rotate across quotas. Opens your browser to sign in.",
     "写 stdin 需审批": "Approve Stdin Writes",
+    "写入 Codex 配置": "Write Codex config",
     "写入兼容账号推理偏好失败": "Failed to save compat account reasoning preference",
     "决定将网页批注发给模型时何时自动附带对应区域截图。": "Choose when to automatically attach a region screenshot when sending web annotations to the model.",
     "决定点击其他应用时，Mini 浮窗是始终保持可见还是按需自动隐身。": "Choose whether the Mini overlay stays always visible or auto-hides when clicking other apps.",
@@ -1596,6 +1601,7 @@
     "协作模式": "Collaboration Modes",
     "协作模式说明": "Collaboration mode instructions",
     "协议": "Protocol",
+    "协议池受限": "Mixed protocol pool",
     "协议转换": "Protocol conversion",
     "单位像素。": "In pixels.",
     "单文件脚本没有 README，说明见上方简介。": "Single-file scripts do not have a README; see the summary above.",
@@ -2011,6 +2017,7 @@
     "已取消自动保存，原旁支未改动": "Automatic save canceled. Your side chat is unchanged.",
     "已启用": "Enabled",
     "已启用的拓展注册的开关与操作。": "Toggles and actions registered by enabled extensions.",
+    "已回退 HTTP": "HTTP fallback active",
     "已在浏览器打开登录页，登录完成后回到这里。": "Sign-in page opened in your browser. Return here after signing in.",
     "已处理消息": "Processed messages",
     "已复制": "Copied",
@@ -2105,6 +2112,7 @@
     "当前供应商": "Current provider",
     "当前供应商或模型已改变": "Selected provider or model changed",
     "当前供应商有未保存的修改。": "The current provider has unsaved changes.",
+    "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。": "The current provider pool includes non-Responses protocols (Chat Completions / Anthropic), so WebSocket handshakes fall back via HTTP 426.",
     "当前值": "Current value",
     "当前共享供应商有未保存的修改。": "Current Shared Providers have unsaved changes.",
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "No native Save As API is available in this client; recovery log is still saved locally.",
@@ -2346,6 +2354,7 @@
     "收藏的模型": "Starred models",
     "收起": "Collapse",
     "收集": "Backlog",
+    "改为启用并同步": "Enable & sync",
     "改动在新开 Codex 对话后生效": "Changes apply to new Codex chats",
     "改好了。": "Done.",
     "改完重启 Codex 后生效。": "Restart Codex for changes to take effect.",
@@ -2424,6 +2433,7 @@
     "无法读取主会话历史": "Unable to read main conversation history",
     "无法读取全局热键设置": "Unable to read global hotkey settings",
     "无法读取兼容补丁状态": "Unable to read compatibility patch status",
+    "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。": "Could not read or parse ~/.codex/config.toml. Please manually check supports_websockets = true under [model_providers.custom].",
     "无法读取本地模型状态，请重试。": "Unable to read the local model status. Please retry.",
     "无法读取此聊天的完整执行记录，原对话保留。": "Unable to read complete execution history for this chat; original conversation kept.",
     "无法读取目标区间的完整执行记录，未执行回滚。": "Unable to read complete execution history for the target range; rollback skipped.",
@@ -2498,6 +2508,7 @@
     "未了结": "Open",
     "未保存": "Not saved",
     "未信任，不会运行": "Untrusted, won't run",
+    "未写入配置": "Not written to config",
     "未分组": "Ungrouped",
     "未加载": "Not loaded",
     "未加载（项目未受信任）": "Not loaded (project untrusted)",
@@ -2563,6 +2574,7 @@
     "本地模型尚未下载": "Local model not downloaded",
     "本地模型已下载": "Local model downloaded",
     "本地版本已变更，请重新检查后发布": "The local version changed. Check again before publishing.",
+    "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "WebSocket is enabled in both the local gateway and Codex config. Already-running Codex sessions need to be restarted or reloaded to switch to WebSocket.",
     "本地项目分组": "Local project groups",
     "本地项目暂不可用，请刷新": "Local projects unavailable. Try refreshing.",
     "本月": "This month",
@@ -2952,6 +2964,8 @@
     "编辑资料": "Edit profile",
     "网关": "Gateway",
     "网关中间件": "Gateway middleware",
+    "网关已开启": "Gateway enabled",
+    "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。": "WebSocket is enabled on the gateway, but Codex is not connected to the local gateway yet. Connect Codex, then restart or reload your Codex session for it to take effect.",
     "网络代理限制": "Network Proxy Restrictions",
     "网页批注附带截图策略": "Web Annotation Screenshot Policy",
     "网页搜索作为独立能力，不依附于特定工具面。": "Expose web search as a standalone capability independent of any specific tool surface.",
@@ -3179,6 +3193,7 @@
     "运行时指标": "Runtime Metrics",
     "运行电脑操控时不弹出画中画监控浮窗。": "Suppress the picture-in-picture monitor overlay while Computer Use is running.",
     "运行，以后不再询问": "Run and don't ask again",
+    "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。": "The upstream recently rejected WebSocket; currently in a 30-minute HTTP fallback window.",
     "返回": "Back",
     "返回供应商列表": "Back to providers",
     "返回拓展列表": "Back to extensions",
@@ -3275,6 +3290,8 @@
     "配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。": "Scan the code with your phone and confirm the device name within 5 minutes.",
     "配置": "Config",
     "配置不完整": "Incomplete configuration",
+    "配置已生效": "Config active",
+    "配置已禁用": "Disabled in config",
     "配置必须是 JSON 对象": "Config must be a JSON object",
     "配置文件": "Config file",
     "配置无法读取": "Config unreadable",
@@ -4229,6 +4246,8 @@
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop 安裝包內已經自帶全套官方本機外掛（",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "Codex app-server 暴露的全部實驗開關。改動寫入 config.toml 的",
     "Codex setting-storage 接口不可用 ({0})": "Codex setting-storage 介面不可用 ({0})",
+    "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "Codex 與 Codex++ 之間已開啟 WebSocket 長連線。已在執行中的 Codex 工作階段需要重啟或重新載入後才會切到 WebSocket。",
+    "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex 與 Codex++ 之間改用 WebSocket 長連線，延遲更低。只建議上游是 ChatGPT 官方帳號或 OpenAI API 時開啟；第三方中轉常不保留連線內的上下文，會導致工具呼叫後丟上下文。關著時走 HTTP，與 2.6 一致。新連線生效。",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex 會恢復接入本機服務之前的設定，下面是要改回的內容。",
     "Codex 会话身份": "Codex 會話身份",
     "Codex 全局状态拒绝写入 electron-persisted-atom-state": "Codex 全域性狀態拒絕寫入 electron-persisted-atom-state",
@@ -4526,6 +4545,8 @@
     "{20}创建": "{20}建立",
     "{2} 预览图": "{2} 預覽圖",
     "{2}，发送后自动跟进状态": "{2}，傳送後自動跟進狀態",
+    "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。": "~/.codex/config.toml 的 [model_providers.custom] 中明確設定了 supports_websockets = false，Codex 會繼續走 HTTP POST（保留使用者選擇）。",
+    "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。": "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的歷史工作階段或非登入模式會繼續走 HTTP POST。",
     "· {0} 秒后": "· {0} 秒後",
     "· 使用中": "· 使用中",
     "· 已停用": "· 已停用",
@@ -4907,6 +4928,7 @@
     "再开一个 Codex 对话": "再開一個 Codex 對話",
     "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。": "再登入一個帳號加進這一家，輪著用各個帳號的額度。會開啟瀏覽器登入。",
     "写 stdin 需审批": "寫 stdin 需審批",
+    "写入 Codex 配置": "寫入 Codex 組態",
     "写入兼容账号推理偏好失败": "寫入相容帳號推理偏好失敗",
     "写入后读到的值不一致：{0}": "寫入後讀到的值不一致：{0}",
     "写入失败：{0}": "寫入失敗：{0}",
@@ -4982,6 +5004,7 @@
     "协作模式": "協作模式",
     "协作模式说明": "協作模式說明",
     "协议": "協議",
+    "协议池受限": "協定池受限",
     "协议转换": "協議轉換",
     "单位像素。": "單位畫素。",
     "单文件脚本没有 README，说明见上方简介。": "單檔案指令碼沒有 README，說明見上方簡介。",
@@ -5443,6 +5466,7 @@
     "已启用": "已啟用",
     "已启用「{0}」。": "已啟用「{0}」。",
     "已启用的拓展注册的开关与操作。": "已啟用的擴充套件註冊的開關與操作。",
+    "已回退 HTTP": "已回退 HTTP",
     "已在浏览器打开登录页，登录完成后回到这里。": "已在瀏覽器開啟登入頁，登入完成後回到這裡。",
     "已处理消息": "已處理訊息",
     "已复制": "已複製",
@@ -5565,6 +5589,7 @@
     "当前供应商「{0}」没开「使用通用配置」：这里的设置只跟着它走，换到别的供应商不生效。": "當前供應商「{0}」沒開「使用全域組態」：這裡的設定只跟著它走，換到別的供應商不生效。",
     "当前供应商或模型已改变": "當前供應商或模型已改變",
     "当前供应商有未保存的修改。": "當前供應商有未儲存的修改。",
+    "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。": "目前供應商池包含非 Responses（Chat Completions / Anthropic）協定，WebSocket 握手會回退 426 走 HTTP。",
     "当前值": "當前值",
     "当前值（{0}）": "當前值（{0}）",
     "当前共享供应商有未保存的修改。": "當前共享供應商有未儲存的修改。",
@@ -5840,6 +5865,7 @@
     "收藏的模型": "收藏的模型",
     "收起": "收起",
     "收集": "收集",
+    "改为启用并同步": "改為啟用並同步",
     "改了请求头「{0}」的名称，请重新填写它的值": "改了請求頭「{0}」的名稱，請重新填寫它的值",
     "改动在新开 Codex 对话后生效": "改動在新開 Codex 對話後生效",
     "改好了。": "改好了。",
@@ -5930,6 +5956,7 @@
     "无法读取全局热键设置": "無法讀取全域性熱鍵設定",
     "无法读取兼容补丁状态": "無法讀取相容補丁狀態",
     "无法读取已加载的会话": "無法讀取已載入的會話",
+    "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。": "無法讀取或解析 ~/.codex/config.toml，請手動檢查 [model_providers.custom] 的 supports_websockets = true。",
     "无法读取本地模型状态，请重试。": "無法讀取本機模型狀態，請重試。",
     "无法读取此聊天的完整执行记录，原对话保留。": "無法讀取此聊天的完整執行記錄，原對話保留。",
     "无法读取目标区间的完整执行记录，未执行回滚。": "無法讀取目標區間的完整執行記錄，未執行回滾。",
@@ -6013,6 +6040,7 @@
     "未了结 {0}": "未了結 {0}",
     "未保存": "未儲存",
     "未信任，不会运行": "未信任，不會執行",
+    "未写入配置": "未寫入組態",
     "未分组": "未分組",
     "未加载": "未載入",
     "未加载（项目未受信任）": "未載入（專案未受信任）",
@@ -6084,6 +6112,7 @@
     "本地模型尚未下载": "本機模型尚未下載",
     "本地模型已下载": "本機模型已下載",
     "本地版本已变更，请重新检查后发布": "本機版本已變更，請重新檢查後釋出",
+    "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "本機閘道器與 Codex 組態均已啟用 WebSocket。已在執行中的 Codex 工作階段需要重啟或重新載入後才會切到 WebSocket。",
     "本地路由 {0}": "本機路由 {0}",
     "本地项目分组": "本機專案分組",
     "本地项目暂不可用，请刷新": "本機專案暫不可用，請重新整理",
@@ -6551,6 +6580,8 @@
     "网关中间件": "閘道器中介軟體",
     "网关响应中间件 {0} 个：可读取并改写模型回复": "閘道器響應中介軟體 {0} 個：可讀取並改寫模型回覆",
     "网关失败重试 {0} 个：请求失败后可改写并重发": "閘道器失敗重試 {0} 個：請求失敗後可改寫並重發",
+    "网关已开启": "閘道器已開啟",
+    "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。": "閘道器已開啟 WebSocket 支援，但 Codex 尚未接入本機閘道器；接入後再重啟或重新載入 Codex 工作階段即可生效。",
     "网关未运行": "閘道器未執行",
     "网关请求中间件 {0} 个：可读取并改写发往模型的完整请求": "閘道器請求中介軟體 {0} 個：可讀取並改寫發往模型的完整請求",
     "网络代理限制": "網路代理限制",
@@ -6829,6 +6860,7 @@
     "运行时指标": "執行時指標",
     "运行电脑操控时不弹出画中画监控浮窗。": "執行電腦操控時不彈出畫中畫監控浮窗。",
     "运行，以后不再询问": "執行，以後不再詢問",
+    "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。": "近期上游拒絕了 WebSocket，目前處於 30 分鐘 HTTP 回退視窗。",
     "返回": "返回",
     "返回上一页": "返回上一頁",
     "返回供应商列表": "返回供應商列表",
@@ -6944,6 +6976,8 @@
     "配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。": "配對碼 5 分鐘內有效。請用手機掃碼，核對裝置名後確認。",
     "配置": "組態",
     "配置不完整": "組態不完整",
+    "配置已生效": "組態已生效",
+    "配置已禁用": "組態已停用",
     "配置必须是 JSON 对象": "組態必須是 JSON 物件",
     "配置文件": "組態檔案",
     "配置无法读取": "組態無法讀取",
@@ -23265,6 +23299,7 @@ ${key} = ${value}`]);
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
     canReorderGroupMembers: () => canReorderGroupMembers,
+    codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -23733,6 +23768,107 @@ ${count + 1}`;
     const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
     const query = normalize(text);
     return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
+    const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+    switch (state) {
+      case "off":
+        return {
+          badgeLabel: null,
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "legacyEnabled":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "notConnected":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "ready":
+        return {
+          badgeLabel: "配置已生效",
+          badgeTone: "ok",
+          detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "missingConfig": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "未写入配置",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "explicitlyDisabled": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "配置已禁用",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "改为启用并同步" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "blockedMixedProtocol":
+        return {
+          badgeLabel: "协议池受限",
+          badgeTone: "warn",
+          detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "upstreamHttpFallback":
+        return {
+          badgeLabel: "已回退 HTTP",
+          badgeTone: "warn",
+          detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "unreadableConfig":
+        return {
+          badgeLabel: "配置无法读取",
+          badgeTone: "warn",
+          detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+    }
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;

@@ -304,9 +304,117 @@ pub(crate) fn managed_protocol_proxy_base_urls() -> Vec<String> {
     ports.into_iter().map(local_responses_proxy_base_url).collect()
 }
 
+/// 仅校验当前直连供应商列表与启用中的网关供应商池是否全部为原生 Responses 协议。
+/// 不看临时 HTTP 回退窗口，避免 30 分钟上游回退把已写入 `config.toml` 的 `supports_websockets = true` 清掉。
+pub fn websocket_protocol_pool_compatible(
+    settings: &crate::settings::BackendSettings,
+    gateway: &crate::gateway::store::GatewaySettings,
+) -> bool {
+    let native_responses = |relay: &crate::settings::RelayProfile| {
+        relay.protocol == crate::settings::RelayProtocol::Responses
+    };
+    if settings.relay_profiles_enabled
+        && !settings.relay_profiles.iter().all(native_responses)
+    {
+        return false;
+    }
+    // 网关成员各自有协议；池里只要有一位是 Chat / Anthropic，升级成功也可能在路由阶段失败。
+    gateway
+        .clone()
+        .with_extension_providers()
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .all(|provider| native_responses(&provider.relay))
+}
+
+/// 检查当前进程是否仍处于最近一次上游 WS HTTP 回退窗口内（由 `responses_websocket` 写入诊断日志）。
+fn recent_ws_http_fallback_active() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const TAIL_BYTES: u64 = 64 * 1024;
+    const DEFAULT_WINDOW_SECS: u64 = 30 * 60;
+    const EVENT_NAME: &str = "helper.responses_websocket_http_fallback";
+
+    let path = crate::diagnostic_log::diagnostic_log_path();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let start = len.saturating_sub(TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains(EVENT_NAME) {
+        return false;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let current_pid = u64::from(std::process::id());
+    for line in text.lines().rev() {
+        if !line.contains(EVENT_NAME) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if record.get("event").and_then(serde_json::Value::as_str) != Some(EVENT_NAME) {
+            continue;
+        }
+        if record.get("pid").and_then(serde_json::Value::as_u64) != Some(current_pid) {
+            continue;
+        }
+        let Some(timestamp_ms) = record.get("timestamp_ms").and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+        let window_ms = record
+            .pointer("/detail/windowSecs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_WINDOW_SECS)
+            .saturating_mul(1000);
+        return timestamp_ms <= now_ms.saturating_add(60_000)
+            && now_ms.saturating_sub(timestamp_ms) < window_ms;
+    }
+    false
+}
+
 /// 本地 WS 入口只能把 `response.create` 转给原生 Responses 上游；Chat Completions /
 /// Anthropic 兼容路由只能走 HTTP/SSE。混合协议池一律在握手阶段回 426，让客户端继续
 /// 用 HTTP，而不是升级成功后在路由阶段把整轮请求打成失败（#2963 的能力边界）。
+/// 给定设置与网关配置下，不允许 WS 升级的原因；`None` 表示可以升级。
+/// 握手、配置同步与诊断共用这一份判断口径。
+pub fn websocket_upgrade_block_reason_for(
+    settings: &crate::settings::BackendSettings,
+    gateway: &crate::gateway::store::GatewaySettings,
+) -> Option<&'static str> {
+    // 默认关：Codex 走 HTTP/SSE，与 2.6 一致（见 `GatewaySettings::responses_websocket`）。
+    if !gateway.responses_websocket {
+        return Some("websocket_disabled");
+    }
+    if !websocket_protocol_pool_compatible(settings, gateway) {
+        return Some("mixed_protocol_relays");
+    }
+    if recent_ws_http_fallback_active() {
+        return Some("upstream_requires_http");
+    }
+    None
+}
+
 /// 不允许 WS 升级的原因（诊断日志用）；`None` 表示可以升级。
 pub(crate) fn websocket_upgrade_block_reason(
     settings: &crate::settings::BackendSettings,
@@ -315,26 +423,7 @@ pub(crate) fn websocket_upgrade_block_reason(
     let Ok(gateway) = crate::gateway::store::GatewayStore::default().load() else {
         return Some("gateway_settings_unreadable");
     };
-    // 默认关：Codex 走 HTTP/SSE，与 2.6 一致（见 `GatewaySettings::responses_websocket`）。
-    if !gateway.responses_websocket {
-        return Some("websocket_disabled");
-    }
-    let native_responses = |relay: &crate::settings::RelayProfile| {
-        relay.protocol == crate::settings::RelayProtocol::Responses
-    };
-    if settings.relay_profiles_enabled
-        && !settings.relay_profiles.iter().all(native_responses)
-    {
-        return Some("mixed_protocol_relays");
-    }
-    // 网关成员各自有协议；池里只要有一位是 Chat / Anthropic，升级成功也可能在路由阶段失败。
-    let all_native = gateway
-        .with_extension_providers()
-        .providers
-        .iter()
-        .filter(|provider| provider.enabled)
-        .all(|provider| native_responses(&provider.relay));
-    (!all_native).then_some("mixed_protocol_relays")
+    websocket_upgrade_block_reason_for(settings, &gateway)
 }
 
 pub(crate) fn is_managed_protocol_proxy_base_url(value: &str) -> bool {

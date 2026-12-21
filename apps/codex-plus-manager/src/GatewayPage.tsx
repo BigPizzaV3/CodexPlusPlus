@@ -15,6 +15,7 @@ import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
 import {
   glanceAgents,
+  codexWebsocketPresentation,
   orderGatewayAgents,
   appendGroupMembers,
   batchMemberRows,
@@ -188,7 +189,7 @@ export function GatewayPage({
         {tab === "agents" && !loadFailed ? (
           <>
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
-            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
@@ -196,7 +197,7 @@ export function GatewayPage({
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
-            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
@@ -1407,6 +1408,7 @@ function GatewayView({
   run,
   notify,
   extraSettings,
+  onOpenCodexProviderSettings,
   defaultAdvancedOpen = false,
 }: {
   payload: GatewayPayload | null;
@@ -1414,6 +1416,7 @@ function GatewayView({
   run: Run;
   notify: Notify;
   extraSettings?: ReactNode;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   defaultAdvancedOpen?: boolean;
 }) {
   // 刚复制的那一行，图标短暂换成对勾。
@@ -1438,7 +1441,11 @@ function GatewayView({
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
-  const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
+  const websocketPresentation = codexWebsocketPresentation(
+    responsesWebsocket,
+    payload.codexWebsocketStatus,
+    payload.relayProfilesEnabled,
+  );
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
   const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
   const redactionEnabled = redaction.enabled === true;
@@ -1557,6 +1564,7 @@ function GatewayView({
         <details className="cx-set-disclosure" open={defaultAdvancedOpen || undefined}>
           <summary>
             {t("连接与接入地址")}
+            {websocketPresentation.summaryAlert ? <CxBadge tone="warn">{t("WebSocket 未生效")}</CxBadge> : null}
             <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 接入地址")}</span>
           </summary>
           <CxRow detail={suffixHint} title={t("模型名后带供应商")}>
@@ -1567,7 +1575,32 @@ function GatewayView({
               onToggle={() => void run("model-suffix", "save_gateway_model_suffix", { enabled: !modelSuffix }, t("保存本地服务选项"), true)}
             />
           </CxRow>
-          <CxRow detail={websocketHint} title={t("Codex 用 WebSocket 连接")}>
+          <CxRow
+            badges={websocketPresentation.badgeLabel ? <CxBadge tone={websocketPresentation.badgeTone}>{t(websocketPresentation.badgeLabel)}</CxBadge> : null}
+            className="gw-ws-row"
+            detail={t(websocketPresentation.detail)}
+            title={t("Codex 用 WebSocket 连接")}
+          >
+            {websocketPresentation.canSync && websocketPresentation.syncButtonLabel ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => void run("sync-codex-websocket", "sync_codex_websocket_config", undefined, t("同步 Codex WebSocket 配置"))}
+                type="button"
+              >
+                {t(websocketPresentation.syncButtonLabel)}
+              </button>
+            ) : null}
+            {websocketPresentation.blockedByRelaySwitch && onOpenCodexProviderSettings ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => onOpenCodexProviderSettings()}
+                type="button"
+              >
+                {t("打开供应商页")}
+              </button>
+            ) : null}
             <Switch
               pending={busy !== null}
               label={t("Codex 用 WebSocket 连接")}
