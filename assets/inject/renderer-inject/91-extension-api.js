@@ -67,9 +67,6 @@
     "/provider-prices/public",
     // 只读：模型目录（模型列表与每模型元数据，含上下文窗口），去掉了来源地址与本机路径。
     "/model-catalog/public",
-    // 原生图片路由拓展：只读可用 API 图片模型；写入仅允许选择目录内模型或自动。
-    "/native-image-route/model-catalog",
-    "/native-image-route/select-model",
     // Agent 桌宠（官方拓展包）的数据服务：图片 / 音效下载、大肥鱼的素材、挂件数据、本机用量。
     // 只有启用中的拓展在清单里声明了才干活；供应商 Key 只在 Codex++ 里用。
     "/agent-pet/catalog",

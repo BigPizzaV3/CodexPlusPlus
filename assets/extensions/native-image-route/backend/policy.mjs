@@ -6,11 +6,9 @@ const reject = (code) => ({ decision: "reject", code });
 const ignore = Object.freeze({ decision: "ignore" });
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// 宿主仅传入不含凭据的模型目录摘要。
-export function catalog(gateway) {
+function apiModels(gateway) {
   if (!object(gateway) || !Array.isArray(gateway.options) ||
-      typeof gateway.selection !== "string" ||
-      !cleanText(gateway.defaultModel, 200)) return reject("invalid_catalog");
+      typeof gateway.selection !== "string") return null;
   const models = [];
   for (const entry of gateway.options) {
     if (entry?.vendorPicks !== false) continue;
@@ -22,6 +20,14 @@ export function catalog(gateway) {
         id !== `${providerId}/${model}`) continue;
     models.push({ id, model, providerId });
   }
+  return models;
+}
+
+// 宿主仅传入不含凭据的模型目录摘要。
+export function catalog(gateway) {
+  if (!cleanText(gateway?.defaultModel, 200)) return reject("invalid_catalog");
+  const models = apiModels(gateway);
+  if (!models) return reject("invalid_catalog");
   if (gateway.selection.toLowerCase() === "off") return reject("images_off");
   const fixed = gateway.selection !== "";
   const matches = fixed
@@ -79,13 +85,24 @@ export function plan(input, mode = "inspect") {
   if (input.unsupportedAttachments !== false) return reject("unsupported_attachment");
   const settings = settingsOf(input.settings ?? {});
   if (!settings) return reject("invalid_settings");
-  const target = catalog(input.gateway);
-  if (target.decision !== "catalog") return target;
   const configuredModel = this?.model;
   const override = typeof configuredModel === "string" &&
-    configuredModel.trim() !== "" && configuredModel.trim() !== "auto";
-  if (override && !target.models.includes(configuredModel.trim())) {
-    return reject("model_unavailable");
+    configuredModel.trim() !== "" && configuredModel.trim().toLowerCase() !== "auto";
+  let target;
+  if (override) {
+    const models = apiModels(input.gateway);
+    if (!models) return reject("invalid_catalog");
+    if (input.gateway.selection.toLowerCase() === "off") return reject("images_off");
+    const selected = models.find((entry) => entry.id.toLowerCase() === configuredModel.trim().toLowerCase());
+    if (!selected) return reject("model_unavailable");
+    target = {
+      providerId: selected.providerId,
+      model: selected.model,
+      models: models.map((entry) => entry.id),
+    };
+  } else {
+    target = catalog(input.gateway);
+    if (target.decision !== "catalog") return target;
   }
   return {
     decision: mode === "route" || mode === "fixture" ? mode : "inspect",

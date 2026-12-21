@@ -34950,10 +34950,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!descriptor || !metadata) return false;
     let changed = false;
     for (const key of ["displayName", "description", "defaultReasoningEffort", "contextWindow", "maxContextWindow", "context_window", "max_context_window"]) {
-      const value = key === "displayName" ? codexPlusModelDisplayName(metadata, modelName) : metadata[key];
-      const valid = typeof value === "string" ? !!value : Number.isFinite(value) && value > 0;
-      if (valid && descriptor[key] !== value) {
-        descriptor[key] = value;
+      const valid = typeof metadata[key] === "string" ? !!metadata[key] : Number.isFinite(metadata[key]) && metadata[key] > 0;
+      if (valid && descriptor[key] !== metadata[key]) {
+        descriptor[key] = metadata[key];
         changed = true;
       }
     }
@@ -34984,30 +34983,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return changed;
   }
 
-  function codexPlusModelDisplayName(metadata, modelName) {
-    const raw = metadata?.displayName || metadata?.display_name || modelName;
-    const value = typeof raw === "string" ? raw.trim() : String(modelName || "").trim();
-    const match = value.match(/^(.*\S)\s*[（(]([^（()）]{1,64})[)）]$/u);
-    if (!match) return value;
-    const description = typeof metadata?.description === "string" ? metadata.description : "";
-    const separator = description.lastIndexOf(" · ");
-    const providers = [
-      metadata?.codex_plus_group,
-      metadata?.providerName,
-      metadata?.provider_name,
-      metadata?.provider,
-      separator > 0 ? description.slice(separator + 3).trim() : "",
-      codexModelCatalog.provider_name,
-      codexModelCatalog.model_provider,
-      codexModelCatalog.codex_model_provider,
-    ];
-    const suffix = match[2].trim().toLowerCase();
-    if (!providers.some((provider) => typeof provider === "string" && provider.trim().toLowerCase() === suffix)) {
-      return value;
-    }
-    return match[1].trim();
-  }
-
   function codexPlusModelDescriptor(modelName) {
     const metadata = codexPlusModelMetadata(modelName);
     const modalities = codexPlusModelInputModalities(metadata);
@@ -35017,7 +34992,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       id: modelName,
       slug: modelName,
       name: modelName,
-      displayName: codexPlusModelDisplayName(metadata, modelName),
+      displayName: metadata?.displayName || modelName,
       description: metadata?.description || codexModelCatalog.provider_name || codexModelCatalog.model_provider || modelName,
       hidden: metadata?.hidden === true,
       isDefault: false,
@@ -37074,7 +37049,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const metadata = codexModelCatalog?.modelMetadata || codexModelCatalog?.model_metadata;
     const entry = metadata?.[model];
     const display = entry?.displayName || entry?.display_name;
-    return typeof display === "string" && display.trim() ? codexPlusModelDisplayName(entry, model) : model;
+    return typeof display === "string" && display.trim() ? display.trim() : model;
   }
 
   function codexPlusModelPickerDefaultRows(list) {
@@ -38663,10 +38638,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const activeEffort = codexPlusModelPickerActiveEffort(list, target, efforts);
-    const modelName = codexPlusModelDisplayName(
-      codexModelCatalog?.modelMetadata?.[target?.slug] || codexModelCatalog?.model_metadata?.[target?.slug],
-      native?.modelName || target?.name || target?.label || "",
-    );
+    const modelName = native?.modelName || target?.name || target?.label || "";
     const signature = JSON.stringify([modelName, activeEffort, efforts.map((item) => [item.value, item.label, !!item.locked])]);
     let pane = shell.querySelector(":scope > .codex-plus-model-reasoning");
     shell.setAttribute("data-codex-plus-model-shell-has-reasoning", "true");
@@ -44227,9 +44199,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     "/provider-prices/public",
     // 只读：模型目录（模型列表与每模型元数据，含上下文窗口），去掉了来源地址与本机路径。
     "/model-catalog/public",
-    // 原生图片路由拓展：只读可用 API 图片模型；写入仅允许选择目录内模型或自动。
-    "/native-image-route/model-catalog",
-    "/native-image-route/select-model",
     // Agent 桌宠（官方拓展包）的数据服务：图片 / 音效下载、大肥鱼的素材、挂件数据、本机用量。
     // 只有启用中的拓展在清单里声明了才干活；供应商 Key 只在 Codex++ 里用。
     "/agent-pet/catalog",

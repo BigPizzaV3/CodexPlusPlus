@@ -97,6 +97,46 @@ test("可以固定选择目录中的可用 API 图片模型", () => {
   assert.equal(result.modelOverride, true);
 });
 
+test("固定覆盖不依赖可用性缺失的全局默认模型", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary({
+      gateway: {
+        ...gateway,
+        defaultModel: "gpt-image-2",
+        options: [gateway.options[1]],
+      },
+    }),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+});
+
+test("同名模型存在多个供应商时固定完整绑定仍可用", () => {
+  const shared = {
+    ...gateway,
+    options: [
+      ...gateway.options,
+      {
+        id: "alternate-api/gpt-image-2",
+        model: "gpt-image-2",
+        providerId: "alternate-api",
+        vendorPicks: false,
+      },
+    ],
+  };
+  const result = plan.call(
+    { model: "alternate-api/gpt-image-2" },
+    summary({ gateway: shared }),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "alternate-api");
+  assert.equal(result.model, "gpt-image-2");
+});
+
 test("编辑请求必须使用归属本地的参考图片", () => {
   assert.equal(plan(summary({
     systemHints: [],

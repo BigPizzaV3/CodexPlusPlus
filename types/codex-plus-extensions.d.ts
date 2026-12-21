@@ -33,8 +33,6 @@ type CodexPlusExtensionRoute =
   | "/settings/public"
   | "/provider-prices/public"
   | "/model-catalog/public"
-  | "/native-image-route/model-catalog"
-  | "/native-image-route/select-model"
   | "/agent-pet/catalog"
   | "/agent-pet/image"
   | "/agent-pet/sound"

@@ -222,25 +222,39 @@ async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value>
         return session.db()?.finish(j, "offline-test", sample, n, mid, turn);
     }
     let allow_model_override = plan["modelOverride"] == true;
-    ensure!(
-        state == "route"
-            && if allow_model_override {
-                gateway::available(&gateway::snapshot()?, provider_id, model)
-            } else {
-                gateway::selected(&gateway::snapshot()?, provider_id, model)
-            },
-        "binding"
-    );
+    ensure!(state == "route", "binding");
+    let gateway = gateway::snapshot()?;
+    let target = gateway::destination_with_selection(
+        &gateway,
+        provider_id,
+        model,
+        !files.is_empty(),
+        allow_model_override,
+    )?;
     let message = format!(
-        "将向第三方 API 发送提示词，可能产生费用。\n供应商 {provider_id}\n模型 {model} · {n} 张\n参考图 {} 张 · 蒙版 {} 张。上传图片会重新编码以去除附加元数据。",
+        "将向第三方 API 发送提示词，可能产生费用。\n供应商 {provider_id} · {}\n模型 {model} · {n} 张\n参考图 {} 张 · 蒙版 {} 张。上传图片会重新编码以去除附加元数据。",
+        target.origin().ascii_serialization(),
         j.images.len(),
         usize::from(j.mask.is_some())
     );
     session.approve(message).await?;
-    let answer = gateway::submit_with_selection(provider_id, model, fields, &files, allow_model_override, || {
-        session.current() && mode(&manager).as_deref() == Some("route")
-            && session.db().and_then(|db| db.mark_sent(&j.key)).unwrap_or(false)
-    }).await?;
+    let answer = gateway::submit_with_selection(
+        provider_id,
+        model,
+        &target,
+        fields,
+        &files,
+        allow_model_override,
+        || {
+            session.current()
+                && mode(&manager).as_deref() == Some("route")
+                && session
+                    .db()
+                    .and_then(|db| db.mark_sent(&j.key))
+                    .unwrap_or(false)
+        },
+    )
+    .await?;
     ensure!(session.current(), "disabled");
     session.db()?.finish(j, model, answer, n, mid, turn)
 }
