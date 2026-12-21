@@ -663,9 +663,7 @@ pub fn prepare_thread_provider(
     }
 
     let _guard = try_acquire_provider_sync_lifecycle_guard(Some(home))?;
-    if let Some(path) = blocking_recovery_journal(home, Some(thread_id)) {
-        anyhow::bail!("Provider sync recovery is pending: {}。请在 Codex++ 管理器的会话维护中点击「恢复未完成修复」，完成后重试当前会话。", path.display());
-    }
+    resolve_or_block_recovery_journals_for_thread_prepare(home, thread_id)?;
     let config_path = home.join("config.toml");
     let snapshot = resolve_provider_sync_target_snapshot(&config_path, Some(target_provider))
         .map_err(anyhow::Error::msg)?;
@@ -1446,12 +1444,12 @@ where
             let mut writer = HashingWriter::new(std::io::sink());
             // 规划之后才被独占打开的 rollout（Windows 共享冲突）与重写阶段一样跳过，
             // 不能让一个被锁的文件把整次同步打成失败。
-            let before = match stream_rewrite_rollout_session_meta_providers(
+            let (before, before_bytes) = match stream_rewrite_rollout_session_meta_providers_with_len(
                 &plan.path,
                 &target_provider,
                 &mut writer,
             ) {
-                Ok(before) => before,
+                Ok(summary) => summary,
                 Err(error) if is_locked_io_error(&error) => {
                     scanned_skipped_rollout_files.push(plan.path.clone());
                     continue;
@@ -1464,6 +1462,8 @@ where
                     recovery_path: None,
                     before_sha256: before,
                     after_sha256: writer.sha256_hex(),
+                    before_bytes: Some(before_bytes),
+                    after_bytes: Some(writer.bytes_written()),
                     original_meta_lines: plan.original_session_meta_lines.clone(),
                     original_mtime: plan.original_mtime,
                     applied: None,
@@ -4955,6 +4955,7 @@ const BULK_SESSION_SOURCE_CHANGED_ERROR: &str =
 struct HashingWriter<W> {
     inner: W,
     hasher: Sha256,
+    bytes_written: u64,
 }
 
 impl<W> HashingWriter<W> {
@@ -4962,11 +4963,16 @@ impl<W> HashingWriter<W> {
         Self {
             inner,
             hasher: Sha256::new(),
+            bytes_written: 0,
         }
     }
 
     fn sha256_hex(&self) -> String {
         format!("{:x}", self.hasher.clone().finalize())
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
     }
 }
 
@@ -4974,6 +4980,7 @@ impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
         self.hasher.update(&buffer[..written]);
+        self.bytes_written += written as u64;
         Ok(written)
     }
 
@@ -5105,16 +5112,27 @@ fn stream_rewrite_rollout_session_meta_providers<W: Write>(
     target_provider: &str,
     writer: &mut W,
 ) -> std::io::Result<String> {
+    stream_rewrite_rollout_session_meta_providers_with_len(path, target_provider, writer)
+        .map(|(sha256, _)| sha256)
+}
+
+fn stream_rewrite_rollout_session_meta_providers_with_len<W: Write>(
+    path: &Path,
+    target_provider: &str,
+    writer: &mut W,
+) -> std::io::Result<(String, u64)> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
         }
         hasher.update(line.as_bytes());
+        total_bytes += line.len() as u64;
         let (record_line, line_ending) = split_line_ending(&line);
         let mut rewritten = false;
         if !record_line.trim().is_empty()
@@ -5132,7 +5150,7 @@ fn stream_rewrite_rollout_session_meta_providers<W: Write>(
             writer.write_all(line.as_bytes())?;
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), total_bytes))
 }
 
 fn restore_bulk_session_rewrites(changes: &[AppliedBulkSessionRewrite]) -> anyhow::Result<()> {
@@ -5182,58 +5200,520 @@ fn restore_bulk_session_rewrite(change: &AppliedBulkSessionRewrite) -> anyhow::R
     Ok(())
 }
 
-pub(crate) fn restore_recovery_rollout(
-    change: &crate::sync_journal::JournalRollout,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RolloutRecoveryAction {
+    /// 整文件精确等于同步前 P，无需改写。
+    ExactBefore { current_sha256: String },
+    /// 历史前缀精确等于同步前 P，后缀 E 为可证明的纯追加；保留原文件不改写。
+    BeforeWithAppend {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+    /// 整文件精确等于同步后 Q，需恢复为 P 并还原原 mtime。
+    ExactAfter {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+    /// 历史前缀精确等于同步后 Q，后缀 E 为可证明的纯追加；仅还原历史前缀元数据，逐字节保留 E。
+    AfterWithAppend {
+        current_sha256: String,
+        prefix_bytes: u64,
+    },
+}
+
+fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn is_valid_session_meta_line(record_line: &str) -> bool {
+    !record_line.trim().is_empty()
+        && serde_json::from_str::<Value>(record_line)
+            .ok()
+            .is_some_and(|record| {
+                record.get("type").and_then(Value::as_str) == Some("session_meta")
+                    && record.get("payload").and_then(Value::as_object).is_some()
+            })
+}
+
+fn parse_valid_session_meta_with_id(line: &str) -> anyhow::Result<(Value, String)> {
+    let value: Value =
+        serde_json::from_str(line).map_err(|_| anyhow::anyhow!("原始会话元数据不是有效 JSON"))?;
+    let id = (value.get("type").and_then(Value::as_str) == Some("session_meta"))
+        .then(|| {
+            value
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|payload| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("原始会话元数据缺少有效的 session_meta 或会话身份 id"))?;
+    Ok((value, id))
+}
+
+fn validate_original_meta_lines(original_meta_lines: &[String]) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !original_meta_lines.is_empty(),
+        "同步记录缺少原始会话元数据，无法验证安全恢复"
+    );
+    let mut thread_id: Option<String> = None;
+    for line in original_meta_lines {
+        let (_, id) = parse_valid_session_meta_with_id(line)?;
+        match &thread_id {
+            Some(existing) if existing != &id => {
+                anyhow::bail!("同步记录中的原始会话元数据包含多个冲突会话身份")
+            }
+            None => thread_id = Some(id),
+            Some(_) => {}
+        }
+    }
+    Ok(thread_id.unwrap())
+}
+
+fn verify_session_meta_pair_matches_except_provider(
+    original_line: &str,
+    current_line: &str,
 ) -> anyhow::Result<()> {
+    let (mut original, original_id) = parse_valid_session_meta_with_id(original_line)?;
+    let (mut current, current_id) = parse_valid_session_meta_with_id(current_line)?;
+    anyhow::ensure!(
+        original_id == current_id,
+        "会话身份不符：当前为 {current_id}，同步记录为 {original_id}"
+    );
+    if let Some(payload) = original.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("model_provider");
+    }
+    if let Some(payload) = current.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("model_provider");
+    }
+    anyhow::ensure!(
+        original == current,
+        "会话元数据除 model_provider 外存在额外差异，已保留原文件"
+    );
+    Ok(())
+}
+
+fn validate_appended_rollout_line(raw_line: &[u8]) -> anyhow::Result<()> {
+    let text = std::str::from_utf8(raw_line)
+        .map_err(|_| anyhow::anyhow!("会话文件在同步前缀之后包含无效 UTF-8 字节，已保留原文件"))?;
+    let (record_line, _) = split_line_ending(text);
+    anyhow::ensure!(
+        !record_line.trim().is_empty(),
+        "会话文件在同步前缀之后存在空白或异常行，已保留原文件"
+    );
+    let record: Value = serde_json::from_str(record_line).map_err(|_| {
+        anyhow::anyhow!("会话文件在同步前缀之后存在不完整或非法的 JSONL 内容，已保留原文件")
+    })?;
+    let Some(object) = record.as_object() else {
+        anyhow::bail!("会话文件在同步前缀之后存在非对象 JSONL 记录，已保留原文件");
+    };
+    if object.get("type").and_then(Value::as_str) == Some("session_meta") {
+        anyhow::bail!("会话文件在同步后追加了新的 session_meta 元数据，存在冲突，已保留原文件");
+    }
+    Ok(())
+}
+
+fn analyze_recovery_rollout_stream<R: BufRead>(
+    mut reader: R,
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<RolloutRecoveryAction> {
+    let before_digest = decode_sha256_hex(&change.before_sha256);
+    let after_digest = decode_sha256_hex(&change.after_sha256);
+    let expected_meta_count = change.original_meta_lines.len();
+    let original_meta_validation = validate_original_meta_lines(&change.original_meta_lines);
+
+    let mut raw_hasher = Sha256::new();
+    let mut raw_bytes = 0u64;
+    let mut restored_hasher = Sha256::new();
+    let mut restored_bytes = 0u64;
+    let mut restored_valid = expected_meta_count > 0;
+    let mut seen_meta_count = 0usize;
+    let mut before_meta_exact = true;
+    let mut after_meta_error: Option<String> = None;
+
+    enum PrefixMatch {
+        Before {
+            prefix_bytes: u64,
+            ends_with_newline: bool,
+        },
+        After {
+            prefix_bytes: u64,
+            ends_with_newline: bool,
+        },
+    }
+
+    let mut matched_prefix: Option<PrefixMatch> = None;
+    let mut has_append_bytes = false;
+    let mut append_valid_objects = 0usize;
+    let mut line_buf = Vec::new();
+
+    loop {
+        line_buf.clear();
+        let read = reader.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        raw_hasher.update(&line_buf);
+        raw_bytes = raw_bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+
+        if let Some(prefix) = &matched_prefix {
+            let ends_with_newline = match prefix {
+                PrefixMatch::Before {
+                    ends_with_newline, ..
+                }
+                | PrefixMatch::After {
+                    ends_with_newline, ..
+                } => *ends_with_newline,
+            };
+            anyhow::ensure!(
+                ends_with_newline,
+                "会话文件历史前缀未在完整行边界结束，已保留原文件"
+            );
+            has_append_bytes = true;
+            validate_appended_rollout_line(&line_buf)?;
+            append_valid_objects += 1;
+            continue;
+        }
+
+        let ends_with_newline = line_buf.ends_with(b"\n");
+        let mut is_meta = false;
+        if let Ok(text) = std::str::from_utf8(&line_buf) {
+            let (record_line, line_ending) = split_line_ending(text);
+            if is_valid_session_meta_line(record_line) {
+                is_meta = true;
+                if seen_meta_count < expected_meta_count {
+                    let original_line = &change.original_meta_lines[seen_meta_count];
+                    if record_line != original_line {
+                        before_meta_exact = false;
+                    }
+                    if after_meta_error.is_none()
+                        && let Err(error) = verify_session_meta_pair_matches_except_provider(
+                            original_line,
+                            record_line,
+                        )
+                    {
+                        after_meta_error = Some(error.to_string());
+                    }
+                    restored_hasher.update(original_line.as_bytes());
+                    restored_hasher.update(line_ending.as_bytes());
+                    restored_bytes = restored_bytes
+                        .checked_add((original_line.len() + line_ending.len()) as u64)
+                        .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+                } else {
+                    restored_valid = false;
+                    before_meta_exact = false;
+                }
+                seen_meta_count += 1;
+            }
+        }
+        if !is_meta && restored_valid {
+            restored_hasher.update(&line_buf);
+            restored_bytes = restored_bytes
+                .checked_add(read as u64)
+                .ok_or_else(|| anyhow::anyhow!("rollout size overflow"))?;
+        }
+
+        let can_match_before = before_digest.is_some()
+            && change
+                .before_bytes
+                .is_none_or(|expected| expected == raw_bytes);
+        let can_match_after = after_digest.is_some()
+            && change
+                .after_bytes
+                .is_none_or(|expected| expected == raw_bytes);
+
+        if can_match_before || can_match_after {
+            let current_digest: [u8; 32] = raw_hasher.clone().finalize().into();
+            if can_match_before && before_digest == Some(current_digest) {
+                matched_prefix = Some(PrefixMatch::Before {
+                    prefix_bytes: raw_bytes,
+                    ends_with_newline,
+                });
+                continue;
+            }
+            if can_match_after && after_digest == Some(current_digest) {
+                if !restored_valid || seen_meta_count != expected_meta_count {
+                    anyhow::bail!("会话元数据行数与同步记录不符，已保留原文件");
+                }
+                if let Some(error) = &after_meta_error {
+                    anyhow::bail!("{error}");
+                }
+                if let Err(error) = &original_meta_validation {
+                    anyhow::bail!("{error}");
+                }
+                let restored_digest: [u8; 32] = restored_hasher.clone().finalize().into();
+                if before_digest != Some(restored_digest)
+                    || change
+                        .before_bytes
+                        .is_some_and(|expected| expected != restored_bytes)
+                {
+                    anyhow::bail!("rollout rollback hash mismatch");
+                }
+                matched_prefix = Some(PrefixMatch::After {
+                    prefix_bytes: raw_bytes,
+                    ends_with_newline,
+                });
+            }
+        }
+    }
+
+    let current_sha256 = format!("{:x}", raw_hasher.finalize());
+    match matched_prefix {
+        Some(PrefixMatch::Before { prefix_bytes, .. }) => {
+            if !has_append_bytes {
+                Ok(RolloutRecoveryAction::ExactBefore { current_sha256 })
+            } else {
+                original_meta_validation?;
+                anyhow::ensure!(
+                    seen_meta_count == expected_meta_count && before_meta_exact,
+                    "会话历史元数据与同步记录不符，已保留原文件"
+                );
+                anyhow::ensure!(
+                    append_valid_objects > 0,
+                    "会话文件追加区缺少有效事件记录，已保留原文件"
+                );
+                Ok(RolloutRecoveryAction::BeforeWithAppend {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            }
+        }
+        Some(PrefixMatch::After { prefix_bytes, .. }) => {
+            if !has_append_bytes {
+                Ok(RolloutRecoveryAction::ExactAfter {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            } else {
+                anyhow::ensure!(
+                    append_valid_objects > 0,
+                    "会话文件追加区缺少有效事件记录，已保留原文件"
+                );
+                Ok(RolloutRecoveryAction::AfterWithAppend {
+                    current_sha256,
+                    prefix_bytes,
+                })
+            }
+        }
+        None => {
+            if let Some(error) = after_meta_error {
+                anyhow::bail!("会话历史内容与同步记录不符（{error}），已保留原文件");
+            }
+            anyhow::bail!("会话历史内容与同步记录不符（可能已被修改或截断），已保留原文件")
+        }
+    }
+}
+
+fn inspect_recovery_rollout_inner(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<(PathBuf, bool, RolloutRecoveryAction, Option<SystemTime>)> {
     let path = change.recovery_path.as_deref().unwrap_or(&change.path);
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("会话文件缺失，请找回 {} 或对应的 .jsonl.zst 后重试", change.path.display())
+            anyhow::anyhow!(
+                "会话文件缺失，请找回 {} 或对应的 .jsonl.zst 后重试",
+                change.path.display()
+            )
         } else {
             error.into()
         }
     })?;
     anyhow::ensure!(metadata.is_file(), "journal rollout is not a regular file");
-    if path.extension().is_some_and(|extension| extension == "zst") {
-        let decoded_hash = || sha256_reader(zstd::stream::read::Decoder::new(File::open(path)?)?);
-        let current = decoded_hash()?;
-        if current == change.before_sha256 {
-            return Ok(());
-        }
-        anyhow::ensure!(current == change.after_sha256, "压缩会话内容与同步记录不符，保留原文件");
-        codex_plus_core::settings::atomic_write_with(path, |file| {
-            let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
+    let current_mtime = metadata.modified().ok();
+    let is_zst = path.extension().is_some_and(|extension| extension == "zst");
+    let action = if is_zst {
+        let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
+        analyze_recovery_rollout_stream(BufReader::new(reader), change)?
+    } else {
+        analyze_recovery_rollout_stream(BufReader::new(File::open(path)?), change)?
+    };
+    Ok((path.to_path_buf(), is_zst, action, current_mtime))
+}
+
+pub(crate) fn inspect_recovery_rollout(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<()> {
+    inspect_recovery_rollout_inner(change).map(|_| ())
+}
+
+pub(crate) fn restore_recovery_rollout(
+    change: &crate::sync_journal::JournalRollout,
+) -> anyhow::Result<()> {
+    restore_recovery_rollout_with_hook(change, || Ok(()))
+}
+
+fn restore_recovery_rollout_with_hook<F>(
+    change: &crate::sync_journal::JournalRollout,
+    mut before_commit_check: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let (path, is_zst, action, current_mtime) = inspect_recovery_rollout_inner(change)?;
+    let (expected_current_sha256, prefix_bytes, restore_original_mtime) = match action {
+        RolloutRecoveryAction::ExactBefore { .. }
+        | RolloutRecoveryAction::BeforeWithAppend { .. } => return Ok(()),
+        RolloutRecoveryAction::ExactAfter {
+            current_sha256,
+            prefix_bytes,
+        } => (current_sha256, prefix_bytes, true),
+        RolloutRecoveryAction::AfterWithAppend {
+            current_sha256,
+            prefix_bytes,
+        } => (current_sha256, prefix_bytes, false),
+    };
+
+    if is_zst {
+        let decoded_hash =
+            || sha256_reader(zstd::stream::read::Decoder::new(File::open(&path)?)?);
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let reader = zstd::stream::read::Decoder::new(File::open(&path)?)?;
             let mut encoder = zstd::stream::write::Encoder::new(file, 0)?;
-            let mut writer = HashingWriter::new(&mut encoder);
-            let source = stream_restore_rollout_session_meta_lines(
-                BufReader::new(reader), &change.original_meta_lines, &mut writer,
+            let source = stream_restore_rollout_prefix_and_copy_suffix(
+                BufReader::new(reader),
+                prefix_bytes,
+                &change.original_meta_lines,
+                &change.before_sha256,
+                change.before_bytes,
+                &mut encoder,
             )?;
-            if writer.sha256_hex() != change.before_sha256 {
-                return Err(std::io::Error::other("rollout rollback hash mismatch"));
-            }
             encoder.finish()?;
-            if source != current || decoded_hash()? != current
-                || change.path.try_exists()? || !fs::symlink_metadata(path)?.is_file()
+            before_commit_check()?;
+            if source != expected_current_sha256
+                || decoded_hash()? != expected_current_sha256
+                || change.path.try_exists()?
+                || !fs::symlink_metadata(&path)?.is_file()
             {
                 return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
             }
             Ok(())
         })?;
-        restore_file_mtime(path, change.original_mtime);
-        return Ok(());
+    } else {
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let mut writer = BufWriter::new(file);
+            let source = stream_restore_rollout_prefix_and_copy_suffix(
+                BufReader::new(File::open(&path)?),
+                prefix_bytes,
+                &change.original_meta_lines,
+                &change.before_sha256,
+                change.before_bytes,
+                &mut writer,
+            )?;
+            writer.flush()?;
+            before_commit_check()?;
+            if source != expected_current_sha256
+                || sha256_file(&path)? != expected_current_sha256
+                || !fs::symlink_metadata(&path)?.is_file()
+            {
+                return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+            }
+            Ok(())
+        })?;
     }
-    if sha256_file(path)? == change.before_sha256 {
-        return Ok(());
+
+    if restore_original_mtime {
+        restore_file_mtime(&path, change.original_mtime);
+    } else {
+        restore_file_mtime(&path, current_mtime);
     }
-    restore_bulk_session_rewrite(&AppliedBulkSessionRewrite {
-        plan: BulkSessionRewritePlan {
-            path: path.to_owned(),
-            original_sha256: change.before_sha256.clone(),
-            original_mtime: change.original_mtime,
-            original_session_meta_lines: change.original_meta_lines.clone(),
-        },
-        rewritten_sha256: change.after_sha256.clone(),
-    })
+    Ok(())
+}
+
+fn stream_restore_rollout_prefix_and_copy_suffix<W: Write>(
+    mut reader: impl BufRead,
+    prefix_bytes: u64,
+    original_session_meta_lines: &[String],
+    expected_before_sha256: &str,
+    expected_before_bytes: Option<u64>,
+    writer: &mut W,
+) -> std::io::Result<String> {
+    let mut source_hasher = Sha256::new();
+    let mut restored_prefix_hasher = Sha256::new();
+    let mut restored_prefix_bytes = 0u64;
+    let mut originals = original_session_meta_lines.iter();
+    let mut restored_session_meta_lines = 0usize;
+    let mut prefix_read = 0u64;
+    let mut line_buf = Vec::new();
+
+    {
+        let mut limited = reader.by_ref().take(prefix_bytes);
+        loop {
+            line_buf.clear();
+            let read = limited.read_until(b'\n', &mut line_buf)?;
+            if read == 0 {
+                break;
+            }
+            source_hasher.update(&line_buf);
+            prefix_read += read as u64;
+            let mut replaced = false;
+            if let Ok(text) = std::str::from_utf8(&line_buf) {
+                let (record_line, line_ending) = split_line_ending(text);
+                if is_valid_session_meta_line(record_line) {
+                    let Some(original_line) = originals.next() else {
+                        return Err(std::io::Error::other(
+                            "rollout session metadata count changed before rollback",
+                        ));
+                    };
+                    writer.write_all(original_line.as_bytes())?;
+                    writer.write_all(line_ending.as_bytes())?;
+                    restored_prefix_hasher.update(original_line.as_bytes());
+                    restored_prefix_hasher.update(line_ending.as_bytes());
+                    restored_prefix_bytes += (original_line.len() + line_ending.len()) as u64;
+                    restored_session_meta_lines += 1;
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                writer.write_all(&line_buf)?;
+                restored_prefix_hasher.update(&line_buf);
+                restored_prefix_bytes += read as u64;
+            }
+        }
+    }
+
+    if prefix_read != prefix_bytes {
+        return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+    }
+    if originals.next().is_some()
+        || restored_session_meta_lines != original_session_meta_lines.len()
+    {
+        return Err(std::io::Error::other(
+            "rollout session metadata count changed before rollback",
+        ));
+    }
+    if format!("{:x}", restored_prefix_hasher.finalize()) != expected_before_sha256
+        || expected_before_bytes.is_some_and(|expected| expected != restored_prefix_bytes)
+    {
+        return Err(std::io::Error::other("rollout rollback hash mismatch"));
+    }
+
+    // 逐字节原样拷贝前缀之后的追加区 E，不做解析或重序列化。
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        source_hasher.update(&buffer[..read]);
+        writer.write_all(&buffer[..read])?;
+    }
+
+    Ok(format!("{:x}", source_hasher.finalize()))
 }
 
 fn stream_restore_rollout_session_meta_lines<W: Write>(
@@ -7026,6 +7506,116 @@ fn pending_recovery_result(home: &Path, target_provider: &str) -> Option<Provide
     Some(blocked)
 }
 
+fn pending_recovery_error(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider sync recovery is pending: {}。请在 Codex++ 管理器的会话维护中点击「恢复未完成修复」，完成后重试当前会话。",
+        path.display()
+    )
+}
+
+fn thread_rollout_recovery_blocked_error(path: &Path, reason: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider sync recovery is pending: {}（当前会话无法自动安全恢复：{reason:#}）。已保留原文件与备份，请先按上述原因核查会话文件与备份目录后再在 Codex++ 管理器的会话维护中处理「恢复未完成修复」，勿直接重复重试。",
+        path.display()
+    )
+}
+
+/// 在发送前准备阶段复用与「恢复未完成修复」相同的安全判定：
+/// - 涉及数据库/全局状态或不可确认范围的 journal 仍按事务约束整体阻塞；
+/// - 仅命中当前会话的可证明纯追加（`P || E` / `Q || E`）或未完成 rollout 改写，
+///   在全部预检通过后按会话安全恢复并更新 journal，再放行索引对齐；
+/// - 若当前会话存在真实内容冲突/缺失/并发写入，保留原文件并返回具体原因与下一步。
+fn resolve_or_block_recovery_journals_for_thread_prepare(
+    home: &Path,
+    thread_id: &str,
+) -> anyhow::Result<()> {
+    let root = home.join("backups_state/provider-sync");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(pending_recovery_error(&root)),
+    };
+
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return Err(pending_recovery_error(&root)),
+        };
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => return Err(pending_recovery_error(&path)),
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let journal_path = path.join("recovery-journal.json");
+        match fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(pending_recovery_error(&journal_path)),
+            Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+                return Err(pending_recovery_error(&journal_path));
+            }
+            Ok(_) => {}
+        }
+        let metadata = match fs::read(path.join("metadata.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(metadata) => metadata,
+            None => return Err(pending_recovery_error(&journal_path)),
+        };
+        if metadata.get("managedBy").and_then(Value::as_str) != Some("Codex++ provider sync") {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let value = match fs::read(&journal_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(value) => value,
+            None => return Err(pending_recovery_error(&journal_path)),
+        };
+        if value.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        if matches!(
+            value.get("state").and_then(Value::as_str),
+            Some("complete" | "rolled_back")
+        ) {
+            continue;
+        }
+        if metadata.get("namespace").and_then(Value::as_str) != Some("provider-sync") {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let Ok(parsed) = serde_json::from_value::<SyncJournal>(value) else {
+            return Err(pending_recovery_error(&journal_path));
+        };
+        if parsed.permits_thread_prepare(thread_id) {
+            continue;
+        }
+        if !parsed.can_resolve_thread_rollouts_for_prepare(thread_id) {
+            return Err(pending_recovery_error(&journal_path));
+        }
+        let loaded = SyncJournal::load_for_thread_prepare_recovery(&journal_path, home, thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(&journal_path, &error))?;
+        candidates.push((journal_path, loaded));
+    }
+
+    // 先完成全部只读安全分析；任一候选存在冲突即中止，不提前改写其他文件。
+    for (journal_path, journal) in &candidates {
+        journal
+            .inspect_thread_rollouts_for_prepare(thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(journal_path, &error))?;
+    }
+    for (journal_path, mut journal) in candidates {
+        journal
+            .resolve_thread_rollouts_for_prepare(thread_id)
+            .map_err(|error| thread_rollout_recovery_blocked_error(&journal_path, &error))?;
+    }
+    Ok(())
+}
+
 /// 返回未完成/无法确认安全的恢复位置；namespace 本身不可读时返回该目录供诊断。
 /// 只有 namespace 不存在，或全部受管 journal 明确完成，才返回 None。
 pub fn pending_recovery_journal(home: &Path) -> Option<PathBuf> {
@@ -7750,6 +8340,69 @@ mod rollback_tests {
                 .any(|cause| cause.to_string().contains("rollout rollback hash mismatch"))
         );
         assert_eq!(fs::read(&rollout).unwrap(), rewritten.into_bytes());
+    }
+
+    #[test]
+    fn restore_recovery_rollout_refuses_overwrite_on_concurrent_write_for_plain_and_compressed() {
+        let meta_before = r#"{"type":"session_meta","payload":{"id":"thread-1","model_provider":"openai","cwd":"/fixture"}}"#;
+        let history_event = r#"{"type":"event_msg","payload":{"type":"user_message","text":"hi"}}"#;
+        let p_text = format!("{meta_before}\n{history_event}\n");
+        let q_text = p_text.replace(r#""model_provider":"openai""#, r#""model_provider":"custom""#);
+        let appended_e = "{\"type\":\"thread_settings_applied\",\"payload\":{}}\n";
+        let q_append = format!("{q_text}{appended_e}");
+        let concurrent_text = format!("{q_append}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"concurrent\"}}}}\n");
+        let p_sha = format!("{:x}", Sha256::digest(p_text.as_bytes()));
+        let q_sha = format!("{:x}", Sha256::digest(q_text.as_bytes()));
+
+        for compressed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let plain_path = temp.path().join("rollout-thread-1.jsonl");
+            let storage_path = if compressed {
+                plain_path.with_extension("jsonl.zst")
+            } else {
+                plain_path.clone()
+            };
+            let initial_bytes = if compressed {
+                zstd::stream::encode_all(q_append.as_bytes(), 1).unwrap()
+            } else {
+                q_append.as_bytes().to_vec()
+            };
+            let concurrent_bytes = if compressed {
+                zstd::stream::encode_all(concurrent_text.as_bytes(), 1).unwrap()
+            } else {
+                concurrent_text.as_bytes().to_vec()
+            };
+            fs::write(&storage_path, &initial_bytes).unwrap();
+
+            let rollout = crate::sync_journal::JournalRollout {
+                path: plain_path,
+                recovery_path: Some(storage_path.clone()),
+                before_sha256: p_sha.clone(),
+                after_sha256: q_sha.clone(),
+                before_bytes: Some(p_text.len() as u64),
+                after_bytes: Some(q_text.len() as u64),
+                original_meta_lines: vec![meta_before.to_string()],
+                original_mtime: None,
+                applied: None,
+                restored: false,
+            };
+
+            let error = restore_recovery_rollout_with_hook(&rollout, || {
+                fs::write(&storage_path, &concurrent_bytes)
+            })
+            .unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.to_string().contains(BULK_SESSION_SOURCE_CHANGED_ERROR)),
+                "compressed={compressed}: {error:#}"
+            );
+            assert_eq!(
+                fs::read(&storage_path).unwrap(),
+                concurrent_bytes,
+                "concurrent write must be preserved untouched"
+            );
+        }
     }
 }
 
