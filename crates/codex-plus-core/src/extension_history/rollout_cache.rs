@@ -9,10 +9,10 @@ use std::fs::File;
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
-static CACHE: LazyLock<Mutex<RolloutReadCache<CachedEvents, 64>>> = LazyLock::new(Default::default);
+static CACHE: LazyLock<RolloutReadCache<CachedEvents, 64>> = LazyLock::new(Default::default);
 // #3362：20 个长会话的订阅首刷就可能留下数百 MiB。按解析后的事件估算缓存占用，
 // 图像等不会进入事件的内容不计。仅决定旧缓存何时释放，不截断行、不限制可读取的历史。
 const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
@@ -20,15 +20,20 @@ const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 const TAIL_PAGE: usize = 64;
 
 fn event_weight(events: &[Value]) -> u64 {
-    // 估算两层 JSON 对象、键和固定字段。动态文本、工具输入输出等另计实际字节。
-    const PER_EVENT: u64 = 1536;
-    events.iter().map(|event| {
-        let strings = event["data"].as_object().into_iter().flat_map(|data| data.values())
-            .filter_map(Value::as_str)
-            .map(|text| text.len() as u64)
-            .sum::<u64>();
-        PER_EVENT + strings
-    }).sum()
+    // 按小型 JSON 对象的估算开销计量，嵌套用量的 total、last 各占一份。
+    // 额外计算动态字符串和数组，只遍历本次新增或移除的事件。
+    fn estimate(value: &Value) -> u64 {
+        match value {
+            Value::String(text) => text.capacity() as u64,
+            Value::Object(map) => 768 + map.iter()
+                .map(|(key, value)| key.len() as u64 + estimate(value)).sum::<u64>(),
+            Value::Array(items) => {
+                (items.capacity() * std::mem::size_of::<Value>()) as u64 + event_weight(items)
+            }
+            _ => 0,
+        }
+    }
+    events.iter().map(estimate).sum()
 }
 
 #[derive(Default, Clone)]
@@ -141,7 +146,7 @@ pub(super) fn cached_rollout_window(
     path: &Path,
     required_from: usize,
 ) -> anyhow::Result<(usize, Arc<Vec<Value>>)> {
-    let slot = CACHE.lock().unwrap_or_else(|err| err.into_inner()).slot(path);
+    let slot = CACHE.reader(path);
     let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut file = File::open(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -152,6 +157,7 @@ pub(super) fn cached_rollout_window(
     ) else {
         // 文件系统无法提供可靠标识时也要能读，宁可不复用。
         *cached = None;
+        CACHE.account(&slot, 0, CACHE_BUDGET);
         let (_, first, events) = read_delta(&mut file, len, Checkpoint::default(), required_from)?;
         return Ok((first, Arc::new(events)));
     };
@@ -167,6 +173,7 @@ pub(super) fn cached_rollout_window(
             && anchors(&mut file, len)? == old.anchors
         {
             old.keep_full |= keep_full;
+            CACHE.account(&slot, old.weight, CACHE_BUDGET);
             return Ok((old.first_seq, Arc::clone(&old.events)));
         }
         if old.len < len && old.modified <= modified && anchors(&mut file, old.len)? == old.anchors {
@@ -228,10 +235,7 @@ pub(super) fn cached_rollout_window(
         weight,
         events: Arc::clone(&events),
     });
-    let retired = CACHE.lock().unwrap_or_else(|err| err.into_inner())
-        .account(&slot, weight, CACHE_BUDGET);
-    drop(cached);
-    drop(retired);
+    CACHE.account(&slot, weight, CACHE_BUDGET);
     Ok((first_seq, events))
 }
 
@@ -418,13 +422,22 @@ mod tests {
     }
 
     #[test]
+    fn nested_token_usage_counts_towards_the_budget() {
+        let simple = json!({"type":"token/usage","data":{"turn":"t"}});
+        let nested = json!({"type":"token/usage","data":{
+            "turn":"t", "last":{"input":12}, "total":{"input":47}
+        }});
+        assert!(event_weight(&[nested]) >= event_weight(&[simple]) + 2 * 768);
+    }
+
+    #[test]
     fn cache_weight_only_counts_the_latest_form_of_an_unterminated_record() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("weights.jsonl");
         std::fs::write(&path, message(&"界".repeat(2048))).unwrap();
         let check = || {
             let events = cached_rollout_events(&path).unwrap();
-            let slot = CACHE.lock().unwrap().slot(&path);
+            let slot = CACHE.reader(&path);
             assert_eq!(slot.lock().unwrap().as_ref().unwrap().weight, event_weight(&events));
             events
         };

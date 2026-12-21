@@ -9,7 +9,7 @@ use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(PartialEq)]
@@ -41,7 +41,7 @@ struct Recent {
     events: Vec<Value>,
 }
 
-static SLOTS: LazyLock<Mutex<RolloutReadCache<Recent, 8>>> = LazyLock::new(Default::default);
+static SLOTS: LazyLock<RolloutReadCache<Recent, 8>> = LazyLock::new(Default::default);
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 fn read_window(file: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
@@ -53,7 +53,7 @@ fn read_window(file: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>
 }
 
 pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>> {
-    let slot = SLOTS.lock().unwrap_or_else(|err| err.into_inner()).slot(path);
+    let slot = SLOTS.slot(path);
     let mut recent = slot.lock().unwrap_or_else(|err| err.into_inner());
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
