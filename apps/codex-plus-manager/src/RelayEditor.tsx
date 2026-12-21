@@ -135,7 +135,7 @@ import { aggregateMemberCandidates, isOfficialLoginMemberProfile } from "./aggre
 import { relayAuthForLiveDraft } from "./relay-live-files";
 import { Avatar } from "./gateway-ui";
 import { RelayHeaderRows } from "./RelayHeaderRows";
-import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, type RelayApiKey } from "./provider-api-keys";
+import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, relayProfileForCatalog, type RelayApiKey } from "./provider-api-keys";
 import { relayHeadersValidationMessage, serializeRelayHeaders } from "./relay-headers";
 import { CompatToggles } from "./CompatToggles";
 import { CxLoading } from "./cx-layout";
@@ -1704,6 +1704,49 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const catalogRequest = useRef(0);
+  const latestCatalogRows = useRef(modelWindowRows);
+  useEffect(() => { latestCatalogRows.current = modelWindowRows; }, [modelWindowRows]);
+  const catalogOptions = showApiFields && !profile.noAuth && normalizedApiKeys.apiKeys.length > 1
+    ? normalizedApiKeys.apiKeys.flatMap((entry, i) => entry.apiKey.trim()
+      ? [{ value: entry.id, label: tf("第 {0} 个 Key", [i + 1]) }] : [])
+    : [];
+  const lookupKey = catalogOptions.some(option => option.value === catalogKeyId) ? catalogKeyId : "";
+  const lookupValue = normalizedApiKeys.apiKeys.find(entry =>
+    entry.id === (lookupKey || normalizedApiKeys.activeApiKeyId))?.apiKey;
+  useEffect(() => {
+    setCatalogKeyId("");
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth]);
+  // 旧站点或旧凭据的迟到结果不能覆盖刚切换的供应商。
+  useEffect(() => {
+    setUpstreamPicker(null);
+    setCatalogBusy(false);
+    return () => { catalogRequest.current++; };
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth,
+    lookupKey, lookupValue]);
+  const fetchCatalog = async () => {
+    if (catalogBusy) return;
+    const lookup = relayProfileForCatalog(profile, lookupKey);
+    if (!lookup) return;
+    const request = ++catalogRequest.current;
+    setCatalogBusy(true);
+    try {
+      const serialized = serializeModelWindowRows(modelWindowRows);
+      const models = await actions.fetchRelayProfileModels({
+        ...lookup,
+        modelList: serialized.modelList,
+        modelWindows: serialized.modelWindows,
+        modelAutoCompact: serialized.modelAutoCompact,
+      });
+      if (request !== catalogRequest.current || !models?.length) return;
+      const existing = latestCatalogRows.current.map(row => row.model.trim()).filter(Boolean);
+      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
+    } finally {
+      if (request === catalogRequest.current) setCatalogBusy(false);
+    }
+  };
   useEffect(() => {
     onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker));
     return () => {
@@ -2019,19 +2062,8 @@ function RelayProfileEditor({
                 </button>
                 <button
                   className="pf-action"
-                  onClick={async () => {
-                    const serializedRows = serializeModelWindowRows(modelWindowRows);
-                    const models = await actions.fetchRelayProfileModels({
-                      ...profile,
-                      modelList: serializedRows.modelList,
-                      modelWindows: serializedRows.modelWindows,
-                      modelAutoCompact: serializedRows.modelAutoCompact,
-                    });
-                    if (models?.length) {
-                      const existing = modelWindowRows.map((row) => row.model.trim()).filter(Boolean);
-                      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
-                    }
-                  }}
+                  disabled={catalogBusy}
+                  onClick={() => void fetchCatalog()}
                   type="button"
                 >
                   <Download />
@@ -2060,6 +2092,18 @@ function RelayProfileEditor({
                 </button>
               </span>
             </h4>
+            {catalogOptions.length ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  disabled={catalogBusy || upstreamPicker !== null}
+                  options={[{ value: "", label: t("当前选中的 Key") }, ...catalogOptions]}
+                  value={lookupKey}
+                  onChange={setCatalogKeyId}
+                />
+              </div>
+            ) : null}
             {upstreamPicker ? (
               <ModelPicker onApply={(models) => applyPickedModels(models)} picker={upstreamPicker} setPicker={setUpstreamPicker} />
             ) : null}

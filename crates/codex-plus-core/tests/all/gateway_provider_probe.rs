@@ -302,6 +302,37 @@ async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_comp
 }
 
 #[tokio::test]
+async fn direct_catalog_uses_the_one_off_key_after_balance_denial() {
+    use codex_plus_core::model_catalog::fetch_relay_profile_model_ids;
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Direct Catalog Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let original = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"direct-model"}]}"#),
+    ]));
+    let error = fetch_relay_profile_model_ids(&original).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    let alternate = original.api_keys[1].clone();
+    let mut lookup = original.clone();
+    lookup.active_api_key_id = alternate.id.clone();
+    lookup.api_key = alternate.api_key.clone();
+    lookup.api_keys = vec![alternate];
+    let (models, _) = fetch_relay_profile_model_ids(&lookup).await.unwrap();
+    assert_eq!(models, ["direct-model"]);
+    let requests = upstream.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (req, key) in requests.iter().zip([KEY_A, KEY_B]) {
+        assert!(req.request_line.starts_with("GET /v1/models "));
+        assert!(req.header("authorization").is_some_and(|h| h == format!("Bearer {key}")));
+    }
+    assert_eq!(original.api_keys.len(), 2);
+    assert_eq!(original.selected_api_key().unwrap().api_key, KEY_A);
+}
+
+#[tokio::test]
 async fn catalog_can_retry_with_a_saved_key_without_modifying_the_active_key_or_models() {
     use codex_plus_core::gateway::model_sync::{catalog_relay, preview_provider_models_with_key};
     let (listener, base) = listen().await;

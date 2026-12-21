@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { apiKeyPreview, normalizeRelayApiKeys, relayProfileWithNormalizedApiKeys } from "./provider-api-keys.ts";
+import { apiKeyPreview, normalizeRelayApiKeys, relayProfileForCatalog, relayProfileWithNormalizedApiKeys } from "./provider-api-keys.ts";
 import type { RelayProfile } from "./app-types.ts";
 
 test("旧单 Key 自动迁移为默认命名 Key", () => {
@@ -54,4 +54,28 @@ test("Key 预览只露头尾各 6 位，短 Key 不预览（#2656）", () => {
   assert.equal(apiKeyPreview("sk-short-key-0001"), "sk-sho…y-0001");
   assert.equal(apiKeyPreview("sk-1234567890ab"), "", "露头尾等于露全文的短 Key 不给预览");
   assert.equal(apiKeyPreview(""), "");
+});
+
+test("直连拉目录可单次换 Key，不改活动凭据、不夹带其他 Key（#3748）", () => {
+  const profile = {
+    relayMode: "pureApi", apiKey: "fake-a", activeApiKeyId: "a",
+    apiKeys: [
+      { id: "a", name: "A", apiKey: "fake-a" },
+      { id: "b", name: "B", apiKey: "fake-b" },
+      { id: "c", name: "C", apiKey: "   " },
+    ],
+  } as RelayProfile;
+  assert.equal(relayProfileForCatalog(profile, ""), profile);
+  const lookup = relayProfileForCatalog(profile, "b")!;
+  assert.equal(lookup.activeApiKeyId, "b");
+  assert.equal(lookup.apiKey, "fake-b");
+  assert.deepEqual(lookup.apiKeys, [profile.apiKeys![1]]);
+  assert.equal(profile.activeApiKeyId, "a");
+  assert.equal(profile.apiKey, "fake-a");
+  assert.equal(profile.apiKeys!.length, 3);
+  for (const stale of ["deleted", "c"]) assert.equal(relayProfileForCatalog(profile, stale), null);
+  assert.equal(relayProfileForCatalog({ ...profile, noAuth: true }, "b"), null);
+  for (const relayMode of ["official", "aggregate"] as const) {
+    assert.equal(relayProfileForCatalog({ ...profile, relayMode }, "b"), null);
+  }
 });
