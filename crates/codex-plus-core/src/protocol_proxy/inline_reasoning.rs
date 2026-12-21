@@ -13,6 +13,8 @@ pub(super) struct Prefix {
     pub(super) buffer: String,
     pub(super) blocks: Vec<String>,
     scan_from: usize,
+    // 空标签可能是示例。在读到非空的真实思考之前不消费它。
+    deferred_empty: usize,
     body_start: Option<usize>,
     pub(super) plain: bool,
     count: usize,
@@ -22,7 +24,8 @@ impl Prefix {
     pub(super) fn push(&mut self, delta: &str) {
         self.buffer.push_str(delta);
         if self.plain { return; }
-        let mut start = 0;
+        let mut start = self.deferred_empty;
+        let mut consumed = 0;
         loop {
             if self.buffer.len() > PREFIX_LIMIT || self.count >= MAX_BLOCKS {
                 self.plain = true;
@@ -59,21 +62,24 @@ impl Prefix {
             };
             let end = self.scan_from + relative;
             let text = self.buffer[from..end].trim();
-            if text.is_empty() || text.contains(THINK_OPEN_TAG) {
-                // 空占位或嵌套标签更接近示例，保留其原文。
+            if text.contains(THINK_OPEN_TAG) {
                 self.plain = true;
                 break;
             }
-            self.blocks.push(text.to_string());
-            self.count += 1;
             start = end + THINK_CLOSE_TAG.len();
+            if !text.is_empty() {
+                self.blocks.push(text.to_string());
+                self.count += 1;
+                consumed = start;
+            }
             self.body_start = None;
             self.scan_from = 0;
         }
-        if start > 0 {
-            self.buffer.drain(..start);
-            self.body_start = self.body_start.map(|at| at - start);
-            self.scan_from = self.scan_from.saturating_sub(start);
+        self.deferred_empty = start - consumed;
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+            self.body_start = self.body_start.map(|at| at - consumed);
+            self.scan_from = self.scan_from.saturating_sub(consumed);
         }
     }
 
@@ -195,6 +201,29 @@ struct Pending {
     frames: Vec<(String, Value)>,
     bytes: usize,
     prefix: Prefix,
+    leading: Vec<String>,
+    skipped_parts: u64,
+}
+
+impl Pending {
+    // 一个 message 可以先包含若干纯推理 part，才开始正文。保留消息头，
+    // 直到确定要不要发送它，不把后续 delta 挂到已经结束的 reasoning 上。
+    fn take_reasoning_part(&mut self) -> bool {
+        if self.prefix.blocks.is_empty() || !self.prefix.remainder().is_empty() {
+            return false;
+        }
+        self.leading.append(&mut self.prefix.blocks);
+        self.skipped_parts += 1;
+        self.prefix = Prefix::default();
+        self.frames.retain(|(_, frame)| frame["type"] == "response.output_item.added");
+        true
+    }
+}
+
+struct Change {
+    extra: u64,
+    pure: bool,
+    skipped_parts: u64,
 }
 
 #[derive(Default)]
@@ -202,14 +231,14 @@ pub(super) struct Stream {
     pending: Option<Pending>,
     decided: Option<u64>,
     // 上游输出项 -> 对应的新增项数、原消息是否全部变成了推理。
-    changes: std::collections::BTreeMap<u64, (u64, bool)>,
+    changes: std::collections::BTreeMap<u64, Change>,
     next_sequence: Option<u64>,
     renumber: bool,
 }
 
 impl Stream {
     fn shifted(&self, index: u64) -> u64 {
-        self.changes.range(..=index).fold(index, |i, (_, (extra, _))| i.saturating_add(*extra))
+        self.changes.range(..=index).fold(index, |i, (_, change)| i.saturating_add(change.extra))
     }
 
     fn emit(&mut self, raw: &str, mut event: Value, out: &mut Vec<String>) {
@@ -256,6 +285,13 @@ impl Stream {
     fn forward(&mut self, raw: &str, mut event: Value, out: &mut Vec<String>) {
         let mut changed = false;
         if let Some(index) = event["output_index"].as_u64() {
+            if let Some(change) = self.changes.get(&index)
+                && change.skipped_parts > 0
+                && let Some(part) = event["content_index"].as_u64()
+            {
+                event["content_index"] = json!(part.saturating_sub(change.skipped_parts));
+                changed = true;
+            }
             let shifted = self.shifted(index);
             if shifted != index {
                 event["output_index"] = json!(shifted);
@@ -265,11 +301,22 @@ impl Stream {
         self.emit(if changed { "" } else { raw }, event, out);
     }
 
+    fn open_message(&mut self, index: u64, mut item: Value, out: &mut Vec<String>) {
+        let Some(change) = self.changes.get_mut(&index) else { return };
+        change.extra += 1;
+        change.pure = false;
+        item["content"] = json!([]);
+        item["status"] = json!("in_progress");
+        self.emit("", json!({"type":"response.output_item.added",
+            "output_index":self.shifted(index), "item":item}), out);
+    }
+
     fn decide(&mut self, out: &mut Vec<String>) {
-        let Some(pending) = self.pending.take() else { return };
+        let Some(mut pending) = self.pending.take() else { return };
         let index = pending.index;
         self.decided = Some(self.decided.map_or(index, |last| last.max(index)));
-        if pending.prefix.blocks.is_empty() {
+        pending.leading.append(&mut pending.prefix.blocks);
+        if pending.leading.is_empty() {
             for (raw, event) in pending.frames {
                 self.forward(&raw, event, out);
             }
@@ -277,13 +324,17 @@ impl Stream {
         }
         let base = self.shifted(index);
         self.renumber = true;
-        for (ordinal, text) in pending.prefix.blocks.iter().enumerate() {
+        for (ordinal, text) in pending.leading.iter().enumerate() {
             let item = reasoning(&pending.id, index, ordinal, text);
             self.emit_reasoning(base.saturating_add(ordinal as u64), item, out);
         }
         let answer = pending.prefix.remainder();
         let pure = answer.is_empty();
-        self.changes.insert(index, (pending.prefix.blocks.len() as u64 - u64::from(pure), pure));
+        self.changes.insert(index, Change {
+            extra: pending.leading.len() as u64 - u64::from(pure),
+            pure,
+            skipped_parts: pending.skipped_parts,
+        });
         if pure { return; }
         let mut emitted = false;
         for (raw, mut event) in pending.frames {
@@ -308,18 +359,29 @@ impl Stream {
         }
         let index = data["output_index"].as_u64().unwrap_or(0);
         let assistant_start = kind == "response.output_item.added" && assistant(&data["item"]);
-        let first = data["content_index"].as_u64().unwrap_or(0) == 0;
+        if self.pending.as_ref().is_some_and(|p| p.index != index || assistant_start) {
+            self.decide(&mut out);
+        }
+        let part = data["content_index"].as_u64().unwrap_or(0);
+        let skipped = self.pending.as_ref().map(|p| p.skipped_parts)
+            .or_else(|| self.changes.get(&index).map(|change| change.skipped_parts))
+            .unwrap_or(0);
+        let part_done = matches!(kind, "response.output_text.done" | "response.content_part.done");
+        if part_done && part < skipped {
+            // output_text.done 和 content_part.done 可能报告同一个已经折叠的 part。
+            return Some(out);
+        }
+        let first = part == skipped;
         let part_start = kind == "response.content_part.added" && data["part"]["type"] == "output_text" && first;
         let delta = kind == "response.output_text.delta" && first;
         let full = match kind {
             "response.output_text.done" if first => data["text"].as_str(),
             "response.content_part.done" if first && data["part"]["type"] == "output_text" => data["part"]["text"].as_str(),
-            "response.output_item.done" if assistant(&data["item"]) => data.pointer("/item/content/0/text").and_then(Value::as_str),
+            "response.output_item.done" if assistant(&data["item"]) => data["item"]["content"]
+                .get(skipped as usize).filter(|p| p["type"] == "output_text")
+                .and_then(|p| p["text"].as_str()),
             _ => None,
         };
-        if self.pending.as_ref().is_some_and(|p| p.index != index || assistant_start) {
-            self.decide(&mut out);
-        }
         if self.decided.is_none_or(|last| index > last)
             && (assistant_start || part_start || delta || full.is_some())
         {
@@ -332,6 +394,7 @@ impl Stream {
                 // done 可能是唯一携带正文的事件，也可能是分片的权威完整副本。
                 pending.prefix = Prefix::default();
                 pending.prefix.push(text);
+                if part_done && pending.take_reasoning_part() { return Some(out); }
             } else {
                 if delta { pending.prefix.push(data["delta"].as_str().unwrap_or_default()); }
                 pending.bytes += raw.len();
@@ -347,6 +410,14 @@ impl Stream {
             }
         }
         if self.pending.is_some() { self.decide(&mut out); }
+        // 纯推理 part 之后也可能是拒答、附件等不可拆分的正文。
+        if kind == "response.content_part.added"
+            && self.changes.get(&index).is_some_and(|change| change.pure)
+        {
+            self.open_message(index, json!({
+                "type":"message","role":"assistant","id":data["item_id"]
+            }), &mut out);
+        }
         let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete");
         if !terminal && out.is_empty() && !self.renumber && self.changes.is_empty() {
             self.next_sequence = data["sequence_number"].as_u64().map(|n| n.saturating_add(1));
@@ -355,24 +426,30 @@ impl Stream {
         let mut event = data.clone();
         if event.is_object() && event.get("type").is_none() { event["type"] = json!(kind); }
         let mut changed = false;
-        if let Some(&(_, pure)) = self.changes.get(&index)
-            && matches!(kind, "response.output_text.done" | "response.content_part.done" | "response.output_item.done")
+        if let Some(change) = self.changes.get(&index)
+            && (part_done || kind == "response.output_item.done")
         {
+            let pure = change.pure;
             // 上游可能在同一消息中附带拒答、附件或后续正文。即使首段全是推理，
             // 也必须保留完整消息中的其他部分。
             if kind == "response.output_item.done"
                 && let Some(mut items) = split_message(&event["item"], index)
             {
-                let Some(message) = items.pop().filter(assistant) else { return Some(out) };
+                let message = if items.last().is_some_and(assistant) { items.pop() } else { None };
                 if pure {
-                    let extra = items.len() as u64;
-                    self.changes.insert(index, (extra, false));
-                    let mut added = message.clone();
-                    added["content"] = json!([]);
-                    added["status"] = json!("in_progress");
-                    self.emit("", json!({"type":"response.output_item.added",
-                        "output_index":self.shifted(index), "item":added}), &mut out);
+                    // done 可能是第一条携带多个 part 的事件，须补齐还没发出的思考项。
+                    let emitted = change.extra.saturating_add(1);
+                    let extra = items.len().saturating_sub(emitted as usize);
+                    let base = self.shifted(index).saturating_add(1);
+                    for (offset, item) in items.into_iter().skip(emitted as usize).enumerate() {
+                        self.emit_reasoning(base.saturating_add(offset as u64), item, &mut out);
+                    }
+                    if let Some(change) = self.changes.get_mut(&index) {
+                        change.extra += extra as u64;
+                    }
                 }
+                let Some(message) = message else { return Some(out) };
+                if pure { self.open_message(index, message.clone(), &mut out); }
                 event["item"] = message;
                 changed = true;
             } else if pure {
@@ -616,6 +693,120 @@ mod tests {
         assert!(text.contains("response.reasoning_summary_text.done"));
         assert!(t.flush_pending().is_empty());
         assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn empty_marker_before_real_thinking_is_ignored_but_not_literal_examples() {
+        let pieces = ["<thi", "nk> </thi", "nk>\n<", "think>草稿", "</think>", "答复"];
+        let mut t = ResponsesSseTransformer::for_request(Some(&json!({"model":"deepseek"})));
+        let frames = stream(&mut t, native_message(0, "msg_a", &pieces));
+        let items: Vec<_> = frames.iter().filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| &e["item"]).collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["reasoning_content"], "草稿");
+        assert_eq!(items[1], &message("msg_a", "答复"));
+        assert_eq!(super::split("<think></think> 是一对标签"), None);
+        assert_eq!(super::split(&pieces.concat()), Some((vec!["草稿".into()], "答复".into())));
+    }
+
+    fn multipart_message() -> Value {
+        let mut item = message("msg_multi", &think("第一段"));
+        item["phase"] = json!("commentary");
+        item["content"].as_array_mut().unwrap().extend([
+            json!({"type":"output_text","text":think("第二段"),"annotations":[]}),
+            json!({"type":"output_text","text":format!("{}正文", think("第三段")),"annotations":[]}),
+            json!({"type":"output_text","text":"<think>正文里的示例</think>","annotations":[]}),
+        ]);
+        item
+    }
+
+    #[test]
+    fn pure_reasoning_parts_never_own_later_text_deltas_or_tool_indexes() {
+        let item = multipart_message();
+        let mut frames = Vec::new();
+        for (part_index, part) in item["content"].as_array().unwrap().iter().enumerate() {
+            let mut group = native_message(0, "msg_multi", &[part["text"].as_str().unwrap()]);
+            group.pop();
+            if part_index > 0 { group.remove(0); }
+            for mut event in group {
+                if event.get("content_index").is_some() { event["content_index"] = json!(part_index); }
+                frames.push(event);
+            }
+        }
+        let tool = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"});
+        frames.extend([
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.output_item.added","output_index":1,"item":tool}),
+            json!({"type":"response.output_item.done","output_index":1,"item":tool}),
+            json!({"type":"response.completed","response":{"output":[item,tool]}}),
+        ]);
+        let mut t = ResponsesSseTransformer::for_request(Some(&json!({"model":"deepseek"})));
+        let out = stream(&mut t, frames);
+        let mut deltas = Vec::new();
+        let mut opened = false;
+        let mut done = Vec::new();
+        for (seq, event) in out.iter().enumerate() {
+            assert_eq!(event["sequence_number"], seq);
+            if event["type"] == "response.output_item.added" && event["item"]["type"] == "message" {
+                assert_eq!(event["output_index"], 3);
+                opened = true;
+            }
+            if event.get("content_index").is_some() {
+                assert!(opened, "正文不能挂在 reasoning 项上");
+                assert_eq!(event["output_index"], 3);
+                assert!(event["content_index"].as_u64().unwrap() < 2);
+            }
+            if event["type"] == "response.output_text.delta" {
+                assert_eq!(event["content_index"], deltas.len());
+                deltas.push(event["delta"].as_str().unwrap());
+            }
+            if event["type"] == "response.output_item.done" {
+                assert_eq!(event["output_index"], done.len());
+                done.push(&event["item"]);
+            }
+            if event["item"]["id"] == "fc_1" { assert_eq!(event["output_index"], 4); }
+        }
+        assert_eq!(deltas, ["正文", "<think>正文里的示例</think>"]);
+        assert_eq!(done.len(), 5);
+        assert_eq!(done[3]["phase"], "commentary");
+        assert_eq!(out.last().unwrap()["response"]["output"], json!(done));
+    }
+
+    #[test]
+    fn done_only_multiple_thinking_parts_match_the_final_response() {
+        let item = multipart_message();
+        let mut t = ResponsesSseTransformer::for_request(Some(&json!({"model":"deepseek"})));
+        let out = stream(&mut t, vec![
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"output":[item]}}),
+        ]);
+        let done: Vec<_> = out.iter().filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| &e["item"]).collect();
+        assert_eq!(done.len(), 4);
+        assert_eq!(out.last().unwrap()["response"]["output"], json!(done));
+    }
+
+    #[test]
+    fn refusal_after_pure_thinking_is_renumbered_and_visible() {
+        let mut frames = native_message(0, "msg_a", &[&think("思考")]);
+        let mut done = frames.pop().unwrap();
+        let refusal = json!({"type":"refusal","refusal":"拒答"});
+        done["item"]["content"].as_array_mut().unwrap().push(refusal.clone());
+        frames.extend([
+            json!({"type":"response.content_part.added","output_index":0,"item_id":"msg_a",
+                "content_index":1,"part":{"type":"refusal","refusal":""}}),
+            json!({"type":"response.refusal.delta","output_index":0,"item_id":"msg_a",
+                "content_index":1,"delta":"拒答"}),
+            json!({"type":"response.content_part.done","output_index":0,"item_id":"msg_a",
+                "content_index":1,"part":refusal}),
+            done,
+        ]);
+        let mut t = ResponsesSseTransformer::for_request(Some(&json!({"model":"deepseek"})));
+        let out = stream(&mut t, frames);
+        let parts: Vec<_> = out.iter().filter(|e| e.get("content_index").is_some()).collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|e| e["output_index"] == 1 && e["content_index"] == 0));
+        assert_eq!(out.last().unwrap()["item"]["content"], json!([refusal]));
     }
 
     #[test]
