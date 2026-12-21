@@ -720,7 +720,7 @@ it("only reveals floating-panel content after the shell has settled open", async
 function installRendererStyle(sidebarOptimization?: boolean) {
   const source = rendererSource("installStyle");
   const values = rendererSource("styleId", "codexDeleteStyleVersion",
-    ...Array.from(source.matchAll(/\$\{([A-Za-z_$][A-Za-z0-9_$]*)/g), ([, name]) => name).filter((name) => name !== "window"));
+    ...Array.from(source.matchAll(/\$\{([A-Za-z_$][A-Za-z0-9_$]*)/g), ([, name]) => name));
   const appended: Array<{ dataset: Record<string, string>; id?: string; textContent?: string }> = [];
   const document = {
     getElementById() {

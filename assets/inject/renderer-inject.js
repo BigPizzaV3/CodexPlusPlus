@@ -8143,6 +8143,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
    * 原生打开 0.3s、收起 0.2s，卡片淡入淡出，同时横移 1.5 个 --spacing。
    */
   const codexPlusSidebarPeekEase = "linear(0, 0.07, 0.218, 0.383, 0.537, 0.666, 0.768, 0.844, 0.899, 0.937, 0.962, 0.979, 0.989, 0.995, 0.999, 1 75%, 1)";
+  const codexPlusHideIdleSidebarIcons = typeof window === "undefined" || window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
 
   /**
    * 装上 / 换掉样式表。版本 = 手写版本号前缀 + 样式全文的哈希：改了任何 CSS，重新注入（不刷新页面）时
@@ -8309,13 +8310,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-token-bg-secondary, transparent);
         color: var(--color-token-text-primary, inherit);
       }
-      ${window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ === false ? "" : `
+      ${codexPlusHideIdleSidebarIcons ? `
       /* 不让整列透明按钮的 SVG 也参与图层合成（#3858）。保留按钮、可访问名称和占位，
          悬停、键盘焦点及打开菜单时沿用原生图标。 */
       [data-codex-delete-row="true"]:not(:hover):not(:focus-within):not(.codex-session-more-open) .${actionGroupClass} .codex-session-action-inner {
         visibility: hidden;
       }
-      `}
+      ` : ""}
       [data-codex-delete-row="true"] .${actionGroupClass}:focus-within,
       [data-codex-delete-row="true"]:hover .${actionGroupClass} {
         opacity: 1;
