@@ -16,6 +16,8 @@ static CACHE: LazyLock<Mutex<RolloutReadCache<CachedEvents, 64>>> = LazyLock::ne
 // #3362：20 个长会话的订阅首刷就可能留下数百 MiB。按解析后的事件估算缓存占用，
 // 图像等不会进入事件的内容不计。仅决定旧缓存何时释放，不截断行、不限制可读取的历史。
 const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
+// 订阅回补每页 32 条。即使游标已到末尾，仍可直接回看最近两页。
+const TAIL_PAGE: usize = 64;
 
 fn event_weight(events: &[Value]) -> u64 {
     // 估算两层 JSON 对象、键和固定字段。动态文本、工具输入输出等另计实际字节。
@@ -43,6 +45,9 @@ struct CachedEvents {
     changed: Option<i128>,
     anchors: u64,
     checkpoint: Checkpoint,
+    first_seq: usize,
+    // 全量查询建立的快照后续仍支持前翻；仅订阅尾部的窗口可随游标前移。
+    keep_full: bool,
     weight: u64,
     events: Arc<Vec<Value>>,
 }
@@ -75,14 +80,22 @@ fn read_delta(
     file: &mut File,
     len: u64,
     start: Checkpoint,
-) -> anyhow::Result<(Checkpoint, Vec<Value>)> {
+    required_from: usize,
+) -> anyhow::Result<(Checkpoint, usize, Vec<Value>)> {
     file.seek(SeekFrom::Start(start.offset))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(len - start.offset));
     let mut line = Vec::new();
     let mut position = start.offset;
     let mut turn = start.turn;
     let mut delta = Vec::new();
+    let mut first_seq = start.next_seq;
     while position < len {
+        // 首次只读尾部也要从头确定 turn 和绝对 seq。分批释放不在请求范围内的旧事件，
+        // 保留最近两页订阅回补数据，不能一次把整份会话驻留在内存里再截短。
+        if delta.len() >= 2 * TAIL_PAGE && required_from.saturating_sub(first_seq) >= TAIL_PAGE {
+            delta.drain(..TAIL_PAGE);
+            first_seq += TAIL_PAGE;
+        }
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
         ensure!(read > 0, "读取会话时文件已截短");
@@ -93,28 +106,41 @@ fn read_delta(
             // 接着写入时从行首重读，连同 turn 和 seq 一起回滚，避免重复和漏计。
             let checkpoint = Checkpoint {
                 offset: position,
-                next_seq: start.next_seq + delta.len(),
+                next_seq: first_seq + delta.len(),
                 turn: turn.clone(),
             };
             match std::str::from_utf8(&line) {
-                Ok(text) => parse_rollout_line(text, start.next_seq, &mut turn, &mut delta),
+                Ok(text) => parse_rollout_line(text, first_seq, &mut turn, &mut delta),
                 Err(error) if error.error_len().is_none() => {}
                 Err(error) => return Err(error.into()),
             }
-            return Ok((checkpoint, delta));
+            return Ok((checkpoint, first_seq, delta));
         }
-        parse_rollout_line(std::str::from_utf8(&line)?, start.next_seq, &mut turn, &mut delta);
+        parse_rollout_line(std::str::from_utf8(&line)?, first_seq, &mut turn, &mut delta);
         position += read as u64;
     }
     let checkpoint = Checkpoint {
         offset: position,
-        next_seq: start.next_seq + delta.len(),
+        next_seq: first_seq + delta.len(),
         turn,
     };
-    Ok((checkpoint, delta))
+    Ok((checkpoint, first_seq, delta))
 }
 
 pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
+    Ok(cached_rollout_window(path, 0)?.1)
+}
+
+/// 没有类型过滤的末条查询只需要尾部，完整快照仍然可直接复用。
+pub(super) fn cached_rollout_tail(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
+    Ok(cached_rollout_window(path, usize::MAX)?.1)
+}
+
+/// 返回缓存起始序号和事件。要求更早的序号时从原文重建，不能把缓存首项当成 seq 0。
+pub(super) fn cached_rollout_window(
+    path: &Path,
+    required_from: usize,
+) -> anyhow::Result<(usize, Arc<Vec<Value>>)> {
     let slot = CACHE.lock().unwrap_or_else(|err| err.into_inner()).slot(path);
     let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut file = File::open(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
@@ -126,25 +152,33 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
     ) else {
         // 文件系统无法提供可靠标识时也要能读，宁可不复用。
         *cached = None;
-        let (_, events) = read_delta(&mut file, len, Checkpoint::default())?;
-        return Ok(Arc::new(events));
+        let (_, first, events) = read_delta(&mut file, len, Checkpoint::default(), required_from)?;
+        return Ok((first, Arc::new(events)));
     };
     let changed = change_stamp(&file, &metadata);
     let mut append = None;
-    if let Some(old) = cached.as_ref().filter(|old| old.identity == identity) {
+    let mut keep_full = required_from == 0;
+    if let Some(old) = cached.as_mut().filter(|old| {
+        old.identity == identity && old.first_seq <= required_from
+    }) {
         if old.len == len
             && old.modified == modified
             && old.changed == changed
             && anchors(&mut file, len)? == old.anchors
         {
-            return Ok(Arc::clone(&old.events));
+            old.keep_full |= keep_full;
+            return Ok((old.first_seq, Arc::clone(&old.events)));
         }
         if old.len < len && old.modified <= modified && anchors(&mut file, old.len)? == old.anchors {
+            keep_full |= old.keep_full;
             append = Some(old.checkpoint.clone());
         }
     }
     let base = append.as_ref().map(|checkpoint| checkpoint.next_seq);
-    let (checkpoint, delta) = read_delta(&mut file, len, append.unwrap_or_default())?;
+    let trim_before = if keep_full { 0 } else { required_from };
+    let (checkpoint, mut first_seq, delta) = read_delta(
+        &mut file, len, append.unwrap_or_default(), trim_before,
+    )?;
     let signature = anchors(&mut file, len)?;
     let after = file.metadata()?;
     ensure!(
@@ -157,15 +191,29 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
     // 上述读取全部成功后才发布。并行查询仍持有旧快照时由 Arc 保留它的完整内容。
     // 追加只计算新事件和上次末尾的未提交行。每次重新统计整份历史会抵消增量读取。
     let mut weight = event_weight(&delta);
-    let events = if let Some(base) = base {
+    let events = if base == Some(first_seq) {
+        // 续读起点正好衔接上次已提交的位置。仅保留当前查询和后续回补需要的旧前缀。
         let old = cached.take().expect("追加已有快照");
-        weight += old.weight.saturating_sub(event_weight(&old.events[base..]));
+        let committed = first_seq - old.first_seq;
+        let removable = committed.saturating_sub(TAIL_PAGE).min(trim_before.saturating_sub(old.first_seq));
+        let drop_count = removable / TAIL_PAGE * TAIL_PAGE;
+        first_seq = old.first_seq + drop_count;
+        let removed = event_weight(&old.events[..drop_count]) + event_weight(&old.events[committed..]);
+        weight += old.weight.saturating_sub(removed);
         let mut events = old.events;
-        let data = Arc::make_mut(&mut events);
-        data.truncate(base);
-        data.extend(delta);
-        events
+        if let Some(data) = Arc::get_mut(&mut events) {
+            data.truncate(committed);
+            data.drain(..drop_count);
+            data.extend(delta);
+            events
+        } else {
+            // 仍有并行读者时只复制还需保留的区间，避开整份历史的临时副本。
+            let mut next = events[drop_count..committed].to_vec();
+            next.extend(delta);
+            Arc::new(next)
+        }
     } else {
+        // 整份重建，或一次追加已足够覆盖请求且流式读取已跳过更早的事件。
         Arc::new(delta)
     };
     *cached = Some(CachedEvents {
@@ -175,6 +223,8 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         changed,
         anchors: signature,
         checkpoint,
+        first_seq,
+        keep_full,
         weight,
         events: Arc::clone(&events),
     });
@@ -182,7 +232,7 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         .account(&slot, weight, CACHE_BUDGET);
     drop(cached);
     drop(retired);
-    Ok(events)
+    Ok((first_seq, events))
 }
 
 #[cfg(test)]
@@ -294,6 +344,77 @@ mod tests {
         assert_eq!(before[0]["data"]["text"], "old");
         assert_eq!(cached_rollout_events(&path)?[0]["data"]["text"], "new");
         Ok(())
+    }
+
+    #[test]
+    fn cold_tail_keeps_absolute_sequences_on_append_and_can_expand_to_an_older_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail.jsonl");
+        let content = format!("{}\n{}{}", turn("first"), format!("{}\n", message("old")).repeat(600), message("last"));
+        std::fs::write(&path, &content).unwrap();
+        let tail = cached_rollout_tail(&path).unwrap();
+        assert!(tail.len() <= 128);
+        assert_eq!(tail.last().unwrap()["seq"], 601);
+        let unfinished = message("last").len() as u64;
+        PARSED_BYTES.with(|bytes| bytes.set(0));
+        let (first, events) = cached_rollout_window(&path, 602).unwrap();
+        assert_eq!(first + events.len(), 602);
+        assert!(Arc::ptr_eq(&tail, &events));
+        assert_eq!(PARSED_BYTES.with(|bytes| bytes.get()), 0);
+        let extra = format!("\n{}\n{}\n{}\n", message("continued"), turn("second"), message("new"));
+        append(&path, extra.as_bytes());
+        let (start, more) = cached_rollout_window(&path, 602).unwrap();
+        assert_eq!(PARSED_BYTES.with(|bytes| bytes.get()), unfinished + extra.len() as u64);
+        assert_eq!(start, first);
+        assert_eq!(more[602 - start]["data"]["turn"], "first");
+        assert_eq!(more[604 - start]["data"]["turn"], "second");
+        let (early, older) = cached_rollout_window(&path, 130).unwrap();
+        assert!(early <= 130);
+        assert_eq!(older[130 - early]["seq"], 130);
+        let all = cached_rollout_events(&path).unwrap();
+        assert_eq!(all.len(), 605);
+        assert_eq!(all[0]["type"], "turn/start");
+        assert_eq!(all[start..], more[..]);
+        assert!(Arc::ptr_eq(&all, &cached_rollout_tail(&path).unwrap()));
+        assert_eq!(tail.last().unwrap()["seq"], 601);
+    }
+
+    #[test]
+    fn repeated_watch_and_large_bursts_can_reread_earlier_events_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growth.jsonl");
+        std::fs::write(&path, format!("{}\n", turn("t"))).unwrap();
+        assert_eq!(cached_rollout_tail(&path).unwrap().len(), 1);
+        let mut next = 1;
+        for count in [64, 80, 16, 700, 1, 7] {
+            let extra: String = (next..next + count).map(|n| format!("{}\n", message(&n.to_string()))).collect();
+            append(&path, extra.as_bytes());
+            let (first, fresh) = cached_rollout_window(&path, next).unwrap();
+            assert_eq!(fresh[next - first..].len(), count);
+            for (index, row) in fresh[next - first..].iter().enumerate() {
+                assert_eq!(row["seq"], next + index);
+                assert_eq!(row["data"]["text"], (next + index).to_string());
+                assert_eq!(row["data"]["turn"], "t");
+            }
+            next += count;
+        }
+        PARSED_BYTES.with(|bytes| bytes.set(0));
+        let tail = cached_rollout_tail(&path).unwrap();
+        assert!(tail.len() <= 2 * TAIL_PAGE);
+        assert_eq!(tail.last().unwrap()["seq"], next - 1);
+        assert_eq!(PARSED_BYTES.with(|bytes| bytes.get()), 0);
+        append(&path, format!("{}\n", message("bulk")).repeat(500).as_bytes());
+        let final_tail = cached_rollout_tail(&path).unwrap();
+        assert!(final_tail.len() <= 2 * TAIL_PAGE);
+        assert_eq!(final_tail.last().unwrap()["seq"], next + 499);
+        assert_eq!(cached_rollout_events(&path).unwrap().len(), next + 500);
+        // 全量读取后，订阅追加不再挤掉仍可回看的历史。
+        let one = format!("{}\n", message("final"));
+        append(&path, one.as_bytes());
+        PARSED_BYTES.with(|bytes| bytes.set(0));
+        assert_eq!(cached_rollout_tail(&path).unwrap().last().unwrap()["seq"], next + 500);
+        assert_eq!(cached_rollout_events(&path).unwrap().len(), next + 501);
+        assert_eq!(PARSED_BYTES.with(|bytes| bytes.get()), one.len() as u64);
     }
 
     #[test]

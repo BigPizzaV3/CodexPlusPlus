@@ -508,18 +508,27 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             title
         }
         "listEvents" => {
-            let events = session_events_only(home, &id_param()?)?;
             let types = type_filter(&options);
-            let matched = events.iter().filter(|event| matches_types(event, &types));
             let (offset, limit) = page(&options, 100);
+            let from_end = options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false);
+            let path = rollout_path_for_thread(home, &id_param()?)?;
+            let (first, events) = if from_end && types.is_none() && offset == 0 && limit == 1 {
+                (0, rollout_cache::cached_rollout_tail(&path)?)
+            } else if !from_end && types.is_none() {
+                // 预热发现新事件时会按绝对偏移往前回补。按类型筛选后的偏移不再等于 seq。
+                rollout_cache::cached_rollout_window(&path, offset)?
+            } else {
+                (0, cached_rollout_events(&path)?)
+            };
+            let matched = events.iter().filter(|event| matches_types(event, &types));
             let light = |event: &Value| lightweight(clone_event(event));
-            if options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false) {
+            if from_end {
                 // watcher 只要末尾一条，不用在每次注入时收集整份会话的事件引用。
                 let mut page: Vec<_> = matched.rev().skip(offset).take(limit).map(light).collect();
                 page.reverse();
                 Value::Array(page)
             } else {
-                Value::Array(matched.skip(offset).take(limit).map(light).collect())
+                Value::Array(matched.skip(offset - first).take(limit).map(light).collect())
             }
         }
         "filterEvents" => {
@@ -538,10 +547,11 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             )
         }
         "readEventsSince" => {
-            let events = session_events_only(home, &id_param()?)?;
             let seq = options.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let path = rollout_path_for_thread(home, &id_param()?)?;
+            let (first, events) = rollout_cache::cached_rollout_window(&path, seq)?;
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).min(MAX_PAGE as u64) as usize;
-            let slice = events.get(seq..).unwrap_or(&[]);
+            let slice = events.get(seq - first..).unwrap_or(&[]);
             Value::Array(slice.iter().take(limit).map(clone_event).collect())
         }
         "readEvent" => {
@@ -671,7 +681,7 @@ mod performance_tests {
         let home = dir.path();
         let rollout = home.join("rollout-long.jsonl");
         let mut lines = Vec::new();
-        for index in 0..100 {
+        for index in 0..500 {
             lines.push(
                 json!({
                     "type": "response_item",
@@ -701,6 +711,7 @@ mod performance_tests {
         let tail = call(home, "listEvents", &json!({"id": "t-long", "options": {"fromEnd": true, "limit": 1}})).unwrap();
         assert_eq!(tail.as_array().unwrap().len(), 1);
         let next_seq = tail[0]["seq"].as_u64().unwrap() + 1;
+        assert_eq!(next_seq, 500);
 
         TEST_THREAD_DB_OPENS.with(|c| c.set(0));
         TEST_EVENT_CLONES.with(|c| c.set(0));
@@ -747,5 +758,18 @@ mod performance_tests {
             1,
             "仅应克隆返回给调用方的新增 1 条事件"
         );
+        let page = call(home, "listEvents", &json!({"id":"t-long","options":{"offset":468,"limit":32}})).unwrap();
+        assert_eq!(page[0]["seq"], 468);
+        assert_eq!(page[31]["seq"], 499);
+        // 早于已缓存尾部的请求不得丢失历史，类型过滤发生在分页之前。
+        let filtered = call(home, "listEvents", &json!({
+            "id":"t-long","options":{"types":["user/message"],"fromEnd":true,"offset":499,"limit":1}
+        })).unwrap();
+        assert_eq!(filtered[0]["seq"], 0);
+        let earlier = call(home, "readEventsSince", &json!({"sessionId": "t-long", "seq": 1, "limit": 3})).unwrap();
+        assert_eq!(earlier[0]["data"]["text"], "msg-1");
+        assert_eq!(earlier[2]["seq"], 3);
+        let first = call(home, "listEvents", &json!({"id": "t-long", "options": {"limit": 1}})).unwrap();
+        assert_eq!(first[0]["seq"], 0);
     }
 }
