@@ -1885,5 +1885,624 @@ fn upstream_send_stall_timeout_env_override_parses_and_clamps() {
     );
 }
 
+#[test]
+fn websocket_usage_limit_errors_map_to_429_quota_exhausted_without_misclassifying_502() {
+    use crate::gateway::key_pool::{FailureClass, classify_failure};
+
+    let quota_cases = [
+        (
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "resets_in_seconds": 3600
+                    }
+                }
+            }),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(3600)),
+            },
+        ),
+        (
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "The usage limit has been reached"
+                    }
+                }
+            }),
+            FailureClass::QuotaExhausted { reset_after: None },
+        ),
+        (
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "type": "usage_limit_exceeded"
+                    }
+                }
+            }),
+            FailureClass::QuotaExhausted { reset_after: None },
+        ),
+        (
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "subscription_sharing_usage_limit_exceeded"
+                }
+            }),
+            FailureClass::QuotaExhausted { reset_after: None },
+        ),
+        (
+            json!({
+                "type": "error",
+                "status": 429,
+                "error": {
+                    "type": "usage_limit_reached",
+                    "resets_in_seconds": 1800
+                }
+            }),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(1800)),
+            },
+        ),
+    ];
+
+    for (event, expected) in quota_cases {
+        let status = error_status(&event);
+        assert_eq!(status, 429, "expected 429 for {event}");
+        let error = event.pointer("/response/error").unwrap_or(&event["error"]);
+        let class = classify_failure(
+            status,
+            &reqwest::header::HeaderMap::new(),
+            json!({"error": error}).to_string().as_bytes(),
+        );
+        assert_eq!(class, expected, "unexpected classification for {event}");
+    }
+
+    // 普通上游 502 / server_error 不得误判为 429 或长时间额度冷却。
+    let server_err = json!({
+        "type": "response.failed",
+        "response": {
+            "status": "failed",
+            "error": {
+                "type": "server_error",
+                "code": "server_error",
+                "message": "Bad gateway"
+            }
+        }
+    });
+    assert_eq!(error_status(&server_err), 502);
+    assert_eq!(
+        classify_failure(
+            error_status(&server_err),
+            &reqwest::header::HeaderMap::new(),
+            json!({"error": server_err.pointer("/response/error").unwrap()})
+                .to_string()
+                .as_bytes(),
+        ),
+        FailureClass::ServerError
+    );
+}
+
+#[tokio::test]
+async fn gateway_ws_usage_limit_exhausted_fails_over_and_avoids_account_across_sessions() {
+    if isolated("gateway_ws_usage_limit_exhausted_fails_over_and_avoids_account_across_sessions")
+        .await
+    {
+        return;
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_c = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut relay_a = profile(listener_a.local_addr().unwrap());
+    relay_a["id"] = json!("ws-sub-a");
+    relay_a["name"] = json!("Sub A");
+    let mut relay_b = profile(listener_b.local_addr().unwrap());
+    relay_b["id"] = json!("ws-sub-b");
+    relay_b["name"] = json!("Sub B");
+    let mut relay_c = profile(listener_c.local_addr().unwrap());
+    relay_c["id"] = json!("ws-sub-c");
+    relay_c["name"] = json!("Sub C");
+
+    let fixture = Fixture::with_profiles(vec![relay_a.clone(), relay_b.clone(), relay_c.clone()]);
+    let log_path = fixture.temp.path().join("diag-ws-quota.log");
+    crate::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
+
+    let settings: GatewaySettings = serde_json::from_value(json!({
+        "version": 3,
+        "responsesWebsocket": true,
+        "autoModels": true,
+        "autoGroups": {
+            "ws-model": {
+                "mode": "weighted",
+                "sticky": "cache",
+                "memberOrder": ["ws-sub-a", "ws-sub-b", "ws-sub-c"],
+                "memberWeights": { "ws-sub-a": 100, "ws-sub-b": 1, "ws-sub-c": 1 }
+            }
+        },
+        "bindings": {
+            "codex": {
+                "enabled": true,
+                "model": "ws-model",
+                "token": "local-test"
+            }
+        },
+        "providers": [
+            { "relay": relay_a, "enabled": true, "keyConcurrency": 2 },
+            { "relay": relay_b, "enabled": true, "keyConcurrency": 2 },
+            { "relay": relay_c, "enabled": true, "keyConcurrency": 2 }
+        ]
+    }))
+    .unwrap();
+    GatewayStore::default().save(&settings).unwrap();
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_bc = Arc::new(AtomicUsize::new(0));
+
+    let hits_a_srv = hits_a.clone();
+    let upstream_a = tokio::spawn(async move {
+        let (socket, _) = listener_a.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        // 首次成功，建立正常基线。
+        let _ = next(&mut ws).await;
+        hits_a_srv.fetch_add(1, Ordering::SeqCst);
+        send(&mut ws, completed("resp-a-ok", "")).await;
+
+        // 第二次立即返回不带顶层 status 的 usage_limit_reached。
+        let _ = next(&mut ws).await;
+        hits_a_srv.fetch_add(1, Ordering::SeqCst);
+        send(
+            &mut ws,
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "resets_in_seconds": 3600
+                    }
+                }
+            }),
+        )
+        .await;
+
+        // 若有错误重试再次命中 A，继续计次并返回失败，供测试断言暴露。
+        while let Ok(Some(Ok(Message::Text(_)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        {
+            hits_a_srv.fetch_add(1, Ordering::SeqCst);
+            send(
+                &mut ws,
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {
+                            "type": "usage_limit_reached",
+                            "resets_in_seconds": 3600
+                        }
+                    }
+                }),
+            )
+            .await;
+        }
+    });
+
+    let spawn_healthy = |listener: tokio::net::TcpListener, tag: &'static str, counter: Arc<AtomicUsize>| {
+        tokio::spawn(async move {
+            loop {
+                let Ok(Ok((socket, _))) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(Message::Text(_))) = ws.next().await {
+                        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        send(&mut ws, completed(&format!("resp-{tag}-{n}"), "")).await;
+                    }
+                });
+            }
+        })
+    };
+    let upstream_b = spawn_healthy(listener_b, "b", hits_bc.clone());
+    let upstream_c = spawn_healthy(listener_c, "c", hits_bc.clone());
+
+    let (url, task) = helper(3).await;
+    let auth = [("authorization", "Bearer local-test".into())];
+
+    // 会话 1：先在 A 成功，再发独立请求触发 A 额度耗尽并在本轮安全切到 B/C。
+    let mut ws1 = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+    let mut req1 = create("");
+    req1["prompt_cache_key"] = json!("session-1");
+    send(&mut ws1, req1.clone()).await;
+    assert_eq!(next(&mut ws1).await["response"]["id"], "resp-a-ok");
+
+    send(&mut ws1, req1).await;
+    let failover_reply = next(&mut ws1).await;
+    assert_eq!(
+        failover_reply["type"], "response.completed",
+        "当前独立请求遇到未输出前的 usage_limit_reached 应安全切到下一候选，实际收到: {failover_reply}"
+    );
+    ws1.close(None).await.unwrap();
+    drop(ws1);
+
+    // 会话 2 和会话 3：独立请求，均不得再命中 A。
+    for session in ["session-2", "session-3"] {
+        let mut ws = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+        let mut req = create("");
+        req["prompt_cache_key"] = json!(session);
+        send(&mut ws, req).await;
+        let reply = next(&mut ws).await;
+        assert_eq!(
+            reply["type"], "response.completed",
+            "{session} 应直接避开已耗尽的 A 并成功，实际收到: {reply}"
+        );
+        ws.close(None).await.unwrap();
+        drop(ws);
+    }
+
+    finish(task).await;
+    upstream_a.abort();
+    upstream_b.abort();
+    upstream_c.abort();
+
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst),
+        2,
+        "A 只应被命中 1 次成功 + 1 次额度耗尽，后续会话不应再命中 A"
+    );
+    assert_eq!(
+        hits_bc.load(Ordering::SeqCst),
+        3,
+        "故障转移 + 2 个后续独立会话共 3 次请求应由 B/C 完成"
+    );
+
+    let key_a = crate::gateway::key_pool::expand_keys(
+        &GatewayStore::default().load().unwrap().providers[0].relay,
+    )[0]
+    .key
+    .clone();
+    let remaining =
+        crate::gateway::key_pool::cooling_remaining(&key_a, "ws-model", Instant::now());
+    assert!(
+        remaining.is_some_and(|dur| dur > Duration::from_secs(3500)),
+        "A 应按 resets_in_seconds=3600 进入额度冷却，实际: {remaining:?}"
+    );
+
+    let _ = crate::diagnostic_log::flush_diagnostic_log();
+    crate::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+    let logs = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        logs.contains("gateway.ws_upstream_failed")
+            && logs.contains("\"failureClass\":\"quota_exhausted\"")
+            && logs.contains("\"errorType\":\"usage_limit_reached\""),
+        "诊断日志应记录脱敏后的错误类型、失败分类与冷却信息，实际: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_ws_usage_limit_after_partial_output_does_not_duplicate_and_cools_down_next_session() {
+    if isolated(
+        "gateway_ws_usage_limit_after_partial_output_does_not_duplicate_and_cools_down_next_session",
+    )
+    .await
+    {
+        return;
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut relay_a = profile(listener_a.local_addr().unwrap());
+    relay_a["id"] = json!("ws-partial-a");
+    relay_a["name"] = json!("Partial A");
+    let mut relay_b = profile(listener_b.local_addr().unwrap());
+    relay_b["id"] = json!("ws-partial-b");
+    relay_b["name"] = json!("Partial B");
+
+    let fixture = Fixture::with_profiles(vec![relay_a.clone(), relay_b.clone()]);
+    fixture.gateway_profiles(vec![relay_a, relay_b]);
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+
+    let hits_a_srv = hits_a.clone();
+    let upstream_a = tokio::spawn(async move {
+        let (socket, _) = listener_a.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let _ = next(&mut ws).await;
+        hits_a_srv.fetch_add(1, Ordering::SeqCst);
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":"resp-partial-1","status":"in_progress"}}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"response.output_text.delta","delta":"partial output"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp-partial-1",
+                    "status": "failed",
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "The usage limit has been reached"
+                    }
+                }
+            }),
+        )
+        .await;
+        // 保持监听存活：若后续会话仍误命中 A，则会收到第二次 usage_limit_reached 并暴露问题。
+        while let Ok(Ok((socket, _))) =
+            tokio::time::timeout(Duration::from_secs(3), listener_a.accept()).await
+        {
+            let hits_a_conn = hits_a_srv.clone();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(_))) = ws.next().await {
+                    hits_a_conn.fetch_add(1, Ordering::SeqCst);
+                    send(
+                        &mut ws,
+                        json!({
+                            "type": "response.failed",
+                            "response": {
+                                "status": "failed",
+                                "error": {
+                                    "code": "usage_limit_reached",
+                                    "message": "The usage limit has been reached"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let hits_b_srv = hits_b.clone();
+    let upstream_b = tokio::spawn(async move {
+        let (socket, _) = listener_b.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let _ = next(&mut ws).await;
+        hits_b_srv.fetch_add(1, Ordering::SeqCst);
+        send(&mut ws, completed("resp-b-next", "")).await;
+        let _ = ws.next().await;
+    });
+
+    let (url, task) = helper(2).await;
+    let auth = [("authorization", "Bearer local-test".into())];
+
+    // 会话 1 已转发部分输出后收到 usage_limit_reached：必须原样透传失败，绝不重复切到 B 执行。
+    let mut ws1 = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+    send(&mut ws1, create("")).await;
+    assert_eq!(next(&mut ws1).await["type"], "response.created");
+    assert_eq!(next(&mut ws1).await["type"], "response.output_text.delta");
+    let failed = next(&mut ws1).await;
+    assert_eq!(failed["type"], "response.failed");
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        0,
+        "已有输出后不得重复在 B 执行本次请求"
+    );
+    ws1.close(None).await.unwrap();
+    drop(ws1);
+
+    // 会话 2 独立请求：必须避开已耗尽的 A，直接命中 B。
+    let mut ws2 = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+    send(&mut ws2, create("")).await;
+    let reply = next(&mut ws2).await;
+    assert_eq!(reply["response"]["id"], "resp-b-next");
+    ws2.close(None).await.unwrap();
+    drop(ws2);
+
+    finish(task).await;
+    upstream_a.abort();
+    finish(upstream_b).await;
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn gateway_ws_continuation_on_exhausted_account_returns_previous_response_not_found_and_recovers() {
+    if isolated(
+        "gateway_ws_continuation_on_exhausted_account_returns_previous_response_not_found_and_recovers",
+    )
+    .await
+    {
+        return;
+    }
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut relay_a = profile(listener_a.local_addr().unwrap());
+    relay_a["id"] = json!("ws-cont-a");
+    relay_a["name"] = json!("Cont A");
+    let mut relay_b = profile(listener_b.local_addr().unwrap());
+    relay_b["id"] = json!("ws-cont-b");
+    relay_b["name"] = json!("Cont B");
+
+    let fixture = Fixture::with_profiles(vec![relay_a.clone(), relay_b.clone()]);
+    fixture.gateway_profiles(vec![relay_a, relay_b]);
+
+    let upstream_a = tokio::spawn(async move {
+        let (socket, _) = listener_a.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let first = next(&mut ws).await;
+        assert!(first.get("previous_response_id").is_none());
+        send(&mut ws, completed("resp-a-base", "")).await;
+
+        let second = next(&mut ws).await;
+        assert_eq!(second["previous_response_id"], "resp-a-base");
+        send(
+            &mut ws,
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "resets_in_seconds": 3600
+                    }
+                }
+            }),
+        )
+        .await;
+        // 保持与 A 的 WS 连接存活：验证即使底层连接未断，续接已耗尽账号仍返回 previous_response_not_found。
+        while let Ok(Some(Ok(Message::Text(_)))) =
+            tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+        {
+            send(
+                &mut ws,
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {
+                            "type": "usage_limit_reached",
+                            "resets_in_seconds": 3600
+                        }
+                    }
+                }),
+            )
+            .await;
+        }
+    });
+
+    let upstream_b = tokio::spawn(async move {
+        let (socket, _) = listener_b.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let req = next(&mut ws).await;
+        assert!(
+            req.get("previous_response_id").is_none(),
+            "B 绝不能收到属于 A 的 previous_response_id: {req}"
+        );
+        send(&mut ws, completed("resp-b-recovered", "")).await;
+        let _ = ws.next().await;
+    });
+
+    let (url, task) = helper(1).await;
+    let auth = [("authorization", "Bearer local-test".into())];
+    let mut ws = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+
+    // 第 1 轮在 A 成功。
+    send(&mut ws, create("")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "resp-a-base");
+
+    // 第 2 轮带 previous_response_id 在 A 触发额度耗尽：不得跨账号直接复用旧响应 ID。
+    let mut cont = create("");
+    cont["previous_response_id"] = json!("resp-a-base");
+    send(&mut ws, cont.clone()).await;
+    let fail = next(&mut ws).await;
+    assert_eq!(fail["type"], "response.failed");
+
+    // 第 3 轮再次携带 A 的 previous_response_id：应返回 previous_response_not_found 引导客户端重发完整上下文，且不触发 HTTP 回退。
+    send(&mut ws, cont).await;
+    let lost = next(&mut ws).await;
+    assert_eq!(lost["status"], 400, "{lost}");
+    assert_eq!(lost["error"]["code"], "previous_response_not_found", "{lost}");
+    assert!(!http_fallback_active(), "额度冷却不得误触发全局 WS HTTP 回退");
+
+    // 第 4 轮客户端按约定重发完整上下文（不带 previous_response_id）：自动切到 B 成功。
+    send(&mut ws, create("")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "resp-b-recovered");
+
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    upstream_a.abort();
+    finish(upstream_b).await;
+}
+
+#[tokio::test]
+async fn gateway_ws_all_candidates_exhausted_returns_429_without_http_fallback() {
+    if isolated("gateway_ws_all_candidates_exhausted_returns_429_without_http_fallback").await {
+        return;
+    }
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut relay_a = profile(listener_a.local_addr().unwrap());
+    relay_a["id"] = json!("ws-all-a");
+    relay_a["name"] = json!("All A");
+    let mut relay_b = profile(listener_b.local_addr().unwrap());
+    relay_b["id"] = json!("ws-all-b");
+    relay_b["name"] = json!("All B");
+
+    // 仅将两个供应商注册到网关，避免 settings.json 中的直连配置同步出额外重复副本。
+    let fixture = Fixture::with_profiles(vec![]);
+    fixture.gateway_profiles(vec![relay_a, relay_b]);
+
+    let spawn_exhausted = |listener: tokio::net::TcpListener| {
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _ = next(&mut ws).await;
+            send(
+                &mut ws,
+                json!({
+                    "type": "response.failed",
+                    "response": {
+                        "status": "failed",
+                        "error": {
+                            "type": "usage_limit_reached",
+                            "resets_in_seconds": 3600
+                        }
+                    }
+                }),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+        })
+    };
+    let upstream_a = spawn_exhausted(listener_a);
+    let upstream_b = spawn_exhausted(listener_b);
+
+    let (url, task) = helper(2).await;
+    let auth = [("authorization", "Bearer local-test".into())];
+
+    // 会话 1：A 耗尽 → 切到 B 也耗尽 → 客户端拿到最终的 response.failed。
+    let mut ws1 = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+    send(&mut ws1, create("")).await;
+    let fail = next(&mut ws1).await;
+    assert_eq!(fail["type"], "response.failed", "{fail}");
+    ws1.close(None).await.unwrap();
+    drop(ws1);
+
+    // 会话 2：全部候选都在长冷却，必须返回明确 429 gateway_keys_cooling，绝不误触发全局 HTTP 回退。
+    let mut ws2 = client(&format!("{url}/gw/codex/v1/responses"), &auth).await;
+    send(&mut ws2, create("")).await;
+    let cooling = next(&mut ws2).await;
+    assert_eq!(cooling["type"], "error", "{cooling}");
+    assert_eq!(cooling["status"], 429, "{cooling}");
+    assert_eq!(cooling["error"]["code"], "gateway_keys_cooling", "{cooling}");
+    assert!(!http_fallback_active(), "全部冷却不得误触发全局 HTTP 回退");
+    ws2.close(None).await.unwrap();
+    drop(ws2);
+
+    finish(task).await;
+    upstream_a.abort();
+    upstream_b.abort();
+}
+
 mod lifecycle;
 mod origin;

@@ -50,6 +50,10 @@ pub struct ProviderQuota {
     pub windows_complete: bool,
     pub official_allowed: Option<bool>,
     pub official_limit_reached: Option<bool>,
+    /// 上游运行时明确返回额度耗尽后推导的本地受限截止时间（毫秒时间戳）；
+    /// 后续更晚的完整 `wham/usage` 查询会自动覆盖并清空此标记。
+    #[serde(skip)]
+    pub official_limit_resets_at_ms: Option<u64>,
     /// 积分独立于订阅窗口，不授予额外积分消费权限。
     pub credits_available: Option<bool>,
 }
@@ -104,7 +108,9 @@ fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota)
         window.observed_at_ms.get_or_insert(quota.updated_at_ms);
     }
     if let Some(old) = cache.readings.get(&key) {
-        if old.windows_complete && old.updated_at_ms > quota.updated_at_ms {
+        let old_has_limit = old.official_allowed == Some(false)
+            || old.official_limit_reached == Some(true);
+        if (old.windows_complete || old_has_limit) && old.updated_at_ms > quota.updated_at_ms {
             return;
         }
         if quota.windows_complete {
@@ -158,6 +164,38 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     cache.accounts.insert(credential.clone(), key.clone());
     cache.readings.remove(&credential);
     insert_reading(&mut cache, key, quota);
+}
+
+/// 上游在真实请求（HTTP 或 WS）中明确返回官方订阅额度耗尽时，立即更新该官方账号的额度受限状态，
+/// 让 `DispatchGate`、同账号别名及加权/轮换槽位无需等待周期性 `wham/usage` 轮询即可立即避开该账号。
+/// `windows_complete` 置为 `false`，确保下一次周期/手动刷新不会因缓存新鲜而跳过权威查询。
+pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: Option<Duration>) {
+    if !crate::official_login::member_uses_official_login_transport(relay) {
+        return;
+    }
+    let Some(scope) = crate::native_auth::account_scope(&relay.auth_contents) else {
+        return;
+    };
+    let now = now_ms();
+    let cooldown = reset_after.unwrap_or(crate::gateway::key_pool::QUOTA_DEFAULT_COOLDOWN);
+    let cooldown_ms = cooldown.as_millis().min(u64::MAX as u128) as u64;
+    let resets_at_ms = now.saturating_add(cooldown_ms);
+    let credential = relay.credential_ref();
+    let key = format!("chatgpt:{scope}");
+    let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.accounts.insert(credential.clone(), key.clone());
+    cache.readings.remove(&credential);
+    let mut entry = cache.readings.get(&key).cloned().unwrap_or_default();
+    entry.updated_at_ms = entry.updated_at_ms.max(now);
+    entry.windows_complete = false;
+    entry.official_allowed = Some(false);
+    entry.official_limit_reached = Some(true);
+    entry.official_limit_resets_at_ms = Some(
+        entry
+            .official_limit_resets_at_ms
+            .map_or(resets_at_ms, |prev| prev.max(resets_at_ms)),
+    );
+    cache.readings.insert(key, entry);
 }
 
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
@@ -220,7 +258,15 @@ fn reset_priority_rank(
     };
     let max_age = policy.map_or(600, |policy| policy.max_age_seconds);
     let fresh = |at| at <= now && now - at <= max_age.saturating_mul(1000);
-    if fresh(quota.updated_at_ms)
+    let official_limit_expired = quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset <= now);
+    let official_limit_active = !official_limit_expired
+        && (fresh(quota.updated_at_ms)
+            || quota
+                .official_limit_resets_at_ms
+                .is_some_and(|reset| reset > now));
+    if official_limit_active
         && (quota.official_allowed == Some(false)
             || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true)))
     {
@@ -433,7 +479,15 @@ fn dispatch_decision_at(
     };
     let fresh = |at: u64| at <= now && now - at <= policy.max_age_seconds.saturating_mul(1000);
     let inventory_fresh = fresh(quota.updated_at_ms);
-    if inventory_fresh && (quota.official_allowed == Some(false)
+    let official_limit_expired = quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset <= now);
+    let official_limit_active = !official_limit_expired
+        && (inventory_fresh
+            || quota
+                .official_limit_resets_at_ms
+                .is_some_and(|reset| reset > now));
+    if official_limit_active && (quota.official_allowed == Some(false)
         || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true)))
     {
         return Err(denied(policy.on_limit.clone(), 429, "官方订阅额度受限，请等待重置或刷新额度"));
@@ -571,6 +625,7 @@ pub fn parse_chatgpt_usage(value: &Value, now_ms: u64) -> Option<ProviderQuota> 
             .map(str::trim).filter(|plan| !plan.is_empty()).map(str::to_owned),
         official_allowed: allowed,
         official_limit_reached: reached,
+        official_limit_resets_at_ms: None,
         credits_available: value.get("credits").and_then(|credits| {
             let unlimited = credits.get("unlimited").and_then(Value::as_bool);
             let has = credits.get("has_credits").and_then(Value::as_bool);
@@ -1656,5 +1711,72 @@ mod tests {
         let unlimited =
             json!({ "quota_snapshots": { "premium_interactions": { "unlimited": true } } });
         assert!(parse_copilot_user(&unlimited, 0).is_none());
+    }
+
+    #[test]
+    fn runtime_official_limit_reached_blocks_immediately_honors_policy_aliases_and_recovers_on_refresh() {
+        let a = subscription_relay("quota-rt-a", "quota-rt-scope-a");
+        let a_alias = subscription_relay("quota-rt-a-alias", "quota-rt-scope-a");
+        let b = subscription_relay("quota-rt-b", "quota-rt-scope-b");
+        let api = RelayProfile {
+            id: "quota-rt-api".into(),
+            name: "API Fallback".into(),
+            ..RelayProfile::default()
+        };
+
+        let mut gateway = GatewaySettings::default();
+        let next_policy = SubscriptionPolicy {
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            unknown_usage: SubscriptionUnknownUsage::Allow,
+            max_age_seconds: 300,
+            ..SubscriptionPolicy::default()
+        };
+        add_subscription(&mut gateway, &a, Some(next_policy.clone()));
+        add_subscription(&mut gateway, &a_alias, Some(next_policy.clone()));
+        add_subscription(&mut gateway, &b, Some(next_policy));
+        add_subscription(&mut gateway, &api, None);
+
+        // 模拟 A 缓存里仍是健康可用的读数。
+        let before_ms = now_ms();
+        record_for_relay(&a, weekly_usage("plus", before_ms));
+        assert!(dispatch_decision(&gateway, &a).is_ok());
+
+        // 运行时上游返回 usage_limit_reached（3600 秒重置）：应立即阻断 A 及其同账号别名。
+        record_official_limit_reached(&a, Some(Duration::from_secs(3600)));
+        let err_a = dispatch_decision(&gateway, &a).unwrap_err();
+        assert_eq!(err_a.status, 429);
+        assert_eq!(err_a.action, SubscriptionLimitAction::NextPermitted);
+        assert_eq!(dispatch_decision(&gateway, &a_alias).unwrap_err().status, 429);
+
+        // NextPermitted 边界：跳过 A 后允许订阅 B，但禁止回退到 API 供应商。
+        let mut gate = DispatchGate::default();
+        assert!(gate.check(&gateway, &a).is_err());
+        assert!(gate.check(&gateway, &b).is_ok());
+        assert_eq!(gate.check(&gateway, &api).unwrap_err().status, 403);
+
+        // windows_complete=false 确保后台刷新不会因缓存新鲜而跳过权威 wham/usage 查询。
+        let marked = quota_for_relay(&a).unwrap();
+        assert!(!marked.windows_complete);
+        assert!(!reading_fresh(&marked, marked.updated_at_ms, 300_000, true));
+
+        // 较早启动的在途 wham/usage 不能覆盖更新的运行时受限记录。
+        record_for_relay(&a, weekly_usage("plus", marked.updated_at_ms.saturating_sub(1)));
+        assert_eq!(dispatch_decision(&gateway, &a).unwrap_err().status, 429);
+
+        // 达到重置时间后运行时受限标记自动失效（回落未知策略）。
+        let after_reset = marked.official_limit_resets_at_ms.unwrap() + 1;
+        assert!(dispatch_decision_at(&gateway, &a, after_reset).is_ok());
+
+        // 更晚的完整 wham/usage 刷新返回可用后立即解除受限。
+        let fresh_ms = marked.updated_at_ms.saturating_add(10);
+        let mut recovered = weekly_usage("plus", fresh_ms);
+        recovered.windows[0].resets_at_ms = Some(fresh_ms + 3_600_000);
+        record_for_relay(&a, recovered);
+        assert!(dispatch_decision_at(&gateway, &a, fresh_ms).is_ok());
+        assert!(quota_for_relay(&a).unwrap().official_limit_resets_at_ms.is_none());
+
+        forget(&a.id);
+        forget(&a_alias.id);
+        forget(&b.id);
     }
 }

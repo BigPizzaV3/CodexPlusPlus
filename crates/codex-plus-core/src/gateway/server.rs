@@ -777,7 +777,17 @@ pub(crate) async fn open_responses_for_agent(
             response.request_trace = Some(merged);
             Ok((response, slot))
         }
-        GatewayUpstream::Cooling(wait) => Ok((cooling_response(wait, trace), None)),
+        GatewayUpstream::Cooling(wait) => {
+            if crate::responses_websocket::active()
+                && crate::responses_websocket::pinned_key().is_some()
+            {
+                return Err(crate::responses_websocket::ContinuationLost(
+                    "WS 续接的原供应商或 Key 正在冷却（额度耗尽或限流）；请使用完整上下文开始新响应",
+                )
+                .into());
+            }
+            Ok((cooling_response(wait, trace), None))
+        }
         GatewayUpstream::Native(_) => anyhow::bail!("Responses 客户端不会走 Anthropic 原样转发"),
     }
 }

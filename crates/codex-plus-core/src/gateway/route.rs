@@ -2950,6 +2950,7 @@ fn resolve_plan_with(
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
     let mut blocked = None;
+    let mut skipped_log: Vec<serde_json::Value> = Vec::new();
     for (relay, model) in relays {
         // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
         let mut verdict = Ok(());
@@ -2962,6 +2963,24 @@ fn resolve_plan_with(
         match verdict {
             Ok(()) => permitted.push((relay, model)),
             Err(error) => {
+                if advance && skipped_log.len() < 16 {
+                    let retry_after_secs = crate::gateway::quota::quota_for_relay(&relay)
+                        .and_then(|q| q.official_limit_resets_at_ms)
+                        .and_then(|reset_at| {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            reset_at.checked_sub(now_ms).map(|ms| (ms / 1000).max(1))
+                        });
+                    skipped_log.push(serde_json::json!({
+                        "relayId": relay.id,
+                        "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                        "reason": "subscription_quota_blocked",
+                        "status": error.status,
+                        "retryAfterSecs": retry_after_secs,
+                    }));
+                }
                 let stop = matches!(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
@@ -3078,9 +3097,32 @@ fn resolve_plan_with(
             if bypass {
                 candidates.push(candidate(key.candidate));
             } else {
+                if advance && skipped_log.len() < 16 {
+                    let reason = match key.reason {
+                        key_pool::WaitReason::Cooling => "key_cooling",
+                        key_pool::WaitReason::Breaker => "provider_breaker",
+                    };
+                    skipped_log.push(serde_json::json!({
+                        "relayId": key.candidate.relay.id,
+                        "relayName": crate::gateway::accounts::mask_account_name(&key.candidate.relay.name),
+                        "reason": reason,
+                        "retryAfterSecs": key.remaining.as_secs().max(1),
+                    }));
+                }
                 waiting.push((candidate(key.candidate), key.remaining, key.reason));
             }
         }
+    }
+    if advance && !skipped_log.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "gateway.route_skipped_candidates",
+            serde_json::json!({
+                "agent": agent.as_str(),
+                "model": model,
+                "remainingCandidates": candidates.len(),
+                "skipped": skipped_log,
+            }),
+        );
     }
     let mut waiting_candidates = Vec::new();
     if candidates.is_empty() {
