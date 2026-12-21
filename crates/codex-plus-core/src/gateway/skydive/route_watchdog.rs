@@ -168,6 +168,7 @@ pub(crate) trait Pf: Send + Sync {
 struct Pfctl;
 
 impl Pf for Pfctl {
+    #[cfg(target_os = "macos")]
     fn run_output(&self, args: &[&str], stdin: Option<&str>) -> Result<(String, String)> {
         let mut cmd = Command::new("/sbin/pfctl");
         cmd.args(args)
@@ -191,6 +192,11 @@ impl Pf for Pfctl {
             bail!("pfctl {:?} 失败：{}", args, stderr.trim());
         }
         Ok((stdout, stderr))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_output(&self, _args: &[&str], _stdin: Option<&str>) -> Result<(String, String)> {
+        bail!("仅 macOS 支持 /sbin/pfctl");
     }
 }
 
