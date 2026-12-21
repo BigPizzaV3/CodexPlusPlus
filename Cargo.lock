@@ -646,8 +646,8 @@ dependencies = [
 
 [[package]]
 name = "claude-local"
-version = "0.1.18"
-source = "git+https://github.com/BigPizzaV3/ClaudeMom?rev=3ba610bb990db3e75a0cbc6e3b1f3fe2d70e7fc9#3ba610bb990db3e75a0cbc6e3b1f3fe2d70e7fc9"
+version = "0.1.20"
+source = "git+https://github.com/BigPizzaV3/ClaudeMom?rev=0bf778b5c4dc5d3b120d9400d1a324a7336bf3c3#0bf778b5c4dc5d3b120d9400d1a324a7336bf3c3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
