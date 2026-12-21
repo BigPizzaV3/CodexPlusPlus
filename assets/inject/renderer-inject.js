@@ -45530,6 +45530,30 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const calls = new Map();
     // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
     let initial = null;
+    const subscribedAt = Date.now();
+    const cursorFromTail = async (id, updatedAt, previous) => {
+      let page = await query.listEvents(id, { fromEnd: true, limit: 1 });
+      if (!Array.isArray(page)) throw new Error("invalid event tail");
+      const end = page.length ? page[0].seq + 1 : 0;
+      if (previous && end >= previous.next) return previous;
+      const since = previous?.since ?? subscribedAt;
+      let next = end;
+      // 分批预热或重试期间可能已写入新事件。仅在尾部时间可确认时向前找订阅边界。
+      // 用正向绝对偏移分页，读取期间继续追加也不会推动已读页的位置。
+      while (next > 0 && !stopped && stillCurrent()) {
+        for (let i = page.length - 1; i >= 0; i--) {
+          const event = page[i];
+          if (event.seq !== next - 1) throw new Error("event sequence changed");
+          if (!(Date.parse(event.time) >= since)) break;
+          next--;
+        }
+        if (!next || next !== page[0].seq) break;
+        const limit = Math.min(next, 32);
+        page = await query.listEvents(id, { offset: next - limit, limit });
+        if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+      }
+      return next === end ? { updatedAt, next, since, checkedAt: Date.now() } : { updatedAt: null, next, since };
+    };
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
     // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
@@ -45582,18 +45606,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
               continue;
             }
             warmed = true;
-            let tail;
             try {
-              tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 });
-              if (!Array.isArray(tail)) throw new Error("invalid event tail");
+              cursor = await cursorFromTail(session.id, session.updatedAt);
             } catch {
               initial.set(session.id, Date.now() + 15000);
               continue;
             }
+            if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
             initial.delete(session.id);
-            const next = tail.length ? tail[0].seq + 1 : 0;
-            cursors.set(session.id, { updatedAt: session.updatedAt, next, checkedAt: Date.now() });
-            continue;
+            cursors.set(session.id, cursor);
+            if (cursor.checkedAt != null) continue;
           }
           if (!cursor) {
             codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
@@ -45606,7 +45628,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
               && Date.now() - cursor.checkedAt < 1500) continue;
           let events;
           try {
-            events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            const read = () => query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            events = await read();
+            // 仅当会话更新却读不到增量时检查轮转，避免截短后一直等待旧序号。
+            if (!events?.length && cursor.next > 0 && cursor.updatedAt != null && cursor.updatedAt !== session.updatedAt) {
+              const reset = await cursorFromTail(session.id, session.updatedAt, cursor);
+              if (reset !== cursor) {
+                cursor = reset;
+                cursors.set(session.id, cursor);
+                if (cursor.checkedAt == null) events = await read();
+              }
+            }
           } catch {
             failed = true;
             continue;
@@ -45618,6 +45650,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           for (const event of events || []) {
             if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
+            const time = Date.parse(event.time);
+            if (Number.isFinite(time)) cursor.since = Math.max(cursor.since ?? subscribedAt, time + 1);
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
             if (status) codexPlusEmitExtensionEvent("agent/status", [{ sessionId: session.id, ...status }]);

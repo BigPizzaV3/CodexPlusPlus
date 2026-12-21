@@ -277,3 +277,68 @@ test("跨轮次的在途代理请求仍共享，结束后调度器只补读一�
   await f.advance(450);
   assert.equal(count(), 2);
 });
+
+test("慢预热或首次失败只补发订阅后到来的事件，跨页且不重复", async (t) => {
+  const f = fixture(t);
+  const startedAt = Date.now();
+  const sessions = Array.from({ length: 20 }, (_, i) => ({ id: "t" + i, updatedAt: 1 }));
+  const recent = Array.from({ length: 72 }, (_, seq) => ({
+    seq, time: new Date(startedAt + (seq < 2 ? -5000 : 500)).toISOString(),
+  }));
+  const seen = new Map<string, number[]>();
+  const history = (id: string) => (id === "t19" || id === "t0") ? recent : [{ seq: 0, time: "" }];
+  let failing = true;
+  f.ctx.codexPlusSessionQueryService = () => ({
+    async listSessions() { return sessions; },
+    async listEvents(id: string, options: { fromEnd?: boolean; offset?: number; limit: number }) {
+      if (id === "t0" && failing) {
+        failing = false;
+        throw new Error("offline");
+      }
+      const events = history(id);
+      const offset = options.fromEnd ? Math.max(0, events.length - options.limit) : options.offset || 0;
+      return events.slice(offset, offset + options.limit);
+    },
+    async readEventsSince({ sessionId, seq }: { sessionId: string; seq: number }) {
+      return history(sessionId).slice(seq);
+    },
+  });
+  f.ctx.codexPlusEmitExtensionEvent = (name: string, [e, { sessionId }]: [{ seq: number }, { sessionId: string }]) => {
+    if (name === "session/event") seen.set(sessionId, [...(seen.get(sessionId) || []), e.seq]);
+  };
+  f.ctx.codexPlusSessionStatusOf = () => null;
+  f.ctx.codexPlusEmitSessionNotices = () => {};
+  f.mount();
+  await f.advance(33000);
+  assert.deepEqual(Array.from(seen.keys()).sort(), ["t0", "t19"]);
+  for (const id of ["t0", "t19"]) assert.deepEqual(seen.get(id), recent.slice(2).map((e) => e.seq));
+});
+
+test("已订阅会话截短后不重放历史，也不等新序号追上旧游标", async (t) => {
+  const f = fixture(t);
+  let updatedAt = 1;
+  let events = Array.from({ length: 101 }, (_, seq) => ({ seq, time: new Date(Date.now() - 60000).toISOString() }));
+  const seen: number[] = [];
+  f.ctx.codexPlusSessionQueryService = () => ({
+    async listSessions() { return [{ id: "local-a", updatedAt }]; },
+    async listEvents(_id: string, options: { fromEnd?: boolean; offset?: number; limit: number }) {
+      const offset = options.fromEnd ? Math.max(0, events.length - options.limit) : options.offset || 0;
+      return events.slice(offset, offset + options.limit);
+    },
+    async readEventsSince({ seq }: { seq: number }) { return events.slice(seq); },
+  });
+  f.ctx.codexPlusEmitExtensionEvent = (name: string, [e]: [{ seq: number }]) => {
+    if (name === "session/event") seen.push(e.seq);
+  };
+  f.ctx.codexPlusSessionStatusOf = () => null;
+  f.ctx.codexPlusEmitSessionNotices = () => {};
+  f.mount();
+  await f.advance(3000);
+  events = [events[0], { seq: 1, time: new Date().toISOString() }];
+  updatedAt++;
+  await f.advance(16000);
+  events.push({ seq: 2, time: new Date().toISOString() });
+  updatedAt++;
+  await f.advance(16000);
+  assert.deepEqual(seen, [1, 2]);
+});
