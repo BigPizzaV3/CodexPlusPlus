@@ -13,5 +13,8 @@ test("Skydive 只在支持的平台由管理器按钮发起，不随页面加载
   assert.match(ui, /https:\/\/help\.openai\.com\/en\/articles\/20001745/);
   assert.doesNotMatch(ui, /useEffect|providerId|apiKey/);
   assert.match(read("../src-tauri/src/lib.rs"), /skydive::open_chatgpt_skydive,/);
+  const host = read("../src-tauri/src/skydive.rs");
+  assert.match(host, /fn open_chatgpt_skydive\(window: tauri::WebviewWindow\)/);
+  assert.match(host, /window\.label\(\) != crate::MAIN_WINDOW_LABEL[\s\S]*?return SkydiveStatus::OpenFailed/);
   assert.doesNotMatch(read("../../../assets/inject/renderer-inject/91-extension-api.js"), /skydive/i);
 });

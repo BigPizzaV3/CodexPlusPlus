@@ -68,7 +68,10 @@ fn desktop_dir() -> Option<std::path::PathBuf> {
 
 // 仅供管理器按钮调用，固定深链，不接受前端的 URL、命令行、权限或应用路径。
 #[tauri::command]
-pub async fn open_chatgpt_skydive() -> SkydiveStatus {
+pub async fn open_chatgpt_skydive(window: tauri::WebviewWindow) -> SkydiveStatus {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return SkydiveStatus::OpenFailed;
+    }
     #[cfg(any(target_os = "macos", windows))]
     {
         match tauri::async_runtime::spawn_blocking(open_native).await {
