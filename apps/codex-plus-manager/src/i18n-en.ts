@@ -5,6 +5,15 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "已找到 Skydive 组件。首次使用请在 ChatGPT 中完成设置，并按提示授予权限。此检查不验证账号资格。": "Skydive is installed. Complete setup in ChatGPT and grant the requested permissions on first use. This check does not verify account eligibility.",
+  "当前桌面端缺少可用组件，另一份安装含有 Skydive。可仅本次打开另一版本，原启动路径保持不变。": "Skydive was found in another installation. Open that version once without changing your saved launch path.",
+  "系统限制了安装目录的读取，无法确认 Skydive 组件。可尝试从 ChatGPT 内打开。": "The system restricted access to the installation folder. Skydive could not be verified. Try opening it from ChatGPT.",
+  "未找到 ChatGPT 桌面端。请安装新版 ChatGPT 或在设置中检查应用路径。": "ChatGPT desktop was not found. Install the latest version or check the app path in Settings.",
+  "检查安装": "Check installation",
+  "打开另一版本": "Open other version",
+  "第三方模型的电脑操作": "Computer control with third-party models",
+  "可为支持工具调用的客户端接入 Computer Use。它与 Skydive 分开配置，打开设置不会授权或启动控制。": "Set up Computer Use for clients that support tools. It has its own settings. Opening them does not grant access or start controlling the computer.",
+  "设置 Computer Use": "Set up Computer Use",
   "其他 Agent 还可用 ask_model 指定模型单次提问。每次须手动批准，使用独立临时目录。": "Other agents can also use ask_model to ask a specific model one question. Each request requires manual approval and runs in its own temporary folder.",
   "单次模型问答": "One-off model question",
   "在临时目录运行，须手动批准": "Runs in a temporary folder and requires manual approval",

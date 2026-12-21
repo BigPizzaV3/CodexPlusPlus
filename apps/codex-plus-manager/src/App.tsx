@@ -4235,6 +4235,7 @@ export function App() {
               ccsProviders={ccsProviders}
               form={settingsForm}
               actions={actions}
+              onComputerUse={() => void navigate("computerUse")}
               onOpenGateway={() => void navigate("gateway")}
               onManageGroups={() => void navigate("gatewayRouting")}
               onConnectGateway={() => void connectCodexGateway()}

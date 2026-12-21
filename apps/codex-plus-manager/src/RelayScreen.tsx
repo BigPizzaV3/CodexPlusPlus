@@ -452,6 +452,7 @@ export function RelayScreen({
   advanced,
   advancedOpen = false,
   onOpenGateway,
+  onComputerUse,
   onManageGroups,
   onConnectGateway,
   sharedConnecting = false,
@@ -477,6 +478,7 @@ export function RelayScreen({
   advancedOpen?: boolean;
   /** 打开网关的共享供应商。 */
   onOpenGateway?: () => void;
+  onComputerUse?: () => void;
   /** 跳到本地服务「路由」页管理模型组。 */
   onManageGroups?: () => void;
   /** 顶部切到「聚合」：Codex 经本地服务，用打开的全部供应商（其余接入设置沿用上次的）。 */
@@ -938,7 +940,7 @@ export function RelayScreen({
       }) ? (
         <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
       ) : null}
-      <SkydiveControl />
+      <SkydiveControl onComputerUse={onComputerUse} />
       <SshProviderControl enabled={normalized.relayProfilesEnabled} />
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；

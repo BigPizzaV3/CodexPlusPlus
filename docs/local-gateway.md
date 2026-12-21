@@ -353,8 +353,9 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
 
 ### 在管理器里打开 Skydive（#3869）
 
-在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive，点「打开 Skydive」。
-管理器会检查桌面端安装包并把打开请求交给 ChatGPT，不会申请屏幕、麦克风、辅助功能权限或读取账号凭据。
+在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive。点「检查安装」只检查系统和本机安装位置，不启动桌面端，也不判断账号资格。找不到桌面端、安装缺少组件和目录读取受限会分别提示。旧版 Codex 与新版 ChatGPT 同时安装时，若原路径缺少 Skydive，可另点「打开另一版本」临时使用含组件的安装，原启动路径保留。
+
+点「打开 Skydive」后由 ChatGPT 处理请求。初次使用请在官方窗口完成设置。管理器不会申请屏幕、麦克风或辅助功能权限。macOS 用户也可从下方的「设置 Computer Use」进入独立的工具接入页，让支持工具调用的第三方模型通过客户端使用电脑操作。进入设置不会自动授权或开启控制。
 Skydive 属于 ChatGPT 桌面功能，不能通过模型同步或中转 Key 开通。Mac 需要 macOS 26 或更高版本。
 如果没有窗口，请确认安装的是新版 ChatGPT，检查应用路径、登录身份和工作区权限。
 支持范围见 [OpenAI 使用说明](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)。

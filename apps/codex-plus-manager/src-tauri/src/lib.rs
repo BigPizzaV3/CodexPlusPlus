@@ -767,6 +767,7 @@ pub fn run() {
             commands::inspect_skill_repo,
             commands::delete_skill_repo,
             commands::open_external_url,
+            skydive::check_chatgpt_skydive,
             skydive::open_chatgpt_skydive,
             vscode_claude::launch_vscode_claude,
             commands::repair_shortcuts,
