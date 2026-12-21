@@ -1,5 +1,7 @@
-//! 只有管理器主窗口可以打开官方应用、绑定供应商、取本机令牌或发起测试。
-use codex_plus_core::gateway::skydive::{self, Protocol, ProviderView, Status, official};
+//! 只有管理器主窗口可以打开官方应用、绑定供应商、取本机令牌、管理桥接或发起测试。
+use codex_plus_core::gateway::skydive::{
+    self, BridgeStatus, Protocol, ProviderView, Status, official,
+};
 use tauri::WebviewWindow;
 
 fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
@@ -82,4 +84,54 @@ pub fn skydive_hangup(window: WebviewWindow, generation: String, id: String) -> 
     main_window(&window)?;
     skydive::hangup(&generation, &id);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_status(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(skydive::bridge_status)
+        .await
+        .map_err(|_| "bridge_status_failed")
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_trust_ca(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(skydive::bridge_trust_ca)
+        .await
+        .map_err(|_| "cert_trust_failed")?
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_untrust_ca(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    skydive::bridge_untrust_ca().await
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_install_route(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    skydive::bridge_install_route().await
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_uninstall_route(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    skydive::bridge_uninstall_route().await
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_enable(
+    window: WebviewWindow,
+    generation: String,
+) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    skydive::bridge_enable(&generation).await
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_disable(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
+    main_window(&window)?;
+    skydive::bridge_disable().await;
+    Ok(skydive::bridge_status())
 }

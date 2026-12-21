@@ -2,6 +2,45 @@
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    // Skydive 按需透明路由守护进程（LaunchDaemon），必须在 GUI、单实例锁和日志之前处理。
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|arg| {
+        arg == codex_plus_core::gateway::skydive::route_watchdog::WATCHDOG_FLAG
+    }) {
+        let socket = args
+            .get(2)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    codex_plus_core::gateway::skydive::route_watchdog::DEFAULT_SOCKET_PATH,
+                )
+            });
+        let split_port = args
+            .get(3)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u16>().ok())
+            .unwrap_or(codex_plus_core::gateway::skydive::bridge::DEFAULT_SPLIT_PORT);
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("Skydive 透明路由守护进程运行时初始化失败：{error:#}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = runtime.block_on(
+            codex_plus_core::gateway::skydive::route_watchdog::run_watchdog_daemon(
+                &socket,
+                split_port,
+            ),
+        ) {
+            eprintln!("Skydive 透明路由守护进程退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // MCP 是独立 stdio 进程，必须在 GUI、单实例锁和启动日志之前处理。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-cu-mcp") {
         if let Err(error) = codex_plus_manager_lib::run_computer_use_mcp() {

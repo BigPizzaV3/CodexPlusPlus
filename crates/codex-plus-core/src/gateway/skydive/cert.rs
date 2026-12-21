@@ -1,0 +1,517 @@
+//! Skydive 官方应用本地桥接证书管理（纯 Rust `rcgen` + `rustls`，零外部命令生成）。
+//!
+//! - 根证书（`ca.pem` / `ca-key.pem`）保存在状态目录 `skydive-bridge-certs/`，一旦生成不覆盖，
+//!   避免每次重启让钥匙串信任失效。
+//! - `chatgpt.com` 叶子证书有效期 90 天（低于 Apple SecTrust 398 天上限），剩余不足 7 天时
+//!   用既有根证书自动重签，无需重新授权。
+//! - macOS 信任写入用户级 `login.keychain-db`（无需 root），并支持一键取消信任。
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::TlsAcceptor;
+
+pub const CERT_SUBDIR: &str = "skydive-bridge-certs";
+pub const CA_CERT_FILE: &str = "ca.pem";
+pub const CA_KEY_FILE: &str = "ca-key.pem";
+pub const LEAF_CERT_FILE: &str = "chatgpt.com.pem";
+pub const LEAF_KEY_FILE: &str = "chatgpt.com-key.pem";
+pub const CA_COMMON_NAME: &str = "Codex++ Skydive Local CA";
+
+/// 叶子证书签发有效期：90 天（`now - 1d` .. `now + 89d`），严格低于 Apple SecTrust 398 天与 SC-081 200 天限制。
+pub const LEAF_VALIDITY_DAYS: i64 = 90;
+pub const MAX_ACCEPTED_LEAF_VALIDITY_DAYS: i64 = 180;
+const MIN_REMAINING_VALIDITY_SECS: i64 = 7 * 86_400;
+
+#[derive(Debug, Clone)]
+pub struct BridgeCertBundle {
+    pub cert_dir: PathBuf,
+    pub ca_cert_path: PathBuf,
+    pub ca_key_path: PathBuf,
+    pub leaf_cert_path: PathBuf,
+    pub leaf_key_path: PathBuf,
+    pub ca_cert_pem: String,
+    pub leaf_cert_pem: String,
+    pub leaf_key_pem: String,
+    pub newly_generated: bool,
+}
+
+impl BridgeCertBundle {
+    pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor> {
+        build_tls_acceptor(&self.leaf_cert_pem, &self.leaf_key_pem)
+    }
+}
+
+pub fn default_cert_dir() -> PathBuf {
+    crate::paths::default_app_state_dir().join(CERT_SUBDIR)
+}
+
+/// 确保本地 Root CA 与 90 天 `chatgpt.com` 叶子证书存在且有效。
+pub fn ensure_local_certs(cert_dir: &Path) -> Result<BridgeCertBundle> {
+    let ca_cert_path = cert_dir.join(CA_CERT_FILE);
+    let ca_key_path = cert_dir.join(CA_KEY_FILE);
+    let leaf_cert_path = cert_dir.join(LEAF_CERT_FILE);
+    let leaf_key_path = cert_dir.join(LEAF_KEY_FILE);
+    let now_unix = current_unix_secs();
+
+    if ca_cert_path.is_file() && ca_key_path.is_file() {
+        let ca_cert_pem = fs::read_to_string(&ca_cert_path)?;
+        let ca_key_pem = fs::read_to_string(&ca_key_path)?;
+        if parse_cert_chain_pem(&ca_cert_pem).is_ok() && KeyPair::from_pem(&ca_key_pem).is_ok() {
+            if leaf_cert_path.is_file() && leaf_key_path.is_file() {
+                let leaf_cert_pem = fs::read_to_string(&leaf_cert_path)?;
+                let leaf_key_pem = fs::read_to_string(&leaf_key_path)?;
+                if build_tls_acceptor(&leaf_cert_pem, &leaf_key_pem).is_ok()
+                    && is_leaf_validity_compliant(&leaf_cert_pem, now_unix)
+                {
+                    return Ok(BridgeCertBundle {
+                        cert_dir: cert_dir.to_path_buf(),
+                        ca_cert_path,
+                        ca_key_path,
+                        leaf_cert_path,
+                        leaf_key_path,
+                        ca_cert_pem,
+                        leaf_cert_pem,
+                        leaf_key_pem,
+                        newly_generated: false,
+                    });
+                }
+            }
+            return issue_leaf_with_existing_ca(cert_dir, ca_cert_pem, &ca_key_pem);
+        }
+    }
+
+    generate_fresh_bundle(cert_dir)
+}
+
+fn ca_params() -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, CA_COMMON_NAME);
+    params.distinguished_name.push(DnType::OrganizationName, "CodexPlusPlus");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(3650);
+    params
+}
+
+fn leaf_params() -> Result<CertificateParams> {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, "chatgpt.com");
+    params.distinguished_name.push(DnType::OrganizationName, "CodexPlusPlus Local Bridge");
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.subject_alt_names = vec![
+        SanType::DnsName("chatgpt.com".try_into().context("无效 SAN")?),
+        SanType::DnsName("*.chatgpt.com".try_into().context("无效 SAN")?),
+        SanType::DnsName("localhost".try_into().context("无效 SAN")?),
+        SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    ];
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(LEAF_VALIDITY_DAYS - 1);
+    Ok(params)
+}
+
+fn generate_fresh_bundle(cert_dir: &Path) -> Result<BridgeCertBundle> {
+    fs::create_dir_all(cert_dir)
+        .with_context(|| format!("创建证书目录失败：{}", cert_dir.display()))?;
+    restrict_dir_permissions(cert_dir);
+
+    let ca_key = KeyPair::generate().context("生成本地 CA 密钥失败")?;
+    let ca_key_pem = ca_key.serialize_pem();
+    let ca_p = ca_params();
+    let ca_cert = ca_p.self_signed(&ca_key).context("签发本地 CA 失败")?;
+    let ca_cert_pem = ca_cert.pem();
+
+    let ca_cert_path = cert_dir.join(CA_CERT_FILE);
+    let ca_key_path = cert_dir.join(CA_KEY_FILE);
+    fs::write(&ca_cert_path, &ca_cert_pem)?;
+    write_private_key(&ca_key_path, &ca_key_pem)?;
+
+    let mut bundle = issue_leaf_with_existing_ca(cert_dir, ca_cert_pem, &ca_key_pem)?;
+    bundle.newly_generated = true;
+    Ok(bundle)
+}
+
+fn issue_leaf_with_existing_ca(
+    cert_dir: &Path,
+    ca_cert_pem: String,
+    ca_key_pem: &str,
+) -> Result<BridgeCertBundle> {
+    let ca_key = KeyPair::from_pem(ca_key_pem).context("读取已有 CA 密钥失败")?;
+    let issuer = Issuer::new(ca_params(), ca_key);
+    let leaf_key = KeyPair::generate().context("生成叶子证书密钥失败")?;
+    let leaf_cert = leaf_params()?
+        .signed_by(&leaf_key, &issuer)
+        .context("签发 chatgpt.com 叶子证书失败")?;
+
+    // 叶子证书文件附带 CA 证书链，便于客户端构建完整验证路径。
+    let leaf_cert_pem = format!("{}{}", leaf_cert.pem(), ca_cert_pem);
+    let leaf_key_pem = leaf_key.serialize_pem();
+
+    let ca_cert_path = cert_dir.join(CA_CERT_FILE);
+    let ca_key_path = cert_dir.join(CA_KEY_FILE);
+    let leaf_cert_path = cert_dir.join(LEAF_CERT_FILE);
+    let leaf_key_path = cert_dir.join(LEAF_KEY_FILE);
+
+    fs::write(&leaf_cert_path, &leaf_cert_pem)?;
+    write_private_key(&leaf_key_path, &leaf_key_pem)?;
+
+    Ok(BridgeCertBundle {
+        cert_dir: cert_dir.to_path_buf(),
+        ca_cert_path,
+        ca_key_path,
+        leaf_cert_path,
+        leaf_key_path,
+        ca_cert_pem,
+        leaf_cert_pem,
+        leaf_key_pem,
+        newly_generated: false,
+    })
+}
+
+fn restrict_dir_permissions(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn write_private_key(path: &Path, pem: &str) -> Result<()> {
+    fs::write(path, pem)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub fn parse_cert_chain_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut certs = Vec::new();
+    let mut body = String::new();
+    let mut in_block = false;
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            body.clear();
+            continue;
+        }
+        if trimmed == "-----END CERTIFICATE-----" && in_block {
+            in_block = false;
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(body.trim())
+                .map_err(|e| anyhow!("证书 PEM 解码失败：{e}"))?;
+            certs.push(CertificateDer::from(der));
+            continue;
+        }
+        if in_block {
+            body.push_str(trimmed);
+        }
+    }
+    if certs.is_empty() {
+        bail!("PEM 中未包含 X.509 证书");
+    }
+    Ok(certs)
+}
+
+fn parse_private_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
+    let mut body = String::new();
+    let mut in_block = false;
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("PRIVATE KEY-----") {
+            in_block = true;
+            body.clear();
+            continue;
+        }
+        if trimmed.starts_with("-----END ") && trimmed.ends_with("PRIVATE KEY-----") && in_block {
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(body.trim())
+                .map_err(|e| anyhow!("私钥 PEM 解码失败：{e}"))?;
+            return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+        }
+        if in_block {
+            body.push_str(trimmed);
+        }
+    }
+    bail!("PEM 中未包含私钥")
+}
+
+pub fn build_tls_acceptor(leaf_cert_pem: &str, leaf_key_pem: &str) -> Result<TlsAcceptor> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs = parse_cert_chain_pem(leaf_cert_pem)?;
+    let key = parse_private_key_pem(leaf_key_pem)?;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("rustls 协议配置失败：{e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow!("证书与私钥不匹配：{e}"))?;
+    // 仅声明 HTTP/1.1，确保 Apple URLSession 协商到 HTTP/1.1 处理器。
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_775_000_000)
+}
+
+fn is_leaf_validity_compliant(leaf_cert_pem: &str, now_unix: i64) -> bool {
+    let Ok(certs) = parse_cert_chain_pem(leaf_cert_pem) else {
+        return false;
+    };
+    let Ok((nb, na)) = parse_x509_validity_unix(certs[0].as_ref()) else {
+        return false;
+    };
+    let span = na - nb;
+    span > 0
+        && span <= MAX_ACCEPTED_LEAF_VALIDITY_DAYS * 86_400
+        && now_unix >= nb
+        && (now_unix + MIN_REMAINING_VALIDITY_SECS) < na
+}
+
+/// 直接解析 DER X.509 叶子证书的 Validity (notBefore, notAfter) Unix 时间戳。
+pub fn parse_x509_validity_unix(cert_der: &[u8]) -> Result<(i64, i64)> {
+    let (_, cert_body, _) = read_der_tlv(cert_der)?;
+    let (tbs_tag, tbs_body, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        bail!("TBSCertificate 不是 SEQUENCE");
+    }
+    let (first_tag, _, after_first) = read_der_tlv(tbs_body)?;
+    let rest = if first_tag == 0xA0 {
+        let (_, _, after_serial) = read_der_tlv(after_first)?;
+        after_serial
+    } else {
+        after_first
+    };
+    let (_, _, after_sig) = read_der_tlv(rest)?;
+    let (_, _, after_issuer) = read_der_tlv(after_sig)?;
+    let (val_tag, val_body, _) = read_der_tlv(after_issuer)?;
+    if val_tag != 0x30 {
+        bail!("Validity 不是 SEQUENCE");
+    }
+    let (nb_tag, nb_val, after_nb) = read_der_tlv(val_body)?;
+    let (na_tag, na_val, _) = read_der_tlv(after_nb)?;
+    Ok((
+        parse_asn1_time_unix(nb_tag, nb_val)?,
+        parse_asn1_time_unix(na_tag, na_val)?,
+    ))
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        bail!("DER TLV 长度不足");
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (len, hdr) = if (len_byte & 0x80) == 0 {
+        (len_byte as usize, 2)
+    } else {
+        let count = (len_byte & 0x7F) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            bail!("DER 长度字段无效");
+        }
+        let mut l = 0usize;
+        for &b in &input[2..2 + count] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + count)
+    };
+    if input.len() < hdr + len {
+        bail!("DER 内容越界");
+    }
+    Ok((tag, &input[hdr..hdr + len], &input[hdr + len..]))
+}
+
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<i64> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow!("ASN.1 时间非 UTF-8"))?
+        .trim_end_matches('Z');
+    let (year, rest) = match tag {
+        0x17 => {
+            if s.len() < 12 {
+                bail!("UTCTime 长度无效");
+            }
+            let yy: i32 = s[0..2].parse()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &s[2..])
+        }
+        0x18 => {
+            if s.len() < 14 {
+                bail!("GeneralizedTime 长度无效");
+            }
+            (s[0..4].parse()?, &s[4..])
+        }
+        _ => bail!("未知 ASN.1 时间标记 0x{tag:02x}"),
+    };
+    let month: u8 = rest[0..2].parse()?;
+    let day: u8 = rest[2..4].parse()?;
+    let hour: i64 = rest[4..6].parse()?;
+    let min: i64 = rest[6..8].parse()?;
+    let sec: i64 = rest[8..10].parse()?;
+    Ok(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// 检查本机系统是否已信任该目录下的 `chatgpt.com` 叶子证书（只读、零副作用）。
+pub fn is_ca_trusted(cert_dir: &Path) -> bool {
+    let leaf = cert_dir.join(LEAF_CERT_FILE);
+    let ca = cert_dir.join(CA_CERT_FILE);
+    if !leaf.is_file() || !ca.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/security")
+            .args(["verify-cert", "-q", "-L", "-c"])
+            .arg(&leaf)
+            .args(["-p", "ssl", "-n", "chatgpt.com"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (leaf, ca);
+        false
+    }
+}
+
+/// 将本地 Root CA 加入当前用户的 macOS 登录钥匙串信任列表（无需 sudo，会触发系统原生确认框）。
+pub fn trust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cert_dir;
+        Err("bridge_unsupported")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = ensure_local_certs(cert_dir).map_err(|_| "cert_generate_failed")?;
+        if is_ca_trusted(cert_dir) {
+            return Ok(());
+        }
+        let home = crate::user_dirs::BaseDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .ok_or("cert_trust_failed")?;
+        let keychain = home.join("Library/Keychains/login.keychain-db");
+        let ok = std::process::Command::new("/usr/bin/security")
+            .args(["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k"])
+            .arg(&keychain)
+            .arg(&bundle.ca_cert_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok || !is_ca_trusted(cert_dir) {
+            return Err("cert_trust_failed");
+        }
+        Ok(())
+    }
+}
+
+/// 从 macOS 钥匙串撤销本地 Root CA 的信任。
+pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cert_dir;
+        Err("bridge_unsupported")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ca = cert_dir.join(CA_CERT_FILE);
+        if !ca.is_file() {
+            return Ok(());
+        }
+        // 先撤用户登录钥匙串，再尝试 -d（管理员设置）以兼容可能存在系统级信任的情况。
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["remove-trusted-cert"])
+            .arg(&ca)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if is_ca_trusted(cert_dir) {
+            let _ = std::process::Command::new("/usr/bin/security")
+                .args(["remove-trusted-cert", "-d"])
+                .arg(&ca)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        if is_ca_trusted(cert_dir) {
+            return Err("cert_untrust_failed");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_compliant_90d_leaf_and_reuses_existing_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ensure_local_certs(dir.path()).unwrap();
+        assert!(first.newly_generated);
+        assert!(first.ca_cert_path.is_file());
+        assert!(first.leaf_cert_path.is_file());
+        assert!(first.build_tls_acceptor().is_ok());
+
+        let certs = parse_cert_chain_pem(&first.leaf_cert_pem).unwrap();
+        assert_eq!(certs.len(), 2, "叶子证书文件应包含叶子+CA链");
+        let (nb, na) = parse_x509_validity_unix(certs[0].as_ref()).unwrap();
+        let days = (na - nb) / 86_400;
+        assert!((88..=92).contains(&days), "叶子有效期应约 90 天，实际 {days}");
+
+        // 再次调用复用 CA 与叶子，不重新生成。
+        let second = ensure_local_certs(dir.path()).unwrap();
+        assert!(!second.newly_generated);
+        assert_eq!(second.ca_cert_pem, first.ca_cert_pem);
+        assert_eq!(second.leaf_cert_pem, first.leaf_cert_pem);
+
+        // 删除叶子证书后仅重签叶子，CA 保持不变（钥匙串信任不受影响）。
+        fs::remove_file(&first.leaf_cert_path).unwrap();
+        let reissued = ensure_local_certs(dir.path()).unwrap();
+        assert!(!reissued.newly_generated);
+        assert_eq!(reissued.ca_cert_pem, first.ca_cert_pem);
+        assert_ne!(reissued.leaf_cert_pem, first.leaf_cert_pem);
+        assert!(reissued.build_tls_acceptor().is_ok());
+    }
+}

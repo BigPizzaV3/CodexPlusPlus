@@ -1,6 +1,24 @@
-# Skydive 官方应用与本机信令接入器
+# Skydive 官方应用、内置桥接与本机信令接入器
 
-macOS 管理器的 **Computer Use → Skydive** 提供官方应用入口和内置本机信令服务。后者可直接对接兼容 SkyBridge 的服务端，无需另装 SkyBridge。**启用本机服务不会改变官方 Skydive.app 的连接目的地**。官方客户端与本机信令客户端各自持有自己的连接。
+macOS 管理器的 **Computer Use → Skydive** 提供官方应用入口、本机信令服务，以及参考 SkyBridge 架构内置的**官方 Skydive.app 按进程分流桥接**，无需额外安装 SkyBridge。
+
+## 官方应用桥接（让官方 Skydive.app 直接走 Codex++ 中转）
+
+内置桥接采用按进程识别（macOS `libproc`）+ 本地 CA + 可选按需透明路由的双路径设计：
+
+1. **开启本机信令服务**：在「Skydive 接入器」选择支持 Skydive 的 API Key 供应商及协议（CLIProxyAPI / SkyBridge / codex-pool / OpenDive / RawRoute / Realtime SD），开启「本机信令服务」。
+2. **信任本地根证书（无需管理员密码）**：在「官方应用桥接」中点击「信任证书」，将纯 Rust `rcgen` 生成的 `Codex++ Skydive Local CA` 写入当前用户的登录钥匙串（`login.keychain-db`），`chatgpt.com` 叶子证书有效期 90 天并自动续签。可随时一键「移除信任」。
+3. **选择路由方式（二选一）**：
+   - **系统透明路由（推荐，全自动）**：点击「安装透明路由」，经 macOS 原生管理员授权安装按需守护进程（`com.bigpizzav3.codexplusplus.skydive-route`，复用已签名的 Codex++ 主二进制）。
+     - 守护进程仅在桥接开启并持有 Unix Socket 租约期间写入 `# codex-plus-skydive-route` 到 `/etc/hosts` 并加载独立 `pf` 锚点（`lo0 :443 -> :8443`）；
+     - 关闭桥接、切回官方应用、退出 Codex++ 或进程异常崩溃时，毫秒内自动清理 `/etc/hosts`、刷新 DNS 缓存并释放 `pf` 锚点，绝不残留脏路由；
+     - Chrome / Safari / ChatGPT.app / Codex 等所有非 `Skydive` 进程均在 L4 层原始 TCP 透传至真实 `chatgpt.com:443`，完全不解密 TLS。
+   - **零提权代理模式**：不安装透明路由也可直接开启桥接，管理器会启动同时兼容 SOCKS5 与 HTTP `CONNECT` 的按进程过滤本机代理（默认 `127.0.0.1:18443`），可供 Clash / Surge / Proxifier 等工具直接分流。
+4. **开启「桥接官方 Skydive.app」**：
+   - `Skydive.app` 发出的 `POST /realtime/sd` 与 `POST /v1/connect` WebRTC 信令改道至所选 Codex++ 中转（绝不向第三方中转泄漏官方 ChatGPT 登录凭据）；
+   - `GET/HEAD /robots.txt` 与 `POST /ces/v1/rgstr` 本地应答；
+   - 其他所有 `chatgpt.com` 路径（含账号与权限检查）原样透明转发至真实 `chatgpt.com`，不伪造官方权限或额度；
+   - 切换模式时自动将 `~/Library/Application Support/com.openai.sky.dive/Tasks` 隔离在 `Tasks.vault/` 下，避免中转状态与官方本地库互相干扰。
 
 ## 使用官方 Skydive.app
 

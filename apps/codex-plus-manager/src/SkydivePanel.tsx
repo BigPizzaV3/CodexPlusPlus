@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, AppWindow, ArrowLeftRight, Copy, ExternalLink, KeyRound, Loader2, Radio, RefreshCw, Server } from "lucide-react";
+import { Activity, AppWindow, ArrowLeftRight, Copy, ExternalLink, KeyRound, Loader2, Network, Radio, RefreshCw, Route, Server, ShieldCheck } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
 import { CxBadge, CxCard, CxRow, CxSection } from "./cx-layout";
@@ -78,6 +78,125 @@ function failure(error: unknown) {
 type OfficialStatus = { host: string; version: string | null; running: boolean; setupComplete: boolean };
 type OfficialAction = "check" | "launch" | "settings";
 type OfficialMessage = { text: string; error?: boolean };
+export type BridgeActivity = {
+  interceptedConnections: number;
+  passthroughConnections: number;
+  answeredOffers: number;
+  failedOffers: number;
+  lastError: string | null;
+};
+export type BridgeStatus = {
+  supported: boolean;
+  caReady: boolean;
+  caTrusted: boolean;
+  watchdogInstalled: boolean;
+  watchdogReady: boolean;
+  active: boolean;
+  generation: string | null;
+  transparentRouteActive: boolean;
+  splitAddr: string | null;
+  proxyAddr: string | null;
+  vaultProfile: string;
+  activity: BridgeActivity;
+};
+
+function bridgeFailure(error: unknown) {
+  switch (error instanceof Error ? error.message : error) {
+    case "bridge_unsupported": return t("当前平台暂不支持官方应用桥接。");
+    case "cert_generate_failed": return t("生成本地桥接证书失败，请检查状态目录权限。");
+    case "cert_not_trusted": return t("请先信任本地根证书后再开启桥接。");
+    case "cert_trust_failed": return t("信任本地证书失败或已取消，请在系统弹窗中确认后重试。");
+    case "cert_untrust_failed": return t("移除本地证书信任失败，可在钥匙串访问中手动删除 Codex++ Skydive Local CA。");
+    case "route_install_failed": return t("安装透明路由失败或已取消管理员授权。");
+    case "route_watchdog_unavailable": return t("透明路由守护进程尚未就绪，请稍后刷新或重新安装。");
+    case "route_uninstall_failed": return t("卸载透明路由失败或已取消管理员授权。");
+    case "bridge_start_failed": return t("启动本机桥接代理失败，请检查端口占用。");
+    case "route_activate_failed": return t("激活透明路由租约失败，请检查守护进程状态或重新安装。");
+    default: return failure(error);
+  }
+}
+
+export function SkydiveBridgeCard({
+  status,
+  relayActive,
+  busy,
+  onTrustCa,
+  onUntrustCa,
+  onInstallRoute,
+  onUninstallRoute,
+  onToggleBridge,
+  onCopyProxy,
+  onRefresh,
+}: {
+  status: BridgeStatus;
+  relayActive: boolean;
+  busy: string;
+  onTrustCa: () => void;
+  onUntrustCa: () => void;
+  onInstallRoute: () => void;
+  onUninstallRoute: () => void;
+  onToggleBridge: () => void;
+  onCopyProxy: () => void;
+  onRefresh: () => void;
+}) {
+  const locked = !!busy;
+  const canEnable = status.active || (relayActive && status.caTrusted);
+  const routeBadge = status.transparentRouteActive
+    ? <CxBadge tone="ok">{t("已激活")}</CxBadge>
+    : status.watchdogReady
+      ? <CxBadge tone="ok">{t("已就绪")}</CxBadge>
+      : <CxBadge tone="neutral">{t("未安装")}</CxBadge>;
+  const bridgeDetail = status.active
+    ? status.transparentRouteActive
+      ? t("透明路由已激活，官方 Skydive.app 的信令请求将直接走选定中转；其余路径透明转发至官方 chatgpt.com。")
+      : t("代理模式运行中：未安装透明路由时，可将代理工具（Clash / Surge 等）规则指向下方本机代理端口。")
+    : t("请先开启上方「本机信令服务」并完成「本地根证书」信任。");
+
+  return <CxSection title={t("官方应用桥接")} aside={
+    <button type="button" className="cx-secondary" disabled={locked} onClick={onRefresh}
+      aria-label={t("刷新官方应用状态")} title={t("刷新官方应用状态")}>
+      <RefreshCw className={busy === "bridge-load" ? "cu-spin" : ""} size={14} />
+    </button>
+  }>
+    <CxCard>
+      <CxRow icon={<ShieldCheck />} title={t("本地根证书")}
+        badges={<CxBadge tone={status.caTrusted ? "ok" : "neutral"}>{status.caTrusted ? t("已信任") : t("未信任")}</CxBadge>}
+        detail={t("仅写入当前用户的登录钥匙串（无需管理员密码），用于本机 Skydive.app 的 chatgpt.com TLS 终结，可随时撤销。")}>
+        {status.caTrusted
+          ? <button type="button" className="cx-secondary" disabled={locked} onClick={onUntrustCa}>{t("移除信任")}</button>
+          : <button type="button" className="cx-secondary" disabled={locked} onClick={onTrustCa}>{t("信任证书")}</button>}
+      </CxRow>
+      <CxRow icon={<Route />} title={t("系统透明路由")}
+        badges={routeBadge}
+        detail={t("安装按需守护进程后，仅在桥接开启期间生效，关闭桥接或退出 Codex++ 会自动清理 /etc/hosts 与 pf 锚点。")}>
+        {status.watchdogInstalled || status.watchdogReady
+          ? <button type="button" className="cx-secondary" disabled={locked} onClick={onUninstallRoute}>{t("卸载路由")}</button>
+          : <button type="button" className="cx-secondary" disabled={locked} onClick={onInstallRoute}>{t("安装透明路由")}</button>}
+      </CxRow>
+      <CxRow icon={<Network />} title={t("桥接官方 Skydive.app")}
+        badges={<CxBadge tone={status.active ? "ok" : "neutral"}>{status.active ? t("已开启") : t("已关闭")}</CxBadge>}
+        detail={bridgeDetail}>
+        <Switch on={status.active} disabled={locked || !canEnable} pending={busy === "bridge-toggle"}
+          label={t("桥接官方 Skydive.app")} onToggle={onToggleBridge} />
+      </CxRow>
+      {status.active && status.proxyAddr && <CxRow title={t("本机代理入口（SOCKS5 / HTTP）")}
+        detail={<code>{status.proxyAddr}</code>}>
+        <button type="button" className="cx-secondary" disabled={locked} onClick={onCopyProxy}>
+          <Copy size={14} />{t("复制地址")}
+        </button>
+      </CxRow>}
+      {status.active && <CxRow icon={<Activity />} title={t("桥接流量统计")}
+        badges={<CxBadge tone={status.activity.lastError ? "warn" : status.activity.answeredOffers ? "ok" : "neutral"}>
+          {status.activity.lastError ? t("上次请求失败") : status.activity.answeredOffers ? t("已收到应答") : t("等待客户端")}
+        </CxBadge>}
+        detail={<>
+          {t("已拦截连接")} {status.activity.interceptedConnections} · {t("已透传连接")} {status.activity.passthroughConnections} · {t("官方信令应答")} {status.activity.answeredOffers} · {t("失败")} {status.activity.failedOffers}
+          {status.activity.lastError && <><br />{failure(status.activity.lastError)}</>}
+        </>} />}
+    </CxCard>
+    <p className="cx-set-note">{t("将官方 Skydive.app 的 WebRTC 信令按进程分流至上方已开启的本机中转，其他浏览器与 ChatGPT 流量 L4 原始透传不解密。")}</p>
+  </CxSection>;
+}
 
 function officialFailure(error: unknown) {
   switch (error instanceof Error ? error.message : error) {
@@ -134,7 +253,7 @@ export function OfficialSkydiveCard({ status, busy, message, onAction, onReturn,
       </CxRow>
     </CxCard>
     {status && message && <p className="cx-set-note" role={message.error ? "alert" : "status"}>{message.text}</p>}
-    <p className="cx-set-note">{t("官方应用使用 ChatGPT 账号和套餐额度，需要账号有 Skydive 权限。它不会使用下方中转、API Key 或虚拟身份。")}</p>
+    <p className="cx-set-note">{t("官方应用开启桥接后可将信令改道至下方中转；关闭桥接或切回官方应用后立即恢复直连 OpenAI。")}</p>
   </CxSection>;
 }
 
@@ -192,20 +311,34 @@ export function SkydivePanel() {
   const [providerId, setProviderId] = useState("");
   const [protocol, setProtocol] = useState<Protocol>("cliProxyApi");
   const [active, setActive] = useState<Status | null>(null);
-  const [busy, setBusy] = useState<"load" | "switch" | "probe" | "copy" | "">("load");
+  const [bridge, setBridge] = useState<BridgeStatus | null>(null);
+  const [busy, setBusy] = useState<"load" | "switch" | "probe" | "copy" | "bridge-load" | "bridge-ca" | "bridge-route" | "bridge-toggle" | "">("load");
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const epoch = useRef(0);
   const probe = useRef<AbortController | null>(null);
   const selected = active?.provider ?? providers.find(p => p.id === providerId);
+
+  async function refreshBridge() {
+    try {
+      const next = await invoke<BridgeStatus>("skydive_bridge_status");
+      setBridge(previous => keepIfSame(previous, next));
+    } catch {
+      // 忽略次要轮询异常
+    }
+  }
 
   async function refresh() {
     const current = ++epoch.current;
     setBusy("load");
     setMessage(null);
     try {
-      const running = await invoke<Status | null>("skydive_status");
+      const [running, bridgeNext] = await Promise.all([
+        invoke<Status | null>("skydive_status"),
+        invoke<BridgeStatus>("skydive_bridge_status").catch(() => null),
+      ]);
       if (epoch.current !== current) return;
       setActive(running);
+      if (bridgeNext) setBridge(bridgeNext);
       if (running) {
         setProtocol(running.protocol);
         setProviderId(running.provider.id);
@@ -230,14 +363,18 @@ export function SkydivePanel() {
 
   usePolling(async () => {
     const current = epoch.current;
-    const next = await invoke<Status | null>("skydive_status");
+    const [next, bridgeNext] = await Promise.all([
+      invoke<Status | null>("skydive_status"),
+      invoke<BridgeStatus>("skydive_bridge_status").catch(() => null),
+    ]);
     if (epoch.current !== current) return;
     if (active?.generation !== next?.generation) {
       await refresh();
       return;
     }
     setActive(previous => keepIfSame(previous, next));
-  }, 2500, { enabled: !!active && !busy, immediate: false });
+    if (bridgeNext) setBridge(previous => keepIfSame(previous, bridgeNext));
+  }, 2500, { enabled: (!!active || !!bridge?.active) && !busy, immediate: false });
 
   async function toggle() {
     if (busy || !selected) return;
@@ -274,12 +411,92 @@ export function SkydivePanel() {
       await invoke("skydive_official_open", { target: "launch", generation: active.generation });
       if (epoch.current !== current) return;
       setActive(null);
+      await refreshBridge();
       setMessage({ text: t("官方应用正在运行，本机中转已关闭。请在官方应用中确认账号和会话状态。") });
     } catch (error) {
       if (epoch.current !== current) return;
       setMessage({ text: error === "connector_disabled" ? failure(error) : officialFailure(error), error: true });
     } finally {
       if (epoch.current === current) setBusy("");
+    }
+  }
+
+  async function trustCa(trust: boolean) {
+    if (busy) return;
+    setBusy("bridge-ca");
+    setMessage(null);
+    try {
+      if (trust) {
+        const accepted = await appConfirm(
+          t("将把 Codex++ 本地根证书添加到当前用户的登录钥匙串，仅用于本机 Skydive.app 桥接。之后可随时在此一键移除。"),
+          { title: t("信任本地证书？"), confirmText: t("信任证书") },
+        );
+        if (!accepted) return;
+      }
+      const next = await invoke<BridgeStatus>(trust ? "skydive_bridge_trust_ca" : "skydive_bridge_untrust_ca");
+      setBridge(next);
+      setMessage({ text: trust ? t("本地根证书已信任。") : t("已移除本地根证书信任。") });
+    } catch (error) {
+      setMessage({ text: bridgeFailure(error), error: true });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function manageRoute(install: boolean) {
+    if (busy) return;
+    setBusy("bridge-route");
+    setMessage(null);
+    try {
+      const accepted = await appConfirm(
+        install
+          ? t("将通过 macOS 系统管理员弹窗安装按需透明路由守护进程。仅在开启桥接时映射 chatgpt.com，关闭或退出 Codex++ 时自动清理。")
+          : t("将通过 macOS 系统管理员弹窗卸载透明路由守护进程，并彻底清理 /etc/hosts 与 pf 锚点。"),
+        {
+          title: install ? t("安装系统透明路由？") : t("卸载系统透明路由？"),
+          confirmText: install ? t("安装透明路由") : t("卸载路由"),
+        },
+      );
+      if (!accepted) return;
+      const next = await invoke<BridgeStatus>(install ? "skydive_bridge_install_route" : "skydive_bridge_uninstall_route");
+      setBridge(next);
+      setMessage({ text: install ? t("按需透明路由已安装并就绪。") : t("按需透明路由已卸载，系统路由已恢复干净。") });
+    } catch (error) {
+      setMessage({ text: bridgeFailure(error), error: true });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function toggleBridge() {
+    if (busy || !bridge) return;
+    setBusy("bridge-toggle");
+    setMessage(null);
+    try {
+      const next = bridge.active
+        ? await invoke<BridgeStatus>("skydive_bridge_disable")
+        : active
+          ? await invoke<BridgeStatus>("skydive_bridge_enable", { generation: active.generation })
+          : bridge;
+      setBridge(next);
+      setMessage({ text: next.active ? t("官方应用桥接已开启。") : t("官方应用桥接已关闭，系统路由已恢复。") });
+    } catch (error) {
+      setMessage({ text: bridgeFailure(error), error: true });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function copyProxyAddr() {
+    if (!bridge?.proxyAddr || busy) return;
+    setBusy("copy");
+    try {
+      await navigator.clipboard.writeText(bridge.proxyAddr);
+      setMessage({ text: t("已复制本机代理地址。") });
+    } catch {
+      setMessage({ text: t("复制失败，请检查剪贴板权限。"), error: true });
+    } finally {
+      setBusy("");
     }
   }
 
@@ -361,6 +578,22 @@ export function SkydivePanel() {
       {!busy && !providers.length && !active && !message &&
         <p className="cx-set-note" role="status">{t("请先添加带 API Key 的 HTTPS 或本机中转供应商，再刷新列表。")}</p>}
     </CxSection>
+
+    {bridge?.supported && <SkydiveBridgeCard
+      status={bridge}
+      relayActive={!!active}
+      busy={busy}
+      onTrustCa={() => void trustCa(true)}
+      onUntrustCa={() => void trustCa(false)}
+      onInstallRoute={() => void manageRoute(true)}
+      onUninstallRoute={() => void manageRoute(false)}
+      onToggleBridge={() => void toggleBridge()}
+      onCopyProxy={() => void copyProxyAddr()}
+      onRefresh={() => {
+        setBusy("bridge-load");
+        void refreshBridge().finally(() => setBusy(""));
+      }}
+    />}
 
     {active && <CxSection title={t("客户端接入")}>
       <CxCard>

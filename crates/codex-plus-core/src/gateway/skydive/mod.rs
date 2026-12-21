@@ -1,9 +1,14 @@
-//! Skydive 本机信令接入及官方应用入口。切换入口不修改 Codex 登录、系统网络或模型路由。
+//! Skydive 本机信令接入、官方应用入口及内置按进程分流桥接。
 //! 开关和单用途令牌只在管理器进程中有效，常驻 helper 与管理器共用这一份状态。
+pub mod bridge;
+pub mod cert;
+mod dns;
 pub mod official;
 mod protocol;
 mod provider;
+pub mod route_watchdog;
 mod upstream;
+pub mod vault;
 
 #[cfg(test)]
 mod tests;
@@ -126,21 +131,268 @@ pub fn enable(provider_id: &str, protocol: Protocol) -> std::result::Result<Stat
     ACTIVE.activate(Arc::new(Binding::new(provider.view, protocol, port, path)))
 }
 
+struct ActiveBridge {
+    generation: String,
+    proxy: bridge::RunningBridgeProxy,
+    #[cfg(unix)]
+    lease: Option<Arc<route_watchdog::RouteLeaseGuard>>,
+}
+
+static BRIDGE: Mutex<Option<ActiveBridge>> = Mutex::new(None);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStatus {
+    pub supported: bool,
+    pub ca_ready: bool,
+    pub ca_trusted: bool,
+    pub watchdog_installed: bool,
+    pub watchdog_ready: bool,
+    pub active: bool,
+    pub generation: Option<String>,
+    pub transparent_route_active: bool,
+    pub split_addr: Option<String>,
+    pub proxy_addr: Option<String>,
+    pub vault_profile: String,
+    pub activity: bridge::BridgeActivity,
+}
+
+fn stop_bridge_sync() -> Option<ActiveBridge> {
+    let previous = BRIDGE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if previous.is_some()
+        && let Some(dir) = vault::default_skydive_support_dir()
+        && dir.join("Tasks.vault").is_dir()
+    {
+        let _ = vault::switch_profile_in_dir(&dir, "official");
+    }
+    previous
+}
+
+pub async fn bridge_disable() {
+    if let Some(active) = stop_bridge_sync() {
+        active.proxy.set_intercept_enabled(false);
+        #[cfg(unix)]
+        if let Some(lease) = active.lease {
+            lease.release().await;
+        }
+        active.proxy.abort();
+    }
+}
+
+pub fn bridge_status() -> BridgeStatus {
+    let cert_dir = cert::default_cert_dir();
+    let ca_ready = cert_dir.join(cert::CA_CERT_FILE).is_file()
+        && cert_dir.join(cert::LEAF_CERT_FILE).is_file();
+    let ca_trusted = ca_ready && cert::is_ca_trusted(&cert_dir);
+    let watchdog_installed = route_watchdog::watchdog_installed();
+    let watchdog_ready =
+        route_watchdog::watchdog_ready(std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH));
+    let vault_profile = vault::default_skydive_support_dir()
+        .map(|dir| vault::current_profile(&dir))
+        .unwrap_or_else(|| "default".to_string());
+    let guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(active) => {
+            #[cfg(unix)]
+            let transparent_route_active = active
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_active());
+            #[cfg(not(unix))]
+            let transparent_route_active = false;
+            BridgeStatus {
+                supported: cfg!(target_os = "macos"),
+                ca_ready,
+                ca_trusted,
+                watchdog_installed,
+                watchdog_ready,
+                active: true,
+                generation: Some(active.generation.clone()),
+                transparent_route_active,
+                split_addr: Some(active.proxy.split_addr.to_string()),
+                proxy_addr: active.proxy.proxy_addr.map(|addr| addr.to_string()),
+                vault_profile,
+                activity: active.proxy.stats.snapshot(),
+            }
+        }
+        None => BridgeStatus {
+            supported: cfg!(target_os = "macos"),
+            ca_ready,
+            ca_trusted,
+            watchdog_installed,
+            watchdog_ready,
+            active: false,
+            generation: None,
+            transparent_route_active: false,
+            split_addr: None,
+            proxy_addr: None,
+            vault_profile,
+            activity: bridge::BridgeActivity::default(),
+        },
+    }
+}
+
+pub fn bridge_trust_ca() -> std::result::Result<BridgeStatus, &'static str> {
+    cert::trust_ca(&cert::default_cert_dir())?;
+    Ok(bridge_status())
+}
+
+pub async fn bridge_untrust_ca() -> std::result::Result<BridgeStatus, &'static str> {
+    bridge_disable().await;
+    cert::untrust_ca(&cert::default_cert_dir())?;
+    Ok(bridge_status())
+}
+
+pub async fn bridge_install_route() -> std::result::Result<BridgeStatus, &'static str> {
+    tokio::task::spawn_blocking(route_watchdog::install_watchdog_interactive)
+        .await
+        .map_err(|_| "route_install_failed")??;
+    // 若桥接已经开启但此前未安装透明路由，立即补拿租约激活透明路由。
+    #[cfg(unix)]
+    {
+        let split_port = {
+            let guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|b| b.lease.is_none())
+                .map(|b| (b.generation.clone(), b.proxy.split_addr.port()))
+        };
+        if let Some((gen_id, port)) = split_port
+            && let Ok(lease) = route_watchdog::RouteLeaseGuard::acquire(
+                std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH),
+                port,
+            )
+            .await
+        {
+            let lease = Arc::new(lease);
+            let attached = {
+                let mut guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = guard.as_mut()
+                    && active.generation == gen_id
+                {
+                    active.lease = Some(Arc::clone(&lease));
+                    true
+                } else {
+                    false
+                }
+            };
+            if !attached {
+                lease.release().await;
+            }
+        }
+    }
+    Ok(bridge_status())
+}
+
+pub async fn bridge_uninstall_route() -> std::result::Result<BridgeStatus, &'static str> {
+    bridge_disable().await;
+    tokio::task::spawn_blocking(route_watchdog::uninstall_watchdog_interactive)
+        .await
+        .map_err(|_| "route_uninstall_failed")??;
+    Ok(bridge_status())
+}
+
+/// 为当前开启的中转绑定启动官方 Skydive.app 按进程分流桥接。
+pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus, &'static str> {
+    if !cfg!(target_os = "macos") {
+        return Err("bridge_unsupported");
+    }
+    let binding = checked(generation)?;
+    let cert_dir = cert::default_cert_dir();
+    let bundle = cert::ensure_local_certs(&cert_dir).map_err(|_| "cert_generate_failed")?;
+    if !cert::is_ca_trusted(&cert_dir) {
+        return Err("cert_not_trusted");
+    }
+    let acceptor = bundle
+        .build_tls_acceptor()
+        .map_err(|_| "cert_generate_failed")?;
+
+    // 若已有旧桥接实例，先优雅关闭并释放旧租约。
+    bridge_disable().await;
+
+    let proxy = bridge::spawn_bridge_proxy(
+        bridge::BridgeProxyConfig::default(),
+        acceptor,
+        Arc::clone(&binding),
+    )
+    .await
+    .map_err(|_| "bridge_start_failed")?;
+
+    #[cfg(unix)]
+    let lease = {
+        let sock = std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH);
+        if route_watchdog::watchdog_ready(sock) {
+            match route_watchdog::RouteLeaseGuard::acquire(sock, proxy.split_addr.port()).await {
+                Ok(guard) => Some(Arc::new(guard)),
+                Err(_) => {
+                    proxy.abort();
+                    return Err("route_activate_failed");
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    // 确认中转绑定在异步建连期间未被关闭或替换。
+    if checked(generation).is_err() {
+        #[cfg(unix)]
+        if let Some(lease) = lease {
+            lease.release().await;
+        }
+        proxy.abort();
+        return Err(OFF.1);
+    }
+
+    if let Some(dir) = vault::default_skydive_support_dir()
+        && dir.join("Tasks").exists()
+    {
+        let key = vault::profile_key(false, &binding.info.provider.id);
+        let _ = vault::switch_profile_in_dir(&dir, &key);
+    }
+
+    *BRIDGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveBridge {
+        generation: generation.to_string(),
+        proxy,
+        #[cfg(unix)]
+        lease,
+    });
+    Ok(bridge_status())
+}
+
 pub fn disable() {
+    drop(stop_bridge_sync());
     ACTIVE.revoke(None);
 }
 
 /// 前端异步确认框或旧窗口不能关闭新一轮中转。
 pub fn disable_generation(generation: &str) -> std::result::Result<(), &'static str> {
+    if BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|b| b.generation == generation)
+    {
+        drop(stop_bridge_sync());
+    }
     ACTIVE.revoke(Some(generation)).map(|_| ()).ok_or(OFF.1)
 }
 
-/// 先确认官方副本正在运行且已完成首次配置。任何失败均保留原绑定和令牌。
+/// 先停桥接释放透明路由，再确认官方副本正在运行且已完成首次配置。任何失败均保留原中转绑定和令牌。
 pub fn switch_to_official(generation: &str) -> std::result::Result<official::Status, &'static str> {
+    if BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|b| b.generation == generation)
+    {
+        drop(stop_bridge_sync());
+    }
     ACTIVE.switch_to_official(generation, || official::inspect_or_open(Some(official::Target::Launch)))
 }
 
 pub(crate) async fn shutdown() {
+    bridge_disable().await;
     if let Some(binding) = ACTIVE.revoke(None) {
         // 先撤销授权，等在途协商取消、RawRoute 控制通道关闭并发出挂断，再停止运行时。
         let _ = tokio::time::timeout(Duration::from_secs(3), binding.stop.closed()).await;

@@ -543,3 +543,270 @@ async fn upstream_errors_and_redirects_are_sanitized_and_never_retried() {
         mock.await.unwrap();
     }
 }
+
+fn build_test_tls_connector(ca_pem: &str) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in cert::parse_cert_chain_pem(ca_pem).unwrap() {
+        roots.add(cert).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+async fn read_raw_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert_ne!(n, 0, "响应提前结束");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8(buf[..head_end].to_vec()).unwrap();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert_ne!(n, 0);
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    (head, body)
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4() {
+    let cert_dir = tempfile::tempdir().unwrap();
+    let bundle = cert::ensure_local_certs(cert_dir.path()).unwrap();
+    let acceptor = bundle.build_tls_acceptor().unwrap();
+    let connector = build_test_tls_connector(&bundle.ca_cert_pem);
+
+    // 1. 模拟中转上游（CLIProxyAPI /v1/skydive）
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", relay_listener.local_addr().unwrap());
+    let (_temp, binding) = fixture(&relay_url, Protocol::CliProxyApi);
+
+    // 2. 模拟真实 chatgpt.com HTTP 回退上游（验证不伪造权限/usage）
+    let real_chatgpt_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real_chatgpt_origin = format!("http://{}", real_chatgpt_http.local_addr().unwrap());
+
+    // 3. 模拟 L4 原始透传上游（非目标进程不经过 TLS 解密，直接字节透传）
+    let raw_passthrough = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_passthrough_addr = raw_passthrough.local_addr().unwrap();
+
+    let mut cfg = bridge::BridgeProxyConfig {
+        split_bind_addr: "127.0.0.1:0".parse().unwrap(),
+        proxy_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        bind_ipv6_loopback: false,
+        intercept_processes: Vec::new(),
+        intercept_pids: [std::process::id()].into_iter().collect(),
+        passthrough_upstream_host: "chatgpt.com".to_string(),
+        passthrough_upstream_port: 443,
+        passthrough_upstream_override: Some(raw_passthrough_addr),
+        fallback_http_origin_override: Some(real_chatgpt_origin),
+        dns_servers: Vec::new(),
+    };
+
+    let running = bridge::spawn_bridge_proxy(cfg.clone(), acceptor.clone(), Arc::clone(&binding))
+        .await
+        .unwrap();
+
+    // 模拟中转：校验只收到供应商 API Key，绝未收到官方 Skydive 发来的 ChatGPT OAuth 令牌。
+    let relay_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (socket, head, _) = receive(&relay_listener).await;
+            assert!(head.starts_with("post /v1/skydive http/1.1"));
+            assert!(head.contains(&format!("authorization: bearer {KEY}")));
+            assert!(!head.contains("official-chatgpt-oauth-secret"));
+            let reply = json!({
+                "session": {"id": "bridged-session-1"},
+                "transport": {"type": "webrtc", "dcid": 0, "sdp": SDP}
+            })
+            .to_string();
+            respond(socket, "201 Created", "Content-Type: application/json\r\n", &reply).await;
+        }
+    });
+
+    // 模拟真实 chatgpt.com：确认 /backend-api/wham/usage 原样转发并保留官方 OAuth 头。
+    let real_task = tokio::spawn(async move {
+        let (mut socket, _) = real_chatgpt_http.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+        }
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.starts_with("get /backend-api/wham/usage http/1.1"));
+        assert!(lower.contains("authorization: bearer official-chatgpt-oauth-secret"));
+        respond(
+            socket,
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"plan_type":"real_official","rate_limit":{"allowed":true}}"#,
+        )
+        .await;
+    });
+
+    // A. Split-TLS 直连测试（同一 keep-alive TLS 连接上测试 robots / rgstr / realtime/sd / wham/usage）
+    {
+        let tcp = tokio::net::TcpStream::connect(running.split_addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("chatgpt.com").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        // /robots.txt
+        tls.write_all(b"GET /robots.txt HTTP/1.1\r\nHost: chatgpt.com\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(body.is_empty());
+
+        // /ces/v1/rgstr
+        tls.write_all(
+            b"POST /ces/v1/rgstr HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert_eq!(body, b"{}");
+
+        // /realtime/sd（携带官方 OAuth 令牌，验证被改道到中转且令牌不泄漏）
+        let offer_bytes = offer().to_string();
+        let req = format!(
+            "POST /realtime/sd?dcid=0 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer official-chatgpt-oauth-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            offer_bytes.len(),
+            offer_bytes
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 201"));
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["session"]["id"], "bridged-session-1");
+        assert_eq!(answer["transport"]["sdp"], SDP);
+
+        // /backend-api/wham/usage（验证透明转发至真实 chatgpt.com）
+        tls.write_all(
+            b"GET /backend-api/wham/usage HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer official-chatgpt-oauth-secret\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 200"));
+        let usage: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(usage["plan_type"], "real_official");
+    }
+
+    // B. 经内置 SOCKS5 代理端口走 chatgpt.com:443（零提权接入路径）
+    let proxy_addr = running.proxy_addr.unwrap();
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await.unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        let domain = b"chatgpt.com";
+        let mut connect = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+        connect.extend_from_slice(domain);
+        connect.extend_from_slice(&443u16.to_be_bytes());
+        s.write_all(&connect).await.unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x00);
+
+        let server_name = rustls::pki_types::ServerName::try_from("chatgpt.com").unwrap();
+        let mut tls = connector.connect(server_name, s).await.unwrap();
+        let offer_bytes = offer().to_string();
+        let req = format!(
+            "POST /realtime/sd HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            offer_bytes.len(),
+            offer_bytes
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 201"));
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["session"]["id"], "bridged-session-1");
+    }
+
+    // C. 经同一端口的 HTTP CONNECT 代理走 chatgpt.com:443
+    {
+        let mut s = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut line = vec![0u8; 64];
+        let n = s.read(&mut line).await.unwrap();
+        assert!(std::str::from_utf8(&line[..n]).unwrap().contains("200 Connection Established"));
+
+        let server_name = rustls::pki_types::ServerName::try_from("chatgpt.com").unwrap();
+        let mut tls = connector.connect(server_name, s).await.unwrap();
+        let offer_bytes = offer().to_string();
+        let req = format!(
+            "POST /v1/connect HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            offer_bytes.len(),
+            offer_bytes
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let (head, _) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 201"));
+    }
+
+    let snap = running.stats.snapshot();
+    assert_eq!(snap.intercepted_connections, 3);
+    assert_eq!(snap.answered_offers, 3);
+    assert_eq!(snap.failed_offers, 0);
+
+    // D. 关闭拦截或非目标进程 -> L4 原始字节直通透传，不触碰 TLS 握手！
+    running.set_intercept_enabled(false);
+    let passthrough_task = tokio::spawn(async move {
+        let (mut sock, _) = raw_passthrough.accept().await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = sock.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"RAW-L4-BYTES");
+        sock.write_all(b"RAW-L4-REPLY").await.unwrap();
+    });
+    {
+        let mut tcp = tokio::net::TcpStream::connect(running.split_addr).await.unwrap();
+        tcp.write_all(b"RAW-L4-BYTES").await.unwrap();
+        let mut reply = [0u8; 16];
+        let n = tcp.read(&mut reply).await.unwrap();
+        assert_eq!(&reply[..n], b"RAW-L4-REPLY");
+    }
+    assert_eq!(running.stats.snapshot().passthrough_connections, 1);
+
+    // 验证配置不包含当前 PID 时也不会拦截
+    cfg.intercept_pids.clear();
+    assert!(!cfg.should_intercept(Some(&bridge::ProcessIdentity {
+        pid: std::process::id(),
+        exe_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
+        process_name: "Google Chrome".to_string(),
+    })));
+    cfg.intercept_processes = vec!["Skydive".to_string()];
+    assert!(cfg.should_intercept(Some(&bridge::ProcessIdentity {
+        pid: 99999,
+        exe_path: "/Applications/ChatGPT.app/Contents/Resources/Skydive.app/Contents/MacOS/Skydive".to_string(),
+        process_name: "Skydive".to_string(),
+    })));
+
+    timeout(Duration::from_secs(5), relay_task).await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), real_task).await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), passthrough_task).await.unwrap().unwrap();
+    running.abort();
+}
+

@@ -31,7 +31,7 @@ test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测
   assert.match(html, /官方 Skydive/);
   assert.match(html, /Skydive\.app/);
   assert.match(html, /检测中…/);
-  assert.match(html, /不会使用下方中转、API Key 或虚拟身份/);
+  assert.match(html, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
   assert.match(html, /Skydive 接入器/);
   assert.match(html, /CLIProxyAPI/);
   assert.match(html, /aria-checked="false"/);
@@ -78,7 +78,7 @@ test("已启用中转时可以切回官方，显示的客户端状态不冒充�
     busy: null, message: null, onAction: () => assert.fail(), onReturn: () => assert.fail(),
   }));
   assert.match(card, /切回官方应用/);
-  assert.match(card, /不会使用下方中转/);
+  assert.match(card, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
   assert.doesNotMatch(card, /已连接|已连通|已登录/);
   for (const [pending, answered, failed, lastError, label] of [
     [0, 0, 0, null, "等待客户端"],
@@ -292,15 +292,113 @@ test("测试从不采集媒体或执行远程操作，入口仅管理器主窗�
   const commands = readFileSync(new URL("../src-tauri/src/skydive_commands.rs", import.meta.url), "utf8");
   assert.match(commands, /window.label\(\) != crate::MAIN_WINDOW_LABEL/);
   const registry = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-  for (const command of ["skydive_official_status", "skydive_official_open"]) {
-    assert.ok(commands.includes(`fn ${command}(`));
-    assert.ok(registry.includes(`skydive_commands::${command},`));
+  for (const command of [
+    "skydive_official_status",
+    "skydive_official_open",
+    "skydive_bridge_status",
+    "skydive_bridge_trust_ca",
+    "skydive_bridge_untrust_ca",
+    "skydive_bridge_install_route",
+    "skydive_bridge_uninstall_route",
+    "skydive_bridge_enable",
+    "skydive_bridge_disable",
+  ]) {
+    assert.ok(commands.includes(`fn ${command}(`), `missing command ${command}`);
+    assert.ok(registry.includes(`skydive_commands::${command},`), `unregistered command ${command}`);
   }
   assert.match(commands, /official::inspect_or_open\(None\)/);
   assert.match(commands, /official::inspect_or_open\(Some\(target\)\)/);
   assert.match(commands, /skydive::switch_to_official\(&id\)/);
   assert.match(commands, /skydive::disable_generation\(&generation\)/);
   const handlers = commands.split("#[tauri::command]").slice(1);
-  assert.ok(handlers.length >= 5);
+  assert.ok(handlers.length >= 12);
   for (const handler of handlers) assert.match(handler, /main_window\(&window\)\?/);
+});
+
+test("官方应用桥接卡片按证书、路由和代理模式准确呈现状态与控制边界", async () => {
+  const { SkydiveBridgeCard } = await panel;
+  const base = {
+    supported: true,
+    caReady: false,
+    caTrusted: false,
+    watchdogInstalled: false,
+    watchdogReady: false,
+    active: false,
+    generation: null,
+    transparentRouteActive: false,
+    splitAddr: null,
+    proxyAddr: null,
+    vaultProfile: "default",
+    activity: {
+      interceptedConnections: 0,
+      passthroughConnections: 0,
+      answeredOffers: 0,
+      failedOffers: 0,
+      lastError: null,
+    },
+  };
+  const noop = () => {};
+  const unready = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: base, relayActive: false, busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(unready, /官方应用桥接/);
+  assert.match(unready, /未信任/);
+  assert.match(unready, /未安装/);
+  assert.match(unready, /信任证书/);
+  assert.match(unready, /安装透明路由/);
+  assert.match(unready, /请先开启上方「本机信令服务」并完成「本地根证书」信任/);
+
+  const proxyMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: {
+      ...base,
+      caReady: true,
+      caTrusted: true,
+      active: true,
+      generation: "gen-1",
+      splitAddr: "127.0.0.1:8443",
+      proxyAddr: "127.0.0.1:18443",
+      activity: {
+        interceptedConnections: 2,
+        passthroughConnections: 5,
+        answeredOffers: 1,
+        failedOffers: 0,
+        lastError: null,
+      },
+    },
+    relayActive: true,
+    busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(proxyMode, /已信任/);
+  assert.match(proxyMode, /移除信任/);
+  assert.match(proxyMode, /代理模式运行中/);
+  assert.match(proxyMode, /127\.0\.0\.1:18443/);
+  assert.match(proxyMode, /已拦截连接 2/);
+  assert.match(proxyMode, /已透传连接 5/);
+  assert.match(proxyMode, /官方信令应答 1/);
+
+  const transparentMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: {
+      ...base,
+      caReady: true,
+      caTrusted: true,
+      watchdogInstalled: true,
+      watchdogReady: true,
+      active: true,
+      generation: "gen-1",
+      transparentRouteActive: true,
+      splitAddr: "127.0.0.1:8443",
+      proxyAddr: "127.0.0.1:18443",
+    },
+    relayActive: true,
+    busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(transparentMode, /已激活/);
+  assert.match(transparentMode, /卸载路由/);
+  assert.match(transparentMode, /透明路由已激活/);
 });
