@@ -940,7 +940,12 @@ export function RelayScreen({
       }) ? (
         <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
       ) : null}
-      <SkydiveControl onComputerUse={onComputerUse} />
+      <SkydiveControl
+        chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}
+        codexAppSkipCloudSession={normalized.codexAppSkipCloudSession === true}
+        nativeAuthMode={normalized.chatgptCompatEnabled === true ? "local" : normalized.nativeAuthSelection?.mode}
+        onComputerUse={onComputerUse}
+      />
       <SshProviderControl enabled={normalized.relayProfilesEnabled} />
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；

@@ -2,7 +2,7 @@
 #[cfg(any(target_os = "macos", windows, test))]
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SkydiveStatus {
     Ready,
@@ -12,17 +12,32 @@ pub enum SkydiveStatus {
     MissingDesktop,
     UpdateApp,
     UnsupportedOs,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    ElevatedProcess,
     OpenFailed,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
 const SKYDIVE_LINK: &str = "codex://skydive";
 
+#[cfg(any(windows, test))]
+const ELEVATED_MSIX_ACTIVATION_HINT: &str = "Codex++ 当前以管理员（提权）身份运行，Windows 不允许提权进程激活 Microsoft Store / MSIX 打包应用（ChatGPT Desktop）。请取消「以管理员身份运行」并以普通权限重启 Codex++ 后重试。";
+
 #[cfg(any(target_os = "macos", windows, test))]
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Installation {
     root: PathBuf,
     status: SkydiveStatus,
+    /// 仅当状态为 Unverified 且确认属于已注册的 OpenAI.ChatGPT-Desktop MSIX 包时填充，
+    /// 供用户明确确认 `allow_unverified: true` 后按精确 AUMID 激活。
+    unverified_aumid: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsOpenTarget {
+    PackagedAumid(String),
+    StandaloneExecutable(PathBuf),
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -45,19 +60,67 @@ fn companion_present(app: &Path, mac: bool) -> Option<bool> {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+fn is_chatgpt_desktop_aumid(aumid: &str) -> bool {
+    const PREFIX: &str = "OpenAI.ChatGPT-Desktop_";
+    let Some((family, app_id)) = aumid.split_once('!') else {
+        return false;
+    };
+    !app_id.is_empty()
+        && family
+            .get(..PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+        && family.len() > PREFIX.len()
+}
+
+#[cfg(any(windows, test))]
+fn is_elevated_activation_error(error: &str, is_elevated: bool) -> bool {
+    if is_elevated {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    // 通用的 0x80070005 / Access is denied / 拒绝访问在非提权进程中也可能是普通 ACL 拒绝，
+    // 仅在 is_elevated == true（上方已返回）时归类为 ElevatedProcess，避免误报。
+    lower.contains("0x800702e4")
+        || lower.contains("elevat")
+        || lower.contains("administrator")
+        || error.contains("需要提升")
+}
+
+#[cfg(any(windows, test))]
+fn classify_activation_error(error: &str, is_elevated: bool) -> SkydiveStatus {
+    if is_elevated_activation_error(error, is_elevated) {
+        SkydiveStatus::ElevatedProcess
+    } else {
+        SkydiveStatus::OpenFailed
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn map_unverified_open_error(reason: SkydiveStatus, allow_unverified: bool) -> SkydiveStatus {
+    // 用户已明确确认 allow_unverified，但无已验证的 ChatGPT Desktop AUMID 可激活时，
+    // 返回 OpenFailed 而不是继续静默循环返回 Unverified。
+    if allow_unverified && reason == SkydiveStatus::Unverified {
+        SkydiveStatus::OpenFailed
+    } else {
+        reason
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 fn choose_installation(
     preferred: Option<PathBuf>,
     alternatives: impl IntoIterator<Item = PathBuf>,
     mac: bool,
     major: Option<u32>,
     probe: impl Fn(&Path, bool) -> Option<bool>,
+    resolve_unverified_aumid: impl Fn(&Path) -> Option<String>,
 ) -> Result<Installation, SkydiveStatus> {
     if mac && major.is_some_and(|version| version < 26) {
         return Err(SkydiveStatus::UnsupportedOs);
     }
 
     let mut found = false;
-    let mut unreadable = false;
+    let mut unreadable_roots = Vec::new();
     let mut checked = Vec::new();
     for root in preferred.iter().cloned().chain(alternatives) {
         if checked.contains(&root) {
@@ -73,13 +136,30 @@ fn choose_installation(
                 } else {
                     SkydiveStatus::Ready
                 };
-                return Ok(Installation { root, status });
+                return Ok(Installation {
+                    root,
+                    status,
+                    unverified_aumid: None,
+                });
             }
-            None => unreadable = true,
+            None => unreadable_roots.push(root),
             Some(false) => {}
         }
     }
-    if unreadable {
+    if !unreadable_roots.is_empty() {
+        // WindowsApps ACL 导致目录不可读时，若存在已验证注册的 OpenAI.ChatGPT-Desktop MSIX 包，
+        // 仍返回 Unverified（不自动打开），仅保留该精确 AUMID 供用户显式确认 allow_unverified 后激活。
+        for root in unreadable_roots {
+            if let Some(aumid) =
+                resolve_unverified_aumid(&root).filter(|id| is_chatgpt_desktop_aumid(id))
+            {
+                return Ok(Installation {
+                    root,
+                    status: SkydiveStatus::Unverified,
+                    unverified_aumid: Some(aumid),
+                });
+            }
+        }
         // 读不到目录不代表没有组件，也不能把 URL 交给可能指向另一个版本的系统关联。
         Err(SkydiveStatus::Unverified)
     } else if found {
@@ -87,6 +167,72 @@ fn choose_installation(
     } else {
         Err(SkydiveStatus::MissingDesktop)
     }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_open_target(
+    installation: &Installation,
+    packaged_aumid: impl FnOnce(&Path) -> Option<String>,
+    standalone_executable: impl FnOnce(&Path) -> PathBuf,
+    is_elevated: bool,
+) -> Result<WindowsOpenTarget, SkydiveStatus> {
+    if installation.status == SkydiveStatus::Unverified {
+        let Some(aumid) = installation
+            .unverified_aumid
+            .as_deref()
+            .filter(|id| is_chatgpt_desktop_aumid(id))
+        else {
+            // Unverified 仅允许激活已验证注册的 OpenAI.ChatGPT-Desktop AUMID，绝不回退到路径或全局协议。
+            return Err(SkydiveStatus::OpenFailed);
+        };
+        if is_elevated {
+            return Err(SkydiveStatus::ElevatedProcess);
+        }
+        return Ok(WindowsOpenTarget::PackagedAumid(aumid.to_string()));
+    }
+    // 选择已验证的安装，不让全局 codex:// 关联把请求送回旧版。
+    if let Some(id) = packaged_aumid(&installation.root) {
+        if is_elevated {
+            return Err(SkydiveStatus::ElevatedProcess);
+        }
+        return Ok(WindowsOpenTarget::PackagedAumid(id));
+    }
+    let exe = standalone_executable(&installation.root);
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err(SkydiveStatus::OpenFailed);
+    }
+    Ok(WindowsOpenTarget::StandaloneExecutable(exe))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_alternate_candidates(search_roots: &[PathBuf]) -> Vec<PathBuf> {
+    use codex_plus_core::app_paths;
+
+    let mut apps = Vec::new();
+    for root in search_roots {
+        for candidate in [
+            root.join("ChatGPT.app"),
+            root.join("OpenAI").join("ChatGPT.app"),
+        ] {
+            if candidate.is_dir()
+                && let Some(app) = app_paths::normalize_codex_app_path(&candidate)
+                && !apps.contains(&app)
+            {
+                apps.push(app);
+            }
+        }
+    }
+    for app in app_paths::find_macos_codex_apps(search_roots) {
+        if !apps.contains(&app) {
+            apps.push(app);
+        }
+    }
+    apps
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn resolve_unverified_chatgpt_aumid(root: &Path) -> Option<String> {
+    codex_plus_core::app_paths::verified_registered_packaged_aumid(root)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -102,13 +248,7 @@ fn inspect_desktop() -> Result<Installation, SkydiveStatus> {
     let mut others = Vec::new();
     #[cfg(target_os = "macos")]
     let major = {
-        for root in app_paths::macos_default_search_roots() {
-            for name in ["ChatGPT.app", "OpenAI/ChatGPT.app", "Codex.app"] {
-                if let Some(app) = app_paths::normalize_codex_app_path(&root.join(name)) {
-                    others.push(app);
-                }
-            }
-        }
+        others.extend(macos_alternate_candidates(&app_paths::macos_default_search_roots()));
         std::process::Command::new("/usr/bin/sw_vers")
             .arg("-productVersion")
             .output()
@@ -121,18 +261,37 @@ fn inspect_desktop() -> Result<Installation, SkydiveStatus> {
     let major = {
         others.extend(app_paths::windows_codex_app_dirs());
         others.extend(app_paths::find_standalone_codex_app_dir());
-        if let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
-            for name in [r"OpenAI\ChatGPT\bin", r"OpenAI\ChatGPT", r"Programs\OpenAI\ChatGPT"] {
-                others.extend(app_paths::normalize_codex_app_path(&root.join(name)));
-            }
-        }
+        others.extend(app_paths::windows_standalone_chatgpt_app_dirs());
         None
     };
-    choose_installation(preferred, others, cfg!(target_os = "macos"), major, companion_present)
+    let selected = choose_installation(
+        preferred,
+        others,
+        cfg!(target_os = "macos"),
+        major,
+        companion_present,
+        resolve_unverified_chatgpt_aumid,
+    );
+    #[cfg(windows)]
+    if let Ok(ref installation) = selected {
+        let needs_msix = installation.unverified_aumid.is_some()
+            || app_paths::packaged_app_user_model_id(&installation.root).is_some();
+        if needs_msix && codex_plus_core::windows_current_process_is_elevated() {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "skydive_elevated_blocked",
+                serde_json::json!({ "hint": ELEVATED_MSIX_ACTIVATION_HINT }),
+            );
+            return Err(SkydiveStatus::ElevatedProcess);
+        }
+    }
+    selected
 }
 
 #[cfg(target_os = "macos")]
 async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
+    if installation.status == SkydiveStatus::Unverified {
+        return Err(SkydiveStatus::OpenFailed);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         std::process::Command::new("/usr/bin/open")
             .arg("-a")
@@ -150,30 +309,81 @@ async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
 async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
     use codex_plus_core::app_paths;
     use std::os::windows::process::CommandExt;
-    // 选择已验证的安装，不让全局 codex:// 关联把请求送回旧版。激活超时不重发。
-    if let Some(id) = app_paths::packaged_app_user_model_id(&installation.root) {
-        return codex_plus_core::launcher::activate_packaged_app(&id, SKYDIVE_LINK)
-            .await.map(|_| ()).map_err(|_| SkydiveStatus::OpenFailed);
+
+    let is_elevated = codex_plus_core::windows_current_process_is_elevated();
+    let target = match resolve_windows_open_target(
+        &installation,
+        app_paths::packaged_app_user_model_id,
+        app_paths::build_codex_executable,
+        is_elevated,
+    ) {
+        Ok(target) => target,
+        Err(SkydiveStatus::ElevatedProcess) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "skydive_elevated_blocked",
+                serde_json::json!({ "hint": ELEVATED_MSIX_ACTIVATION_HINT }),
+            );
+            return Err(SkydiveStatus::ElevatedProcess);
+        }
+        Err(status) => return Err(status),
+    };
+
+    match target {
+        WindowsOpenTarget::PackagedAumid(id) => {
+            // 激活超时不重发，也绝不回退到全局 codex:// 关联或按路径直接启动。
+            codex_plus_core::launcher::activate_packaged_app(&id, SKYDIVE_LINK)
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    let message = error.to_string();
+                    let status = classify_activation_error(
+                        &message,
+                        codex_plus_core::windows_current_process_is_elevated(),
+                    );
+                    if status == SkydiveStatus::ElevatedProcess {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "skydive_elevated_blocked",
+                            serde_json::json!({
+                                "hint": ELEVATED_MSIX_ACTIVATION_HINT,
+                                "error": message,
+                            }),
+                        );
+                    } else {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "skydive_open_failed",
+                            serde_json::json!({ "error": message }),
+                        );
+                    }
+                    status
+                })
+        }
+        WindowsOpenTarget::StandaloneExecutable(exe) => {
+            let mut child = std::process::Command::new(exe)
+                .creation_flags(codex_plus_core::windows_create_no_window())
+                .arg(SKYDIVE_LINK)
+                .spawn()
+                .map_err(|_| SkydiveStatus::OpenFailed)?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
     }
-    let exe = app_paths::build_codex_executable(&installation.root);
-    if !exe.is_absolute() || !exe.is_file() {
-        return Err(SkydiveStatus::OpenFailed);
-    }
-    let mut child = std::process::Command::new(exe)
-        .creation_flags(codex_plus_core::windows_create_no_window())
-        .arg(SKYDIVE_LINK)
-        .spawn()
-        .map_err(|_| SkydiveStatus::OpenFailed)?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-fn requires_confirmation(status: &SkydiveStatus, allow_alternate: bool) -> bool {
+fn requires_confirmation(
+    status: &SkydiveStatus,
+    allow_alternate: bool,
+    allow_unverified: bool,
+) -> bool {
     // 探测和打开之间桌面端可能刚好更新。只打开用户刚刚选择的那种安装。
-    (*status == SkydiveStatus::AlternateAvailable) != allow_alternate
+    match status {
+        SkydiveStatus::Ready => allow_alternate,
+        SkydiveStatus::AlternateAvailable => !allow_alternate,
+        SkydiveStatus::Unverified => !allow_unverified,
+        _ => true,
+    }
 }
 
 // 两个入口只供管理器主窗口使用。检查不启动应用，打开不接受 URL、路径和账号。
@@ -198,29 +408,31 @@ pub async fn check_chatgpt_skydive(window: tauri::WebviewWindow) -> SkydiveStatu
 pub async fn open_chatgpt_skydive(
     window: tauri::WebviewWindow,
     allow_alternate: Option<bool>,
+    allow_unverified: Option<bool>,
 ) -> SkydiveStatus {
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return SkydiveStatus::OpenFailed;
     }
     #[cfg(any(target_os = "macos", windows))]
     {
+        let allow_alternate = allow_alternate.unwrap_or(false);
+        let allow_unverified = allow_unverified.unwrap_or(false);
         let installation = match tauri::async_runtime::spawn_blocking(inspect_desktop).await {
             Ok(Ok(installation)) => installation,
-            Ok(Err(reason)) => return reason,
+            Ok(Err(reason)) => return map_unverified_open_error(reason, allow_unverified),
             Err(_) => return SkydiveStatus::OpenFailed,
         };
-        let allow_alternate = allow_alternate.unwrap_or(false);
-        if requires_confirmation(&installation.status, allow_alternate) {
+        if requires_confirmation(&installation.status, allow_alternate, allow_unverified) {
             return installation.status;
         }
         match open_native(installation).await {
             Ok(()) => SkydiveStatus::Requested,
-            Err(reason) => reason,
+            Err(reason) => map_unverified_open_error(reason, allow_unverified),
         }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = allow_alternate;
+        let _ = (allow_alternate, allow_unverified);
         SkydiveStatus::UnsupportedOs
     }
 }
@@ -229,14 +441,29 @@ pub async fn open_chatgpt_skydive(
 mod tests {
     use super::*;
 
+    fn no_aumid(_: &Path) -> Option<String> {
+        None
+    }
+
     #[test]
     fn desktop_and_companion_must_both_exist_and_os_must_be_supported() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path();
-        let inspect = |major| choose_installation(Some(app.into()), [], true, major, companion_present);
+        let inspect = |major| {
+            choose_installation(
+                Some(app.into()),
+                [],
+                true,
+                major,
+                companion_present,
+                no_aumid,
+            )
+        };
         assert_eq!(SKYDIVE_LINK, "codex://skydive");
-        assert_eq!(choose_installation(None, [], true, Some(26), companion_present),
-            Err(SkydiveStatus::MissingDesktop));
+        assert_eq!(
+            choose_installation(None, [], true, Some(26), companion_present, no_aumid),
+            Err(SkydiveStatus::MissingDesktop)
+        );
         assert_eq!(inspect(Some(26)), Err(SkydiveStatus::UpdateApp));
         let helper = app.join("Contents/Resources/Skydive.app/Contents/MacOS/Skydive");
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
@@ -264,19 +491,32 @@ mod tests {
         for mac in [true, false] {
             let probe = |root: &Path, _: bool| Some(root == other);
             let alternate = choose_installation(
-                Some(preferred.clone()), [preferred.clone(), other.clone()], mac, Some(26), probe,
-            ).unwrap();
+                Some(preferred.clone()),
+                [preferred.clone(), other.clone()],
+                mac,
+                Some(26),
+                probe,
+                no_aumid,
+            )
+            .unwrap();
             assert_eq!(alternate.root, other);
             assert_eq!(alternate.status, SkydiveStatus::AlternateAvailable);
-            assert!(requires_confirmation(&alternate.status, false));
-            assert!(!requires_confirmation(&alternate.status, true));
+            assert!(requires_confirmation(&alternate.status, false, false));
+            assert!(!requires_confirmation(&alternate.status, true, false));
+            assert!(requires_confirmation(&alternate.status, false, true));
             let ready = choose_installation(
-                Some(preferred.clone()), [other.clone()], mac, Some(26), |_, _| Some(true),
-            ).unwrap();
+                Some(preferred.clone()),
+                [other.clone()],
+                mac,
+                Some(26),
+                |_, _| Some(true),
+                no_aumid,
+            )
+            .unwrap();
             assert_eq!(ready.root, preferred);
             assert_eq!(ready.status, SkydiveStatus::Ready);
-            assert!(!requires_confirmation(&ready.status, false));
-            assert!(requires_confirmation(&ready.status, true));
+            assert!(!requires_confirmation(&ready.status, false, false));
+            assert!(requires_confirmation(&ready.status, true, false));
         }
     }
 
@@ -284,15 +524,277 @@ mod tests {
     fn a_protected_store_directory_is_not_proof_of_a_working_companion() {
         for preferred in [Some("store".into()), Some("classic".into()), None] {
             let selected = choose_installation(
-                preferred, ["store".into()], false, None,
+                preferred,
+                ["store".into()],
+                false,
+                None,
                 |root, _| (root == Path::new("classic")).then_some(false),
+                no_aumid,
             );
             assert_eq!(selected, Err(SkydiveStatus::Unverified));
         }
         let available = choose_installation(
-            Some("store".into()), ["standalone".into()], false, None,
+            Some("store".into()),
+            ["standalone".into()],
+            false,
+            None,
             |root, _| (root == Path::new("standalone")).then_some(true),
-        ).unwrap();
+            no_aumid,
+        )
+        .unwrap();
         assert_eq!(available.status, SkydiveStatus::AlternateAvailable);
+    }
+
+    #[test]
+    fn unverified_registered_chatgpt_msix_requires_consent_and_activates_exact_aumid() {
+        let store_pkg = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2.3.0_x64__2p2nqsd0c76g0\app",
+        );
+        let classic_pkg = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0\app",
+        );
+        let expected_aumid = "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!App";
+
+        let selected = choose_installation(
+            Some(store_pkg.clone()),
+            [classic_pkg.clone()],
+            false,
+            None,
+            |_, _| None,
+            |root| {
+                if root == store_pkg {
+                    Some(expected_aumid.to_string())
+                } else {
+                    Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string())
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(selected.status, SkydiveStatus::Unverified);
+        assert_eq!(selected.root, store_pkg);
+        assert_eq!(selected.unverified_aumid.as_deref(), Some(expected_aumid));
+
+        // 未传 allow_unverified: true 时绝不自动打开。
+        assert!(requires_confirmation(&selected.status, false, false));
+        assert!(requires_confirmation(&selected.status, true, false));
+        // 明确传入 allow_unverified: true 时才放行。
+        assert!(!requires_confirmation(&selected.status, false, true));
+
+        // 放行后必须选中该已注册包的精确 AUMID，绝不触碰独立可执行文件或全局协议。
+        let target = resolve_windows_open_target(
+            &selected,
+            |_| panic!("unverified path must use verified unverified_aumid directly"),
+            |_| panic!("unverified path must never fall back to executable launch"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            WindowsOpenTarget::PackagedAumid(expected_aumid.to_string())
+        );
+
+        // 提权（管理员）状态下禁止激活 MSIX 并明确返回 ElevatedProcess。
+        let elevated = resolve_windows_open_target(
+            &selected,
+            |_| None,
+            |_| PathBuf::new(),
+            true,
+        );
+        assert_eq!(elevated, Err(SkydiveStatus::ElevatedProcess));
+        assert!(ELEVATED_MSIX_ACTIVATION_HINT.contains("管理员"));
+        // 仅在提权状态下才将 0x80070005 / Access is denied / 拒绝访问归类为 ElevatedProcess；
+        // 非提权进程的 0x80070005 应返回 OpenFailed，避免误报需要降权。
+        assert_eq!(
+            classify_activation_error("0x80070005 Access is denied", true),
+            SkydiveStatus::ElevatedProcess
+        );
+        assert_eq!(
+            classify_activation_error("拒绝访问", true),
+            SkydiveStatus::ElevatedProcess
+        );
+        assert_eq!(
+            classify_activation_error("generic failure", true),
+            SkydiveStatus::ElevatedProcess
+        );
+        assert_eq!(
+            classify_activation_error("0x80070005 Access is denied", false),
+            SkydiveStatus::OpenFailed
+        );
+        assert_eq!(
+            classify_activation_error("Access is denied", false),
+            SkydiveStatus::OpenFailed
+        );
+        assert_eq!(
+            classify_activation_error("拒绝访问", false),
+            SkydiveStatus::OpenFailed
+        );
+        assert_eq!(
+            classify_activation_error("0x800702E4", false),
+            SkydiveStatus::ElevatedProcess
+        );
+        assert_eq!(
+            classify_activation_error("ERROR_ELEVATION_REQUIRED", false),
+            SkydiveStatus::ElevatedProcess
+        );
+        assert_eq!(
+            classify_activation_error("0x80073CF1 package not found", false),
+            SkydiveStatus::OpenFailed
+        );
+
+        // 非 OpenAI.ChatGPT-Desktop 的未核实包（如旧版 OpenAI.Codex）不能借 allow_unverified 打开；
+        // 显式 allow_unverified = true 且没有可用 unverified_aumid 时应返回 OpenFailed 而非静默循环 Unverified。
+        let codex_only = choose_installation(
+            Some(classic_pkg.clone()),
+            [],
+            false,
+            None,
+            |_, _| None,
+            |_| Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string()),
+        );
+        assert_eq!(codex_only, Err(SkydiveStatus::Unverified));
+        assert_eq!(
+            map_unverified_open_error(SkydiveStatus::Unverified, false),
+            SkydiveStatus::Unverified
+        );
+        assert_eq!(
+            map_unverified_open_error(SkydiveStatus::Unverified, true),
+            SkydiveStatus::OpenFailed
+        );
+        assert_eq!(
+            map_unverified_open_error(SkydiveStatus::MissingDesktop, true),
+            SkydiveStatus::MissingDesktop
+        );
+        let unverified_without_aumid = Installation {
+            root: classic_pkg,
+            status: SkydiveStatus::Unverified,
+            unverified_aumid: None,
+        };
+        assert_eq!(
+            resolve_windows_open_target(
+                &unverified_without_aumid,
+                |_| None,
+                |_| PathBuf::new(),
+                false,
+            ),
+            Err(SkydiveStatus::OpenFailed)
+        );
+    }
+
+    #[test]
+    fn windows_standalone_chatgpt_install_paths_are_detected_for_skydive() {
+        for kind in ["local_programs", "pf_chatgpt", "pf_openai"] {
+            let dir = tempfile::tempdir().unwrap();
+            let sub_local = dir.path().join("LocalAppData");
+            let sub_pf = dir.path().join("ProgramFiles");
+            let target = match kind {
+                "local_programs" => sub_local.join("Programs").join("ChatGPT"),
+                "pf_openai" => sub_pf.join("OpenAI").join("ChatGPT"),
+                _ => sub_pf.join("ChatGPT"),
+            };
+            std::fs::create_dir_all(target.join("resources").join("skydive")).unwrap();
+            std::fs::write(target.join("ChatGPT.exe"), "app").unwrap();
+            std::fs::write(target.join("resources").join("app.asar"), "electron").unwrap();
+            std::fs::write(
+                target.join("resources").join("skydive").join("Skydive.exe"),
+                "",
+            )
+            .unwrap();
+
+            let discovered = codex_plus_core::app_paths::windows_standalone_chatgpt_app_dirs_from(
+                Some(&sub_local),
+                Some(&sub_pf),
+                None,
+            );
+            assert_eq!(discovered, vec![target.clone()], "{kind}");
+
+            let installation = choose_installation(
+                None,
+                discovered,
+                false,
+                None,
+                companion_present,
+                no_aumid,
+            )
+            .unwrap();
+            assert_eq!(installation.root, target, "{kind}");
+            assert_eq!(installation.status, SkydiveStatus::Ready, "{kind}");
+        }
+    }
+
+    #[test]
+    fn macos_renamed_and_subdirectory_chatgpt_bundles_are_discovered_via_bundle_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_root = temp.path().join("Applications");
+
+        let make_bundle = |app: &Path, bundle_id: &str, with_skydive: bool| {
+            let contents = app.join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+</dict>
+</plist>
+"#
+                ),
+            )
+            .unwrap();
+            if with_skydive {
+                let helper = app.join("Contents/Resources/Skydive.app/Contents/MacOS/Skydive");
+                std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+                std::fs::write(helper, "").unwrap();
+            }
+        };
+
+        let codex = apps_root.join("Codex.app");
+        let renamed = apps_root.join("ChatGPT 2.app");
+        let subdir = apps_root.join("AI").join("ChatGPT Work.app");
+        let unrelated = apps_root.join("Other.app");
+        make_bundle(&codex, "com.openai.codex", false);
+        make_bundle(&renamed, "com.openai.chat", true);
+        make_bundle(&subdir, "com.openai.chatgpt", true);
+        make_bundle(&unrelated, "com.example.other", true);
+
+        let candidates = macos_alternate_candidates(&[apps_root]);
+        assert!(candidates.contains(&codex));
+        assert!(candidates.contains(&renamed));
+        assert!(candidates.contains(&subdir));
+        assert!(!candidates.contains(&unrelated));
+
+        let installation = choose_installation(
+            Some(codex.clone()),
+            candidates.clone(),
+            true,
+            Some(26),
+            companion_present,
+            no_aumid,
+        )
+        .unwrap();
+        assert_eq!(installation.root, renamed);
+        assert_eq!(installation.status, SkydiveStatus::AlternateAvailable);
+
+        // 仅子目录安装含 Skydive 时也能选中子目录里的 bundle。
+        let subdir_only = choose_installation(
+            Some(codex),
+            candidates,
+            true,
+            Some(26),
+            |root, mac| {
+                if root == renamed {
+                    Some(false)
+                } else {
+                    companion_present(root, mac)
+                }
+            },
+            no_aumid,
+        )
+        .unwrap();
+        assert_eq!(subdir_only.root, subdir);
+        assert_eq!(subdir_only.status, SkydiveStatus::AlternateAvailable);
     }
 }

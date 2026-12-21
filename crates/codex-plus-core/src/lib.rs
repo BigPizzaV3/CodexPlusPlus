@@ -183,6 +183,11 @@ pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
 }
 
+/// 当前进程是否以 Windows 管理员（提权）身份运行；非 Windows 平台恒返回 `false`。
+pub fn windows_current_process_is_elevated() -> bool {
+    windows_integration::current_process_is_elevated()
+}
+
 #[cfg(windows)]
 pub fn windows_open_url(url: &str) -> anyhow::Result<()> {
     windows_integration::open_url(url)
