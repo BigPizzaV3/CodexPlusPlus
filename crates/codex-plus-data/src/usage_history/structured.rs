@@ -2958,6 +2958,10 @@ fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
         codex_plus_core::settings::USAGE_HISTORY_MIN_STORAGE_MIB,
         codex_plus_core::settings::USAGE_HISTORY_MAX_STORAGE_MIB,
     );
+    limits.precise_days = limits.precise_days.clamp(
+        1,
+        codex_plus_core::settings::USAGE_HISTORY_MAX_PRECISE_DAYS,
+    );
     Ok(limits)
 }
 
@@ -4633,7 +4637,7 @@ impl FileState {
             && (self.stamp != Some(stamp) || guard.needs_seed())
         {
             // 从已核对过身份的同一文件取样。剩余输入配额不足时，留待下一批。
-            let probe = self.offset.min(append_guard::SAMPLE_BYTES);
+            let probe = guard.probe_bytes(self.offset);
             if budget.source_left <= probe {
                 return Ok((false, false));
             }
@@ -4643,7 +4647,9 @@ impl FileState {
             replaced = !guard.verify(file, id, self.offset)?;
         }
         if replaced {
-            let sample = !compressed && self.executions.is_some() && !self.replay_tool_activity;
+            let sample = !compressed
+                && (self.append_guard.is_some()
+                    || (self.executions.is_some() && !self.replay_tool_activity));
             let executions = self
                 .executions
                 .take()
@@ -4782,7 +4788,7 @@ impl FileState {
             }
         })();
         budget.source_left = cursor.allowance();
-        match result {
+        let outcome = match result {
             // WouldBlock 是输入预算耗尽，不是损坏流；保留解压器内部状态供下轮续读。
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
                 self.reader = Some(cursor);
@@ -4812,7 +4818,50 @@ impl FileState {
                 meter.refresh(self, 0);
                 other.map(|complete| (complete, replaced))
             }
+        };
+        if outcome.is_ok() {
+            let committed = self.committed_offset();
+            let observed = self.offset;
+            let skipping = self.skipping;
+            let expected_id = self.stamp.and_then(|(_, _, id)| id);
+            if let Some(guard) = &mut self.append_guard {
+                let need_committed = !skipping && committed > 0 && guard.needs_capture(committed);
+                let need_observed = observed > 0
+                    && !(need_committed && committed == observed)
+                    && guard.needs_observed_capture(observed);
+                if need_committed || need_observed {
+                    let expected_id = expected_id
+                        .ok_or_else(|| io::Error::other("missing rollout identity"))?;
+                    if fs::canonicalize(path)? != path {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rollout path changed",
+                        ));
+                    }
+                    let mut sample_file = File::open(path)?;
+                    let actual_id = Some(codex_plus_core::codex_sqlite::opened_file_identity(
+                        &sample_file,
+                    )?);
+                    if actual_id != Some(expected_id) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "rollout identity changed",
+                        ));
+                    }
+                    if need_committed {
+                        guard.capture_committed(
+                            &mut sample_file,
+                            committed,
+                            committed == observed,
+                        )?;
+                    }
+                    if need_observed {
+                        guard.capture_observed(&mut sample_file, observed)?;
+                    }
+                }
+            }
         }
+        outcome
     }
 
     fn source_stamp(path: &Path) -> io::Result<(u64, Option<SystemTime>, Option<(u64, u64)>)> {

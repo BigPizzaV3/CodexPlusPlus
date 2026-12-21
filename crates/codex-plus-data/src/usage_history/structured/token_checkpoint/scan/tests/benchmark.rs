@@ -186,7 +186,10 @@ fn measure_sessions(per_session: u64, legacy: bool) -> anyhow::Result<()> {
     let view = Store::read_response(&mut store.db, &query, &request, None, &BTreeMap::new())?;
     verify_range(started, &view["days"]);
     for extra in 1..=3 {
-        let probe = append_path.metadata()?.len().min(512);
+        let probe = append_path
+            .metadata()?
+            .len()
+            .min(crate::usage_history::structured::append_guard::SAMPLE_BYTES);
         let added = append(extra)?;
         eprintln!("append input: record={added} guard={probe}");
         measure("append", &mut scan, &mut store, added + probe);

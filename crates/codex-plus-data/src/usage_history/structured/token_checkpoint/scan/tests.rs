@@ -94,32 +94,296 @@ fn append_guard_respects_input_budget_and_never_certifies_an_unknown_prefix() ->
     append()?;
     let mut reader = SourceReader::restore(&store, &path)?;
     let mut budget = Budget::new(std::iter::empty());
-    budget.source_left = 512;
+    budget.source_left = 768;
     assert!(!reader.step(&mut store, cutoff, &mut budget, &BTreeMap::new(), 8 << 20)?);
-    assert_eq!(budget.source_left, 512);
+    assert_eq!(budget.source_left, 768);
     assert_eq!(store.checkpoint(&path)?.unwrap().1.offset, original);
-    assert_eq!(round(&mut store), 512 + line.len() as u64);
+    assert_eq!(round(&mut store), 768 + line.len() as u64);
 
-    // 模拟旧版写者更新后残留的附表行，旧摘要不得跨修订、跨偏移复用。
+    // 模拟旧版写者更新后残留的附表行，旧摘要不得跨修订、跨偏移复用，也不能把未经核实的前缀记为可信。
     let (revision, state) = store.checkpoint(&path)?.unwrap();
-    assert!(store.append_digest(&path, revision, state.offset)?.is_some());
+    assert_eq!(store.append_digest(&path, revision, state.offset)?.map(|(_, v)| v), Some(2));
     assert!(store.append_digest(&path, revision, state.offset - 1)?.is_none());
     store.db.execute("UPDATE token_append_guards SET revision = revision - 1", [])?;
+    // 未变化时不读原文；追加时保持原有增量续读（不触发全量重读，也不为未知前缀生成护栏），并清理过期附表行。
+    assert_eq!(round(&mut store), 0);
     append()?;
     assert_eq!(round(&mut store), line.len() as u64);
     let (revision, state) = store.checkpoint(&path)?.unwrap();
     assert!(store.append_digest(&path, revision, state.offset)?.is_none());
-    // 完整重建时才重新取样，来源退出后样本随之清理。
+    let stale_guards: i64 = store
+        .db
+        .query_row("SELECT count(*) FROM token_append_guards", [], |r| r.get(0))?;
+    assert_eq!(stale_guards, 0);
+    // 完整重建（自然替换）时生成 v2 样本，来源退出后样本随之清理。
     fs::write(&path, rollout(SECOND))?;
     assert_eq!(round(&mut store), rollout(SECOND).len() as u64);
     let (revision, state) = store.checkpoint(&path)?.unwrap();
-    assert!(store.append_digest(&path, revision, state.offset)?.is_some());
+    assert_eq!(store.append_digest(&path, revision, state.offset)?.map(|(_, v)| v), Some(2));
     fs::rename(&path, home.join("retired.jsonl"))?;
     assert_eq!(round(&mut store), 0);
     let guards: i64 = store
         .db
         .query_row("SELECT count(*) FROM token_append_guards", [], |r| r.get(0))?;
     assert_eq!(guards, 0);
+    Ok(())
+}
+
+#[test]
+fn mid_file_rewrite_is_detected_without_touching_head_or_tail() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let path = sessions.join("rollout-mid.jsonl");
+    let database = home.join("index.sqlite");
+    let open = || Store::open(Connection::open(&database)?);
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let settle = |store: &mut Store| -> anyhow::Result<()> {
+        let mut scan = Scan::default();
+        for _ in 0..4 {
+            let report = scan.round(store, &home, cutoff, &BTreeMap::new(), 8 << 20);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            if report.complete {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("mid-file rewrite never settled")
+    };
+
+    let header = json!({"type":"session_meta","timestamp":"2026-01-02T12:00:00Z",
+        "payload":{"id":FIRST,"model_provider":"custom"}});
+    let pad = format!(
+        "{{\"type\":\"ignored\",\"payload\":{{\"pad\":\"{}\"}}}}\n",
+        "a".repeat(200)
+    );
+    let count = json!({"type":"event_msg","timestamp":"2026-01-02T12:01:00Z",
+        "payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10},
+            "last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}
+        }}});
+    let original = format!("{header}\n{}{count}\n{}", pad.repeat(8), pad.repeat(9));
+    assert!(original.len() > 4096);
+    fs::write(&path, &original)?;
+
+    let mut store = open()?;
+    settle(&mut store)?;
+    let stamp_before = FileState::source_stamp(&path)?;
+    assert_eq!(store.observations(&path)?[0].delta.input_tokens, 100);
+    drop(store);
+
+    // 等长原地改写中段 token_count 并追加一行，首部 [0..256) 与原尾部 [len-256..len) 字节完全不变。
+    let rewritten_prefix = original.replace("\"input_tokens\":100", "\"input_tokens\":900");
+    assert_eq!(rewritten_prefix.len(), original.len());
+    assert_eq!(&rewritten_prefix.as_bytes()[..256], &original.as_bytes()[..256]);
+    assert_eq!(
+        &rewritten_prefix.as_bytes()[original.len() - 256..],
+        &original.as_bytes()[original.len() - 256..]
+    );
+    fs::write(
+        &path,
+        format!("{rewritten_prefix}{{\"type\":\"ignored\",\"payload\":{{}}}}\n"),
+    )?;
+    let stamp_after = FileState::source_stamp(&path)?;
+    assert_eq!(stamp_after.2, stamp_before.2);
+    assert!(stamp_after.0 > stamp_before.0);
+
+    let mut store = open()?;
+    settle(&mut store)?;
+    let events = store.observations(&path)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].delta.input_tokens, 900);
+    let mut resolved = Vec::new();
+    Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |event| {
+        resolved.push(event.delta.input_tokens);
+        Ok(())
+    })?;
+    assert_eq!(resolved, [900]);
+    Ok(())
+}
+
+#[test]
+fn v1_guard_upgrades_to_v2_on_next_append_and_legacy_unguarded_stays_incremental()
+-> anyhow::Result<()> {
+    use crate::usage_history::structured::append_guard;
+    use std::io::Write;
+
+    const THIRD: &str = "00000000-0000-4000-8000-000000000003";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let v1_path = sessions.join("rollout-v1.jsonl");
+    let legacy_path = sessions.join("rollout-legacy.jsonl");
+    let unchanged_path = sessions.join("rollout-unchanged.jsonl");
+    let line = "{\"type\":\"ignored\",\"payload\":{}}\n";
+    let header = json!({"type":"session_meta","timestamp":"2026-01-02T12:00:00Z",
+        "payload":{"id":FIRST,"model_provider":"custom"}});
+    let pad = format!(
+        "{{\"type\":\"ignored\",\"payload\":{{\"pad\":\"{}\"}}}}\n",
+        "a".repeat(200)
+    );
+    let count = json!({"type":"event_msg","timestamp":"2026-01-02T12:01:00Z",
+        "payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10},
+            "last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}
+        }}});
+    let v1_initial = format!("{header}\n{}{count}\n{}", pad.repeat(8), pad.repeat(9));
+    assert!(v1_initial.len() > 4096);
+    fs::write(&v1_path, &v1_initial)?;
+    for (path, session) in [(&legacy_path, SECOND), (&unchanged_path, THIRD)] {
+        fs::write(path, format!("{}{}", rollout(session), line.repeat(30)))?;
+    }
+
+    let database = home.join("index.sqlite");
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let round = |store: &mut Store| {
+        let report = Scan::default().round(store, &home, cutoff, &BTreeMap::new(), 8 << 20);
+        assert!(report.errors.is_empty() && report.complete, "{:?}", report.errors);
+        report.source_bytes
+    };
+
+    let mut store = Store::open(Connection::open(&database)?)?;
+    assert!(round(&mut store) > 0);
+    let (v1_rev, v1_state) = store.checkpoint(&v1_path)?.unwrap();
+    let v1_id = v1_state.stamp.unwrap().2.unwrap();
+    let v1_offset = v1_state.offset;
+    let v1_source_id: i64 = store.db.query_row(
+        "SELECT id FROM token_sources WHERE revision = ?1",
+        [v1_rev],
+        |r| r.get(0),
+    )?;
+    let (unchanged_rev, unchanged_state) = store.checkpoint(&unchanged_path)?.unwrap();
+    let unchanged_offset = unchanged_state.offset;
+    drop(store);
+
+    // 还原无 version 列的旧附表结构：仅给 v1_path 保留 v1 首尾摘要，另外两个来源模拟无护栏存量断点。
+    let v1_digest = append_guard::v1_digest(&mut fs::File::open(&v1_path)?, v1_id, v1_offset)?;
+    {
+        let raw = Connection::open(&database)?;
+        raw.execute_batch(
+            "DROP TABLE token_append_guards;
+             CREATE TABLE token_append_guards (
+                source_id INTEGER PRIMARY KEY REFERENCES token_sources(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                digest BLOB NOT NULL CHECK(length(digest) = 32)
+             ) STRICT;",
+        )?;
+        raw.execute(
+            "INSERT INTO token_append_guards (source_id, revision, offset, digest)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![v1_source_id, v1_rev, v1_offset, v1_digest.as_slice()],
+        )?;
+    }
+
+    let mut store = Store::open(Connection::open(&database)?)?;
+    let user_version: i64 = store
+        .db
+        .pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(user_version, 2);
+    assert_eq!(
+        store.append_digest(&v1_path, v1_rev, v1_offset)?,
+        Some((v1_digest, append_guard::V1_VERSION))
+    );
+    let (legacy_rev, legacy_state) = store.checkpoint(&legacy_path)?.unwrap();
+    assert!(store.append_digest(&legacy_path, legacy_rev, legacy_state.offset)?.is_none());
+    assert!(store.append_digest(&unchanged_path, unchanged_rev, unchanged_offset)?.is_none());
+
+    // 未变化的历史来源（含无护栏存量）保持 0 B 读取。
+    assert_eq!(round(&mut store), 0);
+
+    // (a) v1 护栏在下次追加时以 512 B 探针验证通过，并在提交时升级持久化为 v2 护栏（后续追加读 768 B 探针）。
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&v1_path)?
+        .write_all(line.as_bytes())?;
+    assert_eq!(round(&mut store), 512 + line.len() as u64);
+    let (v1_new_rev, v1_new_state) = store.checkpoint(&v1_path)?.unwrap();
+    assert_eq!(
+        store.append_digest(&v1_path, v1_new_rev, v1_new_state.offset)?.map(|(_, v)| v),
+        Some(append_guard::V2_VERSION)
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&v1_path)?
+        .write_all(line.as_bytes())?;
+    assert_eq!(round(&mut store), append_guard::SAMPLE_BYTES + line.len() as u64);
+
+    // (b) 升级到 v2 护栏后，不触碰首尾的中段原地改写必须被检测并纠正。
+    let v1_before_rewrite = fs::read_to_string(&v1_path)?;
+    let v1_stamp_before = FileState::source_stamp(&v1_path)?;
+    let v1_rewritten_prefix =
+        v1_before_rewrite.replace("\"input_tokens\":100", "\"input_tokens\":900");
+    assert_eq!(v1_rewritten_prefix.len(), v1_before_rewrite.len());
+    assert_eq!(
+        &v1_rewritten_prefix.as_bytes()[..256],
+        &v1_before_rewrite.as_bytes()[..256]
+    );
+    assert_eq!(
+        &v1_rewritten_prefix.as_bytes()[v1_before_rewrite.len() - 256..],
+        &v1_before_rewrite.as_bytes()[v1_before_rewrite.len() - 256..]
+    );
+    fs::write(&v1_path, format!("{v1_rewritten_prefix}{line}"))?;
+    let v1_stamp_after = FileState::source_stamp(&v1_path)?;
+    assert_eq!(v1_stamp_after.2, v1_stamp_before.2);
+    assert!(v1_stamp_after.0 > v1_stamp_before.0);
+    assert!(round(&mut store) >= v1_stamp_after.0);
+    assert_eq!(store.observations(&v1_path)?[0].delta.input_tokens, 900);
+    let (v1_rebuilt_rev, v1_rebuilt_state) = store.checkpoint(&v1_path)?.unwrap();
+    assert_eq!(
+        store
+            .append_digest(&v1_path, v1_rebuilt_rev, v1_rebuilt_state.offset)?
+            .map(|(_, v)| v),
+        Some(append_guard::V2_VERSION)
+    );
+
+    // (c) 存量无护栏断点在增量追加时保持无护栏、不触发误替换；仅在自然替换/重建后安装 v2 护栏。
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&legacy_path)?
+        .write_all(line.as_bytes())?;
+    assert_eq!(round(&mut store), line.len() as u64);
+    let (legacy_new_rev, legacy_new_state) = store.checkpoint(&legacy_path)?.unwrap();
+    assert!(
+        store
+            .append_digest(&legacy_path, legacy_new_rev, legacy_new_state.offset)?
+            .is_none()
+    );
+    assert!(store.append_digest(&unchanged_path, unchanged_rev, unchanged_offset)?.is_none());
+
+    // 自然替换（文件缩短重写）触发重建并安装 v2 护栏，随后追加按 768 B 探针校验。
+    let rebuilt_legacy = format!("{}{}", rollout(SECOND), line.repeat(20));
+    assert!(rebuilt_legacy.len() > append_guard::SAMPLE_BYTES as usize);
+    assert!((rebuilt_legacy.len() as u64) < legacy_new_state.offset);
+    fs::write(&legacy_path, &rebuilt_legacy)?;
+    assert_eq!(round(&mut store), rebuilt_legacy.len() as u64);
+    let (legacy_rebuilt_rev, legacy_rebuilt_state) = store.checkpoint(&legacy_path)?.unwrap();
+    assert_eq!(
+        store
+            .append_digest(&legacy_path, legacy_rebuilt_rev, legacy_rebuilt_state.offset)?
+            .map(|(_, v)| v),
+        Some(append_guard::V2_VERSION)
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&legacy_path)?
+        .write_all(line.as_bytes())?;
+    assert_eq!(round(&mut store), append_guard::SAMPLE_BYTES + line.len() as u64);
+
+    let mut totals = BTreeMap::new();
+    Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |event| {
+        *totals.entry(event.session).or_insert(0u64) += event.delta.input_tokens;
+        Ok(())
+    })?;
+    assert_eq!(
+        totals,
+        BTreeMap::from([
+            (FIRST.to_owned(), 900),
+            (SECOND.to_owned(), 100),
+            (THIRD.to_owned(), 100),
+        ])
+    );
     Ok(())
 }
 
@@ -173,7 +437,7 @@ fn warm_inventory_finishes_without_requeuing_verified_sources() -> anyhow::Resul
     let mut live = fs::OpenOptions::new().append(true).open(path(0))?;
     writeln!(live, "{next}")?;
     let appended = round(&mut scan, &mut store);
-    let probe = (rollout(FIRST).len() as u64).min(512);
+    let probe = (rollout(FIRST).len() as u64).min(768);
     assert_eq!((appended.complete, appended.source_bytes), (true, probe + next.len() as u64 + 1));
     assert_eq!(store.observations(&path(0))?.len(), 2);
     assert!(revision(&store)? > before);

@@ -93,6 +93,22 @@ impl Store {
     pub(super) fn checked_version(db: &Connection) -> Result<i64> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
+        let has_objects: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master)",
+            [],
+            |row| row.get(0),
+        )?;
+        if version > 0 || has_objects {
+            let has_revision: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_revision')",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                has_revision,
+                "unrelated SQLite database at usage index path"
+            );
+        }
         Ok(version)
     }
 
@@ -137,7 +153,8 @@ impl Store {
                 source_id INTEGER PRIMARY KEY REFERENCES token_sources(id) ON DELETE CASCADE,
                 revision INTEGER NOT NULL,
                 offset INTEGER NOT NULL,
-                digest BLOB NOT NULL CHECK(length(digest) = 32)
+                digest BLOB NOT NULL CHECK(length(digest) = 32),
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version IN (1, 2))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS token_sessions (
                 id INTEGER PRIMARY KEY,
@@ -277,6 +294,18 @@ impl Store {
                 SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM token_sources)
                     THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) END;",
         ))?;
+        let has_guard_version: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_append_guards')
+                WHERE name = 'version')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_guard_version {
+            tx.execute_batch(
+                "ALTER TABLE token_append_guards
+                    ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK(version IN (1, 2));",
+            )?;
+        }
         if version == 0 {
             // 已标记截断的旧来源需要重查活动，保留原检查点格式供旧版读取。
             tx.execute(
@@ -573,11 +602,12 @@ impl Store {
         if offset != 0
             && let Some(guard) = &state.append_guard
             && let Some((_, _, Some(id))) = state.stamp
+            && let Some((digest, version)) = guard.digest(id, offset)
         {
             tx.execute(
-                "INSERT OR REPLACE INTO token_append_guards (source_id, revision, offset, digest)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![source_id, revision, offset, guard.digest(id, offset).as_slice()],
+                "INSERT OR REPLACE INTO token_append_guards (source_id, revision, offset, digest, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source_id, revision, offset, digest.as_slice(), version],
             )?;
         } else if previous.is_some() {
             tx.execute("DELETE FROM token_append_guards WHERE source_id = ?1", [source_id])?;
@@ -744,7 +774,7 @@ impl Store {
         Ok(())
     }
 
-    // 仅写者读取附表。存量断点没有已核验的前缀，不对它事后补签。
+    // 仅写者读取附表。存量无护栏断点缺少样本时保持不启用护栏（沿用原有增量续读），直到自然替换或重建时安装 v2 护栏。
     pub(super) fn writer_checkpoint(&self, source: &Path) -> Result<(Option<i64>, FileState)> {
         let (revision, mut state) = match self.checkpoint(source)? {
             Some((revision, state)) => (Some(revision), state),
@@ -754,7 +784,7 @@ impl Store {
             state.append_guard = match revision {
                 Some(revision) if state.offset != 0 => self
                     .append_digest(source, revision, state.offset)?
-                    .map(|digest| Box::new(AppendGuard::restore(digest))),
+                    .map(|(digest, version)| Box::new(AppendGuard::restore(digest, version))),
                 _ => Some(Box::default()),
             };
         }
@@ -767,19 +797,29 @@ impl Store {
         source: &Path,
         revision: i64,
         offset: u64,
-    ) -> Result<Option<[u8; 32]>> {
-        let digest: Option<Vec<u8>> = self
+    ) -> Result<Option<([u8; 32], u8)>> {
+        let row: Option<(Vec<u8>, i64)> = self
             .db
             .prepare_cached(
-                "SELECT g.digest FROM token_append_guards g JOIN token_sources s ON s.id = g.source_id
+                "SELECT g.digest, g.version FROM token_append_guards g JOIN token_sources s ON s.id = g.source_id
                     AND s.revision = g.revision AND s.offset = g.offset
                  WHERE s.source = ?1 AND s.revision = ?2 AND s.offset = ?3",
             )?
-            .query_row(params![encode_path(source), revision, offset], |row| row.get(0))
+            .query_row(params![encode_path(source), revision, offset], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        digest
-            .map(|bytes| bytes.try_into().map_err(|_| anyhow::anyhow!("invalid rollout digest")))
-            .transpose()
+        row.map(|(bytes, version)| {
+            let digest: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid rollout digest"))?;
+            let version = u8::try_from(version)
+                .ok()
+                .filter(|v| matches!(v, 1 | 2))
+                .ok_or_else(|| anyhow::anyhow!("invalid rollout guard version {version}"))?;
+            Ok((digest, version))
+        })
+        .transpose()
     }
 
     pub(super) fn checkpoint(&self, source: &Path) -> Result<Option<(i64, FileState)>> {
