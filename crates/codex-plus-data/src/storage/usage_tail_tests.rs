@@ -113,3 +113,21 @@ fn live_tail_eviction_preserves_independent_turns() -> anyhow::Result<()> {
     assert_eq!(read_rollout_usage_tail(&path)?, events);
     Ok(())
 }
+
+#[test]
+fn complete_first_line_on_the_exact_window_boundary_is_preserved() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("boundary.jsonl");
+    let prefix = b"ignored\n";
+    let mut bytes = prefix.to_vec();
+    writeln!(&mut bytes, "{}", usage(42))?;
+    bytes.resize(prefix.len() + USAGE_TAIL_MAX_BYTES as usize, b' ');
+    fs::write(&path, &bytes)?;
+    let result = read_rollout_usage_tail(&path)?;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0]["output_tokens"], 42);
+    bytes[prefix.len() - 1] = b'x';
+    fs::write(&path, bytes)?;
+    assert!(read_rollout_usage_tail(&path)?.is_empty());
+    Ok(())
+}

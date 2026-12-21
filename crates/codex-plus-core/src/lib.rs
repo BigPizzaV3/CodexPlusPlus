@@ -120,6 +120,7 @@ pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
 pub(crate) mod rollout_file;
+pub mod rollout_read_cache;
 pub mod routes;
 pub mod script_market;
 pub mod session_names;

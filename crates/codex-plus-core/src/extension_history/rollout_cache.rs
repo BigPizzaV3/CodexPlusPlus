@@ -1,20 +1,18 @@
 //! #3858：同一个 rollout 的读取串行，其他会话各自进行。追加只解析上次完整换行后的内容。
 //! 文件身份、长度、时间和抽样不再符合追加特征时重新解析，绝不沿用另一份文件的进度。
 use super::parse_rollout_line;
+use crate::rollout_read_cache::{RolloutReadCache, change_stamp};
 use anyhow::{Context, ensure};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-const CACHE_LIMIT: usize = 64;
-type Slot = Arc<Mutex<Option<CachedEvents>>>;
-static CACHE: LazyLock<Mutex<(HashMap<PathBuf, Slot>, VecDeque<PathBuf>)>> =
-    LazyLock::new(Default::default);
+static CACHE: LazyLock<Mutex<RolloutReadCache<CachedEvents, 64>>> = LazyLock::new(Default::default);
 
 #[derive(Default, Clone)]
 struct Checkpoint {
@@ -27,24 +25,10 @@ struct CachedEvents {
     identity: (u64, u64),
     len: u64,
     modified: SystemTime,
+    changed: Option<i128>,
     anchors: u64,
     checkpoint: Checkpoint,
     events: Arc<Vec<Value>>,
-}
-
-fn slot_for(path: &Path) -> Slot {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (entries, order) = &mut *cache;
-    if let Some(slot) = entries.get(path) {
-        return Arc::clone(slot);
-    }
-    if order.len() >= CACHE_LIMIT && let Some(oldest) = order.pop_front() {
-        entries.remove(&oldest);
-    }
-    let slot = Slot::default();
-    entries.insert(path.to_path_buf(), Arc::clone(&slot));
-    order.push_back(path.to_path_buf());
-    slot
 }
 
 // 只保存片段的校验值，不另存原始会话内容。小文件覆盖全文，长文件校验头、中、尾。
@@ -115,7 +99,7 @@ fn read_delta(
 }
 
 pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
-    let slot = slot_for(path);
+    let slot = CACHE.lock().unwrap_or_else(|err| err.into_inner()).slot(path);
     let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut file = File::open(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -129,9 +113,14 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         let (_, events) = read_delta(&mut file, len, Checkpoint::default())?;
         return Ok(Arc::new(events));
     };
+    let changed = change_stamp(&file, &metadata);
     let mut append = None;
     if let Some(old) = cached.as_ref().filter(|old| old.identity == identity) {
-        if old.len == len && old.modified == modified {
+        if old.len == len
+            && old.modified == modified
+            && old.changed == changed
+            && anchors(&mut file, len)? == old.anchors
+        {
             return Ok(Arc::clone(&old.events));
         }
         if old.len < len && old.modified <= modified && anchors(&mut file, old.len)? == old.anchors {
@@ -143,7 +132,10 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
     let signature = anchors(&mut file, len)?;
     let after = file.metadata()?;
     ensure!(
-        after.len() > len || (after.len() == len && after.modified()? == modified),
+        after.len() > len
+            || (after.len() == len
+                && after.modified()? == modified
+                && change_stamp(&file, &after) == changed),
         "读取会话时文件已被改写"
     );
     // 上述读取全部成功后才发布。并行查询仍持有旧快照时由 Arc 保留它的完整内容。
@@ -160,6 +152,7 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         identity,
         len,
         modified,
+        changed,
         anchors: signature,
         checkpoint,
         events: Arc::clone(&events),
@@ -260,6 +253,22 @@ mod tests {
         let last = cached_rollout_events(&path).unwrap();
         assert_eq!(last[0]["seq"], 0);
         assert_eq!(last[0]["data"]["turn"], "");
+    }
+
+    #[test]
+    fn same_length_rewrite_with_restored_mtime_is_not_a_hit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rewrite.jsonl");
+        std::fs::write(&path, format!("{}\n", message("old")))?;
+        let original = path.metadata()?;
+        let before = cached_rollout_events(&path)?;
+        std::fs::write(&path, format!("{}\n", message("new")))?;
+        let file = File::options().write(true).open(&path)?;
+        file.set_modified(original.modified()?)?;
+        assert_eq!(file.metadata()?.len(), original.len());
+        assert_eq!(before[0]["data"]["text"], "old");
+        assert_eq!(cached_rollout_events(&path)?[0]["data"]["text"], "new");
+        Ok(())
     }
 
     #[test]

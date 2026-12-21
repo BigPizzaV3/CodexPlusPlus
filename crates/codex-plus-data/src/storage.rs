@@ -1248,7 +1248,7 @@ const USAGE_TAIL_EVENT_LIMIT: usize = 24;
 
 fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Value> {
     let mut out = std::collections::VecDeque::<Value>::new();
-    // 起始处多半落在行中间；UTF-8 的续字节不会等于 b'\n'，按字节切行不会切坏字符。
+    // start 非零时 buffer 包含起点前一字节。越过首个换行，只解析完整行。
     let text = String::from_utf8_lossy(buffer);
     let mut lines = text.split('\n');
     if start > 0 {
