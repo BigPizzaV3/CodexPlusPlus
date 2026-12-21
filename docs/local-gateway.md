@@ -348,7 +348,7 @@ Skydive 属于 ChatGPT 桌面功能，不能通过模型同步或中转 Key 开�
 
 ### DeepSeek 回复里的思考标签（#3870）
 
-原生 Responses（含 WebSocket）按请求或上游标注的 DeepSeek 模型识别助手消息开头连续成对的
+原生 Responses（含 WebSocket）即使使用模型别名，也会识别助手消息开头连续成对的
 `<think>…</think>`，Chat Completions 兼容转换也支持多段与工具边界。
 思考进入独立 reasoning 项，普通正文仍可边生成边显示。正文中的同名标签、缩进或围栏代码、工具参数保持原样。
 为避免大段未闭合文本占满内存，探测限制在前缀 4 MiB、256 段之内。

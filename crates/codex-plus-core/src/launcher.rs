@@ -3911,7 +3911,7 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
                 &upstream.tool_adaptation(),
             );
-            let body = crate::protocol_proxy::inline_reasoning::normalize_bytes(body, request_json.as_ref());
+            let body = crate::protocol_proxy::inline_reasoning::normalize_bytes(body);
             write_http_response_with_usage(stream, "200 OK", "application/json; charset=utf-8", &body, usage_headers).await?;
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(valid);
@@ -3919,7 +3919,7 @@ async fn handle_protocol_proxy_connection_inner(
             stream.shutdown().await?;
             return Ok(());
         } else {
-            crate::protocol_proxy::inline_reasoning::normalize_bytes(upstream_body, request_json.as_ref())
+            crate::protocol_proxy::inline_reasoning::normalize_bytes(upstream_body)
         };
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
@@ -3992,14 +3992,14 @@ pub(crate) fn non_stream_body_to_responses(
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
         // ChatGPT 订阅后端只回流式结果：客户端要非流式时，从 response.completed 里取完整响应。
         if let Ok(mut upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
-            crate::protocol_proxy::inline_reasoning::normalize(&mut upstream_json, request_json);
+            crate::protocol_proxy::inline_reasoning::normalize(&mut upstream_json);
             let usage = upstream_json.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((upstream_json, usage));
         }
         if let Some(mut response) =
             crate::gateway::chatgpt_backend::responses_json_from_sse(upstream_body)
         {
-            crate::protocol_proxy::inline_reasoning::normalize(&mut response, request_json);
+            crate::protocol_proxy::inline_reasoning::normalize(&mut response);
             let usage = response.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((response, usage));
         }

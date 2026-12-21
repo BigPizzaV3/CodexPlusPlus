@@ -1,4 +1,4 @@
-//! DeepSeek 在助手文本起始处返回的成对思考段（#3870）。
+//! 将 DeepSeek 等上游在助手文本起始处返回的成对思考段拆为独立输出项（#3870）。
 
 use super::{THINK_CLOSE_TAG, THINK_OPEN_TAG};
 use serde_json::{Value, json};
@@ -109,13 +109,17 @@ pub(crate) fn is_deepseek(model: Option<&Value>) -> bool {
     model.and_then(Value::as_str).is_some_and(|name| name.to_ascii_lowercase().contains("deepseek"))
 }
 
+fn is_text_part(part: &Value) -> bool {
+    matches!(part["type"].as_str(), Some("output_text" | "text"))
+}
+
 fn assistant(item: &Value) -> bool {
     item["type"] == "message" && item["role"] == "assistant"
 }
 
 fn reasoning(id: &str, index: u64, ordinal: usize, text: &str) -> Value {
     let base: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(36).collect();
-    json!({"id": format!("rs_{base}_{index}_{ordinal}"), "type":"reasoning",
+    json!({"id": format!("rs_{base}_{index}_{ordinal}"), "type":"reasoning","status":"completed",
         "reasoning_content":text, "summary":[{"type":"summary_text","text":text}]})
 }
 
@@ -128,7 +132,7 @@ pub(super) fn split_message(item: &Value, index: u64) -> Option<Vec<Value>> {
     let mut rest = Vec::new();
     let mut parts = content.iter();
     for part in &mut parts {
-        if part["type"] != "output_text" {
+        if !is_text_part(part) {
             rest.push(part.clone());
             break;
         }
@@ -159,17 +163,15 @@ pub(super) fn split_message(item: &Value, index: u64) -> Option<Vec<Value>> {
     Some(output)
 }
 
-pub(crate) fn normalize(response: &mut Value, request: Option<&Value>) -> bool {
-    if !is_deepseek(request.and_then(|v| v.get("model"))) && !is_deepseek(response.get("model")) {
-        return false;
-    }
-    rewrite_output(response)
+pub(crate) fn normalize(response: &mut Value) -> bool {
+    let changed = rewrite_output(response);
+    response.get_mut("response").is_some_and(rewrite_output) || changed
 }
 
-pub(crate) fn normalize_bytes(body: Vec<u8>, request: Option<&Value>) -> Vec<u8> {
+pub(crate) fn normalize_bytes(body: Vec<u8>) -> Vec<u8> {
     if (body.contains(&b'<') || body.contains(&b'\\'))
         && let Ok(mut response) = serde_json::from_slice::<Value>(&body)
-        && normalize(&mut response, request)
+        && normalize(&mut response)
         && let Ok(bytes) = serde_json::to_vec(&response)
     {
         return bytes;
@@ -202,6 +204,7 @@ struct Pending {
     bytes: usize,
     prefix: Prefix,
     leading: Vec<String>,
+    published: usize,
     skipped_parts: u64,
 }
 
@@ -311,6 +314,24 @@ impl Stream {
             "output_index":self.shifted(index), "item":item}), out);
     }
 
+    // 每个完整块一闭合就发布，不等正文或整轮结束。尚未闭合的标签仍可能是示例。
+    fn publish_complete_blocks(&mut self, out: &mut Vec<String>) {
+        let Some(pending) = self.pending.as_mut() else { return };
+        let count = pending.leading.len() + pending.prefix.blocks.len();
+        if count <= pending.published { return; }
+        let index = pending.index;
+        let items: Vec<_> = pending.leading.iter().chain(&pending.prefix.blocks)
+            .enumerate().skip(pending.published)
+            .map(|(ordinal, text)| (ordinal, reasoning(&pending.id, index, ordinal, text)))
+            .collect();
+        pending.published = count;
+        self.renumber = true;
+        let base = self.shifted(index);
+        for (ordinal, item) in items {
+            self.emit_reasoning(base.saturating_add(ordinal as u64), item, out);
+        }
+    }
+
     fn decide(&mut self, out: &mut Vec<String>) {
         let Some(mut pending) = self.pending.take() else { return };
         let index = pending.index;
@@ -324,7 +345,7 @@ impl Stream {
         }
         let base = self.shifted(index);
         self.renumber = true;
-        for (ordinal, text) in pending.leading.iter().enumerate() {
+        for (ordinal, text) in pending.leading.iter().enumerate().skip(pending.published) {
             let item = reasoning(&pending.id, index, ordinal, text);
             self.emit_reasoning(base.saturating_add(ordinal as u64), item, out);
         }
@@ -363,6 +384,12 @@ impl Stream {
             self.decide(&mut out);
         }
         let part = data["content_index"].as_u64().unwrap_or(0);
+        if let Some(pending) = self.pending.as_mut()
+            && part == pending.skipped_parts + 1
+        {
+            // 部分中转在开始下一段前省略 output_text.done 和 content_part.done。
+            pending.take_reasoning_part();
+        }
         let skipped = self.pending.as_ref().map(|p| p.skipped_parts)
             .or_else(|| self.changes.get(&index).map(|change| change.skipped_parts))
             .unwrap_or(0);
@@ -372,13 +399,14 @@ impl Stream {
             return Some(out);
         }
         let first = part == skipped;
-        let part_start = kind == "response.content_part.added" && data["part"]["type"] == "output_text" && first;
-        let delta = kind == "response.output_text.delta" && first;
+        let part_start = kind == "response.content_part.added" && is_text_part(&data["part"]) && first;
+        let delta = kind == "response.output_text.delta" && first
+            && data["delta"].as_str().is_some_and(|text| !text.is_empty() || self.pending.is_some());
         let full = match kind {
             "response.output_text.done" if first => data["text"].as_str(),
-            "response.content_part.done" if first && data["part"]["type"] == "output_text" => data["part"]["text"].as_str(),
+            "response.content_part.done" if first && is_text_part(&data["part"]) => data["part"]["text"].as_str(),
             "response.output_item.done" if assistant(&data["item"]) => data["item"]["content"]
-                .get(skipped as usize).filter(|p| p["type"] == "output_text")
+                .get(skipped as usize).filter(|p| is_text_part(p))
                 .and_then(|p| p["text"].as_str()),
             _ => None,
         };
@@ -394,7 +422,10 @@ impl Stream {
                 // done 可能是唯一携带正文的事件，也可能是分片的权威完整副本。
                 pending.prefix = Prefix::default();
                 pending.prefix.push(text);
-                if part_done && pending.take_reasoning_part() { return Some(out); }
+                if part_done && pending.take_reasoning_part() {
+                    self.publish_complete_blocks(&mut out);
+                    return Some(out);
+                }
             } else {
                 if delta { pending.prefix.push(data["delta"].as_str().unwrap_or_default()); }
                 pending.bytes += raw.len();
@@ -402,10 +433,13 @@ impl Stream {
                 if event.get("type").is_none() { event["type"] = json!(kind); }
                 pending.frames.push((raw.to_owned(), event));
                 if pending.bytes > PREFIX_LIMIT || pending.frames.len() > 32768 {
-                    pending.prefix.blocks.clear();
                     pending.prefix.plain = true;
                 }
-                if pending.prefix.plain { self.decide(&mut out); }
+                if pending.prefix.plain {
+                    self.decide(&mut out);
+                } else if delta && !pending.prefix.blocks.is_empty() {
+                    self.publish_complete_blocks(&mut out);
+                }
                 return Some(out);
             }
         }
@@ -634,18 +668,19 @@ mod tests {
     }
 
     #[test]
-    fn native_json_only_changes_deepseek_assistant_output_and_is_idempotent() {
+    fn native_json_handles_model_aliases_and_only_changes_assistant_output_once() {
         let mut user = message("msg_user", &think("user text"));
         user["role"] = json!("user");
         let mut original = json!({"output":[user,message("msg_1","<think>甲</think>\n<think>乙</think>正文")],
             "usage":{"total_tokens":23}});
-        assert!(!super::normalize(&mut original,Some(&json!({"model":"gpt-5"}))));
-        let request = json!({"model":"relay/DeepSeek-v4.1-flash-1214"});
-        assert!(super::normalize(&mut original, Some(&request)));
+        let mut wrapped = json!({"response":original});
+        assert!(super::normalize(&mut original));
+        assert!(super::normalize(&mut wrapped));
+        assert_eq!(wrapped["response"], original);
         assert_eq!(original["output"][0], user);
         assert_eq!(original["output"][3], message("msg_1","正文"));
         assert_eq!(original["usage"]["total_tokens"],23);
-        assert!(!super::normalize(&mut original, Some(&request)));
+        assert!(!super::normalize(&mut original));
     }
 
     #[test]
@@ -807,6 +842,25 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|e| e["output_index"] == 1 && e["content_index"] == 0));
         assert_eq!(out.last().unwrap()["item"]["content"], json!([refusal]));
+    }
+
+    #[test]
+    fn completed_thinking_is_visible_before_the_next_delta_even_for_aliased_models() {
+        let mut t = ResponsesSseTransformer::default();
+        let push = |t: &mut ResponsesSseTransformer, delta: &str| {
+            let event = json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":delta});
+            events(&t.push_bytes(format!("data: {event}\n\n").as_bytes()))
+        };
+        assert!(push(&mut t, "<think>第一段</thi").is_empty());
+        for (i, delta) in ["nk>", "<think>第二段</think>"].iter().enumerate() {
+            let out = push(&mut t, delta);
+            assert_eq!(out.last().unwrap()["item"]["type"], "reasoning");
+            assert_eq!(out.last().unwrap()["output_index"], i);
+        }
+        let out = push(&mut t, "答案");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["delta"], "答案");
+        assert_eq!(out[0]["output_index"], 2);
     }
 
     #[test]

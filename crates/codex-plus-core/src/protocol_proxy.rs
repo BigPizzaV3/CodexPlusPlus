@@ -10281,7 +10281,7 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
         } else if is_stream {
             body
         } else {
-            inline_reasoning::normalize_bytes(body, Some(&request_json))
+            inline_reasoning::normalize_bytes(body)
         };
         let (body, invalid_native_web_search) =
             reject_invalid_native_web_search_response(&body, &upstream_content_type)?;
@@ -20328,17 +20328,13 @@ impl ResponsesSseTransformer {
             return Vec::new();
         }
 
-        if normalize {
-            if self.inline_reasoning.is_none()
-                && inline_reasoning::is_deepseek(data_json.pointer("/response/model"))
-            {
-                self.inline_reasoning = Some(Box::default());
-            }
-            if let Some(inline) = self.inline_reasoning.as_mut()
-                && let Some(frames) = inline.handle(event_str, event_type, &data_json)
-            {
-                return self.normalized_frames(frames);
-            }
+        // 与非流式共用助手前缀规则。原生 Responses 可能只带模型别名；
+        // 已由其它适配器转换的流仅在请求明确为 DeepSeek 时再次检查。
+        if normalize && (!self.phase_only || self.inline_reasoning.is_some())
+            && let Some(frames) = self.inline_reasoning.get_or_insert_with(Box::default)
+                .handle(event_str, event_type, &data_json)
+        {
+            return self.normalized_frames(frames);
         }
 
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
@@ -21419,6 +21415,291 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
             "failure reason must not leak upstream payload: {}",
             reason
         );
+    }
+
+    fn parse_sse_events(raw: &[u8]) -> Vec<(Option<String>, Value)> {
+        let text = String::from_utf8_lossy(raw);
+        let mut events = Vec::new();
+        for block in text.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event_name = trimmed
+                .lines()
+                .find_map(|line| line.strip_prefix("event:"))
+                .map(|s| s.trim().to_string());
+            let Some(data) = extract_sse_data(trimmed) else {
+                continue;
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                events.push((event_name, value));
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn responses_sse_converts_split_think_tag_message_before_tool_call_to_reasoning() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>step 1 \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"step 2</thi\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"nk>\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>step 1 step 2</think>\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            !out_str.contains("<think>") && !out_str.contains("</think>"),
+            "output must not leak <think> tags: {out_str}"
+        );
+        let events = parse_sse_events(&out);
+        let reasoning_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")
+            })
+            .expect("must emit reasoning output_item.done");
+        assert_eq!(reasoning_done.1["output_index"], 0);
+        assert_eq!(
+            reasoning_done.1.pointer("/item/summary/0/text").and_then(Value::as_str),
+            Some("step 1 step 2")
+        );
+        assert!(
+            !events.iter().any(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            }),
+            "pure <think> message must not emit an empty assistant message item"
+        );
+        let fc_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+            })
+            .expect("must preserve function_call item");
+        assert_eq!(fc_done.1["output_index"], 1);
+        assert_eq!(fc_done.1.pointer("/item/call_id").and_then(Value::as_str), Some("call_1"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 2);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[0].pointer("/summary/0/text").and_then(Value::as_str), Some("step 1 step 2"));
+        assert_eq!(output_items[1]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_handles_multiple_think_blocks_and_visible_text_with_index_shift() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"<think>first</think>\\n<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>second</think>\\nVisible reply\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]},{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 4, "expected 2 reasoning + 1 message + 1 function_call");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("first"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[1].pointer("/item/summary/0/text").and_then(Value::as_str), Some("second"));
+        assert_eq!(done_items[2]["output_index"], 2);
+        assert_eq!(done_items[2].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[2].pointer("/item/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(done_items[2].pointer("/item/phase").and_then(Value::as_str), Some("commentary"));
+        assert_eq!(done_items[3]["output_index"], 3);
+        assert_eq!(done_items[3].pointer("/item/type").and_then(Value::as_str), Some("function_call"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 4);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[1]["type"], "reasoning");
+        assert_eq!(output_items[2]["type"], "message");
+        assert_eq!(output_items[2].pointer("/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(output_items[3]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_preserves_literal_think_tags_in_prose_and_code_examples() {
+        let prose = "示例：在 XML 中写 `<think>demo</think>` 不会被误判。\n```xml\n<think>code</think>\n```";
+        let sse = format!(
+            concat!(
+                "event: response.created\n",
+                "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n",
+                "event: response.output_item.added\n",
+                "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n",
+                "event: response.content_part.added\n",
+                "data: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"delta\":{delta}}}\n\n",
+                "event: response.output_text.done\n",
+                "data: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"text\":{delta}}}\n\n",
+                "event: response.output_item.done\n",
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}}}\n\n",
+                "event: response.completed\n",
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"completed\",\"output\":[{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}]}}}}\n\n"
+            ),
+            delta = serde_json::to_string(prose).unwrap(),
+        );
+        let mut t = ResponsesSseTransformer::default();
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        assert!(
+            !events.iter().any(|(_, v)| v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")),
+            "prose containing <think> must not be converted to reasoning"
+        );
+        let msg_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            })
+            .expect("must keep assistant message");
+        assert_eq!(msg_done.1.pointer("/item/content/0/text").and_then(Value::as_str), Some(prose));
+    }
+
+    #[test]
+    fn responses_sse_handles_message_done_without_deltas_and_empty_think_blocks() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 2, "empty <think> must be dropped without empty reasoning item");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("real thought"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[1].pointer("/item/content/0/text").and_then(Value::as_str), Some("Answer"));
+        assert_eq!(done_items[1].pointer("/item/phase").and_then(Value::as_str), Some("final_answer"));
+    }
+
+    #[test]
+    fn responses_json_normalizes_leading_think_blocks_and_preserves_prose() {
+        let raw = serde_json::to_vec(&json!({
+            "id": "resp_json_1",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_think_only",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "<think>draft 1</think>", "annotations": [] }]
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{}"
+                },
+                {
+                    "id": "msg_prose",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "Use `<think>x</think>` in examples.", "annotations": [] }]
+                }
+            ]
+        }))
+        .unwrap();
+        let normalized = inline_reasoning::normalize_bytes(raw);
+        let parsed: Value = serde_json::from_slice(&normalized).unwrap();
+        let output = parsed["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "draft 1");
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[2]["type"], "message");
+        assert_eq!(output[2]["content"][0]["text"], "Use `<think>x</think>` in examples.");
     }
 }
 
