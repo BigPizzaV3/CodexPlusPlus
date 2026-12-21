@@ -235,7 +235,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, previous) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -250,11 +250,9 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         .iter()
         .find_map(|text| patch_entry_config(text, "llm-pi-ai"));
     // 上一次接入写下的块：用户手写在我们这条路由上的 retryPolicy 等字段要带过去（#3566）。
-    let previous_config = before
+    let previous_config = previous
         .as_deref()
-        .and_then(|text| split_marked_repairable(text, &path).ok())
-        .and_then(|(_, inside)| inside)
-        .and_then(|inside| patch_entry_config(&inside, "llm-pi-ai"));
+        .and_then(|inside| patch_entry_config(inside, "llm-pi-ai"));
 
     let block = dsh_block_with(wiring, user_config.as_deref(), previous_config.as_deref());
     let mut text = if before.is_none() {
@@ -627,13 +625,23 @@ fn dsh_outside(text: &str, path: &Path) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn is_dsh_begin(line: &str) -> bool {
+    line.strip_prefix(DSH_BEGIN).is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(['：', ':']) || tail.starts_with(char::is_whitespace)
+    })
+}
+
 /// 把文本拆成「标记块之外」和「标记块」两部分。
 fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<String>)> {
     let mut outside = String::new();
     let mut block: Option<String> = None;
     let mut inside = false;
     for line in text.split_inclusive('\n') {
-        if !inside && line.starts_with(DSH_BEGIN) {
+        if is_dsh_begin(line) {
+            // 第一块缺尾标记时，下一块的结束标记不能替它闭合，否则会吞掉中间的用户条目。
+            if block.is_some() {
+                bail!("{} 里有重复的 Codex++ 起始标记，无法确认要还原的范围", path.display());
+            }
             inside = true;
             block = Some(line.to_string());
             continue;
@@ -656,7 +664,6 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
     Ok((outside, block))
 }
 
-
 /// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
 const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
 
@@ -666,7 +673,7 @@ fn is_dsh_owned_entry(trimmed: &str) -> bool {
     })
 }
 
-/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
+/// 与 `split_marked` 相同，但缺结束标记或有重复起始标记时，改为「保守摘除」交回调用方
 /// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
 /// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
 /// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
@@ -687,7 +694,7 @@ fn split_marked_repairable(
             let mut stripping = false;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_end();
-                if line.starts_with(DSH_BEGIN) {
+                if is_dsh_begin(line) {
                     stripping = true;
                     continue;
                 }
@@ -720,6 +727,28 @@ fn split_marked_repairable(
     }
 }
 
+/// 末行注释丢失时，只在拼回原文能匹配上一次写入的整份指纹时允许断开。
+/// 不把修复用的中间内容写入磁盘。旧存档无指纹、用户同时编辑过或还有别的残缺时仍严格拒绝。
+pub(super) fn restore_saved_dsh_patch(
+    path: &Path,
+    saved: &super::files::StashedFile,
+    current: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let before = saved.stash.before.as_deref();
+    if let Some(text) = current
+        && saved.written_hash.is_some()
+        && !text.trim_end().ends_with(DSH_END)
+        && text.lines().any(is_dsh_begin)
+    {
+        let newline = if text.ends_with('\n') { "" } else { "\n" };
+        let repaired = format!("{text}{newline}{DSH_END}\n");
+        if saved.matches_written(&repaired) {
+            return restore_dsh_patch(path, before, Some(&repaired));
+        }
+    }
+    restore_dsh_patch(path, before, current)
+}
+
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
 pub(super) fn restore_dsh_patch(
     path: &Path,
@@ -733,7 +762,11 @@ pub(super) fn restore_dsh_patch(
     let Some(block) = block else {
         return Ok(Some(current.to_string()));
     };
-    let (before_outside, before_block) = split_marked(before.unwrap_or_default(), path)?;
+    let Ok((before_outside, before_block)) = split_marked(before.unwrap_or_default(), path) else {
+        // 接入前已是残块，刷新时只摘过确认归属的条目。当前块完整时从当前文件精确撤掉它，
+        // 保留包括后续编辑在内的全部块外原文，不把旧的残缺托管块再写回去。
+        return Ok(Some(outside));
+    };
     let mut written_outside = if before.is_none() {
         DSH_HEAD.to_string()
     } else {

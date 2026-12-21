@@ -633,6 +633,83 @@ fn dsh_disconnect_keeps_user_patch_changes() {
 }
 
 #[test]
+fn dsh_disconnect_repairs_only_a_provably_missing_final_marker() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    let original = "# custom\r\n- id: mine\r\n  config:\r\n    value: saved\r\n";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, original).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let truncated = stored.strip_suffix("# <<< codex-plus-gateway\n").unwrap();
+    let env_path = path.with_file_name(".env");
+    let connected_env = std::fs::read(&env_path).unwrap();
+
+    // 用户改动过内容时，不猜测缺失标记的边界，更不能还原一整份旧文件。
+    let edited = format!("{truncated}- id: new-patch\n  config:\n    enabled: true\n");
+    std::fs::write(&path, &edited).unwrap();
+    assert!(disable_binding(ctx, &BackendSettings::default(), &agent).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert!(std::fs::read(&env_path).is_ok_and(|contents| contents == connected_env));
+
+    // 只有补齐唯一末行即可逐字节匹配上次写入指纹时才可还原。
+    std::fs::write(&path, truncated).unwrap();
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn dsh_disconnect_after_reconnecting_with_a_preexisting_broken_block() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let user = "# >>> codex-plus-gateway-notes\n- id: user-entry\n";
+    let partial = "# >>> codex-plus-gateway\n- id: llm-pi-ai\n  config:\n    model: old\n";
+    let tail = "- id: unchanged\n  config:\n    usage: compact\n";
+    std::fs::write(&path, format!("{user}{partial}{tail}")).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let refreshed = std::fs::read_to_string(&path).unwrap();
+    assert!(refreshed.starts_with(&format!("{user}{tail}")));
+    let added = "- id: new-user-entry\n";
+    std::fs::write(&path, format!("{refreshed}{added}")).unwrap();
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{user}{tail}{added}"));
+}
+
+#[test]
+fn dsh_refresh_retains_user_patches_between_a_broken_and_a_complete_block() {
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    let original = "- id: first\n  config:\n    a: 1\n";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, original).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    let block = stored.strip_prefix(original).unwrap();
+    let partial = block.strip_suffix("# <<< codex-plus-gateway\n").unwrap();
+    let middle = "- id: keep\n  config:\n    color: blue\n";
+    let last = "- id: final\n";
+    let mixed = format!("{original}{partial}{middle}{block}{last}");
+    std::fs::write(&path, &mixed).unwrap();
+    enable_binding(ctx, &agent, binding()).unwrap();
+    let refreshed = std::fs::read_to_string(&path).unwrap();
+    assert!(refreshed.starts_with(&format!("{original}{middle}{last}")));
+    assert_eq!(refreshed.matches("# >>> codex-plus-gateway").count(), 1);
+    assert_eq!(refreshed.matches("# <<< codex-plus-gateway").count(), 1);
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{original}{middle}{last}"));
+}
+
+#[test]
 fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
     use codex_plus_core::gateway::apply::{GroupInput, save_group};
     use codex_plus_core::gateway::store::{GroupMember, GroupMode, GroupSticky};

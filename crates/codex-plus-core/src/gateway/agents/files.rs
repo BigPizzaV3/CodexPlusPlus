@@ -619,6 +619,12 @@ pub struct StashedFile {
     pub preserve_current_format: bool,
 }
 
+impl StashedFile {
+    pub(super) fn matches_written(&self, text: &str) -> bool {
+        self.written_hash.as_ref().is_some_and(|hash| text_hash(text) == *hash)
+    }
+}
+
 /// 一个通用 Agent 接入前的存档：每个改过的文件一份。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -644,15 +650,17 @@ impl AgentStash {
             });
         if change.format == FileFormat::Json {
             if existed
-                && !file.written_hash.as_ref().is_some_and(|written| {
-                    change.before.as_deref().is_some_and(|text| text_hash(text) == *written)
-                })
+                && !change.before.as_deref().is_some_and(|text| file.matches_written(text))
             {
                 file.preserve_current_format = true;
             }
             file.written_hash = change.after.as_deref().map(text_hash);
         }
         if change.format == FileFormat::Raw {
+            // DSH 会改写 YAML 注释。只记录写入指纹，断开时据此核实是否仅缺最后一行。
+            if change.path.file_name().is_some_and(|name| name == "cordis.patch.yml") {
+                file.written_hash = change.after.as_deref().map(text_hash);
+            }
             // 整份文件：记一个空路径，还原时整份写回。
             if file.stash.changed.is_empty() {
                 file.stash.changed.push(ChangedKey {

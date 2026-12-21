@@ -111,6 +111,8 @@ pub fn restore(ctx: &ApplyContext, spec: &AgentSpec) -> anyhow::Result<()> {
     let Some(agent_stash) = stash::load_stash::<AgentStash>(&path) else {
         return Ok(());
     };
+    // 先算出整组还原内容。若 DSH 补丁无法确认边界，不能先还原凭据，留下仍指向网关的补丁。
+    let mut updates = Vec::new();
     for (file, record) in &agent_stash.files {
         let current = stash::read_optional(file)?;
         let restored = if matches!(spec.id, "vscode" | "vscode-insiders" | "vscodium")
@@ -130,17 +132,22 @@ pub fn restore(ctx: &ApplyContext, spec: &AgentSpec) -> anyhow::Result<()> {
             && file.file_name().is_some_and(|name| name == "cordis.patch.yml")
             && record.format == files::FileFormat::Raw
         {
-            super::catalog_tools::restore_dsh_patch(
-                file,
-                record.stash.before.as_deref(),
-                current.as_deref(),
-            )?
+            super::catalog_tools::restore_saved_dsh_patch(file, record, current.as_deref())?
         } else {
             files::restored_text(record, current.as_deref())?
         };
         if restored != current {
-            files::write_file(file, restored.as_deref())?;
+            updates.push((file, current, restored));
         }
+    }
+    for (file, current, _) in &updates {
+        anyhow::ensure!(
+            stash::read_optional(file)? == *current,
+            "断开期间配置已变更，请重新核对后再试"
+        );
+    }
+    for (file, _, restored) in updates {
+        files::write_file(file, restored.as_deref())?;
     }
     stash::remove_stash(&path);
     Ok(())
