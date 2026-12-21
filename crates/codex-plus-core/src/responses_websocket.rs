@@ -494,7 +494,12 @@ fn error_status(event: &Value) -> u16 {
     let error = event.pointer("/response/error").unwrap_or(&event["error"]);
     let code = error["code"].as_str().unwrap_or("");
     let kind = error["type"].as_str().unwrap_or("");
-    if code.contains("rate_limit") || code.contains("quota") {
+    // 额度耗尽常只有 error.type（如 usage_limit_reached）而没有顶层状态码；误判成 502
+    // 会走 ServerError，冷却不生效，其他会话继续命中已耗尽的账号（#3866）。
+    if ["rate_limit", "quota", "usage_limit"]
+        .iter()
+        .any(|hint| code.contains(hint) || kind.contains(hint))
+    {
         429
     } else if code == "invalid_api_key" || kind == "authentication_error" {
         401

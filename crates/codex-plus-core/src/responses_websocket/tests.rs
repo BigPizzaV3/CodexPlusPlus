@@ -1233,6 +1233,16 @@ fn websocket_error_without_http_status_preserves_failure_classification() {
             json!({"code":"rate_limit_exceeded"}),
             FailureClass::RateLimited { retry_after: None },
         ),
+        // #3866：额度耗尽常只有 error.type 没有 code，也没有顶层状态码；
+        // 应映射为 429，classify_failure 才能进 QuotaExhausted 触发冷却。
+        (
+            json!({"type":"usage_limit_reached","resets_in_seconds":3600}),
+            FailureClass::QuotaExhausted { reset_after: Some(std::time::Duration::from_secs(3600)) },
+        ),
+        (
+            json!({"type":"subscription_sharing_usage_limit_exceeded"}),
+            FailureClass::QuotaExhausted { reset_after: None },
+        ),
         (json!({"code":"server_error"}), FailureClass::ServerError),
     ] {
         let event = json!({"type":"error","error":error});
