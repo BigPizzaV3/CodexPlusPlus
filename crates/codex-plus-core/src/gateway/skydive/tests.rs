@@ -94,7 +94,12 @@ fn codex_pool_recognizes_chatgpt_bases_only_when_selected() {
         let base = protocol::parse_base(&format!("https://pool.test/team{path}")).unwrap();
         protocol::endpoint(&kind.root(base), kind.path()).to_string()
     };
-    for path in ["/backend-api", "/backend-api/codex/", "/backend-api/codex/responses"] {
+    for path in [
+        "/backend-api",
+        "/backend-api/codex/",
+        "/backend-api/codex/v1",
+        "/backend-api/codex/responses",
+    ] {
         assert_eq!(address(Protocol::CodexPool, path), "https://pool.test/team/realtime/sd");
     }
     for (kind, path) in [
@@ -354,10 +359,16 @@ fn skybridge_optional_session_type_and_larger_snapshots_are_opt_in() {
     let mut payload = offer();
     payload["session"].as_object_mut().unwrap().remove("type");
     let bytes = payload.to_string();
-    assert!(Offer::parse(bytes.as_bytes(), Protocol::SkyBridge).is_ok());
-    for kind in [Protocol::OpenDive, Protocol::CodexPool, Protocol::RealtimeSd, Protocol::RawRoute, Protocol::CliProxyApi] {
-        assert!(Offer::parse(bytes.as_bytes(), kind).is_err());
+    for kind in [
+        Protocol::SkyBridge,
+        Protocol::OpenDive,
+        Protocol::CodexPool,
+        Protocol::RealtimeSd,
+        Protocol::CliProxyApi,
+    ] {
+        assert!(Offer::parse(bytes.as_bytes(), kind).is_ok());
     }
+    assert!(Offer::parse(bytes.as_bytes(), Protocol::RawRoute).is_err());
     for invalid in [json!(null), json!([]), json!({"type":"other"}), json!({"type":null})] {
         payload["session"] = invalid;
         assert!(Offer::parse(payload.to_string().as_bytes(), Protocol::SkyBridge).is_err());
@@ -630,9 +641,14 @@ async fn bridge_splits_target_process_to_relay_and_passes_other_processes_raw_l4
 
     // 模拟中转：校验只收到供应商 API Key，绝未收到官方 Skydive 发来的 ChatGPT OAuth 令牌。
     let relay_task = tokio::spawn(async move {
-        for _ in 0..3 {
+        for idx in 0..3 {
             let (socket, head, _) = receive(&relay_listener).await;
-            assert!(head.starts_with("post /v1/skydive http/1.1"));
+            let expected_req = if idx == 0 {
+                "post /v1/skydive?dcid=0 http/1.1"
+            } else {
+                "post /v1/skydive http/1.1"
+            };
+            assert!(head.starts_with(expected_req), "unexpected request line: {head}");
             assert!(head.contains(&format!("authorization: bearer {KEY}")));
             assert!(!head.contains("official-chatgpt-oauth-secret"));
             let reply = json!({
@@ -861,5 +877,220 @@ fn non_skybridge_json_protocols_accept_large_official_state_snapshot() {
         assert!(Offer::parse(&bytes, proto).is_ok(), "protocol {proto:?} should accept >1 MiB official snapshot");
     }
     assert_eq!(Offer::parse(&bytes, Protocol::RawRoute).err().map(|e| e.0), Some(413));
+}
+
+#[test]
+fn non_skybridge_json_answers_preserve_resume_metadata_and_allow_null_dcid() {
+    let raw = json!({
+        "session": {
+            "id": "sd-resume",
+            "state_revision": 12,
+            "window_index": 3,
+            "history": {"id": "hist-1", "number": 4, "resume": true, "secret": "drop-me"}
+        },
+        "transport": {"type": "webrtc", "dcid": null, "sdp": SDP}
+    })
+    .to_string();
+    for proto in [
+        Protocol::SkyBridge,
+        Protocol::CodexPool,
+        Protocol::CliProxyApi,
+        Protocol::RealtimeSd,
+    ] {
+        let parsed = protocol::answer(raw.as_bytes(), proto, None).unwrap();
+        assert_eq!(parsed["session"]["state_revision"], 12);
+        assert_eq!(parsed["session"]["window_index"], 3);
+        assert_eq!(
+            parsed["session"]["history"],
+            json!({"id": "hist-1", "number": 4, "resume": true})
+        );
+        assert_eq!(parsed["transport"]["dcid"], 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bridge_forwards_cache_headers_retry_after_rejects_unsupported_instant_connect_and_streams_sse() {
+    let cert_dir = tempfile::tempdir().unwrap();
+    let bundle = cert::ensure_local_certs(cert_dir.path()).unwrap();
+    let acceptor = bundle.build_tls_acceptor().unwrap();
+    let connector = build_test_tls_connector(&bundle.ca_cert_pem);
+
+    // 1. 模拟 codex-pool 中转：首次返回 201 + OpenAI-Cache-Expires-At + resume 字段；二次返回 429 + Retry-After
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}/backend-api/codex/v1", relay_listener.local_addr().unwrap());
+    let (_temp, binding) = fixture(&relay_url, Protocol::CodexPool);
+
+    // 2. 模拟真实 chatgpt.com 返回 text/event-stream SSE 响应
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_origin = format!("http://{}", sse_listener.local_addr().unwrap());
+
+    let cfg = bridge::BridgeProxyConfig {
+        split_bind_addr: "127.0.0.1:0".parse().unwrap(),
+        proxy_bind_addr: None,
+        bind_ipv6_loopback: false,
+        intercept_processes: Vec::new(),
+        require_official_signature: false,
+        intercept_pids: [std::process::id()].into_iter().collect(),
+        passthrough_upstream_host: "chatgpt.com".to_string(),
+        passthrough_upstream_port: 443,
+        passthrough_upstream_override: None,
+        fallback_http_origin_override: Some(sse_origin),
+        dns_servers: Vec::new(),
+    };
+    let running = bridge::spawn_bridge_proxy(cfg.clone(), acceptor.clone(), Arc::clone(&binding))
+        .await
+        .unwrap();
+
+    let relay_task = tokio::spawn(async move {
+        let (socket, head, _) = receive(&relay_listener).await;
+        assert!(head.starts_with("post /realtime/sd?dcid=0 http/1.1"), "got {head}");
+        let reply = json!({
+            "session": {"id": "sd-warm", "state_revision": 5, "window_index": 1},
+            "transport": {"type": "webrtc", "dcid": null, "sdp": SDP}
+        })
+        .to_string();
+        respond(
+            socket,
+            "201 Created",
+            "Content-Type: application/json\r\nOpenAI-Cache-Expires-At: 1790000000\r\n",
+            &reply,
+        )
+        .await;
+
+        let (socket, _, _) = receive(&relay_listener).await;
+        respond(
+            socket,
+            "429 Too Many Requests",
+            "Content-Type: application/json\r\nRetry-After: 42\r\n",
+            r#"{"error":"rate_limited"}"#,
+        )
+        .await;
+    });
+
+    let sse_task = tokio::spawn(async move {
+        let (mut socket, _) = sse_listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: event-1\n\ndata: event-2\n\n";
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    // A. 验证 OpenAI-Cache-Expires-At、429 Retry-After 与 SSE chunked 透传
+    {
+        let tcp = TcpStream::connect(running.split_addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("chatgpt.com").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        let mut warm = offer();
+        warm["transport"]["instant_connect"] = json!(true);
+        let warm_str = warm.to_string();
+        let req1 = format!(
+            "POST /realtime/sd?dcid=0 HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            warm_str.len(),
+            warm_str
+        );
+        tls.write_all(req1.as_bytes()).await.unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 201"));
+        assert!(head.to_ascii_lowercase().contains("openai-cache-expires-at: 1790000000"));
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["session"]["state_revision"], 5);
+        assert_eq!(answer["session"]["window_index"], 1);
+
+        let req2 = format!(
+            "POST /realtime/sd HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            warm_str.len(),
+            warm_str
+        );
+        tls.write_all(req2.as_bytes()).await.unwrap();
+        let (head, _) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 429"));
+        assert!(head.to_ascii_lowercase().contains("retry-after: 42"));
+
+        // SSE 流式透传（chunked）
+        tls.write_all(
+            b"GET /backend-api/events HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw_sse = Vec::new();
+        tls.read_to_end(&mut raw_sse).await.unwrap();
+        let sse_text = String::from_utf8_lossy(&raw_sse);
+        assert!(sse_text.starts_with("HTTP/1.1 200"));
+        assert!(sse_text.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+        assert!(sse_text.contains("data: event-1\n\n"));
+        assert!(sse_text.contains("data: event-2\n\n"));
+    }
+
+    let snap = running.stats.snapshot();
+    assert_eq!(snap.instant_connect_offers, 2);
+    assert_eq!(snap.fallback_requests, 1);
+    assert_eq!(snap.fallback_failed, 0);
+    timeout(Duration::from_secs(5), relay_task).await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), sse_task).await.unwrap().unwrap();
+    running.abort();
+
+    // B. 验证 RawRoute 与 OpenDive 收到 instant_connect: true 时在桥接层直接拒绝 422 instant_connect_unsupported
+    for proto in [Protocol::RawRoute, Protocol::OpenDive] {
+        let (_t, b) = fixture("https://relay.test/v1", proto);
+        let r = bridge::spawn_bridge_proxy(cfg.clone(), acceptor.clone(), Arc::clone(&b))
+            .await
+            .unwrap();
+        let tcp = TcpStream::connect(r.split_addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("chatgpt.com").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut warm = offer();
+        warm["transport"]["instant_connect"] = json!(true);
+        let s = warm.to_string();
+        let req = format!(
+            "POST /realtime/sd HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            s.len(),
+            s
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let (head, body) = read_raw_http_response(&mut tls).await;
+        assert!(head.starts_with("HTTP/1.1 422"), "{proto:?} expected 422, got {head}");
+        let err_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err_json["error"]["code"], "instant_connect_unsupported");
+        assert_eq!(r.stats.snapshot().instant_connect_offers, 1);
+        assert_eq!(r.stats.snapshot().failed_offers, 1);
+        r.abort();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_status_recommends_restart_when_stopped_with_stale_relay_vault_while_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay_key = vault::profile_key(false, "provider-xyz");
+    vault::switch_profile_in_dir(dir.path(), &relay_key).unwrap();
+    assert_eq!(vault::current_profile(dir.path()), relay_key);
+
+    // 模拟桥接关闭时写入期望态 Official，但 Skydive.app 仍在运行导致跳过热切：
+    vault::set_desired_profile(true, "");
+    let synced_while_running = vault::sync_desired_in_dir(dir.path(), true);
+    assert!(!synced_while_running, "运行中不得热切 SQLite");
+    assert_eq!(vault::current_profile(dir.path()), relay_key);
+    assert!(
+        compute_vault_restart_recommended(None, synced_while_running),
+        "桥接为 None 且滞留 relay_* 时必须推荐重启 Skydive"
+    );
+
+    // 模拟 Skydive.app 退出后再次轮询：自动补切回 official，重启推荐清零。
+    let synced_after_exit = vault::sync_desired_in_dir(dir.path(), false);
+    assert!(synced_after_exit);
+    assert_eq!(vault::current_profile(dir.path()), "official");
+    assert!(!compute_vault_restart_recommended(None, synced_after_exit));
+
+    // 同时验证活跃桥接分支在同步完成后清零标志。
+    let mut active_flag = true;
+    assert!(compute_vault_restart_recommended(Some(&mut active_flag), false));
+    assert!(active_flag);
+    assert!(!compute_vault_restart_recommended(Some(&mut active_flag), true));
+    assert!(!active_flag);
 }
 

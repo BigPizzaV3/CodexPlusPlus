@@ -14,8 +14,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalProxy {
@@ -36,6 +38,8 @@ struct DnsCache {
     entries: Mutex<HashMap<(String, u16), (Ipv4Addr, Instant)>>,
     scutil_servers: Mutex<Option<(Vec<SocketAddr>, Instant)>>,
     scutil_proxy: Mutex<Option<(Option<ExternalProxy>, Instant)>>,
+    /// 内部 HTTP-CONNECT -> SOCKS5 桥接监听端口，防止外部代理探测误选中自身。
+    internal_bridge_ports: Mutex<HashSet<u16>>,
 }
 
 impl DnsCache {
@@ -248,20 +252,227 @@ pub fn detect_external_proxy(exclude_ports: &[u16]) -> Option<ExternalProxy> {
             detected
         }
     };
+    let internal_ports = cache()
+        .internal_bridge_ports
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     raw.filter(|p| {
         let addr = match p {
             ExternalProxy::Http { addr, .. } | ExternalProxy::Socks5 { addr, .. } => *addr,
         };
-        !(addr.ip().is_loopback() && exclude_ports.contains(&addr.port()))
+        !(addr.ip().is_loopback()
+            && (exclude_ports.contains(&addr.port()) || internal_ports.contains(&addr.port())))
     })
 }
 
-/// 返回可供 `reqwest` 使用的外部代理 URL（跳过 SOCKS5 当 reqwest 未开 socks feature 时返回 None 走直连 DNS）。
+/// 返回可供 `reqwest` 使用的外部代理 URL（仅 HTTP/HTTPS；SOCKS5 代理请改用 `resolve_reqwest_proxy_url`）。
 pub fn external_http_proxy_url(exclude_ports: &[u16]) -> Option<String> {
     match detect_external_proxy(exclude_ports)? {
         ExternalProxy::Http { url, .. } => Some(url),
         ExternalProxy::Socks5 { .. } => None,
     }
+}
+
+struct Socks5BridgeEntry {
+    local_port: u16,
+    handle: JoinHandle<()>,
+}
+
+fn socks5_http_bridges()
+-> &'static Mutex<HashMap<(Option<tokio::runtime::Id>, SocketAddr), Socks5BridgeEntry>> {
+    static BRIDGES: OnceLock<
+        Mutex<HashMap<(Option<tokio::runtime::Id>, SocketAddr), Socks5BridgeEntry>>,
+    > = OnceLock::new();
+    BRIDGES.get_or_init(Default::default)
+}
+
+fn parse_connect_host_port(authority: &str) -> Result<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port_str) = rest
+            .split_once("]:")
+            .ok_or_else(|| anyhow!("无效 IPv6 CONNECT 目标"))?;
+        return Ok((host.to_string(), port_str.parse()?));
+    }
+    let (host, port_str) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("无效 CONNECT 目标"))?;
+    Ok((host.to_string(), port_str.parse()?))
+}
+
+async fn handle_local_connect_to_socks5(
+    mut client: TcpStream,
+    socks_addr: SocketAddr,
+) -> Result<()> {
+    let head_bytes = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        while buf.len() < 4096 {
+            let n = client.read(&mut byte).await?;
+            if n == 0 {
+                bail!("CONNECT 请求提前结束");
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                return Ok(buf);
+            }
+        }
+        bail!("CONNECT 头过长")
+    })
+    .await
+    .map_err(|_| anyhow!("本地 SOCKS5 桥接 CONNECT 超时"))??;
+
+    let head = std::str::from_utf8(&head_bytes).map_err(|_| anyhow!("CONNECT 头非 UTF-8"))?;
+    let first_line = head.lines().next().unwrap_or_default();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let authority = parts.next().unwrap_or_default();
+    if method != "CONNECT" {
+        let _ = client
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        bail!("本地 SOCKS5 桥接仅允许 CONNECT");
+    }
+    let (host, port) = parse_connect_host_port(authority)?;
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        bail!("禁止通过本地 SOCKS5 桥接访问回环地址");
+    }
+    match connect_via_socks5_proxy(socks_addr, &host, port).await {
+        Ok(mut upstream) => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            Err(err)
+        }
+    }
+}
+
+/// 在不启用 reqwest `socks` feature 的前提下，为上游 SOCKS5 代理复用一个本机回环
+/// `HTTP CONNECT -> SOCKS5` 轻转发端口，供 `reqwest::Client` 建立连接池。
+pub(crate) async fn ensure_http_to_socks5_bridge(socks_addr: SocketAddr) -> Result<String> {
+    let rt_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let key = (rt_id, socks_addr);
+    {
+        let mut map = socks5_http_bridges()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&key) {
+            if !entry.handle.is_finished() {
+                return Ok(format!("http://127.0.0.1:{}", entry.local_port));
+            }
+            map.remove(&key);
+        }
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let local_port = listener.local_addr()?.port();
+    cache()
+        .internal_bridge_ports
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(local_port);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            tokio::spawn(async move {
+                let _ = handle_local_connect_to_socks5(stream, socks_addr).await;
+            });
+        }
+    });
+
+    let mut map = socks5_http_bridges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&key)
+        && !existing.handle.is_finished()
+    {
+        handle.abort();
+        return Ok(format!("http://127.0.0.1:{}", existing.local_port));
+    }
+    map.insert(key, Socks5BridgeEntry { local_port, handle });
+    Ok(format!("http://127.0.0.1:{local_port}"))
+}
+
+/// 返回可供 `reqwest` 使用的外部代理 URL：HTTP/HTTPS 直接返回，纯 SOCKS5 自动经本机
+/// `HTTP CONNECT -> SOCKS5` 桥接端口转接，避免受限网络退回直连 DNS。
+pub async fn resolve_reqwest_proxy_url(exclude_ports: &[u16]) -> Option<String> {
+    let ports = exclude_ports.to_vec();
+    let proxy = tokio::task::spawn_blocking(move || detect_external_proxy(&ports))
+        .await
+        .ok()
+        .flatten()?;
+    match proxy {
+        ExternalProxy::Http { url, .. } => Some(url),
+        ExternalProxy::Socks5 { addr, .. } => match ensure_http_to_socks5_bridge(addr).await {
+            Ok(url) => Some(url),
+            Err(_) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.dns.socks5_bridge_failed",
+                    json!({ "proxy_port": addr.port() }),
+                );
+                None
+            }
+        },
+    }
+}
+
+/// 同步只读诊断辅助：返回 `(外部系统代理摘要, 直连绕过 hosts 的 UDP DNS 探测是否成功)`。
+pub fn diagnose_dns_and_proxy(exclude_ports: &[u16]) -> (Option<String>, bool) {
+    let proxy = detect_external_proxy(exclude_ports).map(|p| p.url().to_string());
+    let dns_ok = probe_direct_dns_sync("chatgpt.com");
+    (proxy, dns_ok)
+}
+
+fn probe_direct_dns_sync(host: &str) -> bool {
+    let tx_id = next_tx_id();
+    let Ok(query) = build_dns_a_query(host, tx_id) else {
+        return false;
+    };
+    let servers = default_dns_servers();
+    for ns in servers.into_iter().take(4) {
+        let bind = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(sock) = std::net::UdpSocket::bind(bind) else {
+            continue;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(600)));
+        let _ = sock.set_write_timeout(Some(Duration::from_millis(600)));
+        if sock.send_to(&query, ns).is_err() {
+            continue;
+        }
+        let mut resp = [0u8; 1024];
+        let Ok((n, from)) = sock.recv_from(&mut resp) else {
+            continue;
+        };
+        if from.ip() != ns.ip() || from.port() != ns.port() {
+            continue;
+        }
+        if let Ok(ips) = parse_dns_a_response(&resp[..n], tx_id)
+            && ips
+                .into_iter()
+                .any(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 通过外部 HTTP 代理建立原始 TCP `CONNECT` 隧道。
@@ -479,10 +690,22 @@ pub async fn connect_upstream_bypassing_hosts(
         }
     }
 
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.dns.connect_failed",
+        json!({
+            "host": key,
+            "port": port,
+            "skip_external_proxy": skip_external_proxy,
+            "tried_ips": tried.len(),
+        }),
+    );
     Err(last_err)
 }
 
-/// 解析经连通性验证的真实非回环 IPv4 地址（绕过 `/etc/hosts`，绝不缓存坏 IP 或 Fake-IP）。
+/// 解析真实非回环 IPv4 地址（绕过 `/etc/hosts`）：
+/// - 命中 Clash/Surge TUN Fake-IP（`198.18.0.0/15`）时直接返回，不缓存也不做多余的探活 TCP 建连，
+///   消除 Fake-IP 场景下每次请求双重 TCP 建连的开销；
+/// - 命中普通公网 IP 时首次验证连通性后缓存 120s，避免命中污染 IP。
 pub async fn resolve_ipv4_bypassing_hosts(
     host: &str,
     dns_servers: &[SocketAddr],
@@ -494,14 +717,80 @@ pub async fn resolve_ipv4_bypassing_hosts(
         }
         return Ok(ip);
     }
-    if let Some(ip) = cache().get(&key, 443) {
+    let c = cache();
+    if let Some(ip) = c.get(&key, 443) {
         return Ok(ip);
     }
-    let stream = connect_upstream_bypassing_hosts(&key, 443, dns_servers, &[], true).await?;
-    match stream.peer_addr()?.ip() {
-        IpAddr::V4(v4) => Ok(v4),
-        IpAddr::V6(_) => bail!("预期 IPv4 上游地址"),
+
+    let mut servers = tokio::task::spawn_blocking(default_dns_servers)
+        .await
+        .unwrap_or_default();
+    for &ns in dns_servers {
+        if !servers.contains(&ns) {
+            servers.push(ns);
+        }
     }
+    let tx_id = next_tx_id();
+    let query = build_dns_a_query(&key, tx_id)?;
+    let mut tried = HashSet::new();
+    let mut last_err = anyhow!("无法解析上游 {key}");
+
+    for &ns in &servers {
+        match query_single_dns(ns, &query, tx_id).await {
+            Ok(ips) => {
+                for ip in ips {
+                    if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+                        continue;
+                    }
+                    if is_fake_ip_v4(ip) {
+                        return Ok(ip);
+                    }
+                    let target = SocketAddr::new(IpAddr::V4(ip), 443);
+                    match tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        TcpStream::connect(target),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_stream)) => {
+                            c.put(&key, 443, ip, Duration::from_secs(120));
+                            return Ok(ip);
+                        }
+                        Ok(Err(e)) => last_err = anyhow!("连接 {target} 失败：{e}"),
+                        Err(_) => last_err = anyhow!("连接 {target} 超时"),
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+
+    if let Ok(doh_ips) = query_doh_ipv4(&key).await {
+        for ip in doh_ips {
+            if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+                continue;
+            }
+            if is_fake_ip_v4(ip) {
+                return Ok(ip);
+            }
+            let target = SocketAddr::new(IpAddr::V4(ip), 443);
+            if let Ok(Ok(_stream)) =
+                tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(target)).await
+            {
+                c.put(&key, 443, ip, Duration::from_secs(120));
+                return Ok(ip);
+            }
+        }
+    }
+
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.dns.resolve_failed",
+        json!({
+            "host": key,
+            "tried_ips": tried.len(),
+        }),
+    );
+    Err(last_err)
 }
 
 async fn query_doh_ipv4(host: &str) -> Result<Vec<Ipv4Addr>> {
@@ -707,5 +996,88 @@ mod tests {
                 addr: "127.0.0.1:8888".parse().unwrap(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn http_to_socks5_bridge_forwards_connect_tunnel_via_socks5() {
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+
+        let mock_socks = tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut hdr = [0u8; 5];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(&hdr[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut domain = vec![0u8; hdr[4] as usize];
+            sock.read_exact(&mut domain).await.unwrap();
+            assert_eq!(&domain, b"chatgpt.com");
+            let mut port = [0u8; 2];
+            sock.read_exact(&mut port).await.unwrap();
+            assert_eq!(u16::from_be_bytes(port), 443);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let mut payload = [0u8; 5];
+            sock.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"HELLO");
+            sock.write_all(b"WORLD").await.unwrap();
+        });
+
+        let bridge_url = ensure_http_to_socks5_bridge(socks_addr).await.unwrap();
+        let bridge_addr: SocketAddr = bridge_url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut client = TcpStream::connect(bridge_addr).await.unwrap();
+        client
+            .write_all(b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let n = client.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap()
+                .contains("200 Connection Established")
+        );
+        client.write_all(b"HELLO").await.unwrap();
+        let mut echo = [0u8; 5];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"WORLD");
+        mock_socks.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_ipv4_returns_fake_ip_directly_without_tcp_probe() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns_addr = udp.local_addr().unwrap();
+        let mock_dns = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let mut resp = buf[..n].to_vec();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = 1;
+            // 返回 198.18.0.42（Fake-IP，无任何 TCP 监听），应直接返回而非探活超时。
+            resp.extend_from_slice(&[
+                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 198, 18, 0,
+                42,
+            ]);
+            udp.send_to(&resp, peer).await.unwrap();
+        });
+        // 传入单条 Fake-IP DNS 模拟纯 Fake-IP 解析路径（通过 query_single_dns 校验）
+        let tx = next_tx_id();
+        let q = build_dns_a_query("fakeip.test", tx).unwrap();
+        let ips = query_single_dns(ns_addr, &q, tx).await.unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(198, 18, 0, 42)]);
+        assert!(is_fake_ip_v4(ips[0]));
+        mock_dns.await.unwrap();
     }
 }

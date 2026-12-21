@@ -12,11 +12,11 @@
 //!   - 其余所有 `chatgpt.com` 路径基于 hop-by-hop 黑名单完整透传请求头与响应头（保留 `Set-Cookie`、
 //!     `Location`、`Content-Encoding`、`X-OpenAI-Product-Sku` 等），读取失败返回 502，绝不伪造权限或额度。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -26,14 +26,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-use super::{Binding, Error, dns, official};
+use super::{Binding, Error, Protocol, dns, official, protocol};
 
 pub const DEFAULT_SPLIT_PORT: u16 = 8443;
 pub const DEFAULT_PROXY_PORT: u16 = 18443;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_FALLBACK_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const FALLBACK_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const FALLBACK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FALLBACK_CLIENT_CACHE_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
@@ -302,7 +306,12 @@ pub struct BridgeStats {
     pub passthrough_connections: AtomicU64,
     pub answered_offers: AtomicU64,
     pub failed_offers: AtomicU64,
+    pub tls_handshake_failed: AtomicU64,
+    pub fallback_requests: AtomicU64,
+    pub fallback_failed: AtomicU64,
+    pub instant_connect_offers: AtomicU64,
     pub last_error: Mutex<Option<&'static str>>,
+    pub last_fallback_error: Mutex<Option<&'static str>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -312,7 +321,12 @@ pub struct BridgeActivity {
     pub passthrough_connections: u64,
     pub answered_offers: u64,
     pub failed_offers: u64,
+    pub tls_handshake_failed: u64,
+    pub fallback_requests: u64,
+    pub fallback_failed: u64,
+    pub instant_connect_offers: u64,
     pub last_error: Option<&'static str>,
+    pub last_fallback_error: Option<&'static str>,
 }
 
 impl BridgeStats {
@@ -322,7 +336,15 @@ impl BridgeStats {
             passthrough_connections: self.passthrough_connections.load(Ordering::Relaxed),
             answered_offers: self.answered_offers.load(Ordering::Relaxed),
             failed_offers: self.failed_offers.load(Ordering::Relaxed),
+            tls_handshake_failed: self.tls_handshake_failed.load(Ordering::Relaxed),
+            fallback_requests: self.fallback_requests.load(Ordering::Relaxed),
+            fallback_failed: self.fallback_failed.load(Ordering::Relaxed),
+            instant_connect_offers: self.instant_connect_offers.load(Ordering::Relaxed),
             last_error: *self.last_error.lock().unwrap_or_else(|e| e.into_inner()),
+            last_fallback_error: *self
+                .last_fallback_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
         }
     }
 }
@@ -366,13 +388,21 @@ impl Default for BridgeProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterceptDecision {
+    Intercept,
+    UnknownOwner,
+    OtherProcess,
+    SignatureRejected,
+}
+
 impl BridgeProxyConfig {
-    pub fn should_intercept(&self, owner: Option<&ProcessIdentity>) -> bool {
+    fn classify_intercept(&self, owner: Option<&ProcessIdentity>) -> InterceptDecision {
         let Some(proc_id) = owner else {
-            return false;
+            return InterceptDecision::UnknownOwner;
         };
         if self.intercept_pids.contains(&proc_id.pid) {
-            return true;
+            return InterceptDecision::Intercept;
         }
         let name_matched = self.intercept_processes.iter().any(|pat| {
             let pat = pat.trim();
@@ -389,12 +419,16 @@ impl BridgeProxyConfig {
             }
         });
         if !name_matched {
-            return false;
+            return InterceptDecision::OtherProcess;
         }
-        if self.require_official_signature {
-            return official::verify_executable(&proc_id.exe_path);
+        if self.require_official_signature && !official::verify_executable(&proc_id.exe_path) {
+            return InterceptDecision::SignatureRejected;
         }
-        true
+        InterceptDecision::Intercept
+    }
+
+    pub fn should_intercept(&self, owner: Option<&ProcessIdentity>) -> bool {
+        self.classify_intercept(owner) == InterceptDecision::Intercept
     }
 }
 
@@ -609,19 +643,19 @@ fn spawn_split_loop(
                 .await
                 .ok()
                 .flatten();
-                let should_intercept = if enabled {
+                let decision = if enabled {
                     let cfg_check = Arc::clone(&cfg_c);
                     let owner_check = owner.clone();
                     tokio::task::spawn_blocking(move || {
-                        cfg_check.should_intercept(owner_check.as_ref())
+                        cfg_check.classify_intercept(owner_check.as_ref())
                     })
                     .await
-                    .unwrap_or(false)
+                    .unwrap_or(InterceptDecision::UnknownOwner)
                 } else {
-                    false
+                    InterceptDecision::OtherProcess
                 };
 
-                if should_intercept {
+                if decision == InterceptDecision::Intercept {
                     stats_c.intercepted_connections.fetch_add(1, Ordering::Relaxed);
                     let _ = serve_tls_skydive_connection(
                         stream,
@@ -634,10 +668,29 @@ fn spawn_split_loop(
                     .await;
                 } else {
                     stats_c.passthrough_connections.fetch_add(1, Ordering::Relaxed);
-                    // 若连接来自外部代理进程（如 Clash/Surge 受 /etc/hosts 影响打回 127.0.0.1:443），
-                    // 跳过外部代理防自环递归。
-                    let skip_ext_proxy = is_local_proxy_daemon(owner.as_ref());
-                    let _ = splice_raw_tcp_upstream(
+                    if enabled
+                        && matches!(
+                            decision,
+                            InterceptDecision::UnknownOwner | InterceptDecision::SignatureRejected
+                        )
+                    {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "skydive.bridge.passthrough_decision",
+                            json!({
+                                "reason": match decision {
+                                    InterceptDecision::UnknownOwner => "unknown_owner",
+                                    InterceptDecision::SignatureRejected => "signature_rejected",
+                                    _ => "other",
+                                },
+                                "process_name": owner.as_ref().map(|o| o.process_name.as_str()),
+                                "signature_verified": decision != InterceptDecision::SignatureRejected,
+                            }),
+                        );
+                    }
+                    // 无法确认发起进程非代理守护进程（例如以 root 运行的 Clash Verge Service Mode
+                    // 导致 libproc 查不到 FD 返回 None）或命中已知代理进程名时，一律跳过外部系统代理防自环递归！
+                    let skip_ext_proxy = owner.is_none() || is_local_proxy_daemon(owner.as_ref());
+                    if let Err(_) = splice_raw_tcp_upstream(
                         stream,
                         &cfg_c.passthrough_upstream_host,
                         cfg_c.passthrough_upstream_port,
@@ -645,7 +698,18 @@ fn spawn_split_loop(
                         &exclude_c,
                         skip_ext_proxy,
                     )
-                    .await;
+                    .await
+                    {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "skydive.bridge.passthrough_failed",
+                            json!({
+                                "host": cfg_c.passthrough_upstream_host,
+                                "port": cfg_c.passthrough_upstream_port,
+                                "skip_external_proxy": skip_ext_proxy,
+                                "owner_known": owner.is_some(),
+                            }),
+                        );
+                    }
                 }
             });
         }
@@ -676,7 +740,7 @@ fn spawn_local_proxy_loop(
 
             tokio::spawn(async move {
                 let enabled = intercept_c.load(Ordering::Acquire);
-                let _ = handle_unified_proxy_client(
+                if let Err(_) = handle_unified_proxy_client(
                     stream,
                     enabled,
                     cfg_c,
@@ -685,7 +749,13 @@ fn spawn_local_proxy_loop(
                     stats_c,
                     exclude_c,
                 )
-                .await;
+                .await
+                {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "skydive.bridge.proxy_client_failed",
+                        json!({ "intercept_enabled": enabled }),
+                    );
+                }
             });
         }
     })
@@ -952,10 +1022,20 @@ async fn splice_raw_tcp_upstream(
     Ok(())
 }
 
+enum BridgeBody {
+    Buffered(Vec<u8>),
+    Streaming {
+        response: reqwest::Response,
+        used_direct_dns: bool,
+        path_for_log: String,
+        started: Instant,
+    },
+}
+
 struct BridgeResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: BridgeBody,
     /// 若本响应创建了 RawRoute 会话，记录 session id，写回失败时立即挂断释放租约。
     hangup_session_id: Option<String>,
 }
@@ -968,7 +1048,7 @@ impl BridgeResponse {
                 ("Content-Type".to_string(), "application/json".to_string()),
                 ("Cache-Control".to_string(), "no-store".to_string()),
             ],
-            body,
+            body: BridgeBody::Buffered(body),
             hangup_session_id,
         }
     }
@@ -983,6 +1063,11 @@ impl BridgeResponse {
         }))
         .unwrap_or_else(|_| b"{}".to_vec());
         Self::json(status, body, None)
+    }
+
+    fn with_header(mut self, name: &str, value: String) -> Self {
+        self.headers.push((name.to_string(), value));
+        self
     }
 }
 
@@ -1004,7 +1089,17 @@ async fn serve_tls_skydive_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut tls = tls_acceptor.accept(stream).await?;
+    let mut tls = match tls_acceptor.accept(stream).await {
+        Ok(tls) => tls,
+        Err(err) => {
+            stats.tls_handshake_failed.fetch_add(1, Ordering::Relaxed);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "skydive.bridge.tls_handshake_failed",
+                json!({ "error_kind": format!("{:?}", err.kind()) }),
+            );
+            return Err(err.into());
+        }
+    };
     let mut buffer = Vec::with_capacity(8192);
     loop {
         let req = match read_http_request(&mut tls, &mut buffer).await {
@@ -1012,7 +1107,7 @@ where
             Err(ReadRequestError::Closed) => return Ok(()),
             Err(ReadRequestError::Status(code, err_code)) => {
                 let resp = BridgeResponse::error(code, err_code, "Malformed or oversized HTTP request.");
-                let _ = write_http_response(&mut tls, "GET", &resp, true).await;
+                let _ = write_http_response(&mut tls, "GET", resp, true, &stats).await;
                 let _ = tls.shutdown().await;
                 return Ok(());
             }
@@ -1023,9 +1118,11 @@ where
                 k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close")
             });
         let resp = dispatch_skydive_http(&req, &binding, &cfg, &stats, &exclude_ports).await;
-        let write_res = write_http_response(&mut tls, &req.method, &resp, client_wants_close).await;
+        let hangup_session_id = resp.hangup_session_id.clone();
+        let write_res =
+            write_http_response(&mut tls, &req.method, resp, client_wants_close, &stats).await;
         if write_res.is_err() {
-            if let Some(id) = resp.hangup_session_id.as_deref() {
+            if let Some(id) = hangup_session_id.as_deref() {
                 binding.hangup(id);
             }
             return write_res;
@@ -1040,46 +1137,139 @@ where
 async fn write_http_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     method: &str,
-    resp: &BridgeResponse,
+    resp: BridgeResponse,
     close: bool,
+    stats: &BridgeStats,
 ) -> Result<()> {
     let reason = http::StatusCode::from_u16(resp.status)
         .ok()
         .and_then(|s| s.canonical_reason())
         .unwrap_or("OK");
     let no_body_status = (100..200).contains(&resp.status) || matches!(resp.status, 204 | 304);
+    let dynamic_hop = collect_connection_hop_headers(&resp.headers);
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
     let mut has_content_length = false;
+    let is_streaming = matches!(resp.body, BridgeBody::Streaming { .. });
     for (k, v) in &resp.headers {
         // 防响应头注入（过滤换行）并跳过 hop-by-hop 头。
         if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
             continue;
         }
-        if k.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
-        }
-        if is_hop_by_hop_header(k) {
+        if is_hop_by_hop_header(k) || dynamic_hop.contains(&k.to_ascii_lowercase()) {
             continue;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            if is_streaming {
+                continue;
+            }
+            has_content_length = true;
         }
         head.push_str(k);
         head.push_str(": ");
         head.push_str(v);
         head.push_str("\r\n");
     }
-    if !no_body_status && !has_content_length {
-        head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+
+    match resp.body {
+        BridgeBody::Buffered(body) => {
+            if !no_body_status && !has_content_length {
+                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            head.push_str(if close {
+                "Connection: close\r\n\r\n"
+            } else {
+                "Connection: keep-alive\r\n\r\n"
+            });
+            stream.write_all(head.as_bytes()).await?;
+            if !no_body_status && method != "HEAD" && !body.is_empty() {
+                stream.write_all(&body).await?;
+            }
+            stream.flush().await?;
+            Ok(())
+        }
+        BridgeBody::Streaming {
+            mut response,
+            used_direct_dns,
+            path_for_log,
+            started,
+        } => {
+            if !no_body_status && method != "HEAD" {
+                head.push_str("Transfer-Encoding: chunked\r\n");
+            }
+            head.push_str(if close {
+                "Connection: close\r\n\r\n"
+            } else {
+                "Connection: keep-alive\r\n\r\n"
+            });
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await?;
+            if no_body_status || method == "HEAD" {
+                return Ok(());
+            }
+            loop {
+                let next =
+                    tokio::time::timeout(FALLBACK_STREAM_IDLE_TIMEOUT, response.chunk()).await;
+                match next {
+                    Ok(Ok(Some(chunk))) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let chunk_head = format!("{:x}\r\n", chunk.len());
+                        stream.write_all(chunk_head.as_bytes()).await?;
+                        stream.write_all(&chunk).await?;
+                        stream.write_all(b"\r\n").await?;
+                        stream.flush().await?;
+                    }
+                    Ok(Ok(None)) => {
+                        stream.write_all(b"0\r\n\r\n").await?;
+                        stream.flush().await?;
+                        return Ok(());
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if used_direct_dns {
+                            dns::evict_cached_host("chatgpt.com", 443);
+                        }
+                        let err_code = if next.is_err() {
+                            "upstream_stream_timeout"
+                        } else {
+                            "upstream_stream_failed"
+                        };
+                        stats.fallback_failed.fetch_add(1, Ordering::Relaxed);
+                        *stats
+                            .last_fallback_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(err_code);
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "skydive.bridge.fallback_failed",
+                            json!({
+                                "method": method,
+                                "path": path_for_log,
+                                "error_code": err_code,
+                                "streaming": true,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }),
+                        );
+                        return Err(anyhow!("上游流式透传失败 ({err_code})"));
+                    }
+                }
+            }
+        }
     }
-    head.push_str(if close {
-        "Connection: close\r\n\r\n"
-    } else {
-        "Connection: keep-alive\r\n\r\n"
-    });
-    stream.write_all(head.as_bytes()).await?;
-    if !no_body_status && method != "HEAD" && !resp.body.is_empty() {
-        stream.write_all(&resp.body).await?;
+}
+
+fn collect_connection_hop_headers(headers: &[(String, String)]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for token in v.split(',') {
+                let name = token.trim().to_ascii_lowercase();
+                if !name.is_empty() && name != "keep-alive" && name != "close" {
+                    set.insert(name);
+                }
+            }
+        }
     }
-    stream.flush().await?;
-    Ok(())
+    set
 }
 
 fn is_hop_by_hop_header(name: &str) -> bool {
@@ -1331,14 +1521,18 @@ async fn dispatch_skydive_http(
     stats: &BridgeStats,
     exclude_ports: &[u16],
 ) -> BridgeResponse {
-    let path_only = req.target.split('?').next().unwrap_or(&req.target);
+    let (path_only, query) = req
+        .target
+        .split_once('?')
+        .unwrap_or((req.target.as_str(), ""));
+    let has_dcid_zero = query.split('&').any(|pair| pair == "dcid=0");
 
     // 1. 连通性预检
     if path_only == "/robots.txt" && matches!(req.method.as_str(), "GET" | "HEAD") {
         return BridgeResponse {
             status: 200,
             headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
-            body: Vec::new(),
+            body: BridgeBody::Buffered(Vec::new()),
             hangup_session_id: None,
         };
     }
@@ -1351,95 +1545,267 @@ async fn dispatch_skydive_http(
     // 3. WebRTC 核心信令：经独立 bridge_exchange 改道至所选 Codex++ 中转（不混入外部客户端计数），
     //    绝不把官方 Skydive.app 发来的 ChatGPT OAuth 凭据传给第三方中转。
     if matches!(path_only, "/realtime/sd" | "/v1/connect") && req.method == "POST" {
-        match binding.bridge_exchange(&req.body).await {
-            Ok(answer) => {
+        let is_instant = protocol::is_instant_connect_body(&req.body);
+        if is_instant {
+            stats.instant_connect_offers.fetch_add(1, Ordering::Relaxed);
+            if matches!(binding.info.protocol, Protocol::RawRoute | Protocol::OpenDive) {
+                stats.failed_offers.fetch_add(1, Ordering::Relaxed);
+                *stats.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("instant_connect_unsupported");
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.bridge.instant_connect_rejected",
+                    json!({
+                        "protocol": binding.info.protocol,
+                        "path": path_only,
+                    }),
+                );
+                return BridgeResponse::error(
+                    422,
+                    "instant_connect_unsupported",
+                    "Selected Skydive protocol does not support instant_connect pre-warming.",
+                );
+            }
+        }
+        let started = Instant::now();
+        match binding.bridge_exchange(&req.body, has_dcid_zero).await {
+            Ok(signal_resp) => {
                 stats.answered_offers.fetch_add(1, Ordering::Relaxed);
                 *stats.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let session_id = answer["session"]["id"].as_str().map(str::to_string);
-                let body = serde_json::to_vec(&answer).unwrap_or_else(|_| b"{}".to_vec());
-                return BridgeResponse::json(201, body, session_id);
+                let session_id = signal_resp.body["session"]["id"]
+                    .as_str()
+                    .map(str::to_string);
+                let body = serde_json::to_vec(&signal_resp.body).unwrap_or_else(|_| b"{}".to_vec());
+                let has_cache_exp = signal_resp.cache_expires_at.is_some();
+                let mut resp = BridgeResponse::json(201, body, session_id);
+                if let Some(expires_at) = signal_resp.cache_expires_at {
+                    resp = resp.with_header("OpenAI-Cache-Expires-At", expires_at);
+                }
+                if let Some(retry_after) = signal_resp.retry_after {
+                    resp = resp.with_header("Retry-After", retry_after);
+                }
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.bridge.signal_answered",
+                    json!({
+                        "protocol": binding.info.protocol,
+                        "path": path_only,
+                        "instant_connect": is_instant,
+                        "has_cache_expires_at": has_cache_exp,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }),
+                );
+                return resp;
             }
-            Err(Error(code, err_code)) => {
+            Err(signal_err) => {
+                let Error(code, err_code) = signal_err.error;
                 stats.failed_offers.fetch_add(1, Ordering::Relaxed);
                 *stats.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err_code);
-                return BridgeResponse::error(
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.bridge.signal_failed",
+                    json!({
+                        "protocol": binding.info.protocol,
+                        "path": path_only,
+                        "status": code,
+                        "error_code": err_code,
+                        "instant_connect": is_instant,
+                        "has_retry_after": signal_err.retry_after.is_some(),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }),
+                );
+                let mut resp = BridgeResponse::error(
                     code,
                     err_code,
                     &format!("Codex++ Skydive relay error ({err_code})."),
                 );
+                if let Some(retry_after) = signal_err.retry_after {
+                    resp = resp.with_header("Retry-After", retry_after);
+                }
+                return resp;
             }
         }
     }
 
     // 4. 其余所有 chatgpt.com 路径（含登录态、/backend-api/wham/usage、/backend-api/tbo/primary 等）：
     //    透明转发给真实的 chatgpt.com，保留官方账号鉴权与完整请求/响应头，绝不伪造权限或额度。
-    forward_to_real_chatgpt(req, cfg, exclude_ports).await
+    forward_to_real_chatgpt(req, cfg, stats, exclude_ports).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FallbackClientTarget {
+    DirectOverride,
+    Proxy(String),
+    ResolvedIpv4(Ipv4Addr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FallbackClientKey {
+    runtime: Option<tokio::runtime::Id>,
+    target: FallbackClientTarget,
+}
+
+#[derive(Default)]
+struct FallbackClientCache {
+    entries: HashMap<FallbackClientKey, (reqwest::Client, u64)>,
+    tick: u64,
+}
+
+fn fallback_client_cache() -> &'static Mutex<FallbackClientCache> {
+    static CACHE: OnceLock<Mutex<FallbackClientCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_fallback_client(
+    target: FallbackClientTarget,
+) -> std::result::Result<reqwest::Client, &'static str> {
+    let key = FallbackClientKey {
+        runtime: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
+        target,
+    };
+    {
+        let mut cache = fallback_client_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.tick += 1;
+        let tick = cache.tick;
+        if let Some((client, used)) = cache.entries.get_mut(&key) {
+            *used = tick;
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    builder = match &key.target {
+        FallbackClientTarget::DirectOverride => builder.no_proxy(),
+        FallbackClientTarget::Proxy(proxy_url) => {
+            let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| "upstream_proxy_invalid")?;
+            builder.proxy(proxy)
+        }
+        FallbackClientTarget::ResolvedIpv4(ip) => builder
+            .resolve("chatgpt.com", SocketAddr::new(IpAddr::V4(*ip), 443))
+            .no_proxy(),
+    };
+    let client = builder.build().map_err(|_| "bridge_client_error")?;
+
+    let mut cache = fallback_client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.tick += 1;
+    let tick = cache.tick;
+    if let Some((existing, used)) = cache.entries.get_mut(&key) {
+        *used = tick;
+        return Ok(existing.clone());
+    }
+    if cache.entries.len() >= FALLBACK_CLIENT_CACHE_LIMIT
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.entries.insert(key, (client.clone(), tick));
+    Ok(client)
+}
+
+fn record_fallback_error(
+    stats: &BridgeStats,
+    method: &str,
+    path_only: &str,
+    err_code: &'static str,
+    started: Instant,
+    used_proxy: bool,
+) -> BridgeResponse {
+    stats.fallback_failed.fetch_add(1, Ordering::Relaxed);
+    *stats
+        .last_fallback_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(err_code);
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.bridge.fallback_failed",
+        json!({
+            "method": method,
+            "path": path_only,
+            "error_code": err_code,
+            "used_proxy": used_proxy,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }),
+    );
+    let status = if err_code == "bridge_client_error" {
+        500
+    } else if err_code == "upstream_timeout" {
+        504
+    } else {
+        502
+    };
+    BridgeResponse::error(status, err_code, "Failed forwarding request to chatgpt.com.")
 }
 
 async fn forward_to_real_chatgpt(
     req: &HttpRequest,
     cfg: &BridgeProxyConfig,
+    stats: &BridgeStats,
     exclude_ports: &[u16],
 ) -> BridgeResponse {
+    let started = Instant::now();
+    let path_only = req.target.split('?').next().unwrap_or(&req.target);
+    stats.fallback_requests.fetch_add(1, Ordering::Relaxed);
+
     let Ok(method) = reqwest::Method::from_bytes(req.method.as_bytes()) else {
         return BridgeResponse::error(405, "invalid_method", "Unsupported HTTP method.");
     };
 
     let mut used_direct_dns = false;
+    let mut used_proxy = false;
     let (client, target_url) = if let Some(origin) = cfg.fallback_http_origin_override.as_deref() {
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-        else {
-            return BridgeResponse::error(500, "bridge_client_error", "Internal bridge client error.");
+        let client = match cached_fallback_client(FallbackClientTarget::DirectOverride) {
+            Ok(c) => c,
+            Err(code) => {
+                return record_fallback_error(stats, &req.method, path_only, code, started, false);
+            }
         };
         (client, format!("{}{}", origin.trim_end_matches('/'), req.target))
-    } else if let Some(proxy_url) = tokio::task::spawn_blocking({
-        let ports = exclude_ports.to_vec();
-        move || dns::external_http_proxy_url(&ports)
-    })
-    .await
-    .ok()
-    .flatten()
-    {
-        let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
-            return BridgeResponse::error(502, "upstream_proxy_invalid", "Invalid upstream proxy.");
-        };
-        let Ok(client) = reqwest::Client::builder()
-            .proxy(proxy)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-        else {
-            return BridgeResponse::error(500, "bridge_client_error", "Internal bridge client error.");
+    } else if let Some(proxy_url) = dns::resolve_reqwest_proxy_url(exclude_ports).await {
+        used_proxy = true;
+        let client = match cached_fallback_client(FallbackClientTarget::Proxy(proxy_url)) {
+            Ok(c) => c,
+            Err(code) => {
+                return record_fallback_error(stats, &req.method, path_only, code, started, true);
+            }
         };
         (client, format!("https://chatgpt.com{}", req.target))
     } else {
         used_direct_dns = true;
         let Ok(ip) = dns::resolve_ipv4_bypassing_hosts("chatgpt.com", &cfg.dns_servers).await
         else {
-            return BridgeResponse::error(502, "upstream_dns_failed", "Failed to resolve chatgpt.com.");
+            return record_fallback_error(
+                stats,
+                &req.method,
+                path_only,
+                "upstream_dns_failed",
+                started,
+                false,
+            );
         };
-        let Ok(client) = reqwest::Client::builder()
-            .resolve("chatgpt.com", SocketAddr::new(IpAddr::V4(ip), 443))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
-            .build()
-        else {
-            return BridgeResponse::error(500, "bridge_client_error", "Internal bridge client error.");
+        let client = match cached_fallback_client(FallbackClientTarget::ResolvedIpv4(ip)) {
+            Ok(c) => c,
+            Err(code) => {
+                return record_fallback_error(stats, &req.method, path_only, code, started, false);
+            }
         };
         (client, format!("https://chatgpt.com{}", req.target))
     };
 
     // 基于 hop-by-hop 黑名单完整透传官方请求头（保留 X-OpenAI-Product-Sku、x-openai-codex-pricing-chooser、
     // originator、OAI-App-Brand、openai-sentinel-*、Authorization、Cookie 等，并支持多值头）。
+    let dynamic_hop = collect_connection_hop_headers(&req.headers);
     let mut header_map = reqwest::header::HeaderMap::new();
     for (k, v) in &req.headers {
         let lower = k.to_ascii_lowercase();
         if is_hop_by_hop_header(&lower)
+            || dynamic_hop.contains(&lower)
             || matches!(lower.as_str(), "host" | "content-length" | "expect")
         {
             continue;
@@ -1455,42 +1821,158 @@ async fn forward_to_real_chatgpt(
     let mut builder = client.request(method, &target_url).headers(header_map);
     if !req.body.is_empty() {
         builder = builder.body(req.body.clone());
+    } else if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
+        // 显式写入空体，确保 reqwest 发送 Content-Length: 0 避免部分网关返回 411。
+        builder = builder.body(Vec::new());
     }
 
-    match builder.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            // 逐条透传非 hop-by-hop 响应头（保留多值 Set-Cookie、Location、Content-Encoding、ETag、Retry-After 等）。
-            let mut out_headers = Vec::new();
-            for (name, val) in resp.headers() {
-                let key = name.as_str();
-                if is_hop_by_hop_header(key) || key.eq_ignore_ascii_case("content-length") {
-                    continue;
-                }
-                if let Ok(text) = val.to_str() {
-                    out_headers.push((key.to_string(), text.to_string()));
-                }
+    let resp = match tokio::time::timeout(FALLBACK_HEADER_TIMEOUT, builder.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => {
+            if used_direct_dns {
+                dns::evict_cached_host("chatgpt.com", 443);
             }
-            match resp.bytes().await {
-                Ok(bytes) => BridgeResponse {
-                    status,
-                    headers: out_headers,
-                    body: bytes.to_vec(),
-                    hangup_session_id: None,
-                },
-                Err(_) => {
-                    if used_direct_dns {
-                        dns::evict_cached_host("chatgpt.com", 443);
-                    }
-                    BridgeResponse::error(502, "upstream_body_failed", "Failed reading upstream response.")
-                }
-            }
+            return record_fallback_error(
+                stats,
+                &req.method,
+                path_only,
+                "upstream_forward_failed",
+                started,
+                used_proxy,
+            );
         }
         Err(_) => {
             if used_direct_dns {
                 dns::evict_cached_host("chatgpt.com", 443);
             }
-            BridgeResponse::error(502, "upstream_forward_failed", "Failed forwarding to chatgpt.com.")
+            return record_fallback_error(
+                stats,
+                &req.method,
+                path_only,
+                "upstream_timeout",
+                started,
+                used_proxy,
+            );
         }
+    };
+
+    let status = resp.status().as_u16();
+    let is_head = req.method == "HEAD";
+    let no_body_status = (100..200).contains(&status) || matches!(status, 204 | 304);
+    let is_sse = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    let has_content_length = resp.headers().contains_key("content-length");
+    let should_stream = !no_body_status && !is_head && (is_sse || !has_content_length);
+
+    let mut raw_headers = Vec::new();
+    for (name, val) in resp.headers() {
+        if let Ok(text) = val.to_str() {
+            raw_headers.push((name.as_str().to_string(), text.to_string()));
+        }
+    }
+    let resp_dynamic_hop = collect_connection_hop_headers(&raw_headers);
+    let mut out_headers = Vec::new();
+    for (key, text) in raw_headers {
+        let lower = key.to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || resp_dynamic_hop.contains(&lower) {
+            continue;
+        }
+        if lower == "content-length" && !is_head {
+            continue;
+        }
+        out_headers.push((key, text));
+    }
+
+    if should_stream {
+        *stats
+            .last_fallback_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        return BridgeResponse {
+            status,
+            headers: out_headers,
+            body: BridgeBody::Streaming {
+                response: resp,
+                used_direct_dns,
+                path_for_log: path_only.to_string(),
+                started,
+            },
+            hangup_session_id: None,
+        };
+    }
+
+    if no_body_status || is_head {
+        *stats
+            .last_fallback_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        return BridgeResponse {
+            status,
+            headers: out_headers,
+            body: BridgeBody::Buffered(Vec::new()),
+            hangup_session_id: None,
+        };
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_FALLBACK_BODY_BYTES as u64)
+    {
+        return record_fallback_error(
+            stats,
+            &req.method,
+            path_only,
+            "upstream_body_too_large",
+            started,
+            used_proxy,
+        );
+    }
+
+    let mut resp = resp;
+    let mut body = Vec::new();
+    loop {
+        match tokio::time::timeout(HTTP_IO_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if chunk.len() > MAX_FALLBACK_BODY_BYTES - body.len() {
+                    return record_fallback_error(
+                        stats,
+                        &req.method,
+                        path_only,
+                        "upstream_body_too_large",
+                        started,
+                        used_proxy,
+                    );
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                if used_direct_dns {
+                    dns::evict_cached_host("chatgpt.com", 443);
+                }
+                return record_fallback_error(
+                    stats,
+                    &req.method,
+                    path_only,
+                    "upstream_body_failed",
+                    started,
+                    used_proxy,
+                );
+            }
+        }
+    }
+
+    *stats
+        .last_fallback_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    BridgeResponse {
+        status,
+        headers: out_headers,
+        body: BridgeBody::Buffered(body),
+        hangup_session_id: None,
     }
 }

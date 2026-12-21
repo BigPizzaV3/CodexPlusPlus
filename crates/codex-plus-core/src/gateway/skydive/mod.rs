@@ -165,6 +165,21 @@ pub struct BridgeStatus {
     pub activity: bridge::BridgeActivity,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeDiagnostics {
+    pub ca_trusted: bool,
+    pub leaf_days_remaining: Option<i64>,
+    pub watchdog_installed: bool,
+    pub watchdog_ready: bool,
+    pub watchdog_outdated: bool,
+    pub pf_lo0_skipped: bool,
+    pub external_proxy: Option<String>,
+    pub direct_dns_ok: bool,
+    pub vault_profile: String,
+    pub skydive_running: bool,
+}
+
 fn stop_bridge_for_generation(generation: Option<&str>) -> Option<ActiveBridge> {
     let previous = {
         let mut guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,11 +219,22 @@ pub async fn bridge_disable_if_generation(generation: &str) {
     }
 }
 
-pub fn bridge_status() -> BridgeStatus {
-    static RECOVER_ONCE: std::sync::Once = std::sync::Once::new();
-    if BRIDGE.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-        RECOVER_ONCE.call_once(vault::recover_stale_relay_profile);
+fn compute_vault_restart_recommended(active_flag: Option<&mut bool>, vault_synced: bool) -> bool {
+    match active_flag {
+        Some(flag) => {
+            if vault_synced {
+                *flag = false;
+            }
+            *flag || !vault_synced
+        }
+        None => !vault_synced,
     }
+}
+
+pub fn bridge_status() -> BridgeStatus {
+    // 持续按期望态自动补切：若 Skydive.app 运行中跳过了热切，退出后下次状态轮询立即生效。
+    let vault_synced = vault::sync_desired_if_idle();
+    let supported = official::is_macos_26_or_newer();
     let cert_dir = cert::default_cert_dir();
     let ca_ready = cert_dir.join(cert::CA_CERT_FILE).is_file()
         && cert_dir.join(cert::LEAF_CERT_FILE).is_file();
@@ -219,9 +245,13 @@ pub fn bridge_status() -> BridgeStatus {
     let vault_profile = vault::default_skydive_support_dir()
         .map(|dir| vault::current_profile(&dir))
         .unwrap_or_else(|| "default".to_string());
-    let guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
+    let mut guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
         Some(active) => {
+            let vault_restart_recommended = compute_vault_restart_recommended(
+                Some(&mut active.vault_restart_recommended),
+                vault_synced,
+            );
             #[cfg(unix)]
             let transparent_route_active = active
                 .lease
@@ -230,7 +260,7 @@ pub fn bridge_status() -> BridgeStatus {
             #[cfg(not(unix))]
             let transparent_route_active = false;
             BridgeStatus {
-                supported: cfg!(target_os = "macos"),
+                supported,
                 ca_ready,
                 ca_trusted,
                 watchdog_installed,
@@ -242,12 +272,12 @@ pub fn bridge_status() -> BridgeStatus {
                 split_addr: Some(active.proxy.split_addr.to_string()),
                 proxy_addr: active.proxy.proxy_addr.map(|addr| addr.to_string()),
                 vault_profile,
-                vault_restart_recommended: active.vault_restart_recommended,
+                vault_restart_recommended,
                 activity: active.proxy.stats.snapshot(),
             }
         }
         None => BridgeStatus {
-            supported: cfg!(target_os = "macos"),
+            supported,
             ca_ready,
             ca_trusted,
             watchdog_installed,
@@ -259,17 +289,99 @@ pub fn bridge_status() -> BridgeStatus {
             split_addr: None,
             proxy_addr: None,
             vault_profile,
-            vault_restart_recommended: false,
+            vault_restart_recommended: compute_vault_restart_recommended(None, vault_synced),
             activity: bridge::BridgeActivity::default(),
         },
     }
+}
+
+/// 轻量只读诊断：检查 CA 信任与剩余天数、Watchdog、PF `lo0 (Skip)`、外部代理、直连 DNS 与 `Tasks.vault` 状态。
+pub fn bridge_diagnose() -> BridgeDiagnostics {
+    let _ = vault::sync_desired_if_idle();
+    let cert_dir = cert::default_cert_dir();
+    let ca_trusted = cert_dir.join(cert::CA_CERT_FILE).is_file()
+        && cert_dir.join(cert::LEAF_CERT_FILE).is_file()
+        && cert::is_ca_trusted(&cert_dir);
+    let leaf_days_remaining = cert::leaf_days_remaining(&cert_dir);
+    let watchdog_installed = route_watchdog::watchdog_installed();
+    let probe =
+        route_watchdog::probe_watchdog(std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH));
+    let pf_lo0_skipped = route_watchdog::is_pf_lo0_skipped();
+    let exclude_ports = {
+        let guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ports = Vec::new();
+        if let Some(active) = guard.as_ref() {
+            ports.push(active.proxy.split_addr.port());
+            if let Some(pa) = active.proxy.proxy_addr {
+                ports.push(pa.port());
+            }
+        }
+        ports
+    };
+    let (external_proxy, direct_dns_ok) = dns::diagnose_dns_and_proxy(&exclude_ports);
+    let vault_profile = vault::default_skydive_support_dir()
+        .map(|dir| vault::current_profile(&dir))
+        .unwrap_or_else(|| "default".to_string());
+    let skydive_running = official::is_running();
+    let diag = BridgeDiagnostics {
+        ca_trusted,
+        leaf_days_remaining,
+        watchdog_installed,
+        watchdog_ready: probe.ready,
+        watchdog_outdated: probe.outdated,
+        pf_lo0_skipped,
+        external_proxy,
+        direct_dns_ok,
+        vault_profile,
+        skydive_running,
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.bridge.diagnosed",
+        json!({
+            "caTrusted": diag.ca_trusted,
+            "leafDaysRemaining": diag.leaf_days_remaining,
+            "watchdogInstalled": diag.watchdog_installed,
+            "watchdogReady": diag.watchdog_ready,
+            "watchdogOutdated": diag.watchdog_outdated,
+            "pfLo0Skipped": diag.pf_lo0_skipped,
+            "hasExternalProxy": diag.external_proxy.is_some(),
+            "directDnsOk": diag.direct_dns_ok,
+            "vaultProfile": diag.vault_profile,
+            "skydiveRunning": diag.skydive_running,
+        }),
+    );
+    diag
+}
+
+/// 优雅退出当前官方 `Skydive.app` → 补切 `Tasks.vault` 并清除重启提示 → 重新拉起官方应用。
+pub async fn restart_official() -> std::result::Result<official::Status, &'static str> {
+    let _op = bridge_op_lock().lock().await;
+    let exited = tokio::task::spawn_blocking(official::quit_running_skydive)
+        .await
+        .unwrap_or(false);
+    let synced = tokio::task::spawn_blocking(vault::sync_desired_if_idle)
+        .await
+        .unwrap_or(false);
+    if synced {
+        let mut guard = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.as_mut() {
+            active.vault_restart_recommended = false;
+        }
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.official.restart",
+        json!({ "exited": exited, "vaultSynced": synced }),
+    );
+    tokio::task::spawn_blocking(|| official::inspect_or_open(Some(official::Target::Launch)))
+        .await
+        .map_err(|_| "official_open_failed")?
 }
 
 async fn bridge_status_async() -> BridgeStatus {
     tokio::task::spawn_blocking(bridge_status)
         .await
         .unwrap_or_else(|_| BridgeStatus {
-            supported: cfg!(target_os = "macos"),
+            supported: official::is_macos_26_or_newer(),
             ca_ready: false,
             ca_trusted: false,
             watchdog_installed: false,
@@ -353,12 +465,14 @@ pub async fn bridge_uninstall_route() -> std::result::Result<BridgeStatus, &'sta
     tokio::task::spawn_blocking(route_watchdog::uninstall_watchdog_interactive)
         .await
         .map_err(|_| "route_uninstall_failed")??;
+    // 卸载路由后，若 Skydive.app 未运行且 Tasks 指向 official vault，顺带尝试还原回原始实体目录。
+    let _ = tokio::task::spawn_blocking(vault::restore_physical_official_tasks).await;
     Ok(bridge_status_async().await)
 }
 
 /// 为当前开启的中转绑定启动官方 Skydive.app 按进程分流桥接。
 pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus, &'static str> {
-    if !cfg!(target_os = "macos") {
+    if !official::is_macos_26_or_newer() {
         return Err("bridge_unsupported");
     }
     let _op = bridge_op_lock().lock().await;
@@ -375,6 +489,9 @@ pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus
         let probe = route_watchdog::probe_watchdog(std::path::Path::new(
             route_watchdog::DEFAULT_SOCKET_PATH,
         ));
+        if probe.ready && !probe.proto_compatible {
+            return Err("watchdog_outdated");
+        }
         Ok((acceptor, probe.ready))
     })
     .await
@@ -398,9 +515,18 @@ pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus
         let sock = std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH);
         match route_watchdog::RouteLeaseGuard::acquire(sock, proxy.split_addr.port()).await {
             Ok(guard) => Some(Arc::new(guard)),
-            Err(_) => {
+            Err(err) => {
+                let code = if route_watchdog::is_lo0_skipped_error(&err) {
+                    "pf_lo0_skipped"
+                } else {
+                    "route_activate_failed"
+                };
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.bridge.route_activate_failed",
+                    json!({ "errorCode": code }),
+                );
                 proxy.abort();
-                return Err("route_activate_failed");
+                return Err(code);
             }
         }
     } else {
@@ -519,11 +645,19 @@ impl Binding {
     }
 
     /// 官方应用桥接专用交换：独立于外部客户端的 `SignalActivity` 计数，避免双重统计。
-    pub(super) async fn bridge_exchange(self: &Arc<Self>, body: &[u8]) -> Result<Value> {
-        self.exchange(body).await
+    pub(super) async fn bridge_exchange(
+        self: &Arc<Self>,
+        body: &[u8],
+        forward_dcid_zero: bool,
+    ) -> std::result::Result<upstream::SignalResponse, upstream::SignalError> {
+        self.exchange(body, forward_dcid_zero).await
     }
 
-    async fn client_exchange(self: &Arc<Self>, body: &[u8]) -> Result<Value> {
+    async fn client_exchange(
+        self: &Arc<Self>,
+        body: &[u8],
+        forward_dcid_zero: bool,
+    ) -> std::result::Result<upstream::SignalResponse, upstream::SignalError> {
         // 即使客户端断开导致任务取消，也不会留下永远在协商的状态。
         struct Pending<'a>(&'a Mutex<SignalActivity>);
         impl Drop for Pending<'_> {
@@ -533,16 +667,16 @@ impl Binding {
         }
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).pending += 1;
         let _pending = Pending(&self.activity);
-        let result = self.exchange(body).await;
+        let result = self.exchange(body, forward_dcid_zero).await;
         let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        match result {
+        match &result {
             Ok(_) => {
                 activity.answered += 1;
                 activity.last_error = None;
             }
-            Err(error) => {
+            Err(sig_err) => {
                 activity.failed += 1;
-                activity.last_error = Some(error.1);
+                activity.last_error = Some(sig_err.error.1);
             }
         }
         result
@@ -566,30 +700,39 @@ impl Binding {
             "session": {"type": "skydive", "computer": computer, "context": ""},
             "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp},
         });
-        self.exchange(body.to_string().as_bytes()).await
+        self.exchange(body.to_string().as_bytes(), false)
+            .await
+            .map(|resp| resp.body)
+            .map_err(|err| err.error)
     }
 
-    async fn exchange(self: &Arc<Self>, body: &[u8]) -> Result<Value> {
+    async fn exchange(
+        self: &Arc<Self>,
+        body: &[u8],
+        forward_dcid_zero: bool,
+    ) -> std::result::Result<upstream::SignalResponse, upstream::SignalError> {
         // 先完成协议校验再向 Key 池申请名额，无法转换的请求不消耗本地 RPM。
         let protocol = self.info.protocol;
         let offer = Offer::parse(body, protocol)?.encode(protocol)?;
         let id = self.info.provider.id.clone();
         let path = self.gateway_path.clone();
         let start = async {
-            let upstream = tokio::task::spawn_blocking(move || provider::find(&path, &id)?.open(protocol))
-                .await
-                .map_err(|_| provider::UNAVAILABLE)??;
-            upstream::signal(self, upstream, offer).await
+            let upstream =
+                tokio::task::spawn_blocking(move || provider::find(&path, &id)?.open(protocol))
+                    .await
+                    .map_err(|_| upstream::SignalError::from(provider::UNAVAILABLE))?
+                    .map_err(upstream::SignalError::from)?;
+            upstream::signal(self, upstream, offer, forward_dcid_zero).await
         };
         let mut stop = self.stop.subscribe();
         if *stop.borrow() {
-            return Err(OFF);
+            return Err(upstream::SignalError::from(OFF));
         }
         tokio::select! {
             biased;
-            _ = stop.changed() => Err(OFF),
+            _ = stop.changed() => Err(upstream::SignalError::from(OFF)),
             result = tokio::time::timeout(Duration::from_secs(30), start) =>
-                result.unwrap_or(Err(Error(504, "relay_timeout"))),
+                result.unwrap_or_else(|_| Err(upstream::SignalError::from(Error(504, "relay_timeout")))),
         }
     }
 }
@@ -639,6 +782,76 @@ fn authorize(local: bool, method: &str, headers: &str, token: &str) -> Result<()
     Ok(())
 }
 
+struct DispatchReply {
+    status: u16,
+    body: Value,
+    cache_expires_at: Option<String>,
+    retry_after: Option<String>,
+}
+
+async fn dispatch_full(
+    binding: Option<&Arc<Binding>>,
+    local: bool,
+    method: &str,
+    raw_path: &str,
+    headers: &str,
+    body: &[u8],
+) -> std::result::Result<DispatchReply, upstream::SignalError> {
+    let binding = binding.ok_or_else(|| upstream::SignalError::from(OFF))?;
+    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let bridge = binding.info.protocol == Protocol::SkyBridge;
+    if matches!(path, "/v1/connect" | "/healthz") && !bridge {
+        return Err(upstream::SignalError::from(OFF));
+    }
+    if path == "/healthz" {
+        // 健康检查仅说明本机服务可用。无账号、供应商、令牌或会话信息，也不访问上游。
+        local_client(local, headers)?;
+        if method != "GET" {
+            return Err(upstream::SignalError::from(Error(405, "get_required")));
+        }
+        return Ok(DispatchReply {
+            status: 200,
+            body: json!({"ok":true, "protocol":"skydive-v1"}),
+            cache_expires_at: None,
+            retry_after: None,
+        });
+    }
+    authorize(local, method, headers, &binding.token)?;
+    if let Some(id) = hangup_id(path) {
+        if !binding.hangup(id) {
+            return Err(upstream::SignalError::from(Error(404, "unknown_call")));
+        }
+        return Ok(DispatchReply {
+            status: 202,
+            body: json!({"status":"closing"}),
+            cache_expires_at: None,
+            retry_after: None,
+        });
+    }
+    if !matches!(path, "/v1/skydive" | "/realtime/sd" | "/v1/connect") {
+        return Err(upstream::SignalError::from(Error(404, "unknown_route")));
+    }
+    // 只接受规范的通道 0，拒绝重复值与 URL 中的凭据。上游查询串由后端重新生成。
+    if bridge && !matches!(query, "" | "dcid=0") {
+        return Err(upstream::SignalError::from(Error(400, "invalid_offer")));
+    }
+    if headers.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("content-type")
+            && !v.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
+    }) {
+        return Err(upstream::SignalError::from(Error(415, "json_required")));
+    }
+    let forward_dcid_zero = query.split('&').any(|part| part == "dcid=0");
+    let resp = binding.client_exchange(body, forward_dcid_zero).await?;
+    Ok(DispatchReply {
+        status: 201,
+        body: resp.body,
+        cache_expires_at: resp.cache_expires_at,
+        retry_after: resp.retry_after,
+    })
+}
+
+#[cfg(test)]
 async fn dispatch(
     binding: Option<&Arc<Binding>>,
     local: bool,
@@ -647,41 +860,10 @@ async fn dispatch(
     headers: &str,
     body: &[u8],
 ) -> Result<(u16, Value)> {
-    let binding = binding.ok_or(OFF)?;
-    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
-    let bridge = binding.info.protocol == Protocol::SkyBridge;
-    if matches!(path, "/v1/connect" | "/healthz") && !bridge {
-        return Err(OFF);
-    }
-    if path == "/healthz" {
-        // 健康检查仅说明本机服务可用。无账号、供应商、令牌或会话信息，也不访问上游。
-        local_client(local, headers)?;
-        if method != "GET" {
-            return Err(Error(405, "get_required"));
-        }
-        return Ok((200, json!({"ok":true, "protocol":"skydive-v1"})));
-    }
-    authorize(local, method, headers, &binding.token)?;
-    if let Some(id) = hangup_id(path) {
-        if !binding.hangup(id) {
-            return Err(Error(404, "unknown_call"));
-        }
-        return Ok((202, json!({"status":"closing"})));
-    }
-    if !matches!(path, "/v1/skydive" | "/realtime/sd" | "/v1/connect") {
-        return Err(Error(404, "unknown_route"));
-    }
-    // 只接受规范的通道 0，拒绝重复值与 URL 中的凭据。上游查询串由后端重新生成。
-    if bridge && !matches!(query, "" | "dcid=0") {
-        return Err(Error(400, "invalid_offer"));
-    }
-    if headers.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(k, v)| {
-        k.trim().eq_ignore_ascii_case("content-type")
-            && !v.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json")
-    }) {
-        return Err(Error(415, "json_required"));
-    }
-    Ok((201, binding.client_exchange(body).await?))
+    dispatch_full(binding, local, method, raw_path, headers, body)
+        .await
+        .map(|reply| (reply.status, reply.body))
+        .map_err(|err| err.error)
 }
 
 pub(crate) async fn handle(
@@ -696,14 +878,34 @@ pub(crate) async fn handle(
     let local = local
         && stream.peer_addr().is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
     let binding = ACTIVE.current();
-    let (code, value) = dispatch(binding.as_ref(), local, method, path, headers, body)
-        .await
-        .unwrap_or_else(|Error(status, code)| (status, json!({"error": {"code": code}})));
+    let reply = match dispatch_full(binding.as_ref(), local, method, path, headers, body).await {
+        Ok(ok) => ok,
+        Err(sig_err) => DispatchReply {
+            status: sig_err.error.0,
+            body: json!({"error": {"code": sig_err.error.1}}),
+            cache_expires_at: None,
+            retry_after: sig_err.retry_after,
+        },
+    };
+    let code = reply.status;
+    let value = reply.body;
     let reason = http::StatusCode::from_u16(code)?
         .canonical_reason()
         .unwrap_or("Error");
     let json = serde_json::to_vec(&value)?;
-    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json.len());
+    let mut head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+    );
+    if let Some(expires_at) = reply.cache_expires_at {
+        head.push_str(&format!("OpenAI-Cache-Expires-At: {expires_at}\r\n"));
+    }
+    if let Some(retry_after) = reply.retry_after {
+        head.push_str(&format!("Retry-After: {retry_after}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        json.len()
+    ));
     let result = async {
         stream.write_all(head.as_bytes()).await?;
         stream.write_all(&json).await?;

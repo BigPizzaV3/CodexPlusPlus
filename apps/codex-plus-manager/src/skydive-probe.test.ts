@@ -39,24 +39,30 @@ test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测
   assert.doesNotMatch(html, /复制本机令牌|测试连接|cpx-sd-/);
 });
 
-test("官方应用独立显示运行与首次设置状态，运行中不会误报连接成功", async () => {
+test("官方应用独立显示运行、重启按钮与首次设置状态，运行中不会误报连接成功", async () => {
   const { OfficialSkydiveCard } = await panel;
-  const render = (running: boolean, setupComplete: boolean) => renderToStaticMarkup(createElement(
+  const render = (running: boolean, setupComplete: boolean, bridgeSupported = true) => renderToStaticMarkup(createElement(
     OfficialSkydiveCard,
     { status: { host: "ChatGPT.app", version: "26.1217", running, setupComplete },
-      busy: null, message: null, onAction: () => assert.fail("渲染时不能执行命令") },
+      busy: null, message: null, bridgeSupported, onAction: () => assert.fail("渲染时不能执行命令") },
   ));
   const opening = render(true, false);
   assert.match(opening, /ChatGPT\.app · 26\.1217/);
   assert.match(opening, /运行中/);
   assert.match(opening, /首次使用请在 Skydive 中完成设置/);
   assert.match(opening, /打开 Skydive/);
+  assert.match(opening, /重启 Skydive/);
   assert.match(opening, /Skydive 设置/);
   assert.doesNotMatch(opening, /已连接|已连通|已登录|已完成首次设置|disabled=""/);
+
   const ready = render(false, true);
   assert.match(ready, /未运行/);
   assert.match(ready, /已完成首次设置/);
-  assert.doesNotMatch(ready, /运行中|测试连接|复制本机令牌/);
+  assert.doesNotMatch(ready, /运行中|重启 Skydive|测试连接|复制本机令牌/);
+
+  const unsupported = render(false, false, false);
+  assert.match(unsupported, /当前系统暂不支持官方应用桥接/);
+  assert.doesNotMatch(unsupported, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
 });
 
 test("未能验证官方应用时禁止打开，仍可重新检测", async () => {
@@ -78,6 +84,7 @@ test("已启用中转时可以切回官方，显示的客户端状态不冒充�
     busy: null, message: null, onAction: () => assert.fail(), onReturn: () => assert.fail(),
   }));
   assert.match(card, /切回官方应用/);
+  assert.match(card, /重启 Skydive/);
   assert.match(card, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
   assert.doesNotMatch(card, /已连接|已连通|已登录/);
   for (const [pending, answered, failed, lastError, label] of [
@@ -94,22 +101,29 @@ test("已启用中转时可以切回官方，显示的客户端状态不冒充�
   }
 });
 
-test("Skydive 页签全部提示都有英文翻译", () => {
-  const panel = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
-  for (const match of panel.matchAll(/\bt\("([^"]+)"\)/g)) {
+test("Skydive 页签全部提示都有英文翻译，且已清理历史废弃词条", () => {
+  const panelSource = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
+  for (const match of panelSource.matchAll(/\bt\("([^"]+)"\)/g)) {
     assert.ok(EN_PLAIN[match[1]], match[1]);
+  }
+  for (const obsolete of [
+    "官方应用使用 ChatGPT 账号和套餐额度，需要账号有 Skydive 权限。它不会使用下方中转、API Key 或虚拟身份。",
+    "API 模式和虚拟身份均可接入。中转须有上游权限，画面和操作由兼容的 WebRTC 客户端处理。此开关不会启动官方 Skydive 应用。",
+    "代理模式运行中：未安装透明路由时，可将代理工具（Clash / Surge 等）规则指向下方本机代理端口。",
+  ]) {
+    assert.equal(EN_PLAIN[obsolete], undefined, `废弃词条应已清理: ${obsolete}`);
   }
 });
 
-test("Skydive 协议选择提示正确的地址和凭据，开启后锁定选择", async () => {
+test("Skydive 协议选择提示正确的地址、凭据与官方桥接兼容度，开启后锁定选择", async () => {
   const { SkydiveProtocolRow } = await panel;
-  for (const [protocol, label, route, guidance] of [
-    ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发"],
-    ["skyBridge", "SkyBridge", "/realtime/sd", "/v1/connect"],
-    ["codexPool", "codex-pool", "/realtime/sd", "池令牌"],
-    ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB"],
-    ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径"],
-    ["rawRoute", "RawRoute", "/v1/realtime/calls", "控制连接"],
+  for (const [protocol, label, route, guidance, compat] of [
+    ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发", "支持官方桥接"],
+    ["skyBridge", "SkyBridge", "/realtime/sd", "/v1/connect", "支持官方桥接"],
+    ["codexPool", "codex-pool", "/realtime/sd", "池令牌", "支持官方桥接"],
+    ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB", "官方桥接受限"],
+    ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径", "支持官方桥接"],
+    ["rawRoute", "RawRoute", "/v1/realtime/calls", "控制连接", "官方桥接受限"],
   ] as const) {
     const html = renderToStaticMarkup(createElement(SkydiveProtocolRow, {
       protocol, disabled: true, onChange: () => assert.fail("渲染时不切换协议"),
@@ -117,8 +131,24 @@ test("Skydive 协议选择提示正确的地址和凭据，开启后锁定选择
     assert.ok(html.includes(label), protocol);
     assert.ok(html.includes("POST " + route), protocol);
     assert.ok(html.includes(guidance), protocol);
+    assert.ok(html.includes(compat), protocol);
     assert.match(html, /<button [^>]*disabled=""/);
   }
+});
+
+test("Clash 与 Surge 代理分流规则片段包含置顶进程规则与防自环说明", async () => {
+  const { buildClashProxySnippet, buildSurgeProxySnippet } = await panel;
+  const clash = buildClashProxySnippet("127.0.0.1:18443");
+  assert.match(clash, /type: socks5/);
+  assert.match(clash, /server: 127\.0\.0\.1/);
+  assert.match(clash, /port: 18443/);
+  assert.match(clash, /PROCESS-NAME,Skydive,CodexSkydive/);
+  assert.match(clash, /自环/);
+
+  const surge = buildSurgeProxySnippet("127.0.0.1:19443");
+  assert.match(surge, /CodexSkydive = socks5, 127\.0\.0\.1, 19443/);
+  assert.match(surge, /PROCESS-NAME,Skydive,CodexSkydive/);
+  assert.match(surge, /自环/);
 });
 
 test("信令地址展示和复制都采用后端按协议返回的本机 URL", () => {
@@ -295,7 +325,9 @@ test("测试从不采集媒体或执行远程操作，入口仅管理器主窗�
   for (const command of [
     "skydive_official_status",
     "skydive_official_open",
+    "skydive_official_restart",
     "skydive_bridge_status",
+    "skydive_bridge_diagnose",
     "skydive_bridge_trust_ca",
     "skydive_bridge_untrust_ca",
     "skydive_bridge_install_route",
@@ -311,11 +343,11 @@ test("测试从不采集媒体或执行远程操作，入口仅管理器主窗�
   assert.match(commands, /skydive::switch_to_official\(&id\)/);
   assert.match(commands, /skydive::disable_generation\(&generation\)/);
   const handlers = commands.split("#[tauri::command]").slice(1);
-  assert.ok(handlers.length >= 12);
+  assert.ok(handlers.length >= 14);
   for (const handler of handlers) assert.match(handler, /main_window\(&window\)\?/);
 });
 
-test("官方应用桥接卡片按证书、路由和代理模式准确呈现状态与控制边界", async () => {
+test("官方应用桥接卡片按平台、证书、路由、协议兼容、隔离、诊断和代理模式准确呈现", async () => {
   const { SkydiveBridgeCard } = await panel;
   const base = {
     supported: true,
@@ -340,6 +372,17 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
     },
   };
   const noop = () => {};
+
+  // 不支持平台（非 macOS 26+）：展示清晰说明卡片，不暴露证书/路由开关
+  const unsupported = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: { ...base, supported: false }, relayActive: false, busy: "",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(unsupported, /当前系统不支持/);
+  assert.match(unsupported, /macOS 26/);
+  assert.doesNotMatch(unsupported, /安装透明路由|信任证书/);
+
   const unready = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: base, relayActive: false, busy: "",
     onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
@@ -348,12 +391,13 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   assert.match(unready, /官方应用桥接/);
   assert.match(unready, /未信任/);
   assert.match(unready, /未安装/);
+  assert.match(unready, /推荐 · 全自动/);
   assert.match(unready, /信任证书/);
   assert.match(unready, /安装透明路由/);
   assert.match(unready, /刷新桥接状态/);
   assert.match(unready, /请先开启上方「本机信令服务」并完成「本地根证书」信任/);
 
-  // 前置条件均已就绪但尚未开启桥接：不再误导提示「请先开启」
+  // 已装守护进程但未就绪：明确提示开启后将进入代理模式，并提供重新安装与卸载入口
   const readyIdle = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: { ...base, caReady: true, caTrusted: true, watchdogInstalled: true, watchdogReady: false },
     relayActive: true, busy: "",
@@ -363,8 +407,18 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   assert.match(readyIdle, /未就绪/);
   assert.match(readyIdle, /重新安装/);
   assert.match(readyIdle, /卸载路由/);
-  assert.match(readyIdle, /前置条件已就绪/);
+  assert.match(readyIdle, /进入「代理模式」/);
   assert.doesNotMatch(readyIdle, /未安装/);
+
+  // 透明路由已就绪但未开启桥接：明确告知将启用透明路由
+  const transparentReady = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
+    status: { ...base, caReady: true, caTrusted: true, watchdogInstalled: true, watchdogReady: true },
+    relayActive: true, busy: "", protocol: "rawRoute",
+    onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+  }));
+  assert.match(transparentReady, /自动启用「透明路由」/);
+  assert.match(transparentReady, /RawRoute 协议不推荐用于官方 Skydive\.app 桥接/);
 
   // 守护进程版本过期：显示「需更新」并提供「更新路由」入口
   const outdated = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
@@ -376,6 +430,7 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
   assert.match(outdated, /需更新/);
   assert.match(outdated, /更新路由/);
 
+  // 代理模式 + 扩展统计字段 + 规则复制按钮 + 诊断结果
   const proxyMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: {
       ...base,
@@ -385,29 +440,62 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
       generation: "gen-1",
       splitAddr: "127.0.0.1:8443",
       proxyAddr: "127.0.0.1:18443",
+      vaultProfile: "relay_12345678",
       activity: {
         interceptedConnections: 2,
         passthroughConnections: 5,
         answeredOffers: 1,
         failedOffers: 1,
         lastError: "relay_failed",
+        tlsHandshakeFailed: 2,
+        fallbackRequests: 4,
+        fallbackFailed: 1,
+        instantConnectOffers: 1,
+        lastFallbackError: "upstream_502",
       },
     },
     relayActive: true,
     busy: "",
+    diagnostics: {
+      caTrusted: true,
+      leafDaysRemaining: 88,
+      watchdogInstalled: true,
+      watchdogReady: true,
+      watchdogOutdated: false,
+      pfLo0Skipped: true,
+      externalProxy: "http://127.0.0.1:7897",
+      directDnsOk: true,
+      vaultProfile: "relay_12345678",
+      skydiveRunning: true,
+    },
     onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
-    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop,
+    onCopyClashRule: noop, onCopySurgeRule: noop, onDiagnose: noop, onRefresh: noop,
   }));
   assert.match(proxyMode, /已信任/);
   assert.match(proxyMode, /移除信任/);
   assert.match(proxyMode, /代理模式运行中/);
   assert.match(proxyMode, /本机代理入口（SOCKS5 \/ HTTP）/);
   assert.match(proxyMode, /127\.0\.0\.1:18443/);
+  assert.match(proxyMode, /复制 Clash 规则/);
+  assert.match(proxyMode, /复制 Surge 规则/);
+  assert.match(proxyMode, /中转隔离中/);
+  assert.match(proxyMode, /relay_12345678/);
   assert.match(proxyMode, /已拦截连接 2/);
   assert.match(proxyMode, /已透传连接 5/);
   assert.match(proxyMode, /官方信令应答 1/);
+  assert.match(proxyMode, /回退请求 4/);
+  assert.match(proxyMode, /预热预约 1/);
+  assert.match(proxyMode, /TLS 握手失败 2/);
+  assert.match(proxyMode, /回退转发失败 1/);
   assert.match(proxyMode, /中转服务返回异常/);
+  assert.match(proxyMode, /诊断桥接/);
+  assert.match(proxyMode, /桥接诊断结果/);
+  assert.match(proxyMode, /叶子剩余 88 天/);
+  assert.match(proxyMode, /检测到 set skip on lo0/);
+  assert.match(proxyMode, /http:\/\/127\.0\.0\.1:7897/);
 
+  // 透明路由激活且 Skydive 运行中待重启：显示状态隔离待重启与「重启 Skydive」快捷按钮
   const transparentMode = renderToStaticMarkup(createElement(SkydiveBridgeCard, {
     status: {
       ...base,
@@ -418,6 +506,7 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
       active: true,
       generation: "gen-1",
       transparentRouteActive: true,
+      vaultProfile: "official",
       vaultRestartRecommended: true,
       splitAddr: "127.0.0.1:8443",
       proxyAddr: "127.0.0.1:18443",
@@ -425,11 +514,14 @@ test("官方应用桥接卡片按证书、路由和代理模式准确呈现状�
     relayActive: true,
     busy: "",
     onTrustCa: noop, onUntrustCa: noop, onInstallRoute: noop,
-    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop, onRefresh: noop,
+    onUninstallRoute: noop, onToggleBridge: noop, onCopyProxy: noop,
+    onRestartOfficial: noop, onRefresh: noop,
   }));
   assert.match(transparentMode, /已激活/);
   assert.match(transparentMode, /卸载路由/);
   assert.match(transparentMode, /备用本机代理（SOCKS5 \/ HTTP）/);
+  assert.match(transparentMode, /待重启生效/);
+  assert.match(transparentMode, /重启 Skydive/);
   assert.match(transparentMode, /检测到 Skydive\.app 正在运行/);
 });
 
@@ -440,14 +532,15 @@ test("Rust 后端返回的全部 Skydive 与桥接错误码均在前端显式映
     "connector_disabled", "connector_active", "relay_unauthorized",
     "relay_forbidden", "relay_unsupported", "relay_rate_limited",
     "relay_rejected_offer", "relay_failed", "invalid_offer",
-    "offer_too_large", "unsupported_session", "context_too_large",
-    "redirect_blocked", "control_failed", "invalid_answer",
-    "relay_timeout", "relay_unreachable",
+    "offer_too_large", "unsupported_session", "instant_connect_unsupported",
+    "context_too_large", "redirect_blocked", "control_failed",
+    "invalid_answer", "relay_timeout", "relay_unreachable",
     "official_unsupported", "official_missing", "official_unverified",
     "official_open_failed", "official_not_ready", "official_check_failed",
     "bridge_unsupported", "bridge_status_failed", "cert_generate_failed",
     "cert_not_trusted", "cert_trust_failed", "cert_untrust_failed",
-    "route_install_failed", "route_watchdog_unavailable", "route_uninstall_failed",
+    "keychain_locked", "route_install_failed", "route_watchdog_unavailable",
+    "route_uninstall_failed", "watchdog_outdated", "pf_lo0_skipped",
     "bridge_start_failed", "route_activate_failed", "auth_cancelled",
   ];
   for (const code of expectedCodes) {

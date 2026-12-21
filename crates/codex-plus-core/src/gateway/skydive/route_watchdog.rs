@@ -23,8 +23,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
 pub const WATCHDOG_FLAG: &str = "--codex-plus-skydive-route-watchdog";
-pub const WATCHDOG_PROTO_VERSION: u32 = 2;
+pub const WATCHDOG_PROTO_VERSION: u32 = 3;
 pub const WATCHDOG_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ERR_PF_LO0_SKIPPED: &str = "pf_lo0_skipped";
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/codex-plus-skydive-route.sock";
 pub const PF_TOKEN_FILE: &str = "/var/run/codex-plus-skydive-pf.token";
 pub const HOSTS_FILE_PATH: &str = "/etc/hosts";
@@ -193,6 +194,92 @@ impl Pf for Pfctl {
     }
 }
 
+fn watchdog_log(msg: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!("[{ts}] [skydive-route-watchdog] {msg}");
+}
+
+/// 解析 `/sbin/pfctl -s Interfaces -v` 输出，判断 `lo0` 是否带有 `(Skip)` 标记。
+pub(crate) fn parse_pf_lo0_skipped(interfaces_output: &str) -> bool {
+    let mut in_lo0 = false;
+    for raw_line in interfaces_output.lines() {
+        let is_header = !raw_line.starts_with(char::is_whitespace) && !raw_line.trim().is_empty();
+        if is_header {
+            let trimmed = raw_line.trim();
+            let iface = trimmed.split_whitespace().next().unwrap_or("");
+            in_lo0 = iface == "lo0";
+            if in_lo0 && trimmed.contains("(Skip)") {
+                return true;
+            }
+            continue;
+        }
+        if in_lo0 && raw_line.contains("(Skip)") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析 `/etc/pf.conf` 静态配置，检测是否存在 `set skip on lo0` / `set skip on { ... lo0 ... }`。
+/// 供非 root 管理器进程在 Watchdog 未运行时作为只读兜底诊断使用。
+pub(crate) fn parse_pf_conf_skips_lo0(pf_conf: &str) -> bool {
+    for raw in pf_conf.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 4
+            && tokens[0].eq_ignore_ascii_case("set")
+            && tokens[1].eq_ignore_ascii_case("skip")
+            && tokens[2].eq_ignore_ascii_case("on")
+        {
+            let rest = tokens[3..].join(" ");
+            for item in rest.split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ',')) {
+                if item == "lo0" || item == "lo" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_pf_lo0_skipped_with_pf(pf: &impl Pf) -> bool {
+    pf.run(&["-s", "Interfaces", "-v"], None)
+        .map(|out| parse_pf_lo0_skipped(&out))
+        .unwrap_or(false)
+}
+
+/// 只读探测当前系统 PF 是否跳过 `lo0`（`set skip on lo0`）。
+/// 优先使用已运行 root Watchdog 返回的内核实时探测结果，未运行时回退尝试 `pfctl` 与只读解析 `/etc/pf.conf`。
+pub fn is_pf_lo0_skipped() -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let probe = probe_watchdog(Path::new(DEFAULT_SOCKET_PATH));
+        if probe.ready && probe.proto_compatible {
+            return probe.pf_lo0_skipped;
+        }
+        if let Ok(out) = Pfctl.run(&["-s", "Interfaces", "-v"], None) {
+            return parse_pf_lo0_skipped(&out);
+        }
+        fs::read_to_string("/etc/pf.conf")
+            .map(|text| parse_pf_conf_skips_lo0(&text))
+            .unwrap_or(false)
+    }
+}
+
+pub fn is_lo0_skipped_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains(ERR_PF_LO0_SKIPPED)
+}
+
 pub(crate) fn parse_pf_enable_token(stdout: &str, stderr: &str) -> Option<u64> {
     // 实机反汇编 `/sbin/pfctl` 证实 `pfctl -E` 将 `Token : <u64>` 写入 stderr，同时兼容 stdout。
     stderr.lines().chain(stdout.lines()).find_map(|line| {
@@ -310,6 +397,10 @@ struct PfLease {
 impl PfLease {
     fn acquire(pf: &impl Pf, port: u16, token_path: PathBuf) -> Result<Self> {
         ensure!(port != 0 && port != 443, "无效本地分流端口");
+        if check_pf_lo0_skipped_with_pf(pf) {
+            watchdog_log("检测到 PF 已配置 set skip on lo0，拒绝激活透明路由");
+            bail!("{ERR_PF_LO0_SKIPPED}: PF 已跳过 lo0（set skip on lo0），透明路由规则无法生效");
+        }
         // 若存在上次异常崩溃遗留的 token，先归还再申请。
         clear_persisted_pf_token(&token_path, pf);
         let anchor = ensure_pf_hook(pf)?;
@@ -378,6 +469,9 @@ pub trait RouteApplier: Send + Sync {
     fn activate(&self, split_port: u16) -> Result<()>;
     fn deactivate(&self) -> Result<()>;
     fn is_active(&self) -> bool;
+    fn is_pf_lo0_skipped(&self) -> bool {
+        false
+    }
 }
 
 pub struct MacOsRouteApplier {
@@ -484,6 +578,10 @@ impl RouteApplier for MacOsRouteApplier {
                 .map(|s| hosts_has_route_entry(&s))
                 .unwrap_or(false)
     }
+
+    fn is_pf_lo0_skipped(&self) -> bool {
+        check_pf_lo0_skipped_with_pf(&Pfctl)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -533,13 +631,14 @@ pub async fn run_watchdog_daemon(
 #[cfg(unix)]
 async fn reconcile_leases(
     state: &Arc<Mutex<WatchdogState>>,
+    applier_lock: &Arc<Mutex<()>>,
     applier: &Arc<dyn RouteApplier>,
 ) {
+    let _op = applier_lock.lock().await;
     let action = {
-        let mut g = state.lock().await;
+        let g = state.lock().await;
         if g.leases.is_empty() {
             if g.active_port.is_some() {
-                g.active_port = None;
                 Some(None)
             } else {
                 None
@@ -547,7 +646,6 @@ async fn reconcile_leases(
         } else {
             let next_port = g.leases.values().next().map(|(_, p)| *p);
             if next_port != g.active_port {
-                g.active_port = next_port;
                 Some(next_port)
             } else {
                 None
@@ -556,11 +654,31 @@ async fn reconcile_leases(
     };
     if let Some(target_port) = action {
         let ap = Arc::clone(applier);
-        let _ = tokio::task::spawn_blocking(move || match target_port {
+        let res = tokio::task::spawn_blocking(move || match target_port {
             Some(port) => ap.activate(port),
             None => ap.deactivate(),
         })
         .await;
+        match res {
+            Ok(Ok(())) => {
+                let mut g = state.lock().await;
+                g.active_port = target_port;
+                match target_port {
+                    Some(port) => watchdog_log(&format!("透明路由已对账切换至端口 {port}")),
+                    None => watchdog_log("所有租约已释放，透明路由已清理"),
+                }
+            }
+            Ok(Err(err)) => {
+                watchdog_log(&format!("透明路由对账执行失败（target={target_port:?}）：{err}"));
+                if target_port.is_none() {
+                    let mut g = state.lock().await;
+                    g.active_port = None;
+                }
+            }
+            Err(err) => {
+                watchdog_log(&format!("透明路由对账任务异常：{err}"));
+            }
+        }
     }
 }
 
@@ -575,10 +693,16 @@ pub async fn serve_watchdog_with_applier(
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
+    watchdog_log(&format!(
+        "启动透明路由守护进程 ver={WATCHDOG_VERSION} proto={WATCHDOG_PROTO_VERSION} default_port={default_split_port} allowed_uid={allowed_uid:?}"
+    ));
+
     // 启动不变式：先清空任何历史残留，确保默认系统网络干净。
     {
         let ap = Arc::clone(&applier);
-        let _ = tokio::task::spawn_blocking(move || ap.deactivate()).await;
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || ap.deactivate()).await {
+            watchdog_log(&format!("启动清理历史路由残留失败：{err}"));
+        }
     }
 
     if let Some(parent) = socket_path.parent() {
@@ -606,10 +730,13 @@ pub async fn serve_watchdog_with_applier(
         leases: HashMap::new(),
         active_port: None,
     }));
+    // 专用串行锁：串行化全部 activate / deactivate 系统调用，消除 ENABLE 与并发 DISABLE/巡检竞态。
+    let applier_lock = Arc::new(Mutex::new(()));
     let next_id = Arc::new(AtomicU64::new(1));
 
     // 二次保险：1 秒巡检持有租约的内核真实客户端 PID 是否存活。
     let guard_state = Arc::clone(&state);
+    let guard_lock = Arc::clone(&applier_lock);
     let guard_applier = Arc::clone(&applier);
     let guard_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -623,7 +750,8 @@ pub async fn serve_watchdog_with_applier(
                 g.leases.len() < before
             };
             if changed {
-                reconcile_leases(&guard_state, &guard_applier).await;
+                watchdog_log("检测到租约持有进程已退出，触发路由清理对账");
+                reconcile_leases(&guard_state, &guard_lock, &guard_applier).await;
             }
         }
     });
@@ -639,6 +767,7 @@ pub async fn serve_watchdog_with_applier(
         loop {
             ticker.tick().await;
             if WATCHDOG_STOP_REQUESTED.load(Ordering::SeqCst) {
+                watchdog_log("收到终止信号，准备清理并退出");
                 shutdown_sig.notify_waiters();
                 break;
             }
@@ -651,19 +780,23 @@ pub async fn serve_watchdog_with_applier(
             accept = listener.accept() => {
                 let Ok((stream, _)) = accept else { break };
                 let Some((peer_pid, peer_uid)) = peer_credentials(&stream) else {
+                    watchdog_log("拒绝无法获取对端凭据的 Unix Socket 连接");
                     continue;
                 };
                 if let Some(expected_uid) = allowed_uid
                     && peer_uid != expected_uid
                     && peer_uid != 0
                 {
+                    watchdog_log(&format!("拒绝非授权 UID={peer_uid}（期望 {expected_uid}）的连接"));
                     continue;
                 }
                 let st = Arc::clone(&state);
+                let ap_lock = Arc::clone(&applier_lock);
                 let ap = Arc::clone(&applier);
                 let id = next_id.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
-                    handle_watchdog_conn(stream, id, peer_pid, default_split_port, st, ap).await;
+                    handle_watchdog_conn(stream, id, peer_pid, default_split_port, st, ap_lock, ap)
+                        .await;
                 });
             }
         }
@@ -672,10 +805,14 @@ pub async fn serve_watchdog_with_applier(
     guard_task.abort();
     signal_task.abort();
     {
+        let _op = applier_lock.lock().await;
         let ap = Arc::clone(&applier);
-        let _ = tokio::task::spawn_blocking(move || ap.deactivate()).await;
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || ap.deactivate()).await {
+            watchdog_log(&format!("退出清理透明路由失败：{err}"));
+        }
     }
     let _ = fs::remove_file(socket_path);
+    watchdog_log("透明路由守护进程已安全退出");
     Ok(())
 }
 
@@ -686,6 +823,7 @@ async fn handle_watchdog_conn(
     kernel_peer_pid: i32,
     default_split_port: u16,
     state: Arc<Mutex<WatchdogState>>,
+    applier_lock: Arc<Mutex<()>>,
     applier: Arc<dyn RouteApplier>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -713,6 +851,7 @@ async fn handle_watchdog_conn(
                     .and_then(|s| s.parse::<u16>().ok())
                     .filter(|&p| p >= 1024)
                     .unwrap_or(default_split_port);
+                let _op = applier_lock.lock().await;
                 let need_apply = {
                     let g = state.lock().await;
                     g.active_port != Some(port)
@@ -731,9 +870,18 @@ async fn handle_watchdog_conn(
                         g.leases.insert(lease_id, (kernel_peer_pid, port));
                         g.active_port = Some(port);
                         holding = true;
+                        watchdog_log(&format!(
+                            "租约 #{lease_id} (pid={kernel_peer_pid}) 激活端口 {port}，当前租约数={}",
+                            g.leases.len()
+                        ));
                         format!("OK ACTIVE {port}\n")
                     }
-                    Err(err) => format!("ERR {err}\n"),
+                    Err(err) => {
+                        watchdog_log(&format!(
+                            "租约 #{lease_id} (pid={kernel_peer_pid}) 激活端口 {port} 失败：{err}"
+                        ));
+                        format!("ERR {err}\n")
+                    }
                 }
             }
             "DISABLE" => {
@@ -742,16 +890,21 @@ async fn handle_watchdog_conn(
                     g.leases.remove(&lease_id);
                     holding = false;
                 }
-                reconcile_leases(&state, &applier).await;
+                reconcile_leases(&state, &applier_lock, &applier).await;
                 "OK CLEAN\n".to_string()
             }
             "STATUS" => {
+                let ap = Arc::clone(&applier);
+                let lo0_skip = tokio::task::spawn_blocking(move || ap.is_pf_lo0_skipped())
+                    .await
+                    .unwrap_or(false);
                 let g = state.lock().await;
                 let active = usize::from(g.active_port.is_some());
                 let port = g.active_port.unwrap_or(0);
                 format!(
-                    "OK ACTIVE={active} LEASES={} PORT={port} VER={WATCHDOG_VERSION} PROTO={WATCHDOG_PROTO_VERSION}\n",
-                    g.leases.len()
+                    "OK ACTIVE={active} LEASES={} PORT={port} VER={WATCHDOG_VERSION} PROTO={WATCHDOG_PROTO_VERSION} LO0_SKIP={}\n",
+                    g.leases.len(),
+                    usize::from(lo0_skip),
                 )
             }
             _ => "ERR unknown_command\n".to_string(),
@@ -767,7 +920,8 @@ async fn handle_watchdog_conn(
             let mut g = state.lock().await;
             g.leases.remove(&lease_id);
         }
-        reconcile_leases(&state, &applier).await;
+        watchdog_log(&format!("租约 #{lease_id} (pid={kernel_peer_pid}) 连接断开，回收租约"));
+        reconcile_leases(&state, &applier_lock, &applier).await;
     }
 }
 
@@ -779,6 +933,8 @@ async fn handle_watchdog_conn(
 pub struct WatchdogProbe {
     pub ready: bool,
     pub outdated: bool,
+    pub proto_compatible: bool,
+    pub pf_lo0_skipped: bool,
 }
 
 #[cfg(unix)]
@@ -827,6 +983,23 @@ impl RouteLeaseGuard {
     }
 }
 
+pub(crate) fn parse_status_probe(line: &str) -> WatchdogProbe {
+    if !line.starts_with("OK ") {
+        return WatchdogProbe::default();
+    }
+    let expected_ver = format!("VER={WATCHDOG_VERSION}");
+    let expected_proto = format!("PROTO={WATCHDOG_PROTO_VERSION}");
+    let proto_compatible = line.split_whitespace().any(|tok| tok == expected_proto);
+    let ver_matches = line.split_whitespace().any(|tok| tok == expected_ver);
+    let pf_lo0_skipped = line.split_whitespace().any(|tok| tok == "LO0_SKIP=1");
+    WatchdogProbe {
+        ready: true,
+        outdated: !ver_matches || !proto_compatible,
+        proto_compatible,
+        pf_lo0_skipped,
+    }
+}
+
 #[cfg(unix)]
 pub fn probe_watchdog(socket_path: &Path) -> WatchdogProbe {
     use std::io::{BufRead, BufReader as StdBufReader};
@@ -841,16 +1014,10 @@ pub fn probe_watchdog(socket_path: &Path) -> WatchdogProbe {
     }
     let mut line = String::new();
     let mut reader = StdBufReader::new(stream);
-    if reader.read_line(&mut line).is_err() || !line.starts_with("OK ") {
+    if reader.read_line(&mut line).is_err() {
         return WatchdogProbe::default();
     }
-    let expected_ver = format!("VER={WATCHDOG_VERSION}");
-    let expected_proto = format!("PROTO={WATCHDOG_PROTO_VERSION}");
-    let outdated = !line.contains(&expected_ver) || !line.contains(&expected_proto);
-    WatchdogProbe {
-        ready: true,
-        outdated,
-    }
+    parse_status_probe(&line)
 }
 
 #[cfg(not(unix))]
@@ -908,16 +1075,28 @@ CODEX_PLUS_PLIST_EOF\n\
 
         for _ in 0..20 {
             let probe = probe_watchdog(Path::new(DEFAULT_SOCKET_PATH));
-            if probe.ready && !probe.outdated {
+            if probe.ready && !probe.outdated && probe.proto_compatible {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.watchdog.installed",
+                    serde_json::json!({
+                        "version": WATCHDOG_VERSION,
+                        "proto": WATCHDOG_PROTO_VERSION,
+                        "pfLo0Skipped": probe.pf_lo0_skipped,
+                    }),
+                );
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(150));
         }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.watchdog.install_unavailable",
+            serde_json::json!({ "version": WATCHDOG_VERSION }),
+        );
         Err("route_watchdog_unavailable")
     }
 }
 
-/// 通过 macOS 原生管理员认证弹窗彻底卸载透明路由 LaunchDaemon，等待守护进程退出后归还 PF Token 并清理 `/etc/hosts`。
+/// 通过 macOS 原生管理员认证弹窗彻底卸载透明路由 LaunchDaemon，等待守护进程退出后归还 PF Token 并清理 `/etc/hosts`（保留 symlink）。
 pub fn uninstall_watchdog_interactive() -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -932,7 +1111,8 @@ pub fn uninstall_watchdog_interactive() -> std::result::Result<(), &'static str>
                /usr/bin/pgrep -f '{WATCHDOG_BIN}' >/dev/null 2>&1 || break\n\
                /bin/sleep 0.1\n\
              done\n\
-             /bin/rm -f '{LAUNCH_DAEMON_PLIST}' '{WATCHDOG_BIN}' '{DEFAULT_SOCKET_PATH}'\n\
+             /bin/rm -f '{LAUNCH_DAEMON_PLIST}' '{WATCHDOG_BIN}' '{DEFAULT_SOCKET_PATH}' '{WATCHDOG_LOG}'\n\
+             /bin/rmdir '{WATCHDOG_DIR}' >/dev/null 2>&1 || true\n\
              /sbin/pfctl -a '{PF_ANCHOR}' -F nat >/dev/null 2>&1 || true\n\
              /sbin/pfctl -a '{PF_CHILD_ANCHOR}' -F nat >/dev/null 2>&1 || true\n\
              if [ -f '{PF_TOKEN_FILE}' ]; then\n\
@@ -940,16 +1120,23 @@ pub fn uninstall_watchdog_interactive() -> std::result::Result<(), &'static str>
                if [ -n \"$tok\" ]; then /sbin/pfctl -X \"$tok\" >/dev/null 2>&1 || true; fi\n\
                /bin/rm -f '{PF_TOKEN_FILE}'\n\
              fi\n\
-             if /usr/bin/grep -qF '{HOSTS_TAG}' '{HOSTS_FILE_PATH}' 2>/dev/null; then\n\
-               tmp=$(/usr/bin/mktemp /etc/.hosts.codexplus.XXXXXX)\n\
-               /usr/bin/grep -vF '{HOSTS_TAG}' '{HOSTS_FILE_PATH}' > \"$tmp\" || true\n\
+             hosts_target=$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' '{HOSTS_FILE_PATH}' 2>/dev/null || echo '{HOSTS_FILE_PATH}')\n\
+             hosts_dir=$(/usr/bin/dirname \"$hosts_target\")\n\
+             if /usr/bin/grep -qF '{HOSTS_TAG}' \"$hosts_target\" 2>/dev/null; then\n\
+               tmp=$(/usr/bin/mktemp \"$hosts_dir/.hosts.codexplus.XXXXXX\")\n\
+               /usr/bin/grep -vF '{HOSTS_TAG}' \"$hosts_target\" > \"$tmp\" || true\n\
                /bin/chmod 0644 \"$tmp\"\n\
-               /bin/mv -f \"$tmp\" '{HOSTS_FILE_PATH}'\n\
+               /bin/mv -f \"$tmp\" \"$hosts_target\"\n\
                /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true\n\
                /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true\n\
              fi\n"
         );
-        run_applescript_admin(&script_body, "route_uninstall_failed")
+        let res = run_applescript_admin(&script_body, "route_uninstall_failed");
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.watchdog.uninstall",
+            serde_json::json!({ "ok": res.is_ok(), "error": res.err() }),
+        );
+        res
     }
 }
 
@@ -1073,6 +1260,59 @@ mod tests {
             Some(42)
         );
         assert_eq!(parse_pf_enable_token("pf enabled\n", ""), None);
+    }
+
+    #[test]
+    fn detects_pf_lo0_skip_from_interfaces_and_pf_conf() {
+        let skipped_inline = "en0\n\tCleared: Mon Dec 21\nlo0 (Skip)\n\tCleared: Mon Dec 21\n";
+        assert!(parse_pf_lo0_skipped(skipped_inline));
+        let skipped_body = "lo0\n\tCleared: Mon Dec 21\n\tFlags: (Skip)\n";
+        assert!(parse_pf_lo0_skipped(skipped_body));
+        let other_skipped = "en0 (Skip)\n\tCleared: Mon Dec 21\nlo0\n\tCleared: Mon Dec 21\n";
+        assert!(!parse_pf_lo0_skipped(other_skipped));
+
+        assert!(parse_pf_conf_skips_lo0("set skip on lo0\n"));
+        assert!(parse_pf_conf_skips_lo0("set skip on { utun0, lo0 }\n"));
+        assert!(!parse_pf_conf_skips_lo0("# set skip on lo0\nrdr-anchor \"com.apple/*\"\n"));
+    }
+
+    #[test]
+    fn rejects_pf_lease_when_lo0_is_skipped() {
+        struct SkipLo0Pf;
+        impl Pf for SkipLo0Pf {
+            fn run_output(&self, args: &[&str], _stdin: Option<&str>) -> Result<(String, String)> {
+                if args == ["-s", "Interfaces", "-v"] {
+                    return Ok(("lo0 (Skip)\n".to_string(), String::new()));
+                }
+                panic!("不应继续调用 pfctl {args:?}");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let err = PfLease::acquire(&SkipLo0Pf, 8443, dir.path().join("pf.token")).unwrap_err();
+        assert!(is_lo0_skipped_error(&err));
+    }
+
+    #[test]
+    fn parses_watchdog_status_probe_compatibility_and_lo0_skip() {
+        let ok = format!(
+            "OK ACTIVE=0 LEASES=0 PORT=0 VER={WATCHDOG_VERSION} PROTO={WATCHDOG_PROTO_VERSION} LO0_SKIP=0\n"
+        );
+        assert_eq!(
+            parse_status_probe(&ok),
+            WatchdogProbe {
+                ready: true,
+                outdated: false,
+                proto_compatible: true,
+                pf_lo0_skipped: false,
+            }
+        );
+        let old_proto = format!("OK ACTIVE=0 LEASES=0 PORT=0 VER={WATCHDOG_VERSION} PROTO=2\n");
+        let probed = parse_status_probe(&old_proto);
+        assert!(probed.ready && probed.outdated && !probed.proto_compatible);
+        let skipped = format!(
+            "OK ACTIVE=0 LEASES=0 PORT=0 VER={WATCHDOG_VERSION} PROTO={WATCHDOG_PROTO_VERSION} LO0_SKIP=1\n"
+        );
+        assert!(parse_status_probe(&skipped).pf_lo0_skipped);
     }
 
     #[test]

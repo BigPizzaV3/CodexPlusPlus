@@ -55,7 +55,12 @@ impl Protocol {
         // 仅剥一次完整后缀，避免把 /team/backend-api/v1 的挂载前缀也剥掉。
         let path = base.path().trim_end_matches('/');
         let extra: &[&str] = match self {
-            Self::CodexPool => &["/backend-api/codex/responses", "/backend-api/codex", "/backend-api"],
+            Self::CodexPool => &[
+                "/backend-api/codex/responses",
+                "/backend-api/codex/v1",
+                "/backend-api/codex",
+                "/backend-api",
+            ],
             Self::SkyBridge => &["/v1/connect"],
             _ => &[],
         };
@@ -63,8 +68,13 @@ impl Protocol {
             "/v1/skydive", "/realtime/sd", "/v1/realtime/calls",
             "/v1/responses", "/v1/chat/completions", "/v1",
         ];
-        let prefix = common.iter().chain(extra).find_map(|suffix| path.strip_suffix(suffix))
-            .unwrap_or(path).to_owned();
+        // 先匹配协议专属较长后缀（如 `/backend-api/codex/v1`），再落回通用后缀 `/v1`。
+        let prefix = extra
+            .iter()
+            .chain(common.iter())
+            .find_map(|suffix| path.strip_suffix(suffix))
+            .unwrap_or(path)
+            .to_owned();
         base.set_path(&prefix);
         base
     }
@@ -98,23 +108,34 @@ fn is_sdp(s: &str) -> bool {
         && s.lines().any(|line| line.starts_with("m=application "))
 }
 
+/// 快速检测信令请求是否声明 `transport.instant_connect == true`（官方预热预约）。
+pub(super) fn is_instant_connect_body(body: &[u8]) -> bool {
+    if !body.windows(15).any(|w| w == b"instant_connect") {
+        return false;
+    }
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("transport")?.get("instant_connect")?.as_bool())
+        == Some(true)
+}
+
 pub(super) struct Offer(Value);
 
 impl Offer {
     pub(super) fn parse(body: &[u8], protocol: Protocol) -> Result<Self> {
-        let bridge = protocol == Protocol::SkyBridge;
+        let json_passthrough = protocol != Protocol::RawRoute;
         // 官方 Skydive.app 的 state_snapshot 最大 7 MiB、session 最大 8 MiB、总 offer 最大 10 MiB。
         // 所有 JSON 透传协议均放宽至 10 MiB，避免官方应用恢复任务时被 413 误杀；RawRoute 仍保持 1 MiB。
-        let limit = if protocol == Protocol::RawRoute { MAX_BODY } else { BRIDGE_MAX_OFFER };
+        let limit = if json_passthrough { BRIDGE_MAX_OFFER } else { MAX_BODY };
         if body.len() > limit {
             return Err(Error(413, "offer_too_large"));
         }
         let value: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
         let session = &value["session"];
         let transport = &value["transport"];
-        // SkyBridge 允许省略 session.type，显式传入时仍须是 Skydive。
+        // 非 RawRoute 的 JSON 透传协议允许省略 session.type，显式传入时仍须为 "skydive"。
         if !session.is_object()
-            || !(session["type"] == "skydive" || (bridge && session.get("type").is_none()))
+            || !(session["type"] == "skydive" || (json_passthrough && session.get("type").is_none()))
             || transport["type"] != "webrtc"
             || transport.get("dcid").is_some_and(|v| !v.is_null() && v != 0)
             || !transport["sdp"].as_str().is_some_and(is_sdp)
@@ -122,7 +143,7 @@ impl Offer {
         {
             return Err(INVALID);
         }
-        if protocol != Protocol::RawRoute
+        if json_passthrough
             && body.len() > 8 * MAX_BODY
             && session.to_string().len() > 8 * MAX_BODY
         {
@@ -242,7 +263,10 @@ pub(super) fn answer(bytes: &[u8], protocol: Protocol, raw_id: Option<&str>) -> 
         None => {
             value = serde_json::from_slice(bytes).map_err(|_| BAD_ANSWER)?;
             if value["transport"].get("type").is_some_and(|v| v != "webrtc")
-                || value["transport"].get("dcid").is_some_and(|v| v != 0) {
+                || value["transport"]
+                    .get("dcid")
+                    .is_some_and(|v| !v.is_null() && v != 0)
+            {
                 return Err(BAD_ANSWER);
             }
             (value["session"]["id"].as_str().ok_or(BAD_ANSWER)?,
@@ -253,8 +277,11 @@ pub(super) fn answer(bytes: &[u8], protocol: Protocol, raw_id: Option<&str>) -> 
         return Err(BAD_ANSWER);
     }
     let mut reply = json!({"session": {"id": id}, "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp}});
-    if protocol == Protocol::SkyBridge {
-        // 仅传恢复会话所需的字段。上游可能附带调试信息、服务密钥等其他字段。
+    if matches!(
+        protocol,
+        Protocol::SkyBridge | Protocol::CodexPool | Protocol::CliProxyApi | Protocol::RealtimeSd
+    ) {
+        // 所有官方兼容 JSON 透传协议统一保留校验后的会话恢复字段，剥离上游调试信息与私有字段。
         for key in ["state_revision", "window_index"] {
             if !value["session"][key].is_null() {
                 reply["session"][key] = json!(value["session"][key].as_u64().ok_or(BAD_ANSWER)?);

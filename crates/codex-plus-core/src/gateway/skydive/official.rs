@@ -19,6 +19,16 @@ pub struct Status {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn is_macos_26_or_newer() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn quit_running_skydive() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn inspect_or_open(_target: Option<Target>) -> Result<Status, &'static str> {
     Err("official_unsupported")
 }
@@ -34,7 +44,9 @@ pub fn verify_executable(_exe_path: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{inspect_or_open, is_running, verify_executable};
+pub use macos::{
+    inspect_or_open, is_macos_26_or_newer, is_running, quit_running_skydive, verify_executable,
+};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -42,15 +54,30 @@ mod macos {
     use crate::{app_paths, settings::SettingsStore};
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::{NSProcessInfo, NSString};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     const BUNDLE_ID: &str = "com.openai.sky.dive";
     const EMBEDDED: &str = "Contents/Resources/Skydive.app";
     const HOST: &str = r#"(identifier "com.openai.codex" or identifier "com.openai.chat" or identifier "com.openai.chatgpt")"#;
     const NATIVE: &str = r#"identifier "com.openai.sky.dive""#;
+    const VERIFY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+    pub fn is_macos_26_or_newer() -> bool {
+        NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+            >= 26
+    }
+
+    fn mtime_key(path: &Path) -> Option<(u64, u32)> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+        Some((dur.as_secs(), dur.subsec_nanos()))
+    }
 
     fn verified(bundle: &Path, identity: &str) -> bool {
         let requirement = format!(
@@ -61,6 +88,33 @@ mod macos {
             .arg(bundle)
             .output()
             .is_ok_and(|out| out.status.success())
+    }
+
+    /// 按 `(bundle_path, identity, exe_mtime)` 缓存验签结果 60 秒，
+    /// 避免高频轮询反复 fork `codesign`，同时文件被更新/替换时 mtime 变化立即失效。
+    fn verified_cached(bundle: &Path, identity: &str) -> bool {
+        type CacheKey = (PathBuf, &'static str, Option<(u64, u32)>);
+        static CACHE: OnceLock<Mutex<HashMap<CacheKey, (bool, Instant)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let probe_file = bundle.join("Contents/MacOS/Skydive");
+        let mtime = mtime_key(&probe_file).or_else(|| mtime_key(bundle));
+        let id_static: &'static str = if identity == NATIVE { NATIVE } else { HOST };
+        let key = (bundle.to_path_buf(), id_static, mtime);
+        if let Some((ok, exp)) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            && Instant::now() < exp
+        {
+            return ok;
+        }
+        let ok = verified(bundle, identity);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (ok, Instant::now() + VERIFY_CACHE_TTL));
+        ok
     }
 
     fn select_host(
@@ -120,8 +174,43 @@ mod macos {
             .iter()
             .filter(|app| !app.isTerminated())
             .filter_map(|app| app.bundleURL()?.to_file_path())
-            .find(|path| verified(path, NATIVE))
+            .find(|path| verified_cached(path, NATIVE))
         })
+    }
+
+    /// 优雅退出当前运行中且通过 OpenAI 签名的官方 `Skydive.app`，最多等待 4 秒确认完全退出。
+    /// 不使用强制强杀（`forceTerminate`），避免损坏正在写入的 SQLite WAL/SHM。
+    pub fn quit_running_skydive() -> bool {
+        let terminated_any = objc2::rc::autoreleasepool(|_| {
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(BUNDLE_ID),
+            );
+            let mut found = false;
+            for app in apps.iter() {
+                if app.isTerminated() {
+                    continue;
+                }
+                let Some(path) = app.bundleURL().and_then(|u| u.to_file_path()) else {
+                    continue;
+                };
+                if verified_cached(&path, NATIVE) {
+                    found = true;
+                    let _ = app.terminate();
+                }
+            }
+            found
+        });
+        if !terminated_any {
+            return true;
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if running_bundle().is_none() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        running_bundle().is_none()
     }
 
     fn setup_complete() -> bool {
@@ -137,21 +226,8 @@ mod macos {
     }
 
     /// 校验可执行文件路径所属 bundle 确为 OpenAI 签名的官方 `com.openai.sky.dive`，
-    /// 按路径缓存结果，防止本机未授权程序改名为 `Skydive` 绕过鉴权。
+    /// 按 `(path, mtime)` 缓存结果，防止本机未授权程序改名为 `Skydive` 绕过鉴权。
     pub fn verify_executable(exe_path: &str) -> bool {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some((ok, exp)) = cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(exe_path)
-            .copied()
-            && Instant::now() < exp
-        {
-            return ok;
-        }
         let path = Path::new(exe_path);
         // 路径形如 `.../Skydive.app/Contents/MacOS/Skydive` -> 回溯三级得到 `.app` bundle
         let bundle = path
@@ -160,16 +236,11 @@ mod macos {
             .and_then(|p| p.parent())
             .filter(|p| p.file_name().is_some_and(|n| n == "Contents"))
             .and_then(|p| p.parent());
-        let ok = bundle.is_some_and(|app| verified(app, NATIVE));
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(exe_path.to_string(), (ok, Instant::now() + Duration::from_secs(60)));
-        ok
+        bundle.is_some_and(|app| verified_cached(app, NATIVE))
     }
 
     pub fn inspect_or_open(target: Option<Target>) -> Result<Status, &'static str> {
-        if NSProcessInfo::processInfo().operatingSystemVersion().majorVersion < 26 {
+        if !is_macos_26_or_newer() {
             return Err("official_unsupported");
         }
         let host = find_host()?;

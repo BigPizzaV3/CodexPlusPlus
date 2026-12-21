@@ -73,6 +73,7 @@ pub fn ensure_local_certs(cert_dir: &Path) -> Result<BridgeCertBundle> {
         let ca_cert_pem = fs::read_to_string(&ca_cert_path)?;
         let ca_key_pem = fs::read_to_string(&ca_key_path)?;
         if let Ok(ca_chain) = parse_cert_chain_pem(&ca_cert_pem)
+            && is_ca_validity_compliant(&ca_cert_pem, now_unix)
             && KeyPair::from_pem(&ca_key_pem).is_ok()
         {
             if leaf_cert_path.is_file() && leaf_key_path.is_file() {
@@ -95,11 +96,24 @@ pub fn ensure_local_certs(cert_dir: &Path) -> Result<BridgeCertBundle> {
                     });
                 }
             }
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "skydive.cert.leaf_reissued",
+                serde_json::json!({ "validityDays": LEAF_VALIDITY_DAYS }),
+            );
             return issue_leaf_with_existing_ca(cert_dir, ca_cert_pem, &ca_key_pem);
         }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.cert.ca_regenerating",
+            serde_json::json!({ "reason": "invalid_or_expired" }),
+        );
     }
 
-    generate_fresh_bundle(cert_dir)
+    let bundle = generate_fresh_bundle(cert_dir)?;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "skydive.cert.bundle_generated",
+        serde_json::json!({ "leafValidityDays": LEAF_VALIDITY_DAYS }),
+    );
+    Ok(bundle)
 }
 
 fn leaf_chain_matches_ca(leaf_cert_pem: &str, ca_der: &CertificateDer<'_>) -> bool {
@@ -331,6 +345,25 @@ fn current_unix_secs() -> i64 {
         .unwrap_or(1_775_000_000)
 }
 
+fn is_ca_validity_compliant(ca_cert_pem: &str, now_unix: i64) -> bool {
+    let Ok(certs) = parse_cert_chain_pem(ca_cert_pem) else {
+        return false;
+    };
+    let Ok((nb, na)) = parse_x509_validity_unix(certs[0].as_ref()) else {
+        return false;
+    };
+    na > nb && now_unix >= nb && (now_unix + MIN_REMAINING_VALIDITY_SECS) < na
+}
+
+/// 返回当前磁盘 `chatgpt.com` 叶子证书剩余有效天数（供桥接诊断展示；文件缺失或解析失败返回 `None`）。
+pub fn leaf_days_remaining(cert_dir: &Path) -> Option<i64> {
+    let leaf = cert_dir.join(LEAF_CERT_FILE);
+    let pem = fs::read_to_string(leaf).ok()?;
+    let certs = parse_cert_chain_pem(&pem).ok()?;
+    let (_nb, na) = parse_x509_validity_unix(certs[0].as_ref()).ok()?;
+    Some((na - current_unix_secs()).div_euclid(86_400))
+}
+
 fn is_leaf_validity_compliant(leaf_cert_pem: &str, now_unix: i64) -> bool {
     let Ok(certs) = parse_cert_chain_pem(leaf_cert_pem) else {
         return false;
@@ -524,6 +557,55 @@ fn ca_sha1_hex(ca_path: &Path) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02X}")).collect())
 }
 
+pub(crate) fn classify_trust_stderr(stderr_raw: &str, default_err: &'static str) -> &'static str {
+    let stderr = stderr_raw.to_ascii_lowercase();
+    if stderr.contains("interaction is not allowed")
+        || stderr.contains("errsecinteractionnotallowed")
+        || stderr.contains("-25308")
+        || stderr.contains("keychain is locked")
+    {
+        return "keychain_locked";
+    }
+    if stderr.contains("canceled") || stderr.contains("cancelled") || stderr.contains("-128") {
+        return "auth_cancelled";
+    }
+    default_err
+}
+
+pub(crate) fn parse_security_sha1_hashes(output: &str) -> Vec<String> {
+    let mut hashes = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some((label, value)) = trimmed.split_once(':')
+            && label.trim().eq_ignore_ascii_case("SHA-1 hash")
+        {
+            let hex = value.trim().to_ascii_uppercase();
+            if hex.len() == 40
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && !hashes.contains(&hex)
+            {
+                hashes.push(hex);
+            }
+        }
+    }
+    hashes
+}
+
+#[cfg(target_os = "macos")]
+fn find_keychain_ca_sha1s_by_cn(keychain: &Path) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["find-certificate", "-a", "-c", CA_COMMON_NAME, "-Z"])
+        .arg(keychain)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_security_sha1_hashes(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// 将本地 Root CA 加入当前用户的 macOS 登录钥匙串信任列表（无需 sudo，会触发系统原生确认框）。
 pub fn trust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
@@ -547,24 +629,32 @@ pub fn trust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
             .map_err(|_| "cert_trust_failed")?;
         invalidate_trust_cache(cert_dir);
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-            if stderr.contains("canceled")
-                || stderr.contains("cancelled")
-                || stderr.contains("-128")
-                || stderr.contains("user interaction")
-            {
-                return Err("auth_cancelled");
-            }
-            return Err("cert_trust_failed");
+            let code = classify_trust_stderr(
+                &String::from_utf8_lossy(&out.stderr),
+                "cert_trust_failed",
+            );
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "skydive.cert.trust_failed",
+                serde_json::json!({ "errorCode": code }),
+            );
+            return Err(code);
         }
         if !check_ca_trusted_uncached(cert_dir) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "skydive.cert.trust_failed",
+                serde_json::json!({ "errorCode": "verify_after_trust_failed" }),
+            );
             return Err("cert_trust_failed");
         }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.cert.trusted",
+            serde_json::json!({ "leafDaysRemaining": leaf_days_remaining(cert_dir) }),
+        );
         Ok(())
     }
 }
 
-/// 从 macOS 钥匙串撤销本地 Root CA 信任，并按 SHA-1 指纹清理登录钥匙串中的旧证书实体。
+/// 从 macOS 钥匙串撤销本地 Root CA 信任，并按当前 SHA-1 与 CN 清理登录钥匙串中的全部历史同名 CA 实体。
 pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -575,26 +665,62 @@ pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
     {
         let ca = cert_dir.join(CA_CERT_FILE);
         invalidate_trust_cache(cert_dir);
-        if !ca.is_file() {
-            return Ok(());
-        }
-        let _ = std::process::Command::new("/usr/bin/security")
-            .args(["remove-trusted-cert"])
-            .arg(&ca)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if let Some(sha1_hex) = ca_sha1_hex(&ca)
-            && let Some(keychain) = default_user_keychain()
+
+        if ca.is_file()
+            && let Ok(out) = std::process::Command::new("/usr/bin/security")
+                .args(["remove-trusted-cert"])
+                .arg(&ca)
+                .output()
+            && !out.status.success()
         {
-            let _ = std::process::Command::new("/usr/bin/security")
-                .args(["delete-certificate", "-Z", &sha1_hex])
-                .arg(&keychain)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let err = classify_trust_stderr(
+                &String::from_utf8_lossy(&out.stderr),
+                "cert_untrust_failed",
+            );
+            if matches!(err, "auth_cancelled" | "keychain_locked") {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "skydive.cert.untrust_aborted",
+                    serde_json::json!({ "errorCode": err }),
+                );
+                return Err(err);
+            }
         }
-        if check_ca_trusted_uncached(cert_dir) {
+
+        let mut deleted_count = 0usize;
+        if let Some(keychain) = default_user_keychain() {
+            let mut hashes = find_keychain_ca_sha1s_by_cn(&keychain);
+            if ca.is_file()
+                && let Some(sha1_hex) = ca_sha1_hex(&ca)
+                && !hashes.contains(&sha1_hex)
+            {
+                hashes.push(sha1_hex);
+            }
+            for sha1_hex in hashes {
+                if let Ok(out) = std::process::Command::new("/usr/bin/security")
+                    .args(["delete-certificate", "-Z", &sha1_hex])
+                    .arg(&keychain)
+                    .output()
+                {
+                    if out.status.success() {
+                        deleted_count += 1;
+                    } else {
+                        let err = classify_trust_stderr(
+                            &String::from_utf8_lossy(&out.stderr),
+                            "cert_untrust_failed",
+                        );
+                        if matches!(err, "auth_cancelled" | "keychain_locked") {
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "skydive.cert.untrust_aborted",
+                                serde_json::json!({ "errorCode": err }),
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if ca.is_file() && check_ca_trusted_uncached(cert_dir) {
             let _ = std::process::Command::new("/usr/bin/security")
                 .args(["remove-trusted-cert", "-d"])
                 .arg(&ca)
@@ -603,9 +729,17 @@ pub fn untrust_ca(cert_dir: &Path) -> std::result::Result<(), &'static str> {
                 .status();
         }
         invalidate_trust_cache(cert_dir);
-        if check_ca_trusted_uncached(cert_dir) {
+        if ca.is_file() && check_ca_trusted_uncached(cert_dir) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "skydive.cert.untrust_failed",
+                serde_json::json!({ "deletedCount": deleted_count }),
+            );
             return Err("cert_untrust_failed");
         }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.cert.untrusted",
+            serde_json::json!({ "deletedCount": deleted_count }),
+        );
         Ok(())
     }
 }
@@ -645,5 +779,41 @@ mod tests {
     #[test]
     fn rejects_non_ascii_asn1_time_without_panicking() {
         assert!(parse_asn1_time_unix(0x17, "中文时间测试".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn reports_leaf_days_remaining_and_parses_keychain_hashes_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(leaf_days_remaining(dir.path()), None);
+        let bundle = ensure_local_certs(dir.path()).unwrap();
+        let remaining = leaf_days_remaining(dir.path()).unwrap();
+        assert!((87..=90).contains(&remaining), "剩余天数应约 88..=90，实际 {remaining}");
+        assert!(is_ca_validity_compliant(&bundle.ca_cert_pem, current_unix_secs()));
+        assert!(!is_ca_validity_compliant(
+            &bundle.ca_cert_pem,
+            current_unix_secs() + 4000 * 86_400
+        ));
+
+        assert_eq!(
+            classify_trust_stderr("SecTrustSettingsSetTrustSettings: User interaction is not allowed. (-25308)", "cert_trust_failed"),
+            "keychain_locked"
+        );
+        assert_eq!(
+            classify_trust_stderr("User canceled the operation (-128)", "cert_trust_failed"),
+            "auth_cancelled"
+        );
+        assert_eq!(
+            classify_trust_stderr("some other error", "cert_trust_failed"),
+            "cert_trust_failed"
+        );
+
+        let sample = "SHA-256 hash: 1111\nSHA-1 hash: aabbccddeeff00112233445566778899aabbccdd\nkeychain: login\nSHA-1 hash: 00112233445566778899AABBCCDDEEFF00112233\n";
+        assert_eq!(
+            parse_security_sha1_hashes(sample),
+            vec![
+                "AABBCCDDEEFF00112233445566778899AABBCCDD".to_string(),
+                "00112233445566778899AABBCCDDEEFF00112233".to_string(),
+            ]
+        );
     }
 }

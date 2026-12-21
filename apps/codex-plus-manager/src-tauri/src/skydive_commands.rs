@@ -1,6 +1,6 @@
 //! 只有管理器主窗口可以打开官方应用、绑定供应商、取本机令牌、管理桥接或发起测试。
 use codex_plus_core::gateway::skydive::{
-    self, BridgeStatus, Protocol, ProviderView, Status, official,
+    self, BridgeDiagnostics, BridgeStatus, Protocol, ProviderView, Status, official,
 };
 use tauri::WebviewWindow;
 
@@ -38,6 +38,14 @@ pub async fn skydive_official_open(
 }
 
 #[tauri::command]
+pub async fn skydive_official_restart(
+    window: WebviewWindow,
+) -> Result<official::Status, &'static str> {
+    main_window(&window)?;
+    skydive::restart_official().await
+}
+
+#[tauri::command]
 pub async fn skydive_providers(window: WebviewWindow) -> Result<Vec<ProviderView>, &'static str> {
     main_window(&window)?;
     tauri::async_runtime::spawn_blocking(skydive::providers)
@@ -62,8 +70,10 @@ pub async fn skydive_enable(
 }
 
 #[tauri::command]
-pub fn skydive_disable(window: WebviewWindow, generation: String) -> Result<(), &'static str> {
+pub async fn skydive_disable(window: WebviewWindow, generation: String) -> Result<(), &'static str> {
     main_window(&window)?;
+    // 先异步优雅释放透明路由租约并等待 Watchdog 确认清理，再撤销本机信令绑定。
+    skydive::bridge_disable_if_generation(&generation).await;
     skydive::disable_generation(&generation)
 }
 
@@ -94,6 +104,16 @@ pub fn skydive_hangup(window: WebviewWindow, generation: String, id: String) -> 
 pub async fn skydive_bridge_status(window: WebviewWindow) -> Result<BridgeStatus, &'static str> {
     main_window(&window)?;
     tauri::async_runtime::spawn_blocking(skydive::bridge_status)
+        .await
+        .map_err(|_| "bridge_status_failed")
+}
+
+#[tauri::command]
+pub async fn skydive_bridge_diagnose(
+    window: WebviewWindow,
+) -> Result<BridgeDiagnostics, &'static str> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(skydive::bridge_diagnose)
         .await
         .map_err(|_| "bridge_status_failed")
 }
