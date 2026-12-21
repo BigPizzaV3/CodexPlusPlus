@@ -10250,6 +10250,11 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
         } else {
             upstream_body.to_vec()
         };
+        let body = if !is_stream && !response_body_is_stream(&upstream_content_type, &body) {
+            normalize_responses_json_think_blocks(&body)
+        } else {
+            body
+        };
         let (body, invalid_native_web_search) =
             reject_invalid_native_web_search_response(&body, &upstream_content_type)?;
         return Ok(ProxyHttpResponse {
@@ -15006,6 +15011,155 @@ fn split_leading_think_block(text: &str) -> Option<(String, String)> {
     ))
 }
 
+/// 剥离文本开头连续的一个或多个完整 `<think>...</think>` 思考段（issue #3870）。
+/// 只有开头本身匹配完整思考标签对时才返回 `Some((思考段列表, 剩余可见正文))`，
+/// 正文或代码块中间出现的 `<think>` 不会被误判。
+fn split_leading_think_blocks(text: &str) -> Option<(Vec<String>, String)> {
+    let mut rest = text;
+    let mut blocks = Vec::new();
+    let mut peeled = false;
+    while let Some((reasoning, after)) = split_leading_think_block(rest) {
+        peeled = true;
+        if !reasoning.is_empty() {
+            blocks.push(reasoning);
+        }
+        // `split_leading_think_block` 返回 Owned String，这里按原切片推进避免多余拷贝。
+        let leading_ws_len = rest.len() - rest.trim_start().len();
+        let body_start = leading_ws_len + THINK_OPEN_TAG.len();
+        let close_relative = rest[body_start..].find(THINK_CLOSE_TAG)?;
+        let answer_start = body_start + close_relative + THINK_CLOSE_TAG.len();
+        rest = strip_think_answer_separator(&rest[answer_start..]);
+        let _ = after;
+    }
+    peeled.then(|| (blocks, rest.to_string()))
+}
+
+fn trailing_close_tag_prefix_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let tag = THINK_CLOSE_TAG.as_bytes();
+    let max_len = bytes.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if bytes.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn make_think_reasoning_item(item_id: &str, text: &str) -> Value {
+    json!({
+        "id": item_id,
+        "type": "reasoning",
+        "status": "completed",
+        "reasoning_content": text,
+        "summary": [{ "type": "summary_text", "text": text }]
+    })
+}
+
+/// 归一化 Responses `output` 数组中的助手消息：将开头完整 `<think>...</think>` 拆分为独立 `reasoning` item。
+fn normalize_responses_output_think_items(output: &mut Vec<Value>) -> bool {
+    let mut changed = false;
+    let mut normalized = Vec::with_capacity(output.len());
+    let mut reasoning_seq = 0usize;
+    for item in output.drain(..) {
+        if !is_assistant_message_item(&item) {
+            normalized.push(item);
+            continue;
+        }
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            normalized.push(item);
+            continue;
+        };
+        let mut new_content = Vec::with_capacity(content.len());
+        let mut extracted_reasonings: Vec<String> = Vec::new();
+        let mut item_changed = false;
+        let mut can_extract_leading = true;
+        for part in content {
+            let is_text_part = matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("output_text" | "text")
+            );
+            if can_extract_leading
+                && is_text_part
+                && let Some(text) = part.get("text").and_then(Value::as_str)
+            {
+                if let Some((blocks, remaining)) = split_leading_think_blocks(text) {
+                    item_changed = true;
+                    extracted_reasonings.extend(blocks);
+                    if !remaining.is_empty() {
+                        let mut updated = part.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("text".to_string(), Value::String(remaining));
+                        }
+                        new_content.push(updated);
+                        can_extract_leading = false;
+                    }
+                    continue;
+                }
+                if !text.trim().is_empty() {
+                    can_extract_leading = false;
+                }
+            } else if !is_text_part {
+                can_extract_leading = false;
+            }
+            new_content.push(part.clone());
+        }
+        if !item_changed {
+            normalized.push(item);
+            continue;
+        }
+        changed = true;
+        let orig_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or("msg");
+        for reasoning in extracted_reasonings {
+            reasoning_seq += 1;
+            let rs_id = format!("rs_think_{orig_id}_{reasoning_seq}");
+            normalized.push(make_think_reasoning_item(&rs_id, &reasoning));
+        }
+        if !new_content.is_empty() {
+            let mut updated_item = item;
+            if let Some(obj) = updated_item.as_object_mut() {
+                obj.insert("content".to_string(), Value::Array(new_content));
+            }
+            normalized.push(updated_item);
+        }
+    }
+    *output = normalized;
+    changed
+}
+
+/// 归一化 Responses JSON 对象（顶层 `output` 或 `response.output`）中的 `<think>...</think>` 思考段。
+pub(crate) fn normalize_responses_value_think_blocks(value: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(output) = value.get_mut("output").and_then(Value::as_array_mut) {
+        changed |= normalize_responses_output_think_items(output);
+    }
+    if let Some(output) = value.pointer_mut("/response/output").and_then(Value::as_array_mut) {
+        changed |= normalize_responses_output_think_items(output);
+    }
+    changed
+}
+
+/// 非流式 Responses JSON 响应体归一化入口：无 `<think>` 字节时零开销原样返回。
+pub(crate) fn normalize_responses_json_think_blocks(body: &[u8]) -> Vec<u8> {
+    if !body
+        .windows(THINK_OPEN_TAG.len())
+        .any(|window| window == THINK_OPEN_TAG.as_bytes())
+    {
+        return body.to_vec();
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    if !normalize_responses_value_think_blocks(&mut value) {
+        return body.to_vec();
+    }
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
 fn strip_leading_think_open_tag(text: &str) -> Option<String> {
     let leading_ws_len = text.len() - text.trim_start().len();
     let after_ws = &text[leading_ws_len..];
@@ -19666,8 +19820,691 @@ pub(crate) struct ResponsesSseTransformer {
     strip_backend_events: bool,
     /// 给缺 `phase` 的助手消息补阶段标记（issue #2659），见 [`MessagePhaseFill`]。
     phase_fill: Option<MessagePhaseFill>,
+    /// 归一化原生 Responses 流中助手消息开头泄漏的 `<think>...</think>`（issue #3870）。
+    think_normalizer: ResponsesInlineThinkNormalizer,
     /// 只补阶段标记、其余事件原样放行：接在别的 SSE 转换器后面用（见 [`Self::phase_fill_only`]）。
     phase_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponsesThinkMode {
+    Detecting,
+    DetectingAfterThink,
+    InThink,
+    Text,
+}
+
+struct ActiveReasoningStream {
+    item_id: String,
+    output_index: u64,
+    text: String,
+    added: bool,
+}
+
+struct ActiveThinkMessage {
+    upstream_output_index: Option<u64>,
+    item_id: String,
+    content_index: u64,
+    held_item_added: Option<(String, Value)>,
+    held_part_added: Option<(String, Value)>,
+    mode: ResponsesThinkMode,
+    buffer: String,
+    active_reasoning: Option<ActiveReasoningStream>,
+    emitted_reasoning: bool,
+    emitted_message: bool,
+    items_emitted: usize,
+    message_output_index: Option<u64>,
+    emitted_text: String,
+    saw_delta: bool,
+}
+
+impl ActiveThinkMessage {
+    fn base_output_index(&self, index_offset: i64) -> u64 {
+        let base = self.upstream_output_index.unwrap_or(0) as i64 + index_offset;
+        base.max(0) as u64
+    }
+
+    fn next_output_index(&self, index_offset: i64) -> u64 {
+        self.base_output_index(index_offset) + self.items_emitted as u64
+    }
+}
+
+#[derive(Default)]
+struct ResponsesInlineThinkNormalizer {
+    index_offset: i64,
+    active: Option<ActiveThinkMessage>,
+    reasoning_seq: usize,
+}
+
+impl ResponsesInlineThinkNormalizer {
+    fn reset(&mut self) {
+        self.index_offset = 0;
+        self.active = None;
+        self.reasoning_seq = 0;
+    }
+
+    fn shift_output_index(data: &Value, offset: i64) -> Option<Value> {
+        if offset == 0 {
+            return None;
+        }
+        let orig = data.get("output_index").and_then(Value::as_u64)?;
+        let shifted = (orig as i64 + offset).max(0) as u64;
+        if shifted == orig {
+            return None;
+        }
+        let mut updated = data.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("output_index".to_string(), json!(shifted));
+        }
+        Some(updated)
+    }
+
+    fn set_output_index(data: &Value, output_index: u64) -> Value {
+        let mut updated = data.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("output_index".to_string(), json!(output_index));
+        }
+        updated
+    }
+
+    fn sse_frame(event_name: &str, data: &Value) -> (String, Value) {
+        let mut frame = String::new();
+        push_sse(&mut frame, event_name, data.clone());
+        (frame, data.clone())
+    }
+
+    fn replace_frame(event_str: &str, data: Value) -> (String, Value) {
+        let frame = serde_json::to_string(&data)
+            .map(|new_data| replace_sse_data_line(event_str, &new_data))
+            .unwrap_or_else(|_| event_str.to_string());
+        (frame, data)
+    }
+
+    fn ensure_reasoning_started(
+        active: &mut ActiveThinkMessage,
+        reasoning_seq: &mut usize,
+        index_offset: i64,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        if active.active_reasoning.is_none() {
+            *reasoning_seq += 1;
+            let orig_id = if active.item_id.trim().is_empty() {
+                "msg"
+            } else {
+                active.item_id.as_str()
+            };
+            let output_index = active.next_output_index(index_offset);
+            active.active_reasoning = Some(ActiveReasoningStream {
+                item_id: format!("rs_think_{orig_id}_{}", *reasoning_seq),
+                output_index,
+                text: String::new(),
+                added: false,
+            });
+        }
+        let _ = out;
+    }
+
+    fn emit_reasoning_delta(
+        active: &mut ActiveThinkMessage,
+        delta: &str,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let Some(rs) = active.active_reasoning.as_mut() else {
+            return;
+        };
+        let delta = if !rs.added {
+            let trimmed = delta.trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            trimmed
+        } else {
+            delta
+        };
+        if !rs.added {
+            rs.added = true;
+            active.items_emitted += 1;
+            active.emitted_reasoning = true;
+            out.push(Self::sse_frame(
+                "response.output_item.added",
+                &json!({
+                    "type": "response.output_item.added",
+                    "output_index": rs.output_index,
+                    "item": {
+                        "id": rs.item_id,
+                        "type": "reasoning",
+                        "status": "in_progress",
+                        "reasoning_content": "",
+                        "summary": []
+                    }
+                }),
+            ));
+            out.push(Self::sse_frame(
+                "response.reasoning_summary_part.added",
+                &json!({
+                    "type": "response.reasoning_summary_part.added",
+                    "item_id": rs.item_id,
+                    "output_index": rs.output_index,
+                    "summary_index": 0,
+                    "part": { "type": "summary_text", "text": "" }
+                }),
+            ));
+        }
+        rs.text.push_str(delta);
+        out.push(Self::sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "delta": delta
+            }),
+        ));
+    }
+
+    fn finalize_active_reasoning(
+        active: &mut ActiveThinkMessage,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        let Some(rs) = active.active_reasoning.take() else {
+            return;
+        };
+        if !rs.added {
+            // 空思考段 `<think></think>`：不输出空 reasoning item。
+            return;
+        }
+        let final_text = rs.text.trim_end();
+        let item = make_think_reasoning_item(&rs.item_id, final_text);
+        out.push(Self::sse_frame(
+            "response.reasoning_summary_text.done",
+            &json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "text": final_text
+            }),
+        ));
+        out.push(Self::sse_frame(
+            "response.reasoning_summary_part.done",
+            &json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": rs.item_id,
+                "output_index": rs.output_index,
+                "summary_index": 0,
+                "part": { "type": "summary_text", "text": final_text }
+            }),
+        ));
+        out.push(Self::sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": rs.output_index,
+                "item": item
+            }),
+        ));
+    }
+
+    fn ensure_message_started(
+        active: &mut ActiveThinkMessage,
+        index_offset: i64,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        if active.emitted_message {
+            return;
+        }
+        let output_index = active.next_output_index(index_offset);
+        active.emitted_message = true;
+        active.message_output_index = Some(output_index);
+        active.items_emitted += 1;
+
+        if let Some((event_str, data)) = active.held_item_added.take() {
+            if data.get("output_index").and_then(Value::as_u64) == Some(output_index) {
+                out.push((event_str, data));
+            } else {
+                out.push(Self::replace_frame(
+                    &event_str,
+                    Self::set_output_index(&data, output_index),
+                ));
+            }
+        }
+        if let Some((event_str, data)) = active.held_part_added.take() {
+            if data.get("output_index").and_then(Value::as_u64) == Some(output_index) {
+                out.push((event_str, data));
+            } else {
+                out.push(Self::replace_frame(
+                    &event_str,
+                    Self::set_output_index(&data, output_index),
+                ));
+            }
+        }
+    }
+
+    fn emit_text_delta(
+        active: &mut ActiveThinkMessage,
+        index_offset: i64,
+        delta: &str,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        Self::ensure_message_started(active, index_offset, out);
+        active.emitted_text.push_str(delta);
+        let output_index = active
+            .message_output_index
+            .unwrap_or_else(|| active.base_output_index(index_offset));
+        out.push(Self::sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": active.item_id,
+                "output_index": output_index,
+                "content_index": active.content_index,
+                "delta": delta
+            }),
+        ));
+    }
+
+    fn push_delta_text(
+        active: &mut ActiveThinkMessage,
+        reasoning_seq: &mut usize,
+        index_offset: i64,
+        delta: &str,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        let mut pending = delta.to_string();
+        loop {
+            match active.mode {
+                ResponsesThinkMode::Text => {
+                    Self::emit_text_delta(active, index_offset, &pending, out);
+                    break;
+                }
+                ResponsesThinkMode::Detecting | ResponsesThinkMode::DetectingAfterThink => {
+                    active.buffer.push_str(&pending);
+                    pending.clear();
+                    match leading_think_prefix_decision(&active.buffer) {
+                        ThinkPrefixDecision::NeedMore => break,
+                        ThinkPrefixDecision::Reasoning => {
+                            let buf = std::mem::take(&mut active.buffer);
+                            let leading_ws = buf.len() - buf.trim_start().len();
+                            let after_open = &buf[leading_ws + THINK_OPEN_TAG.len()..];
+                            Self::ensure_reasoning_started(active, reasoning_seq, index_offset, out);
+                            active.mode = ResponsesThinkMode::InThink;
+                            pending = after_open.to_string();
+                            if pending.is_empty() {
+                                break;
+                            }
+                        }
+                        ThinkPrefixDecision::Text => {
+                            let buf = std::mem::take(&mut active.buffer);
+                            let text = if active.mode == ResponsesThinkMode::DetectingAfterThink {
+                                strip_think_answer_separator(&buf).to_string()
+                            } else {
+                                buf
+                            };
+                            active.mode = ResponsesThinkMode::Text;
+                            if !text.is_empty() {
+                                Self::emit_text_delta(active, index_offset, &text, out);
+                            }
+                            break;
+                        }
+                    }
+                }
+                ResponsesThinkMode::InThink => {
+                    active.buffer.push_str(&pending);
+                    pending.clear();
+                    if let Some(close_pos) = active.buffer.find(THINK_CLOSE_TAG) {
+                        let buf = std::mem::take(&mut active.buffer);
+                        let before_close = &buf[..close_pos];
+                        let after_close = &buf[close_pos + THINK_CLOSE_TAG.len()..];
+                        Self::emit_reasoning_delta(active, before_close, out);
+                        Self::finalize_active_reasoning(active, out);
+                        active.mode = ResponsesThinkMode::DetectingAfterThink;
+                        pending = after_close.to_string();
+                        if pending.is_empty() {
+                            break;
+                        }
+                    } else {
+                        let keep = trailing_close_tag_prefix_len(&active.buffer);
+                        let emit_len = active.buffer.len() - keep;
+                        if emit_len > 0 {
+                            let to_emit = active.buffer[..emit_len].to_string();
+                            active.buffer.drain(..emit_len);
+                            Self::emit_reasoning_delta(active, &to_emit, out);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_active_stream_state(
+        active: &mut ActiveThinkMessage,
+        index_offset: i64,
+        out: &mut Vec<(String, Value)>,
+    ) {
+        match active.mode {
+            ResponsesThinkMode::Text => {}
+            ResponsesThinkMode::Detecting => {
+                let buf = std::mem::take(&mut active.buffer);
+                active.mode = ResponsesThinkMode::Text;
+                if !buf.is_empty() {
+                    Self::emit_text_delta(active, index_offset, &buf, out);
+                } else if !active.emitted_reasoning {
+                    Self::ensure_message_started(active, index_offset, out);
+                }
+            }
+            ResponsesThinkMode::DetectingAfterThink => {
+                let buf = std::mem::take(&mut active.buffer);
+                active.mode = ResponsesThinkMode::Text;
+                let text = strip_think_answer_separator(&buf).to_string();
+                if !text.is_empty() {
+                    Self::emit_text_delta(active, index_offset, &text, out);
+                }
+            }
+            ResponsesThinkMode::InThink => {
+                let buf = std::mem::take(&mut active.buffer);
+                Self::emit_reasoning_delta(active, &buf, out);
+                Self::finalize_active_reasoning(active, out);
+                active.mode = ResponsesThinkMode::Text;
+            }
+        }
+    }
+
+    fn flush_incomplete(&mut self) -> Vec<(String, Value)> {
+        let Some(mut active) = self.active.take() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        Self::flush_active_stream_state(&mut active, self.index_offset, &mut out);
+        if active.emitted_reasoning || active.emitted_message {
+            self.index_offset += (active.items_emitted as i64) - 1;
+        }
+        out
+    }
+
+    /// 归一化单条已解析的 SSE 事件；返回 0、1 或多条供后续阶段处理的事件。
+    fn observe(
+        &mut self,
+        event_str: &str,
+        event_type: &str,
+        data: &Value,
+    ) -> Vec<(String, Value)> {
+        match event_type {
+            "response.created" => {
+                self.reset();
+                return vec![(event_str.to_string(), data.clone())];
+            }
+            "response.completed" => {
+                let mut out = self.flush_incomplete();
+                let mut patched = data.clone();
+                if normalize_responses_value_think_blocks(&mut patched) {
+                    out.push(Self::replace_frame(event_str, patched));
+                } else {
+                    out.push((event_str.to_string(), data.clone()));
+                }
+                return out;
+            }
+            "response.failed" | "response.incomplete" | "error" => {
+                let mut out = self.flush_incomplete();
+                out.push((event_str.to_string(), data.clone()));
+                return out;
+            }
+            _ => {}
+        }
+
+        if event_type == "response.output_item.added" {
+            let mut out = self.flush_incomplete();
+            if data.get("item").is_some_and(is_assistant_message_item) {
+                let item_id = data
+                    .pointer("/item/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let upstream_output_index = data.get("output_index").and_then(Value::as_u64);
+                self.active = Some(ActiveThinkMessage {
+                    upstream_output_index,
+                    item_id,
+                    content_index: 0,
+                    held_item_added: Some((event_str.to_string(), data.clone())),
+                    held_part_added: None,
+                    mode: ResponsesThinkMode::Detecting,
+                    buffer: String::new(),
+                    active_reasoning: None,
+                    emitted_reasoning: false,
+                    emitted_message: false,
+                    items_emitted: 0,
+                    message_output_index: None,
+                    emitted_text: String::new(),
+                    saw_delta: false,
+                });
+                return out;
+            }
+            if let Some(shifted) = Self::shift_output_index(data, self.index_offset) {
+                out.push(Self::replace_frame(event_str, shifted));
+            } else {
+                out.push((event_str.to_string(), data.clone()));
+            }
+            return out;
+        }
+
+        if let Some(active) = self.active.as_mut() {
+            match event_type {
+                "response.content_part.added" => {
+                    let part_type = data.pointer("/part/type").and_then(Value::as_str);
+                    if matches!(part_type, Some("output_text" | "text"))
+                        && !active.emitted_message
+                        && active.held_part_added.is_none()
+                    {
+                        active.content_index =
+                            data.get("content_index").and_then(Value::as_u64).unwrap_or(0);
+                        if active.item_id.is_empty()
+                            && let Some(id) = data.get("item_id").and_then(Value::as_str)
+                        {
+                            active.item_id = id.to_string();
+                        }
+                        active.held_part_added = Some((event_str.to_string(), data.clone()));
+                        return Vec::new();
+                    }
+                    let mut out = Vec::new();
+                    if active.mode == ResponsesThinkMode::Detecting {
+                        Self::flush_active_stream_state(active, self.index_offset, &mut out);
+                    }
+                    let target_index = active
+                        .message_output_index
+                        .unwrap_or_else(|| active.base_output_index(self.index_offset));
+                    if data.get("output_index").and_then(Value::as_u64) == Some(target_index) {
+                        out.push((event_str.to_string(), data.clone()));
+                    } else {
+                        out.push(Self::replace_frame(
+                            event_str,
+                            Self::set_output_index(data, target_index),
+                        ));
+                    }
+                    return out;
+                }
+                "response.output_text.delta" => {
+                    if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                        active.saw_delta = true;
+                        if active.item_id.is_empty()
+                            && let Some(id) = data.get("item_id").and_then(Value::as_str)
+                        {
+                            active.item_id = id.to_string();
+                        }
+                        if let Some(ci) = data.get("content_index").and_then(Value::as_u64) {
+                            active.content_index = ci;
+                        }
+                        // 正常消息首段已确定为正文且无索引偏移时直接透传原事件。
+                        if active.mode == ResponsesThinkMode::Text
+                            && active.emitted_message
+                            && !active.emitted_reasoning
+                            && self.index_offset == 0
+                        {
+                            active.emitted_text.push_str(delta);
+                            return vec![(event_str.to_string(), data.clone())];
+                        }
+                        let mut out = Vec::new();
+                        Self::push_delta_text(
+                            active,
+                            &mut self.reasoning_seq,
+                            self.index_offset,
+                            delta,
+                            &mut out,
+                        );
+                        return out;
+                    }
+                }
+                "response.output_text.done" => {
+                    let mut out = Vec::new();
+                    if !active.saw_delta {
+                        if let Some(text) = data.get("text").and_then(Value::as_str)
+                            && split_leading_think_blocks(text).is_some()
+                        {
+                            active.saw_delta = true;
+                            Self::push_delta_text(
+                                active,
+                                &mut self.reasoning_seq,
+                                self.index_offset,
+                                text,
+                                &mut out,
+                            );
+                        }
+                    }
+                    Self::flush_active_stream_state(active, self.index_offset, &mut out);
+                    if !active.emitted_message {
+                        return out;
+                    }
+                    let target_index = active
+                        .message_output_index
+                        .unwrap_or_else(|| active.base_output_index(self.index_offset));
+                    if !active.emitted_reasoning
+                        && data.get("output_index").and_then(Value::as_u64) == Some(target_index)
+                    {
+                        out.push((event_str.to_string(), data.clone()));
+                    } else {
+                        let mut updated = Self::set_output_index(data, target_index);
+                        if active.emitted_reasoning
+                            && let Some(obj) = updated.as_object_mut()
+                        {
+                            obj.insert(
+                                "text".to_string(),
+                                Value::String(active.emitted_text.clone()),
+                            );
+                        }
+                        out.push(Self::replace_frame(event_str, updated));
+                    }
+                    return out;
+                }
+                "response.content_part.done" => {
+                    let mut out = Vec::new();
+                    Self::flush_active_stream_state(active, self.index_offset, &mut out);
+                    if !active.emitted_message {
+                        return out;
+                    }
+                    let target_index = active
+                        .message_output_index
+                        .unwrap_or_else(|| active.base_output_index(self.index_offset));
+                    if !active.emitted_reasoning
+                        && data.get("output_index").and_then(Value::as_u64) == Some(target_index)
+                    {
+                        out.push((event_str.to_string(), data.clone()));
+                    } else {
+                        let mut updated = Self::set_output_index(data, target_index);
+                        if active.emitted_reasoning
+                            && let Some(part) = updated.get_mut("part").and_then(Value::as_object_mut)
+                        {
+                            part.insert(
+                                "text".to_string(),
+                                Value::String(active.emitted_text.clone()),
+                            );
+                        }
+                        out.push(Self::replace_frame(event_str, updated));
+                    }
+                    return out;
+                }
+                "response.output_item.done"
+                    if data.get("item").is_some_and(is_assistant_message_item) =>
+                {
+                    let mut active = self.active.take().expect("active message");
+                    let mut out = Vec::new();
+                    if !active.saw_delta {
+                        let full_text = data
+                            .get("item")
+                            .map(response_message_item_text)
+                            .unwrap_or_default();
+                        if split_leading_think_blocks(&full_text).is_some() {
+                            active.saw_delta = true;
+                            Self::push_delta_text(
+                                &mut active,
+                                &mut self.reasoning_seq,
+                                self.index_offset,
+                                &full_text,
+                                &mut out,
+                            );
+                        }
+                    }
+                    Self::flush_active_stream_state(&mut active, self.index_offset, &mut out);
+                    let emitted_message = active.emitted_message;
+                    let target_index = active
+                        .message_output_index
+                        .unwrap_or_else(|| active.base_output_index(self.index_offset));
+                    let emitted_reasoning = active.emitted_reasoning;
+                    let emitted_text = active.emitted_text.clone();
+                    let items_emitted = active.items_emitted;
+                    self.index_offset += (items_emitted as i64) - 1;
+                    if !emitted_message {
+                        return out;
+                    }
+                    if !emitted_reasoning
+                        && data.get("output_index").and_then(Value::as_u64) == Some(target_index)
+                    {
+                        out.push((event_str.to_string(), data.clone()));
+                    } else {
+                        let mut updated = Self::set_output_index(data, target_index);
+                        if emitted_reasoning
+                            && let Some(content) = updated
+                                .pointer_mut("/item/content")
+                                .and_then(Value::as_array_mut)
+                        {
+                            let mut replaced = false;
+                            for part in content.iter_mut() {
+                                if matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("output_text" | "text")
+                                ) && let Some(obj) = part.as_object_mut()
+                                {
+                                    obj.insert(
+                                        "text".to_string(),
+                                        Value::String(if replaced {
+                                            String::new()
+                                        } else {
+                                            emitted_text.clone()
+                                        }),
+                                    );
+                                    replaced = true;
+                                }
+                            }
+                        }
+                        out.push(Self::replace_frame(event_str, updated));
+                    }
+                    return out;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(shifted) = Self::shift_output_index(data, self.index_offset) {
+            vec![Self::replace_frame(event_str, shifted)]
+        } else {
+            vec![(event_str.to_string(), data.clone())]
+        }
+    }
 }
 
 /// 给第三方 Responses 上游缺失的助手消息 `phase` 补标记（issue #2659）。
@@ -20079,10 +20916,21 @@ impl ResponsesSseTransformer {
     /// 上游结束时取出仍在暂存的消息事件（原样，不补阶段）。
     /// 正常流会在 `response.completed` 时放行，这里只兜底断流的情况。
     pub(crate) fn flush_pending(&mut self) -> Vec<u8> {
-        self.phase_fill
-            .as_mut()
-            .map(|fill| fill.release(None))
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        if !self.phase_only {
+            for (frame, data) in self.think_normalizer.flush_incomplete() {
+                let et = data
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                out.extend(self.deliver_normalized_event(&frame, &et, &data));
+            }
+        }
+        if let Some(fill) = self.phase_fill.as_mut() {
+            out.extend(fill.release(None));
+        }
+        out
     }
 
     /// Push upstream bytes; returns bytes ready to write to the client.
@@ -20125,6 +20973,16 @@ impl ResponsesSseTransformer {
             } else if self.buf.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
                 // 超大事件：识别类型后把已缓冲部分连同后续字节原样转发到事件边界。
                 let event_type = sse_event_type_from_prefix(&self.buf);
+                if !self.phase_only {
+                    for (frame, data) in self.think_normalizer.flush_incomplete() {
+                        let et = data
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        out.extend(self.deliver_normalized_event(&frame, &et, &data));
+                    }
+                }
                 // 暂存的消息必须先于超大事件写出，按该事件类型决定阶段。
                 if let Some(fill) = self.phase_fill.as_mut() {
                     out.extend(fill.observe("", &event_type, &Value::Null).0);
@@ -20273,17 +21131,51 @@ impl ResponsesSseTransformer {
             return Vec::new();
         }
 
+        if self.phase_only {
+            return self.deliver_normalized_event(event_str, event_type, &data_json);
+        }
+
+        let normalized = self
+            .think_normalizer
+            .observe(event_str, event_type, &data_json);
+        let mut out = Vec::new();
+        for (norm_str, norm_data) in normalized {
+            let norm_type = norm_data
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|ty| !ty.is_empty())
+                .unwrap_or(event_type);
+            let norm_type = if norm_type == "message" && untyped_stream_error(&norm_data) {
+                "error"
+            } else {
+                norm_type
+            };
+            out.extend(self.deliver_normalized_event(&norm_str, norm_type, &norm_data));
+            if self.failed {
+                break;
+            }
+        }
+        out
+    }
+
+    fn deliver_normalized_event(
+        &mut self,
+        event_str: &str,
+        event_type: &str,
+        data_json: &Value,
+    ) -> Vec<u8> {
+        let event_bytes = event_str.as_bytes();
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
         let mut released = Vec::new();
         let mut rewritten_event: Option<Vec<u8>> = None;
         if let Some(fill) = self.phase_fill.as_mut() {
-            let (bytes, held) = fill.observe(event_str, event_type, &data_json);
+            let (bytes, held) = fill.observe(event_str, event_type, data_json);
             if held {
                 return bytes;
             }
             released = bytes;
             if event_type == "response.completed" {
-                rewritten_event = patch_completed_standalone_directive_phases(event_str, &data_json);
+                rewritten_event = patch_completed_standalone_directive_phases(event_str, data_json);
             }
         }
         let current_bytes = rewritten_event.as_deref().unwrap_or(event_bytes);
@@ -20296,7 +21188,7 @@ impl ResponsesSseTransformer {
             return released;
         }
         let processed =
-            self.process_parsed_event(current_bytes, current_str, event_type, &data_json);
+            self.process_parsed_event(current_bytes, current_str, event_type, data_json);
         if released.is_empty() {
             return processed;
         }
@@ -21351,6 +22243,291 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
             "failure reason must not leak upstream payload: {}",
             reason
         );
+    }
+
+    fn parse_sse_events(raw: &[u8]) -> Vec<(Option<String>, Value)> {
+        let text = String::from_utf8_lossy(raw);
+        let mut events = Vec::new();
+        for block in text.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event_name = trimmed
+                .lines()
+                .find_map(|line| line.strip_prefix("event:"))
+                .map(|s| s.trim().to_string());
+            let Some(data) = extract_sse_data(trimmed) else {
+                continue;
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                events.push((event_name, value));
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn responses_sse_converts_split_think_tag_message_before_tool_call_to_reasoning() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>step 1 \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"step 2</thi\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"nk>\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>step 1 step 2</think>\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            !out_str.contains("<think>") && !out_str.contains("</think>"),
+            "output must not leak <think> tags: {out_str}"
+        );
+        let events = parse_sse_events(&out);
+        let reasoning_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")
+            })
+            .expect("must emit reasoning output_item.done");
+        assert_eq!(reasoning_done.1["output_index"], 0);
+        assert_eq!(
+            reasoning_done.1.pointer("/item/summary/0/text").and_then(Value::as_str),
+            Some("step 1 step 2")
+        );
+        assert!(
+            !events.iter().any(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            }),
+            "pure <think> message must not emit an empty assistant message item"
+        );
+        let fc_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+            })
+            .expect("must preserve function_call item");
+        assert_eq!(fc_done.1["output_index"], 1);
+        assert_eq!(fc_done.1.pointer("/item/call_id").and_then(Value::as_str), Some("call_1"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 2);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[0].pointer("/summary/0/text").and_then(Value::as_str), Some("step 1 step 2"));
+        assert_eq!(output_items[1]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_handles_multiple_think_blocks_and_visible_text_with_index_shift() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"<think>first</think>\\n<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>second</think>\\nVisible reply\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]},{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 4, "expected 2 reasoning + 1 message + 1 function_call");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("first"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[1].pointer("/item/summary/0/text").and_then(Value::as_str), Some("second"));
+        assert_eq!(done_items[2]["output_index"], 2);
+        assert_eq!(done_items[2].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[2].pointer("/item/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(done_items[2].pointer("/item/phase").and_then(Value::as_str), Some("commentary"));
+        assert_eq!(done_items[3]["output_index"], 3);
+        assert_eq!(done_items[3].pointer("/item/type").and_then(Value::as_str), Some("function_call"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 4);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[1]["type"], "reasoning");
+        assert_eq!(output_items[2]["type"], "message");
+        assert_eq!(output_items[2].pointer("/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(output_items[3]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_preserves_literal_think_tags_in_prose_and_code_examples() {
+        let prose = "示例：在 XML 中写 `<think>demo</think>` 不会被误判。\n```xml\n<think>code</think>\n```";
+        let sse = format!(
+            concat!(
+                "event: response.created\n",
+                "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n",
+                "event: response.output_item.added\n",
+                "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n",
+                "event: response.content_part.added\n",
+                "data: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"delta\":{delta}}}\n\n",
+                "event: response.output_text.done\n",
+                "data: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"text\":{delta}}}\n\n",
+                "event: response.output_item.done\n",
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}}}\n\n",
+                "event: response.completed\n",
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"completed\",\"output\":[{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}]}}}}\n\n"
+            ),
+            delta = serde_json::to_string(prose).unwrap(),
+        );
+        let mut t = ResponsesSseTransformer::default();
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        assert!(
+            !events.iter().any(|(_, v)| v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")),
+            "prose containing <think> must not be converted to reasoning"
+        );
+        let msg_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            })
+            .expect("must keep assistant message");
+        assert_eq!(msg_done.1.pointer("/item/content/0/text").and_then(Value::as_str), Some(prose));
+    }
+
+    #[test]
+    fn responses_sse_handles_message_done_without_deltas_and_empty_think_blocks() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 2, "empty <think> must be dropped without empty reasoning item");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("real thought"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[1].pointer("/item/content/0/text").and_then(Value::as_str), Some("Answer"));
+        assert_eq!(done_items[1].pointer("/item/phase").and_then(Value::as_str), Some("final_answer"));
+    }
+
+    #[test]
+    fn responses_json_normalizes_leading_think_blocks_and_preserves_prose() {
+        let raw = serde_json::to_vec(&json!({
+            "id": "resp_json_1",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_think_only",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "<think>draft 1</think>", "annotations": [] }]
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{}"
+                },
+                {
+                    "id": "msg_prose",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "Use `<think>x</think>` in examples.", "annotations": [] }]
+                }
+            ]
+        }))
+        .unwrap();
+        let normalized = normalize_responses_json_think_blocks(&raw);
+        let parsed: Value = serde_json::from_slice(&normalized).unwrap();
+        let output = parsed["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "draft 1");
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[2]["type"], "message");
+        assert_eq!(output[2]["content"][0]["text"], "Use `<think>x</think>` in examples.");
     }
 }
 
