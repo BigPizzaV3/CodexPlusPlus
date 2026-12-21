@@ -117,6 +117,21 @@ fn mode(manager: &UserScriptManager) -> Option<String> {
         .filter(|s| matches!(*s, "inspect" | "fixture" | "route"))
         .map(str::to_owned)
 }
+
+fn configured_model(manager: &UserScriptManager) -> Option<String> {
+    let (id, _, settings) = manager.enabled_extension_backend(KEY).ok()?;
+    if id != "native-image-route" {
+        return None;
+    }
+    Some(
+        settings["model"]
+            .as_str()
+            .unwrap_or("auto")
+            .trim()
+            .to_owned(),
+    )
+}
+
 pub(super) fn enabled() -> bool {
     user_scripts::default_user_scripts_config_dir()
         .join("user_scripts/native-image-route/codexpp.json")
@@ -221,7 +236,20 @@ async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value>
         let sample = assets::fixture(&fields)?;
         return session.db()?.finish(j, "offline-test", sample, n, mid, turn);
     }
-    let allow_model_override = plan["modelOverride"] == true;
+    let persisted_model = configured_model(&manager).context("disabled")?;
+    let auto_model =
+        persisted_model.is_empty() || persisted_model.eq_ignore_ascii_case("auto");
+    let configured_binding = format!("{provider_id}/{model}");
+    let allow_model_override = !auto_model;
+    ensure!(
+        if allow_model_override {
+            plan["modelOverride"] == true
+                && persisted_model.eq_ignore_ascii_case(&configured_binding)
+        } else {
+            plan["modelOverride"] != true
+        },
+        "binding"
+    );
     ensure!(state == "route", "binding");
     let gateway = gateway::snapshot()?;
     let target = gateway::destination_with_selection(
@@ -246,8 +274,17 @@ async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value>
         &files,
         allow_model_override,
         || {
+            let current_model = configured_model(&manager);
+            let model_unchanged = current_model.as_deref().is_some_and(|value| {
+                if allow_model_override {
+                    value.eq_ignore_ascii_case(&configured_binding)
+                } else {
+                    value.is_empty() || value.eq_ignore_ascii_case("auto")
+                }
+            });
             session.current()
                 && mode(&manager).as_deref() == Some("route")
+                && model_unchanged
                 && session
                     .db()
                     .and_then(|db| db.mark_sent(&j.key))

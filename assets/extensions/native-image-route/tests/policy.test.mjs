@@ -137,6 +137,16 @@ test("同名模型存在多个供应商时固定完整绑定仍可用", () => {
   assert.equal(result.model, "gpt-image-2");
 });
 
+test("固定模型使用目录中的规范大小写", () => {
+  const result = plan.call(
+    { model: "OTHER/OTHER-IMAGE" },
+    summary(),
+    "route",
+  );
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+});
+
 test("编辑请求必须使用归属本地的参考图片", () => {
   assert.equal(plan(summary({
     systemHints: [],
@@ -166,6 +176,10 @@ test("拒绝非法数量、混合意图和未绑定模型", () => {
 
 test("离线夹具模式不能转成真实 API 请求", () => {
   assert.equal(plan(summary(), "fixture").decision, "fixture");
+  assert.equal(
+    plan.call({ model: "other/other-image" }, summary(), "fixture").decision,
+    "fixture",
+  );
   assert.equal(plan(summary(), "unexpected").decision, "inspect");
   assert.equal(plan(summary(), "inspect").decision, "inspect");
 });

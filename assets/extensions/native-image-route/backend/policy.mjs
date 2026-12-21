@@ -86,7 +86,7 @@ export function plan(input, mode = "inspect") {
   const settings = settingsOf(input.settings ?? {});
   if (!settings) return reject("invalid_settings");
   const configuredModel = this?.model;
-  const override = typeof configuredModel === "string" &&
+  const override = mode !== "fixture" && typeof configuredModel === "string" &&
     configuredModel.trim() !== "" && configuredModel.trim().toLowerCase() !== "auto";
   let target;
   if (override) {
@@ -106,8 +106,8 @@ export function plan(input, mode = "inspect") {
   }
   return {
     decision: mode === "route" || mode === "fixture" ? mode : "inspect",
-    providerId: override ? configuredModel.trim().split("/")[0] : target.providerId,
-    model: override ? configuredModel.trim().slice(configuredModel.trim().indexOf("/") + 1) : target.model,
+    providerId: target.providerId,
+    model: target.model,
     modelOverride: override,
     operation: input.references > 0 ? "edits" : "generations",
     maxAttempts: 1,

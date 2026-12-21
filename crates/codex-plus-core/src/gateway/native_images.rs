@@ -213,6 +213,13 @@ pub(crate) fn destination_with_selection(
     allow_model_override: bool,
 ) -> Result<reqwest::Url> {
     ensure!(
+        !gateway.codex_image_disabled
+            && !gateway
+                .image_model_for(&ToolId::Codex)
+                .eq_ignore_ascii_case(images::IMAGE_OFF),
+        "images disabled"
+    );
+    ensure!(
         if allow_model_override {
             available(gateway, provider_id, model)
         } else {
@@ -590,6 +597,14 @@ mod tests {
             .insert("codex".into(), "test-api/new-image-3".into());
         assert!(selected(&gateway, "test-api", "new-image-3"));
         gateway.codex_image_disabled = true;
+        assert!(destination_with_selection(
+            &gateway,
+            "test-api",
+            "new-image-3",
+            false,
+            true,
+        )
+        .is_err());
         assert!(
             dispatch_with_selection(
                 &gateway,
