@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { build } from "esbuild";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { EN_PLAIN } from "./i18n-en.ts";
+import { probeSkydive } from "./skydive-probe.ts";
+
+test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测试入口", async () => {
+  const bundle = await build({
+    entryPoints: [fileURLToPath(new URL("./SkydivePanel.tsx", import.meta.url))],
+    bundle: true, write: false, platform: "node", format: "cjs", jsx: "automatic",
+    external: ["react", "react-dom", "react/jsx-runtime"],
+    loader: { ".css": "empty" },
+    define: { "import.meta.url": JSON.stringify(import.meta.url) },
+  });
+  const module = { exports: {} as { SkydivePanel: ComponentType } };
+  new Function("require", "module", "exports", bundle.outputFiles[0].text)(
+    createRequire(import.meta.url), module, module.exports,
+  );
+  const html = renderToStaticMarkup(createElement(module.exports.SkydivePanel));
+  assert.match(html, /Skydive 接入器/);
+  assert.match(html, /CLIProxyAPI/);
+  assert.match(html, /aria-checked="false"/);
+  assert.match(html, /已关闭/);
+  assert.doesNotMatch(html, /复制本机令牌|测试连接|cpx-sd-/);
+});
+
+test("Skydive 页签全部提示都有英文翻译", () => {
+  const panel = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
+  for (const match of panel.matchAll(/\bt\("([^"]+)"\)/g)) {
+    assert.ok(EN_PLAIN[match[1]], match[1]);
+  }
+});
+
+const sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
+const answer = { session: { id: "test-session" }, transport: { sdp: "test-answer" } };
+
+function fixture() {
+  const log: string[] = [];
+  const channel = {
+    readyState: "connecting",
+    onopen: null as (() => void) | null,
+    close() { log.push("channel closed"); },
+  };
+  const peer = {
+    iceGatheringState: "complete",
+    localDescription: { sdp: sdp + "a=candidate:local\r\n" },
+    addTransceiver(kind: string, options: RTCRtpTransceiverInit) {
+      assert.equal(kind, "video");
+      assert.deepEqual(options, { direction: "sendonly" });
+      return {};
+    },
+    createDataChannel(_label: string, options: RTCDataChannelInit) {
+      assert.deepEqual(options, { ordered: true, negotiated: true, id: 0 });
+      return channel;
+    },
+    async createOffer() { return { type: "offer", sdp }; },
+    async setLocalDescription() { log.push("local"); },
+    async setRemoteDescription(value: RTCSessionDescriptionInit) {
+      assert.deepEqual(value, { type: "answer", sdp: "test-answer" });
+      log.push("remote");
+    },
+    close() { log.push("peer closed"); },
+  };
+  const transport = {
+    async signal(value: string) {
+      log.push("signal");
+      assert.equal(value, peer.localDescription.sdp);
+      return answer;
+    },
+    async hangup(id: string) { log.push("hangup " + id); },
+  };
+  const controller = new AbortController();
+  const run = () => probeSkydive(transport, controller.signal, () => peer as unknown as RTCPeerConnection);
+  return { channel, peer, transport, controller, run, log };
+}
+
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("Skydive 测试只协商通道 0，收到 SDP 应答还不能报成功", async () => {
+  const f = fixture();
+  const result = f.run();
+  await tick();
+  assert.deepEqual(f.log, ["local", "signal", "remote"]);
+  assert.ok(f.channel.onopen);
+  f.channel.onopen();
+  await result;
+  assert.deepEqual(f.log.slice(3), ["channel closed", "peer closed", "hangup test-session"]);
+});
+
+test("取消后立即关闭本机连接，晚到的中转租约也只释放一次", async () => {
+  const f = fixture();
+  let respond!: (value: typeof answer) => void;
+  f.transport.signal = () => new Promise(resolve => { respond = resolve; });
+  const result = f.run();
+  await tick();
+  f.controller.abort();
+  await assert.rejects(result, /cancelled/);
+  assert.deepEqual(f.log, ["local", "channel closed", "peer closed"]);
+  respond(answer);
+  await tick();
+  assert.deepEqual(f.log.slice(3), ["hangup test-session"]);
+});
+
+test("Skydive 无 H.264 不请求中转，拒绝连接也不重发", async () => {
+  const a = fixture();
+  a.peer.createOffer = async () => ({ type: "offer", sdp: "v=0" });
+  await assert.rejects(a.run(), /h264_unavailable/);
+  assert.deepEqual(a.log, ["channel closed", "peer closed"]);
+  const b = fixture();
+  b.transport.signal = async () => { b.log.push("rejected"); throw Error("relay_forbidden"); };
+  await assert.rejects(b.run(), /relay_forbidden/);
+  assert.deepEqual(b.log, ["local", "rejected", "channel closed", "peer closed"]);
+});
+
+test("应用远端描述失败或用户取消，及时释放 RawRoute 租约", async () => {
+  const a = fixture();
+  a.peer.setRemoteDescription = async () => { throw Error("bad-answer"); };
+  await assert.rejects(a.run(), /bad-answer/);
+  assert.deepEqual(a.log.slice(-3), ["channel closed", "peer closed", "hangup test-session"]);
+  const b = fixture();
+  const result = b.run();
+  await tick();
+  b.controller.abort();
+  await assert.rejects(result, /cancelled/);
+  assert.deepEqual(b.log.slice(-3), ["channel closed", "peer closed", "hangup test-session"]);
+});
+
+test("测试从不采集媒体或处理远程操作，入口仅管理器主窗口可用", () => {
+  const source = readFileSync(new URL("./skydive-probe.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /getUserMedia|getDisplayMedia|onmessage|addTrack|\.send\(/);
+  const commands = readFileSync(new URL("../src-tauri/src/skydive_commands.rs", import.meta.url), "utf8");
+  assert.match(commands, /window.label\(\) != crate::MAIN_WINDOW_LABEL/);
+  const handlers = commands.split("#[tauri::command]").slice(1);
+  assert.ok(handlers.length >= 5);
+  for (const handler of handlers) assert.match(handler, /main_window\(&window\)\?/);
+});

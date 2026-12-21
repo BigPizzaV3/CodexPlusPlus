@@ -1,0 +1,306 @@
+use super::*;
+use crate::gateway::store::{GatewayProvider, GatewaySettings, KeyRotationMode};
+use crate::settings::{RelayMode, RelayProfile};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+const SDP: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+const KEY: &str = "test-sd-relay-key";
+const LOCAL: &str = "Authorization: Bearer test-local";
+
+fn offer() -> Value {
+    json!({
+        "session": {
+            "type": "skydive", "computer": {"platform": "macos", "reasoning_effort": "medium"},
+            "context": "test-context"
+        },
+        "transport": {"type": "webrtc", "dcid": 0, "sdp": SDP}
+    })
+}
+
+fn provider_for(base: &str) -> GatewayProvider {
+    let mut profile = RelayProfile {
+        id: Uuid::new_v4().to_string(), name: "my relay".to_owned(),
+        base_url: base.to_owned(), upstream_base_url: base.to_owned(), api_key: KEY.to_owned(),
+        relay_mode: RelayMode::PureApi, ..RelayProfile::default()
+    };
+    crate::relay_config::normalize_relay_profile_for_storage(&mut profile).unwrap();
+    let mut provider = GatewayProvider::new(profile, "fixture");
+    provider.proxy = "direct".to_owned();
+    provider
+}
+
+fn fixture(base: &str, protocol: Protocol) -> (TempDir, Arc<Binding>) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("gateway.json");
+    GatewayStore::at(&path).save(&GatewaySettings {
+        providers: vec![provider_for(base)], ..Default::default()
+    }).unwrap();
+    let view = provider::list(&path).unwrap().pop().expect("provider should be selectable").view;
+    let binding = Binding::new(view, protocol, 45678, path);
+    (temp, Arc::new(binding))
+}
+
+async fn send(binding: &Arc<Binding>, path: &str, body: &Value) -> Result<(u16, Value)> {
+    let headers = format!("POST {path} HTTP/1.1\r\nAuthorization: Bearer {}\r\nCookie: do-not-send\r\nChatGPT-Account-Id: no-identity\r\n\r\n", binding.token);
+    timeout(Duration::from_secs(8), dispatch(Some(binding), true, "POST", path, &headers, body.to_string().as_bytes()))
+        .await.expect("request stalled")
+}
+
+async fn receive(listener: &TcpListener) -> (TcpStream, String, String) {
+    let (socket, _) = timeout(Duration::from_secs(8), listener.accept()).await.unwrap().unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).await.unwrap() != 0);
+    }
+    let head = head.to_lowercase();
+    let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap_or("0").parse::<usize>().unwrap();
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).await.unwrap();
+    assert!(head.contains(&format!("authorization: bearer {KEY}\r\n")));
+    assert!(!head.contains("do-not-send") && !head.contains("no-identity") && !head.contains("cpx-sd-"));
+    (reader.into_inner(), head, String::from_utf8(body).unwrap())
+}
+
+async fn respond(mut socket: TcpStream, status: &str, headers: &str, body: &str) {
+    let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[test]
+fn endpoints_preserve_mounts_and_reject_unsafe_urls() {
+    for suffix in ["", "/", "/v1/", "/v1/responses", "/v1/chat/completions", "/v1/skydive", "/realtime/sd", "/v1/realtime/calls"] {
+        let root = protocol::root(&format!("https://relay.test/prefix{suffix}")).unwrap();
+        for path in ["/v1/skydive", "/realtime/sd", "/v1/realtime/calls"] {
+            assert_eq!(protocol::endpoint(&root, path).as_str(), format!("https://relay.test/prefix{path}"));
+        }
+    }
+    for url in ["http://relay.test", "https://name:pwd@relay.test", "https://relay.test/?key=123", "https://relay.test/#frag", "file:///test", "http://127.0.0.1:57321/gw/codex/v1"] {
+        assert!(protocol::root(url).is_none());
+    }
+    assert!(protocol::root(&format!("http://127.0.0.1:{}/v1", crate::protocol_proxy::protocol_proxy_port())).is_none());
+    for location in ["https://evil.test/v1/realtime/calls/id", "/v1/realtime/calls/../../id", "/v1/realtime/calls/id?redirect=1", "/v1/realtime/calls/id%2Fabc", "/v1/realtime/calls/"] {
+        assert!(protocol::call_id(location).is_err());
+    }
+}
+
+#[test]
+fn opt_in_auth_has_no_browser_query_or_identity_fallback() {
+    let headers = |lines: &str| format!("POST /realtime/sd?key=test-local HTTP/1.1\r\n{lines}\r\n\r\n");
+    assert_eq!(authorize(true, "POST", &headers(LOCAL), "test-local"), Ok(()));
+    for lines in ["", "X-API-Key: test-local", "Authorization: Basic test-local", "Authorization: Bearer test-relay", "Authorization: Bearer test-local\r\nAuthorization: Bearer other"] {
+        assert_eq!(authorize(true, "POST", &headers(lines), "test-local"), Err(DENIED));
+    }
+    assert_eq!(authorize(true, "POST", &headers(&format!("{LOCAL}\r\nOrigin: null")), "test-local").unwrap_err().0, 403);
+    assert_eq!(authorize(false, "POST", &headers(LOCAL), "test-local").unwrap_err().0, 403);
+    assert_eq!(authorize(true, "GET", &headers(LOCAL), "test-local").unwrap_err().0, 405);
+    for path in ["/v1/responses", "/v1/realtime/calls", "/v1/realtime", "/gw/codex/v1/responses", "/v1/skydive-extra"] {
+        assert!(!is_path(path));
+    }
+}
+
+#[tokio::test]
+async fn closed_by_default_and_rejects_invalid_offers_before_spending() {
+    let headers = "POST /v1/skydive HTTP/1.1\r\n";
+    assert_eq!(dispatch(None, true, "POST", "/v1/skydive", headers, b"").await, Err(OFF));
+    let (_temp, binding) = fixture("https://relay.test/private-path/v1", Protocol::CliProxyApi);
+    let status = serde_json::to_string(&binding.info).unwrap();
+    for hidden in [KEY, binding.token.as_str(), "private-path"] {
+        assert!(!status.contains(hidden));
+    }
+    assert_eq!(dispatch(Some(&binding), true, "POST", "/v1/skydive", headers, b"").await, Err(DENIED));
+    assert_eq!(Offer::parse(&vec![b' '; protocol::MAX_BODY + 1]).err().unwrap().0, 413);
+    for (pointer, wrong) in [("/session/type", json!("other")), ("/transport/type", json!("http")), ("/transport/dcid", json!(1)), ("/transport/sdp", json!("bad"))] {
+        let mut invalid = offer();
+        *invalid.pointer_mut(pointer).unwrap() = wrong;
+        assert_eq!(send(&binding, "/v1/skydive", &invalid).await.unwrap_err().0, 400);
+    }
+    binding.stop.send_replace(true);
+    assert_eq!(send(&binding, "/v1/skydive", &offer()).await, Err(OFF));
+}
+
+#[test]
+fn only_enabled_api_transports_and_current_provider_address_are_eligible() {
+    let mut p = provider_for("https://relay.test/v1");
+    let eligible = |p| provider::Provider::new(p, KeyRotationMode::Sticky).is_some();
+    assert!(eligible(p.clone()));
+    p.relay.relay_mode = RelayMode::MixedApi;
+    assert!(eligible(p.clone()));
+    p.relay.relay_mode = RelayMode::Official;
+    assert!(!eligible(p.clone()));
+    p.relay.relay_mode = RelayMode::Aggregate;
+    assert!(!eligible(p.clone()));
+    p.relay.relay_mode = RelayMode::PureApi;
+    p.enabled = false;
+    assert!(!eligible(p.clone()));
+    p.enabled = true;
+    p.relay.no_auth = true;
+    assert!(!eligible(p.clone()));
+    p.relay.no_auth = false;
+    p.relay.api_key = "cpx-gw-codex-local".into();
+    assert!(!eligible(p));
+    let (_temp, binding) = fixture("https://relay.test/v1", Protocol::CliProxyApi);
+    let path = &binding.gateway_path;
+    let original = &binding.info.provider.id;
+    let store = GatewayStore::at(path);
+    let mut next = provider_for("https://another.test/v1");
+    next.relay.id = store.load().unwrap().providers[0].relay.id.clone();
+    store.save(&GatewaySettings { providers: vec![next], ..Default::default() }).unwrap();
+    assert_eq!(provider::find(path, original).err(), Some(provider::UNAVAILABLE));
+}
+
+#[test]
+fn provider_keys_obey_model_restrictions_and_concurrency() {
+    use crate::gateway::{key_pool, store::CredentialSettings};
+    let mut p = provider_for("https://relay.test/v1");
+    let open = |p| provider::Provider::new(p, KeyRotationMode::Sticky).unwrap().open();
+    p.credentials.settings.insert(
+        key_pool::PRIMARY_KEY_ID.to_owned(),
+        CredentialSettings {
+            models: vec!["regular-model".to_owned()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(open(p.clone()).err(), Some(Error(429, "key_unavailable")));
+    p.credentials.settings.clear();
+    p.key_concurrency = Some(1);
+    let first = open(p.clone()).unwrap();
+    assert_eq!(open(p.clone()).err(), Some(Error(429, "key_unavailable")));
+    drop(first);
+    assert!(open(p).is_ok());
+}
+
+#[tokio::test]
+async fn disabled_connector_interrupts_pending_request_and_bad_content_type_stays_local() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_temp, binding) = fixture(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Protocol::CliProxyApi,
+    );
+    let headers = format!(
+        "POST /v1/skydive HTTP/1.1\r\nAuthorization: Bearer {}\r\nContent-Type: text/plain\r\n\r\n",
+        binding.token,
+    );
+    let wrong_type = dispatch(
+        Some(&binding), true, "POST", "/v1/skydive", &headers, offer().to_string().as_bytes(),
+    ).await;
+    assert_eq!(wrong_type, Err(Error(415, "json_required")));
+    let mock = async {
+        let (mut socket, _, _) = receive(&listener).await;
+        binding.stop.send_replace(true);
+        let mut buf = [0u8; 1];
+        let read = timeout(Duration::from_secs(3), socket.read(&mut buf)).await.unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)));
+    };
+    let task = offer();
+    let (result, ()) = tokio::join!(send(&binding, "/v1/skydive", &task), mock);
+    assert_eq!(result, Err(OFF));
+}
+
+#[tokio::test]
+async fn cpa_routes_send_one_authenticated_offer_and_return_only_negotiation() {
+    for (protocol, local_path, upstream_path) in [
+        (Protocol::CliProxyApi, "/realtime/sd", "/v1/skydive"),
+        (Protocol::RealtimeSd, "/v1/skydive", "/realtime/sd"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_temp, binding) = fixture(&format!("http://{}/relay/v1", listener.local_addr().unwrap()), protocol);
+        let mock = tokio::spawn(async move {
+            let (socket, head, body) = receive(&listener).await;
+            assert!(head.starts_with(&format!("post /relay{upstream_path} http/1.1")));
+            assert!(head.contains("content-type: application/json"));
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), offer());
+            let answer = json!({"session":{"id":"sd-1","debug":KEY},"transport":{"type":"webrtc","sdp":SDP},"unknown":KEY});
+            respond(socket, "201 Created", "Content-Type: application/json\r\n", &answer.to_string()).await;
+        });
+        let response = send(&binding, local_path, &offer()).await;
+        mock.await.unwrap();
+        assert_eq!(response.unwrap(), (201, json!({"session":{"id":"sd-1"}, "transport":{"type":"webrtc","dcid":0,"sdp":SDP}})));
+    }
+}
+#[tokio::test]
+async fn rawroute_uses_multipart_control_socket_and_releases_the_same_call() {
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_temp, binding) = fixture(&format!("http://{}/relay/v1", listener.local_addr().unwrap()), Protocol::RawRoute);
+    let mock = tokio::spawn(async move {
+        let (socket, head, body) = receive(&listener).await;
+        assert!(head.starts_with("post /relay/v1/realtime/calls http/1.1"));
+        let boundary = head.lines().find_map(|s| s.strip_prefix("content-type: multipart/form-data; boundary=")).unwrap();
+        let fields = body.split(&format!("--{boundary}")).collect::<Vec<_>>();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[1], format!("\r\nContent-Disposition: form-data; name=\"sdp\"\r\n\r\n{SDP}\r\n"));
+        let session: Value = serde_json::from_str(fields[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(session, json!({"type":"realtime","model":"skydive","instructions":"test-context","platform":"macos","reasoning_effort":"medium","prompt":"test task","drawing":true}));
+        respond(socket, "201 Created", "Content-Type: application/sdp\r\nLocation: /v1/realtime/calls/mock-id\r\n", SDP).await;
+
+        let (mut control, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut control);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+        }
+        assert!(request.starts_with("GET /relay/v1/realtime?call_id=mock-id HTTP/1.1"));
+        assert!(request.to_lowercase().contains(&format!("authorization: bearer {KEY}")));
+        let key = request.lines().find_map(|s| s.split_once(':').filter(|(k,_)| k.eq_ignore_ascii_case("sec-websocket-key"))).unwrap().1.trim();
+        let accept = derive_accept_key(key.as_bytes());
+        control.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut frame = [0_u8; 2];
+        control.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame[0] & 0xf, 8, "control socket should close first");
+        let (socket, head, _) = receive(&listener).await;
+        assert!(head.starts_with("post /relay/v1/realtime/calls/mock-id/hangup http/1.1"));
+        respond(socket, "202 Accepted", "", "").await;
+    });
+    let mut task = offer();
+    task["session"]["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"test task"}]}]);
+    task["session"]["computer"]["drawing"] = json!({"supported":["ink"]});
+    let (code, answer) = send(&binding, "/v1/skydive", &task).await.unwrap();
+    assert_eq!(code, 201);
+    assert_eq!(answer["transport"]["sdp"], SDP);
+    assert_eq!(answer["session"]["id"], "mock-id");
+    let path = "/v1/realtime/calls/mock-id/hangup";
+    assert_eq!(dispatch(Some(&binding), true, "POST", path, "", b"").await, Err(DENIED));
+    assert_eq!(send(&binding, path, &Value::Null).await.unwrap().0, 202);
+    timeout(Duration::from_secs(8), mock).await.unwrap().unwrap();
+    assert!(binding.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rawroute_bad_answer_releases_lease_and_unsupported_input_is_not_dropped() {
+    let mut task = offer();
+    task["session"]["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_image"}]}]);
+    let incoming = Offer::parse(task.to_string().as_bytes()).unwrap();
+    assert_eq!(incoming.encode(Protocol::RawRoute).unwrap_err().0, 422);
+    assert!(incoming.encode(Protocol::CliProxyApi).is_ok());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_temp, binding) = fixture(&format!("http://{}", listener.local_addr().unwrap()), Protocol::RawRoute);
+    let mock = tokio::spawn(async move {
+        let (socket, _, _) = receive(&listener).await;
+        respond(socket, "201 Created", "Location: /v1/realtime/calls/bad\r\n", "not-sdp").await;
+        let (socket, head, _) = receive(&listener).await;
+        assert!(head.starts_with("post /v1/realtime/calls/bad/hangup http/1.1"));
+        respond(socket, "202 Accepted", "", "").await;
+    });
+    assert_eq!(send(&binding, "/realtime/sd", &offer()).await, Err(protocol::BAD_ANSWER));
+    mock.await.unwrap();
+}
+
+#[tokio::test]
+async fn upstream_errors_and_redirects_are_sanitized_and_never_retried() {
+    for (status, expected) in [("403 Forbidden", "relay_forbidden"), ("307 Temporary Redirect", "redirect_blocked"), ("200 OK", "invalid_answer")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (_temp, binding) = fixture(&url, Protocol::CliProxyApi);
+        let mock = tokio::spawn(async move {
+            let (socket, _, _) = receive(&listener).await;
+            respond(socket, status, &format!("Location: {url}/bad\r\n"), "secret-debug-test-context").await;
+            assert!(timeout(Duration::from_millis(150), listener.accept()).await.is_err());
+        });
+        assert_eq!(send(&binding, "/v1/skydive", &offer()).await.unwrap_err().1, expected);
+        mock.await.unwrap();
+    }
+}

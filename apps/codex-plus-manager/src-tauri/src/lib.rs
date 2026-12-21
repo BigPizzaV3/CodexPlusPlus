@@ -10,6 +10,7 @@ mod chatgpt_history_commands;
 mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
+mod skydive_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
@@ -526,6 +527,13 @@ pub fn run() {
             cu_pip::cu_pip_activate,
             computer_use_commands::computer_use_custom_remove,
             computer_use_commands::computer_use_check,
+            skydive_commands::skydive_providers,
+            skydive_commands::skydive_status,
+            skydive_commands::skydive_enable,
+            skydive_commands::skydive_disable,
+            skydive_commands::skydive_local_token,
+            skydive_commands::skydive_probe,
+            skydive_commands::skydive_hangup,
             computer_use_commands::computer_use_open_app,
             computer_use_commands::computer_use_browser_extension_status,
             computer_use_commands::computer_use_open_extension_store,

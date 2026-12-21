@@ -2532,6 +2532,18 @@ async fn dispatch_helper_connection(
         header_value_from_headers(&request_headers, "x-opencode-session");
     let request_content_type = header_value_from_headers(&request_headers, "content-type");
     let request_content_encoding = header_value_from_headers(&request_headers, "content-encoding");
+    // Skydive 仅接受本机专用令牌。SDP、请求行里的查询串及会话标识均不进通用日志。
+    if crate::gateway::skydive::is_path(path) {
+        return crate::gateway::skydive::handle(
+            &mut stream,
+            listener == HelperListener::Loopback,
+            method,
+            path,
+            &request_headers,
+            &request.body,
+        )
+        .await;
+    }
     let remote_addr_text = remote_addr.map(|addr| addr.to_string());
 
     let _ = crate::diagnostic_log::append_diagnostic_log(

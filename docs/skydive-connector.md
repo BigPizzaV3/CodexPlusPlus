@@ -1,0 +1,45 @@
+# Skydive 本机信令接入器
+
+在 macOS 管理器的 **Computer Use → Skydive** 里，选择支持 Skydive 的供应商和协议，开启「本机信令服务」。用「测试连接」确认中转返回了可用的 WebRTC 应答，且数据通道可以打开。测试可能消耗上游额度，不会采集屏幕、摄像头、麦克风或执行电脑操作。
+
+API 模式和虚拟身份都可以使用相同的入口。接入器读取已保存的 API Key 供应商，不需要切换当前模型或启用 Codex 网关。中转必须已经支持所选接口并持有具备 Skydive 权限的上游凭据。支持普通 Responses 请求并不能证明支持 Skydive。此功能不更改官方客户端的登录、功能开关或连接地址。
+
+## 选择中转协议
+
+| 管理器选项 | 中转接收的请求 | 连接管理 |
+| --- | --- | --- |
+| CLIProxyAPI | `POST /v1/skydive`，JSON | 交换一次 SDP |
+| Realtime SD | `POST /realtime/sd`，JSON | 同一协议的备用路径 |
+| RawRoute | `POST /v1/realtime/calls`，multipart | 接入器用同一密钥建立控制 WebSocket 并负责释放中转租约 |
+
+协议分别参考 [CLIProxyAPI #9200](https://github.com/router-for-me/CLIProxyAPI/pull/9200) 和 [RawRoute 的实时接口](https://github.com/rasyidrafi/rawroute/tree/2be92d234b62e3df23ef04beed767cd7ef4bf324#realtime-for-external-apps)。部署版本可能有差异。供应商地址可填写 HTTPS 地址或本机回环 HTTP 地址。会保留挂载前缀，例如 `https://relay.example/team/v1` 在第一种协议下会访问 `https://relay.example/team/v1/skydive`。不会跟随重定向或在失败后尝试其他站点。
+
+## 本机客户端
+
+从管理器复制信令地址和本机令牌。仅在可信的本机程序里使用令牌。可向管理器显示的端口发送 `POST /v1/skydive` 或 `POST /realtime/sd`。两个地址接受相同的 JSON，并使用管理器选择的上游协议。请求头需包含 `Authorization: Bearer <本机令牌>` 和 `Content-Type: application/json`。携带网页 Origin 的请求会被拒绝。供应商密钥留在 Rust 后端。
+
+先创建 H.264 视频收发器及有序、协商式数据通道 0（`ordered: true, negotiated: true, id: 0`），等 ICE 候选收集完成，再用实际的本地 SDP 替换下面的占位符。
+
+```json
+{
+  "session": {
+    "type": "skydive",
+    "computer": { "platform": "macos" },
+    "context": ""
+  },
+  "transport": { "type": "webrtc", "dcid": 0, "sdp": "<local SDP offer>" }
+}
+```
+
+成功返回 HTTP 201。把 `transport.sdp` 作为 WebRTC 的 answer 设置到客户端，等待数据通道打开。
+
+```json
+{
+  "session": { "id": "<session id>" },
+  "transport": { "type": "webrtc", "dcid": 0, "sdp": "<remote SDP answer>" }
+}
+```
+
+- 信令包含网络候选信息和客户端提供的上下文。视频和数据通道由客户端直接连到应答指定的媒体服务。客户端负责获取采集授权、审批操作、处理断线及停止媒体轨道。
+- RawRoute 支持 `session.context`、单条用户文本 `session.input`、`computer.reasoning_effort` 和绘图能力。不可转换的多条输入或图片会收到 422。客户端结束时先关闭本地 peer，再用同一本机令牌向本机服务发送 `POST /v1/realtime/calls/{session.id}/hangup`，收到 202 表示已接受释放请求。控制连接断开、关闭接入器或租约达到一小时也会触发释放。关闭控制连接不能替代停止客户端媒体。
+- 令牌仅本次开启有效。关闭服务或退出管理器后失效。供应商更改地址后需重新选择。连接失败时查看 `error.code`，例如 `invalid_local_token`、`relay_unauthorized`、`relay_forbidden`、`relay_unsupported`、`control_failed`。中转错误正文、会话上下文和 SDP 不写入本机请求日志。

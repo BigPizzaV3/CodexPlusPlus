@@ -2361,6 +2361,7 @@ async fn gateway_end_to_end() {
         assert_eq!(recorded[2].1["model"], "model-name");
     }
 
+    skydive_local_connector(port).await;
     stop_during_helper_replacement(port);
 }
 
@@ -2386,6 +2387,72 @@ fn stop_during_helper_replacement(old_port: u16) {
     let result = replacing.join().unwrap();
     assert_eq!(resident_helper_port(), None, "停止返回后 helper 又启动了");
     assert!(result.is_err(), "换端口时应仍被占用");
+}
+
+/// 在常驻 helper 单例里验证两种身份设置，独立于 /gw/codex 的绑定与令牌。
+async fn skydive_local_connector(port: u16) {
+    use codex_plus_core::gateway::skydive::{self, Protocol};
+    use codex_plus_core::settings::{RelayMode, SettingsStore};
+
+    let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    let answer = json!({"session":{"id":"fixture-call"},"transport":{"type":"webrtc","sdp":sdp}});
+    let (base, requests) = mock_upstream(vec![(201, "application/json", answer.to_string())]).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let local = format!("http://127.0.0.1:{port}");
+    let offer = json!({
+        "session":{"type":"skydive","computer":{"platform":"macos"},"context":"fixture"},
+        "transport":{"type":"webrtc","dcid":0,"sdp":sdp}
+    });
+    save(&GatewaySettings::default());
+    assert!(skydive::status().is_none());
+    let mut previous = "cpx-gw-codex-e2e".to_owned();
+    for (compat, mode, path) in [
+        (false, RelayMode::PureApi, "/v1/skydive"),
+        (true, RelayMode::MixedApi, "/realtime/sd"),
+    ] {
+        let mut api = relay("sd-fixture", &base, "sd-upstream", RelayProtocol::Responses, "default-model");
+        api.relay_mode = mode;
+        api.direct_only = compat;
+        let mut settings = SettingsStore::default().load().unwrap();
+        settings.relay_profiles_enabled = true;
+        settings.chatgpt_compat_enabled = compat;
+        settings.active_relay_id = api.id.clone();
+        settings.relay_profiles = vec![api];
+        SettingsStore::default().save(&settings).unwrap();
+        let saved = std::fs::read(codex_plus_core::paths::default_settings_path()).unwrap();
+
+        let url = format!("{local}{path}");
+        let post = || client.post(&url).json(&offer);
+        assert_eq!(post().send().await.unwrap().status(), 404);
+        let items = skydive::providers().unwrap();
+        let selected = items.iter().find(|p| p.name == "sd-fixture").unwrap();
+        let status = skydive::enable(&selected.id, Protocol::CliProxyApi).unwrap();
+        assert_eq!(status.base_url, local);
+        let token = skydive::local_token(&status.generation).unwrap();
+        assert_ne!(token, previous);
+        assert_eq!(post().bearer_auth(&previous).send().await.unwrap().status(), 401);
+        assert_eq!(post().bearer_auth(&token).header("origin", "null").send().await.unwrap().status(), 403);
+        let response = post().bearer_auth(&token).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["transport"]["sdp"], sdp);
+        assert_eq!(body["session"]["id"], "fixture-call");
+
+        skydive::disable();
+        assert!(skydive::local_token(&status.generation).is_err());
+        assert_eq!(post().bearer_auth(&token).send().await.unwrap().status(), 404);
+        assert_eq!(std::fs::read(codex_plus_core::paths::default_settings_path()).unwrap(), saved);
+        previous = token;
+    }
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for (head, body) in seen.iter() {
+        assert!(head.starts_with("POST /v1/skydive "));
+        assert!(head.to_lowercase().contains("authorization: bearer sd-upstream"));
+        assert!(!head.contains("cpx-sd-"));
+        assert_eq!(body, &offer);
+    }
 }
 
 /// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。

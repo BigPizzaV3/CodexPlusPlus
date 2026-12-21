@@ -1,0 +1,17 @@
+.cu-skydive {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+:root .shell .cu-skydive .cx-row-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: unset;
+}
+.cu-skydive .app-select { max-width: min(230px, 32vw); }
+.cu-skydive [role="alert"] { color: var(--danger, #ba4939); }
+@media (max-width: 720px) {
+  :root .shell .cu-skydive .cx-row { flex-wrap: wrap; }
+  :root .shell .cu-skydive .cx-row-controls { margin-left: auto; }
+  .cu-skydive .app-select { max-width: min(250px, 55vw); }
+}
