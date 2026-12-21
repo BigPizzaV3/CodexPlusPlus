@@ -685,8 +685,37 @@ fn repair_metadata_in(
     crate::settings::atomic_write(&home.join("auth.json"), updated.as_bytes())
 }
 
-/// Save the choice before publishing auth, with the settings store's conditional rollback.
+/// 只给可识别的本机真实账号一个进程内版本号。不给 UI 发送凭据或持久指纹。
+pub fn current_login_revision(live: &str) -> Option<String> {
+    use std::hash::{BuildHasher, RandomState};
+    static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    crate::official_login::official_login_from_auth_contents(live)?;
+    if !same_account(live, live) { return None; }
+    Some(format!("{:016x}", STATE.get_or_init(RandomState::new).hash_one(live)))
+}
+
+fn preserve_current_login(
+    store: &GatewayStore, settings: &BackendSettings, live: &str, revision: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !settings.chatgpt_compat_enabled && current_login_revision(live).as_deref() == Some(revision),
+        "当前桌面登录已变化或无法识别，请刷新账号后重试"
+    );
+    // 用户只授权保存桌面登录。将 OAuth 字段投影到空对象，避免把中转 Key 和第三方字段带入账号库。
+    let oauth = merge_selected_auth("{}", Some(live))?;
+    preserve_auth(store, settings, &oauth)?.context("未发现可保存的真实 ChatGPT 登录")
+}
+
+/// 明确点击「应用」后才收录本机登录。与普通账号选择共用同一把锁与写前校验。
+pub fn select_current_native_login(revision: &str) -> anyhow::Result<()> {
+    set_native_auth_selection_inner(None, Some(revision))
+}
+
 pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()> {
+    set_native_auth_selection_inner(account_ref, None)
+}
+
+fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&str>) -> anyhow::Result<()> {
     let home = crate::codex_home::default_codex_home_dir();
     let _guard = crate::official_login::native_auth_selection_write_guard()?;
     let settings_store = SettingsStore::default();
@@ -694,11 +723,14 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
     let auth_path = home.join("auth.json");
     let previous_auth = read_auth(&home)?;
     let gateway = GatewayStore::default();
-    preserve_auth(
-        &gateway,
-        &settings,
-        previous_auth.as_deref().unwrap_or_default(),
-    )?;
+    let live = previous_auth.as_deref().unwrap_or_default();
+    let current_ref = if let Some(revision) = revision {
+        Some(preserve_current_login(&gateway, &settings, live, revision)?)
+    } else {
+        preserve_auth(&gateway, &settings, live)?;
+        None
+    };
+    let account_ref = current_ref.as_deref().or(account_ref);
     let selected_auth = account_ref
         .map(|account_ref| gateway_auth(account_ref.trim()))
         .transpose()?;
@@ -932,6 +964,36 @@ mod tests {
             &gateway.provider(&account_ref).unwrap().relay.auth_contents,
             &auth("alice", 1)
         ));
+    }
+
+    #[test]
+    fn saving_a_desktop_login_requires_the_same_live_revision_and_omits_relay_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let settings = BackendSettings::default();
+        let live = old_login().to_string();
+        let revision = current_login_revision(&live).unwrap();
+        assert_eq!(revision.len(), 16);
+        assert!(current_login_revision(r#"{"OPENAI_API_KEY":"only"}"#).is_none());
+        assert!(preserve_current_login(&store, &settings, &auth("person", 4), &revision).is_err());
+        assert!(preserve_current_login(&store, &settings, &auth("other", 3), &revision).is_err());
+        assert!(store.load().unwrap().providers.is_empty());
+        let id = preserve_current_login(&store, &settings, &live, &revision).unwrap();
+        let repeated = preserve_current_login(&store, &settings, &live, &revision).unwrap();
+        assert_eq!(id, repeated);
+        let gateway = store.load().unwrap();
+        assert_eq!(gateway.providers.len(),1);
+        let provider = gateway.provider(&id).unwrap();
+        assert!(!provider.enabled);
+        let stored = &provider.relay.auth_contents;
+        assert!(same_credential_generation(&live,stored));
+        assert!(!stored.contains("OPENAI_API_KEY"));
+        assert!(!stored.contains("proxy-only"));
+        assert!(!stored.contains("unrelated"));
+        let projected = merge_selected_auth(&live,Some(stored)).unwrap();
+        let updated: Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(updated["OPENAI_API_KEY"],"proxy-only");
+        assert_eq!(updated["auth_mode"],"chatgpt");
     }
 
     #[test]

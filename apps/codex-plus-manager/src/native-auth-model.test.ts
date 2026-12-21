@@ -66,3 +66,11 @@ test("只允许修复当前已明确选择的已保存真实身份，不能重�
   assert.match(ui, /invoke\("repair_codex_login_metadata", \{ accountRef: repairAccount \}\)/);
   assert.match(ui, /codexAppSkipCloudSession/);
 });
+
+test("检测到当前桌面登录时仍需明确应用，提交时只带进程内版本号", () => {
+  const detected = { ...state, currentLoginRevision: "2cfc44a0af120321", actualAccountRef: null };
+  assert.equal(nativeAuthSelection(detected), "");
+  assert.deepEqual(loginIdentityArgs("current:" + detected.currentLoginRevision), {
+    kind: "current", accountRef: detected.currentLoginRevision,
+  });
+});

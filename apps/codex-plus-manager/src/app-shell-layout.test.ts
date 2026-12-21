@@ -809,6 +809,10 @@ test("虚拟账号与供应商登录区分，阻止不可用身份，应用选�
     assert.equal(local.disabled, current !== "local");
     assert.equal(local.hint, "需要官方登录");
   }
+  const currentOptions = evaluate(options, { current: "", state: { accounts: [], currentLoginRevision: "test-revision" } });
+  assert.equal(currentOptions.find((item: Props) => item.value === "current:test-revision")?.label, "保存并使用当前 ChatGPT 登录");
+  const unavailable = evaluate(options, { current: "", state: { accounts: [] } });
+  assert.equal(unavailable.some((item: Props) => item.value.startsWith("current:")), false);
   const calls: unknown[] = [];
   for (const value of ["local", "account:ref"]) {
     const save = evaluate(initial("save", auth), { loginIdentityArgs, state: { accounts: [{ id: "ref", email: "private@example.test" }] },

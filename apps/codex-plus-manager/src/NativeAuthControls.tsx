@@ -118,7 +118,9 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
   // 提示一次只显示一条，放进卡片里，不再在卡片外面散成几行：未应用的选择 > 错误 > 配置不一致 > 不能重启的原因 > 本地账号要从 Codex++ 启动 > 需要重启。
   const notice: { text: string; tone: "error" | "muted"; role?: "alert" | "status" } | null = pending
     ? {
-      text: value === "local"
+      text: value.startsWith("current:")
+        ? t("点击「应用」将把当前 ChatGPT 登录保存到本机账号库，保留中转 Key 和模型选择。重启 Codex 后生效。")
+        : value === "local"
         ? t("选择还没生效；下方虚拟账号资料会先保存，点击「应用」后写入 Codex 登录凭证并生效。")
         : t("选择还没生效，点「应用」后才会写入 Codex 的登录凭证。"),
       tone: "muted",
@@ -137,7 +139,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
               : state?.managed
                 ? { text: t("更改登录选择后，请关闭所有 Codex 实例并重新启动。"), tone: "muted", role: "status" }
                 : null;
-  const noSavedAccounts = Boolean(state && state.accounts.length === 0);
+  const noSavedAccounts = Boolean(state && !state.currentLoginRevision && state.accounts.length === 0);
   return (
     <CxCard className="native-auth-control">
       <CxRow
@@ -155,6 +157,11 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
           size="sm"
           options={[
             ...(!current ? [{ value: "", label: state?.actualLabel ? t(state.actualLabel) : t("尚未指定") }] : []),
+            ...(state?.currentLoginRevision ? [{
+              value: "current:" + state.currentLoginRevision,
+              label: t("保存并使用当前 ChatGPT 登录"),
+              hint: t("保存在本机，不启用账号轮换"),
+            }] : []),
             {
               value: "local",
               label: t("虚拟账号"),

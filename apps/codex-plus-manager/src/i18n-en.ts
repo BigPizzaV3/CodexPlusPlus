@@ -5,6 +5,9 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "点击「应用」将把当前 ChatGPT 登录保存到本机账号库，保留中转 Key 和模型选择。重启 Codex 后生效。": "Apply to save the current ChatGPT login locally and keep the relay key and model selection. Restart Codex to apply.",
+  "保存并使用当前 ChatGPT 登录": "Save and use the current ChatGPT login",
+  "保存在本机，不启用账号轮换": "Save locally with account rotation disabled",
   "修复登录标记": "Repair login metadata",
   "已选 ChatGPT 账号的登录标记不完整，可能影响 Dot 和远程控制。修复会保留现有令牌和代理 Key，完成后请重启 Codex。": "The selected ChatGPT account is missing login metadata. This may affect Dot and remote control. Repair keeps current tokens and the proxy key. Restart Codex afterward.",
   "已开启「跳过云会话连接」。使用 Dot 或远程控制前，请在设置中关闭该选项并重启 Codex。": "Skip cloud session connection is on. To use Dot or remote control, disable it in Settings and restart Codex.",

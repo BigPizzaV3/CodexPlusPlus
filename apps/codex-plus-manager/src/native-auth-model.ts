@@ -15,6 +15,7 @@ export type NativeAuthState = {
   drift: string | null;
   restartBlockedReason?: string | null;
   metadataRepairAvailable?: boolean;
+  currentLoginRevision?: string | null;
   /** 选的是「本地账号」（用 API Key 解锁 ChatGPT 专属入口）。 */
   localLogin?: boolean;
   /** 「本地账号」现在不能用的原因（官方登录供应商等）。 */
@@ -41,7 +42,8 @@ export function savedAuthLabel(account: SavedAuthAccount): string {
 }
 
 /** 下拉的值换成 `set_codex_login_identity` 的参数。 */
-export function loginIdentityArgs(value: string): { kind: "account" | "local" | "none"; accountRef: string | null } {
+export function loginIdentityArgs(value: string): { kind: "account" | "current" | "local" | "none"; accountRef: string | null } {
+  if (value.startsWith("current:")) return { kind: "current", accountRef: value.slice("current:".length) };
   if (value.startsWith("account:")) return { kind: "account", accountRef: value.slice("account:".length) };
   return { kind: value === "local" ? "local" : "none", accountRef: null };
 }

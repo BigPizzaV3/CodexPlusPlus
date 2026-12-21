@@ -213,6 +213,8 @@ pub struct NativeAuthState {
     pub restart_blocked_reason: Option<String>,
     /// 只回传能否原地修复，不把登录文件或令牌传给前端。
     pub metadata_repair_available: bool,
+    /// 在用户按下「应用」时核验桌面登录仍然相同。
+    pub current_login_revision: Option<String>,
     /// 选的是「本地账号」（API Key 解锁 ChatGPT 入口）。
     pub local_login: bool,
     /// 「本地账号」现在不能用的原因（官方登录供应商等），下拉里置灰并显示。
@@ -819,7 +821,13 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         .then(|| LOCAL_LOGIN_LAUNCH_HINT.to_string());
     let metadata_repair_available = drift.is_none() && blocked_reason.is_none()
         && codex_plus_core::native_auth::can_repair_chatgpt_metadata(&settings, &live, actual_account_ref.as_deref());
+    let current_login_revision = if has_native_login && actual_account_ref.is_none() && !local_login {
+        codex_plus_core::native_auth::current_login_revision(&live)
+    } else {
+        None
+    };
     Ok(NativeAuthState {
+        current_login_revision,
         metadata_repair_available,
         managed: settings.native_auth_selection.is_some(),
         selection: settings.native_auth_selection,
@@ -896,6 +904,7 @@ pub fn get_native_auth_state() -> CommandResult<NativeAuthState> {
             drift: Some(error.to_string()),
             restart_blocked_reason: None,
             metadata_repair_available: false,
+            current_login_revision: None,
             local_login: false,
             local_login_blocked_reason: None,
             local_login_launch_hint: None,
@@ -959,19 +968,26 @@ pub fn set_codex_login_identity(
                 }
                 None
             }
+            "current" => Some(account_ref.context("请刷新当前桌面登录")?),
             "none" => None,
             other => anyhow::bail!("未知的登录身份：{other}"),
         };
         let local = kind == "local";
-        // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
-        codex_plus_core::chatgpt_compat_apply::release(&home)?;
-        let store = SettingsStore::default();
-        let mut settings = store.load()?;
-        if settings.chatgpt_compat_enabled != local {
-            settings.chatgpt_compat_enabled = local;
-            store.save(&settings)?;
+        if kind == "current" {
+            codex_plus_core::native_auth::select_current_native_login(
+                account_ref.as_deref().context("请刷新当前桌面登录")?,
+            )?;
+        } else {
+            // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
+            codex_plus_core::chatgpt_compat_apply::release(&home)?;
+            let store = SettingsStore::default();
+            let mut settings = store.load()?;
+            if settings.chatgpt_compat_enabled != local {
+                settings.chatgpt_compat_enabled = local;
+                store.save(&settings)?;
+            }
+            codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())?;
         }
-        codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())?;
         notify_settings_changed();
         // 复用网关已有的官方会话身份转换，不能只写 auth 而继续留下 requires_openai_auth=false。
         if apply::sync_codex_identity_after_selection(&context()).is_err() {
@@ -996,6 +1012,7 @@ pub fn set_codex_login_identity(
                 drift: Some(error.to_string()),
                 restart_blocked_reason: None,
                 metadata_repair_available: false,
+                current_login_revision: None,
                 local_login: false,
                 local_login_blocked_reason: None,
                 local_login_launch_hint: None,
