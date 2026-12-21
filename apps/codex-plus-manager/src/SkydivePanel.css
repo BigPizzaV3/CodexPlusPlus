@@ -20,6 +20,14 @@
   align-items: center;
   gap: 6px;
 }
+.cu-skydive-advanced {
+  display: grid;
+  gap: 12px;
+}
+.cu-skydive-chevron {
+  color: hsl(var(--text-tertiary, var(--muted-foreground)));
+  flex: none;
+}
 .cu-skydive-warn-text {
   color: hsl(var(--status-warning, var(--status-error)));
 }

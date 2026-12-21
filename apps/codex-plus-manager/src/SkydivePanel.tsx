@@ -22,6 +22,7 @@ import {
   Route,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Stethoscope,
 } from "lucide-react";
 import { AppSelect } from "./AppSelect";
@@ -87,17 +88,6 @@ function protocolDetail(protocol: Protocol) {
   }
 }
 
-function protocolBridgeCompatibility(protocol: Protocol) {
-  switch (protocol) {
-    case "rawRoute":
-      return t("官方应用桥接受限：RawRoute 仅支持 1 MiB 请求、不支持恢复快照，且官方应用不调用 /hangup 易占满租约。");
-    case "openDive":
-      return t("官方应用桥接受限：OpenDive 上下文上限 32 KiB 且不支持官方任务恢复快照。");
-    default:
-      return t("推荐用于官方 Skydive.app 桥接（支持 10 MiB 官方快照与恢复字段）。");
-  }
-}
-
 function splitProxyHostPort(proxyAddr: string): { host: string; port: string } {
   const trimmed = proxyAddr.trim();
   const idx = trimmed.lastIndexOf(":");
@@ -144,12 +134,13 @@ export function SkydiveProtocolRow({ protocol, disabled, onChange }: {
   const item = protocols.find(p => p.value === protocol);
   const limited = isBridgeLimitedProtocol(protocol);
   return <CxRow
+    icon={<ArrowLeftRight />}
     title={t("中转协议")}
-    badges={<CxBadge tone={limited ? "warn" : "ok"}>{limited ? t("官方桥接受限") : t("支持官方桥接")}</CxBadge>}
+    badges={limited ? <CxBadge tone="warn">{t("官方桥接受限")}</CxBadge> : undefined}
     detail={<>
       <code>{item?.hint}</code>
-      <br />{protocolDetail(protocol)}
-      <br /><span className={limited ? "cu-skydive-warn-text" : undefined}>{protocolBridgeCompatibility(protocol)}</span>
+      {" · "}
+      {protocolDetail(protocol)}
     </>}>
     <AppSelect<Protocol> ariaLabel={t("中转协议")} value={protocol} options={protocols}
       disabled={disabled} onChange={onChange} />
@@ -256,6 +247,20 @@ function bridgeFailure(error: unknown) {
   }
 }
 
+function routeStatusLabel(status: BridgeStatus): string {
+  if (status.transparentRouteActive) return status.watchdogOutdated ? t("需更新") : t("已激活");
+  if (status.watchdogReady) return status.watchdogOutdated ? t("需更新") : t("已就绪");
+  if (status.watchdogInstalled) return t("未就绪");
+  return t("未安装");
+}
+
+function routeStatusTone(status: BridgeStatus): "ok" | "warn" | "neutral" {
+  if (status.watchdogOutdated) return "warn";
+  if (status.transparentRouteActive || status.watchdogReady) return "ok";
+  if (status.watchdogInstalled) return "warn";
+  return "neutral";
+}
+
 function vaultProfileBadge(profile: string, restartRecommended: boolean) {
   if (restartRecommended) return <CxBadge tone="warn">{t("待重启生效")}</CxBadge>;
   if (profile.startsWith("relay_")) return <CxBadge tone="ok">{t("中转隔离中")}</CxBadge>;
@@ -263,6 +268,19 @@ function vaultProfileBadge(profile: string, restartRecommended: boolean) {
   return <CxBadge tone="neutral">{t("默认目录")}</CxBadge>;
 }
 
+function hasBridgeAlert(status: BridgeStatus | null, diagnostics: BridgeDiagnostics | null): boolean {
+  if (diagnostics && (diagnostics.pfLo0Skipped || !diagnostics.caTrusted || diagnostics.watchdogOutdated)) {
+    return true;
+  }
+  if (!status) return false;
+  return Boolean(
+    status.activity.lastError
+    || (status.activity.tlsHandshakeFailed ?? 0) > 0
+    || (status.activity.fallbackFailed ?? 0) > 0
+  );
+}
+
+/** 高级面板内的桥接环境、代理分流、流量统计与诊断视图。 */
 export function SkydiveBridgeCard({
   status,
   relayActive,
@@ -281,6 +299,7 @@ export function SkydiveBridgeCard({
   onDiagnose,
   onRestartOfficial,
   onRefresh,
+  embedded = false,
 }: {
   status: BridgeStatus;
   relayActive: boolean;
@@ -299,80 +318,29 @@ export function SkydiveBridgeCard({
   onDiagnose?: () => void;
   onRestartOfficial?: () => void;
   onRefresh: () => void;
+  embedded?: boolean;
 }) {
   if (!status.supported) {
-    return <CxSection title={t("官方应用桥接")}>
+    const content = (
       <CxCard>
         <CxRow icon={<Network />} title={t("官方应用桥接")}
           badges={<CxBadge tone="neutral">{t("当前系统不支持")}</CxBadge>}
           detail={t("官方 Skydive.app 按进程分流桥接仅支持 macOS 26 或更高版本。当前系统仍可使用上方「本机信令服务」对接兼容的第三方 WebRTC 客户端。")} />
       </CxCard>
-    </CxSection>;
+    );
+    return embedded ? content : <CxSection title={t("官方应用桥接")}>{content}</CxSection>;
   }
 
   const locked = !!busy;
   const canEnable = status.active || (relayActive && status.caTrusted);
-  const routeBadge = status.transparentRouteActive
-    ? status.watchdogOutdated
-      ? <CxBadge tone="warn">{t("需更新")}</CxBadge>
-      : <CxBadge tone="ok">{t("已激活")}</CxBadge>
-    : status.watchdogReady
-      ? status.watchdogOutdated
-        ? <CxBadge tone="warn">{t("需更新")}</CxBadge>
-        : <CxBadge tone="ok">{t("已就绪")}</CxBadge>
-      : status.watchdogInstalled
-        ? <CxBadge tone="warn">{t("未就绪")}</CxBadge>
-        : <CxBadge tone="neutral">{t("未安装")}</CxBadge>;
-
-  const bridgeDetail = status.active
-    ? status.transparentRouteActive
-      ? status.vaultRestartRecommended
-        ? t("透明路由已激活。检测到 Skydive.app 正在运行，请重启 Skydive 或新建会话以应用新路由与状态隔离。")
-        : t("透明路由已激活，官方 Skydive.app 的信令请求将直接走选定中转；其余路径透明转发至官方 chatgpt.com。")
-      : t("代理模式运行中：在 Clash / Surge / Proxifier 中将 Skydive 进程规则指向下方代理端口（SOCKS5 / HTTP），仅 chatgpt.com 走中转。")
-    : canEnable
-      ? status.watchdogReady
-        ? status.watchdogOutdated
-          ? t("透明路由守护进程版本较旧，请先点击上方「更新路由」，或卸载后改用代理模式。")
-          : t("前置条件已就绪，开启后将自动启用「透明路由」按进程分流官方 Skydive.app 信令。")
-        : status.watchdogInstalled
-          ? t("透明路由守护进程未就绪；此时开启桥接将进入「代理模式」，建议先点击「重新安装」或按代理规则配置。")
-          : t("前置条件已就绪。未安装透明路由时，开启后将进入「代理模式」，需在 Clash / Surge 中配置进程分流规则。")
-      : t("请先开启上方「本机信令服务」并完成「本地根证书」信任。");
-
   const tlsFailed = status.activity.tlsHandshakeFailed ?? 0;
   const fallbackRequests = status.activity.fallbackRequests ?? 0;
   const fallbackFailed = status.activity.fallbackFailed ?? 0;
   const instantConnectOffers = status.activity.instantConnectOffers ?? 0;
-  const hasBridgeWarning = !!status.activity.lastError || tlsFailed > 0 || fallbackFailed > 0;
+  const hasWarning = !!status.activity.lastError || tlsFailed > 0 || fallbackFailed > 0;
   const limitedProtocol = protocol ? isBridgeLimitedProtocol(protocol) : false;
 
-  return <CxSection title={t("官方应用桥接")} aside={
-    <div className="cu-skydive-aside-actions">
-      {onDiagnose && (
-        <button type="button" className="cx-secondary" disabled={locked} onClick={onDiagnose}>
-          {busy === "bridge-diagnose" ? <Loader2 className="cu-spin" size={14} /> : <Stethoscope size={14} />}
-          {busy === "bridge-diagnose" ? t("诊断中…") : t("诊断桥接")}
-        </button>
-      )}
-      <button type="button" className="cx-secondary" disabled={locked} onClick={onRefresh}
-        aria-label={t("刷新桥接状态")} title={t("刷新桥接状态")}>
-        <RefreshCw className={busy === "bridge-load" ? "cu-spin" : ""} size={14} />
-      </button>
-    </div>
-  }>
-    {limitedProtocol && (
-      <CxBanner
-        tone="warn"
-        icon={<AlertTriangle />}
-        title={protocol === "rawRoute"
-          ? t("RawRoute 协议不推荐用于官方 Skydive.app 桥接")
-          : t("OpenDive 协议在官方 Skydive.app 桥接下受限")}
-        detail={protocol === "rawRoute"
-          ? t("官方 Skydive.app 会发送任务快照与恢复字段且不调用 /hangup，使用 RawRoute 易触发 413/422 或占满租约。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")
-          : t("OpenDive 限制 32 KiB 上下文且不支持官方任务恢复快照。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")}
-      />
-    )}
+  const card = (
     <CxCard>
       <CxRow icon={<ShieldCheck />} title={t("本地根证书")}
         badges={<CxBadge tone={status.caTrusted ? "ok" : "neutral"}>{status.caTrusted ? t("已信任") : t("未信任")}</CxBadge>}
@@ -388,10 +356,7 @@ export function SkydiveBridgeCard({
             </button>}
       </CxRow>
       <CxRow icon={<Route />} title={t("系统透明路由")}
-        badges={<>
-          {routeBadge}
-          {!status.transparentRouteActive && <CxBadge tone="neutral">{t("推荐 · 全自动")}</CxBadge>}
-        </>}
+        badges={<CxBadge tone={routeStatusTone(status)}>{routeStatusLabel(status)}</CxBadge>}
         detail={t("安装按需守护进程后，仅在桥接开启期间生效，关闭桥接或退出 Codex++ 会自动清理 /etc/hosts 与 pf 锚点。")}>
         {(status.watchdogInstalled || status.watchdogReady) ? <>
           {(!status.watchdogReady || status.watchdogOutdated) && (
@@ -411,12 +376,24 @@ export function SkydiveBridgeCard({
           </button>
         )}
       </CxRow>
-      <CxRow icon={<Network />} title={t("桥接官方 Skydive.app")}
-        badges={<CxBadge tone={status.active ? "ok" : "neutral"}>{status.active ? t("已开启") : t("已关闭")}</CxBadge>}
-        detail={bridgeDetail}>
-        <Switch on={status.active} disabled={locked || !canEnable} pending={busy === "bridge-toggle"}
-          label={t("桥接官方 Skydive.app")} onToggle={onToggleBridge} />
-      </CxRow>
+      {!embedded && (
+        <CxRow icon={<Network />} title={t("桥接官方 Skydive.app")}
+          badges={<CxBadge tone={status.active ? "ok" : "neutral"}>{status.active ? t("已开启") : t("已关闭")}</CxBadge>}
+          detail={status.active
+            ? status.transparentRouteActive
+              ? t("透明路由已激活，官方 Skydive.app 的信令请求将直接走选定中转；其余路径透明转发至官方 chatgpt.com。")
+              : t("代理模式运行中：在 Clash / Surge / Proxifier 中将 Skydive 进程规则指向下方代理端口（SOCKS5 / HTTP），仅 chatgpt.com 走中转。")
+            : canEnable
+              ? status.watchdogReady && !status.watchdogOutdated
+                ? t("前置条件已就绪，开启后将自动启用「透明路由」按进程分流官方 Skydive.app 信令。")
+                : status.watchdogInstalled
+                  ? t("透明路由守护进程未就绪，开启后将进入「代理模式」，建议先点击「重新安装」。")
+                  : t("前置条件已就绪。未安装透明路由时，开启后将进入「代理模式」，需在 Clash / Surge 中配置进程分流规则。")
+              : t("请先开启上方「本机信令服务」并完成「本地根证书」信任。")}>
+          <Switch on={status.active} disabled={locked || !canEnable} pending={busy === "bridge-toggle"}
+            label={t("桥接官方 Skydive.app")} onToggle={onToggleBridge} />
+        </CxRow>
+      )}
       {(status.active || status.vaultRestartRecommended || status.vaultProfile !== "default") && (
         <CxRow icon={<FolderLock />} title={t("状态隔离")}
           badges={vaultProfileBadge(status.vaultProfile, status.vaultRestartRecommended)}
@@ -439,7 +416,8 @@ export function SkydiveBridgeCard({
         title={status.transparentRouteActive ? t("备用本机代理（SOCKS5 / HTTP）") : t("本机代理入口（SOCKS5 / HTTP）")}
         detail={<>
           <code>{status.proxyAddr}</code>
-          <br />{t("请使用 PROCESS-NAME,Skydive 置顶分流，切勿按域名 chatgpt.com 指向本机代理以免触发自环。")}
+          {" · "}
+          {t("请使用 PROCESS-NAME,Skydive 置顶分流，切勿按域名 chatgpt.com 指向本机代理以免触发自环。")}
         </>}>
         <button type="button" className="cx-secondary" disabled={locked} onClick={onCopyProxy}>
           <Copy size={14} />{t("复制代理地址")}
@@ -456,7 +434,7 @@ export function SkydiveBridgeCard({
         )}
       </CxRow>}
       {status.active && <CxRow icon={<Activity />} title={t("桥接流量统计")}
-        badges={<CxBadge tone={hasBridgeWarning ? "warn" : status.activity.answeredOffers ? "ok" : "neutral"}>
+        badges={<CxBadge tone={hasWarning ? "warn" : status.activity.answeredOffers ? "ok" : "neutral"}>
           {status.activity.lastError
             ? t("上次请求失败")
             : tlsFailed > 0 || fallbackFailed > 0
@@ -479,8 +457,6 @@ export function SkydiveBridgeCard({
               {tlsFailed > 0 && fallbackFailed > 0 && " · "}
               {fallbackFailed > 0 && <>{t("回退转发失败")} {fallbackFailed}</>}
               {status.activity.lastFallbackError && ` (${status.activity.lastFallbackError})`}
-              {" · "}
-              {t("建议点击右上角「诊断桥接」排查证书信任、代理或 DNS 状态。")}
             </span>
           </>}
         </>} />}
@@ -535,7 +511,37 @@ export function SkydiveBridgeCard({
           </div>
         </div>} />}
     </CxCard>
-    <p className="cx-set-note">{t("将官方 Skydive.app 的 WebRTC 信令按进程分流至上方已开启的本机中转，其他浏览器与 ChatGPT 流量 L4 原始透传不解密。")}</p>
+  );
+
+  if (embedded) return card;
+
+  return <CxSection title={t("官方应用桥接")} aside={
+    <div className="cu-skydive-aside-actions">
+      {onDiagnose && (
+        <button type="button" className="cx-secondary" disabled={locked} onClick={onDiagnose}>
+          {busy === "bridge-diagnose" ? <Loader2 className="cu-spin" size={14} /> : <Stethoscope size={14} />}
+          {busy === "bridge-diagnose" ? t("诊断中…") : t("诊断桥接")}
+        </button>
+      )}
+      <button type="button" className="cx-secondary" disabled={locked} onClick={onRefresh}
+        aria-label={t("刷新桥接状态")} title={t("刷新桥接状态")}>
+        <RefreshCw className={busy === "bridge-load" ? "cu-spin" : ""} size={14} />
+      </button>
+    </div>
+  }>
+    {limitedProtocol && (
+      <CxBanner
+        tone="warn"
+        icon={<AlertTriangle />}
+        title={protocol === "rawRoute"
+          ? t("RawRoute 协议不推荐用于官方 Skydive.app 桥接")
+          : t("OpenDive 协议在官方 Skydive.app 桥接下受限")}
+        detail={protocol === "rawRoute"
+          ? t("官方 Skydive.app 会发送任务快照与恢复字段且不调用 /hangup，使用 RawRoute 易触发 413/422 或占满租约。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")
+          : t("OpenDive 限制 32 KiB 上下文且不支持官方任务恢复快照。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")}
+      />
+    )}
+    {card}
   </CxSection>;
 }
 
@@ -563,15 +569,26 @@ export function SkydiveActivityRow({ activity }: { activity: SignalActivity }) {
     </>} />;
 }
 
-export function OfficialSkydiveCard({ status, busy, message, onAction, onReturn, locked, bridgeSupported = true }: {
+export function OfficialSkydiveCard({
+  status,
+  busy,
+  message,
+  onAction,
+  onReturn,
+  locked,
+  routeMode,
+  restartNeeded = false,
+}: {
   status: OfficialStatus | null;
   busy: OfficialAction | null;
   message: OfficialMessage | null;
   onAction: (action: OfficialAction) => void;
   onReturn?: () => void;
   locked?: boolean;
-  bridgeSupported?: boolean;
+  routeMode?: "transparent" | "proxy" | null;
+  restartNeeded?: boolean;
 }) {
+  const emphasizeRestart = restartNeeded && !!status?.running && !onReturn;
   return <CxSection title={t("官方 Skydive")} aside={
     <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => onAction("check")}
       aria-label={t("刷新官方应用状态")} title={t("刷新官方应用状态")}>
@@ -580,33 +597,44 @@ export function OfficialSkydiveCard({ status, busy, message, onAction, onReturn,
   }>
     <CxCard>
       <CxRow icon={<AppWindow />} title="Skydive.app"
-        badges={status && <CxBadge tone={status.running ? "ok" : "neutral"}>{status.running ? t("运行中") : t("未运行")}</CxBadge>}
+        badges={status && <>
+          <CxBadge tone={status.running ? "ok" : "neutral"}>{status.running ? t("运行中") : t("未运行")}</CxBadge>
+          {restartNeeded
+            ? <CxBadge tone="warn">{t("待重启生效")}</CxBadge>
+            : routeMode === "transparent"
+              ? <CxBadge tone="ok">{t("已走中转")}</CxBadge>
+              : routeMode === "proxy"
+                ? <CxBadge tone="ok">{t("代理中转")}</CxBadge>
+                : null}
+        </>}
         detail={status
           ? [status.host, status.version, status.setupComplete ? t("已完成首次设置") : t("首次使用请在 Skydive 中完成设置")].filter(Boolean).join(" · ")
           : busy ? t("检测中…") : <span role="alert">{message?.text}</span>}>
         <button className="cx-secondary" type="button" disabled={!status || !!busy} onClick={() => onAction("settings")}>
           {t("Skydive 设置")}
         </button>
-        {status?.running && (
-          <button className="cx-secondary" type="button" disabled={!!busy || locked} onClick={() => onAction("restart")}>
+        {emphasizeRestart ? (
+          <button className="cx-primary" type="button" disabled={!!busy || locked} onClick={() => onAction("restart")}>
             {busy === "restart" ? <Loader2 className="cu-spin" size={14} /> : <RotateCw size={14} />}
             {busy === "restart" ? t("正在重启…") : t("重启 Skydive")}
           </button>
-        )}
-        <button className="cx-primary" type="button" disabled={!status || !!busy || locked}
-          onClick={onReturn ?? (() => onAction("launch"))}>
-          {busy === "launch" ? <Loader2 className="cu-spin" size={14} />
-            : onReturn ? <ArrowLeftRight size={14} /> : <ExternalLink size={14} />}
-          {busy === "launch" ? t("正在打开…") : onReturn ? t("切回官方应用") : t("打开 Skydive")}
-        </button>
+        ) : <>
+          {status?.running && (
+            <button className="cx-secondary" type="button" disabled={!!busy || locked} onClick={() => onAction("restart")}>
+              {busy === "restart" ? <Loader2 className="cu-spin" size={14} /> : <RotateCw size={14} />}
+              {busy === "restart" ? t("正在重启…") : t("重启 Skydive")}
+            </button>
+          )}
+          <button className="cx-primary" type="button" disabled={!status || !!busy || locked}
+            onClick={onReturn ?? (() => onAction("launch"))}>
+            {busy === "launch" ? <Loader2 className="cu-spin" size={14} />
+              : onReturn ? <ArrowLeftRight size={14} /> : <ExternalLink size={14} />}
+            {busy === "launch" ? t("正在打开…") : onReturn ? t("切回官方应用") : t("打开 Skydive")}
+          </button>
+        </>}
       </CxRow>
     </CxCard>
     {status && message && <p className="cx-set-note" role={message.error ? "alert" : "status"}>{message.text}</p>}
-    <p className="cx-set-note">
-      {bridgeSupported
-        ? t("官方应用开启桥接后可将信令改道至下方中转；关闭桥接或切回官方应用后立即恢复直连 OpenAI。")
-        : t("当前系统暂不支持官方应用桥接；请使用下方接入器连接兼容的 WebRTC 客户端。")}
-    </p>
   </CxSection>;
 }
 
@@ -622,7 +650,7 @@ export function SkydivePanel() {
   const [active, setActive] = useState<Status | null>(null);
   const [bridge, setBridge] = useState<BridgeStatus | null>(null);
   const [bridgeDiagnostics, setBridgeDiagnostics] = useState<BridgeDiagnostics | null>(null);
-  const [clientExpanded, setClientExpanded] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [busy, setBusy] = useState<"load" | "switch" | "probe" | "copy" | "bridge-load" | "bridge-ca" | "bridge-route" | "bridge-toggle" | "bridge-diagnose" | "">("load");
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
   const epoch = useRef(0);
@@ -775,7 +803,65 @@ export function SkydivePanel() {
     }
   }, 2500, { enabled: (!!active || !!bridge?.active) && !busy, immediate: false });
 
-  async function toggle() {
+  /** 主开关：在支持官方桥接的系统上一键联动「本机信令 + 官方应用桥接」。 */
+  async function toggleUnifiedRelay() {
+    if (busy) return;
+    const current = ++epoch.current;
+    setBusy("bridge-toggle");
+    setMessage(null);
+    let createdRelayGeneration: string | null = null;
+    try {
+      if (bridge?.active) {
+        if (active) {
+          await invoke("skydive_disable", { generation: active.generation });
+        } else {
+          await invoke<BridgeStatus>("skydive_bridge_disable");
+        }
+        if (epoch.current !== current) return;
+        setActive(null);
+        const refreshed = await refresh();
+        if (refreshed.fresh) {
+          setMessage({
+            text: officialStatus?.running || refreshed.bridge?.vaultRestartRecommended
+              ? t("已关闭中转并恢复直连。请重启 Skydive 或新建会话以生效。")
+              : t("已关闭中转，系统路由已恢复直连。"),
+          });
+        }
+      } else {
+        if (!selected) return;
+        let currentStatus = active;
+        if (!currentStatus) {
+          currentStatus = await invoke<Status>("skydive_enable", { protocol, providerId: selected.id });
+          createdRelayGeneration = currentStatus.generation;
+          if (epoch.current !== current) return;
+          setActive(currentStatus);
+        }
+        const nextBridge = await invoke<BridgeStatus>("skydive_bridge_enable", { generation: currentStatus.generation });
+        if (epoch.current !== current) return;
+        setBridge(nextBridge);
+        setMessage({
+          text: officialStatus?.running || nextBridge.vaultRestartRecommended
+            ? t("官方应用桥接已开启。检测到 Skydive.app 正在运行，请重启 Skydive 或新建会话以生效。")
+            : t("官方应用桥接已开启。"),
+        });
+      }
+    } catch (error) {
+      // 若本次新拉起了本机信令但桥接开启失败，自动回滚，避免留下半开启状态
+      if (createdRelayGeneration) {
+        await invoke("skydive_disable", { generation: createdRelayGeneration }).catch(() => {});
+        if (epoch.current === current) setActive(null);
+      }
+      if (epoch.current !== current) return;
+      setMessage({ text: bridgeFailure(error), error: true });
+      if (errorCode(error) === "connector_disabled") await refresh();
+      else await refreshBridge();
+    } finally {
+      if (epoch.current === current) setBusy("");
+    }
+  }
+
+  /** 独立开关本机信令服务（供不支持官方桥接的平台，或在高级设置里单独给第三方客户端使用）。 */
+  async function toggleLocalSignaling() {
     if (busy || !selected) return;
     const current = ++epoch.current;
     setBusy("switch");
@@ -901,48 +987,12 @@ export function SkydivePanel() {
     }
   }
 
-  async function toggleBridge() {
-    if (busy || !bridge) return;
-    const current = ++epoch.current;
-    setBusy("bridge-toggle");
-    setMessage(null);
-    try {
-      const next = bridge.active
-        ? await invoke<BridgeStatus>("skydive_bridge_disable")
-        : active
-          ? await invoke<BridgeStatus>("skydive_bridge_enable", { generation: active.generation })
-          : bridge;
-      if (epoch.current !== current) return;
-      setBridge(next);
-      if (next.active) {
-        setClientExpanded(false);
-        setMessage({
-          text: officialStatus?.running || next.vaultRestartRecommended
-            ? t("官方应用桥接已开启。检测到 Skydive.app 正在运行，请重启 Skydive 或新建会话以生效。")
-            : t("官方应用桥接已开启。"),
-        });
-      } else {
-        setMessage({
-          text: officialStatus?.running
-            ? t("官方应用桥接已关闭，系统路由已恢复。请重启 Skydive 或新建会话以恢复直连。")
-            : t("官方应用桥接已关闭，系统路由已恢复。"),
-        });
-      }
-    } catch (error) {
-      if (epoch.current !== current) return;
-      setMessage({ text: bridgeFailure(error), error: true });
-      if (errorCode(error) === "connector_disabled") await refresh();
-      else await refreshBridge();
-    } finally {
-      if (epoch.current === current) setBusy("");
-    }
-  }
-
   async function diagnoseBridge() {
     if (busy) return;
     const current = ++epoch.current;
     setBusy("bridge-diagnose");
     setMessage(null);
+    setAdvancedOpen(true);
     try {
       const [diag, next] = await Promise.all([
         invoke<BridgeDiagnostics>("skydive_bridge_diagnose"),
@@ -1055,11 +1105,42 @@ export function SkydivePanel() {
     }
   }
 
-  // 仅在启用了中转且未开启桥接（纯第三方 WebRTC 客户端模式）时将主按钮切换为「切回官方应用」；
-  // 开启桥接后保留「打开 Skydive」按钮，避免用户想启动官方应用时误关桥接。
-  const showReturnToOfficial = !!active && !bridge?.active;
+  const bridgeSupported = bridge?.supported ?? true;
   const bridgeActive = !!bridge?.active;
-  const showClientDetails = !bridgeActive || clientExpanded;
+  const showReturnToOfficial = !!active && !bridgeActive;
+  const activeProtocol = active?.protocol ?? protocol;
+  const limitedProtocol = bridgeSupported && isBridgeLimitedProtocol(activeProtocol);
+  const canToggleUnified = bridgeActive || (!!selected && !!bridge?.caTrusted);
+  const needsCaSetup = !!bridge?.supported && !bridge.caTrusted;
+  const needsRouteSetup = !!bridge?.supported && (!bridge.watchdogReady || bridge.watchdogOutdated);
+  const proxyModeActive = bridgeActive && !bridge?.transparentRouteActive && !!bridge?.proxyAddr;
+  const alertActive = hasBridgeAlert(bridge, bridgeDiagnostics);
+
+  const mainSwitchDetail = bridgeActive
+    ? bridge?.transparentRouteActive
+      ? bridge.vaultRestartRecommended
+        ? t("已开启，请点击上方「重启 Skydive」使路由与状态隔离生效。")
+        : t("官方 Skydive 信令已自动走选定中转，其他流量保持直连。")
+      : t("代理模式运行中，请使用下方规则将 Skydive 进程流量指向本机代理。")
+    : !selected
+      ? t("请先在上方选择中转供应商。")
+      : !bridge?.caTrusted
+        ? t("请先在下方信任本地根证书后再开启。")
+        : bridge.watchdogOutdated
+          ? t("透明路由守护进程版本较旧，请先点击下方「更新路由」，或卸载后改用代理模式。")
+          : bridge.watchdogReady
+            ? t("开启后自动接管官方 Skydive 信令，关闭即恢复直连。")
+            : bridge.watchdogInstalled
+              ? t("透明路由守护进程未就绪，开启后将以代理模式运行，建议先重新安装。")
+              : t("未安装透明路由，开启后将以代理模式运行（支持 Clash / Surge）。");
+
+  const advancedSummary = bridge?.supported
+    ? [
+        `${t("本地根证书")}${bridge.caTrusted ? t("已信任") : t("未信任")}`,
+        `${t("透明路由")}${routeStatusLabel(bridge)}`,
+        bridge.active ? `${t("官方信令应答")} ${bridge.activity.answeredOffers}` : null,
+      ].filter(Boolean).join(" · ")
+    : t("查看第三方 WebRTC 客户端接入与连接测试");
 
   return <div className="cu-skydive">
     {message && (
@@ -1079,32 +1160,110 @@ export function SkydivePanel() {
       onAction={action => void runOfficial(action)}
       onReturn={showReturnToOfficial ? () => void returnToOfficial() : undefined}
       locked={!!busy}
-      bridgeSupported={bridge?.supported ?? true}
+      routeMode={bridgeActive ? (bridge?.transparentRouteActive ? "transparent" : "proxy") : null}
+      restartNeeded={!!bridge?.vaultRestartRecommended}
     />
 
-    <CxSection title={t("Skydive 接入器")} aside={<CxBadge>{t("实验性")}</CxBadge>}>
+    <CxSection title={t("中转接入")} aside={
+      <div className="cu-skydive-aside-actions">
+        <CxBadge>{t("实验性")}</CxBadge>
+        <button className="cx-secondary" type="button" disabled={!!busy} onClick={() => void refresh()}
+          aria-label={t("刷新供应商")} title={t("刷新供应商")}>
+          <RefreshCw className={busy === "load" ? "cu-spin" : ""} size={14} />
+        </button>
+      </div>
+    }>
+      {limitedProtocol && (
+        <CxBanner
+          tone="warn"
+          icon={<AlertTriangle />}
+          title={activeProtocol === "rawRoute"
+            ? t("RawRoute 协议不推荐用于官方 Skydive.app 桥接")
+            : t("OpenDive 协议在官方 Skydive.app 桥接下受限")}
+          detail={activeProtocol === "rawRoute"
+            ? t("官方 Skydive.app 会发送任务快照与恢复字段且不调用 /hangup，使用 RawRoute 易触发 413/422 或占满租约。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")
+            : t("OpenDive 限制 32 KiB 上下文且不支持官方任务恢复快照。建议改用 SkyBridge、codex-pool、CLIProxyAPI 或 Realtime SD。")}
+        />
+      )}
       <CxCard>
         <CxRow icon={<Server />} title={t("中转供应商")}
-          detail={active
-            ? `${selected?.origin ?? ""} · ${t("运行中已锁定，关闭本机信令服务后可切换")}`
-            : selected?.origin ?? t("选择支持 Skydive 的 API Key 供应商，可独立于当前模型使用。")}>
+          detail={selected?.origin ?? t("选择支持 Skydive 的 API Key 供应商，可独立于当前模型使用。")}>
           <AppSelect ariaLabel={t("中转供应商")} value={providerId}
             options={providers.map(item => ({ value: item.id, label: item.name, hint: item.origin }))}
             placeholder={active?.provider.name ?? t("请选择供应商")} disabled={!!busy || !!active || !providers.length}
             onChange={id => { selectProvider(id); setMessage(null); }} />
-          <button className="cx-secondary" type="button" disabled={!!busy} onClick={() => void refresh()}
-            aria-label={t("刷新供应商")} title={t("刷新供应商")}>
-            <RefreshCw className={busy === "load" ? "cu-spin" : ""} size={14} />
-          </button>
         </CxRow>
+
         <SkydiveProtocolRow protocol={protocol} disabled={!!busy || !!active}
           onChange={next => { selectProtocol(next); setMessage(null); }} />
-        <CxRow icon={<Radio />} title={t("本机信令服务")}
-          badges={<CxBadge tone={active ? "ok" : "neutral"}>{active ? t("已开启") : t("已关闭")}</CxBadge>}
-          detail={t("仅本次运行有效。关闭后令牌失效，已建立的媒体连接需由客户端关闭。")}>
-          <Switch on={!!active} disabled={!!busy || !selected} pending={busy === "switch"}
-            label={t("本机信令服务")} onToggle={() => void toggle()} />
-        </CxRow>
+
+        {bridgeSupported ? (
+          <CxRow icon={<Network />} title={t("官方 Skydive 走中转")}
+            badges={bridgeActive
+              ? <CxBadge tone="ok">{bridge?.transparentRouteActive ? t("透明路由") : t("代理模式")}</CxBadge>
+              : active
+                ? <CxBadge tone="neutral">{t("仅本机服务")}</CxBadge>
+                : <CxBadge tone="neutral">{t("已关闭")}</CxBadge>}
+            detail={mainSwitchDetail}>
+            <Switch
+              on={bridgeActive}
+              disabled={!!busy || !canToggleUnified}
+              pending={busy === "bridge-toggle"}
+              label={t("官方 Skydive 走中转")}
+              onToggle={() => void toggleUnifiedRelay()}
+            />
+          </CxRow>
+        ) : (
+          <CxRow icon={<Radio />} title={t("本机信令服务")}
+            badges={<CxBadge tone={active ? "ok" : "neutral"}>{active ? t("已开启") : t("已关闭")}</CxBadge>}
+            detail={t("当前系统仅支持第三方 WebRTC 客户端接入；开启后在下方获取信令地址与令牌。")}>
+            <Switch on={!!active} disabled={!!busy || !selected} pending={busy === "switch"}
+              label={t("本机信令服务")} onToggle={() => void toggleLocalSignaling()} />
+          </CxRow>
+        )}
+
+        {needsCaSetup && (
+          <CxRow icon={<ShieldCheck />} title={t("本地根证书")}
+            badges={<CxBadge tone="warn">{t("需准备")}</CxBadge>}
+            detail={t("仅写入当前用户的登录钥匙串（无需管理员密码），用于本机 Skydive.app 的 chatgpt.com TLS 终结，可随时撤销。")}>
+            <button type="button" className="cx-primary" disabled={!!busy} onClick={() => void trustCa(true)}>
+              {busy === "bridge-ca" && <Loader2 className="cu-spin" size={14} />}
+              {t("信任证书")}
+            </button>
+          </CxRow>
+        )}
+
+        {needsRouteSetup && (
+          <CxRow icon={<Route />} title={t("系统透明路由")}
+            badges={<CxBadge tone={bridge.watchdogOutdated || bridge.watchdogInstalled ? "warn" : "neutral"}>
+              {bridge.watchdogOutdated ? t("需更新") : bridge.watchdogInstalled ? t("未就绪") : t("推荐 · 全自动")}
+            </CxBadge>}
+            detail={t("安装按需守护进程后，仅在桥接开启期间生效，关闭桥接或退出 Codex++ 会自动清理 /etc/hosts 与 pf 锚点。")}>
+            <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void manageRoute(true)}>
+              {busy === "bridge-route" && <Loader2 className="cu-spin" size={14} />}
+              {bridge.watchdogOutdated ? t("更新路由") : bridge.watchdogInstalled ? t("重新安装") : t("安装透明路由")}
+            </button>
+          </CxRow>
+        )}
+
+        {proxyModeActive && (
+          <CxRow icon={<Globe />} title={t("代理分流配置")}
+            detail={<>
+              <code>{bridge.proxyAddr}</code>
+              {" · "}
+              {t("请使用 PROCESS-NAME,Skydive 置顶分流，切勿按域名 chatgpt.com 指向本机代理以免触发自环。")}
+            </>}>
+            <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copyClashRule()}>
+              <Copy size={14} />{t("复制 Clash 规则")}
+            </button>
+            <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copySurgeRule()}>
+              <Copy size={14} />{t("复制 Surge 规则")}
+            </button>
+            <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copyProxyAddr()}>
+              <Copy size={14} />{t("复制代理地址")}
+            </button>
+          </CxRow>
+        )}
       </CxCard>
       {!busy && !providers.length && !active && (
         <p className="cx-set-note" role="status">
@@ -1113,44 +1272,8 @@ export function SkydivePanel() {
       )}
     </CxSection>
 
-    {bridge && <SkydiveBridgeCard
-      status={bridge}
-      relayActive={!!active}
-      protocol={active?.protocol ?? protocol}
-      busy={busy}
-      diagnostics={bridgeDiagnostics}
-      restartingOfficial={officialBusy === "restart"}
-      onTrustCa={() => void trustCa(true)}
-      onUntrustCa={() => void trustCa(false)}
-      onInstallRoute={() => void manageRoute(true)}
-      onUninstallRoute={() => void manageRoute(false)}
-      onToggleBridge={() => void toggleBridge()}
-      onCopyProxy={() => void copyProxyAddr()}
-      onCopyClashRule={() => void copyClashRule()}
-      onCopySurgeRule={() => void copySurgeRule()}
-      onDiagnose={() => void diagnoseBridge()}
-      onRestartOfficial={() => void runOfficial("restart")}
-      onRefresh={() => void refreshBridge(true)}
-    />}
-
-    {active && <CxSection
-      title={bridgeActive ? t("第三方 WebRTC 客户端接入") : t("客户端接入")}
-      aside={bridgeActive ? (
-        <div className="cu-skydive-aside-actions">
-          {busy === "probe"
-            ? <button type="button" className="cx-secondary" onClick={() => probe.current?.abort()}>
-                <Loader2 className="cu-spin" size={14} />{t("取消测试")}
-              </button>
-            : <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void testConnection()}>
-                {t("测试连接")}
-              </button>}
-          <button type="button" className="cx-secondary" onClick={() => setClientExpanded(prev => !prev)}>
-            {clientExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            {clientExpanded ? t("收起") : t("展开")}
-          </button>
-        </div>
-      ) : undefined}>
-      {showClientDetails ? (
+    {!bridgeSupported && active && (
+      <CxSection title={t("客户端接入")}>
         <CxCard>
           <SkydiveActivityRow activity={active.activity} />
           <CxRow icon={<Link2 />} title={t("信令地址")} detail={<code>{active.signalingUrl}</code>}>
@@ -1173,13 +1296,98 @@ export function SkydivePanel() {
               : <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void testConnection()}>{t("测试连接")}</button>}
           </CxRow>
         </CxCard>
-      ) : (
-        <CxCard>
-          <CxRow icon={<Link2 />} title={t("已默认折叠")}
-            detail={t("当前正在使用官方应用桥接；第三方 WebRTC 客户端的信令地址、令牌与计数已折叠以避免「等待客户端」计数干扰。需要时点击右上角「展开」。")} />
-        </CxCard>
-      )}
-    </CxSection>}
-    <p className="cx-set-note">{t("API 模式和虚拟身份均可接入。中转须有上游权限；未开启官方应用桥接时，画面和操作由兼容的 WebRTC 客户端处理。")}</p>
+      </CxSection>
+    )}
+
+    {bridgeSupported && (
+      <CxSection title={t("高级设置与诊断")} aside={
+        <div className="cu-skydive-aside-actions">
+          {bridge && (
+            <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void diagnoseBridge()}>
+              {busy === "bridge-diagnose" ? <Loader2 className="cu-spin" size={14} /> : <Stethoscope size={14} />}
+              {busy === "bridge-diagnose" ? t("诊断中…") : t("诊断桥接")}
+            </button>
+          )}
+          <button type="button" className="cx-secondary" onClick={() => setAdvancedOpen(prev => !prev)}>
+            {advancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {advancedOpen ? t("收起") : t("展开")}
+          </button>
+        </div>
+      }>
+        {!advancedOpen ? (
+          <CxCard>
+            <CxRow
+              icon={<SlidersHorizontal />}
+              title={t("环境管理、代理规则与第三方客户端")}
+              badges={alertActive
+                ? <CxBadge tone="warn">{t("需排查")}</CxBadge>
+                : bridge?.active && bridge.activity.answeredOffers > 0
+                  ? <CxBadge tone="ok">{t("已收到应答")}</CxBadge>
+                  : undefined}
+              detail={advancedSummary}
+              onClick={() => setAdvancedOpen(true)}
+            >
+              <ChevronRight size={15} className="cu-skydive-chevron" />
+            </CxRow>
+          </CxCard>
+        ) : (
+          <div className="cu-skydive-advanced">
+            {bridge && (
+              <SkydiveBridgeCard
+                embedded
+                status={bridge}
+                relayActive={!!active}
+                protocol={activeProtocol}
+                busy={busy}
+                diagnostics={bridgeDiagnostics}
+                restartingOfficial={officialBusy === "restart"}
+                onTrustCa={() => void trustCa(true)}
+                onUntrustCa={() => void trustCa(false)}
+                onInstallRoute={() => void manageRoute(true)}
+                onUninstallRoute={() => void manageRoute(false)}
+                onToggleBridge={() => void toggleUnifiedRelay()}
+                onCopyProxy={() => void copyProxyAddr()}
+                onCopyClashRule={() => void copyClashRule()}
+                onCopySurgeRule={() => void copySurgeRule()}
+                onDiagnose={() => void diagnoseBridge()}
+                onRestartOfficial={() => void runOfficial("restart")}
+                onRefresh={() => void refreshBridge(true)}
+              />
+            )}
+
+            <CxCard>
+              <CxRow icon={<Radio />} title={t("本机信令服务（第三方客户端）")}
+                badges={<CxBadge tone={active ? "ok" : "neutral"}>{active ? t("已开启") : t("已关闭")}</CxBadge>}
+                detail={t("仅本次运行有效。关闭后令牌失效，已建立的媒体连接需由客户端关闭。")}>
+                <Switch on={!!active} disabled={!!busy || !selected} pending={busy === "switch"}
+                  label={t("本机信令服务")} onToggle={() => void toggleLocalSignaling()} />
+              </CxRow>
+              {active && <>
+                <SkydiveActivityRow activity={active.activity} />
+                <CxRow icon={<Link2 />} title={t("信令地址")} detail={<code>{active.signalingUrl}</code>}>
+                  <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copy(false)}>
+                    <Copy size={14} />{t("复制地址")}
+                  </button>
+                </CxRow>
+                <CxRow icon={<KeyRound />} title={t("本机令牌")} detail={t("客户端使用 Bearer 认证。持有令牌的本机程序可消耗所选中转的额度。")}>
+                  <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copy(true)}>
+                    <Copy size={14} />{t("复制本机令牌")}
+                  </button>
+                </CxRow>
+                <CxRow icon={<Activity />} title={t("连接测试")} detail={active.protocol === "skyBridge"
+                  ? t("协商 H.264 和 Opus，核对数据通道 0 上的 session.created。测试不采集音视频。")
+                  : t("协商 H.264 视频并检查数据通道 0，完成后自动断开。")}>
+                  {busy === "probe"
+                    ? <button type="button" className="cx-secondary" onClick={() => probe.current?.abort()}>
+                        <Loader2 className="cu-spin" size={14} />{t("取消测试")}
+                      </button>
+                    : <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void testConnection()}>{t("测试连接")}</button>}
+                </CxRow>
+              </>}
+            </CxCard>
+          </div>
+        )}
+      </CxSection>
+    )}
   </div>;
 }

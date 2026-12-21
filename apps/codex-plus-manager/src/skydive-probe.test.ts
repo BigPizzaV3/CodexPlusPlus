@@ -26,25 +26,27 @@ async function loadPanel() {
 
 const panel = loadPanel();
 
-test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测试入口", async () => {
+test("Skydive 初始渲染不启用接入，首屏简洁且默认折叠高级设置", async () => {
   const html = renderToStaticMarkup(createElement((await panel).SkydivePanel));
   assert.match(html, /官方 Skydive/);
   assert.match(html, /Skydive\.app/);
   assert.match(html, /检测中…/);
-  assert.match(html, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
-  assert.match(html, /Skydive 接入器/);
+  assert.match(html, /中转接入/);
+  assert.match(html, /官方 Skydive 走中转/);
   assert.match(html, /CLIProxyAPI/);
+  assert.match(html, /高级设置与诊断/);
+  assert.match(html, /环境管理、代理规则与第三方客户端/);
   assert.match(html, /aria-checked="false"/);
   assert.match(html, /已关闭/);
   assert.doesNotMatch(html, /复制本机令牌|测试连接|cpx-sd-/);
 });
 
-test("官方应用独立显示运行、重启按钮与首次设置状态，运行中不会误报连接成功", async () => {
+test("官方应用独立显示运行、路由徽标、重启按钮与首次设置状态，运行中不会误报连接成功", async () => {
   const { OfficialSkydiveCard } = await panel;
-  const render = (running: boolean, setupComplete: boolean, bridgeSupported = true) => renderToStaticMarkup(createElement(
+  const render = (running: boolean, setupComplete: boolean, extra?: { routeMode?: "transparent" | "proxy" | null; restartNeeded?: boolean }) => renderToStaticMarkup(createElement(
     OfficialSkydiveCard,
     { status: { host: "ChatGPT.app", version: "26.1217", running, setupComplete },
-      busy: null, message: null, bridgeSupported, onAction: () => assert.fail("渲染时不能执行命令") },
+      busy: null, message: null, ...extra, onAction: () => assert.fail("渲染时不能执行命令") },
   ));
   const opening = render(true, false);
   assert.match(opening, /ChatGPT\.app · 26\.1217/);
@@ -60,9 +62,13 @@ test("官方应用独立显示运行、重启按钮与首次设置状态，运�
   assert.match(ready, /已完成首次设置/);
   assert.doesNotMatch(ready, /运行中|重启 Skydive|测试连接|复制本机令牌/);
 
-  const unsupported = render(false, false, false);
-  assert.match(unsupported, /当前系统暂不支持官方应用桥接/);
-  assert.doesNotMatch(unsupported, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
+  const relayed = render(true, true, { routeMode: "transparent" });
+  assert.match(relayed, /已走中转/);
+
+  const restartPrimary = render(true, true, { routeMode: "transparent", restartNeeded: true });
+  assert.match(restartPrimary, /待重启生效/);
+  assert.match(restartPrimary, /class="cx-primary"[^>]*>.*重启 Skydive/);
+  assert.doesNotMatch(restartPrimary, /打开 Skydive/);
 });
 
 test("未能验证官方应用时禁止打开，仍可重新检测", async () => {
@@ -85,7 +91,6 @@ test("已启用中转时可以切回官方，显示的客户端状态不冒充�
   }));
   assert.match(card, /切回官方应用/);
   assert.match(card, /重启 Skydive/);
-  assert.match(card, /关闭桥接或切回官方应用后立即恢复直连 OpenAI/);
   assert.doesNotMatch(card, /已连接|已连通|已登录/);
   for (const [pending, answered, failed, lastError, label] of [
     [0, 0, 0, null, "等待客户端"],
@@ -115,15 +120,15 @@ test("Skydive 页签全部提示都有英文翻译，且已清理历史废弃词
   }
 });
 
-test("Skydive 协议选择提示正确的地址、凭据与官方桥接兼容度，开启后锁定选择", async () => {
+test("Skydive 协议选择提示正确的地址、凭据与受限提醒，开启后锁定选择", async () => {
   const { SkydiveProtocolRow } = await panel;
-  for (const [protocol, label, route, guidance, compat] of [
-    ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发", "支持官方桥接"],
-    ["skyBridge", "SkyBridge", "/realtime/sd", "/v1/connect", "支持官方桥接"],
-    ["codexPool", "codex-pool", "/realtime/sd", "池令牌", "支持官方桥接"],
-    ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB", "官方桥接受限"],
-    ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径", "支持官方桥接"],
-    ["rawRoute", "RawRoute", "/v1/realtime/calls", "控制连接", "官方桥接受限"],
+  for (const [protocol, label, route, guidance, limited] of [
+    ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发", false],
+    ["skyBridge", "SkyBridge", "/realtime/sd", "/v1/connect", false],
+    ["codexPool", "codex-pool", "/realtime/sd", "池令牌", false],
+    ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB", true],
+    ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径", false],
+    ["rawRoute", "RawRoute", "/v1/realtime/calls", "控制连接", true],
   ] as const) {
     const html = renderToStaticMarkup(createElement(SkydiveProtocolRow, {
       protocol, disabled: true, onChange: () => assert.fail("渲染时不切换协议"),
@@ -131,7 +136,7 @@ test("Skydive 协议选择提示正确的地址、凭据与官方桥接兼容度
     assert.ok(html.includes(label), protocol);
     assert.ok(html.includes("POST " + route), protocol);
     assert.ok(html.includes(guidance), protocol);
-    assert.ok(html.includes(compat), protocol);
+    assert.equal(html.includes("官方桥接受限"), limited, protocol);
     assert.match(html, /<button [^>]*disabled=""/);
   }
 });
@@ -391,7 +396,6 @@ test("官方应用桥接卡片按平台、证书、路由、协议兼容、隔�
   assert.match(unready, /官方应用桥接/);
   assert.match(unready, /未信任/);
   assert.match(unready, /未安装/);
-  assert.match(unready, /推荐 · 全自动/);
   assert.match(unready, /信任证书/);
   assert.match(unready, /安装透明路由/);
   assert.match(unready, /刷新桥接状态/);
