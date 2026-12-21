@@ -591,6 +591,7 @@ impl Meter {
         ];
         state.retained_charge = std::mem::size_of::<FileState>()
             + cursor_bytes
+            + state.append_guard.as_deref().map_or(0, std::mem::size_of_val)
             + state.pending.capacity()
             + state.oversized.as_ref().map_or(0, super::oversized::Spool::projected_bytes)
             + match &state.pending_response {

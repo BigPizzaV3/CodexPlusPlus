@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+mod append_guard;
 mod execution_observations;
 mod index_budget;
 mod live_receipts;
@@ -2634,6 +2635,7 @@ struct TokenDaySpan {
 #[derive(Default)]
 struct FileState {
     pending_response: Option<PendingUsageReceipt>,
+    append_guard: Option<Box<append_guard::AppendGuard>>,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     offset: u64,
     resume_pending: bool,
@@ -4625,8 +4627,23 @@ impl FileState {
                 false,
             ));
         }
-        let replaced = self.source_replaced(stamp, compressed);
+        let mut replaced = self.source_replaced(stamp, compressed);
+        if !replaced && self.offset != 0
+            && let Some(guard) = &mut self.append_guard
+            && (self.stamp != Some(stamp) || guard.needs_seed())
+        {
+            // 从已核对过身份的同一文件取样。剩余输入配额不足时，留待下一批。
+            let probe = self.offset.min(append_guard::SAMPLE_BYTES);
+            if budget.source_left <= probe {
+                return Ok((false, false));
+            }
+            let file = file.as_mut().ok_or_else(|| io::Error::other("missing rollout reader"))?;
+            let id = stamp.2.ok_or_else(|| io::Error::other("missing rollout identity"))?;
+            budget.source_left -= probe;
+            replaced = !guard.verify(file, id, self.offset)?;
+        }
         if replaced {
+            let sample = !compressed && self.executions.is_some() && !self.replay_tool_activity;
             let executions = self
                 .executions
                 .take()
@@ -4636,6 +4653,9 @@ impl FileState {
                 });
             *self = Self::default();
             self.executions = executions;
+            if sample {
+                self.append_guard = Some(Box::default());
+            }
             meter = index_budget::Meter::new(self);
             meter.refresh(self, 0);
         }
@@ -4685,11 +4705,15 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if (self.pending.last() == Some(&b'\n')
-                    || self.oversized.as_ref().is_some_and(|spool| spool.complete))
-                    && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
+                if self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete)
                 {
-                    return Ok(false);
+                    if !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)? {
+                        return Ok(false);
+                    }
+                    if let Some(guard) = &mut self.append_guard {
+                        guard.commit_line();
+                    }
                 }
                 if !budget.can_read(self) {
                     return Ok(false);
@@ -4739,6 +4763,12 @@ impl FileState {
                         self.skipping = true;
                     }
                     self.pending.clear();
+                }
+                if let Some(guard) = &mut self.append_guard {
+                    guard.extend(part);
+                    if complete && self.skipping {
+                        guard.commit_line();
+                    }
                 }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;

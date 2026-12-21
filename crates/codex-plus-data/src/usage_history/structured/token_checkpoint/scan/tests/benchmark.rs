@@ -186,7 +186,10 @@ fn measure_sessions(per_session: u64, legacy: bool) -> anyhow::Result<()> {
     let view = Store::read_response(&mut store.db, &query, &request, None, &BTreeMap::new())?;
     verify_range(started, &view["days"]);
     for extra in 1..=3 {
-        measure("append", &mut scan, &mut store, append(extra)?);
+        let probe = append_path.metadata()?.len().min(512);
+        let added = append(extra)?;
+        eprintln!("append input: record={added} guard={probe}");
+        measure("append", &mut scan, &mut store, added + probe);
         let (next, records, sum) = range(&mut store.db, (per_session + extra) as i64)?;
         assert!(next > version);
         assert_eq!((records, sum), (1, 2));

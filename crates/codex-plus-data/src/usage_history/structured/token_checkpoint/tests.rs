@@ -585,12 +585,8 @@ fn assert_batched_projection(count: usize, event_limit: usize, read_bytes: u64) 
     let started = Instant::now();
     let mut batches = 0;
     loop {
-        let (revision, mut state) = store
-            .checkpoint(key)
-            .unwrap()
-            .map_or((None, FileState::default()), |(revision, state)| {
-                (Some(revision), state)
-            });
+        let (revision, mut state) = store.writer_checkpoint(key).unwrap();
+        assert!(state.append_guard.is_some(), "每批重开时应复用已提交的前缀样本");
         assert_eq!(revision, previous);
         let old_offset = state.offset;
         let mut budget = Budget::new(std::iter::empty());

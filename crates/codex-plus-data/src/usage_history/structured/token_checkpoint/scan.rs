@@ -267,7 +267,7 @@ impl Scan {
                             && self.remaining.len() == self.sealed_queue.len() + growing.len()
                         {
                             // 再留一个字节探测 EOF；每批仍按普通预算提交。
-                            let observed = growing.values().sum::<u64>().saturating_add(1);
+                            let observed = growing.values().copied().fold(1u64, u64::saturating_add);
                             if observed > batch_bytes && observed <= reconciliation_limit as u64
                             {
                                 budget.read_left = observed;

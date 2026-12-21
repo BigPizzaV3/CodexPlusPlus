@@ -1,4 +1,5 @@
 use super::{Checkpoint, Counter, FileState, Observation, UsageEvent};
+use crate::usage_history::structured::append_guard::{AppendGuard, SAMPLE_BYTES};
 use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDate};
@@ -131,6 +132,12 @@ impl Store {
                 offset INTEGER NOT NULL,
                 checkpoint BLOB NOT NULL,
                 activity_truncated INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS token_append_guards (
+                source_id INTEGER PRIMARY KEY REFERENCES token_sources(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                digest BLOB NOT NULL CHECK(length(digest) = 32)
              ) STRICT;
              CREATE TABLE IF NOT EXISTS token_sessions (
                 id INTEGER PRIMARY KEY,
@@ -562,6 +569,19 @@ impl Store {
             params![path, revision, offset, serde_json::to_vec(&checkpoint)?, state.activity_truncated],
             |row| row.get::<_, i64>(0),
         )?;
+        // 与来源及其观测在同一事务发布。检查点 JSON 禁止未知字段，故用独立附表兼容旧客户端。
+        if offset != 0
+            && let Some(guard) = &state.append_guard
+            && let Some((_, _, Some(id))) = state.stamp
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO token_append_guards (source_id, revision, offset, digest)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![source_id, revision, offset, guard.digest(id, offset).as_slice()],
+            )?;
+        } else if previous.is_some() {
+            tx.execute("DELETE FROM token_append_guards WHERE source_id = ?1", [source_id])?;
+        }
         if previous.is_none() {
             tx.execute("DELETE FROM token_source_copies WHERE source = ?1", [&path])?;
         }
@@ -722,6 +742,44 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    // 仅写者读取附表。存量断点没有已核验的前缀，不对它事后补签。
+    pub(super) fn writer_checkpoint(&self, source: &Path) -> Result<(Option<i64>, FileState)> {
+        let (revision, mut state) = match self.checkpoint(source)? {
+            Some((revision, state)) => (Some(revision), state),
+            None => (None, FileState::default()),
+        };
+        if source.extension().is_some_and(|ext| ext == "jsonl") {
+            state.append_guard = match revision {
+                Some(revision) if state.offset != 0 => self
+                    .append_digest(source, revision, state.offset)?
+                    .map(|digest| Box::new(AppendGuard::restore(digest))),
+                _ => Some(Box::default()),
+            };
+        }
+        Ok((revision, state))
+    }
+
+    // 旧客户端续写导致版本或偏移变化后，不能沿用旧样本。
+    pub(super) fn append_digest(
+        &self,
+        source: &Path,
+        revision: i64,
+        offset: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        let digest: Option<Vec<u8>> = self
+            .db
+            .prepare_cached(
+                "SELECT g.digest FROM token_append_guards g JOIN token_sources s ON s.id = g.source_id
+                    AND s.revision = g.revision AND s.offset = g.offset
+                 WHERE s.source = ?1 AND s.revision = ?2 AND s.offset = ?3",
+            )?
+            .query_row(params![encode_path(source), revision, offset], |row| row.get(0))
+            .optional()?;
+        digest
+            .map(|bytes| bytes.try_into().map_err(|_| anyhow::anyhow!("invalid rollout digest")))
+            .transpose()
     }
 
     pub(super) fn checkpoint(&self, source: &Path) -> Result<Option<(i64, FileState)>> {
@@ -941,6 +999,8 @@ impl Store {
             let Some(stamp @ (size, Some(_), Some(_))) = saved.stamp else {
                 continue;
             };
+            // 调度时先为增长源预留追加核对输入。旧库缺少样本时只扣实际读取量。
+            let growth = |length: u64| (length - size).saturating_add(offset.min(SAMPLE_BYTES));
             let scoped_gap = !saved.session.is_empty()
                 && saved.issues != 0
                 && saved.issues == saved.malformed_token_counts;
@@ -974,7 +1034,7 @@ impl Store {
                         && length > size
                         && identity == stamp.2
                     {
-                        growing.insert(path.clone(), length - size);
+                        growing.insert(path.clone(), growth(length));
                     }
                     unchecked.insert(path, stamp);
                 }
@@ -997,7 +1057,7 @@ impl Store {
                     && length > size
                     && id == stamp.2
                 {
-                    growing.insert(path, length - size);
+                    growing.insert(path, growth(length));
                 }
                 continue;
             }
