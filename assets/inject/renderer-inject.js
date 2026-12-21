@@ -32440,12 +32440,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function currentSessionRef() {
-    const rows = sessionRows();
-    for (const row of rows) {
+    const currentId = locationThreadId();
+    const currentIdentity = normalizedCodexThreadUuid(currentId) || currentId;
+    for (const row of sessionRows()) {
+      // 只跳过 isCurrentSessionRow 一定拒绝的行，避免读整列标题和 React 主机元数据。
+      // 远端、草稿及旧版无 id 行仍走完整解析，不能仅凭路由推断主机。
+      const active = row.getAttribute("data-app-action-sidebar-thread-active");
+      if (active === "false") continue;
+      if (!currentIdentity && active !== "true") {
+        const aria = row.getAttribute("aria-current");
+        if (aria !== "page" && aria !== "true") continue;
+      }
+      if (currentIdentity) {
+        const id = normalizedCodexThreadUuid(row.getAttribute("data-app-action-sidebar-thread-id"));
+        if (id && id !== currentIdentity) continue;
+      }
       const ref = sessionRefFromRow(row);
       if (ref.session_id && isCurrentSessionRow(row, ref)) return ref;
     }
-    return { session_id: locationThreadId(), title: "" };
+    return { session_id: currentId, title: "" };
   }
 
   function currentThreadScrollSessionId() {

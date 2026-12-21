@@ -451,6 +451,32 @@ test("route identity must match rather than merely sharing the same pathname", (
   assert.equal(f.context.isCurrentSessionRow(f.rows[0], f.context.sessionRefFromRow(f.rows[0])), false);
 });
 
+test("当前会话只为可能命中的行解析标题和主机，保留旧版路由兜底", () => {
+  const f = deleteFixture();
+  f.setLocation("app://-/index.html");
+  f.rows[0].removeAttribute("data-app-action-sidebar-thread-active");
+  f.rows[1].setAttribute("data-app-action-sidebar-thread-active", "true");
+  let parsed = 0;
+  const parse = f.context.sessionRefFromRow;
+  f.context.sessionRefFromRow = (element: Element) => { parsed++; return parse(element); };
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  assert.equal(parsed, 1);
+  f.rows[1].setAttribute("data-app-action-sidebar-thread-active", "false");
+  f.rows[1].setAttribute("aria-current", "page");
+  assert.equal(f.context.currentSessionRef().session_id, "");
+  f.rows[1].removeAttribute("data-app-action-sidebar-thread-active");
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  f.setLocation("app://-/index.html?thread=" + otherUuid);
+  f.rows[1].removeAttribute("aria-current");
+  parsed = 0;
+  assert.equal(f.context.currentSessionRef().host_id, "local");
+  assert.equal(parsed, 1);
+  f.rows[1].removeAttribute("data-app-action-sidebar-thread-id");
+  f.rows[1].setAttribute("href", "/thread/" + otherUuid);
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  assert.equal(f.context.currentSessionRef().host_id, "local");
+});
+
 test("native new-chat affordances never trigger a reload", async () => {
   for (const ambiguous of [false, true]) {
     const f = deleteFixture();
