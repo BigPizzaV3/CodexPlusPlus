@@ -27,7 +27,7 @@ function one(tree: any, type: Element["type"]) {
 }
 
 // 实际执行行、下拉和详情，只替换宿主命令、叶子组件和 React 的状态存储。
-function mount(agent: string, codexRun?: object, status = {}) {
+function mount(agent: string, codexRun?: object, status = {}, payload = {}) {
   const calls: any[][] = [];
   const state: any[] = [];
   let cursor = 0;
@@ -58,7 +58,7 @@ function mount(agent: string, codexRun?: object, status = {}) {
     cursor = 0;
     const tree = components.AgentRow({
       agent: { agent, name: agent, enabled: true, defaultModel: "", configPath: `/test/${agent}` },
-      payload: { gateway: { bindings: {} }, pool: [], groups: [] }, busy: null, expanded: true, codexRun,
+      payload: { gateway: { bindings: {} }, pool: [], groups: [], ...payload }, busy: null, expanded: true, codexRun,
       onToggleExpand: () => calls.push(["expand"]),
       run: (_: string, command: string, args: unknown) => calls.push([command, args]),
       notify: (...args: any[]) => calls.push(args),
@@ -105,6 +105,26 @@ test("默认模型标签在选择按钮内，唯一的还原入口先打开预�
   action.onClick();
   assert.equal(one(render(), "AgentDisconnectDialog").agent.agent, "claude");
   assert.deepEqual(calls, []);
+});
+
+test("仅 VS Code Chat 提供独立扩展选择器，模型来源使用各 Agent 自己的绑定和路由组", () => {
+  for (const agent of ["vscode", "vscode-insiders", "vscodium", "grok"]) {
+    const agents = ["claude", "codex"].map((id) => ({ agent: id, name: id, enabled: true }));
+    const groups = [{ id: "shared", members: [] }];
+    const agentGroups = [{ agent, groups: [{ id: "chat", members: [] }] }, { agent: "claude", groups: [{ id: "cc", members: [] }] }];
+    const { row, components, calls } = mount(agent, undefined, {}, { agents, groups, agentGroups });
+    const detail = components.AgentDetail(one(row, components.AgentDetail));
+    const pickers = elements(detail).filter(({ type }) => type === components.AgentModelPicker);
+    if (agent === "vscodium" || agent === "grok") {
+      assert.equal(pickers.length, 0);
+      continue;
+    }
+    assert.deepEqual(pickers.map(({ props }) => props.agentId), ["claude", "codex"]);
+    const rendered = pickers.map(({ props }) => one(components.AgentModelPicker(props), components.ModelPicker));
+    assert.deepEqual(rendered.map((props) => props.agent.agent), ["claude", "codex"]);
+    assert.deepEqual(rendered.map((props) => props.payload.groups), [[{ id: "cc", members: [] }], groups]);
+    assert.deepEqual(calls, []);
+  }
 });
 
 test("详情定位当前 Agent 的配置，断开操作走同一预览", () => {

@@ -141,6 +141,16 @@ impl Preferences {
             ("hideBanner", PreferenceKind::Bool),
         ],
     };
+    // 仅在用户明确保存偏好时写入。接入模型不切换框架，不提供向远程主机传递端点的开关。
+    const VSCODE_CHAT: Self = Self::Editable {
+        section: None,
+        fields: &[
+            ("editor.fontSize", PreferenceKind::PositiveNumber),
+            ("editor.minimap.enabled", PreferenceKind::Bool),
+            ("chat.agentHost.byokModels.enabled", PreferenceKind::Bool),
+            ("chat.editor.codex.preferAgentHost", PreferenceKind::Bool),
+        ],
+    };
     const VSCODE: Self = Self::Editable {
         section: None,
         fields: &[

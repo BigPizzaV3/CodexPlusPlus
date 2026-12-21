@@ -44,6 +44,7 @@ import {
   type GatewayResult,
   type OwnModels,
   shortProviderName,
+  isVsCodeChat,
   payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
@@ -300,6 +301,7 @@ function AgentRow({
   notify: Notify;
 }) {
   // 路由组按 Agent 各自一份（#2972）：这一行的模型列表、默认模型只看这个 Agent 的路由组。
+  const allAgents = payload;
   payload = payloadForAgent(payload, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
@@ -541,7 +543,7 @@ function AgentRow({
         </div>
       </div>
       {expanded && connected ? (
-        <AgentDetail agent={agent} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
+        <AgentDetail agent={agent} allAgents={allAgents} notify={notify} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
       ) : null}
       {disconnectTarget ? (
         <AgentDisconnectDialog
@@ -582,6 +584,8 @@ function ResetModelSelections({ agent, busy, run }: { agent: GatewayAgentView; b
  */
 function AgentDetail({
   agent,
+  allAgents,
+  notify,
   payload,
   draft,
   busy,
@@ -592,6 +596,8 @@ function AgentDetail({
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
+  allAgents: GatewayPayload | null;
+  notify: Notify;
   draft: BindingDraft;
   busy: string | null;
   run: Run;
@@ -669,6 +675,15 @@ function AgentDetail({
           ) : null}
         </SetLine>
       ) : null}
+      {isVsCodeChat(agent.agent) ? <>
+        {/* 各自以完整数据筛选路由组。VS Code 的模型、令牌和绑定都不能套给其他 Agent。 */}
+        <SetLine title={t("Claude Code 扩展")} hint={t("内置 Claude 框架不读取此分组。请打开独立扩展面板，选模型会同时修改本机 Claude Code 配置。")}>
+          <AgentModelPicker agentId="claude" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+        <SetLine title={t("Codex 扩展")} hint={t("选模型会同时修改本机 Codex 配置。要在 Chat 使用扩展，请先打开上方的框架设置。")}>
+          <AgentModelPicker agentId="codex" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+      </> : null}
       {/* 供应商不再一家一个长标签铺三行：一排头像 + 「几家 · 几个模型」，名字在悬停提示里，点「挑选」改。 */}
       <SetLine hint={providerHint} title={t("用哪些供应商")} tooltip={usedNames.join("、")}>
         {used.length ? (

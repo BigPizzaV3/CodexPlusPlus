@@ -261,6 +261,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vscode_chat_switches_are_opt_in_preserve_jsonc_and_never_grant_remote_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = r#"{
+  // keep this comment
+  "editor.fontSize": 14,
+  "unrelated": "private",
+  "chat.agentHost.byokModels.directEndpoints.enabled": false,
+}"#;
+        std::fs::write(&path, raw).unwrap();
+        let view = |id: &str, edit: Option<(&ConfigSnapshot, &str)>| {
+            let Preferences::Editable { fields, section } = spec(id).unwrap().preferences else {
+                panic!("missing preferences for {id}");
+            };
+            preferences(&path, id, section, fields, edit)
+        };
+        for id in ["vscode", "vscode-insiders"] {
+            let before = view(id, None).unwrap().snapshot;
+            assert_eq!(before.contents, "{\n  \"editor.fontSize\": 14\n}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            for bad in [
+                r#"{"chat.agentHost.byokModels.directEndpoints.enabled":true}"#,
+                r#"{"chat.editor.codex.preferAgentHost":"false"}"#,
+                r#"{"chat.agentHost.byokModels.enabled":1}"#,
+                r#"{"apiKey":"private"}"#,
+                r#"{"chat.agentHost.byokModels.enabled":true,"chat.agentHost.byokModels.enabled":false}"#,
+            ] {
+                assert!(view(id, Some((&before, bad))).is_err());
+            }
+            let edited = r#"{"editor.fontSize":14,"chat.agentHost.byokModels.enabled":true,"chat.editor.codex.preferAgentHost":false}"#;
+            let vscodium = view("vscodium", None).unwrap().snapshot;
+            assert!(view("vscodium", Some((&vscodium, edited))).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            let after = view(id, Some((&before, edited))).unwrap().snapshot;
+            assert!(view(id, Some((&before, "{}"))).is_err());
+            let actual = std::fs::read_to_string(&path).unwrap();
+            let json = jsonc_edit::read_preferences(&actual).unwrap();
+            assert!(actual.contains("// keep this comment"));
+            assert_eq!(json["unrelated"], "private");
+            assert_eq!(json["chat.agentHost.byokModels.directEndpoints.enabled"], false);
+            assert_eq!(json["chat.agentHost.byokModels.enabled"], true);
+            assert_eq!(json["chat.editor.codex.preferAgentHost"], false);
+            assert!(!after.contents.contains("private"));
+            assert!(!after.contents.contains("directEndpoints"));
+            view(id, Some((&after, &before.contents))).unwrap();
+            let reverted = std::fs::read_to_string(&path).unwrap();
+            assert!(!reverted.contains("preferAgentHost"));
+            assert!(!reverted.contains("\"chat.agentHost.byokModels.enabled\""));
+            assert!(reverted.contains("// keep this comment"));
+            std::fs::write(&path, raw).unwrap();
+        }
+    }
+
+    #[test]
     fn write_preferences_checks_exact_source_and_existence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");

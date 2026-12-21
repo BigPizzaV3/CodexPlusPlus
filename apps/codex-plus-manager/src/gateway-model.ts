@@ -806,6 +806,10 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
 
 export const GROUP_MODEL_PREFIX = "group/";
 
+export function isVsCodeChat(agent: string) {
+  return agent === "vscode" || agent === "vscode-insiders";
+}
+
 /** 路由组记在哪个 Agent 名下：Claude Desktop 完整功能模式的内部绑定和 Claude Desktop 共用一份（与后端 `group_owner` 一致）。 */
 export function groupOwner(agent: string): string {
   return agent === "claude-desktop-local" ? "claude-desktop" : agent;

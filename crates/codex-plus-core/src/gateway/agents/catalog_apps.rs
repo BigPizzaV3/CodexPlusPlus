@@ -818,7 +818,7 @@ fn vscode_write(
 
 pub const VSCODE: AgentSpec = AgentSpec {
     id: "vscode",
-    preferences: Preferences::VSCODE,
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Chat",
     binary: "code",
     wire: AgentWire::Chat,
@@ -830,7 +830,7 @@ pub const VSCODE: AgentSpec = AgentSpec {
 
 pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
     id: "vscode-insiders",
-    preferences: Preferences::VSCODE,
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Insiders Chat",
     binary: "code-insiders",
     wire: AgentWire::Chat,

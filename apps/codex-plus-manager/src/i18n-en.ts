@@ -5,6 +5,17 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "框架设置": "Harness settings",
+  "仅编辑默认配置，保存后生效。Copilot 自备模型为实验功能。切换到 Codex 扩展需先安装并启用 OpenAI 扩展，再重启 VS Code。": "Changes apply to the default profile when saved. Copilot BYOK is experimental. To use the Codex extension, install and enable the OpenAI extension, then restart VS Code.",
+  "Copilot 自备模型恢复默认": "Reset Copilot BYOK",
+  "在 Copilot 启用自备模型": "Enable BYOK in Copilot",
+  "Codex 框架恢复默认": "Reset Codex harness",
+  "在 Chat 使用 Codex 扩展": "Use the Codex extension in Chat",
+  "手动编辑期间已暂停快捷设置，以保留你的草稿。": "Quick settings are paused to protect your manual edits.",
+  "Claude Code 扩展": "Claude Code extension",
+  "内置 Claude 框架不读取此分组。请打开独立扩展面板，选模型会同时修改本机 Claude Code 配置。": "The built-in Claude harness does not read this group. Use the standalone extension panel. Selecting a model here also changes your local Claude Code configuration.",
+  "Codex 扩展": "Codex extension",
+  "选模型会同时修改本机 Codex 配置。要在 Chat 使用扩展，请先打开上方的框架设置。": "Selecting a model also changes your local Codex configuration. To use the extension in Chat, open Harness settings above.",
   "Codex 常驻代理尚未启动": "The persistent Codex proxy is not running",
   "当前连接需要本地代理。若反复重连，可在此重新启动监听，保留供应商和登录设置。": "This connection requires the local proxy. If it keeps reconnecting, start the listener here without changing provider or login settings.",
   "点击「应用」将把当前 ChatGPT 登录保存到本机账号库，保留中转 Key 和模型选择。重启 Codex 后生效。": "Apply to save the current ChatGPT login locally and keep the relay key and model selection. Restart Codex to apply.",

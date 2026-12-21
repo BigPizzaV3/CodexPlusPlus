@@ -4,6 +4,7 @@ import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 import vm from "node:vm";
 import ts from "typescript";
+import * as model from "./gateway-model.ts";
 import * as jsxRuntime from "react/jsx-runtime";
 import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
 
@@ -62,7 +63,7 @@ test("Pi 配置弹窗读取原文，保存失败保留草稿，成功才关闭",
       ...hooks,
       createContext: () => null, useId: t.mock.fn(() => "config-dialog"),
     },
-    "./i18n": translate,
+    "./i18n": translate, "./gateway-model": model,
     "./cx-layout": { CxLoading: "loading" },
     "./use-modal-shell": {
       useModalShell: ({ onClose, labelledBy, dirty }: { onClose: () => void; labelledBy: string; dirty?: boolean }) => {
@@ -105,6 +106,59 @@ test("Pi 配置弹窗读取原文，保存失败保留草稿，成功才关闭",
   save().onClick();
   await settle();
   assert.equal(close.mock.callCount(), 1);
+});
+
+test("VS Code 快捷设置只修改白名单草稿，手写 JSONC 不被覆盖，点保存才提交", async () => {
+  for (const agent of ["vscode", "vscode-insiders", "vscodium"]) {
+    const hooks = screenHooks();
+    const original = { source: "User/settings.json", contents: '{\n  "editor.fontSize": 15\n}' };
+    const saved: any[] = [];
+    const modules: Record<string, unknown> = {
+      "react/jsx-runtime": jsxRuntime,
+      "react-dom": { createPortal: (child: unknown) => child },
+      react: { ...hooks, createContext: () => null, useId: () => "config" },
+      "./i18n": translate, "./gateway-model": model,
+      "./cx-layout": { CxLoading: "loading" },
+      "./use-modal-shell": { useModalShell: () => ({}) },
+      "@/components/ui/button": { Button: "button" },
+      "@tauri-apps/api/core": { invoke: async (command: string, args: unknown) => {
+        if (command === "read_agent_config") return { ...original, inputFormat: "JSON", editable: true };
+        assert.equal(command, "save_agent_config");
+        saved.push(structuredClone(args));
+      } },
+      "lucide-react": { X: "x" },
+    };
+    const context = vm.createContext({ exports: {}, document: { body: {} }, require: (name: string) => modules[name] });
+    vm.runInContext(dialogCode, context);
+    const render = () => hooks.render(() => context.exports.AgentConfigDialog({ agent, name: agent, onClose() {} }));
+    const field = () => render().find((item) => item.type === "textarea").props;
+    const button = (title: string) => render().find((item) => item.props.children === title)?.props;
+    render();
+    await settle();
+    if (agent === "vscodium") {
+      assert.equal(button("在 Copilot 启用自备模型"), undefined);
+      continue;
+    }
+    assert.equal(button("保存").disabled, true);
+    button("在 Copilot 启用自备模型").onClick();
+    button("在 Chat 使用 Codex 扩展").onClick();
+    const prefs = field().value;
+    assert.deepEqual(JSON.parse(prefs), {
+      "editor.fontSize": 15, "chat.agentHost.byokModels.enabled": true, "chat.editor.codex.preferAgentHost": false,
+    });
+    button("Codex 框架恢复默认").onClick();
+    button("Copilot 自备模型恢复默认").onClick();
+    assert.equal(field().value, original.contents);
+    field().onChange({ currentTarget: { value: "// keep\n{}" } });
+    assert.equal(button("在 Copilot 启用自备模型").disabled, true);
+    button("在 Copilot 启用自备模型").onClick();
+    assert.equal(field().value, "// keep\n{}");
+    field().onChange({ currentTarget: { value: prefs } });
+    assert.deepEqual(saved, []);
+    button("保存").onClick();
+    await settle();
+    assert.deepEqual(saved, [{ agent, original, contents: prefs }]);
+  }
 });
 
 const appBody = app.statements.filter(ts.isFunctionDeclaration).find((node) => node.name?.text === "App")!.body!;
