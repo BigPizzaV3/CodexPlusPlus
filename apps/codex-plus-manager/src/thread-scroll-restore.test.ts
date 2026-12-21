@@ -1042,6 +1042,18 @@ test("sidebar wheel and touch input do not cancel a focused conversation or reso
   assert.equal(runtime.userCancelledRestoreSessionId, sessionId);
 });
 
+test("the sidebar comparison switch restores original scroll dispatch (#3858)", () => {
+  const { context, scroller } = fixture();
+  Object.assign(context.window, { __CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__: false });
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  let saves = 0;
+  context.scheduleThreadScrollSave = () => { saves++; };
+  context.bindThreadScrollListener(scroller);
+  context.threadScrollRuntime().scrollListener({ target: {} });
+  assert.equal(saves, 1);
+});
+
 test("nested scroll events do not schedule saving the conversation (#3858)", () => {
   const { context, scroller } = fixture();
   context.codexPlusBackendSettingsLoaded = true;

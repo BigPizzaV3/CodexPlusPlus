@@ -166,8 +166,10 @@
 
   let lastSidebarScrollAt = -Infinity;
   let sidebarScanDeadline = 0;
+  // 独立于只读轮询开关，供同一构建在不同 GPU 上采集侧栏对照。
+  const optimizeSidebarScroll = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
   function sidebarRowContentOnly(mutations) {
-    return mutations?.length > 0 && mutations.every(({ type, target }) =>
+    return optimizeSidebarScroll && mutations?.length > 0 && mutations.every(({ type, target }) =>
       type === "childList" && target?.closest?.(selectors.sidebarThread));
   }
   function onSidebarScroll(event) {
@@ -191,7 +193,7 @@
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
-  document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
+  if (optimizeSidebarScroll) document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
     document.removeEventListener("scroll", onSidebarScroll, true);

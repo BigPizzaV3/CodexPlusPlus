@@ -169,11 +169,13 @@
         background: var(--color-token-bg-secondary, transparent);
         color: var(--color-token-text-primary, inherit);
       }
+      ${window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ === false ? "" : `
       /* 不让整列透明按钮的 SVG 也参与图层合成（#3858）。保留按钮、可访问名称和占位，
          悬停、键盘焦点及打开菜单时沿用原生图标。 */
       [data-codex-delete-row="true"]:not(:hover):not(:focus-within):not(.codex-session-more-open) .${actionGroupClass} .codex-session-action-inner {
         visibility: hidden;
       }
+      `}
       [data-codex-delete-row="true"] .${actionGroupClass}:focus-within,
       [data-codex-delete-row="true"]:hover .${actionGroupClass} {
         opacity: 1;

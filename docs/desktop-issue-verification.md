@@ -36,6 +36,8 @@ cargo test --release -p codex-plus-core --test resident_helper -- --nocapture
 
 在管理器前端目录运行 `node --test src/read-scheduler.test.ts`。用固定时钟、同一会话和同一批只读路由运行十分钟，分别统计传统轮询和错峰调度的桥接次数。覆盖暂停、恢复、热重载以及桥接请求慢于轮询间隔的情况。只在隔离调试窗口中，可以在重新注入前设置 `window.__CODEX_PLUS_ADAPTIVE_POLLING__ = false` 作为对照。该开关不写入用户配置，不影响写操作和模型转发。
 
+侧栏渲染有独立对照开关。在隔离窗口注入前设置 `window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ = false` 会恢复侧栏滚动的原始事件处理、扫描节拍和透明图标绘制，轮询策略不变。删除该属性或设为 `true` 后重新注入即可恢复优化。键盘聚焦可见、保留拓展挂载的原始按钮等交互修复在两组中都生效。
+
 用同一客户端、相同窗口大小和相同会话数量独立测量滚动。保留主题、缩放和 GPU 设置，记录滚轮事件数、帧间隔 P95、最大值和超过 50 毫秒的次数。合成列表不能代表真实大型会话，桥接次数也不能当成 CPU 百分比。
 
 ## CDP 回环探测（#3858、#3191）

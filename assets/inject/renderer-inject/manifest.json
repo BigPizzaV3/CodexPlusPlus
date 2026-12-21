@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3561
+      "lines": 3563
     },
     {
       "name": "20-menu.js",
@@ -133,7 +133,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2172
+      "lines": 2174
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -313,7 +313,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 243
+      "lines": 245
     },
     {
       "name": "98-avatar-overlay-layout.js",

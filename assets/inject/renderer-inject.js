@@ -8309,11 +8309,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-token-bg-secondary, transparent);
         color: var(--color-token-text-primary, inherit);
       }
+      ${window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ === false ? "" : `
       /* 不让整列透明按钮的 SVG 也参与图层合成（#3858）。保留按钮、可访问名称和占位，
          悬停、键盘焦点及打开菜单时沿用原生图标。 */
       [data-codex-delete-row="true"]:not(:hover):not(:focus-within):not(.codex-session-more-open) .${actionGroupClass} .codex-session-action-inner {
         visibility: hidden;
       }
+      `}
       [data-codex-delete-row="true"] .${actionGroupClass}:focus-within,
       [data-codex-delete-row="true"]:hover .${actionGroupClass} {
         opacity: 1;
@@ -32875,7 +32877,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     runtime.scrollListener = runtime.scrollListener || ((event) => {
       // 捕获阶段也会收到侧栏、代码块等嵌套滚动，只有正文自身位移才需要恢复或保存。
-      if (event?.target && event.target !== runtime.activeScroller
+      if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+          && event?.target && event.target !== runtime.activeScroller
           && !(runtime.scrollListenerUsesWindow && (event.target === document || event.target === window))) return;
       // 原生 footer 的补偿在绘制前触发 scroll，不能等下一轮定时恢复才校正。
       if (document.visibilityState !== "hidden" && !runtime.resumeSessionId && activeThreadScrollRestoreLock()) {
@@ -33068,7 +33071,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   function eventTargetsActiveThreadScroller(event) {
     // 焦点可能仍在正文里。先排除侧栏，避免每个滚轮事件都遍历全部会话并撤销正文恢复（#3858）。
-    if ((event?.type === "wheel" || event?.type === "touchmove")
+    if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+        && (event?.type === "wheel" || event?.type === "touchmove")
         && event.target?.closest?.(selectors.sidebarScrollRoot)) return false;
     if (event?.type === "click") {
       const button = event.target?.closest?.("button");
@@ -60511,8 +60515,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   let lastSidebarScrollAt = -Infinity;
   let sidebarScanDeadline = 0;
+  // 独立于只读轮询开关，供同一构建在不同 GPU 上采集侧栏对照。
+  const optimizeSidebarScroll = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
   function sidebarRowContentOnly(mutations) {
-    return mutations?.length > 0 && mutations.every(({ type, target }) =>
+    return optimizeSidebarScroll && mutations?.length > 0 && mutations.every(({ type, target }) =>
       type === "childList" && target?.closest?.(selectors.sidebarThread));
   }
   function onSidebarScroll(event) {
@@ -60536,7 +60542,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
-  document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
+  if (optimizeSidebarScroll) document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
     document.removeEventListener("scroll", onSidebarScroll, true);

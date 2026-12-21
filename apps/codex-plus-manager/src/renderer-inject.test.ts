@@ -294,6 +294,14 @@ describe("session more menu lifecycle", () => {
 });
 
 describe("session row action buttons", () => {
+  it("can disable the idle icon style without removing hover or keyboard actions (#3858)", () => {
+    const idleIcons = /\.codex-session-action-inner \{\s*visibility: hidden;/;
+    assert.match(installRendererStyle()[0].textContent ?? "", idleIcons);
+    const css = installRendererStyle(false)[0].textContent ?? "";
+    assert.doesNotMatch(css, idleIcons);
+    assert.match(css, /:focus-within,\s*\[data-codex-delete-row="true"\]:hover [^\n]+ \{\s*opacity: 1;/);
+  });
+
   it("only skips painting idle icons, preserving hover, focus and the open menu (#3858)", async () => {
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
     assert.match(style, /:not\(:hover\):not\(:focus-within\):not\(\.codex-session-more-open\)[^\n]+\.codex-session-action-inner \{\s*visibility: hidden;/);
@@ -709,10 +717,10 @@ it("only reveals floating-panel content after the shell has settled open", async
   }
 });
 
-function installRendererStyle() {
+function installRendererStyle(sidebarOptimization?: boolean) {
   const source = rendererSource("installStyle");
   const values = rendererSource("styleId", "codexDeleteStyleVersion",
-    ...Array.from(source.matchAll(/\$\{([A-Za-z_$][A-Za-z0-9_$]*)/g), ([, name]) => name));
+    ...Array.from(source.matchAll(/\$\{([A-Za-z_$][A-Za-z0-9_$]*)/g), ([, name]) => name).filter((name) => name !== "window"));
   const appended: Array<{ dataset: Record<string, string>; id?: string; textContent?: string }> = [];
   const document = {
     getElementById() {
@@ -727,9 +735,8 @@ function installRendererStyle() {
       },
     },
   };
-  const install = new Function("document", `${values}\n${source}\ninstallStyle();`) as (documentValue: typeof document) => void;
-
-  install(document);
+  const install = new Function("document", "window", `${values}\n${source}\ninstallStyle();`);
+  install(document, { __CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__: sidebarOptimization });
   return appended;
 }
 
@@ -2276,7 +2283,7 @@ return {
 });
 
 describe("renderer injection scan scheduling", () => {
-  async function scheduler() {
+  async function scheduler(sidebarOptimization?: boolean) {
     const schedule = await readFile(new URL("../../../assets/inject/renderer-inject/98-scan-schedule.js", import.meta.url), "utf8");
     const listeners = new Set<() => void>();
     const timers = new Map<number, () => void>(), frames = new Map<number, () => void>();
@@ -2302,7 +2309,8 @@ describe("renderer injection scan scheduling", () => {
       for (const [key, run] of [...jobs]) { jobs.delete(key); run(); }
     }
     const env = {
-      window: { removeEventListener() {} }, document, Date: { now: () => now },
+      window: { removeEventListener() {}, __CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__: sidebarOptimization },
+      document, Date: { now: () => now },
       setTimeout: queue(timers), clearTimeout: (id: number) => timers.delete(id),
       requestAnimationFrame: queue(frames), cancelAnimationFrame: (id: number) => frames.delete(id),
       setInterval: (cb: () => void) => { retry = cb; return ++id; }, clearInterval: () => { retry = undefined; },
@@ -2357,6 +2365,18 @@ describe("renderer injection scan scheduling", () => {
     h.cleanup();
     assert.equal(h.frames.size + h.timers.size + h.listeners.size, 0);
     assert.deepEqual(h.steps, ["light", "deferred", "light"]);
+  });
+
+  it("can turn off sidebar coalescing independently of bridge polling (#3858)", async () => {
+    const h = await scheduler(false);
+    h.visible(true); h.tick(); h.frame();
+    h.steps.length = 0;
+    assert.equal(h.watchingScroll(), false);
+    const row = { nodeType: 1, closest: (s: string) => s.includes("data-app-action-sidebar-thread-id") ? {} : null };
+    h.scheduleScan([{ type: "childList", target: row, addedNodes: [], removedNodes: [] }]);
+    h.advance(200); h.tick(); h.frame();
+    assert.deepEqual(h.steps, ["light", "deferred"]);
+    h.cleanup();
   });
 
   it("coalesces scrolling row updates but keeps a deadline and releases on a mixed mutation (#3858)", async () => {
