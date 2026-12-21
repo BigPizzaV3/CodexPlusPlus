@@ -1,0 +1,18 @@
+{
+  "id": "task-session-links",
+  "name": "任务面板 · 关联会话",
+  "version": "1.2.0",
+  "description": "翻页和模糊搜索最近会话，批量关联，汇总手动和自动关联的运行状态，在当前窗口新建任务对话。",
+  "engines": {
+    "codexpp": 1
+  },
+  "renderer": [
+    "renderer.js"
+  ],
+  "permissions": {
+    "routes": []
+  },
+  "backend": {
+    "script": "backend.mjs"
+  }
+}
