@@ -128,6 +128,11 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 
 **在 VS Code 切换框架后找不到模型。** 「VS Code Chat」写入本机的 `chatLanguageModels.json` 与 `chat.defaultModel`。在本地 Copilot 框架下选 `codexplus` 分组，必要时执行 `Developer: Reload Window`。新版使用 `customendpoint` 与 `chat-completions`，旧版 Copilot Chat 可能使用 `customoai`。更改协议字段不会替 Claude 或 Codex 框架完成认证。使用这两个框架时，请按各自的要求登录或配置模型。要接入独立的 Claude Code 或 Codex 客户端，在「Agent 接入」里分别选择对应的 Agent。
 
+**在 VS Code 内置 Claude 中使用网关模型（#3839）。** 在「Agent 接入」启用 VS Code Chat 或 Insiders，保存供应商和模型。展开同一行，在「内置 Claude 框架」选择模型，确认「打开独立窗口」。在新窗口的本机 Agents 会话选择 Claude，并在 Anthropic 组选择该模型。首次使用时按 VS Code 提示安装官方 SDK。到网关查看该 VS Code 绑定的请求可以确认走向。需要版本支持[内置 Claude 的原生模型](https://github.com/microsoft/vscode-docs/blob/main/docs/agents/run/agent-harnesses.md)，且组织允许使用该框架与自带模型。找不到 Claude 时检查 `chat.agentHost.claudeAgent.enabled`。旧版本、仅允许 Copilot 的工作区及远程宿主不适用。
+
+- [专用用户目录](https://code.visualstudio.com/docs/configure/command-line#_isolating-vs-code-instances)按版本复用，扩展目录和 Claude 配置目录也独立。切换模型或轮换令牌后先退出此前的专用窗口，再从这里启动。普通窗口、独立 Claude Code 配置和网关默认模型保持原样。支持标准安装路径。
+- 启动环境传给[原生 SDK](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts)的是对应 VS Code 的回环地址、本机绑定令牌和[所选模型](https://code.claude.com/docs/en/model-config)，并开启[网关模型发现](https://code.claude.com/docs/en/llm-gateway)。网关处理 Messages 和 Chat Completions 的转换。选择支持工具调用的模型。窗口、扩展和集成终端可能继承令牌，请只打开受信任的项目。断开接入会停用该绑定。
+
 按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
 
 **在其他 Agent 中委派给 WorkBuddy 或 TRAE。** 在「Agent 协作 → 子 Agent」中按需启用 WorkBuddy Code 或 TRAE CLI。先在本机安装并登录对应的官方 CLI，路径留空时查找 `codebuddy` 或 `traecli`，也可以指定可信的可执行文件绝对路径。模型留空使用该 CLI 的默认值。两项默认关闭，升级不会更改已选的默认子 Agent。

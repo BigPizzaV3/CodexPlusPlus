@@ -27,6 +27,7 @@ mod layout_snapshot;
 mod prompt_presets_commands;
 mod provider_lookup_commands;
 mod skydive;
+mod vscode_claude;
 mod remote_control_commands;
 mod remote_control_worker;
 mod request_inspect_commands;
@@ -767,6 +768,7 @@ pub fn run() {
             commands::delete_skill_repo,
             commands::open_external_url,
             skydive::open_chatgpt_skydive,
+            vscode_claude::launch_vscode_claude,
             commands::repair_shortcuts,
             commands::check_update,
             commands::skip_update_version,

@@ -5,6 +5,14 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "内置 Claude 框架": "Built-in Claude harness",
+  "打开独立窗口": "Open isolated window",
+  "已请求打开独立窗口。请在本机 Agents 窗口选择 Claude 的 Anthropic 模型。首次使用可能需要按提示下载 SDK。": "Launch requested. Choose an Anthropic model under Claude in the local Agents window. VS Code may prompt you to download the SDK on first use.",
+  "在标准安装位置找不到对应版本的 VS Code。": "This edition of VS Code was not found in the standard installation locations.",
+  "请先接入此版本的 VS Code 并启动本地网关。": "Connect this edition of VS Code and start the local gateway first.",
+  "模型列表已变化，请刷新后重新选择。": "The model list has changed. Refresh it and select the model again.",
+  "无法打开 VS Code 独立窗口。请检查安装位置和目录权限。": "Could not open an isolated VS Code window. Check the installation path and folder permissions.",
+  "需要支持原生 Claude SDK 的本机 VS Code。使用当前网关，独立保存窗口、扩展和 Claude 配置。": "Requires a local VS Code build with native Claude SDK support. Uses this gateway with separate window data, extensions, and Claude settings.",
   "用 codebuddy 在指定目录回答问题，禁用内置工具。任务交给该 CLI，按其登录账户和模型计费。": "Use codebuddy to answer questions in the selected directory with built-in tools disabled. The CLI handles the task and bills its signed-in account for the model used.",
   "用 traecli 在指定目录做只读分析。任务交给该 CLI，按其登录账户和模型计费。": "Use traecli for read-only analysis in the selected directory. The CLI handles the task and bills its signed-in account for the model used.",
   "若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。": "If your API provider allows external use, you can connect multiple agents to that provider. The provider’s API billing terms apply.",
@@ -5581,6 +5589,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "用 {0} 打开独立的 VS Code 窗口。该窗口及其终端和扩展可使用本机网关令牌，请只打开受信任的项目。更换模型或令牌前请先完全退出此前的专用窗口。": "Open an isolated VS Code window with {0}. The window, terminals, and extensions can use the local gateway token. Only open trusted projects. Fully quit any previous dedicated window before changing the model or token.",
   "第 {0} 个 Key": "Key {0}",
   "网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。": "The gateway cannot forward {0} credits. To delegate tasks directly, enable the official CLI under Agent Collaboration.",
   "请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。": "Use only the URL and key issued by your API provider. Do not paste {0} sign-in credentials. Separate API charges apply. Fetch or enter models manually.",

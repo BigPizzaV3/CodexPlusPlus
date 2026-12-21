@@ -199,6 +199,55 @@ fn claude_request(stream: bool) -> Value {
     })
 }
 
+// VS Code 内置 Claude 通过原生 SDK 使用 Bearer 和 Messages，沿用 VS Code 的绑定。
+async fn vscode_native_claude_roundtrips(port: u16) {
+    for agent in ["vscode", "vscode-insiders"] {
+        let token = format!("cpx-gw-{agent}-test");
+        let (base, seen) = mock_upstream(vec![(200, "text/event-stream", chat_sse("editor"))]).await;
+        let mut gateway = GatewaySettings {
+            providers: providers(vec![relay(
+                "editor-provider",
+                &base,
+                "sk-upstream",
+                RelayProtocol::ChatCompletions,
+                "primary-model\neditor-model",
+            )]),
+            ..GatewaySettings::default()
+        };
+        gateway.bindings.insert(agent.into(), binding("primary-model", &token));
+        gateway.bindings.insert("claude".into(), binding("primary-model", "claude-only"));
+        save(&gateway);
+        let api = format!("http://127.0.0.1:{port}/gw/{agent}/v1");
+        let client = reqwest::Client::new();
+        let models = client.get(format!("{api}/models")).bearer_auth(&token)
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert!(models["data"].as_array().unwrap().iter().any(|m| {
+            m["id"] == "editor-model" && m["display_name"].is_string()
+        }), "{models}");
+        let mut request = claude_request(true);
+        request["model"] = json!("editor-model");
+        for (key, expected) in [("claude-only", 401), (token.as_str(), 200)] {
+            let reply = client.post(format!("{api}/messages")).bearer_auth(key)
+                .header("anthropic-version", "2023-06-01").json(&request).send().await.unwrap();
+            let status = reply.status().as_u16();
+            let body = reply.text().await.unwrap();
+            assert_eq!(status, expected, "{body}");
+            if expected == 200 {
+                let events = sse_events(&body);
+                assert!(events.iter().any(|e| e["delta"]["text"] == "editor"), "{body}");
+                assert_eq!(events.last().unwrap()["type"], "message_stop");
+            }
+        }
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (head, body) = &captured[0];
+        assert!(head.starts_with("POST /v1/chat/completions"));
+        assert!(!head.contains(&token));
+        assert!(head.to_ascii_lowercase().contains("authorization: bearer sk-upstream"));
+        assert_eq!(body["model"], "editor-model");
+    }
+}
+
 async fn native_auth_compatibility(home: &std::path::Path) {
     use base64::Engine;
     use codex_plus_core::native_auth;
@@ -537,6 +586,7 @@ async fn gateway_end_to_end() {
         listener.local_addr().unwrap().port()
     };
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
+    vscode_native_claude_roundtrips(port).await;
     let token = "cpx-gw-claude-e2e";
 
     // —— 1. Claude → Chat 上游，流式文本；未知模型名改写成主模型 ——
