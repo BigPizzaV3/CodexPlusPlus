@@ -324,7 +324,7 @@
     const metadata = codexModelCatalog?.modelMetadata || codexModelCatalog?.model_metadata;
     const entry = metadata?.[model];
     const display = entry?.displayName || entry?.display_name;
-    return typeof display === "string" && display.trim() ? display.trim() : model;
+    return typeof display === "string" && display.trim() ? codexPlusModelDisplayName(entry, model) : model;
   }
 
   function codexPlusModelPickerDefaultRows(list) {
@@ -1913,7 +1913,10 @@
       return;
     }
     const activeEffort = codexPlusModelPickerActiveEffort(list, target, efforts);
-    const modelName = native?.modelName || target?.name || target?.label || "";
+    const modelName = codexPlusModelDisplayName(
+      codexModelCatalog?.modelMetadata?.[target?.slug] || codexModelCatalog?.model_metadata?.[target?.slug],
+      native?.modelName || target?.name || target?.label || "",
+    );
     const signature = JSON.stringify([modelName, activeEffort, efforts.map((item) => [item.value, item.label, !!item.locked])]);
     let pane = shell.querySelector(":scope > .codex-plus-model-reasoning");
     shell.setAttribute("data-codex-plus-model-shell-has-reasoning", "true");

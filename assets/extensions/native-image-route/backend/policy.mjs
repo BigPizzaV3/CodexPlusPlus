@@ -81,10 +81,17 @@ export function plan(input, mode = "inspect") {
   if (!settings) return reject("invalid_settings");
   const target = catalog(input.gateway);
   if (target.decision !== "catalog") return target;
+  const configuredModel = this?.model;
+  const override = typeof configuredModel === "string" &&
+    configuredModel.trim() !== "" && configuredModel.trim() !== "auto";
+  if (override && !target.models.includes(configuredModel.trim())) {
+    return reject("model_unavailable");
+  }
   return {
     decision: mode === "route" || mode === "fixture" ? mode : "inspect",
-    providerId: target.providerId,
-    model: target.model,
+    providerId: override ? configuredModel.trim().split("/")[0] : target.providerId,
+    model: override ? configuredModel.trim().slice(configuredModel.trim().indexOf("/") + 1) : target.model,
+    modelOverride: override,
     operation: input.references > 0 ? "edits" : "generations",
     maxAttempts: 1,
     ...settings,
@@ -94,7 +101,7 @@ export function plan(input, mode = "inspect") {
 export default function activate({ provide, config }) {
   const service = Object.freeze(Object.assign(Object.create(null), {
     catalog,
-    plan: (input) => plan(input, config?.mode),
+    plan: (input) => plan.call(config, input, config?.mode),
   }));
   provide("nativeImageRoute.policy.v1", service);
   return Object.create(null);

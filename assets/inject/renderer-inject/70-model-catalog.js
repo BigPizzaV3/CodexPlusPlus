@@ -457,9 +457,10 @@
     if (!descriptor || !metadata) return false;
     let changed = false;
     for (const key of ["displayName", "description", "defaultReasoningEffort", "contextWindow", "maxContextWindow", "context_window", "max_context_window"]) {
-      const valid = typeof metadata[key] === "string" ? !!metadata[key] : Number.isFinite(metadata[key]) && metadata[key] > 0;
-      if (valid && descriptor[key] !== metadata[key]) {
-        descriptor[key] = metadata[key];
+      const value = key === "displayName" ? codexPlusModelDisplayName(metadata, modelName) : metadata[key];
+      const valid = typeof value === "string" ? !!value : Number.isFinite(value) && value > 0;
+      if (valid && descriptor[key] !== value) {
+        descriptor[key] = value;
         changed = true;
       }
     }
@@ -490,6 +491,30 @@
     return changed;
   }
 
+  function codexPlusModelDisplayName(metadata, modelName) {
+    const raw = metadata?.displayName || metadata?.display_name || modelName;
+    const value = typeof raw === "string" ? raw.trim() : String(modelName || "").trim();
+    const match = value.match(/^(.*\S)\s*[（(]([^（()）]{1,64})[)）]$/u);
+    if (!match) return value;
+    const description = typeof metadata?.description === "string" ? metadata.description : "";
+    const separator = description.lastIndexOf(" · ");
+    const providers = [
+      metadata?.codex_plus_group,
+      metadata?.providerName,
+      metadata?.provider_name,
+      metadata?.provider,
+      separator > 0 ? description.slice(separator + 3).trim() : "",
+      codexModelCatalog.provider_name,
+      codexModelCatalog.model_provider,
+      codexModelCatalog.codex_model_provider,
+    ];
+    const suffix = match[2].trim().toLowerCase();
+    if (!providers.some((provider) => typeof provider === "string" && provider.trim().toLowerCase() === suffix)) {
+      return value;
+    }
+    return match[1].trim();
+  }
+
   function codexPlusModelDescriptor(modelName) {
     const metadata = codexPlusModelMetadata(modelName);
     const modalities = codexPlusModelInputModalities(metadata);
@@ -499,7 +524,7 @@
       id: modelName,
       slug: modelName,
       name: modelName,
-      displayName: metadata?.displayName || modelName,
+      displayName: codexPlusModelDisplayName(metadata, modelName),
       description: metadata?.description || codexModelCatalog.provider_name || codexModelCatalog.model_provider || modelName,
       hidden: metadata?.hidden === true,
       isDefault: false,

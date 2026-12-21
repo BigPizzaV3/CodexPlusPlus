@@ -76,12 +76,25 @@ test("只路由明确标记的原生图片操作", () => {
       decision: "route",
       providerId: "test-api",
       model: "gpt-image-2",
+      modelOverride: false,
       operation: "generations",
       maxAttempts: 1,
       n: 1,
       aspectRatio: "3:4",
     },
   );
+});
+
+test("可以固定选择目录中的可用 API 图片模型", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary(),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+  assert.equal(result.modelOverride, true);
 });
 
 test("编辑请求必须使用归属本地的参考图片", () => {

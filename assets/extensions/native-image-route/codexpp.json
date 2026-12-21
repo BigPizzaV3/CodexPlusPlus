@@ -1,9 +1,15 @@
 {
   "id": "native-image-route",
   "name": "ChatGPT 原生图片路由",
-  "version": "0.2.0",
-  "description": "需要配套 Codex++ 宿主。生图模型跟随 Codex 当前的 API 网关设置。",
+  "version": "0.3.0",
+  "description": "需要配套 Codex++ 宿主。可在拓展设置中选择 API 生图模型与确认方式。",
   "engines": { "codexpp": 1 },
+  "permissions": {
+    "routes": [
+      "/native-image-route/model-catalog",
+      "/native-image-route/select-model"
+    ]
+  },
   "backend": {
     "script": "backend/policy.mjs",
     "provides": ["nativeImageRoute.policy.v1"]
@@ -16,8 +22,30 @@
       "options": [
         { "value": "inspect", "label": "仅检查，不发送" },
         { "value": "fixture", "label": "本地测试图，不联网" },
-        { "value": "route", "label": "API 模型，每次发送前确认" }
+        { "value": "route", "label": "API 模型路由" }
       ]
+    },
+    "model": {
+      "type": "string",
+      "title": "生图模型",
+      "description": "自动会跟随 Codex++ 当前生图模型；也可以固定选择一个已启用的 API 图片模型。",
+      "default": "auto"
+    },
+    "confirmation": {
+      "type": "select",
+      "title": "付费请求确认",
+      "description": "直接生成会跳过每次请求的确认框；每次询问是默认值。",
+      "default": "ask",
+      "options": [
+        { "value": "ask", "label": "每次询问" },
+        { "value": "direct", "label": "不询问，直接出图" }
+      ]
+    },
+    "conversation": {
+      "type": "boolean",
+      "title": "普通聊天",
+      "description": "在 ChatGPT 原生会话中使用 Codex++ 当前聊天模型，并允许模型按需生成或编辑本地图片。",
+      "default": true
     }
   }
 }

@@ -22,8 +22,6 @@ fn api_provider<'a>(
     gateway: &'a GatewaySettings,
     provider_id: &str,
 ) -> Option<&'a super::store::GatewayProvider> {
-    let binding = gateway.active_binding(&ToolId::Codex)?;
-    if binding.pool_exclude.iter().any(|id| id == provider_id) { return None; }
     let provider = gateway.provider(provider_id)?;
     let relay = &provider.relay;
     (provider.enabled
@@ -68,16 +66,12 @@ fn configured_target(gateway: &GatewaySettings) -> Option<(String, String)> {
 
 fn validate(gateway: &GatewaySettings) -> Result<()> {
     ensure!(gateway.active_binding(&ToolId::Codex).is_some(), "binding");
-    ensure!(configured_target(gateway).is_some(), "selection");
     Ok(())
 }
 
 pub(crate) fn catalog(gateway: &GatewaySettings) -> Value {
-    let options: Vec<_> = images::options(gateway)
+    let options: Vec<_> = api_image_options(gateway)
         .into_iter()
-        .filter(|option| {
-            !option.vendor_picks && api_provider(gateway, &option.provider_id).is_some()
-        })
         .map(|o| json!({"id":o.id,"model":o.model,"providerId":o.provider_id,"vendorPicks":false}))
         .collect();
     json!({
@@ -87,10 +81,62 @@ pub(crate) fn catalog(gateway: &GatewaySettings) -> Value {
     })
 }
 
+fn api_image_options(gateway: &GatewaySettings) -> Vec<images::ImageOption> {
+    images::options(gateway)
+        .into_iter()
+        .filter(|option| {
+            !option.vendor_picks && api_provider(gateway, &option.provider_id).is_some()
+        })
+        .collect()
+}
+
+/// 原生图片页选择器只允许绑定当前可用的纯 API 图片模型；`auto` 保留 Codex 的默认选择。
+pub(crate) fn select_model(gateway: &mut GatewaySettings, selection: &str) -> Result<()> {
+    ensure!(
+        !selection.is_empty() && selection.trim() == selection,
+        "图片模型选择无效"
+    );
+    ensure!(
+        !gateway
+            .image_model_for(&ToolId::Codex)
+            .eq_ignore_ascii_case(images::IMAGE_OFF),
+        "图片生成已关闭"
+    );
+
+    let options = api_image_options(gateway);
+    if selection == "auto" {
+        let defaults = options
+            .iter()
+            .filter(|option| option.model.eq_ignore_ascii_case(DEFAULT_MODEL))
+            .count();
+        ensure!(defaults == 1, "默认图片模型不可用或有歧义");
+        gateway.image_models.remove(ToolId::Codex.as_str());
+        return Ok(());
+    }
+
+    let option = options
+        .iter()
+        .find(|option| option.id == selection)
+        .context("图片模型不可用")?;
+    gateway
+        .image_models
+        .insert(ToolId::Codex.as_str().to_string(), option.id.clone());
+    Ok(())
+}
+
 pub(crate) fn selected(gateway: &GatewaySettings, provider_id: &str, model: &str) -> bool {
     configured_target(gateway).is_some_and(|target| {
         target.0 == provider_id && target.1 == model && api_provider(gateway, provider_id).is_some()
     })
+}
+
+pub(crate) fn available(gateway: &GatewaySettings, provider_id: &str, model: &str) -> bool {
+    api_provider(gateway, provider_id).is_some()
+        && images::options(gateway).iter().any(|option| {
+            !option.vendor_picks
+                && option.provider_id.eq_ignore_ascii_case(provider_id)
+                && option.model.eq_ignore_ascii_case(model)
+        })
 }
 
 pub(crate) struct Upload {
@@ -178,30 +224,35 @@ fn inline_image_payload(src: &str) -> Result<Option<&str>> {
     Ok(Some(payload))
 }
 
-/// 确认绑定实际 URL。确认后重新读取网关，在选择凭据后还会再次确认最终请求地址。
-pub(crate) fn destination(gateway: &GatewaySettings, provider_id: &str, model: &str, edit: bool) -> Result<reqwest::Url> {
-    ensure!(selected(gateway, provider_id, model), "binding");
-    let provider = api_provider(gateway, provider_id).context("provider")?;
-    let base = provider.relay.upstream_base_url.trim();
-    let endpoint = if edit { crate::protocol_proxy::image_edits_url(base) }
-        else { crate::protocol_proxy::image_generations_url(base) };
-    let url = reqwest::Url::parse(&endpoint)?;
-    ensure!(url.username().is_empty() && url.password().is_none() && url.query().is_none()
-        && url.fragment().is_none() && (url.scheme()=="https" || (cfg!(test) && url.host_str()==Some("127.0.0.1") && url.scheme()=="http")), "url");
-    Ok(url)
-}
-
 pub(crate) async fn submit(
     provider_id: &str,
     model: &str,
-    approved: &reqwest::Url,
     fields: Value,
     files: &[Upload],
     allowed: impl Fn() -> bool,
 ) -> Result<Value> {
+    submit_with_selection(provider_id, model, fields, files, false, allowed).await
+}
+
+pub(crate) async fn submit_with_selection(
+    provider_id: &str,
+    model: &str,
+    fields: Value,
+    files: &[Upload],
+    allow_model_override: bool,
+    allowed: impl Fn() -> bool,
+) -> Result<Value> {
     let gateway = snapshot()?;
-    ensure!(destination(&gateway, provider_id, model, !files.is_empty())? == *approved, "binding");
-    dispatch(&gateway, provider_id, model, fields, files, allowed).await
+    dispatch_with_selection(
+        &gateway,
+        provider_id,
+        model,
+        fields,
+        files,
+        allow_model_override,
+        allowed,
+    )
+    .await
 }
 
 async fn dispatch(
@@ -212,8 +263,34 @@ async fn dispatch(
     files: &[Upload],
     allowed: impl Fn() -> bool,
 ) -> Result<Value> {
+    dispatch_with_selection(gateway, provider_id, model, fields, files, false, allowed).await
+}
+
+async fn dispatch_with_selection(
+    gateway: &GatewaySettings,
+    provider_id: &str,
+    model: &str,
+    fields: Value,
+    files: &[Upload],
+    allow_model_override: bool,
+    allowed: impl Fn() -> bool,
+) -> Result<Value> {
     validate(gateway)?;
-    ensure!(selected(gateway, provider_id, model), "selection");
+    ensure!(
+        !gateway.codex_image_disabled
+            && !gateway
+                .image_model_for(&ToolId::Codex)
+                .eq_ignore_ascii_case(images::IMAGE_OFF),
+        "images disabled"
+    );
+    ensure!(
+        if allow_model_override {
+            available(gateway, provider_id, model)
+        } else {
+            selected(gateway, provider_id, model)
+        },
+        "selection"
+    );
     let provider = api_provider(gateway, provider_id).context("provider")?;
     let keys = key_pool::order_credentials(
         &provider.relay,
@@ -249,7 +326,14 @@ async fn dispatch(
         crate::protocol_proxy::image_generations_url(base)
     };
     let url = reqwest::Url::parse(&endpoint)?;
-    ensure!(url == destination(gateway, provider_id, model, edit)?, "binding");
+    let test_local = cfg!(test) && url.host_str() == Some("127.0.0.1") && url.scheme() == "http";
+    ensure!(
+        (url.scheme() == "https" || test_local)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none(),
+        "url"
+    );
     let raw = images::prepare_request_body_with_config(
         &serde_json::to_vec(&fields)?,
         "application/json",
@@ -324,7 +408,7 @@ async fn dispatch(
     let mut result: Value = serde_json::from_slice(&bytes)?;
     let rows = result["data"].as_array_mut().context("data")?;
     ensure!(
-        (1..=4).contains(&rows.len()) && rows.len() as u64 == fields["n"].as_u64().context("count")?,
+        !rows.is_empty() && rows.len() as u64 <= fields["n"].as_u64().context("count")?.min(4),
         "count"
     );
     for item in rows {
@@ -389,6 +473,48 @@ mod tests {
     fn fields() -> Value {
         json!({"n":1,"model":"gpt-image-2","prompt":"fixture"})
     }
+    #[test]
+    fn extension_model_selection_accepts_only_available_api_image_models() {
+        let mut gateway = fixture("https://primary.example");
+        assert_eq!(catalog(&gateway)["options"].as_array().unwrap().len(), 2);
+
+        select_model(&mut gateway, "test-api/new-image-3").unwrap();
+        assert_eq!(
+            gateway.image_model_for(&ToolId::Codex),
+            "test-api/new-image-3"
+        );
+        assert!(selected(&gateway, "test-api", "new-image-3"));
+
+        select_model(&mut gateway, "auto").unwrap();
+        assert!(gateway.image_model_for(&ToolId::Codex).is_empty());
+        assert!(select_model(&mut gateway, "test-api/removed").is_err());
+        assert!(select_model(&mut gateway, "removed/new-image-3").is_err());
+        assert!(select_model(&mut gateway, " test-api/new-image-3").is_err());
+
+        gateway.codex_image_disabled = true;
+        assert!(select_model(&mut gateway, "test-api/gpt-image-2").is_err());
+        assert_eq!(gateway.image_model_for(&ToolId::Codex), images::IMAGE_OFF);
+    }
+
+    #[test]
+    fn extension_model_catalog_exposes_only_api_image_choices() {
+        let gateway = fixture("https://private.example");
+        let catalog = catalog(&gateway);
+        assert_eq!(catalog["selection"], "");
+        assert_eq!(catalog["defaultModel"], "gpt-image-2");
+        assert_eq!(
+            catalog["options"][1],
+            json!({
+                "id": "test-api/new-image-3",
+                "model": "new-image-3",
+                "providerId": "test-api",
+                "vendorPicks": false
+            })
+        );
+        assert!(!catalog.to_string().contains("private.example"));
+        assert!(!catalog.to_string().contains("offline-test-only"));
+    }
+
     #[tokio::test]
     async fn http_errors_and_redirects_are_never_retried() {
         for code in [307, 400, 401, 422, 429, 500, 503] {
@@ -472,6 +598,21 @@ mod tests {
             .image_models
             .insert("codex".into(), "test-api/new-image-3".into());
         assert!(selected(&gateway, "test-api", "new-image-3"));
+        gateway.codex_image_disabled = true;
+        assert!(
+            dispatch_with_selection(
+                &gateway,
+                "test-api",
+                "new-image-3",
+                fields(),
+                &[],
+                true,
+                || true,
+            )
+            .await
+            .is_err()
+        );
+        gateway.codex_image_disabled = false;
         gateway.providers[0].enabled = false;
         assert!(
             dispatch(&gateway, "test-api", "new-image-3", fields(), &[], || true)
@@ -480,17 +621,55 @@ mod tests {
         );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
-    #[test]
-    fn confirmation_tracks_endpoint_and_codex_pool_membership() {
-        let mut state = fixture("https://one.example/v1");
-        let model = "gpt-image-2";
-        let target = destination(&state, "test-api", model, false).unwrap();
-        assert_ne!(target, destination(&state, "test-api", model, true).unwrap());
-        state.providers[0].relay.upstream_base_url = "https://two.example/v1".into();
-        assert_ne!(target, destination(&state, "test-api", model, false).unwrap());
-        state.bindings.get_mut("codex").unwrap().pool_exclude.push("test-api".into());
-        assert!(destination(&state, "test-api", model, false).is_err());
-        assert_eq!(catalog(&state)["options"], json!([]));
+
+    #[tokio::test]
+    async fn extension_model_override_routes_only_to_the_selected_available_api() {
+        let selected = MockServer::start().await;
+        let global = MockServer::start().await;
+        for server in [&selected, &global] {
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"data":[{"b64_json":"AA=="}]})),
+                )
+                .mount(server)
+                .await;
+        }
+        let mut gateway = fixture(&global.uri());
+        let mut alternate = gateway.providers[0].relay.clone();
+        alternate.id = "alternate-api".into();
+        alternate.name = "备用 API".into();
+        alternate.model = "other-image".into();
+        alternate.model_list = "other-image".into();
+        alternate.upstream_base_url = selected.uri();
+        alternate.base_url = selected.uri();
+        gateway
+            .providers
+            .push(GatewayProvider::new(alternate, "custom"));
+        gateway
+            .image_models
+            .insert("codex".into(), "test-api/gpt-image-2".into());
+        let mut request = fields();
+        request["model"] = json!("other-image");
+
+        dispatch_with_selection(
+            &gateway,
+            "alternate-api",
+            "other-image",
+            request,
+            &[],
+            true,
+            || true,
+        )
+        .await
+        .unwrap();
+
+        let selected_requests = selected.received_requests().await.unwrap();
+        assert_eq!(selected_requests.len(), 1);
+        assert_eq!(
+            selected_requests[0].body_json::<Value>().unwrap()["model"],
+            "other-image"
+        );
+        assert!(global.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

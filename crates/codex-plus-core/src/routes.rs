@@ -755,6 +755,40 @@ pub async fn handle_bridge_request(
         "/provider-prices/public" => ctx.settings.gateway_store().load()
             .map(|gateway| crate::extension_manager_data::gateway_provider_prices(&gateway))
             .map_err(|_| anyhow::anyhow!("无法读取供应商配置价")),
+        // 原生图片路由只读取经过过滤的纯 API 图片模型；选择操作仅更新 Codex 图片模型绑定。
+        "/native-image-route/model-catalog" => {
+            if !ctx.settings.extension_route_declared(path) {
+                Ok(json!({"status":"disabled"}))
+            } else {
+                ctx.settings
+                    .gateway_store()
+                    .load()
+                    .map(|gateway| {
+                        crate::gateway::native_images::catalog(
+                            &gateway.into_agent_scope(&crate::tools::ToolId::Codex),
+                        )
+                    })
+                    .map_err(|_| anyhow::anyhow!("无法读取图片模型目录"))
+            }
+        }
+        "/native-image-route/select-model" => {
+            if !ctx.settings.extension_route_declared(path) {
+                Ok(json!({"status":"disabled"}))
+            } else {
+                let selection = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let store = ctx.settings.gateway_store();
+                store
+                    .update(|gateway| {
+                        crate::gateway::native_images::select_model(gateway, &selection)
+                    })
+                    .map(|_| json!({"status":"ok"}))
+                    .map_err(|_| anyhow::anyhow!("图片模型选择无效或已不可用"))
+            }
+        }
         "/user-scripts/list" => {
             ctx.runtime
                 .user_script_inventory_with_runtime_status(payload.clone())
