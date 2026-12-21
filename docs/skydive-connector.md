@@ -16,21 +16,31 @@ macOS 管理器的 **Computer Use → Skydive** 提供两个独立入口。打�
 
 在「Skydive 接入器」里选择支持 Skydive 的供应商和协议，开启「本机信令服务」。用「测试连接」确认中转返回了可用的 WebRTC 应答，且数据通道可以打开。测试可能消耗上游额度，不会采集屏幕、摄像头、麦克风或执行电脑操作。
 
-API 模式和虚拟身份都可以使用相同的入口。接入器读取已保存的 API Key 供应商，不需要切换当前模型或启用 Codex 网关。中转必须已经支持所选接口并持有具备 Skydive 权限的上游凭据。支持普通 Responses 请求并不能证明支持 Skydive。此功能不更改官方客户端的登录、功能开关或连接地址。
+API 模式和虚拟身份都可以使用相同的入口。接入器读取已保存的 API Key 供应商，不需要切换当前模型或启用 Codex 网关。使用 ChatGPT 上游的中转需要具备 Skydive 权限的账号。自建的 OpenDive 服务使用自己的后端。仅支持普通 Responses 或语音 Realtime 的网关不能直接接入。
 
 ## 选择中转协议
 
-| 管理器选项 | 中转接收的请求 | 连接管理 |
+| 管理器选项 | 上游接收的请求 | 部署要求 |
 | --- | --- | --- |
-| CLIProxyAPI | `POST /v1/skydive`，JSON | 交换一次 SDP |
-| Realtime SD | `POST /realtime/sd`，JSON | 同一协议的备用路径 |
-| RawRoute | `POST /v1/realtime/calls`，multipart | 接入器用同一密钥建立控制 WebSocket 并负责释放中转租约 |
+| CLIProxyAPI | `POST /v1/skydive`，JSON | 需包含 [PR #9200](https://github.com/router-for-me/CLIProxyAPI/pull/9200) 的转发实现，不能假设所有发行版都有 |
+| codex-pool | `POST /realtime/sd`，JSON | [darvell/codex-pool](https://github.com/darvell/codex-pool/blob/5644d49aae917771d688c4802d0500b969117b35/docs/realtime-voice-agent.md#chatgpt-skydive) 需包含 [a32cd55](https://github.com/darvell/codex-pool/commit/a32cd553a50d4113ff2a5e29108d6324d6d5567c) |
+| OpenDive sd-server | `POST /realtime/sd`，JSON | [wenfengwang/opendive 的自建服务](https://github.com/wenfengwang/opendive/blob/9bfc924c0b34ac3151d83397ba105c60a1fa6978/server/README.md#contract)，仅支持 macOS 视频会话 |
+| RawRoute | `POST /v1/realtime/calls`，multipart | [RawRoute 实时接口](https://github.com/rasyidrafi/rawroute/tree/2be92d234b62e3df23ef04beed767cd7ef4bf324#realtime-for-external-apps) 需支持控制 WebSocket 和租约释放 |
+| Realtime SD | `POST /realtime/sd`，JSON | 兼容该协议的通用中转，按原挂载路径转发 |
 
-协议分别参考 [CLIProxyAPI #9200](https://github.com/router-for-me/CLIProxyAPI/pull/9200) 和 [RawRoute 的实时接口](https://github.com/rasyidrafi/rawroute/tree/2be92d234b62e3df23ef04beed767cd7ef4bf324#realtime-for-external-apps)。部署版本可能有差异。供应商地址可填写 HTTPS 地址或本机回环 HTTP 地址。会保留挂载前缀，例如 `https://relay.example/team/v1` 在第一种协议下会访问 `https://relay.example/team/v1/skydive`。不会跟随重定向或在失败后尝试其他站点。
+供应商地址可填写 HTTPS 地址或本机回环 HTTP 地址。密钥填在供应商的 API Key 栏，直接填令牌本身，接入器会加上 Bearer 前缀。不会跟随重定向或在失败后尝试其他站点。
+
+### codex-pool
+
+使用池管理员签发的池令牌（`POOL_TOKEN`）。上游账号及权限由池管理。选择 **codex-pool** 后，`https://pool.example/team/v1` 和 `https://pool.example/team/backend-api` 都会请求 `https://pool.example/team/realtime/sd`。只移除一个匹配的服务后缀。若中转实际挂在 `/backend-api` 下，选择通用 **Realtime SD** 可保留这一前缀。
+
+### OpenDive sd-server
+
+给自建服务单独设置供应商，地址例如 `http://127.0.0.1:8080/realtime/sd`，使用服务端配置的令牌。不要填入 ChatGPT 登录凭据。连接前会检查 `session.computer.platform` 为 `macos`、SDP 包含视频和数据通道，且 `session.context` 不超过 32,768 个 UTF-8 字节。服务的 HTTP 200 应答会统一转换成本机的 HTTP 201。服务使用协议测试后端时只能验证连接，无法执行模型任务。
 
 ## 本机客户端
 
-从管理器复制信令地址和本机令牌。仅在可信的本机程序里使用令牌。可向管理器显示的端口发送 `POST /v1/skydive` 或 `POST /realtime/sd`。两个地址接受相同的 JSON，并使用管理器选择的上游协议。请求头需包含 `Authorization: Bearer <本机令牌>` 和 `Content-Type: application/json`。携带网页 Origin 的请求会被拒绝。供应商密钥留在 Rust 后端。
+从管理器复制信令地址和本机令牌。codex-pool、OpenDive 和 Realtime SD 默认显示 `/realtime/sd`，其余显示 `/v1/skydive`。两条本机路径始终接受相同的 JSON POST 请求，并使用管理器选择的上游协议。请求头需包含 `Authorization: Bearer <本机令牌>` 和 `Content-Type: application/json`。只把本机令牌交给信任的本机客户端。携带网页 Origin 的请求会被拒绝。供应商密钥留在 Rust 后端。
 
 先创建 H.264 视频收发器及有序、协商式数据通道 0（`ordered: true, negotiated: true, id: 0`），等 ICE 候选收集完成，再用实际的本地 SDP 替换下面的占位符。
 

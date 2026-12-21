@@ -78,6 +78,32 @@ test("Skydive 页签全部提示都有英文翻译", () => {
   }
 });
 
+test("Skydive 协议选择提示正确的地址和凭据，开启后锁定选择", async () => {
+  const { SkydiveProtocolRow } = await panel;
+  for (const [protocol, label, route, guidance] of [
+    ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发"],
+    ["codexPool", "codex-pool", "/realtime/sd", "池令牌"],
+    ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB"],
+    ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径"],
+    ["rawRoute", "RawRoute", "/v1/realtime/calls", "控制连接"],
+  ] as const) {
+    const html = renderToStaticMarkup(createElement(SkydiveProtocolRow, {
+      protocol, disabled: true, onChange: () => assert.fail("渲染时不切换协议"),
+    }));
+    assert.ok(html.includes(label), protocol);
+    assert.ok(html.includes("POST " + route), protocol);
+    assert.ok(html.includes(guidance), protocol);
+    assert.match(html, /<button [^>]*disabled=""/);
+  }
+});
+
+test("信令地址展示和复制都采用后端按协议返回的本机 URL", () => {
+  const source = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
+  assert.ok(source.includes("navigator.clipboard.writeText(active.signalingUrl)"));
+  assert.ok(source.includes("<code>{active.signalingUrl}</code>"));
+  assert.doesNotMatch(source, /active\.baseUrl/);
+});
+
 const sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
 const answer = { session: { id: "test-session" }, transport: { sdp: "test-answer" } };
 

@@ -2396,7 +2396,17 @@ async fn skydive_local_connector(port: u16) {
 
     let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
     let answer = json!({"session":{"id":"fixture-call"},"transport":{"type":"webrtc","sdp":sdp}});
-    let (base, requests) = mock_upstream(vec![(201, "application/json", answer.to_string())]).await;
+    let cases = [
+        (false, RelayMode::PureApi, Protocol::CliProxyApi, "/v1/skydive", "/v1/skydive"),
+        (true, RelayMode::MixedApi, Protocol::CliProxyApi, "/realtime/sd", "/v1/skydive"),
+        (false, RelayMode::PureApi, Protocol::CodexPool, "/realtime/sd", "/realtime/sd"),
+        (true, RelayMode::MixedApi, Protocol::OpenDive, "/realtime/sd", "/realtime/sd"),
+    ];
+    let replies = cases.iter().map(|(_, _, kind, _, _)| {
+        let status = if *kind == Protocol::OpenDive { 200 } else { 201 };
+        (status, "application/json", answer.to_string())
+    }).collect();
+    let (base, requests) = mock_upstream(replies).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let local = format!("http://127.0.0.1:{port}");
     let offer = json!({
@@ -2406,10 +2416,7 @@ async fn skydive_local_connector(port: u16) {
     save(&GatewaySettings::default());
     assert!(skydive::status().is_none());
     let mut previous = "cpx-gw-codex-e2e".to_owned();
-    for (compat, mode, path) in [
-        (false, RelayMode::PureApi, "/v1/skydive"),
-        (true, RelayMode::MixedApi, "/realtime/sd"),
-    ] {
+    for &(compat, mode, kind, path, _) in &cases {
         let mut api = relay("sd-fixture", &base, "sd-upstream", RelayProtocol::Responses, "default-model");
         api.relay_mode = mode;
         api.direct_only = compat;
@@ -2426,8 +2433,12 @@ async fn skydive_local_connector(port: u16) {
         assert_eq!(post().send().await.unwrap().status(), 404);
         let items = skydive::providers().unwrap();
         let selected = items.iter().find(|p| p.name == "sd-fixture").unwrap();
-        let status = skydive::enable(&selected.id, Protocol::CliProxyApi).unwrap();
+        let status = skydive::enable(&selected.id, kind).unwrap();
         assert_eq!(status.base_url, local);
+        assert_eq!(status.protocol, kind);
+        if kind != Protocol::CliProxyApi {
+            assert_eq!(status.signaling_url, url);
+        }
         let token = skydive::local_token(&status.generation).unwrap();
         assert_ne!(token, previous);
         assert_eq!(post().bearer_auth(&previous).send().await.unwrap().status(), 401);
@@ -2446,9 +2457,9 @@ async fn skydive_local_connector(port: u16) {
         previous = token;
     }
     let seen = requests.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    for (head, body) in seen.iter() {
-        assert!(head.starts_with("POST /v1/skydive "));
+    assert_eq!(seen.len(), cases.len());
+    for ((head, body), (_, _, _, _, upstream)) in seen.iter().zip(&cases) {
+        assert!(head.starts_with(&format!("POST {upstream} ")));
         assert!(head.to_lowercase().contains("authorization: bearer sd-upstream"));
         assert!(!head.contains("cpx-sd-"));
         assert_eq!(body, &offer);

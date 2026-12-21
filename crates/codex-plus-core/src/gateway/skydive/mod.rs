@@ -37,6 +37,7 @@ pub struct Status {
     pub provider: ProviderView,
     pub protocol: Protocol,
     pub base_url: String,
+    pub signaling_url: String,
 }
 
 struct Binding {
@@ -97,14 +98,7 @@ pub fn local_token(generation: &str) -> std::result::Result<String, &'static str
 /// 管理器无媒体测试与本机 HTTP 客户端共用同一条建连路径。
 pub async fn probe(generation: &str, sdp: String) -> std::result::Result<Value, &'static str> {
     let binding = checked(generation)?;
-    let body = json!({
-        "session": {"type": "skydive", "computer": {"platform": "macos"}, "context": ""},
-        "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp},
-    });
-    binding
-        .exchange(body.to_string().as_bytes())
-        .await
-        .map_err(|e| e.1)
+    binding.probe(sdp).await.map_err(|e| e.1)
 }
 
 pub fn hangup(generation: &str, id: &str) {
@@ -115,13 +109,15 @@ pub fn hangup(generation: &str, id: &str) {
 
 impl Binding {
     fn new(provider: ProviderView, protocol: Protocol, port: u16, gateway_path: PathBuf) -> Self {
+        let base_url = format!("http://127.0.0.1:{port}");
         Self {
             gateway_path,
             info: Status {
                 generation: Uuid::new_v4().to_string(),
                 provider,
                 protocol,
-                base_url: format!("http://127.0.0.1:{port}"),
+                signaling_url: format!("{base_url}{}", protocol.local_path()),
+                base_url,
             },
             token: format!("cpx-sd-{}", Uuid::new_v4().simple()),
             stop: watch::Sender::new(false),
@@ -138,13 +134,26 @@ impl Binding {
         false
     }
 
+    async fn probe(self: &Arc<Self>, sdp: String) -> Result<Value> {
+        let mut computer = json!({"platform": "macos"});
+        if self.info.protocol == Protocol::OpenDive {
+            computer["timing"] = json!({"client_action_freshness": true});
+        }
+        let body = json!({
+            "session": {"type": "skydive", "computer": computer, "context": ""},
+            "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp},
+        });
+        self.exchange(body.to_string().as_bytes()).await
+    }
+
     async fn exchange(self: &Arc<Self>, body: &[u8]) -> Result<Value> {
         // 先完成协议校验再向 Key 池申请名额，无法转换的请求不消耗本地 RPM。
-        let offer = Offer::parse(body)?.encode(self.info.protocol)?;
+        let protocol = self.info.protocol;
+        let offer = Offer::parse(body)?.encode(protocol)?;
         let id = self.info.provider.id.clone();
         let path = self.gateway_path.clone();
         let start = async {
-            let upstream = tokio::task::spawn_blocking(move || provider::find(&path, &id)?.open())
+            let upstream = tokio::task::spawn_blocking(move || provider::find(&path, &id)?.open(protocol))
                 .await
                 .map_err(|_| provider::UNAVAILABLE)??;
             upstream::signal(self, upstream, offer).await

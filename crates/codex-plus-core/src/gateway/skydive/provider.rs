@@ -25,7 +25,7 @@ pub struct ProviderView {
 
 pub(super) struct Provider {
     pub view: ProviderView,
-    root: Url,
+    base: Url,
     provider: GatewayProvider,
     rotation: KeyRotationMode,
 }
@@ -74,13 +74,13 @@ impl Provider {
         {
             return None;
         }
-        let root = protocol::root(&relay.base_url)?;
+        let base = protocol::parse_base(&relay.base_url)?;
         // 供应商改站点或换挂载路径后要求重新选择，不把完整 URL（可能带私有路径）传给界面。
         let mut hash = Sha256::new();
         hash.update(if relay.direct_only { b"direct" } else { b"shared" });
         hash.update(relay.id.as_bytes());
         hash.update([0]);
-        hash.update(root.as_str());
+        hash.update(base.as_str());
         let view = ProviderView {
             id: format!("{:x}", hash.finalize()),
             name: if relay.name.is_empty() {
@@ -88,17 +88,18 @@ impl Provider {
             } else {
                 relay.name.clone()
             },
-            origin: root.origin().ascii_serialization(),
+            origin: base.origin().ascii_serialization(),
         };
         Some(Self {
             view,
-            root,
+            base,
             provider,
             rotation,
         })
     }
 
-    pub(super) fn open(self) -> Result<Upstream> {
+    pub(super) fn open(self, protocol: protocol::Protocol) -> Result<Upstream> {
+        let root = protocol.root(self.base);
         let provider = self.provider;
         let now = Instant::now();
         let order = key_pool::order_credentials(
@@ -136,12 +137,12 @@ impl Provider {
             reqwest::redirect::Policy::none(),
         )
         .map_err(|_| UNAVAILABLE)?;
-        let request = crate::relay_headers::apply(client.post(self.root.clone()), &relay)
+        let request = crate::relay_headers::apply(client.post(root.clone()), &relay)
             .build()
             .map_err(|_| UNAVAILABLE)?;
         Ok(Upstream {
             client,
-            root: self.root,
+            root,
             headers: request.headers().clone(),
             _slot: slot,
         })

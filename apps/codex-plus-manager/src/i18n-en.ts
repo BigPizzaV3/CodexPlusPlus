@@ -392,6 +392,13 @@ export const EN_PLAIN: Record<string, string> = {
   "正在等待本轮结束": "Waiting for this turn to finish",
   "开始讨论": "Start discussion",
   // Skydive
+  "将 codex-pool 的池令牌填入供应商 API Key。地址可用站点根路径、/v1 或 /backend-api。": "Enter the codex-pool token as the provider API key. Use the site root, /v1 or /backend-api.",
+  "使用自建 sd-server 的令牌。仅支持 macOS 视频会话，上下文最多 32 KiB。": "Use your self-hosted sd-server token. Requires macOS video sessions with at most 32 KiB of context.",
+  "需部署已包含 Skydive 转发的 CLIProxyAPI 版本。": "Requires a CLIProxyAPI build that forwards Skydive signaling.",
+  "使用 RawRoute 的 API Key，接入器会维护控制连接并释放会话。": "Use a RawRoute API key. The connector maintains the control connection and releases the session.",
+  "适用于直接接收 Skydive JSON 的中转，保留供应商的挂载路径。": "For relays that accept Skydive JSON directly. Keeps the provider’s path prefix.",
+  "连接请求需要有效的视频和数据通道。": "The offer needs valid video and data channels.",
+  "OpenDive 上下文超过 32 KiB，请缩短后重试。": "OpenDive context exceeds 32 KiB. Shorten it and try again.",
   "官方 Skydive": "Official Skydive",
   "官方 Skydive 需要 macOS 26 或更高版本。": "Official Skydive requires macOS 26 or later.",
   "未找到内置 Skydive 的桌面应用，请安装或更新 ChatGPT 后刷新。": "No desktop app with Skydive was found. Install or update ChatGPT, then refresh.",

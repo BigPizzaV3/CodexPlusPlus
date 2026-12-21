@@ -9,14 +9,38 @@ import { t } from "./i18n";
 import { probeSkydive } from "./skydive-probe";
 import "./SkydivePanel.css";
 
-type Protocol = "cliProxyApi" | "realtimeSd" | "rawRoute";
+type Protocol = "cliProxyApi" | "realtimeSd" | "codexPool" | "openDive" | "rawRoute";
 type Provider = { id: string; name: string; origin: string };
-type Status = { generation: string; baseUrl: string; provider: Provider; protocol: Protocol };
+type Status = { generation: string; signalingUrl: string; provider: Provider; protocol: Protocol };
 const protocols = [
   { value: "cliProxyApi", label: "CLIProxyAPI", hint: "POST /v1/skydive" },
-  { value: "realtimeSd", label: "Realtime SD", hint: "POST /realtime/sd" },
+  { value: "codexPool", label: "codex-pool", hint: "POST /realtime/sd" },
+  { value: "openDive", label: "OpenDive sd-server", hint: "POST /realtime/sd" },
   { value: "rawRoute", label: "RawRoute", hint: "POST /v1/realtime/calls" },
+  { value: "realtimeSd", label: "Realtime SD", hint: "POST /realtime/sd" },
 ] satisfies { value: Protocol; label: string; hint: string }[];
+
+function protocolDetail(protocol: Protocol) {
+  switch (protocol) {
+    case "codexPool": return t("将 codex-pool 的池令牌填入供应商 API Key。地址可用站点根路径、/v1 或 /backend-api。");
+    case "openDive": return t("使用自建 sd-server 的令牌。仅支持 macOS 视频会话，上下文最多 32 KiB。");
+    case "cliProxyApi": return t("需部署已包含 Skydive 转发的 CLIProxyAPI 版本。");
+    case "rawRoute": return t("使用 RawRoute 的 API Key，接入器会维护控制连接并释放会话。");
+    case "realtimeSd": return t("适用于直接接收 Skydive JSON 的中转，保留供应商的挂载路径。");
+  }
+}
+
+export function SkydiveProtocolRow({ protocol, disabled, onChange }: {
+  protocol: Protocol;
+  disabled: boolean;
+  onChange: (next: Protocol) => void;
+}) {
+  const item = protocols.find(p => p.value === protocol);
+  return <CxRow title={t("中转协议")} detail={<><code>{item?.hint}</code><br />{protocolDetail(protocol)}</>}>
+    <AppSelect<Protocol> ariaLabel={t("中转协议")} value={protocol} options={protocols}
+      disabled={disabled} onChange={onChange} />
+  </CxRow>;
+}
 
 function failure(error: unknown) {
   switch (error instanceof Error ? error.message : error) {
@@ -29,6 +53,8 @@ function failure(error: unknown) {
     case "relay_unsupported": return t("中转未提供该接口，请核对所选协议。");
     case "relay_rate_limited": return t("中转已限流（429），请稍后再试。");
     case "relay_rejected_offer": return t("中转拒绝了 WebRTC 协商请求，请核对接口版本。");
+    case "invalid_offer": return t("连接请求需要有效的视频和数据通道。");
+    case "context_too_large": return t("OpenDive 上下文超过 32 KiB，请缩短后重试。");
     case "redirect_blocked": return t("中转要求重定向，已阻止。请使用最终服务地址。");
     case "control_failed": return t("未能建立 RawRoute 控制连接，请检查 WebSocket 支持。");
     case "webrtc_unavailable": case "h264_unavailable": return t("此窗口不支持 WebRTC 或 H.264，可用外部客户端测试。");
@@ -209,7 +235,7 @@ export function SkydivePanel() {
           await navigator.clipboard.writeText(await value);
         }
       } else {
-        await navigator.clipboard.writeText(active.baseUrl + "/v1/skydive");
+        await navigator.clipboard.writeText(active.signalingUrl);
       }
       setMessage({ text: token ? t("本机令牌已复制，仅交给信任的本机客户端。") : t("已复制接口地址。") });
     } catch {
@@ -256,10 +282,8 @@ export function SkydivePanel() {
           <button className="cx-secondary" type="button" disabled={!!busy} onClick={() => void refresh()}
             aria-label={t("刷新供应商")} title={t("刷新供应商")}><RefreshCw size={14} /></button>
         </CxRow>
-        <CxRow title={t("中转协议")} detail={<code>{protocols.find(p => p.value === protocol)?.hint}</code>}>
-          <AppSelect<Protocol> ariaLabel={t("中转协议")} value={protocol} options={protocols}
-            disabled={!!busy || !!active} onChange={next => { setProtocol(next); setMessage(null); }} />
-        </CxRow>
+        <SkydiveProtocolRow protocol={protocol} disabled={!!busy || !!active}
+          onChange={next => { setProtocol(next); setMessage(null); }} />
         <CxRow icon={<Radio />} title={t("本机信令服务")}
           badges={<CxBadge tone={active ? "ok" : "neutral"}>{active ? t("已开启") : t("已关闭")}</CxBadge>}
           detail={t("仅本次运行有效。关闭后令牌失效，已建立的媒体连接需由客户端关闭。")}>
@@ -273,7 +297,7 @@ export function SkydivePanel() {
 
     {active && <CxSection title={t("客户端接入")}>
       <CxCard>
-        <CxRow title={t("信令地址")} detail={<code>{active.baseUrl}/v1/skydive</code>}>
+        <CxRow title={t("信令地址")} detail={<code>{active.signalingUrl}</code>}>
           <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copy(false)}>
             <Copy size={14} />{t("复制地址")}
           </button>

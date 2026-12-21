@@ -73,17 +73,48 @@ async fn respond(mut socket: TcpStream, status: &str, headers: &str, body: &str)
 #[test]
 fn endpoints_preserve_mounts_and_reject_unsafe_urls() {
     for suffix in ["", "/", "/v1/", "/v1/responses", "/v1/chat/completions", "/v1/skydive", "/realtime/sd", "/v1/realtime/calls"] {
-        let root = protocol::root(&format!("https://relay.test/prefix{suffix}")).unwrap();
-        for path in ["/v1/skydive", "/realtime/sd", "/v1/realtime/calls"] {
-            assert_eq!(protocol::endpoint(&root, path).as_str(), format!("https://relay.test/prefix{path}"));
+        let base = protocol::parse_base(&format!("https://relay.test/prefix{suffix}")).unwrap();
+        for kind in [Protocol::CliProxyApi, Protocol::RealtimeSd, Protocol::CodexPool, Protocol::OpenDive, Protocol::RawRoute] {
+            let url = protocol::endpoint(&kind.root(base.clone()), kind.path());
+            assert_eq!(url.as_str(), format!("https://relay.test/prefix{}", kind.path()));
         }
     }
     for url in ["http://relay.test", "https://name:pwd@relay.test", "https://relay.test/?key=123", "https://relay.test/#frag", "file:///test", "http://127.0.0.1:57321/gw/codex/v1"] {
-        assert!(protocol::root(url).is_none());
+        assert!(protocol::parse_base(url).is_none());
     }
-    assert!(protocol::root(&format!("http://127.0.0.1:{}/v1", crate::protocol_proxy::protocol_proxy_port())).is_none());
+    assert!(protocol::parse_base(&format!("http://127.0.0.1:{}/v1", crate::protocol_proxy::protocol_proxy_port())).is_none());
     for location in ["https://evil.test/v1/realtime/calls/id", "/v1/realtime/calls/../../id", "/v1/realtime/calls/id?redirect=1", "/v1/realtime/calls/id%2Fabc", "/v1/realtime/calls/"] {
         assert!(protocol::call_id(location).is_err());
+    }
+}
+
+#[test]
+fn codex_pool_recognizes_chatgpt_bases_only_when_selected() {
+    let address = |kind: Protocol, path: &str| {
+        let base = protocol::parse_base(&format!("https://pool.test/team{path}")).unwrap();
+        protocol::endpoint(&kind.root(base), kind.path()).to_string()
+    };
+    for path in ["/backend-api", "/backend-api/codex/", "/backend-api/codex/responses"] {
+        assert_eq!(address(Protocol::CodexPool, path), "https://pool.test/team/realtime/sd");
+    }
+    for (kind, path) in [
+        (Protocol::CodexPool, "/backend-api/v1"),
+        (Protocol::OpenDive, "/backend-api"),
+        (Protocol::RealtimeSd, "/backend-api"),
+    ] {
+        assert_eq!(address(kind, path), "https://pool.test/team/backend-api/realtime/sd");
+    }
+    assert_eq!(address(Protocol::CodexPool, "/my-backend-api"), "https://pool.test/team/my-backend-api/realtime/sd");
+    for (kind, name, path) in [
+        (Protocol::CliProxyApi, "cliProxyApi", "/v1/skydive"),
+        (Protocol::RealtimeSd, "realtimeSd", "/realtime/sd"),
+        (Protocol::RawRoute, "rawRoute", "/v1/skydive"),
+        (Protocol::CodexPool, "codexPool", "/realtime/sd"),
+        (Protocol::OpenDive, "openDive", "/realtime/sd"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(serde_json::from_value::<Protocol>(json!(name)).unwrap(), kind);
+        assert_eq!(kind.local_path(), path);
     }
 }
 
@@ -156,7 +187,7 @@ fn only_enabled_api_transports_and_current_provider_address_are_eligible() {
 fn provider_keys_obey_model_restrictions_and_concurrency() {
     use crate::gateway::{key_pool, store::CredentialSettings};
     let mut p = provider_for("https://relay.test/v1");
-    let open = |p| provider::Provider::new(p, KeyRotationMode::Sticky).unwrap().open();
+    let open = |p| provider::Provider::new(p, KeyRotationMode::Sticky).unwrap().open(Protocol::CliProxyApi);
     p.credentials.settings.insert(
         key_pool::PRIMARY_KEY_ID.to_owned(),
         CredentialSettings {
@@ -201,10 +232,12 @@ async fn disabled_connector_interrupts_pending_request_and_bad_content_type_stay
 }
 
 #[tokio::test]
-async fn cpa_routes_send_one_authenticated_offer_and_return_only_negotiation() {
+async fn json_routes_send_one_authenticated_offer_and_return_only_negotiation() {
     for (protocol, local_path, upstream_path) in [
         (Protocol::CliProxyApi, "/realtime/sd", "/v1/skydive"),
         (Protocol::RealtimeSd, "/v1/skydive", "/realtime/sd"),
+        (Protocol::CodexPool, "/realtime/sd", "/realtime/sd"),
+        (Protocol::OpenDive, "/v1/skydive", "/realtime/sd"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_temp, binding) = fixture(&format!("http://{}/relay/v1", listener.local_addr().unwrap()), protocol);
@@ -214,13 +247,74 @@ async fn cpa_routes_send_one_authenticated_offer_and_return_only_negotiation() {
             assert!(head.contains("content-type: application/json"));
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), offer());
             let answer = json!({"session":{"id":"sd-1","debug":KEY},"transport":{"type":"webrtc","sdp":SDP},"unknown":KEY});
-            respond(socket, "201 Created", "Content-Type: application/json\r\n", &answer.to_string()).await;
+            let status = if protocol == Protocol::OpenDive { "200 OK" } else { "201 Created" };
+            respond(socket, status, "Content-Type: application/json\r\n", &answer.to_string()).await;
         });
         let response = send(&binding, local_path, &offer()).await;
         mock.await.unwrap();
         assert_eq!(response.unwrap(), (201, json!({"session":{"id":"sd-1"}, "transport":{"type":"webrtc","dcid":0,"sdp":SDP}})));
     }
 }
+
+#[tokio::test]
+async fn native_sd_probes_use_the_configured_credential_and_expected_mount() {
+    for (protocol, suffix) in [
+        (Protocol::CodexPool, "/backend-api"),
+        (Protocol::OpenDive, "/realtime/sd"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/team{suffix}", listener.local_addr().unwrap());
+        let (_temp, binding) = fixture(&base, protocol);
+        assert_eq!(binding.info.signaling_url, "http://127.0.0.1:45678/realtime/sd");
+        let mock = tokio::spawn(async move {
+            let (socket, head, body) = receive(&listener).await;
+            assert!(head.starts_with("post /team/realtime/sd http/1.1"));
+            assert!(head.contains("accept: application/json"));
+            assert!(!head.contains("chatgpt-account-id:") && !head.contains("cookie:"));
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["transport"], offer()["transport"]);
+            assert_eq!(body["session"]["computer"]["platform"], "macos");
+            assert_eq!(body["session"]["context"], "");
+            assert_eq!(body["session"]["computer"]["timing"].is_object(), protocol == Protocol::OpenDive);
+            let answer = json!({"session":{"id":"sd-test"},"transport":{"type":"webrtc","sdp":SDP}});
+            respond(socket, "200 OK", "Content-Type: application/json\r\n", &answer.to_string()).await;
+        });
+        let reply = binding.probe(SDP.to_owned()).await.unwrap();
+        mock.await.unwrap();
+        assert_eq!(reply["session"]["id"], "sd-test");
+        assert!(binding.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn open_dive_checks_video_platform_and_utf8_context_before_forwarding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_temp, binding) = fixture(&format!("http://{}", listener.local_addr().unwrap()), Protocol::OpenDive);
+    for (path, invalid, expected) in [
+        ("/session/computer/platform", json!("windows"), Error(422, "unsupported_session")),
+        ("/session/computer/timing", json!("unsupported"), Error(400, "invalid_offer")),
+        ("/session/context", json!("é".repeat(16_385)), Error(413, "context_too_large")),
+        ("/transport/sdp", json!(SDP.replace("m=video ", "m=audio ")), Error(400, "invalid_offer")),
+    ] {
+        let mut body = offer();
+        if path == "/session/computer/timing" {
+            body["session"]["computer"]["timing"] = invalid;
+        } else {
+            *body.pointer_mut(path).unwrap() = invalid;
+        }
+        assert_eq!(send(&binding, "/realtime/sd", &body).await, Err(expected));
+        let parsed = Offer::parse(body.to_string().as_bytes()).unwrap();
+        assert!(parsed.encode(Protocol::RealtimeSd).is_ok());
+    }
+    assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    let mut valid = offer();
+    valid["session"]["context"] = json!("é".repeat(16_384));
+    valid["session"]["computer"]["timing"] = json!({"client_action_freshness": false});
+    let parsed = Offer::parse(valid.to_string().as_bytes()).unwrap();
+    let (_, body) = parsed.encode(Protocol::OpenDive).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), valid);
+}
+
 #[tokio::test]
 async fn rawroute_uses_multipart_control_socket_and_releases_the_same_call() {
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;

@@ -1,4 +1,4 @@
-//! 两种中转共用本机 JSON 接口。只转换信令，视频和 DataChannel 均由客户端持有。
+//! 各上游共用本机 JSON 接口。只转换信令，视频和 DataChannel 均由客户端持有。
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +15,8 @@ pub(super) const BAD_ANSWER: Error = Error(502, "invalid_answer");
 pub enum Protocol {
     CliProxyApi,
     RealtimeSd,
+    CodexPool,
+    OpenDive,
     RawRoute,
 }
 
@@ -22,15 +24,41 @@ impl Protocol {
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::CliProxyApi => "/v1/skydive",
-            Self::RealtimeSd => "/realtime/sd",
+            Self::RealtimeSd | Self::CodexPool | Self::OpenDive => "/realtime/sd",
             Self::RawRoute => "/v1/realtime/calls",
         }
+    }
+
+    pub(super) fn local_path(self) -> &'static str {
+        // RawRoute 的 multipart 和租约由接入器处理，客户端仍然提交 JSON。
+        match self {
+            Self::RawRoute => "/v1/skydive",
+            _ => self.path(),
+        }
+    }
+
+    pub(super) fn root(self, mut base: Url) -> Url {
+        // codex-pool 的 chatgpt_base_url 指向 /backend-api，Skydive 在其同级。
+        // 仅剥一次完整后缀，避免把 /team/backend-api/v1 的挂载前缀也剥掉。
+        let path = base.path().trim_end_matches('/');
+        let pool: &[&str] = match self {
+            Self::CodexPool => &["/backend-api/codex/responses", "/backend-api/codex", "/backend-api"],
+            _ => &[],
+        };
+        let common = [
+            "/v1/skydive", "/realtime/sd", "/v1/realtime/calls",
+            "/v1/responses", "/v1/chat/completions", "/v1",
+        ];
+        let prefix = common.iter().chain(pool).find_map(|suffix| path.strip_suffix(suffix))
+            .unwrap_or(path).to_owned();
+        base.set_path(&prefix);
+        base
     }
 }
 
 /// 只在供应商自身的挂载前缀下拼接固定路由，不接受请求体指定的 URL。
-pub(super) fn root(base: &str) -> Option<Url> {
-    let mut url = Url::parse(base.trim()).ok()?;
+pub(super) fn parse_base(base: &str) -> Option<Url> {
+    let url = Url::parse(base.trim()).ok()?;
     let host = url.host_str()?.trim_end_matches('.');
     let local = matches!(host, "localhost" | "[::1]")
         || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
@@ -42,10 +70,6 @@ pub(super) fn root(base: &str) -> Option<Url> {
     {
         return None;
     }
-    let path = url.path().trim_end_matches('/');
-    let prefix = ["/v1/skydive", "/realtime/sd", "/v1/realtime/calls", "/v1/responses", "/v1/chat/completions", "/v1"]
-        .iter().find_map(|tail| path.strip_suffix(tail)).unwrap_or(path).to_owned();
-    url.set_path(&prefix);
     Some(url)
 }
 
@@ -81,6 +105,9 @@ impl Offer {
     }
 
     pub(super) fn encode(&self, protocol: Protocol) -> Result<(String, Vec<u8>)> {
+        if protocol == Protocol::OpenDive {
+            self.validate_open_dive()?;
+        }
         if protocol != Protocol::RawRoute {
             return Ok(("application/json".to_owned(), self.0.to_string().into_bytes()));
         }
@@ -97,6 +124,28 @@ impl Offer {
              --{boundary}--\r\n"
         );
         Ok((format!("multipart/form-data; boundary={boundary}"), body.into_bytes()))
+    }
+
+    // wenfengwang/opendive 的 sd-server 按 UTF-8 字节限制上下文，只接受
+    // macOS 和包含视频及数据通道的 offer。无效请求不占用上游会话。
+    fn validate_open_dive(&self) -> Result<()> {
+        let session = &self.0["session"];
+        let computer = &session["computer"];
+        if computer["platform"] != "macos" {
+            return Err(UNSUPPORTED);
+        }
+        let timing = &computer["timing"];
+        if !timing.is_null() && !timing.is_object() {
+            return Err(INVALID);
+        }
+        if session["context"].as_str().is_some_and(|s| s.len() > 32_768) {
+            return Err(Error(413, "context_too_large"));
+        }
+        let sdp = self.0["transport"]["sdp"].as_str().ok_or(INVALID)?;
+        if !sdp.lines().any(|line| line.starts_with("m=video ")) {
+            return Err(INVALID);
+        }
+        Ok(())
     }
 }
 
