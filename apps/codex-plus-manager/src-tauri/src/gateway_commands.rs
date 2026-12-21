@@ -2183,6 +2183,7 @@ pub async fn test_gateway_provider(
     key_id: Option<String>,
     account_id: Option<String>,
     audio: Option<bool>,
+    recover_rate_limit: Option<bool>,
 ) -> CommandResult<Option<codex_plus_core::gateway::probe::ProbeResult>> {
     let handle = tauri::async_runtime::spawn(async move {
         let settings = SettingsStore::default().load().unwrap_or_default();
@@ -2197,6 +2198,7 @@ pub async fn test_gateway_provider(
                 key_id: key_id.as_deref(),
                 account_id: account_id.as_deref(),
                 audio: audio.unwrap_or_default(),
+                recover_rate_limit: recover_rate_limit.unwrap_or_default(),
             },
             PROBE_TIMEOUT,
         )
@@ -4808,6 +4810,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "keyId")?,
                 arg(&args, "accountId")?,
                 arg(&args, "audio")?,
+                None, // 远程与拓展调用仍为只读探测。
             ))),
             "cancel_gateway_provider_test" => to_value(cancel_gateway_provider_test()),
             "fetch_provider_models" => to_value(tauri::async_runtime::block_on(crate::provider_lookup_commands::fetch_provider_models(

@@ -308,6 +308,7 @@ struct KeyHealth {
 #[derive(Debug, Clone, Default)]
 struct ModelHealth {
     rate_limit_until: Option<Instant>,
+    rate_limit_source: Option<(Instant, u64)>,
     consecutive_rate_limits: u32,
     /// (判定时间, 恢复时间)。重置只清理之前的额度耗尽，不误清新的限流。
     quota: Option<(Instant, Instant)>,
@@ -767,6 +768,43 @@ pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Op
         .and_then(|health| health.cooling_for(key.purpose, upstream_model, now))
 }
 
+/// 手动复测只允许恢复这次测试前已存在的普通限流。检查与清理放在同一把锁下，
+/// 新的 429、额度耗尽、鉴权失败和其它模型或审批通道都不受影响（#3348）。
+pub(super) fn probe_rate_limit(
+    key: &KeyRef,
+    model: &str,
+    started: Instant,
+    release: bool,
+) -> bool {
+    let now = Instant::now();
+    let mut state = lock();
+    let Some(entry) = state.keys.get_mut(&(key.relay_id.clone(), key.key_id.clone())) else {
+        return false;
+    };
+    if key.purpose != RequestPurpose::General || model.trim().is_empty()
+        || entry.disabled_fingerprint.is_some()
+        || entry.cooling_for(key.purpose, "", now).is_some()
+        || entry.breaker_for(key.purpose, model, now).is_some()
+    {
+        return false;
+    }
+    let Some(target) = entry.models.get_mut(&(key.purpose, model.trim().to_owned())) else {
+        return false;
+    };
+    if !target.rate_limit_source.is_some_and(|(since, fp)| since < started && fp == key.fingerprint)
+        || !target.rate_limit_until.is_some_and(|until| until > now)
+        || target.quota.is_some_and(|(_, until)| until > now)
+    {
+        return false;
+    }
+    if release {
+        target.rate_limit_until = None;
+        target.rate_limit_source = None;
+        target.consecutive_rate_limits = 0;
+    }
+    true
+}
+
 /// 「请求避震」退避前后各查一次：这个 Key 用 `upstream_model` 现在还该不该再发。
 ///
 /// 这个模型或整个 Key 正在冷却（#3229，常是别的并发请求刚打进去的）、Key 已因登录失效停用、
@@ -820,6 +858,7 @@ pub fn record_failure_with_policy(
             let backoff = rate_limit_backoff(*retry_after, model.consecutive_rate_limits);
             let until = now.checked_add(backoff).unwrap_or(now + RATE_LIMIT_MAX_COOLDOWN);
             model.rate_limit_until = model.rate_limit_until.max(Some(until));
+            model.rate_limit_source = Some((now, key.fingerprint));
         }
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
@@ -1209,6 +1248,9 @@ mod tests {
     use crate::settings::{RelayApiKey, RelayMode};
     use reqwest::header::{HeaderMap, HeaderValue};
 
+    // clear_auth_disabled 会清空进程里所有供应商的认证停用状态。
+    static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn quota_reset_releases_only_the_matching_accounts_older_quota_cooldown() {
         let mut profile = relay("quota-reset-account", &[]);
@@ -1443,6 +1485,7 @@ mod tests {
 
     #[test]
     fn auth_invalid_disables_until_key_changes() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let mut relay = relay("kp-auth", &[("a", "sk-a"), ("b", "sk-b")]);
         let now = Instant::now();
         let key_a = expand_keys(&relay)[0].key.clone();
@@ -1457,6 +1500,7 @@ mod tests {
     /// 账号类供应商不存 `api_key`：401 后刷新或重新登录（auth_contents 变了）就恢复，成功一次也恢复。
     #[test]
     fn account_provider_recovers_after_token_changes() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let mut relay = relay("kp-account", &[]);
         relay.api_key = String::new();
         relay.auth_contents = r#"{"access_token":"old"}"#.to_string();
@@ -1530,7 +1574,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_probe_recovery_rejects_newer_failures_changed_keys_and_quota() {
+        let relay = relay("kp-probe-race", &[]);
+        let key = expand_keys(&relay).remove(0).key;
+        let wait = FailureClass::RateLimited { retry_after: Some(Duration::from_secs(120)) };
+        let before = Instant::now() - Duration::from_secs(1);
+        record_failure(&key, "m", &wait, before);
+        let started = Instant::now();
+        assert!(probe_rate_limit(&key, "m", started, false));
+        let changed = KeyRef { fingerprint: key.fingerprint.wrapping_add(1), ..key.clone() };
+        assert!(!probe_rate_limit(&changed, "m", started, true));
+        record_failure(&key, "m", &wait, started);
+        assert!(!probe_rate_limit(&key, "m", started, true));
+        record_failure(&key, "m", &FailureClass::QuotaExhausted { reset_after: None }, Instant::now());
+        assert!(!probe_rate_limit(&key, "m", Instant::now(), true));
+        assert_eq!(retry_blocked(&key, "m", Instant::now()), Some("cooling"));
+        reset(&relay.id);
+    }
+
+    #[test]
     fn server_failures_and_recovery_do_not_cross_key_model_or_review_channels() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let relay = relay("kp-review-breaker", &[("a", "sk-a"), ("b", "sk-b")]);
         let now = Instant::now();
         let normal = expand_keys(&relay)[0].key.clone();
@@ -1926,6 +1990,7 @@ mod tests {
 
     #[test]
     fn disable_on_auth_error_false_cools_instead_of_disabling_and_clear_unblocks() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let relay = relay("kp-auth-policy-3386", &[("a", "sk-a")]);
         let key = expand_keys(&relay)[0].key.clone();
         let now = Instant::now();

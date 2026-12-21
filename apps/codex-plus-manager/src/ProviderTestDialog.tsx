@@ -85,7 +85,7 @@ export function ProviderTestDialog({
     if (runningRef.current) void invoke("cancel_gateway_provider_test").catch(() => undefined);
   }, []);
 
-  const start = async () => {
+  const start = async (recoverRateLimit = false) => {
     if (!model || runningRef.current || subscriptionBlockReason(quotaEntry)) return;
     const current = ++seq.current;
     runningRef.current = true;
@@ -96,6 +96,8 @@ export function ProviderTestDialog({
     try {
       const response = await invoke<ProbeResponse>("test_gateway_provider", {
         id: entry.id, model, keyId: key || null, accountId: accountId || null, audio: canTestAudio && audio,
+        recoverRateLimit,
+        ...(recoverRateLimit && result?.keyId && !accountId ? { keyId: result.keyId } : {}),
       });
       if (current !== seq.current) return;
       if (response.status === "ok") {
@@ -217,6 +219,14 @@ export function ProviderTestDialog({
                 <ul className="pt-hints">
                   {hints.map((hint) => <li key={hint.text}>{hint.args.length ? tf(hint.text, hint.args) : t(hint.text)}</li>)}
                 </ul>
+              ) : null}
+              {result.canRecoverRateLimit && result.ok ? (
+                <div className="pt-block">
+                  <small className="pf-note">{t("会再发一次测试，可能计费。收到完整回复后，仅解除这个 Key 和模型已有的本地限流。")}</small>
+                  <Button disabled={running || Boolean(subscriptionBlocked)} onClick={() => void start(true)} size="sm" type="button" variant="outline">
+                    {t("复测并恢复此模型")}
+                  </Button>
+                </div>
               ) : null}
               {result.ok ? (
                 result.reply ? (

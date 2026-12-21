@@ -7,7 +7,7 @@
 //!
 //! 和真实请求不同的地方：不占限速名额（RPM / 并发）、不记 Key 冷却 / 停用 / 熔断、不记测速、
 //! 不改会话固定、不写路由动态、不记额度；也不经过网关的 HTTP 入口，
-//! 所以请求日志和用量统计里都没有这次测试。
+//! 所以请求日志和用量统计里都没有这次测试。只有本机单独选择复测恢复，才可能解除旧的模型限流。
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,10 @@ pub struct ProbeResult {
     /// 探测绕过本地冷却。成功后只读本次实际凭据与模型的剩余时间，避免误判为对话已恢复。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_seconds: Option<u64>,
+    pub can_recover_rate_limit: bool,
+    pub rate_limit_recovered: bool,
+    #[serde(skip)]
+    pub completed: bool,
     /// 失败时上游的错误原文或本地错误（截断）。
     pub error: String,
     /// 本次用的 Key 的标识（同供应商详情里 Key 列表的标识）；不用 Key 的供应商为空。
@@ -124,6 +128,8 @@ pub struct ProbeOptions<'a> {
     pub key_id: Option<&'a str>,
     pub account_id: Option<&'a str>,
     pub audio: bool,
+    /// 仅本机管理器明确点「复测并恢复」时置位。
+    pub recover_rate_limit: bool,
 }
 
 /// 测试池里的一家供应商：`model` 为空时用它的默认模型；`key_id` 给了就只用这个 Key。
@@ -210,9 +216,16 @@ pub async fn probe_with_options(
         result.error = format!("{} 秒内没有完成，已放弃这次测试", timeout.as_secs());
     }
     if result.ok {
-        result.cooldown_seconds = key_pool::expand_keys(&relay).first()
-            .and_then(|selected| key_pool::cooling_remaining(&selected.key, &model, Instant::now()))
-            .map(|remaining| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+        if let Some(selected) = key_pool::expand_keys(&relay).first() {
+            if !options.audio && result.completed && !result.reply.trim().is_empty()
+                && key_pool::probe_rate_limit(&selected.key, &model, started, options.recover_rate_limit)
+            {
+                result.rate_limit_recovered = options.recover_rate_limit;
+                result.can_recover_rate_limit = !options.recover_rate_limit;
+            }
+            result.cooldown_seconds = key_pool::cooling_remaining(&selected.key, &model, Instant::now())
+                .map(|remaining| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+        }
     }
     result.total_ms = elapsed_ms(started);
     Ok(result)
@@ -374,6 +387,7 @@ async fn run(
             }
             result.ok = true;
             result.category.clear();
+            result.completed = read.completed;
             result.reply = read.reply;
             result.reply_truncated = read.reply_truncated;
         }
@@ -426,6 +440,12 @@ struct ReplyRead {
     reasoning_chars: usize,
 }
 
+fn successful_stop(value: &Value) -> bool {
+    value.pointer("/choices/0/finish_reason").is_some_and(|r| r == "stop")
+        || value.pointer("/candidates/0/finishReason").is_some_and(|r| r == "STOP")
+        || value.get("stop_reason").is_some_and(|r| r == "end_turn")
+}
+
 /// 读完成功的回复：记首字时间、拼出回复文字；流里报错也算失败。
 async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> ReplyRead {
     let mut text = StreamText::default();
@@ -472,7 +492,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
         let raw = std::mem::take(&mut text.raw);
         if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
             observe_payload(&mut text.reported_models, &value);
-            text.completed = value["status"] == "completed";
+            text.completed = value["status"] == "completed"
+                || successful_stop(&value);
         }
         match crate::launcher::non_stream_body_to_responses(response.wire_api, &raw, None) {
             Ok((value, _usage)) => {
@@ -1105,6 +1126,7 @@ impl StreamText {
 
     fn event(&mut self, value: &Value) {
         observe_payload(&mut self.reported_models, value);
+        self.completed |= successful_stop(value) || value["type"] == "message_stop";
         let kind = value
             .get("type")
             .and_then(Value::as_str)

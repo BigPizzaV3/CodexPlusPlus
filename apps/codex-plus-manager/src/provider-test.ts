@@ -25,6 +25,8 @@ export type ProviderProbeResult = {
   reply: string;
   replyTruncated: boolean;
   cooldownSeconds?: number;
+  canRecoverRateLimit?: boolean;
+  rateLimitRecovered?: boolean;
   error: string;
   keyId: string;
   keyName: string;
@@ -56,6 +58,9 @@ export function probeKeyHint(result: Pick<ProviderProbeResult, "keyName" | "keyT
 /** 测试成功时也提示本次模型的冷却状态。失败时按后端分类给出排查提示。 */
 export function probeHints(result: ProviderProbeResult, account = false): ProbeHint[] {
   if (result.ok) {
+    if (result.rateLimitRecovered && !result.cooldownSeconds) {
+      return [hint("复测已通过，本次凭据和模型的本地限流已解除。上游仍可能按实际请求的用量限流。")];
+    }
     const seconds = result.cooldownSeconds ?? 0;
     return seconds > 0
       ? [hint("上游测试成功。测试结束时，本地服务对本次凭据和模型仍有约 {0} 秒冷却时间，期间对话可能返回 429。", [String(seconds)])]

@@ -261,6 +261,47 @@ async fn successful_probe_reports_only_the_tested_key_and_model_cooldown() {
 }
 
 #[tokio::test]
+async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_complete_reply() {
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Gemini Rate Recovery", base, RelayProtocol::Gemini, &[KEY_A, KEY_B],
+    ));
+    let gateway = gateway(&store);
+    let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);
+    let wait = key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(90)) };
+    for candidate in &keys {
+        for model in ["probe-default", "probe-other"] {
+            key_pool::record_failure(&candidate.key, model, &wait, Instant::now());
+        }
+    }
+    let chunk = |finish: &str| {
+        let candidate = json!({"content":{"parts":[{"text":"OK"}]},"finishReason":finish});
+        reply(200, "text/event-stream", format!("data: {}\n\n", json!({"candidates":[candidate]})))
+    };
+    let upstream = tokio::spawn(serve(listener, vec![
+        chunk("STOP"), chunk("MAX_TOKENS"), chunk("STOP"),
+    ]));
+    for (recover, expected) in [(false, false), (true, false), (true, true)] {
+        let result = probe_with_options(
+            &BackendSettings::default(), &gateway, &id, "probe-default",
+            ProbeOptions { key_id: Some("key-2"), recover_rate_limit: recover, ..Default::default() },
+            Duration::from_secs(5),
+        ).await.unwrap();
+        assert!(result.ok, "{}", result.error);
+        assert_eq!(result.rate_limit_recovered, expected);
+        assert_eq!(result.can_recover_rate_limit, !recover);
+        assert_eq!(result.cooldown_seconds.is_none(), expected);
+    }
+    for candidate in &keys {
+        let cooling = |model| key_pool::cooling_remaining(&candidate.key, model, Instant::now()).is_some();
+        assert_eq!(cooling("probe-default"), candidate.key.key_id != "key-2");
+        assert!(cooling("probe-other"));
+    }
+    assert_eq!(upstream.await.unwrap().len(), 3);
+    key_pool::reset(&id);
+}
+
+#[tokio::test]
 async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let (listener, base) = listen().await;
     let (_temp, store, id) = setup(input(
