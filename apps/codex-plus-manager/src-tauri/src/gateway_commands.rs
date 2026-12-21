@@ -211,6 +211,8 @@ pub struct NativeAuthState {
     pub drift: Option<String>,
     /// 当前连接不能应用所选身份时，提示先处理连接而非反复重启。
     pub restart_blocked_reason: Option<String>,
+    /// 只回传能否原地修复，不把登录文件或令牌传给前端。
+    pub metadata_repair_available: bool,
     /// 选的是「本地账号」（API Key 解锁 ChatGPT 入口）。
     pub local_login: bool,
     /// 「本地账号」现在不能用的原因（官方登录供应商等），下拉里置灰并显示。
@@ -815,7 +817,10 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     .map(str::to_string);
     let local_login_launch_hint = (local_login && !settings.codex_app_auto_takeover)
         .then(|| LOCAL_LOGIN_LAUNCH_HINT.to_string());
+    let metadata_repair_available = drift.is_none() && blocked_reason.is_none()
+        && codex_plus_core::native_auth::can_repair_chatgpt_metadata(&settings, &live, actual_account_ref.as_deref());
     Ok(NativeAuthState {
+        metadata_repair_available,
         managed: settings.native_auth_selection.is_some(),
         selection: settings.native_auth_selection,
         actual_account_ref,
@@ -890,11 +895,25 @@ pub fn get_native_auth_state() -> CommandResult<NativeAuthState> {
             accounts: Vec::new(),
             drift: Some(error.to_string()),
             restart_blocked_reason: None,
+            metadata_repair_available: false,
             local_login: false,
             local_login_blocked_reason: None,
             local_login_launch_hint: None,
         }),
     }
+}
+
+#[tauri::command]
+pub async fn repair_codex_login_metadata(
+    window: tauri::WebviewWindow, account_ref: String,
+) -> Result<(), String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请在管理器主窗口修复登录标记".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::native_auth::repair_selected_chatgpt_metadata(&account_ref)
+            .map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -976,6 +995,7 @@ pub fn set_codex_login_identity(
                 accounts: Vec::new(),
                 drift: Some(error.to_string()),
                 restart_blocked_reason: None,
+                metadata_repair_available: false,
                 local_login: false,
                 local_login_blocked_reason: None,
                 local_login_launch_hint: None,

@@ -589,6 +589,7 @@ pub fn run() {
             gateway_commands::create_gateway_provider,
             gateway_commands::update_gateway_provider,
             gateway_commands::get_native_auth_state,
+            gateway_commands::repair_codex_login_metadata,
             gateway_commands::set_native_auth_account,
             gateway_commands::set_codex_login_identity,
             gateway_commands::add_gateway_provider_key,

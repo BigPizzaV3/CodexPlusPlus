@@ -5,6 +5,9 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "修复登录标记": "Repair login metadata",
+  "已选 ChatGPT 账号的登录标记不完整，可能影响 Dot 和远程控制。修复会保留现有令牌和代理 Key，完成后请重启 Codex。": "The selected ChatGPT account is missing login metadata. This may affect Dot and remote control. Repair keeps current tokens and the proxy key. Restart Codex afterward.",
+  "已开启「跳过云会话连接」。使用 Dot 或远程控制前，请在设置中关闭该选项并重启 Codex。": "Skip cloud session connection is on. To use Dot or remote control, disable it in Settings and restart Codex.",
   "已向 ChatGPT 发送打开请求。若没有窗口，请检查账号资格和工作区设置。": "Sent the request to ChatGPT. If no window appears, check account eligibility and workspace settings.",
   "未找到含 Skydive 的 ChatGPT 桌面端。请安装或更新 ChatGPT，并检查应用路径。": "Could not find ChatGPT with Skydive. Install or update the desktop app and check the app path.",
   "Skydive 需要 macOS 26 或更高版本，或受支持的 Windows 系统。": "Skydive requires macOS 26 or later or a supported version of Windows.",

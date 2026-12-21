@@ -202,6 +202,20 @@ pub(crate) fn last_refresh_stamp(issued_at_secs: Option<u64>) -> String {
     }
 }
 
+/// 旧版本保存的聚合登录可能缺少标记。保留已知类型以外的登录模式，不替用户转换。
+pub(crate) fn chatgpt_auth_metadata_needs_repair(auth: &Value) -> bool {
+    let Some(object) = auth.as_object() else { return false };
+    if official_login_from_auth_value(auth).is_none() {
+        return false;
+    }
+    match object.get("auth_mode") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(mode)) if matches!(mode.as_str(), "" | "apikey" | "api_key") => true,
+        Some(Value::String(mode)) if mode == "chatgpt" => !has_last_refresh(object),
+        _ => false,
+    }
+}
+
 /// 当 `auth.json` 已写入真实 ChatGPT OAuth `tokens` 时，确保 `auth_mode` 为 `"chatgpt"`
 /// 且存在非空 `last_refresh`：聚合/代理模式下文件里同时带有 `OPENAI_API_KEY`，缺失或残留
 /// `auth_mode = "apikey"` 会被 Codex app-server 判为 API Key 登录态，导致原生远程控制

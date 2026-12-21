@@ -14,6 +14,7 @@ export type NativeAuthState = {
   accounts: SavedAuthAccount[];
   drift: string | null;
   restartBlockedReason?: string | null;
+  metadataRepairAvailable?: boolean;
   /** 选的是「本地账号」（用 API Key 解锁 ChatGPT 专属入口）。 */
   localLogin?: boolean;
   /** 「本地账号」现在不能用的原因（官方登录供应商等）。 */
@@ -64,4 +65,12 @@ export function shouldShowCodexLoginIdentity(options: {
     && options.activeOfficialDirect
     && !options.localLoginEnabled
   );
+}
+
+/** 仅允许修复当前已选、仍匹配的真实账号。不能借此应用尚未确认的下拉选择。 */
+export function metadataRepairAccount(state: NativeAuthState | null, pending: boolean): string | null {
+  if (!state?.managed || !state.metadataRepairAvailable || state.localLogin || pending
+      || state.drift || state.restartBlockedReason || state.selection?.mode !== "account") return null;
+  const ref = state.selection.accountRef;
+  return ref && ref === state.actualAccountRef && state.accounts.some((account) => account.id === ref) ? ref : null;
 }

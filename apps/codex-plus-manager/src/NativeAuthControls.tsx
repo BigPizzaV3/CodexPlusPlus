@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
 import { t } from "./i18n";
 import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
-import { loginIdentityArgs, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
+import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
 import { AGENT_ICONS } from "./gateway-ui";
@@ -68,7 +68,22 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
   const value = chosen ?? current;
   // 下拉里选了别的账号但还没写入。
   const pending = chosen !== null && chosen !== current;
-  const busy = loading || saving || restarting;
+  const [repairing, setRepairing] = useState(false);
+  const busy = loading || saving || restarting || repairing;
+  const repairAccount = metadataRepairAccount(state, pending);
+  const repair = async () => {
+    if (busy || !repairAccount) return;
+    setRepairing(true);
+    try {
+      await invoke("repair_codex_login_metadata", { accountRef: repairAccount });
+      await reload();
+    } catch (failure) {
+      await reload();
+      setError(String(failure));
+    } finally {
+      setRepairing(false);
+    }
+  };
   const save = async () => {
     if (!state || !value || saving || loading) return;
     setSaving(true);
@@ -160,6 +175,12 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
             {saving ? t("保存中") : t("应用")}
           </button>
         ) : null}
+        {repairAccount ? (
+          <button className="cx-secondary native-auth-restart" disabled={busy} onClick={() => void repair()} type="button">
+            {repairing ? <Loader2 className="animate-spin" /> : null}
+            {t("修复登录标记")}
+          </button>
+        ) : null}
         {state?.managed && onRestart ? (
           // 和右边的「刷新」图标长得太像：重启写成带字的按钮。
           <button aria-label={t("重启 Codex 应用登录选择")} className="cx-secondary native-auth-restart" disabled={busy || chosen !== null || !!state.drift || !!state.restartBlockedReason} onClick={() => void restart()} title={t("重启 Codex 应用登录选择")} type="button">
@@ -172,7 +193,16 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
         </button>
       </CxRow>
       {value === "local" && form && onSave ? <LocalAccountProfile form={form} onSave={onSave} /> : null}
-      {notice ? <p className={notice.tone === "error" ? "native-auth-error native-auth-notice" : "native-auth-pending native-auth-notice"} role={notice.role}>{notice.text}</p> : null}
+      {repairAccount && !error ? (
+        <p className="native-auth-pending native-auth-notice" role="status">
+          {t("已选 ChatGPT 账号的登录标记不完整，可能影响 Dot 和远程控制。修复会保留现有令牌和代理 Key，完成后请重启 Codex。")}
+        </p>
+      ) : notice ? <p className={notice.tone === "error" ? "native-auth-error native-auth-notice" : "native-auth-pending native-auth-notice"} role={notice.role}>{notice.text}</p> : null}
+      {form?.codexAppSkipCloudSession && value.startsWith("account:") && !pending ? (
+        <p className="native-auth-pending native-auth-notice">
+          {t("已开启「跳过云会话连接」。使用 Dot 或远程控制前，请在设置中关闭该选项并重启 Codex。")}
+        </p>
+      ) : null}
       {noSavedAccounts ? (
         <p className="native-auth-pending native-auth-notice">
           {t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
