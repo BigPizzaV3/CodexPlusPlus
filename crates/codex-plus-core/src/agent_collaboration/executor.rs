@@ -484,7 +484,9 @@ fn configure_question(command: &mut Command, provider: Provider, model: &str) {
     // 不把父终端的工作区或临时 API 覆盖交给 CLI。实际可用模型和扣费由 CLI 登录决定。
     for name in [
         "PWD", "OLDPWD", "INIT_CWD", "VSCODE_CWD", "GIT_DIR", "GIT_WORK_TREE",
-        "CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL", "TRAE_API_KEY", "TRAE_BASE_URL",
+        // CodeBuddy 的平台令牌比 API Key 优先，不能由父进程替换用户批准的本机登录。
+        "CODEBUDDY_AUTH_TOKEN", "CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL",
+        "TRAE_API_KEY", "TRAE_BASE_URL",
         "TRAECLI_API_KEY", "TRAECLI_BASE_URL",
     ] {
         command.env_remove(name);
@@ -1842,7 +1844,10 @@ mod tests {
                 let question_dir = (mode == "question").then(|| QuestionDir::new().unwrap());
                 let cwd = if let Some(folder) = &question_dir {
                     task.cli_model = Some(model.to_string());
-                    command.env("CODEBUDDY_API_KEY", "parent-only").env("TRAE_BASE_URL", "parent-only");
+                    command
+                        .env("CODEBUDDY_API_KEY", "parent-only")
+                        .env("CODEBUDDY_AUTH_TOKEN", "parent-only")
+                        .env("TRAE_BASE_URL", "parent-only");
                     configure_question(&mut command, provider, model);
                     folder.0.as_path()
                 } else {

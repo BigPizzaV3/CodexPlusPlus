@@ -12,6 +12,7 @@ assert.equal(process.env.ANTHROPIC_AUTH_TOKEN, undefined);
 
 if (mode === "question") {
   assert.equal(process.env.CODEBUDDY_API_KEY, undefined);
+  assert.equal(process.env.CODEBUDDY_AUTH_TOKEN, undefined);
   assert.equal(process.env.TRAE_BASE_URL, undefined);
   assert.deepEqual(readdirSync(process.cwd()), []);
   assert.match(process.cwd(), /codex-plus-question-[a-f0-9-]+$/);
