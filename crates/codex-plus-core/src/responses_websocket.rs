@@ -1527,7 +1527,7 @@ async fn open_request(
                 let message = parsed
                     .pointer("/error/message")
                     .and_then(Value::as_str)
-                    .unwrap_or("本地服务的所有上游 Key 都在冷却或熔断中，请稍后再试")
+                    .unwrap_or("当前请求通道的可用凭据正在冷却，请稍后再试")
                     .to_string();
                 log.record_error("429", message.clone());
                 return Err(OpenFailure {

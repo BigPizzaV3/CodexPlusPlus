@@ -2794,7 +2794,7 @@ pub fn preview_plan_for_request(
     resolve_plan_with(gateway, agent, requested_model, conversation, false, images, request.get("model").and_then(serde_json::Value::as_str))
 }
 
-fn is_codex_review(model: &str) -> bool {
+pub(super) fn is_codex_review(model: &str) -> bool {
     let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
     slug.rsplit('/').next().is_some_and(|name| name == crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL)
 }

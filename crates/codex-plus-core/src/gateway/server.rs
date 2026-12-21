@@ -793,7 +793,7 @@ pub(crate) async fn open_responses_for_agent(
 }
 
 fn cooling_message(wait: std::time::Duration, trace: &crate::request_log::RequestTrace) -> String {
-    let target = if trace.model == crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL {
+    let target = if super::route::is_codex_review(&trace.model) {
         "自动审批通道"
     } else {
         "当前模型"
@@ -2151,7 +2151,11 @@ mod tests {
 
     #[test]
     fn cooling_response_identifies_requested_channel_without_disclosing_provider() {
-        for (model, expected) in [("codex-auto-review", "自动审批通道"), ("chat", "当前模型")] {
+        for (model, expected) in [
+            ("codex-auto-review", "自动审批通道"),
+            ("pool/codex-auto-review", "自动审批通道"),
+            ("chat", "当前模型"),
+        ] {
             let trace = crate::request_log::RequestTrace {
                 model: model.into(),
                 upstream_model: "target".into(),

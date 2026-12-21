@@ -404,7 +404,10 @@ async fn quota_exhaustion_isolates_the_model_and_rewritten_auto_review_in_both_d
             Reply {
                 status: 429,
                 headers: vec![],
-                body: json!({"error":{"type":"usage_limit_reached","resets_in_seconds":4694}}).to_string(),
+                body: json!({"error":{
+                    "type":"usage_limit_reached",
+                    "resets_in_seconds": if hit == 1 { 4694 } else { 611 }
+                }}).to_string(),
             }
         } else {
             ok()
@@ -430,8 +433,12 @@ async fn quota_exhaustion_isolates_the_model_and_rewritten_auto_review_in_both_d
     let review = resolve(&gateway, "codex-auto-review");
     assert_eq!(review.candidates[0].upstream_model, "rl-model");
     assert_eq!(status(&send(&settings, &review).await), Some(429));
-    assert!(resolve(&gateway, "rl-model").cooling.is_some());
-    assert!(resolve(&gateway, "codex-auto-review").cooling.is_some());
+    let normal_wait = resolve(&gateway, "rl-model").cooling.expect("普通会话仍在冷却");
+    let review_wait = resolve(&gateway, "codex-auto-review").cooling.expect("审批有独立的冷却时间");
+    assert!(normal_wait > Duration::from_secs(4000));
+    assert!(review_wait <= Duration::from_secs(611));
+    assert_eq!(route::resolve_plan(&gateway, &ToolId::Codex, "deepseek-v4-flash", None)
+        .unwrap().candidates.len(), 1, "新建会话也能使用独立供应商");
     assert_eq!(seen.lock().unwrap().len(), 4);
     assert_eq!(other_seen.lock().unwrap().len(), 1);
     key_pool::reset("rl-purpose");
