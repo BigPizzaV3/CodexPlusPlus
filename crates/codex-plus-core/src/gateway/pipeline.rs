@@ -436,9 +436,8 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover = record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
+                    let failover = record_candidate_failure(
+                        candidate,
                         &class,
                         plan.disable_on_auth_error,
                     );
@@ -519,6 +518,26 @@ async fn open_candidates(
         pending = deferred;
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务的所有上游都失败了")))
+}
+
+/// 把候选失败记入 Key 池；若是官方订阅账号的额度耗尽，同时即时更新订阅额度缓存。
+pub(crate) fn record_candidate_failure(
+    candidate: &GatewayCandidate,
+    class: &FailureClass,
+    disable_on_auth_error: bool,
+) -> bool {
+    let failover = record_key_failure(
+        &candidate.key,
+        &candidate.upstream_model,
+        class,
+        disable_on_auth_error,
+    );
+    if let FailureClass::QuotaExhausted { reset_after } = class
+        && !crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
+    {
+        crate::gateway::quota::record_official_limit_reached(&candidate.relay, *reset_after);
+    }
+    failover
 }
 
 /// 把一次失败记进 Key 池，返回要不要换下一个候选。`upstream_model` 是这次发给上游的模型：

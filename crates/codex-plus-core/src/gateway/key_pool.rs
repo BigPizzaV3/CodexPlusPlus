@@ -26,7 +26,7 @@ use crate::settings::RelayProfile;
 const RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(5);
 const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// 额度耗尽且上游没说何时恢复时的冷却时长。
-const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+pub(crate) const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
@@ -100,6 +100,27 @@ pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> boo
         || text.contains("encrypted agent items have conflicting compatible owners")
 }
 
+/// 明确指向额度 / 订阅配额耗尽的错误关键词（输入须已转小写）。
+const QUOTA_HINTS: &[&str] = &[
+    "insufficient_quota",
+    "usage_limit_reached",
+    "usage_limit_exceeded",
+    "subscription_sharing_usage_limit_exceeded",
+    "usage limit has been reached",
+    "exceeded your current quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "billing_hard_limit",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit balance is too low",
+];
+
+/// 判断已转小写的错误文本是否明确属于额度 / 订阅配额耗尽（不含普通 5xx / 网关故障）。
+pub(crate) fn has_quota_hint(text_lower: &str) -> bool {
+    QUOTA_HINTS.iter().any(|hint| text_lower.contains(hint))
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -107,20 +128,7 @@ pub fn classify_failure(
     body: &[u8],
 ) -> FailureClass {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
-    let quota_hint = [
-        "insufficient_quota",
-        "usage_limit_reached",
-        "subscription_sharing_usage_limit_exceeded",
-        "exceeded your current quota",
-        "quota exceeded",
-        "quota_exceeded",
-        "billing_hard_limit",
-        "insufficient balance",
-        "insufficient_balance",
-        "credit balance is too low",
-    ]
-    .iter()
-    .any(|hint| text.contains(hint));
+    let quota_hint = has_quota_hint(&text);
     match status {
         402 => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
@@ -254,15 +262,28 @@ fn parse_reset_value(value: &str) -> Option<Duration> {
     (matched && total.is_finite()).then(|| Duration::from_secs_f64(total))
 }
 
-/// ChatGPT 订阅额度耗尽时错误体里带 `resets_in_seconds`。
+/// ChatGPT 订阅额度耗尽时错误体里带 `resets_in_seconds`（或 Unix 秒时间戳 `resets_at`）。
 fn reset_after_from_body(text: &str) -> Option<Duration> {
-    let index = text.find("resets_in_seconds")?;
-    let digits: String = text[index + "resets_in_seconds".len()..]
+    if let Some(index) = text.find("resets_in_seconds") {
+        let digits: String = text[index + "resets_in_seconds".len()..]
+            .chars()
+            .skip_while(|ch| !ch.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Some(secs) = digits.parse::<u64>().ok().filter(|secs| *secs > 0) {
+            return Some(Duration::from_secs(secs));
+        }
+    }
+    let index = text.find("resets_at")?;
+    let digits: String = text[index + "resets_at".len()..]
         .chars()
         .skip_while(|ch| !ch.is_ascii_digit())
         .take_while(char::is_ascii_digit)
         .collect();
-    digits.parse::<u64>().ok().map(Duration::from_secs)
+    if digits.len() < 10 {
+        return None;
+    }
+    parse_reset_value(&digits).filter(|dur| !dur.is_zero())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1287,6 +1308,18 @@ mod tests {
                 FailureClass::QuotaExhausted {
                     reset_after: Some(Duration::from_secs(3600)),
                 },
+            ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"code":"usage_limit_exceeded"}}"#,
+                FailureClass::QuotaExhausted { reset_after: None },
+            ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"message":"The usage limit has been reached"}}"#,
+                FailureClass::QuotaExhausted { reset_after: None },
             ),
             (
                 402,
