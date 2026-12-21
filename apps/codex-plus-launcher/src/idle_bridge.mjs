@@ -55,6 +55,7 @@ let peakWindow = 0;
 const latency = new Map();
 let requestId = 0;
 let started = Infinity;
+let observeActive;
 const reader = createInterface({ input: process.stdin });
 reader.on("line", (line) => {
   const [id, result] = JSON.parse(line);
@@ -65,6 +66,7 @@ reader.on("line", (line) => {
   assert.equal(result.status, "ok", name);
   if (route === "/thread-usage-live") assert.ok(result.events.length > 0);
   if (name === "listSessions") assert.equal(result.result[0].id, sessionId);
+  observeActive?.(name, result, sent);
   seen.add(name);
   resolve(result);
 });
@@ -151,4 +153,11 @@ for (const route of ["/proxy-status", "/thread-usage-live", "/request-log/recent
   if (seconds === 600) assert.ok(counts.has(route), route);
 }
 if (seconds === 600) assert.ok(adaptive ? total <= 300 : total > 1000);
+if (process.argv[3]) {
+  const { exerciseTurns } = await import("./active_bridge.mjs");
+  await exerciseTurns({
+    port: Number(process.argv[3]), sessionId, adaptive, document, window,
+    observe(fn) { observeActive = fn; },
+  });
+}
 process.exit(0);
