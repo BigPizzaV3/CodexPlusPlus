@@ -529,6 +529,7 @@ export type GatewayPayload = {
   gateway: GatewaySettings;
   port: number;
   helperRunning: boolean;
+  codexProxyPending?: boolean;
   /** Codex 旧版供应商配置总开关；旧版后端没有这个字段。 */
   relayProfilesEnabled?: boolean;
   /** 网关自己的共享供应商（不含 Key）。 */

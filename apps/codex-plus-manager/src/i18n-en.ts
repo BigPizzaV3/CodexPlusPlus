@@ -5,6 +5,8 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "Codex 常驻代理尚未启动": "The persistent Codex proxy is not running",
+  "当前连接需要本地代理。若反复重连，可在此重新启动监听，保留供应商和登录设置。": "This connection requires the local proxy. If it keeps reconnecting, start the listener here without changing provider or login settings.",
   "点击「应用」将把当前 ChatGPT 登录保存到本机账号库，保留中转 Key 和模型选择。重启 Codex 后生效。": "Apply to save the current ChatGPT login locally and keep the relay key and model selection. Restart Codex to apply.",
   "保存并使用当前 ChatGPT 登录": "Save and use the current ChatGPT login",
   "保存在本机，不启用账号轮换": "Save locally with account rotation disabled",

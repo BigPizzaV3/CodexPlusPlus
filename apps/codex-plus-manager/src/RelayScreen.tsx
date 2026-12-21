@@ -801,6 +801,19 @@ export function RelayScreen({
       {connection}
       <EnvConflictNotice envConflicts={envConflicts} actions={actions} />
       <SshRemoteLoopbackNotice notice={envConflicts?.sshRemoteLoopback ?? null} />
+      {gatewayPayload?.codexProxyPending ? (
+        <CxBanner
+          title={t("Codex 常驻代理尚未启动")}
+          detail={t("当前连接需要本地代理。若反复重连，可在此重新启动监听，保留供应商和登录设置。")}
+          icon={<ShieldAlert />}
+          tone="warn"
+        >
+          <button className="cx-secondary" disabled={poolBusy !== null}
+            onClick={() => void runGateway("start-helper", "start_configured_helper", {}, t("启动本地服务"))} type="button">
+            {poolBusy === "start-helper" ? t("正在启动…") : t("启动本地服务")}
+          </button>
+        </CxBanner>
+      ) : null}
       {!normalized.relayProfilesEnabled ? (
         <CxBanner
           detail={takenOverByGateway

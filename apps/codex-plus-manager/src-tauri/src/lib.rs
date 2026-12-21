@@ -557,6 +557,7 @@ pub fn run() {
             resource_import_commands::resource_import_request,
             gateway_commands::gateway_request_policy_mode,
             gateway_commands::load_gateway,
+            gateway_commands::start_configured_helper,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
             gateway_commands::disable_gateway_binding,

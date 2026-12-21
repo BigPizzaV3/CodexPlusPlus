@@ -230,6 +230,7 @@ pub struct GatewayPayload {
     pub gateway: GatewaySettings,
     pub port: u16,
     pub helper_running: bool,
+    pub codex_proxy_pending: bool,
     /// Codex 旧版供应商配置总开关；网关接入 Codex 时也受此保护。
     pub relay_profiles_enabled: bool,
     pub pool: Vec<GatewayPoolEntry>,
@@ -565,7 +566,10 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         })
         .collect();
     let drift_ctx = ApplyContext::default_paths(port);
-    let helper_running = codex_plus_core::resident_helper::resident_helper_port().is_some();
+    let resident = codex_plus_core::resident_helper::resident_helper_port();
+    let helper_running = resident.is_some();
+    let codex_proxy_pending = codex_plus_core::launcher::required_fixed_helper_port(settings)
+        .is_some_and(|required| resident != Some(required));
     let activity = activity::snapshot();
     let visible_agents = listed_agents(&gateway);
     let agents = visible_agents
@@ -676,6 +680,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         gateway,
         port,
         helper_running,
+        codex_proxy_pending,
         relay_profiles_enabled: settings.relay_profiles_enabled,
         pool,
         groups,
@@ -1228,6 +1233,21 @@ pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<G
     }).await {
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
+    }
+}
+
+/// #3625：仅恢复已配置的监听。不能借「启动」重写第一个 Agent 的配置或重置令牌。
+#[tauri::command]
+pub async fn start_configured_helper() -> CommandResult<Option<GatewayPayload>> {
+    match tauri::async_runtime::spawn_blocking(|| {
+        if sync_resident_helper().is_some() {
+            ok("本地服务已启动。", current_payload())
+        } else {
+            failed("常驻代理暂未启动，请检查本地服务端口及占用情况。", current_payload())
+        }
+    }).await {
+        Ok(result) => result,
+        Err(error) => failed(&format!("启动本地服务失败：{error}"), None),
     }
 }
 

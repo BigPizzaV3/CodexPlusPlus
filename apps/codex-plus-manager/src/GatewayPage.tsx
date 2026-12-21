@@ -18,9 +18,7 @@ import {
   orderGatewayAgents,
   appendGroupMembers,
   batchMemberRows,
-  bindingFromDraft,
   canReorderGroupMembers,
-  draftFromBinding,
   orderGroupMembers,
   type BatchMemberRow,
   formatElapsed,
@@ -162,10 +160,7 @@ export function GatewayPage({
   ) : null;
 
   const startLocalService = () => {
-    const target = payload?.agents.find((agent) => agent.enabled);
-    if (!target) return;
-    const binding = payload?.gateway.bindings[target.agent] ?? bindingFromDraft(draftFromBinding(undefined), undefined);
-    void run("start-helper", "save_gateway_binding", { agent: target.agent, binding, reconnect: true }, t("启动本地服务"));
+    void run("start-helper", "start_configured_helper", {}, t("启动本地服务"));
   };
 
   return (
