@@ -53,7 +53,13 @@ async fn persistent_history_round_trip() -> Result<()> {
         fs::create_dir(&state)?;
         let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 60 * 60;
         for phase in ["cold", "reopen", "append", "archive"] {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(codex_plus_core::windows_create_no_window());
+            }
+            let status = command
                 .args(["--exact", "usage_history_bridge::persistent_history_round_trip"])
                 .env(PHASE, phase)
                 .env("CODEX_PLUS_TEST_USAGE_TIME", time.to_string())
