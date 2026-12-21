@@ -46,7 +46,7 @@ pub(crate) const OPENAI_PACKAGE_FAMILY_NAMES: &[&str] = &[
     "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
 ];
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegisteredWindowsPackage {
     pub full_name: String,
@@ -103,14 +103,7 @@ pub fn find_latest_codex_app_dir_from_roots(roots: &[PathBuf]) -> Option<PathBuf
 pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        // 注册信息是 Store 当前状态的权威来源；查询失败时再退回目录扫描。
-        if let Ok(Some(appx)) = find_latest_codex_app_dir_from_appx_package() {
-            return Some(appx);
-        }
-        windows_app_package_roots()
-            .iter()
-            .filter_map(|root| find_latest_codex_app_dir(root))
-            .max_by(compare_app_dir_candidates)
+        windows_codex_app_dirs().into_iter().next()
     }
 
     #[cfg(target_os = "macos")]
@@ -130,13 +123,35 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
 
 
 }
+/// 按常规启动顺序枚举当前用户注册的桌面端，允许组件探测检查其他并存版本。
 #[cfg(windows)]
-fn find_latest_codex_app_dir_from_appx_package() -> anyhow::Result<Option<PathBuf>> {
-    Ok(registered_windows_packages()?
+pub fn windows_codex_app_dirs() -> Vec<PathBuf> {
+    if let Ok(packages) = registered_windows_packages() {
+        let registered = ordered_appx_dirs(packages);
+        if !registered.is_empty() {
+            return registered;
+        }
+    }
+    // 查询失败或没有可用的注册包时，保持原有的目录扫描回退。
+    windows_app_package_roots()
+        .iter()
+        .filter_map(|root| find_latest_codex_app_dir(root))
+        .max_by(compare_app_dir_candidates)
+        .into_iter()
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn ordered_appx_dirs(packages: Vec<RegisteredWindowsPackage>) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = packages
         .into_iter()
         .filter(|package| is_supported_windows_app_package_name(&package.full_name))
         .filter_map(|package| normalize_codex_app_path(&package.install_location))
-        .max_by(compare_app_dir_candidates))
+        .collect();
+    paths.sort_by(compare_app_dir_candidates);
+    paths.reverse(); // 同一优先级和版本时仍取原先 max_by 最后遇到的项。
+    paths.dedup();
+    paths
 }
 
 #[cfg(windows)]
@@ -1774,6 +1789,25 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 #[cfg(test)]
 mod beta_executable_tests {
     use super::*;
+
+    #[test]
+    fn registered_packages_keep_alternatives_in_launch_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = |name: &str| {
+            let install_location = temp.path().join(name);
+            std::fs::create_dir_all(install_location.join("app")).unwrap();
+            RegisteredWindowsPackage { full_name: name.to_owned(), install_location }
+        };
+        let desktop = package("OpenAI.ChatGPT-Desktop_1.0.0.0_x64__abc");
+        let recent = package("OpenAI.Codex_5.0.0.0_x64__abc");
+        let older = package("OpenAI.CodexBeta_4.0.0.0_x64__abc");
+        let other = package("Other.Desktop_6.0.0.0_x64__abc");
+        let expected = [&desktop, &recent, &older].map(|p| p.install_location.join("app"));
+        assert_eq!(
+            ordered_appx_dirs(vec![recent.clone(), desktop, other, older, recent]),
+            expected,
+        );
+    }
 
     #[test]
     fn manifest_attributes_preserve_quoted_spaces_and_ignore_embedded_attribute_names() {

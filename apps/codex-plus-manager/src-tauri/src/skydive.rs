@@ -36,7 +36,7 @@ fn companion_present(app: &Path, mac: bool) -> Option<bool> {
     for relative in paths {
         match app.join(relative).metadata() {
             Ok(entry) if entry.is_file() => return Some(true),
-            // WindowsApps 禁止读取时不能报“已安装”，仍可让用户尝试已注册的官方协议。
+            // WindowsApps 拒绝读取时保留未知状态，提示用户从桌面端核对。
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => unreadable = true,
             _ => {}
         }
@@ -57,7 +57,7 @@ fn choose_installation(
     }
 
     let mut found = false;
-    let mut unverified = None;
+    let mut unreadable = false;
     let mut checked = Vec::new();
     for root in preferred.iter().cloned().chain(alternatives) {
         if checked.contains(&root) {
@@ -75,12 +75,13 @@ fn choose_installation(
                 };
                 return Ok(Installation { root, status });
             }
-            None if preferred.as_ref() == Some(&root) => unverified = Some(root),
-            _ => {}
+            None => unreadable = true,
+            Some(false) => {}
         }
     }
-    if let Some(root) = unverified {
-        Ok(Installation { root, status: SkydiveStatus::Unverified })
+    if unreadable {
+        // 读不到目录不代表没有组件，也不能把 URL 交给可能指向另一个版本的系统关联。
+        Err(SkydiveStatus::Unverified)
     } else if found {
         Err(SkydiveStatus::UpdateApp)
     } else {
@@ -118,7 +119,7 @@ fn inspect_desktop() -> Result<Installation, SkydiveStatus> {
     };
     #[cfg(windows)]
     let major = {
-        others.extend(app_paths::find_latest_codex_app_dir_default());
+        others.extend(app_paths::windows_codex_app_dirs());
         others.extend(app_paths::find_standalone_codex_app_dir());
         if let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
             for name in [r"OpenAI\ChatGPT\bin", r"OpenAI\ChatGPT", r"Programs\OpenAI\ChatGPT"] {
@@ -149,10 +150,6 @@ async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
 async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
     use codex_plus_core::app_paths;
     use std::os::windows::process::CommandExt;
-    if installation.status == SkydiveStatus::Unverified {
-        return codex_plus_core::windows_open_url(SKYDIVE_LINK)
-            .map_err(|_| SkydiveStatus::OpenFailed);
-    }
     // 选择已验证的安装，不让全局 codex:// 关联把请求送回旧版。激活超时不重发。
     if let Some(id) = app_paths::packaged_app_user_model_id(&installation.root) {
         return codex_plus_core::launcher::activate_packaged_app(&id, SKYDIVE_LINK)
@@ -285,10 +282,13 @@ mod tests {
 
     #[test]
     fn a_protected_store_directory_is_not_proof_of_a_working_companion() {
-        let selected = choose_installation(
-            Some("store".into()), [], false, None, |_, _| None,
-        ).unwrap();
-        assert_eq!(selected.status, SkydiveStatus::Unverified);
+        for preferred in [Some("store".into()), Some("classic".into()), None] {
+            let selected = choose_installation(
+                preferred, ["store".into()], false, None,
+                |root, _| (root == Path::new("classic")).then_some(false),
+            );
+            assert_eq!(selected, Err(SkydiveStatus::Unverified));
+        }
         let available = choose_installation(
             Some("store".into()), ["standalone".into()], false, None,
             |root, _| (root == Path::new("standalone")).then_some(true),
