@@ -3418,6 +3418,8 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+#[cfg(any(windows, test))]
+mod proxy_memory;
 mod proxy_stream;
 pub(crate) mod ssh_relay;
 mod web_search_stream;
@@ -3434,6 +3436,14 @@ pub(crate) async fn handle_protocol_proxy_connection(
     remote_addr_text: Option<String>,
     opener: ProxyOpener,
 ) -> anyhow::Result<()> {
+    // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
+    #[cfg(windows)]
+    if proxy_memory::should_decline(request_body.len()).await {
+        let body = r#"{"error":{"type":"server_error","code":"local_memory_pressure","message":"Windows 系统提交内存余量不足，本次请求尚未转发，请释放内存后重试。"}}"#;
+        write_http_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", body.as_bytes()).await?;
+        stream.shutdown().await?;
+        return Ok(());
+    }
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
     // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。

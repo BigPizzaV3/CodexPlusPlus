@@ -19,7 +19,7 @@ try {
         ($app -eq 'ChatGPT.exe' -and $data['PackageFullName'] -like 'OpenAI.Codex_*')) {
       $time = ([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds()
       $module = [System.IO.Path]::GetFileName($data['ModuleName'])
-      @($time,$app,$data['AppVersion'],$module,$data['ExceptionCode'],$data['FaultingOffset'],$data['ProcessId']) -join "`t"
+      @($time,$app,$data['AppVersion'],$module,$data['ExceptionCode'],$data['FaultingOffset'],$data['ProcessId'],$data['ModuleTimeStamp']) -join "`t"
     }
   } | Select-Object -First 8
 } catch {
@@ -55,6 +55,9 @@ fn recent_diagnostics() -> std::io::Result<Vec<u8>> {
 
 fn preceding_activity(bytes: &[u8], pid: u32, time: u64) -> Option<Value> {
     let (mut requests, mut largest, mut dispatched, mut failures) = (0, 0, 0, 0);
+    let (mut samples, mut declined) = (0, 0);
+    let mut min_available = u64::MAX;
+    let mut max_private = None;
     // 仅关联同一管理器进程在故障前 30 秒的有限计数，不将时间相近解释为因果关系。
     for raw in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty() && line.len() <= 65536) {
         let Ok(value) = serde_json::from_slice::<Value>(raw) else { continue };
@@ -66,22 +69,42 @@ fn preceding_activity(bytes: &[u8], pid: u32, time: u64) -> Option<Value> {
                 requests += 1;
                 largest = largest.max(value["detail"]["body_bytes"].as_u64().unwrap_or_default());
             }
+            Some("protocol_proxy.memory") => {
+                let detail = &value["detail"];
+                let Some(available) = detail["availableCommitBytes"].as_u64() else { continue };
+                min_available = min_available.min(available);
+                max_private = max_private.max(detail["processPrivateBytes"].as_u64());
+                samples += 1;
+                if detail["declined"].as_bool() == Some(true) {
+                    declined += 1;
+                }
+            }
             Some("protocol_proxy.upstream_request") => dispatched += 1,
             Some("protocol_proxy.upstream_request_failed" | "protocol_proxy.upstream_stream_failed") => failures += 1,
             _ => {}
         }
     }
-    (requests + dispatched + failures > 0).then(|| json!({
+    if requests + dispatched + failures + samples == 0 {
+        return None;
+    }
+    let mut activity = json!({
         "windowSecs":30, "postRequests": requests, "maxPostBytes": largest,
         "upstreamStarts": dispatched, "upstreamFailures": failures,
-    }))
+    });
+    if samples > 0 {
+        activity["memory"] = json!({
+            "samples": samples, "declined": declined,
+            "minAvailableCommitBytes": min_available, "maxProcessPrivateBytes": max_private,
+        });
+    }
+    Some(activity)
 }
 
 fn summarize(text: &str, diagnostics: &[u8]) -> Value {
     let mut events = Vec::new();
     for line in text.lines().take(8) {
         let fields: Vec<_> = line.split('\t').collect();
-        if !(6..=7).contains(&fields.len()) { continue; }
+        if !(6..=8).contains(&fields.len()) { continue; }
         let [time, app, version, module, exception, offset] = &fields[..6] else { continue };
         let app = app.to_ascii_lowercase();
         if !matches!(app.as_str(), "codex.exe" | "codex-plus-plus.exe" | "codexplusplus.exe" | "codex-plus-launcher.exe" | "chatgpt.exe") {
@@ -95,10 +118,23 @@ fn summarize(text: &str, diagnostics: &[u8]) -> Value {
         let module = (module.len() <= 96 && module.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
             && matches!(module.to_ascii_lowercase().rsplit('.').next(), Some("exe" | "dll")))
             .then_some(module);
+        let offset = hex(offset, 16);
+        let timestamp = fields.get(7).and_then(|value| hex(value, 8));
         let mut event = json!({
             "timeMs": time, "app": app, "version": version, "module": module,
-            "exceptionCode": code, "offset": hex(offset, 16),
+            "exceptionCode": code, "offset": offset,
         });
+        // 仅标明对照过官方 x64 包的终止位置。别的版本、重编译、其他进程或
+        // 同异常码的其他偏移不能套用；这个位置也不说明是哪一笔分配失败。
+        if app == "codex-plus-plus.exe"
+            && module.is_some_and(|m| m.eq_ignore_ascii_case(&app))
+            && code == "0xC0000409"
+            && matches!((version.copied(), timestamp.as_deref(), offset.as_deref()),
+                (Some("2.9.5.0"), Some("0x6B12C8C7"), Some("0x000000000435A3F1"))
+                | (Some("2.9.7.0"), Some("0x6B1477F2"), Some("0x0000000004498461")))
+        {
+            event["knownLocation"] = json!("rust_allocation_failure_x64");
+        }
         if matches!(app.as_str(), "codex-plus-plus.exe" | "codexplusplus.exe")
             && let Some(raw) = fields.get(6)
             && let Some(pid) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
@@ -176,6 +212,43 @@ mod tests {
         assert!(!data.to_string().contains("pid"));
         let other = summarize("40000\tcodex.exe\t2.9.0\tapp.dll\tc0000409\t12\t42", records);
         assert!(other["events"][0].get("precedingActivity").is_none());
+    }
+
+    #[test]
+    fn labels_only_verified_release_images_and_offsets() {
+        let first = "42\tcodex-plus-plus.exe\t2.9.5.0\tcodex-plus-plus.exe\tc0000409\t435a3f1\t1\t6b12c8c7";
+        let second = "43\tcodex-plus-plus.exe\t2.9.7.0\tCodex-Plus-Plus.exe\t0xC0000409\t0x4498461\t1\t6b1477f2";
+        for raw in [first, second] {
+            let result = summarize(raw, &[]);
+            assert_eq!(result["events"][0]["knownLocation"], "rust_allocation_failure_x64");
+        }
+        for raw in [
+            second.replace("2.9.7.0", "2.9.8.0"),
+            second.replace("codex-plus-plus.exe", "codex.exe"),
+            second.replace("Codex-Plus-Plus.exe", "other.dll"),
+            second.replace("6b1477f2", "6b1477f3"),
+            second.replace("\t6b1477f2", ""),
+            second.replace("4498461", "4498462"),
+            second.replace("C0000409", "C0000005"),
+        ] {
+            let result = summarize(&raw, &[]);
+            assert_eq!(result["events"].as_array().unwrap().len(), 1);
+            assert!(result["events"][0].get("knownLocation").is_none());
+        }
+    }
+
+    #[test]
+    fn reports_only_same_process_memory_aggregates_in_the_preceding_window() {
+        let lines = br#"{"pid":42,"timestamp_ms":10000,"event":"protocol_proxy.memory","detail":{"availableCommitBytes":814,"processPrivateBytes":2000,"declined":false,"model":"private"}}
+{"pid":42,"timestamp_ms":39999,"event":"protocol_proxy.memory","detail":{"availableCommitBytes":12,"processPrivateBytes":1800,"declined":true}}
+{"pid":42,"timestamp_ms":9999,"event":"protocol_proxy.memory","detail":{"availableCommitBytes":0,"processPrivateBytes":9999}}
+{"pid":43,"timestamp_ms":39999,"event":"protocol_proxy.memory","detail":{"availableCommitBytes":1,"processPrivateBytes":9999}}
+{"pid":42,"timestamp_ms":40000,"event":"protocol_proxy.memory","detail":{"availableCommitBytes":"private","declined":true}}"#;
+        let activity = preceding_activity(lines, 42, 40_000).unwrap();
+        assert_eq!(activity["memory"], json!({
+            "samples": 2, "declined": 1, "minAvailableCommitBytes": 12, "maxProcessPrivateBytes": 2000,
+        }));
+        assert!(!activity.to_string().contains("private"));
     }
 
     #[test]
