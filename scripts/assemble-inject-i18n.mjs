@@ -97,6 +97,8 @@ const fragmentFiles = (await readdir(fragmentDir, { withFileTypes: true }))
   .sort();
 
 const referenced = new Set();
+// 可选皮肤与注入页共用翻译机制。只收集词条，不把运行时代码打进默认分片。
+fragmentFiles.push("../dream-skin-runtime.js");
 for (const fileName of fragmentFiles) {
   const src = await readFile(path.join(fragmentDir, fileName), "utf8");
   collectReferencedZhTexts(src, fileName, referenced);

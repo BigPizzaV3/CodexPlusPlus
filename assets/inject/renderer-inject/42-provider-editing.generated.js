@@ -1844,6 +1844,7 @@ ${key} = ${value}`]);
     isDirectProxy: () => isDirectProxy,
     isFavoriteModel: () => isFavoriteModel,
     isPattern: () => isPattern,
+    isVsCodeChat: () => isVsCodeChat,
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
@@ -2419,6 +2420,9 @@ ${count + 1}`;
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function isVsCodeChat(agent) {
+    return agent === "vscode" || agent === "vscode-insiders";
+  }
   function groupOwner(agent) {
     return agent === "claude-desktop-local" ? "claude-desktop" : agent;
   }
