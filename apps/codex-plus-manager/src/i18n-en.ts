@@ -4174,12 +4174,8 @@ export const EN_PLAIN: Record<string, string> = {
   "复测并恢复此模型": "Retest and restore this model",
   "获取模型使用的 Key": "Key for model discovery",
   "只用于本次获取，不会切换默认 Key。不同 Key 的可见模型可能不同，移除需手动勾选。": "Used only for this lookup. Your default key stays the same. Keys can see different models, so select any removals manually.",
-  "第 {0} 个 Key": "Key {0}",
   "首个非空 Key": "First non-empty key",
-  "这个 Key 已停用，请换一个 Key 获取模型": "This key is disabled. Choose another key to fetch models.",
-  "地址已跨站变更，请重新填写 API Key 后再获取模型": "The site has changed. Enter the API key again before fetching models.",
   "会再发一次测试，可能计费。收到完整回复后，仅解除这个 Key 和模型已有的本地限流。": "This sends another test request and may incur charges. A complete reply clears only this key and model’s previous local rate limit.",
-  "复测已通过，本次凭据和模型的本地限流已解除。上游仍可能按实际请求的用量限流。": "The retest passed and the local rate limit for this credential and model was cleared. The upstream may still rate-limit larger requests.",
   "开始测试": "Start test",
   "登录凭据无效或已过期：请在详情底部点「重新登录」。": "The login credentials are invalid or expired: click “Sign in again” at the bottom of the details.",
   "Key 无效、已过期，或没有这个模型的权限：核对 Key 是否填对，并在供应商后台确认它已启用。": "The key is invalid, expired, or lacks access to this model: check that the key is correct and enabled in the provider's dashboard.",
@@ -5583,6 +5579,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "第 {0} 个 Key": "Key {0}",
   "暂不支持使用 {0} 的内置模型积分。": "Using {0} built-in model credits is currently unsupported.",
   "请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。": "Use only the URL and key issued by your API provider. Do not paste {0} sign-in credentials. Separate API charges apply. Fetch or enter models manually.",
   "从完整地址提取基础地址，并切换为 {0} 协议": "Extract the base URL and use the {0} protocol",
@@ -6579,6 +6576,9 @@ export const EN_TEMPLATE: Record<string, string> = {
 // at the display layer (showNotice wraps message with t()). Exact-match first,
 // then pattern-based for messages that embed dynamic values.
 export const EN_BACKEND: Record<string, string> = {
+  "这个 Key 已停用，请换一个 Key 获取模型": "This key is disabled. Choose another key to fetch models.",
+  "地址已跨站变更，请重新填写 API Key 后再获取模型": "The site has changed. Enter the API key again before fetching models.",
+  "复测已通过，本次凭据和模型的本地限流已解除。上游仍可能按实际请求的用量限流。": "The retest passed and the local rate limit for this credential and model was cleared. The upstream may still rate-limit larger requests.",
   "发布前检查": "Preflight checks",
   "未设置封面或截图，市场卡片将没有预览图": "No cover or screenshots are set. The marketplace card will have no preview.",
   "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
