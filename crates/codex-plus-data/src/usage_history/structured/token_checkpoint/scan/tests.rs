@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 
+mod benchmark;
 mod live_tail;
 
 const FIRST: &str = "00000000-0000-4000-8000-000000000001";
@@ -18,125 +19,6 @@ fn rollout(session: &str) -> String {
         "input_tokens":100,"cached_input_tokens":20,"output_tokens":10
         },"last_token_usage":usage}}});
     format!("{header}\n{count}\n")
-}
-
-#[test]
-#[ignore = "file-backed multi-session resource benchmark"]
-fn synthetic_multi_session_resource_benchmark() -> anyhow::Result<()> {
-    use std::io::{BufWriter, Write};
-    use std::time::Instant;
-
-    const SESSIONS: u128 = 2_000;
-    const RECORDS: u64 = 50;
-    let directory = tempfile::tempdir()?;
-    let home = directory.path().canonicalize()?;
-    let sessions = home.join("sessions");
-    fs::create_dir(&sessions)?;
-    let row = |record: u64| json!({
-        "type": "event_msg", "ordinal": record,
-        "timestamp": format!("2026-01-02T12:01:{record:02}Z"),
-        "payload": {"type":"token_count","info":{
-            "total_token_usage":{"input_tokens":record,"cached_input_tokens":0,"output_tokens":record},
-            "last_token_usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}}
-    });
-    let mut source_size = 0;
-    let mut append_path = PathBuf::new();
-    for n in 1..=SESSIONS {
-        let session = uuid::Uuid::from_u128(n | (0x4000_8000_0000_0000_0000u128));
-        append_path = sessions.join(format!("rollout-2026-01-02T12-00-00-{session}.jsonl"));
-        let mut file = BufWriter::new(fs::File::create(&append_path)?);
-        writeln!(file, "{}", json!({"type":"session_meta","timestamp":"2026-01-02T12:00:00Z",
-            "payload":{"id":session.to_string(),"model_provider":"fixture-provider"}}))?;
-        for record in 1..=RECORDS {
-            writeln!(file, "{}", row(record))?;
-        }
-        file.flush()?;
-        source_size += file.get_ref().metadata()?.len();
-    }
-    let database = home.join("index.sqlite");
-    let mut store = Store::open(Connection::open(&database)?)?;
-    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-    let sizes = || {
-        let size = |ext: &str| fs::metadata(database.with_extension(ext)).map_or(0, |m| m.len());
-        (size("sqlite"), size("sqlite-wal"), size("sqlite-shm"))
-    };
-    let measure = |phase: &str, scan: &mut Scan, store: &mut Store, expected: u64| {
-        let started = Instant::now();
-        let mut bytes = 0;
-        for rounds in 1..=128 {
-            let report = scan.round(store, &home, cutoff, &BTreeMap::new(), 256 << 20);
-            assert!(report.errors.is_empty() && report.maintenance_error.is_none());
-            bytes += report.source_bytes;
-            if report.complete {
-                let elapsed = started.elapsed();
-                let (main, wal, shm) = sizes();
-                eprintln!("{phase}: rounds={rounds} bytes={bytes} time={elapsed:?} db={main} wal={wal} shm={shm}");
-                assert_eq!(bytes, expected);
-                return;
-            }
-        }
-        panic!("{phase} did not finish");
-    };
-    measure("cold", &mut Scan::default(), &mut store, source_size);
-    let totals = |db: &mut Connection| -> anyhow::Result<_> {
-        let (mut count, mut tokens) = (0, 0);
-        Store::read_days(db, cutoff, cutoff + chrono::Days::new(3), |_, _, groups| {
-            for group in groups {
-                count += group.totals.records;
-                tokens += group.totals.counts.0.total_tokens;
-            }
-            Ok(())
-        })?;
-        Ok((count, tokens))
-    };
-    let (count, tokens) = totals(&mut store.db)?;
-    assert_eq!(count, SESSIONS as u64 * RECORDS);
-    assert_eq!(tokens, count * 2);
-    drop(store);
-    let reopened = Instant::now();
-    let mut store = Store::open(Connection::open(&database)?)?;
-    assert_eq!(totals(&mut store.db)?, (count, tokens));
-    eprintln!("{SESSIONS} sessions, {count} records, {tokens} tokens, reopen and read {:?}", reopened.elapsed());
-
-    // 新进程首次盘点和连续刷新都不应读历史正文。每次追加一行，检查半开范围与总量一致。
-    let mut scan = Scan::default();
-    measure("warm", &mut scan, &mut store, 0);
-    let range = |db: &mut Connection, offset: i64| -> anyhow::Result<_> {
-        let start = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:01:00Z")?.timestamp_millis()
-            + offset * 1_000;
-        let mut records = 0;
-        let mut tokens = 0;
-        let (revision, recovery) = Store::read_range(
-            db,
-            start,
-            start + 1_000,
-            |event| {
-                records += 1;
-                tokens += event.delta.total_tokens;
-                Ok(())
-            },
-            |_, _, _| anyhow::bail!("unexpected summary for retained detail"),
-        )?;
-        assert!(!recovery);
-        Ok((revision, records, tokens))
-    };
-    let started = Instant::now();
-    let (mut version, records, sum) = range(&mut store.db, RECORDS as i64)?;
-    assert_eq!((records, sum), (SESSIONS as u64, 2 * SESSIONS as u64));
-    eprintln!("retained range: {records} records in {:?}", started.elapsed());
-    for extra in 1..=3 {
-        let line = format!("{}\n", row(RECORDS + extra));
-        fs::OpenOptions::new().append(true).open(&append_path)?.write_all(line.as_bytes())?;
-        measure("append", &mut scan, &mut store, line.len() as u64);
-        let (next, records, sum) = range(&mut store.db, (RECORDS + extra) as i64)?;
-        assert!(next > version);
-        assert_eq!((records, sum), (1, 2));
-        assert_eq!(totals(&mut store.db)?, (count + extra, tokens + 2 * extra));
-        version = next;
-    }
-    measure("idle", &mut scan, &mut store, 0);
-    assert_eq!(totals(&mut store.db)?, (count + 3, tokens + 6));
-    Ok(())
 }
 
 #[test]
@@ -175,6 +57,9 @@ fn warm_inventory_finishes_without_requeuing_verified_sources() -> anyhow::Resul
     let warm = round(&mut scan, &mut store);
     assert_eq!((warm.complete, warm.pending_sources, warm.source_bytes), (true, 0, 0));
     assert_eq!(revision(&store)?, before);
+    assert_eq!(store.inventory_decodes, count);
+    assert!(round(&mut scan, &mut store).complete);
+    assert_eq!(store.inventory_decodes, count, "未变的检查点不重复解码");
 
     let next = json!({
         "type":"event_msg","timestamp":"2026-01-02T12:02:00Z",
@@ -189,6 +74,7 @@ fn warm_inventory_finishes_without_requeuing_verified_sources() -> anyhow::Resul
     assert_eq!((appended.complete, appended.source_bytes), (true, next.len() as u64 + 1));
     assert_eq!(store.observations(&path(0))?.len(), 2);
     assert!(revision(&store)? > before);
+    assert_eq!(store.inventory_decodes, count + 1, "只重新检查增长来源");
 
     // 尾部半行尚未提交，不能因旧检查点仍然可读而标成完整。
     write!(live, "{{\"type\":")?;
@@ -217,6 +103,41 @@ fn warm_inventory_finishes_without_requeuing_verified_sources() -> anyhow::Resul
 }
 
 #[test]
+fn warm_inventory_releases_missing_sources_and_skips_oversized_entries() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    fs::create_dir(home.join("sessions"))?;
+    let path = home.join("sessions/rollout-live.jsonl");
+    fs::write(&path, rollout(FIRST))?;
+    let mut store = Store::open(Connection::open_in_memory()?)?;
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let report = Scan::default().round(&mut store, &home, cutoff, &BTreeMap::new(), 8 << 20);
+    assert!(report.complete);
+    let check = |store: &mut Store| -> anyhow::Result<()> {
+        let inventory = store.sealed_queued_sources(std::slice::from_ref(&path))?;
+        assert!(inventory.sealed.contains_key(&path));
+        Ok(())
+    };
+    check(&mut store)?;
+    check(&mut store)?;
+    assert_eq!(store.inventory_decodes, 1);
+    assert!(store.sealed_queued_sources(&[])?.sealed.is_empty());
+    check(&mut store)?;
+    assert_eq!(store.inventory_decodes, 2, "重新出现的来源应完整解码");
+
+    // 有效的超预算 JSON 仍然入账，只是每轮都按原路径核验。
+    store.db.execute(
+        "UPDATE token_sources SET checkpoint=CAST(checkpoint || ?1 AS BLOB)",
+        [" ".repeat(4 << 20)],
+    )?;
+    check(&mut store)?;
+    check(&mut store)?;
+    assert_eq!(store.inventory_decodes, 4);
+    assert_eq!(store.observations(&path)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn warm_inventory_rejects_unknown_fields_without_changing_the_committed_counts() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
@@ -229,6 +150,10 @@ fn warm_inventory_rejects_unknown_fields_without_changing_the_committed_counts()
         Scan::default().round(store, &home, cutoff, &BTreeMap::new(), 8 << 20)
     };
     assert!(round(&mut store).complete);
+    // 先让同一写者命中缓存，再保持修订号原地修改检查点。
+    assert!(round(&mut store).complete);
+    assert!(round(&mut store).complete);
+    assert_eq!(store.inventory_decodes, 1);
     store.db.execute(
         "UPDATE token_sources SET checkpoint=CAST(json_set(checkpoint, '$.new_field', 1) AS BLOB)",
         [],

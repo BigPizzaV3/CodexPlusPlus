@@ -3,7 +3,7 @@ use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -59,8 +59,23 @@ pub(super) struct SourceInventory {
     pub(super) has_copies: bool,
 }
 
+// 只复用已完整解码且无缺口的检查点。字节、偏移或磁盘身份改变都要重新校验。
+// 缓存按字节计费，不限制可以入账的来源或记录数量；写者关闭时一起释放。
+struct VerifiedCheckpoint {
+    bytes: Box<[u8]>,
+    offset: u64,
+    stamp: super::SourceStamp,
+}
+
+const VERIFIED_BYTES: usize = 4 << 20;
+const ENTRY_BYTES: usize = 2 * std::mem::size_of::<(i64, VerifiedCheckpoint)>();
+
 pub(super) struct Store {
     pub(super) db: Connection,
+    verified: HashMap<i64, VerifiedCheckpoint>,
+    verified_bytes: usize,
+    #[cfg(test)]
+    pub(super) inventory_decodes: usize,
     pub(super) classification_rechecks: BTreeSet<String>,
     // Earliest resolved day changed by this writer since the historical overlay was built.
     pub(super) historical_dirty_from: NaiveDate,
@@ -296,11 +311,19 @@ impl Store {
                 WHERE is_terminal = 1;",
         )?;
         tx.commit()?;
-        Ok(Self {
+        Ok(Self::from_initialized(db))
+    }
+
+    pub(super) fn from_initialized(db: Connection) -> Self {
+        Self {
             db,
+            verified: HashMap::new(),
+            verified_bytes: 0,
+            #[cfg(test)]
+            inventory_decodes: 0,
             classification_rechecks: BTreeSet::new(),
             historical_dirty_from: NaiveDate::MAX,
-        })
+        }
     }
 
     pub(super) fn record_scoped_coverage(
@@ -868,7 +891,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn sealed_queued_sources(&self, discovered: &[PathBuf]) -> Result<SourceInventory> {
+    pub(super) fn sealed_queued_sources(&mut self, discovered: &[PathBuf]) -> Result<SourceInventory> {
         let present: HashSet<_> = discovered.iter().map(PathBuf::as_path).collect();
         let current = |source: &Path| -> Result<Option<super::SourceStamp>> {
             match FileState::source_stamp(source) {
@@ -892,15 +915,35 @@ impl Store {
             if !present.contains(path.as_path()) {
                 continue;
             }
-            // 完整校验检查点再决定是否免排队，不能让损坏或未知版本的字段被局部反序列化掩盖。
-            let saved: Checkpoint = serde_json::from_slice(row.get_ref(3)?.as_blob()?)?;
+            let id = row.get::<_, i64>(0)?;
+            let offset = row.get::<_, u64>(2)?;
+            let bytes = row.get_ref(3)?.as_blob()?;
+            let compressed = path.extension().is_some_and(|ext| ext == "zst");
+            if let Some(hit) = self.verified.get(&id)
+                && hit.offset == offset
+                && hit.bytes.as_ref() == bytes
+                && (compressed || hit.stamp.0 == offset)
+                && current(&path)? == Some(hit.stamp)
+            {
+                owners.insert(id);
+                sealed.insert(path, hit.stamp);
+                continue;
+            }
+            if let Some(previous) = self.verified.remove(&id) {
+                self.verified_bytes -= previous.bytes.len() + ENTRY_BYTES;
+            }
+            // 不能只比较来源修订号，旧格式迁移或损坏可能原地修改检查点。
+            #[cfg(test)]
+            {
+                self.inventory_decodes += 1;
+            }
+            let saved: Checkpoint = serde_json::from_slice(bytes)?;
             let Some(stamp @ (size, Some(_), Some(_))) = saved.stamp else {
                 continue;
             };
             let scoped_gap = !saved.session.is_empty()
                 && saved.issues != 0
                 && saved.issues == saved.malformed_token_counts;
-            let offset = row.get::<_, u64>(2)?;
             if super::recheck_prefix(
                 offset,
                 saved.legacy_identity_prefix,
@@ -941,8 +984,7 @@ impl Store {
                 || saved.skipping
                 || saved.identity_conflict
                 || (saved.issues != 0 || saved.invalid_counts) && !scoped_gap
-                || !path.extension().is_some_and(|ext| ext == "zst")
-                    && size != row.get::<_, u64>(2)?
+                || !compressed && size != offset
             {
                 continue;
             }
@@ -962,7 +1004,16 @@ impl Store {
             if scoped_gap {
                 gaps.insert(path.clone());
             } else {
-                owners.insert(row.get::<_, i64>(0)?);
+                owners.insert(id);
+                let charge = bytes.len() + ENTRY_BYTES;
+                if charge <= VERIFIED_BYTES - self.verified_bytes {
+                    self.verified_bytes += charge;
+                    self.verified.insert(id, VerifiedCheckpoint {
+                        bytes: bytes.into(),
+                        offset,
+                        stamp,
+                    });
+                }
             }
             sealed.insert(path, stamp);
         }
@@ -982,6 +1033,15 @@ impl Store {
                 }
             }
         }
+        // 来源移走或失去有效断点后归还占用，常驻写者不能永久缓存已消失的来源。
+        let used = &mut self.verified_bytes;
+        self.verified.retain(|id, entry| {
+            if owners.contains(id) {
+                return true;
+            }
+            *used -= entry.bytes.len() + ENTRY_BYTES;
+            false
+        });
         Ok(SourceInventory { sealed, gaps, growing, unchecked, scoped_prefixes, has_copies })
     }
 
