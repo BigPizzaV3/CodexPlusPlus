@@ -113,6 +113,15 @@ test("仅为最近一次管理器错误显示核实的终止位置和同进程�
   const other = { ...manager, app: "codex.exe" };
   assert.equal(summary(other).length, 1);
   const facts = summary(other, manager);
+  const localized = diagnosticFacts(
+    JSON.stringify({ windowsCrashes: { status: "ok", events: [other, manager] } }),
+    (key) => "translated-" + key,
+  );
+  assert.deepEqual(localized, facts.map((fact) => ({
+    ...fact,
+    label: "translated-" + fact.label,
+    ...(fact.status ? { status: "translated-" + fact.status } : {}),
+  })));
   assert.equal(facts[1].status, "内存分配失败");
   assert.match(facts[1].value ?? "", /2\.9\.7\.0/);
   assert.deepEqual(facts.slice(2).map((f) => f.value), ["0.5 MiB", "256.0 MiB"]);

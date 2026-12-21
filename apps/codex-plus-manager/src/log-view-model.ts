@@ -171,7 +171,7 @@ function statusTone(status: unknown): DiagnosticFact["tone"] {
  * 诊断报告里挑几项一眼要看的：版本、Codex 应用与版本、两个快捷方式、最近一次启动。
  * 报告不是 JSON 或字段不在时返回空数组，页面只显示完整报告。
  */
-export function diagnosticFacts(report: string): DiagnosticFact[] {
+export function diagnosticFacts(report: string, tr: (key: string) => string = (key) => key): DiagnosticFact[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(report);
@@ -183,7 +183,7 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
   const text = (value: unknown) => (typeof value === "string" || typeof value === "number") && String(value) ? String(value) : undefined;
   const pushValue = (label: string, value: unknown) => {
     const shown = text(value);
-    if (shown) facts.push({ label, value: shown });
+    if (shown) facts.push({ label: tr(label), value: shown });
   };
   // 带状态的一项：状态翻成中文，路径、阶段、消息原样跟在后面。
   const pushStatus = (label: string, record: unknown, details: string[]) => {
@@ -191,7 +191,7 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
     const status = text(record.status);
     const rest = details.map((key) => text(record[key])).filter((item): item is string => Boolean(item)).map(diagnosticStatusText);
     if (!status && !rest.length) return;
-    facts.push({ label, status: status ? diagnosticStatusText(status) : undefined, value: rest.join(" · ") || undefined, tone: statusTone(status) });
+    facts.push({ label: tr(label), status: status ? tr(diagnosticStatusText(status)) : undefined, value: rest.join(" · ") || undefined, tone: statusTone(status) });
   };
   pushValue("Codex++ 版本", parsed.version);
   pushStatus("Codex 应用", pick(parsed, ["overview", "codex_app"]), ["path"]);
@@ -202,10 +202,10 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
   const layout = parsed.codexLayout;
   if (isRecord(layout)) {
     if (layout.status === "unavailable") {
-      facts.push({ label: "Codex 侧栏", status: "请从管理器启动 Codex 并只保留一个主窗口", tone: "warn" });
+      facts.push({ label: tr("Codex 侧栏"), status: tr("请从管理器启动 Codex 并只保留一个主窗口"), tone: "warn" });
     } else {
       const shell = layout.shell === "rail" ? "独立图标栏" : layout.shell === "classic" ? "经典宽侧栏" : "侧栏未显示或未识别";
-      facts.push({ label: "Codex 侧栏", status: shell });
+      facts.push({ label: tr("Codex 侧栏"), status: tr(shell) });
       const tips = new Map([
         ["noPortal", "未找到输入区，请打开对话后再检查"],
         ["notDetected", "未识别到提示，请在修改文件期间检查"],
@@ -215,23 +215,23 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
       ]);
       const status = layout.settingsOpen === true ? "请先退出 Codex++ 嵌入页再检查"
         : tips.get(String(layout.changeIndicator)) ?? "未知";
-      facts.push({ label: "原生文件改动提示", status, tone: !layout.settingsOpen && layout.changeIndicator === "visible" ? "ok" : "warn" });
+      facts.push({ label: tr("原生文件改动提示"), status: tr(status), tone: !layout.settingsOpen && layout.changeIndicator === "visible" ? "ok" : "warn" });
     }
   }
   const crashes = parsed.windowsCrashes;
   if (isRecord(crashes)) {
-    const label = "近 7 天应用错误";
+    const label = tr("近 7 天应用错误");
     if (crashes.status !== "ok" || !Array.isArray(crashes.events)) {
-      facts.push({ label, status: "无法读取事件日志", tone: "warn" });
+      facts.push({ label, status: tr("无法读取事件日志"), tone: "warn" });
     } else if (!crashes.events.length) {
-      facts.push({ label, status: "未找到相关记录" });
+      facts.push({ label, status: tr("未找到相关记录") });
     } else {
       // 不把时间接近的两个进程误判成因果关系。完整事件和偏移量留在报告中。
       const latest = crashes.events.find(isRecord);
       if (latest) {
         const time = typeof latest.timeMs === "number" ? formatLogTime(latest.timeMs) : "";
         const value = [time, latest.app, latest.module, latest.exceptionCode].filter(Boolean).join(" · ");
-        facts.push({ label, status: "最近一条", value, tone: "warn" });
+        facts.push({ label, status: tr("最近一条"), value, tone: "warn" });
       }
       // 只补充最近一条管理器记录。不能把同一时刻的 codex.exe 或更早版本的结论套过来。
       const manager = crashes.events.find((event) => isRecord(event)
@@ -240,7 +240,7 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
         if (manager.knownLocation === "rust_allocation_failure_x64") {
           const time = typeof manager.timeMs === "number" ? formatLogTime(manager.timeMs) : "";
           const value = [time, manager.version].filter(Boolean).join(" · ");
-          facts.push({ label: "管理器终止位置", status: "内存分配失败", value, tone: "warn" });
+          facts.push({ label: tr("管理器终止位置"), status: tr("内存分配失败"), value, tone: "warn" });
         }
         const activity = manager.precedingActivity;
         if (isRecord(activity) && activity.windowSecs === 30 && isRecord(activity.memory)) {
@@ -248,8 +248,8 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
             if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return;
             facts.push({ label, value: (bytes / 1048576).toFixed(1) + " MiB" });
           };
-          addSample("管理器出错前 30 秒 · 系统最低提交余量", activity.memory.minAvailableCommitBytes);
-          addSample("管理器出错前 30 秒 · 进程最高专用内存", activity.memory.maxProcessPrivateBytes);
+          addSample(tr("管理器出错前 30 秒 · 系统最低提交余量"), activity.memory.minAvailableCommitBytes);
+          addSample(tr("管理器出错前 30 秒 · 进程最高专用内存"), activity.memory.maxProcessPrivateBytes);
         }
       }
     }

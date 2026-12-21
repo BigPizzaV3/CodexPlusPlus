@@ -17,7 +17,7 @@ import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
 import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
@@ -1170,7 +1170,8 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
 function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
   // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
   const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
+  const language = getLanguage();
+  const facts = useMemo(() => diagnosticFacts(report, t), [report, language]);
   return (
     <CxSection
       aside={
@@ -1189,9 +1190,9 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
     >
       <CxCard className="cx-set-mono-card cx-diagnostic-card">
         {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
+          <CxRow key={fact.label} title={fact.label}>
             <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
+              {[fact.status, fact.value].filter(Boolean).join(" · ")}
             </span>
           </CxRow>
         ))}
