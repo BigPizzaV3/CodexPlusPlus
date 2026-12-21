@@ -23,7 +23,7 @@
     {
       "name": "02-read-scheduler.js",
       "description": "内置只读轮询的可见性、轮次唤醒与错峰调度",
-      "lines": 98
+      "lines": 108
     },
     {
       "name": "09-extension-presentation.generated.js",
@@ -203,7 +203,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1887
+      "lines": 1913
     },
     {
       "name": "91-remote-events.js",

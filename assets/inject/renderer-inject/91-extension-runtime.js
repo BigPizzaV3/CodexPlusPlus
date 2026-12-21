@@ -927,7 +927,8 @@
     const cursors = new Map();
     // callId → { name, arguments }：tools/result 要带上调用时的工具名与参数。
     const calls = new Map();
-    let primed = false;
+    // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
+    let initial = null;
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
     // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
@@ -950,6 +951,8 @@
       if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
       let changed = false;
       let failed = false;
+      let warmed = false;
+      let deferred = false;
       try {
         const refreshList = scheduler
           ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
@@ -957,27 +960,49 @@
         if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
           lastListAt = Date.now();
+          if (!initial) initial = new Map((cachedSessions || []).map((session) => [session.id, 0]));
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
-        for (const session of cachedSessions || []) {
+        // 活跃会话优先。其余旧会话每拍只建立一个游标，避免首次加载连读二十份长日志。
+        const sessions = cachedSessions || [];
+        const ordered = scheduler && initial?.size && activeId
+          ? [...sessions].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId))
+          : sessions;
+        for (const session of ordered) {
           if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
-          if (!cursor) {
-            if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
-            let next = 0;
-            if (!primed) {
-              const tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 }).catch(() => []);
-              next = tail.length ? tail[0].seq + 1 : 0;
+          if (!cursor && initial?.has(session.id)) {
+            if (Date.now() < initial.get(session.id)) continue;
+            if (scheduler && warmed) {
+              deferred = true;
+              continue;
             }
-            cursor = { updatedAt: primed ? null : session.updatedAt, next };
+            warmed = true;
+            let tail;
+            try {
+              tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 });
+              if (!Array.isArray(tail)) throw new Error("invalid event tail");
+            } catch {
+              initial.set(session.id, Date.now() + 15000);
+              continue;
+            }
+            initial.delete(session.id);
+            const next = tail.length ? tail[0].seq + 1 : 0;
+            cursors.set(session.id, { updatedAt: session.updatedAt, next, checkedAt: Date.now() });
+            continue;
+          }
+          if (!cursor) {
+            codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
+            cursor = { updatedAt: null, next: 0 };
             cursors.set(session.id, cursor);
-            if (!primed) continue;
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
+          if (scheduler && initial?.size && cursor.checkedAt != null
+              && Date.now() - cursor.checkedAt < 1500) continue;
           let events;
           try {
             events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
@@ -987,9 +1012,10 @@
           }
           if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
           // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.checkedAt = Date.now();
           cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
-            changed = true;
+            if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
@@ -997,13 +1023,13 @@
             codexPlusEmitSessionNotices(session.id, event, calls);
           }
         }
-        primed = true;
       } catch { failed = true; }
       if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
       if (scheduler) {
-        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
         if (changed) scheduler.noteTurn();
-        return failed ? 15000 : idleRounds >= 4 ? 10000 : 1500;
+        if (deferred && !failed) return 150;
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        return failed ? { retryMs: 15000 } : idleRounds >= 4 ? 10000 : 1500;
       }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };

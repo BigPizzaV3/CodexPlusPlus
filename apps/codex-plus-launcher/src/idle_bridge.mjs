@@ -16,6 +16,8 @@ assert.equal(dirname(database), join(home, ".codex"));
 const seconds = Number(process.env.CODEX_PLUS_IDLE_TEST_SECONDS ?? 600);
 const adaptive = process.env.CODEX_PLUS_IDLE_TEST_LEGACY !== "1";
 assert.ok(Number.isInteger(seconds) && seconds >= 6 && seconds <= 600);
+const sessionCount = Number(process.env.CODEX_PLUS_IDLE_TEST_SESSIONS ?? 1);
+assert.ok(Number.isInteger(sessionCount) && sessionCount >= 1 && sessionCount <= 20);
 const sessionId = "00000000-0000-4000-8000-000000000007";
 const folder = join(dirname(database), "sessions");
 mkdirSync(folder);
@@ -34,17 +36,31 @@ closeSync(openSync(database, "wx"));
 const db = new DatabaseSync(database);
 db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, archived INTEGER, updated_at INTEGER)");
 db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, 0, ?)").run(sessionId, rollout, "Fixture", folder, Date.parse(timestamp) / 1000);
+// 最多 20 个独立会话，覆盖 watcher 的整页首刷，不复用另一条会话的文件。
+for (let i = 1; i < sessionCount; i++) {
+  const id = "00000000-0000-4000-8000-" + String(7 + i).padStart(12, "0");
+  const file = join(folder, "rollout-2026-01-02T12-00-00-" + id + ".jsonl");
+  rows[0].payload.id = id;
+  writeFileSync(file, rows.map((row) => JSON.stringify(row) + "\n").join(""), { flag: "wx" });
+  db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, 0, ?)").run(id, file, "Fixture", folder, Date.parse(timestamp) / 1000 - i);
+}
 db.close();
 
 const pending = new Map();
 const counts = new Map();
 const seen = new Set();
+const tails = [];
+const startTimes = [];
+let peakWindow = 0;
+const latency = new Map();
 let requestId = 0;
 let started = Infinity;
 const reader = createInterface({ input: process.stdin });
 reader.on("line", (line) => {
   const [id, result] = JSON.parse(line);
-  const { route, name, resolve } = pending.get(id);
+  const { route, name, resolve, sent } = pending.get(id);
+  if (!latency.has(name)) latency.set(name, []);
+  latency.get(name).push(performance.now() - sent);
   pending.delete(id);
   assert.equal(result.status, "ok", name);
   if (route === "/thread-usage-live") assert.ok(result.events.length > 0);
@@ -57,7 +73,12 @@ function bridge(route, payload = {}) {
   if (performance.now() >= started) counts.set(name, (counts.get(name) || 0) + 1);
   const id = ++requestId;
   return new Promise((resolve) => {
-    pending.set(id, { name, route, resolve });
+    const sent = performance.now();
+    if (name === "listEvents") tails.push(sent);
+    startTimes.push(sent);
+    while (startTimes[0] <= sent - 250) startTimes.shift();
+    peakWindow = Math.max(peakWindow, startTimes.length);
+    pending.set(id, { name, route, resolve, sent });
     process.stdout.write(JSON.stringify([id, route, payload]) + "\n");
   });
 }
@@ -116,6 +137,15 @@ while (pending.size && performance.now() < drainDeadline) await wait(10);
 assert.equal(pending.size, 0);
 const total = [...counts.values()].reduce((a, b) => a + b, 0);
 console.error("idle totals", { adaptive, total, seconds, calls: Object.fromEntries(counts) });
+const p95Ms = Object.fromEntries([...latency].map(([key, values]) => {
+  values.sort((a, b) => a - b);
+  return [key, Number(values[Math.ceil(values.length * 0.95) - 1].toFixed(2))];
+}));
+console.error("bridge burst", JSON.stringify({
+  sessionCount, tailReads: tails.length, tailSpanMs: Math.round(tails.at(-1) - tails[0]),
+  peakCallsIn250Ms: peakWindow, p95Ms,
+}));
+assert.equal(tails.length, sessionCount);
 for (const route of ["/proxy-status", "/thread-usage-live", "/request-log/recent", "/backend/status", "listSessions", "readEventsSince"]) {
   assert.ok(seen.has(route), route);
   if (seconds === 600) assert.ok(counts.has(route), route);

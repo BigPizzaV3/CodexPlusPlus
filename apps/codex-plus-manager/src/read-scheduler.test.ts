@@ -137,3 +137,90 @@ test("在途唤醒不重叠，超时退避，重新注入后旧任务不再恢�
   await f.advance(60000);
   assert.equal(reads, 2);
 });
+
+test("20 个历史会话分批预热，当前会话优先，失败的末尾读取不从 seq=0 回放", async (t) => {
+  const f = fixture(t);
+  const sessions = Array.from({ length: 20 }, (_, i) => ({ id: "s" + i, updatedAt: 1 }));
+  const tails: string[] = [];
+  const reads: Array<{ sessionId: string; seq: number }> = [];
+  let fail = true;
+  f.ctx.codexPlusCurrentSessionId = () => "s19";
+  f.ctx.codexPlusSessionQueryService = () => ({
+    async listSessions() { return sessions; },
+    async listEvents(id: string) {
+      tails.push(id);
+      if (fail && id === "s19") throw new Error("offline");
+      return [{ seq: 310 }];
+    },
+    async readEventsSince(query: { sessionId: string; seq: number }) {
+      reads.push(query);
+      return [];
+    },
+  });
+  f.mount();
+  await f.advance(500);
+  assert.equal(tails[0], "s19");
+  assert.ok(tails.length <= 4, "首批不应把 20 份历史一起交给 helper");
+  await f.advance(6000);
+  assert.equal(new Set(tails).size, 20);
+  assert.equal(tails.length, 20);
+  assert.equal(reads.length, 0);
+  fail = false;
+  await f.advance(25000);
+  assert.equal(tails.filter((id) => id === "s19").length, 2);
+  assert.ok(reads.length > 0);
+  assert.ok(reads.every(({ sessionId, seq }) => sessionId === "s19" && seq === 311));
+});
+
+test("两个慢读占满时不继续堆请求，恢复可见也不会跳过失败退避", async (t) => {
+  const f = fixture(t);
+  const resolvers: Array<(delay: number) => void> = [];
+  let failures = 0;
+  f.ctx.slow = () => new Promise<number>((resolve) => resolvers.push(resolve));
+  f.ctx.offline = async () => { failures++; throw new Error("offline"); };
+  f.evaluate("const scheduler = window.__codexPlusReadScheduler; scheduler.watch(slow); scheduler.watch(slow); scheduler.watch(offline)");
+  await f.advance(2000);
+  assert.equal(resolvers.length, 2);
+  assert.equal(failures, 0);
+  resolvers[0](60000);
+  await f.advance(500);
+  assert.equal(failures, 1);
+  for (let i = 0; i < 10; i++) f.document.dispatchEvent(new Event("visibilitychange"));
+  f.evaluate("scheduler.noteTurn()");
+  await f.advance(10000);
+  assert.equal(failures, 1);
+  f.install();
+  resolvers[1](0);
+  await f.advance(60000);
+  assert.equal(failures, 1);
+});
+
+test("桥接返回失败后的冷却优先于反复唤醒和可见性补刷，冷却结束仍能恢复", async (t) => {
+  const f = fixture(t);
+  let calls = 0;
+  f.ctx.request = async () => {
+    calls++;
+    if (calls === 1) return { retryMs: 15000 };
+    if (calls === 2) throw new Error("bridge offline");
+    return 60000;
+  };
+  f.evaluate("const s = window.__codexPlusReadScheduler; const watcher = s.watch(request)");
+  await f.advance(150);
+  for (const [expected, delay] of [[1, 15000], [2, 30000]]) {
+    assert.equal(calls, expected);
+    for (let n = 0; n < 5; n++) {
+      f.document.hidden = true;
+      f.document.dispatchEvent(new Event("visibilitychange"));
+      f.document.hidden = false;
+      f.document.dispatchEvent(new Event("visibilitychange"));
+      f.evaluate("s.noteTurn(); watcher.schedule(0)");
+    }
+    await f.advance(delay - 500);
+    assert.equal(calls, expected);
+    await f.advance(600);
+    assert.equal(calls, expected + 1);
+  }
+  f.evaluate("watcher.stop()");
+  await f.advance(90000);
+  assert.equal(calls, 3);
+});
