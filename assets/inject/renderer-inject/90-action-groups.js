@@ -274,14 +274,6 @@
     tooltip.style.top = `${Math.max(8, top)}px`;
   }
 
-  function refreshActionButton(originalButton, row, onActivate) {
-    if (!originalButton.isConnected) return;
-    const replacement = originalButton.cloneNode(true);
-    installActionButtonEvents(row, replacement, onActivate);
-    originalButton.replaceWith(replacement);
-    return replacement;
-  }
-
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
   // 原生「置顶 / 归档」所用 light-16 图标的笔画粗细和墨迹范围一致。原生如果换成
   // 描边图标，syncNativeSessionActionStyle 会按它的 stroke-width 换算后覆盖。
@@ -536,9 +528,9 @@
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
           item.onActivate(sessionRowActionContext(row, { button, event })));
       };
+      // 直接保留 onMount 见到的按钮和监听。逐个定时克隆既会丢掉拓展监听，又让每次替换都清查所有菜单。
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      setTimeout(() => refreshActionButton(button, row, activate), 0);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。

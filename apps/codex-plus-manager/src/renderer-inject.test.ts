@@ -294,6 +294,12 @@ describe("session more menu lifecycle", () => {
 });
 
 describe("session row action buttons", () => {
+  it("only skips painting idle icons, preserving hover, focus and the open menu (#3858)", async () => {
+    const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
+    assert.match(style, /:not\(:hover\):not\(:focus-within\):not\(\.codex-session-more-open\)[^\n]+\.codex-session-action-inner \{\s*visibility: hidden;/);
+    assert.match(style, /actionGroupClass\}:focus-within,\s*\[data-codex-delete-row="true"\]:hover [^\n]+ \{\s*opacity: 1;/);
+  });
+
   // 只够 attachButton 用的极简 DOM：支持复合简单选择器（tag / .class / [attr] / [attr="v"]）
   // 和逗号并列，不支持后代组合符。innerHTML 只识别本模块会写入的两种结构。
   class FakeElement {
@@ -2277,10 +2283,18 @@ describe("renderer injection scan scheduling", () => {
     const steps: string[] = [];
     let id = 0, installed = "", attempts = 0;
     let retry: (() => void) | undefined;
+    let now = 500;
+    let scroll: ((event: object) => void) | undefined;
     const document = {
       hidden: true,
-      addEventListener(type: string, cb: () => void) { if (type === "visibilitychange") listeners.add(cb); },
-      removeEventListener(type: string, cb: () => void) { if (type === "visibilitychange") listeners.delete(cb); },
+      addEventListener(type: string, cb: () => void) {
+        if (type === "visibilitychange") listeners.add(cb);
+        if (type === "scroll") scroll = cb;
+      },
+      removeEventListener(type: string, cb: () => void) {
+        if (type === "visibilitychange") listeners.delete(cb);
+        if (type === "scroll" && scroll === cb) scroll = undefined;
+      },
       getElementById: (name: string) => name === installed ? {} : null,
     };
     const queue = (jobs: Map<number, () => void>) => (fn: () => void) => { jobs.set(++id, fn); return id; };
@@ -2288,7 +2302,7 @@ describe("renderer injection scan scheduling", () => {
       for (const [key, run] of [...jobs]) { jobs.delete(key); run(); }
     }
     const env = {
-      window: { removeEventListener() {} }, document,
+      window: { removeEventListener() {} }, document, Date: { now: () => now },
       setTimeout: queue(timers), clearTimeout: (id: number) => timers.delete(id),
       requestAnimationFrame: queue(frames), cancelAnimationFrame: (id: number) => frames.delete(id),
       setInterval: (cb: () => void) => { retry = cb; return ++id; }, clearInterval: () => { retry = undefined; },
@@ -2308,6 +2322,9 @@ describe("renderer injection scan scheduling", () => {
     `);
     return {
       ...inject(...Object.values(env)), steps, frames, timers, listeners,
+      advance(ms: number) { now += ms; },
+      scroll(target: object) { scroll?.({ target }); },
+      watchingScroll() { return !!scroll; },
       visible(value: boolean) { document.hidden = !value; listeners.forEach((cb) => cb()); },
       tick() { flush(timers); }, frame() { flush(frames); },
       retryUntil(entry: string) { installed = entry; for (let i = 0; i < 30; i++) retry?.(); return { attempts, retry }; },
@@ -2340,6 +2357,45 @@ describe("renderer injection scan scheduling", () => {
     h.cleanup();
     assert.equal(h.frames.size + h.timers.size + h.listeners.size, 0);
     assert.deepEqual(h.steps, ["light", "deferred", "light"]);
+  });
+
+  it("coalesces scrolling row updates but keeps a deadline and releases on a mixed mutation (#3858)", async () => {
+    const h = await scheduler();
+    const row = { nodeType: 1, closest: (s: string) => s.includes("data-app-action-sidebar-thread-id") ? {} : null };
+    const sidebar = { closest: (s: string) => s.includes("nav.sidebar-foreground") ? {} : null };
+    const change = { type: "childList", target: row, addedNodes: [], removedNodes: [] };
+    h.visible(true); h.tick(); h.frame();
+    h.steps.length = 0;
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(200);
+    h.scroll(sidebar);
+    h.tick();
+    assert.deepEqual(h.steps, []);
+    assert.equal(h.timers.size, 1);
+    h.advance(150);
+    h.tick(); h.frame();
+    assert.deepEqual(h.steps, ["light", "deferred"]);
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(200);
+    h.scroll(sidebar);
+    h.scheduleScan([change, { ...change, target: { nodeType: 1, closest: () => null } }]);
+    h.tick(); h.frame();
+    assert.equal(h.steps.length, 4);
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(1000);
+    h.scroll(sidebar);
+    h.tick(); h.frame();
+    assert.equal(h.steps.length, 6, "continuous scrolling must not starve a scan");
+    h.scheduleScan([change]);
+    h.visible(false);
+    assert.equal(h.timers.size, 0);
+    h.visible(true); h.tick(); h.frame();
+    assert.equal(h.steps.length, 8);
+    h.cleanup();
+    assert.equal(h.watchingScroll(), false);
   });
 
   it("stops startup retries on either navigation entry and bounds retries when neither appears", async () => {

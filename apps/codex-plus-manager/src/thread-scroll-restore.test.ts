@@ -49,7 +49,7 @@ function fixture(entry?: Entry) {
     codexThreadScrollMaxEntries: 120, codexThreadScrollSaveThrottleMs: 120,
     codexThreadScrollRestoreWindowMs: 3200, codexThreadScrollRestoreDelaysMs: [0, 80, 220],
     codexThreadScrollUserIntentWindowMs: 1200, codexThreadScrollStreamGraceMs: 12000,
-    codexThreadScrollListenerVersion: "6",
+    codexThreadScrollListenerVersion: "7",
     codexThreadScrollAnchorBlocks: "p, pre, li, h1, h2, h3, h4, h5, h6, table, blockquote",
     sessionKey: (id: string) => id,
     currentSessionRef: () => ({ session_id: currentSessionId }),
@@ -1022,3 +1022,36 @@ test("event bridge wiring keys turn activity by threadId and clears stale restor
   assert.equal(context.threadScrollTurnActive("thread-98765432"), false, "other threads stay untouched");
 });
 
+
+test("sidebar wheel and touch input do not cancel a focused conversation or resolve its rows (#3858)", () => {
+  const { context, scroller } = fixture();
+  vm.runInContext(extract("eventTargetsActiveThreadScroller") + "\n" + extract("markThreadScrollUserIntent"), context);
+  context.document.activeElement = scroller;
+  context.selectors = { sidebarScrollRoot: "nav.sidebar-foreground" };
+  const runtime = context.threadScrollRuntime();
+  runtime.activeSessionId = sessionId;
+  runtime.activeScroller = scroller;
+  let lookups = 0;
+  context.currentThreadScrollSessionId = () => { lookups++; return sessionId; };
+  const sidebar = { closest: (selector: string) => selector.includes("nav.sidebar-foreground") ? {} : null };
+  for (const type of ["wheel", "touchmove"]) context.markThreadScrollUserIntent({ type, target: sidebar });
+  assert.equal(lookups, 0);
+  assert.equal(runtime.userScrollIntentUntil, 0);
+  context.markThreadScrollUserIntent({ type: "wheel", target: scroller });
+  assert.equal(lookups, 1);
+  assert.equal(runtime.userCancelledRestoreSessionId, sessionId);
+});
+
+test("nested scroll events do not schedule saving the conversation (#3858)", () => {
+  const { context, scroller } = fixture();
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  let saves = 0;
+  context.scheduleThreadScrollSave = () => { saves++; };
+  context.bindThreadScrollListener(scroller);
+  const listener = context.threadScrollRuntime().scrollListener;
+  listener({ target: {} });
+  assert.equal(saves, 0);
+  listener({ target: scroller });
+  assert.equal(saves, 1);
+});

@@ -216,14 +216,13 @@ it("batches session row layout in refreshExtensionSessionRows without invalidati
     installSessionMoreMenuAutoClose: () => {},
     installActionButtonEvents: () => {},
     runCodexPlusExtensionCallback: (_k: string, _p: string, fn: () => void) => fn(),
-    refreshActionButton: () => {},
     stopActionButtonEvent: () => {},
     releaseDeleteFocus: () => {},
     hideActionButtonTooltip: () => {},
     toggleSessionMoreMenu: () => {},
     positionSessionMoreMenu: () => {},
     updateSessionMoreMenuDirection: () => {},
-    setTimeout: () => 0,
+    setTimeout: () => assert.fail("do not clone every installed action on a separate timer (#3858)"),
   };
 
   const fnCode = [

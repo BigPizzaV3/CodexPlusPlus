@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 962
+      "lines": 963
     },
     {
       "name": "01-i18n-en.generated.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4341
+      "lines": 4347
     },
     {
       "name": "20-menu.js",
@@ -133,7 +133,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2166
+      "lines": 2172
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -193,7 +193,7 @@
     {
       "name": "90-action-groups.js",
       "description": "会话行操作按钮布局、更多菜单、工具提示",
-      "lines": 1201
+      "lines": 1193
     },
     {
       "name": "91-extension-api.js",
@@ -313,7 +313,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 210
+      "lines": 243
     },
     {
       "name": "98-avatar-overlay-layout.js",
@@ -323,7 +323,7 @@
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 79
+      "lines": 81
     },
     {
       "name": "99-tail.js",

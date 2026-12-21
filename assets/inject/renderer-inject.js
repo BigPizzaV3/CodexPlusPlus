@@ -556,7 +556,7 @@
   const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
-  const codexThreadScrollListenerVersion = "6";
+  const codexThreadScrollListenerVersion = "7";
   const codexThreadScrollUserIntentVersion = "dispatcher:2";
   const codexPlusDreamSkinStyleId = "codex-dream-skin-style";
   const codexPlusDreamSkinPlatform = String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || "macos");
@@ -581,6 +581,7 @@
   window.__codexPlusConversationViewCleanup = null;
   const selectors = {
     sidebarThread: "[data-app-action-sidebar-thread-id]",
+    sidebarScrollRoot: 'aside.app-shell-left-panel, nav.sidebar-foreground, nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], [data-app-action-sidebar-thread-id]',
     threadTitle: "[data-thread-title]",
     appHeader: '[data-app-shell-titlebar], [class*="ApplicationMenuTopBar"], .app-header-tint',
     archiveNav: 'button[aria-label="已归档对话"], button[aria-label="Archived conversations"]',
@@ -8286,6 +8287,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-token-bg-secondary, transparent);
         color: var(--color-token-text-primary, inherit);
       }
+      /* 不让整列透明按钮的 SVG 也参与图层合成（#3858）。保留按钮、可访问名称和占位，
+         悬停、键盘焦点及打开菜单时沿用原生图标。 */
+      [data-codex-delete-row="true"]:not(:hover):not(:focus-within):not(.codex-session-more-open) .${actionGroupClass} .codex-session-action-inner {
+        visibility: hidden;
+      }
+      [data-codex-delete-row="true"] .${actionGroupClass}:focus-within,
       [data-codex-delete-row="true"]:hover .${actionGroupClass} {
         opacity: 1;
         pointer-events: auto;
@@ -33626,7 +33633,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       runtime.scrollListenerVersion = "";
       listenerReplaced = true;
     }
-    runtime.scrollListener = runtime.scrollListener || (() => {
+    runtime.scrollListener = runtime.scrollListener || ((event) => {
+      // 捕获阶段也会收到侧栏、代码块等嵌套滚动，只有正文自身位移才需要恢复或保存。
+      if (event?.target && event.target !== runtime.activeScroller
+          && !(runtime.scrollListenerUsesWindow && (event.target === document || event.target === window))) return;
       // 原生 footer 的补偿在绘制前触发 scroll，不能等下一轮定时恢复才校正。
       if (document.visibilityState !== "hidden" && !runtime.resumeSessionId && activeThreadScrollRestoreLock()) {
         restoreThreadScrollPosition(runtime.activeSessionId);
@@ -33817,6 +33827,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function eventTargetsActiveThreadScroller(event) {
+    // 焦点可能仍在正文里。先排除侧栏，避免每个滚轮事件都遍历全部会话并撤销正文恢复（#3858）。
+    if ((event?.type === "wheel" || event?.type === "touchmove")
+        && event.target?.closest?.(selectors.sidebarScrollRoot)) return false;
     if (event?.type === "click") {
       const button = event.target?.closest?.("button");
       const root = currentThreadScroller()?.closest?.("[data-request-input-activity-root]");
@@ -43759,14 +43772,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     tooltip.style.top = `${Math.max(8, top)}px`;
   }
 
-  function refreshActionButton(originalButton, row, onActivate) {
-    if (!originalButton.isConnected) return;
-    const replacement = originalButton.cloneNode(true);
-    installActionButtonEvents(row, replacement, onActivate);
-    originalButton.replaceWith(replacement);
-    return replacement;
-  }
-
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
   // 原生「置顶 / 归档」所用 light-16 图标的笔画粗细和墨迹范围一致。原生如果换成
   // 描边图标，syncNativeSessionActionStyle 会按它的 stroke-width 换算后覆盖。
@@ -44021,9 +44026,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
           item.onActivate(sessionRowActionContext(row, { button, event })));
       };
+      // 直接保留 onMount 见到的按钮和监听。逐个定时克隆既会丢掉拓展监听，又让每次替换都清查所有菜单。
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      setTimeout(() => refreshActionButton(button, row, activate), 0);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
@@ -61084,6 +61089,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       window.__codexSessionDeleteScanPending = true;
       return;
     }
+    // 只合并滚动期间现有会话行内的悬停 / 标题变化。持续滚动也有上限，保留拓展的完整扫描。
+    if (sidebarScanDeadline) {
+      const remaining = Math.min(sidebarScanDeadline, lastSidebarScrollAt + 120) - Date.now();
+      if (remaining > 0) {
+        window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, remaining);
+        return;
+      }
+      sidebarScanDeadline = 0;
+    }
     window.__codexSessionDeleteScanPending = false;
     scan();
     if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
@@ -61107,15 +61121,37 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const sessionActionsNeedScan = pruneRemovedSessionActions(mutations);
     const slotsNeedScan = pruneRemovedCodexPlusUiSlots(mutations);
     window.__codexSessionDeleteLastMutations = mutations;
-    if (window.__codexSessionDeleteScanPending) return;
+    if (window.__codexSessionDeleteScanPending) {
+      // 新行、身份变化、审批、弹窗及宿主按钮补挂仍按原有时序运行。
+      if (sidebarScanDeadline && (sessionActionsNeedScan || slotsNeedScan || !sidebarRowContentOnly(mutations))) {
+        sidebarScanDeadline = 0;
+      }
+      return;
+    }
     // 原生页面可能只移除带归属标记的按钮组或插槽；宿主仍在时需要补回。
     if (!sessionActionsNeedScan && !slotsNeedScan && !shouldScheduleScan(mutations)) return;
     window.__codexSessionDeleteScanPending = true;
     if (document.hidden) return;
+    const now = Date.now();
+    if (!sessionActionsNeedScan && !slotsNeedScan && now - lastSidebarScrollAt < 120 && sidebarRowContentOnly(mutations)) {
+      sidebarScanDeadline = now + 800;
+    }
     window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, 200);
   }
 
+  let lastSidebarScrollAt = -Infinity;
+  let sidebarScanDeadline = 0;
+  function sidebarRowContentOnly(mutations) {
+    return mutations?.length > 0 && mutations.every(({ type, target }) =>
+      type === "childList" && target?.closest?.(selectors.sidebarThread));
+  }
+  function onSidebarScroll(event) {
+    if (!document.hidden && event.target?.closest?.(selectors.sidebarScrollRoot)) lastSidebarScrollAt = Date.now();
+  }
+
   const onScanVisibilityChange = () => {
+    sidebarScanDeadline = 0;
+    lastSidebarScrollAt = -Infinity;
     if (document.hidden) {
       clearTimeout(window.__codexSessionDeleteScanTimer);
       window.__codexSessionDeleteScanTimer = null;
@@ -61130,8 +61166,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
+  document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
+    document.removeEventListener("scroll", onSidebarScroll, true);
     clearTimeout(window.__codexSessionDeleteScanTimer);
     cancelAnimationFrame(window.__codexSessionDeleteDeferredRaf);
     window.__codexSessionDeleteScanPending = false;
@@ -61271,7 +61309,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
-    runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    if (!sidebarRowContentOnly(mutations)) {
+      runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    }
     scheduleScan(mutations);
   });
   const startSessionDeleteObserver = () => {
