@@ -49,6 +49,16 @@ fn decode_path(bytes: Vec<u8>) -> Result<PathBuf> {
     Ok(OsString::from_wide(&wide).into())
 }
 
+/// 一次文件盘点的结果。副本只能证明原件已核实的范围，仍需保留原有的逐来源核对。
+pub(super) struct SourceInventory {
+    pub(super) sealed: BTreeMap<PathBuf, super::SourceStamp>,
+    pub(super) gaps: BTreeSet<PathBuf>,
+    pub(super) growing: BTreeMap<PathBuf, u64>,
+    pub(super) unchecked: BTreeMap<PathBuf, super::SourceStamp>,
+    pub(super) scoped_prefixes: BTreeMap<PathBuf, (super::SourceStamp, bool)>,
+    pub(super) has_copies: bool,
+}
+
 pub(super) struct Store {
     pub(super) db: Connection,
     pub(super) classification_rechecks: BTreeSet<String>,
@@ -64,13 +74,21 @@ pub(in super::super) struct Coverage {
 }
 
 impl Store {
+    pub(super) fn checked_version(db: &Connection) -> Result<i64> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
+        Ok(version)
+    }
+
     pub(super) fn open(mut db: Connection) -> Result<Self> {
+        // journal_mode 会持久写入文件头，未知版本必须在切换 WAL 之前拒绝。
+        Self::checked_version(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         let compactable_metadata = executions::COMPACTABLE_METADATA;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
+        // 获得写锁后再次核对，避免并发升级期间按旧格式迁移。
+        let version = Self::checked_version(&tx)?;
         tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS token_revision (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -850,34 +868,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn sealed_queued_sources(
-        &self,
-        discovered: &[PathBuf],
-    ) -> Result<(
-        BTreeMap<PathBuf, super::SourceStamp>,
-        BTreeSet<PathBuf>,
-        BTreeMap<PathBuf, u64>,
-        BTreeMap<PathBuf, super::SourceStamp>,
-        BTreeMap<PathBuf, (super::SourceStamp, bool)>,
-    )> {
-        #[derive(serde::Deserialize)]
-        struct CountState {
-            stamp: Option<super::SourceStamp>,
-            resume_pending: bool,
-            skipping: bool,
-            session: String,
-            issues: usize,
-            #[serde(default)]
-            malformed_token_counts: usize,
-            invalid_counts: bool,
-            identity_conflict: bool,
-            #[serde(default)]
-            legacy_identity_prefix: Option<u64>,
-            #[serde(default)]
-            activity_truncated: bool,
-            #[serde(default)]
-            large_tools_checked: bool,
-        }
+    pub(super) fn sealed_queued_sources(&self, discovered: &[PathBuf]) -> Result<SourceInventory> {
         let present: HashSet<_> = discovered.iter().map(PathBuf::as_path).collect();
         let current = |source: &Path| -> Result<Option<super::SourceStamp>> {
             match FileState::source_stamp(source) {
@@ -901,7 +892,8 @@ impl Store {
             if !present.contains(path.as_path()) {
                 continue;
             }
-            let saved: CountState = serde_json::from_slice(row.get_ref(3)?.as_blob()?)?;
+            // 完整校验检查点再决定是否免排队，不能让损坏或未知版本的字段被局部反序列化掩盖。
+            let saved: Checkpoint = serde_json::from_slice(row.get_ref(3)?.as_blob()?)?;
             let Some(stamp @ (size, Some(_), Some(_))) = saved.stamp else {
                 continue;
             };
@@ -974,6 +966,7 @@ impl Store {
             }
             sealed.insert(path, stamp);
         }
+        let mut has_copies = false;
         // A verified replica only covers the bytes certified for its unchanged owner.
         let mut copies = self
             .db
@@ -984,11 +977,12 @@ impl Store {
                 let path = decode_path(row.get(0)?)?;
                 let stamp = serde_json::from_slice(row.get_ref(2)?.as_blob()?)?;
                 if present.contains(path.as_path()) && current(&path)? == Some(stamp) {
+                    has_copies = true;
                     sealed.insert(path, stamp);
                 }
             }
         }
-        Ok((sealed, gaps, growing, unchecked, scoped_prefixes))
+        Ok(SourceInventory { sealed, gaps, growing, unchecked, scoped_prefixes, has_copies })
     }
 
     pub(super) fn relocate_source(

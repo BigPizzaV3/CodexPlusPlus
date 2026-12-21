@@ -113,6 +113,9 @@ fn open_database(storage: &Path, write: bool) -> Result<Connection> {
     } else {
         Duration::from_millis(50)
     })?;
+    if !write {
+        Store::checked_version(&db)?;
+    }
     Ok(db)
 }
 
@@ -839,6 +842,31 @@ mod classification_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_usage_index_refuses_reads_and_writes_without_switching_its_journal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(TOKEN_INDEX_DB);
+        let db = Connection::open(&path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             PRAGMA user_version=999;
+             CREATE TABLE future_index(v TEXT);
+             INSERT INTO future_index VALUES('future data');",
+        )?;
+        drop(db);
+        let original = fs::read(&path)?;
+        assert!(Store::open(open_database(root.path(), true)?).is_err());
+        // 此处用原生连接核查，让读者的拒绝逻辑无法遮住写者的错误。
+        let check = Connection::open(&path)?;
+        assert_eq!(check.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?, "delete");
+        assert_eq!(check.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?, 999);
+        assert_eq!(check.query_row("SELECT v FROM future_index", [], |r| r.get::<_, String>(0))?, "future data");
+        drop(check);
+        assert_eq!(fs::read(&path)?, original);
+        assert!(open_database(root.path(), false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cold_seed_writer_waits_for_a_foreground_reader_before_enabling_wal() {

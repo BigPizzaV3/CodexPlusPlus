@@ -387,7 +387,7 @@ fn registered_compressed_prefix_can_introduce_another_sessions_counts_in_its_suf
     };
     assert_eq!(link_count(&store)?, 0);
     let queued = std::slice::from_ref(&archive);
-    assert!(store.sealed_queued_sources(queued)?.0.is_empty());
+    assert!(store.sealed_queued_sources(queued)?.sealed.is_empty());
     let mut reopened = SourceReader::restore(&store, &archive)?;
     assert!(reopened.step(
         &mut store,
@@ -400,7 +400,7 @@ fn registered_compressed_prefix_can_introduce_another_sessions_counts_in_its_suf
     assert!(!closed.resume_pending && !closed.identity_conflict && !closed.invalid_counts);
     assert_eq!(closed.session, CHILD);
     assert_eq!(closed.stamp, first_checkpoint.stamp);
-    assert!(store.sealed_queued_sources(queued)?.0.contains_key(&archive));
+    assert!(store.sealed_queued_sources(queued)?.sealed.contains_key(&archive));
     assert_eq!(link_count(&store)?, 1);
     assert!(store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM token_observations o JOIN token_sessions s ON s.id=o.session_id
@@ -1128,7 +1128,7 @@ fn legacy_identity_prefix_repairs_zero_issue_rows_and_marks_clean_sources_once()
         store.publish(prepared)?;
         store.db.execute("UPDATE token_sources SET checkpoint=CAST(json_remove(checkpoint, '$.legacy_identity_prefix') AS BLOB)", [])?;
         let before = read(&mut store.db, i64::MIN, i64::MAX);
-        assert!(store.sealed_queued_sources(std::slice::from_ref(&source))?.0.is_empty());
+        assert!(store.sealed_queued_sources(std::slice::from_ref(&source))?.sealed.is_empty());
         drop(store);
         let mut store = Store::open(Connection::open(&database)?)?;
         let mut reader = SourceReader::restore(&store, &source)?;
@@ -1147,7 +1147,7 @@ fn legacy_identity_prefix_repairs_zero_issue_rows_and_marks_clean_sources_once()
         let after = read(&mut store.db, i64::MIN, i64::MAX);
         let final_state = store.checkpoint(&source)?.unwrap().1;
         assert_eq!(final_state.legacy_identity_prefix, 0);
-        assert!(store.sealed_queued_sources(std::slice::from_ref(&source))?.0.contains_key(&source));
+        assert!(store.sealed_queued_sources(std::slice::from_ref(&source))?.sealed.contains_key(&source));
         match affected {
             "response" => assert!(after.1.iter().any(|e| e.terminal_response.as_deref() == Some(&long))),
             "model" => assert_eq!(after.1[0].model, long),
@@ -1255,7 +1255,7 @@ fn legacy_identity_prefix_scan_commits_live_growth_while_an_archive_is_unverifie
         assert!(!round(&mut scan, &mut store));
         assert_eq!(read(&mut store.db, i64::MIN, i64::MAX).1.len(), n + 1);
         assert_ne!(store.checkpoint(&archive)?.unwrap().1.legacy_identity_prefix, 0);
-        assert!(store.sealed_queued_sources(std::slice::from_ref(&archive))?.0.is_empty());
+        assert!(store.sealed_queued_sources(std::slice::from_ref(&archive))?.sealed.is_empty());
     }
     for _ in 0..12 {
         if round(&mut scan, &mut store) { break; }
