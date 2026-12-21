@@ -168,12 +168,14 @@ fn role_preview_requires_an_enabled_matching_target_and_approval() {
 }
 
 #[test]
-fn old_database_exposes_antigravity_disabled_without_losing_existing_settings() {
+fn old_database_adds_disabled_cli_agents_without_losing_existing_settings() {
     let temp = tempfile::tempdir().unwrap();
     let store = store(&temp);
     let mut config = CollaborationConfig::default();
     config.enabled = true;
-    config.agents.retain(|agent| agent.id != "antigravity");
+    config.agents.retain(|agent| {
+        !matches!(agent.id.as_str(), "antigravity" | "workbuddy" | "trae")
+    });
     config.agents[1].model = "deepseek-account/custom-model".to_owned();
     config.agents[1].reuse_saved_auth = true;
     let payload = json!({"config": config, "tasks": []});
@@ -191,11 +193,16 @@ fn old_database_exposes_antigravity_disabled_without_losing_existing_settings() 
         .unwrap();
     drop(connection);
     let migrated = store.config().unwrap();
-    assert_eq!(migrated.agents.len(), 4);
+    assert_eq!(migrated.agents.len(), 6);
     assert_eq!(&migrated.agents[..3], &config.agents);
     assert!(migrated.enabled);
-    assert!(!migrated.agents[3].enabled);
-    assert_eq!(migrated.agents[3].id, "antigravity");
+    for (agent, id) in migrated.agents[3..].iter().zip(["antigravity", "workbuddy", "trae"]) {
+        assert_eq!(agent.id, id);
+        assert!(!agent.enabled);
+        assert!(!agent.reuse_saved_auth);
+        assert!(agent.model.is_empty());
+        assert!(agent.executable.is_empty());
+    }
     assert!(
         store.snapshot().unwrap()["tasks"]
             .as_array()

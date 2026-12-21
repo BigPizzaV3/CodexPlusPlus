@@ -14,7 +14,7 @@ pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
 const MAX_CONCURRENT_WAITS: usize = 8;
 
-const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity，不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，显式 agentId 始终优先。省略 agentId 时传入 role，先按角色映射选择执行器，未映射的角色使用默认 Agent。无法确认角色时请询问用户。用户明确要求默认子 Agent 时先用 list_agents 确认 defaultAgentId 并显式指定。按任务分配 worker/reviewer/coordinator 角色；代码审查、安全审计和高风险改动复核优先 reviewer，架构设计、复杂规划与任务拆分优先 coordinator，常规实现交给 worker。提供完整、自包含的 prompt 和已存在的绝对 cwd。每个 MCP 委派任务都会进入 awaiting_approval，必须等待用户在 Codex++ 管理器批准后才能启动；queued/awaiting_approval 只代表已接收，不代表执行。返回 taskId 后用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续独立工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1）；并发任务应使用不同 cwd（例如各自的 git worktree），不要在共享工作目录中并行编辑。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
+const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity。明确要求 WorkBuddy 或 TRAE 时用 delegate_task，显式传 agentId 为 workbuddy 或 trae，用于分析和回答。不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，显式 agentId 始终优先。省略 agentId 时传入 role，先按角色映射选择执行器，未映射的角色使用默认 Agent。无法确认角色时请询问用户。用户明确要求默认子 Agent 时先用 list_agents 确认 defaultAgentId 并显式指定。按任务分配 worker/reviewer/coordinator 角色；代码审查、安全审计和高风险改动复核优先 reviewer，架构设计、复杂规划与任务拆分优先 coordinator，常规实现交给 worker。提供完整、自包含的 prompt 和已存在的绝对 cwd。每个 MCP 委派任务都会进入 awaiting_approval，必须等待用户在 Codex++ 管理器批准后才能启动；queued/awaiting_approval 只代表已接收，不代表执行。返回 taskId 后用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续独立工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1）；并发任务应使用不同 cwd（例如各自的 git worktree），不要在共享工作目录中并行编辑。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
 
 enum InputLine {
     Data(Vec<u8>),
@@ -458,7 +458,7 @@ fn tool_definitions() -> Vec<Value> {
         "modelGroup": {"type": "string", "description": "可选 Codex++ Gateway 模型组 ID；仅 Codex CLI 且显式启用 Gateway 路由时使用"}
     }, "required": ["prompt", "cwd"], "additionalProperties": false});
     let mut delegate_schema = fixed_schema.clone();
-    delegate_schema["properties"]["agentId"] = json!({"type": "string", "enum": ["codex", "deepseek", "claude", "antigravity"], "description": "可选；显式指定优先，省略时按 role 选择执行器，未映射的角色使用默认 Agent"});
+    delegate_schema["properties"]["agentId"] = json!({"type": "string", "enum": super::BUILTIN_AGENTS.map(|(id, _)| id), "description": "可选；显式指定优先，省略时按 role 选择执行器，未映射的角色使用默认 Agent"});
     let mut send_schema = delegate_schema.clone();
     send_schema["required"] = json!(["agentId", "prompt", "cwd"]);
     let dispatch_annotations =
@@ -573,6 +573,30 @@ mod tests {
         assert_eq!(task.agent_id, "claude");
         let agents = call_tool(&store, "list_agents", json!({})).unwrap();
         assert_eq!(agents["defaultAgentId"], "deepseek");
+    }
+
+    #[test]
+    fn native_client_delegation_uses_explicit_ids_and_requires_approval() {
+        let (directory, store) = configured_store();
+        let definitions = tool_definitions();
+        for id in ["workbuddy", "trae"] {
+            let mut args = delegate_arguments(&directory);
+            args["agentId"] = json!(id);
+            for name in ["delegate_task", "send_task"] {
+                let tool = definitions.iter().find(|tool| tool["name"] == name).unwrap();
+                assert!(tool["inputSchema"]["properties"]["agentId"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(id)));
+                let result = call_tool(&store, name, args.clone()).unwrap();
+                assert_eq!(result["task"]["agentId"], id);
+                assert_eq!(result["task"]["status"], "awaiting_approval");
+            }
+            let mut config = store.config().unwrap();
+            config.agents.iter_mut().find(|agent| agent.id == id).unwrap().enabled = false;
+            store.save_config(config).unwrap();
+            assert!(call_tool(&store, "delegate_task", args).is_err());
+        }
     }
 
     #[test]

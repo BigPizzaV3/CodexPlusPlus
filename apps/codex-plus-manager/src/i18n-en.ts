@@ -5,6 +5,8 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "用 codebuddy 在指定目录回答问题，禁用内置工具。任务交给该 CLI，按其登录账户和模型计费。": "Use codebuddy to answer questions in the selected directory with built-in tools disabled. The CLI handles the task and bills its signed-in account for the model used.",
+  "用 traecli 在指定目录做只读分析。任务交给该 CLI，按其登录账户和模型计费。": "Use traecli for read-only analysis in the selected directory. The CLI handles the task and bills its signed-in account for the model used.",
   "若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。": "If your API provider allows external use, you can connect multiple agents to that provider. The provider’s API billing terms apply.",
   "接入独立 API": "Connect a separate API",
   "框架设置": "Harness settings",
@@ -5580,7 +5582,7 @@ export const EN_PLAIN: Record<string, string> = {
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
   "第 {0} 个 Key": "Key {0}",
-  "暂不支持使用 {0} 的内置模型积分。": "Using {0} built-in model credits is currently unsupported.",
+  "网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。": "The gateway cannot forward {0} credits. To delegate tasks directly, enable the official CLI under Agent Collaboration.",
   "请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。": "Use only the URL and key issued by your API provider. Do not paste {0} sign-in credentials. Separate API charges apply. Fetch or enter models manually.",
   "从完整地址提取基础地址，并切换为 {0} 协议": "Extract the base URL and use the {0} protocol",
   "将临时修改 {0} 上的 ~/.codex/config.toml 并在远端备份。连接期间，能读取远端配置的人可使用本机模型额度。只连接可信的独享服务器。本机 Key 和登录信息不会复制过去。首次使用或断开后可能需要重新连接 Codex。": "Temporarily update ~/.codex/config.toml on {0} and keep a backup on that host. Anyone who can read that file can use your model allowance while connected. Only use a trusted private server. Your local keys and sign-in details stay on this computer. You may need to reconnect Codex after starting or stopping.",

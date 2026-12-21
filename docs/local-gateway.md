@@ -130,7 +130,11 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 
 按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
 
-**在其他 Agent 里使用 WorkBuddy 或 Trae 的积分。** 「Agent 接入」让客户端调用这里配置的模型。WorkBuddy 和 WorkBuddy AI 只接收模型配置，Codex++ 不读取它们或 Trae 的登录凭据，也不转发客户端专有额度。如果服务商提供允许外部调用的 API，请在「供应商」添加服务商给出的地址和 API Key，再给需要共享的 Agent 选择同一个供应商或模型组。计费与额度取决于该 API 账户的约定。
+**在其他 Agent 中委派给 WorkBuddy 或 TRAE。** 在「Agent 协作 → 子 Agent」中按需启用 WorkBuddy Code 或 TRAE CLI。先在本机安装并登录对应的官方 CLI，路径留空时查找 `codebuddy` 或 `traecli`，也可以指定可信的可执行文件绝对路径。模型留空使用该 CLI 的默认值。两项默认关闭，升级不会更改已选的默认子 Agent。
+
+- 在已接入协作 MCP 的 Codex、Claude Code 等客户端使用 `delegate_task`，传入 `agentId` 为 `workbuddy` 或 `trae`、完整的 `prompt` 和受信任的绝对目录 `cwd`。先在管理器确认任务，再用 `get_task` 或 `wait_task` 获取结果。续聊使用原任务的 `continueTaskId`，执行器和目录要相同。
+- [WorkBuddy Code](https://www.workbuddy.ai/docs/zh/cli/headless) 使用非交互问答，禁用内置工具并限制 MCP 加载。[TRAE CLI](https://docs.trae.cn/cli_non-interactive-execution?lang=zh) 使用只读沙箱分析，可以读取工作区。提示词由标准输入交给目标 CLI，可能随工作区上下文发往它配置的服务。请先确认目录、内容和所用账号。费用与积分由该 CLI 的登录、模型和服务规则决定。
+- 网关不提取桌面登录凭据，不把内置积分转成通用 API。要用同一个模型接入多个客户端，需另行取得服务商允许外部使用的 API 地址和 Key，在「供应商」中添加，再为各 Agent 选择该供应商或模型组。
 
 ## 获取模型时返回 403 或余额不足
 

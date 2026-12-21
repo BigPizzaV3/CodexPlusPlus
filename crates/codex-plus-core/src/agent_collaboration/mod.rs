@@ -137,29 +137,38 @@ fn is_default_max_runtime_minutes(value: &u32) -> bool {
     *value == DEFAULT_MAX_RUNTIME_MINUTES
 }
 
+// 同一份白名单供新配置、旧库升级、任务校验和 MCP 参数声明使用。
+const BUILTIN_AGENTS: [(&str, &str); 6] = [
+    ("codex", "Codex"),
+    ("deepseek", "DeepSeek Harness"),
+    ("claude", "Claude Code"),
+    ("antigravity", "Google Antigravity"),
+    ("workbuddy", "WorkBuddy Code"),
+    ("trae", "TRAE CLI"),
+];
+
+fn supported_agent(id: &str) -> bool {
+    BUILTIN_AGENTS.iter().any(|(known, _)| *known == id)
+}
+
 impl Default for CollaborationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             default_agent_id: default_agent_id(),
             role_agents: BTreeMap::new(),
-            agents: [
-                ("codex", "Codex"),
-                ("deepseek", "DeepSeek Harness"),
-                ("claude", "Claude Code"),
-                ("antigravity", "Google Antigravity"),
-            ]
-            .into_iter()
-            .map(|(id, name)| AgentConfig {
-                id: id.to_string(),
-                name: name.to_string(),
-                executable: String::new(),
-                enabled: false,
-                model: String::new(),
-                reuse_saved_auth: false,
-                max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            })
-            .collect(),
+            agents: BUILTIN_AGENTS
+                .into_iter()
+                .map(|(id, name)| AgentConfig {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    executable: String::new(),
+                    enabled: false,
+                    model: String::new(),
+                    reuse_saved_auth: false,
+                    max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+                })
+                .collect(),
             max_runtime_minutes: DEFAULT_MAX_RUNTIME_MINUTES,
         }
     }
@@ -558,11 +567,8 @@ impl Store {
                 }
             };
             let requires_approval = role_mapped || request.requires_approval;
-            if !matches!(
-                request.agent_id.as_str(),
-                "codex" | "deepseek" | "claude" | "antigravity"
-            ) {
-                bail!("不支持的 agent；仅支持 codex、deepseek、claude、antigravity");
+            if !supported_agent(&request.agent_id) {
+                bail!("不支持的 agent 配置");
             }
             let agent = state
                 .config
@@ -1047,20 +1053,11 @@ fn parse_state(payload: Option<&str>) -> anyhow::Result<State> {
             task.queued_at_ms = task.created_at_ms;
         }
     }
-    // 旧记录没有新适配器：补入默认关闭项，保留原有目标、模型和任务。
-    if !state
-        .config
-        .agents
-        .iter()
-        .any(|agent| agent.id == "antigravity")
-    {
-        state.config.agents.push(
-            CollaborationConfig::default()
-                .agents
-                .into_iter()
-                .find(|agent| agent.id == "antigravity")
-                .unwrap(),
-        );
+    // 旧记录补入默认关闭项，保留用户原有的顺序、目标、模型和任务。
+    for builtin in CollaborationConfig::default().agents {
+        if !state.config.agents.iter().any(|agent| agent.id == builtin.id) {
+            state.config.agents.push(builtin);
+        }
     }
     Ok(state)
 }
@@ -1085,11 +1082,8 @@ fn normalize_config(config: CollaborationConfig) -> anyhow::Result<Collaboration
     let mut normalized = CollaborationConfig::default();
     normalized.enabled = config.enabled;
     normalized.default_agent_id = config.default_agent_id.trim().to_string();
-    if !matches!(
-        normalized.default_agent_id.as_str(),
-        "codex" | "deepseek" | "claude" | "antigravity"
-    ) {
-        bail!("默认子 Agent 必须是 Codex、DeepSeek Harness、Claude Code 或 Google Antigravity");
+    if !supported_agent(&normalized.default_agent_id) {
+        bail!("默认子 Agent 必须是支持的协作执行器");
     }
     if !(1..=MAX_RUNTIME_MINUTES_LIMIT).contains(&config.max_runtime_minutes) {
         bail!("子 Agent 运行上限必须在 1 到 {MAX_RUNTIME_MINUTES_LIMIT} 分钟之间");

@@ -74,6 +74,8 @@ const defaultConfig = (): CollaborationConfig => ({
     { id: "deepseek", name: "DeepSeek Harness", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
     { id: "claude", name: "Claude Code", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
     { id: "antigravity", name: "Google Antigravity", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
+    { id: "workbuddy", name: "WorkBuddy Code", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
+    { id: "trae", name: "TRAE CLI", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
   ],
   maxRuntimeMinutes: defaultMaxRuntimeMinutes,
 });
@@ -670,11 +672,16 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           const stateText = !savedPath ? t("路径尚未保存") : availability?.recovered ? t("已保存的路径已失效（桌面版更新后版本目录会变化），本次自动使用当前 CLI；清空路径保存可一直自动查找") : available === true ? t("已找到 CLI 文件") : availability?.configuredMissing ? t("已保存的路径不存在；清空路径保存可自动查找，或重新填写") : available === false ? t("未找到 CLI 文件") : agent.executable.trim() ? t("已配置，执行任务时验证") : t("留空自动查找已安装的 CLI");
           const stateTone = available === false || availability?.configuredMissing ? "warn" : available === true && !availability?.recovered ? "ok" : availability?.recovered ? "warn" : "neutral";
           const expanded = agent.enabled && openAgentId === agent.id;
+          const clientHint = agent.id === "workbuddy"
+            ? t("用 codebuddy 在指定目录回答问题，禁用内置工具。任务交给该 CLI，按其登录账户和模型计费。")
+            : agent.id === "trae"
+              ? t("用 traecli 在指定目录做只读分析。任务交给该 CLI，按其登录账户和模型计费。")
+              : null;
           const summary = [groupDisplayName(payload, agent.model) ?? (agent.model.trim() || (agent.id === "deepseek" ? "" : t("默认模型"))), agent.maxConcurrentTasks > 1 ? tf("同时 {0} 个", [agent.maxConcurrentTasks]) : ""].filter(Boolean).join(" · ");
           return <div className="cx-collab-agent" data-open={expanded || undefined} key={agent.id}>
             <CxRow
               badges={agent.enabled || available === false ? <CxBadge tone={stateTone} title={stateText}>{available === true && !availability?.recovered ? t("已找到 CLI") : available === false ? t("未找到 CLI") : availability?.recovered ? t("已自动改用当前 CLI") : !savedPath ? t("未保存") : t("待验证")}</CxBadge> : null}
-              detail={<>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
+              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
               muted={!agent.enabled}
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}
@@ -694,7 +701,10 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             </CxRow>
             {/* 关着的子 Agent 只留标题行；打开并展开后再显示它的路径、模型和并发。 */}
             {expanded ? <div className="cx-collab-agent-body">
-              <CxRow detail={agent.id === "antigravity" ? t("官方 agy CLI；协议在任务启动前检查，不是桌面快捷方式") : t("留空自动查找已安装的 CLI")} title={t("可执行文件路径")}>
+              <CxRow
+                detail={clientHint ?? (agent.id === "antigravity" ? t("官方 agy CLI；协议在任务启动前检查，不是桌面快捷方式") : t("留空自动查找已安装的 CLI"))}
+                title={t("可执行文件路径")}
+              >
                 <input className="cx-collab-input" id={`agent-collaboration-path-${agent.id}`} aria-label={tf("{0} 可执行文件路径", [agent.name])} value={agent.executable} disabled={!snapshot || busy === "save_config"} placeholder={availability?.path || t("自动查找")} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => editAgent(agent.id, { executable: event.target.value })} onBlur={saveOnBlur} />
               </CxRow>
               <CxRow

@@ -1621,7 +1621,7 @@ function ProviderCatalog({
           {visibleSections.length === 0 ? (
             <div className="gw-empty">
               {client ? <>
-                <p>{tf("暂不支持使用 {0} 的内置模型积分。", [client])}</p>
+                <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
                 <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
               </> : <p>{t("没有匹配的供应商")}</p>}
               <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">

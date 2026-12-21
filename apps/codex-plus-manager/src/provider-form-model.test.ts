@@ -38,7 +38,7 @@ test("价格：按匹配结果填美元，数字最多四位小数", () => {
 });
 
 test("客户端积分名称只引导至用户自带的 API，普通供应商搜索和获取方式不变", () => {
-  for (const search of [" WorkBuddy ", "workbuddy-ai", "work buddy code"]) {
+  for (const search of [" WorkBuddy ", "workbuddy-ai", "work buddy code", "codebuddy"]) {
     assert.equal(modelClientSearch(search), "WorkBuddy");
   }
   for (const search of ["TRAE", "trae cn", "Trae-IDE", "TRAE CLI", "trae solo"]) {

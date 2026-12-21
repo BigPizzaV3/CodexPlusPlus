@@ -4,7 +4,7 @@ import { splitModels, type ProviderDraft, type ProviderPrice } from "./gateway-m
 /** 这些名称只用于解释客户端的计费边界，不是网关的订阅类型。 */
 export function modelClientSearch(query: string) {
   const name = query.trim().toLowerCase().replace(/[\s_-]+/g, "");
-  if (/^workbuddy(?:ai|code)?$/.test(name)) return "WorkBuddy";
+  if (/^(?:workbuddy(?:ai|code)?|codebuddy)$/.test(name)) return "WorkBuddy";
   if (/^trae(?:cn|ide|cli|solo)?$/.test(name)) return "TRAE";
   return null;
 }
