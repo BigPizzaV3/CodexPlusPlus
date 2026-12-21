@@ -1,5 +1,5 @@
-//! 只有管理器主窗口可以绑定供应商、取本机令牌、发起无媒体测试。没有用户脚本入口。
-use codex_plus_core::gateway::skydive::{self, Protocol, ProviderView, Status};
+//! 只有管理器主窗口可以打开官方应用、绑定供应商、取本机令牌或发起测试。
+use codex_plus_core::gateway::skydive::{self, Protocol, ProviderView, Status, official};
 use tauri::WebviewWindow;
 
 fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
@@ -7,6 +7,23 @@ fn main_window(window: &WebviewWindow) -> Result<(), &'static str> {
         return Err("main_window_required");
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn skydive_official_status(window: WebviewWindow) -> Result<official::Status, &'static str> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(|| official::inspect_or_open(None))
+        .await.map_err(|_| "official_check_failed")?
+}
+
+#[tauri::command]
+pub async fn skydive_official_open(
+    window: WebviewWindow,
+    target: official::Target,
+) -> Result<official::Status, &'static str> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || official::inspect_or_open(Some(target)))
+        .await.map_err(|_| "official_open_failed")?
 }
 
 #[tauri::command]

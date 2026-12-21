@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, Copy, KeyRound, Loader2, Radio, RefreshCw, Server } from "lucide-react";
+import { Activity, AppWindow, Copy, ExternalLink, KeyRound, Loader2, Radio, RefreshCw, Server } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
 import { CxBadge, CxCard, CxRow, CxSection } from "./cx-layout";
@@ -37,6 +37,100 @@ function failure(error: unknown) {
     case "peer_timeout": case "peer_failed": return t("WebRTC 数据通道未连通，请检查媒体网络。");
     default: return t("Skydive 连接失败，请检查供应商和网络。");
   }
+}
+
+type OfficialStatus = { host: string; version: string | null; running: boolean; setupComplete: boolean };
+type OfficialAction = "check" | "launch" | "settings";
+type OfficialMessage = { text: string; error?: boolean };
+
+function officialFailure(error: unknown) {
+  switch (error instanceof Error ? error.message : error) {
+    case "official_unsupported": return t("官方 Skydive 需要 macOS 26 或更高版本。");
+    case "official_missing": return t("未找到内置 Skydive 的桌面应用，请安装或更新 ChatGPT 后刷新。");
+    case "official_unverified": return t("未能验证 ChatGPT 或 Skydive 的 OpenAI 签名，已阻止启动。");
+    case "official_open_failed": return t("无法通过 ChatGPT 打开，请检查应用是否可用。");
+    default: return t("无法检查官方应用，请刷新后重试。");
+  }
+}
+
+export function OfficialSkydiveCard({ status, busy, message, onAction }: {
+  status: OfficialStatus | null;
+  busy: OfficialAction | null;
+  message: OfficialMessage | null;
+  onAction: (action: OfficialAction) => void;
+}) {
+  return <CxSection title={t("官方 Skydive")} aside={
+    <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => onAction("check")}
+      aria-label={t("刷新官方应用状态")} title={t("刷新官方应用状态")}>
+      <RefreshCw className={busy === "check" ? "cu-spin" : ""} size={14} />
+    </button>
+  }>
+    <CxCard>
+      <CxRow icon={<AppWindow />} title="Skydive.app"
+        badges={status && <CxBadge tone={status.running ? "ok" : "neutral"}>{status.running ? t("运行中") : t("未运行")}</CxBadge>}
+        detail={status
+          ? [status.host, status.version, status.setupComplete ? t("已完成首次设置") : t("首次使用请在 Skydive 中完成设置")].filter(Boolean).join(" · ")
+          : busy ? t("检测中…") : <span role="alert">{message?.text}</span>}>
+        <button className="cx-secondary" type="button" disabled={!status || !!busy} onClick={() => onAction("settings")}>
+          {t("Skydive 设置")}
+        </button>
+        <button className="cx-primary" type="button" disabled={!status || !!busy} onClick={() => onAction("launch")}>
+          {busy === "launch" ? <Loader2 className="cu-spin" size={14} /> : <ExternalLink size={14} />}
+          {busy === "launch" ? t("正在打开…") : t("打开 Skydive")}
+        </button>
+      </CxRow>
+    </CxCard>
+    {status && message && <p className="cx-set-note" role={message.error ? "alert" : "status"}>{message.text}</p>}
+    <p className="cx-set-note">{t("官方应用使用 ChatGPT 账号和套餐额度，需要账号有 Skydive 权限。它不会使用下方中转、API Key 或虚拟身份。")}</p>
+  </CxSection>;
+}
+
+function OfficialSkydive() {
+  const [status, setStatus] = useState<OfficialStatus | null>(null);
+  const [busy, setBusy] = useState<OfficialAction | null>("check");
+  const [message, setMessage] = useState<OfficialMessage | null>(null);
+  const pending = useRef<symbol | null>(null);
+
+  const run = useCallback(async (action: OfficialAction) => {
+    if (pending.current) return;
+    const current = Symbol();
+    pending.current = current;
+    setBusy(action);
+    setMessage(null);
+    try {
+      const next = action === "check"
+        ? await invoke<OfficialStatus>("skydive_official_status")
+        : await invoke<OfficialStatus>("skydive_official_open", { target: action });
+      if (pending.current !== current) return;
+      setStatus(next);
+      if (action === "launch" && !next.running) {
+        setMessage({ text: t("已请求 ChatGPT 打开 Skydive，暂未检测到进程。请确认账号权限，稍后刷新。") });
+      } else if (action === "settings") {
+        setMessage({ text: t("已请求 ChatGPT 打开 Skydive 设置。") });
+      }
+    } catch (error) {
+      if (pending.current !== current) return;
+      if (error !== "official_open_failed") setStatus(null);
+      setMessage({ text: officialFailure(error), error: true });
+    } finally {
+      if (pending.current === current) {
+        pending.current = null;
+        setBusy(null);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const check = () => void run("check");
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      pending.current = null;
+      window.removeEventListener("focus", check);
+    };
+  }, [run]);
+
+  return <OfficialSkydiveCard status={status} busy={busy} message={message} onAction={run} />;
 }
 
 export function SkydivePanel() {
@@ -150,6 +244,7 @@ export function SkydivePanel() {
   }
 
   return <div className="cu-skydive">
+    <OfficialSkydive />
     <CxSection title={t("Skydive 接入器")} aside={<CxBadge>{t("实验性")}</CxBadge>}>
       <CxCard>
         <CxRow icon={<Server />} title={t("中转供应商")}

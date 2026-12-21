@@ -1,5 +1,6 @@
-//! Skydive 本机信令接入。API / 虚拟身份均可使用，不修改 Codex 登录或模型路由。
+//! Skydive 本机信令接入及官方应用入口。两者互相独立，不修改 Codex 登录或模型路由。
 //! 开关和单用途令牌只在管理器进程中有效，常驻 helper 与管理器共用这一份状态。
+pub mod official;
 mod protocol;
 mod provider;
 mod upstream;

@@ -527,6 +527,8 @@ pub fn run() {
             cu_pip::cu_pip_activate,
             computer_use_commands::computer_use_custom_remove,
             computer_use_commands::computer_use_check,
+            skydive_commands::skydive_official_status,
+            skydive_commands::skydive_official_open,
             skydive_commands::skydive_providers,
             skydive_commands::skydive_status,
             skydive_commands::skydive_enable,

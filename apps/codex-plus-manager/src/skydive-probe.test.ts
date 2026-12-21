@@ -4,12 +4,12 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { build } from "esbuild";
-import { createElement, type ComponentType } from "react";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { EN_PLAIN } from "./i18n-en.ts";
 import { probeSkydive } from "./skydive-probe.ts";
 
-test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测试入口", async () => {
+async function loadPanel() {
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("./SkydivePanel.tsx", import.meta.url))],
     bundle: true, write: false, platform: "node", format: "cjs", jsx: "automatic",
@@ -17,16 +17,58 @@ test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测
     loader: { ".css": "empty" },
     define: { "import.meta.url": JSON.stringify(import.meta.url) },
   });
-  const module = { exports: {} as { SkydivePanel: ComponentType } };
+  const module = { exports: {} as typeof import("./SkydivePanel") };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(
     createRequire(import.meta.url), module, module.exports,
   );
-  const html = renderToStaticMarkup(createElement(module.exports.SkydivePanel));
+  return module.exports;
+}
+
+const panel = loadPanel();
+
+test("Skydive 初始渲染不启用接入，也不显示令牌和真实连接测试入口", async () => {
+  const html = renderToStaticMarkup(createElement((await panel).SkydivePanel));
+  assert.match(html, /官方 Skydive/);
+  assert.match(html, /Skydive\.app/);
+  assert.match(html, /检测中…/);
+  assert.match(html, /不会使用下方中转、API Key 或虚拟身份/);
   assert.match(html, /Skydive 接入器/);
   assert.match(html, /CLIProxyAPI/);
   assert.match(html, /aria-checked="false"/);
   assert.match(html, /已关闭/);
   assert.doesNotMatch(html, /复制本机令牌|测试连接|cpx-sd-/);
+});
+
+test("官方应用独立显示运行与首次设置状态，运行中不会误报连接成功", async () => {
+  const { OfficialSkydiveCard } = await panel;
+  const render = (running: boolean, setupComplete: boolean) => renderToStaticMarkup(createElement(
+    OfficialSkydiveCard,
+    { status: { host: "ChatGPT.app", version: "26.1217", running, setupComplete },
+      busy: null, message: null, onAction: () => assert.fail("渲染时不能执行命令") },
+  ));
+  const opening = render(true, false);
+  assert.match(opening, /ChatGPT\.app · 26\.1217/);
+  assert.match(opening, /运行中/);
+  assert.match(opening, /首次使用请在 Skydive 中完成设置/);
+  assert.match(opening, /打开 Skydive/);
+  assert.match(opening, /Skydive 设置/);
+  assert.doesNotMatch(opening, /已连接|已连通|已登录|已完成首次设置|disabled=""/);
+  const ready = render(false, true);
+  assert.match(ready, /未运行/);
+  assert.match(ready, /已完成首次设置/);
+  assert.doesNotMatch(ready, /运行中|测试连接|复制本机令牌/);
+});
+
+test("未能验证官方应用时禁止打开，仍可重新检测", async () => {
+  const { OfficialSkydiveCard } = await panel;
+  const html = renderToStaticMarkup(createElement(OfficialSkydiveCard, {
+    status: null, busy: null, message: { text: "无法验证签名", error: true },
+    onAction: () => assert.fail("渲染时不能执行命令"),
+  }));
+  assert.match(html, /role="alert">无法验证签名/);
+  assert.equal(html.match(/<button /g)?.length, 3);
+  assert.equal(html.match(/<button [^>]*disabled=""/g)?.length, 2);
+  assert.match(html, /aria-label="刷新官方应用状态"/);
 });
 
 test("Skydive 页签全部提示都有英文翻译", () => {
@@ -135,6 +177,13 @@ test("测试从不采集媒体或处理远程操作，入口仅管理器主窗�
   assert.doesNotMatch(source, /getUserMedia|getDisplayMedia|onmessage|addTrack|\.send\(/);
   const commands = readFileSync(new URL("../src-tauri/src/skydive_commands.rs", import.meta.url), "utf8");
   assert.match(commands, /window.label\(\) != crate::MAIN_WINDOW_LABEL/);
+  const registry = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  for (const command of ["skydive_official_status", "skydive_official_open"]) {
+    assert.ok(commands.includes(`fn ${command}(`));
+    assert.ok(registry.includes(`skydive_commands::${command},`));
+  }
+  assert.match(commands, /official::inspect_or_open\(None\)/);
+  assert.match(commands, /official::inspect_or_open\(Some\(target\)\)/);
   const handlers = commands.split("#[tauri::command]").slice(1);
   assert.ok(handlers.length >= 5);
   for (const handler of handlers) assert.match(handler, /main_window\(&window\)\?/);

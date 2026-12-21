@@ -1,6 +1,20 @@
-# Skydive 本机信令接入器
+# Skydive 官方应用与本机信令接入器
 
-在 macOS 管理器的 **Computer Use → Skydive** 里，选择支持 Skydive 的供应商和协议，开启「本机信令服务」。用「测试连接」确认中转返回了可用的 WebRTC 应答，且数据通道可以打开。测试可能消耗上游额度，不会采集屏幕、摄像头、麦克风或执行电脑操作。
+macOS 管理器的 **Computer Use → Skydive** 提供两个独立入口。打开官方应用无需开启本机服务，开启本机服务也不会启动 Skydive.app。
+
+## 使用官方 Skydive.app
+
+1. 在 macOS 26 或更高版本上安装或更新 ChatGPT 桌面应用，登录有 Skydive 权限的账号。
+2. 在管理器的「官方 Skydive」区点击「打开 Skydive」。首次使用时在官方引导中选择要授予的权限。键盘输入可以跳过麦克风，代为点击和输入需要另行授权。具体要求见 [OpenAI 的 Skydive 使用说明](https://help.openai.com/zh-hans-cn/articles/20001745-using-skydive-on-mac-and-windows)。
+3. 用「Skydive 设置」打开 ChatGPT 内的设置页。切回管理器会重新检测，也可以手动刷新。若启动请求发出后仍显示「未运行」，检查 ChatGPT 侧栏有无 Skydive 入口、所选账号与工作区是否有权限。
+
+「运行中」表示检测到通过 OpenAI 签名校验的 Skydive 进程。「已完成首次设置」来自官方应用的本机设置标志。二者都不能证明账号当前仍有权限或会话已连通。官方会话使用 ChatGPT 的额度，关闭下方中转不会结束它。请在 Skydive 中停止任务或退出应用。
+
+本机验证的 Skydive 26.1217.1002610 由 ChatGPT 管理启动和更新。管理器会验证宿主及内嵌 Skydive 的签名，将固定的 `codex://skydive` 或 `codex://settings/native-companion` 交给该宿主，并识别它启动的独立副本。未发现通过这两个入口传入中转地址和本机令牌的方式。管理器不修改官方程序、账号或系统权限，不会把下方供应商、API Key 或虚拟身份交给官方应用。
+
+## 使用兼容的 WebRTC 客户端
+
+在「Skydive 接入器」里选择支持 Skydive 的供应商和协议，开启「本机信令服务」。用「测试连接」确认中转返回了可用的 WebRTC 应答，且数据通道可以打开。测试可能消耗上游额度，不会采集屏幕、摄像头、麦克风或执行电脑操作。
 
 API 模式和虚拟身份都可以使用相同的入口。接入器读取已保存的 API Key 供应商，不需要切换当前模型或启用 Codex 网关。中转必须已经支持所选接口并持有具备 Skydive 权限的上游凭据。支持普通 Responses 请求并不能证明支持 Skydive。此功能不更改官方客户端的登录、功能开关或连接地址。
 
