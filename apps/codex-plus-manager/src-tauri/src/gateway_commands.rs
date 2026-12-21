@@ -2432,8 +2432,9 @@ fn save_gateway_provider_windows_blocking(
 #[tauri::command]
 pub async fn preview_gateway_provider_models_sync(
     id: String,
+    key_id: Option<String>,
 ) -> CommandResult<Option<model_sync::ModelSyncPreview>> {
-    match model_sync::preview_provider_models(&GatewayStore::default(), &id).await {
+    match model_sync::preview_provider_models_with_key(&GatewayStore::default(), &id, key_id.as_deref()).await {
         Ok(preview) => ok(
             &format!(
                 "上游有 {} 个模型：新增 {} 个，已下架 {} 个。",
@@ -4818,6 +4819,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "protocol")?,
                 arg::<Option<String>>(&args, "apiKey")?.unwrap_or_default(),
                 arg(&args, "providerId")?,
+                None,
                 arg(&args, "customHeaders")?,
             ))),
             "save_gateway_binding" => to_value(save_gateway_binding(

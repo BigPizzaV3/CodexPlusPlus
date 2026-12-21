@@ -25,6 +25,7 @@ pub async fn fetch_provider_models(
     protocol: RelayProtocol,
     api_key: String,
     provider_id: Option<String>,
+    key_id: Option<String>,
     custom_headers: Option<Vec<ProviderHeaderInput>>,
 ) -> CommandResult<ProviderModels> {
     // OpenCode Go / Zen 的 /models 会列出 Gemini 和只给 OpenCode 自己用的免费模型：改用目录里网关能用的。
@@ -53,17 +54,13 @@ pub async fn fetch_provider_models(
             .to_string();
         // 编辑已有供应商时：已保存的请求头（敏感头没改时按名字沿用）。
         let saved = match &provider_id {
-            Some(id) => GatewayStore::default()
-                .load()?
-                .provider(id)
-                .map(|provider| provider.relay.clone()),
+            Some(id) => Some(codex_plus_core::gateway::model_sync::catalog_relay(
+                &GatewayStore::default(), id, key_id.as_deref(),
+            )?),
             None => None,
         };
         let mut relay = match (&saved, key.is_empty()) {
             (Some(saved), true) => saved.clone(),
-            (None, true) if provider_id.is_some() => {
-                anyhow::bail!("共享供应商里没有 {}", provider_id.as_deref().unwrap_or_default())
-            }
             (_, true) => anyhow::bail!("先填 API Key 再获取模型列表"),
             (_, false) => codex_plus_core::provider_import::pool_relay_profile(
                 "draft",
@@ -80,6 +77,11 @@ pub async fn fetch_provider_models(
         } else {
             base_url.trim().to_string()
         };
+        if key.is_empty() && saved.is_some() && !target.is_empty()
+            && !provider_headers::same_origin(&relay.base_url, &target)
+        {
+            anyhow::bail!("地址已跨站变更，请重新填写 API Key 后再获取模型");
+        }
         if let Some(rows) = &custom_headers {
             // 订阅账号等不开放编辑的成员仍用自己的头。
             if saved.as_ref().is_none_or(provider_headers::editable) {

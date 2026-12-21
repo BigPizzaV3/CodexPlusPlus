@@ -10,7 +10,8 @@ import { t, tf } from "./i18n";
 import { errorText } from "@/lib/utils";
 import { maskAccountName, splitModels, type GatewayPoolEntry } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
-import { filterModels, sameModel, upstreamDiff, type ModelSyncPreview, type UpstreamDiff } from "./provider-sync-model";
+import { AppSelect } from "./AppSelect";
+import { defaultSyncRemovals, filterModels, sameModel, upstreamDiff, type ModelSyncPreview, type UpstreamDiff } from "./provider-sync-model";
 import { useModalShell } from "./use-modal-shell";
 import "./ProviderFormDialog.css";
 
@@ -55,8 +56,9 @@ export function ProviderModelsDialog({
     const removed = entry.upstreamGone ?? [];
     return added.length || removed.length ? { state: "ready", diff: { added, removed }, upstreamCount: null } : { state: "idle" };
   });
-  // 勾选移除的（拿到差异时默认全部）和勾选新增的（默认不勾）。
-  const [remove, setRemove] = useState<Set<string>>(() => new Set(syncOnOpen ? [] : entry.upstreamGone ?? []));
+  const keys = entry.keys ?? [];
+  const [keyId, setKeyId] = useState("");
+  const [remove, setRemove] = useState<Set<string>>(() => defaultSyncRemovals(syncOnOpen ? [] : entry.upstreamGone ?? [], keys.length));
   const [add, setAdd] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [input, setInput] = useState("");
@@ -64,14 +66,14 @@ export function ProviderModelsDialog({
   const load = async () => {
     setSync({ state: "loading" });
     try {
-      const result = await invoke<PreviewResult>("preview_gateway_provider_models_sync", { id: entry.id });
+      const result = await invoke<PreviewResult>("preview_gateway_provider_models_sync", { id: entry.id, keyId: keyId || null });
       if (result.status !== "ok" || !result.upstream) {
         setSync({ state: "error", message: t(result.message) });
         return;
       }
       // 和对话框里当前的列表比（可能已经手动改过）。
       const diff = upstreamDiff(models, result.upstream);
-      setRemove(new Set(diff.removed));
+      setRemove(defaultSyncRemovals(diff.removed, keys.length));
       setAdd(new Set());
       setSync({ state: "ready", diff, upstreamCount: result.upstream.length });
     } catch (error) {
@@ -155,6 +157,31 @@ export function ProviderModelsDialog({
                 <RefreshCw className={sync.state === "loading" ? "animate-spin" : ""} />{sync.state === "loading" ? t("获取中…") : t("从上游同步")}
               </button>
             </h4>
+            {keys.length > 1 ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  disabled={sync.state === "loading"}
+                  value={keyId}
+                  options={[
+                    { value: "", label: t("当前选中的 Key") },
+                    ...keys.map(item => ({
+                      value: item.id,
+                      label: item.masked,
+                      disabled: entry.credentials?.some(c => c.id === item.id && c.settings.disabled),
+                    })),
+                  ]}
+                  onChange={next => {
+                    setKeyId(next);
+                    setSync({ state: "idle" });
+                    setAdd(new Set());
+                    setRemove(new Set());
+                  }}
+                />
+                <small className="pf-note">{t("只用于本次获取，不会切换默认 Key。不同 Key 的可见模型可能不同，移除需手动勾选。")}</small>
+              </div>
+            ) : null}
             <div className="pf-chips">
               {models.map((model) => {
                 const leaving = picks.remove.includes(model);

@@ -247,7 +247,7 @@ fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
 ///
 /// 指定了标识就只用那个 Key；没指定时和网关排第一的一样：当前选中的 Key
 /// （不看冷却、不推进轮询，测试本身就是为了看它现在能不能用）。
-fn select_key(relay: &mut RelayProfile, key_id: Option<&str>) -> anyhow::Result<String> {
+pub(super) fn select_key(relay: &mut RelayProfile, key_id: Option<&str>) -> anyhow::Result<String> {
     let keys = apply::provider_keys(relay);
     if let Some(id) = key_id.map(str::trim).filter(|id| !id.is_empty()) {
         if keys.is_empty() {

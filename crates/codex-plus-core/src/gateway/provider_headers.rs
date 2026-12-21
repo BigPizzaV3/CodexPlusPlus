@@ -96,6 +96,11 @@ fn origin(base_url: &str) -> Option<String> {
     })
 }
 
+/// 拉取目录时，已保存的凭据与敏感请求头只跟随同一站点。
+pub fn same_origin(stored: &str, target: &str) -> bool {
+    origin(stored).is_some_and(|previous| Some(previous) == origin(target))
+}
+
 /// 把表单提交的请求头换成要保存 / 发送的列表。
 ///
 /// `stored` 是已保存的头，`stored_base_url` 是它们原来发往的地址，`base_url` 是这次的地址。
@@ -107,7 +112,7 @@ pub fn resolve(
     base_url: &str,
     input: &[ProviderHeaderInput],
 ) -> anyhow::Result<Vec<RelayHeaderKeyValue>> {
-    let same_site = origin(stored_base_url).is_some() && origin(stored_base_url) == origin(base_url);
+    let same_site = same_origin(stored_base_url, base_url);
     let mut headers = Vec::new();
     for row in input {
         let key = row.key.trim();
@@ -196,6 +201,14 @@ mod tests {
             ..relay.clone()
         };
         assert!(view(&official).is_empty());
+    }
+
+    #[test]
+    fn model_catalog_saved_key_is_not_reused_across_origins() {
+        assert!(same_origin("https://relay.example/v1", "https://RELAY.example:443/v2"));
+        for target in ["https://other.example", "http://relay.example", "https://relay.example:8080", "bad"] {
+            assert!(!same_origin("https://relay.example/v1", target));
+        }
     }
 
     #[test]

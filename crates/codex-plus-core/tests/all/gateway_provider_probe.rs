@@ -302,6 +302,33 @@ async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_comp
 }
 
 #[tokio::test]
+async fn catalog_can_retry_with_a_saved_key_without_modifying_the_active_key_or_models() {
+    use codex_plus_core::gateway::model_sync::{catalog_relay, preview_provider_models_with_key};
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Catalog Scoped Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let before = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"working-model"}]}"#),
+    ]));
+    assert!(catalog_relay(&store, &id, Some("removed-key")).is_err());
+    let error = preview_provider_models_with_key(&store, &id, None).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    assert!(!error.contains(KEY_A) && !error.contains(KEY_B));
+    let preview = preview_provider_models_with_key(&store, &id, Some("key-2")).await.unwrap();
+    assert_eq!(preview.upstream, ["working-model"]);
+    let seen = upstream.await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_A}")));
+    assert!(seen[1].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_B}")));
+    let after = gateway(&store).provider(&id).unwrap().relay.clone();
+    assert_eq!(before.active_api_key_id, after.active_api_key_id);
+    assert_eq!(before.model_list, after.model_list);
+}
+
+#[tokio::test]
 async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let (listener, base) = listen().await;
     let (_temp, store, id) = setup(input(

@@ -139,7 +139,19 @@ export function ProviderFormDialog({
   const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
   const chosenModel = defaultModel(draft);
-  const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
+  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const catalogOptions = savedKeys.length
+    ? savedKeys.map(item => ({
+        value: item.id,
+        label: item.masked,
+        disabled: form.mode === "edit" && form.entry.credentials?.some(c => c.id === item.id && c.settings.disabled),
+      }))
+    : resolvedKeyRowIds.flatMap((value, i) => keys[i].trim() ? [{ value, label: tf("第 {0} 个 Key", [i + 1]) }] : []);
+  const pickedKey = catalogOptions.some(item => item.value === catalogKeyId) ? catalogKeyId : "";
+  const firstKey = !savedKeys.length && pickedKey
+    ? keys[resolvedKeyRowIds.indexOf(pickedKey)].trim()
+    : keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
   const showCompactionReuse = draft.protocol === "responses" && !(form.mode === "edit" && form.entry.account);
   const compatEnabledCount =
@@ -220,6 +232,7 @@ export function ProviderFormDialog({
         baseUrl: current.draft.baseUrl.trim(),
         protocol: current.draft.protocol,
         apiKey: current.firstKey,
+        keyId: savedKeys.length ? pickedKey || null : null,
         providerId: form.mode === "edit" ? form.entry.id : null,
         // 弹窗里正在编辑的请求头（#3075）：有的中转不带指定头连模型列表都不给。
         customHeaders: subscriptionEditing ? null : providerHeaderInputs(current.draft.customHeaders ?? []),
@@ -227,7 +240,7 @@ export function ProviderFormDialog({
       if (!mountedRef.current || seq !== fetchSeqRef.current) return;
       const latest = latestRef.current;
       const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
-      if (source === "auto" && (latestSignature !== startedSignature || latest.picker !== null)) return;
+      if (latestSignature !== startedSignature || (source === "auto" && latest.picker !== null)) return;
       const fetched = result.models ?? [];
       if (result.status !== "ok" || !fetched.length) {
         setFetchNote(
@@ -289,7 +302,6 @@ export function ProviderFormDialog({
   const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
-  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
   const keyHint = editing ? (savedKeys.length ? (keyList ? t("可单独添加、替换、测试或删除 Key") : t("在供应商详情的「Key」一行里单独替换、删除或添加")) : t("留空表示不改")) : preset?.defaultKey ? t("本机服务不校验 Key，保留默认值即可") : t("多个自动轮换");
   const showFieldErrors = editing || dirty || attempted;
   const nameInvalid = showFieldErrors && !draft.name.trim();
@@ -471,6 +483,25 @@ export function ProviderFormDialog({
                 <RefreshCw className={fetching ? "animate-spin" : ""} />{fetching ? t("获取中…") : t("从上游获取")}
               </button>
             </h4>
+            {catalogOptions.length > 1 ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  value={pickedKey}
+                  disabled={fetching || picker !== null}
+                  options={[
+                    { value: "", label: savedKeys.length ? t("当前选中的 Key") : t("首个非空 Key") },
+                    ...catalogOptions,
+                  ]}
+                  onChange={next => {
+                    manualFetchedRef.current = true;
+                    setCatalogKeyId(next);
+                    setFetchNote(null);
+                  }}
+                />
+              </div>
+            ) : null}
             {fetchNote ? <p className="pf-note" data-tone={fetchNote.tone}>{fetchNote.text}</p> : null}
             {picker ? (
               <ModelPicker

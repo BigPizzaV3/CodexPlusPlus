@@ -78,3 +78,9 @@ export function filterModels<T>(items: T[], query: string, name: (item: T) => st
   const needle = query.trim().toLowerCase();
   return needle ? items.filter((item) => name(item).toLowerCase().includes(needle)) : items;
 }
+
+
+/** 每把 Key 可见的目录可能不同。多 Key 供应商只提示差异，留给用户逐项确认移除。 */
+export function defaultSyncRemovals(removed: string[], keyCount: number) {
+  return new Set(keyCount > 1 ? [] : removed);
+}
