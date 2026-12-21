@@ -1095,6 +1095,7 @@ fn codex_model_metadata(
                     .collect();
                 narrow_chat_tools(&mut fields, &member_fields);
                 narrow_search_tool(&mut fields, &member_fields);
+                narrow_image_capability(&mut fields, &member_fields);
                 narrow_multi_agent_version(&mut fields, &[], providers);
             }
             if codex_favorite(gateway, &relays, &model) {

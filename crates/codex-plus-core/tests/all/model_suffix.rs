@@ -1739,3 +1739,22 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
     assert_eq!(cached["use_responses_lite"], true);
     assert_eq!(cached["tool_mode"], "code_mode_only");
 }
+
+/// #3878：未命中内置元数据的自定义/第三方模型（如 Opengateway 的
+/// `deepseek/deepseek-v4.1-flash-eco`）借用通用模板时，不能把 GPT 模板里的
+/// `supports_image_detail_original: true` 误带给模型目录，否则 Codex 会发出
+/// 许多 Responses→Chat/SGLang 上游拒收的 `detail: "original"`。
+#[test]
+fn unknown_model_does_not_inherit_image_detail_original_from_fallback_template() {
+    let _lock = runtime_cache_env_lock();
+    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let catalog = build_catalog_for("deepseek/deepseek-v4.1-flash-eco\ngpt-6-astra");
+    let unknown = catalog_model(&catalog, "deepseek/deepseek-v4.1-flash-eco");
+    assert_eq!(
+        unknown["supports_image_detail_original"], false,
+        "借用模板不应宣称支持 detail=original：{unknown}"
+    );
+    // 命中内置精确元数据的模型不受影响，仍保持其声明值。
+    let known = catalog_model(&catalog, "gpt-6-astra");
+    assert_eq!(known["supports_image_detail_original"], true);
+}
