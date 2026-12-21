@@ -641,6 +641,270 @@ async fn auto_retry_hands_5xx_back_to_gateway_when_another_key_is_left() {
     key_pool::reset("rl-auto-retry-more");
 }
 
+/// #3871：ChatGPT 普通模型额度耗尽后，切到健康 DeepSeek 供应商和调用 codex-auto-review 均不被连带拦截。
+#[tokio::test]
+async fn quota_exhausted_on_chatgpt_does_not_block_deepseek_or_codex_auto_review() {
+    let (chatgpt_base, chatgpt_seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit == 1 {
+            Reply {
+                status: 429,
+                headers: Vec::new(),
+                body: json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": 3600
+                    }
+                })
+                .to_string(),
+            }
+        } else {
+            ok()
+        }
+    }))
+    .await;
+    let (deepseek_base, deepseek_seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+
+    let mut chatgpt = provider("rl-3871-chatgpt", &chatgpt_base, &["k1"]);
+    chatgpt.relay.model_list = "gpt-6.3-astra\ncodex-auto-review".to_string();
+    let mut deepseek = provider("rl-3871-deepseek", &deepseek_base, &["k2"]);
+    deepseek.relay.model_list = "deepseek-v4.1-flash".to_string();
+
+    let mut gw = gateway(vec![chatgpt, deepseek]);
+    gw.bindings.insert(
+        "codex".to_string(),
+        AgentBinding {
+            enabled: true,
+            model: "gpt-6.3-astra".to_string(),
+            auto_review_model: "codex-auto-review".to_string(),
+            ..AgentBinding::default()
+        },
+    );
+
+    let settings = BackendSettings::default();
+    let first_plan = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    let first = send(&settings, &first_plan).await;
+    assert_eq!(status(&first), Some(429));
+
+    // 普通 ChatGPT 模型应进入冷却。
+    let normal_again = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    assert!(normal_again.candidates.is_empty());
+    let cooled = send(&settings, &normal_again).await;
+    assert!(matches!(cooled.upstream, GatewayUpstream::Cooling(_)));
+
+    // 切换到健康 DeepSeek 供应商应正常路由并成功。
+    let ds_plan = route::resolve_plan(&gw, &ToolId::Codex, "deepseek-v4.1-flash", None).unwrap();
+    assert_eq!(ds_plan.candidates.len(), 1);
+    let ds_outcome = send(&settings, &ds_plan).await;
+    assert_eq!(status(&ds_outcome), Some(200));
+    assert_eq!(deepseek_seen.lock().unwrap().len(), 1);
+
+    // 同一 ChatGPT 供应商上的 codex-auto-review 不应被普通模型的冷却连带拦截。
+    let review_plan = route::resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None).unwrap();
+    assert_eq!(
+        review_plan.candidates.len(),
+        1,
+        "codex-auto-review 不应因普通模型额度耗尽而失去候选"
+    );
+    let review_outcome = send(&settings, &review_plan).await;
+    assert_eq!(status(&review_outcome), Some(200));
+    assert_eq!(chatgpt_seen.lock().unwrap().len(), 2);
+
+    key_pool::reset("rl-3871-chatgpt");
+    key_pool::reset("rl-3871-deepseek");
+}
+
+/// #3871：配置 autoReviewModel 重写后仍保留自动审批通道身份，不被普通模型冷却连带拦截。
+#[tokio::test]
+async fn rewritten_auto_review_model_stays_isolated_from_normal_quota_cooling() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit == 1 {
+            Reply {
+                status: 429,
+                headers: Vec::new(),
+                body: json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": 3600
+                    }
+                })
+                .to_string(),
+            }
+        } else {
+            ok()
+        }
+    }))
+    .await;
+
+    let mut p = provider("rl-3871-rewrite", &base, &["k1"]);
+    p.relay.model_list = "gpt-6.3-astra\ngpt-5.4-mini".to_string();
+    let mut gw = gateway(vec![p]);
+    gw.bindings.insert(
+        "codex".to_string(),
+        AgentBinding {
+            enabled: true,
+            model: "gpt-6.3-astra".to_string(),
+            auto_review_model: "gpt-5.4-mini".to_string(),
+            ..AgentBinding::default()
+        },
+    );
+
+    let settings = BackendSettings::default();
+    let normal_plan = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    let first = send(&settings, &normal_plan).await;
+    assert_eq!(status(&first), Some(429));
+
+    // 自动审批重写为 gpt-5.4-mini，仍应识别为自动审批通道并正常路由成功。
+    let review_plan = route::resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None).unwrap();
+    assert_eq!(review_plan.candidates.len(), 1);
+    assert_eq!(review_plan.candidates[0].upstream_model, "gpt-5.4-mini");
+    let review_outcome = send(&settings, &review_plan).await;
+    assert_eq!(status(&review_outcome), Some(200));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    key_pool::reset("rl-3871-rewrite");
+}
+
+/// #3871：自动审批通道失败不连带冷却普通模型，且两通道冷却时间互不覆盖。
+#[tokio::test]
+async fn auto_review_failure_does_not_cool_normal_channel_and_cooling_states_stay_independent() {
+    let (base, _) = mock_upstream(Arc::new(|_, hit| match hit {
+        1 => Reply {
+            status: 429,
+            headers: Vec::new(),
+            body: json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "review limit reached",
+                    "resets_in_seconds": 1800
+                }
+            })
+            .to_string(),
+        },
+        2 => ok(),
+        _ => Reply {
+            status: 429,
+            headers: Vec::new(),
+            body: json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "normal limit reached",
+                    "resets_in_seconds": 3600
+                }
+            })
+            .to_string(),
+        },
+    }))
+    .await;
+
+    let mut p = provider("rl-3871-indep", &base, &["k1"]);
+    p.relay.model_list = "gpt-6.3-astra\ncodex-auto-review".to_string();
+    let mut gw = gateway(vec![p]);
+    gw.bindings.insert(
+        "codex".to_string(),
+        AgentBinding {
+            enabled: true,
+            model: "gpt-6.3-astra".to_string(),
+            ..AgentBinding::default()
+        },
+    );
+
+    let settings = BackendSettings::default();
+    // 1. 自动审批失败并冷却 1800s。
+    let r1 = route::resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None).unwrap();
+    assert_eq!(status(&send(&settings, &r1).await), Some(429));
+
+    // 2. 普通模型通道不应被自动审批失败连带冷却。
+    let n1 = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    assert_eq!(n1.candidates.len(), 1, "自动审批失败不能冷却普通模型通道");
+    assert_eq!(status(&send(&settings, &n1).await), Some(200));
+
+    // 3. 让普通模型也冷却 3600s，两通道返回各自独立的冷却剩余时间。
+    let n2 = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    assert_eq!(status(&send(&settings, &n2).await), Some(429));
+
+    let n_cooled = route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).unwrap();
+    let r_cooled = route::resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None).unwrap();
+    let n_wait = n_cooled.cooling.expect("普通通道应处于冷却");
+    let r_wait = r_cooled.cooling.expect("自动审批通道应处于冷却");
+    assert!(n_wait > Duration::from_secs(2500), "普通通道应保留 3600s 冷却: {n_wait:?}");
+    assert!(r_wait < Duration::from_secs(2500), "自动审批通道应保留 1800s 冷却: {r_wait:?}");
+
+    key_pool::reset("rl-3871-indep");
+}
+
+/// #3871：官方订阅配额门禁被普通模型触发后，codex-auto-review 仍可正常路由，不被订阅配额门禁阻断。
+#[test]
+fn official_subscription_quota_exhaustion_does_not_block_codex_auto_review() {
+    use base64::Engine as _;
+    use codex_plus_core::gateway::quota::{ProviderQuota, record_for_relay};
+    use codex_plus_core::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({"iss": "https://auth.openai.com", "sub": "sub-3871-review"}).to_string(),
+    );
+    let mut official = provider("rl-3871-official", "", &["k1"]);
+    official.relay.relay_mode = RelayMode::Official;
+    official.relay.protocol = RelayProtocol::Responses;
+    official.relay.base_url.clear();
+    official.relay.api_key.clear();
+    official.relay.api_keys.clear();
+    official.relay.active_api_key_id.clear();
+    official.relay.model_list = "gpt-6.3-astra\ncodex-auto-review".to_string();
+    official.relay.auth_contents = json!({
+        "tokens": {
+            "id_token": format!("h.{payload}.s"),
+            "access_token": "tok-3871",
+            "account_id": "acct-3871"
+        }
+    })
+    .to_string();
+    official.subscription_policy = Some(SubscriptionPolicy {
+        on_limit: SubscriptionLimitAction::Stop,
+        ..SubscriptionPolicy::default()
+    });
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    record_for_relay(
+        &official.relay,
+        ProviderQuota {
+            updated_at_ms: now_ms,
+            windows_complete: true,
+            official_allowed: Some(false),
+            official_limit_reached: Some(true),
+            official_limit_resets_at_ms: Some(now_ms + 3_600_000),
+            ..ProviderQuota::default()
+        },
+    );
+
+    let mut gw = gateway(vec![official]);
+    gw.bindings.insert(
+        "codex".to_string(),
+        AgentBinding {
+            enabled: true,
+            model: "gpt-6.3-astra".to_string(),
+            auto_review_model: "codex-auto-review".to_string(),
+            ..AgentBinding::default()
+        },
+    );
+
+    // 普通模型应被订阅配额门禁拦下。
+    assert!(
+        route::resolve_plan(&gw, &ToolId::Codex, "gpt-6.3-astra", None).is_err(),
+        "普通模型应受官方订阅配额门禁约束"
+    );
+    // 自动审批不应被普通订阅配额门禁阻断。
+    let review = route::resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None)
+        .expect("codex-auto-review 不应被普通订阅额度门禁阻断");
+    assert_eq!(review.candidates.len(), 1);
+
+    key_pool::reset("rl-3871-official");
+}
+
 /// 退避期间这个模型被（别的并发请求）打进冷却：等完不再重发，把手上的错误交回。
 #[tokio::test]
 async fn auto_retry_stops_when_the_model_starts_cooling_during_backoff() {

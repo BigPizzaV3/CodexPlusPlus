@@ -854,15 +854,18 @@ fn record_failure(
             body,
         );
         response.failure_class = Some(class.label());
-        crate::gateway::pipeline::record_candidate_failure(
+        let channel = gateway.plan.cooling_channel();
+        crate::gateway::pipeline::record_candidate_failure_for_channel(
             candidate,
             &class,
+            channel,
             gateway.plan.disable_on_auth_error,
         );
         crate::gateway::speed::record_failure(&candidate.relay.id, &candidate.upstream_model);
-        let cooldown_secs = crate::gateway::key_pool::cooling_remaining(
+        let cooldown_secs = crate::gateway::key_pool::cooling_remaining_for_channel(
             &candidate.key,
             &candidate.upstream_model,
+            channel,
             Instant::now(),
         )
         .map(|dur| dur.as_secs().max(1));
@@ -1527,7 +1530,7 @@ async fn open_request(
                 let message = parsed
                     .pointer("/error/message")
                     .and_then(Value::as_str)
-                    .unwrap_or("本地服务的所有上游 Key 都在冷却或熔断中，请稍后再试")
+                    .unwrap_or("当前目标通道的上游 Key 都在冷却或熔断中，请稍后再试")
                     .to_string();
                 log.record_error("429", message.clone());
                 return Err(OpenFailure {
@@ -2175,7 +2178,12 @@ async fn handle_with_limit(
                             response.log.record_final_response(response.transformer.final_response_usage());
                             if let Some(gateway) = &response.ready.gateway {
                                 let candidate = &gateway.candidate;
-                                crate::gateway::key_pool::record_success(&candidate.key, &candidate.upstream_model, gateway.key_conversation.as_deref());
+                                crate::gateway::key_pool::record_success_for_channel(
+                                    &candidate.key,
+                                    &candidate.upstream_model,
+                                    gateway.plan.cooling_channel(),
+                                    gateway.key_conversation.as_deref(),
+                                );
                                 if gateway.remember_route {
                                     crate::gateway::route::remember_answer(&gateway.plan, candidate);
                                 }

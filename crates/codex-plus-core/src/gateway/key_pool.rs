@@ -286,11 +286,21 @@ fn reset_after_from_body(text: &str) -> Option<Duration> {
     parse_reset_value(&digits).filter(|dur| !dur.is_zero())
 }
 
+/// 冷却隔离通道（#3871）：普通模型请求与自动审批请求互不连带冷却。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoolingChannel {
+    #[default]
+    Normal,
+    AutoReview,
+}
+
 #[derive(Debug, Clone, Default)]
 struct KeyHealth {
-    /// 整个 Key 的冷却：额度耗尽、官方登录 401，以及不知道上游模型时的 429。
+    /// 整个 Key 的普通通道冷却：额度耗尽，以及不知道上游模型时的 429。
     cooldown_until: Option<Instant>,
     quota_cooldown_started_at: Option<Instant>,
+    /// 认证失败（官方登录 401 或关闭停用策略下的 401/403）冷却：凭据本身不可用，所有通道均避让。
+    auth_cooldown_until: Option<Instant>,
     /// 停用时 Key 的指纹；指纹变化（用户改了 Key）即解除。
     disabled_fingerprint: Option<u64>,
     /// 不知道上游模型时连续 429 的次数（按模型的计数在 `models` 里）。
@@ -298,6 +308,9 @@ struct KeyHealth {
     /// 按上游模型记的 429 冷却（#3229）：限流多半是「这个 Key 的这个模型」超限，
     /// 不该连带同一个 Key 的其它模型一起被网关本地拦下。随 Key 的记录一起被重置 / 遗忘。
     models: HashMap<String, ModelCooldown>,
+    /// 自动审批通道（`codex-auto-review` / `auto_review_model`）独立冷却（#3871）。
+    auto_review_cooldown_until: Option<Instant>,
+    auto_review_consecutive_rate_limits: u32,
     last_failure: Option<String>,
     last_failure_at_ms: Option<u64>,
 }
@@ -310,28 +323,46 @@ struct ModelCooldown {
 }
 
 impl KeyHealth {
-    /// 用 `upstream_model` 请求这个 Key 还要冷却多久：整个 Key 的冷却与这个模型自己的冷却取较晚的。
-    /// `upstream_model` 为空时只看整个 Key 的冷却。
-    fn cooling_for(&self, upstream_model: &str, now: Instant) -> Option<Duration> {
-        let model = model_key(upstream_model);
-        let model_until = (!model.is_empty())
-            .then(|| self.models.get(&model))
-            .flatten()
-            .and_then(|entry| entry.cooldown_until);
-        [self.cooldown_until, model_until]
-            .into_iter()
-            .flatten()
-            .filter(|until| *until > now)
-            .max()
-            .map(|until| until - now)
+    /// 用 `upstream_model` 在指定通道请求这个 Key 还要冷却多久。
+    /// 普通通道检查 Key 级额度冷却、认证冷却与该模型 429 冷却；
+    /// 自动审批通道只检查自动审批通道自身冷却与认证冷却，不受普通通道额度/429 连带影响（#3871）。
+    fn cooling_for_channel(
+        &self,
+        upstream_model: &str,
+        channel: CoolingChannel,
+        now: Instant,
+    ) -> Option<Duration> {
+        match channel {
+            CoolingChannel::Normal => {
+                let model = model_key(upstream_model);
+                let model_until = (!model.is_empty())
+                    .then(|| self.models.get(&model))
+                    .flatten()
+                    .and_then(|entry| entry.cooldown_until);
+                [self.cooldown_until, self.auth_cooldown_until, model_until]
+                    .into_iter()
+                    .flatten()
+                    .filter(|until| *until > now)
+                    .max()
+                    .map(|until| until - now)
+            }
+            CoolingChannel::AutoReview => [self.auto_review_cooldown_until, self.auth_cooldown_until]
+                .into_iter()
+                .flatten()
+                .filter(|until| *until > now)
+                .max()
+                .map(|until| until - now),
+        }
     }
 
-    /// 界面展示用：整个 Key 或任一模型还在冷却时，最晚多久后全部恢复。
+    /// 界面展示用：整个 Key 或任一模型/通道还在冷却时，最晚多久后全部恢复。
     fn longest_cooling(&self, now: Instant) -> Option<Duration> {
         self.models
             .values()
             .filter_map(|entry| entry.cooldown_until)
             .chain(self.cooldown_until)
+            .chain(self.auth_cooldown_until)
+            .chain(self.auto_review_cooldown_until)
             .filter(|until| *until > now)
             .max()
             .map(|until| until - now)
@@ -584,6 +615,30 @@ pub fn order_credentials(
     now: Instant,
     advance: bool,
 ) -> KeyOrder {
+    order_credentials_for_channel(
+        relay,
+        upstream_model,
+        CoolingChannel::Normal,
+        credentials,
+        global,
+        conversation,
+        now,
+        advance,
+    )
+}
+
+/// 同 [`order_credentials`]，并按冷却通道隔离普通模型与自动审批请求（#3871）。
+#[allow(clippy::too_many_arguments)]
+pub fn order_credentials_for_channel(
+    relay: &RelayProfile,
+    upstream_model: &str,
+    channel: CoolingChannel,
+    credentials: &ProviderCredentials,
+    global: KeyRotationMode,
+    conversation: Option<&str>,
+    now: Instant,
+    advance: bool,
+) -> KeyOrder {
     let rotation = credentials.rotation_or(global);
     let mut all = expand_keys(relay);
     credentials.sort_by_order(&mut all, |candidate| candidate.key.key_id.as_str());
@@ -593,12 +648,12 @@ pub fn order_credentials(
             let Some(settings) = credentials.settings_for(&candidate.key.key_id) else {
                 return true;
             };
-            !settings.disabled
-                && settings.allows_model(upstream_model)
-                && settings.used_percent_limit.is_none_or(|cap| {
+            let within_quota_cap = channel == CoolingChannel::AutoReview
+                || settings.used_percent_limit.is_none_or(|cap| {
                     crate::gateway::quota::used_percent_for_relay(&candidate.relay)
                         .is_none_or(|used| used < f64::from(cap.min(100)))
-                })
+                });
+            !settings.disabled && settings.allows_model(upstream_model) && within_quota_cap
         })
         .collect::<Vec<_>>();
     let mut state = lock();
@@ -619,7 +674,7 @@ pub fn order_credentials(
             if health.disabled_fingerprint == Some(candidate.key.fingerprint) {
                 continue;
             }
-            if let Some(remaining) = health.cooling_for(upstream_model, now) {
+            if let Some(remaining) = health.cooling_for_channel(upstream_model, channel, now) {
                 if breaker.is_none() {
                     soonest = Some(soonest.map_or(remaining, |current| current.min(remaining)));
                 }
@@ -728,10 +783,20 @@ fn rotation_counter(state: &mut PoolState, relay_id: &str, advance: bool) -> usi
 /// 用 `upstream_model` 请求这个 Key 还要冷却多久；没在冷却返回 None
 /// （供应商熔断不算，见 [`WaitReason::Breaker`]）。`upstream_model` 为空时只看整个 Key 的冷却。
 pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<Duration> {
+    cooling_remaining_for_channel(key, upstream_model, CoolingChannel::Normal, now)
+}
+
+/// 同 [`cooling_remaining`]，按冷却通道查询剩余冷却时长（#3871）。
+pub fn cooling_remaining_for_channel(
+    key: &KeyRef,
+    upstream_model: &str,
+    channel: CoolingChannel,
+    now: Instant,
+) -> Option<Duration> {
     lock()
         .keys
         .get(&(key.relay_id.clone(), key.key_id.clone()))
-        .and_then(|health| health.cooling_for(upstream_model, now))
+        .and_then(|health| health.cooling_for_channel(upstream_model, channel, now))
 }
 
 /// 「请求避震」退避前后各查一次：这个 Key 用 `upstream_model` 现在还该不该再发。
@@ -744,7 +809,10 @@ pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option
         if health.disabled_fingerprint == Some(key.fingerprint) {
             return Some("key_disabled");
         }
-        if health.cooling_for(upstream_model, now).is_some() {
+        if health
+            .cooling_for_channel(upstream_model, CoolingChannel::Normal, now)
+            .is_some()
+        {
             return Some("cooling");
         }
     }
@@ -777,6 +845,26 @@ pub fn record_failure_with_policy(
     disable_on_auth_error: bool,
     now: Instant,
 ) -> bool {
+    record_failure_with_channel(
+        key,
+        upstream_model,
+        class,
+        CoolingChannel::Normal,
+        disable_on_auth_error,
+        now,
+    )
+}
+
+/// 按冷却通道与网关 Key 策略记一次失败（#3871）：
+/// 自动审批通道的 429 / 额度耗尽只冷却自动审批通道，不污染普通模型通道；反之亦然。
+pub fn record_failure_with_channel(
+    key: &KeyRef,
+    upstream_model: &str,
+    class: &FailureClass,
+    channel: CoolingChannel,
+    disable_on_auth_error: bool,
+    now: Instant,
+) -> bool {
     let mut state = lock();
     let entry = state
         .keys
@@ -785,31 +873,51 @@ pub fn record_failure_with_policy(
     entry.last_failure = Some(class.label().to_string());
     entry.last_failure_at_ms = Some(now_unix_ms());
     match class {
-        FailureClass::RateLimited { retry_after } => {
-            let model = model_key(upstream_model);
-            if model.is_empty() {
-                entry.quota_cooldown_started_at = None;
-                entry.consecutive_rate_limits = entry.consecutive_rate_limits.saturating_add(1);
-                let backoff = rate_limit_backoff(*retry_after, entry.consecutive_rate_limits);
-                entry.cooldown_until = Some(now + backoff);
-            } else {
-                let cooldown = entry.models.entry(model).or_default();
-                cooldown.consecutive_rate_limits =
-                    cooldown.consecutive_rate_limits.saturating_add(1);
-                let backoff = rate_limit_backoff(*retry_after, cooldown.consecutive_rate_limits);
-                cooldown.cooldown_until = Some(now + backoff);
+        FailureClass::RateLimited { retry_after } => match channel {
+            CoolingChannel::Normal => {
+                let model = model_key(upstream_model);
+                if model.is_empty() {
+                    entry.quota_cooldown_started_at = None;
+                    entry.consecutive_rate_limits = entry.consecutive_rate_limits.saturating_add(1);
+                    let backoff = rate_limit_backoff(*retry_after, entry.consecutive_rate_limits);
+                    entry.cooldown_until = Some(now + backoff);
+                } else {
+                    let cooldown = entry.models.entry(model).or_default();
+                    cooldown.consecutive_rate_limits =
+                        cooldown.consecutive_rate_limits.saturating_add(1);
+                    let backoff =
+                        rate_limit_backoff(*retry_after, cooldown.consecutive_rate_limits);
+                    cooldown.cooldown_until = Some(now + backoff);
+                }
+            }
+            CoolingChannel::AutoReview => {
+                entry.auto_review_consecutive_rate_limits =
+                    entry.auto_review_consecutive_rate_limits.saturating_add(1);
+                let backoff = rate_limit_backoff(
+                    *retry_after,
+                    entry.auto_review_consecutive_rate_limits,
+                );
+                entry.auto_review_cooldown_until = Some(now + backoff);
+            }
+        },
+        FailureClass::QuotaExhausted { reset_after } => {
+            let cooldown = reset_after.unwrap_or(QUOTA_DEFAULT_COOLDOWN);
+            match channel {
+                CoolingChannel::Normal => {
+                    entry.cooldown_until = Some(now + cooldown);
+                    entry.quota_cooldown_started_at = Some(now);
+                }
+                CoolingChannel::AutoReview => {
+                    entry.auto_review_cooldown_until = Some(now + cooldown);
+                }
             }
         }
-        FailureClass::QuotaExhausted { reset_after } => {
-            entry.cooldown_until = Some(now + reset_after.unwrap_or(QUOTA_DEFAULT_COOLDOWN));
-            entry.quota_cooldown_started_at = Some(now);
-        }
         FailureClass::AuthInvalid if is_official_key(key) => {
-            entry.cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
+            entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
             entry.quota_cooldown_started_at = None;
         }
         FailureClass::AuthInvalid if !disable_on_auth_error => {
-            entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
+            entry.auth_cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
             entry.quota_cooldown_started_at = None;
         }
         FailureClass::AuthInvalid => {
@@ -833,28 +941,49 @@ pub fn record_failure_with_policy(
 /// 清掉整个 Key 的冷却和 `upstream_model` 这个模型的限流冷却；同一个 Key 上别的模型被限流的记录不动
 /// （那个模型还没恢复）。`upstream_model` 为空时清掉这个 Key 的全部限流冷却。
 pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&str>) {
+    record_success_for_channel(key, upstream_model, CoolingChannel::Normal, conversation);
+}
+
+/// 按冷却通道记一次成功（#3871）：只清理本通道与认证冷却，不误清另一通道的冷却记录。
+pub fn record_success_for_channel(
+    key: &KeyRef,
+    upstream_model: &str,
+    channel: CoolingChannel,
+    conversation: Option<&str>,
+) {
     let mut state = lock();
     if let Some(entry) = state
         .keys
         .get_mut(&(key.relay_id.clone(), key.key_id.clone()))
     {
-        entry.consecutive_rate_limits = 0;
-        entry.cooldown_until = None;
-        entry.quota_cooldown_started_at = None;
-        let model = model_key(upstream_model);
-        if model.is_empty() {
-            entry.models.clear();
-        } else {
-            entry.models.remove(&model);
-        }
+        entry.auth_cooldown_until = None;
         // 能成功就说明凭据是好的（例如刚刷新过）。
         entry.disabled_fingerprint = None;
+        match channel {
+            CoolingChannel::Normal => {
+                entry.consecutive_rate_limits = 0;
+                entry.cooldown_until = None;
+                entry.quota_cooldown_started_at = None;
+                let model = model_key(upstream_model);
+                if model.is_empty() {
+                    entry.models.clear();
+                } else {
+                    entry.models.remove(&model);
+                }
+            }
+            CoolingChannel::AutoReview => {
+                entry.auto_review_consecutive_rate_limits = 0;
+                entry.auto_review_cooldown_until = None;
+            }
+        }
     }
     if let Some(provider) = state.providers.get_mut(&key.relay_id) {
         provider.consecutive_errors = 0;
         provider.open_until = None;
     }
-    if let Some(conversation) = conversation.filter(|value| !value.trim().is_empty()) {
+    if channel == CoolingChannel::Normal
+        && let Some(conversation) = conversation.filter(|value| !value.trim().is_empty())
+    {
         if state.sticky.len() >= STICKY_LIMIT {
             state.sticky.clear();
         }

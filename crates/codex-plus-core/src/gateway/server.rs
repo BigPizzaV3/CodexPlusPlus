@@ -786,24 +786,50 @@ pub(crate) async fn open_responses_for_agent(
                 )
                 .into());
             }
-            Ok((cooling_response(wait, trace), None))
+            Ok((cooling_response(wait, trace, plan.is_auto_review), None))
         }
         GatewayUpstream::Native(_) => anyhow::bail!("Responses 客户端不会走 Anthropic 原样转发"),
     }
 }
 
-fn cooling_message(wait: std::time::Duration) -> String {
-    format!(
-        "本地服务的所有上游 Key 都在冷却或熔断中，约 {} 秒后恢复",
-        wait.as_secs().max(1)
-    )
+fn cooling_message_for_trace(
+    wait: std::time::Duration,
+    trace: &crate::request_log::RequestTrace,
+    is_auto_review: bool,
+) -> String {
+    let secs = wait.as_secs().max(1);
+    let relay = if !trace.relay_name.trim().is_empty() {
+        trace.relay_name.trim()
+    } else {
+        trace.relay_id.trim()
+    };
+    let model = trace.upstream_model.trim();
+    let target = match (relay.is_empty(), model.is_empty()) {
+        (false, false) => format!("供应商「{relay}」· 模型 {model}"),
+        (false, true) => format!("供应商「{relay}」"),
+        (true, false) => format!("模型 {model}"),
+        (true, true) => String::new(),
+    };
+    if is_auto_review {
+        if target.is_empty() {
+            format!("自动审批通道的上游 Key 都在冷却或熔断中，约 {secs} 秒后恢复")
+        } else {
+            format!("自动审批通道（{target}）的上游 Key 都在冷却或熔断中，约 {secs} 秒后恢复")
+        }
+    } else if target.is_empty() {
+        format!("当前目标通道的上游 Key 都在冷却或熔断中，约 {secs} 秒后恢复")
+    } else {
+        format!("目标通道（{target}）的上游 Key 都在冷却或熔断中，约 {secs} 秒后恢复")
+    }
 }
 
-/// 本地回的 429：带上候选循环的 trace，请求日志才看得出本来要发给哪家、哪个模型（#3229）。
+/// 本地回的 429：带上候选循环的 trace，请求日志才看得出本来要发给哪家、哪个模型（#3229 / #3871）。
 fn cooling_response(
     wait: std::time::Duration,
     trace: crate::request_log::RequestTrace,
+    is_auto_review: bool,
 ) -> UpstreamProxyResponse {
+    let message = cooling_message_for_trace(wait, &trace, is_auto_review);
     UpstreamProxyResponse {
         web_search_context: None,
         status_code: 429,
@@ -815,7 +841,7 @@ fn cooling_response(
         upstream_reasoning_included: false,
         buffered_body: Some(
             serde_json::to_vec(&json!({
-                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait) }
+                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": message }
             }))
             .unwrap_or_default(),
         ),
@@ -1409,9 +1435,10 @@ async fn handle_claude_messages(
     let _slot = outcome.slot;
     match outcome.upstream {
         GatewayUpstream::Cooling(wait) => {
+            let message = cooling_message_for_trace(wait, &trace, plan.is_auto_review);
             request_log.record_trace(&trace, 429, false);
-            request_log.record_error("429 Too Many Requests", cooling_message(wait));
-            let body = serde_json::to_vec(&dialect.error_body(429, &cooling_message(wait)))?;
+            request_log.record_error("429 Too Many Requests", message.clone());
+            let body = serde_json::to_vec(&dialect.error_body(429, &message))?;
             write_with_retry_after(
                 stream,
                 429,
@@ -2673,5 +2700,36 @@ mod tests {
             observer.push(format!("data: {event}\n\n").as_bytes());
             assert_eq!(observer.usage().unwrap().cached_tokens_known, known);
         }
+    }
+
+    #[test]
+    fn cooling_response_identifies_target_provider_and_model_instead_of_global_lock() {
+        let trace = crate::request_log::RequestTrace {
+            relay_id: "chatgpt-main".to_string(),
+            relay_name: "ChatGPT 订阅".to_string(),
+            upstream_model: "gpt-6.3-astra".to_string(),
+            ..Default::default()
+        };
+        let resp = cooling_response(std::time::Duration::from_secs(120), trace.clone(), false);
+        let parsed: Value =
+            serde_json::from_slice(resp.buffered_body.as_deref().unwrap()).unwrap();
+        let message = parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ChatGPT 订阅") && message.contains("gpt-6.3-astra"),
+            "冷却提示应明确目标供应商与模型，实际: {message}"
+        );
+        assert!(
+            !message.contains("本地服务的所有上游 Key"),
+            "冷却提示不应误报为全局所有上游 Key 锁死，实际: {message}"
+        );
+
+        let review_resp = cooling_response(std::time::Duration::from_secs(60), trace, true);
+        let review_parsed: Value =
+            serde_json::from_slice(review_resp.buffered_body.as_deref().unwrap()).unwrap();
+        let review_msg = review_parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            review_msg.contains("自动审批通道") && review_msg.contains("ChatGPT 订阅"),
+            "自动审批冷却提示应标明自动审批通道与目标供应商，实际: {review_msg}"
+        );
     }
 }

@@ -227,6 +227,7 @@ async fn open_candidates(
     let mut queue_started: Option<Instant> = None;
     let mut queued = Duration::ZERO;
     let mut dispatch_gate = crate::gateway::quota::DispatchGate::default();
+    let cooling_channel = plan.cooling_channel();
     loop {
         // 先登记「有名额释放」的通知再检查名额，检查和等待之间的释放不会漏掉。
         let released = key_pool::limit_released();
@@ -236,24 +237,26 @@ async fn open_candidates(
         // 这一轮因限速满了跳过的候选（按原顺序）：不算失败、不冷却，都试完了再排队等它们。
         let mut deferred: Vec<&GatewayCandidate> = Vec::new();
         for (index, candidate) in pending.into_iter().enumerate() {
-            let gateway = if crate::official_login::member_uses_official_login_transport(
-                &candidate.relay,
-            ) {
-                crate::gateway::store::GatewayStore::default()
-                    .load()
-                    .map_err(|error| anyhow::anyhow!("读取本地服务额度策略失败：{error}"))?
-            } else {
-                crate::gateway::store::GatewaySettings::default()
-            };
-            if let Err(blocked) = dispatch_gate.check(&gateway, &candidate.relay) {
-                match &blocked.action {
-                    &crate::gateway::store::SubscriptionLimitAction::ApiFallback
-                    | &crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
-                        last_error = Some(blocked.into());
-                        continue;
-                    }
-                    &crate::gateway::store::SubscriptionLimitAction::Stop => {
-                        return Err(blocked.into());
+            if !plan.is_auto_review {
+                let gateway = if crate::official_login::member_uses_official_login_transport(
+                    &candidate.relay,
+                ) {
+                    crate::gateway::store::GatewayStore::default()
+                        .load()
+                        .map_err(|error| anyhow::anyhow!("读取本地服务额度策略失败：{error}"))?
+                } else {
+                    crate::gateway::store::GatewaySettings::default()
+                };
+                if let Err(blocked) = dispatch_gate.check(&gateway, &candidate.relay) {
+                    match &blocked.action {
+                        &crate::gateway::store::SubscriptionLimitAction::ApiFallback
+                        | &crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
+                            last_error = Some(blocked.into());
+                            continue;
+                        }
+                        &crate::gateway::store::SubscriptionLimitAction::Stop => {
+                            return Err(blocked.into());
+                        }
                     }
                 }
             }
@@ -382,7 +385,12 @@ async fn open_candidates(
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
-                    key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                    key_pool::record_success_for_channel(
+                        &candidate.key,
+                        &candidate.upstream_model,
+                        cooling_channel,
+                        conversation,
+                    );
                     // 流式响应头 200 只说明连上了：流读完时再核对一次，半途断流要补记失败（#3563）。
                     if upstream.is_stream()
                         && let Some(id) = request.live_request_id
@@ -436,9 +444,10 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover = record_candidate_failure(
+                    let failover = record_candidate_failure_for_channel(
                         candidate,
                         &class,
+                        cooling_channel,
                         plan.disable_on_auth_error,
                     );
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
@@ -520,19 +529,23 @@ async fn open_candidates(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务的所有上游都失败了")))
 }
 
-/// 把候选失败记入 Key 池；若是官方订阅账号的额度耗尽，同时即时更新订阅额度缓存。
-pub(crate) fn record_candidate_failure(
+/// 按冷却通道把候选失败记入 Key 池（#3871）：
+/// 自动审批通道失败只冷却自动审批通道，不标记普通官方订阅额度耗尽。
+pub(crate) fn record_candidate_failure_for_channel(
     candidate: &GatewayCandidate,
     class: &FailureClass,
+    channel: key_pool::CoolingChannel,
     disable_on_auth_error: bool,
 ) -> bool {
-    let failover = record_key_failure(
+    let failover = record_key_failure_for_channel(
         &candidate.key,
         &candidate.upstream_model,
         class,
+        channel,
         disable_on_auth_error,
     );
-    if let FailureClass::QuotaExhausted { reset_after } = class
+    if channel == key_pool::CoolingChannel::Normal
+        && let FailureClass::QuotaExhausted { reset_after } = class
         && !crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
     {
         crate::gateway::quota::record_official_limit_reached(&candidate.relay, *reset_after);
@@ -552,6 +565,22 @@ pub(crate) fn record_key_failure(
     class: &FailureClass,
     disable_on_auth_error: bool,
 ) -> bool {
+    record_key_failure_for_channel(
+        key,
+        upstream_model,
+        class,
+        key_pool::CoolingChannel::Normal,
+        disable_on_auth_error,
+    )
+}
+
+pub(crate) fn record_key_failure_for_channel(
+    key: &key_pool::KeyRef,
+    upstream_model: &str,
+    class: &FailureClass,
+    channel: key_pool::CoolingChannel,
+    disable_on_auth_error: bool,
+) -> bool {
     let replaced = match class {
         FailureClass::RateLimited { .. } | FailureClass::QuotaExhausted { .. } => {
             crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
@@ -562,10 +591,11 @@ pub(crate) fn record_key_failure(
     if replaced {
         return class.should_failover();
     }
-    key_pool::record_failure_with_policy(
+    key_pool::record_failure_with_channel(
         key,
         upstream_model,
         class,
+        channel,
         disable_on_auth_error,
         Instant::now(),
     )
@@ -732,9 +762,10 @@ async fn wait_for_cooling_key<'a>(
             .waiting
             .iter()
             .map(|item| {
-                let remaining = key_pool::cooling_remaining(
+                let remaining = key_pool::cooling_remaining_for_channel(
                     &item.candidate.key,
                     &item.candidate.upstream_model,
+                    plan.cooling_channel(),
                     now,
                 )
                 .unwrap_or_default();

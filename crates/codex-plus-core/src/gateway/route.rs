@@ -84,6 +84,19 @@ pub struct RoutePlan {
     pub waiting: Vec<WaitingCandidate>,
     /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
     pub disable_on_auth_error: bool,
+    /// 是否属于自动审批请求（`codex-auto-review` / `cpx-claude/auto-review`，含经 `auto_review_model` 改写后），
+    /// 与普通模型通道隔离冷却与订阅配额门禁（#3871）。
+    pub is_auto_review: bool,
+}
+
+impl RoutePlan {
+    pub fn cooling_channel(&self) -> key_pool::CoolingChannel {
+        if self.is_auto_review {
+            key_pool::CoolingChannel::AutoReview
+        } else {
+            key_pool::CoolingChannel::Normal
+        }
+    }
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -1532,6 +1545,26 @@ pub fn effective_model(
 
 /// 同 [`effective_model`]，另外返回是否按「未知模型 → 默认模型」策略改写过（#2874）。
 /// 这种改写会把请求整个换到默认模型所在的供应商，用户在 Codex 里看不出来，要记日志。
+fn is_codex_auto_review_requested(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    requested: &str,
+) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return false;
+    }
+    let aliased = claude_alias_target(gateway, binding, requested)
+        .or_else(|| codex_alias_target(gateway, binding, requested));
+    let logical = aliased.as_deref().unwrap_or(requested);
+    let (slug, _) = crate::model_suffix::parse_model_suffix(logical);
+    let slug = slug.trim();
+    slug.eq_ignore_ascii_case(crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL)
+        || slug.rsplit_once('/').is_some_and(|(_, bare)| {
+            bare.eq_ignore_ascii_case(crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL)
+        })
+}
+
 fn effective_model_detailed(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
@@ -2816,6 +2849,15 @@ fn resolve_plan_with(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    let is_auto_review = is_claude_review(agent, requested_model)
+        || (*agent == ToolId::Codex
+            && is_codex_auto_review_requested(gateway, binding, requested_model));
+    let cooling_channel = if is_auto_review {
+        key_pool::CoolingChannel::AutoReview
+    } else {
+        key_pool::CoolingChannel::Normal
+    };
+
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
     let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
         if is_claude_review(agent, requested_model) {
@@ -2859,10 +2901,10 @@ fn resolve_plan_with(
                 .as_ref()
                 .filter(|group| images && !group.image_input_model.trim().is_empty())
                 .cloned();
-            // 改发图像输入模型的请求不参与会话固定：不记、不读，免得没图片的请求被拉去固定在图像输入模型上。
+            // 改发图像输入模型或自动审批的请求不参与主对话会话固定：不记、不读。
             let sticky_ttl = group
                 .as_ref()
-                .filter(|_| image_group.is_none())
+                .filter(|_| image_group.is_none() && !is_auto_review)
                 .and_then(|group| sticky_ttl(group.sticky));
             let mut relays = match (selected, image_group.as_ref()) {
                 (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
@@ -2952,6 +2994,11 @@ fn resolve_plan_with(
     let mut blocked = None;
     let mut skipped_log: Vec<serde_json::Value> = Vec::new();
     for (relay, model) in relays {
+        // 自动审批通道独立于普通订阅额度消耗，不受普通官方订阅配额门禁阻断（#3871）。
+        if is_auto_review {
+            permitted.push((relay, model));
+            continue;
+        }
         // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
         let mut verdict = Ok(());
         for view in relay.credential_views() {
@@ -3053,14 +3100,15 @@ fn resolve_plan_with(
             .filter(|_| !rate_limit_off)
             .map(GatewayProvider::key_limits)
             .unwrap_or_default();
-        // 带上上游模型：只因别的模型被限流而冷却的 Key 照常可用（#3229）。
+        // 带上上游模型与冷却通道：只因别的模型被限流或另一通道冷却的 Key 照常可用（#3229 / #3871）。
         let no_credentials = crate::gateway::store::ProviderCredentials::default();
-        let order = key_pool::order_credentials(
+        let order = key_pool::order_credentials_for_channel(
             &relay,
             &upstream_model,
+            cooling_channel,
             provider.map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
-            conversation.as_deref(),
+            (!is_auto_review).then_some(conversation.as_deref()).flatten(),
             now,
             advance,
         );
@@ -3166,6 +3214,7 @@ fn resolve_plan_with(
         cooling,
         waiting: waiting_candidates,
         disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
+        is_auto_review,
     })
 }
 
