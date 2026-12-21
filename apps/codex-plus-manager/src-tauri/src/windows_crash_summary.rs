@@ -124,6 +124,11 @@ fn summarize(text: &str, diagnostics: &[u8]) -> Value {
             "timeMs": time, "app": app, "version": version, "module": module,
             "exceptionCode": code, "offset": offset,
         });
+        // 有些 codex.exe 在事件中版本为 0.0.0.0。保留经过格式校验的 PE 标记，
+        // 以便以后与相应构建比对，不记录模块路径或机器上的进程 ID。
+        if let (Some(_), Some(stamp)) = (module, timestamp.as_deref()) {
+            event["moduleTimestamp"] = json!(stamp);
+        }
         // 仅标明对照过官方 x64 包的终止位置。别的版本、重编译、其他进程或
         // 同异常码的其他偏移不能套用；这个位置也不说明是哪一笔分配失败。
         if app == "codex-plus-plus.exe"
@@ -212,6 +217,21 @@ mod tests {
         assert!(!data.to_string().contains("pid"));
         let other = summarize("40000\tcodex.exe\t2.9.0\tapp.dll\tc0000409\t12\t42", records);
         assert!(other["events"][0].get("precedingActivity").is_none());
+    }
+
+    #[test]
+    fn a_versionless_client_can_be_matched_by_a_validated_module_stamp() {
+        let data = summarize(concat!(
+            "42\tcodex.exe\t0.0.0.0\tcodex.exe\tc0000409\t115d70e1\t82\t0x0abc4567\n",
+            "43\tcodex.exe\t0.0.0.0\tcodex.exe\tc0000409\t115d70e1\t83\tprivate\n",
+            "44\tcodex.exe\t0.0.0.0\tC:\\private\\module.dll\tc0000409\t12\t84\t0x0abc4567\n",
+        ), &[]);
+        let events = data["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["moduleTimestamp"], "0x0ABC4567");
+        assert!(!data.to_string().contains("private"));
+        assert!(events.iter().all(|event| event.get("knownLocation").is_none()));
+        assert!(events[1..].iter().all(|event| event.get("moduleTimestamp").is_none()));
     }
 
     #[test]
