@@ -4513,6 +4513,7 @@ pub fn sync_resident_helper() -> Option<u16> {
         && !claude_local_needs_helper
         && !codex_plus_core::relay_config::live_config_uses_managed_protocol_proxy_in_home(&home)
     {
+        codex_plus_core::resident_helper::cancel_pending_handover();
         return None;
     }
     let port = codex_plus_core::protocol_proxy::protocol_proxy_port();
@@ -4521,7 +4522,7 @@ pub fn sync_resident_helper() -> Option<u16> {
             settings.helper_max_request_body_bytes(),
         );
     }
-    match codex_plus_core::resident_helper::ensure_resident_helper(port) {
+    match codex_plus_core::resident_helper::ensure_resident_helper_with_handover(port) {
         Ok(()) => {
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.resident_helper.ready",

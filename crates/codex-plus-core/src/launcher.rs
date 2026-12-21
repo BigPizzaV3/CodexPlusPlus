@@ -2479,6 +2479,16 @@ async fn handle_helper_connection(
 }
 
 pub(crate) async fn handle_helper_connection_on(
+    stream: tokio::net::TcpStream,
+    remote_addr: Option<SocketAddr>,
+    listener: HelperListener,
+) -> anyhow::Result<()> {
+    // 所有路由的状态加起来很大。把连接分派独立装箱，避免每层 spawn、select、跨线程
+    // 调度时都在调用栈上移动整份请求状态（#3362）。正文继续按入站上限单独管理。
+    Box::pin(dispatch_helper_connection(stream, remote_addr, listener)).await
+}
+
+async fn dispatch_helper_connection(
     mut stream: tokio::net::TcpStream,
     remote_addr: Option<SocketAddr>,
     listener: HelperListener,
@@ -6860,6 +6870,23 @@ async fn read_http_request_with_limits(
                     break;
                 }
                 framing = http_body_framing(&buffer[..end])?;
+                // 部分客户端在长上下文请求上会等 100 才上传正文。先验证分帧和长度，
+                // 避免双方互等；已发送正文、升级请求和超限请求均不回临时响应。
+                if buffer.len() == end + 4
+                    && match framing {
+                        HttpBodyFraming::ContentLength(n) => n > 0 && n <= limits.decoded,
+                        HttpBodyFraming::Chunked => true,
+                        HttpBodyFraming::Empty => false,
+                    }
+                {
+                    let head = String::from_utf8_lossy(&buffer[..end]);
+                    if head.lines().next().is_some_and(|line| line.ends_with(" HTTP/1.1"))
+                        && header_value_from_headers(&head, "expect")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+                    {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    }
+                }
             } else if buffer.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(HttpRequestReadError::bad_request("HTTP 请求头过大"));
             }
@@ -10414,6 +10441,44 @@ mod tests {
         .await;
 
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn helper_accepts_expect_continue_without_waiting_for_body_and_preserves_limits() {
+        for (framing, encoded) in [
+            ("Content-Length: 2", "{}"),
+            ("Transfer-Encoding: chunked", "2\r\n{}\r\n0\r\n\r\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = tokio::spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let header = format!("POST /v1/responses HTTP/1.1\r\n{framing}\r\neXpEcT: 100-Continue\r\n\r\n");
+                stream.write_all(header.as_bytes()).await.unwrap();
+                let mut ack = [0;25];
+                tokio::time::timeout(std::time::Duration::from_secs(2),stream.read_exact(&mut ack))
+                    .await.expect("代理需在客户端发送正文前确认 100 Continue").unwrap();
+                assert_eq!(&ack,b"HTTP/1.1 100 Continue\r\n\r\n");
+                stream.write_all(encoded.as_bytes()).await.unwrap();
+            });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let result = read_http_request(&mut stream).await;
+            client.await.unwrap();
+            assert_eq!(result.unwrap().body,b"{}");
+        }
+        let oversized = format!("POST /v1/responses HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", DEFAULT_HTTP_BODY_BYTES+1);
+        assert!(send_raw_helper_request(oversized.as_bytes()).await.starts_with(b"HTTP/1.1 413"));
+    }
+
+    #[tokio::test]
+    async fn helper_connection_task_stays_small_when_requests_overlap() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+        let task = handle_helper_connection(stream,Some(addr));
+        let bytes = std::mem::size_of_val(&task);
+        eprintln!("helper_connection_future_bytes={bytes}");
+        assert!(bytes < 16 * 1024, "同一运行时不应内联整个代理任务: {bytes}");
     }
 
     #[tokio::test]

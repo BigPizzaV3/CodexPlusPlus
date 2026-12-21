@@ -49,9 +49,12 @@ fn resident_slot() -> &'static Mutex<Option<ResidentHelper>> {
 
 /// 启停共用一把锁。换端口时从取走旧实例到新实例登记之间槽位为空，
 /// 此时退出必须等绑定（含重试）结束，否则停止返回后仍可能启动新实例。
-fn lock_lifecycle() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+// 保存当前等待端口交接的取消句柄。新配置、显式停止都会丢弃旧句柄唤醒等待线程。
+type PendingHandover = Option<std::sync::mpsc::Sender<()>>;
+
+fn lock_lifecycle() -> std::sync::MutexGuard<'static, PendingHandover> {
+    static LOCK: OnceLock<Mutex<PendingHandover>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|error| error.into_inner())
 }
@@ -64,7 +67,10 @@ fn lock_slot() -> std::sync::MutexGuard<'static, Option<ResidentHelper>> {
 
 /// 常驻 helper 当前监听的端口；没有常驻 helper 时返回 `None`。
 pub fn resident_helper_port() -> Option<u16> {
-    lock_slot().as_ref().map(|helper| helper.port)
+    lock_slot().as_ref().filter(|helper| {
+        helper.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+            && helper.stop.as_ref().is_some_and(|stop| !stop.is_closed())
+    }).map(|helper| helper.port)
 }
 
 /// 确保常驻 helper 监听在 `port` 上。
@@ -74,7 +80,22 @@ pub fn resident_helper_port() -> Option<u16> {
 /// 返回错误，由调用方决定是否降级（不在这里静默换端口，因为该端口已经写进
 /// `config.toml` 的 `base_url`）。
 pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
-    let _guard = lock_lifecycle();
+    ensure_with_handover(port, false)
+}
+
+/// 管理器升级时旧实例可能在最初一秒之后才停止（#3625）。保留同步结果，
+/// 只在固定端口被占用时限次等候，绝不改写配置或把其它服务认作我们的 helper。
+pub fn ensure_resident_helper_with_handover(port: u16) -> anyhow::Result<()> {
+    ensure_with_handover(port, true)
+}
+
+pub fn cancel_pending_handover() {
+    lock_lifecycle().take();
+}
+
+fn ensure_with_handover(port: u16, handover: bool) -> anyhow::Result<()> {
+    let mut pending = lock_lifecycle();
+    pending.take();
     if resident_helper_port() == Some(port) {
         return Ok(());
     }
@@ -97,14 +118,58 @@ pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
                 );
                 std::thread::sleep(ADDRESS_IN_USE_RETRY_INTERVAL);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if handover && crate::launcher::error_is_address_in_use(&error) {
+                    *pending = wait_for_handover(port);
+                }
+                return Err(error);
+            }
         }
     }
 }
 
+fn wait_for_handover(port: u16) -> PendingHandover {
+    use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+    let (stop, cancelled) = channel();
+    let task = std::thread::Builder::new()
+        .name("codex-plus-helper-handover".into())
+        .spawn(move || {
+            for delay in [500, 1000, 2000, 4000, 8000] {
+                if cancelled.recv_timeout(Duration::from_millis(delay)) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                // 不能在等锁之前判断取消。停止、换端口恰好发生在等锁期间时，旧线程必须退出。
+                let mut pending = lock_lifecycle();
+                if cancelled.try_recv() != Err(TryRecvError::Empty) || lock_slot().is_some() {
+                    return;
+                }
+                match start_helper(port) {
+                    Ok(()) => {
+                        pending.take();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "resident_helper.handover_ready", serde_json::json!({ "port": port }),
+                        );
+                        return;
+                    }
+                    Err(error) if crate::launcher::error_is_address_in_use(&error) => {}
+                    Err(_) => break,
+                }
+            }
+            let mut pending = lock_lifecycle();
+            if cancelled.try_recv() == Err(TryRecvError::Empty) {
+                pending.take();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "resident_helper.handover_failed", serde_json::json!({ "port": port }),
+                );
+            }
+        });
+    task.ok().map(|_| stop)
+}
+
 /// 停止常驻 helper。Codex++ 退出时调用；Codex 会话结束不应调用。
 pub fn stop_resident_helper() {
-    let _guard = lock_lifecycle();
+    let mut pending = lock_lifecycle();
+    pending.take();
     let helper = { lock_slot().take() };
     if let Some(helper) = helper {
         stop_helper(helper, "shutdown");

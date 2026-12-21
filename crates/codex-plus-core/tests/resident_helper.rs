@@ -305,6 +305,30 @@ fn resident_helper_stays_up_across_codex_session_lifecycle() {
     resident_helper::stop_resident_helper();
     assert_eq!(resident_helper::resident_helper_port(), None);
     TcpListener::bind(("127.0.0.1", occupied_port)).unwrap();
+
+    // #3625：模拟更新时端口被旧实例一直占到同步重试结束。不能假报就绪，释放后应自动恢复。
+    let old = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let delayed_port = old.local_addr().unwrap().port();
+    assert!(resident_helper::ensure_resident_helper_with_handover(delayed_port).is_err());
+    assert_eq!(resident_helper::resident_helper_port(), None);
+    drop(old);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while resident_helper::resident_helper_port().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(resident_helper::resident_helper_port(), Some(delayed_port));
+    assert!(post_status(delayed_port).starts_with("HTTP/1.1 200"));
+    resident_helper::stop_resident_helper();
+
+    // 等待期间退出不能稍后复活旧端口。
+    let occupied = TcpListener::bind(("127.0.0.1",0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    assert!(resident_helper::ensure_resident_helper_with_handover(port).is_err());
+    resident_helper::stop_resident_helper();
+    drop(occupied);
+    std::thread::sleep(Duration::from_millis(650));
+    assert_eq!(resident_helper::resident_helper_port(), None);
+    TcpListener::bind(("127.0.0.1",port)).unwrap();
 }
 
 /// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
