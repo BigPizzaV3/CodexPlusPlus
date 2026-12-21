@@ -18,6 +18,7 @@ use crate::settings::{RelayProtocol, SettingsStore};
 pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
+mod sse_repair;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -914,9 +915,12 @@ fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
         return None;
     }
     let block = std::str::from_utf8(tail).ok()?;
-    let json = sse_block_json(split_joined_done(block, true).map_or(block, |(event, _)| event))?;
-    if !explicit_responses_terminal(&json) {
-        return None;
+    if sse_repair::joined(block, true).is_none() {
+        let frame = split_joined_done(block, true).map_or(block, |(event, _)| event);
+        let json = sse_block_json(frame)?;
+        if !explicit_responses_terminal(&json) && sse_repair::terminal_name(frame, &json).is_none() {
+            return None;
+        }
     }
     Some(if tail.ends_with(b"\r\n") {
         b"\r\n"
@@ -946,7 +950,7 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
-        let resume = buffered.len().saturating_sub(2);
+        let mut resume = buffered.len().saturating_sub(2);
         match tokio::time::timeout(remaining, upstream.chunk()).await {
             Ok(Ok(Some(chunk))) => buffered.extend_from_slice(&chunk),
             Ok(end) => {
@@ -979,7 +983,7 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned.max(resume)) {
+        while let Some(boundary) = sse_repair::next_boundary(&mut buffered, scanned, &mut resume) {
             let raw = &buffered[scanned..boundary];
             // 只在 UTF-8 有效时用文本字节偏移修改原始流，不能拿替换字符的长度定位。
             let split = std::str::from_utf8(raw).ok()
@@ -1517,9 +1521,9 @@ async fn peek_responses_stream_start(
                 return forward_replay_safe(buffered, first_output_at_ms);
             }
         };
-        let resume = buffered.len().saturating_sub(2);
+        let mut resume = buffered.len().saturating_sub(2);
         buffered.extend_from_slice(&chunk);
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned.max(resume)) {
+        while let Some(boundary) = sse_repair::next_boundary(&mut buffered, scanned, &mut resume) {
             let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
             scanned = boundary;
             let Some(event) = sse_block_type(&block) else {
@@ -3467,6 +3471,13 @@ impl CompactionSseConverter {
     }
 
     fn handle_upstream_sse_block(&mut self, block: &str) {
+        if let Some(frames) = sse_repair::joined(block, self.responses_wire) {
+            for frame in frames {
+                self.handle_upstream_sse_block(frame);
+                if self.failed.is_some() { break; }
+            }
+            return;
+        }
         let block = split_joined_done(block, self.responses_wire).map_or(block, |(event, _)| event);
         let mut event_name = "";
         let mut data_parts: Vec<&str> = Vec::new();
@@ -4638,6 +4649,13 @@ impl ChatSseToResponsesConverter {
     }
 
     fn handle_block(&mut self, block: &str, output: &mut String, at_eof: bool) {
+        if let Some(frames) = sse_repair::joined(block, false) {
+            for frame in frames {
+                self.handle_block(frame, output, at_eof);
+                if self.failed || self.saw_done { break; }
+            }
+            return;
+        }
         if let Some((event, marker)) = split_joined_done(block, false) {
             self.handle_block(event, output, at_eof);
             if !self.failed {
@@ -19508,6 +19526,80 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn coalesced_last_json_events_survive_chunk_boundaries_and_clean_eof() {
+        for ending in ["\n", "\r\n"] {
+            for tail in ["", "\n", "\n\n", "\ndata: [DONE]\n\n"] {
+                let body = format!(concat!(
+                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"结尾\"}}\n",
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":31,\"output_tokens\":2}}}}}}{}"
+                ),tail).replace('\n',ending);
+                let mut t = ResponsesSseTransformer::default();
+                let mut out = Vec::new();
+                for piece in body.as_bytes().chunks(1) { out.extend(t.push_bytes(piece)); }
+                out.extend(t.flush_eof());
+                assert!(t.has_completed(),"{body}");
+                assert_eq!(t.take_usage().unwrap().input_tokens,31);
+                let text = String::from_utf8(out).unwrap().replace("\r\n","\n");
+                assert!(text.contains("结尾\"}\n\nevent: response.completed"),"{text}");
+                assert_eq!(text.matches("\"type\":\"response.completed\"").count(),1);
+                assert!(t.finish().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_chat_finish_and_usage_are_preserved_without_replay() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"最后\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":2}}\n",
+            "data: [DONE]\n\n",
+        );
+        let mut chat = ChatSseToResponsesConverter::default();
+        let mut bytes = Vec::new();
+        for chunk in body.as_bytes().chunks(2) { bytes.extend(chat.push_bytes(chunk)); }
+        bytes.extend(chat.finish());
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(out.contains("最后"),"{out}");
+        assert!(out.contains("\"input_tokens\":19"),"{out}");
+        assert_eq!(out.matches("event: response.completed").count(),1);
+    }
+
+    #[test]
+    fn coalesced_repair_preserves_multiline_json_and_rejects_bad_prefixes() {
+        for body in [
+            "data: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\"结尾\"}\n\n",
+            "data: {\"broken\":\ndata: {\"type\":\"response.completed\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"foo\"}\ndata: [DONE]\n\n",
+        ] {
+            let mut t = ResponsesSseTransformer::default();
+            assert_eq!(t.push_bytes(body.as_bytes()),body.as_bytes());
+            assert!(!t.has_completed());
+            assert!(t.finish().is_some());
+        }
+        let mut t = ResponsesSseTransformer::default();
+        let out = t.push_bytes(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"foo\"}\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"bad_request\"}}}\n",
+            "data: [DONE]\n\n"
+        ).as_bytes());
+        assert!(t.has_failed());
+        assert!(!String::from_utf8(out).unwrap().contains("[DONE]"));
+    }
+
+    #[test]
+    fn missing_json_type_requires_matching_terminal_status_to_repair_an_eof() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: response.completed\ndata: {\"response\":{\"id\":\"r\",\"status\":\"completed\"}}";
+        assert!(t.push_bytes(event).is_empty());
+        let bytes = t.flush_eof();
+        assert!(t.has_completed());
+        let event = super::sse_block_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(event["type"],"response.completed");
+        assert_eq!(event["response"]["id"],"r");
+    }
+
+    #[test]
     fn native_eof_requires_explicit_valid_terminal_json() {
         for tail in [
             "event: response.completed\ndata: {",
@@ -20170,6 +20262,14 @@ impl ResponsesSseTransformer {
             }
         };
 
+        if let Some(frames) = sse_repair::joined(event_str, true) {
+            let mut out = Vec::new();
+            for frame in frames {
+                out.extend(self.process_event_inner(format!("{frame}\n\n").as_bytes(), normalize));
+                if self.failed { break; }
+            }
+            return out;
+        }
         if let Some((event, marker)) = split_joined_done(event_str, true) {
             let mut frame = event.as_bytes().to_vec();
             frame.push(b'\n');
@@ -20209,6 +20309,12 @@ impl ResponsesSseTransformer {
         };
 
         // data JSON 的 type 优先，回退到 SSE event: 字段
+        if let Some(kind) = sse_repair::terminal_name(event_str, &data_json) {
+            let mut typed = data_json;
+            typed["type"] = json!(kind);
+            let patched = replace_sse_data_line(event_str, &typed.to_string());
+            return self.process_event_inner(patched.as_bytes(), normalize);
+        }
         let event_type_owned = data_json
             .get("type")
             .and_then(|v| v.as_str())

@@ -9560,6 +9560,29 @@ async fn buffered_mode_does_not_retry_a_complete_terminal_json_at_eof() {
 }
 
 #[tokio::test]
+async fn buffered_mode_delivers_joined_tail_once_without_charging_for_a_retry() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"end\"}\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"id\":\"resp_one\"}}",
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener,vec![proxy_sse_response(body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".into();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#, settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts,1);
+    let bytes = result.read_body().await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("\"end\"}\n\ndata: {\"type\":\"response.completed\""),"{text}");
+    assert_eq!(server.await.unwrap().len(),1);
+}
+
+#[tokio::test]
 async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
     // 首字提交延迟显式设为 0：正文一出现就提交，回到旧行为，之后的过载只能
     // 交给 Codex 原生重试，代理不得再重放流。
