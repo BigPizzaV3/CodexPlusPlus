@@ -44,7 +44,11 @@ impl CapturePositions {
         for id in state.committed.keys().copied().collect::<Vec<_>>() {
             let lease = open_log_lock(path, &format!("capture-{id}"))?;
             match fs2::FileExt::try_lock_exclusive(&lease) {
-                Ok(()) => { state.committed.remove(&id); }
+                Ok(()) => {
+                    // 探测取得的旧槽位可能马上在 new 中重用，不让派生进程的副本延长探测锁。
+                    fs2::FileExt::unlock(&lease)?;
+                    state.committed.remove(&id);
+                }
                 Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
                 Err(error) => return Err(error),
             }
@@ -99,6 +103,14 @@ pub struct RequestLogCapture {
     _lease: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for RequestLogCapture {
+    fn drop(&mut self) {
+        // 清晰结束采集器的租期。仅关闭本句柄会让 fork 时继承的副本继续持有 flock。
+        let _ = fs2::FileExt::unlock(&self._lease);
+    }
+}
+
 impl RequestLogCapture {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let _guard = lock_request_log()?;
@@ -107,9 +119,10 @@ impl RequestLogCapture {
         let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
         let lease = open_log_lock(&path, &format!("capture-{id}"))?;
         fs2::FileExt::try_lock_exclusive(&lease)?;
+        let capture = Self { path, id, _lease: lease };
         positions.committed.insert(id, 0);
-        positions.save(&path)?;
-        Ok(Self { path, id, _lease: lease })
+        positions.save(&capture.path)?;
+        Ok(capture)
     }
 
     /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
@@ -2418,6 +2431,26 @@ mod tests {
         assert!(!logs.is_empty());
         assert_eq!(logs[0].id, "entry-39");
         assert!(logs.len() < 40, "裁剪后不应保留全部记录: {}", logs.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let capture = RequestLogCapture::new(path.clone()).unwrap();
+        let inherited = capture._lease.try_clone().unwrap();
+        let first = capture.id;
+        let other = RequestLogCapture::new(path.clone()).unwrap();
+        assert_ne!(other.id, first);
+        drop(capture);
+        // 仍活着的另一采集器不能被误回收，退出的槽位应可立即重新占用。
+        let next = RequestLogCapture::new(path.clone()).unwrap();
+        assert_eq!(next.id, first);
+        drop(inherited);
+        let probe = open_log_lock(&path, &format!("capture-{first}")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((next, other));
     }
 
     #[test]
