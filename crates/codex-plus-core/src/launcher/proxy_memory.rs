@@ -1,6 +1,6 @@
 //! Windows 版 #3362 的大请求保护。只读取系统提交额度与本进程的数字，
 //! 不枚举其他进程，不创建转储，也不增加空闲时的轮询。
-const LARGE_REQUEST_BYTES: usize = 512 * 1024;
+use super::LARGE_REQUEST_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
@@ -13,7 +13,9 @@ impl Snapshot {
         if limit == 0 || page_size == 0 {
             return None;
         }
-        let remaining = limit.checked_sub(total)?;
+        // 页面文件大小可能变化。非零额度已用尽或暂时低于提交量时按零余量复采，
+        // 不把最紧张时的样本当成“计数器不可用”而直接放行。
+        let remaining = limit.saturating_sub(total);
         let available_commit = (remaining as u64).checked_mul(page_size as u64)?;
         Some(Self { available_commit, private_bytes })
     }
@@ -114,11 +116,13 @@ mod tests {
     }
 
     #[test]
-    fn converts_page_counts_and_rejects_inconsistent_samples() {
+    fn converts_page_counts_and_treats_exhausted_commit_as_zero_room() {
         let sample = Snapshot::from_pages(20, 23, 4096, Some(8192)).unwrap();
         assert_eq!(sample.available_commit, 12288);
         assert_eq!(sample.private_bytes, Some(8192));
-        assert_eq!(Snapshot::from_pages(23, 20, 4096, None), None);
+        for total in [20, 23] {
+            assert_eq!(Snapshot::from_pages(total, 20, 4096, None), with_room(0));
+        }
         assert_eq!(Snapshot::from_pages(0, 0, 4096, None), None);
         assert_eq!(Snapshot::from_pages(1, 2, 0, None), None);
     }
@@ -136,6 +140,12 @@ mod tests {
         let mut failed = [with_room(1), None].into_iter();
         assert_eq!(check(len, || failed.next().unwrap()).await, None);
         assert!(check(len, || with_room(enough - 1)).await.unwrap().1);
+        let mut expanded = [
+            Snapshot::from_pages(23, 20, 4096, None),
+            Snapshot::from_pages(23, 300, 4096, None),
+        ].into_iter();
+        assert!(!check(len, || expanded.next().unwrap()).await.unwrap().1);
+        assert!(expanded.next().is_none());
     }
 
     #[tokio::test]
@@ -169,6 +179,77 @@ mod tests {
                 assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable"));
                 let error: serde_json::Value = serde_json::from_str(body).unwrap();
                 assert_eq!(error["error"]["code"], "local_memory_pressure");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_gateway_pressure_is_returned_once_without_disabling_upstream_retries() {
+        use crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
+        use crate::protocol_proxy::{
+            ForcedRelay, ProxySessionHeaders, open_responses_proxy_request_for_relay,
+        };
+        use crate::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
+        use tokio::net::TcpListener;
+
+        let body = serde_json::json!({
+            "model": "gpt-6.1-sol", "input": "x".repeat(LARGE_REQUEST_BYTES), "stream": true
+        }).to_string();
+        for (id, pressure, expected) in [
+            (CODEX_GATEWAY_RELAY_ID, false, 2),
+            ("other", true, 2),
+            (CODEX_GATEWAY_RELAY_ID, true, 1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let settings = BackendSettings {
+                protocol_proxy_auto_retry: true,
+                protocol_proxy_auto_retry_status_codes: vec![503],
+                protocol_proxy_auto_retry_max_attempts: 1,
+                protocol_proxy_auto_retry_interval_seconds: 0,
+                ..BackendSettings::default()
+            };
+            let relay = RelayProfile {
+                id: id.to_owned(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("http://{}/gw/codex/v1", listener.local_addr().unwrap()),
+                api_key: "fixture".into(),
+                ..RelayProfile::default()
+            };
+            let request = open_responses_proxy_request_for_relay(
+                &body,
+                settings,
+                ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None },
+                None, "/responses", ProxySessionHeaders::default(), None,
+            );
+            let mut hits = 0;
+            let server = async {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let input = super::super::read_http_request(&mut socket).await.unwrap();
+                    hits += 1;
+                    if pressure {
+                        assert!(respond_with_counters(&mut socket, input.body.len(), || {
+                            with_room(0)
+                        }).await.unwrap());
+                    } else {
+                        super::super::write_http_response(
+                            &mut socket, "503 Busy", "application/json", b"{}",
+                        ).await.unwrap();
+                    }
+                }
+            };
+            let mut reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    result = request => result.unwrap(),
+                    _ = server => unreachable!(),
+                }
+            }).await.unwrap();
+            assert_eq!(reply.status_code, 503);
+            assert_eq!(hits, expected, "{id} pressure={pressure}");
+            let json: serde_json::Value = serde_json::from_slice(&reply.read_body().await.unwrap()).unwrap();
+            if pressure {
+                assert_eq!(json["error"]["code"], "local_memory_pressure");
             }
         }
     }

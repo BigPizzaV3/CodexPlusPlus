@@ -76,6 +76,47 @@ impl RequestLimits {
 mod request_policy_tests {
     use super::*;
 
+    #[test]
+    fn trimmed_response_keeps_summary_compaction_and_tool_namespaces() {
+        use crate::protocol_proxy::{
+            chat_completion_to_response_with_request, request_has_compaction_trigger,
+            trim_response_context,
+        };
+        let mut request = json!({
+            "model": "test", "stream": true, "prompt_cache_key": "thread",
+            "instructions": "instructions", "reasoning": {"effort":"high"},
+            "tools": [{"type":"function","name":"lookup"}],
+            "input": [
+                {"role":"user","content":"old"},
+                {"role":"user","content":[{"text":"new"},{"image_url":"x".repeat(524288)},{"text":"line"}]},
+                {"type":"function_call_output","output":"x".repeat(524288)},
+                {"type":"tool_search_output","tools":[{"type":"namespace","name":"mcp__memory",
+                    "tools":[{"type":"function","name":"search","parameters":{"type":"object"}}]}]},
+                {"type":"compaction_trigger"}
+            ]
+        });
+        let summary = request_summary(Some(&request));
+        let reply = json!({"id":"fixed","choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"mcp__memory__search","arguments":"{}"}}]
+        }}]});
+        let before = chat_completion_to_response_with_request(reply.clone(), &request).unwrap();
+        trim_response_context(&mut request);
+        let after = chat_completion_to_response_with_request(reply, &request).unwrap();
+        assert_eq!(request_summary(Some(&request)), summary);
+        assert_eq!(summary["lastUserText"], "new\nline");
+        assert_eq!(summary["inputItems"], 5);
+        assert_eq!(before["output"][0]["name"], after["output"][0]["name"]);
+        assert_eq!(before["output"][0]["namespace"], after["output"][0]["namespace"]);
+        assert_eq!(after["tools"], request["tools"]);
+        assert!(request_has_compaction_trigger(&request));
+        assert!(request.to_string().len() < 1024);
+        let mut plain = json!({"input":"x".repeat(524288)});
+        let summary = request_summary(Some(&plain));
+        trim_response_context(&mut plain);
+        assert_eq!(request_summary(Some(&plain)), summary);
+        assert!(plain.to_string().len() < 64);
+    }
+
     #[tokio::test]
     async fn tool_result_substitution_requires_snapshot_even_without_post_hooks() {
         let dir = tempfile::tempdir().unwrap();

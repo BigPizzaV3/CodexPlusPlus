@@ -3418,6 +3418,7 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+const LARGE_REQUEST_BYTES: usize = 512 * 1024;
 #[cfg(any(windows, test))]
 mod proxy_memory;
 mod proxy_stream;
@@ -3474,7 +3475,7 @@ async fn handle_protocol_proxy_connection_inner(
     if matches!(opener, ProxyOpener::Legacy) && !hops_through_gateway {
         session_headers.client_identity = &[];
     }
-    let request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
+    let mut request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
     let request_thread_id = session_headers
         .thread_id
         .or(session_headers.session_id)
@@ -3489,6 +3490,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_thread_id,
         quiet,
     );
+    if request_body.len() >= LARGE_REQUEST_BYTES && let Some(context) = &mut request_json {
+        crate::protocol_proxy::trim_response_context(context);
+    }
     let live_request_id = request_log.entry.id.clone();
     // 经网关的非 Codex 客户端（Grok 等）不认识 ChatGPT 订阅后端的私有事件。
     let foreign_client =

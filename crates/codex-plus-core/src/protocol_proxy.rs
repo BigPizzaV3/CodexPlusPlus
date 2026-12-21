@@ -1630,6 +1630,36 @@ pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "You are performing a CONTEXT C
 /// 历史回放时 `compaction` item 展开成的文本前缀（对齐 codex SUMMARY_PREFIX 语义）。
 const COMPACTION_REPLAY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. Here is the summary produced by the other language model:\n";
 
+/// 请求日志建好后，响应侧不再需要整份历史。上游、重试和请求中间件仍从原文取数。
+/// 保留工具发现结果、压缩标记和响应中间件的最后一条用户文本及 inputItems。
+pub(crate) fn trim_response_context(request: &mut Value) {
+    let Some(input) = request.get_mut("input") else { return };
+    let Some(items) = input.as_array_mut() else {
+        // 非数组输入不参与工具还原，request_summary 对它也不提取历史。
+        *input = Value::Null;
+        return;
+    };
+    let mut found_user = false;
+    for item in items.iter_mut().rev() {
+        let last_user = !found_user && item.get("role").and_then(Value::as_str) == Some("user");
+        found_user |= last_user;
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("tool_search_output" | COMPACTION_TRIGGER_TYPE)
+        ) {
+            continue;
+        }
+        if last_user {
+            if let Some(blocks) = item.get_mut("content").and_then(Value::as_array_mut) {
+                blocks.retain(|block| block.get("text").is_some_and(Value::is_string));
+            }
+        } else {
+            // 保持项数，不让中间件观察到的 inputItems 发生变化。
+            *item = Value::Null;
+        }
+    }
+}
+
 /// 判断 Responses 请求体是否为 codex v2 远程压缩请求。
 /// 当前 Codex 把 trigger 追加在 input 末尾；这里仍接受任意位置，避免漏检。
 pub fn request_has_compaction_trigger(body: &Value) -> bool {
@@ -6579,6 +6609,9 @@ async fn open_responses_proxy_request_once(
                     _ => crate::gateway::key_pool::retry_after(&headers),
                 };
                 let skipped_because = match &class {
+                    // 本机第二跳已因提交余量不足拒绝。第一跳立即释放正文，不在同一进程内持有并重发。
+                    _ if relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                        && status_code == 503 && code == "local_memory_pressure" => Some("local_memory_pressure"),
                     crate::gateway::key_pool::FailureClass::QuotaExhausted { .. } => Some("quota_exhausted"),
                     crate::gateway::key_pool::FailureClass::AuthInvalid => Some("auth_invalid"),
                     _ if failure_is_quota_or_auth(Some(&code), Some(&message)) => Some("quota_or_auth"),
@@ -10792,9 +10825,12 @@ impl ChatSseState {
         execute_web_search: bool,
     ) -> Self {
         let tool_context = chat_tool_projection(original_request, execute_web_search).context;
+        // 工具投影完成后，流式转换只需在响应里回填这些字段。
+        let mut fields = json!({});
+        copy_response_request_fields(&mut fields, Some(original_request));
         Self {
             tool_context,
-            original_request: Some(original_request.clone()),
+            original_request: Some(fields),
             ..Self::default()
         }
     }
