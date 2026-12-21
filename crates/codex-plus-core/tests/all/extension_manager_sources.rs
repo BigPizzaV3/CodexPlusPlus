@@ -206,6 +206,7 @@ fn task(id: &str, updated_at_ms: u64) -> TaskRecord {
         progress: "SECRET_PROGRESS".to_string(),
         role: None,
         role_mapped: false,
+        cli_model: None,
         model_group: None,
         requires_approval: false,
     }

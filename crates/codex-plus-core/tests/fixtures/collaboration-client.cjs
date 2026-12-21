@@ -1,6 +1,6 @@
 // 无网络的进程夹具。只接收测试提示词，不启动、登录或读取任何真实客户端。
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { readFileSync, readdirSync } = require("node:fs");
 const { FIXTURE_MODE: mode, FIXTURE_PROVIDER: provider } = process.env;
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\n");
 const resume = ["resume", "mismatch", "missing-id"].includes(mode);
@@ -10,11 +10,19 @@ assert.equal(readFileSync(0, "utf8"), process.env.FIXTURE_PROMPT);
 assert.equal(process.env.OPENAI_API_KEY, undefined);
 assert.equal(process.env.ANTHROPIC_AUTH_TOKEN, undefined);
 
+if (mode === "question") {
+  assert.equal(process.env.CODEBUDDY_API_KEY, undefined);
+  assert.equal(process.env.TRAE_BASE_URL, undefined);
+  assert.deepEqual(readdirSync(process.cwd()), []);
+  assert.match(process.cwd(), /codex-plus-question-[a-f0-9-]+$/);
+}
+
 if (provider === "workbuddy") {
   assert.deepEqual(process.argv.slice(2), [
     "-p", ...model, "--output-format", "stream-json", "--verbose",
     "--permission-mode", "plan", "--strict-mcp-config", "--tools", "",
     ...(resume ? ["--resume", "fixture-root"] : []),
+    ...(mode === "question" ? ["--max-turns", "1"] : []),
   ]);
   emit({ type: "system", subtype: "init", session_id: id });
   emit({ type: "result", parent_tool_use_id: "tool-1", session_id: "child", subtype: "success", result: "子任务" });
@@ -26,7 +34,8 @@ if (provider === "workbuddy") {
   assert.equal(provider, "trae");
   assert.deepEqual(process.argv.slice(2), [
     ...model, "--sandbox", "read-only", "exec", "--json", "--skip-git-repo-check",
-    ...(resume ? ["resume", "fixture-root"] : []), "-",
+    ...(resume ? ["resume", "fixture-root"] : []),
+    ...(mode === "question" ? ["--ephemeral"] : []), "-",
   ]);
   emit({ type: "thread.started", thread_id: id });
   emit({ type: "turn.started" });

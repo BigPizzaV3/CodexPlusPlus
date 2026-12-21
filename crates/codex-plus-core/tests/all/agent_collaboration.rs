@@ -552,6 +552,7 @@ fn mcp_protocol_keeps_errors_per_request_and_never_exposes_configuration_mutatio
             "delegate_to_claude_code",
             "delegate_to_codex",
             "delegate_to_antigravity",
+            "ask_model",
             "delegate_task",
             "send_task",
             "wait_task",

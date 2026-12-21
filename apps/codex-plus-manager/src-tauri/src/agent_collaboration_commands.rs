@@ -72,6 +72,14 @@ pub async fn agent_collaboration_request(
                     // 待批准任务只写入记录，批准时才启动 CLI。
                     (!task.requires_approval).then_some(task.id)
                 }
+                "approve_model" => {
+                    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+                    Some(store.approve_model(
+                        field("id").context("缺少任务 ID")?,
+                        field("agentId").context("缺少目标 Agent")?,
+                        field("model").context("缺少模型 ID")?,
+                    )?.id)
+                }
                 "approve" => {
                     let id = payload
                         .get("id")

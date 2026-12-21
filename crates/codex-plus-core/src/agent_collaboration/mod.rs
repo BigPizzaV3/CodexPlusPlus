@@ -219,6 +219,9 @@ pub struct TaskRecord {
     /// 与 role、agent_id 一起记录创建任务时实际命中的映射，后续改配置不改派。
     #[serde(default, skip_serializing_if = "is_false")]
     pub role_mapped: bool,
+    /// 仅 ask_model 使用。按次记录目标 CLI 的模型，要求单独人工确认，不复用普通任务的授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
     #[serde(default)]
@@ -267,6 +270,22 @@ enum AgentSelection {
     Explicit,
     Delegate,
     RolePreview,
+    ModelQuestion(String),
+}
+
+fn validate_cli_model(agent: &str, model: &str) -> anyhow::Result<()> {
+    if !matches!(agent, "workbuddy" | "trae") {
+        bail!("单次模型问答仅支持 WorkBuddy Code 和 TRAE CLI");
+    }
+    // 作为单个 --model 值传入；Windows 上 CLI 也可能由 .cmd 启动。
+    if model.len() > 128
+        || model.trim() != model
+        || !model.starts_with(char::is_alphanumeric)
+        || !model.chars().all(|ch| ch.is_alphanumeric() || " _-.:/+@".contains(ch))
+    {
+        bail!("请提供有效的目标 CLI 模型 ID（最多 128 字节）");
+    }
+    Ok(())
 }
 
 impl Store {
@@ -520,6 +539,27 @@ impl Store {
         self.submit_inner(request, AgentSelection::RolePreview)
     }
 
+    fn submit_model_question(
+        &self,
+        agent_id: String,
+        model: String,
+        prompt: String,
+    ) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(&agent_id, &model)?;
+        self.submit_inner(
+            TaskRequest {
+                agent_id,
+                prompt,
+                cwd: String::new(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: true,
+            },
+            AgentSelection::ModelQuestion(model),
+        )
+    }
+
     fn submit_inner(
         &self,
         mut request: TaskRequest,
@@ -531,15 +571,20 @@ impl Store {
         {
             bail!("任务内容不能为空，且不能超过 64 KiB 或包含空字符");
         }
-        let path = Path::new(&request.cwd);
-        if !path.is_absolute() || !path.is_dir() {
-            bail!("工作目录必须是已存在的绝对目录");
-        }
-        let cwd = std::fs::canonicalize(path).context("无法确认任务工作目录")?;
-        let cwd = cwd
-            .to_str()
-            .context("工作目录必须是有效 UTF-8 路径")?
-            .to_string();
+        let cwd = if matches!(selection, AgentSelection::ModelQuestion(_)) {
+            // 请求中不接受工作区。批准后由执行器为本次问答准备空目录。
+            String::new()
+        } else {
+            let path = Path::new(&request.cwd);
+            if !path.is_absolute() || !path.is_dir() {
+                bail!("工作目录必须是已存在的绝对目录");
+            }
+            std::fs::canonicalize(path)
+                .context("无法确认任务工作目录")?
+                .to_str()
+                .context("工作目录必须是有效 UTF-8 路径")?
+                .to_string()
+        };
         let role = request
             .role
             .unwrap_or_else(|| infer_role(&request.prompt));
@@ -550,8 +595,8 @@ impl Store {
             // 推断角色仍可用于模型组，但不能据此更换执行器。选择与入队共用配置快照。
             let routes = &state.config.role_agents;
             let mapped = request.role.and_then(|role| routes.get(role.as_str()));
-            let role_mapped = match selection {
-                AgentSelection::Explicit => false,
+            let role_mapped = match &selection {
+                AgentSelection::Explicit | AgentSelection::ModelQuestion(_) => false,
                 AgentSelection::Delegate => {
                     if request.role.is_none() && !routes.is_empty() {
                         bail!("已配置角色执行器，请明确指定 role 或 agentId");
@@ -652,8 +697,12 @@ impl Store {
                 } else {
                     queue_progress(ahead)
                 },
-                role: Some(role),
+                role: (!matches!(selection, AgentSelection::ModelQuestion(_))).then_some(role),
                 role_mapped,
+                cli_model: match selection {
+                    AgentSelection::ModelQuestion(model) => Some(model),
+                    _ => None,
+                },
                 model_group,
                 requires_approval,
             };
@@ -667,10 +716,27 @@ impl Store {
     }
 
     pub fn approve(&self, id: &str) -> anyhow::Result<TaskRecord> {
+        self.approve_checked(id, None)
+    }
+
+    /// 普通批准和旧版自动批准都不能启动按次指定模型的请求。
+    pub fn approve_model(&self, id: &str, agent: &str, model: &str) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(agent, model)?;
+        self.approve_checked(id, Some((agent, model)))
+    }
+
+    fn approve_checked(
+        &self,
+        id: &str,
+        expected: Option<(&str, &str)>,
+    ) -> anyhow::Result<TaskRecord> {
         self.with_state(|state| {
             let task = find_task(state, id)?;
             if task.status != "awaiting_approval" {
                 bail!("只有等待批准的任务才能启动");
+            }
+            if task.cli_model.as_deref().map(|model| (task.agent_id.as_str(), model)) != expected {
+                bail!("请手动核对并确认本次模型问答的 Agent 和模型");
             }
             task.status = "queued".to_string();
             task.progress = "用户已批准，等待启动 CLI".to_string();
@@ -785,6 +851,9 @@ impl Store {
             .iter()
             .find(|task| task.id == id)
             .context("找不到协作任务")?;
+        if task.cli_model.is_some() {
+            return Ok(0);
+        }
         let same_agent_parallel = concurrency_limit(&state.config, &task.agent_id) > 1;
         Ok(state
             .tasks
@@ -878,7 +947,7 @@ impl Store {
                 } else {
                     bounded_text(error, 8192)
                 };
-                if !session_id.is_empty() {
+                if task.cli_model.is_none() && !session_id.is_empty() {
                     task.session_id = session_id.to_string();
                 }
                 task.updated_at_ms = now_ms();

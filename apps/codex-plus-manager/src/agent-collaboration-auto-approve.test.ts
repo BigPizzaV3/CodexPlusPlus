@@ -250,3 +250,12 @@ test("自动批准相关中英文文案齐全", () => {
     assert.ok(EN_PLAIN[key], `缺少英文文案：${key}`);
   }
 });
+
+test("指名 CLI 模型的单次问答只能手动确认，普通任务仍可自动批准", () => {
+  const state = snapshot("a", "b");
+  const session = new AutoApproveSession(state.config);
+  session.initialize([]);
+  const tasks = [{ ...state.tasks[0], cliModel: "provider/model" }, state.tasks[1]];
+  assert.equal(session.takeNext({ ...state, tasks }, false), "b");
+  assert.equal(session.takeNext({ ...state, tasks }, false), null);
+});

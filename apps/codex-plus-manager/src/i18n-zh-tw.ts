@@ -8,6 +8,9 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "其他 Agent 还可用 ask_model 指定模型单次提问。每次须手动批准，使用独立临时目录。": "其他 Agent 還可用 ask_model 指定模型單次提問。每次須手動批准，使用獨立臨時目錄。",
+  "单次模型问答": "單次模型問答",
+  "在临时目录运行，须手动批准": "在臨時目錄執行，須手動批准",
   "内置 Claude 框架": "內建 Claude 框架",
   "打开独立窗口": "開啟獨立視窗",
   "已请求打开独立窗口。请在本机 Agents 窗口选择 Claude 的 Anthropic 模型。首次使用可能需要按提示下载 SDK。": "已請求開啟獨立視窗。請在本機 Agents 視窗選擇 Claude 的 Anthropic 模型。首次使用可能需要按提示下載 SDK。",
@@ -6283,6 +6286,7 @@ export const TW_PLAIN: Record<string, string> = {
 
 // Interpolated templates: tf("…{0}…", args) -> TW_TEMPLATE[key].
 export const TW_TEMPLATE: Record<string, string> = {
+  "将问题发送给 {0} 的 {1}。使用该 CLI 的本机登录，可能消耗积分或产生费用。仅发送已核对的内容。": "將問題傳送給 {0} 的 {1}。使用該 CLI 的本機登入，可能消耗積分或產生費用。僅傳送已核對的內容。",
   "用 {0} 打开独立的 VS Code 窗口。该窗口及其终端和扩展可使用本机网关令牌，请只打开受信任的项目。更换模型或令牌前请先完全退出此前的专用窗口。": "用 {0} 開啟獨立的 VS Code 視窗。該視窗及其終端和擴充套件可使用本機閘道器令牌，請只開啟受信任的專案。更換模型或令牌前請先完全退出此前的專用視窗。",
   "第 {0} 个 Key": "第 {0} 個 Key",
   "网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。": "閘道器不能轉發 {0} 的內建積分。可在「Agent 協作」中啟用官方 CLI，直接委派任務。",

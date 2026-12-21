@@ -135,6 +135,8 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 
 按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
 
+**让其他 Agent 按次指定模型。** 从已接入协作 MCP 的 Codex 或 Claude Code 调用 [`ask_model`](agent-collaboration.md#从另一个-agent-指定模型提问3779)，传入目标 CLI、模型 ID 和文字。每次在管理器核对问题、目标及计费后批准。此操作不会更改默认模型，也不会把当前项目作为工作目录。
+
 **在其他 Agent 中委派给 WorkBuddy 或 TRAE。** 在「Agent 协作 → 子 Agent」中按需启用 WorkBuddy Code 或 TRAE CLI。先在本机安装并登录对应的官方 CLI，路径留空时查找 `codebuddy` 或 `traecli`，也可以指定可信的可执行文件绝对路径。模型留空使用该 CLI 的默认值。两项默认关闭，升级不会更改已选的默认子 Agent。
 
 - 在已接入协作 MCP 的 Codex、Claude Code 等客户端使用 `delegate_task`，传入 `agentId` 为 `workbuddy` 或 `trae`、完整的 `prompt` 和受信任的绝对目录 `cwd`。先在管理器确认任务，再用 `get_task` 或 `wait_task` 获取结果。续聊使用原任务的 `continueTaskId`，执行器和目录要相同。

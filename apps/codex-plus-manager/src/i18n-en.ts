@@ -5,6 +5,9 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "其他 Agent 还可用 ask_model 指定模型单次提问。每次须手动批准，使用独立临时目录。": "Other agents can also use ask_model to ask a specific model one question. Each request requires manual approval and runs in its own temporary folder.",
+  "单次模型问答": "One-off model question",
+  "在临时目录运行，须手动批准": "Runs in a temporary folder and requires manual approval",
   "内置 Claude 框架": "Built-in Claude harness",
   "打开独立窗口": "Open isolated window",
   "已请求打开独立窗口。请在本机 Agents 窗口选择 Claude 的 Anthropic 模型。首次使用可能需要按提示下载 SDK。": "Launch requested. Choose an Anthropic model under Claude in the local Agents window. VS Code may prompt you to download the SDK on first use.",
@@ -5589,6 +5592,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "将问题发送给 {0} 的 {1}。使用该 CLI 的本机登录，可能消耗积分或产生费用。仅发送已核对的内容。": "Send the question to {1} in {0}. This uses the CLI’s local sign-in and may consume credits or incur charges. Only send content you have reviewed.",
   "用 {0} 打开独立的 VS Code 窗口。该窗口及其终端和扩展可使用本机网关令牌，请只打开受信任的项目。更换模型或令牌前请先完全退出此前的专用窗口。": "Open an isolated VS Code window with {0}. The window, terminals, and extensions can use the local gateway token. Only open trusted projects. Fully quit any previous dedicated window before changing the model or token.",
   "第 {0} 个 Key": "Key {0}",
   "网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。": "The gateway cannot forward {0} credits. To delegate tasks directly, enable the official CLI under Agent Collaboration.",
