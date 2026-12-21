@@ -5028,13 +5028,14 @@ async fn open_responses_proxy_request_with_extensions(
     if let Some(session) = request_json.get("prompt_cache_key").and_then(Value::as_str) {
         crate::extension_gateway::set_request_session(session);
     }
-    let limits = match crate::extension_gateway::apply_request_with_limits(&mut request_json, request_path).await {
-        Ok(limits) => limits,
+    let prepared = match crate::extension_gateway::apply_request_with_limits(&mut request_json, request_path).await {
+        Ok(prepared) => prepared,
         Err(reason) => return extension_rejected_response(&reason),
     };
     Box::pin(open_with_request_limits(
-        request_json, settings, original_user_agent, request_path, beta_features,
-        session_headers, live_request_id, forced, limits,
+        request_json, (!prepared.needs_snapshot).then_some(body),
+        settings, original_user_agent, request_path, beta_features,
+        session_headers, live_request_id, forced, prepared.limits,
     )).await
 }
 
@@ -5050,9 +5051,39 @@ fn restrict_auto_retries(settings: &mut crate::settings::BackendSettings, remain
     }
 }
 
+/// 首次请求移交已解析的 JSON。只在拓展明确要求重试时重新解析，避免在等响应头时
+/// 同时保留两棵 JSON 和额外的序列化正文（#3362）。失败降级选择的模型沿用到后续尝试。
+struct RequestReplay<'a> {
+    body: std::borrow::Cow<'a, str>,
+    model: Option<String>,
+}
+
+impl<'a> RequestReplay<'a> {
+    fn new(request: &Value, original: Option<&'a str>) -> Self {
+        let body = match original {
+            Some(body) => std::borrow::Cow::Borrowed(body),
+            None => std::borrow::Cow::Owned(request.to_string()),
+        };
+        Self { body, model: None }
+    }
+
+    fn retry(&mut self, model: Option<String>) -> anyhow::Result<Value> {
+        if model.is_some() {
+            self.model = model;
+        }
+        let mut body = serde_json::from_str::<Value>(&self.body)?;
+        if let Some(model) = &self.model {
+            anyhow::ensure!(body.is_object(), "重试换模型需要 JSON 对象");
+            body["model"] = Value::String(model.clone());
+        }
+        Ok(body)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_with_request_limits(
     mut request_json: Value,
+    original: Option<&str>,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
     request_path: &str,
@@ -5068,13 +5099,13 @@ async fn open_with_request_limits(
             Ok(permit) => permit,
             Err(reason) => return extension_rejected_response(reason),
         };
-        let mut body = request_json.to_string();
+        let mut replay = (remaining != Some(0)).then(|| RequestReplay::new(&request_json, original));
         let mut attempt = 0;
         loop {
             let mut current = settings.clone();
             restrict_auto_retries(&mut current, remaining);
             let mut response = Box::pin(open_responses_proxy_request_once(
-                &body, current, original_user_agent, request_path, beta_features,
+                request_json, current, original_user_agent, request_path, beta_features,
                 session_headers, live_request_id, forced.clone(),
             )).await?;
             // 请求避震和 gateway.error 共用拓展声明的上限，重试或降级时不重置。
@@ -5090,11 +5121,9 @@ async fn open_with_request_limits(
                 Some(decision) => {
                     attempt += 1;
                     remaining = remaining.map(|left| left.saturating_sub(1));
-                    if let Some(model) = decision.model {
-                        request_json["model"] = json!(model);
-                        body = request_json.to_string();
-                    }
+                    let Some(replay) = replay.as_mut() else { return Ok(response) };
                     tokio::time::sleep(decision.delay).await;
+                    request_json = replay.retry(decision.model)?;
                 }
                 None => return Ok(response),
             }
@@ -5138,7 +5167,7 @@ fn extension_rejected_response(reason: &str) -> anyhow::Result<UpstreamProxyResp
 
 #[allow(clippy::too_many_arguments)]
 async fn open_responses_proxy_request_once(
-    body: &str,
+    mut request_json: Value,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
     request_path: &str,
@@ -5153,7 +5182,6 @@ async fn open_responses_proxy_request_once(
             && !crate::extension_gateway::builtin_replaced("builtin:reasoning-collapse")
             && !crate::builtin_takeover::replaced("reasoning-collapse"),
     );
-    let mut request_json: Value = serde_json::from_str(body)?;
     expand_local_compaction_history(&mut request_json);
     let local_compaction_request = !is_responses_compact_proxy_path(request_path)
         && !request_has_compaction_trigger(&request_json)
@@ -19252,6 +19280,25 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn request_replay_borrows_plain_bodies_and_preserves_modified_output_and_fallback() {
+        let plain = r#"{"model":"model-a","input":[{"type":"function_call_output","output":"before"}]}"#;
+        let mut request: Value = serde_json::from_str(plain).unwrap();
+        let mut replay = RequestReplay::new(&request, Some(plain));
+        assert!(std::ptr::eq(replay.body.as_ref(), plain));
+        assert_eq!(replay.retry(None).unwrap(), request);
+
+        request["input"][0]["output"] = json!("after");
+        let mut changed = RequestReplay::new(&request, None);
+        request["input"][0]["output"] = json!("upstream-only");
+        let first = changed.retry(Some("model-b".into())).unwrap();
+        assert_eq!(first["model"], "model-b");
+        assert_eq!(first["input"][0]["output"], "after");
+        assert_eq!(changed.retry(None).unwrap(), first);
+        assert_eq!(changed.retry(Some("model-c".into())).unwrap()["model"], "model-c");
+        assert_eq!(replay.retry(None).unwrap()["input"][0]["output"], "before");
+    }
+
+    #[test]
     fn request_policy_never_increases_existing_retry_limits() {
         for (enabled, configured, limit, expected) in [
             (false, 0, Some(5), None),
@@ -19287,7 +19334,7 @@ mod proxy_auto_retry_tests {
                 ..Default::default()
             };
             let open = Box::pin(open_with_request_limits(
-                json!({"model":"gpt-6.1-sol","input":"hi","stream":true}),
+                json!({"model":"gpt-6.1-sol","input":"hi","stream":true}), None,
                 settings, None, "/responses", None, ProxySessionHeaders::default(), None,
                 Some(ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None }),
                 RequestLimits {
@@ -19321,6 +19368,8 @@ mod proxy_auto_retry_tests {
     #[tokio::test]
     async fn direct_retry_cancellation_interrupts_finite_and_unlimited_backoff() {
         use tokio::io::AsyncWriteExt;
+        // 两笔取消记录也会落盘，不能写进并行用例临时接管的日志。
+        let _log_guard = crate::request_log::request_log_test_guard();
         for attempts in [1, 0] {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let mut settings = enabled_settings();

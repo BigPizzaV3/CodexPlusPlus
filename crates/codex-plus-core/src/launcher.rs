@@ -2716,9 +2716,10 @@ async fn dispatch_helper_connection(
         return Ok(());
     }
     if crate::protocol_proxy::is_responses_proxy_path(path) && method == "POST" {
-        let request_body = match decode_protocol_proxy_request_body(
-            &request.body,
+        let request_body = match decode_proxy_body_limited(
+            request.body,
             request_content_encoding.as_deref(),
+            configured_http_body_bytes(),
         ) {
             Ok(body) => body,
             Err(error) => {
@@ -2896,16 +2897,18 @@ pub(crate) fn decode_protocol_proxy_request_body(
     decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
 }
 
-fn decode_proxy_body_limited(
-    body: &[u8],
+fn decode_proxy_body_limited<'a>(
+    body: impl Into<std::borrow::Cow<'a, [u8]>>,
     content_encoding: Option<&str>,
     max_body_bytes: usize,
 ) -> anyhow::Result<String> {
+    let body = body.into();
     let encoding = content_encoding.unwrap_or_default().trim();
     let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        body.to_vec()
+        // 常驻 helper 已拥有正文，直接移交给 String。借用正文的网关调用仍可保留原文。
+        body.into_owned()
     } else if encoding.eq_ignore_ascii_case("zstd") {
-        let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body))?;
+        let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body.as_ref()))?;
         let mut limited = decoder.take((max_body_bytes + 1) as u64);
         let mut decoded = Vec::new();
         limited.read_to_end(&mut decoded)?;
@@ -6855,6 +6858,21 @@ async fn read_http_request_with_limits(
         if read == 0 {
             break;
         }
+        if read > buffer.capacity() - buffer.len() {
+            // 只为已经抵达的分块增长，不依据未兑现的 Content-Length 一次性分配。
+            // 接近正文末尾时按真实剩余量封顶，避免多几字节就把整个缓冲翻倍。
+            let reserve = match (&framing, header_end) {
+                (HttpBodyFraming::ContentLength(length), Some(end)) => {
+                    let remaining = length.saturating_sub(buffer.len() - (end + 4));
+                    buffer.try_reserve_exact(remaining.min(buffer.capacity()).max(read))
+                }
+                _ => buffer.try_reserve(read),
+            };
+            reserve.map_err(|_| HttpRequestReadError {
+                status: "503 Service Unavailable",
+                message: "内存不足，无法接收本次请求体".into(),
+            })?;
+        }
         buffer.extend_from_slice(&chunk[..read]);
         if header_end.is_none() {
             header_end = find_header_end(&buffer);
@@ -6917,13 +6935,18 @@ async fn read_http_request_with_limits(
     let header_end =
         header_end.ok_or_else(|| HttpRequestReadError::bad_request("HTTP 请求头不完整"))?;
     let headers = buffer[..header_end].to_vec();
-    let encoded_body = &buffer[header_end + 4..];
+    let body_start = header_end + 4;
+    let read_ahead = if local_dictation_upgrade {
+        buffer[body_start..].to_vec()
+    } else {
+        Vec::new()
+    };
     let body = match framing {
         HttpBodyFraming::Empty => Vec::new(),
         HttpBodyFraming::ContentLength(content_length) => {
-            content_length_body_with_limit(encoded_body, content_length, limits.decoded)?
+            content_length_body_with_limit(buffer, body_start, content_length, limits.decoded)?
         }
-        HttpBodyFraming::Chunked => match decode_chunked_body_with_limit(encoded_body, limits.decoded)? {
+        HttpBodyFraming::Chunked => match decode_chunked_body_with_limit(&buffer[body_start..], limits.decoded)? {
             ChunkedBody::Complete(body) => body,
             ChunkedBody::Incomplete => {
                 return Err(HttpRequestReadError::bad_request(
@@ -6932,12 +6955,6 @@ async fn read_http_request_with_limits(
             }
         },
     };
-    let read_ahead = if local_dictation_upgrade {
-        encoded_body.to_vec()
-    } else {
-        Vec::new()
-    };
-
     Ok(HttpRequest {
         headers,
         body,
@@ -7019,25 +7036,21 @@ fn http_body_framing(headers: &[u8]) -> Result<HttpBodyFraming, HttpRequestReadE
     }
 }
 
-fn content_length_body(
-    encoded: &[u8],
-    content_length: usize,
-) -> Result<Vec<u8>, HttpRequestReadError> {
-    content_length_body_with_limit(encoded, content_length, DEFAULT_HTTP_BODY_BYTES)
-}
-
 fn content_length_body_with_limit(
-    encoded: &[u8],
+    mut buffer: Vec<u8>,
+    body_start: usize,
     content_length: usize,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, HttpRequestReadError> {
     if content_length > max_body_bytes {
         return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
     }
-    if encoded.len() < content_length {
+    let Some(end) = body_start.checked_add(content_length).filter(|&end| end <= buffer.len()) else {
         return Err(HttpRequestReadError::bad_request("HTTP 请求体不完整"));
-    }
-    Ok(encoded[..content_length].to_vec())
+    };
+    buffer.copy_within(body_start..end, 0);
+    buffer.truncate(content_length);
+    Ok(buffer)
 }
 
 fn decode_chunked_body(encoded: &[u8]) -> Result<ChunkedBody, HttpRequestReadError> {
@@ -10324,17 +10337,32 @@ mod tests {
     }
 
     #[test]
+    fn content_length_body_reuses_the_receive_buffer_without_trailing_bytes() {
+        let buffer = b"head\r\n\r\nmessageNEXT".to_vec();
+        let start = buffer.as_ptr();
+        let body = content_length_body_with_limit(buffer, 8, 7, 7).unwrap();
+        assert_eq!(body, b"message");
+        let text = decode_proxy_body_limited(body, Some("identity"), 7).unwrap();
+        assert_eq!(text.as_ptr(), start);
+        assert_eq!(text, "message");
+        for (offset, len) in [(2, 3), (usize::MAX, 2), (6, 0)] {
+            let error = content_length_body_with_limit(vec![0; 4], offset, len, 8).unwrap_err();
+            assert_eq!(error.status(), "400 Bad Request");
+        }
+    }
+
+    #[test]
     fn content_length_body_accepts_exact_limit_and_rejects_one_byte_more() {
         let exact = vec![b'a'; TEST_HTTP_BODY_BYTES];
         assert_eq!(
-            content_length_body_with_limit(&exact, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(exact, 0, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
                 .unwrap()
                 .len(),
             TEST_HTTP_BODY_BYTES
         );
 
         let error =
-            content_length_body_with_limit(&[], TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(Vec::new(), 0, TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
                 .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
