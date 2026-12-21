@@ -233,6 +233,25 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
         const value = [time, latest.app, latest.module, latest.exceptionCode].filter(Boolean).join(" · ");
         facts.push({ label, status: "最近一条", value, tone: "warn" });
       }
+      // 只补充最近一条管理器记录。不能把同一时刻的 codex.exe 或更早版本的结论套过来。
+      const manager = crashes.events.find((event) => isRecord(event)
+        && (event.app === "codex-plus-plus.exe" || event.app === "codexplusplus.exe"));
+      if (isRecord(manager)) {
+        if (manager.knownLocation === "rust_allocation_failure_x64") {
+          const time = typeof manager.timeMs === "number" ? formatLogTime(manager.timeMs) : "";
+          const value = [time, manager.version].filter(Boolean).join(" · ");
+          facts.push({ label: "管理器终止位置", status: "内存分配失败", value, tone: "warn" });
+        }
+        const activity = manager.precedingActivity;
+        if (isRecord(activity) && activity.windowSecs === 30 && isRecord(activity.memory)) {
+          const addSample = (label: string, bytes: unknown) => {
+            if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return;
+            facts.push({ label, value: (bytes / 1048576).toFixed(1) + " MiB" });
+          };
+          addSample("管理器出错前 30 秒 · 系统最低提交余量", activity.memory.minAvailableCommitBytes);
+          addSample("管理器出错前 30 秒 · 进程最高专用内存", activity.memory.maxProcessPrivateBytes);
+        }
+      }
     }
   }
   return facts;

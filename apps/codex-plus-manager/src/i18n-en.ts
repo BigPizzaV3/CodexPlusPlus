@@ -5,6 +5,10 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "管理器终止位置": "Manager termination site",
+  "内存分配失败": "Memory allocation failed",
+  "管理器出错前 30 秒 · 系统最低提交余量": "30 s before the manager error · Min. available system commit",
+  "管理器出错前 30 秒 · 进程最高专用内存": "30 s before the manager error · Peak process private bytes",
   "已找到 Skydive 组件。首次使用请在 ChatGPT 中完成设置，并按提示授予权限。此检查不验证账号资格。": "Skydive is installed. Complete setup in ChatGPT and grant the requested permissions on first use. This check does not verify account eligibility.",
   "当前桌面端缺少可用组件，另一份安装含有 Skydive。可仅本次打开另一版本，原启动路径保持不变。": "Skydive was found in another installation. Open that version once without changing your saved launch path.",
   "系统限制了安装目录的读取，无法确认 Skydive 组件。可尝试从 ChatGPT 内打开。": "The system restricted access to the installation folder. Skydive could not be verified. Try opening it from ChatGPT.",
