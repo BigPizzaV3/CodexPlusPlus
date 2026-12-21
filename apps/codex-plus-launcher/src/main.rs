@@ -2265,6 +2265,9 @@ fn default_user_script_manager() -> UserScriptManager {
 #[cfg(test)]
 mod idle_bridge;
 
+#[cfg(test)]
+mod usage_history_bridge;
+
 #[cfg(all(test, target_os = "macos"))]
 mod isolated_injection;
 
