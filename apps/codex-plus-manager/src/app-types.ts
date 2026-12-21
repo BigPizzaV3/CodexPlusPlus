@@ -196,6 +196,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppStepwiseMaxInputChars: number;
   codexAppStepwiseMaxOutputTokens: number;
   codexAppStepwiseTimeoutMs: number;
+  codexAppDreamSkinInstalled?: boolean;
   codexAppDreamSkinEnabled: boolean;
   codexAppDreamSkinPaused: boolean;
   codexAppDreamSkinTheme: string;

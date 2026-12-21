@@ -10,7 +10,7 @@ import {
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const inject = new URL("../../../assets/inject/", import.meta.url);
-const style = await readFile(new URL("renderer-inject/10-style.js", inject), "utf8");
+const style = await readFile(new URL("dream-skin-runtime.js", inject), "utf8");
 const page = await readFile(new URL("renderer-inject/96-dream-skin-page.js", inject), "utf8");
 const photo = "data:image/webp;base64,UklGRg==";
 
@@ -48,6 +48,55 @@ function skinPage(platform = "windows") {
   `)(platform, bridge, Reader, String, root);
   return { root, calls, api };
 }
+
+describe("optional skin extension (#3825)", () => {
+  it("keeps a fresh renderer free of the engine and releases it after confirmed removal", async () => {
+    const base = await readFile(new URL("renderer-inject.js", inject), "utf8");
+    assert.doesNotMatch(base, /function (refreshDreamSkin|installDreamSkin|ensureDreamSkinCompanion)\(/);
+    assert.equal(base.split("// Dream skin runtime: optional module (#3825).").length, 2);
+    const root = { isConnected: true, innerHTML: "", closest: () => null };
+    const actions: string[] = [];
+    let confirmed = false;
+    let installed = false;
+    let detached = 0;
+    const ask = async ({ options }: { options: Array<{ value: string }> }) => confirmed ? options[0] : null;
+    const post = async (route: string, payload: { action: string; confirmed?: boolean }) => {
+      assert.equal(route, "/dream-skin");
+      actions.push(payload.action);
+      if (payload.action !== "overview") {
+        assert.equal(payload.confirmed, true);
+        installed = payload.action === "installModule";
+      }
+      return { status: "ok", moduleInstalled: installed, enabled: false, themes: [] };
+    };
+    class Button {
+      dataset = { skinAction: "module" };
+      closest(selector: string) { return selector === "[data-skin-action]" ? this : null; }
+    }
+    const api = new Function("root", "codexPlusDreamSkinPlatform", "postJson", "escapeHtml", "codexPlusAsk", "Element", "detachCodexPlusDreamSkinRuntime",
+      page + "\ncodexPlusSkinState.root = root; return { state: codexPlusSkinState, load: codexPlusSkinLoad, click: codexPlusSkinHandleClick }"
+    )(root, "windows", post, String, ask, Button, () => { detached++; });
+    await api.load();
+    assert.ok(root.innerHTML.includes("皮肤拓展"));
+    assert.doesNotMatch(root.innerHTML, /data-skin-tab|data-skin-action="sample"|data-skin-action="toggle"/);
+    await api.click({ target: new Button(), isTrusted: true });
+    confirmed = true;
+    await api.click({ target: new Button(), isTrusted: false });
+    assert.deepEqual(actions, ["overview"]);
+    await api.click({ target: new Button(), isTrusted: true });
+    assert.equal(api.state.data.enabled, false);
+    assert.ok(root.innerHTML.includes('data-skin-action="sample"'));
+    api.state.previews = { some: photo };
+    api.state.market = { entries: [photo] };
+    const before = detached;
+    await api.click({ target: new Button(), isTrusted: true });
+    assert.equal(detached, before + 1);
+    assert.deepEqual(api.state.previews, {});
+    assert.equal(api.state.market, null);
+    assert.doesNotMatch(root.innerHTML, /data-skin-tab|data-skin-action="sample"|data-skin-action="toggle"/);
+    assert.deepEqual(actions, ["overview", "installModule", "uninstallModule"]);
+  });
+});
 
 describe("dream skin theme helpers", () => {
   it("uses the Codex-Dream-Skin theme.json defaults", () => {

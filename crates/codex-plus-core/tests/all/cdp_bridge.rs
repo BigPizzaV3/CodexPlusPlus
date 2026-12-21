@@ -892,6 +892,34 @@ fn assert_default_dream_skin_art(script: &str) {
 }
 
 #[test]
+fn dream_skin_is_an_optional_renderer_module_and_remembers_legacy_choices() {
+    let mut settings = codex_plus_core::settings::BackendSettings::default();
+    let module = "function refreshDreamSkin()";
+    let engine = "const STATE_KEY = \"__CODEX_DREAM_SKIN_STATE__\"";
+    let script = || assets::injection_script_with_settings(57321, &settings);
+    assert!(!settings.dream_skin_installed());
+    assert!(!script().contains(module));
+    assert!(!script().contains(engine));
+    assert!(script().contains("function codexPlusDreamSkinPageRender("), "保留安装入口");
+
+    settings.codex_app_dream_skin_installed = Some(true);
+    let installed = assets::injection_script_with_settings(57321, &settings);
+    assert_eq!(installed.matches(module).count(), 1);
+    assert!(!installed.contains(engine), "安装不等于启用");
+
+    settings.codex_app_dream_skin_installed = None;
+    settings.codex_app_dream_skin_theme_config.name = "My Custom Theme".into();
+    assert!(settings.dream_skin_installed(), "保留旧版未开启的自定义主题");
+    settings.codex_app_dream_skin_installed = Some(false);
+    let removed = assets::injection_script_with_settings(57321, &settings);
+    assert!(!removed.contains(module));
+    assert!(!removed.contains("My Custom Theme"), "卸载状态不再把私有主题配置发送到页面");
+    settings.codex_app_dream_skin_enabled = true;
+    assert!(settings.dream_skin_installed(), "仍支持用户显式打开原有开关");
+    assert!(assets::injection_script_with_settings(57321, &settings).contains(engine));
+}
+
+#[test]
 fn injection_script_installs_dream_skin_from_backend_settings() {
     let _guard = super::common::global_state_lock();
     let mut settings = codex_plus_core::settings::BackendSettings {

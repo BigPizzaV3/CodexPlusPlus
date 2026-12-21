@@ -190,8 +190,36 @@
   }
 
   /** 梦皮主题：主界面重建时补皮肤，设置变了就重装或清理；Codex++ 设置页里的「皮肤」分区也由它登记。 */
+  let detachCodexPlusDreamSkinRuntime = null;
   function codexPlusDreamSkinExtension(ctx) {
-    codexPlusAlignWith(ctx, refreshDreamSkin, { settings: "heartbeat", scan: "deferred" });
+    // 未安装时只留下本地安装入口。运行时是宿主按设置拼入的独立模块。
+    if (typeof refreshDreamSkin === "function") {
+      const run = () => {
+        if (typeof codexPlusBackendSettings !== "undefined" && codexPlusBackendSettings.codexAppDreamSkinInstalled === false
+            && !codexPlusBackendSettings.codexAppDreamSkinEnabled) {
+          detachCodexPlusDreamSkinRuntime?.();
+          return;
+        }
+        runScanStep(refreshDreamSkin);
+      };
+      const off = [ctx.onScan(refreshDreamSkin), ctx.on("settings/loaded", run), ctx.on("settings/changed", run)];
+      detachCodexPlusDreamSkinRuntime = () => {
+        for (const stop of off.splice(0)) stop();
+        detachCodexPlusDreamSkinRuntime = null;
+        if (typeof cleanupDreamSkin !== "function" || window.__CODEX_PLUS_CLEAR_DREAM_SKIN__ !== cleanupDreamSkin) return;
+        runScanStep(cleanupDreamSkin);
+        delete window.__CODEX_PLUS_CLEAR_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_APPLY_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_THEME__;
+      };
+      ctx.effect(() => {
+        run();
+        return () => { if (off.length) run(); };
+      });
+    }
     ctx.registerSettingsSection({ id: "dream-skin", title: "皮肤", order: 40, render: codexPlusDreamSkinPageRender });
   }
 

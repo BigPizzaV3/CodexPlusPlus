@@ -29,7 +29,7 @@ function refreshHarness(options: { external: boolean; loaded: boolean; enabled: 
     cleanupDreamSkin: () => calls.push("cleanup"),
     installDreamSkin: () => calls.push("install"),
   });
-  const style = fragment("10-style.js");
+  const style = fragment("../dream-skin-runtime.js");
   vm.runInContext(slice(style, "  function dreamSkinRefreshAction(", "  function applyDreamSkinLiveUpdate("), context);
   return { context, calls };
 }

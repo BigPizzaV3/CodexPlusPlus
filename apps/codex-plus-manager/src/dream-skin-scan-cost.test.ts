@@ -4,7 +4,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 
 const source = readFileSync(
-  new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url),
+  new URL("../../../assets/inject/dream-skin-runtime.js", import.meta.url),
   "utf8",
 );
 

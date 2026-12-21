@@ -316,3 +316,22 @@ test("会话行操作在后端设置返回前不按默认值抢先注册，后�
   api.sync();
   assert.equal(rowActionEvents.filter((e) => e === "register:markdown-export").length, 2, "设置已就绪时热重载内置拓展立即注册");
 });
+
+test("未安装皮肤时不登记扫描，卸载后撤销刷新与心跳，不影响其他拓展 (#3825)", () => {
+  for (const installed of [false, true]) {
+    (globalThis as any).__codexPlusScanSteps = undefined;
+    (globalThis as any).__codexPlusBuiltinInactive = undefined;
+    const { api, known, calls, emit, stepOwners } = harness();
+    if (!installed) known.refreshDreamSkin = undefined;
+    api.sync();
+    assert.equal(stepOwners().has("builtin:dream-skin"), installed);
+    known.codexPlusBackendSettings = { codexAppDreamSkinInstalled: false, codexAppDreamSkinEnabled: false };
+    emit("settings/loaded", { reason: "heartbeat" });
+    calls.length = 0;
+    api.runSteps();
+    emit("settings/loaded", { reason: "heartbeat" });
+    assert.equal(stepOwners().has("builtin:dream-skin"), false);
+    assert.ok(!calls.includes("dream:refresh"));
+    assert.ok(stepOwners().size > 0);
+  }
+});

@@ -188,6 +188,17 @@ pub fn renderer_script() -> &'static str {
     RENDERER_SCRIPT
 }
 
+/// 只在用户安装后拼入同一作用域。默认产物没有皮肤运行时，不拉取或执行远程脚本。
+fn renderer_for_settings(settings: &BackendSettings) -> &'static str {
+    if !settings.dream_skin_installed() {
+        return renderer_script();
+    }
+    const SLOT: &str = "  // Dream skin runtime: optional module (#3825).";
+    const MODULE: &str = include_str!("../../../assets/inject/dream-skin-runtime.js");
+    static WITH_SKIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WITH_SKIN.get_or_init(|| renderer_script().replacen(SLOT, MODULE, 1))
+}
+
 fn blank_wallpaper() -> (&'static str, Vec<u8>) {
     ("image/png", base64::engine::general_purpose::STANDARD.decode(EMPTY_WALLPAPER).unwrap())
 }
@@ -773,8 +784,11 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
         .map(|value| format!("window.__CODEX_PLUS_INSTANCE_LABEL__ = {value};\n"))
         .unwrap_or_default();
     let dream_skin_art = dream_skin_art_data_uri(settings);
-    let dream_skin_art_signature = dream_skin_art_content_signature(settings);
-    let dream_skin_theme = dream_skin_theme_json(settings);
+    let (dream_skin_art_signature, dream_skin_theme) = if settings.codex_app_dream_skin_enabled {
+        (dream_skin_art_content_signature(settings), dream_skin_theme_json(settings))
+    } else {
+        (String::new(), "{}".to_string())
+    };
     let dream_skin_target_runtime = dream_skin_target_runtime_after_document_ready(settings);
     let paste_fix = paste_fix_enabled_config(settings);
     let force_chinese_locale = force_chinese_locale_config(settings);
@@ -783,7 +797,7 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
     // 注入脚本同时登记为新文档脚本，桥接连接又总是先发 Page.enable（见 bridge::install_bridge），
     // 所以页面每次刷新它都会在根节点建立之前执行一次：DOM 增强必须等文档就绪，不能访问空的根节点。
     // 实时注入时 body 已在，包这一层等于立即执行。以前只在开了原生 Fast / 输入预测时才包（那时才发 Page.enable）。
-    let renderer_runtime = renderer_after_document_ready(renderer_script());
+    let renderer_runtime = renderer_after_document_ready(renderer_for_settings(settings));
     let stepwise_runtime =
         if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
             stepwise_script()

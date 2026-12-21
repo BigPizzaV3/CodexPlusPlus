@@ -63,7 +63,17 @@
   /** 命令结果里带回的开关与主题库直接并进状态，页面一次刷新完。 */
   function codexPlusSkinMerge(result) {
     if (!result || !Array.isArray(result.themes)) return;
-    codexPlusSkinState.data = { ...(codexPlusSkinState.data || {}), ...result };
+    const state = codexPlusSkinState;
+    if (result.moduleInstalled === false) {
+      // 不把卸载前的预览、编辑草稿和市场内容留在页面里，迟到的缩略图也不能写回来。
+      Object.assign(state, {
+        data: result, previews: {}, tab: "local", editing: null, market: null, community: null,
+        checks: null, pendingRestart: false, transparencyQueued: null,
+      });
+      if (typeof detachCodexPlusDreamSkinRuntime === "function") detachCodexPlusDreamSkinRuntime();
+      return;
+    }
+    state.data = { ...(state.data || {}), ...result };
   }
 
   async function codexPlusSkinLoad() {
@@ -352,6 +362,22 @@
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
   }
 
+  async function codexPlusSkinChangeModule() {
+    const state = codexPlusSkinState;
+    const install = state.data?.moduleInstalled === false;
+    const action = install ? "installModule" : "uninstallModule";
+    const answer = await codexPlusAsk({
+      title: install ? "安装皮肤拓展" : "卸载皮肤拓展",
+      message: install
+        ? "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。"
+        : "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。",
+      options: [{ value: action, label: install ? "安装" : "卸载" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    if ((state.data?.moduleInstalled === false) !== install) return;
+    await codexPlusSkinRun("module", action, { confirmed: true }, { reloadPreviews: true });
+  }
+
   async function codexPlusSkinChangeSample() {
     const state = codexPlusSkinState;
     const installed = state.data?.sampleInstalled === true;
@@ -578,6 +604,15 @@
           ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
         </div>`
       : "";
+    if (data.moduleInstalled === false) {
+      root.innerHTML = `<div class="codex-plus-skin">
+        ${banner}
+        <div class="codex-plus-settings-card">
+          ${codexPlusSkinRow("皮肤拓展", "按需安装，可自定义壁纸和窗口外观。安装后需手动启用。", codexPlusSkinButton("module", "安装", "", "module"))}
+        </div>
+      </div>`;
+      return;
+    }
     const checks = state.checks
       ? (state.checks.checks || []).map((check) => `<div class="codex-plus-skin-check" data-level="${escapeHtml(check.level)}"><strong>${escapeHtml(check.label)}</strong>${escapeHtml(check.message)}</div>`).join("") || escapeHtml(state.checks.message || "")
       : "确认 Codex 里的皮肤有没有装上、素材有没有加载。";
@@ -601,6 +636,7 @@
         ${codexPlusSkinRow("旧版示例壁纸", data.sampleInstalled ? "已安装人物壁纸，可单独卸载。" : "未安装。也可以使用自己的图片或视频。", codexPlusSkinButton("sample", data.sampleInstalled ? "卸载" : "安装", "", "sample"))}
         ${codexPlusSkinRow("恢复 Codex 原始外观", "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。", codexPlusSkinButton("restore", "恢复", "", "restore"))}
         ${codexPlusSkinRow("检查运行状态", checks, codexPlusSkinButton("check", "检查", "", "status"))}
+        ${codexPlusSkinRow("皮肤拓展", "卸载后保留个人主题和素材。", codexPlusSkinButton("module", "卸载", "", "module"))}
       </div>
       ${tabs}
       ${body}
@@ -714,6 +750,7 @@
         return active ? codexPlusSkinActivate(active.key) : undefined;
       }
       case "restore": return codexPlusSkinRestore();
+      case "module": return event.isTrusted ? codexPlusSkinChangeModule() : undefined;
       case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();
       case "transparency-follow": return codexPlusSkinSetTransparency(null);

@@ -1827,6 +1827,9 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_image_overlay_fit_mode"
     )]
     pub codex_app_image_overlay_fit_mode: String,
+    /// None 兼容引入可选安装前的档案。显式卸载后，即使保留了自定义主题也不再加载运行时。
+    #[serde(rename = "codexAppDreamSkinInstalled", default, skip_serializing_if = "Option::is_none")]
+    pub codex_app_dream_skin_installed: Option<bool>,
     #[serde(rename = "codexAppDreamSkinEnabled", default)]
     pub codex_app_dream_skin_enabled: bool,
     #[serde(rename = "codexAppDreamSkinPaused", default)]
@@ -2163,6 +2166,7 @@ impl Default for BackendSettings {
             codex_app_image_overlay_path: String::new(),
             codex_app_image_overlay_opacity: default_image_overlay_opacity(),
             codex_app_image_overlay_fit_mode: default_image_overlay_fit_mode(),
+            codex_app_dream_skin_installed: None,
             codex_app_dream_skin_enabled: false,
             codex_app_dream_skin_paused: false,
             codex_app_dream_skin_theme: default_dream_skin_theme(),
@@ -2225,6 +2229,16 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    pub fn dream_skin_installed(&self) -> bool {
+        // 兼容已发布的增强开关和旧版换肤链接：显式启用本身也表示用户选择了皮肤。
+        self.codex_app_dream_skin_enabled || self.codex_app_dream_skin_installed.unwrap_or_else(|| {
+            self.codex_app_dream_skin_paused
+                || !self.codex_app_dream_skin_image_path.trim().is_empty()
+                || self.codex_app_dream_skin_theme != default_dream_skin_theme()
+                || self.codex_app_dream_skin_theme_config != DreamSkinThemeConfig::default()
+        })
+    }
+
     pub fn native_model_modules_requested(&self) -> bool {
         self.enhancements_enabled && (self.codex_app_native_fast_unlock
             || self.codex_app_native_predictions)
@@ -4421,7 +4435,11 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(normalize_image_overlay_fit_mode(value)),
         );
     }
+    merge_bool_setting(target, source, "codexAppDreamSkinInstalled");
     merge_bool_setting(target, source, "codexAppDreamSkinEnabled");
+    if source.get("codexAppDreamSkinEnabled") == Some(&Value::Bool(true)) {
+        target.insert("codexAppDreamSkinInstalled".into(), Value::Bool(true));
+    }
     merge_bool_setting(target, source, "codexAppDreamSkinPaused");
     if let Some(value) = source.get("codexAppDreamSkinTheme").and_then(Value::as_str) {
         target.insert(
