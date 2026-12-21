@@ -855,6 +855,10 @@ fn synthetic_test_entry(now_ms: u64) -> RequestLogEntry {
         phase: None,
         error: None,
         stream_outcome: None,
+        request_body_bytes: None,
+        inline_image_count: None,
+        inline_image_bytes: None,
+        payload_shrunk: None,
         usage: Some(RequestUsage {
             input_tokens: 10,
             output_tokens: 5,

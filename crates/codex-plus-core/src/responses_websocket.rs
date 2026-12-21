@@ -690,6 +690,43 @@ struct ActiveResponse {
     retry: Option<RetryState>,
 }
 
+impl ActiveResponse {
+    fn mark_event_forwarded(&mut self) {
+        self.forwarded_any_event = true;
+        // 首个上游事件转发给下游后即禁止切候选重发，立即释放可能很大的原始请求体。
+        self.retry = None;
+    }
+}
+
+fn build_initial_retry_state(
+    existing: Option<RetryState>,
+    can_build_retry: bool,
+    candidate_count: usize,
+    body: Value,
+    headers: ClientHeaders,
+) -> Option<RetryState> {
+    if let Some(mut retry) = existing {
+        // 已无剩余重试额度时清空请求体，仅保留 tried_keys / fallback_error 供命中重复 Key 判重。
+        if retry.remaining == 0 {
+            retry.body = Value::Null;
+        }
+        return Some(retry);
+    }
+    if !can_build_retry || candidate_count <= 1 {
+        return None;
+    }
+    let remaining = candidate_count
+        .saturating_sub(1)
+        .min(MAX_WS_FAILOVER_RETRIES as usize) as u8;
+    Some(RetryState {
+        body,
+        headers,
+        remaining,
+        tried_keys: HashSet::new(),
+        fallback_error: None,
+    })
+}
+
 impl Drop for ActiveResponse {
     fn drop(&mut self) {
         if self.log.entry.stream_outcome.is_none() {
@@ -1440,8 +1477,7 @@ async fn open_request(
         return Err(OpenFailure { lane, status: 400, message, http: false, code: CONTINUATION_LOST_CODE });
     }
     let is_gateway = matches!(opener, crate::launcher::ProxyOpener::Gateway(_));
-    let original_for_retry = (!has_previous_response_id && is_gateway && retry_state.is_none())
-        .then(|| (body.clone(), headers.clone()));
+    let can_build_retry = !has_previous_response_id && is_gateway && retry_state.is_none();
     let context = RequestContext { registry, previous };
     REQUEST.scope(context, crate::extension_gateway::with_codex_response_plan(Box::pin(async {
         let mut log = crate::launcher::ProxyRequestLog::begin("GET", &path, Some(&body), headers.thread.clone().or(headers.session.clone()));
@@ -1544,30 +1580,28 @@ async fn open_request(
             require_http_for_a_while(&format!("upstream rejected WebSocket upgrade with HTTP {}", upstream.status_code));
             return Err(OpenFailure { lane, status, message, http: true, code: LOCAL_ERROR_CODE });
         };
-        let retry = retry_state.or_else(|| {
-            let (orig_body, orig_headers) = original_for_retry?;
-            let remaining = ready
-                .gateway
-                .as_ref()
-                .map(|gw| gw.plan.candidates.len().saturating_sub(1).min(MAX_WS_FAILOVER_RETRIES as usize) as u8)
-                .unwrap_or(0);
-            Some(RetryState {
-                body: orig_body,
-                headers: orig_headers,
-                remaining,
-                tried_keys: HashSet::new(),
-                fallback_error: None,
-            })
-        });
         let phase = crate::settings::SettingsStore::default().load().unwrap_or_default().codex_app_third_party_reasoning_collapse;
         let transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(Some(&body))
             .filling_message_phase(phase && !crate::extension_gateway::builtin_replaced("builtin:reasoning-collapse"));
-        let mut response = ActiveResponse {
+        let filter = crate::extension_gateway::ResponseFilter::start(&path, Some(&body)).await;
+        let candidate_count = ready
+            .gateway
+            .as_ref()
+            .map(|gw| gw.plan.candidates.len())
+            .unwrap_or(0);
+        let retry = build_initial_retry_state(
+            retry_state,
+            can_build_retry,
+            candidate_count,
+            body,
+            headers,
+        );
+        let response = ActiveResponse {
             ready,
             log,
             reservation,
             transformer,
-            filter: None,
+            filter,
             started: std::time::Instant::now(),
             response_id: None,
             forwarded_any_event: false,
@@ -1575,7 +1609,6 @@ async fn open_request(
             failure_class: None,
             retry,
         };
-        response.filter = crate::extension_gateway::ResponseFilter::start(&path, Some(&body)).await;
         Ok(Opened { lane, response })
     }))).await
 }
@@ -1958,6 +1991,9 @@ async fn handle_with_limit(
                             }
                             continue;
                         }
+                        if response.retry.as_ref().is_some_and(|retry| retry.remaining == 0) {
+                            response.retry = None;
+                        }
                         let id = response.ready.connection.clone();
                         if let Some(socket) = response.ready.socket.take() {
                             connections.insert(id.clone(), start_connection(id.clone(), socket, events_tx.clone()));
@@ -2042,7 +2078,11 @@ async fn handle_with_limit(
                                     retry.tried_keys.insert(gateway.candidate.key.clone());
                                     retry.remaining = retry.remaining.saturating_sub(1);
                                     retry.fallback_error = Some(text.to_string());
-                                    let retry_body = retry.body.clone();
+                                    let retry_body = if retry.remaining == 0 {
+                                        std::mem::take(&mut retry.body)
+                                    } else {
+                                        retry.body.clone()
+                                    };
                                     let retry_headers = retry.headers.clone();
                                     drop(response);
                                     let (opener, registry, path, sender) = (
@@ -2118,7 +2158,11 @@ async fn handle_with_limit(
                                 retry.tried_keys.insert(gateway.candidate.key.clone());
                                 retry.remaining = retry.remaining.saturating_sub(1);
                                 retry.fallback_error = Some(text.to_string());
-                                let retry_body = retry.body.clone();
+                                let retry_body = if retry.remaining == 0 {
+                                    std::mem::take(&mut retry.body)
+                                } else {
+                                    retry.body.clone()
+                                };
                                 let retry_headers = retry.headers.clone();
                                 drop(response);
                                 let (opener, registry, path, sender) = (
@@ -2164,7 +2208,7 @@ async fn handle_with_limit(
                     if kind.ends_with(".delta") { response.log.mark_first_token_at(crate::launcher::current_time_ms()); }
                     forward_response_event(&mut ws, &lane, response, &text, terminal).await?;
                     if !terminal {
-                        response.forwarded_any_event = true;
+                        response.mark_event_forwarded();
                     }
                     if terminal {
                         finish_response(&mut ws, &lane, response).await?;
@@ -2201,6 +2245,87 @@ async fn handle_with_limit(
                 UpstreamEvent::Frame(_, _) => bail!("WS 上游返回非 JSON 文本事件"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_state_tests {
+    use super::*;
+
+    #[test]
+    fn retry_state_only_retains_body_with_multiple_candidates_and_releases_on_first_event() {
+        let body = json!({ "model": "gpt-5", "input": "large payload" });
+        let headers = ClientHeaders::read("GET /v1/responses HTTP/1.1\r\n\r\n");
+
+        assert!(build_initial_retry_state(None, true, 0, body.clone(), headers.clone()).is_none());
+        assert!(build_initial_retry_state(None, true, 1, body.clone(), headers.clone()).is_none());
+        assert!(build_initial_retry_state(None, false, 3, body.clone(), headers.clone()).is_none());
+
+        let multi = build_initial_retry_state(None, true, 3, body.clone(), headers.clone())
+            .expect("multiple candidates should retain retry state");
+        assert_eq!(multi.remaining, 2);
+        assert_eq!(multi.body, body);
+
+        let capped = build_initial_retry_state(None, true, 16, body.clone(), headers.clone())
+            .expect("retry budget should be capped");
+        assert_eq!(capped.remaining, MAX_WS_FAILOVER_RETRIES);
+
+        // 末次重试 remaining == 0 时释放 body，仅保留 tried_keys 与 fallback_error。
+        let exhausted = RetryState {
+            body: body.clone(),
+            headers: headers.clone(),
+            remaining: 0,
+            tried_keys: HashSet::new(),
+            fallback_error: Some("{\"type\":\"error\"}".into()),
+        };
+        let preserved =
+            build_initial_retry_state(Some(exhausted), false, 2, Value::Null, headers.clone())
+                .expect("final retry keeps dedup metadata");
+        assert_eq!(preserved.body, Value::Null);
+        assert_eq!(
+            preserved.fallback_error.as_deref(),
+            Some("{\"type\":\"error\"}")
+        );
+
+        let mut response = ActiveResponse {
+            ready: Box::new(PreparedWebsocket {
+                connection: String::new(),
+                fingerprint: String::new(),
+                relay: String::new(),
+                body: Value::Null,
+                can_interrupt: false,
+                socket: None,
+                registration: None,
+                headers: reqwest::header::HeaderMap::new(),
+                gateway: None,
+                rotation: None,
+                recorder: None,
+                busy: None,
+            }),
+            log: crate::launcher::ProxyRequestLog::begin_with(
+                "GET",
+                "/v1/responses",
+                None,
+                None,
+                true,
+            ),
+            reservation: Reservation {
+                slot: None,
+                submitted: true,
+            },
+            transformer: crate::protocol_proxy::ResponsesSseTransformer::for_request(None),
+            filter: None,
+            started: Instant::now(),
+            response_id: None,
+            forwarded_any_event: false,
+            has_previous_response_id: false,
+            failure_class: None,
+            retry: Some(multi),
+        };
+        assert!(response.retry.is_some());
+        response.mark_event_forwarded();
+        assert!(response.forwarded_any_event);
+        assert!(response.retry.is_none());
     }
 }
 

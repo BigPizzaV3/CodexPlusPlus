@@ -1090,7 +1090,7 @@ async fn apply_chain(
         .and_then(|map| map.remove("__credential"))
         .filter(|_| credential_owners.is_some());
     match run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref()), allow_limits).await {
-        Ok(result) => {
+        Ok(mut result) => {
             if let Some(rejected) = result.get("rejected").filter(|value| value.is_object()) {
                 let reason = rejected.get("reason").and_then(Value::as_str).unwrap_or("拓展拒绝了这一步").to_string();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1106,7 +1106,8 @@ async fn apply_chain(
                 );
             }
             if result["changed"] == true && result["body"].is_object() {
-                *request = result["body"].clone();
+                // 直接移走改写后的正文，不再整份克隆（#3362：长上下文时多一份就是数十 MiB）。
+                *request = result["body"].take();
             }
             // upstream 段加的请求头接在 request 段的后面。
             let mut headers = if upstream_stage { extension_headers() } else { Vec::new() };

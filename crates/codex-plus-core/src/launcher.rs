@@ -2495,6 +2495,12 @@ async fn dispatch_helper_connection(
 ) -> anyhow::Result<()> {
     let request = match read_http_request(&mut stream).await {
         Ok(request) => request,
+        // 读到请求头后发现提交余量不足，或接收缓冲分配失败：统一回 503 local_memory_pressure，
+        // 带上标记头，本机双跳的第一跳不会在同一进程里重发（#3362）。
+        Err(error) if error.is_memory_pressure() => {
+            proxy_memory::write_pressure_response(&mut stream).await?;
+            return Ok(());
+        }
         Err(error) => {
             let body = serde_json::to_vec(&serde_json::json!({
                 "status": "failed",
@@ -2630,8 +2636,9 @@ async fn dispatch_helper_connection(
                         method,
                         raw_path,
                         &request_headers,
-                        &request.body,
-                        request.read_ahead.clone(),
+                        // 正文整份移交给网关，不再借用：否则这份原文会在整个流式响应期间一直活着（#3362）。
+                        request.body,
+                        request.read_ahead,
                         remote_addr_text,
                     )),
                 ),
@@ -2722,6 +2729,17 @@ async fn dispatch_helper_connection(
             configured_http_body_bytes(),
         ) {
             Ok(body) => body,
+            Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+                proxy_memory::write_pressure_response(&mut stream).await?;
+                log_helper_response(
+                    "helper.protocol_proxy_decode_memory_pressure",
+                    method,
+                    path,
+                    "503 Service Unavailable",
+                    remote_addr_text,
+                );
+                return Ok(());
+            }
             Err(error) => {
                 let body = serde_json::to_vec(&serde_json::json!({
                     "status": "failed",
@@ -2897,6 +2915,68 @@ pub(crate) fn decode_protocol_proxy_request_body(
     decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
 }
 
+/// 同 [`decode_protocol_proxy_request_body`]，但接管正文：未压缩时直接把缓冲移交给 String，不再复制一份。
+/// 分配失败时返回 [`proxy_memory::MemoryPressure`]（调用方回 503）。
+pub(crate) fn decode_protocol_proxy_request_body_owned(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+) -> anyhow::Result<String> {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+/// zstd 解码允许的最大窗口（2^23 = 8 MiB）。正常客户端的压缩级别用不到更大的窗口；
+/// 帧头声明超大窗口的「压缩炸弹」在分配之前就被拒绝。
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+/// 解码时每次从解压器读取的块大小。
+const ZSTD_READ_CHUNK: usize = 64 * 1024;
+/// 解码缓冲每次至少增长这么多；之后按当前长度的一半增长，且不超过上限。
+const ZSTD_GROW_MIN: usize = 1024 * 1024;
+
+fn decode_memory_pressure() -> anyhow::Error {
+    anyhow::Error::new(proxy_memory::MemoryPressure)
+}
+
+/// zstd 自己的分配失败（创建解压上下文、窗口缓冲）映射成内存压力；
+/// 「帧需要过多内存」属于窗口超限，是请求本身的问题，照旧按 400 处理。
+fn zstd_io_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::OutOfMemory
+        || error.to_string().to_ascii_lowercase().contains("allocation")
+    {
+        decode_memory_pressure()
+    } else {
+        error.into()
+    }
+}
+
+fn decode_zstd_limited(body: &[u8], max_body_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body)).map_err(zstd_io_error)?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(zstd_io_error)?;
+    let mut chunk = vec![0_u8; ZSTD_READ_CHUNK];
+    let mut decoded: Vec<u8> = Vec::new();
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(zstd_io_error(error)),
+        };
+        if decoded.len().saturating_add(read) > max_body_bytes {
+            anyhow::bail!("解压后的请求体超过大小限制");
+        }
+        // 不用 read_to_end 的翻倍增长：按 1.5 倍、封顶到上限地可失败扩容，
+        // 分配失败时回 503，而不是让进程在堆分配里中止。
+        if decoded.capacity() - decoded.len() < read {
+            let grow = (decoded.len() / 2)
+                .max(ZSTD_GROW_MIN)
+                .max(read)
+                .min(max_body_bytes - decoded.len());
+            decoded.try_reserve_exact(grow).map_err(|_| decode_memory_pressure())?;
+        }
+        decoded.extend_from_slice(&chunk[..read]);
+    }
+    Ok(decoded)
+}
+
 fn decode_proxy_body_limited<'a>(
     body: impl Into<std::borrow::Cow<'a, [u8]>>,
     content_encoding: Option<&str>,
@@ -2908,14 +2988,7 @@ fn decode_proxy_body_limited<'a>(
         // 常驻 helper 已拥有正文，直接移交给 String。借用正文的网关调用仍可保留原文。
         body.into_owned()
     } else if encoding.eq_ignore_ascii_case("zstd") {
-        let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body.as_ref()))?;
-        let mut limited = decoder.take((max_body_bytes + 1) as u64);
-        let mut decoded = Vec::new();
-        limited.read_to_end(&mut decoded)?;
-        if decoded.len() > max_body_bytes {
-            anyhow::bail!("解压后的请求体超过大小限制");
-        }
-        decoded
+        decode_zstd_limited(body.as_ref(), max_body_bytes)?
     } else {
         anyhow::bail!("不支持的 Content-Encoding：{encoding}");
     };
@@ -3215,6 +3288,10 @@ impl ProxyRequestLog {
                 final_response_evidence: None,
                 final_response_id: None,
                 agent: None,
+                request_body_bytes: None,
+                inline_image_count: None,
+                inline_image_bytes: None,
+                payload_shrunk: None,
             },
             written: false,
             silent,
@@ -3253,6 +3330,7 @@ impl ProxyRequestLog {
         self.entry.retry_reasons = trace.retry_reasons.clone();
         self.entry.attempt_details = trace.attempt_details.clone();
         self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+        self.entry.apply_payload_stats(trace);
         if let Some(first_output_at_ms) = trace.first_output_at_ms {
             self.entry.first_token_ms =
                 Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3290,6 +3368,7 @@ impl ProxyRequestLog {
             self.entry.retry_reasons = trace.retry_reasons.clone();
             self.entry.attempt_details = trace.attempt_details.clone();
             self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+            self.entry.apply_payload_stats(trace);
             if let Some(first_output_at_ms) = trace.first_output_at_ms {
                 self.entry.first_token_ms =
                     Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3418,13 +3497,28 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
-const LARGE_REQUEST_BYTES: usize = 512 * 1024;
-#[cfg(any(windows, test))]
-mod proxy_memory;
+pub(crate) const LARGE_REQUEST_BYTES: usize = 512 * 1024;
+// 各平台都编译：非 Windows 取不到提交额度，预留只计数、不拦截。网关入口也用它做预留（#3362）。
+pub(crate) mod proxy_memory;
 mod proxy_stream;
 pub(crate) mod ssh_relay;
 mod web_search_stream;
 pub(crate) use proxy_stream::forward_upstream_stream;
+
+fn protocol_proxy_memory_route(
+    opener: &ProxyOpener,
+    hops_through_gateway: bool,
+) -> Option<proxy_memory::Route> {
+    // 本机双跳（Codex 直连代理 → 同进程 /gw/codex/v1/responses）的第一跳不额外预留，
+    // 由第二跳按 Route::Gateway 统一预留一次，避免单笔请求在同进程内被重复计成 6x + 10x。
+    if hops_through_gateway {
+        None
+    } else if matches!(opener, ProxyOpener::Gateway(_)) {
+        Some(proxy_memory::Route::Gateway)
+    } else {
+        Some(proxy_memory::Route::Direct)
+    }
+}
 
 pub(crate) async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
@@ -3437,13 +3531,21 @@ pub(crate) async fn handle_protocol_proxy_connection(
     remote_addr_text: Option<String>,
     opener: ProxyOpener,
 ) -> anyhow::Result<()> {
-    // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
-    #[cfg(windows)]
-    if proxy_memory::respond_if_exhausted(stream, request_body.len()).await? {
-        return Ok(());
-    }
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
+    // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
+    // 预留持有到这个函数返回（响应转发完、出错或客户端断开），期间计入进程级在途预留。
+    let _memory = match protocol_proxy_memory_route(&opener, hops_through_gateway) {
+        Some(memory_route) => {
+            let Some(reservation) =
+                proxy_memory::reserve_or_respond(stream, request_body.len(), memory_route).await?
+            else {
+                return Ok(());
+            };
+            reservation
+        }
+        None => proxy_memory::MemoryReservation::none(),
+    };
     // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
     let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
@@ -3538,6 +3640,32 @@ async fn handle_protocol_proxy_connection_inner(
                 let vlm_failure = error.downcast_ref::<crate::vision::VlmPreprocessError>();
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
+                if let Some(mem_err) = error.downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>() {
+                    request_log.entry.locally_rejected = true;
+                    let error_chain = mem_err.to_string();
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "error": {
+                            "message": error_chain.clone(),
+                            "type": "server_error",
+                            "code": crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE,
+                        }
+                    }))?;
+                    crate::launcher::proxy_memory::write_pressure_response_with_body(
+                        stream,
+                        "application/json; charset=utf-8",
+                        &body,
+                    )
+                    .await?;
+                    log_helper_proxy_failure(
+                        "helper.protocol_proxy_memory_pressure",
+                        method,
+                        path,
+                        &error_chain,
+                        remote_addr_text,
+                    );
+                    request_log.record_error("503 Service Unavailable", error_chain);
+                    return Ok(());
+                }
                 let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
                     || retired_model.is_some()
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
@@ -3583,6 +3711,10 @@ async fn handle_protocol_proxy_connection_inner(
         let status = upstream.status();
         let upstream_content_type = upstream.content_type.clone();
         let upstream_body = upstream.read_body().await?;
+        // 与成功分支一致：请求检查器也要能看到上游的错误原文（413 等）。
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+        }
         request_log.record_usage_json(&upstream_body);
         let mut error = crate::protocol_proxy::responses_error_from_upstream(
             upstream.status_code,
@@ -3599,6 +3731,12 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
             ),
         );
+        // 413 附带请求体大小、图片统计与可操作的缩小建议（#3879），保留原 code 与 type。
+        if upstream.status_code == 413 {
+            if let Some(trace) = upstream.request_trace.as_ref() {
+                crate::protocol_proxy::annotate_payload_too_large(&mut error, trace);
+            }
+        }
         // 网关池里有好几家：Agent 看到的错误补上是哪一家、哪个模型、什么状态码（#2741）。
         if matches!(opener, ProxyOpener::Gateway(_)) {
             crate::protocol_proxy::annotate_gateway_upstream_error(
@@ -5799,6 +5937,16 @@ async fn handle_chat_completions_proxy_connection(
     path: &str,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
+    // 与 Responses 直连同一套大请求保护：预留持有到响应转发结束（#3362）。
+    let Some(_memory) = proxy_memory::reserve_or_respond(
+        stream,
+        request_body.len(),
+        proxy_memory::Route::Direct,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let mut upstream = match crate::protocol_proxy::open_chat_completions_proxy_request(
         request_body,
         request_user_agent,
@@ -6725,6 +6873,19 @@ impl HttpRequestReadError {
     fn status(&self) -> &'static str {
         self.status
     }
+
+    /// 读到请求头后提交余量不足，正文还没开始接收（#3362）。
+    fn memory_pressure() -> Self {
+        Self {
+            status: "503 Service Unavailable",
+            message: proxy_memory::PRESSURE_MESSAGE.to_string(),
+        }
+    }
+
+    /// 503 只用于本机内存压力（提交余量不足或接收缓冲分配失败），调用方据此回 local_memory_pressure。
+    fn is_memory_pressure(&self) -> bool {
+        self.status.starts_with("503")
+    }
 }
 
 impl std::fmt::Display for HttpRequestReadError {
@@ -6892,6 +7053,15 @@ async fn read_http_request_with_limits(
                     break;
                 }
                 framing = http_body_framing(&buffer[..end])?;
+                // 声明的大正文先查提交余量，再开始接收（也在回 100 Continue 之前）：
+                // 余量不够就不为正文分配接收缓冲，直接回 503（#3362）。超限的照旧走 413。
+                if let HttpBodyFraming::ContentLength(declared) = framing
+                    && declared >= LARGE_REQUEST_BYTES
+                    && declared <= limits.decoded
+                    && proxy_memory::admit_declared_body(declared).await.is_err()
+                {
+                    return Err(HttpRequestReadError::memory_pressure());
+                }
                 // 部分客户端在长上下文请求上会等 100 才上传正文。先验证分帧和长度，
                 // 避免双方互等；已发送正文、升级请求和超限请求均不回临时响应。
                 if buffer.len() == end + 4
@@ -12346,5 +12516,31 @@ mod injection_budget_tests {
             ps_with_compat,
             None,
         ));
+    }
+
+    #[test]
+    fn protocol_proxy_memory_route_skips_redundant_first_hop_reservation_for_gateway() {
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, true),
+            None
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, false),
+            Some(super::proxy_memory::Route::Direct)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Codex),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Grok),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
+        );
     }
 }

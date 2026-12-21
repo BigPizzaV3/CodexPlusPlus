@@ -491,6 +491,10 @@ mod tests {
             phase: None,
             error: None,
             stream_outcome: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
             usage: Some(RequestUsage {
                 input_tokens: input,
                 cached_tokens: cached,
