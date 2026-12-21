@@ -58,6 +58,11 @@ fn library_move_file(path: &str) -> Option<&str> {
         .and_then(|tail| tail.strip_suffix("/move"))
         .filter(|file| request::owned_library(file))
 }
+fn library_opened_file(path: &str) -> Option<&str> {
+    path.strip_prefix(LIBRARY_FILES)
+        .and_then(|tail| tail.strip_suffix("/opened"))
+        .filter(|file| request::owned_library(file))
+}
 fn library_favorite_id(path: &str) -> Option<&str> {
     path.strip_prefix("/backend-api/files/library/favorites/")
         .filter(|favorite| request::owned_library_favorite(favorite))
@@ -79,8 +84,7 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
             if p == "/backend-api/files"
                 || p == "/backend-api/files/process_upload_stream"
                 || p == LIBRARY
-                || p.strip_prefix(LIBRARY_FILES)
-                    .is_some_and(|tail| tail.ends_with("/opened"))
+                || library_opened_file(p).is_some()
                 || p == LIBRARY_FAVORITES
                 || p == LIBRARY_FAVORITES_STATUS
                 || p == LIBRARY_DIRECTORIES
@@ -101,10 +105,7 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
         ("POST", LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES) => true,
         ("PATCH", p) if library_move_file(p).is_some() => true,
         ("DELETE", p) if library_favorite_id(p).is_some() => true,
-        ("POST", p) if p.starts_with(LIBRARY_FILES) => p
-            .strip_prefix(LIBRARY_FILES)
-            .and_then(|tail| tail.strip_suffix("/opened"))
-            .is_some_and(request::owned_library),
+        ("POST", p) if library_opened_file(p).is_some() => true,
         ("PUT", p) => p.strip_prefix(UPLOAD).is_some_and(request::owned),
         ("GET", HISTORY | "/backend-api/my/recent/image_gen/conversation") => true,
         ("POST", LIBRARY) => true,
@@ -119,17 +120,11 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
                 tail.strip_suffix("/thumbnail_url")
                     .is_some_and(|file| request::owned(file) || request::owned_library(file))
             }),
-        ("GET", p) if p.starts_with(LIBRARY_FILES) => p[LIBRARY_FILES.len()..]
-            .split('/')
-            .next()
-            .is_some_and(request::owned_library),
+        ("GET", p) if library_file_read(p) => true,
         ("GET", p) => {
             p.strip_prefix(DOWNLOAD)
                 .or_else(|| p.strip_prefix(DOWNLOAD_META))
                 .is_some_and(request::owned)
-                || p.strip_prefix(LIBRARY_FILES)
-                    .map(|tail| tail.split('/').next().unwrap_or_default())
-                    .is_some_and(request::owned_library)
                 || p.strip_prefix(DETAIL)
                     .is_some_and(|cid| uuid::Uuid::parse_str(cid).is_ok())
         }
@@ -157,6 +152,15 @@ fn library_file_read(path: &str) -> bool {
                 "" | "node" | "content_url" | "download_url" | "thumbnail_url" | "sharing-state"
             )
     })
+}
+
+fn preflight_content_type_only(headers: &str) -> bool {
+    super::request_header(headers, "access-control-request-headers")
+        .is_none_or(|names| {
+            names
+                .split(',')
+                .all(|name| name.trim().eq_ignore_ascii_case("content-type"))
+        })
 }
 
 fn response_cors_headers(method: &str, path: &str) -> &'static str {
@@ -279,9 +283,7 @@ pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bo
                     | LIBRARY_FAVORITES
                     | LIBRARY_FAVORITES_STATUS
                     | LIBRARY_DIRECTORIES
-            ) || path
-                .strip_prefix(LIBRARY_FILES)
-                .is_some_and(|tail| tail.ends_with("/opened")),
+            ) || library_opened_file(path).is_some(),
             Some("PATCH") => library_move_file(path).is_some(),
             Some("DELETE") => library_favorite_id(path).is_some(),
             Some("PUT") => path.strip_prefix(UPLOAD).is_some_and(request::owned),
@@ -291,15 +293,7 @@ pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bo
             && origin == Some("app://-")
             && matches!(fetch_dest, None | Some("empty"))
             && preflight_route
-            && matches!(
-                super::request_header(headers, "access-control-request-headers"),
-                None | Some("content-type")
-            )
-            && (!matches!(requested_method, Some("POST" | "PATCH" | "PUT"))
-                || matches!(
-                    super::request_header(headers, "access-control-request-headers"),
-                    None | Some("content-type")
-                ));
+            && preflight_content_type_only(headers);
     }
     fetch_site != Some("cross-site") || origin == Some("app://-")
 }

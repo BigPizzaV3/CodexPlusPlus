@@ -85,6 +85,21 @@ fn narrow_dispatch() {
         &format!("{LIBRARY_FILES}libfile_0123456789abcdef0123456789abcdef/opened"),
         b"{}"
     ));
+    assert!(!candidate(
+        "OPTIONS",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        b""
+    ));
+    assert!(!candidate(
+        "POST",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        b"{}"
+    ));
+    assert!(!allowed_headers_for(
+        "OPTIONS",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        "OPTIONS / HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type\r\n"
+    ));
     let local_read_headers = "GET / HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\n";
     assert!(allowed_headers_for(
         "GET",
@@ -101,6 +116,11 @@ fn narrow_dispatch() {
         "OPTIONS",
         &move_path,
         &favorite_preflight.replace("Method: POST", "Method: PATCH")
+    ));
+    assert!(allowed_headers_for(
+        "OPTIONS",
+        LIBRARY_FAVORITES_STATUS,
+        &favorite_preflight.replace("content-type", "Content-Type")
     ));
     assert!(
         response_cors_headers("PATCH", &move_path).contains("Access-Control-Allow-Methods: PATCH")
@@ -484,6 +504,7 @@ fn image_handler_can_be_run_by_the_async_server() {
     send(handle(&session, &mut bytes, "POST", CONVERSATION, &[], false));
 }
 
+#[test]
 fn local_library_favorites_and_sharing_state_load_without_cloud_access() {
     let mut db = db();
     let library_file = finish_one_output(&mut db);
@@ -520,6 +541,13 @@ fn local_library_favorites_and_sharing_state_load_without_cloud_access() {
     assert_eq!(favorites["items"][0]["favorite_id"], favorite_id);
     assert_eq!(favorites["items"][0]["item"]["id"], library_file);
     assert!(favorites["cursor"].is_null());
+    let content = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_FILES}{library_file}/content_url"),
+        &json!({}),
+    );
+    assert_eq!(content["file_size_bytes"], pixel().len());
 
     let repeated = api_json(
         &db,
