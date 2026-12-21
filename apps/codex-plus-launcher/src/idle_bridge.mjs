@@ -24,8 +24,11 @@ mkdirSync(folder);
 const rollout = join(folder, "rollout-2026-01-02T12-00-00-" + sessionId + ".jsonl");
 const timestamp = "2026-01-02T12:00:00Z";
 const usage = { input_tokens: 200, cached_input_tokens: 100, output_tokens: 10, total_tokens: 210 };
+// 可单独放大每个会话，测量首刷及缓存保留的宿主 RSS。常规对照仍为每个会话 1,000 条。
+const messages = Number(process.env.CODEX_PLUS_IDLE_TEST_MESSAGES ?? 1000);
+assert.ok(Number.isInteger(messages) && messages >= 1 && messages <= 12000);
 const rows = [{ timestamp, type: "session_meta", payload: { id: sessionId } }];
-for (let n = 0; n < 1000; n++) {
+for (let n = 0; n < messages; n++) {
   rows.push({ timestamp, type: "response_item", payload: { type: "message", id: "u-" + n,
     role: "user", content: [{ type: "input_text", text: "fixture".repeat(128) }] } });
 }
@@ -130,7 +133,7 @@ run([
 ].join("\n"));
 await wait(seconds === 600 ? 30000 : 1000);
 started = performance.now();
-console.error("idle sampling", { adaptive, seconds });
+console.error("idle sampling", { adaptive, seconds, messages });
 await wait(seconds * 1000);
 started = Infinity;
 // 结束计数后，等恰好在采样边界发出的读请求被 Rust 回复，避免提前关闭管道。

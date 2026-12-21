@@ -13,6 +13,21 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 static CACHE: LazyLock<Mutex<RolloutReadCache<CachedEvents, 64>>> = LazyLock::new(Default::default);
+// #3362：20 个长会话的订阅首刷就可能留下数百 MiB。按解析后的事件估算缓存占用，
+// 图像等不会进入事件的内容不计。仅决定旧缓存何时释放，不截断行、不限制可读取的历史。
+const CACHE_BUDGET: u64 = 64 * 1024 * 1024;
+
+fn event_weight(events: &[Value]) -> u64 {
+    // 估算两层 JSON 对象、键和固定字段。动态文本、工具输入输出等另计实际字节。
+    const PER_EVENT: u64 = 1536;
+    events.iter().map(|event| {
+        let strings = event["data"].as_object().into_iter().flat_map(|data| data.values())
+            .filter_map(Value::as_str)
+            .map(|text| text.len() as u64)
+            .sum::<u64>();
+        PER_EVENT + strings
+    }).sum()
+}
 
 #[derive(Default, Clone)]
 struct Checkpoint {
@@ -28,6 +43,7 @@ struct CachedEvents {
     changed: Option<i128>,
     anchors: u64,
     checkpoint: Checkpoint,
+    weight: u64,
     events: Arc<Vec<Value>>,
 }
 
@@ -139,8 +155,12 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         "读取会话时文件已被改写"
     );
     // 上述读取全部成功后才发布。并行查询仍持有旧快照时由 Arc 保留它的完整内容。
+    // 追加只计算新事件和上次末尾的未提交行。每次重新统计整份历史会抵消增量读取。
+    let mut weight = event_weight(&delta);
     let events = if let Some(base) = base {
-        let mut events = cached.take().expect("追加已有快照").events;
+        let old = cached.take().expect("追加已有快照");
+        weight += old.weight.saturating_sub(event_weight(&old.events[base..]));
+        let mut events = old.events;
         let data = Arc::make_mut(&mut events);
         data.truncate(base);
         data.extend(delta);
@@ -155,8 +175,13 @@ pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value
         changed,
         anchors: signature,
         checkpoint,
+        weight,
         events: Arc::clone(&events),
     });
+    let retired = CACHE.lock().unwrap_or_else(|err| err.into_inner())
+        .account(&slot, weight, CACHE_BUDGET);
+    drop(cached);
+    drop(retired);
     Ok(events)
 }
 
@@ -269,6 +294,27 @@ mod tests {
         assert_eq!(before[0]["data"]["text"], "old");
         assert_eq!(cached_rollout_events(&path)?[0]["data"]["text"], "new");
         Ok(())
+    }
+
+    #[test]
+    fn cache_weight_only_counts_the_latest_form_of_an_unterminated_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.jsonl");
+        std::fs::write(&path, message(&"界".repeat(2048))).unwrap();
+        let check = || {
+            let events = cached_rollout_events(&path).unwrap();
+            let slot = CACHE.lock().unwrap().slot(&path);
+            assert_eq!(slot.lock().unwrap().as_ref().unwrap().weight, event_weight(&events));
+            events
+        };
+        let first = check();
+        assert!(event_weight(&first) >= 6144);
+        append(&path, b"\n");
+        assert_eq!(check(), first);
+        append(&path, format!("{}\n", message("new")).as_bytes());
+        assert_eq!(check().len(), 2);
+        std::fs::write(&path, format!("{}\n", message("short"))).unwrap();
+        assert!(event_weight(&check()) < event_weight(&first));
     }
 
     #[test]
