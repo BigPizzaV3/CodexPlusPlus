@@ -375,6 +375,11 @@ impl Stream {
     /// 终态和事件两路都从相同的原始文本拆分，确保 output_index、消息 ID 和内容一致。
     pub(super) fn handle(&mut self, raw: &str, kind: &str, data: &Value) -> Option<Vec<String>> {
         let mut out = Vec::new();
+        if kind == "response.created" {
+            // 连续响应可以重新从输出项 0 开始。上一轮拆出的索引和序号只在该轮有效。
+            self.decide(&mut out);
+            *self = Self::default();
+        }
         if self.next_sequence.is_none() {
             self.next_sequence = data["sequence_number"].as_u64();
         }
@@ -420,8 +425,12 @@ impl Stream {
             }
             if let Some(text) = full {
                 // done 可能是唯一携带正文的事件，也可能是分片的权威完整副本。
-                pending.prefix = Prefix::default();
-                pending.prefix.push(text);
+                // 有的中转先发完整 delta，再用空 done 作分隔。已经发布的思考不能
+                // 因这个占位符被忘掉，否则 decide 会原样重放包含标签的缓存帧。
+                if !text.trim().is_empty() || pending.prefix.blocks.is_empty() {
+                    pending.prefix = Prefix::default();
+                    pending.prefix.push(text);
+                }
                 if part_done && pending.take_reasoning_part() {
                     self.publish_complete_blocks(&mut out);
                     return Some(out);
@@ -568,6 +577,49 @@ mod tests {
             json!({"type":"response.output_item.done","output_index":index,"item":message(id,&text)}),
         ]);
         frames
+    }
+
+    #[test]
+    fn empty_done_snapshot_does_not_replay_published_thinking_as_plain_text() {
+        let mut t = ResponsesSseTransformer::for_request(None);
+        let marker = think("draft");
+        let mut frames = native_message(0, "msg_a", &[&marker]);
+        for frame in &mut frames {
+            match frame["type"].as_str() {
+                Some("response.output_text.done") => frame["text"] = json!(""),
+                Some("response.content_part.done") => frame["part"]["text"] = json!(""),
+                _ => {}
+            }
+        }
+        let tool = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"x","arguments":"{}"});
+        frames.push(json!({"type":"response.output_item.done","output_index":1,"item":tool}));
+        frames.push(json!({"type":"response.completed","response":{"output":[message("msg_a",&marker),tool]}}));
+        let out = stream(&mut t, frames);
+        assert!(!out.iter().any(|event| event["type"] == "response.output_text.delta"));
+        let done: Vec<_> = out.iter().filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"].clone()).collect();
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0]["type"], "reasoning");
+        assert_eq!(done[1], tool);
+        assert_eq!(json!(done), out.last().unwrap()["response"]["output"]);
+    }
+
+    #[test]
+    fn created_starts_new_output_indexes_and_sequence_numbers() {
+        let mut t = ResponsesSseTransformer::for_request(None);
+        for id in ["msg_first", "msg_next"] {
+            let mut frames = vec![json!({"type":"response.created","response":{"id":id}})];
+            frames.extend(native_message(0, id, &["<think>draft</think>", "reply"]));
+            frames.push(json!({"type":"response.completed","response":{
+                "output":[message(id,"<think>draft</think>reply")]
+            }}));
+            let out = stream(&mut t, frames);
+            assert_eq!(out[0]["sequence_number"], 0);
+            let deltas: Vec<_> = out.iter().filter(|event| event["type"] == "response.output_text.delta")
+                .map(|event| (&event["output_index"], &event["delta"])).collect();
+            assert_eq!(deltas, vec![(&json!(1), &json!("reply"))]);
+            assert_eq!(out.last().unwrap()["response"]["output"][1]["id"], id);
+        }
     }
 
     #[test]
