@@ -252,6 +252,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                         }
                     }
                 }
+                crate::gateway::skydive::shutdown().await;
                 hooks.shutdown_helper(port).await;
             });
         })

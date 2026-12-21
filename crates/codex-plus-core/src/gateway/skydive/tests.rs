@@ -111,6 +111,7 @@ fn codex_pool_recognizes_chatgpt_bases_only_when_selected() {
         (Protocol::RawRoute, "rawRoute", "/v1/skydive"),
         (Protocol::CodexPool, "codexPool", "/realtime/sd"),
         (Protocol::OpenDive, "openDive", "/realtime/sd"),
+        (Protocol::SkyBridge, "skyBridge", "/v1/connect"),
     ] {
         assert_eq!(serde_json::to_value(kind).unwrap(), name);
         assert_eq!(serde_json::from_value::<Protocol>(json!(name)).unwrap(), kind);
@@ -143,7 +144,7 @@ async fn closed_by_default_and_rejects_invalid_offers_before_spending() {
         assert!(!status.contains(hidden));
     }
     assert_eq!(dispatch(Some(&binding), true, "POST", "/v1/skydive", headers, b"").await, Err(DENIED));
-    assert_eq!(Offer::parse(&vec![b' '; protocol::MAX_BODY + 1]).err().unwrap().0, 413);
+    assert_eq!(Offer::parse(&vec![b' '; protocol::MAX_BODY + 1], Protocol::CliProxyApi).err().unwrap().0, 413);
     for (pointer, wrong) in [("/session/type", json!("other")), ("/transport/type", json!("http")), ("/transport/dcid", json!(1)), ("/transport/sdp", json!("bad"))] {
         let mut invalid = offer();
         *invalid.pointer_mut(pointer).unwrap() = wrong;
@@ -229,6 +230,7 @@ async fn disabled_connector_interrupts_pending_request_and_bad_content_type_stay
     let task = offer();
     let (result, ()) = tokio::join!(send(&binding, "/v1/skydive", &task), mock);
     assert_eq!(result, Err(OFF));
+    assert_eq!(binding.snapshot().activity.pending, 0);
 }
 
 #[tokio::test]
@@ -303,16 +305,159 @@ async fn open_dive_checks_video_platform_and_utf8_context_before_forwarding() {
             *body.pointer_mut(path).unwrap() = invalid;
         }
         assert_eq!(send(&binding, "/realtime/sd", &body).await, Err(expected));
-        let parsed = Offer::parse(body.to_string().as_bytes()).unwrap();
+        let parsed = Offer::parse(body.to_string().as_bytes(), Protocol::OpenDive).unwrap();
         assert!(parsed.encode(Protocol::RealtimeSd).is_ok());
     }
     assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
     let mut valid = offer();
     valid["session"]["context"] = json!("é".repeat(16_384));
     valid["session"]["computer"]["timing"] = json!({"client_action_freshness": false});
-    let parsed = Offer::parse(valid.to_string().as_bytes()).unwrap();
+    let parsed = Offer::parse(valid.to_string().as_bytes(), Protocol::OpenDive).unwrap();
     let (_, body) = parsed.encode(Protocol::OpenDive).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), valid);
+}
+
+#[test]
+fn switch_only_revokes_the_expected_generation_after_a_verified_launch() {
+    let slot = RelaySlot(Mutex::new(None));
+    let (_temp, first) = fixture("https://relay.test/v1", Protocol::SkyBridge);
+    let (_next_temp, next) = fixture("https://relay.test/v1", Protocol::CodexPool);
+    let initial = slot.activate(first.clone()).unwrap();
+    assert_eq!(slot.activate(next.clone()).err(), Some("connector_active"));
+    let status = |running, setup_complete| official::Status {
+        host: "ChatGPT.app".into(), version: None, running, setup_complete,
+    };
+    assert_eq!(slot.switch_to_official("stale", || panic!("must not launch")).unwrap_err(), OFF.1);
+    let generation = &initial.generation;
+    for response in [Err("official_unverified"), Ok(status(true, false)), Ok(status(false, true))] {
+        let expected = response.as_ref().err().copied().unwrap_or("official_not_ready");
+        assert_eq!(slot.switch_to_official(generation, || response).unwrap_err(), expected);
+        assert!(Arc::ptr_eq(&slot.current().unwrap(), &first));
+        assert!(!*first.stop.borrow());
+    }
+
+    let late = slot.switch_to_official(generation, || {
+        slot.revoke(Some(generation)).unwrap();
+        slot.activate(next.clone()).unwrap();
+        Ok(status(true, true))
+    });
+    assert_eq!(late.unwrap_err(), OFF.1);
+    assert!(*first.stop.borrow() && !*next.stop.borrow());
+    assert!(Arc::ptr_eq(&slot.current().unwrap(), &next));
+    let returned = slot.switch_to_official(&next.info.generation, || Ok(status(true, true))).unwrap();
+    assert!(returned.running && returned.setup_complete);
+    assert!(slot.current().is_none() && *next.stop.borrow());
+}
+
+#[test]
+fn skybridge_optional_session_type_and_larger_snapshots_are_opt_in() {
+    let mut payload = offer();
+    payload["session"].as_object_mut().unwrap().remove("type");
+    let bytes = payload.to_string();
+    assert!(Offer::parse(bytes.as_bytes(), Protocol::SkyBridge).is_ok());
+    for kind in [Protocol::OpenDive, Protocol::CodexPool, Protocol::RealtimeSd, Protocol::RawRoute, Protocol::CliProxyApi] {
+        assert!(Offer::parse(bytes.as_bytes(), kind).is_err());
+    }
+    for invalid in [json!(null), json!([]), json!({"type":"other"}), json!({"type":null})] {
+        payload["session"] = invalid;
+        assert!(Offer::parse(payload.to_string().as_bytes(), Protocol::SkyBridge).is_err());
+    }
+    let mut payload = offer();
+    payload["session"]["state_snapshot"] = json!({"data":"x".repeat(protocol::MAX_BODY)});
+    let bytes = payload.to_string();
+    assert!(Offer::parse(bytes.as_bytes(), Protocol::SkyBridge).is_ok());
+    assert_eq!(Offer::parse(bytes.as_bytes(), Protocol::RealtimeSd).err().unwrap().0, 413);
+    payload["session"]["state_snapshot"] = json!("x".repeat(8 * protocol::MAX_BODY));
+    assert_eq!(Offer::parse(payload.to_string().as_bytes(), Protocol::SkyBridge).err().unwrap().0, 413);
+    assert_eq!(Offer::parse(&vec![0; 10 * protocol::MAX_BODY + 1], Protocol::SkyBridge).err().unwrap().0, 413);
+}
+
+#[tokio::test]
+async fn skybridge_health_is_loopback_only_and_never_confers_session_access() {
+    let (_temp, binding) = fixture("https://relay.test/v1", Protocol::SkyBridge);
+    let (_other, standard) = fixture("https://relay.test/v1", Protocol::RealtimeSd);
+    let get = "GET /healthz HTTP/1.1\r\n\r\n";
+    let health = dispatch(Some(&binding), true, "GET", "/healthz", get, b"").await.unwrap();
+    assert_eq!(health, (200, json!({"ok":true,"protocol":"skydive-v1"})));
+    assert_eq!(dispatch(Some(&standard), true, "GET", "/healthz", get, b"").await, Err(OFF));
+    assert_eq!(dispatch(Some(&binding), false, "GET", "/healthz", get, b"").await.unwrap_err().0, 403);
+    let browser = "GET /healthz HTTP/1.1\r\nOrigin: https://example.test\r\n\r\n";
+    assert_eq!(dispatch(Some(&binding), true, "GET", "/healthz", browser, b"").await.unwrap_err().0, 403);
+    assert_eq!(dispatch(Some(&binding), true, "POST", "/v1/connect", "", b"").await, Err(DENIED));
+    assert_eq!(send(&standard, "/v1/connect", &offer()).await, Err(OFF));
+    for suffix in ["dcid=1", "dcid=0&dcid=0", "dcid=-1", "key=secret", "dcid=0&url=test"] {
+        assert_eq!(send(&binding, &format!("/v1/connect?{suffix}"), &offer()).await,
+            Err(Error(400, "invalid_offer")));
+    }
+    let activity = binding.snapshot().activity;
+    assert_eq!((activity.pending, activity.answered, activity.failed), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn skybridge_forwards_one_offer_preserves_resume_fields_and_tracks_only_local_clients() {
+    for (base_path, client_path, upstream) in [
+        ("/team/v1", "/v1/connect?dcid=0", "/team/realtime/sd?dcid=0"),
+        ("/team/v1/connect/", "/realtime/sd", "/team/v1/connect?dcid=0"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_temp, binding) = fixture(&format!("http://{}{base_path}", listener.local_addr().unwrap()), Protocol::SkyBridge);
+        assert!(binding.info.signaling_url.ends_with("/v1/connect"));
+        let mut payload = offer();
+        payload["session"].as_object_mut().unwrap().remove("type");
+        payload["session"]["history"] = json!({"id":"hist","resume":true});
+        payload["session"]["input"] = json!(["test-task"]);
+        payload["transport"]["instant_connect"] = json!(true);
+        let request = payload.clone();
+        let active = binding.clone();
+        let mock = tokio::spawn(async move {
+            for probe in [true, false] {
+                let (socket, head, body) = receive(&listener).await;
+                assert!(head.starts_with(&format!("post {upstream} http/1.1")));
+                assert_eq!(active.snapshot().activity.pending, if probe { 0 } else { 1 });
+                let body: Value = serde_json::from_str(&body).unwrap();
+                if probe {
+                    assert_eq!(body["session"]["context"], "");
+                    assert!(body["session"].get("input").is_none());
+                } else {
+                    assert_eq!(body, request);
+                }
+                let answer = json!({
+                    "session":{"id":"secret-id","state_revision":7,"window_index":2,"debug":KEY,
+                        "history":{"id":"hist","number":3,"resume":true,"debug":KEY}},
+                    "transport":{"type":"webrtc","sdp":SDP,"trace":KEY}, "private":KEY
+                });
+                respond(socket, "201 Created", "Content-Type: application/json\r\n", &answer.to_string()).await;
+            }
+        });
+        binding.probe(SDP.to_owned()).await.unwrap();
+        assert_eq!(binding.snapshot().activity.answered, 0);
+        assert_eq!(send(&binding, client_path, &Value::Null).await, Err(Error(400, "invalid_offer")));
+        assert_eq!(binding.snapshot().activity.last_error, Some("invalid_offer"));
+        let (status, reply) = send(&binding, client_path, &payload).await.unwrap();
+        mock.await.unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(reply["session"], json!({"id":"secret-id","state_revision":7,"window_index":2,
+            "history":{"id":"hist","number":3,"resume":true}}));
+        assert!(!reply.to_string().contains(KEY));
+        let stats = binding.snapshot();
+        assert_eq!((stats.activity.pending, stats.activity.answered, stats.activity.failed), (0, 1, 1));
+        assert_eq!(stats.activity.last_error, None);
+        let serialized = serde_json::to_string(&stats).unwrap();
+        for secret in ["secret-id", "test-context", "test-task", KEY, &binding.token, "m=video"] {
+            assert!(!serialized.contains(secret));
+        }
+    }
+}
+
+#[test]
+fn skybridge_rejects_invalid_resume_metadata() {
+    for session in [
+        json!({"id":"s","history":{"id":""}}), json!({"id":"s","history":{"id":"h","resume":"yes"}}),
+        json!({"id":"s","state_revision":-1}), json!({"id":"s","window_index":"2"}),
+    ] {
+        let bytes = json!({"session":session,"transport":{"type":"webrtc","sdp":SDP}}).to_string();
+        assert_eq!(protocol::answer(bytes.as_bytes(), Protocol::SkyBridge, None), Err(protocol::BAD_ANSWER));
+    }
 }
 
 #[tokio::test]
@@ -367,7 +512,7 @@ async fn rawroute_uses_multipart_control_socket_and_releases_the_same_call() {
 async fn rawroute_bad_answer_releases_lease_and_unsupported_input_is_not_dropped() {
     let mut task = offer();
     task["session"]["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_image"}]}]);
-    let incoming = Offer::parse(task.to_string().as_bytes()).unwrap();
+    let incoming = Offer::parse(task.to_string().as_bytes(), Protocol::RawRoute).unwrap();
     assert_eq!(incoming.encode(Protocol::RawRoute).unwrap_err().0, 422);
     assert!(incoming.encode(Protocol::CliProxyApi).is_ok());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

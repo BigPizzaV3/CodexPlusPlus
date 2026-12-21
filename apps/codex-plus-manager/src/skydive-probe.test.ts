@@ -71,6 +71,29 @@ test("未能验证官方应用时禁止打开，仍可重新检测", async () =>
   assert.match(html, /aria-label="刷新官方应用状态"/);
 });
 
+test("已启用中转时可以切回官方，显示的客户端状态不冒充官方会话", async () => {
+  const { OfficialSkydiveCard, SkydiveActivityRow } = await panel;
+  const card = renderToStaticMarkup(createElement(OfficialSkydiveCard, {
+    status: { host: "ChatGPT.app", version: "26.1217", running: true, setupComplete: true },
+    busy: null, message: null, onAction: () => assert.fail(), onReturn: () => assert.fail(),
+  }));
+  assert.match(card, /切回官方应用/);
+  assert.match(card, /不会使用下方中转/);
+  assert.doesNotMatch(card, /已连接|已连通|已登录/);
+  for (const [pending, answered, failed, lastError, label] of [
+    [0, 0, 0, null, "等待客户端"],
+    [1, 0, 0, null, "协商中"],
+    [0, 1, 0, null, "已收到应答"],
+    [0, 1, 1, "relay_forbidden", "上次请求失败"],
+  ] as const) {
+    const activity = { pending, answered, failed, lastError };
+    const html = renderToStaticMarkup(createElement(SkydiveActivityRow, { activity }));
+    assert.ok(html.includes(label));
+    assert.ok(html.includes(lastError ? "403" : "不含自测"));
+    assert.doesNotMatch(html, /官方已|数据通道已连通|cpx-sd-|relay_forbidden/);
+  }
+});
+
 test("Skydive 页签全部提示都有英文翻译", () => {
   const panel = readFileSync(new URL("./SkydivePanel.tsx", import.meta.url), "utf8");
   for (const match of panel.matchAll(/\bt\("([^"]+)"\)/g)) {
@@ -82,6 +105,7 @@ test("Skydive 协议选择提示正确的地址和凭据，开启后锁定选择
   const { SkydiveProtocolRow } = await panel;
   for (const [protocol, label, route, guidance] of [
     ["cliProxyApi", "CLIProxyAPI", "/v1/skydive", "Skydive 转发"],
+    ["skyBridge", "SkyBridge", "/realtime/sd", "/v1/connect"],
     ["codexPool", "codex-pool", "/realtime/sd", "池令牌"],
     ["openDive", "OpenDive sd-server", "/realtime/sd", "32 KiB"],
     ["realtimeSd", "Realtime SD", "/realtime/sd", "挂载路径"],
@@ -107,26 +131,34 @@ test("信令地址展示和复制都采用后端按协议返回的本机 URL", (
 const sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
 const answer = { session: { id: "test-session" }, transport: { sdp: "test-answer" } };
 
-function fixture() {
+function fixture(verifySession = false) {
   const log: string[] = [];
+  const offer = verifySession ? sdp + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n" : sdp;
   const channel = {
     readyState: "connecting",
     onopen: null as (() => void) | null,
+    onmessage: null as ((event: { data: unknown }) => void) | null,
     close() { log.push("channel closed"); },
   };
   const peer = {
     iceGatheringState: "complete",
-    localDescription: { sdp: sdp + "a=candidate:local\r\n" },
+    localDescription: { sdp: offer + "a=candidate:local\r\n" },
     addTransceiver(kind: string, options: RTCRtpTransceiverInit) {
+      if (kind === "audio") {
+        assert.ok(verifySession);
+        assert.deepEqual(options, { direction: "sendrecv" });
+        return {};
+      }
       assert.equal(kind, "video");
       assert.deepEqual(options, { direction: "sendonly" });
       return {};
     },
     createDataChannel(_label: string, options: RTCDataChannelInit) {
+      assert.equal(_label, verifySession ? "skydive-events" : "oai-events");
       assert.deepEqual(options, { ordered: true, negotiated: true, id: 0 });
       return channel;
     },
-    async createOffer() { return { type: "offer", sdp }; },
+    async createOffer() { return { type: "offer", sdp: offer }; },
     async setLocalDescription() { log.push("local"); },
     async setRemoteDescription(value: RTCSessionDescriptionInit) {
       assert.deepEqual(value, { type: "answer", sdp: "test-answer" });
@@ -135,6 +167,7 @@ function fixture() {
     close() { log.push("peer closed"); },
   };
   const transport = {
+    verifySession,
     async signal(value: string) {
       log.push("signal");
       assert.equal(value, peer.localDescription.sdp);
@@ -198,9 +231,64 @@ test("应用远端描述失败或用户取消，及时释放 RawRoute 租约", a
   assert.deepEqual(b.log.slice(-3), ["channel closed", "peer closed", "hangup test-session"]);
 });
 
-test("测试从不采集媒体或处理远程操作，入口仅管理器主窗口可用", () => {
+test("SkyBridge 必须收到对应的 session.created，忽略指令、无效帧和超大帧", async () => {
+  const f = fixture(true);
+  const result = f.run();
+  await tick();
+  f.channel.onopen!();
+  for (const data of ["{", "null", '{"type":"computer.commands"}',
+    " ".repeat(256 * 1024) + '{"type":"session.created","session":{"id":"test-session"}}']) {
+    f.channel.onmessage!({ data });
+  }
+  await tick();
+  assert.deepEqual(f.log, ["local", "signal", "remote"]);
+  f.channel.onmessage!({ data: new TextEncoder().encode('{"type":"session.created","session":{"id":"test-session"}}').buffer });
+  await result;
+  assert.equal(f.channel.onmessage, null);
+  assert.deepEqual(f.log.slice(-3), ["channel closed", "peer closed", "hangup test-session"]);
+});
+
+test("SkyBridge 处理早到确认、会话不匹配和取消，始终只释放信令应答里的会话", async () => {
+  const early = fixture(true);
+  early.peer.setRemoteDescription = async () => {
+    early.channel.onmessage!({ data: '{"type":"session.created","session":{"id":"test-session"}}' });
+    early.channel.readyState = "open";
+  };
+  await early.run();
+  for (const cancelled of [true, false]) {
+    const f = fixture(true);
+    const result = f.run();
+    await tick();
+    f.channel.onopen!();
+    await tick();
+    if (cancelled) f.controller.abort();
+    else f.channel.onmessage!({ data: '{"type":"session.created","session":{"id":"wrong"}}' });
+    await assert.rejects(result, cancelled ? /cancelled/ : /session_mismatch/);
+    assert.equal(f.channel.onmessage, null);
+    assert.deepEqual(f.log.slice(-3), ["channel closed", "peer closed", "hangup test-session"]);
+  }
+});
+
+test("SkyBridge 确认超时与数据通道失败分开报告，不支持 Opus 时不消耗上游额度", async context => {
+  const noAudio = fixture(true);
+  noAudio.peer.createOffer = async () => ({ type: "offer", sdp });
+  await assert.rejects(noAudio.run(), /opus_unavailable/);
+  assert.ok(!noAudio.log.includes("signal"));
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(true);
+  const result = f.run();
+  await tick();
+  f.channel.onopen!();
+  await tick();
+  context.mock.timers.tick(45_001);
+  await assert.rejects(result, /session_timeout/);
+  assert.equal(f.channel.onmessage, null);
+  assert.equal(f.log.at(-1), "hangup test-session");
+});
+
+test("测试从不采集媒体或执行远程操作，入口仅管理器主窗口可用", () => {
   const source = readFileSync(new URL("./skydive-probe.ts", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /getUserMedia|getDisplayMedia|onmessage|addTrack|\.send\(/);
+  assert.doesNotMatch(source, /getUserMedia|getDisplayMedia|addTrack|\.send\(|computer\.commands|eval\(|invoke\(/);
   const commands = readFileSync(new URL("../src-tauri/src/skydive_commands.rs", import.meta.url), "utf8");
   assert.match(commands, /window.label\(\) != crate::MAIN_WINDOW_LABEL/);
   const registry = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
@@ -210,6 +298,8 @@ test("测试从不采集媒体或处理远程操作，入口仅管理器主窗�
   }
   assert.match(commands, /official::inspect_or_open\(None\)/);
   assert.match(commands, /official::inspect_or_open\(Some\(target\)\)/);
+  assert.match(commands, /skydive::switch_to_official\(&id\)/);
+  assert.match(commands, /skydive::disable_generation\(&generation\)/);
   const handlers = commands.split("#[tauri::command]").slice(1);
   assert.ok(handlers.length >= 5);
   for (const handler of handlers) assert.match(handler, /main_window\(&window\)\?/);

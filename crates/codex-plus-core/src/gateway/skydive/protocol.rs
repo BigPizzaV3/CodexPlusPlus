@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use super::{Error, Result};
 
 pub(super) const MAX_BODY: usize = 1024 * 1024;
+// SkyBridge 的恢复请求可携带历史快照。SDP、应答与原有协议仍受原上限约束。
+const BRIDGE_MAX_OFFER: usize = 10 * MAX_BODY;
 const INVALID: Error = Error(400, "invalid_offer");
 const UNSUPPORTED: Error = Error(422, "unsupported_session");
 pub(super) const BAD_ANSWER: Error = Error(502, "invalid_answer");
@@ -17,6 +19,7 @@ pub enum Protocol {
     RealtimeSd,
     CodexPool,
     OpenDive,
+    SkyBridge,
     RawRoute,
 }
 
@@ -24,7 +27,7 @@ impl Protocol {
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::CliProxyApi => "/v1/skydive",
-            Self::RealtimeSd | Self::CodexPool | Self::OpenDive => "/realtime/sd",
+            Self::RealtimeSd | Self::CodexPool | Self::OpenDive | Self::SkyBridge => "/realtime/sd",
             Self::RawRoute => "/v1/realtime/calls",
         }
     }
@@ -33,7 +36,17 @@ impl Protocol {
         // RawRoute 的 multipart 和租约由接入器处理，客户端仍然提交 JSON。
         match self {
             Self::RawRoute => "/v1/skydive",
+            Self::SkyBridge => "/v1/connect",
             _ => self.path(),
+        }
+    }
+
+    pub(super) fn upstream_path(self, base: &Url) -> &'static str {
+        // 只按保存的供应商地址选路，不允许客户端通过请求路径切换上游。
+        if self == Self::SkyBridge && base.path().trim_end_matches('/').ends_with("/v1/connect") {
+            "/v1/connect"
+        } else {
+            self.path()
         }
     }
 
@@ -41,15 +54,16 @@ impl Protocol {
         // codex-pool 的 chatgpt_base_url 指向 /backend-api，Skydive 在其同级。
         // 仅剥一次完整后缀，避免把 /team/backend-api/v1 的挂载前缀也剥掉。
         let path = base.path().trim_end_matches('/');
-        let pool: &[&str] = match self {
+        let extra: &[&str] = match self {
             Self::CodexPool => &["/backend-api/codex/responses", "/backend-api/codex", "/backend-api"],
+            Self::SkyBridge => &["/v1/connect"],
             _ => &[],
         };
         let common = [
             "/v1/skydive", "/realtime/sd", "/v1/realtime/calls",
             "/v1/responses", "/v1/chat/completions", "/v1",
         ];
-        let prefix = common.iter().chain(pool).find_map(|suffix| path.strip_suffix(suffix))
+        let prefix = common.iter().chain(extra).find_map(|suffix| path.strip_suffix(suffix))
             .unwrap_or(path).to_owned();
         base.set_path(&prefix);
         base
@@ -87,19 +101,27 @@ fn is_sdp(s: &str) -> bool {
 pub(super) struct Offer(Value);
 
 impl Offer {
-    pub(super) fn parse(body: &[u8]) -> Result<Self> {
-        if body.len() > MAX_BODY {
+    pub(super) fn parse(body: &[u8], protocol: Protocol) -> Result<Self> {
+        let bridge = protocol == Protocol::SkyBridge;
+        let limit = if bridge { BRIDGE_MAX_OFFER } else { MAX_BODY };
+        if body.len() > limit {
             return Err(Error(413, "offer_too_large"));
         }
         let value: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
         let session = &value["session"];
         let transport = &value["transport"];
-        if session["type"] != "skydive" || transport["type"] != "webrtc"
+        // SkyBridge 允许省略 session.type，显式传入时仍须是 Skydive。
+        if !session.is_object()
+            || !(session["type"] == "skydive" || (bridge && session.get("type").is_none()))
+            || transport["type"] != "webrtc"
             || transport.get("dcid").is_some_and(|v| v != 0)
             || !transport["sdp"].as_str().is_some_and(is_sdp)
             || session.get("context").is_some_and(|v| !v.is_string())
         {
             return Err(INVALID);
+        }
+        if bridge && body.len() > 8 * MAX_BODY && session.to_string().len() > 8 * MAX_BODY {
+            return Err(Error(413, "offer_too_large"));
         }
         Ok(Self(value))
     }
@@ -206,8 +228,8 @@ pub(super) fn call_id(location: &str) -> Result<&str> {
     Ok(id)
 }
 
-pub(super) fn answer(bytes: &[u8], raw_id: Option<&str>) -> Result<Value> {
-    let value: Value;
+pub(super) fn answer(bytes: &[u8], protocol: Protocol, raw_id: Option<&str>) -> Result<Value> {
+    let mut value = Value::Null;
     let (id, sdp) = match raw_id {
         Some(id) => (id, std::str::from_utf8(bytes).map_err(|_| BAD_ANSWER)?),
         None => {
@@ -223,5 +245,30 @@ pub(super) fn answer(bytes: &[u8], raw_id: Option<&str>) -> Result<Value> {
     if id.trim().is_empty() || id.len() > 512 || !is_sdp(sdp) {
         return Err(BAD_ANSWER);
     }
-    Ok(json!({"session": {"id": id}, "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp}}))
+    let mut reply = json!({"session": {"id": id}, "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp}});
+    if protocol == Protocol::SkyBridge {
+        // 仅传恢复会话所需的字段。上游可能附带调试信息、服务密钥等其他字段。
+        for key in ["state_revision", "window_index"] {
+            if !value["session"][key].is_null() {
+                reply["session"][key] = json!(value["session"][key].as_u64().ok_or(BAD_ANSWER)?);
+            }
+        }
+        let history = &value["session"]["history"];
+        if !history.is_null() {
+            if !history["id"].as_str().is_some_and(|id| !id.trim().is_empty() && id.len() <= 512) {
+                return Err(BAD_ANSWER);
+            }
+            let mut clean = json!({"id": history["id"]});
+            for key in ["number", "last_item_sequence", "retention_days", "remaining_items"] {
+                if !history[key].is_null() {
+                    clean[key] = json!(history[key].as_u64().ok_or(BAD_ANSWER)?);
+                }
+            }
+            if !history["resume"].is_null() {
+                clean["resume"] = json!(history["resume"].as_bool().ok_or(BAD_ANSWER)?);
+            }
+            reply["session"]["history"] = clean;
+        }
+    }
+    Ok(reply)
 }

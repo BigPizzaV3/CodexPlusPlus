@@ -99,6 +99,7 @@ impl Provider {
     }
 
     pub(super) fn open(self, protocol: protocol::Protocol) -> Result<Upstream> {
+        let signal_path = protocol.upstream_path(&self.base);
         let root = protocol.root(self.base);
         let provider = self.provider;
         let now = Instant::now();
@@ -141,6 +142,7 @@ impl Provider {
             .build()
             .map_err(|_| UNAVAILABLE)?;
         Ok(Upstream {
+            signal_path,
             client,
             root,
             headers: request.headers().clone(),
@@ -151,6 +153,7 @@ impl Provider {
 
 /// RawRoute 的创建、控制和挂断必须用同一个凭据、代理和站点。
 pub(super) struct Upstream {
+    pub(super) signal_path: &'static str,
     client: Client,
     root: Url,
     headers: HeaderMap,

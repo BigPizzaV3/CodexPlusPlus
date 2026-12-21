@@ -59,8 +59,11 @@ pub(super) async fn signal(
 ) -> Result<Value> {
     let protocol = binding.info.protocol;
     let raw = protocol == Protocol::RawRoute;
-    let response = upstream
-        .request(Method::POST, protocol.path())
+    let mut request = upstream.request(Method::POST, upstream.signal_path);
+    if protocol == Protocol::SkyBridge {
+        request = request.query(&[("dcid", "0")]);
+    }
+    let response = request
         .header("content-type", content_type)
         .header("accept", if raw { "application/sdp" } else { "application/json" })
         .body(body)
@@ -71,7 +74,7 @@ pub(super) async fn signal(
         return Err(rejected(response.status()));
     }
     if !raw {
-        return protocol::answer(&bounded_body(response).await?, None);
+        return protocol::answer(&bounded_body(response).await?, protocol, None);
     }
 
     let location = response
@@ -82,8 +85,9 @@ pub(super) async fn signal(
     let lease = Lease {
         id: protocol::call_id(location)?.to_owned(),
         upstream: Some(upstream),
+        release: Some(binding.stop.subscribe()),
     };
-    let answer = protocol::answer(&bounded_body(response).await?, Some(&lease.id))?;
+    let answer = protocol::answer(&bounded_body(response).await?, protocol, Some(&lease.id))?;
     let socket = lease.connect().await?;
     binding.maintain(lease, socket)?;
     Ok(answer)
@@ -93,6 +97,8 @@ pub(super) async fn signal(
 struct Lease {
     id: String,
     upstream: Option<Upstream>,
+    // 保持订阅直到挂断请求结束，正常退出时 helper 会短暂等候。
+    release: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Drop for Lease {
@@ -100,12 +106,14 @@ impl Drop for Lease {
         let Some(upstream) = self.upstream.take() else { return };
         let path = format!("/v1/realtime/calls/{}/hangup", self.id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let release = self.release.take();
             runtime.spawn(async move {
                 let _ = upstream
                     .request(Method::POST, &path)
                     .timeout(Duration::from_secs(5))
                     .send()
                     .await;
+                drop(release);
             });
         }
     }

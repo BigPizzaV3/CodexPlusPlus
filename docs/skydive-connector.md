@@ -1,6 +1,6 @@
 # Skydive 官方应用与本机信令接入器
 
-macOS 管理器的 **Computer Use → Skydive** 提供两个独立入口。打开官方应用无需开启本机服务，开启本机服务也不会启动 Skydive.app。
+macOS 管理器的 **Computer Use → Skydive** 提供官方应用入口和内置本机信令服务。后者可直接对接兼容 SkyBridge 的服务端，无需另装 SkyBridge。**启用本机服务不会改变官方 Skydive.app 的连接目的地**。官方客户端与本机信令客户端各自持有自己的连接。
 
 ## 使用官方 Skydive.app
 
@@ -11,6 +11,12 @@ macOS 管理器的 **Computer Use → Skydive** 提供两个独立入口。打�
 「运行中」表示检测到通过 OpenAI 签名校验的 Skydive 进程。「已完成首次设置」来自官方应用的本机设置标志。二者都不能证明账号当前仍有权限或会话已连通。官方会话使用 ChatGPT 的额度，关闭下方中转不会结束它。请在 Skydive 中停止任务或退出应用。
 
 本机验证的 Skydive 26.1217.1002610 由 ChatGPT 管理启动和更新。管理器会验证宿主及内嵌 Skydive 的签名，将固定的 `codex://skydive` 或 `codex://settings/native-companion` 交给该宿主，并识别它启动的独立副本。未发现通过这两个入口传入中转地址和本机令牌的方式。管理器不修改官方程序、账号或系统权限，不会把下方供应商、API Key 或虚拟身份交给官方应用。
+
+### 切回官方应用
+
+中转开启后，「打开 Skydive」变为「切回官方应用」。确认后，管理器先请求 ChatGPT 启动官方应用。检测到通过签名校验的进程、首次设置完成且中转仍是发起切换时的那一次，才会关闭本机中转并撤销令牌。启动失败、还在引导中或切换期间换了绑定，均不会关闭新连接。只想停止信令时直接关闭「本机信令服务」即可。
+
+此切换无需修改系统代理、证书、域名解析或官方历史数据库。它无法将正在进行的 WebRTC 会话或历史转移到另一个服务。当前正式版没有可用的自定义地址和认证入口，Codex 的 `experimental_realtime_webrtc_call_base_url` 仅用于另一条 Realtime 语音路径。本机回环验证收到的是 `POST /v1/realtime/calls`，没有收到来自官方应用的 `/realtime/sd`。
 
 ## 使用兼容的 WebRTC 客户端
 
@@ -23,12 +29,23 @@ API 模式和虚拟身份都可以使用相同的入口。接入器读取已保�
 | 管理器选项 | 上游接收的请求 | 部署要求 |
 | --- | --- | --- |
 | CLIProxyAPI | `POST /v1/skydive`，JSON | 需包含 [PR #9200](https://github.com/router-for-me/CLIProxyAPI/pull/9200) 的转发实现，不能假设所有发行版都有 |
+| SkyBridge | `POST /realtime/sd?dcid=0` 或 `POST /v1/connect?dcid=0`，JSON | 支持 [SkyBridge 服务端信令协议](https://github.com/OpenGCUA/SkyBridge/blob/ed95d22406d1b3d7fb5cba401a78c9769e74bd7a/crates/sky-bridge-protocol/src/bootstrap.rs) 的上游，使用专用服务密钥 |
 | codex-pool | `POST /realtime/sd`，JSON | [darvell/codex-pool](https://github.com/darvell/codex-pool/blob/5644d49aae917771d688c4802d0500b969117b35/docs/realtime-voice-agent.md#chatgpt-skydive) 需包含 [a32cd55](https://github.com/darvell/codex-pool/commit/a32cd553a50d4113ff2a5e29108d6324d6d5567c) |
 | OpenDive sd-server | `POST /realtime/sd`，JSON | [wenfengwang/opendive 的自建服务](https://github.com/wenfengwang/opendive/blob/9bfc924c0b34ac3151d83397ba105c60a1fa6978/server/README.md#contract)，仅支持 macOS 视频会话 |
 | RawRoute | `POST /v1/realtime/calls`，multipart | [RawRoute 实时接口](https://github.com/rasyidrafi/rawroute/tree/2be92d234b62e3df23ef04beed767cd7ef4bf324#realtime-for-external-apps) 需支持控制 WebSocket 和租约释放 |
 | Realtime SD | `POST /realtime/sd`，JSON | 兼容该协议的通用中转，按原挂载路径转发 |
 
 供应商地址可填写 HTTPS 地址或本机回环 HTTP 地址。密钥填在供应商的 API Key 栏，直接填令牌本身，接入器会加上 Bearer 前缀。不会跟随重定向或在失败后尝试其他站点。
+
+### SkyBridge 兼容信令
+
+1. 添加提供 Skydive 会话的 API Key 供应商，选择 **SkyBridge**。填写服务端地址，例如 `https://relay.example/team/v1` 会请求 `https://relay.example/team/realtime/sd?dcid=0`。若服务端使用另一个路径，保存完整的 `https://relay.example/team/v1/connect`。每次只发送一次请求。
+2. 打开「本机信令服务」。本机显示的地址以 `/v1/connect` 结尾。兼容客户端也可用 `/realtime/sd`，可以附上 `?dcid=0`。请求必须携带本机令牌。只有本机的 `GET /healthz` 不需要令牌，它只返回服务就绪标志和协议名，不会访问供应商。
+3. 用「测试连接」检查 H.264、Opus 和有序数据通道 0。测试会等待 [服务端确认事件](https://github.com/OpenGCUA/SkyBridge/blob/ed95d22406d1b3d7fb5cba401a78c9769e74bd7a/crates/sky-bridge-protocol/src/sim_client.rs#L747-L759) `session.created`，核对会话 ID 与 HTTP 应答一致后断开。任何远端电脑操作指令都不会执行。
+
+本协议允许省略 `session.type`，显式设置时必须为 `skydive`。请求上限 10 MiB，会话对象上限 8 MiB，SDP 和上游应答上限各 1 MiB，同时受管理器请求体限制影响。恢复会话时保留应答中的 `state_revision`、`window_index` 和历史标识等必要字段。其他协议仍使用各自的原有校验。
+
+本实现参考公开的信令格式，未捆绑 SkyBridge 后台服务或其系统路由组件。第三方程序若不发送本机 Bearer 令牌，就不能通过 Codex++ 发起会话。普通文本模型接口不能直接作为该服务端。
 
 ### codex-pool
 
@@ -40,7 +57,9 @@ API 模式和虚拟身份都可以使用相同的入口。接入器读取已保�
 
 ## 本机客户端
 
-从管理器复制信令地址和本机令牌。codex-pool、OpenDive 和 Realtime SD 默认显示 `/realtime/sd`，其余显示 `/v1/skydive`。两条本机路径始终接受相同的 JSON POST 请求，并使用管理器选择的上游协议。请求头需包含 `Authorization: Bearer <本机令牌>` 和 `Content-Type: application/json`。只把本机令牌交给信任的本机客户端。携带网页 Origin 的请求会被拒绝。供应商密钥留在 Rust 后端。
+从管理器复制信令地址和本机令牌。SkyBridge 默认显示 `/v1/connect`，codex-pool、OpenDive 和 Realtime SD 显示 `/realtime/sd`，其余显示 `/v1/skydive`。后两条路径始终接受相同的 JSON POST 请求，并使用管理器选择的上游协议。请求头需包含 `Authorization: Bearer <本机令牌>` 和 `Content-Type: application/json`。只把本机令牌交给信任的本机客户端。携带网页 Origin 的请求会被拒绝。供应商密钥留在 Rust 后端。
+
+「本机客户端信令」只统计本轮开启后通过鉴权的会话请求。健康检查、管理器自测和错误令牌不会增加应答数。收到应答只表示上游已返回有效 SDP，无法证明请求来自官方应用或音视频已经连通。关闭服务或常驻 helper 停止时撤销授权，重新开启需使用新令牌。异常退出后不自动恢复中转或沿用令牌。
 
 先创建 H.264 视频收发器及有序、协商式数据通道 0（`ordered: true, negotiated: true, id: 0`），等 ICE 候选收集完成，再用实际的本地 SDP 替换下面的占位符。
 

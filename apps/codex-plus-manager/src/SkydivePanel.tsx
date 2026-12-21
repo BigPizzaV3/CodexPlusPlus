@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, AppWindow, Copy, ExternalLink, KeyRound, Loader2, Radio, RefreshCw, Server } from "lucide-react";
+import { Activity, AppWindow, ArrowLeftRight, Copy, ExternalLink, KeyRound, Loader2, Radio, RefreshCw, Server } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
 import { CxBadge, CxCard, CxRow, CxSection } from "./cx-layout";
 import { Switch } from "./gateway-ui";
 import { t } from "./i18n";
 import { probeSkydive } from "./skydive-probe";
+import { keepIfSame, usePolling } from "./use-polling";
 import "./SkydivePanel.css";
 
-type Protocol = "cliProxyApi" | "realtimeSd" | "codexPool" | "openDive" | "rawRoute";
+type Protocol = "cliProxyApi" | "realtimeSd" | "codexPool" | "openDive" | "skyBridge" | "rawRoute";
 type Provider = { id: string; name: string; origin: string };
-type Status = { generation: string; signalingUrl: string; provider: Provider; protocol: Protocol };
+type SignalActivity = { pending: number; answered: number; failed: number; lastError: string | null };
+type Status = { generation: string; signalingUrl: string; provider: Provider; protocol: Protocol; activity: SignalActivity };
 const protocols = [
   { value: "cliProxyApi", label: "CLIProxyAPI", hint: "POST /v1/skydive" },
+  { value: "skyBridge", label: "SkyBridge", hint: "POST /realtime/sd · /v1/connect" },
   { value: "codexPool", label: "codex-pool", hint: "POST /realtime/sd" },
   { value: "openDive", label: "OpenDive sd-server", hint: "POST /realtime/sd" },
   { value: "rawRoute", label: "RawRoute", hint: "POST /v1/realtime/calls" },
@@ -22,6 +25,7 @@ const protocols = [
 
 function protocolDetail(protocol: Protocol) {
   switch (protocol) {
+    case "skyBridge": return t("使用兼容 SkyBridge 的服务端和专用 API Key。默认请求 /realtime/sd，也可填写以 /v1/connect 结尾的地址。");
     case "codexPool": return t("将 codex-pool 的池令牌填入供应商 API Key。地址可用站点根路径、/v1 或 /backend-api。");
     case "openDive": return t("使用自建 sd-server 的令牌。仅支持 macOS 视频会话，上下文最多 32 KiB。");
     case "cliProxyApi": return t("需部署已包含 Skydive 转发的 CLIProxyAPI 版本。");
@@ -48,12 +52,18 @@ function failure(error: unknown) {
     case "helper_unavailable": return t("本机服务启动失败，请检查本地端口是否被占用。");
     case "key_unavailable": return t("没有可用于 Skydive 的密钥，请检查凭据限制和冷却状态。");
     case "connector_disabled": return t("接入器已关闭或已重启，请刷新。");
+    case "connector_active": return t("本机中转已在运行，请刷新后再切换。");
     case "relay_unauthorized": return t("中转拒绝了供应商密钥（401）。");
     case "relay_forbidden": return t("中转拒绝访问（403），请确认上游有 Skydive 权限。");
     case "relay_unsupported": return t("中转未提供该接口，请核对所选协议。");
     case "relay_rate_limited": return t("中转已限流（429），请稍后再试。");
     case "relay_rejected_offer": return t("中转拒绝了 WebRTC 协商请求，请核对接口版本。");
     case "invalid_offer": return t("连接请求需要有效的视频和数据通道。");
+    case "offer_too_large": return t("会话请求过大，请缩短上下文或新建会话。");
+    case "unsupported_session": return t("当前协议不支持此会话内容。");
+    case "opus_unavailable": return t("此窗口不支持 Opus 音频协商。");
+    case "session_timeout": return t("数据通道已打开，但服务端未及时确认会话。");
+    case "session_mismatch": return t("服务端确认的会话与信令应答不一致，测试已停止。");
     case "context_too_large": return t("OpenDive 上下文超过 32 KiB，请缩短后重试。");
     case "redirect_blocked": return t("中转要求重定向，已阻止。请使用最终服务地址。");
     case "control_failed": return t("未能建立 RawRoute 控制连接，请检查 WebSocket 支持。");
@@ -75,15 +85,30 @@ function officialFailure(error: unknown) {
     case "official_missing": return t("未找到内置 Skydive 的桌面应用，请安装或更新 ChatGPT 后刷新。");
     case "official_unverified": return t("未能验证 ChatGPT 或 Skydive 的 OpenAI 签名，已阻止启动。");
     case "official_open_failed": return t("无法通过 ChatGPT 打开，请检查应用是否可用。");
+    case "official_not_ready": return t("未检测到已完成首次设置的官方应用，已保留本机中转。");
     default: return t("无法检查官方应用，请刷新后重试。");
   }
 }
 
-export function OfficialSkydiveCard({ status, busy, message, onAction }: {
+export function SkydiveActivityRow({ activity }: { activity: SignalActivity }) {
+  const { pending, answered, failed, lastError } = activity;
+  const badge = pending ? t("协商中") : lastError ? t("上次请求失败")
+    : answered ? t("已收到应答") : t("等待客户端");
+  return <CxRow icon={<Activity />} title={t("本机客户端信令")}
+    badges={<CxBadge tone={pending ? "neutral" : lastError ? "warn" : answered ? "ok" : "neutral"}>{badge}</CxBadge>}
+    detail={<>
+      {t("应答")} {answered} · {t("失败")} {failed}
+      <br />{lastError ? failure(lastError) : t("仅统计本次开启后的客户端信令，不含自测。收到应答无法确认媒体已连通。")}
+    </>} />;
+}
+
+export function OfficialSkydiveCard({ status, busy, message, onAction, onReturn, locked }: {
   status: OfficialStatus | null;
   busy: OfficialAction | null;
   message: OfficialMessage | null;
   onAction: (action: OfficialAction) => void;
+  onReturn?: () => void;
+  locked?: boolean;
 }) {
   return <CxSection title={t("官方 Skydive")} aside={
     <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => onAction("check")}
@@ -100,9 +125,11 @@ export function OfficialSkydiveCard({ status, busy, message, onAction }: {
         <button className="cx-secondary" type="button" disabled={!status || !!busy} onClick={() => onAction("settings")}>
           {t("Skydive 设置")}
         </button>
-        <button className="cx-primary" type="button" disabled={!status || !!busy} onClick={() => onAction("launch")}>
-          {busy === "launch" ? <Loader2 className="cu-spin" size={14} /> : <ExternalLink size={14} />}
-          {busy === "launch" ? t("正在打开…") : t("打开 Skydive")}
+        <button className="cx-primary" type="button" disabled={!status || !!busy || locked}
+          onClick={onReturn ?? (() => onAction("launch"))}>
+          {busy === "launch" ? <Loader2 className="cu-spin" size={14} />
+            : onReturn ? <ArrowLeftRight size={14} /> : <ExternalLink size={14} />}
+          {busy === "launch" ? t("正在打开…") : onReturn ? t("切回官方应用") : t("打开 Skydive")}
         </button>
       </CxRow>
     </CxCard>
@@ -111,7 +138,7 @@ export function OfficialSkydiveCard({ status, busy, message, onAction }: {
   </CxSection>;
 }
 
-function OfficialSkydive() {
+function OfficialSkydive({ onReturn, locked }: { onReturn?: () => void; locked: boolean }) {
   const [status, setStatus] = useState<OfficialStatus | null>(null);
   const [busy, setBusy] = useState<OfficialAction | null>("check");
   const [message, setMessage] = useState<OfficialMessage | null>(null);
@@ -156,7 +183,8 @@ function OfficialSkydive() {
     };
   }, [run]);
 
-  return <OfficialSkydiveCard status={status} busy={busy} message={message} onAction={run} />;
+  return <OfficialSkydiveCard status={status} busy={busy} message={message} onAction={run}
+    onReturn={onReturn} locked={locked} />;
 }
 
 export function SkydivePanel() {
@@ -200,23 +228,58 @@ export function SkydivePanel() {
     return () => { epoch.current++; probe.current?.abort(); };
   }, []);
 
+  usePolling(async () => {
+    const current = epoch.current;
+    const next = await invoke<Status | null>("skydive_status");
+    if (epoch.current !== current) return;
+    if (active?.generation !== next?.generation) {
+      await refresh();
+      return;
+    }
+    setActive(previous => keepIfSame(previous, next));
+  }, 2500, { enabled: !!active && !busy, immediate: false });
+
   async function toggle() {
     if (busy || !selected) return;
+    const current = ++epoch.current;
     setBusy("switch");
     setMessage(null);
     try {
       if (active) {
-        await invoke("skydive_disable");
+        await invoke("skydive_disable", { generation: active.generation });
+        if (epoch.current !== current) return;
         setActive(null);
         await refresh();
       } else {
         const status = await invoke<Status>("skydive_enable", { protocol, providerId: selected.id });
-        setActive(status);
+        if (epoch.current === current) setActive(status);
       }
     } catch (error) {
-      setMessage({ text: failure(error), error: true });
+      if (epoch.current === current) setMessage({ text: failure(error), error: true });
     } finally {
-      setBusy("");
+      if (epoch.current === current) setBusy("");
+    }
+  }
+
+  async function returnToOfficial() {
+    if (busy || !active) return;
+    const current = ++epoch.current;
+    setBusy("switch");
+    setMessage(null);
+    try {
+      const accepted = await appConfirm(t("将打开官方 Skydive。确认进程和首次设置后关闭本机中转，旧令牌失效。已建立的媒体连接请在客户端停止。"), {
+        title: t("切回官方应用？"), confirmText: t("切回官方应用"),
+      });
+      if (!accepted || epoch.current !== current) return;
+      await invoke("skydive_official_open", { target: "launch", generation: active.generation });
+      if (epoch.current !== current) return;
+      setActive(null);
+      setMessage({ text: t("官方应用正在运行，本机中转已关闭。请在官方应用中确认账号和会话状态。") });
+    } catch (error) {
+      if (epoch.current !== current) return;
+      setMessage({ text: error === "connector_disabled" ? failure(error) : officialFailure(error), error: true });
+    } finally {
+      if (epoch.current === current) setBusy("");
     }
   }
 
@@ -257,10 +320,13 @@ export function SkydivePanel() {
         title: t("测试 Skydive 连接？"), confirmText: t("测试连接"),
       }) || controller.signal.aborted) return;
       await probeSkydive({
+        verifySession: active.protocol === "skyBridge",
         signal: sdp => invoke("skydive_probe", { generation, sdp }),
         hangup: id => invoke("skydive_hangup", { generation, id }),
       }, controller.signal);
-      setMessage({ text: t("WebRTC 数据通道已连通，测试连接已关闭。") });
+      setMessage({ text: active.protocol === "skyBridge"
+        ? t("SkyBridge 已确认同一会话，测试连接已关闭。")
+        : t("WebRTC 数据通道已连通，测试连接已关闭。") });
     } catch (error) {
       if (!controller.signal.aborted) setMessage({ text: failure(error), error: true });
     } finally {
@@ -270,7 +336,8 @@ export function SkydivePanel() {
   }
 
   return <div className="cu-skydive">
-    <OfficialSkydive />
+    <OfficialSkydive key={active?.generation ?? "official"} locked={!!busy}
+      onReturn={active ? () => void returnToOfficial() : undefined} />
     <CxSection title={t("Skydive 接入器")} aside={<CxBadge>{t("实验性")}</CxBadge>}>
       <CxCard>
         <CxRow icon={<Server />} title={t("中转供应商")}
@@ -297,6 +364,7 @@ export function SkydivePanel() {
 
     {active && <CxSection title={t("客户端接入")}>
       <CxCard>
+        <SkydiveActivityRow activity={active.activity} />
         <CxRow title={t("信令地址")} detail={<code>{active.signalingUrl}</code>}>
           <button type="button" className="cx-secondary" disabled={!!busy} onClick={() => void copy(false)}>
             <Copy size={14} />{t("复制地址")}
@@ -307,7 +375,9 @@ export function SkydivePanel() {
             <Copy size={14} />{t("复制本机令牌")}
           </button>
         </CxRow>
-        <CxRow icon={<Activity />} title={t("连接测试")} detail={t("协商 H.264 视频并检查数据通道 0，完成后自动断开。")}>
+        <CxRow icon={<Activity />} title={t("连接测试")} detail={active.protocol === "skyBridge"
+          ? t("协商 H.264 和 Opus，核对数据通道 0 上的 session.created。测试不采集音视频。")
+          : t("协商 H.264 视频并检查数据通道 0，完成后自动断开。")}>
           {busy === "probe"
             ? <button type="button" className="cx-secondary" onClick={() => probe.current?.abort()}>
                 <Loader2 className="cu-spin" size={14} />{t("取消测试")}

@@ -2401,6 +2401,8 @@ async fn skydive_local_connector(port: u16) {
         (true, RelayMode::MixedApi, Protocol::CliProxyApi, "/realtime/sd", "/v1/skydive"),
         (false, RelayMode::PureApi, Protocol::CodexPool, "/realtime/sd", "/realtime/sd"),
         (true, RelayMode::MixedApi, Protocol::OpenDive, "/realtime/sd", "/realtime/sd"),
+        (false, RelayMode::PureApi, Protocol::SkyBridge, "/v1/connect", "/realtime/sd?dcid=0"),
+        (true, RelayMode::MixedApi, Protocol::SkyBridge, "/v1/connect", "/realtime/sd?dcid=0"),
     ];
     let replies = cases.iter().map(|(_, _, kind, _, _)| {
         let status = if *kind == Protocol::OpenDive { 200 } else { 201 };
@@ -2441,21 +2443,50 @@ async fn skydive_local_connector(port: u16) {
         }
         let token = skydive::local_token(&status.generation).unwrap();
         assert_ne!(token, previous);
+        assert!(skydive::disable_generation("previous-generation").is_err());
+        assert_eq!(skydive::enable(&selected.id, kind).err(), Some("connector_active"));
+        assert_eq!(skydive::local_token(&status.generation).unwrap(), token);
         assert_eq!(post().bearer_auth(&previous).send().await.unwrap().status(), 401);
         assert_eq!(post().bearer_auth(&token).header("origin", "null").send().await.unwrap().status(), 403);
-        let response = post().bearer_auth(&token).send().await.unwrap();
+        let request = if kind == Protocol::SkyBridge {
+            let ready = client.get(format!("{local}/healthz")).send().await.unwrap();
+            assert_eq!(ready.status(), 200);
+            assert_eq!(ready.json::<Value>().await.unwrap(), json!({"ok":true,"protocol":"skydive-v1"}));
+            let bad = post().query(&[("dcid", "1")]).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(bad.status(), 400);
+            post().query(&[("dcid", "0")])
+        } else {
+            post()
+        };
+        let response = request.bearer_auth(&token).send().await.unwrap();
         assert_eq!(response.status(), 201);
         assert_eq!(response.headers()["cache-control"], "no-store");
         let body = response.json::<Value>().await.unwrap();
         assert_eq!(body["transport"]["sdp"], sdp);
         assert_eq!(body["session"]["id"], "fixture-call");
-
-        skydive::disable();
+        let activity = skydive::status().unwrap().activity;
+        assert_eq!((activity.answered, activity.failed, activity.pending), (1, 0, 0));
+        skydive::disable_generation(&status.generation).unwrap();
         assert!(skydive::local_token(&status.generation).is_err());
         assert_eq!(post().bearer_auth(&token).send().await.unwrap().status(), 404);
         assert_eq!(std::fs::read(codex_plus_core::paths::default_settings_path()).unwrap(), saved);
         previous = token;
     }
+    // 退出或更换 helper 后不能恢复旧绑定；重启要显式选择供应商、签发新令牌。
+    let items = skydive::providers().unwrap();
+    let selected = items.iter().find(|p| p.name == "sd-fixture").unwrap();
+    let before = skydive::enable(&selected.id, Protocol::SkyBridge).unwrap();
+    let expired = skydive::local_token(&before.generation).unwrap();
+    codex_plus_core::resident_helper::stop_resident_helper();
+    assert!(skydive::status().is_none());
+    assert!(skydive::local_token(&before.generation).is_err());
+    codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
+    let after = skydive::enable(&selected.id, Protocol::SkyBridge).unwrap();
+    assert_ne!(after.generation, before.generation);
+    assert_eq!(after.activity.answered, 0);
+    let rejected = client.post(&after.signaling_url).bearer_auth(expired).json(&offer).send().await.unwrap();
+    assert_eq!(rejected.status(), 401);
+    skydive::disable();
     let seen = requests.lock().unwrap();
     assert_eq!(seen.len(), cases.len());
     for ((head, body), (_, _, _, _, upstream)) in seen.iter().zip(&cases) {

@@ -20,9 +20,14 @@ pub async fn skydive_official_status(window: WebviewWindow) -> Result<official::
 pub async fn skydive_official_open(
     window: WebviewWindow,
     target: official::Target,
+    generation: Option<String>,
 ) -> Result<official::Status, &'static str> {
     main_window(&window)?;
-    tauri::async_runtime::spawn_blocking(move || official::inspect_or_open(Some(target)))
+    tauri::async_runtime::spawn_blocking(move || match (target, generation) {
+        (official::Target::Launch, Some(id)) => skydive::switch_to_official(&id),
+        (official::Target::Settings, Some(_)) => Err("official_open_failed"),
+        (_, None) => official::inspect_or_open(Some(target)),
+    })
         .await.map_err(|_| "official_open_failed")?
 }
 
@@ -51,10 +56,9 @@ pub async fn skydive_enable(
 }
 
 #[tauri::command]
-pub fn skydive_disable(window: WebviewWindow) -> Result<(), &'static str> {
+pub fn skydive_disable(window: WebviewWindow, generation: String) -> Result<(), &'static str> {
     main_window(&window)?;
-    skydive::disable();
-    Ok(())
+    skydive::disable_generation(&generation)
 }
 
 #[tauri::command]

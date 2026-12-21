@@ -2538,7 +2538,7 @@ async fn dispatch_helper_connection(
             &mut stream,
             listener == HelperListener::Loopback,
             method,
-            path,
+            raw_path,
             &request_headers,
             &request.body,
         )
