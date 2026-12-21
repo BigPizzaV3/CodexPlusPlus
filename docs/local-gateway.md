@@ -337,3 +337,11 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
 
 测试：`tests/gateway_e2e.rs`（真实 helper + 模拟上游）、`tests/gateway_apply.rs`、
 `tests/gateway_forced_relay.rs`，以及各模块内单元测试。
+
+### 在管理器里打开 Skydive（#3869）
+
+在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive，点「打开 Skydive」。
+管理器会检查桌面端安装包并把打开请求交给 ChatGPT，不会申请屏幕、麦克风、辅助功能权限或读取账号凭据。
+Skydive 属于 ChatGPT 桌面功能，不能通过模型同步或中转 Key 开通。Mac 需要 macOS 26 或更高版本。
+如果没有窗口，请确认安装的是新版 ChatGPT，检查应用路径、登录身份和工作区权限。
+支持范围见 [OpenAI 使用说明](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)。

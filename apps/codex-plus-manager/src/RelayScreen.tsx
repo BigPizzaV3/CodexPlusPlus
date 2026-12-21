@@ -18,6 +18,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { appConfirm } from "./app-dialog";
 import { releaseManagedCatalog } from "./catalog-release";
+import { SkydiveControl } from "./SkydiveControl";
 import { SshProviderControl } from "./SshProviderControl";
 import {
   Cable,
@@ -924,6 +925,7 @@ export function RelayScreen({
       }) ? (
         <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
       ) : null}
+      <SkydiveControl />
       <SshProviderControl enabled={normalized.relayProfilesEnabled} />
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；

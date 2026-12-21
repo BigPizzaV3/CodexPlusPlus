@@ -5,6 +5,14 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "已向 ChatGPT 发送打开请求。若没有窗口，请检查账号资格和工作区设置。": "Sent the request to ChatGPT. If no window appears, check account eligibility and workspace settings.",
+  "未找到含 Skydive 的 ChatGPT 桌面端。请安装或更新 ChatGPT，并检查应用路径。": "Could not find ChatGPT with Skydive. Install or update the desktop app and check the app path.",
+  "Skydive 需要 macOS 26 或更高版本，或受支持的 Windows 系统。": "Skydive requires macOS 26 or later or a supported version of Windows.",
+  "无法打开 Skydive。请先启动 ChatGPT 桌面端再试。": "Could not open Skydive. Start ChatGPT on your desktop and try again.",
+  "无法打开帮助页面。": "Could not open the help page.",
+  "由 ChatGPT 桌面端提供。需要受支持的账号，权限由 ChatGPT 管理，模型中转不适用。": "Requires an eligible ChatGPT desktop account. ChatGPT manages permissions. Model relays do not apply.",
+  "打开 Skydive": "Open Skydive",
+  "查看 Skydive 使用条件": "Check Skydive requirements",
   "请先核对桌面端登录的账号。仅读取主窗口侧栏已显示的 ChatGPT 标题和会话 ID，最多 500 条。不会读取正文或请求云端记录。": "Check which account is signed in on the desktop. Import up to 500 ChatGPT titles and IDs shown in the main sidebar. Message content and cloud history are not requested.",
   "从桌面侧栏导入？": "Import from desktop sidebar?",
   "会话索引已变化，请重新导入。": "The conversation index changed. Import again.",
