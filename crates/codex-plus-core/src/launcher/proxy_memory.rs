@@ -65,8 +65,23 @@ async fn check(bytes: usize, mut read: impl FnMut() -> Option<Snapshot>) -> Opti
 }
 
 #[cfg(windows)]
-pub(super) async fn should_decline(bytes: usize) -> bool {
-    let Some((sample, refuse)) = check(bytes, snapshot).await else { return false };
+pub(super) async fn respond_if_exhausted(
+    stream: &mut tokio::net::TcpStream,
+    bytes: usize,
+) -> anyhow::Result<bool> {
+    respond_with_counters(stream, bytes, snapshot).await
+}
+
+async fn respond_with_counters(
+    stream: &mut tokio::net::TcpStream,
+    bytes: usize,
+    read: impl FnMut() -> Option<Snapshot>,
+) -> anyhow::Result<bool> {
+    use tokio::io::AsyncWriteExt;
+
+    let Some((sample, refuse)) = check(bytes, read).await else {
+        return Ok(false);
+    };
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "protocol_proxy.memory",
         serde_json::json!({
@@ -76,7 +91,18 @@ pub(super) async fn should_decline(bytes: usize) -> bool {
             "declined": refuse,
         }),
     );
-    refuse
+    if refuse {
+        let body = r#"{"error":{"type":"server_error","code":"local_memory_pressure","message":"Windows 系统提交内存余量不足，本次请求尚未转发，请释放内存后重试。"}}"#;
+        super::write_http_response(
+            stream,
+            "503 Service Unavailable",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        stream.shutdown().await?;
+    }
+    Ok(refuse)
 }
 
 #[cfg(test)]
@@ -110,6 +136,41 @@ mod tests {
         let mut failed = [with_room(1), None].into_iter();
         assert_eq!(check(len, || failed.next().unwrap()).await, None);
         assert!(check(len, || with_room(enough - 1)).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn pressure_writes_one_retryable_response_and_keeps_recovered_socket_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for recovers in [false, true] {
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let second = if recovers { 2 * LARGE_REQUEST_BYTES as u64 } else { 0 };
+            let mut samples = [with_room(1), with_room(second)].into_iter();
+            let refused = respond_with_counters(&mut server, LARGE_REQUEST_BYTES, || {
+                samples.next().unwrap()
+            }).await.unwrap();
+            assert_eq!(refused, !recovers);
+            assert!(samples.next().is_none());
+            if !refused {
+                server.write_all(b"forward").await.unwrap();
+                server.shutdown().await.unwrap();
+            }
+            let mut text = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                client.read_to_string(&mut text),
+            ).await.unwrap().unwrap();
+            if recovers {
+                assert_eq!(text, "forward");
+            } else {
+                let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable"));
+                let error: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(error["error"]["code"], "local_memory_pressure");
+            }
+        }
     }
 
     #[cfg(windows)]

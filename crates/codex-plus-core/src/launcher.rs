@@ -3438,10 +3438,7 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
     #[cfg(windows)]
-    if proxy_memory::should_decline(request_body.len()).await {
-        let body = r#"{"error":{"type":"server_error","code":"local_memory_pressure","message":"Windows 系统提交内存余量不足，本次请求尚未转发，请释放内存后重试。"}}"#;
-        write_http_response(stream, "503 Service Unavailable", "application/json; charset=utf-8", body.as_bytes()).await?;
-        stream.shutdown().await?;
+    if proxy_memory::respond_if_exhausted(stream, request_body.len()).await? {
         return Ok(());
     }
     let hops_through_gateway =
@@ -6748,12 +6745,6 @@ enum HttpBodyFraming {
 }
 
 #[derive(Debug)]
-enum ChunkedBody {
-    Incomplete,
-    Complete(Vec<u8>),
-}
-
-#[derive(Debug)]
 enum ChunkedBodyScan {
     Incomplete,
     Complete,
@@ -6767,13 +6758,11 @@ struct ChunkedScanState {
 }
 
 impl ChunkedScanState {
-    fn advance(&mut self, encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-        self.advance_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-    }
-
+    // position 指向下一个未解析块，前 decoded_len 个字节始终为已校验的正文。
+    // 只在收到整块及其 CRLF 后移动数据。下一次读到的字节仍追加在原缓冲末尾。
     fn advance_with_limit(
         &mut self,
-        encoded: &[u8],
+        encoded: &mut [u8],
         max_body_bytes: usize,
     ) -> Result<ChunkedBodyScan, HttpRequestReadError> {
         if self.complete {
@@ -6834,12 +6823,13 @@ impl ChunkedScanState {
             let chunk_end = data_start
                 .checked_add(chunk_size)
                 .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-            if encoded.len() < chunk_end + 2 {
+            if encoded.len().saturating_sub(chunk_end) < 2 {
                 return Ok(ChunkedBodyScan::Incomplete);
             }
             if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
                 return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
             }
+            encoded.copy_within(data_start..chunk_end, self.decoded_len);
             self.decoded_len = next_decoded_len;
             self.position = chunk_end + 2;
         }
@@ -6920,7 +6910,7 @@ async fn read_http_request_with_limits(
             }
         }
         if let Some(end) = header_end {
-            let body = &buffer[end + 4..];
+            let body = &mut buffer[end + 4..];
             if body.len() > limits.encoded {
                 return Err(HttpRequestReadError::payload_too_large_with_limit(limits.decoded));
             }
@@ -6956,14 +6946,12 @@ async fn read_http_request_with_limits(
         HttpBodyFraming::ContentLength(content_length) => {
             content_length_body_with_limit(buffer, body_start, content_length, limits.decoded)?
         }
-        HttpBodyFraming::Chunked => match decode_chunked_body_with_limit(&buffer[body_start..], limits.decoded)? {
-            ChunkedBody::Complete(body) => body,
-            ChunkedBody::Incomplete => {
-                return Err(HttpRequestReadError::bad_request(
-                    "chunked HTTP 请求体不完整",
-                ));
+        HttpBodyFraming::Chunked => {
+            if !chunked_scan.complete {
+                return Err(HttpRequestReadError::bad_request("chunked HTTP 请求体不完整"));
             }
-        },
+            content_length_body_with_limit(buffer, body_start, chunked_scan.decoded_len, limits.decoded)?
+        }
     };
     Ok(HttpRequest {
         headers,
@@ -7063,77 +7051,9 @@ fn content_length_body_with_limit(
     Ok(buffer)
 }
 
-fn decode_chunked_body(encoded: &[u8]) -> Result<ChunkedBody, HttpRequestReadError> {
-    decode_chunked_body_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-}
-
-fn decode_chunked_body_with_limit(
-    encoded: &[u8],
-    max_body_bytes: usize,
-) -> Result<ChunkedBody, HttpRequestReadError> {
-    let mut decoded = Vec::new();
-    let mut position = 0;
-    loop {
-        let Some(line_end_offset) = encoded[position..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-        else {
-            if encoded.len().saturating_sub(position) > MAX_HTTP_HEADER_BYTES {
-                return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-            }
-            return Ok(ChunkedBody::Incomplete);
-        };
-        if line_end_offset > MAX_HTTP_HEADER_BYTES {
-            return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-        }
-        let line_end = position + line_end_offset;
-        let size_text = std::str::from_utf8(&encoded[position..line_end])
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 不是有效 ASCII"))?;
-        let size_token = size_text.split(';').next().unwrap_or_default().trim();
-        let chunk_size = usize::from_str_radix(size_token, 16)
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 无效"))?;
-        position = line_end + 2;
-
-        if chunk_size == 0 {
-            loop {
-                let Some(trailer_end_offset) = encoded[position..]
-                    .windows(2)
-                    .position(|window| window == b"\r\n")
-                else {
-                    if encoded.len().saturating_sub(line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                        return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                    }
-                    return Ok(ChunkedBody::Incomplete);
-                };
-                if position + trailer_end_offset - (line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                    return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                }
-                if trailer_end_offset == 0 {
-                    return Ok(ChunkedBody::Complete(decoded));
-                }
-                position += trailer_end_offset + 2;
-            }
-        }
-        if decoded.len().saturating_add(chunk_size) > max_body_bytes {
-            return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
-        }
-        let chunk_end = position
-            .checked_add(chunk_size)
-            .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-        if encoded.len() < chunk_end + 2 {
-            return Ok(ChunkedBody::Incomplete);
-        }
-        if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
-            return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
-        }
-        decoded.extend_from_slice(&encoded[position..chunk_end]);
-        position = chunk_end + 2;
-    }
-}
-
 #[cfg(test)]
 fn scan_chunked_body(encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-    ChunkedScanState::default().advance(encoded)
+    ChunkedScanState::default().advance_with_limit(&mut encoded.to_vec(), DEFAULT_HTTP_BODY_BYTES)
 }
 
 pub(crate) fn header_value_from_headers(headers: &str, header_name: &str) -> Option<String> {
@@ -10302,15 +10222,18 @@ mod tests {
         let mut exact = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES).into_bytes();
         exact.resize(exact.len() + TEST_HTTP_BODY_BYTES, b'a');
         exact.extend_from_slice(b"\r\n0\r\n\r\n");
-        let ChunkedBody::Complete(decoded) =
-            decode_chunked_body_with_limit(&exact, TEST_HTTP_BODY_BYTES).unwrap()
-        else {
-            panic!("expected complete chunked body");
-        };
-        assert_eq!(decoded.len(), TEST_HTTP_BODY_BYTES);
+        let mut scan = ChunkedScanState::default();
+        assert!(matches!(
+            scan.advance_with_limit(&mut exact, TEST_HTTP_BODY_BYTES).unwrap(),
+            ChunkedBodyScan::Complete
+        ));
+        assert_eq!(scan.decoded_len, TEST_HTTP_BODY_BYTES);
+        assert!(exact[..scan.decoded_len].iter().all(|&byte| byte == b'a'));
 
-        let oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
-        let error = decode_chunked_body_with_limit(&oversized, TEST_HTTP_BODY_BYTES).unwrap_err();
+        let mut oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
+        let error = ChunkedScanState::default()
+            .advance_with_limit(&mut oversized, TEST_HTTP_BODY_BYTES)
+            .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
 
@@ -10328,9 +10251,21 @@ mod tests {
             scan_chunked_body(encoded).unwrap(),
             ChunkedBodyScan::Complete
         ));
-        let ChunkedBody::Complete(decoded) = decode_chunked_body(encoded).unwrap() else {
-            panic!("expected complete chunked body");
-        };
+        // 同一缓冲逐字节到达。横跨 chunk 的二进制、扩展、尾部字段及多读字节都不能混入结果。
+        let header = b"HEAD\r\n\r\n";
+        let mut data = Vec::with_capacity(header.len() + encoded.len() + 4);
+        let base = data.as_ptr();
+        data.extend_from_slice(header);
+        let mut scan = ChunkedScanState::default();
+        for (pos, &byte) in encoded.iter().enumerate() {
+            data.push(byte);
+            let progress = scan.advance_with_limit(&mut data[header.len()..], 5).unwrap();
+            assert_eq!(matches!(progress, ChunkedBodyScan::Complete), pos + 1 == encoded.len());
+        }
+        assert_eq!(&data[..header.len()], header);
+        data.extend_from_slice(b"NEXT");
+        let decoded = content_length_body_with_limit(data, header.len(), scan.decoded_len, 5).unwrap();
+        assert_eq!(decoded.as_ptr(), base);
         assert_eq!(decoded, [0x00, 0x80, 0xff, b'A', b'B']);
     }
 
