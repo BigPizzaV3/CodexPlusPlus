@@ -86,6 +86,16 @@ pub(super) struct MediaApiResponse {
     pub upload_full_url: Option<String>,
 }
 
+impl MediaApiResponse {
+    pub fn check_status(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ret == 0 && self.errcode == 0,
+            "微信媒体 API 被拒绝：ret={} errcode={}", self.ret, self.errcode
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct PreparedUpload {
     pub ciphertext: Vec<u8>,
     pub plaintext_size: usize,
@@ -96,31 +106,63 @@ pub(super) struct PreparedUpload {
 }
 
 impl PreparedUpload {
+    pub(super) async fn desktop_file(path: PathBuf, kind: AttachmentKind) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (canonical, bytes) = super::outbound::read_desktop_file(path)?;
+            if kind == AttachmentKind::Image {
+                image::load_from_memory(&bytes).context("电脑端图片无法解码")?;
+            }
+            Self::prepare(&canonical, &bytes)
+        }).await.context("读取电脑端附件任务失败")?
+    }
+
+    pub(super) async fn inline_image(url: String) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (header, encoded) = url.split_once(',').context("图片数据不完整")?;
+            let (ext, format) = match header {
+                "data:image/png;base64" => ("png", image::ImageFormat::Png),
+                "data:image/jpeg;base64" => ("jpg", image::ImageFormat::Jpeg),
+                _ => bail!("图片格式不支持"),
+            };
+            if encoded.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+                bail!("图片超过 100 MiB 限制");
+            }
+            let bytes = STANDARD.decode(encoded).context("图片编码无效")?;
+            anyhow::ensure!(bytes.len() <= MAX_ATTACHMENT_BYTES, "图片超过 100 MiB 限制");
+            image::load_from_memory_with_format(&bytes, format).context("内嵌图片无法解码")?;
+            Self::prepare(Path::new(&format!("image.{ext}")), &bytes)
+        }).await.context("准备内嵌图片任务失败")?
+    }
+
     pub(super) async fn read_workspace(path: &Path, workspace: &Path) -> anyhow::Result<Self> {
         let path = path.to_owned();
         let workspace = workspace.to_owned();
         tokio::task::spawn_blocking(move || {
             let (path, bytes) = super::outbound::read_workspace_file(&path, &workspace)?;
-            let mut key = [0u8; 16];
-            OsRng
-                .try_fill_bytes(&mut key)
-                .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
-            Ok(Self {
-                plaintext_size: bytes.len(),
-                md5: hex(&Md5::digest(&bytes)),
-                ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
-                    .encrypt_padded_vec_mut::<Pkcs7>(&bytes),
-                key_hex: hex(&key),
-                filekey: uuid::Uuid::new_v4().to_string(),
-                filename: safe_filename(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file.bin"),
-                ),
-            })
+            Self::prepare(&path, &bytes)
         })
         .await
         .context("读取外发附件任务失败")?
+    }
+
+    fn prepare(path: &Path, bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut key = [0u8; 16];
+        OsRng
+            .try_fill_bytes(&mut key)
+            .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
+        Ok(Self {
+            plaintext_size: bytes.len(),
+            md5: hex(&Md5::digest(bytes)),
+            ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
+                .encrypt_padded_vec_mut::<Pkcs7>(bytes),
+            key_hex: hex(&key),
+            filekey: uuid::Uuid::new_v4().to_string(),
+            filename: safe_filename(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file.bin"),
+            ),
+        })
     }
 }
 

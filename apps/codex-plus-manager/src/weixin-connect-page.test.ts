@@ -220,7 +220,7 @@ test("带入目录的校验不能覆盖新策略、已卸载页面或更新的�
   const { transpile, ScriptTarget } = await import("typescript");
   const logic = source.slice(source.indexOf("const importRequest ="), source.indexOf("const gatewayPayload ="));
   const form = { weixinConnectWorkDir: "before", weixinConnectProjectId: "old",
-    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false };
+    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false, weixinConnectOutboundScope: "workspace" };
   let current = { ...form };
   let cleanup!: () => void;
   let finish!: () => void;
@@ -289,6 +289,8 @@ test("已登录、运行中：状态、停止 / 重新登录、对话、加加�
   assert.match(html, /aria-checked="true" data-enabled="true"[^>]*data-codex-weixin-toggle="weixinConnectPushToWeixin"/);
   assert.match(html, /data-codex-weixin-menu="weixinConnectSandbox" data-value="workspace-write"[^>]*aria-label="沙箱权限：允许修改工作目录"/);
   assert.match(html, /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" >/, "填了白名单和目录时能打开附件回传");
+  assert.match(html, /电脑端主动添加的附件始终随会话同步。/);
+  assert.match(html, /data-codex-weixin-menu="weixinConnectOutboundScope" data-value="workspace"[^>]*aria-label="回传范围：仅工作目录"/);
   assert.match(html, /data-codex-weixin-action="openManager">打开管理工具</);
   assert.match(html, /登录凭据、连接参数、Codex CLI 路径/);
   // 新会话项目：没读过项目列表时只有「不归属项目」，提示点刷新；重置联系人会话在页内。
@@ -305,6 +307,19 @@ test("已登录、运行中：状态、停止 / 重新登录、对话、加加�
   assert.doesNotMatch(html, /codex-plus-modal-header/);
   assert.doesNotMatch(html, /<select/);
   assert.doesNotMatch(html, /weixinConnectToken/, "页面里没有登录凭据");
+});
+
+test("所有文件不依赖工作目录，仍须明确接收人", async () => {
+  const { codexPlusWeixinPageHtml } = await loadShard();
+  const state = baseState();
+  state.data.settings.weixinConnectWorkDir = "";
+  assert.match(codexPlusWeixinPageHtml(state), /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" disabled>/);
+  state.data.settings.weixinConnectOutboundScope = "all";
+  const html = codexPlusWeixinPageHtml(state);
+  assert.match(html, /aria-label="回传范围：所有文件"/);
+  assert.match(html, /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" >/);
+  state.data.settings.weixinConnectAllowFrom = "*";
+  assert.match(codexPlusWeixinPageHtml(state), /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" disabled>/);
 });
 
 test("没登录：主操作是扫码登录；二维码在页内显示，链接截断；附件回传缺条件时置灰", async () => {

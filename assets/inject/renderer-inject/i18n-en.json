@@ -427,7 +427,6 @@
     "允许 Codex 启动语言服务器提供符号跳转、诊断、引用与代码导航。": "Allow Codex to run language servers for go-to-definition, diagnostics, references, and code navigation.",
     "允许 MCP 服务提供内嵌交互式 App 界面。": "Allow MCP servers to render embedded interactive app UIs.",
     "允许 TUI 同时连接并切换多个后端实例。": "Allow TUI to connect to and switch between multiple backend instances.",
-    "允许向指定微信用户回传工作区文件。": "Allow sending workspace files back to specified WeChat users.",
     "允许在 Code mode 脚本执行中途即时打断。": "Allow interrupting a running Code mode script immediately.",
     "允许拓展读取的本机数据。默认都关闭，按需打开。": "Local data extensions may read. All off by default; turn on only what you need.",
     "允许按不同运行环境分别挂载与路由 MCP 服务。": "Mount and route MCP servers independently per runtime environment.",

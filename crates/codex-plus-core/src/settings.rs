@@ -1906,6 +1906,8 @@ pub struct BackendSettings {
     pub weixin_connect_allow_from: String,
     #[serde(rename = "weixinConnectAllowOutboundAttachments", default)]
     pub weixin_connect_allow_outbound_attachments: bool,
+    #[serde(rename = "weixinConnectOutboundScope", default)]
+    pub weixin_connect_outbound_scope: crate::connect::outbound::OutboundScope,
     #[serde(rename = "weixinConnectRouteTag", default)]
     pub weixin_connect_route_tag: String,
     #[serde(rename = "weixinConnectWorkDir", default)]
@@ -2185,6 +2187,7 @@ impl Default for BackendSettings {
             weixin_connect_account_id: String::new(),
             weixin_connect_allow_from: String::new(),
             weixin_connect_allow_outbound_attachments: false,
+            weixin_connect_outbound_scope: Default::default(),
             weixin_connect_route_tag: String::new(),
             weixin_connect_work_dir: String::new(),
             weixin_connect_model: String::new(),
@@ -3854,6 +3857,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     let changed = [
         "weixinConnectEnabled",
         "weixinConnectAllowOutboundAttachments",
+        "weixinConnectOutboundScope",
         "weixinConnectAllowFrom",
         "weixinConnectWorkDir",
         "weixinConnectAccountId",
@@ -3863,6 +3867,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     ].into_iter().any(|key| {
         let default = match key {
             "weixinConnectEnabled" | "weixinConnectAllowOutboundAttachments" => Value::Bool(false),
+            "weixinConnectOutboundScope" => Value::String("workspace".into()),
             "weixinConnectBaseUrl" => Value::String(crate::connect::DEFAULT_WEIXIN_BASE_URL.to_string()),
             _ => Value::String(String::new()),
         };
@@ -4499,6 +4504,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
     for key in [
+        "weixinConnectOutboundScope",
         "weixinConnectBaseUrl",
         "weixinConnectToken",
         "weixinConnectAccountId",

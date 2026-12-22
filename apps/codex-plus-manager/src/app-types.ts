@@ -209,6 +209,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   weixinConnectAccountId: string;
   weixinConnectAllowFrom: string;
   weixinConnectAllowOutboundAttachments: boolean;
+  weixinConnectOutboundScope: "workspace" | "all";
   weixinConnectRouteTag: string;
   weixinConnectWorkDir: string;
   weixinConnectModel: string;

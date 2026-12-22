@@ -5499,6 +5499,7 @@ fn spawn_weixin_connect(
         account_id: settings.weixin_connect_account_id,
         allow_from: settings.weixin_connect_allow_from,
         allow_outbound_attachments: settings.weixin_connect_allow_outbound_attachments,
+        outbound_scope: settings.weixin_connect_outbound_scope,
         route_tag: settings.weixin_connect_route_tag,
         work_dir: settings.weixin_connect_work_dir,
         model: settings.weixin_connect_model,

@@ -53,6 +53,34 @@
     return state;
   }
 
+  // 新版桌面提交时有文件卡片，thread/read 却只保留正文中的路径。只认提交时的
+  // 结构化附件和同一条消息的 clientId，不能把粘贴的路径当成上传授权。
+  const codexPlusSubmittedFiles = new Map();
+  function codexPlusRememberSubmittedFiles(threadId, request, cards) {
+    const id = request?.clientUserMessageId;
+    if (!id || !Array.isArray(cards?.[0])) return;
+    const files = cards[0].filter(card => typeof card?.fsPath === "string" && card.fsPath)
+      .map(({ label, fsPath }) => ({ kind: "file", name: label, path: fsPath, fsPath }));
+    if (!files.length) return;
+    codexPlusSubmittedFiles.set(id, { threadId, files });
+    if (codexPlusSubmittedFiles.size > 64) codexPlusSubmittedFiles.delete(codexPlusSubmittedFiles.keys().next().value);
+  }
+
+  function codexPlusRestoreSubmittedFiles(threadId, item) {
+    if (item.type !== "userMessage" && item.type !== "steeringUserMessage") return item;
+    const saved = codexPlusSubmittedFiles.get(item.clientUserMessageId ?? item.clientId);
+    if (!saved || saved.threadId !== threadId) return item;
+    const paths = new Set();
+    for (const card of item.attachments || []) {
+      if (card.fsPath) paths.add(card.fsPath.replaceAll("\\", "/"));
+    }
+    for (const part of item.content || item.input || []) {
+      if (part.type === "localImage" && part.path) paths.add(part.path.replaceAll("\\", "/"));
+    }
+    const files = saved.files.filter(file => !paths.has(file.path.replaceAll("\\", "/")));
+    return files.length ? { ...item, attachments: [...(item.attachments || []), ...files] } : item;
+  }
+
   // thread/read 能补齐不在窗口缓存里的历史，但尚未完成的助手增量只在管理器中。
   async function codexPlusDesktopSessionState(client, { threadId, before, cursor, wait, active, limit, idleStamp }) {
     const notified = wait && await codexPlusWaitForDesktopChange(client, threadId, active);
@@ -106,7 +134,8 @@
       readState: header?.readState, earlierCursor: page?.earlierCursor,
       tailOnly, idleStamp: stamp, truncatedTurns: (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
       turns: turns.slice(-limit).map(t => ({ turnId: t.turnId ?? t.id, status: t.status, error: t.error,
-        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000), items: t.items || [] })),
+        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000),
+        items: (t.items || []).map(item => codexPlusRestoreSubmittedFiles(threadId, item)) })),
     };
   }
 

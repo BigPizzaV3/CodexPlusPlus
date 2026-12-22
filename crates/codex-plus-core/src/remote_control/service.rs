@@ -513,6 +513,10 @@ impl RemoteService {
 
     /// 发消息（可带图片 / 文件附件）。
     pub async fn send_with(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<Value> {
+        self.send_with_id(thread_id, text, attachments, uuid::Uuid::new_v4().to_string()).await
+    }
+
+    pub(crate) async fn send_with_id(&self, thread_id: &str, text: &str, attachments: &[Attachment], client_id: String) -> anyhow::Result<Value> {
         let input = user_inputs(text, attachments);
         if let Some(desktop) = self.desktop_for(thread_id).await {
             if let Some(value) = desktop.call("send", json!({ "threadId": thread_id, "input": input })).await? {
@@ -525,9 +529,9 @@ impl RemoteService {
         }
         if let Some(follower) = self.follower(thread_id).await? {
             let value = if follower.is_running() {
-                json!({ "kind": "steer", "result": follower.steer(text, input, super::uploads::desktop_attachments(attachments)).await? })
+                json!({ "kind": "steer", "result": follower.steer(text, input, super::uploads::desktop_attachments(attachments), client_id).await? })
             } else {
-                json!({ "kind": "start", "result": follower.start_turn(input, super::uploads::desktop_attachments(attachments)).await? })
+                json!({ "kind": "start", "result": follower.start_turn(input, super::uploads::desktop_attachments(attachments), client_id).await? })
             };
             return Ok(value);
         }

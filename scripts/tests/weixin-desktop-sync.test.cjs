@@ -12,6 +12,51 @@ const revision = "00000000-0000-4000-8000-000000000002";
 const secondId = "00000000-0000-4000-8000-000000000003";
 const nextRevision = "00000000-0000-4000-8000-000000000004";
 
+test("桌面提交的文件按消息恢复，图片不重复，正文路径、其他会话和远程端不授权", async () => {
+  const remote = fs.readFileSync(path.join(__dirname, "../../assets/inject/renderer-inject/91-remote-sessions.js"), "utf8");
+  const rpc = fs.readFileSync(path.join(__dirname, "../../assets/inject/renderer-inject/91-extension-rpc.js"), "utf8");
+  const start = assembled.indexOf(remote);
+  assert.ok(start >= 0 && assembled.startsWith(rpc, start + remote.length));
+  const sent = [];
+  class MessagePort { postMessage(frame) { sent.push(frame); } }
+  const window = { MessagePort };
+  const content = [{ type: "text", text: "# Files mentioned by the user:\n\n## a.txt: C:/work/a.txt\n\n## My request:\nHi" },
+    { type: "mention", path: "C:/work/a.txt" }, { type: "localImage", path: "C:\\work\\b.png" }];
+  const cards = [[{ label: "a.txt", fsPath: "C:\\work\\a.txt" }, { label: "b.png", fsPath: "C:/work/b.png" }]];
+  const ids = ["first", "next", "steer", "text", "remote"];
+  const items = ids.map(clientId => ({ type: clientId === "steer" ? "steeringUserMessage" : "userMessage", clientId, content }));
+  items[2] = { type: "steeringUserMessage", clientUserMessageId: "steer", input: content };
+  const client = {
+    getHostId: () => "local", getConversation: () => null,
+    sendRequest: (_method, params) => ({ thread: { id: params.threadId, turns: [{ id: "turn", items }] } }),
+  };
+  new Function("window", "codexPlusInjectionStillCurrent", "codexRspackRuntime", "codexPlusAppServerClient",
+    "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
+    assembled.slice(start, start + remote.length + rpc.length))(window, () => true, () => true, () => client, new Map(), new Map());
+  const port = new MessagePort();
+  port.postMessage(["push", ["pipeline", -1, ["subscribe"], [{ key: { hostId: "local" } }]]]);
+  port.postMessage(["push", ["pipeline", -1, ["startConversation"], [{ clientUserMessageId: "first", input: [content], attachments: cards }]]]);
+  const created = ["resolve", 2, { conversationId: id, status: "created" }];
+  assert.equal(window.__codexPlusRpcIncomingFrame(port, created), created);
+  port.postMessage(["resolve", 1, { executionHostId: "local", conversationId: id,
+    start: { request: { threadId: id, clientUserMessageId: "next", input: [content] }, context: { attachments: cards } } }]);
+  for (const key of ["steer", "remote"]) {
+    port.postMessage(["resolve", 2, { executionHostId: key === "remote" ? "other" : "local", conversationId: id,
+      steer: { clientUserMessageId: key, input: [content], attachments: cards } }]);
+  }
+  assert.equal(sent.length, 5);
+  const view = async threadId => (await window.__codexPlusRemoteSession("view", { threadId, limit: 10 })).value.turns[0].items;
+  const result = await view(id);
+  for (const item of result.slice(0, 3)) {
+    assert.deepEqual(item.attachments, [{ kind: "file", name: "a.txt", path: "C:\\work\\a.txt", fsPath: "C:\\work\\a.txt" }]);
+  }
+  assert.equal(result[3].attachments, undefined);
+  assert.equal(result[4].attachments, undefined);
+  assert.ok((await view(secondId)).every(item => !item.attachments));
+  assert.deepEqual(await view(id), result);
+  assert.ok(items.every(item => !item.attachments));
+});
+
 function setup(notifyThread, extra = {}) {
   let now = 1000000;
   const timers = [];
