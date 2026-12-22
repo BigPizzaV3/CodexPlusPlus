@@ -33,6 +33,11 @@
   const codexPlusStatsigOverridesConfig = window.__CODEX_PLUS_STATSIG_OVERRIDES__ || null;
   const codexPlusStatsigGateIdPattern = /^\d{1,12}$/;
   const codexPlusStatsigGateChoices = new Set(["on", "off", "native"]);
+  const codexPlusStatsigUltraSliderGateId = "1186680773";
+  const codexPlusStatsigUltraSliderSettingKey = "show-ultra-in-model-picker-slider";
+  const codexPlusStatsigUltraSliderStorageKey = "codex-plus-ultra-slider-gate";
+  const codexPlusStatsigUltraSliderSyncRetryDelays = [800, 2000, 5000];
+  let codexPlusStatsigUltraSliderEpoch = 0;
   /** 页面查询过的开关：id → { id, native, count, lastAt }。挂在 window 上，重注入不丢。 */
   const codexPlusStatsigGateLog = window.__codexPlusStatsigGateLog instanceof Map
     ? window.__codexPlusStatsigGateLog
@@ -45,6 +50,43 @@
       && codexPlusSettings().statsigOverrides === true
       && codexPlusStatsigOverridesConfig?.enabled === true
     );
+  }
+
+  /**
+   * 「模型滑块显示 Ultra 档位」（show-ultra-in-model-picker-slider）的本地缓存状态：
+   * 启动早期先用 localStorage 上次值抢占覆盖 1186680773，等宿主异步真值回来后以真值为准。
+   */
+  function codexPlusStatsigUltraSliderEnabled() {
+    if (typeof window.__codexPlusStatsigUltraSliderEnabled === "boolean") {
+      return window.__codexPlusStatsigUltraSliderEnabled;
+    }
+    let cached = false;
+    try {
+      cached = window.localStorage?.getItem?.(codexPlusStatsigUltraSliderStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigUltraSliderEnabled = cached;
+    return cached;
+  }
+
+  /** 更新 Ultra 滑块开关状态并写入 localStorage 缓存；默认立即执行一次 tick 补派发 values_updated。 */
+  function codexPlusStatsigSetUltraSliderEnabled(next, { notify = true } = {}) {
+    const enabled = next === true;
+    codexPlusStatsigUltraSliderEpoch += 1;
+    window.__codexPlusStatsigUltraSliderEnabled = enabled;
+    try {
+      if (enabled) window.localStorage?.setItem?.(codexPlusStatsigUltraSliderStorageKey, "1");
+      else window.localStorage?.removeItem?.(codexPlusStatsigUltraSliderStorageKey);
+    } catch {}
+    if (notify) codexPlusStatsigOverridesTick();
+    return enabled;
+  }
+
+  /** Ultra 滑块自动联动是否生效（不依赖 statsigOverrides 总开关，但受全局增强总开关约束）。 */
+  function codexPlusStatsigUltraSliderActive() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
+      return false;
+    }
+    return codexPlusStatsigUltraSliderEnabled() === true;
   }
 
   function codexPlusStatsigOverrideClients() {
@@ -92,7 +134,31 @@
   }
 
   function codexPlusStatsigGateOverrides() {
-    return codexPlusStatsigEffectiveGates(codexPlusStatsigOverrideSection("gates"), codexPlusStatsigUserGateOverrides());
+    const user = codexPlusStatsigUserGateOverrides();
+    const effective = codexPlusStatsigEffectiveGates(codexPlusStatsigOverrideSection("gates"), user);
+    // 总开关开着时，若用户在 Statsig 开关清单对 1186680773 明确选过 on/off/native，以清单选择为准。
+    if (
+      codexPlusStatsigUltraSliderActive()
+      && !Object.prototype.hasOwnProperty.call(user, codexPlusStatsigUltraSliderGateId)
+    ) {
+      effective[codexPlusStatsigUltraSliderGateId] = true;
+    }
+    return effective;
+  }
+
+  /**
+   * 当前页面实际生效的闸门覆盖表：
+   * - 总开关开着：使用默认闸门叠加逐项覆盖（未显式覆写 1186680773 时叠加 Ultra 滑块联动）；
+   * - 总开关关着：其它默认与逐项覆盖一律不生效，仅在 Ultra 滑块设置开启时覆盖 1186680773。
+   */
+  function codexPlusStatsigActiveGateOverrides() {
+    if (codexPlusStatsigOverridesEnabled()) {
+      return codexPlusStatsigGateOverrides();
+    }
+    if (codexPlusStatsigUltraSliderActive()) {
+      return { [codexPlusStatsigUltraSliderGateId]: true };
+    }
+    return {};
   }
 
   const codexPlusStatsigRecordingStorageKey = "codex-plus-statsig-recording";
@@ -216,8 +282,7 @@
       client.getFeatureGate = (gateName, options) => {
         const result = originalGetFeatureGate(gateName, options);
         codexPlusStatsigRecordGate(gateName, result && typeof result === "object" ? result.value : undefined);
-        if (!codexPlusStatsigOverridesEnabled()) return result;
-        const overrides = codexPlusStatsigGateOverrides();
+        const overrides = codexPlusStatsigActiveGateOverrides();
         const key = String(gateName);
         if (!Object.prototype.hasOwnProperty.call(overrides, key)) return result;
         // getFeatureGate 是 memoized，同一个对象会被界面和 SDK 共享，不能就地改 value 或 details；
@@ -235,11 +300,9 @@
       const originalCheckGate = client.checkGate.bind(client);
       // 不在这里记录：Statsig 的 checkGate 内部就是调 getFeatureGate，记录已在那一层发生。
       client.checkGate = (gateName, options) => {
-        if (codexPlusStatsigOverridesEnabled()) {
-          const overrides = codexPlusStatsigGateOverrides();
-          const key = String(gateName);
-          if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key] === true;
-        }
+        const overrides = codexPlusStatsigActiveGateOverrides();
+        const key = String(gateName);
+        if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key] === true;
         return originalCheckGate(gateName, options);
       };
       client.__codexPlusStatsigGatePatched = true;
@@ -311,15 +374,17 @@
     return changed;
   }
 
-  /** 当前生效的覆盖签名；总开关关着时为空串（= 远端原值）。 */
+  /** 当前生效的覆盖签名；总开关关着且没有独立联动覆盖时为空串（= 远端原值）。 */
   function codexPlusStatsigOverridesSignature() {
-    if (!codexPlusStatsigOverridesEnabled()) return "";
+    const masterEnabled = codexPlusStatsigOverridesEnabled();
+    const gates = codexPlusStatsigActiveGateOverrides();
+    if (!masterEnabled && Object.keys(gates).length === 0) return "";
     const sorted = (object) => Object.keys(object).sort().map((key) => [key, object[key]]);
     return JSON.stringify([
-      sorted(codexPlusStatsigGateOverrides()),
-      sorted(codexPlusStatsigDynamicConfigOverrides()),
-      sorted(codexPlusStatsigExperimentOverrides()),
-      sorted(codexPlusStatsigLayerOverrides()),
+      sorted(gates),
+      masterEnabled ? sorted(codexPlusStatsigDynamicConfigOverrides()) : [],
+      masterEnabled ? sorted(codexPlusStatsigExperimentOverrides()) : [],
+      masterEnabled ? sorted(codexPlusStatsigLayerOverrides()) : [],
     ]);
   }
 
@@ -348,14 +413,80 @@
     return true;
   }
 
+  /**
+   * 异步从宿主读取 show-ultra-in-model-picker-slider 的真值（复用 Feature Lab 的多代兼容读取函数）。
+   * 失败安静降级、不抛异常，避免注入阶段异常触发桥接回滚。
+   */
+  function codexPlusStatsigSyncUltraSliderFromHost() {
+    if (typeof codexPlusFeatureLabReadPersistedAtoms !== "function") {
+      return Promise.resolve(false);
+    }
+    const epoch = codexPlusStatsigUltraSliderEpoch;
+    let pending;
+    try {
+      pending = Promise.resolve(codexPlusFeatureLabReadPersistedAtoms());
+    } catch {
+      return Promise.resolve(false);
+    }
+    return pending.then(
+      (atoms) => {
+        const readOk = typeof codexPlusFeatureLabLastPersistedAtomsReadOk === "boolean"
+          ? codexPlusFeatureLabLastPersistedAtomsReadOk
+          : Boolean(atoms && typeof atoms === "object" && !Array.isArray(atoms));
+        if (!readOk || !atoms || typeof atoms !== "object") return false;
+        // 若异步读取期间用户已手动拨动过开关，以较新的用户操作为准。
+        if (epoch !== codexPlusStatsigUltraSliderEpoch) return true;
+        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true);
+        return true;
+      },
+      () => false,
+    );
+  }
+
+  /**
+   * 启动时从宿主拉一次 Ultra 滑块设置真值；若早期宿主服务尚未就绪则有限次退避重试，
+   * 读到真值或重试耗尽即停，绝不在 3 秒 tick 里反复读宿主。
+   */
+  function codexPlusStatsigStartUltraSliderSync(ctx) {
+    if (typeof codexPlusFeatureLabReadPersistedAtoms !== "function") return;
+    let disposed = false;
+    let retryTimer = null;
+    if (typeof ctx?.effect === "function") {
+      ctx.effect(() => () => {
+        disposed = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      });
+    }
+    const schedule = (fn, ms) => {
+      const handle = typeof ctx?.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+      if (handle && typeof handle.unref === "function") handle.unref();
+      return handle;
+    };
+    const attempt = (index) => {
+      if (disposed) return;
+      void codexPlusStatsigSyncUltraSliderFromHost().then((ok) => {
+        if (disposed || ok) return;
+        if (index >= codexPlusStatsigUltraSliderSyncRetryDelays.length) return;
+        retryTimer = schedule(() => {
+          retryTimer = null;
+          attempt(index + 1);
+        }, codexPlusStatsigUltraSliderSyncRetryDelays[index]);
+      });
+    };
+    attempt(0);
+  }
+
   function codexPlusStatsigOverridesTick() {
-    const active = codexPlusStatsigOverridesEnabled() || codexPlusStatsigRecording();
+    const active = codexPlusStatsigOverridesEnabled() || codexPlusStatsigUltraSliderActive() || codexPlusStatsigRecording();
     for (const client of codexPlusStatsigOverrideClients()) {
       try {
         if (active && codexPlusStatsigPatchClient(client)) {
           console.log("[StatsigOverrides]", "已接管 Statsig 开关覆盖");
         }
-        // 关掉总开关后也走这里：签名回到空串，派发一次让 Codex 回到远端值。
+        // 关掉总开关或 Ultra 联动后也走这里：签名回到空串，派发一次让 Codex 回到远端值。
         if (codexPlusStatsigNotifyIfChanged(client)) {
           console.log("[StatsigOverrides]", "已通知 Codex 重读开关");
         }
@@ -367,6 +498,7 @@
 
   function codexPlusStatsigOverridesExtension(ctx) {
     codexPlusStatsigOverridesTick();
+    codexPlusStatsigStartUltraSliderSync(ctx);
     // 后端设置与 Statsig 客户端都可能晚于注入就绪：低频复查，已经接管过时是空操作。
     ctx.setInterval(codexPlusStatsigOverridesTick, 3000);
   }

@@ -1011,7 +1011,6 @@
     "Code mode 输出截断保护": "Code Mode Output Truncation Guard",
     "Code mode 预热": "Code Mode Warmup",
     "Code mode（仅此模式）": "Code Mode (Only)",
-    "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。": "In Codex 26.1212+, showing Ultra in the model picker is controlled by Statsig flag 1186680773 and Available Reasoning Levels.",
     "Codex App Tools（跨会话操控 MCP）": "Codex App Tools (Cross-Thread MCP)",
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop ships with the full suite of official Local Plugins (",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "All experimental flags exposed by Codex App Server. Changes are written to config.toml under",
@@ -2084,6 +2083,7 @@
     "开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。": "In-development or deprecated features may destabilize sessions or cause data loss; removed ones may have no effect when written—the panel reads back and reports actual status. Descriptions are supplemented by Codex++, with server-provided descriptions taking priority. Server-enforced capabilities (Cloud tasks, real quotas) are unaffected.",
     "开启": "On",
     "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。": "When enabled, switching to this pool also writes the default member's ChatGPT credentials into Codex (keeping the proxy key) so the account stays signed in.",
+    "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。": "Automatically overrides Statsig flag 1186680773 when enabled (no Statsig master switch needed) and adds Ultra if Available Reasoning Levels was customized; the model must still support ultra.",
     "开启远程控制会中断正在独立后台运行的微信专注轮次。": "Enabling remote control interrupts WeChat Focus turns running independently in the background.",
     "开始记录": "Start Recording",
     "开始记录后在 Codex 里切几个页面（设置、会话、命令面板），这里会列出页面实际查询过、但不在上面清单里的开关和它们的原值。作用不明，覆盖前请自行确认。": "Start recording and navigate around Codex (Settings, threads, command palette) to list flags queried by the page that are not in the list above, along with their original values. Behavior is undocumented—verify before overriding.",
@@ -4244,7 +4244,6 @@
     "Code mode 输出截断保护": "Code mode 輸出截斷保護",
     "Code mode 预热": "Code mode 預熱",
     "Code mode（仅此模式）": "Code mode（僅此模式）",
-    "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。": "Codex 26.1212+ 模型選擇器已改由 Statsig 開關 1186680773 與「可用推理強度檔位」控制是否顯示 Ultra 檔位。",
     "Codex App Tools（跨会话操控 MCP）": "Codex App Tools（跨會話操控 MCP）",
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop 安裝包內已經自帶全套官方本機外掛（",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "Codex app-server 暴露的全部實驗開關。改動寫入 config.toml 的",
@@ -5557,6 +5556,7 @@
     "开启": "開啟",
     "开启「{0}」？": "開啟「{0}」？",
     "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。": "開啟後切換到本聚合時，會把預設成員的 ChatGPT 憑證一併寫進 Codex（代理 Key 保留），帳號在 Codex 裡就是登入態。",
+    "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。": "開啟後自動覆寫 Statsig 開關 1186680773（無需打開 Statsig 總開關），並在已自訂「可用推理強度檔位」時自動補入 Ultra；模型本身需支援 ultra 檔位。",
     "开启远程控制会中断正在独立后台运行的微信专注轮次。": "開啟遠端控制會中斷正在獨立後臺執行的微信專注輪次。",
     "开始记录": "開始記錄",
     "开始记录后在 Codex 里切几个页面（设置、会话、命令面板），这里会列出页面实际查询过、但不在上面清单里的开关和它们的原值。作用不明，覆盖前请自行确认。": "開始記錄後在 Codex 裡切幾個頁面（設定、會話、命令面板），這裡會列出頁面實際查詢過、但不在上面清單裡的開關和它們的原值。作用不明，覆蓋前請自行確認。",
@@ -14641,6 +14641,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   const codexPlusStatsigOverridesConfig = window.__CODEX_PLUS_STATSIG_OVERRIDES__ || null;
   const codexPlusStatsigGateIdPattern = /^\d{1,12}$/;
   const codexPlusStatsigGateChoices = new Set(["on", "off", "native"]);
+  const codexPlusStatsigUltraSliderGateId = "1186680773";
+  const codexPlusStatsigUltraSliderSettingKey = "show-ultra-in-model-picker-slider";
+  const codexPlusStatsigUltraSliderStorageKey = "codex-plus-ultra-slider-gate";
+  const codexPlusStatsigUltraSliderSyncRetryDelays = [800, 2000, 5000];
+  let codexPlusStatsigUltraSliderEpoch = 0;
   /** 页面查询过的开关：id → { id, native, count, lastAt }。挂在 window 上，重注入不丢。 */
   const codexPlusStatsigGateLog = window.__codexPlusStatsigGateLog instanceof Map
     ? window.__codexPlusStatsigGateLog
@@ -14653,6 +14658,43 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       && codexPlusSettings().statsigOverrides === true
       && codexPlusStatsigOverridesConfig?.enabled === true
     );
+  }
+
+  /**
+   * 「模型滑块显示 Ultra 档位」（show-ultra-in-model-picker-slider）的本地缓存状态：
+   * 启动早期先用 localStorage 上次值抢占覆盖 1186680773，等宿主异步真值回来后以真值为准。
+   */
+  function codexPlusStatsigUltraSliderEnabled() {
+    if (typeof window.__codexPlusStatsigUltraSliderEnabled === "boolean") {
+      return window.__codexPlusStatsigUltraSliderEnabled;
+    }
+    let cached = false;
+    try {
+      cached = window.localStorage?.getItem?.(codexPlusStatsigUltraSliderStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigUltraSliderEnabled = cached;
+    return cached;
+  }
+
+  /** 更新 Ultra 滑块开关状态并写入 localStorage 缓存；默认立即执行一次 tick 补派发 values_updated。 */
+  function codexPlusStatsigSetUltraSliderEnabled(next, { notify = true } = {}) {
+    const enabled = next === true;
+    codexPlusStatsigUltraSliderEpoch += 1;
+    window.__codexPlusStatsigUltraSliderEnabled = enabled;
+    try {
+      if (enabled) window.localStorage?.setItem?.(codexPlusStatsigUltraSliderStorageKey, "1");
+      else window.localStorage?.removeItem?.(codexPlusStatsigUltraSliderStorageKey);
+    } catch {}
+    if (notify) codexPlusStatsigOverridesTick();
+    return enabled;
+  }
+
+  /** Ultra 滑块自动联动是否生效（不依赖 statsigOverrides 总开关，但受全局增强总开关约束）。 */
+  function codexPlusStatsigUltraSliderActive() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings && codexPlusBackendSettings.enhancementsEnabled === false) {
+      return false;
+    }
+    return codexPlusStatsigUltraSliderEnabled() === true;
   }
 
   function codexPlusStatsigOverrideClients() {
@@ -14700,7 +14742,31 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   }
 
   function codexPlusStatsigGateOverrides() {
-    return codexPlusStatsigEffectiveGates(codexPlusStatsigOverrideSection("gates"), codexPlusStatsigUserGateOverrides());
+    const user = codexPlusStatsigUserGateOverrides();
+    const effective = codexPlusStatsigEffectiveGates(codexPlusStatsigOverrideSection("gates"), user);
+    // 总开关开着时，若用户在 Statsig 开关清单对 1186680773 明确选过 on/off/native，以清单选择为准。
+    if (
+      codexPlusStatsigUltraSliderActive()
+      && !Object.prototype.hasOwnProperty.call(user, codexPlusStatsigUltraSliderGateId)
+    ) {
+      effective[codexPlusStatsigUltraSliderGateId] = true;
+    }
+    return effective;
+  }
+
+  /**
+   * 当前页面实际生效的闸门覆盖表：
+   * - 总开关开着：使用默认闸门叠加逐项覆盖（未显式覆写 1186680773 时叠加 Ultra 滑块联动）；
+   * - 总开关关着：其它默认与逐项覆盖一律不生效，仅在 Ultra 滑块设置开启时覆盖 1186680773。
+   */
+  function codexPlusStatsigActiveGateOverrides() {
+    if (codexPlusStatsigOverridesEnabled()) {
+      return codexPlusStatsigGateOverrides();
+    }
+    if (codexPlusStatsigUltraSliderActive()) {
+      return { [codexPlusStatsigUltraSliderGateId]: true };
+    }
+    return {};
   }
 
   const codexPlusStatsigRecordingStorageKey = "codex-plus-statsig-recording";
@@ -14824,8 +14890,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       client.getFeatureGate = (gateName, options) => {
         const result = originalGetFeatureGate(gateName, options);
         codexPlusStatsigRecordGate(gateName, result && typeof result === "object" ? result.value : undefined);
-        if (!codexPlusStatsigOverridesEnabled()) return result;
-        const overrides = codexPlusStatsigGateOverrides();
+        const overrides = codexPlusStatsigActiveGateOverrides();
         const key = String(gateName);
         if (!Object.prototype.hasOwnProperty.call(overrides, key)) return result;
         // getFeatureGate 是 memoized，同一个对象会被界面和 SDK 共享，不能就地改 value 或 details；
@@ -14843,11 +14908,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       const originalCheckGate = client.checkGate.bind(client);
       // 不在这里记录：Statsig 的 checkGate 内部就是调 getFeatureGate，记录已在那一层发生。
       client.checkGate = (gateName, options) => {
-        if (codexPlusStatsigOverridesEnabled()) {
-          const overrides = codexPlusStatsigGateOverrides();
-          const key = String(gateName);
-          if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key] === true;
-        }
+        const overrides = codexPlusStatsigActiveGateOverrides();
+        const key = String(gateName);
+        if (Object.prototype.hasOwnProperty.call(overrides, key)) return overrides[key] === true;
         return originalCheckGate(gateName, options);
       };
       client.__codexPlusStatsigGatePatched = true;
@@ -14919,15 +14982,17 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return changed;
   }
 
-  /** 当前生效的覆盖签名；总开关关着时为空串（= 远端原值）。 */
+  /** 当前生效的覆盖签名；总开关关着且没有独立联动覆盖时为空串（= 远端原值）。 */
   function codexPlusStatsigOverridesSignature() {
-    if (!codexPlusStatsigOverridesEnabled()) return "";
+    const masterEnabled = codexPlusStatsigOverridesEnabled();
+    const gates = codexPlusStatsigActiveGateOverrides();
+    if (!masterEnabled && Object.keys(gates).length === 0) return "";
     const sorted = (object) => Object.keys(object).sort().map((key) => [key, object[key]]);
     return JSON.stringify([
-      sorted(codexPlusStatsigGateOverrides()),
-      sorted(codexPlusStatsigDynamicConfigOverrides()),
-      sorted(codexPlusStatsigExperimentOverrides()),
-      sorted(codexPlusStatsigLayerOverrides()),
+      sorted(gates),
+      masterEnabled ? sorted(codexPlusStatsigDynamicConfigOverrides()) : [],
+      masterEnabled ? sorted(codexPlusStatsigExperimentOverrides()) : [],
+      masterEnabled ? sorted(codexPlusStatsigLayerOverrides()) : [],
     ]);
   }
 
@@ -14956,14 +15021,80 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return true;
   }
 
+  /**
+   * 异步从宿主读取 show-ultra-in-model-picker-slider 的真值（复用 Feature Lab 的多代兼容读取函数）。
+   * 失败安静降级、不抛异常，避免注入阶段异常触发桥接回滚。
+   */
+  function codexPlusStatsigSyncUltraSliderFromHost() {
+    if (typeof codexPlusFeatureLabReadPersistedAtoms !== "function") {
+      return Promise.resolve(false);
+    }
+    const epoch = codexPlusStatsigUltraSliderEpoch;
+    let pending;
+    try {
+      pending = Promise.resolve(codexPlusFeatureLabReadPersistedAtoms());
+    } catch {
+      return Promise.resolve(false);
+    }
+    return pending.then(
+      (atoms) => {
+        const readOk = typeof codexPlusFeatureLabLastPersistedAtomsReadOk === "boolean"
+          ? codexPlusFeatureLabLastPersistedAtomsReadOk
+          : Boolean(atoms && typeof atoms === "object" && !Array.isArray(atoms));
+        if (!readOk || !atoms || typeof atoms !== "object") return false;
+        // 若异步读取期间用户已手动拨动过开关，以较新的用户操作为准。
+        if (epoch !== codexPlusStatsigUltraSliderEpoch) return true;
+        codexPlusStatsigSetUltraSliderEnabled(atoms[codexPlusStatsigUltraSliderSettingKey] === true);
+        return true;
+      },
+      () => false,
+    );
+  }
+
+  /**
+   * 启动时从宿主拉一次 Ultra 滑块设置真值；若早期宿主服务尚未就绪则有限次退避重试，
+   * 读到真值或重试耗尽即停，绝不在 3 秒 tick 里反复读宿主。
+   */
+  function codexPlusStatsigStartUltraSliderSync(ctx) {
+    if (typeof codexPlusFeatureLabReadPersistedAtoms !== "function") return;
+    let disposed = false;
+    let retryTimer = null;
+    if (typeof ctx?.effect === "function") {
+      ctx.effect(() => () => {
+        disposed = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      });
+    }
+    const schedule = (fn, ms) => {
+      const handle = typeof ctx?.setTimeout === "function" ? ctx.setTimeout(fn, ms) : setTimeout(fn, ms);
+      if (handle && typeof handle.unref === "function") handle.unref();
+      return handle;
+    };
+    const attempt = (index) => {
+      if (disposed) return;
+      void codexPlusStatsigSyncUltraSliderFromHost().then((ok) => {
+        if (disposed || ok) return;
+        if (index >= codexPlusStatsigUltraSliderSyncRetryDelays.length) return;
+        retryTimer = schedule(() => {
+          retryTimer = null;
+          attempt(index + 1);
+        }, codexPlusStatsigUltraSliderSyncRetryDelays[index]);
+      });
+    };
+    attempt(0);
+  }
+
   function codexPlusStatsigOverridesTick() {
-    const active = codexPlusStatsigOverridesEnabled() || codexPlusStatsigRecording();
+    const active = codexPlusStatsigOverridesEnabled() || codexPlusStatsigUltraSliderActive() || codexPlusStatsigRecording();
     for (const client of codexPlusStatsigOverrideClients()) {
       try {
         if (active && codexPlusStatsigPatchClient(client)) {
           console.log("[StatsigOverrides]", "已接管 Statsig 开关覆盖");
         }
-        // 关掉总开关后也走这里：签名回到空串，派发一次让 Codex 回到远端值。
+        // 关掉总开关或 Ultra 联动后也走这里：签名回到空串，派发一次让 Codex 回到远端值。
         if (codexPlusStatsigNotifyIfChanged(client)) {
           console.log("[StatsigOverrides]", "已通知 Codex 重读开关");
         }
@@ -14975,6 +15106,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
 
   function codexPlusStatsigOverridesExtension(ctx) {
     codexPlusStatsigOverridesTick();
+    codexPlusStatsigStartUltraSliderSync(ctx);
     // 后端设置与 Statsig 客户端都可能晚于注入就绪：低频复查，已经接管过时是空操作。
     ctx.setInterval(codexPlusStatsigOverridesTick, 3000);
   }
@@ -52285,7 +52417,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
       kind: "boolean",
       defaultValue: false,
-      hint: "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。",
+      hint: "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。",
     },
     {
       group: "模型与推理",
@@ -52651,6 +52783,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return order.filter((id) => set.has(id));
   }
 
+  /**
+   * 打开「模型滑块显示 Ultra 档位」时，如 enabled-reasoning-efforts 已被用户存成不含 ultra 的列表，
+   * 把 ultra 补入（插在 persistent 之前或末尾，并保留其它已有档位）；未存过或已含 ultra 返回 null。
+   */
+  function codexPlusFeatureLabEnsureUltraInReasoningEfforts(current) {
+    if (!Array.isArray(current)) return null;
+    if (current.includes("ultra")) return null;
+    const next = [...current];
+    const persistentIndex = next.indexOf("persistent");
+    if (persistentIndex >= 0) next.splice(persistentIndex, 0, "ultra");
+    else next.push("ultra");
+    return next;
+  }
+
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
   function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
     const map = new Map();
@@ -52923,6 +53069,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
+  /** 最近一次 codexPlusFeatureLabReadPersistedAtoms 是否真正从宿主/桥接/全局状态拿到有效快照。 */
+  let codexPlusFeatureLabLastPersistedAtomsReadOk = false;
+
   /**
    * 读取 Codex 客户端隐藏设置与持久化原子状态。
    * Codex Desktop 26.1209/26.1212 起将客户端隐藏设置统一迁入宿主服务 settings（config.toml [desktop]），
@@ -52931,6 +53080,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 均不可用时再回退 applicationState.read、旧版 persisted-atom-sync-request 与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
+    codexPlusFeatureLabLastPersistedAtomsReadOk = false;
     const host = await codexPlusFeatureLabHostServices();
     const settingsSvc = host?.settings || null;
     const appState = host?.applicationState || null;
@@ -52961,13 +53111,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     }
 
-    if (merged) return merged;
+    if (merged) {
+      codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+      return merged;
+    }
 
     if (appState && typeof appState.read === "function") {
       try {
         const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
         const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
-        if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+          return { ...raw };
+        }
       } catch {
         // 宿主服务读取异常时继续走旧桥接与全局状态回退。
       }
@@ -52993,11 +53149,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         window.addEventListener("message", onMessage);
         Promise.resolve(bridge.sendMessageFromView({ type: "persisted-atom-sync-request" })).catch(() => finish(null));
       });
-      if (fromSync) return fromSync;
+      if (fromSync) {
+        codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+        return fromSync;
+      }
     }
     if (typeof getCodexGlobalState === "function") {
       const raw = await getCodexGlobalState("electron-persisted-atom-state");
-      if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+        return { ...raw };
+      }
     }
     return {};
   }
@@ -53697,6 +53859,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const userOverrides = () => (typeof codexPlusStatsigUserGateOverrides === "function" ? codexPlusStatsigUserGateOverrides() : {});
     const catalog = () => (typeof codexPlusStatsigGateCatalog === "function" ? codexPlusStatsigGateCatalog() : []);
     const effective = () => (typeof codexPlusStatsigGateOverrides === "function" ? codexPlusStatsigGateOverrides() : {});
+    const activeOverrides = () => (
+      typeof codexPlusStatsigActiveGateOverrides === "function"
+        ? codexPlusStatsigActiveGateOverrides()
+        : (masterOn() ? effective() : {})
+    );
     const nativeValue = (id) => (typeof codexPlusStatsigNativeGateValue === "function" ? codexPlusStatsigNativeGateValue(id) : null);
     const onOff = (value) => (value === true ? "开" : value === false ? "关" : "未读取");
 
@@ -53711,8 +53878,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const buildRow = ({ id, title, description, note, risk, defaultLabel, native, extra }) => {
       const overrides = userOverrides();
       const choice = codexPlusStatsigLabChoice(overrides, id);
-      const effectiveMap = effective();
-      const now = masterOn() && Object.prototype.hasOwnProperty.call(effectiveMap, id) ? effectiveMap[id] === true : native;
+      const activeMap = activeOverrides();
+      const now = Object.prototype.hasOwnProperty.call(activeMap, id) ? activeMap[id] === true : native;
 
       const row = document.createElement("div");
       row.className = "cpl-row";
@@ -53857,6 +54024,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       setStatus("正在保存…");
       try {
         await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", codexPlusStatsigLabNextOverrides(userOverrides(), gate.id, choice));
+        if (typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
         setStatus(masterOn()
           ? `已保存「${gate.title}」：${codexPlusStatsigLabChoiceLabels[choice]}。点「重新加载 Codex 页面」后生效。`
           : `已保存「${gate.title}」。总开关还关着，打开后才生效。`, "ok");
@@ -54050,6 +54218,22 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
+        if (spec.key === "show-ultra-in-model-picker-slider") {
+          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+          if (ultraEnabled) {
+            // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
+            const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
+          if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
+            codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+        }
         setStatus(
           deleted
             ? `已将「${spec.title}」恢复默认。`
@@ -54239,6 +54423,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
+          codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;
         state.accountId = codexPlusFeatureLabDetectAccountId();

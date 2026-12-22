@@ -164,6 +164,14 @@ async function runtime(
     configEnabled?: boolean;
     gateOverrides?: Record<string, unknown>;
     recording?: boolean;
+    enhancementsEnabled?: boolean;
+    ultraSliderEnabled?: boolean;
+    readPersistedAtoms?: () => Promise<Record<string, unknown>>;
+    localStorage?: {
+      getItem(key: string): string | null;
+      setItem(key: string, value: string): void;
+      removeItem(key: string): void;
+    };
     sessionStorage?: {
       getItem(key: string): string | null;
       setItem(key: string, value: string): void;
@@ -179,34 +187,65 @@ async function runtime(
   if (settings.recording !== undefined) {
     window.__codexPlusStatsigRecording = settings.recording === true;
   }
+  if (settings.ultraSliderEnabled !== undefined) {
+    window.__codexPlusStatsigUltraSliderEnabled = settings.ultraSliderEnabled === true;
+  }
+  if (settings.localStorage) {
+    window.localStorage = settings.localStorage;
+  }
   if (settings.sessionStorage) {
     window.sessionStorage = settings.sessionStorage;
   }
-  const backend: { codexAppStatsigGateOverrides?: Record<string, unknown> } = { codexAppStatsigGateOverrides: settings.gateOverrides };
+  const backend: {
+    codexAppStatsigGateOverrides?: Record<string, unknown>;
+    enhancementsEnabled?: boolean;
+  } = {
+    codexAppStatsigGateOverrides: settings.gateOverrides,
+    enhancementsEnabled: settings.enhancementsEnabled ?? true,
+  };
   const api = new Function(
     "window",
     "codexPlusBackendSettingsLoaded",
     "codexPlusSettings",
     "codexPlusBackendSettings",
+    "codexPlusFeatureLabReadPersistedAtoms",
     `${source}\nreturn {
       tick: codexPlusStatsigOverridesTick,
       extension: codexPlusStatsigOverridesExtension,
       effective: codexPlusStatsigEffectiveGates,
       gates: codexPlusStatsigGateOverrides,
+      activeGates: typeof codexPlusStatsigActiveGateOverrides === "function" ? codexPlusStatsigActiveGateOverrides : null,
       user: codexPlusStatsigUserGateOverrides,
       native: codexPlusStatsigNativeGateValue,
       recording: codexPlusStatsigRecording,
       setRecording: typeof codexPlusStatsigSetRecording === "function" ? codexPlusStatsigSetRecording : null,
+      ultraSlider: typeof codexPlusStatsigUltraSliderEnabled === "function" ? codexPlusStatsigUltraSliderEnabled : null,
+      setUltraSlider: typeof codexPlusStatsigSetUltraSliderEnabled === "function" ? codexPlusStatsigSetUltraSliderEnabled : null,
+      syncUltraSliderFromHost: typeof codexPlusStatsigSyncUltraSliderFromHost === "function" ? codexPlusStatsigSyncUltraSliderFromHost : null,
     };`,
-  )(window, settings.loaded, () => ({ statsigOverrides: settings.enabled }), backend) as {
+  )(
+    window,
+    settings.loaded,
+    () => ({ statsigOverrides: settings.enabled }),
+    backend,
+    settings.readPersistedAtoms,
+  ) as {
     tick(): void;
-    extension(ctx: { setInterval(fn: () => void, ms: number): void }): void;
+    extension(ctx: {
+      setInterval(fn: () => void, ms: number): void;
+      setTimeout?(fn: () => void, ms: number): unknown;
+      effect?(fn: () => (() => void) | void): void;
+    }): void;
     effective(defaults: Record<string, boolean>, user: Record<string, string>): Record<string, boolean>;
     gates(): Record<string, boolean>;
+    activeGates: (() => Record<string, boolean>) | null;
     user(): Record<string, string>;
     native(name: string): boolean | null;
     recording(): boolean;
     setRecording: ((next: boolean) => boolean) | null;
+    ultraSlider: (() => boolean) | null;
+    setUltraSlider: ((next: boolean, options?: { notify?: boolean }) => boolean) | null;
+    syncUltraSliderFromHost: (() => Promise<boolean>) | null;
   };
   return { ...api, window, settings, backend };
 }
@@ -482,4 +521,169 @@ it("查询记录器通过 sessionStorage 跨页面重载保持开启并能正常
     sessionStorage,
   });
   assert.equal(afterStop.recording(), false, "停止记录后再重载应为关闭");
+});
+
+it("总开关关 + 模型滑块 Ultra 档位开：仅覆盖 1186680773 为 true，其余默认覆盖一律不生效 (#3885)", async () => {
+  const client = fakeClient(
+    { "1186680773": false, "1174206456": false, "2120612410": false, "983842163": false },
+    { "3165814200": { MIN_RETRY_INTERVAL: 300, MAX_RETRY_COUNT: 12 } },
+    { "3359351081": { enabled: false } },
+    { "1574672957": { desktop_context_section: "远端" } },
+  );
+  const app = await runtime(client, {
+    loaded: true,
+    enabled: false,
+    configEnabled: false,
+    gateOverrides: { "983842163": "on", "1186680773": "off" },
+    ultraSliderEnabled: true,
+  });
+  app.tick();
+  const ultraGate = client.getFeatureGate("1186680773");
+  assert.equal(ultraGate.value, true, "总开关关时，Ultra 滑块设置应使 1186680773 读到 true");
+  assert.equal(ultraGate.details.reason, "LocalOverride", "覆盖闸门应标为 LocalOverride");
+  assert.equal(client.checkGate("1186680773"), true, "checkGate 也应读到 true");
+  assert.equal(app.native("1186680773"), false, "远端原值保持 false");
+
+  // 其它默认闸门、逐项覆盖、动态配置、实验、层一律不得跟着生效
+  assert.equal(client.checkGate("1174206456"), false, "默认闸门 1174206456 不得生效");
+  assert.equal(client.getFeatureGate("2120612410").value, false, "默认闸门 2120612410 不得生效");
+  assert.equal(client.checkGate("983842163"), false, "总开关关时逐项覆盖 983842163 不得生效");
+  assert.equal(client.getDynamicConfig("3165814200").get("MAX_RETRY_COUNT"), 12, "动态配置不得生效");
+  assert.equal(client.getExperiment("3359351081").get("enabled", false), false, "实验覆盖不得生效");
+  assert.equal(client.getLayer("1574672957").get("desktop_context_section"), "远端", "Layer 覆盖不得生效");
+  assert.equal(client.emitted.length, 1, "首次生效时补派发一次 values_updated");
+  app.tick();
+  assert.equal(client.emitted.length, 1, "签名未变不重复派发");
+});
+
+it("总开关开时，Statsig 清单对 1186680773 明确选 off/native 优先于 Ultra 滑块设置 (#3885)", async () => {
+  const clientOff = fakeClient({ "1186680773": true });
+  const appOff = await runtime(clientOff, {
+    loaded: true,
+    enabled: true,
+    gateOverrides: { "1186680773": "off" },
+    ultraSliderEnabled: true,
+  });
+  appOff.tick();
+  assert.equal(clientOff.getFeatureGate("1186680773").value, false, "明确选 off 应覆盖为 false");
+  assert.equal(clientOff.checkGate("1186680773"), false);
+
+  const clientNative = fakeClient({ "1186680773": false });
+  const appNative = await runtime(clientNative, {
+    loaded: true,
+    enabled: true,
+    gateOverrides: { "1186680773": "native" },
+    ultraSliderEnabled: true,
+  });
+  appNative.tick();
+  const nativeRes = clientNative.getFeatureGate("1186680773");
+  assert.equal(nativeRes.value, false, "明确选 native 应保持远端原值 false");
+  assert.equal(nativeRes.details.reason, "Network", "native 不应被标记为 LocalOverride");
+  assert.equal(clientNative.checkGate("1186680773"), false);
+
+  // 未显式选择（default）时继承 Ultra 滑块设置 = true
+  const clientDefault = fakeClient({ "1186680773": false });
+  const appDefault = await runtime(clientDefault, {
+    loaded: true,
+    enabled: true,
+    gateOverrides: {},
+    ultraSliderEnabled: true,
+  });
+  appDefault.tick();
+  assert.equal(clientDefault.getFeatureGate("1186680773").value, true, "未显式覆盖时 Ultra 滑块设置生效");
+  assert.equal(clientDefault.checkGate("1174206456"), true, "总开关开时其余默认覆盖照常生效");
+});
+
+it("拨动 Ultra 滑块设置立即生效与恢复，关闭时派发 values_updated 回到远端值 (#3885)", async () => {
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem(key: string) { return storage.has(key) ? storage.get(key)! : null; },
+    setItem(key: string, value: string) { storage.set(key, String(value)); },
+    removeItem(key: string) { storage.delete(key); },
+  };
+  const client = fakeClient({ "1186680773": false, "1174206456": false });
+  const app = await runtime(client, { loaded: true, enabled: false, localStorage });
+
+  // 初始未开启：不接管、不覆盖、不派发
+  app.tick();
+  assert.equal(client.checkGate("1186680773"), false);
+  assert.equal(client.emitted.length, 0);
+  assert.equal((client as Record<string, unknown>).__codexPlusStatsigFeatureGatePatched, undefined);
+
+  // 打开设置：立即接管并派发 values_updated，仅 1186680773 变 true
+  assert.equal(typeof app.setUltraSlider, "function", "应暴露 codexPlusStatsigSetUltraSliderEnabled");
+  app.setUltraSlider!(true);
+  assert.equal(client.getFeatureGate("1186680773").value, true);
+  assert.equal(client.checkGate("1174206456"), false);
+  assert.equal(client.emitted.length, 1, "开启时立即补派发 values_updated");
+
+  // 关闭设置：立即恢复远端原值并再次派发 values_updated
+  app.setUltraSlider!(false);
+  assert.equal(client.getFeatureGate("1186680773").value, false, "关闭后应恢复远端原值");
+  assert.equal(client.getFeatureGate("1186680773").details.reason, "Network");
+  assert.equal(client.emitted.length, 2, "关闭时应再派发一次 values_updated 让 Codex 恢复原值");
+  app.tick();
+  assert.equal(client.emitted.length, 2, "恢复后不再重复派发");
+});
+
+it("启动时已存 true 自动生效，支持 localStorage 早期缓存、真值纠偏、失败静默降级且 tick 不重读宿主 (#3885)", async () => {
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem(key: string) { return storage.has(key) ? storage.get(key)! : null; },
+    setItem(key: string, value: string) { storage.set(key, String(value)); },
+    removeItem(key: string) { storage.delete(key); },
+  };
+
+  // 场景 1：升级前已在宿主保存 true，localStorage 无缓存 → 启动异步同步后自动生效，后续 tick 不再读宿主
+  let readCalls = 0;
+  const client1 = fakeClient({ "1186680773": false, "1174206456": false });
+  const app1 = await runtime(client1, {
+    loaded: true,
+    enabled: false,
+    localStorage,
+    readPersistedAtoms: async () => {
+      readCalls += 1;
+      return { "show-ultra-in-model-picker-slider": true };
+    },
+  });
+  const intervalFns: Array<() => void> = [];
+  app1.extension({ setInterval: (fn) => { intervalFns.push(fn); } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(readCalls, 1, "启动时异步读取宿主一次");
+  assert.equal(client1.getFeatureGate("1186680773").value, true, "读到 true 后 1186680773 自动生效");
+  assert.equal(client1.checkGate("1174206456"), false, "总开关关时其它默认覆盖不得生效");
+  assert.equal(client1.emitted.length, 1, "生效后派发一次 values_updated");
+  // 多次 3 秒 tick 不能再读宿主
+  intervalFns[0]?.();
+  intervalFns[0]?.();
+  app1.tick();
+  assert.equal(readCalls, 1, "3 秒 tick 不得反复读取宿主");
+
+  // 场景 2：下次启动（无内存状态，已有 localStorage 缓存）→ 同步首拍即生效；宿主真值若已改为 false，读到真值后恢复
+  const client2 = fakeClient({ "1186680773": false });
+  let resolveHost!: (value: Record<string, unknown>) => void;
+  const app2 = await runtime(client2, {
+    loaded: true,
+    enabled: false,
+    localStorage,
+    readPersistedAtoms: () => new Promise((resolve) => { resolveHost = resolve; }),
+  });
+  app2.extension({ setInterval: () => {} });
+  assert.equal(client2.getFeatureGate("1186680773").value, true, "启动早期凭 localStorage 缓存立即覆盖");
+  assert.equal(client2.emitted.length, 1);
+  resolveHost({ "show-ultra-in-model-picker-slider": false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(client2.getFeatureGate("1186680773").value, false, "读到宿主真值 false 后以真值为准并恢复");
+  assert.equal(client2.emitted.length, 2, "真值纠偏后再次派发 values_updated");
+
+  // 场景 3：读取失败（抛错 / 拒绝）静默降级，绝不向外抛异常
+  const client3 = fakeClient({ "1186680773": false });
+  const app3 = await runtime(client3, {
+    loaded: true,
+    enabled: false,
+    readPersistedAtoms: async () => { throw new Error("host unavailable"); },
+  });
+  assert.doesNotThrow(() => app3.extension({ setInterval: () => {} }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(client3.checkGate("1186680773"), false);
 });

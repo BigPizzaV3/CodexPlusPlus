@@ -303,3 +303,38 @@ fn statsig_catalog_includes_26_1212_reasoning_effort_gates() {
         );
     }
 }
+
+#[test]
+fn ultra_slider_gate_1186680773_auto_links_without_enabling_master_switch() {
+    let off = injection_script_with_settings(1234, &settings_with(false));
+    let marker = "window.__CODEX_PLUS_STATSIG_OVERRIDES__ = ";
+    let start = off.find(marker).expect("注入脚本应带 Statsig 覆盖配置") + marker.len();
+    let rest = &off[start..];
+    let end = rest.find(";\n").expect("配置应以分号结尾");
+    let parsed: Value = serde_json::from_str(&rest[..end]).unwrap();
+    assert_eq!(parsed["enabled"], json!(false), "总开关关着时仍下发 enabled:false");
+
+    // 注入产物必须包含隐藏设置 show-ultra-in-model-picker-slider 与 1186680773 的自动联动逻辑，
+    // 让总开关关着时打开「模型滑块显示 Ultra 档位」也能独立覆盖 1186680773 (#3885)。
+    assert!(
+        off.contains("codexPlusStatsigSetUltraSliderEnabled"),
+        "注入脚本应包含 Ultra 滑块设置与 1186680773 的联动入口"
+    );
+    assert!(
+        off.contains("codexPlusStatsigActiveGateOverrides"),
+        "注入脚本应支持在总开关关着时仅覆盖 1186680773"
+    );
+
+    let catalog = statsig_gate_catalog();
+    let ultra = catalog
+        .iter()
+        .find(|entry| entry["id"] == json!("1186680773"))
+        .expect("清单里应包含 1186680773");
+    assert!(ultra["defaultOverride"].is_null(), "1186680773 仍保持 opt-in");
+    assert!(
+        ultra["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("模型滑块显示 Ultra 档位")),
+        "1186680773 的 note 应说明与「模型滑块显示 Ultra 档位」的自动联动与优先级"
+    );
+}
