@@ -24,6 +24,26 @@ fn db() -> Store {
     Store::open(std::path::Path::new(":memory:")).unwrap()
 }
 
+fn finish_one_output(db: &mut Store) -> String {
+    let job = input();
+    db.claim(&job).unwrap();
+    db.mark_sent(&job.key).unwrap();
+    db.finish(&job, "gpt-image-2", answer(), 1, "message", "turn")
+        .unwrap();
+    db.library(0, 1).unwrap().0[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn api_json(db: &Store, method: &str, path: &str, body: &Value) -> Value {
+    let body = body.to_string();
+    let reply = assets::serve(db, method, path, body.as_bytes())
+        .unwrap()
+        .unwrap();
+    parse(&reply.2)
+}
+
 #[test]
 fn narrow_dispatch() {
     let body = example().to_string();
@@ -38,6 +58,78 @@ fn narrow_dispatch() {
         assert!(!candidate("POST", p, body.as_bytes()));
     }
     assert!(candidate("POST", CONVERSATION, body.as_bytes()));
+    assert!(candidate("POST", LIBRARY, br#"{"limit":30}"#));
+    assert!(candidate("GET", LIBRARY_FAVORITES, b""));
+    assert!(candidate(
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        br#"{"target_refs":[]}"#
+    ));
+    assert!(candidate(
+        "POST",
+        LIBRARY_DIRECTORIES,
+        br#"{"name":"Folder"}"#
+    ));
+    let move_path = format!("{LIBRARY_FILES}libfile_0123456789abcdef0123456789abcdef/move");
+    assert!(candidate("PATCH", &move_path, br#"{"directory_id":null}"#));
+    let favorite_path =
+        "/backend-api/files/library/favorites/libfav_0123456789abcdef0123456789abcdef";
+    assert!(candidate("DELETE", favorite_path, b""));
+    assert!(!candidate(
+        "DELETE",
+        "/backend-api/files/library/favorites/not-local",
+        b""
+    ));
+    assert!(candidate(
+        "POST",
+        &format!("{LIBRARY_FILES}libfile_0123456789abcdef0123456789abcdef/opened"),
+        b"{}"
+    ));
+    assert!(!candidate(
+        "OPTIONS",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        b""
+    ));
+    assert!(!candidate(
+        "POST",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        b"{}"
+    ));
+    assert!(!allowed_headers_for(
+        "OPTIONS",
+        &format!("{LIBRARY_FILES}remote-file/opened"),
+        "OPTIONS / HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type\r\n"
+    ));
+    let local_read_headers = "GET / HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\n";
+    assert!(allowed_headers_for(
+        "GET",
+        LIBRARY_FAVORITES,
+        local_read_headers
+    ));
+    let favorite_preflight = "OPTIONS / HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n";
+    assert!(allowed_headers_for(
+        "OPTIONS",
+        LIBRARY_FAVORITES_STATUS,
+        favorite_preflight
+    ));
+    assert!(allowed_headers_for(
+        "OPTIONS",
+        &move_path,
+        &favorite_preflight.replace("Method: POST", "Method: PATCH")
+    ));
+    assert!(allowed_headers_for(
+        "OPTIONS",
+        LIBRARY_FAVORITES_STATUS,
+        &favorite_preflight.replace("content-type", "Content-Type")
+    ));
+    assert!(
+        response_cors_headers("PATCH", &move_path).contains("Access-Control-Allow-Methods: PATCH")
+    );
+    assert!(candidate("OPTIONS", favorite_path, b""));
+    assert!(candidate("GET", LIBRARY_NODES, b""));
+    assert!(candidate("GET", LIBRARY_DIRECTORY_PATH, b""));
+    assert!(candidate("GET", LIBRARY_REFERENCES, b""));
+    assert!(candidate("GET", LIBRARY_CAPABILITIES, b""));
     assert!(!candidate("GET", CONVERSATION, body.as_bytes()));
     let mut chat = example();
     chat["system_hints"] = json!([]);
@@ -410,4 +502,318 @@ fn image_handler_can_be_run_by_the_async_server() {
     let mut bytes = Vec::new();
     let session = Session::fixture();
     send(handle(&session, &mut bytes, "POST", CONVERSATION, &[], false));
+}
+
+#[test]
+fn local_library_favorites_and_sharing_state_load_without_cloud_access() {
+    let mut db = db();
+    let library_file = finish_one_output(&mut db);
+    let target_ref = json!({"type":"library_file","library_file_id":library_file});
+    let status = api_json(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        &json!({"target_refs":[target_ref.clone()]}),
+    );
+    assert_eq!(status["items"][0]["availability"], "available");
+    assert!(status["items"][0].get("favorite").is_none());
+    let status_batch = json!({
+        "target_refs": (0..60).map(|_| target_ref.clone()).collect::<Vec<_>>()
+    });
+    let status_batch_reply = assets::serve(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        status_batch.to_string().as_bytes(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(parse(&status_batch_reply.2)["items"].as_array().unwrap().len(), 60);
+    let oversized_status_batch = json!({
+        "target_refs": (0..61).map(|_| target_ref.clone()).collect::<Vec<_>>()
+    });
+    assert!(
+        assets::serve(
+            &db,
+            "POST",
+            LIBRARY_FAVORITES_STATUS,
+            oversized_status_batch.to_string().as_bytes()
+        )
+        .is_err()
+    );
+
+    let created = api_json(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES,
+        &json!({"target_ref":target_ref}),
+    );
+    let favorite_id = created["favorite_id"].as_str().unwrap();
+    assert!(request::owned_library_favorite(favorite_id));
+
+    let status = api_json(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        &json!({"target_refs":[{"type":"library_file","library_file_id":library_file}]}),
+    );
+    assert_eq!(status["items"][0]["favorite"]["favorite_id"], favorite_id);
+
+    let favorites = api_json(&db, "GET", LIBRARY_FAVORITES, &json!({}));
+    assert_eq!(favorites["items"].as_array().unwrap().len(), 1);
+    assert_eq!(favorites["items"][0]["availability"], "available");
+    assert_eq!(favorites["items"][0]["favorite_id"], favorite_id);
+    assert_eq!(favorites["items"][0]["item"]["id"], library_file);
+    assert!(favorites["cursor"].is_null());
+    let content = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_FILES}{library_file}/content_url"),
+        &json!({}),
+    );
+    assert_eq!(content["file_size_bytes"], pixel().len());
+
+    let repeated = api_json(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES,
+        &json!({"target_ref":{"type":"library_file","library_file_id":library_file}}),
+    );
+    assert_eq!(repeated["favorite_id"], favorite_id);
+
+    let removed = api_json(
+        &db,
+        "DELETE",
+        &format!("/backend-api/files/library/favorites/{favorite_id}"),
+        &json!({}),
+    );
+    assert_eq!(removed["success"], true);
+    assert_eq!(
+        api_json(&db, "GET", LIBRARY_FAVORITES, &json!({}))["items"],
+        json!([])
+    );
+    let unavailable = api_json(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        &json!({"target_refs":[{"type":"library_file","library_file_id":"libfile_0123456789abcdef0123456789abcdef"}]}),
+    );
+    assert_eq!(unavailable["items"][0]["availability"], "unavailable");
+
+    let sharing_state = assets::serve(
+        &db,
+        "GET",
+        &format!("{LIBRARY_FILES}{library_file}/sharing-state"),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let sharing_state = parse(&sharing_state.2);
+    assert_eq!(sharing_state["is_shared"], false);
+    assert!(sharing_state["share_id"].is_null());
+    assert!(sharing_state["share_url"].is_null());
+}
+
+#[test]
+fn local_library_directories_move_files_without_changing_image_bytes() {
+    let mut db = db();
+    let library_file = finish_one_output(&mut db);
+    let internal_file = request::to_internal_file(&library_file).unwrap();
+    let original_bytes = db.file(&internal_file).unwrap().1;
+    let created = api_json(
+        &db,
+        "POST",
+        LIBRARY_DIRECTORIES,
+        &json!({"name":"Pinned","parent_directory_id":null}),
+    );
+    let directory = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["name"], "Pinned");
+    assert_eq!(created["parent_directory_id"], LIBRARY_COLLECTION);
+    assert_eq!(created["kind"], "directory");
+    let nested = api_json(
+        &db,
+        "POST",
+        LIBRARY_DIRECTORIES,
+        &json!({"name":"Nested","parent_directory_id":directory}),
+    );
+    let nested_id = nested["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        db.library_directories()
+            .unwrap()
+            .into_iter()
+            .find(|node| node["id"] == directory)
+            .unwrap()["folder_count"],
+        1
+    );
+
+    let moved = api_json(
+        &db,
+        "PATCH",
+        &format!("{LIBRARY_FILES}{library_file}/move"),
+        &json!({"directory_id":directory}),
+    );
+    assert_eq!(moved["success"], true);
+    assert_eq!(
+        db.library_file(&library_file).unwrap()["parent_directory_id"],
+        directory
+    );
+    assert_eq!(
+        db.library_in_directory(LIBRARY_COLLECTION, 0, 10)
+            .unwrap()
+            .1,
+        0
+    );
+    assert_eq!(db.library_in_directory(&directory, 0, 10).unwrap().1, 1);
+
+    let root_nodes = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_NODES}?parent_directory_id=null&cursor=null&include_files=false"),
+        &json!({}),
+    );
+    assert_eq!(root_nodes["items"][0]["id"], LIBRARY_COLLECTION);
+    assert_eq!(root_nodes["items"].as_array().unwrap().len(), 1);
+    let directory_nodes = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_NODES}?parent_directory_id={LIBRARY_COLLECTION}"),
+        &json!({}),
+    );
+    assert!(
+        directory_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == directory && node["kind"] == "directory")
+    );
+    let directory_only_nodes = api_json(
+        &db,
+        "GET",
+        &format!(
+            "{LIBRARY_NODES}?parent_directory_id={directory}&include_files=false"
+        ),
+        &json!({}),
+    );
+    assert!(
+        directory_only_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == nested_id && node["kind"] == "directory")
+    );
+    assert!(
+        !directory_only_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["kind"] == "file")
+    );
+    let file_nodes = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_NODES}?parent_directory_id={directory}"),
+        &json!({}),
+    );
+    assert!(
+        file_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == nested_id && node["kind"] == "directory")
+    );
+    let file_node = file_nodes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == library_file)
+        .unwrap();
+    assert_eq!(file_node["parent_directory_id"], directory);
+
+    let path = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_DIRECTORY_PATH}?directory_id={directory}"),
+        &json!({}),
+    );
+    assert_eq!(path["items"].as_array().unwrap().len(), 2);
+    assert_eq!(path["items"][0]["id"], LIBRARY_COLLECTION);
+    assert_eq!(path["items"][1]["id"], directory);
+    let root_path = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_DIRECTORY_PATH}?directory_id=null"),
+        &json!({}),
+    );
+    assert_eq!(root_path["items"][0]["id"], LIBRARY_COLLECTION);
+
+    api_json(
+        &db,
+        "PATCH",
+        &format!("{LIBRARY_FILES}{library_file}/move"),
+        &json!({"directory_id":null}),
+    );
+    assert_eq!(
+        db.library_file(&library_file).unwrap()["parent_directory_id"],
+        LIBRARY_COLLECTION
+    );
+    let move_path = format!("{LIBRARY_FILES}{library_file}/move");
+    assert!(assets::serve(&db, "PATCH", &move_path, b"{").is_err());
+    assert!(assets::serve(&db, "PATCH", &move_path, br#"{}"#).is_err());
+    assert!(
+        assets::serve(
+            &db,
+            "PATCH",
+            &move_path,
+            br#"{"directory_id":false}"#
+        )
+        .is_err()
+    );
+    assert!(
+        assets::serve(
+            &db,
+            "POST",
+            LIBRARY_DIRECTORIES,
+            br#"{"name":"Bad parent","parent_directory_id":false}"#
+        )
+        .is_err()
+    );
+    assert_eq!(db.file(&internal_file).unwrap().1, original_bytes);
+    assert!(
+        db.move_library_file(&library_file, Some("libdir_local_missing"))
+            .is_err()
+    );
+    assert!(
+        db.move_library_file("libfile_ffffffffffffffffffffffffffffffff", Some(&directory))
+            .is_err()
+    );
+}
+
+#[test]
+fn local_library_favorite_and_directory_metadata_survive_database_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("library.sqlite3");
+    let library_file;
+    let favorite_id;
+    let directory_id;
+    {
+        let mut db = Store::open(&path).unwrap();
+        library_file = finish_one_output(&mut db);
+        favorite_id = db.add_library_favorite(&library_file).unwrap();
+        directory_id = db.create_library_directory("Pinned", None).unwrap();
+        db.move_library_file(&library_file, Some(&directory_id))
+            .unwrap();
+    }
+
+    let db = Store::open(&path).unwrap();
+    assert_eq!(
+        db.library_favorite_status(&library_file).unwrap(),
+        Some(Some(favorite_id))
+    );
+    assert_eq!(
+        db.library_file(&library_file).unwrap()["parent_directory_id"],
+        directory_id
+    );
+    let favorites = db.favorite_library(0, 10).unwrap();
+    assert_eq!(favorites.1, 1);
+    assert_eq!(favorites.0[0]["id"], library_file);
 }
