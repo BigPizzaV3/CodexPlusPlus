@@ -9,6 +9,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 #[derive(Default)]
 struct MockState {
+    chats: usize,
+    model_settings: Value,
     unavailable: Option<String>,
     messages: Vec<ChatMessage>,
     rev: u64,
@@ -84,7 +86,26 @@ impl MockJiajia {
 
 #[async_trait]
 impl JiajiaPort for MockJiajia {
+    fn needs_model(&self) -> bool {
+        self.lock().model_settings["configured"] == false
+    }
+    async fn new_chat(&self) -> anyhow::Result<()> {
+        self.lock().chats += 1;
+        Ok(())
+    }
+
+    async fn model_settings(&self, change: &Value) -> anyhow::Result<Value> {
+        let mut state = self.lock();
+        for (key, value) in change.as_object().unwrap() {
+            state.model_settings[key] = value.clone();
+        }
+        Ok(state.model_settings.clone())
+    }
+
     async fn unavailable_reason(&self) -> Option<String> {
+        if self.needs_model() {
+            return Some("加加还没选模型".into());
+        }
         self.lock().unavailable.clone()
     }
 
@@ -330,6 +351,32 @@ fn card_text_lists_the_options_the_request_supports() {
 }
 
 // ---------- 模式 ----------
+
+#[tokio::test]
+async fn unconfigured_jiajia_inherits_once_and_handles_weixin_effort_before_direct_routing() {
+    let fixture = Fixture::new().await;
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    let bridge = fixture.bridge().with_model_defaults("test", "provider/sol", "medium");
+    say(&bridge, "me", "/status").await;
+    assert!(fixture.gateway.texts().last().unwrap().contains("当前模式：加加"));
+    assert!(fixture.gateway.texts().last().unwrap().contains("模型：provider/sol\n推理强度：medium"));
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], false);
+    assert_eq!(say(&bridge, "me", "你好").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().model_settings, json!({"configured":true,"model":"provider/sol","effort":"medium"}));
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().chats, 1);
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    for text in ["切换强度为low", "切换模型推理强度为 low", "把推理强度设置为 LOW。"] {
+        assert_eq!(say(&bridge, "me", text).await, Inbound::Handled);
+        assert!(fixture.gateway.texts().last().unwrap().contains("加加设置已更新"));
+    }
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], true);
+    assert_eq!(fixture.jiajia.lock().model_settings["model"], "provider/sol");
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "low");
+    assert_eq!(fixture.jiajia.sent().len(), 1);
+    assert_eq!(say(&bridge, "friend", "切换强度为low").await, Inbound::Handled);
+    assert!(fixture.gateway.texts().last().unwrap().contains("直连设置已更新"));
+}
 
 #[tokio::test]
 async fn default_mode_uses_jiajia_when_available_and_falls_back_once_when_not() {

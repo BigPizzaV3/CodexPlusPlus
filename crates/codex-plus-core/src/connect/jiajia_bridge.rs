@@ -142,6 +142,7 @@ const COMMANDS: &[(&str, bool)] = &[
     ("focus", true),
     ("切换", true),
     ("switch", true),
+    ("swicth", true),
     ("新会话", true),
     ("new", true),
     ("讨论", true),
@@ -181,7 +182,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             "状态" | "status" => Command::Status,
             "会话" | "sessions" => Command::Sessions,
             "进入" | "focus" => Command::Focus(arg),
-            "切换" | "switch" => Command::Switch(arg),
+            "切换" | "switch" | "swicth" => Command::Switch(arg),
             "新会话" | "new" => Command::NewSession(arg),
             "讨论" | "discuss" => Command::Discuss(arg),
             "停止讨论" | "stop-discussion" => Command::StopDiscussion,
@@ -399,6 +400,9 @@ pub struct BridgeState {
 /// 微信这边要用到的加加能力。真实实现是 [`LiveJiajia`]，测试里换成假的。
 #[async_trait]
 pub trait JiajiaPort: Send + Sync {
+    fn needs_model(&self) -> bool;
+    async fn new_chat(&self) -> anyhow::Result<()>;
+    async fn model_settings(&self, change: &Value) -> anyhow::Result<Value>;
     /// 现在能不能用：None 是能用，否则是给用户看的原因。
     async fn unavailable_reason(&self) -> Option<String>;
     /// 聊天记录当前位置：(实例标识, 变更序号, 最后一条 id)。不可用时 None。
@@ -442,10 +446,31 @@ impl LiveJiajia {
 
 #[async_trait]
 impl JiajiaPort for LiveJiajia {
+    fn needs_model(&self) -> bool {
+        Self::jiajia().is_some_and(|jiajia| !jiajia.is_configured())
+    }
+
+    async fn new_chat(&self) -> anyhow::Result<()> {
+        Self::on_service(|service| async move { service.jiajia().new_chat().await }).await
+    }
+
+    async fn model_settings(&self, change: &Value) -> anyhow::Result<Value> {
+        let change = change.clone();
+        Self::on_service(move |service| async move {
+            let jiajia = service.jiajia();
+            let summary = if change == json!({}) {
+                jiajia.summary()
+            } else {
+                jiajia.update_settings(&change).await?
+            };
+            Ok(summary["settings"].clone())
+        }).await
+    }
+
     async fn unavailable_reason(&self) -> Option<String> {
         let Some(jiajia) = Self::jiajia() else { return Some("远程控制没开".into()) };
         if !jiajia.is_configured() {
-            return Some("加加还没选模型，先在远程控制网页里打开加加选一个".into());
+            return Some("加加还没选模型，请发 /model 模型名 或在微信连接中选择模型".into());
         }
         None
     }
@@ -586,6 +611,7 @@ struct Inner {
     focus_sent_at: i64,
     focus_busy: bool,
     focus_exports: VecDeque<focus::FocusExport>,
+    direct_thread: Option<(String, super::controls::SessionOptionsStore)>,
 }
 
 pub struct JiajiaBridge {
@@ -595,6 +621,9 @@ pub struct JiajiaBridge {
     /// 微信连接启动时配置的目录和新会话项目。
     work_dir: String,
     project_id: String,
+    initial_model: String,
+    initial_effort: String,
+    account_id: String,
     outbound: super::outbound::OutboundPolicy,
     client: WeixinClient,
     path: PathBuf,
@@ -622,6 +651,9 @@ impl JiajiaBridge {
             sessions: Arc::new(focus::LiveSessions),
             work_dir: String::new(),
             project_id: String::new(),
+            initial_model: String::new(),
+            initial_effort: String::new(),
+            account_id: String::new(),
             outbound: super::outbound::OutboundPolicy::new(false, "", ""),
             client,
             path,
@@ -642,8 +674,24 @@ impl JiajiaBridge {
                 focus_sent_at: 0,
                 focus_busy: false,
                 focus_exports: VecDeque::new(),
+                direct_thread: None,
             }),
         }
+    }
+
+    /// 加加还没有单独配置时使用微信连接的模型设置。
+    pub(super) fn with_model_defaults(mut self, account_id: &str, model: &str, effort: &str) -> Self {
+        self.account_id = account_id.to_owned();
+        self.initial_model = model.to_owned();
+        self.initial_effort = effort.to_owned();
+        self
+    }
+
+    fn initial_options(&self) -> super::controls::SessionOptions {
+        let saved = self.settings.0.lock().unwrap_or_else(|error| error.into_inner());
+        let (model, effort) = saved.1.as_ref().map(|s| (&s.model, &s.reasoning_effort))
+            .unwrap_or((&self.initial_model, &self.initial_effort));
+        super::controls::SessionOptions { model: model.clone(), reasoning_effort: effort.clone(), reset_request: None }
     }
 
     /// 专注模式用的会话操作和默认工作区。
@@ -703,29 +751,102 @@ impl JiajiaBridge {
 
     // ---------- 收到微信消息 ----------
 
+    pub(super) fn sync_direct_thread(&self, threads: &BTreeMap<String, String>) {
+        self.inner().direct_thread = self.owner.as_ref().and_then(|peer| {
+            let id = threads.get(peer)?;
+            Some((id.clone(), super::controls::SessionOptionsStore::for_peer(&self.account_id, peer)))
+        });
+    }
+
+    fn direct_options_for(&self, thread_id: &str) -> Option<super::controls::SessionOptionsStore> {
+        self.inner().direct_thread.as_ref()
+            .filter(|(id, _)| id == thread_id)
+            .map(|(_, store)| store.clone())
+    }
+
     /// 每条通过白名单、带 context_token 的微信消息先经过这里。
     pub async fn handle_inbound(&self, message: &WeixinMessage, text: &str) -> Inbound {
         let peer = message.from_user_id.as_str();
         let token = message.context_token.as_str();
         self.note_token(peer, token);
         let is_owner = self.is_owner(peer);
-        let approval = (is_owner && !message.has_attachments()).then(|| parse_approval(text)).flatten();
+        let plain = !message.has_attachments();
+        let approval = (is_owner && plain).then(|| parse_approval(text)).flatten();
         let command = parse_command(text);
-        if approval.is_none() && command.is_none() {
+        let model_command = plain.then(|| super::controls::model_command(text)).flatten();
+        let settings = self.settings();
+        let mode = self.mode_of(&self.inner(), peer, &settings);
+        let reset = plain && matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments");
+        if is_owner && approval.is_none() && command.is_none() {
             // 本人说了别的：之后光秃秃的数字不再默认指卡片。
             self.inner().card_prompt = false;
         }
         if is_owner {
             self.flush_pending(peer).await;
+            let wants_jiajia = match command.as_ref().filter(|_| plain) {
+                Some(Command::Jiajia) => true,
+                Some(Command::NewSession(arg)) if arg.is_empty() => settings.default_mode == PeerMode::Jiajia,
+                Some(Command::Exit) => mode == PeerMode::Jiajia,
+                None => mode == PeerMode::Jiajia && !reset && model_command.is_none()
+                    && !self.inner().state.focus.contains_key(peer),
+                _ => false,
+            };
+            if wants_jiajia && self.port.needs_model() {
+                let defaults = self.initial_options().jiajia_settings();
+                if let Err(error) = self.port.model_settings(&defaults).await {
+                    self.reply(peer, token, &format!("加加初始化失败：{error}")).await;
+                    return Inbound::Handled;
+                }
+            }
+        }
+        if plain {
+            if is_owner && matches!(&command, Some(Command::NewSession(arg)) if arg.is_empty()) {
+                let jiajia = settings.default_mode == PeerMode::Jiajia;
+                if jiajia {
+                    if let Some(reason) = self.port.unavailable_reason().await {
+                        self.reply(peer, token, &format!("加加新会话未创建：{reason}。已保留当前会话。")).await;
+                        return Inbound::Handled;
+                    }
+                    if let Err(error) = self.port.new_chat().await {
+                        self.reply(peer, token, &format!("加加新会话未创建：{error}")).await;
+                        return Inbound::Handled;
+                    }
+                }
+                {
+                    let mut inner = self.inner();
+                    inner.state.focus.remove(peer);
+                    inner.state.peer_modes.remove(peer);
+                    inner.focus_exports.clear();
+                    self.save(&inner.state);
+                }
+                if !jiajia {
+                    return Inbound::Direct;
+                }
+                self.reply(peer, token, "已按设置新开加加会话，保留模型和推理强度。").await;
+                return Inbound::Handled;
+            }
+            if let Some((key, arg)) = model_command {
+                let focus = self.focus_of(peer);
+                let catalog = crate::model_catalog::read_codex_model_catalog().await;
+                let result = if !is_owner || (focus.is_none() && (mode == PeerMode::Direct ||
+                    (!self.port.needs_model() && self.port.unavailable_reason().await.is_some()))) {
+                    self.change_direct_model(peer, key, arg, &catalog)
+                } else {
+                    self.change_model(focus.as_ref(), key, arg, &catalog).await
+                };
+                let reply = result.unwrap_or_else(|error| format!("模型设置失败：{error}"));
+                self.reply(peer, token, &reply).await;
+                return Inbound::Handled;
+            }
         }
         if let Some(command) = command {
             let reply = match command {
-                Command::Discuss(_) | Command::StopDiscussion if message.has_attachments() => {
+                Command::Discuss(_) | Command::StopDiscussion if !plain => {
                     Some("讨论只接受纯文字，请去掉附件后重试。".to_string())
                 }
                 Command::Discuss(arg) => Some(self.discuss(peer, token, Some(arg))),
                 Command::StopDiscussion => Some(self.discuss(peer, token, None)),
-                other if !message.has_attachments() => Some(self.run_command(peer, other).await),
+                other if plain => Some(self.run_command(peer, other).await),
                 _ => None,
             };
             if let Some(reply) = reply {
@@ -734,7 +855,7 @@ impl JiajiaBridge {
             }
         }
         // 直连会话自己的命令（/reset 等）不管什么模式都照旧交给直连处理。
-        if text.trim_start().starts_with("/reset") {
+        if reset {
             return Inbound::Direct;
         }
         // 有卡片等着时，本人回的数字 / 「同意」就是审批（直连模式开了推送也一样）：
@@ -753,13 +874,9 @@ impl JiajiaBridge {
         }
         // 专注中：本人的消息直接交给钉住的会话（不管原来是加加还是直连）。
         if is_owner && let Some(focus) = self.focus_of(peer) {
-            return self.send_to_focus(peer, token, message, text, &focus).await;
+            self.send_to_focus(peer, token, message, text, &focus).await;
+            return Inbound::Handled;
         }
-        let settings = self.settings();
-        let mode = {
-            let inner = self.inner();
-            self.mode_of(&inner, peer, &settings)
-        };
         if !is_owner || mode == PeerMode::Direct {
             return Inbound::Direct;
         }
@@ -804,6 +921,45 @@ impl JiajiaBridge {
         Inbound::Handled
     }
 
+    fn change_direct_model(&self, peer: &str, key: &str, arg: &str, catalog: &Value) -> anyhow::Result<String> {
+        let change = super::controls::model_change(key, arg, catalog)?;
+        let store = super::controls::SessionOptionsStore::for_peer(&self.account_id, peer);
+        let mut saved = store.load()?;
+        saved.apply_change(&change);
+        let effective = saved.resolve(&self.initial_options(), catalog);
+        saved.validate_resolved(catalog, &effective)?;
+        store.save(saved)?;
+        Ok(effective.model_reply("直连"))
+    }
+
+    async fn change_model(&self, focus: Option<&focus::FocusState>, key: &str, arg: &str, catalog: &Value) -> anyhow::Result<String> {
+        let change = super::controls::model_change(key, arg, catalog)?;
+        let initialize = focus.is_none() && self.port.needs_model();
+        let (label, current) = if let Some(focus) = focus {
+            self.sessions.check_access()?;
+            let view = self.sessions.thread_view(&focus.thread_id).await?.context("专注的会话不存在")?;
+            ("专注会话", view["controls"].clone())
+        } else if initialize {
+            ("加加", self.initial_options().jiajia_settings())
+        } else {
+            ("加加", self.port.model_settings(&json!({})).await?)
+        };
+        let options = super::controls::checked_model_change(catalog, &current, &change)?;
+        if let Some(focus) = focus {
+            self.sessions.update_model(&focus.thread_id, &change).await?;
+            if let Some(store) = self.direct_options_for(&focus.thread_id) {
+                let mut saved = store.load()?;
+                saved.apply_change(&change);
+                store.save(saved).context("专注设置已生效，但同步到直连失败")?;
+            }
+        } else if initialize {
+            self.port.model_settings(&options.jiajia_settings()).await?;
+        } else {
+            self.port.model_settings(&change).await?;
+        }
+        Ok(options.model_reply(label))
+    }
+
     async fn run_command(&self, peer: &str, command: Command) -> String {
         match command {
             Command::Help => {
@@ -811,20 +967,22 @@ impl JiajiaBridge {
                     "微信命令\n\
                      /help（/帮助）：查看命令说明。\n\
                      /status（/状态）：查看当前模式与连接状态。\n\
-                     /direct（/直连）：将默认模式切为直连。\n\
+                     /model 模型名 [档位]（/模型）：切换当前模式的模型。\n\
+                     /effort 档位（/推理强度）：单独调整推理强度。\n\
+                     /direct（/直连）：切到直连，不修改默认设置。\n\
                      /reset（/reset-session）：清除直连会话的模型和推理强度覆盖值，下一条直连消息新开会话；保留原历史。\n\
                      /reset-attachments：在已允许回传的工作区内，下次直连时新开带附件工具的会话。",
                 );
                 if self.is_owner(peer) {
                     help.push_str(
                         "\n\n仅扫码绑定的本人可用\n\
-                         /jiajia（/加加）：将默认模式切为加加。\n\
+                         /jiajia（/加加）：切到加加，不修改默认设置。\n\
                          /discuss（/讨论）：查看可用模型及用法。指定提案、审阅、裁判模型和议题后依次调用三次，后续模型会收到之前的回答。\n\
                          /stop-discussion（/停止讨论）：中止当前讨论。\n\
                          /sessions（/会话）：列出最近的会话。\n\
                          /focus 编号（/进入 编号）：专注到指定会话。\n\
                          /switch 编号（/切换 编号）：切到另一个会话。\n\
-                         /new（/新会话）：创建并专注到新会话，可带上项目与任务。\n\
+                         /new（/新会话）：按微信默认模式新开会话，保留设置；带项目或任务时创建并专注到指定会话。\n\
                          /exit（/退出）：退出专注，回到原来的模式。",
                     );
                 }
@@ -839,11 +997,10 @@ impl JiajiaBridge {
                     };
                 }
                 self.set_mode(peer, PeerMode::Jiajia);
-                let mut text = String::from("已切到加加：消息交给加加，它替你照看 Codex 里的会话。发 /直连 切回直连。");
                 if let Some(reason) = self.port.unavailable_reason().await {
-                    text.push_str(&format!("\n不过加加现在用不了（{reason}），可用之前消息先直接交给 Codex。"));
+                    return format!("已选择加加，但当前不可用（{reason}）。现在实际走直连。");
                 }
-                text
+                "已切到加加：消息交给加加，它替你照看 Codex 里的会话。发 /直连 切回直连。".into()
             }
             Command::Direct => {
                 self.set_mode(peer, PeerMode::Direct);
@@ -861,6 +1018,9 @@ impl JiajiaBridge {
     fn set_mode(&self, peer: &str, mode: PeerMode) {
         let mut inner = self.inner();
         inner.state.peer_modes.insert(peer.to_string(), mode);
+        if inner.state.focus.remove(peer).is_some() {
+            inner.focus_exports.clear();
+        }
         // 自己选过了就不用再提示「先按直连处理」。
         inner.state.fallback_noticed.remove(peer);
         self.save(&inner.state);
@@ -868,26 +1028,47 @@ impl JiajiaBridge {
 
     async fn status_text(&self, peer: &str) -> String {
         let settings = self.settings();
-        let unavailable = self.port.unavailable_reason().await;
-        let focus_line = if self.is_owner(peer) { Some(self.focus_status_line(peer).await) } else { None };
+        let inherits = self.is_owner(peer) && self.port.needs_model();
+        let unavailable = if inherits { None } else { self.port.unavailable_reason().await };
+        let focused = self.is_owner(peer) && self.focus_of(peer).is_some();
+        let mode = self.mode_of(&self.inner(), peer, &settings);
+        let detail = if focused {
+            self.focus_status_line(peer).await
+        } else if self.is_owner(peer) && mode == PeerMode::Jiajia && unavailable.is_none() {
+            let current = if inherits { Ok(self.initial_options().jiajia_settings()) } else { self.port.model_settings(&json!({})).await };
+            match current {
+                Ok(value) => super::controls::SessionOptions::model_line(&value),
+                Err(error) => format!("读取加加设置失败：{error}"),
+            }
+        } else {
+            match super::controls::SessionOptionsStore::for_peer(&self.account_id, peer).load() {
+                Ok(options) => options.with_defaults(&self.initial_options()).display_model(),
+                Err(error) => format!("读取直连设置失败：{error}"),
+            }
+        };
         let inner = self.inner();
         let explicit = inner.state.peer_modes.get(peer).copied();
-        let mode = explicit.unwrap_or(settings.default_mode);
         let source = if explicit.is_some() { "你选的" } else { "默认" };
         let mut lines = Vec::new();
         if !self.is_owner(peer) {
             lines.push("当前模式：直连（加加只对扫码绑定的本人开放）".to_string());
+        } else if inner.state.focus.contains_key(peer) {
+            lines.push(format!("当前模式：专注，退出后回到{}", mode.label()));
         } else if mode == PeerMode::Jiajia && unavailable.is_some() {
-            lines.push(format!("当前模式：加加（{source}），加加现在用不了，先按直连处理"));
+            lines.push(format!("当前模式：直连（{source}为加加，暂不可用，先按直连处理）"));
         } else {
             lines.push(format!("当前模式：{}（{source}）", mode.label()));
         }
+        lines.push(detail);
+        if self.is_owner(peer) && !focused {
+            lines.push("未专注".to_string());
+        }
         lines.push(match &unavailable {
+            None if inherits => "加加：首次使用时继承微信连接的模型和推理强度".to_string(),
             None => "加加：可用".to_string(),
             Some(reason) => format!("加加：不可用（{reason}）"),
         });
         lines.push(format!("推送到微信：{}", if settings.push { "开" } else { "关（在 Codex++ 管理器的微信设置里打开）" }));
-        lines.extend(focus_line);
         if self.is_owner(peer) {
             let cards = &inner.state.cards;
             if !cards.is_empty() {
@@ -898,7 +1079,11 @@ impl JiajiaBridge {
                 lines.push(format!("还有 {} 条推送没送达，你发消息时会补发", inner.state.pending.len()));
             }
         }
-        lines.push(if self.is_owner(peer) { "命令：/help /加加 /直连 /状态 /会话 /进入 编号 /新会话 任务 /退出 /讨论 /停止讨论".to_string() } else { "命令：/help /直连 /状态".to_string() });
+        if self.is_owner(peer) {
+            lines.push(format!("新建会话：/new（默认模式：{}）", settings.default_mode.label()));
+            lines.push("查看会话：/会话\n切换会话：/切换 编号\n模型讨论：/讨论 · /停止讨论".to_string());
+        }
+        lines.push("切换模型：/model 模型名\n调整推理强度：/effort 档位\n更多命令：/help".to_string());
         lines.join("\n")
     }
 

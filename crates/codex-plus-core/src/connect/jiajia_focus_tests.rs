@@ -14,6 +14,7 @@ const T2: &str = "22222222-bbbb-4000-8000-000000000002";
 
 #[derive(Default)]
 struct SessionsState {
+    send_failed: bool,
     off: bool,
     busy: bool,
     threads: Vec<ThreadSummary>,
@@ -62,6 +63,15 @@ impl MockSessions {
 
 #[async_trait]
 impl SessionPort for MockSessions {
+    async fn update_model(&self, thread_id: &str, change: &Value) -> anyhow::Result<()> {
+        let mut state = self.lock();
+        let controls = &mut state.views.get_mut(thread_id).unwrap()["controls"];
+        for (key, value) in change.as_object().unwrap() {
+            controls[key] = value.clone();
+        }
+        Ok(())
+    }
+
     fn check_access(&self) -> anyhow::Result<()> {
         let state = self.lock();
         anyhow::ensure!(!state.busy, "{WEIXIN_FOCUS_BUSY}");
@@ -83,6 +93,7 @@ impl SessionPort for MockSessions {
 
     async fn send(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<bool> {
         let mut sessions = self.lock();
+        anyhow::ensure!(!sessions.send_failed, "桌面拒绝发送");
         if !sessions.views.contains_key(thread_id) {
             anyhow::bail!("找不到这个会话");
         }
@@ -157,6 +168,7 @@ fn focus_commands_parse_with_args_aliases_and_fullwidth_slash() {
     assert_eq!(parse_command("/进入"), Some(Command::Focus(String::new())));
     assert_eq!(parse_command("/切换 2"), Some(Command::Switch("2".into())));
     assert_eq!(parse_command("/switch 2"), Some(Command::Switch("2".into())));
+    assert_eq!(parse_command("/swicth 2"), Some(Command::Switch("2".into())));
     assert_eq!(parse_command("/新会话 CodexPlusPlus 修登录"), Some(Command::NewSession("CodexPlusPlus 修登录".into())));
     assert_eq!(parse_command("/new Fix Login"), Some(Command::NewSession("Fix Login".into())), "参数保留大小写");
     assert_eq!(parse_command("/退出"), Some(Command::Exit));
@@ -308,7 +320,7 @@ async fn clearing_configured_work_dir_does_not_reuse_the_directory_from_startup(
         push_to_weixin: false,
     });
 
-    say(&bridge, "me", "/new").await;
+    say(&bridge, "me", "/new 首条任务").await;
     let state = fixture.sessions.lock();
     assert_eq!(state.created.len(), 1);
     assert!(state.created[0].0.is_empty());
@@ -356,14 +368,14 @@ async fn new_session_assigns_the_selected_native_project_even_without_a_configur
     let bridge = fixture.bridge();
 
     say(&bridge, "me", "/new").await;
-    assert!(fixture.last_text().contains("在 Codex Test 新开空白会话"));
+    assert!(fixture.last_text().contains("加加"));
     say(&bridge, "me", "/new codex test").await;
     assert!(fixture.last_text().contains("在 Codex Test 新开空白会话"));
     assert!(fixture.sessions.sent().is_empty());
     say(&bridge, "me", "/new Codex Test 修登录").await;
     assert_eq!(fixture.sessions.sent(), [(bridge.state().focus["me"].thread_id.clone(), "修登录".into(), 0)]);
     let state = fixture.sessions.lock();
-    assert_eq!(state.created_projects, vec![Some("project-id".into()); 3]);
+    assert_eq!(state.created_projects, vec![Some("project-id".into()); 2]);
     assert!(state.created.iter().all(|(dir, _)| dir == &cwd));
 }
 
@@ -384,7 +396,7 @@ async fn new_session_keeps_project_assignment_when_all_roots_are_blank() {
 }
 
 #[tokio::test]
-async fn bare_new_switches_focus_to_a_fresh_chat_without_sending_a_turn() {
+async fn bare_new_returns_to_configured_jiajia_and_preserves_settings() {
     let fixture = Fixture::new().await;
     fixture.add_login_thread();
     fixture.settings.set_defaults(crate::connect::SessionDefaults {
@@ -394,18 +406,46 @@ async fn bare_new_switches_focus_to_a_fresh_chat_without_sending_a_turn() {
     let bridge = fixture.bridge();
     say(&bridge, "me", "/focus 11111111").await;
 
+    let catalog = json!({"models":["gpt-6.3-astra"]});
+    assert_eq!(say(&bridge, "me", "/effort high").await, Inbound::Handled);
+    assert_eq!(fixture.sessions.lock().views[T1]["controls"]["effort"], "high");
+    let focus = bridge.focus_of("me").unwrap();
+    bridge.change_model(Some(&focus), "model", "6.3astra，持续", &catalog).await.unwrap();
+    assert_eq!(fixture.sessions.lock().views[T1]["controls"]["effort"], "persistent");
+    say(&bridge, "me", "/退出").await;
+    assert_eq!(say(&bridge, "me", "/推理强度 高").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "high");
+    bridge.change_model(None, "model", "6.3astra，持续", &catalog).await.unwrap();
+    say(&bridge, "me", "/direct").await;
+    assert_eq!(say(&bridge, "me", "／effort low").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("直连设置已更新"));
+    say(&bridge, "me", "/focus 11111111").await;
+    fixture.jiajia.set_unavailable(Some("远程控制没开"));
     assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
-    assert!(fixture.last_text().contains("新开空白会话"));
-    let new_id = bridge.state().focus["me"].thread_id.clone();
-    assert_ne!(new_id, T1);
-    assert_eq!(fixture.sessions.lock().created, [(String::new(), "微信新会话".to_string())]);
-    assert_eq!(fixture.sessions.lock().created_projects, [None]);
+    assert!(fixture.last_text().contains("已保留当前会话"));
+    assert_eq!(bridge.focus_of("me").unwrap().thread_id, T1);
+    fixture.jiajia.set_unavailable(None);
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("新开加加会话"));
+    assert!(bridge.focus_of("me").is_none());
+    assert_eq!(fixture.jiajia.lock().chats, 1);
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "persistent");
+    assert!(fixture.sessions.lock().created.is_empty());
     assert!(fixture.sessions.thread_view(T1).await.unwrap().is_some());
     assert!(fixture.sessions.sent().is_empty());
     assert!(fixture.jiajia.sent().is_empty());
 
     say(&bridge, "me", "这是一条新消息").await;
-    assert_eq!(fixture.sessions.sent(), [(new_id, "这是一条新消息".to_string(), 0)]);
+    assert_eq!(fixture.jiajia.sent()[0].0, "这是一条新消息");
+    fixture.settings.set_defaults(crate::connect::SessionDefaults {
+        model: String::new(), reasoning_effort: String::new(), project_id: String::new(),
+        work_dir: String::new(), sandbox: "read-only".into(), default_mode: "direct".into(), push_to_weixin: false,
+    });
+    say(&bridge, "me", "/focus 11111111").await;
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Direct);
+    assert!(bridge.focus_of("me").is_none());
+    assert_eq!(say(&bridge, "me", "下一条消息").await, Inbound::Direct);
+    assert_eq!(fixture.jiajia.lock().chats, 1);
 }
 
 #[tokio::test]
@@ -449,6 +489,79 @@ async fn status_reports_the_current_focus() {
 }
 
 // ---------- 转发回复与审批 ----------
+
+#[tokio::test]
+async fn direct_settings_only_follow_the_same_owner_thread_into_focus() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::connect::controls::SessionOptionsStore::test_store(dir.path().join("options.json"), "me");
+    store.save(crate::connect::controls::SessionOptions {
+        model: "provider/astra".into(), reasoning_effort: "low".into(), ..Default::default()
+    }).unwrap();
+    let mut view = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    view["controls"] = json!({"model":"provider/sol","effort":"medium"});
+    fixture.sessions.set_view(T1, view.clone());
+    bridge.sync_direct_thread(&BTreeMap::from([("other".into(), T1.into())]));
+    assert!(bridge.direct_options_for(T1).is_none());
+    bridge.sync_direct_thread(&BTreeMap::from([("me".into(), T1.into())]));
+    assert!(bridge.direct_options_for(T1).is_some());
+    assert!(bridge.direct_options_for("different-thread").is_none());
+    bridge.inner().direct_thread = Some((T1.into(), store.clone()));
+    say(&bridge, "me", "/switch 11111111").await;
+    assert_eq!(fixture.sessions.lock().views[T1]["controls"], json!({"model":"provider/astra","effort":"low"}));
+    say(&bridge, "me", "/effort high").await;
+    say(&bridge, "me", "/exit").await;
+    let saved = store.load().unwrap();
+    assert_eq!(saved.model, "provider/astra");
+    assert_eq!(saved.reasoning_effort, "high");
+    bridge.sync_direct_thread(&BTreeMap::new());
+    assert!(bridge.direct_options_for(T1).is_none());
+}
+
+#[tokio::test]
+async fn occupied_direct_thread_shares_new_turns_without_replay_or_fork() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true).with_model_defaults(&account, "route/test", "low");
+    say(&bridge, "me", "/status").await;
+    assert!(fixture.last_text().contains("模型：route/test\n推理强度：low"));
+    let msg = message("me", "继续", "ctx-me");
+    assert_eq!(bridge.handle_inbound(&msg, "继续").await, Inbound::Direct);
+    let friend = message("friend", "继续", "ctx-other");
+    assert!(bridge.forward_occupied(&friend, "继续", T1).await.is_err());
+    fixture.sessions.lock().off = true;
+    assert!(bridge.forward_occupied(&msg, "继续", T1).await.is_err());
+    fixture.sessions.lock().off = false;
+    fixture.sessions.lock().send_failed = true;
+    bridge.forward_occupied(&msg, "继续", T1).await.unwrap();
+    assert!(fixture.last_text().contains("桌面拒绝发送"));
+    assert!(bridge.focus_of("me").is_none());
+    assert!(!fixture.gateway.texts().iter().any(|text| text.contains("已同步原会话")));
+    fixture.sessions.lock().send_failed = false;
+    assert!(fixture.sessions.sent().is_empty());
+    bridge.forward_occupied(&msg, "继续", T1).await.unwrap();
+    assert_eq!(fixture.sessions.sent(), [(T1.into(), "继续".into(), 0)]);
+    assert!(fixture.sessions.lock().created.is_empty());
+    let before = fixture.gateway.texts().len();
+    let turns = json!([
+        turn("t-old", "completed", json!([agent("旧消息")])),
+        turn("wx", "completed", json!([agent("微信任务已完成")])),
+        turn("desktop", "completed", json!([agent("桌面任务已完成")]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", turns, json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&fixture.gateway.texts()[before..], ["微信任务已完成", "桌面任务已完成"]);
+    assert_eq!(say(&bridge, "me", "再来一次").await, Inbound::Handled);
+    assert_eq!(fixture.sessions.sent()[1].0, T1);
+    say(&bridge, "me", "/jiajia").await;
+    assert!(bridge.focus_of("me").is_none());
+    say(&bridge, "me", "你好").await;
+    assert_eq!(fixture.jiajia.sent()[0].0, "你好");
+}
 
 #[tokio::test]
 async fn only_replies_that_finish_after_entering_are_forwarded_once() {
