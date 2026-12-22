@@ -6160,6 +6160,20 @@ pub fn reorder_auto_group_members(
     Ok(gateway)
 }
 
+/// 将全部自动组的成员顺序重置为跟随共享供应商顺序：仅清空各自动组的 `member_order`，
+/// 保留权重、路由方式、会话固定、隐藏成员、手动选中、停用状态与未知扩展字段；
+/// 若清空后与默认设置完全一致，则移除该自动组条目。自建模型组与共享供应商列表保持不变。
+pub fn sync_auto_groups_to_provider_order(store: &GatewayStore) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        gateway.auto_groups.retain(|_, settings| {
+            settings.member_order.clear();
+            *settings != AutoGroupSettings::default()
+        });
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 /// 只更新自动组开关，保留当前模式、成员设置和未知字段。
 pub fn set_auto_group_enabled(
     store: &GatewayStore,

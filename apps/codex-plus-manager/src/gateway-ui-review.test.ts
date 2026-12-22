@@ -524,3 +524,84 @@ test("列表键盘导航跨段移动，跳过停用项并在首尾停止，不�
   assert.equal(ui.moveOptionFocus({ querySelectorAll: () => [] }, "End"), false);
   assert.deepEqual(visited, [0, 2, 2, 0, 0, 2, 0]);
 });
+
+test("路由页自动组一键按共享供应商顺序同步：有自定义排序时先确认影响范围，无自定义排序时显示已跟随并禁用 (#3899)", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const data = payload();
+  data.autoGroups = [
+    {
+      id: "auto:model-x",
+      name: "model-x",
+      mode: "inOrder",
+      sticky: "session",
+      members: [{ model: "chatgpt-1/model-x", weight: 2 }, { model: "copilot-1/model-x", weight: 1 }],
+      hidden: false,
+      customized: true,
+      orderCustomized: true,
+    },
+    {
+      id: "auto:model-y",
+      name: "model-y",
+      mode: "rotate",
+      members: [{ model: "copilot-1/model-y", weight: 1 }, { model: "chatgpt-1/model-y", weight: 1 }],
+      hidden: false,
+      customized: true,
+      orderCustomized: true,
+    },
+    {
+      id: "auto:model-z",
+      name: "model-z",
+      mode: "inOrder",
+      members: [{ model: "chatgpt-1/model-z", weight: 1 }, { model: "copilot-1/model-z", weight: 1 }],
+      hidden: false,
+      customized: false,
+      orderCustomized: false,
+    },
+  ];
+  const ui = gatewayUI(async (command, args) => {
+    calls.push({ command, args });
+    if (command === "sync_gateway_auto_groups_provider_order") {
+      return {
+        status: "ok",
+        message: "已同步",
+        ...data,
+        autoGroups: data.autoGroups?.map((group) => ({ ...group, orderCustomized: false })),
+      };
+    }
+    throw Error(`Unexpected invoke: ${command}`);
+  });
+  ui.publishGatewayPayload(data);
+  const page = ui.mount(ui.GatewayPage, { tab: "routing", notify: async () => {} });
+  const openSettings = () => {
+    const routing = ui.mount(find(page(), (p) => p.view === "settings"))();
+    return ui.mount(routing);
+  };
+
+  // 有已单独排序的自动组时，标题旁按钮可点击；点击先弹确认窗并列出影响范围。
+  const settings = openSettings();
+  const syncBtn = action(settings(), "按供应商顺序同步");
+  assert.equal(Boolean(syncBtn.disabled), false);
+  syncBtn.onClick();
+  const cancelDialog = ui.mount(ui.mount(ui.AppDialogHost)())();
+  assert.match(dialogTitle(cancelDialog), /按供应商顺序同步/);
+  assert.match(text(cancelDialog), /2 个已单独排序的自动组/);
+  assert.match(text(cancelDialog), /model-x/i);
+  assert.match(text(cancelDialog), /model-y/i);
+  assert.match(text(cancelDialog), /权重、路由方式、会话固定与启用状态会保留/);
+  action(cancelDialog, "取消").onClick();
+  await settle();
+  assert.deepEqual(calls, [], "取消确认后不应发送同步命令");
+
+  // 确认后调用 sync_gateway_auto_groups_provider_order。
+  action(settings(), "按供应商顺序同步").onClick();
+  const confirmDialog = ui.mount(ui.mount(ui.AppDialogHost)())();
+  action(confirmDialog, "同步").onClick();
+  await settle();
+  await settle();
+  assert.deepEqual(calls, [{ command: "sync_gateway_auto_groups_provider_order", args: {} }]);
+
+  // 全部自动组均未自定义顺序（orderCustomized: false）时，按钮提示已跟随并禁用。
+  const syncedSettings = openSettings();
+  const syncedBtn = find(syncedSettings(), (p) => p.type === "button" && text(p.children) === "已跟随供应商顺序").props;
+  assert.equal(syncedBtn.disabled, true);
+});

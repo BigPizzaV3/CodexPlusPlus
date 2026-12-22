@@ -3340,6 +3340,14 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   font-weight: 500;
 }
 
+.shell .gw-auto-order-sync {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 @media (max-width: 760px) {
   .shell .gw-models-auto {
     margin-left: 0;

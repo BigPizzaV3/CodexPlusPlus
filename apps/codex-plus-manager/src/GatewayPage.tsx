@@ -304,6 +304,20 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       model: group.name,
       settings: patch,
     }, t("保存自动组"), true);
+  const allAutoGroups = payload?.autoGroups ?? [];
+  const customizedOrderGroups = allAutoGroups.filter((group) => group.orderCustomized);
+  const syncAutoOrder = async () => {
+    if (!customizedOrderGroups.length) return;
+    const names = customizedOrderGroups.slice(0, 5).map((group) => prettyModelName(group.name)).join("、");
+    const preview = customizedOrderGroups.length > 5
+      ? tf("{0} 等 {1} 个", [names, customizedOrderGroups.length])
+      : names;
+    const ok = await appConfirm(
+      tf("将重置 {0} 个已单独排序的自动组（{1}），改为自动跟随共享供应商顺序。各组的权重、路由方式、会话固定与启用状态会保留，自建组不受影响，之后仍可单独调整。", [customizedOrderGroups.length, preview]),
+      { title: t("按供应商顺序同步"), confirmText: t("同步") },
+    );
+    if (ok) await run("auto-order-sync", "sync_gateway_auto_groups_provider_order", {}, t("按供应商顺序同步"), true);
+  };
   const remove = async (group: GatewayGroupEntry) => {
     const message = group.sharedWith?.length
       ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
@@ -384,15 +398,30 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       {payload ? (
         <SectionLabel
           aside={(
-            <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
-              <span>{t("自动建组")}</span>
-              <Switch
-                disabled={busy !== null || !payload}
-                label={t("自动建组")}
-                on={autoOn}
-                onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
-              />
-            </div>
+            <>
+              {autoOn && allAutoGroups.length > 0 ? (
+                <button
+                  className="cx-secondary gw-auto-order-sync"
+                  disabled={busy !== null || customizedOrderGroups.length === 0}
+                  onClick={() => void syncAutoOrder()}
+                  title={customizedOrderGroups.length > 0
+                    ? t("将已单独排序的自动组改回自动跟随共享供应商顺序（保留权重、路由方式、会话固定与启停状态）")
+                    : t("所有自动组当前已自动跟随共享供应商顺序")}
+                  type="button"
+                >
+                  {customizedOrderGroups.length > 0 ? t("按供应商顺序同步") : t("已跟随供应商顺序")}
+                </button>
+              ) : null}
+              <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
+                <span>{t("自动建组")}</span>
+                <Switch
+                  disabled={busy !== null || !payload}
+                  label={t("自动建组")}
+                  on={autoOn}
+                  onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
+                />
+              </div>
+            </>
           )}
         >
           <button aria-expanded={autosShown} className="cx-section-toggle" onClick={() => setAutosOpen(!autosShown)} title={t("多家都有的模型自动成组，Agent 选不带供应商的模型名时走它")} type="button">

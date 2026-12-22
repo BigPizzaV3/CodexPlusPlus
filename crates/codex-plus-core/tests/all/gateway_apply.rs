@@ -4125,6 +4125,183 @@ fn auto_group_settings_save_and_reset_to_default() {
     assert!(gateway.auto_groups.is_empty());
 }
 
+#[test]
+fn sync_auto_groups_to_provider_order_resets_only_member_order_and_restores_auto_follow() {
+    use codex_plus_core::gateway::apply::{
+        AutoGroupSettingsInput, reorder_auto_group_members, reorder_providers,
+        save_auto_group_settings, set_auto_group_enabled, sync_auto_groups_to_provider_order,
+    };
+    use codex_plus_core::gateway::route::{auto_groups, preview_plan};
+    use codex_plus_core::gateway::store::AgentBinding;
+
+    let fixture = fixture(57395);
+    let store = &fixture.ctx.gateway;
+    let add = |name: &str, models: &str| {
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                model: models.lines().next().unwrap().into(),
+                model_list: models.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap();
+    };
+    // 初始顺序 A -> B -> C：X(A,B,C)、Y(A,C)、Z(A,B)。
+    add("a", "model-x\nmodel-y\nmodel-z");
+    add("b", "model-x\nmodel-z");
+    add("c", "model-x\nmodel-y");
+
+    // 额外建一个自建模型组，确保同步自动组不会影响自建组顺序。
+    let (_, custom_id) = save_group(
+        store,
+        &GroupInput {
+            name: "Custom Group".into(),
+            mode: GroupMode::InOrder,
+            members: ["b/model-x", "a/model-x"]
+                .into_iter()
+                .map(|model| GroupMember {
+                    model: model.into(),
+                    weight: 1,
+                })
+                .collect(),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+
+    // 为 model-x 保存自定义顺序、权重、会话固定与隐藏成员；为 model-y 仅保存自定义顺序与停用。
+    reorder_auto_group_members(
+        store,
+        "model-x",
+        &["b/model-x".into(), "a/model-x".into(), "c/model-x".into()],
+    )
+    .unwrap();
+    let patch_x: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "mode": "inOrder",
+        "sticky": "session",
+        "hideMembers": true,
+        "memberWeights": { "a/model-x": 5, "c/model-x": 3 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, "model-x", &patch_x).unwrap();
+
+    reorder_auto_group_members(store, "model-y", &["a/model-y".into(), "c/model-y".into()])
+        .unwrap();
+    set_auto_group_enabled(store, "model-y", false).unwrap();
+
+    // 为 model-z 仅保存自定义顺序（其余全默认），验证同步后该条目会从 auto_groups 清理回默认。
+    reorder_auto_group_members(store, "model-z", &["b/model-z".into(), "a/model-z".into()])
+        .unwrap();
+
+    // 模拟在 Codex 页将 C 拖到最前：C -> A -> B。
+    reorder_providers(store, &["c".into(), "a".into(), "b".into()]).unwrap();
+
+    // 同步前：已手动排序的自动组仍停留在旧顺序。
+    let order_of = |gateway: &codex_plus_core::gateway::store::GatewaySettings, model: &str| {
+        auto_groups(gateway)
+            .into_iter()
+            .find(|group| group.name == model)
+            .unwrap()
+            .members
+            .into_iter()
+            .map(|member| member.model)
+            .collect::<Vec<_>>()
+    };
+    let before = store.load().unwrap();
+    assert_eq!(
+        order_of(&before, "model-x"),
+        vec!["b/model-x", "a/model-x", "c/model-x"]
+    );
+    assert_eq!(order_of(&before, "model-y"), vec!["a/model-y", "c/model-y"]);
+    assert_eq!(order_of(&before, "model-z"), vec!["b/model-z", "a/model-z"]);
+
+    // 一键按供应商顺序同步。
+    let synced = sync_auto_groups_to_provider_order(store).unwrap();
+    assert_eq!(
+        order_of(&synced, "model-x"),
+        vec!["c/model-x", "a/model-x", "b/model-x"]
+    );
+    assert_eq!(order_of(&synced, "model-y"), vec!["c/model-y", "a/model-y"]);
+    assert_eq!(order_of(&synced, "model-z"), vec!["a/model-z", "b/model-z"]);
+
+    // 保留权重、路由策略、会话固定、隐藏成员与启停状态；仅改过顺序的 model-z 回到默认清理。
+    let x_settings = synced.auto_groups.get("model-x").unwrap();
+    assert!(x_settings.member_order.is_empty());
+    assert_eq!(x_settings.mode, GroupMode::InOrder);
+    assert_eq!(x_settings.sticky, GroupSticky::Session);
+    assert!(x_settings.hide_members);
+    assert_eq!(x_settings.member_weights.get("a"), Some(&5));
+    assert_eq!(x_settings.member_weights.get("c"), Some(&3));
+    let y_settings = synced.auto_groups.get("model-y").unwrap();
+    assert!(y_settings.member_order.is_empty());
+    assert!(y_settings.hidden);
+    assert!(
+        !synced.auto_groups.contains_key("model-z"),
+        "仅改过顺序的自动组同步后应清除冗余记录"
+    );
+    assert_eq!(
+        synced
+            .group(&custom_id)
+            .unwrap()
+            .members
+            .iter()
+            .map(|member| member.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b/model-x", "a/model-x"],
+        "自建模型组保持原样"
+    );
+
+    // 依次策略下，新会话默认候选顺序与界面显示一致。
+    let mut routed = synced.clone();
+    routed.bindings.insert(
+        ToolId::Codex.as_str().into(),
+        AgentBinding {
+            enabled: true,
+            model: "model-x".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = preview_plan(&routed, &ToolId::Codex, "model-x", None).unwrap();
+    assert_eq!(
+        plan.candidates
+            .iter()
+            .map(|candidate| candidate.relay.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "a", "b"]
+    );
+
+    // 同步后自动跟随：再次拖动供应商及新增供应商按池位置自动插入。
+    add("d", "model-x");
+    let followed =
+        reorder_providers(store, &["b".into(), "d".into(), "c".into(), "a".into()]).unwrap();
+    assert_eq!(
+        order_of(&followed, "model-x"),
+        vec!["b/model-x", "d/model-x", "c/model-x", "a/model-x"]
+    );
+
+    // 之后仍可对单个自动组单独调整，且不影响其余自动组继续自动跟随。
+    let manual = reorder_auto_group_members(
+        store,
+        "model-x",
+        &[
+            "a/model-x".into(),
+            "b/model-x".into(),
+            "c/model-x".into(),
+            "d/model-x".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        order_of(&manual, "model-x"),
+        vec!["a/model-x", "b/model-x", "c/model-x", "d/model-x"]
+    );
+    assert!(!manual.auto_groups["model-x"].member_order.is_empty());
+}
+
 /// 读 Codex 的模型目录：`config.toml` 里 `model_catalog_json` 指向的文件。按 TOML 解析取值：
 /// Windows 上路径里的反斜杠在 TOML 字符串里是转义过的，按文本截引号会得到错的路径。
 fn codex_catalog(ctx: &ApplyContext) -> Value {

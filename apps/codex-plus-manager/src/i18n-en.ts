@@ -5849,6 +5849,10 @@ export const EN_PLAIN: Record<string, string> = {
   "任务已拒绝，未启动。": "Task rejected; not started.",
   "角色": "Role",
   "模型组快照": "Model group snapshot",
+  "按供应商顺序同步": "Sync to provider order",
+  "已跟随供应商顺序": "Following provider order",
+  "将已单独排序的自动组改回自动跟随共享供应商顺序（保留权重、路由方式、会话固定与启停状态）": "Reset auto groups with custom member order to follow the shared provider order automatically (keeps weights, routing mode, session stickiness, and enabled state)",
+  "所有自动组当前已自动跟随共享供应商顺序": "All auto groups already follow the shared provider order automatically",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -6848,6 +6852,8 @@ export const EN_TEMPLATE: Record<string, string> = {
   "OpenTelemetry (OTLP) 导出": "OpenTelemetry (OTLP) export",
   "累计等待上限 {0} 秒": "Cumulative wait cap: {0}s",
   "上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。": "When the upstream returns a selected status code or reports overload in the stream, Codex++ backs off and retries the current model locally. The error is returned to the agent when attempts run out or cumulative wait reaches {0}s.",
+  "{0} 等 {1} 个": "{0} and {1} total",
+  "将重置 {0} 个已单独排序的自动组（{1}），改为自动跟随共享供应商顺序。各组的权重、路由方式、会话固定与启用状态会保留，自建组不受影响，之后仍可单独调整。": "Reset {0} auto groups with custom order ({1}) to follow the shared provider order automatically. Weights, routing mode, session stickiness, and enabled state are preserved, custom groups are untouched, and you can still reorder individual auto groups later.",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
@@ -7317,6 +7323,8 @@ export const EN_BACKEND: Record<string, string> = {
   "没有进行中的验证。": "No verification is running.",
   "没有可验证的档位。": "No levels to verify.",
   "上游返回了成功状态，但没有任何内容": "The upstream returned success but no content",
+  "已将全部自动组顺序同步为跟随共享供应商顺序。": "All auto groups now follow the shared provider order.",
+  "同步自动组顺序失败": "Failed to sync auto group order",
 };
 
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：

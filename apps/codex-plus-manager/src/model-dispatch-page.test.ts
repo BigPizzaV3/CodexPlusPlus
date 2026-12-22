@@ -106,3 +106,24 @@ test("自动组切换到按权重后支持在成员行直接编辑并保存权�
   assert.match(page, /const parsed = parseWeight\(raw\);/);
   assert.doesNotMatch(css, /\.gw-route-member-row > \.gw-route-member-weight\s*\{\s*display:\s*none;/);
 });
+
+test("自动组支持一键同步为共享供应商顺序，且补齐英/繁中词典 (#3899)", () => {
+  const page = read("GatewayPage.tsx");
+  assert.match(page, /"sync_gateway_auto_groups_provider_order"/);
+  assert.match(read("gateway-model.ts"), /orderCustomized\?: boolean/);
+  const en = read("i18n-en.ts");
+  const tw = read("i18n-zh-tw.ts");
+  for (const key of [
+    "按供应商顺序同步",
+    "已跟随供应商顺序",
+    "将已单独排序的自动组改回自动跟随共享供应商顺序（保留权重、路由方式、会话固定与启停状态）",
+    "所有自动组当前已自动跟随共享供应商顺序",
+    "{0} 等 {1} 个",
+    "将重置 {0} 个已单独排序的自动组（{1}），改为自动跟随共享供应商顺序。各组的权重、路由方式、会话固定与启用状态会保留，自建组不受影响，之后仍可单独调整。",
+    "已将全部自动组顺序同步为跟随共享供应商顺序。",
+    "同步自动组顺序失败",
+  ]) {
+    assert.ok(en.includes(`"${key}":`), `i18n-en missing ${key}`);
+    assert.ok(tw.includes(`"${key}":`), `i18n-zh-tw missing ${key}`);
+  }
+});

@@ -363,7 +363,7 @@ export function orderGroupMembers<T extends { model: string }>(members: readonly
 }
 
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
-export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
+export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean; orderCustomized?: boolean };
 
 /** 订阅账号的一个额度窗口：windowMinutes 300 是 5 小时、10080 是每周，null 是按月（Copilot 高级请求）。 */
 export type QuotaWindow = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs?: number | null };

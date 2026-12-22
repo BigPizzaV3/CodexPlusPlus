@@ -173,7 +173,7 @@ pub struct AgentGroupsView {
     pub unavailable: std::collections::BTreeMap<String, String>,
 }
 
-/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
+/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置 + 是否自定义成员顺序。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupView {
@@ -181,6 +181,7 @@ pub struct AutoGroupView {
     pub group: GatewayGroup,
     pub hidden: bool,
     pub customized: bool,
+    pub order_customized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -658,20 +659,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .unwrap_or_default();
     let groups = gateway.groups.clone();
     let agent_groups = agent_group_views(&gateway, &runtime_gateway, &visible_agents);
-    let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
-        .into_iter()
-        .map(|group| {
-            let key = group.name.to_ascii_lowercase();
-            AutoGroupView {
-                hidden: gateway
-                    .auto_groups
-                    .get(&key)
-                    .is_some_and(|settings| settings.hidden),
-                customized: gateway.auto_groups.contains_key(&key),
-                group,
-            }
-        })
-        .collect();
+    let auto_groups = auto_group_views(&gateway);
     // 生图选项和 Codex WebSocket 状态都要在清掉供应商之前算。
     let image_options = codex_plus_core::gateway::images::options(&gateway);
     let image_auto = codex_plus_core::gateway::images::auto_choice(&gateway);
@@ -2044,6 +2032,18 @@ pub fn reorder_gateway_auto_group_members(
             &GatewayStore::default(),
             &model,
             &models,
+        )),
+    )
+}
+
+/// 将全部自动组成员顺序同步为跟随共享供应商顺序，保留权重、路由策略、会话固定与启停状态。
+#[tauri::command]
+pub fn sync_gateway_auto_groups_provider_order() -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "已将全部自动组顺序同步为跟随共享供应商顺序。",
+        "同步自动组顺序失败",
+        refresh_agents(apply::sync_auto_groups_to_provider_order(
+            &GatewayStore::default(),
         )),
     )
 }
@@ -3503,9 +3503,102 @@ fn parse_version(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn auto_group_views(
+    gateway: &codex_plus_core::gateway::store::GatewaySettings,
+) -> Vec<AutoGroupView> {
+    codex_plus_core::gateway::route::auto_groups(gateway)
+        .into_iter()
+        .map(|group| {
+            let key = group.name.to_ascii_lowercase();
+            let settings = gateway.auto_groups.get(&key);
+            AutoGroupView {
+                hidden: settings.is_some_and(|settings| settings.hidden),
+                customized: settings.is_some(),
+                order_customized: settings.is_some_and(|settings| !settings.member_order.is_empty()),
+                group,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn auto_group_views_report_order_customized_and_sync_to_provider_order() {
+        use codex_plus_core::gateway::apply::{
+            reorder_auto_group_members, reorder_providers, save_auto_group_settings,
+            sync_auto_groups_to_provider_order, AutoGroupSettingsInput,
+        };
+        use codex_plus_core::gateway::store::{GatewaySettings, GatewayStore, GroupMode, GroupSticky};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let initial: GatewaySettings = serde_json::from_value(json!({
+            "providers": [
+                { "relay": { "id": "a", "name": "A", "model": "model-x", "modelList": "model-x\nmodel-y" } },
+                { "relay": { "id": "b", "name": "B", "model": "model-x", "modelList": "model-x" } },
+                { "relay": { "id": "c", "name": "C", "model": "model-x", "modelList": "model-x\nmodel-y" } }
+            ]
+        }))
+        .unwrap();
+        store.save(&initial).unwrap();
+
+        reorder_auto_group_members(
+            &store,
+            "model-x",
+            &["b/model-x".into(), "a/model-x".into(), "c/model-x".into()],
+        )
+        .unwrap();
+        let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+            "mode": "weighted",
+            "sticky": "session",
+            "memberWeights": { "a/model-x": 4 }
+        }))
+        .unwrap();
+        save_auto_group_settings(&store, "model-x", &patch).unwrap();
+        reorder_auto_group_members(&store, "model-y", &["a/model-y".into(), "c/model-y".into()])
+            .unwrap();
+        reorder_providers(&store, &["c".into(), "a".into(), "b".into()]).unwrap();
+
+        let before = super::auto_group_views(&store.load().unwrap());
+        let before_x = before.iter().find(|view| view.group.name == "model-x").unwrap();
+        assert!(before_x.customized);
+        assert!(before_x.order_customized);
+        assert_eq!(serde_json::to_value(before_x).unwrap()["orderCustomized"], true);
+
+        let synced = sync_auto_groups_to_provider_order(&store).unwrap();
+        let after = super::auto_group_views(&synced);
+        let after_x = after.iter().find(|view| view.group.name == "model-x").unwrap();
+        assert!(after_x.customized, "保留非默认策略、粘性与权重时 customized 仍为 true");
+        assert!(!after_x.order_customized);
+        assert_eq!(serde_json::to_value(after_x).unwrap()["orderCustomized"], false);
+        assert_eq!(after_x.group.mode, GroupMode::Weighted);
+        assert_eq!(after_x.group.sticky, GroupSticky::Session);
+        assert_eq!(
+            after_x
+                .group
+                .members
+                .iter()
+                .map(|member| (member.model.as_str(), member.weight))
+                .collect::<Vec<_>>(),
+            vec![("c/model-x", 1), ("a/model-x", 4), ("b/model-x", 1)]
+        );
+        let after_y = after.iter().find(|view| view.group.name == "model-y").unwrap();
+        assert!(!after_y.customized, "仅改过顺序的自动组同步后回到默认状态");
+        assert!(!after_y.order_customized);
+        assert_eq!(
+            after_y
+                .group
+                .members
+                .iter()
+                .map(|member| member.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c/model-y", "a/model-y"]
+        );
+    }
 
     #[test]
     fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {
