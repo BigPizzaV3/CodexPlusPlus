@@ -75,11 +75,13 @@ impl GatewayUpstream {
 }
 
 /// 客户端带来的 Anthropic 原始请求，只在 Claude Code 入口存在。
+#[derive(Clone)]
 pub struct AnthropicPassthrough<'a> {
     pub body: &'a Value,
     pub beta: Option<&'a str>,
 }
 
+#[derive(Clone)]
 pub struct GatewayRequest<'a> {
     /// 中间格式（Responses）请求体。
     pub responses_body: Value,
@@ -139,8 +141,29 @@ pub(super) async fn open_with_cache_session(
     if let Some(id) = request.live_request_id {
         crate::request_log::update_running_context(id, &request.responses_body);
     }
+    let retry_request = plan.official_binding.as_ref().filter(|_| {
+        request.responses_body.get("previous_response_id").is_none_or(|value| value.is_null())
+            && !crate::extension_gateway::builtin_replaced("builtin:gateway-failover")
+    }).map(|_| request.clone());
     let mut recorder = RouteRecorder::new(plan, request.live_request_id);
     let mut result = Box::pin(open_candidates(settings, plan, request, &mut recorder, cache_session)).await;
+    // The pinned plan never uses another account for transport errors or generic throttling.
+    // If the upstream reported actual exhausted quota, replan this same request; the
+    // quota recorder already captured the official limit and the resolver commits the new pin.
+    if let Some(retry) = retry_request
+        && result.as_ref().is_ok_and(|outcome| matches!(outcome.upstream.status_code(), Some(402 | 403 | 429)))
+        && let Some(bound) = plan.official_binding.as_deref()
+        && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
+        && let Some(provider) = gateway.provider(bound)
+        && crate::gateway::quota::confirmed_subscription_exhausted(&provider.relay)
+        && let Ok(next) = crate::gateway::route::resolve_plan_for_request(
+            &gateway, &plan.agent, &plan.source_model, plan.conversation.as_deref(), &retry.responses_body,
+        )
+        && next.official_binding.as_deref().is_some_and(|chosen| chosen != bound)
+    {
+        recorder.finish(false);
+        return Box::pin(open_with_cache_session(settings, &next, retry, cache_session)).await;
+    }
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
         && let Some(ready) = response.websocket.as_mut()

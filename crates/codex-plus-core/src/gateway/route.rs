@@ -59,6 +59,7 @@ pub struct GatewayCandidate {
 
 #[derive(Debug, Clone)]
 pub struct RoutePlan {
+    pub official_binding: Option<String>,
     pub agent: ToolId,
     /// 客户端请求的模型名。
     pub source_model: String,
@@ -2525,6 +2526,7 @@ fn is_temporary_fallback(plan: &RoutePlan, candidate: &GatewayCandidate, holding
 /// 按优先级排序的组里由后面的成员顶替回答时，只临时固定 [`FALLBACK_STICKY_TTL`]，
 /// 而且从第一次顶替算起，不随后续成功续期。
 pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
+    if plan.official_binding.is_some() { return; }
     let (Some(group), Some(conversation), Some(ttl)) =
         (&plan.group_id, &plan.conversation, plan.sticky_ttl)
     else {
@@ -2799,6 +2801,22 @@ pub(super) fn is_codex_review(model: &str) -> bool {
     slug.rsplit('/').next().is_some_and(|name| name == crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL)
 }
 
+const OFFICIAL_SESSION_GROUP: &str = "official-subscription";
+
+fn historical_official_subscription(gateway: &GatewaySettings, conversation: &str) -> anyhow::Result<Option<String>> {
+    Ok(crate::request_log::read_request_logs(100_000)?.into_iter().find_map(|entry| {
+        (entry.success
+            && entry.agent_id() == "codex"
+            && entry.thread_id.as_deref() == Some(conversation)
+            && entry.purpose.is_none()
+            && !is_codex_review(&entry.model)
+            && gateway.provider(&entry.relay_id).is_some_and(|provider| {
+                crate::official_login::member_uses_official_login_transport(&provider.relay)
+            }))
+            .then_some(entry.relay_id)
+    }))
+}
+
 fn resolve_plan_with(
     gateway: &GatewaySettings,
     agent: &ToolId,
@@ -2940,13 +2958,13 @@ fn resolve_plan_with(
         sticky_ttl = None;
     }
     // 只有 Codex 的依次自动组参与。先按原顺序检查额度，连会话记住的 API 也不能越过 Stop / NextPermitted。
-    let check_reset_order = purpose == RequestPurpose::General && *agent == ToolId::Codex
-        && binding.subscription_reset_priority
+    let official_auto_group = purpose == RequestPurpose::General && *agent == ToolId::Codex
         && memory_stage.is_none()
         && image_group.is_none()
         && group.as_ref().is_some_and(|group| group.mode == GroupMode::InOrder)
         && group_by_model(gateway, &model).is_none()
         && relays.iter().any(|(relay, _)| crate::official_login::member_uses_official_login_transport(relay));
+    let check_reset_order = official_auto_group && binding.subscription_reset_priority;
     // 依次：排序本身就是优先级，记下本来该先试的成员（会话固定挪动顺序之前）。
     let preferred = group
         .as_ref()
@@ -2963,6 +2981,36 @@ fn resolve_plan_with(
     };
     if !check_reset_order && let Some(answer) = remembered(sticky_ttl) {
         prefer_remembered(&mut relays, &answer);
+    }
+    // This binding is conversation-wide across official auto models, and has no TTL.
+    // Preview reads the binding but never changes persistent state.
+    let official_session = official_auto_group && conversation.is_some() && !mapped_to_default;
+    let mut prior_official: Option<String> = None;
+    let mut replacing_official = false;
+    if official_session {
+        let session = conversation.as_deref().unwrap();
+        prior_official = sticky_store::official_binding(agent, OFFICIAL_SESSION_GROUP, session)?;
+        if prior_official.is_none() {
+            if let Some(historical) = historical_official_subscription(gateway, session)? {
+                prior_official = Some(if advance {
+                    sticky_store::bind_official(agent, OFFICIAL_SESSION_GROUP, session, None, &historical)?
+                } else { historical });
+            }
+        }
+        if let Some(bound) = prior_official.as_deref() {
+            let relay = relays.iter().find(|(relay, _)| relay.id == bound)
+                .map(|(relay, _)| relay)
+                .ok_or_else(|| anyhow::anyhow!("Bound subscription is not available in this model group"))?;
+            replacing_official = crate::gateway::quota::confirmed_subscription_exhausted(relay);
+            if replacing_official {
+                relays.retain(|(relay, _)| relay.id != bound
+                    && crate::official_login::member_uses_official_login_transport(relay)
+                    && !crate::gateway::quota::confirmed_subscription_exhausted(relay));
+            } else {
+                relays.retain(|(relay, _)| relay.id == bound);
+            }
+            sticky_ttl = Some(SESSION_STICKY_TTL);
+        }
     }
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
@@ -3018,7 +3066,7 @@ fn resolve_plan_with(
     if reset_priority {
         sticky_ttl = Some(SESSION_STICKY_TTL);
     }
-    if check_reset_order
+    if check_reset_order && prior_official.is_none()
         && let Some(answer) = remembered(sticky_ttl)
         && !permitted.iter().any(|(relay, model)| {
             reset_priority
@@ -3168,6 +3216,33 @@ fn resolve_plan_with(
             cooling = None;
         }
     }
+    // Commit the initial assignment, or compare-and-set a replacement after verified exhaustion.
+    // Keep only the chosen subscription in the real plan. This also protects websocket paths,
+    // extension route ordering and transient transport/cooldown failures from changing accounts.
+    let mut official_binding = prior_official.clone();
+    if official_session && (prior_official.is_none() || replacing_official) {
+        let selected = candidates.first().map(|candidate| &candidate.relay)
+            .or_else(|| waiting_candidates.first().map(|waiting| &waiting.candidate.relay))
+            .filter(|relay| crate::official_login::member_uses_official_login_transport(relay))
+            .map(|relay| relay.id.clone());
+        if let Some(selected) = selected {
+            let session = conversation.as_deref().unwrap();
+            official_binding = Some(if advance {
+                sticky_store::bind_official(agent, OFFICIAL_SESSION_GROUP, session,
+                    prior_official.as_deref(), &selected)?
+            } else { selected });
+        } else if replacing_official {
+            bail!("Bound subscription quota is exhausted and no other subscription is currently available");
+        }
+    }
+    if let Some(bound) = official_binding.as_deref() {
+        sticky_ttl = Some(SESSION_STICKY_TTL);
+        candidates.retain(|candidate| candidate.relay.id == bound);
+        waiting_candidates.retain(|waiting| waiting.candidate.relay.id == bound);
+        if waiting_candidates.is_empty() && candidates.is_empty() && cooling.is_none() {
+            bail!("Bound subscription is temporarily unavailable");
+        }
+    }
     Ok(RoutePlan {
         agent: agent.clone(),
         source_model: source_model.filter(|_| purpose == RequestPurpose::AutoReview).unwrap_or(requested_model).trim().to_string(),
@@ -3175,6 +3250,7 @@ fn resolve_plan_with(
         group_id,
         conversation,
         sticky_ttl,
+        official_binding,
         persistent_sticky: sticky_ttl.is_some() && group.as_ref().is_some_and(|group| {
             group.sticky == GroupSticky::SessionPersistent && group.mode != GroupMode::Manual
         }),
@@ -5701,10 +5777,9 @@ mod tests {
             reset_subscription("gate-late", model, 1_800_000),
             reset_subscription("gate-early", model, 900_000),
         ]);
-        let conversation = Some("reset-gate-paid");
+        let conversation = None;
         let first = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
         assert_eq!(reset_ids(&first), ["gate-early", "gate-api", "gate-late", "gate-first"]);
-        remember_answer(&first, &first.candidates[1]);
         gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
             default_used_percent_limit: Some(0),
             ..Default::default()
@@ -5740,7 +5815,7 @@ mod tests {
         ]);
         let conv = Some("reset-session-conv");
         let first = resolve_plan(&gw, &ToolId::Codex, model, conv).unwrap();
-        assert_eq!(reset_ids(&first), ["session-early", "session-api", "session-late"]);
+        assert_eq!(reset_ids(&first), ["session-early"]);
         assert_eq!(first.sticky_ttl, Some(SESSION_STICKY_TTL));
         assert_eq!(first.preferred, None);
         remember_answer(&first, &first.candidates[0]);
@@ -5763,6 +5838,58 @@ mod tests {
         let off = resolve_plan(&gw, &ToolId::Codex, model, None).unwrap();
         assert_eq!(reset_ids(&off), ["session-early", "session-api", "session-late"]);
         assert_eq!(off.preferred, Some(pair("session-early", model)));
+    }
+
+    #[test]
+    fn subscription_reset_priority_remains_bound_on_unknown_quota_and_switches_only_on_exhaustion() {
+        use crate::gateway::quota;
+        let model = "permanent-actual-quota";
+        let conversation = Some("permanent-quota-test");
+        let a = reset_subscription("permanent-a", model, 900_000);
+        let b = reset_subscription("permanent-b", model, 1_800_000);
+        let mut gw = reset_gateway(model, vec![a, b]);
+        let first = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&first), ["permanent-a"]);
+        assert_eq!(first.official_binding.as_deref(), Some("permanent-a"));
+        // In-memory cache eviction and changed ordering cannot dislodge the SQLite assignment.
+        sticky_table().lock().unwrap().remove(&(first.group_id.clone().unwrap(), conversation.unwrap().into()));
+        quota::forget("permanent-a");
+        gw.providers[1] = reset_subscription("permanent-b", model, 100_000);
+        let unknown = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&unknown), ["permanent-a"]);
+        quota::record_official_limit_reached(&gw.providers[0].relay, Some(Duration::from_secs(300)));
+        let replaced = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&replaced), ["permanent-b"]);
+        assert_eq!(replaced.official_binding.as_deref(), Some("permanent-b"));
+        gw.providers[0] = reset_subscription("permanent-a", model, 10_000);
+        gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+        let later = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&later), ["permanent-b"]);
+    }
+
+    #[test]
+    fn subscription_reset_priority_permanent_database_survives_age_prune_and_concurrent_compare_set() {
+        use crate::gateway::store::GatewayPathTestScope;
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let model = "permanent-db-age";
+        let session = "permanent-db-age-conversation";
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("permanent-db-a", model, 900_000),
+            reset_subscription("permanent-db-b", model, 1_800_000),
+        ]);
+        let first = resolve_plan(&gw, &ToolId::Codex, model, Some(session)).unwrap();
+        assert_eq!(first.official_binding.as_deref(), Some("permanent-db-a"));
+        let db = rusqlite::Connection::open(dir.path().join(sticky_store::FILE)).unwrap();
+        db.execute("UPDATE official_subscription_bindings SET updated=1", []).unwrap();
+        drop(db);
+        sticky_store::prune(&dir.path().join("gateway.json"), &gw);
+        gw.providers[1] = reset_subscription("permanent-db-b", model, 10_000);
+        let after = resolve_plan(&gw, &ToolId::Codex, model, Some(session)).unwrap();
+        assert_eq!(reset_ids(&after), ["permanent-db-a"]);
+        let group = OFFICIAL_SESSION_GROUP;
+        assert_eq!(sticky_store::bind_official(&ToolId::Codex, group, session, None, "different").unwrap(), "permanent-db-a");
+        assert_eq!(sticky_store::bind_official(&ToolId::Codex, group, session, Some("old"), "different").unwrap(), "permanent-db-a");
     }
 
     #[test]

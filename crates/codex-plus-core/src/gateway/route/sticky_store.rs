@@ -29,7 +29,9 @@ fn open(file: &Path, create: bool) -> anyhow::Result<Connection> {
         anyhow::bail!("没有会话绑定");
     }
     let db = Connection::open(file)?;
-    db.busy_timeout(Duration::from_millis(25))?;
+    // Concurrent requests can finish or resume together; never discard a binding
+    // merely because another short SQLite transaction is completing.
+    db.busy_timeout(Duration::from_secs(2))?;
     if create {
         crate::gateway::store::set_private(file)?;
         db.execute_batch(
@@ -37,6 +39,11 @@ fn open(file: &Path, create: bool) -> anyhow::Result<Connection> {
                 agent TEXT NOT NULL, group_id TEXT NOT NULL, session BLOB NOT NULL,
                 relay TEXT NOT NULL, model TEXT NOT NULL, fallback INTEGER NOT NULL,
                 updated INTEGER NOT NULL, expires INTEGER NOT NULL,
+                PRIMARY KEY (agent, group_id, session)
+            );
+            CREATE TABLE IF NOT EXISTS official_subscription_bindings (
+                agent TEXT NOT NULL, group_id TEXT NOT NULL, session BLOB NOT NULL,
+                relay TEXT NOT NULL, updated INTEGER NOT NULL,
                 PRIMARY KEY (agent, group_id, session)
             );",
         )?;
@@ -46,6 +53,44 @@ fn open(file: &Path, create: bool) -> anyhow::Result<Connection> {
 
 fn digest(session: &str) -> [u8; 32] {
     Sha256::digest(session.as_bytes()).into()
+}
+
+/// Official subscription identity is deliberately independent of the expiring cache-sticky table.
+pub(super) fn official_binding(agent: &ToolId, group: &str, conversation: &str) -> anyhow::Result<Option<String>> {
+    let file = path();
+    if !file.is_file() { return Ok(None); }
+    let db = open(&file, false)?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='official_subscription_bindings')",
+        [], |row| row.get(0),
+    )?;
+    if !exists { return Ok(None); }
+    Ok(db.query_row(
+        "SELECT relay FROM official_subscription_bindings WHERE agent=? AND group_id=? AND session=?",
+        params![agent.as_str(), group, digest(conversation)], |row| row.get(0),
+    ).optional()?)
+}
+
+/// Compare-and-set: concurrent requests cannot overwrite a newer account assignment.
+pub(super) fn bind_official(agent: &ToolId, group: &str, conversation: &str, expected: Option<&str>, relay: &str) -> anyhow::Result<String> {
+    let mut db = open(&path(), true)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = digest(conversation);
+    let now = current_time_ms();
+    match expected {
+        Some(previous) => {
+            tx.execute("UPDATE official_subscription_bindings SET relay=?,updated=? WHERE agent=? AND group_id=? AND session=? AND relay=?",
+                params![relay, now, agent.as_str(), group, key, previous])?;
+        }
+        None => {
+            tx.execute("INSERT OR IGNORE INTO official_subscription_bindings(agent,group_id,session,relay,updated) VALUES(?,?,?,?,?)",
+                params![agent.as_str(), group, key, relay, now])?;
+        }
+    }
+    let chosen = tx.query_row("SELECT relay FROM official_subscription_bindings WHERE agent=? AND group_id=? AND session=?",
+        params![agent.as_str(), group, key], |row| row.get::<_, String>(0))?;
+    tx.commit()?;
+    Ok(chosen)
 }
 
 struct Entry {

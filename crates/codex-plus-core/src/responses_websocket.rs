@@ -959,6 +959,8 @@ fn can_failover_active_response(
         && !response.forwarded_any_event
         && !response.has_previous_response_id
         && response.ready.gateway.is_some()
+        && (response.ready.gateway.as_ref().is_none_or(|gw| gw.plan.official_binding.is_none())
+            || matches!(class, crate::gateway::key_pool::FailureClass::QuotaExhausted { .. }))
         && response
             .retry
             .as_ref()
@@ -1750,7 +1752,7 @@ async fn open_request(
         let candidate_count = ready
             .gateway
             .as_ref()
-            .map(|gw| gw.plan.candidates.len())
+            .map(|gw| if gw.plan.official_binding.is_some() { gw.plan.candidates.len().max(2) } else { gw.plan.candidates.len() })
             .unwrap_or(0);
         let retry = build_initial_retry_state(
             retry_state,

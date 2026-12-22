@@ -298,6 +298,14 @@ fn reset_priority_rank(
     if uncertain { ResetRank::Unknown } else { rank }
 }
 
+/// Only real upstream exhaustion may release a permanently assigned subscription.
+/// User-configured admission caps and unknown or stale usage are not evidence of exhaustion.
+pub(super) fn confirmed_subscription_exhausted(relay: &RelayProfile) -> bool {
+    let views = relay.credential_views();
+    !views.is_empty() && views.iter().all(|view| {
+        reset_priority_rank(quota_for_relay(view).as_ref(), None, now_ms()) == ResetRank::Limited
+    })
+}
 pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, relay: &RelayProfile) -> ResetRank {
     let now = now_ms();
     relay.credential_views().iter().map(|view| {
