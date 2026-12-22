@@ -5198,6 +5198,112 @@ describe("拓展运行时内核", () => {
     });
   });
 
+  it("codexPlusMessageInfo 读取用户气泡文本时排除 data-codex-plus-ext 节点且不改动 DOM", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const makeText = (nodeValue: string) => ({ nodeType: 3, nodeValue, textContent: nodeValue });
+    const makeEl = (tag: string, attrs: Record<string, string>, childNodes: any[]) => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes,
+      get textContent(): string { return this.childNodes.map((child: any) => child.textContent ?? child.nodeValue ?? "").join(""); },
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      querySelector(selector: string): any {
+        for (const child of this.childNodes) {
+          if (child.nodeType !== 1) continue;
+          if (selector === "[data-codex-plus-ext]" && child.hasAttribute("data-codex-plus-ext")) return child;
+          const found = child.querySelector?.(selector);
+          if (found) return found;
+        }
+        return null;
+      },
+      remove() { assert.fail("codexPlusMessageInfo 不得改动 DOM"); },
+    });
+    const noteText = "[微信专注回传 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n仅当上面的用户请求交付图片或文件时，使用 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa []。[/微信专注回传说明]";
+    const details = makeEl("details", { "data-codex-plus-ext": "weixin-desktop-sync", "data-codex-plus-weixin-note": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [
+      makeEl("summary", {}, [makeText("微信附件回传说明")]),
+    ]);
+    const userP = makeEl("p", {}, [makeText("帮我生成图表\n")]);
+    const noteP = makeEl("p", { "data-codex-plus-weixin-note-body": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [makeText(noteText)]);
+    const markdown = makeEl("div", { "data-markdown-text-tone": "" }, [userP, details, noteP]);
+    const bubble = makeEl("div", { "data-user-message-bubble": "" }, [markdown]);
+    const anchor = {
+      closest: () => anchor,
+      getAttribute: (name: string) => (name === "data-content-search-unit-key" ? "turn-1:user-0" : null),
+      querySelector: (selector: string) => (selector === "[data-user-message-bubble]" ? bubble : null),
+    };
+    const messageInfo = new Function(`${slots}\n return codexPlusMessageInfo;`)();
+    const info = messageInfo("user", anchor);
+    assert.ok(!info.text.includes("微信附件回传说明"), "message.text 不得混入折叠标题");
+    assert.equal(info.text, `帮我生成图表\n${noteText}`, "原文与被折叠的说明必须原样返回");
+    assert.deepEqual(markdown.childNodes, [userP, details, noteP], "读取文本不得改动 DOM");
+  });
+
+  it("refreshCodexPlusMessageSlots 对微信刷新回调做 typeof 保护与异常隔离，无回调时不启观察器", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const observerStates: boolean[] = [];
+    const failures: Array<{ key: string; message: string }> = [];
+    const rendered: string[] = [];
+    const registry = {
+      messageActions: new Map<string, any>(),
+      messageDecorations: new Map<string, any>(),
+      slots: new Map<string, any>(),
+    };
+    const runWith = (weixinRefresh: unknown, hasDecoration = false, declareRefresh = true) => {
+      registry.messageDecorations.clear();
+      if (hasDecoration) {
+        registry.messageDecorations.set("user:demo:dec:1", {
+          id: "user:demo:dec:1",
+          scriptKey: "user:demo",
+          render: () => { rendered.push("decorated"); },
+        });
+      }
+      const doc = {
+        querySelectorAll: () => [],
+      };
+      const params = [
+        "document", "codexPlusRegistry", "codexPlusExtensionItems", "codexPlusMarkExtensionFailure",
+        "observerStates", "hasDecoration",
+      ];
+      const args: unknown[] = [
+        doc,
+        registry,
+        (items: Map<string, unknown>) => [...items.values()],
+        (key: string, message: string) => failures.push({ key, message }),
+        observerStates,
+        hasDecoration,
+      ];
+      if (declareRefresh) {
+        params.push("codexPlusWeixinMessageRefresh");
+        args.push(weixinRefresh);
+      }
+      const fn = new Function(
+        ...params,
+        `${slots}
+        syncCodexPlusMessageObserver = (active) => { observerStates.push(Boolean(active)); };
+        installCodexPlusSlotStyle = () => {};
+        codexPlusMessageNodes = () => hasDecoration ? [{ role: "user", node: {} }] : [];
+        codexPlusMessageInfo = () => ({ role: "user", id: "u1", turnId: "t1", conversationId: "c1", text: "hi", element: {} });
+        codexPlusMessageSlotHosts = () => ({ actionParent: null, decorationParent: {}, decorationBefore: null });
+        codexPlusRenderMessageDecorations = (_hosts, _role, items) => { items.forEach((item) => item.render()); };
+        return refreshCodexPlusMessageSlots;`,
+      );
+      fn(...args)();
+    };
+
+    runWith(undefined, false, false);
+    runWith(null, false);
+    runWith("not-a-function", false);
+    assert.deepEqual(observerStates, [false, false, false], "未声明或无有效微信刷新回调且无消息插槽时不启用观察器");
+
+    runWith(() => { throw new Error("weixin boom"); }, true);
+    assert.deepEqual(observerStates, [false, false, false, true]);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].key, "builtin:weixin-desktop-sync");
+    assert.match(failures[0].message, /weixin boom/);
+    assert.deepEqual(rendered, ["decorated"], "微信刷新抛错不得中断其他拓展的消息插槽");
+  });
+
   it("服务：inject 的拓展等依赖齐全才应用，提供者卸载即卸载、换提供者后重新应用", async () => {
     const k = await kernel();
     const seen: string[] = [];

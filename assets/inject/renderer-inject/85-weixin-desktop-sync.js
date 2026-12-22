@@ -5,6 +5,208 @@
   };
   weixinDesktopSync.retries ||= new Map();
 
+  let codexPlusWeixinMessageRefresh = null;
+  const weixinNoteSelector = "[data-codex-plus-weixin-note]";
+  const weixinNoteBodyAttr = "data-codex-plus-weixin-note-body";
+  const weixinNoteOwnedIdAttr = "data-codex-plus-weixin-note-owned-id";
+  const weixinNotePrefix = "[微信专注回传 WEIXIN_ATTACHMENTS ";
+  const weixinNoteSuffix = "[/微信专注回传说明]";
+  const weixinNoteSummaryText = "微信附件回传说明";
+  const weixinNoteStyleId = "codex-plus-weixin-message-notes";
+  const weixinNoteCss = `
+    ${weixinNoteSelector} { display: block; margin-top: 6px; }
+    ${weixinNoteSelector} > summary {
+      display: inline-flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; user-select: none;
+      font-size: 12px; line-height: 1.4; padding: 2px 6px 2px 4px; margin-left: -4px; border-radius: 6px;
+      color: var(--color-text-tertiary, var(--color-token-text-secondary, currentColor));
+      transition: color .15s ease, background-color .15s ease;
+    }
+    ${weixinNoteSelector} > summary::-webkit-details-marker { display: none; }
+    ${weixinNoteSelector} > summary::before {
+      content: ""; width: 5px; height: 5px; margin: 0 2px 1px 1px; flex-shrink: 0;
+      border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+      transform: rotate(-45deg); transition: transform .15s ease;
+    }
+    ${weixinNoteSelector}[open] > summary::before { transform: rotate(45deg); margin-bottom: 3px; }
+    ${weixinNoteSelector} > summary:hover {
+      color: var(--color-token-text-primary, var(--color-text-foreground, currentColor));
+      background: var(--color-token-list-hover-background, color-mix(in srgb, currentColor 8%, transparent));
+    }
+    ${weixinNoteSelector} > summary:focus-visible {
+      outline: 2px solid var(--color-token-focus-border, var(--color-border-focus, currentColor)); outline-offset: 1px;
+      color: var(--color-token-text-primary, var(--color-text-foreground, currentColor));
+      background: var(--color-token-list-hover-background, color-mix(in srgb, currentColor 8%, transparent));
+    }
+    ${weixinNoteSelector}:not([open]) + [${weixinNoteBodyAttr}] { display: none; }
+  `;
+  let weixinNoteIdSeq = 0;
+  let weixinNoteStyle = null;
+  let weixinNoteActive = false;
+
+  // 专注的往往是电脑端已有会话，不在 weixinDesktopSync 清单里（那里只有微信新建或直连的），
+  // 所以按「开着连接、绑过账号或有同步记录」判断用没用微信；停用连接后旧说明仍保持折叠。
+  function codexPlusWeixinInUse() {
+    if (typeof codexPlusBackendSettingsLoaded === "undefined" || codexPlusBackendSettingsLoaded !== true) return false;
+    const settings = codexPlusBackendSettings;
+    return settings?.weixinConnectEnabled === true
+      || !!settings?.weixinConnectAccountId
+      || (Array.isArray(settings?.weixinDesktopSync) && settings.weixinDesktopSync.length > 0);
+  }
+
+  function weixinNoteSummaryLabel() {
+    return typeof codexPlusT === "function" ? codexPlusT(weixinNoteSummaryText) : weixinNoteSummaryText;
+  }
+
+  // 先做便宜的前缀与结尾判断，未命中时不拷贝长文本也不跑正则；命中后返回配对标记。
+  function matchWeixinNoteMarker(raw) {
+    if (typeof raw !== "string") return null;
+    let start = 0;
+    while (start < raw.length && raw.charCodeAt(start) <= 32) start += 1;
+    if (!raw.startsWith(weixinNotePrefix, start)) return null;
+    let end = raw.length;
+    while (end > start && raw.charCodeAt(end - 1) <= 32) end -= 1;
+    if (end - start < weixinNotePrefix.length + 33 + weixinNoteSuffix.length) return null;
+    if (!raw.endsWith(weixinNoteSuffix, end)) return null;
+    const text = start === 0 && end === raw.length ? raw : raw.slice(start, end);
+    const header = /^\[微信专注回传 (WEIXIN_ATTACHMENTS [a-f0-9]{32})\]\s*仅当上面的用户请求交付图片或文件时，/.exec(text);
+    if (!header || !text.includes(`${header[1]} [`)) return null;
+    return header[1];
+  }
+
+  function clearWeixinNoteBody(paragraph) {
+    if (!paragraph) return;
+    paragraph.removeAttribute?.(weixinNoteBodyAttr);
+    if (paragraph.hasAttribute?.(weixinNoteOwnedIdAttr) || paragraph.getAttribute?.(weixinNoteOwnedIdAttr) != null) {
+      paragraph.removeAttribute?.("id");
+      paragraph.removeAttribute?.(weixinNoteOwnedIdAttr);
+    }
+  }
+
+  function ensureWeixinNoteBody(paragraph, marker) {
+    if (paragraph.getAttribute?.(weixinNoteBodyAttr) !== marker) {
+      paragraph.setAttribute?.(weixinNoteBodyAttr, marker);
+    }
+    let bodyId = paragraph.getAttribute?.("id") || "";
+    if (!bodyId) {
+      bodyId = `codex-plus-weixin-note-${++weixinNoteIdSeq}`;
+      paragraph.setAttribute?.("id", bodyId);
+      paragraph.setAttribute?.(weixinNoteOwnedIdAttr, "");
+    }
+    return bodyId;
+  }
+
+  // Codex 在 document 捕获阶段把按键截进输入框，summary 的回车 / 空格在 window 捕获阶段先接住。
+  function onWeixinNoteKeydown(event) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    const rawTarget = event.target?.nodeType === 1 ? event.target : (event.target?.parentElement || document.activeElement);
+    const summary = rawTarget?.closest
+      ? rawTarget.closest(`${weixinNoteSelector} > summary`)
+      : (rawTarget?.tagName === "SUMMARY" ? rawTarget : null);
+    if (!summary) return;
+    const details = summary.parentElement;
+    if (!details || (typeof details.matches === "function" ? !details.matches(weixinNoteSelector) : details.getAttribute?.("data-codex-plus-weixin-note") == null)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nextOpen = !details.open;
+    details.open = nextOpen;
+    if (nextOpen && !details.hasAttribute?.("open")) details.setAttribute?.("open", "");
+    else if (!nextOpen && details.hasAttribute?.("open")) details.removeAttribute?.("open");
+    summary.setAttribute?.("aria-expanded", nextOpen ? "true" : "false");
+  }
+
+  function refreshWeixinMessageNoteLabels() {
+    if (!weixinNoteActive || typeof document === "undefined") return;
+    const label = weixinNoteSummaryLabel();
+    for (const details of document.querySelectorAll(weixinNoteSelector)) {
+      const summary = details.querySelector?.(":scope > summary") || details.firstElementChild;
+      if (summary && summary.textContent !== label) summary.textContent = label;
+    }
+  }
+
+  function cleanupWeixinMessageNotes() {
+    codexPlusWeixinMessageRefresh = null;
+    weixinNoteActive = false;
+    window.removeEventListener?.("keydown", onWeixinNoteKeydown, true);
+    if (typeof document !== "undefined") {
+      document.querySelectorAll(weixinNoteSelector).forEach((node) => node.remove());
+      document.querySelectorAll(`[${weixinNoteBodyAttr}]`).forEach((node) => clearWeixinNoteBody(node));
+    }
+    weixinNoteStyle?.remove?.();
+    weixinNoteStyle = null;
+  }
+
+  function syncWeixinMessageNotesActive(enabled) {
+    const wanted = !!enabled && codexPlusWeixinInUse();
+    if (wanted) {
+      if (!weixinNoteActive) {
+        if (typeof ensureCodexPlusScopedStyle === "function") {
+          weixinNoteStyle = ensureCodexPlusScopedStyle(weixinNoteStyleId, weixinNoteCss, "weixin-desktop-sync");
+        }
+        window.removeEventListener?.("keydown", onWeixinNoteKeydown, true);
+        window.addEventListener?.("keydown", onWeixinNoteKeydown, true);
+        codexPlusWeixinMessageRefresh = refreshWeixinMessageNotes;
+        weixinNoteActive = true;
+        if (typeof scheduleCodexPlusMessageSlotsRefresh === "function") scheduleCodexPlusMessageSlotsRefresh();
+      } else {
+        refreshWeixinMessageNoteLabels();
+      }
+      return;
+    }
+    if (!weixinNoteActive) {
+      codexPlusWeixinMessageRefresh = null;
+      return;
+    }
+    cleanupWeixinMessageNotes();
+    if (typeof scheduleCodexPlusMessageSlotsRefresh === "function") scheduleCodexPlusMessageSlotsRefresh();
+  }
+
+  // 微信插话不一定带用户消息锚点。只折叠单独成段、带配对标记的回传说明，不改原文。
+  function refreshWeixinMessageNotes() {
+    const label = weixinNoteSummaryLabel();
+    for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
+      const note = bubble.querySelector(weixinNoteSelector);
+      const paragraph = bubble.querySelector("[data-markdown-text-tone] > p:last-child");
+      const marker = matchWeixinNoteMarker(paragraph?.textContent);
+      const oldBodies = typeof bubble.querySelectorAll === "function"
+        ? bubble.querySelectorAll(`[${weixinNoteBodyAttr}]`)
+        : [note?.nextElementSibling, bubble.querySelector?.(`[${weixinNoteBodyAttr}]`)].filter(Boolean);
+      if (!marker) {
+        for (const body of oldBodies) clearWeixinNoteBody(body);
+        clearWeixinNoteBody(paragraph);
+        note?.remove();
+        continue;
+      }
+      for (const body of oldBodies) {
+        if (body !== paragraph) clearWeixinNoteBody(body);
+      }
+      const bodyId = ensureWeixinNoteBody(paragraph, marker);
+      if (note?.nextElementSibling === paragraph && note.getAttribute?.("data-codex-plus-weixin-note") === marker) {
+        const summary = note.querySelector?.(":scope > summary") || note.firstElementChild;
+        if (summary) {
+          if (summary.textContent !== label) summary.textContent = label;
+          if (summary.getAttribute?.("aria-controls") !== bodyId) summary.setAttribute?.("aria-controls", bodyId);
+          const expanded = note.open ? "true" : "false";
+          if (summary.getAttribute?.("aria-expanded") !== expanded) summary.setAttribute?.("aria-expanded", expanded);
+        }
+        continue;
+      }
+      note?.remove();
+      const details = document.createElement("details");
+      details.setAttribute("data-codex-plus-weixin-note", marker);
+      markCodexPlusExtensionNode(details, "weixin-desktop-sync");
+      const summary = document.createElement("summary");
+      summary.textContent = label;
+      summary.setAttribute("aria-expanded", "false");
+      summary.setAttribute("aria-controls", bodyId);
+      details.addEventListener?.("toggle", () => {
+        summary.setAttribute("aria-expanded", details.open ? "true" : "false");
+      });
+      details.appendChild(summary);
+      paragraph.before(details);
+    }
+  }
+
   async function syncWeixinThreadProject(services, entry) {
     const project = entry.project;
     if (!project) return;

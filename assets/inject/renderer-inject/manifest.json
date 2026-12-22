@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3228
+      "lines": 3229
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3373
+      "lines": 3374
     },
     {
       "name": "01-registry.js",
@@ -188,7 +188,7 @@
     {
       "name": "85-weixin-desktop-sync.js",
       "description": "微信线程目录与显式项目归属同步",
-      "lines": 152
+      "lines": 354
     },
     {
       "name": "90-action-groups.js",
@@ -228,7 +228,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 757
+      "lines": 787
     },
     {
       "name": "92-extension-extras.js",
@@ -283,7 +283,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 496
+      "lines": 505
     },
     {
       "name": "96-project-picker.js",

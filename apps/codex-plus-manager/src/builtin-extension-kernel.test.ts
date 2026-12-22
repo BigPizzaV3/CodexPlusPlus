@@ -25,7 +25,8 @@ function harness(windowState: Record<string, unknown> = {}) {
   const handles: Array<{ id: string; dispose(): void }> = [];
   const known: Record<string, unknown> = {
     window: { __codexPlusBuiltinExtensionState: { disabled: [], replacedBy: {} }, ...windowState },
-    document: { id: "document" },
+    document: { id: "document", querySelectorAll: () => [] },
+    ensureCodexPlusScopedStyle: () => ({ remove() {} }),
     codexPlusServices: services,
     codexPlusProvideService: (name: string, value: unknown, owner: string) => services.set(name, { value, owner }),
     codexPlusMarkExtensionFailure: (key: string, message: string) => calls.push(`fail:${key}:${message}`),
