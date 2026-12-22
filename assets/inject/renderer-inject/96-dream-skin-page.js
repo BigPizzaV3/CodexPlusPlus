@@ -323,12 +323,8 @@
       return codexPlusSkinRender();
     }
     const config = JSON.parse(JSON.stringify(result.config));
-    // 与管理器「保存」一致：内置主题另存成新主题，名字是默认名时改成「副本」。
-    if (result.builtin) {
-      config.id = `theme-${Date.now()}`;
-      if (config.name === "Dream Skin") config.name = "Dream Skin 副本";
-    }
-    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: result.builtin === true, companionError: "", builtin: result.builtin === true };
+    // 编辑内置主题保持原名与原配置；真正点保存时由后端就地落成 stored 主题并隐藏内置项（#3888）。
+    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: false, companionError: "", builtin: result.builtin === true };
     codexPlusSkinRender();
     codexPlusSkinState.root?.querySelector(".codex-plus-skin-editor")?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
@@ -340,9 +336,12 @@
       codexPlusSkinSetStatus("请填写主题名称。", "error");
       return codexPlusSkinRender();
     }
-    const result = await codexPlusSkinRun("save", "save", { config: editing.config, media: editing.media }, { reloadPreviews: true });
+    const payload = editing.builtin
+      ? { config: editing.config, media: editing.media, replaceBuiltin: true }
+      : { config: editing.config, media: editing.media };
+    const result = await codexPlusSkinRun("save", "save", payload, { reloadPreviews: true });
     if (result?.status !== "ok") return;
-    const key = `stored:${editing.config.id}`;
+    const key = result.savedKey || (result.savedId ? `stored:${result.savedId}` : `stored:${editing.config.id}`);
     codexPlusSkinState.editing = null;
     codexPlusSkinRender();
     if (apply) await codexPlusSkinActivate(key);
@@ -352,7 +351,8 @@
     const answer = await codexPlusAsk({ title: "重命名主题", input: { default: theme.name, placeholder: "输入新的主题名称" }, options: [{ value: "ok", label: "重命名" }] });
     const name = String(answer?.text || "").trim();
     if (!answer || !name || name === theme.name) return;
-    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name });
+    if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
+    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name }, { reloadPreviews: theme.builtin === true });
   }
 
   async function codexPlusSkinDelete(theme) {
@@ -360,6 +360,10 @@
     if (!answer) return;
     if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
+  }
+
+  async function codexPlusSkinRestoreBuiltin() {
+    await codexPlusSkinRun("restore-builtin", "restoreBuiltin", {}, { reloadPreviews: true });
   }
 
   async function codexPlusSkinChangeModule() {
@@ -445,21 +449,21 @@
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
-        theme.builtin ? '<span class="codex-plus-skin-badge">模板</span>' : "",
+        theme.builtin ? '<span class="codex-plus-skin-badge">内置</span>' : "",
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
-      const stored = theme.kind === "stored";
+      const manageable = theme.kind === "stored" || theme.builtin;
       return `<div class="codex-plus-skin-card" data-active="${String(using)}">
         ${codexPlusSkinThemeSwatch(theme, theme.name)}
         <div class="codex-plus-skin-card-body">
           <div class="codex-plus-skin-card-title" title="${escapeHtml(theme.name)}">${escapeHtml(theme.name)}</div>
           <div class="codex-plus-skin-card-badges">${badges}</div>
           <div class="codex-plus-skin-card-actions">
-            ${using ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
+            ${using && !theme.modified ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
             ${codexPlusSkinButton("edit", "编辑", `data-key="${escapeHtml(theme.key)}"`)}
-            ${stored ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
-            ${stored && !theme.active ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
+            ${manageable ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
+            ${manageable && !using ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
           </div>
         </div>
       </div>`;
@@ -621,7 +625,8 @@
       <div class="codex-plus-provider-segmented" role="tablist" aria-label="主题来源">${[["local", "我的主题"], ["community", "DreamSkin 社区"], ["market", "主题市场"]].map(([id, text]) =>
         `<button type="button" role="tab" aria-checked="${String(state.tab === id)}" aria-selected="${String(state.tab === id)}" data-skin-tab="${id}">${text}${counts[id] != null ? ` · ${counts[id]}` : ""}</button>`).join("")}</div>
       <div class="codex-plus-skin-toolbar-actions">${state.tab === "local"
-        ? `<label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
+        ? `${data.builtinHidden === true ? codexPlusSkinButton("restore-builtin", "恢复内置主题", "", "restore-builtin") : ""}
+           <label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
            <label class="codex-plus-action-button codex-plus-skin-file">导入主题包<input type="file" accept=".zip" data-skin-file="import" hidden></label>`
         : codexPlusSkinButton("catalog-refresh", "刷新", `data-kind="${state.tab}"`, `catalog:${state.tab}`)}</div>
     </div>`;
@@ -747,9 +752,14 @@
       case "toggle": {
         if (state.data?.enabled === true && state.data?.paused !== true) return codexPlusSkinRestore();
         const active = (state.data?.themes || []).find((item) => item.active) || state.data?.themes?.[0];
-        return active ? codexPlusSkinActivate(active.key) : undefined;
+        if (!active) {
+          codexPlusSkinSetStatus("当前没有可用主题，请先安装主题或恢复内置主题。", "warn");
+          return codexPlusSkinRender();
+        }
+        return codexPlusSkinActivate(active.key);
       }
       case "restore": return codexPlusSkinRestore();
+      case "restore-builtin": return codexPlusSkinRestoreBuiltin();
       case "module": return event.isTrusted ? codexPlusSkinChangeModule() : undefined;
       case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();

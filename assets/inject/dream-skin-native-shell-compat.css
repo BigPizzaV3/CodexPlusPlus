@@ -71,3 +71,11 @@ html[data-dream-skin="active"] aside.app-shell-left-panel
   box-shadow: 0 4px 16px rgb(var(--ds-bg-rgb) / .12) !important;
   color: var(--ds-text) !important;
 }
+
+/* 上游样式给侧栏 ChatGPT / Codex 模式切换按钮加了 ::after 装饰点（" ·" / "✦"），
+   在当前 Codex 桌面端按钮布局下会叠到文字上方（#3888）。上游文件按字节锁定，在此统一清除。 */
+html[data-dream-skin="active"] aside.app-shell-left-panel button[aria-label^="切换模式"]::after,
+html.codex-dream-skin aside.app-shell-left-panel button[aria-label^="切换模式"]::after,
+html.codex-glass-vision-skin aside.app-shell-left-panel button[aria-label^="切换模式"]::after {
+  content: none !important;
+}

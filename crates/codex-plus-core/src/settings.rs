@@ -1834,6 +1834,9 @@ pub struct BackendSettings {
     pub codex_app_dream_skin_enabled: bool,
     #[serde(rename = "codexAppDreamSkinPaused", default)]
     pub codex_app_dream_skin_paused: bool,
+    /// 用户删除或就地替换内置默认主题后隐藏它，可在皮肤页「恢复内置主题」找回（#3888）。
+    #[serde(rename = "codexAppDreamSkinBuiltinHidden", default)]
+    pub codex_app_dream_skin_builtin_hidden: bool,
     #[serde(
         rename = "codexAppDreamSkinTheme",
         default = "default_dream_skin_theme",
@@ -2169,6 +2172,7 @@ impl Default for BackendSettings {
             codex_app_dream_skin_installed: None,
             codex_app_dream_skin_enabled: false,
             codex_app_dream_skin_paused: false,
+            codex_app_dream_skin_builtin_hidden: false,
             codex_app_dream_skin_theme: default_dream_skin_theme(),
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
@@ -4441,6 +4445,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         target.insert("codexAppDreamSkinInstalled".into(), Value::Bool(true));
     }
     merge_bool_setting(target, source, "codexAppDreamSkinPaused");
+    merge_bool_setting(target, source, "codexAppDreamSkinBuiltinHidden");
     if let Some(value) = source.get("codexAppDreamSkinTheme").and_then(Value::as_str) {
         target.insert(
             "codexAppDreamSkinTheme".to_string(),

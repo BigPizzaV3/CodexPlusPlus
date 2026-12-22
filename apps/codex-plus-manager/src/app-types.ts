@@ -199,6 +199,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppDreamSkinInstalled?: boolean;
   codexAppDreamSkinEnabled: boolean;
   codexAppDreamSkinPaused: boolean;
+  codexAppDreamSkinBuiltinHidden?: boolean;
   codexAppDreamSkinTheme: string;
   codexAppDreamSkinThemeConfig: DreamSkinThemeConfig;
   codexAppDreamSkinImagePath: string;

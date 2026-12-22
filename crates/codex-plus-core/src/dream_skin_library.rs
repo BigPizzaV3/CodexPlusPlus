@@ -2,12 +2,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::settings::{BackendSettings, DreamSkinThemeConfig};
+use crate::settings::{BackendSettings, DreamSkinThemeConfig, SettingsStore};
 
 const THEMES_DIR: &str = "dream-skin/themes";
 const THEME_CONFIG_FILE: &str = "theme.json";
 const THEME_CONFIG_LIMIT: u64 = 256 * 1024;
+pub const BUILTIN_THEME_KEY: &str = "builtin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +45,32 @@ pub struct DreamSkinThemeDraft {
 pub struct DreamSkinThemeLibrary {
     pub themes: Vec<DreamSkinThemeSummary>,
     pub active_draft: DreamSkinThemeDraft,
+    #[serde(default)]
+    pub builtin_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamSkinThemeSaveOutcome {
+    pub summary: DreamSkinThemeSummary,
+    pub library: DreamSkinThemeLibrary,
+}
+
+/// 判断 ID 是否指向内置默认主题（兼容 key `"builtin"` 与默认主题 ID `"dream-neutral"`）。
+pub fn is_builtin_theme_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed == BUILTIN_THEME_KEY || trimmed == DreamSkinThemeConfig::default().id
+}
+
+/// 皮肤是否处于启用且未暂停状态（正在生效中）。
+pub fn is_dream_skin_enabled(settings: &BackendSettings) -> bool {
+    settings.codex_app_dream_skin_enabled && !settings.codex_app_dream_skin_paused
+}
+
+/// 当前配置是否指向内置默认主题。
+pub fn is_builtin_theme_current(settings: &BackendSettings) -> bool {
+    settings.codex_app_dream_skin_theme_config == DreamSkinThemeConfig::default()
+        && settings.codex_app_dream_skin_image_path.trim().is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,16 +241,26 @@ pub fn list_dream_skin_themes(
     let default_theme = DreamSkinThemeConfig::default();
     let active_config = settings.codex_app_dream_skin_theme_config.clone();
     let active_image_path = settings.codex_app_dream_skin_image_path.trim().to_string();
-    let mut themes = vec![DreamSkinThemeSummary {
-        key: "builtin".to_string(),
-        id: default_theme.id.clone(),
-        name: default_theme.name.clone(),
-        preview_path: String::new(),
-        kind: DreamSkinThemeKind::Builtin,
-        builtin: true,
-        active: active_config == default_theme && active_image_path.is_empty(),
-        modified: false,
-    }];
+    let is_default_active = active_config == default_theme && active_image_path.is_empty();
+    let skin_enabled = is_dream_skin_enabled(settings);
+    // 内置主题被隐藏后，仅当皮肤已启用且确实正在使用内置主题时照常显示；
+    // 皮肤未启用/已暂停时不再展示，也不冒出 active-unsaved（#3888）。
+    let show_builtin = !settings.codex_app_dream_skin_builtin_hidden
+        || (skin_enabled && is_default_active);
+
+    let mut themes = Vec::new();
+    if show_builtin {
+        themes.push(DreamSkinThemeSummary {
+            key: BUILTIN_THEME_KEY.to_string(),
+            id: default_theme.id.clone(),
+            name: default_theme.name.clone(),
+            preview_path: String::new(),
+            kind: DreamSkinThemeKind::Builtin,
+            builtin: true,
+            active: is_default_active,
+            modified: false,
+        });
+    }
 
     let themes_dir = state_dir.join(THEMES_DIR);
     if themes_dir.is_dir() {
@@ -238,7 +276,8 @@ pub fn list_dream_skin_themes(
         }
     }
 
-    if !themes.iter().any(|theme| theme.active) {
+    let suppress_unsaved_default = !show_builtin && is_default_active && !skin_enabled;
+    if !suppress_unsaved_default && !themes.iter().any(|theme| theme.active) {
         themes.push(DreamSkinThemeSummary {
             key: "active-unsaved".to_string(),
             id: active_config.id.clone(),
@@ -251,12 +290,16 @@ pub fn list_dream_skin_themes(
         });
     }
 
-    themes[1..].sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    // 有内置项时固定首位，其余项按名称/ID 排序；无内置项时从 0 开始排序，避免空列表 panic 或漏排。
+    let sort_start = usize::from(show_builtin);
+    if sort_start < themes.len() {
+        themes[sort_start..].sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
 
     Ok(DreamSkinThemeLibrary {
         themes,
@@ -265,6 +308,7 @@ pub fn list_dream_skin_themes(
             image_path: active_image_path,
             builtin: false,
         },
+        builtin_hidden: !show_builtin,
     })
 }
 
@@ -368,6 +412,30 @@ fn valid_theme_id(value: &str) -> bool {
         })
 }
 
+fn allocate_stored_theme_id(state_dir: &Path, name: &str) -> String {
+    let mut base = slugify_theme_id(name);
+    if base.len() > 50 {
+        base.truncate(50);
+        base = base.trim_end_matches('-').to_string();
+    }
+    if base.is_empty() {
+        base = format!("theme-{}", unique_suffix());
+    }
+    let base = if is_builtin_theme_id(&base) {
+        format!("{base}-custom")
+    } else {
+        base
+    };
+    let themes_dir = state_dir.join(THEMES_DIR);
+    let mut id = base.clone();
+    let mut suffix = 2usize;
+    while is_builtin_theme_id(&id) || themes_dir.join(&id).exists() {
+        id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
 pub fn create_dream_skin_theme_from_image(
     source: &Path,
     state_dir: &Path,
@@ -378,14 +446,7 @@ pub fn create_dream_skin_theme_from_image(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("Dream Skin");
-    let base_id = slugify_theme_id(stem);
-    let themes_dir = state_dir.join(THEMES_DIR);
-    let mut id = base_id.clone();
-    let mut suffix = 2;
-    while themes_dir.join(&id).exists() {
-        id = format!("{base_id}-{suffix}");
-        suffix += 1;
-    }
+    let id = allocate_stored_theme_id(state_dir, stem);
     let mut config = DreamSkinThemeConfig::default();
     config.id = id;
     config.name = stem.to_string();
@@ -403,6 +464,9 @@ pub fn save_dream_skin_theme(
     draft: &DreamSkinThemeDraft,
 ) -> anyhow::Result<DreamSkinThemeSummary> {
     validate_theme_draft(draft)?;
+    if is_builtin_theme_id(&draft.config.id) {
+        bail!("built-in Dream Skin theme id is reserved");
+    }
     let themes_dir = state_dir.join(THEMES_DIR);
     std::fs::create_dir_all(&themes_dir)
         .with_context(|| format!("failed to create {}", themes_dir.display()))?;
@@ -423,11 +487,24 @@ pub fn save_dream_skin_theme(
             let filename = if mime == "image/jpeg" { "image.jpg" } else { "image.png" };
             crate::settings::atomic_write(&staging.join(filename), &bytes)?;
         } else {
-            crate::dream_skin::prepare_dream_skin_image_for_directory(
-                Path::new(draft.image_path.trim()),
-                &staging,
-                "image",
-            )?;
+            let source = Path::new(draft.image_path.trim());
+            // 已入库的主题图片直接原样复制，避免重命名或仅改文字配色时被二次转码导致字节变化。
+            if let Some(extension) = stored_theme_image_extension(state_dir, source) {
+                let bytes = if crate::dream_skin::video_mime(&extension).is_some() {
+                    crate::dream_skin::read_skin_video(source, &extension)?
+                } else {
+                    std::fs::read(source).with_context(|| {
+                        format!("failed to read Dream Skin image {}", source.display())
+                    })?
+                };
+                crate::settings::atomic_write(&staging.join(format!("image.{extension}")), &bytes)?;
+            } else {
+                crate::dream_skin::prepare_dream_skin_image_for_directory(
+                    source,
+                    &staging,
+                    "image",
+                )?;
+            }
         }
         let config = serde_json::to_vec_pretty(&draft.config)?;
         if config.len() as u64 > THEME_CONFIG_LIMIT {
@@ -459,6 +536,9 @@ pub fn save_validated_dream_skin_package(
         builtin: false,
     };
     validate_theme_draft(&draft)?;
+    if is_builtin_theme_id(&draft.config.id) {
+        bail!("built-in Dream Skin theme id is reserved");
+    }
 
     let themes_dir = state_dir.join(THEMES_DIR);
     std::fs::create_dir_all(&themes_dir)
@@ -559,6 +639,155 @@ pub fn rename_dream_skin_theme(
     let mut draft = load_stored_dream_skin_theme(state_dir, id)?;
     draft.config.name = name.trim().to_string();
     save_dream_skin_theme(state_dir, &draft)
+}
+
+/// 保存主题（支持就地编辑内置主题：落成新 ID 的 stored 主题并隐藏内置模板，
+/// 若保存前内置主题正是当前主题则同步接替成为当前主题，#3888）。
+pub fn save_dream_skin_theme_with_settings(
+    state_dir: &Path,
+    store: &SettingsStore,
+    draft: &DreamSkinThemeDraft,
+    replace_builtin: bool,
+) -> anyhow::Result<DreamSkinThemeSaveOutcome> {
+    let replacing_builtin = replace_builtin || draft.builtin || is_builtin_theme_id(&draft.config.id);
+    if !replacing_builtin {
+        let summary = save_dream_skin_theme(state_dir, draft)?;
+        let settings = store.load().unwrap_or_default();
+        let library = list_dream_skin_themes(state_dir, &settings)?;
+        return Ok(DreamSkinThemeSaveOutcome { summary, library });
+    }
+
+    let settings = store.load().unwrap_or_default();
+    let was_builtin_current = is_builtin_theme_current(&settings);
+    let mut stored_draft = draft.clone();
+    stored_draft.builtin = false;
+    stored_draft.config.name = stored_draft.config.name.trim().to_string();
+    if stored_draft.config.name.is_empty() {
+        bail!("Dream Skin theme name is empty");
+    }
+    let new_id = allocate_stored_theme_id(state_dir, &stored_draft.config.name);
+    stored_draft.config.id = new_id.clone();
+
+    let summary = save_dream_skin_theme(state_dir, &stored_draft)?;
+    let mut patch = serde_json::Map::new();
+    patch.insert("codexAppDreamSkinBuiltinHidden".to_string(), json!(true));
+    if was_builtin_current {
+        // 与编辑正在使用的 stored 主题对齐：由新主题 ID 接替当前主题身份，
+        // 其余运行态配置留待「应用 / 保存并应用」时同步，避免未应用前出现半成品状态。
+        let mut next_active = settings.codex_app_dream_skin_theme_config.clone();
+        next_active.id = new_id;
+        patch.insert(
+            "codexAppDreamSkinThemeConfig".to_string(),
+            serde_json::to_value(&next_active)?,
+        );
+    }
+    let updated = store.update(serde_json::Value::Object(patch))?;
+    let library = list_dream_skin_themes(state_dir, &updated)?;
+    Ok(DreamSkinThemeSaveOutcome { summary, library })
+}
+
+/// 重命名主题（支持内置主题：落成新 ID 的 stored 主题并隐藏内置模板，#3888）。
+pub fn rename_dream_skin_theme_with_settings(
+    state_dir: &Path,
+    store: &SettingsStore,
+    id: &str,
+    name: &str,
+) -> anyhow::Result<DreamSkinThemeSaveOutcome> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        bail!("Dream Skin theme name is empty");
+    }
+    let settings = store.load().unwrap_or_default();
+    if is_builtin_theme_id(id) {
+        let was_builtin_current = is_builtin_theme_current(&settings);
+        let new_id = allocate_stored_theme_id(state_dir, trimmed_name);
+        let mut config = DreamSkinThemeConfig::default();
+        config.id = new_id.clone();
+        config.name = trimmed_name.to_string();
+        let draft = DreamSkinThemeDraft {
+            config,
+            image_path: String::new(),
+            builtin: false,
+        };
+        let summary = save_dream_skin_theme(state_dir, &draft)?;
+        let mut patch = serde_json::Map::new();
+        patch.insert("codexAppDreamSkinBuiltinHidden".to_string(), json!(true));
+        if was_builtin_current {
+            let mut next_active = settings.codex_app_dream_skin_theme_config.clone();
+            next_active.id = new_id;
+            next_active.name = trimmed_name.to_string();
+            patch.insert(
+                "codexAppDreamSkinThemeConfig".to_string(),
+                serde_json::to_value(&next_active)?,
+            );
+        }
+        let updated = store.update(serde_json::Value::Object(patch))?;
+        let library = list_dream_skin_themes(state_dir, &updated)?;
+        return Ok(DreamSkinThemeSaveOutcome { summary, library });
+    }
+
+    let id = id.trim();
+    let summary = rename_dream_skin_theme(state_dir, id, trimmed_name)?;
+    let updated = if settings.codex_app_dream_skin_theme_config.id == id {
+        let mut next_active = settings.codex_app_dream_skin_theme_config.clone();
+        next_active.name = trimmed_name.to_string();
+        store.update(json!({
+            "codexAppDreamSkinThemeConfig": serde_json::to_value(&next_active)?,
+        }))?
+    } else {
+        settings
+    };
+    let library = list_dream_skin_themes(state_dir, &updated)?;
+    Ok(DreamSkinThemeSaveOutcome { summary, library })
+}
+
+/// 删除主题（支持内置主题与普通主题；仅当皮肤已启用且正在使用该主题时禁止删除，#3888）。
+pub fn delete_dream_skin_theme_with_settings(
+    state_dir: &Path,
+    store: &SettingsStore,
+    id: &str,
+) -> anyhow::Result<DreamSkinThemeLibrary> {
+    let id = id.trim();
+    let settings = store.load().unwrap_or_default();
+    let skin_enabled = is_dream_skin_enabled(&settings);
+
+    if is_builtin_theme_id(id) {
+        if skin_enabled && is_builtin_theme_current(&settings) {
+            bail!("current Dream Skin theme cannot be deleted");
+        }
+        let updated = store.update(json!({
+            "codexAppDreamSkinBuiltinHidden": true,
+        }))?;
+        return list_dream_skin_themes(state_dir, &updated);
+    }
+
+    let is_current = settings.codex_app_dream_skin_theme_config.id == id;
+    if skin_enabled && is_current {
+        bail!("current Dream Skin theme cannot be deleted");
+    }
+    delete_dream_skin_theme(state_dir, id, None)?;
+    let updated = if is_current {
+        // 皮肤未启用时删掉了上次选中的 stored 主题：将当前槽位回退到默认配置，避免残留 active-unsaved。
+        let _ = crate::dream_skin::clear_managed_dream_skin_image(state_dir);
+        store.update(json!({
+            "codexAppDreamSkinThemeConfig": serde_json::to_value(DreamSkinThemeConfig::default())?,
+            "codexAppDreamSkinImagePath": "",
+        }))?
+    } else {
+        settings
+    };
+    list_dream_skin_themes(state_dir, &updated)
+}
+
+/// 恢复被隐藏的内置默认主题（#3888）。
+pub fn restore_builtin_dream_skin_theme(
+    state_dir: &Path,
+    store: &SettingsStore,
+) -> anyhow::Result<DreamSkinThemeLibrary> {
+    let updated = store.update(json!({
+        "codexAppDreamSkinBuiltinHidden": false,
+    }))?;
+    list_dream_skin_themes(state_dir, &updated)
 }
 
 pub fn prepare_dream_skin_activation(

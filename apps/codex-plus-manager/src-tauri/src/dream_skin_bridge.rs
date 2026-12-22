@@ -80,6 +80,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
         }
         "rename" => library_value(commands::rename_dream_skin_theme(text("id"), text("name")))?,
         "delete" => library_value(commands::delete_dream_skin_theme(text("id")))?,
+        "restoreBuiltin" => library_value(commands::restore_builtin_dream_skin_theme())?,
         "market" => serde_json::to_value(commands::refresh_dream_skin_market().await)?,
         "installMarket" => serde_json::to_value(commands::install_dream_skin_market_theme(text("id")).await)?,
         "community" => serde_json::to_value(commands::refresh_dream_skin_community().await)?,
@@ -108,7 +109,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
         other => anyhow::bail!("不支持的皮肤操作：{other}"),
     };
     // 开关、当前主题都存在设置里：让管理器界面跟着刷新。
-    if matches!(action, "installModule" | "uninstallModule" | "activate" | "restore" | "save" | "rename" | "delete" | "transparency" | "wallpaperAdjust") {
+    if matches!(action, "installModule" | "uninstallModule" | "activate" | "restore" | "save" | "rename" | "delete" | "restoreBuiltin" | "transparency" | "wallpaperAdjust") {
         codex_plus_core::settings::notify_external_settings_change();
     }
     Ok(value)
@@ -244,12 +245,13 @@ fn overview() -> Value {
         return json!({
             "status": "ok", "message": "", "moduleInstalled": false,
             "enabled": false, "paused": false, "sampleInstalled": false,
+            "builtinHidden": false,
             "enhancementsEnabled": settings.enhancements_enabled, "themes": [],
         });
     }
-    let (themes, message) = match current_library() {
-        Ok(library) => (library_themes(&library), String::new()),
-        Err(error) => (json!([]), format!("读取主题库失败：{error}")),
+    let (themes, builtin_hidden, message) = match current_library() {
+        Ok(library) => (library_themes(&library), library.builtin_hidden, String::new()),
+        Err(error) => (json!([]), settings.codex_app_dream_skin_builtin_hidden, format!("读取主题库失败：{error}")),
     };
     json!({
         "status": if message.is_empty() { "ok" } else { "failed" },
@@ -259,6 +261,7 @@ fn overview() -> Value {
         "enhancementsEnabled": settings.enhancements_enabled,
         "moduleInstalled": true,
         "sampleInstalled": sample_installed,
+        "builtinHidden": builtin_hidden,
         "activeName": settings.codex_app_dream_skin_theme_config.name,
         "userTransparency": settings.codex_app_dream_skin_user_transparency,
         "wallpaperAdjust": {
@@ -277,7 +280,7 @@ fn overview() -> Value {
 fn with_overview(mut value: Value) -> Value {
     let fresh = overview();
     if let (Some(target), Some(source)) = (value.as_object_mut(), fresh.as_object()) {
-        for key in ["moduleInstalled", "enabled", "paused", "enhancementsEnabled", "activeName", "sampleInstalled", "userTransparency", "wallpaperAdjust", "transparencySupported", "themes"] {
+        for key in ["moduleInstalled", "enabled", "paused", "enhancementsEnabled", "activeName", "sampleInstalled", "builtinHidden", "userTransparency", "wallpaperAdjust", "transparencySupported", "themes"] {
             target.insert(key.to_string(), source[key].clone());
         }
     }
@@ -334,7 +337,7 @@ fn draft_for_key(key: &str) -> anyhow::Result<DreamSkinThemeDraft> {
     if theme.builtin {
         return Ok(DreamSkinThemeDraft { config: DreamSkinThemeConfig::default(), image_path: String::new(), builtin: true });
     }
-    if theme.active || theme.kind == DreamSkinThemeKind::ActiveUnsaved {
+    if theme.kind == DreamSkinThemeKind::ActiveUnsaved {
         return Ok(library.active_draft);
     }
     codex_plus_core::dream_skin_library::load_stored_dream_skin_theme(
@@ -450,19 +453,26 @@ async fn set_wallpaper_adjust(payload: &Value) -> anyhow::Result<Value> {
 }
 
 /// 保存自定义主题：媒体只认页面上传的文件内容，没传就沿用主题库里这个主题现有的媒体
-/// （内置或新主题没有就用默认图）。
+/// （内置或新主题没有就用默认图）。编辑内置主题时走就地替换（新 stored ID + 隐藏内置）。
 fn save(payload: &Value) -> anyhow::Result<Value> {
     let config: DreamSkinThemeConfig = serde_json::from_value(
         payload.get("config").cloned().ok_or_else(|| anyhow::anyhow!("缺少主题配置"))?,
     )?;
+    let replace_builtin = payload
+        .get("replaceBuiltin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || codex_plus_core::dream_skin_library::is_builtin_theme_id(&config.id);
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
     let upload = match payload.get("media") {
-        Some(media) if !media.is_null() => Some(Upload::from_payload(payload, "media", &codex_plus_core::paths::default_app_state_dir())?),
+        Some(media) if !media.is_null() => Some(Upload::from_payload(payload, "media", &state_dir)?),
         _ => None,
     };
     let image_path = match &upload {
         Some(upload) => upload.path.to_string_lossy().to_string(),
+        None if replace_builtin => String::new(),
         None => codex_plus_core::dream_skin_library::load_stored_dream_skin_theme(
-            &codex_plus_core::paths::default_app_state_dir(),
+            &state_dir,
             &config.id,
         )
         .map(|stored| stored.image_path)
@@ -476,8 +486,28 @@ fn save(payload: &Value) -> anyhow::Result<Value> {
             }
         }),
     };
-    let result = commands::save_dream_skin_theme(DreamSkinThemeDraft { config, image_path, builtin: false });
-    library_value(result)
+    let draft = DreamSkinThemeDraft {
+        config,
+        image_path,
+        builtin: replace_builtin,
+    };
+    match codex_plus_core::dream_skin_library::save_dream_skin_theme_with_settings(
+        &state_dir,
+        &SettingsStore::default(),
+        &draft,
+        replace_builtin,
+    ) {
+        Ok(outcome) => Ok(with_overview(json!({
+            "status": "ok",
+            "message": "Dream Skin 主题已保存。",
+            "savedId": outcome.summary.id,
+            "savedKey": outcome.summary.key,
+        }))),
+        Err(error) => Ok(with_overview(json!({
+            "status": "failed",
+            "message": format!("保存 Dream Skin 主题失败：{error}"),
+        }))),
+    }
 }
 
 /// 页面上传的文件：落到状态目录下上传区的独立子目录，用完连目录一起删。

@@ -1068,7 +1068,6 @@
     "Custom（默认）": "Custom (default)",
     "Deep Research（多轮深度研究报告）": "Deep Research (Multi-Round Reports)",
     "Discord 社区": "Discord community",
-    "Dream Skin 副本": "Dream Skin copy",
     "DreamSkin 社区": "DreamSkin Community",
     "Fast 模式": "Fast Mode",
     "GCP 配置向导": "GCP Setup Wizard",
@@ -1526,6 +1525,7 @@
     "内置": "Built-in",
     "内置 LSP 代码导航": "Built-in LSP Code Navigation",
     "内置 shell 命令工具。": "Built-in shell command tool.",
+    "内置主题已恢复。": "Built-in theme restored.",
     "内置拓展总开关。": "Master switch for built-in extensions.",
     "内置插件套件": "Bundled Plugins",
     "内置浏览器书签栏显示": "Built-in Browser Bookmarks Bar",
@@ -2127,6 +2127,7 @@
     "当前模型不支持已选推理强度，请重新选择或继承。": "The current model does not support the selected reasoning effort. Choose another or inherit.",
     "当前模型已不在可用模型目录中，请重新选择。": "Current model is no longer in the available catalog. Please choose another.",
     "当前正在使用该供应商，请先切换到其他供应商后再删除。": "This provider is currently in use. Switch to another provider before deleting it.",
+    "当前没有可用主题，请先安装主题或恢复内置主题。": "No theme is available. Install a theme or restore the built-in theme first.",
     "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。": "No aggregate-capable providers available. Direct-only providers bypass Local Service—switch to Direct and click Use.",
     "当前没有可用模型，请检查供应商配置。": "No available models found. Check your provider configuration.",
     "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。": "No direct-capable providers available. Aggregate-only providers require Local Service for forwarding or protocol conversion—switch to Aggregate to enable them.",
@@ -2169,6 +2170,8 @@
     "恢复 Codex 原始外观": "Restore original Codex look",
     "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。": "Restore the original Codex appearance and uninstall the extension and any installed classic sample wallpaper. Personal themes and media will be kept.",
     "恢复全部侧栏项目": "Restore all sidebar items",
+    "恢复内置主题": "Restore built-in theme",
+    "恢复内置主题中…": "Restoring built-in theme…",
     "恢复历史会话预热": "Resume Session Warmup",
     "恢复记录保存中断。": "Saving recovery log was interrupted.",
     "恢复记录保存失败。": "Failed to save recovery log.",
@@ -4316,7 +4319,6 @@
     "Custom（默认）": "Custom（預設）",
     "Deep Research（多轮深度研究报告）": "Deep Research（多輪深度研究報告）",
     "Discord 社区": "Discord 社群",
-    "Dream Skin 副本": "Dream Skin 副本",
     "DreamSkin 社区": "DreamSkin 社群",
     "Fast 模式": "Fast 模式",
     "GCP 配置向导": "GCP 組態嚮導",
@@ -4919,6 +4921,7 @@
     "内置": "內建",
     "内置 LSP 代码导航": "內建 LSP 程式碼導航",
     "内置 shell 命令工具。": "內建 shell 命令工具。",
+    "内置主题已恢复。": "內建主題已恢復。",
     "内置插件套件": "內建外掛套件",
     "内置浏览器书签栏显示": "內建瀏覽器書籤欄顯示",
     "内置浏览器固定扩展按钮": "內建瀏覽器固定擴充套件按鈕",
@@ -5605,6 +5608,7 @@
     "当前模型不支持已选推理强度，请重新选择或继承。": "當前模型不支援已選推理強度，請重新選擇或繼承。",
     "当前模型已不在可用模型目录中，请重新选择。": "當前模型已不在可用模型目錄中，請重新選擇。",
     "当前正在使用该供应商，请先切换到其他供应商后再删除。": "當前正在使用該供應商，請先切換到其他供應商後再刪除。",
+    "当前没有可用主题，请先安装主题或恢复内置主题。": "目前沒有可用主題，請先安裝主題或恢復內建主題。",
     "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。": "當前沒有可用於聚合的供應商。僅支援直連模式的供應商不會經本機服務轉發，切到「直連」後可點「使用」。",
     "当前没有可用模型，请检查供应商配置。": "當前沒有可用模型，請檢查供應商組態。",
     "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。": "當前沒有可直接直連的供應商。僅支援聚合模式的供應商需經本機服務轉發或轉換協議，切到「聚合」後即可啟用。",
@@ -5654,6 +5658,8 @@
     "恢复 Codex 原始外观": "恢復 Codex 原始外觀",
     "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。": "還原 Codex 原始外觀，解除安裝主題擴充套件及已安裝的舊版範例桌布。個人主題和素材會保留。",
     "恢复全部侧栏项目": "恢復全部側欄專案",
+    "恢复内置主题": "恢復內建主題",
+    "恢复内置主题中…": "恢復內建主題中…",
     "恢复历史会话预热": "恢復歷史會話預熱",
     "恢复记录保存中断。": "恢復記錄儲存中斷。",
     "恢复记录保存失败。": "恢復記錄儲存失敗。",
@@ -57872,12 +57878,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return codexPlusSkinRender();
     }
     const config = JSON.parse(JSON.stringify(result.config));
-    // 与管理器「保存」一致：内置主题另存成新主题，名字是默认名时改成「副本」。
-    if (result.builtin) {
-      config.id = `theme-${Date.now()}`;
-      if (config.name === "Dream Skin") config.name = "Dream Skin 副本";
-    }
-    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: result.builtin === true, companionError: "", builtin: result.builtin === true };
+    // 编辑内置主题保持原名与原配置；真正点保存时由后端就地落成 stored 主题并隐藏内置项（#3888）。
+    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: false, companionError: "", builtin: result.builtin === true };
     codexPlusSkinRender();
     codexPlusSkinState.root?.querySelector(".codex-plus-skin-editor")?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
@@ -57889,9 +57891,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusSkinSetStatus("请填写主题名称。", "error");
       return codexPlusSkinRender();
     }
-    const result = await codexPlusSkinRun("save", "save", { config: editing.config, media: editing.media }, { reloadPreviews: true });
+    const payload = editing.builtin
+      ? { config: editing.config, media: editing.media, replaceBuiltin: true }
+      : { config: editing.config, media: editing.media };
+    const result = await codexPlusSkinRun("save", "save", payload, { reloadPreviews: true });
     if (result?.status !== "ok") return;
-    const key = `stored:${editing.config.id}`;
+    const key = result.savedKey || (result.savedId ? `stored:${result.savedId}` : `stored:${editing.config.id}`);
     codexPlusSkinState.editing = null;
     codexPlusSkinRender();
     if (apply) await codexPlusSkinActivate(key);
@@ -57901,7 +57906,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const answer = await codexPlusAsk({ title: "重命名主题", input: { default: theme.name, placeholder: "输入新的主题名称" }, options: [{ value: "ok", label: "重命名" }] });
     const name = String(answer?.text || "").trim();
     if (!answer || !name || name === theme.name) return;
-    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name });
+    if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
+    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name }, { reloadPreviews: theme.builtin === true });
   }
 
   async function codexPlusSkinDelete(theme) {
@@ -57909,6 +57915,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!answer) return;
     if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
+  }
+
+  async function codexPlusSkinRestoreBuiltin() {
+    await codexPlusSkinRun("restore-builtin", "restoreBuiltin", {}, { reloadPreviews: true });
   }
 
   async function codexPlusSkinChangeModule() {
@@ -57994,21 +58004,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
-        theme.builtin ? '<span class="codex-plus-skin-badge">模板</span>' : "",
+        theme.builtin ? '<span class="codex-plus-skin-badge">内置</span>' : "",
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
-      const stored = theme.kind === "stored";
+      const manageable = theme.kind === "stored" || theme.builtin;
       return `<div class="codex-plus-skin-card" data-active="${String(using)}">
         ${codexPlusSkinThemeSwatch(theme, theme.name)}
         <div class="codex-plus-skin-card-body">
           <div class="codex-plus-skin-card-title" title="${escapeHtml(theme.name)}">${escapeHtml(theme.name)}</div>
           <div class="codex-plus-skin-card-badges">${badges}</div>
           <div class="codex-plus-skin-card-actions">
-            ${using ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
+            ${using && !theme.modified ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
             ${codexPlusSkinButton("edit", "编辑", `data-key="${escapeHtml(theme.key)}"`)}
-            ${stored ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
-            ${stored && !theme.active ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
+            ${manageable ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
+            ${manageable && !using ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
           </div>
         </div>
       </div>`;
@@ -58170,7 +58180,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       <div class="codex-plus-provider-segmented" role="tablist" aria-label="主题来源">${[["local", "我的主题"], ["community", "DreamSkin 社区"], ["market", "主题市场"]].map(([id, text]) =>
         `<button type="button" role="tab" aria-checked="${String(state.tab === id)}" aria-selected="${String(state.tab === id)}" data-skin-tab="${id}">${text}${counts[id] != null ? ` · ${counts[id]}` : ""}</button>`).join("")}</div>
       <div class="codex-plus-skin-toolbar-actions">${state.tab === "local"
-        ? `<label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
+        ? `${data.builtinHidden === true ? codexPlusSkinButton("restore-builtin", "恢复内置主题", "", "restore-builtin") : ""}
+           <label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
            <label class="codex-plus-action-button codex-plus-skin-file">导入主题包<input type="file" accept=".zip" data-skin-file="import" hidden></label>`
         : codexPlusSkinButton("catalog-refresh", "刷新", `data-kind="${state.tab}"`, `catalog:${state.tab}`)}</div>
     </div>`;
@@ -58296,9 +58307,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       case "toggle": {
         if (state.data?.enabled === true && state.data?.paused !== true) return codexPlusSkinRestore();
         const active = (state.data?.themes || []).find((item) => item.active) || state.data?.themes?.[0];
-        return active ? codexPlusSkinActivate(active.key) : undefined;
+        if (!active) {
+          codexPlusSkinSetStatus("当前没有可用主题，请先安装主题或恢复内置主题。", "warn");
+          return codexPlusSkinRender();
+        }
+        return codexPlusSkinActivate(active.key);
       }
       case "restore": return codexPlusSkinRestore();
+      case "restore-builtin": return codexPlusSkinRestoreBuiltin();
       case "module": return event.isTrusted ? codexPlusSkinChangeModule() : undefined;
       case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();

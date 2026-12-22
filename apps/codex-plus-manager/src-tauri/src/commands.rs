@@ -6096,18 +6096,16 @@ pub fn create_dream_skin_theme(
 pub fn save_dream_skin_theme(
     draft: codex_plus_core::dream_skin_library::DreamSkinThemeDraft,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::save_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::save_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         &draft,
+        draft.builtin,
     ) {
-        Ok(_) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已保存。", library),
-            Err(error) => failed(
-                &format!("主题已保存，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(outcome) => ok("Dream Skin 主题已保存。", outcome.library),
         Err(error) => failed(
             &format!("保存 Dream Skin 主题失败：{error}"),
             current_dream_skin_library(&settings)
@@ -6121,19 +6119,16 @@ pub fn rename_dream_skin_theme(
     id: String,
     name: String,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::rename_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::rename_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         id.trim(),
         name.trim(),
     ) {
-        Ok(_) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已重命名。", library),
-            Err(error) => failed(
-                &format!("主题已重命名，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(outcome) => ok("Dream Skin 主题已重命名。", outcome.library),
         Err(error) => failed(
             &format!("重命名 Dream Skin 主题失败：{error}"),
             current_dream_skin_library(&settings)
@@ -6146,21 +6141,33 @@ pub fn rename_dream_skin_theme(
 pub fn delete_dream_skin_theme(
     id: String,
 ) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::dream_skin_library::delete_dream_skin_theme(
-        &codex_plus_core::paths::default_app_state_dir(),
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::delete_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
         id.trim(),
-        Some(settings.codex_app_dream_skin_theme_config.id.as_str()),
     ) {
-        Ok(()) => match current_dream_skin_library(&settings) {
-            Ok(library) => ok("Dream Skin 主题已删除。", library),
-            Err(error) => failed(
-                &format!("主题已删除，但刷新主题库失败：{error}"),
-                empty_dream_skin_library(&settings),
-            ),
-        },
+        Ok(library) => ok("Dream Skin 主题已删除。", library),
         Err(error) => failed(
             &format!("删除 Dream Skin 主题失败：{error}"),
+            current_dream_skin_library(&settings)
+                .unwrap_or_else(|_| empty_dream_skin_library(&settings)),
+        ),
+    }
+}
+
+pub fn restore_builtin_dream_skin_theme(
+) -> CommandResult<codex_plus_core::dream_skin_library::DreamSkinThemeLibrary> {
+    let store = SettingsStore::default();
+    let settings = store.load().unwrap_or_default();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match codex_plus_core::dream_skin_library::restore_builtin_dream_skin_theme(&state_dir, &store)
+    {
+        Ok(library) => ok("内置主题已恢复。", library),
+        Err(error) => failed(
+            &format!("恢复内置主题失败：{error}"),
             current_dream_skin_library(&settings)
                 .unwrap_or_else(|_| empty_dream_skin_library(&settings)),
         ),
@@ -6381,6 +6388,7 @@ fn empty_dream_skin_library(
             image_path: settings.codex_app_dream_skin_image_path.clone(),
             builtin: false,
         },
+        builtin_hidden: settings.codex_app_dream_skin_builtin_hidden,
     }
 }
 
