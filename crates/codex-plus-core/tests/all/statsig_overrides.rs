@@ -338,3 +338,28 @@ fn ultra_slider_gate_1186680773_auto_links_without_enabling_master_switch() {
         "1186680773 的 note 应说明与「模型滑块显示 Ultra 档位」的自动联动与优先级"
     );
 }
+
+#[test]
+fn virtual_account_work_local_guard_is_embedded_without_polluting_default_gates() {
+    let off = injection_script_with_settings(1234, &settings_with(false));
+    let marker = "window.__CODEX_PLUS_STATSIG_OVERRIDES__ = ";
+    let start = off.find(marker).expect("注入脚本应带 Statsig 覆盖配置") + marker.len();
+    let rest = &off[start..];
+    let end = rest.find(";\n").expect("配置应以分号结尾");
+    let parsed: Value = serde_json::from_str(&rest[..end]).unwrap();
+    assert_eq!(parsed["enabled"], json!(false));
+
+    // 默认覆盖集合绝不能包含 1625797156 / 1315865107，避免影响真实 ChatGPT 账号
+    let on = statsig_overrides_config(&settings_with(true));
+    let default_gates = on["gates"].as_object().unwrap();
+    assert!(!default_gates.contains_key("1625797156"));
+    assert!(!default_gates.contains_key("1315865107"));
+
+    // 注入脚本里应包含仅针对虚拟账号（acc-local）的 Work 本地路径守护逻辑（#3904）
+    assert!(
+        off.contains("codexPlusStatsigVirtualAccountWorkLocalActive"),
+        "注入脚本应包含虚拟账号 Work 本地路径守护函数"
+    );
+    assert!(off.contains("1625797156"), "应包含云端 Work 个人套餐闸门 1625797156");
+    assert!(off.contains("1315865107"), "应包含本地执行器闸门 1315865107");
+}

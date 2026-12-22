@@ -51,6 +51,7 @@ function fakeClient(
   configs: Record<string, Record<string, unknown>> = {},
   experiments: Record<string, Record<string, unknown>> = {},
   layers: Record<string, Record<string, unknown>> = {},
+  options: { accountId?: string | null } = {},
 ) {
   const gateObjects = new Map<string, GateObject>();
   for (const [name, value] of Object.entries(gates)) {
@@ -88,7 +89,12 @@ function fakeClient(
       emitted.push(event);
     },
     getContext() {
-      return { values: { source: "network" } };
+      return {
+        values: { source: "network" },
+        ...(options.accountId
+          ? { user: { customIDs: { account_id: options.accountId } } }
+          : {}),
+      };
     },
     getFeatureGate(name: string) {
       gateCalls.push(name);
@@ -165,6 +171,7 @@ async function runtime(
     gateOverrides?: Record<string, unknown>;
     recording?: boolean;
     enhancementsEnabled?: boolean;
+    chatgptCompatEnabled?: boolean;
     ultraSliderEnabled?: boolean;
     readPersistedAtoms?: () => Promise<Record<string, unknown>>;
     localStorage?: {
@@ -199,9 +206,11 @@ async function runtime(
   const backend: {
     codexAppStatsigGateOverrides?: Record<string, unknown>;
     enhancementsEnabled?: boolean;
+    chatgptCompatEnabled?: boolean;
   } = {
     codexAppStatsigGateOverrides: settings.gateOverrides,
     enhancementsEnabled: settings.enhancementsEnabled ?? true,
+    chatgptCompatEnabled: settings.chatgptCompatEnabled === true,
   };
   const api = new Function(
     "window",
@@ -235,6 +244,7 @@ async function runtime(
       setInterval(fn: () => void, ms: number): void;
       setTimeout?(fn: () => void, ms: number): unknown;
       effect?(fn: () => (() => void) | void): void;
+      on?(event: string, fn: (...args: unknown[]) => void): void;
     }): void;
     effective(defaults: Record<string, boolean>, user: Record<string, string>): Record<string, boolean>;
     gates(): Record<string, boolean>;
@@ -686,4 +696,133 @@ it("启动时已存 true 自动生效，支持 localStorage 早期缓存、真�
   assert.doesNotThrow(() => app3.extension({ setInterval: () => {} }));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(client3.checkGate("1186680773"), false);
+});
+
+it("虚拟账号（acc-local）在总开关关着时仍将 1625797156 与 1315865107 覆盖为 false，不启用其它默认覆盖 (#3904)", async () => {
+  const client = fakeClient(
+    { "1625797156": true, "1315865107": true, "1174206456": false, "2120612410": false },
+    { "3165814200": { MAX_RETRY_COUNT: 12 } },
+    {},
+    {},
+    { accountId: "acc-local" },
+  );
+  const app = await runtime(client, {
+    loaded: true,
+    enabled: false,
+    configEnabled: false,
+    chatgptCompatEnabled: true,
+  });
+  app.tick();
+
+  const cloudWorkGate = client.getFeatureGate("1625797156");
+  const localExecGate = client.getFeatureGate("1315865107");
+  assert.equal(cloudWorkGate.value, false, "虚拟账号下 1625797156 应覆盖为 false，让 Work 回退本地路径");
+  assert.equal(cloudWorkGate.details.reason, "LocalOverride");
+  assert.equal(client.checkGate("1625797156"), false);
+  assert.equal(localExecGate.value, false, "虚拟账号下 1315865107 应覆盖为 false，停止云端本地执行器注册");
+  assert.equal(localExecGate.details.reason, "LocalOverride");
+  assert.equal(client.checkGate("1315865107"), false);
+  assert.equal(app.native("1625797156"), true, "远端原值保持不变");
+  assert.equal(app.native("1315865107"), true, "远端原值保持不变");
+
+  // 总开关关着时，其它默认覆盖不得跟着打开
+  assert.equal(client.checkGate("1174206456"), false);
+  assert.equal(client.checkGate("2120612410"), false);
+  assert.equal(client.getDynamicConfig("3165814200").get("MAX_RETRY_COUNT"), 12);
+  assert.equal(client.emitted.length, 1, "首次生效补派发一次 values_updated");
+  app.tick();
+  assert.equal(client.emitted.length, 1, "覆盖未变不重复派发");
+
+  // 关闭虚拟账号开关后，自动恢复远端值并再次通知
+  app.backend.chatgptCompatEnabled = false;
+  app.tick();
+  assert.equal(client.getFeatureGate("1625797156").value, true);
+  assert.equal(client.getFeatureGate("1315865107").value, true);
+  assert.equal(client.emitted.length, 2, "关闭虚拟账号后应补派发一次 values_updated");
+});
+
+it("真实 ChatGPT 账号与不登录态完全不受虚拟账号 Work 本地守护影响 (#3904)", async () => {
+  for (const scenario of [
+    { accountId: "acct_real_user_01", chatgptCompatEnabled: false, enabled: false },
+    { accountId: "acct_real_user_01", chatgptCompatEnabled: true, enabled: false },
+    { accountId: "acct_real_user_01", chatgptCompatEnabled: true, enabled: true },
+    { accountId: null, chatgptCompatEnabled: true, enabled: false },
+  ]) {
+    const client = fakeClient(
+      { "1625797156": true, "1315865107": true, "1174206456": false },
+      {},
+      {},
+      {},
+      { accountId: scenario.accountId },
+    );
+    const app = await runtime(client, {
+      loaded: true,
+      enabled: scenario.enabled,
+      chatgptCompatEnabled: scenario.chatgptCompatEnabled,
+    });
+    app.tick();
+    assert.equal(client.getFeatureGate("1625797156").value, true, JSON.stringify(scenario));
+    assert.equal(client.checkGate("1625797156"), true, JSON.stringify(scenario));
+    assert.equal(client.getFeatureGate("1315865107").value, true, JSON.stringify(scenario));
+    assert.equal(client.checkGate("1315865107"), true, JSON.stringify(scenario));
+    assert.equal(client.getFeatureGate("1625797156").details.reason, "Network", JSON.stringify(scenario));
+    if (!scenario.enabled) {
+      assert.equal(client.emitted.length, 0, `非虚拟账号且总开关关着时不派发：${JSON.stringify(scenario)}`);
+      assert.equal((client as Record<string, unknown>).__codexPlusStatsigFeatureGatePatched, undefined);
+    }
+  }
+});
+
+it("虚拟账号总开关开着时叠加默认覆盖，且后端 settings/loaded 事件会立即触发接管 (#3904)", async () => {
+  const client = fakeClient(
+    { "1625797156": true, "1315865107": true, "1174206456": false },
+    {},
+    {},
+    {},
+    { accountId: "acc-local" },
+  );
+  const app = await runtime(client, {
+    loaded: true,
+    enabled: true,
+    chatgptCompatEnabled: false,
+  });
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  app.extension({
+    setInterval: () => {},
+    on: (event, fn) => {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+  });
+  assert.equal(client.checkGate("1174206456"), true, "总开关开时默认闸门照常生效");
+  assert.equal(client.checkGate("1625797156"), true, "未启用虚拟账号前不覆写 1625797156");
+  assert.equal(client.emitted.length, 1);
+
+  // 模拟启动异步读回 chatgptCompatEnabled=true 并派发 settings/loaded
+  app.backend.chatgptCompatEnabled = true;
+  for (const fn of handlers.get("settings/loaded") ?? []) fn({ reason: "startup" });
+  assert.equal(client.checkGate("1625797156"), false, "settings/loaded 后应立即覆写 1625797156=false");
+  assert.equal(client.checkGate("1315865107"), false, "settings/loaded 后应立即覆写 1315865107=false");
+  assert.equal(client.checkGate("1174206456"), true, "其余默认闸门保持开启");
+  assert.equal(client.emitted.length, 2, "覆盖集合变化应立即派发 values_updated");
+});
+
+it("虚拟账号下查询其它开关不读客户端上下文，避免拖慢高频路径 (#3904)", async () => {
+  const client = fakeClient({ "1625797156": true, "555": true }, {}, {}, {}, { accountId: "acc-local" });
+  const app = await runtime(client, { loaded: true, enabled: false, configEnabled: false, chatgptCompatEnabled: true });
+  app.tick();
+  const original = client.getContext;
+  let reads = 0;
+  client.getContext = () => {
+    reads += 1;
+    return original.call(client);
+  };
+  for (let index = 0; index < 50; index += 1) {
+    assert.equal(client.checkGate("555"), true);
+    assert.equal(client.getFeatureGate("555").value, true);
+  }
+  assert.equal(reads, 0, "其它开关不应触发身份判断");
+  assert.equal(client.checkGate("1625797156"), false);
+  assert.ok(reads > 0, "只有受保护的开关才判断身份");
 });
