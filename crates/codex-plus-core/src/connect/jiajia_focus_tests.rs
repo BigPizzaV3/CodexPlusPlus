@@ -294,7 +294,7 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
     assert!(direct.last_text().contains("/退出 回到直连"));
     assert_eq!(say(&bridge, "me", "跑测试").await, Inbound::Handled);
     say(&bridge, "me", "/退出").await;
-    assert_eq!(direct.last_text(), "已退出「重构登录」，回到直连。");
+    assert_eq!(direct.last_text(), "已退出专注会话「重构登录」\n当前模式：直连");
     assert_eq!(say(&bridge, "me", "跑测试").await, Inbound::Direct);
 }
 
@@ -465,7 +465,7 @@ async fn only_replies_that_finish_after_entering_are_forwarded_once() {
     ]);
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", running, json!([])));
     say(&bridge, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("它正在跑"), "{}", fixture.last_text());
+    assert!(fixture.last_text().contains("会话状态：运行中，可继续追加消息。"), "{}", fixture.last_text());
     let before = fixture.gateway.texts().len();
     bridge.poll_focus(true).await;
     assert_eq!(fixture.gateway.texts().len(), before, "旧回复不重发，跑着的这一轮还没结束");
@@ -519,7 +519,7 @@ async fn focus_cards_have_no_number_and_bare_digits_approve_them() {
     let request = command_request(json!(7), json!(["accept", "decline"]));
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([request.clone()])));
     say(&bridge, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("它在等你处理"));
+    assert!(fixture.last_text().contains("会话状态：等待你处理审批。"));
     fixture.jiajia.push_card(T1, "重构登录", request.clone());
     let before = fixture.gateway.texts().len();
     bridge.forward_once().await;
@@ -784,8 +784,8 @@ async fn direct_restart_resumes_mid_turn_without_inbound_or_replaying_desktop_at
     restarted.sync_direct_thread(&threads);
     running["turns"][0]["items"].as_array_mut().unwrap().extend([
         json!({"type":"steeringUserMessage","text":"电脑追加","attachments":[
-            {"kind":"image","path":Path::new(&cwd).join("apple.png")},
-            {"kind":"file","path":Path::new(&cwd).join("result.txt")}
+            {"kind":"image","fsPath":Path::new(&cwd).join("apple.png")},
+            {"kind":"file","fsPath":Path::new(&cwd).join("result.txt")}
         ]}),
         agent("完成"),
     ]);
@@ -837,7 +837,7 @@ async fn reselecting_same_thread_preserves_unpolled_turn_and_avoids_replaying_pr
             bridge.watch_direct("me", T1).await;
         }
         let items = json!([{"type":"userMessage","text":"同步进度","attachments":[
-            {"kind":"file","path":Path::new(&cwd).join("result.txt")}
+            {"kind":"file","fsPath":Path::new(&cwd).join("result.txt")}
         ]},agent("已处理")]);
         fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("next","completed",items)]), json!([])));
         say(&bridge, "me", "/switch 11111111").await;
@@ -1135,7 +1135,7 @@ async fn desktop_attachments_follow_the_bound_peer_and_authorized_workspace_only
     let image = Path::new(&cwd).join("apple.png");
     let file = Path::new(&cwd).join("result.txt");
     let input = json!({"type":"userMessage","text":"电脑附件","attachments":[
-        {"kind":"image","path":image},{"fsPath":file,"label":"result.txt"},{"kind":"file","path":file},
+        {"kind":"image","fsPath":image},{"fsPath":file,"label":"result.txt"},{"kind":"file","path":file},
         {"kind":"file","path":outside},{"kind":"image","url":"https://example.invalid/no-fetch"}
     ]});
     let items = json!([input,{"type":"steeringUserMessage","text":prompt,"attachments":[{"kind":"file","path":file}]}]);
@@ -1164,7 +1164,7 @@ async fn rejected_desktop_notice_precedes_queued_image_and_export() {
     let reply = format!("完成\n{marker} {}", json!([{"kind":"file","path":"result.txt"}]));
     let items = json!([
         {"type":"userMessage","text":prompt},
-        {"type":"steeringUserMessage","text":"电脑插话","attachments":[{"kind":"image","path":image}]},
+        {"type":"steeringUserMessage","text":"电脑插话","attachments":[{"kind":"image","fsPath":image}]},
         agent(&reply)
     ]);
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("mixed","completed",items)]), json!([])));
@@ -1204,7 +1204,7 @@ async fn rejected_media_reuses_upload_without_repeating_desktop_notice() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":-14})))
         .with_priority(1).up_to_n_times(1).expect(1).mount(&fixture.gateway.server).await;
     let image = Path::new(&cwd).join("apple.png");
-    let input = json!({"type":"userMessage","attachments":[{"kind":"image","path":image}]});
+    let input = json!({"type":"userMessage","attachments":[{"kind":"image","fsPath":image}]});
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
         json!([turn("sync","inProgress",json!([input]))]), json!([])));
     bridge.poll_focus(true).await;
@@ -1224,7 +1224,7 @@ async fn pending_media_respects_reselection_switch_exit_and_revoked_authorizatio
         let (fixture, bridge, cwd) = export_setup(1).await;
         fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
         let file = Path::new(&cwd).join("result.txt");
-        let items = json!([{"type":"userMessage","text":"电脑附件","attachments":[{"kind":"file","path":file}]}]);
+        let items = json!([{"type":"userMessage","text":"电脑附件","attachments":[{"kind":"file","fsPath":file}]}]);
         fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([turn("sync","inProgress",items)]), json!([])));
         fixture.gateway.fail.store(true, Ordering::SeqCst);
         bridge.poll_focus(true).await;
@@ -1260,8 +1260,8 @@ async fn desktop_plain_path_is_not_an_upload_and_changed_owner_stops_media() {
     let (fixture, bridge, cwd) = export_setup(0).await;
     let file = Path::new(&cwd).join("result.txt");
     let plain = json!({"type":"userMessage","text":format!("[result]({})",file.display()),
-        "attachments":[{"kind":"file","path":file,"fromText":true}]});
-    let attached = json!({"type":"userMessage","text":"附件","attachments":[{"kind":"file","path":file}]});
+        "attachments":[{"kind":"file","path":file,"fromText":true},{"kind":"file","path":file}]});
+    let attached = json!({"type":"userMessage","text":"附件","attachments":[{"kind":"file","fsPath":file}]});
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
         json!([turn("plain","inProgress",json!([plain]))]), json!([])));
     bridge.poll_focus(true).await;
@@ -1367,7 +1367,7 @@ async fn declarations_are_stripped_even_when_the_registration_is_gone() {
     // 再进入时附上的上一条回复也不带声明行（只有声明的那一轮跳过）。
     say(&restarted, "me", "/退出").await;
     say(&restarted, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("上次 Codex 说：登录页改好了"), "{}", fixture.last_text());
+    assert!(fixture.last_text().contains("上一条 Codex 回复：\n登录页改好了"), "{}", fixture.last_text());
 
     // /退出 清掉了进行中那一轮的登记：照样去掉声明行，说明附件没发。
     let (prompt, marker) = ask(&fixture, &restarted, "再发一次", "token-2").await;

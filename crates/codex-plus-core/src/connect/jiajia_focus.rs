@@ -412,14 +412,7 @@ fn user_inputs(turn: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
-#[derive(PartialEq)]
-enum DesktopAttachment {
-    Local(PathBuf, media::AttachmentKind),
-    Selected(PathBuf, media::AttachmentKind),
-    InlineImage(String),
-}
-
-fn desktop_input(item: &Value, sent: &mut VecDeque<(String, String)>) -> Option<(String, Vec<DesktopAttachment>)> {
+fn desktop_input(item: &Value, sent: &mut VecDeque<(String, String)>) -> Option<(String, Vec<MediaSource>)> {
     let text = item["text"].as_str().unwrap_or_default().trim();
     if text.lines().any(|line| line.starts_with("[微信专注回传 WEIXIN_ATTACHMENTS ")) {
         return None;
@@ -441,31 +434,21 @@ fn desktop_input(item: &Value, sent: &mut VecDeque<(String, String)>) -> Option<
             message.push_str("\n（正文中的文件路径未自动上传）");
             continue;
         }
-        let kind = match file["kind"].as_str() {
-            Some("image") => media::AttachmentKind::Image,
-            Some("file") => media::AttachmentKind::File,
-            None if file["fsPath"].is_string() => media::AttachmentKind::File,
-            _ => continue,
-        };
-        let entry = if let Some(path) = file["fsPath"].as_str().or_else(|| file["path"].as_str()).filter(|p| Path::new(p).is_absolute()) {
-            let path = Path::new(path);
-            // 跨目录同步只认原生 localImage 和提交时的文件卡片，不认正文、mention 或模型输出。
-            let selected = match kind {
-                media::AttachmentKind::File => attachments.iter().any(|card| card["fromText"] != true
-                    && card["fsPath"].as_str().is_some_and(|p| Path::new(p) == path)),
-                media::AttachmentKind::Image => item.get("content").or_else(|| item.get("input")).and_then(Value::as_array)
-                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "localImage"
-                        && part["path"].as_str().is_some_and(|p| Path::new(p) == path))),
-            };
-            if selected {
-                DesktopAttachment::Selected(path.into(), kind)
-            } else {
-                DesktopAttachment::Local(path.into(), kind)
-            }
-        } else if kind == media::AttachmentKind::Image && let Some(url) = file["url"].as_str().filter(|url| url.starts_with("data:image/")) {
-            DesktopAttachment::InlineImage(url.into())
+        // 只认提交的文件卡片和原生图片，不把 mention 或正文中的路径当作上传授权。
+        let entry = if let Some(path) = file["fsPath"].as_str() {
+            let kind = if file["kind"] == "image" || file["isImageAttachment"] == true {
+                media::AttachmentKind::Image
+            } else { media::AttachmentKind::File };
+            MediaSource::Desktop(path.into(), kind)
+        } else if file["kind"] == "image" && let Some(path) = file["path"].as_str()
+            && item.get("content").or_else(|| item.get("input")).and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "localImage"
+                    && part["path"].as_str().is_some_and(|p| Path::new(p) == Path::new(path)))) {
+            MediaSource::Desktop(path.into(), media::AttachmentKind::Image)
+        } else if file["kind"] == "image" && let Some(url) = file["url"].as_str().filter(|url| url.starts_with("data:image/")) {
+            MediaSource::InlineImage(url.into())
         } else {
-            message.push_str("\n（附件缺少本地路径，未同步）");
+            message.push_str("\n（未找到对应的本地附件，未同步）");
             continue;
         };
         if !files.contains(&entry) {
@@ -480,8 +463,7 @@ fn desktop_input(item: &Value, sent: &mut VecDeque<(String, String)>) -> Option<
         if files.is_empty() {
             return (!message.is_empty()).then(|| (format!("电脑端：{}", message.trim()), files));
         }
-        let images_only = files.iter().all(|file| !matches!(file,
-            DesktopAttachment::Local(_, media::AttachmentKind::File) | DesktopAttachment::Selected(_, media::AttachmentKind::File)));
+        let images_only = files.iter().all(|file| !matches!(file, MediaSource::Desktop(_, media::AttachmentKind::File)));
         let unit = if images_only { "张图片" } else { "个附件" };
         message = format!("电脑端：{} {unit}{message}", files.len());
     }
@@ -1144,7 +1126,7 @@ impl JiajiaBridge {
 
     // ---------- 后台：转发钉住会话的回复和审批 ----------
 
-    async fn deliver_media(&self, peer: &str, focus: &FocusState, source: MediaSource<'_>, permit: &OutboundPermit) -> anyhow::Result<bool> {
+    async fn deliver_media(&self, peer: &str, focus: &FocusState, source: MediaSource, permit: &OutboundPermit) -> anyhow::Result<bool> {
         self.sessions.check_access()?;
         let item = self.client.upload_media(peer, source, permit).await?;
         let _sending = self.push_lock.lock().await;
@@ -1368,14 +1350,8 @@ impl JiajiaBridge {
                     return;
                 }
                 let result = async {
-                    self.sessions.check_access()?;
                     let permit = self.outbound.desktop_permit(&owner)?;
-                    let source = match file {
-                        DesktopAttachment::Local(ref path, kind) => MediaSource::Workspace(path, kind),
-                        DesktopAttachment::Selected(path, kind) => MediaSource::Desktop(path, kind),
-                        DesktopAttachment::InlineImage(url) => MediaSource::InlineImage(url),
-                    };
-                    self.deliver_media(&owner, &focus, source, &permit).await
+                    self.deliver_media(&owner, &focus, file, &permit).await
                 }.await;
                 if let Err(error) = result {
                     if !text.is_empty() {
@@ -1400,8 +1376,7 @@ impl JiajiaBridge {
                                 "file" => media::AttachmentKind::File,
                                 _ => anyhow::bail!("未知的附件类型"),
                             };
-                            let path = Path::new(&file.path);
-                            self.deliver_media(&owner, &focus, MediaSource::Model(path, kind), &export.permit).await
+                            self.deliver_media(&owner, &focus, MediaSource::Model(PathBuf::from(&file.path), kind), &export.permit).await
                         }
                         .await;
                         match result {

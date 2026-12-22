@@ -142,9 +142,9 @@ struct WeixinTypingConfigResponse {
     typing_ticket: Option<String>,
 }
 
-pub(super) enum MediaSource<'a> {
-    Model(&'a std::path::Path, AttachmentKind),
-    Workspace(&'a std::path::Path, AttachmentKind),
+#[derive(PartialEq)]
+pub(super) enum MediaSource {
+    Model(std::path::PathBuf, AttachmentKind),
     Desktop(std::path::PathBuf, AttachmentKind),
     InlineImage(String),
 }
@@ -159,24 +159,24 @@ impl WeixinClient {
         permit: &super::outbound::OutboundPermit,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!context_token.trim().is_empty(), "微信附件发送缺少 context_token");
-        let item = self.upload_media(to_user_id, MediaSource::Model(path, kind), permit).await?;
+        let item = self.upload_media(to_user_id, MediaSource::Model(path.to_owned(), kind), permit).await?;
         self.send_uploaded(to_user_id, &item, context_token, permit).await?.check_status()
     }
 
     pub(super) async fn upload_media(
         &self,
         to_user_id: &str,
-        source: MediaSource<'_>,
+        source: MediaSource,
         permit: &super::outbound::OutboundPermit,
     ) -> anyhow::Result<serde_json::Value> {
         permit.check_peer(to_user_id)?;
         permit.guard(async {
             let (upload, kind) = match source {
                 MediaSource::Model(path, kind) if permit.all_files() && path.is_absolute() => {
-                    (media::PreparedUpload::desktop_file(path.to_owned(), kind).await?, kind)
+                    (media::PreparedUpload::desktop_file(path, kind).await?, kind)
                 }
-                MediaSource::Workspace(path, kind) | MediaSource::Model(path, kind) => {
-                    (media::PreparedUpload::read_workspace(path, &permit.workspace).await?, kind)
+                MediaSource::Model(path, kind) => {
+                    (media::PreparedUpload::read_workspace(&path, &permit.workspace).await?, kind)
                 }
                 MediaSource::Desktop(path, kind) => (media::PreparedUpload::desktop_file(path, kind).await?, kind),
                 MediaSource::InlineImage(url) => (media::PreparedUpload::inline_image(url).await?, AttachmentKind::Image),
