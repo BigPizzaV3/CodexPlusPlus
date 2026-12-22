@@ -584,6 +584,15 @@ pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Valu
 pub fn build_offline_view(thread: &Value) -> Value {
     let turns = turns_of(thread);
     let skip = turns.len().saturating_sub(VIEW_TURN_LIMIT);
+    let model = thread
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty());
+    let effort = thread
+        .get("reasoningEffort")
+        .or_else(|| thread.get("effort"))
+        .and_then(Value::as_str)
+        .filter(|effort| !effort.is_empty());
     json!({
         "threadId": thread.get("id"),
         "live": false,
@@ -591,6 +600,10 @@ pub fn build_offline_view(thread: &Value) -> Value {
         "cwd": thread.get("cwd"),
         "model": thread.get("model"),
         "runtime": "notLoaded",
+        "controls": {
+            "model": model,
+            "effort": effort,
+        },
         "truncatedTurns": skip,
         "turns": turns.into_iter().skip(skip).map(history_turn).collect::<Vec<_>>(),
         "requests": [],

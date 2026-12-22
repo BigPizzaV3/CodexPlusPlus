@@ -9,6 +9,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 #[derive(Default)]
 struct MockState {
+    chats: usize,
+    model_settings: Value,
     unavailable: Option<String>,
     messages: Vec<ChatMessage>,
     rev: u64,
@@ -94,7 +96,26 @@ impl MockJiajia {
 
 #[async_trait]
 impl JiajiaPort for MockJiajia {
+    fn needs_model(&self) -> bool {
+        self.lock().model_settings["configured"] == false
+    }
+    async fn new_chat(&self) -> anyhow::Result<()> {
+        self.lock().chats += 1;
+        Ok(())
+    }
+
+    async fn model_settings(&self, change: &Value) -> anyhow::Result<Value> {
+        let mut state = self.lock();
+        for (key, value) in change.as_object().unwrap() {
+            state.model_settings[key] = value.clone();
+        }
+        Ok(state.model_settings.clone())
+    }
+
     async fn unavailable_reason(&self) -> Option<String> {
+        if self.needs_model() {
+            return Some("加加还没选模型".into());
+        }
         self.lock().unavailable.clone()
     }
 
@@ -359,6 +380,105 @@ fn card_text_lists_the_options_the_request_supports() {
 }
 
 // ---------- 模式 ----------
+
+#[tokio::test]
+async fn unconfigured_jiajia_inherits_once_and_handles_weixin_effort_before_direct_routing() {
+    let fixture = Fixture::new().await;
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    let bridge = fixture.bridge().with_model_defaults("test", "provider/sol", "medium");
+    say(&bridge, "me", "/status").await;
+    assert!(fixture.gateway.texts().last().unwrap().contains("当前模式：加加"));
+    assert!(fixture.gateway.texts().last().unwrap().contains("模型：provider/sol\n推理强度：medium"));
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], false);
+    assert_eq!(say(&bridge, "me", "你好").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().model_settings, json!({"configured":true,"model":"provider/sol","effort":"medium"}));
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().chats, 1);
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    for text in ["切换强度为low", "切换模型推理强度为 low", "把推理强度设置为 LOW。"] {
+        assert_eq!(say(&bridge, "me", text).await, Inbound::Handled);
+        assert!(fixture.gateway.texts().last().unwrap().contains("加加设置已更新"));
+    }
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], true);
+    assert_eq!(fixture.jiajia.lock().model_settings["model"], "provider/sol");
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "low");
+    assert_eq!(fixture.jiajia.sent().len(), 1);
+    assert_eq!(say(&bridge, "friend", "切换强度为low").await, Inbound::Handled);
+    assert!(fixture.gateway.texts().last().unwrap().contains("直连设置已更新"));
+}
+
+#[tokio::test]
+async fn natural_language_tasks_pass_through_and_model_effort_fallback_is_consistent_across_modes() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let catalog = json!({
+        "models": ["cpx-a/gpt-6.3-astra", "cpx-a/gpt-5", "cpx-a/gpt-no-default"],
+        "modelMetadata": {
+            "cpx-a/gpt-6.3-astra": {
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": ["low", "high", "persistent"]
+            },
+            "cpx-a/gpt-5": {
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": ["low", "medium", "high"]
+            },
+            "cpx-a/gpt-no-default": {
+                "supportedReasoningEfforts": ["low", "high"]
+            }
+        }
+    });
+    let bridge = fixture
+        .bridge()
+        .with_model_defaults(&account, "cpx-a/gpt-6.3-astra", "persistent");
+    bridge.set_test_catalog(catalog);
+
+    // 1. 普通任务句子不被自然语言设置拦截，正常交给加加
+    for sentence in [
+        "把模型切换到 gpt-5 后帮我排查登录报错",
+        "模型切换到 X 之后还是很慢，怎么回事",
+    ] {
+        assert_eq!(say(&bridge, "me", sentence).await, Inbound::Handled);
+        assert_eq!(fixture.jiajia.sent().last().unwrap().0, sentence);
+    }
+
+    // 2. 加加路径：先设 persistent，再只换模型到不支持 persistent 的 gpt-5 -> 回退到 medium 并说明
+    fixture.jiajia.lock().model_settings = json!({"configured": true, "model": "cpx-a/gpt-6.3-astra", "effort": "persistent"});
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("加加设置已更新") && reply.contains("模型：cpx-a/gpt-5") && reply.contains("推理强度：medium"), "{reply}");
+    assert!(reply.contains("persistent") && reply.contains("默认档位"), "{reply}");
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "medium");
+    // 明确指定不支持的档位：报错并提示可用档位
+    assert_eq!(say(&bridge, "me", "/Effort persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+
+    // 3. 专注路径：只换模型回退默认档位并说明；明确指定不支持档位报错提示可用档位
+    let mut view = fixture.sessions.thread_view("11111111-aaaa-4000-8000-000000000001").await.unwrap().unwrap();
+    view["controls"] = json!({"model": "cpx-a/gpt-6.3-astra", "effort": "persistent"});
+    fixture.sessions.set_view("11111111-aaaa-4000-8000-000000000001", view);
+    say(&bridge, "me", "/focus 11111111").await;
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("专注会话设置已更新") && reply.contains("推理强度：medium") && reply.contains("persistent"), "{reply}");
+    assert_eq!(say(&bridge, "me", "/Model gpt-5 persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+    say(&bridge, "me", "/exit").await;
+
+    // 4. 直连路径：同样只换模型回退默认档位并说明，明确指定不支持档位报错并提示可用档位
+    say(&bridge, "me", "/direct").await;
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("直连设置已更新") && reply.contains("模型：cpx-a/gpt-5") && reply.contains("推理强度：medium"), "{reply}");
+    assert!(reply.contains("persistent") && reply.contains("默认档位"), "{reply}");
+    assert_eq!(say(&bridge, "me", "/Effort persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+    // 确认普通消息在直连模式下同样放行
+    assert_eq!(say(&bridge, "me", "把模型切换到 gpt-5 后帮我排查登录报错").await, Inbound::Direct);
+}
 
 #[tokio::test]
 async fn default_mode_uses_jiajia_when_available_and_falls_back_once_when_not() {

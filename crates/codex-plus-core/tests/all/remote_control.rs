@@ -206,12 +206,14 @@ fn view_flattens_turn_history_in_display_order() {
 #[test]
 fn offline_view_reads_sidecar_thread() {
     let thread = json!({
-        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m",
+        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m", "reasoningEffort": "medium",
         "turns": [{ "id": "t1", "status": "completed", "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "第一句话" }] }] }]
     });
     let view = build_offline_view(&thread);
     assert_eq!(view["live"], false);
     assert_eq!(view["title"], "第一句话", "没有名字时用 preview");
+    assert_eq!(view["controls"]["model"], "m");
+    assert_eq!(view["controls"]["effort"], "medium");
     assert_eq!(view["turns"][0]["items"][0]["text"], "第一句话");
     assert_eq!(view["requests"], json!([]));
 }
