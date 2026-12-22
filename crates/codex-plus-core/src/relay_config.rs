@@ -3103,7 +3103,7 @@ fn write_codex_live_atomic_with(
     let chatgpt_compat_active = default_settings
         .as_ref()
         .is_some_and(|settings| settings.chatgpt_compat_enabled)
-        && crate::chatgpt_compat_apply::enabled();
+        && crate::chatgpt_compat_apply::written();
     #[cfg(windows)]
     let normalized_config_text = config_text.map(normalize_config_text_for_write);
     #[cfg(windows)]

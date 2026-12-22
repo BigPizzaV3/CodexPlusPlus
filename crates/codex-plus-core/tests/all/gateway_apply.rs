@@ -7234,7 +7234,7 @@ fn gateway_provider_add_and_delete_preserves_virtual_login_and_connection_genera
     settings.chatgpt_compat_enabled = true;
     settings.native_auth_selection = Some(NativeAuthSelection::None);
     ctx.settings.save(&settings).unwrap();
-    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+    chatgpt_compat_apply::reconcile_with(&home, true, chatgpt_compat_apply::LoginMode::Files).unwrap();
 
     let assert_virtual_login_intact = |stage: &str| {
         let config_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
@@ -7410,7 +7410,7 @@ fn direct_custom_provider_switch_preserves_virtual_login_while_official_clears_i
     settings.chatgpt_compat_enabled = true;
     settings.native_auth_selection = Some(NativeAuthSelection::None);
     store.save(&settings).unwrap();
-    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+    chatgpt_compat_apply::reconcile_with(&home, true, chatgpt_compat_apply::LoginMode::Files).unwrap();
 
     // 切到另一家直连 API Key 供应商：保留虚拟登录与 chatgpt_base_url。
     let mut next = store.load().unwrap();

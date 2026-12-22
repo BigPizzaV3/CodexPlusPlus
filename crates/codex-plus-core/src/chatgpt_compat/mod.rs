@@ -76,7 +76,7 @@ pub fn set_profile(profile: Profile) {
     *PROFILE.lock().unwrap_or_else(|error| error.into_inner()) = Some(profile);
 }
 
-fn profile() -> Profile {
+pub(crate) fn profile() -> Profile {
     PROFILE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -142,7 +142,7 @@ fn personalize(path: &str, body: &'static str) -> String {
 }
 
 /// 假登录的套餐。入口的可见性按套餐判断，pro 能看到全部。
-const PLAN: &str = "pro";
+pub(crate) const PLAN: &str = "pro";
 
 /// 证书在状态目录里的文件名。
 const CERT_FILE: &str = "chatgpt-compat-cert.json";
@@ -527,6 +527,11 @@ fn token_reply() -> Reply {
         }))
         .unwrap_or_else(|_| "{}".to_string()),
     }
+}
+
+/// 内存登录用的 token。
+pub(crate) fn access_token() -> String {
+    signed_token(PLAN)
 }
 
 /// 无签名的 JWT：桌面只读 claims，签名段填固定占位。

@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 虚拟账号的登录代理：Codex 把本程序当成自己的内核拉起，必须在其它任何处理之前。
+    if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     // Skydive 按需透明路由守护进程（LaunchDaemon），必须在 GUI、单实例锁和日志之前处理。
     #[cfg(unix)]

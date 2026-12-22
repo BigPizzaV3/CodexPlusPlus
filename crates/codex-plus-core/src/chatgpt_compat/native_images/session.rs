@@ -46,6 +46,17 @@ fn login_id(text: &str) -> Option<[u8; 32]> {
     Some(Sha256::digest(token.as_bytes()).into())
 }
 
+/// 当前的虚拟账号登录。内存登录不写 `auth.json`，按账号资料认，换了资料就是另一个登录。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn current_login(home: &std::path::Path) -> Option<[u8; 32]> {
+    if crate::codex_login_proxy::active_for(home) {
+        let profile = super::super::profile();
+        let identity = json!(["memory", profile.name, profile.username, profile.email]).to_string();
+        return Some(Sha256::digest(identity.as_bytes()).into());
+    }
+    login_id(&std::fs::read_to_string(home.join("auth.json")).ok()?)
+}
+
 #[cfg(windows)]
 fn identify(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<Identity> {
     let state = mode(&user_scripts::default_user_script_manager())?;
@@ -57,7 +68,7 @@ fn identify(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<I
     let exe = crate::app_paths::build_codex_executable(app);
     let (process, birth) = crate::windows_integration::native_image_peer(peer, local, port, &exe)?;
     let home = crate::codex_home::default_codex_home_dir();
-    let login = login_id(&std::fs::read_to_string(home.join("auth.json")).ok()?)?;
+    let login = current_login(&home)?;
     Some(Identity { login, started: status.started_at_ms, process, birth, port, mode: state })
 }
 
@@ -136,6 +147,29 @@ mod tests {
             assert!(!Arc::ptr_eq(&for_identity(&cache, &id).unwrap(), &db));
         }
         assert!(login_id(r#"{"tokens":{"account_id":"other","access_token":"invalid"}}"#).is_none());
+    }
+
+    #[test]
+    fn memory_login_is_recognised_without_auth_json() {
+        let _guard = crate::paths::settings_path_test_guard();
+        let state = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os(crate::paths::STATE_DIR_ENV);
+        unsafe { std::env::set_var(crate::paths::STATE_DIR_ENV, state.path()) };
+        let home = tempfile::tempdir().unwrap();
+        let before = current_login(home.path());
+        crate::codex_login_proxy::activate(home.path()).unwrap();
+        let active = (current_login(home.path()), current_login(state.path()));
+        crate::codex_login_proxy::deactivate().unwrap();
+        let after = current_login(home.path());
+        unsafe {
+            match previous {
+                Some(previous) => std::env::set_var(crate::paths::STATE_DIR_ENV, previous),
+                None => std::env::remove_var(crate::paths::STATE_DIR_ENV),
+            }
+        }
+        assert!(before.is_none() && after.is_none());
+        assert!(active.0.is_some(), "内存登录没有 auth.json 也要认得");
+        assert!(active.1.is_none(), "别的 Codex 目录不算");
     }
 
     #[test]

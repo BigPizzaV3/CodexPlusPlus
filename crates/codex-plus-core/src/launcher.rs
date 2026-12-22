@@ -1136,7 +1136,7 @@ where
         // 纯 API Key 下解锁 ChatGPT 登录专属入口。放在供应商配置都写完之后：切供应商会去掉
         // `chatgpt_base_url`，这里每次启动补回。失败不阻断启动，模型请求不经过兼容服务。
         timeline.mark("chatgpt_compat", 69);
-        reconcile_chatgpt_compat(&home, &settings).await;
+        reconcile_chatgpt_compat(&home, &settings, hooks.codex_desktop_running()).await;
         timeline.mark("launch_codex", 70);
         // 启动 Codex 之前清一遍选择器残留：换过模型目录之后，
         // 「最近使用」里会留着上一个目录的模型 ID，用户点到就是必然 400 的模型。
@@ -1264,11 +1264,12 @@ where
 
 /// 供 launcher 激活已有实例等路径复用：按设置对齐 `~/.codex` 并确保兼容服务在线（#3618）。
 pub async fn ensure_chatgpt_compat_reconciled(home: &Path, settings: &BackendSettings) {
-    reconcile_chatgpt_compat(home, settings).await;
+    let codex_running = !crate::watcher::find_session_index_cleanup_blocking_processes().is_empty();
+    reconcile_chatgpt_compat(home, settings, codex_running).await;
 }
 
 /// 按开关对齐兼容服务：写入 / 还原 `~/.codex`，起 / 停本地服务。只记日志，不返回错误。
-async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
+async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings, codex_running: bool) {
     // 当前供应商用不了本地账号：设置也退回「不登录」，不再每次启动都试着写、再被拒。
     let fell_back = crate::chatgpt_compat_apply::fall_back_when_blocked(
         home,
@@ -1282,7 +1283,7 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
         &settings.chatgpt_compat_username,
         &settings.chatgpt_compat_email,
     ));
-    match crate::chatgpt_compat_apply::reconcile(home, enabled) {
+    match crate::chatgpt_compat_apply::reconcile(home, enabled, codex_running) {
         Ok(()) if enabled => {
             if let Err(error) = crate::chatgpt_compat::start().await {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1306,7 +1307,7 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
 ///
 /// 关着时返回空。证书写不出来时记日志并返回空，桌面会因证书校验失败连不上兼容服务，
 /// 但不影响模型请求（模型不经过它）。
-fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+fn chatgpt_compat_launch_env(settings: &BackendSettings, app_dir: &Path) -> Vec<(&'static str, String)> {
     // 写入被拒绝（当前供应商依赖登录）时不带环境，Codex 按原样启动。
     if !settings.chatgpt_compat_enabled {
         return Vec::new();
@@ -1318,7 +1319,13 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
         );
         return Vec::new();
     }
-    match crate::chatgpt_compat::launch_env() {
+    let env = crate::chatgpt_compat::launch_env().and_then(|mut env| {
+        if crate::codex_login_proxy::active() {
+            env.push(crate::codex_login_proxy::launch_env(app_dir)?);
+        }
+        Ok(env)
+    });
+    match env {
         Ok(env) => env,
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1331,8 +1338,8 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
 }
 
 /// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
-fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
-    let mut env = chatgpt_compat_launch_env(settings);
+fn codex_launch_env(settings: &BackendSettings, app_dir: &Path) -> Vec<(&'static str, String)> {
+    let mut env = chatgpt_compat_launch_env(settings, app_dir);
     if settings.codex_app_skip_cloud_session {
         env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
     }
@@ -1620,7 +1627,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
-        let launch_extra_env = codex_launch_env(_settings);
+        let launch_extra_env = codex_launch_env(_settings, app_dir);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -1947,6 +1954,29 @@ impl LaunchHooks for DefaultLaunchHooks {
                     quit_macos_app_and_wait(app_dir).await?;
                     MacosCleanupPolicy::QuitIfNotPreviouslyRunning
                 }
+            };
+            // 老办法写进文件的假登录要等 Codex 退出才能清：刚确认没在运行（或刚把它退出），现在迁移，
+            // 并按新的办法重新算环境变量。
+            let launch_extra_env = if _settings.chatgpt_compat_enabled
+                && launch_action != MacosDebugLaunchAction::ReuseRunningDebugApp
+            {
+                let home = instance
+                    .codex_home
+                    .clone()
+                    .unwrap_or_else(crate::relay_config::default_codex_home_dir);
+                match crate::chatgpt_compat_apply::migrate_to_memory(&home) {
+                    Ok(true) => codex_launch_env(_settings, app_dir),
+                    Ok(false) => launch_extra_env,
+                    Err(error) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "launcher.chatgpt_compat_migration_failed",
+                            serde_json::json!({ "error": error.to_string() }),
+                        );
+                        launch_extra_env
+                    }
+                }
+            } else {
+                launch_extra_env
             };
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
             let no_proxy_env = crate::proxy::codex_launch_no_proxy_env();

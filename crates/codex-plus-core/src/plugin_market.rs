@@ -605,8 +605,15 @@ fn acquire_lock(home: &Path, name: &str, message: &str) -> anyhow::Result<Instal
         .truncate(false)
         .open(path)
         .context("无法创建插件安装锁")?;
-    file.try_lock_exclusive()
-        .with_context(|| message.to_owned())?;
+    // 刚放开的锁可能还被正在拉起的子进程（git 等）短暂带着，等它换成自己的程序就没了；真有别的窗口占着才报错。
+    let mut attempts = 0;
+    while let Err(error) = file.try_lock_exclusive() {
+        attempts += 1;
+        if attempts >= 15 {
+            return Err(error).with_context(|| message.to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     Ok(InstallLock { _file: file })
 }
 
@@ -1704,6 +1711,7 @@ fn remove_installed(home: &Path, source: Source, id: &str) -> anyhow::Result<()>
 /// （见 [`crate::chatgpt_compat::plugins`]），这里再并入快照就会列两份。
 fn codex_signed_in(home: &Path) -> bool {
     crate::relay_config::chatgpt_auth_status_from_home(home).authenticated
+        || crate::codex_login_proxy::active_for(home)
 }
 
 /// 已安装包里声明的连接器：`.mcp.json` 的服务名，以及有没有 ChatGPT 托管的 `.app.json`。

@@ -788,7 +788,8 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     let live_local = serde_json::from_str::<serde_json::Value>(&live)
         .ok()
         .and_then(|auth| auth.get("tokens").cloned())
-        .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens));
+        .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens))
+        || codex_plus_core::codex_login_proxy::active_for(&home);
     let actual_label = name.unwrap_or_else(|| {
         if has_native_login { "ChatGPT".into() } else if live_local { "虚拟账号".into() } else { String::new() }
     });
@@ -1016,9 +1017,9 @@ pub fn set_codex_login_identity(
         if apply::sync_codex_identity_after_selection(&context()).is_err() {
             anyhow::bail!("登录选择已保存，但连接身份同步失败，请重新应用；尚未重启 Codex");
         }
-        // 本地账号现在就写进去（假登录 + 兼容服务地址），兼容服务随下次启动 Codex 起来。
+        // 兼容服务随下次启动 Codex 起来。上面已经还原过文件，这里不会遇到「等 Codex 退出再迁移」。
         if local {
-            codex_plus_core::chatgpt_compat_apply::reconcile(&home, true)?;
+            codex_plus_core::chatgpt_compat_apply::reconcile(&home, true, false)?;
         }
         notify_settings_changed();
         native_auth_state()
