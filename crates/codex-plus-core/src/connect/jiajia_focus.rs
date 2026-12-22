@@ -1693,11 +1693,23 @@ impl JiajiaBridge {
             dirty |= !settled.is_empty();
             let is_focused = inner.state.focus.contains_key(&owner);
             for (key, request) in fresh {
-                // 进入专注前加加那边已经贴过的卡片不再发。
-                if inner.state.cards.iter().any(|card| card.thread_id == focus.thread_id && card.request_id.to_string() == key) {
+                let visible = inner.visible_cards(&owner).count();
+                if let Some(card) = inner.state.cards.iter_mut()
+                    .find(|card| card.thread_id == focus.thread_id && card.request_id.to_string() == key)
+                {
+                    // 已经在微信里显示过的卡片不再发；只静默登记过的（专注别的会话时来的）现在补发，编号不变。
+                    if card.unseen {
+                        card.focus = is_focused;
+                        let (no, message_id) = (card.no, card.message_id);
+                        let text = card_text(card, &request, visible.saturating_sub(1));
+                        // 之前没发成功、还排着队的同一张卡片不再另外补发。
+                        inner.state.pending.retain(|entry| entry.card != Some(message_id)
+                            && !(entry.card_no == Some(no) && entry.thread_id.as_deref() == Some(focus.thread_id.as_str())));
+                        outgoing.push((Kind::Card, text, Some(no), None, Vec::new()));
+                    }
                     continue;
                 }
-                let others = inner.visible_cards(&owner).count();
+                let others = visible;
                 let (text, card_no) = register_watch_card(&mut inner.state, &focus.thread_id, &title, &request, is_focused, others);
                 outgoing.push((Kind::Card, text, card_no, None, Vec::new()));
             }

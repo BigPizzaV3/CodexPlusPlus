@@ -1392,7 +1392,9 @@ impl JiajiaBridge {
             return format!("卡片 #{} 可以回复：{}", card.no, options_line(&card.options));
         };
         // 和网页端一样，先核对这张卡片的请求还是当前待处理的请求：已处理 / 过期的不再发。
-        let result = if card.message_id == 0 {
+        // 当前同步会话的审批一律走会话通道（会核对远程控制是否允许访问），不管最初是谁登记的。
+        let synced = self.inner().synced_thread(peer).is_some_and(|watch| watch.thread_id == card.thread_id);
+        let result = if card.message_id == 0 || synced {
             if let Err(error) = self.sessions.check_access() {
                 return error.to_string();
             }
@@ -1513,24 +1515,25 @@ impl JiajiaBridge {
                             continue;
                         }
                         if let Some(focus_thread) = self.owner.as_deref().and_then(|owner| inner.state.focus.get(owner)).map(|focus| focus.thread_id.as_str()) {
-                            // 专注期间不打扰：普通事件和提醒跳过；当前专注会话的审批交给 poll_focus；
-                            // 其他会话仍未处理的审批照常登记进 state.cards，退出专注时再列给本人。
+                            // 专注期间不打扰：普通事件和提醒跳过。仍未处理的审批照常登记进 state.cards：
+                            // 当前专注会话的由 poll_focus 发出，其他会话的退出专注时再列给本人。
+                            let synced = message.request.as_ref().and_then(|info| info.get("threadId")).and_then(Value::as_str) == Some(focus_thread);
                             if kind == Kind::Card
-                                && self.should_deliver_unfocused(&inner, kind, &settings, now)
-                                && message.request.as_ref().and_then(|info| info.get("threadId")).and_then(Value::as_str) != Some(focus_thread)
+                                && (synced || self.should_deliver_unfocused(&inner, kind, &settings, now))
                                 && let Some((_, Some(_))) = register_card(&mut inner.state, &message)
                             {
                                 dirty = true;
                             }
                             continue;
                         }
-                        if !self.should_deliver(&inner, kind, &settings, now) {
-                            continue;
-                        }
-                        // 直连跟随的会话审批由 poll_focus 发一次，这里不重复登记或发送。
+                        // 直连跟随的会话审批由 poll_focus 发一次，这里只登记，避免还没轮到就停止跟随时丢掉。
                         let card_thread = message.request.as_ref().and_then(|info| info.get("threadId")).and_then(Value::as_str);
                         let synced = self.owner.as_deref().and_then(|owner| inner.synced_thread(owner)).map(|watch| watch.thread_id.as_str());
                         if kind == Kind::Card && card_thread.is_some() && card_thread == synced {
+                            dirty |= matches!(register_card(&mut inner.state, &message), Some((_, Some(_))));
+                            continue;
+                        }
+                        if !self.should_deliver(&inner, kind, &settings, now) {
                             continue;
                         }
                         match kind {
@@ -1621,25 +1624,9 @@ impl JiajiaBridge {
             }
         };
         let (token, has_failed_token) = {
-            let mut inner = self.inner();
+            let inner = self.inner();
             if !allowed(&inner) {
-                if kind == Kind::Card {
-                    let current_focus = inner.state.focus.get(&owner).map(|focus| focus.thread_id.clone());
-                    let before = inner.state.cards.len();
-                    inner.state.cards.retain(|existing| {
-                        let same = card_no.is_some_and(|no| existing.no == no) || card.is_some_and(|id| existing.message_id == id);
-                        if !same {
-                            return true;
-                        }
-                        if focus_only || existing.focus {
-                            return false;
-                        }
-                        current_focus.as_deref() != Some(existing.thread_id.as_str())
-                    });
-                    if inner.state.cards.len() != before {
-                        self.save(&inner.state);
-                    }
-                }
+                // 会话已切换：不发。卡片留着 `unseen`，审批还在等，退出专注时会列出来，只能带编号批准。
                 return;
             }
             let info = inner.tokens.get(&owner);
