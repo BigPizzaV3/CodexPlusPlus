@@ -317,6 +317,7 @@
     "会话完成时也会更新。": "Also refresh after each turn.",
     "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "The first turn has not been saved yet. Modify context settings after the first response finishes",
     "会话尚未切换到目标供应商，请重试": "The session has not switched to the target provider yet. Please try again.",
+    "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认": "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
     "会话已切换，请重新打开上下文设置": "Conversation changed. Please reopen context settings",
     "会话已删除，请点击新聊天继续": "Conversation deleted. Click New chat to continue",
     "会话已变化，请重新选择后删除": "Conversation changed. Please select it again to delete",

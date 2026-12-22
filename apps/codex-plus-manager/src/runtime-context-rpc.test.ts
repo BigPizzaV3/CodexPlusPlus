@@ -653,4 +653,59 @@ describe("runtime context through host RPC", () => {
     assert.equal(env.sent.at(-1), disabled);
     assert.equal(env.calls.length, 0);
   });
+
+  it("bypasses resume gate for internal sendRequest(thread/resume) during context refresh and exposes restore helper (#3915)", async () => {
+    const sent: Frame[] = [];
+    class Port {
+      postMessage(frame: Frame) { sent.push(frame); }
+    }
+    const win: any = { MessagePort: Port, __codexPlusContextRefreshPending: new Set(["thread"]) };
+    const providerCalls: any[] = [];
+    const inspectEnv = new Function(
+      "window", "codexPlusBackendSettings", "prepareCodexThreadProviderResume",
+      "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
+      "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast", "codexPerModelContextEnabled",
+      "prepareCodexThreadContextStart", "preloadCodexThreadColdContext", "noteCodexThreadRuntimeContext",
+      "codexPlusAppServerClient", "refreshCodexThreadModelBeforeTurn",
+      "codexGatewayRecoveryEnabled", "prepareCodexGatewayReconnect",
+      "runCodexPlusExtensionCallback", "codexPlusRpcMiddlewareTimeoutMsOverride",
+      `${source}\nreturn { makeSend: codexPlusRpcContextSendRequest, planFrame: codexPlusRpcPlanFrame };`,
+    )(
+      win, { providerSyncEnabled: true },
+      async (params: any) => { providerCalls.push(params); return null; },
+      new Map(), new Map(), (_n: string, v: any) => v, () => {}, () => {}, () => true,
+      async (_m: string, p: any) => p, async () => true, () => {}, async () => ({}),
+      async () => false, () => false, async () => {}, (_k: string, _n: string, r: any) => ({ ok: true, value: r() }), 40,
+    );
+    const port = new Port();
+    port.postMessage(["push", ["pipeline", -19, ["subscribe"], [{
+      type: "notification", key: { hostId: "local" }, methods: [["turn/completed"]], listener: ["export", -3],
+    }]]]);
+    // 模拟正在刷新上下文时的内部 sendRequest("thread/resume", { excludeTurns: true })，
+    // 绝不能被 codexPlusRpcPlanResume 拦进供应商准备闸门而与 __codexPlusContextRefreshPending 自锁。
+    const internalRestore: Frame = ["push", ["pipeline", -19, ["sendRequest"],
+      ["thread/resume", { threadId: "thread", excludeTurns: true }]]];
+    assert.equal(inspectEnv.planFrame(internalRestore, port), null,
+      "internal sendRequest(thread/resume) during context refresh must bypass resume gate");
+    assert.equal(providerCalls.length, 0);
+
+    // 通过 RPC 通道传入的 sendRequest 应带 restore 方法，即使外层 signal 已中止仍可恢复订阅。
+    const restoredCalls: any[] = [];
+    const controller = new AbortController();
+    controller.abort(new Error("aborted"));
+    const wrapped = inspectEnv.makeSend({
+      sendRequest: async (method: string, params: any, options: any) => {
+        restoredCalls.push({ method, params, options });
+        return { thread: { status: { type: "idle" } } };
+      },
+      resumeThread: async () => ({}),
+    }, controller.signal);
+    assert.equal(typeof wrapped.restore, "function", "RPC context sendRequest must expose restore() for post-abort resubscribe");
+    await wrapped.restore({ threadId: "thread", excludeTurns: true }, { timeoutMs: 5000 });
+    assert.deepEqual(restoredCalls, [{
+      method: "thread/resume",
+      params: { threadId: "thread", excludeTurns: true },
+      options: { timeoutMs: 5000 },
+    }]);
+  });
 });

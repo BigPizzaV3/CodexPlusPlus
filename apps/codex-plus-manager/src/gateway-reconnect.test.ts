@@ -391,6 +391,52 @@ describe("gateway reconnect on the next turn", () => {
     assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
     assert.equal(resumeCall.params.config?.model_reasoning_effort, "high");
   });
+
+  it("restores subscription before rejecting when gateway reconnect unload times out (#3915)", async () => {
+    let now = 1000;
+    const calls: { method: string; params: any }[] = [];
+    let generation = "one";
+    const stuckSend = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === "thread/read") {
+        return { thread: { status: { type: "idle" }, modelProvider: "custom", model: "saved", ephemeral: false } };
+      }
+      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "thread/turns/list") return { data: [{}] };
+      if (method === "thread/unsubscribe") return {};
+      if (method === "thread/resume") return { modelProvider: "custom", thread: { status: { type: "idle" } } };
+      throw new Error(`Unexpected method: ${method}`);
+    };
+    const window: any = {};
+    const api = new Function("window", "codexRemoteSessionActiveProfile",
+      "postJson", "codexAppServerPreparationTimeoutMs", "codexBridgePreparationReadTimeoutMs",
+      "sendCodexPlusDiagnostic", "showToast", "Date", "setTimeout", "clearTimeout",
+      `${readFragment}\n${fragment}\nreturn { reconnect: prepareCodexGatewayReconnect, baseline: initializeCodexGatewayBaseline };`)(
+      window,
+      () => ({ id: "codex-plus-gateway" }),
+      async () => ({ status: "ok", active: true, generation }),
+      30, 30, () => {}, () => {},
+      { now: () => now },
+      (cb: () => void, ms: number) => {
+        if (ms >= 100000) return 0; // 不提前触发外层 120s 准备超时
+        now += ms;
+        cb();
+        return 1;
+      },
+      () => {},
+    );
+    await api.baseline(true);
+    generation = "two";
+    await assert.rejects(
+      api.reconnect("turn/start", { threadId: "thread", model: "chosen", effort: "high" }, "local", stuckSend, null),
+      /会话仍被占用/,
+    );
+    assert.deepEqual(
+      calls.filter((item) => item.method === "thread/resume").at(-1),
+      { method: "thread/resume", params: { threadId: "thread", excludeTurns: true } },
+      "must re-subscribe before rejecting gateway reconnect timeout",
+    );
+  });
 });
 
 describe("bridge preparation read deadlines (#3137)", () => {
