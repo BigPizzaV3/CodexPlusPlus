@@ -9670,3 +9670,88 @@ base_url = "https://responses.example.test/v1"
         );
     }
 }
+
+/// #3916：当前会话身份与实时配置都已切到 custom、不再使用 openai 身份时，
+/// 清理残留的本工具托管 openai_base_url；绝不动用户自己写的 openai_base_url，
+/// 也不清理仍处于 openai 身份的配置。
+#[test]
+fn ensure_proxy_config_cleans_stale_managed_openai_base_url_for_custom_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.toml");
+    let custom_gateway = RelayProfile {
+        id: codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.to_string(),
+        name: "Codex++ 本地服务".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: "http://127.0.0.1:57321/gw/codex/v1".to_string(),
+        upstream_base_url: "http://127.0.0.1:57321/gw/codex/v1".to_string(),
+        api_key: "cpx-gw-fixture".to_string(),
+        config_contents: r#"model_provider = "custom"
+
+[model_providers.custom]
+name = "Codex++ 本地服务"
+wire_api = "responses"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+experimental_bearer_token = "cpx-gw-fixture"
+requires_openai_auth = false
+"#
+        .to_string(),
+        ..RelayProfile::default()
+    };
+    let settings = BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: custom_gateway.id.clone(),
+        relay_profiles: vec![custom_gateway],
+        ..BackendSettings::default()
+    };
+
+    // 1. 实时配置为 custom 身份且残留本工具托管的 openai_base_url：清理残留。
+    std::fs::write(
+        &config_path,
+        r#"model_provider = "custom"
+openai_base_url = "http://127.0.0.1:57321/v1"
+
+[model_providers.custom]
+name = "Codex++ 本地服务"
+wire_api = "responses"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+experimental_bearer_token = "cpx-gw-fixture"
+requires_openai_auth = false
+"#,
+    )
+    .unwrap();
+    assert!(ensure_active_protocol_proxy_config_in_home(temp.path(), &settings).unwrap());
+    let updated = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!updated.contains("openai_base_url"), "{updated}");
+    assert!(
+        updated.contains(r#"base_url = "http://127.0.0.1:57321/gw/codex/v1""#),
+        "{updated}"
+    );
+    assert!(!ensure_active_protocol_proxy_config_in_home(temp.path(), &settings).unwrap());
+
+    // 2. 用户自己写的 openai_base_url（含外部或非托管回环地址）：原样保留。
+    for user_url in [
+        "https://user-openai.example/v1",
+        "http://127.0.0.1:15721/v1",
+    ] {
+        let original = format!(
+            "model_provider = \"custom\"\nopenai_base_url = \"{user_url}\"\n\n[model_providers.custom]\nname = \"Codex++ 本地服务\"\nwire_api = \"responses\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\n"
+        );
+        std::fs::write(&config_path, &original).unwrap();
+        assert!(!ensure_active_protocol_proxy_config_in_home(temp.path(), &settings).unwrap());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    }
+
+    // 3. 实时配置仍使用 openai 身份：必须保留 openai_base_url，避免旧会话直接连官方失败。
+    let openai_live = r#"model_provider = "openai"
+openai_base_url = "http://127.0.0.1:57321/v1"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+base_url = "http://127.0.0.1:57321/gw/codex/v1"
+"#;
+    std::fs::write(&config_path, openai_live).unwrap();
+    assert!(!ensure_active_protocol_proxy_config_in_home(temp.path(), &settings).unwrap());
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), openai_live);
+}
