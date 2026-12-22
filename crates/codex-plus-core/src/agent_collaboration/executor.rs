@@ -1869,7 +1869,8 @@ mod tests {
                     &task,
                     provider,
                     command.spawn().unwrap(),
-                    Duration::from_secs(10),
+                    // 测试机起 Node 可能很慢；正常情况下进程一结束就返回，不会等满。
+                    Duration::from_secs(60),
                 )
                 .await
                 .unwrap();

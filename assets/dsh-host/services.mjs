@@ -1684,6 +1684,8 @@ export function createWebhookRuntime() {
 /** 跨进程共享的任务快照里最多带多少输出（尾部）。 */
 const JOB_SNAPSHOT_OUTPUT = 64 * 1024
 const JOB_POLL_MS = 300
+/** 还没结束的状态：「正在停止」也不算结束。 */
+const jobActive = (status) => status === 'running' || status === 'stopping'
 
 /** 进程是否还在（任务快照里记着跑它的进程）。 */
 function processAlive(pid) {
@@ -1737,13 +1739,13 @@ export function createJobs(emit, { dir } = {}) {
     }
     emit?.('jobs/change', [view(job)])
   }
-  /** 别的进程的任务快照；跑它的进程已经退出却还标着 running 的，按失败处理。 */
+  /** 别的进程的任务快照；跑它的进程已经退出却还没标结束的，按失败处理。 */
   const readSnapshot = (id) => {
     const path = snapshotPath(id)
     if (!path || !existsSync(path)) return undefined
     try {
       const snapshot = JSON.parse(readFileSync(path, 'utf8'))
-      if (snapshot?.view?.status === 'running' && snapshot.pid !== process.pid && !processAlive(snapshot.pid)) {
+      if (jobActive(snapshot?.view?.status) && snapshot.pid !== process.pid && !processAlive(snapshot.pid)) {
         snapshot.view = { ...snapshot.view, status: 'failed', detail: '跑这个任务的进程已经退出' }
       }
       return snapshot
@@ -1878,7 +1880,7 @@ export function createJobs(emit, { dir } = {}) {
       }
       for (;;) {
         const snapshot = readSnapshot(id) ?? found.snapshot
-        if (snapshot.view.status !== 'running' || Date.now() >= deadline || signal?.aborted) return snapshot.view
+        if (!jobActive(snapshot.view.status) || Date.now() >= deadline || signal?.aborted) return snapshot.view
         await new Promise((resolve) => setTimeout(resolve, Math.min(JOB_POLL_MS, Math.max(0, deadline - Date.now()))))
       }
     },
