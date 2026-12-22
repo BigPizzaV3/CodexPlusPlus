@@ -239,7 +239,7 @@
         <li><b>直连</b>：点一家供应商的「使用」，Codex 直接连它。离不开本地服务的供应商收在列表下方；在聚合时点「使用」，会先断开本地服务再切过去。详见 <a href="#direct">Codex 直连与多开</a>。</li>
       </ul>
       <h3>Codex 登录身份</h3>
-      <p>同一页下面的「Codex 登录身份」决定 Codex 自己用哪个身份登录：<span class="ui">ChatGPT 账号</span> <span class="ui">虚拟账号</span> <span class="ui">不登录</span>。选虚拟账号时，用 API Key 也能打开代码审查、图像、插件等 ChatGPT 专属入口，模型仍走你选的供应商；官方登录的供应商下虚拟账号不可选。改完关掉所有 Codex 实例，从 Codex++ 重新启动。</p>
+      <p>同一页下面的「Codex 登录身份」决定 Codex 自己用哪个身份登录：<span class="ui">ChatGPT 账号</span> <span class="ui">纯 API</span>。纯 API 下打开<span class="ui">解锁更多入口</span>，用 API Key 也能打开代码审查、图像、插件等 ChatGPT 专属入口，模型仍走你选的供应商；官方登录的供应商下打不开这个开关。改完关掉所有 Codex 实例，从 Codex++ 重新启动；直接打开 Codex 时仍是普通的纯 API，不受影响。</p>
       <h3>其他 Agent</h3>
       <div class="g-table">
         <table>
@@ -366,7 +366,7 @@
       <h3>Codex 下面的其他页面</h3>
       <ul>
         <li><b>启动急救</b>：Codex 打不开时用。可以关掉内置拓展总开关、切独立模式、逐个关本地拓展、恢复默认皮肤；</li>
-        <li><b>Codex 插件</b>：官方插件目录的快照，选了虚拟账号时不登录 ChatGPT 也能装；Codex++ 自己的拓展在「万物皆拓展」里；</li>
+        <li><b>Codex 插件</b>：官方插件目录的快照，打开「解锁更多入口」后不登录 ChatGPT 也能装；Codex++ 自己的拓展在「万物皆拓展」里；</li>
         <li><b>万物皆拓展</b>：精选、社区、本地、我发布的、导入 dsh 插件几个页签，右上方有「对话造拓展」和「热重载拓展」；</li>
         <li><b>微信连接</b>：扫码连接本机 Codex，出门也能派活；</li>
         <li><b>远程控制</b>：在浏览器或手机上操控 Codex 的会话；还能配置钉钉、飞书群机器人，任务完成、出错或等审批时推送到群里；</li>
@@ -386,7 +386,7 @@
           <tbody>
             <tr><td>官方登录</td><td>使用 ChatGPT / Codex 官方账号，官方额度与插件市场。</td></tr>
             <tr><td>官方登录 + API</td><td>保留官方登录与插件入口，模型请求走兼容 API，不消耗官方额度。</td></tr>
-            <tr><td>纯 API</td><td>自定义 Base URL / Key，无需官方账号；想要插件等专属入口，「Codex 登录身份」选虚拟账号。</td></tr>
+            <tr><td>纯 API</td><td>自定义 Base URL / Key，无需官方账号；想要插件等专属入口，在「Codex 登录身份」下打开「解锁更多入口」。</td></tr>
             <tr><td>故障转移 / 模型聚合</td><td><b>故障转移</b>：多家之间失败切换与轮转；<b>模型聚合</b>：带 <code>cpx-供应商ID/模型名</code> 前缀的模型固定发往对应成员。</td></tr>
           </tbody>
         </table>
