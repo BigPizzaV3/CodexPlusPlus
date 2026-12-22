@@ -317,6 +317,7 @@
     "会话完成时也会更新。": "Also refresh after each turn.",
     "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "The first turn has not been saved yet. Modify context settings after the first response finishes",
     "会话尚未切换到目标供应商，请重试": "The session has not switched to the target provider yet. Please try again.",
+    "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
     "会话已切换，请重新打开上下文设置": "Conversation changed. Please reopen context settings",
     "会话已删除，请点击新聊天继续": "Conversation deleted. Click New chat to continue",
     "会话已变化，请重新选择后删除": "Conversation changed. Please select it again to delete",

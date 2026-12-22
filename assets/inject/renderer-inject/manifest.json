@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3249
+      "lines": 3250
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3394
+      "lines": 3395
     },
     {
       "name": "01-registry.js",
@@ -43,7 +43,7 @@
     {
       "name": "30-service-tier.js",
       "description": "供应商会话适配、请求桥接与原生状态模块定位",
-      "lines": 1728
+      "lines": 1755
     },
     {
       "name": "31-config-read-deadline.js",
@@ -143,7 +143,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2232
+      "lines": 2352
     },
     {
       "name": "71-model-picker-groups.js",
@@ -218,7 +218,7 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1288
+      "lines": 1292
     },
     {
       "name": "92-extension-host.js",

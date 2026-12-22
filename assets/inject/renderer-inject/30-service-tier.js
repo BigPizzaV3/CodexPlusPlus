@@ -493,16 +493,19 @@
           if (runtimeProvider !== targetProvider) warnCodexActiveOldProvider();
           return null;
         }
+        let rawUnsubscribed = false;
         if (client) {
           if (cached?.resumeState !== "needs_resume") {
             await client.unsubscribeInactiveConversation(threadId);
             signal?.throwIfAborted();
           } else if (current.thread.status.type !== "notLoaded") {
             // 恢复期间再次接入时，宿主缓存仍是 needs_resume，但服务端已重新加载。
+            rawUnsubscribed = true;
             await sendRequest("thread/unsubscribe", { threadId }, options);
             signal?.throwIfAborted();
           }
         } else {
+          rawUnsubscribed = true;
           await sendRequest("thread/unsubscribe", { threadId }, options);
           signal?.throwIfAborted();
         }
@@ -514,7 +517,19 @@
             : await sendRequest("thread/read", { threadId, includeTurns: false }, options);
           signal?.throwIfAborted();
           if (client ? after?.resumeState === "needs_resume" : after.thread.status.type === "notLoaded") break;
-          if (Date.now() >= unloadDeadline) throw new Error("旧供应商会话尚未卸载，请稍后重试");
+          if (Date.now() >= unloadDeadline) {
+            if (rawUnsubscribed && resumeBeforeTurn) {
+              // 卸载超时仍中止发送（绝不沿用旧供应商），但先恢复原订阅，防止界面卡在「正在发送」。
+              state.resuming = ++codexThreadProviderResumeSequence;
+              try {
+                await sendRequest("thread/resume", { threadId, excludeTurns: true },
+                  { ...options, __codexPlusProviderResume: state.resuming });
+              } catch {} finally {
+                state.resuming = null;
+              }
+            }
+            throw new Error("旧供应商会话尚未卸载，请稍后重试");
+          }
           await new Promise((resolve) => setTimeout(resolve, unloadWaitOptions().pollMs));
           signal?.throwIfAborted();
         }
@@ -815,15 +830,27 @@
               resumed = null;
             }
           }
-          const deadline = Date.now() + 70000;
+          const gatewayUnloadTimeoutMs = window.__codexPlusGatewayUnloadTimeoutMs ?? 70000;
+          const gatewayUnloadPollMs = window.__codexPlusGatewayUnloadPollMs ?? 500;
+          const deadline = Date.now() + gatewayUnloadTimeoutMs;
           while (!unloaded && Date.now() < deadline) {
             const current = await sendRequest("thread/read", { threadId, includeTurns: false }, options);
             signal.throwIfAborted();
             unloaded = current.thread.status.type === "notLoaded";
-            if (!unloaded) await new Promise((resolve) => setTimeout(resolve, 500));
+            if (!unloaded) await new Promise((resolve) => setTimeout(resolve, gatewayUnloadPollMs));
             signal.throwIfAborted();
           }
-          if (!unloaded) throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
+          if (!unloaded) {
+            // 卸载超时仍中止发送（绝不沿用旧连接），但先恢复订阅，防止界面卡在「正在发送」。
+            state.resuming = --codexGatewayResumeSequence;
+            try {
+              await sendRequest("thread/resume", { threadId, excludeTurns: true },
+                { ...options, __codexPlusProviderResume: state.resuming });
+            } catch {} finally {
+              state.resuming = null;
+            }
+            throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
+          }
           if (!resumed) {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;

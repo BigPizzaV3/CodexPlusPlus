@@ -484,6 +484,33 @@ describe("provider preparation", () => {
     assert.equal(unloads, 1);
   });
 
+  it("restores subscription before rejecting when raw unsubscribe times out before a turn (#3915)", async () => {
+    const env = runtime();
+    env.subscribe();
+    env.window.__codexPlusUnloadWaitTimeoutMs = 50;
+    env.window.__codexPlusUnloadWaitPollMs = 10;
+    env.state.status = "idle";
+    const methods: { method: string; params: any }[] = [];
+    const send = async (method: string, params: any, options: any) => {
+      methods.push({ method, params });
+      if (method === "thread/unsubscribe") {
+        // 模拟卸载未落地：服务端仍维持 idle 状态。
+        return { status: "ok" };
+      }
+      return env.client.sendRequest(method, params, options);
+    };
+    const params = { threadId: "thread", model: null, reasoningEffort: null };
+    await assert.rejects(
+      env.api.align(params, "local", send, null, null, null, true),
+      /旧供应商会话尚未卸载/,
+    );
+    const lastResume = methods.filter((item) => item.method === "thread/resume").at(-1);
+    assert.deepEqual(lastResume, {
+      method: "thread/resume",
+      params: { threadId: "thread", excludeTurns: true },
+    }, "must re-subscribe before rejecting so the UI does not stay stuck sending");
+  });
+
   it("confirms the actual connection once despite stale host labels and switches back after index sync", async () => {
     const env = runtime();
     env.subscribe();
