@@ -1370,7 +1370,6 @@ export const EN_PLAIN: Record<string, string> = {
   "手动停止": "Stopped by user",
   "下载中…": "Downloading…",
   "就绪": "Ready",
-  "先填允许的微信用户 ID（不能是 *）并选好工作目录，才能打开": "Fill in allowed WeChat user IDs (not *) and pick a working directory first",
   "直连第三方中转站时，Clash Verge Rev 的 TUN 模式、系统代理环境变量和 ~/.codex/.env 都可能让请求走错地方。": "When connecting directly to a third-party relay, Clash Verge Rev TUN mode, system proxy variables and ~/.codex/.env can all send requests the wrong way.",
   "推荐用共享供应商：本身就按模型分发，所有 Agent 都能用。只想给 Codex 直连用，在这里建。": "Shared providers are recommended: they already route by model for every agent. To use it only with Codex direct, create it here.",
   "推荐用本地服务「路由」里的模型组：所有 Agent 都能用。只想给 Codex 直连用，在这里建。": "Model groups under the local service's Routing are recommended: every agent can use them. To use it only with Codex direct, create it here.",
