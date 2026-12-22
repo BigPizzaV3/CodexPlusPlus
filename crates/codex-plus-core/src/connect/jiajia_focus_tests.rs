@@ -170,7 +170,7 @@ fn focus_commands_parse_with_args_aliases_and_fullwidth_slash() {
 fn session_lines_turn_reports_and_project_picking() {
     let thread = ThreadSummary { id: T1.into(), title: "重构登录".into(), cwd: "/work/CodexPlusPlus".into(), state: "运行中".into(), updated_at: 1000 };
     assert_eq!(session_line(1, &thread, 1000 + 180, false), "1. 重构登录 · CodexPlusPlus · 运行中 · 3 分钟前");
-    assert!(session_line(2, &thread, 1000, true).ends_with("（当前专注）"));
+    assert!(session_line(2, &thread, 1000, true).ends_with("（当前专注会话）"));
 
     let done = turn(
         "b",
@@ -268,7 +268,7 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
 
     say(&restarted, "me", "/会话").await;
     assert!(fixture.last_text().contains("1. 写文档"), "新加的会话排最前");
-    assert!(fixture.last_text().contains("重构登录 · CodexPlusPlus · 空闲 · 3 分钟前（当前专注）"));
+    assert!(fixture.last_text().contains("「重构登录」 · CodexPlusPlus · 空闲 · 3 分钟前（当前专注会话）"));
     say(&restarted, "me", "/切换 1").await;
     assert!(fixture.last_text().starts_with("已切换到「写文档」"), "{}", fixture.last_text());
     say(&restarted, "me", "改一下 README").await;
@@ -438,11 +438,11 @@ async fn status_reports_the_current_focus() {
     fixture.add_login_thread();
     let bridge = fixture.bridge();
     say(&bridge, "me", "/状态").await;
-    assert!(fixture.last_text().contains("\n未专注\n"), "{}", fixture.last_text());
+    assert!(fixture.last_text().contains("\n当前专注会话：无\n"), "{}", fixture.last_text());
     say(&bridge, "me", "/进入 11111111").await;
     say(&bridge, "me", "/状态").await;
     let text = fixture.last_text();
-    assert!(text.contains("当前专注：重构登录（空闲）"), "{text}");
+    assert!(text.contains("当前专注会话：「重构登录」\n会话状态：空闲"), "{text}");
     assert!(text.contains("/会话"), "命令列表带上专注命令：{text}");
     say(&bridge, "friend", "/状态").await;
     assert!(!fixture.last_text().contains("专注"), "非本人不显示专注");
@@ -488,7 +488,7 @@ async fn only_replies_that_finish_after_entering_are_forwarded_once() {
     turns.push(json!({ "turnId": "t-3", "status": "failed", "error": { "message": "上游 502" }, "items": [] }));
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!(turns), json!([])));
     bridge.poll_focus(true).await;
-    assert_eq!(fixture.last_text(), "（这一轮出错了：上游 502）");
+    assert_eq!(fixture.last_text(), "会话「重构登录」\n（这一轮出错了：上游 502）");
 
     // 退出后不再转。
     say(&bridge, "me", "/退出").await;
@@ -496,6 +496,57 @@ async fn only_replies_that_finish_after_entering_are_forwarded_once() {
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!(turns), json!([])));
     bridge.poll_focus(true).await;
     assert!(!fixture.gateway.texts().iter().any(|text| text == "又一条"));
+}
+
+#[tokio::test]
+async fn focus_suppresses_global_events_cards_and_backlog_without_replay_on_exit() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Jiajia, true);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/进入 11111111").await;
+    let before = fixture.gateway.texts().len();
+    fixture.jiajia.push("event", "「上下文长度问题」出错了", None, None);
+    fixture.jiajia.push("bot", "「上下文长度问题」这轮报了 503", None, None);
+    fixture.jiajia.push("notice", "「部署」跑完了", None, None);
+    fixture.jiajia.push_card(T2, "部署", command_request(json!(3), json!(["accept", "decline"])));
+    bridge.forward_once().await;
+    assert_eq!(fixture.gateway.texts().len(), before);
+    assert!(bridge.state().cards.is_empty());
+    fixture.jiajia.lock().focus_request = Some(crate::remote_control::jiajia::FocusRequest { thread_id: T2.into(), title: "部署".into(), at: now_ms() });
+    bridge.take_focus_request().await;
+    assert_eq!(bridge.state().focus["me"].thread_id, T1);
+    assert_eq!(fixture.gateway.texts().len(), before);
+    bridge.enqueue("旧的全局提醒", None, None);
+    bridge.enqueue("其他会话", None, Some(T2));
+    bridge.enqueue("本会话", None, Some(T1));
+    say(&bridge, "me", "/状态").await;
+    let texts = fixture.gateway.texts();
+    assert_eq!(texts[before], "你不在时：\n\n本会话");
+    assert!(fixture.last_text().contains("加加主动推送到微信：专注期间暂停"));
+    say(&bridge, "me", "/退出").await;
+    let before = fixture.gateway.texts().len();
+    bridge.forward_once().await;
+    assert_eq!(fixture.gateway.texts().len(), before);
+    fixture.jiajia.push("event", "「上下文长度问题」出错了", None, None);
+    fixture.jiajia.push("bot", "「上下文长度问题」这轮报了 503", None, None);
+    bridge.forward_once().await;
+    assert_eq!(fixture.last_text(), "会话「上下文长度问题」这轮报了 503");
+}
+
+#[tokio::test]
+async fn numbered_focus_cards_still_use_the_session_approval_channel() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+    let requests = [1, 2].map(|id| command_request(json!(id), json!(["accept", "decline"])));
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!(requests)));
+    bridge.poll_focus(true).await;
+    assert!(fixture.last_text().contains("#2"));
+    say(&bridge, "me", "1 #2").await;
+    assert_eq!(fixture.sessions.lock().responded, [(T1.to_string(), json!(2), json!({"decision":"accept"}))]);
+    assert!(fixture.jiajia.lock().responded.is_empty());
 }
 
 #[tokio::test]
@@ -516,6 +567,8 @@ async fn focus_cards_have_no_number_and_bare_digits_approve_them() {
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([request.clone()])));
     say(&bridge, "me", "/进入 11111111").await;
     assert!(fixture.last_text().contains("它在等你处理"));
+    say(&bridge, "me", "/状态").await;
+    assert!(!fixture.last_text().contains("部署"));
     fixture.jiajia.push_card(T1, "重构登录", request.clone());
     let before = fixture.gateway.texts().len();
     bridge.forward_once().await;
@@ -583,7 +636,7 @@ async fn non_owners_and_remote_control_off_get_an_explanation() {
     assert!(fixture.sessions.lock().responded.is_empty() && fixture.jiajia.lock().responded.is_empty());
     assert_eq!(bridge.state().cards.len(), 1, "权限关闭不删除待处理卡片");
     say(&bridge, "me", "/状态").await;
-    assert!(fixture.last_text().contains(&format!("当前专注：重构登录（{WEIXIN_FOCUS_DISABLED}）")));
+    assert!(fixture.last_text().contains(&format!("当前专注会话：「重构登录」\n会话状态：{WEIXIN_FOCUS_DISABLED}")));
     bridge.poll_focus(true).await;
     assert!(bridge.state().focus.contains_key("me"), "远程控制没开不算会话没了");
     fixture.sessions.lock().off = false;

@@ -2731,7 +2731,7 @@ export const EN_PLAIN: Record<string, string> = {
   "加加需要先打开远程控制；没开时消息先按直连处理": "Jiajia needs Remote control turned on; until then messages go directly to Codex",
   "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换": "Used by contacts who haven't picked a mode; send /加加 or /直连 in WeChat to switch",
   "推送到微信": "Push to WeChat",
-  "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批": "Send Jiajia's approval cards and alerts to WeChat even when you're not chatting; reply with a number to approve",
+  "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。": "Jiajia sends approval cards and alerts. Only the current conversation syncs during focus. Alerts resume when you exit focus.",
   "工作目录": "Working directory",
   "选择工作目录": "Choose working directory",
   "选择微信连接工作目录": "Choose WeChat connection working directory",
