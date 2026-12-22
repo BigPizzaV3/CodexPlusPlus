@@ -453,6 +453,21 @@ impl Jiajia {
         Ok(settings)
     }
 
+    /// 仅划分模型上下文，保留网页和微信共用的聊天记录。
+    pub(crate) async fn new_chat(&self) -> anyhow::Result<()> {
+        let mut bot = self.bot.lock().await;
+        if bot.as_ref().is_some_and(|bot| bot.running) || !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bail!("加加仍在处理消息，请等本轮结束后再试");
+        }
+        let mut store = self.store();
+        store.settings.chat_start_after = store.messages.back().map_or(0, |message| message.id);
+        store.save_settings();
+        if let Some(bot) = bot.as_mut() {
+            bot.rotate = true;
+        }
+        Ok(())
+    }
+
     /// 清空聊天：记忆、回访、盯着的会话保留，换一个新会话（不带旧聊天）。
     pub async fn clear_chat(&self) -> anyhow::Result<Value> {
         self.store().clear_chat();
@@ -625,7 +640,8 @@ impl Jiajia {
         let (settings, developer, workspace) = {
             let store = self.store();
             let now = now_ms();
-            let recent = store.page_before(None, 20);
+            let mut recent = store.page_before(None, 20);
+            recent.retain(|message| message.id > store.settings.chat_start_after);
             let developer = prompt::developer_instructions(
                 &prompt::format_now(now),
                 &super::host_display_name(),

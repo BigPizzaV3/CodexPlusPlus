@@ -40,6 +40,10 @@ impl std::fmt::Display for RpcFailure {
 
 impl std::error::Error for RpcFailure {}
 
+#[derive(Debug, thiserror::Error)]
+#[error("原会话正由其他应用占用，原会话映射已保留，未启动新回合")]
+pub(super) struct ActiveWriter;
+
 pub struct SessionControlChannel<'a> {
     pub options_store: &'a super::controls::SessionOptionsStore,
     pub defaults: &'a super::controls::SessionOptions,
@@ -406,10 +410,7 @@ impl CodexAppServer {
                         failure.message.contains("already has an active writer")
                     }) =>
             {
-                bail!(
-                    "原会话正由其他应用占用，请先在该应用中关闭会话；若仍占用则退出该应用后重新发送。\
-                     原会话映射已保留，未启动新回合"
-                );
+                return Err(ActiveWriter.into());
             }
             result => result?,
         };
@@ -618,6 +619,7 @@ impl CodexAppServer {
                     }
                     turn_completed = true;
                 }
+                Some("error") if message["params"]["willRetry"] == true => continue,
                 Some("error") => {
                     let error = deep_string(message.get("params"), &["message", "error"])
                         .unwrap_or_else(|| "Codex app-server 返回未知错误".to_string());
@@ -1572,6 +1574,10 @@ mod tests {
                         let root = std::env::var_os("CODEX_PLUS_SESSION_FIXTURE_ROOT").unwrap();
                         std::fs::write(Path::new(&root).join("active"), "active").unwrap();
                         std::thread::sleep(Duration::from_millis(200));
+                        emit(json!({"method":"error","params":{
+                            "threadId":"original","turnId":turn,"willRetry":true,
+                            "error":{"message":"Reconnecting... 1/5"}
+                        }}));
                         if mode == "release-failed" {
                             emit(json!({"method":"turn/completed","params":{
                                 "threadId":"original","turn":{"id":turn,"status":"failed",
@@ -1678,6 +1684,9 @@ mod tests {
                 monitor
             );
             assert_eq!(result.is_err(), mode == "release-failed");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("fixture failure"), "{error}");
+            }
             assert!(!server.is_running());
             assert!(server.child.try_wait().unwrap().unwrap().success());
             assert_eq!(
@@ -1757,6 +1766,7 @@ mod tests {
         let mut server = fixture_server(root.path(), "release-busy");
         server.initialize().await.unwrap();
         let error = server.prepare_thread(Some("original")).await.unwrap_err();
+        assert!(error.is::<ActiveWriter>());
         assert!(error.to_string().contains("其他应用占用"));
         assert!(error.to_string().contains("原会话映射已保留，未启动新回合"));
         assert!(!root.path().join("active").exists());
