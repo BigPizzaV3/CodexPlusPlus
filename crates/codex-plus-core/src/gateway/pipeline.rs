@@ -151,11 +151,12 @@ pub(super) async fn open_with_cache_session(
     // If the upstream reported actual exhausted quota, replan this same request; the
     // quota recorder already captured the official limit and the resolver commits the new pin.
     if let Some(retry) = retry_request
-        && result.as_ref().is_ok_and(|outcome| matches!(outcome.upstream.status_code(), Some(402 | 403 | 429)))
+        && (result.as_ref().is_ok_and(|outcome| matches!(outcome.upstream.status_code(), Some(402 | 403 | 429)))
+            || result.as_ref().is_err_and(|error| error.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>().is_some_and(|blocked| blocked.status == 429)))
         && let Some(bound) = plan.official_binding.as_deref()
         && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
         && let Some(provider) = gateway.provider(bound)
-        && crate::gateway::quota::confirmed_subscription_exhausted(&provider.relay)
+        && crate::gateway::quota::confirmed_subscription_switch_allowed(&gateway, &provider.relay)
         && let Ok(next) = crate::gateway::route::resolve_plan_for_request(
             &gateway, &plan.agent, &plan.source_model, plan.conversation.as_deref(), &retry.responses_body,
         )

@@ -3001,11 +3001,11 @@ fn resolve_plan_with(
             let relay = relays.iter().find(|(relay, _)| relay.id == bound)
                 .map(|(relay, _)| relay)
                 .ok_or_else(|| anyhow::anyhow!("Bound subscription is not available in this model group"))?;
-            replacing_official = crate::gateway::quota::confirmed_subscription_exhausted(relay);
+            replacing_official = crate::gateway::quota::confirmed_subscription_switch_allowed(gateway, relay);
             if replacing_official {
                 relays.retain(|(relay, _)| relay.id != bound
                     && crate::official_login::member_uses_official_login_transport(relay)
-                    && !crate::gateway::quota::confirmed_subscription_exhausted(relay));
+                    && !crate::gateway::quota::confirmed_subscription_switch_allowed(gateway, relay));
             } else {
                 relays.retain(|(relay, _)| relay.id == bound);
             }
@@ -5865,6 +5865,41 @@ mod tests {
         gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
         let later = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
         assert_eq!(reset_ids(&later), ["permanent-b"]);
+    }
+
+    #[test]
+    fn subscription_reset_priority_switches_permanent_binding_at_configured_cap() {
+        use crate::gateway::quota::{ProviderQuota, QuotaWindow, record_for_relay};
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+        let model = "permanent-config-cap";
+        let session = Some("permanent-config-cap-session");
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("permanent-config-a", model, 900_000),
+            reset_subscription("permanent-config-b", model, 1_800_000),
+        ]);
+        gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
+            window_used_percent_limits: [("300".to_string(), 98)].into_iter().collect(),
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            ..Default::default()
+        });
+        let set_used = |relay: &RelayProfile, used_percent: f64| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            record_for_relay(relay, ProviderQuota {
+                windows: vec![QuotaWindow { window_minutes: Some(300), used_percent,
+                    resets_at_ms: Some(now + 900_000), ..Default::default() }],
+                updated_at_ms: now, windows_complete: true, ..Default::default()
+            });
+        };
+        set_used(&gw.providers[0].relay, 97.9);
+        let first = resolve_plan(&gw, &ToolId::Codex, model, session).unwrap();
+        assert_eq!(first.official_binding.as_deref(), Some("permanent-config-a"));
+        set_used(&gw.providers[0].relay, 98.0);
+        let next = resolve_plan(&gw, &ToolId::Codex, model, session).unwrap();
+        assert_eq!(next.official_binding.as_deref(), Some("permanent-config-b"));
+        assert_eq!(reset_ids(&next), ["permanent-config-b"]);
+        set_used(&gw.providers[0].relay, 20.0);
+        let again = resolve_plan(&gw, &ToolId::Codex, model, session).unwrap();
+        assert_eq!(again.official_binding.as_deref(), Some("permanent-config-b"));
     }
 
     #[test]

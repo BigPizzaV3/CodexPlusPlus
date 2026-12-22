@@ -306,6 +306,32 @@ pub(super) fn confirmed_subscription_exhausted(relay: &RelayProfile) -> bool {
         reset_priority_rank(quota_for_relay(view).as_ref(), None, now_ms()) == ResetRank::Limited
     })
 }
+/// A real routed request may switch a pinned subscription at its configured admission limit,
+/// but only when the selected policy explicitly permits the next subscription. Unknown/stale
+/// readings and ordinary transport failures are not confirmed quota evidence.
+pub(super) fn confirmed_subscription_switch_allowed(gateway: &GatewaySettings, relay: &RelayProfile) -> bool {
+    let views = relay.credential_views();
+    let now = now_ms();
+    !views.is_empty() && views.iter().all(|view| {
+        let quota = quota_for_relay(view);
+        let policy = shared_policy(gateway, view);
+        if policy.as_ref().is_some_and(|p| matches!(p.on_limit, SubscriptionLimitAction::Stop)) {
+            return false;
+        }
+        if confirmed_subscription_exhausted(view) {
+            return true;
+        }
+        policy.as_ref().is_some_and(|p| {
+            matches!(p.on_limit, SubscriptionLimitAction::NextPermitted)
+                && p.default_used_percent_limit != Some(0)
+                && reset_priority_rank(quota.as_ref(), Some(p), now) == ResetRank::Limited
+                && dispatch_decision_at(gateway, view, now).is_err_and(|e| {
+                    e.status == 429 && matches!(e.action, SubscriptionLimitAction::NextPermitted)
+                })
+        })
+    })
+}
+
 pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, relay: &RelayProfile) -> ResetRank {
     let now = now_ms();
     relay.credential_views().iter().map(|view| {
