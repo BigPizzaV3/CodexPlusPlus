@@ -11,7 +11,7 @@ const bundle = buildSync({
     export { ProvidersView, ProviderAdder, useAccountLogin } from './GatewayProviders';
     export { ProviderRowReadings, providerRowSubtitle } from './ProviderRowReadings';
     export { ModelPicker } from './ProviderFormDialog';
-    export { CodexProviderList } from './CodexConnectionMode';
+    export { CodexModelGroupsSection, CodexProviderList } from './CodexConnectionMode';
     export { PoolProviderEditHost } from './CodexPoolEditHost';
     export { DirectProxyField } from './RelayEditor';
     export { ProviderGatewayProxyFields } from './ProviderExtrasDialog';

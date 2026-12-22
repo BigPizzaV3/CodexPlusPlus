@@ -828,6 +828,120 @@ test("Claude 聚合列表在标题行放默认模型，开关只修改当前 Age
   assert.match(functionSource("RelayScreen"), /<CodexModelGroupsSection/);
 });
 
+test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由组视角执行", async () => {
+  const scopedPayload = (overrides: Record<string, unknown> = {}) => {
+    const base = gatewayData(poolEntry("p1", { protocol: "anthropicMessages", models: ["claude-sonnet-4", "gpt-5.4"] }));
+    return {
+      ...base,
+      groups: [],
+      agentGroups: [
+        { agent: "claude", groups: [{ id: "cc-only", name: "CC 专属组", mode: "failover", disabled: false, members: [{ model: "claude-sonnet-4", weight: 1 }] }] },
+        { agent: "claude-desktop", groups: [{ id: "cd-only", name: "CD 专属组", mode: "failover", disabled: false, members: [{ model: "claude-sonnet-4", weight: 1 }] }] },
+        { agent: "codex", groups: [{ id: "codex-only", name: "Codex 专属组", mode: "failover", disabled: false, members: [{ model: "gpt-5.4", weight: 1 }] }] },
+      ],
+      gateway: {
+        ...base.gateway,
+        bindings: {
+          ...base.gateway.bindings,
+          claude: { ...gateway.blankBinding(), enabled: true, model: "claude-sonnet-4" },
+          "claude-desktop": { ...gateway.blankBinding(), enabled: true, model: "claude-sonnet-4" },
+          codex: { ...gateway.blankBinding(), enabled: true, model: "gpt-5.4" },
+        },
+        ...(overrides.gateway as Record<string, unknown> | undefined),
+      },
+      agents: [
+        { agent: "claude", enabled: true },
+        { agent: "claude-desktop", enabled: true },
+        { agent: "codex", enabled: true, defaultModel: "gpt-5.4" },
+      ],
+      ...overrides,
+    };
+  };
+
+  const results: Record<string, { warnings: unknown[][]; savedModels: unknown[] }> = {};
+  const summarize = (calls: Array<[string, Record<string, unknown>]>) =>
+    calls.map(([command, args]) => [command, args.agent, (args.binding as { model?: string } | undefined)?.model, args.reconnect ?? null]);
+
+  // (1) ClaudeProviders.useGroup（claude 与 claude-desktop）
+  for (const [agent, label] of [
+    ["claude", "设为 Claude Code 的默认模型"],
+    ["claude-desktop", "设为 Claude Desktop 的默认模型"],
+  ] as const) {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const notices: unknown[][] = [];
+    const ui = gatewayUI(async (command, args) => { calls.push([command, args]); return { status: "ok", message: "已保存" }; });
+    ui.publishGatewayPayload(scopedPayload());
+    const screen = ui.mount(ui.ClaudeProviders, { agent, notify: async (...args: unknown[]) => { notices.push(args); } });
+    action(screen(), label).onClick();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    results[`useGroup:${agent}`] = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
+  }
+
+  // (2) ClaudeProviders.connectCodeAggregate 应保留原保存的 Agent 专属模型组
+  {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const notices: unknown[][] = [];
+    const ui = gatewayUI(async (command, args) => { calls.push([command, args]); return { status: "ok", message: "已保存" }; });
+    const base = scopedPayload();
+    ui.publishGatewayPayload({
+      ...base,
+      gateway: {
+        ...base.gateway,
+        bindings: {
+          ...base.gateway.bindings,
+          claude: { ...gateway.blankBinding(), enabled: false, model: "group/cc-only" },
+        },
+      },
+      agents: [
+        { agent: "claude", enabled: false },
+        { agent: "claude-desktop", enabled: true },
+        { agent: "codex", enabled: true, defaultModel: "gpt-5.4" },
+      ],
+    });
+    const screen = ui.mount(ui.ClaudeProviders, { agent: "claude", notify: async (...args: unknown[]) => { notices.push(args); } });
+    const switchNode = find(screen(), (p) => typeof p.onAggregate === "function");
+    switchNode.props.onAggregate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    results.connectCodeAggregate = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
+  }
+
+  // (3) CodexModelGroupsSection.useGroup
+  {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const notices: unknown[][] = [];
+    const ui = gatewayUI();
+    const payload = scopedPayload();
+    const section = ui.mount(ui.CodexModelGroupsSection, {
+      payload,
+      busy: null,
+      run: async (_key: string, command: string, args: Record<string, unknown>) => { calls.push([command, args]); },
+      notify: async (...args: unknown[]) => { notices.push(args); },
+    });
+    action(section(), "设为 Codex 默认模型").onClick();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    results["useGroup:codex"] = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
+  }
+
+  assert.deepEqual(results, {
+    "useGroup:claude": {
+      warnings: [],
+      savedModels: [["save_gateway_binding", "claude", "group/cc-only", null]],
+    },
+    "useGroup:claude-desktop": {
+      warnings: [],
+      savedModels: [["save_gateway_binding", "claude-desktop", "group/cd-only", null]],
+    },
+    connectCodeAggregate: {
+      warnings: [],
+      savedModels: [["save_gateway_binding", "claude", "group/cc-only", null]],
+    },
+    "useGroup:codex": {
+      warnings: [],
+      savedModels: [["save_gateway_binding", "codex", "group/codex-only", true]],
+    },
+  });
+});
+
 test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测试入口", () => {
   const { ui, view } = relay();
   const list = find(view(), (p) => p.onSwitchProfile);
