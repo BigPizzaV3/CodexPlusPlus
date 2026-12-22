@@ -37,8 +37,9 @@ import "./cx-pages-settings.css";
 import "./cx-tray.css";
 import "./display-preferences.css";
 import { loadDisplayPreferences } from "./display-preferences";
-import { applyManagerDisplay } from "./DisplaySettings";
+import { applyManagerDisplay, setInitialDisplayReady } from "./DisplaySettings";
 import { installSwitchOnlyClicks } from "./switch-only";
+import { applyResolvedTheme, loadThemePreference, resolveTheme, systemPrefersDark } from "./theme-mode";
 
 /* ── Bundled fonts (offline, no Google Fonts request) ──
      Fontsource packages ship woff2 files that Vite bundles into dist/.
@@ -145,9 +146,12 @@ if (app instanceof HTMLElement) {
   // 只有主窗口去掉了系统标题栏；托盘面板、悬浮预览本来就没有标题栏。
   if (hash !== "#tray-panel" && hash !== "#cu-pip") {
     applyMacTitlebarClass();
+    applyResolvedTheme(resolveTheme(loadThemePreference(), systemPrefersDark()));
     const display = loadDisplayPreferences();
     document.documentElement.dataset.managerDensity = display.density;
-    if (display.zoom !== 100) void applyManagerDisplay(display).catch(() => {});
+    if (display.zoom !== 100) {
+      setInitialDisplayReady(applyManagerDisplay(display).catch(() => {}));
+    }
   }
   const root = createRoot(app);
   // 英文词典和窗口界面一起加载，都到了再渲染第一帧（不会先闪一下中文）。

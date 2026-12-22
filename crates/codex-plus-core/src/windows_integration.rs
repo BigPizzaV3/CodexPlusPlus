@@ -24,8 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
-    RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
@@ -43,9 +43,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetWindowLongW, ShowWindow, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -2071,6 +2072,54 @@ fn with_created_current_user_key<T>(
 #[cfg(windows)]
 fn slice_as_u8(value: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), std::mem::size_of_val(value)) }
+}
+
+#[cfg(windows)]
+pub fn system_prefers_dark() -> Option<bool> {
+    let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = wide_null("AppsUseLightTheme");
+    let mut apps_use_light_theme = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: subkey 与 value_name 均为以 NUL 结尾的 UTF-16 缓冲区，输出指向本地 u32。
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut apps_use_light_theme as *mut u32).cast()),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    Some(apps_use_light_theme == 0)
+}
+
+/// 给顶层主窗口补充 `WS_CLIPCHILDREN`（#3909）：
+/// tao 默认顶层窗口带 `CS_HREDRAW | CS_VREDRAW` 但不带 `WS_CLIPCHILDREN`，最大化或缩放时
+/// 父窗口的 `WM_ERASEBKGND` 会连同子窗口区域一起重绘，与异步缩放的 WebView2 叠加造成闪白。
+/// 补充 `WS_CLIPCHILDREN` 后，父窗口仅擦除未被子窗口覆盖的新露出区域，不破坏边框与系统动画。
+#[cfg(windows)]
+pub fn ensure_window_clip_children(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    // SAFETY: raw_hwnd 来自 Tauri 主窗口句柄；仅在原样式基础上补充 WS_CLIPCHILDREN。
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        if style == 0 {
+            return false;
+        }
+        let clip_children = WS_CLIPCHILDREN.0 as i32;
+        if (style & clip_children) != 0 {
+            return true;
+        }
+        SetWindowLongW(hwnd, GWL_STYLE, style | clip_children);
+    }
+    true
 }
 
 #[cfg(windows)]
