@@ -634,6 +634,8 @@ pub struct JiajiaBridge {
     fallback: BridgeSettings,
     log: PushLog,
     inner: Mutex<Inner>,
+    #[cfg(test)]
+    test_catalog: Mutex<Option<Value>>,
 }
 
 impl JiajiaBridge {
@@ -678,7 +680,22 @@ impl JiajiaBridge {
                 focus_exports: VecDeque::new(),
                 direct_thread: None,
             }),
+            #[cfg(test)]
+            test_catalog: Mutex::new(None),
         }
+    }
+
+    pub(super) async fn model_catalog(&self) -> Value {
+        #[cfg(test)]
+        if let Some(catalog) = self.test_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return catalog;
+        }
+        crate::model_catalog::read_codex_model_catalog().await
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_catalog(&self, catalog: Value) {
+        *self.test_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(catalog);
     }
 
     /// 加加还没有单独配置时使用微信连接的模型设置。
@@ -775,7 +792,16 @@ impl JiajiaBridge {
         let plain = !message.has_attachments();
         let approval = (is_owner && plain).then(|| parse_approval(text)).flatten();
         let command = parse_command(text);
-        let model_command = plain.then(|| super::controls::model_command(text)).flatten();
+        let raw_model_command = plain.then(|| super::controls::model_command(text)).flatten();
+        let mut cached_catalog = None;
+        let model_command = if let Some(cmd) = raw_model_command {
+            let catalog = self.model_catalog().await;
+            let resolved = super::controls::resolve_model_command(cmd, &catalog);
+            cached_catalog = Some(catalog);
+            resolved
+        } else {
+            None
+        };
         let settings = self.settings();
         let mode = self.mode_of(&self.inner(), peer, &settings);
         let reset = plain && matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments");
@@ -828,14 +854,22 @@ impl JiajiaBridge {
                 self.reply(peer, token, "已按默认设置新开加加会话。\n当前专注会话：无\n模型和推理强度保持不变。").await;
                 return Inbound::Handled;
             }
-            if let Some((key, arg)) = model_command {
+            if let Some(parsed) = model_command {
                 let focus = self.focus_of(peer);
-                let catalog = crate::model_catalog::read_codex_model_catalog().await;
-                let result = if !is_owner || (focus.is_none() && (mode == PeerMode::Direct ||
-                    (!self.port.needs_model() && self.port.unavailable_reason().await.is_some()))) {
-                    self.change_direct_model(peer, key, arg, &catalog)
-                } else {
-                    self.change_model(focus.as_ref(), key, arg, &catalog).await
+                let catalog = match cached_catalog {
+                    Some(catalog) => catalog,
+                    None => self.model_catalog().await,
+                };
+                let result = match parsed {
+                    Err(error) => Err(error),
+                    Ok(change) => {
+                        if !is_owner || (focus.is_none() && (mode == PeerMode::Direct ||
+                            (!self.port.needs_model() && self.port.unavailable_reason().await.is_some()))) {
+                            self.change_direct_model_change(peer, &change, &catalog)
+                        } else {
+                            self.change_model_change(focus.as_ref(), &change, &catalog).await
+                        }
+                    }
                 };
                 let reply = result.unwrap_or_else(|error| format!("模型设置失败：{error}"));
                 self.reply(peer, token, &reply).await;
@@ -924,43 +958,72 @@ impl JiajiaBridge {
         Inbound::Handled
     }
 
+    #[cfg(test)]
     fn change_direct_model(&self, peer: &str, key: &str, arg: &str, catalog: &Value) -> anyhow::Result<String> {
         let change = super::controls::model_change(key, arg, catalog)?;
-        let store = super::controls::SessionOptionsStore::for_peer(&self.account_id, peer);
-        let mut saved = store.load()?;
-        saved.apply_change(&change);
-        let effective = saved.resolve(&self.initial_options(), catalog);
-        saved.validate_resolved(catalog, &effective)?;
-        store.save(saved)?;
-        Ok(effective.model_reply("直连"))
+        self.change_direct_model_change(peer, &change, catalog)
     }
 
+    fn change_direct_model_change(&self, peer: &str, change: &Value, catalog: &Value) -> anyhow::Result<String> {
+        let store = super::controls::SessionOptionsStore::for_peer(&self.account_id, peer);
+        let mut saved = store.load()?;
+        let defaults = self.initial_options();
+        let current = saved.resolve(&defaults, catalog);
+        let current_json = json!({ "model": current.model, "effort": current.reasoning_effort });
+        let mut checked = super::controls::checked_model_change(catalog, &current_json, change)?;
+        saved.apply_change(&checked.change);
+        // 若只换模型回退到默认档位且新模型未声明 defaultReasoningEffort，
+        // 但连接默认 defaults.reasoning_effort 不被新模型支持，则选一个新模型支持的档位覆盖，避免下轮校验失败。
+        if checked.reset_effort_from.is_some()
+            && checked.options.reasoning_effort.is_empty()
+            && !defaults.reasoning_effort.is_empty()
+            && super::controls::validate_effort(catalog, &saved.resolve(&defaults, catalog)).is_err()
+            && let Some(levels) = super::controls::supported_efforts(catalog, &saved.model)
+            && let Some(fallback) = levels
+                .iter()
+                .find(|level| level.as_str() == "medium")
+                .or_else(|| levels.first())
+        {
+            saved.reasoning_effort = fallback.clone();
+            checked.options.reasoning_effort = fallback.clone();
+        }
+        let effective = saved.resolve(&defaults, catalog);
+        saved.validate_resolved(catalog, &effective)?;
+        store.save(saved)?;
+        Ok(effective.model_reply_with_note("直连", checked.reset_effort_from.as_deref()))
+    }
+
+    #[cfg(test)]
     async fn change_model(&self, focus: Option<&focus::FocusState>, key: &str, arg: &str, catalog: &Value) -> anyhow::Result<String> {
         let change = super::controls::model_change(key, arg, catalog)?;
+        self.change_model_change(focus, &change, catalog).await
+    }
+
+    async fn change_model_change(&self, focus: Option<&focus::FocusState>, change: &Value, catalog: &Value) -> anyhow::Result<String> {
         let initialize = focus.is_none() && self.port.needs_model();
         let (label, current) = if let Some(focus) = focus {
             self.sessions.check_access()?;
             let view = self.sessions.thread_view(&focus.thread_id).await?.context("专注的会话不存在")?;
-            ("专注会话", view["controls"].clone())
+            ("专注会话", focus::view_controls(&view))
         } else if initialize {
             ("加加", self.initial_options().jiajia_settings())
         } else {
             ("加加", self.port.model_settings(&json!({})).await?)
         };
-        let options = super::controls::checked_model_change(catalog, &current, &change)?;
+        let checked = super::controls::checked_model_change(catalog, &current, change)?;
         if let Some(focus) = focus {
-            self.sessions.update_model(&focus.thread_id, &change).await?;
+            self.sessions.update_model(&focus.thread_id, &checked.change).await?;
             if let Some(store) = self.direct_options_for(&focus.thread_id) {
                 let mut saved = store.load()?;
-                saved.apply_change(&change);
+                saved.apply_change(&checked.change);
                 store.save(saved).context("专注设置已生效，但同步到直连失败")?;
             }
         } else if initialize {
-            self.port.model_settings(&options.jiajia_settings()).await?;
+            self.port.model_settings(&checked.options.jiajia_settings()).await?;
         } else {
-            self.port.model_settings(&change).await?;
+            self.port.model_settings(&checked.change).await?;
         }
-        Ok(options.model_reply(label))
+        Ok(checked.options.model_reply_with_note(label, checked.reset_effort_from.as_deref()))
     }
 
     async fn run_command(&self, peer: &str, command: Command) -> String {

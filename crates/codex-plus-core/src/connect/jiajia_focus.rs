@@ -518,6 +518,20 @@ fn register_focus_card(state: &mut BridgeState, thread_id: &str, title: &str, re
     text
 }
 
+/// 从会话视图读取 controls，离线视图缺少 controls 或 controls.model 时回退到顶层 model。
+pub(super) fn view_controls(view: &Value) -> Value {
+    let mut controls = match view.get("controls") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        _ => json!({}),
+    };
+    if controls["model"].as_str().is_none_or(str::is_empty)
+        && let Some(model) = view.get("model").and_then(Value::as_str).filter(|model| !model.is_empty())
+    {
+        controls["model"] = json!(model);
+    }
+    controls
+}
+
 // ---------- 桥上的专注模式 ----------
 
 impl JiajiaBridge {
@@ -675,37 +689,110 @@ impl JiajiaBridge {
         text
     }
 
-    fn bind_focus(&self, peer: &str, thread_id: &str, title: &str, view: &Value) -> (FocusState, Option<FocusState>) {
+    fn make_focus_state(thread_id: &str, title: &str, view: &Value) -> FocusState {
         let snapshot = events::snapshot(view);
-        let focus = FocusState {
+        FocusState {
             thread_id: thread_id.to_string(),
             title: title.to_string(),
             cwd: snapshot.cwd,
             since: now_ms(),
             seen_turns: ended_turn_ids(view),
             seen_requests: Vec::new(),
-        };
+        }
+    }
+
+    fn install_focus(&self, peer: &str, focus: FocusState, busy: bool, sent_at: Option<i64>) -> Option<FocusState> {
         let mut inner = self.inner();
-        let previous = inner.state.focus.insert(peer.to_string(), focus.clone());
+        let thread_id = focus.thread_id.clone();
+        let previous = inner.state.focus.insert(peer.to_string(), focus);
         if previous.as_ref().is_some_and(|previous| previous.thread_id != thread_id) {
-            inner.focus_exports.clear();
+            inner.focus_exports.retain(|export| export.thread_id == thread_id);
         }
         inner.focus_polled_at = 0;
-        inner.focus_busy = snapshot.phase != Phase::Idle;
+        inner.focus_busy = busy;
+        if let Some(sent_at) = sent_at {
+            inner.focus_sent_at = sent_at;
+        }
         self.save(&inner.state);
+        previous
+    }
+
+    fn bind_focus(&self, peer: &str, thread_id: &str, title: &str, view: &Value) -> (FocusState, Option<FocusState>) {
+        let snapshot = events::snapshot(view);
+        let focus = Self::make_focus_state(thread_id, title, view);
+        let previous = self.install_focus(peer, focus.clone(), snapshot.phase != Phase::Idle, None);
         (focus, previous)
     }
 
     async fn apply_direct_options(
         &self, thread_id: &str, view: &Value, store: crate::connect::controls::SessionOptionsStore,
     ) -> anyhow::Result<()> {
-        let options = store.load()?;
+        let options = match store.load() {
+            Ok(options) => options,
+            Err(_) => return Ok(()),
+        };
+        if options.model.is_empty() && options.reasoning_effort.is_empty() {
+            return Ok(());
+        }
+        let catalog = self.model_catalog().await;
+        let current = view_controls(view);
+        let current_model = current["model"].as_str().unwrap_or_default();
+        let current_effort = current["effort"].as_str().unwrap_or_default();
         let mut change = json!({});
-        for (key, value) in [("model", options.model), ("effort", options.reasoning_effort)] {
-            if !value.is_empty() && view["controls"][key] != value {
-                change[key] = json!(value);
+
+        // 写回桌面前对照当前目录校验，失效的覆盖值跳过且不阻断进入专注和 forward_occupied。
+        let model_valid = !options.model.is_empty()
+            && crate::connect::controls::validate_options(
+                &catalog,
+                &crate::connect::controls::SessionOptions {
+                    model: options.model.clone(),
+                    ..Default::default()
+                },
+            )
+            .is_ok();
+        let target_model = if model_valid {
+            if current_model != options.model {
+                change["model"] = json!(options.model);
+            }
+            options.model.as_str()
+        } else {
+            current_model
+        };
+
+        let mut applied_effort = false;
+        if !options.reasoning_effort.is_empty() {
+            let effort_valid = crate::connect::controls::validate_effort(
+                &catalog,
+                &crate::connect::controls::SessionOptions {
+                    model: target_model.to_string(),
+                    reasoning_effort: options.reasoning_effort.clone(),
+                    ..Default::default()
+                },
+            )
+            .is_ok();
+            if effort_valid {
+                applied_effort = true;
+                if current_effort != options.reasoning_effort {
+                    change["effort"] = json!(options.reasoning_effort);
+                }
             }
         }
+        if !applied_effort && change.get("model").is_some() && !current_effort.is_empty() {
+            let current_supported = crate::connect::controls::validate_effort(
+                &catalog,
+                &crate::connect::controls::SessionOptions {
+                    model: target_model.to_string(),
+                    reasoning_effort: current_effort.to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_ok();
+            if !current_supported {
+                let fallback = crate::connect::controls::default_effort(&catalog, target_model);
+                change["effort"] = if fallback.is_empty() { Value::Null } else { json!(fallback) };
+            }
+        }
+
         if change != json!({}) {
             self.sessions.update_model(thread_id, &change).await?;
         }
@@ -714,7 +801,7 @@ impl JiajiaBridge {
 
     pub(in crate::connect) async fn forward_occupied(
         &self, message: &WeixinMessage, text: &str, thread_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let peer = &message.from_user_id;
         anyhow::ensure!(self.is_owner(peer), "原会话正在使用中，仅扫码本人可同步桌面会话");
         self.sessions.check_access()?;
@@ -723,13 +810,21 @@ impl JiajiaBridge {
         let store = crate::connect::controls::SessionOptionsStore::for_peer(&self.account_id, peer);
         self.apply_direct_options(thread_id, &view, store).await?;
         let title = display_title(view["title"].as_str().unwrap_or_default());
-        let (focus, _) = self.bind_focus(peer, thread_id, title, &view);
-        if self.send_to_focus(peer, &message.context_token, message, text, &focus).await {
-            self.reply(peer, &message.context_token, &format!("已同步原会话\n当前专注会话：「{title}」\n电脑和微信都可以继续发消息。\n发送 /退出 停止同步。")).await;
-        } else {
-            self.drop_focus(peer, thread_id);
+        // 进度基线取发送前的视图，不能漏掉发送期间产生的回复；
+        // 发送成功后再写入 focus，确保失败时不留下专注状态、也不被后台轮询提前看到。
+        let focus = Self::make_focus_state(thread_id, title, &view);
+        if !self.send_to_focus_inner(peer, &message.context_token, message, text, &focus, false).await {
+            return Ok(false);
         }
-        Ok(())
+        self.reply(
+            peer,
+            &message.context_token,
+            &format!("已同步原会话\n当前专注会话：「{title}」\n电脑和微信都可以继续发消息。\n发送 /退出 停止同步。"),
+        )
+        .await;
+        self.start_typing(peer, &message.context_token).await;
+        self.install_focus(peer, focus, true, Some(now_ms()));
+        Ok(true)
     }
 
     fn exit_focus(&self, peer: &str) -> String {
@@ -846,7 +941,7 @@ impl JiajiaBridge {
             match self.sessions.thread_view(&focus.thread_id).await {
                 Ok(Some(view)) => {
                     let phase = phase_label(events::snapshot(&view).phase);
-                    let model = crate::connect::controls::SessionOptions::model_line(&view["controls"]);
+                    let model = crate::connect::controls::SessionOptions::model_line(&view_controls(&view));
                     format!("{phase}\n{model}")
                 }
                 Ok(None) => "会话已经不在了".to_string(),
@@ -872,10 +967,20 @@ impl JiajiaBridge {
 
     /// 本人的消息（和附件）直接发给钉住的会话。
     pub(super) async fn send_to_focus(&self, peer: &str, token: &str, message: &WeixinMessage, text: &str, focus: &FocusState) -> bool {
+        self.send_to_focus_inner(peer, token, message, text, focus, true).await
+    }
+
+    async fn send_to_focus_inner(
+        &self, peer: &str, token: &str, message: &WeixinMessage, text: &str, focus: &FocusState, already_focused: bool,
+    ) -> bool {
         let title = display_title(&focus.title).to_string();
         if let Err(error) = self.sessions.check_access() {
-            let back = self.back_label(peer);
-            self.reply(peer, token, &format!("这条没发给「{title}」：{error}\n发 /退出 回到{back}。")).await;
+            if already_focused {
+                let back = self.back_label(peer);
+                self.reply(peer, token, &format!("这条没发给「{title}」：{error}\n发 /退出 回到{back}。")).await;
+            } else {
+                self.reply(peer, token, &format!("这条没发给「{title}」：{error}")).await;
+            }
             return false;
         }
         let (attachments, warnings, _inbox) = if message.has_attachments() { self.receive_attachments(message, &focus.cwd).await } else { (Vec::new(), Vec::new(), None) };
@@ -890,20 +995,25 @@ impl JiajiaBridge {
         let body = if body.is_empty() { "请看附件。" } else { body };
         match self.send_focus_turn(peer, Some(token), &focus.thread_id, body, &attachments).await {
             Ok(_) => {
-                {
-                    let mut inner = self.inner();
-                    inner.focus_sent_at = now_ms();
-                    inner.focus_busy = true;
-                    inner.focus_polled_at = 0;
-                }
                 if !warnings.is_empty() {
                     self.reply(peer, token, &format!("有 {} 个附件没收到：{}", warnings.len(), clip(&warnings[0], 160))).await;
                 }
-                self.start_typing(peer, token).await;
+                if already_focused {
+                    {
+                        let mut inner = self.inner();
+                        inner.focus_sent_at = now_ms();
+                        inner.focus_busy = true;
+                        inner.focus_polled_at = 0;
+                    }
+                    self.start_typing(peer, token).await;
+                }
                 true
             }
             Err(error) => {
-                if matches!(self.sessions.thread_view(&focus.thread_id).await, Ok(None)) && self.drop_focus(peer, &focus.thread_id) {
+                if already_focused
+                    && matches!(self.sessions.thread_view(&focus.thread_id).await, Ok(None))
+                    && self.drop_focus(peer, &focus.thread_id)
+                {
                     let back = self.back_label(peer);
                     self.reply(peer, token, &format!("「{title}」已经不在了，已退出专注，回到{back}。这条没发出去，再发一次就交给{back}。")).await;
                 } else {

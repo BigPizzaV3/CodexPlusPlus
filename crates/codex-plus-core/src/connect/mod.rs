@@ -488,7 +488,7 @@ async fn run_weixin_connect_with_jiajia(
                     server.close().await;
                 }
             }
-            let typing_ticket = tokio::time::timeout(
+            let mut typing_ticket = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 client.start_typing(&message.from_user_id, &message.context_token),
             )
@@ -521,7 +521,12 @@ async fn run_weixin_connect_with_jiajia(
                 && result.as_ref().is_err_and(|error| error.is::<app_server::ActiveWriter>())
                 && let Some(thread_id) = state.thread_ids.get(&message.from_user_id)
             {
-                result = bridge.forward_occupied(&message, &text, thread_id).await;
+                let handed_off = bridge.forward_occupied(&message, &text, thread_id).await;
+                if matches!(handed_off, Ok(true)) {
+                    // 转交专注成功后输入状态交由 bridge 接管，避免外层立刻熄灭。
+                    typing_ticket = None;
+                }
+                result = handed_off.map(|_| ());
             }
 
             if !stop.load(Ordering::SeqCst) {
@@ -952,7 +957,8 @@ fn append_reply_footer(
 
 fn compact_work_dir(work_dir: &std::path::Path) -> String {
     let work_dir = crate::paths::strip_verbatim_prefix(work_dir);
-    if let Some(home) = std::env::home_dir() {
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+        let home = dirs.home_dir();
         if work_dir == home {
             return "~".to_string();
         }
@@ -1759,6 +1765,9 @@ mod tests {
         );
         assert!(footer.contains("gpt-5.5 · ctx 4%"));
         assert!(footer.ends_with("/Users/tester/project"));
+        let home = crate::user_dirs::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        assert_eq!(compact_work_dir(&home), "~");
+        assert_eq!(compact_work_dir(&home.join("work/demo")), "~/work/demo");
     }
 
     #[test]

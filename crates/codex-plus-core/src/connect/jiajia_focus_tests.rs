@@ -25,6 +25,8 @@ struct SessionsState {
     created: Vec<(String, String)>,
     created_projects: Vec<Option<String>>,
     responded: Vec<(String, Value, Value)>,
+    /// 发送期间触发的钩子（测试 forward_occupied 的时序与基线）。
+    on_send: Option<Box<dyn FnMut(&mut HashMap<String, Value>) + Send>>,
 }
 
 pub(super) struct MockSessions(Mutex<SessionsState>);
@@ -93,6 +95,9 @@ impl SessionPort for MockSessions {
 
     async fn send(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<bool> {
         let mut sessions = self.lock();
+        if let Some(mut hook) = sessions.on_send.take() {
+            hook(&mut sessions.views);
+        }
         anyhow::ensure!(!sessions.send_failed, "桌面拒绝发送");
         if !sessions.views.contains_key(thread_id) {
             anyhow::bail!("找不到这个会话");
@@ -403,7 +408,8 @@ async fn bare_new_returns_to_configured_jiajia_and_preserves_settings() {
         model: String::new(), reasoning_effort: String::new(), project_id: String::new(),
         work_dir: String::new(), sandbox: "read-only".into(), default_mode: "jiajia".into(), push_to_weixin: false,
     });
-    let bridge = fixture.bridge();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge().with_model_defaults(&account, "", "");
     say(&bridge, "me", "/focus 11111111").await;
 
     let catalog = json!({"models":["gpt-6.3-astra"]});
@@ -496,6 +502,7 @@ async fn direct_settings_only_follow_the_same_owner_thread_into_focus() {
     let fixture = Fixture::new().await;
     fixture.add_login_thread();
     let bridge = fixture.bridge();
+    bridge.set_test_catalog(json!({"models": ["provider/sol", "provider/astra"]}));
     let dir = tempfile::tempdir().unwrap();
     let store = crate::connect::controls::SessionOptionsStore::test_store(dir.path().join("options.json"), "me");
     store.save(crate::connect::controls::SessionOptions {
@@ -522,6 +529,68 @@ async fn direct_settings_only_follow_the_same_owner_thread_into_focus() {
 }
 
 #[tokio::test]
+async fn stale_direct_overrides_are_skipped_without_blocking_focus_or_forward_occupied() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false).with_model_defaults(&account, "", "");
+    bridge.set_test_catalog(json!({
+        "models": ["provider/sol"],
+        "modelMetadata": {
+            "provider/sol": {"supportedReasoningEfforts": ["low", "medium"]}
+        }
+    }));
+    let store = crate::connect::controls::SessionOptionsStore::for_peer(&account, "me");
+    store.save(crate::connect::controls::SessionOptions {
+        model: "removed/model".into(),
+        reasoning_effort: "persistent".into(),
+        ..Default::default()
+    }).unwrap();
+    let mut view = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    view["controls"] = json!({"model": "provider/sol", "effort": "medium"});
+    fixture.sessions.set_view(T1, view);
+    bridge.sync_direct_thread(&BTreeMap::from([("me".into(), T1.into())]));
+
+    // 进入专注不阻断，且失效的模型和档位均被跳过，不覆盖桌面 controls
+    say(&bridge, "me", "/switch 11111111").await;
+    assert!(fixture.last_text().starts_with("已进入「重构登录」"), "{}", fixture.last_text());
+    assert_eq!(fixture.sessions.lock().views[T1]["controls"], json!({"model": "provider/sol", "effort": "medium"}));
+    say(&bridge, "me", "/exit").await;
+
+    // forward_occupied 同样跳过失效覆盖值并顺利发送
+    let msg = message("me", "继续", "ctx-me");
+    assert!(bridge.forward_occupied(&msg, "继续", T1).await.unwrap());
+    assert_eq!(fixture.sessions.lock().views[T1]["controls"], json!({"model": "provider/sol", "effort": "medium"}));
+    assert_eq!(fixture.sessions.sent(), [(T1.into(), "继续".into(), 0)]);
+}
+
+#[tokio::test]
+async fn offline_focus_view_preserves_model_for_status_and_effort_validation() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.dir.path().display().to_string();
+    let offline = crate::remote_control::follower::build_offline_view(&json!({
+        "id": T1, "name": "离线会话", "cwd": cwd, "model": "provider/sol", "turns": []
+    }));
+    fixture.sessions.add(T1, "离线会话", &cwd, "空闲", offline);
+    let bridge = fixture.bridge();
+    bridge.set_test_catalog(json!({
+        "models": ["provider/sol"],
+        "modelMetadata": {
+            "provider/sol": {"supportedReasoningEfforts": ["low", "medium"]}
+        }
+    }));
+    say(&bridge, "me", "/focus 11111111").await;
+    say(&bridge, "me", "/status").await;
+    let status = fixture.last_text();
+    assert!(status.contains("模型：provider/sol"), "{status}");
+    say(&bridge, "me", "/effort persistent").await;
+    let err = fixture.last_text();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium"), "{err}");
+    say(&bridge, "me", "/effort low").await;
+    assert!(fixture.last_text().contains("专注会话设置已更新"));
+}
+
+#[tokio::test]
 async fn occupied_direct_thread_shares_new_turns_without_replay_or_fork() {
     let fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();
@@ -537,18 +606,42 @@ async fn occupied_direct_thread_shares_new_turns_without_replay_or_fork() {
     assert!(bridge.forward_occupied(&msg, "继续", T1).await.is_err());
     fixture.sessions.lock().off = false;
     fixture.sessions.lock().send_failed = true;
-    bridge.forward_occupied(&msg, "继续", T1).await.unwrap();
+    assert!(!bridge.forward_occupied(&msg, "继续", T1).await.unwrap());
     assert!(fixture.last_text().contains("桌面拒绝发送"));
     assert!(bridge.focus_of("me").is_none());
     assert!(!fixture.gateway.texts().iter().any(|text| text.contains("已同步原会话")));
     fixture.sessions.lock().send_failed = false;
     assert!(fixture.sessions.sent().is_empty());
-    bridge.forward_occupied(&msg, "继续", T1).await.unwrap();
+
+    // 发送期间：专注尚未暴露（重启实例也读不到）；且期间产生的完成轮次不会因基线过晚而被漏掉
+    let bridge_path = fixture.path();
+    let cwd_for_hook = cwd.clone();
+    fixture.sessions.lock().on_send = Some(Box::new(move |views| {
+        let persisted: BridgeState = std::fs::read(&bridge_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        assert!(persisted.focus.is_empty(), "发送成功前不应把专注写入状态");
+        // 模拟发送期间迅速完成的一轮回复
+        let turns = json!([
+            turn("t-old", "completed", json!([agent("旧消息")])),
+            turn("during-send", "completed", json!([agent("发送期间就完成的回复")]))
+        ]);
+        views.insert(T1.into(), view(T1, "重构登录", &cwd_for_hook, "idle", turns, json!([])));
+    }));
+    assert!(bridge.forward_occupied(&msg, "继续", T1).await.unwrap());
     assert_eq!(fixture.sessions.sent(), [(T1.into(), "继续".into(), 0)]);
     assert!(fixture.sessions.lock().created.is_empty());
+    assert_eq!(fixture.gateway.typing.lock().unwrap().last().copied(), Some(1), "转交成功后开启正在输入");
+    let before = fixture.gateway.texts().len();
+    bridge.poll_focus(true).await;
+    assert_eq!(&fixture.gateway.texts()[before..], ["发送期间就完成的回复"], "进度基线取发送前视图，不能漏掉发送期间产生的回复");
+    assert_eq!(fixture.gateway.typing.lock().unwrap().last().copied(), Some(2), "回复送达后再熄灭正在输入");
+
     let before = fixture.gateway.texts().len();
     let turns = json!([
         turn("t-old", "completed", json!([agent("旧消息")])),
+        turn("during-send", "completed", json!([agent("发送期间就完成的回复")])),
         turn("wx", "completed", json!([agent("微信任务已完成")])),
         turn("desktop", "completed", json!([agent("桌面任务已完成")]))
     ]);

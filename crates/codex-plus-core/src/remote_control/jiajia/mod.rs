@@ -635,23 +635,26 @@ impl Jiajia {
         Ok(())
     }
 
+    fn developer_instructions_from_store(store: &Store, now: i64) -> String {
+        let mut recent = store.page_before(None, 20);
+        recent.retain(|message| message.id > store.settings.chat_start_after);
+        prompt::developer_instructions(
+            &prompt::format_now(now),
+            &super::host_display_name(),
+            &store.settings.persona,
+            &store.user_memory,
+            &store.notes,
+            &store.watched,
+            &store.later,
+            &recent,
+        )
+    }
+
     fn thread_start_params(&self, service: &RemoteService, port: u16) -> anyhow::Result<Value> {
         let exe = std::env::current_exe().context("找不到 Codex++ 主程序")?;
         let (settings, developer, workspace) = {
             let store = self.store();
-            let now = now_ms();
-            let mut recent = store.page_before(None, 20);
-            recent.retain(|message| message.id > store.settings.chat_start_after);
-            let developer = prompt::developer_instructions(
-                &prompt::format_now(now),
-                &super::host_display_name(),
-                &store.settings.persona,
-                &store.user_memory,
-                &store.notes,
-                &store.watched,
-                &store.later,
-                &recent,
-            );
+            let developer = Self::developer_instructions_from_store(&store, now_ms());
             (store.settings.clone(), developer, store.dir().join("workspace"))
         };
         std::fs::create_dir_all(&workspace).ok();
@@ -1071,4 +1074,108 @@ pub fn configured_mcp_servers(config_path: &std::path::Path) -> Vec<String> {
 
 fn clip_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat_msg(role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: 0,
+            at: 0,
+            role: role.into(),
+            text: text.into(),
+            threads: vec![],
+            request: None,
+            resolved: false,
+            by: None,
+            rev: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_chat_preserves_history_truncates_context_and_rotates_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let jiajia = Jiajia::new(dir.path().to_path_buf(), Weak::new());
+        let first_id = jiajia.store().push(chat_msg("user", "旧问题"));
+        let second_id = jiajia.store().push(chat_msg("bot", "旧回答"));
+        assert_eq!((first_id, second_id), (1, 2));
+
+        // 挂一个空闲 bot 线程，确认 new_chat 会标记 rotate
+        *jiajia.bot.lock().await = Some(BotThread {
+            thread_id: "bot-1".into(),
+            sidecar: Weak::new(),
+            turn_id: None,
+            running: false,
+            rotate: false,
+        });
+
+        let before = Jiajia::developer_instructions_from_store(&jiajia.store(), now_ms());
+        assert!(before.contains("旧问题") && before.contains("旧回答"));
+
+        jiajia.new_chat().await.unwrap();
+
+        // 历史保留，但上下文起点已推进到 second_id 且落盘
+        assert_eq!(jiajia.state()["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(jiajia.store().settings.chat_start_after, second_id);
+        assert_eq!(Store::open(dir.path()).settings.chat_start_after, second_id);
+        assert!(jiajia.bot.lock().await.as_ref().unwrap().rotate);
+
+        let after = Jiajia::developer_instructions_from_store(&jiajia.store(), now_ms());
+        assert!(!after.contains("旧问题") && !after.contains("旧回答"));
+
+        // 新消息会进入新会话上下文，但旧消息仍被截断
+        jiajia.store().push(chat_msg("user", "新话题"));
+        let next = Jiajia::developer_instructions_from_store(&jiajia.store(), now_ms());
+        assert!(next.contains("新话题"));
+        assert!(!next.contains("旧问题"));
+    }
+
+    #[tokio::test]
+    async fn new_chat_rejects_while_running_or_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let jiajia = Jiajia::new(dir.path().to_path_buf(), Weak::new());
+        jiajia.store().push(chat_msg("user", "进行中消息"));
+
+        // 运行中拒绝
+        *jiajia.bot.lock().await = Some(BotThread {
+            thread_id: "bot-run".into(),
+            sidecar: Weak::new(),
+            turn_id: Some("turn-1".into()),
+            running: true,
+            rotate: false,
+        });
+        assert!(jiajia.new_chat().await.is_err());
+        assert_eq!(jiajia.store().settings.chat_start_after, 0);
+
+        // 队列非空时拒绝
+        jiajia.bot.lock().await.as_mut().unwrap().running = false;
+        jiajia.queue.lock().unwrap().push_back(Input::User("排队中".into()));
+        assert!(jiajia.new_chat().await.is_err());
+        assert_eq!(jiajia.store().settings.chat_start_after, 0);
+
+        // 清空队列后可正常新开
+        jiajia.queue.lock().unwrap().clear();
+        jiajia.new_chat().await.unwrap();
+        assert_eq!(jiajia.store().settings.chat_start_after, 1);
+    }
+
+    #[test]
+    fn legacy_settings_without_chat_start_after_loads_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"configured":true,"model":"gpt-5","effort":"high","proactive":false,"doneReports":"all","persona":"简洁","avatar":{"version":2}}"#,
+        )
+        .unwrap();
+        let mut store = Store::open(dir.path());
+        assert!(store.settings.configured);
+        assert_eq!(store.settings.model.as_deref(), Some("gpt-5"));
+        assert_eq!(store.settings.effort.as_deref(), Some("high"));
+        assert_eq!(store.settings.chat_start_after, 0);
+        store.push(chat_msg("user", "兼容旧配置"));
+        let instructions = Jiajia::developer_instructions_from_store(&store, now_ms());
+        assert!(instructions.contains("兼容旧配置"));
+    }
 }
