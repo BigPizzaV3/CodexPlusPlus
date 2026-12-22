@@ -840,15 +840,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         { windowMinutes: 10080, usedPercent: 42, deltaPercent: 18, observedCostUsd: 21.6, equivalentFullUsd: 120, remainingUsd: 69.6, requestCount: 34, unpricedRequests: 0, confidence: "high", basis: "interval", fromMs: Date.now() - 172_800_000, toMs: Date.now(), note: "基于本机同区间实测百分比增量与 API 基准价推算" },
       ],
     } as T;
+    case "ssh_provider_session": return { targets: [], active: null, message: "" } as T;
     case "get_native_auth_state": return ok({ ...nativeAuthState }) as T;
     case "set_codex_login_identity": {
-      // 照参数切换登录身份：选「虚拟账号」点「应用」后停在虚拟账号上（宣传片里会演示这一步）。
+      // 照参数切换登录身份：打开「解锁更多入口」后保持打开（宣传片里会演示这一步）。
       const kind = String(args.kind ?? "none");
       Object.assign(nativeAuthState, {
         localLogin: kind === "local",
         selection: kind === "account" ? { mode: "account", accountRef: String(args.accountRef ?? "") } : { mode: kind },
         actualAccountRef: kind === "account" ? String(args.accountRef ?? "") : null,
-        actualLabel: kind === "local" ? L("虚拟账号", "Virtual account") : kind === "account" ? "demo@example.com" : "",
+        actualLabel: kind === "local" ? L("纯 API（已解锁更多入口）", "Pure API (extra entries unlocked)") : kind === "account" ? "demo@example.com" : "",
       });
       return ok({ ...nativeAuthState }) as T;
     }

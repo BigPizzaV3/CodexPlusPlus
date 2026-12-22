@@ -681,15 +681,21 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(html, /codex-plus-provider-key-count" title="2 个 Key">.*2<\/span>/);
   });
 
-  it("「Codex 登录身份」和管理器同一个选择：本地账号在官方登录下置灰，选了走 set_codex_login_identity", async () => {
+  it("「Codex 登录身份」和管理器同一个选择：纯 API 下有「解锁更多入口」开关，官方登录下打不开", async () => {
     const login = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
     const page = loadPage({ postJson: (path, payload) => (payload?.command === "set_codex_login_identity" ? { ...login, localLogin: true } : listResult()) });
     page.gw.login = { ...login, localLoginBlockedReason: "当前用的是官方登录" };
     const blocked = page.login();
     assert.match(blocked, /Codex 登录身份/);
-    assert.match(blocked, /虚拟账号暂不可用：当前用的是官方登录/);
-    assert.match(blocked.replaceAll("&quot;", '"'), /\["local","虚拟账号",true\]/);
+    assert.match(blocked, /解锁更多入口[\s\S]*当前用的是官方登录/);
+    assert.match(blocked, /data-enabled="false" data-codex-gateway-action="toggle-unlock" disabled/);
+    assert.doesNotMatch(blocked, /"local"|&quot;local&quot;|不登录"/);
+    page.gw.login = { ...login, localLogin: true, localLoginBlockedReason: "当前用的是官方登录" };
+    assert.match(page.login(), /data-enabled="true" data-codex-gateway-action="toggle-unlock">/, "已经开着的仍可以关");
+    page.gw.login = { ...login, selection: { mode: "account", accountRef: "chatgpt-1" } };
+    assert.doesNotMatch(page.login(), /解锁更多入口/, "ChatGPT 账号下没有这个开关");
     page.gw.login = login;
+    assert.match(page.login(), /需要从 Codex\+\+ 启动 Codex/);
     await page.loginChoose("local");
     await page.loginChoose("account:chatgpt-1");
     const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);

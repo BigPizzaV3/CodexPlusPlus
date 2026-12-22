@@ -22,8 +22,9 @@ test("同一供应商的附加登录往返选择器时保留完整引用", () =>
   assert.deepEqual(loginIdentityArgs(selected), { kind: "account", accountRef });
 });
 
-test("本地账号是登录身份的第三种选择，和不登录、ChatGPT 账号互斥", () => {
-  assert.equal(nativeAuthSelection({ ...state, managed: true, selection: { mode: "none" }, localLogin: true }), "local");
+test("解锁更多入口是纯 API 下的开关，以前选虚拟账号的用户直接对应到纯 API", () => {
+  assert.equal(nativeAuthSelection({ ...state, managed: true, selection: { mode: "none" }, localLogin: true }), "none");
+  assert.equal(nativeAuthSelection({ ...state, selection: null, localLogin: true }), "none");
   assert.deepEqual(loginIdentityArgs("local"), { kind: "local", accountRef: null });
   assert.deepEqual(loginIdentityArgs("none"), { kind: "none", accountRef: null });
   assert.deepEqual(loginIdentityArgs("account:a"), { kind: "account", accountRef: "a" });

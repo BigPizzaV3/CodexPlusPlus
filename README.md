@@ -205,7 +205,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     <td valign="top"><strong>🧹 缓存清理与皮肤</strong><br>清理 Codex、Claude 缓存；社区主题、自定义图片与视频。</td>
   </tr>
   <tr>
-    <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号、虚拟账号或不登录；虚拟账号用 API Key 也能进 ChatGPT 专属入口。</td>
+    <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号或纯 API；纯 API 下打开「解锁更多入口」，用 API Key 也能进 ChatGPT 专属入口。</td>
     <td valign="top"><strong>⬇️ 后台更新</strong><br>发现新版本先在后台下好安装包，侧栏提示，点「安装」才安装。</td>
   </tr>
 </table>
@@ -417,7 +417,7 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 | **直连 · 纯 API** | 自定义 Base URL / Key，无需官方账号。 |
 | **直连 · 故障转移 / 模型聚合** | **故障转移**：多个供应商之间失败切换与轮转。**模型聚合**：带 `cpx-供应商ID/模型名` 前缀的模型固定发往对应成员。 |
 
-Codex 用哪种，在「Codex → 连接与供应商」顶部一键切换；聚合时点某家「使用」会先断开本地服务再切过去。Claude Code 同样分聚合 / 直连，Claude Desktop 始终经本地服务。「Codex 登录身份」单独选：ChatGPT 账号、虚拟账号或不登录。
+Codex 用哪种，在「Codex → 连接与供应商」顶部一键切换；聚合时点某家「使用」会先断开本地服务再切过去。Claude Code 同样分聚合 / 直连，Claude Desktop 始终经本地服务。「Codex 登录身份」单独选：ChatGPT 账号或纯 API；纯 API 下可以打开「解锁更多入口」（需要从 Codex++ 启动 Codex，直接打开时仍是普通的纯 API）。
 
 原生 Responses 上游可经普通代理或本地服务使用 WebSocket `response.create`，支持多轮、工具续接和命名流。客户端需启用 `supports_websockets`，上游也需支持 WS；HTTP-only 兼容路由继续使用 HTTP。[配置、能力边界与恢复方式](docs/specs/2026-11-14-responses-websocket.md)。
 

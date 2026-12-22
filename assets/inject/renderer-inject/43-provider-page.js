@@ -679,7 +679,8 @@
       return;
     }
     if (kind === "login-identity") {
-      void codexPlusLoginIdentityChoose(value);
+      // 解锁着更多入口时已经是纯 API，再选一次「纯 API」不该把开关关掉。
+      if (value !== "none" || !codexPlusGatewayPageState.login?.localLogin) void codexPlusLoginIdentityChoose(value);
       return;
     }
     if (kind === "default-model") {

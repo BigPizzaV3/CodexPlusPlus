@@ -930,7 +930,7 @@ export function RelayScreen({
           run={runGateway}
         />
       ) : null}
-      {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。
+      {/* Codex 登录身份（ChatGPT 账号 / 纯 API）不常改，放在供应商列表后面。
           直连纯官方账号时，上方供应商列表已经直接选定了官方账号，不再重复放一层身份选择。 */}
       {shouldShowCodexLoginIdentity({
         relayProfilesEnabled: normalized.relayProfilesEnabled,

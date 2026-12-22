@@ -69,8 +69,16 @@ export const EN_PLAIN: Record<string, string> = {
   "保存在本机，不启用账号轮换": "Save locally with account rotation disabled",
   "修复登录标记": "Repair login metadata",
   "第三方中转仍可继续用于模型对话。": "The third-party relay can still be used for model chats.",
-  "当前「Codex 登录身份」是本地账号（虚拟账号），ChatGPT / Codex 不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。": "Codex login identity is a local (virtual) account, so ChatGPT / Codex won't show or enable Skydive. Switch to a real ChatGPT account and restart Codex.",
-  "当前「Codex 登录身份」是「不登录」，Skydive 无法使用。请选择已保存的真实 ChatGPT 账号，应用后重启 Codex。": "Codex login identity is \"No login\", so Skydive is unavailable. Pick a saved real ChatGPT account, apply it, then restart Codex.",
+  "解锁更多入口": "Unlock more entries",
+  "纯 API（已解锁更多入口）": "Pure API (extra entries unlocked)",
+  "当前身份：": "Current identity: ",
+  "不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留": "No ChatGPT sign-in; uses your provider's API key. Saved accounts are kept",
+  "用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex，重启后生效。": "Uses a virtual account to open Code review, Images, Library and more; models still go through the selected provider. Codex must be launched from Codex++; takes effect after a restart.",
+  "「解锁更多入口」要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」": "\"Unlock more entries\" only works when Codex is launched from Codex++. To have it work when you open Codex directly, turn on \"Auto-takeover of the official app\" on the home page first",
+  "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口": "The current provider is an official sign-in or the built-in OpenAI provider, whose model requests need a real sign-in. Switch to an API key provider or the local service to unlock more entries",
+  "用纯 API 时，Codex 自带的 Computer Use 可能无法列出应用和窗口。可保留模型中转，在这里选择 ChatGPT 账号并点击「应用」，再退出所有 Codex 实例并重启。": "With Pure API, Codex's built-in Computer Use may not list apps and windows. You can keep the model relay: choose a ChatGPT account here, click Apply, then quit all Codex instances and restart.",
+  "当前「Codex 登录身份」是「纯 API」并解锁了更多入口，ChatGPT / Codex 仍不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。": "Codex login identity is \"Pure API\" with extra entries unlocked, but ChatGPT / Codex still won't show or enable Skydive. Switch to a real ChatGPT account and restart Codex.",
+  "当前「Codex 登录身份」是「纯 API」，Skydive 无法使用。请选择已保存的真实 ChatGPT 账号，应用后重启 Codex。": "Codex login identity is \"Pure API\", so Skydive is unavailable. Pick a saved real ChatGPT account, apply it, then restart Codex.",
   "已开启「跳过云会话连接」，会阻止 Skydive 连接云端。请在设置中关闭该选项，选择真实 ChatGPT 账号并重启 Codex。": "\"Skip cloud session connection\" is on and blocks Skydive from reaching the cloud. Turn it off in Settings, choose a real ChatGPT account, and restart Codex.",
   "仅在确认此版本 ChatGPT 含 Skydive 时使用；打开后是否可用仍由 ChatGPT 决定。": "Use only if you're sure this ChatGPT version includes Skydive; whether it works is still up to ChatGPT.",
   "仍尝试打开此版本": "Open this version anyway",
@@ -1140,7 +1148,6 @@ export const EN_PLAIN: Record<string, string> = {
   "匹配仓库": "Match repositories",
   "多个独立安装": "Multiple independent installations",
   "重启 Codex 应用登录选择": "Restart Codex to apply sign-in selection",
-  "已写入凭证：": "Saved credentials: ",
   "更改登录选择后，请关闭所有 Codex 实例并重新启动。": "After changing sign-in selection, close all Codex instances and restart.",
   "当前直连配置不支持所选登录状态；请先调整连接身份": "The direct connection does not support the selected sign-in state. Change its session identity first.",
   "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex local service connection is off. Sign-in selection is saved; connect it before applying.",
@@ -1153,10 +1160,6 @@ export const EN_PLAIN: Record<string, string> = {
   "尚未取得套餐用量": "Plan usage is not available yet",
   "官方未返回时间窗口": "No time windows returned by the provider",
   "订阅额度受限": "Subscription allowance restricted",
-  "不登录": "Not signed in",
-  "保留已保存账号": "Keep saved accounts",
-  "不登录时，Codex 自带的 Computer Use 可能无法列出应用和窗口。可保留模型中转，在这里选择 ChatGPT 账号并点击「应用」，再退出所有 Codex 实例并重启。":
-    "When signed out, Codex’s built-in Computer Use may be unable to list apps and windows. You can keep your model relay. Select a ChatGPT account here, click Apply, then quit all Codex instances and restart Codex.",
   "应用当前登录选择": "Apply current sign-in selection",
   "设置订阅额度": "Subscription quota settings",
   "订阅额度策略阻止了测试：请检查使用上限和官方额度是否已刷新。": "The subscription quota policy blocked this test. Check usage limits and whether official usage has been refreshed.",
@@ -3567,15 +3570,9 @@ export const EN_PLAIN: Record<string, string> = {
   "非官方登录时保留本地项目": "Keep local projects without the official login",
   "登录过 ChatGPT 后改用 API Key、本地服务或聚合供应商，Codex 每次启动都会清空项目列表。开启后由 Codex++ 启动前把最近使用账号的项目带到当前模式，切回官方登录时归还该账号；写入前自动备份。重新启动 Codex 后生效。":
     "After signing in to ChatGPT and then switching to an API key, the local service or an aggregate provider, Codex clears the project list on every launch. When on, Codex++ carries the most recent account's projects into the current mode before launch and hands them back when you return to the official login; a backup is written first. Takes effect after restarting Codex.",
-  "用 API Key 解锁代码审查、图像、资料库等入口，模型仍走所选供应商":
-    "Unlocks code review, images, the library and more with an API key; models still use the chosen provider",
-  "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能用虚拟账号":
-    "The active provider is an official login or the built-in OpenAI provider, which needs a real login for model requests; switch to an API key provider or the local service to use the virtual account",
   "编辑资料": "Edit profile",
   "Codex 里显示的名字、用户名和邮箱，只在本机使用，留空用默认值":
     "The name, username and email Codex shows. Used only on this computer; leave blank for the defaults",
-  "虚拟账号": "Virtual account",
-  "虚拟账号要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」": "The virtual account only works when Codex is launched from Codex++. To have it work when you open Codex directly, turn on \"Auto-takeover of the official app\" on the home page first.",
   "邮箱": "Email",
   "用户名": "Username",
   "名字": "Name",
@@ -5592,7 +5589,6 @@ export const EN_PLAIN: Record<string, string> = {
   "仅支持单一 Responses 或 Chat Completions 供应商，且不能配置模型路由": "Only single Responses or Chat Completions providers without model routing are supported",
   "启动此供应商的独立 Codex 实例": "Launch an isolated Codex instance for this provider",
   "暂无供应商，请先添加供应商配置。": "No providers yet. Add a provider profile first.",
-  "选择还没生效；下方虚拟账号资料会先保存，点击「应用」后写入 Codex 登录凭证并生效。": "Selection not yet applied; the virtual account profile below saves first, and clicking Apply writes it to Codex sign-in credentials.",
   "Codex 当前登录": "Current Codex sign-in",
   "尚未指定": "Not set",
   "已选账号不可用": "Selected account unavailable",
@@ -7336,8 +7332,8 @@ export const EN_BACKEND: Record<string, string> = {
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：
 // 前半句照常翻译，后半句按这里翻译，中间补一个空格。
 export const EN_APPENDED: Record<string, string> = {
-  "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。":
-    "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+  "现在的供应商要用真实登录，「解锁更多入口」用不了，已自动关闭。":
+    "The current provider needs a real sign-in, so \"Unlock more entries\" can't be used and was turned off.",
   "重启会中断正在运行的桌面任务。请先保存工作，再重新连接。": "Restarting will interrupt running desktop tasks. Save your work before reconnecting.",
   "重启并连接 Codex？": "Restart and connect Codex?",
   "重启并连接": "Restart and connect",

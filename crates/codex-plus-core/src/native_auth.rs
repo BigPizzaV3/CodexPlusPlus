@@ -326,7 +326,7 @@ pub(crate) fn project_native_auth_with_local_login(
     let settings = SettingsStore::default().load()?;
     let preserve_local_login = allow_local_login
         && settings.chatgpt_compat_enabled
-        && crate::chatgpt_compat_apply::enabled();
+        && crate::chatgpt_compat_apply::written();
     if settings.native_auth_selection.is_none() && !preserve_local_login {
         return Ok(proposed.to_string());
     }
@@ -377,12 +377,12 @@ fn project_native_auth_config_with(
     config_contents: &str,
     selection: Option<&NativeAuthSelection>,
     wsl_codex: bool,
-    chatgpt_compat_enabled: bool,
+    local_login_owns_files: bool,
 ) -> anyhow::Result<String> {
     let Some(selection) = selection else {
         return Ok(config_contents.to_string());
     };
-    if chatgpt_compat_enabled || config_contents.trim().is_empty() {
+    if local_login_owns_files || config_contents.trim().is_empty() {
         return Ok(config_contents.to_string());
     }
     let Ok(mut doc) = config_contents.parse::<toml_edit::DocumentMut>() else {
@@ -447,7 +447,7 @@ pub fn project_native_auth_config(home: &Path, config_contents: &str) -> anyhow:
         config_contents,
         settings.native_auth_selection.as_ref(),
         crate::wsl_network::codex_runs_in_wsl(home),
-        settings.chatgpt_compat_enabled,
+        crate::chatgpt_compat_apply::owns_files(&settings),
     )
 }
 

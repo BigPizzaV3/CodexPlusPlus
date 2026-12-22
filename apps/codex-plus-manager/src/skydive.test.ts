@@ -153,17 +153,17 @@ test("无法验证组件时仅 Windows 展示明确确认，确认后才带 allo
   assert.ok(part("confirm"));
 });
 
-test("虚拟账号、不登录、跳过云会话会提前提示，并保留第三方中转", () => {
+test("解锁更多入口、纯 API、跳过云会话会提前提示，并保留第三方中转", () => {
   const clean = mount("macos", "ready");
   for (const name of ["compat", "noLogin", "skipCloud"]) assert.equal(clean.part(name), null);
   assert.equal(mount("macos", "ready", { chatgptCompatEnabled: false, nativeAuthMode: "account" }).part("compat"), null);
 
   const compat = mount("windows", "ready", { chatgptCompatEnabled: true, nativeAuthMode: "local" });
-  assert.match(compat.text(compat.part("compat")), /虚拟账号.*不会显示或启用 Skydive.*真实 ChatGPT 账号并重启 Codex.*第三方中转仍可继续用于模型对话/);
+  assert.match(compat.text(compat.part("compat")), /纯 API.*解锁了更多入口.*不会显示或启用 Skydive.*真实 ChatGPT 账号并重启 Codex.*第三方中转仍可继续用于模型对话/);
   assert.equal(compat.part("noLogin"), null);
 
   const none = mount("macos", "ready", { nativeAuthMode: "none" });
-  assert.match(none.text(none.part("noLogin")), /不登录.*已保存的真实 ChatGPT 账号.*第三方中转仍可继续用于模型对话/);
+  assert.match(none.text(none.part("noLogin")), /纯 API.*已保存的真实 ChatGPT 账号.*第三方中转仍可继续用于模型对话/);
 
   const skip = mount("windows", "ready", { codexAppSkipCloudSession: true });
   assert.match(skip.text(skip.part("skipCloud")), /跳过云会话连接.*关闭该选项.*真实 ChatGPT 账号.*第三方中转仍可继续用于模型对话/);

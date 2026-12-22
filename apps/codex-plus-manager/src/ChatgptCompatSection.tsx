@@ -1,5 +1,5 @@
-// 「本地账号」（用 API Key 解锁 ChatGPT 专属入口）的资料编辑。
-// 本地账号本身是「Codex 登录身份」下拉的一项（NativeAuthControls.tsx），这里只有名字、用户名、邮箱。
+// 「解锁更多入口」用的虚拟账号的资料编辑：名字、用户名、邮箱。
+// 开关在「Codex 登录身份」的纯 API 下面（NativeAuthControls.tsx）。
 import { useEffect, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
@@ -39,7 +39,7 @@ function ProfileInput({ field, form, label, placeholder, type, onSave }: {
   );
 }
 
-/** 「Codex 登录身份」选「本地账号」时的资料：平时折着，点「编辑资料」才展开。 */
+/** 打开「解锁更多入口」后的资料：平时折着，点「编辑资料」才展开。 */
 export function LocalAccountProfile({ form, onSave }: {
   form: BackendSettings;
   onSave: (next: BackendSettings) => void;

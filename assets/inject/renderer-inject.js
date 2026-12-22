@@ -1264,7 +1264,7 @@
     "不归属项目": "No project",
     "不扫描宿主机全局技能目录，加快启动或隔离环境。": "Skip scanning global host Skill directories for faster startup or isolation.",
     "不指定": "Unspecified",
-    "不登录": "Not signed in",
+    "不登录 ChatGPT，用供应商的 API Key。": "No ChatGPT sign-in; uses your provider's API key.",
     "不覆盖": "Default",
     "不覆盖（用原值）": "Default (no override)",
     "不设置（关闭）": "Not set (off)",
@@ -1400,6 +1400,7 @@
     "使用中": "In use",
     "使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。": "Enter the signing secret if your bot uses signatures. When changing the webhook, enter the new bot’s signing secret as well.",
     "使用已登录的 ChatGPT 账号凭据": "Uses the signed-in ChatGPT account credentials",
+    "使用所选的 ChatGPT 账号登录。": "Signed in with the selected ChatGPT account.",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "Process user and tool images through a more strictly isolated decoding pipeline.",
     "使用系统选择器": "Use system folder picker",
     "使用要求": "Requirements",
@@ -2849,6 +2850,7 @@
     "用手机微信扫码，或在手机微信里打开登录链接完成确认。": "Scan with WeChat on your phone, or open the sign-in link in WeChat to confirm.",
     "用手机相机扫码，在打开的页面里确认设备名称即可。扫不了码时，在手机浏览器打开上面的访问地址，再输入配对码。": "Scan with your phone's camera and confirm the device name on the page. If scanning fails, open the URL above in your mobile browser and enter the pairing code.",
     "用示例事件在本机跑一次命令（真的会执行），不经过 Codex，不影响会话。stdin 可以改。": "Runs the command locally once with sample event data (actually executes), bypassing Codex and without affecting any chat. stdin is editable.",
+    "用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "Uses a virtual account to open Code review, Images, Library and more; models still go through the selected provider. Codex must be launched from Codex++.",
     "用量库占用": "Usage DB size",
     "由本地服务维护": "Managed by Local Service",
     "电脑操控": "Computer Use",
@@ -3014,7 +3016,6 @@
     "至少填一个模型": "Enter at least one model",
     "获取": "Fetch",
     "获取中…": "Fetching…",
-    "虚拟账号": "Virtual account",
     "虚拟账号偏好": "Virtual account preference",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
@@ -3026,6 +3027,7 @@
     "要填一个 JSON 数组": "Must be a JSON array",
     "覆盖推理强度": "Override Reasoning Effort",
     "解锁前置开关": "Unlock Prerequisites",
+    "解锁更多入口": "Unlock more entries",
     "解锁界面与导航增强": "Unlock UI & Navigation Enhancements",
     "计划模式下约 8.8K 字；去掉后计划模式的行为约束也一起没了": "~8.8K chars in Plan mode; removing it also drops Plan mode behavior constraints",
     "订阅额度受限": "Subscription allowance restricted",
@@ -3270,7 +3272,7 @@
     "退出后脚本": "post-exit script",
     "退出码 2 拦截这次工具调用，stderr 会作为原因告诉模型。": "Exit code 2 blocks the tool call, and stderr is passed to the model as the reason.",
     "退出码 2：Codex 会让 agent 继续这一轮，hook 每次都返回 2 就会死循环。": "Exit code 2: Codex keeps the agent running this turn; returning 2 every time causes an infinite loop.",
-    "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。": "Select \"Virtual account\" to unlock ChatGPT-only entries with an API Key.",
+    "选一个登录身份。": "Choose a login identity.",
     "选好权限后生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。": "Choose permissions and generate a one-time pairing code (valid for 5 minutes). Scan with your phone camera and confirm to finish pairing.",
     "选择 hooks 文件": "Select hooks file",
     "选择其他文件夹…": "Choose another folder…",
@@ -3615,7 +3617,7 @@
     "正在下载组件…": "Downloading cloudflared…",
     "正在检测桌面连接…": "Checking desktop connection…",
     "正在连接…": "Connecting…",
-    "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。": "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+    "现在的供应商要用真实登录，「解锁更多入口」用不了，已自动关闭。": "The current provider needs a real sign-in, so \"Unlock more entries\" can't be used and was turned off.",
     "用手机端扫码或粘贴一次性配对链接，请勿分享给他人。浏览器也可打开上面的访问地址，输入配对码。": "Scan the code or paste the one-time pairing link in the mobile app. Do not share it. In a browser, open an address above and enter the pairing code.",
     "等待中继连接": "Waiting for relay",
     "粘贴 Cloudflare Tunnel Token 或安装命令": "Paste Cloudflare Tunnel token or install command",
@@ -3722,9 +3724,6 @@
     [/^来自 (.+)$/, "From $1"],
     [/^确定从共享供应商删除「(.+)」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。$/, "Delete \"$1\" from shared providers? Its API keys, models, and usage settings will be deleted, and references in model groups and agents will be cleared."],
     [/^确认后 Codex 会完整切换到直连供应商「(.+)」：先备份当前配置、收回借给 Codex 的登录，再写入。$/, "Once confirmed, Codex will fully switch to direct provider \"$1\": backing up the current config, revoking the borrowed login, and writing the new config."],
-    [/^代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。直接打开 Codex 前，先在 Codex\+\+ 首页打开「自动接管官方 App」。$/, "Code review, images, library, and other entry points are unlocked while models still use the selected provider. Before opening Codex directly, enable \"Auto-takeover official App\" on the Codex++ home page."],
-    [/^代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。(.+)$/, "Code review, images, library, and other entry points are unlocked while models still use the selected provider. $1"],
-    [/^代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。$/, "Code review, images, library, and other entry points are unlocked while models still use the selected provider."],
     [/^(.+)（请先在共享供应商里添加可用的供应商，或在 Codex\+\+「Agent 接入」里调整默认模型）$/, "$1 (add an available shared provider first, or adjust the default model in Codex++ \"Agent Integration\")"],
     [/^(.+)\n适用于使用此供应商模型的会话。留空恢复供应商或模型的默认窗口。$/, "$1\nApplies to sessions using models from this provider. Leave blank to restore the provider or model default window."],
     [/^(.+) 已打开的对话下一条请求就用新的共享供应商。$/, "$1 Open chats will use the new shared provider on the next request."],
@@ -3733,7 +3732,6 @@
     [/^从「(.+)」删除这把 Key？$/, "Delete this key from \"$1\"?"],
     [/^Codex 不再用「(.+)」。$/, "Codex is no longer using \"$1\"."],
     [/^编辑 (.+) 的上下文窗口$/, "Edit context window for $1"],
-    [/^虚拟账号暂不可用：(.+)$/, "Virtual account temporarily unavailable: $1"],
     [/^共享供应商 · 已停用 · 有未保存的修改$/, "Shared provider · Disabled · Unsaved changes"],
     [/^共享供应商 · 已停用$/, "Shared provider · Disabled"],
     [/^共享供应商 · 有未保存的修改$/, "Shared provider · Unsaved changes"],
@@ -4636,7 +4634,7 @@
     "不支持的定时任务操作：{0}": "不支援的定時任務操作：{0}",
     "不支持的远控操作": "不支援的遠控操作",
     "不是本机可操作的会话": "不是本機可操作的會話",
-    "不登录": "不登入",
+    "不登录 ChatGPT，用供应商的 API Key。": "不登入 ChatGPT，用供應商的 API Key。",
     "不能大于 {0}": "不能大於 {0}",
     "不能小于 {0}": "不能小於 {0}",
     "不覆盖": "不覆蓋",
@@ -4721,7 +4719,6 @@
     "代理留言板": "代理留言板",
     "代理留言板（MCP）": "代理留言板（MCP）",
     "代理运行实例": "代理執行例項",
-    "代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。{0}": "程式碼審查、影像、資料庫等入口已解鎖，模型仍走所選供應商。{0}",
     "代码导航与 Worktree": "程式碼導航與 Worktree",
     "以下推荐来自支持 Codex++ 继续维护的合作方。": "以下推薦來自支援 Codex++ 繼續維護的合作方。",
     "价格、代理、限速、模型组": "價格、代理、限速、模型組",
@@ -4790,6 +4787,7 @@
     "使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。": "使用加簽的機器人請填寫金鑰。更換 Webhook 時同時填寫新機器人的金鑰。",
     "使用已登录的 ChatGPT 账号凭据": "使用已登入的 ChatGPT 帳號憑證",
     "使用当前供应商继续？": "使用當前供應商繼續？",
+    "使用所选的 ChatGPT 账号登录。": "使用所選的 ChatGPT 帳號登入。",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
     "使用系统选择器": "使用系統選擇器",
     "使用要求": "使用要求",
@@ -6445,6 +6443,7 @@
     "用手机微信扫码，或在手机微信里打开登录链接完成确认。": "用手機微信掃碼，或在手機微信裡開啟登入連結完成確認。",
     "用手机相机扫码，在打开的页面里确认设备名称即可。扫不了码时，在手机浏览器打开上面的访问地址，再输入配对码。": "用手機相機掃碼，在開啟的頁面裡確認裝置名稱即可。掃不了碼時，在手機瀏覽器開啟上面的存取地址，再輸入配對碼。",
     "用示例事件在本机跑一次命令（真的会执行），不经过 Codex，不影响会话。stdin 可以改。": "用示例事件在本機跑一次命令（真的會執行），不經過 Codex，不影響會話。stdin 可以改。",
+    "用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "用虛擬帳號開啟程式碼審查、影像、資料庫等入口，模型仍走所選供應商。需要從 Codex++ 啟動 Codex。",
     "用量库占用": "用量庫佔用",
     "用量库容量": "用量庫容量",
     "用量明细保留天数": "用量明細保留天數",
@@ -6654,9 +6653,7 @@
     "范围 {0}–{1}": "範圍 {0}–{1}",
     "获取": "獲取",
     "获取中…": "獲取中…",
-    "虚拟账号": "虛擬帳號",
     "虚拟账号偏好": "虛擬帳號偏好",
-    "虚拟账号暂不可用：{0}": "虛擬帳號暫不可用：{0}",
     "补丁号 +1": "補丁號 +1",
     "补丁流式事件": "補丁流式事件",
     "补开失败：": "補開失敗：",
@@ -6671,6 +6668,7 @@
     "覆盖推理强度": "覆蓋推理強度",
     "解锁前置开关": "解鎖前置開關",
     "解锁失败：{0}": "解鎖失敗：{0}",
+    "解锁更多入口": "解鎖更多入口",
     "解锁界面与导航增强": "解鎖介面與導航增強",
     "触发符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），换一个，例如 \"#\"": "觸發符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），換一個，例如 \"#\"",
     "计划模式下约 8.8K 字；去掉后计划模式的行为约束也一起没了": "計劃模式下約 8.8K 字；去掉後計劃模式的行為約束也一起沒了",
@@ -6964,7 +6962,7 @@
     "退出码 2：阻止这一步，原因取 stderr：{0}": "退出碼 2：阻止這一步，原因取 stderr：{0}",
     "退出码 {0}": "退出碼 {0}",
     "退出码 {0}：Codex 会把它记为 hook 出错，不拦截。": "退出碼 {0}：Codex 會把它記為 hook 出錯，不攔截。",
-    "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。": "選「虛擬帳號」可以用 API Key 解鎖 ChatGPT 專屬入口。",
+    "选一个登录身份。": "選一個登入身分。",
     "选好权限后生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。": "選好權限後生成一次性配對碼（5 分鐘內有效），用手機相機掃碼開啟，確認後即配對完成。",
     "选择 hooks 文件": "選擇 hooks 檔案",
     "选择 {0}{1}": "選擇 {0}{1}",
@@ -7283,7 +7281,6 @@
     "从「{0}」删除这把 Key？": "從「{0}」刪除這把 Key？",
     "从「{0}」移除账号「{1}」。": "從「{0}」移除帳號「{1}」。",
     "仓库名": "倉庫名",
-    "代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。{0}": "程式碼審查、影像、資料庫等入口已解鎖，模型仍走所選供應商。{0}",
     "价格（每百万 token）：输入 ${0} · 输出 ${1}（models.dev）": "價格（每百萬 token）：輸入 ${0} · 輸出 ${1}（models.dev）",
     "任务完成、出错或等待审批时，向选定的群发送状态和会话短编号。启用局域网访问后，可从通知打开会话处理审批。{0}": "任務完成、出錯或等待審批時，向選定的群傳送狀態和會話短編號。啟用區域網存取後，可從通知開啟會話處理審批。{0}",
     "会话 {0}": "會話 {0}",
@@ -7512,7 +7509,6 @@
     "自定义请求头「{0}」的值不能包含换行": "自訂請求頭「{0}」的值不能包含換行",
     "自定义请求头「{0}」重复配置": "自訂請求頭「{0}」重複組態",
     "范围 {0}–{1}": "範圍 {0}–{1}",
-    "虚拟账号暂不可用：{0}": "虛擬帳號暫不可用：{0}",
     "补丁号 +1": "補丁號 +1",
     "被限流 · {0} 后恢复": "被限流 · {0} 後恢復",
     "解锁失败：{0}": "解鎖失敗：{0}",
@@ -26530,7 +26526,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     if (kind === "login-identity") {
-      void codexPlusLoginIdentityChoose(value);
+      // 解锁着更多入口时已经是纯 API，再选一次「纯 API」不该把开关关掉。
+      if (value !== "none" || !codexPlusGatewayPageState.login?.localLogin) void codexPlusLoginIdentityChoose(value);
       return;
     }
     if (kind === "default-model") {
@@ -28484,6 +28481,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         break;
       // 本地账号的名字、用户名、邮箱在管理器里改（和管理器「编辑资料」同一处）。
       case "edit-local-profile": void postJson("/manager/open", { page: "relay" }); break;
+      case "toggle-unlock": await codexPlusLoginIdentityChoose(codexPlusGatewayPageState.login?.localLogin ? "none" : "local"); break;
       case "restart-codex": await codexPlusLoginIdentityRestart(); break;
       case "disconnect-cancel":
         codexPlusGatewayCloseDisconnect();
@@ -28495,7 +28493,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return true;
   }
 
-  /** 下拉的值：local 本地账号、none 不登录、account:<id> ChatGPT 账号、"" 尚未指定（和管理器 nativeAuthSelection 一致）。 */
+  /** 下拉的值：local 纯 API 并解锁更多入口、none 纯 API、account:<id> ChatGPT 账号、"" 尚未指定。 */
   function codexPlusLoginIdentityValue(login) {
     if (login?.localLogin) return "local";
     if (login?.selection?.mode === "none") return "none";
@@ -28585,29 +28583,35 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     renderCodexPlusProviderPage();
   }
 
-  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号 / 本地账号 / 不登录，和管理器同一个选择。 */
+  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号或纯 API（下面带「解锁更多入口」开关），和管理器同一个选择。 */
   function renderCodexPlusLoginIdentity() {
     const state = codexPlusGatewayPageState;
     const login = state.login;
     if (!login) return "";
-    const value = codexPlusLoginIdentityValue(login);
+    const unlocked = Boolean(login.localLogin);
+    const value = unlocked ? "none" : codexPlusLoginIdentityValue(login);
     const blocked = login.localLoginBlockedReason || "";
     const accounts = login.accounts || [];
     const options = [
       ...(value ? [] : [["", login.actualLabel || "尚未指定"]]),
       ...accounts.map((account) => [`account:${account.id}`, account.name || account.email || account.id]),
       ...(value.startsWith("account:") && !accounts.some((account) => `account:${account.id}` === value) ? [[value, "已选账号不可用"]] : []),
-      // 官方登录供应商下模型请求要用真实登录：虚拟账号置灰，原因写在下面。
-      ["local", "虚拟账号", Boolean(blocked) && value !== "local"],
-      ["none", "不登录"],
+      ["none", "纯 API"],
     ];
     const blocker = login.drift || login.restartBlockedReason || "";
-    const localHelp = `代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。${login.localLoginLaunchHint ? "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。" : ""}<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>`;
     const help = blocker
       ? escapeHtml(blocker)
-      : value === "local"
-        ? localHelp
-        : escapeHtml(blocked ? `虚拟账号暂不可用：${blocked}` : "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。");
+      : value === "none" ? "不登录 ChatGPT，用供应商的 API Key。" : value ? "使用所选的 ChatGPT 账号登录。" : "选一个登录身份。";
+    // 官方登录供应商下模型请求要用真实登录：不让打开并写明原因；已经开着的仍可关。
+    const unlockHelp = blocked
+      ? escapeHtml(blocked)
+      : `<span>用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
+    const unlockDisabled = state.loginBusy || state.loginRestarting || (Boolean(blocked) && !unlocked);
+    const unlock = value === "none" ? `<div class="codex-plus-provider-login">
+      <div class="codex-plus-provider-sidebar-header"><span>解锁更多入口</span></div>
+      <div class="codex-plus-provider-login-controls">${codexPlusProviderToggleHtml(unlocked, "解锁更多入口", `data-codex-gateway-action="toggle-unlock"${unlockDisabled ? " disabled" : ""}`)}</div>
+      <div class="codex-plus-provider-help">${unlockHelp}</div>
+    </div>` : "";
     const showRestart = state.loginPendingRestart && !codexPlusIsMultiInstance();
     const restartDisabled = state.loginBusy || state.loginRestarting || Boolean(blocker);
     const restartTitle = blocker || "重启 Codex 应用登录选择";
@@ -28618,7 +28622,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ? "正在保存…"
       : state.loginRestarting
         ? "正在重启 Codex…"
-        : `${help}${blocker ? "" : " 改完重启 Codex 后生效。"}`;
+        : `<span>${help}</span>${blocker ? "" : " <span>改完重启 Codex 后生效。</span>"}`;
     const restartError = state.loginRestartError
       ? `<div class="codex-plus-provider-login-error" role="alert">${escapeHtml(state.loginRestartError)}</div>`
       : "";
@@ -28626,7 +28630,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       <div class="codex-plus-provider-sidebar-header"><span>Codex 登录身份</span></div>
       <div class="codex-plus-provider-login-controls">${codexPlusProviderMenu("login-identity", value, options, "Codex 登录身份", state.loginBusy || state.loginRestarting ? "disabled" : "")}${restartButton}</div>
       <div class="codex-plus-provider-help">${helpBody}${restartError}</div>
-    </div>`;
+    </div>${unlock}`;
   }
 
   /** 别处（管理器）改了登录身份：变了才重绘；正在保存、重启或菜单开着时不打断。 */

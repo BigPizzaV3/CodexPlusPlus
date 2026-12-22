@@ -1,5 +1,9 @@
 //! 把 ChatGPT 桌面版接到本地兼容服务上，以及还原。
 //!
+//! 有两种做法（[`LoginMode`]）：
+//! - 内存登录（macOS）：不碰用户的文件，由 [`crate::codex_login_proxy`] 在 Codex++ 启动的那次运行里登录；
+//! - 写文件（其余平台，以及 Codex 还开着、暂时不能迁移的老用户）：下面说的都是这一种。
+//!
 //! 打开时改两处，都先存档：
 //! - `config.toml`：加 `chatgpt_base_url`，让桌面的 ChatGPT 后端请求打到兼容服务；
 //!   生效的供应商自带凭据时再把它的 `requires_openai_auth` 声明成 true（Codex 只在这时认登录）。
@@ -20,9 +24,72 @@ use crate::gateway::restore::{self, FileStash};
 const CONFIG_STASH: &str = "chatgpt-compat-config.json";
 const AUTH_STASH: &str = "chatgpt-compat-auth.json";
 
-/// 开关当前是否开着（以存档是否存在为准，不看设置里的布尔值）。
+/// 虚拟账号怎么登录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    /// 只在 Codex++ 启动的那次运行里登录，不写文件。
+    Memory,
+    /// 写进 `auth.json` / `config.toml`，关掉时按存档还原。
+    Files,
+}
+
+impl LoginMode {
+    /// 现在该用哪一种。以前写进文件的登录要等 Codex 退出后才能清：
+    /// 开着时清掉，正在用的界面会立刻变成没登录。
+    pub fn current(codex_running: bool) -> Self {
+        if !crate::codex_login_proxy::supported() || (codex_running && written()) {
+            Self::Files
+        } else {
+            Self::Memory
+        }
+    }
+}
+
+/// 开关当前是否开着（看实际状态，不看设置里的布尔值）。
 pub fn enabled() -> bool {
+    written() || crate::codex_login_proxy::active()
+}
+
+/// 假登录是否写在用户的文件里（以存档是否存在为准）。
+pub fn written() -> bool {
     stash_path(CONFIG_STASH).exists()
+}
+
+/// 假登录归文件管时，别处写 `config.toml` / `auth.json` 不能把它当成「不登录」清掉；
+/// 内存登录不在文件里，文件就按「不登录」来写。
+pub(crate) fn owns_files(settings: &crate::settings::BackendSettings) -> bool {
+    settings.chatgpt_compat_enabled && (written() || !crate::codex_login_proxy::supported())
+}
+
+/// Codex 已经退出、马上要重新启动时调：把老办法写进文件的假登录清掉，改成内存登录。返回是否迁移了。
+pub fn migrate_to_memory(home: &Path) -> anyhow::Result<bool> {
+    if !crate::codex_login_proxy::supported() || !written() {
+        return Ok(false);
+    }
+    reconcile_with(home, true, LoginMode::Memory)?;
+    let _ = crate::diagnostic_log::append_diagnostic_log("chatgpt_compat.migrated_to_memory", json!({}));
+    Ok(true)
+}
+
+/// 虚拟账号的首页默认进「工作」。Codex 默认停在「聊天」，聊天要真实账号，一发消息就报错。
+///
+/// Codex 按登录身份分开记这个选择；用户自己选过的不动。只在 Codex 没运行时调。
+pub fn prefer_work_home(home: &Path) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let path = home.join(".codex-global-state.sqlite");
+    // 全新安装还没有这个库：由 Codex 自己建，下次启动再写。
+    if !path.is_file() {
+        return Ok(());
+    }
+    let owner = json!([crate::chatgpt_compat::USER_ID, crate::chatgpt_compat::ACCOUNT_ID]).to_string();
+    let owner: String = Sha256::digest(owner.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(1))?;
+    db.execute(
+        "INSERT OR IGNORE INTO settings (scope, key, value) VALUES (?1, 'home-composer-mode-v1', '\"work\"')",
+        [format!("electron-owner-atoms:{owner}")],
+    )?;
+    Ok(())
 }
 
 /// 打开：写入假登录和指向兼容服务的后端地址。
@@ -46,8 +113,16 @@ pub fn enable(home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 关掉：按存档还原配置和登录。
+/// 关掉：按存档还原配置和登录。内存登录没写过文件，只关开关。
 pub fn disable(home: &Path) -> anyhow::Result<()> {
+    crate::codex_login_proxy::deactivate()?;
+    if !written() {
+        return Ok(());
+    }
+    restore_written(home)
+}
+
+fn restore_written(home: &Path) -> anyhow::Result<()> {
     let _guard = crate::official_login::native_auth_write_guard(home)?;
     restore_provider_declaration(home)?;
     restore_file(home, "config.toml", CONFIG_STASH, true)?;
@@ -60,7 +135,11 @@ pub fn disable(home: &Path) -> anyhow::Result<()> {
 ///
 /// 当前生效的是内置 `openai` 供应商时（官方登录或 `auth.json` 里的 API Key），模型请求要用
 /// `auth.json` 里的登录，换成假登录就发不出去：这时不写，已写的还原，并返回原因。
-pub fn reconcile(home: &Path, enabled_in_settings: bool) -> anyhow::Result<()> {
+pub fn reconcile(home: &Path, enabled_in_settings: bool, codex_running: bool) -> anyhow::Result<()> {
+    reconcile_with(home, enabled_in_settings, LoginMode::current(codex_running))
+}
+
+pub fn reconcile_with(home: &Path, enabled_in_settings: bool, mode: LoginMode) -> anyhow::Result<()> {
     if enabled_in_settings && !uses_custom_provider(home)? {
         if enabled() {
             disable(home)?;
@@ -70,7 +149,18 @@ pub fn reconcile(home: &Path, enabled_in_settings: bool) -> anyhow::Result<()> {
         );
     }
     if enabled_in_settings {
-        enable(home)
+        match mode {
+            LoginMode::Memory => {
+                if written() {
+                    restore_written(home)?;
+                }
+                crate::codex_login_proxy::activate(home)
+            }
+            LoginMode::Files => {
+                crate::codex_login_proxy::deactivate()?;
+                enable(home)
+            }
+        }
     } else if enabled() {
         disable(home)
     } else {
@@ -110,8 +200,8 @@ pub fn fall_back_when_blocked(home: &Path, store: &crate::settings::SettingsStor
     Ok(true)
 }
 
-/// 虚拟账号退回「不登录」时给用户看的一句话。
-pub const FELL_BACK_NOTICE: &str = "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。";
+/// 「解锁更多入口」被关掉时给用户看的一句话。
+pub const FELL_BACK_NOTICE: &str = "现在的供应商要用真实登录，「解锁更多入口」用不了，已自动关闭。";
 
 /// 「虚拟账号」当前能不能用：经本地服务时总能用（不登录时网关供应商自带凭据）；
 /// 直连时只有自带凭据的自定义供应商能用，内置 OpenAI / 官方登录供应商不行。
@@ -119,7 +209,7 @@ pub fn local_login_blocker(home: &Path, on_gateway: bool) -> anyhow::Result<Opti
     if on_gateway || uses_custom_provider(home)? {
         return Ok(None);
     }
-    Ok(Some("当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能用虚拟账号"))
+    Ok(Some("当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口"))
 }
 
 /// 供应商表是否通过 `http_headers` / `env_http_headers` 自带了鉴权请求头。
@@ -224,7 +314,7 @@ pub(crate) fn auth_has_local_login(auth_contents: &str) -> bool {
 /// 虚拟账号已激活且目标配置支持虚拟账号时，在落盘前一次性叠加上 `chatgpt_base_url` 与
 /// `requires_openai_auth = true`，避免网关刷新或直连切换先写出无虚拟账号的中间态触发 Codex 刷新掉登录。
 pub(crate) fn project_config_contents(config_contents: &str) -> anyhow::Result<String> {
-    if !enabled() || !config_supports_local_login(config_contents) {
+    if !written() || !config_supports_local_login(config_contents) {
         return Ok(config_contents.to_string());
     }
     let Ok(mut doc) = config_contents.parse::<DocumentMut>() else {
@@ -245,7 +335,24 @@ pub(crate) fn project_config_contents(config_contents: &str) -> anyhow::Result<S
     Ok(rendered)
 }
 
-fn backend_url() -> String {
+/// 配置里自带凭据的供应商：声明成认登录后，模型请求仍带它自己的凭据。
+pub(crate) fn providers_with_own_key(config_contents: &str) -> Vec<String> {
+    let Ok(doc) = config_contents.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    doc.get("model_providers")
+        .and_then(toml_edit::Item::as_table_like)
+        .map(|providers| {
+            providers
+                .iter()
+                .filter(|(id, table)| *id != "openai" && toml_provider_has_own_key(table))
+                .map(|(id, _)| id.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn backend_url() -> String {
     format!("https://localhost:{}/backend-api/", chatgpt_compat::PORT)
 }
 
@@ -743,7 +850,7 @@ mod tests {
         settings.chatgpt_compat_enabled = true;
         store.save(&settings).unwrap();
         std::fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-        reconcile(home, true).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
         // 还是自定义供应商：不动。
         assert!(!fall_back_when_blocked(home, &store).unwrap());
         assert!(enabled());
@@ -757,16 +864,109 @@ mod tests {
     }
 
     #[test]
+    fn memory_login_never_touches_the_users_files() {
+        let _state = StateGuard::new();
+        let home = home();
+        let home = home.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"sk-x\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("auth.json"), "{\"OPENAI_API_KEY\":\"sk-old\"}\n").unwrap();
+        let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let auth_before = std::fs::read(home.join("auth.json")).ok();
+
+        reconcile_with(home, true, LoginMode::Memory).unwrap();
+        assert!(enabled() && !written());
+        assert!(crate::codex_login_proxy::active_for(home));
+        assert!(!crate::codex_login_proxy::active_for(Path::new("/other/home")));
+        assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), before);
+        assert_eq!(std::fs::read(home.join("auth.json")).ok(), auth_before);
+        // 别处重写 config.toml 时不会叠加虚拟账号的内容。
+        assert_eq!(project_config_contents(&before).unwrap(), before);
+
+        reconcile_with(home, false, LoginMode::Memory).unwrap();
+        assert!(!enabled());
+        assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), before);
+        assert_eq!(std::fs::read(home.join("auth.json")).ok(), auth_before);
+    }
+
+    #[test]
+    fn moving_to_memory_login_cleans_up_what_was_written() {
+        let _state = StateGuard::new();
+        let home = home();
+        let home = home.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"sk-x\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("auth.json"), "{\"OPENAI_API_KEY\":\"sk-old\"}\n").unwrap();
+        let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
+        assert!(written());
+
+        reconcile_with(home, true, LoginMode::Memory).unwrap();
+        assert!(enabled() && !written());
+        assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), before);
+        let auth = std::fs::read_to_string(home.join("auth.json")).unwrap_or_default();
+        assert!(!auth_has_local_login(&auth), "{auth}");
+
+        // 反过来换回写文件时，两种办法不会同时开着。
+        reconcile_with(home, true, LoginMode::Files).unwrap();
+        assert!(written() && !crate::codex_login_proxy::active());
+    }
+
+    #[test]
+    fn virtual_account_starts_in_work_unless_the_user_chose() {
+        // Codex 自己算出来的身份编号（实测），算法变了这里要跟着改。
+        const SCOPE: &str = "electron-owner-atoms:c72348f102cd5a14e8e07918d6a5b278b3823d1d24029a1d33734ef6484b8a6c";
+        let home = tempfile::tempdir().unwrap();
+        prefer_work_home(home.path()).unwrap();
+        let path = home.path().join(".codex-global-state.sqlite");
+        assert!(!path.exists(), "不替 Codex 建库");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID").unwrap();
+        let rows = || {
+            let mut query = db.prepare("SELECT scope, key, value FROM settings").unwrap();
+            query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<Vec<(String, String, String)>, _>>().unwrap()
+        };
+        prefer_work_home(home.path()).unwrap();
+        assert_eq!(rows(), [(SCOPE.to_string(), "home-composer-mode-v1".to_string(), "\"work\"".to_string())]);
+        db.execute("UPDATE settings SET value = '\"chat\"'", []).unwrap();
+        prefer_work_home(home.path()).unwrap();
+        assert_eq!(rows()[0].2, "\"chat\"", "用户选过的不动");
+    }
+
+    #[test]
+    fn written_login_stays_while_codex_is_open() {
+        let _state = StateGuard::new();
+        let home = home();
+        let home = home.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"sk-x\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("auth.json"), "{\"OPENAI_API_KEY\":\"sk-old\"}\n").unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
+        assert_eq!(LoginMode::current(true), LoginMode::Files, "开着的界面还靠文件里的登录");
+        let idle = if crate::codex_login_proxy::supported() { LoginMode::Memory } else { LoginMode::Files };
+        assert_eq!(LoginMode::current(false), idle);
+    }
+
+    #[test]
     fn reconcile_is_idempotent() {
         let _state = StateGuard::new();
         let dir = home();
         let home = dir.path();
         let custom = "model_provider = \"custom\"\n";
         std::fs::write(home.join("config.toml"), custom).unwrap();
-        reconcile(home, true).unwrap();
-        reconcile(home, true).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
         assert!(enabled());
-        reconcile(home, false).unwrap();
+        reconcile_with(home, false, LoginMode::Files).unwrap();
         assert!(!enabled());
         assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), custom);
         // 原来没有 auth.json，还原后也不留下。
@@ -782,7 +982,7 @@ mod tests {
         std::fs::write(home.join("auth.json"), real).unwrap();
         // 没写 model_provider 就是内置 openai。
         std::fs::write(home.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
-        assert!(reconcile(home, true).is_err());
+        assert!(reconcile_with(home, true, LoginMode::Files).is_err());
         assert!(!enabled());
         assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), real);
     }
@@ -794,10 +994,10 @@ mod tests {
         let home = dir.path();
         let borrowing = "model_provider = \"p\"\n[model_providers.p]\nbase_url = \"http://x/v1\"\nrequires_openai_auth = true\n";
         std::fs::write(home.join("config.toml"), borrowing).unwrap();
-        assert!(reconcile(home, true).is_err());
+        assert!(reconcile_with(home, true, LoginMode::Files).is_err());
         let with_key = format!("{borrowing}experimental_bearer_token = \"k\"\n");
         std::fs::write(home.join("config.toml"), &with_key).unwrap();
-        reconcile(home, true).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
         assert!(enabled());
     }
 
@@ -914,7 +1114,7 @@ mod tests {
         )
         .unwrap();
 
-        reconcile(home, true).unwrap();
+        reconcile_with(home, true, LoginMode::Files).unwrap();
         let enabled_cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(enabled_cfg.contains("chatgpt_base_url"), "{enabled_cfg}");
         assert!(
@@ -922,7 +1122,7 @@ mod tests {
             "自带 Authorization 请求头的供应商应写入 requires_openai_auth = true：{enabled_cfg}"
         );
 
-        reconcile(home, false).unwrap();
+        reconcile_with(home, false, LoginMode::Files).unwrap();
         let disabled_cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(!disabled_cfg.contains("chatgpt_base_url"), "{disabled_cfg}");
         assert!(disabled_cfg.contains("requires_openai_auth = false"), "{disabled_cfg}");
