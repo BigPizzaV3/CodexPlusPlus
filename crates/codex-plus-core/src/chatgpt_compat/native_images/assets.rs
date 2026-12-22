@@ -267,7 +267,9 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
                     node
                 }).collect::<Vec<_>>()}))
             } else {
-                json_reply(json!({"items":[db.local_library_node()]}))
+                let mut node = db.local_library_node();
+                node["display_path"] = node["name"].clone();
+                json_reply(json!({"items":[node]}))
             }
         }
         ("GET", super::LIBRARY_NODES) => json_reply(library_node_page(db, q)?),
