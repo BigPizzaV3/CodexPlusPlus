@@ -389,8 +389,20 @@
     const sync = () => void syncWeixinDesktopThreads();
     ctx.on("settings/loaded", sync);
     ctx.effect(() => {
+      const style = ensureCodexPlusScopedStyle("codex-plus-weixin-message-notes", `
+        ${weixinNoteSelector} > summary { cursor:pointer; font-size:12px; color:var(--color-token-text-secondary,currentColor); }
+        ${weixinNoteSelector}:not([open]) + p:last-child { display:none; }
+      `, "weixin-desktop-sync");
+      codexPlusWeixinMessageRefresh = refreshWeixinMessageNotes;
       codexPlusWeixinSyncHeartbeat = sync;
-      return () => { codexPlusWeixinSyncHeartbeat = null; };
+      scheduleCodexPlusMessageSlotsRefresh();
+      return () => {
+        codexPlusWeixinSyncHeartbeat = null;
+        codexPlusWeixinMessageRefresh = null;
+        document.querySelectorAll(weixinNoteSelector).forEach(node => node.remove());
+        style.remove();
+        scheduleCodexPlusMessageSlotsRefresh();
+      };
     });
   }
 
