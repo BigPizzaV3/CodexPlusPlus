@@ -53,6 +53,9 @@ const DEFAULT_ENABLED_REASONING_EFFORTS: &[&str] = &[
     "ultra",
 ];
 
+/// 纯 API 解锁更多入口时无法使用、用户未自定义侧栏时默认不固定的内置项（用户仍可手动打开或固定）。
+const DEFAULT_UNPINNED_SIDEBAR_ITEMS: &[&str] = &["builtin:health", "builtin:maps"];
+
 /// 本机保存的 `model_picker_reasoning_effort_visibility` 状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningEffortVisibility {
@@ -106,11 +109,23 @@ impl AccountSettingsStore {
 
     /// 读出来改一项再整份写回。各设置同存一个文件，请求又是并发处理的，不排队会用旧内容盖掉别的设置。
     fn update(&self, change: impl FnOnce(&mut Saved)) -> anyhow::Result<()> {
+        self.try_update::<(), anyhow::Error>(|saved| {
+            change(saved);
+            Ok(())
+        })
+    }
+
+    /// 在同一把写锁内完成「读取 → 校验/合并 → 落盘」，避免局部 PATCH 并发丢更新。
+    fn try_update<T, E>(&self, change: impl FnOnce(&mut Saved) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<anyhow::Error>,
+    {
         static WRITE: Mutex<()> = Mutex::new(());
         let _guard = WRITE.lock().unwrap_or_else(|error| error.into_inner());
         let mut saved = self.load();
-        change(&mut saved);
-        self.save(&saved)
+        let output = change(&mut saved)?;
+        self.save(&saved)?;
+        Ok(output)
     }
 
     /// 当前强调色；没改过是 [`DEFAULT_CHAT_THEME`]。
@@ -127,19 +142,7 @@ impl AccountSettingsStore {
 
     /// 已保存的推理级别可见性；没改过返回 `None`（沿用录制基线）。
     pub fn reasoning_effort_visibility(&self) -> Option<ReasoningEffortVisibility> {
-        let visibility = self.load().reasoning_effort_visibility?;
-        let source = if valid_visibility_source(&visibility.source) {
-            visibility.source
-        } else if visibility.uses_defaults {
-            "default".to_string()
-        } else {
-            "user".to_string()
-        };
-        Some(ReasoningEffortVisibility {
-            enabled: normalize_enabled_efforts(visibility.enabled),
-            source,
-            uses_defaults: visibility.uses_defaults,
-        })
+        normalize_saved_visibility(self.load().reasoning_effort_visibility?)
     }
 
     pub fn set_reasoning_effort_visibility(
@@ -329,22 +332,43 @@ pub fn effective_reasoning_effort_visibility(
         .unwrap_or_else(|| baseline_visibility(settings_user_body))
 }
 
-fn apply_reasoning_effort_visibility_patch(
+fn normalize_saved_visibility(
+    visibility: ReasoningEffortVisibility,
+) -> Option<ReasoningEffortVisibility> {
+    let source = if valid_visibility_source(&visibility.source) {
+        visibility.source
+    } else if visibility.uses_defaults {
+        "default".to_string()
+    } else {
+        "user".to_string()
+    };
+    Some(ReasoningEffortVisibility {
+        enabled: normalize_enabled_efforts(visibility.enabled),
+        source,
+        uses_defaults: visibility.uses_defaults,
+    })
+}
+
+fn validate_reasoning_effort_visibility_patch(
+    patch_map: &serde_json::Map<String, Value>,
+) -> bool {
+    !patch_map.is_empty()
+        && patch_map
+            .iter()
+            .all(|(effort, val)| valid_reasoning_effort(effort) && (val.is_boolean() || val.is_null()))
+}
+
+fn merge_reasoning_effort_visibility_patch(
+    current: Option<ReasoningEffortVisibility>,
     patch_map: &serde_json::Map<String, Value>,
     settings_user_body: &str,
-    store: &AccountSettingsStore,
 ) -> Option<ReasoningEffortVisibility> {
-    if patch_map.is_empty() {
+    if !validate_reasoning_effort_visibility_patch(patch_map) {
         return None;
     }
-    for (effort, val) in patch_map {
-        if !valid_reasoning_effort(effort) || !(val.is_boolean() || val.is_null()) {
-            return None;
-        }
-    }
 
-    let mut enabled: HashSet<String> = store
-        .reasoning_effort_visibility()
+    let mut enabled: HashSet<String> = current
+        .and_then(normalize_saved_visibility)
         .map(|saved| saved.enabled.into_iter().collect())
         .unwrap_or_else(|| baseline_enabled_efforts(settings_user_body));
 
@@ -379,34 +403,40 @@ fn apply_reasoning_effort_visibility_patch(
     })
 }
 
-fn parse_reasoning_effort_visibility_patch(
-    raw_value: &str,
-    settings_user_body: &str,
-    store: &AccountSettingsStore,
-) -> Option<ReasoningEffortVisibility> {
-    let Value::Object(patch_map) = serde_json::from_str::<Value>(raw_value).ok()? else {
-        return None;
-    };
-    apply_reasoning_effort_visibility_patch(&patch_map, settings_user_body, store)
+enum PatchVisibilityError {
+    Invalid,
+    SaveFailed,
+}
+
+impl From<anyhow::Error> for PatchVisibilityError {
+    fn from(_: anyhow::Error) -> Self {
+        Self::SaveFailed
+    }
 }
 
 /// 按局部 patch 更新虚拟账号的 `model_picker_reasoning_effort_visibility` 并从磁盘回读，
-/// 仅修改 patch 中出现的档位，不覆盖其他档位或强调色。
+/// 仅修改 patch 中出现的档位，不覆盖其他档位或强调色；读、合并、写在同一把锁内完成。
 pub fn patch_reasoning_effort_visibility(
     patch_map: &serde_json::Map<String, Value>,
     settings_user_body: &str,
     store: &AccountSettingsStore,
 ) -> anyhow::Result<ReasoningEffortVisibility> {
-    let next = apply_reasoning_effort_visibility_patch(patch_map, settings_user_body, store)
-        .ok_or_else(|| anyhow::anyhow!("推理档位偏好参数不合法"))?;
-    if next.enabled.is_empty() {
-        anyhow::bail!("至少需要保留一个可用的推理强度档位");
+    if !validate_reasoning_effort_visibility_patch(patch_map) {
+        anyhow::bail!("推理档位偏好参数不合法");
     }
-    store.set_reasoning_effort_visibility(next)?;
-    Ok(effective_reasoning_effort_visibility(
-        settings_user_body,
-        store,
-    ))
+    store.try_update(|saved| {
+        let next = merge_reasoning_effort_visibility_patch(
+            saved.reasoning_effort_visibility.clone(),
+            patch_map,
+            settings_user_body,
+        )
+        .ok_or_else(|| anyhow::anyhow!("推理档位偏好参数不合法"))?;
+        if next.enabled.is_empty() {
+            anyhow::bail!("至少需要保留一个可用的推理强度档位");
+        }
+        saved.reasoning_effort_visibility = Some(next.clone());
+        Ok(next)
+    })
 }
 
 /// 将虚拟账号的 `model_picker_reasoning_effort_visibility` 恢复为默认基线（不含 `persistent`），不改动其他账号设置。
@@ -455,6 +485,14 @@ pub fn with_saved_settings(body: &str, store: &AccountSettingsStore) -> String {
         }
         if let Some(sidebar) = store.sidebar_customization() {
             settings.insert(FEATURE_SIDEBAR_CUSTOMIZATION.to_string(), json!(sidebar));
+        } else if let Some(pin_overrides) = settings
+            .get_mut(FEATURE_SIDEBAR_CUSTOMIZATION)
+            .and_then(|sidebar| sidebar.get_mut("pinOverrides"))
+            .and_then(Value::as_object_mut)
+        {
+            for item in DEFAULT_UNPINNED_SIDEBAR_ITEMS {
+                pin_overrides.insert((*item).to_string(), json!(false));
+            }
         }
     }
     serde_json::to_string(&value).unwrap_or_else(|_| body.to_string())
@@ -518,22 +556,41 @@ pub fn account_user_setting_reply(
             (200, settings_object_reply(settings_user_body, store))
         }
         Some(FEATURE_REASONING_EFFORT_VISIBILITY) => {
-            let Some(visibility) = get("value").and_then(|raw| {
-                parse_reasoning_effort_visibility_patch(raw, settings_user_body, store)
-            }) else {
+            let Some(Value::Object(patch_map)) = get("value")
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            else {
                 return (
                     400,
                     r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
                 );
             };
-            if store.set_reasoning_effort_visibility(visibility).is_err() {
+            if !validate_reasoning_effort_visibility_patch(&patch_map) {
                 return (
+                    400,
+                    r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
+                );
+            }
+            match store.try_update(|saved| {
+                let next = merge_reasoning_effort_visibility_patch(
+                    saved.reasoning_effort_visibility.clone(),
+                    &patch_map,
+                    settings_user_body,
+                )
+                .ok_or(PatchVisibilityError::Invalid)?;
+                saved.reasoning_effort_visibility = Some(next);
+                Ok(())
+            }) {
+                Ok(()) => (200, settings_object_reply(settings_user_body, store)),
+                Err(PatchVisibilityError::Invalid) => (
+                    400,
+                    r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
+                ),
+                Err(PatchVisibilityError::SaveFailed) => (
                     500,
                     r#"{"detail":"could not save model_picker_reasoning_effort_visibility"}"#
                         .to_string(),
-                );
+                ),
             }
-            (200, settings_object_reply(settings_user_body, store))
         }
         Some(FEATURE_SIDEBAR_CUSTOMIZATION) => {
             let Some(customization) = get("value").and_then(parse_sidebar_customization) else {
@@ -952,6 +1009,76 @@ mod tests {
             let path = sidebar_setting_path(bad.as_deref());
             let (status, _) = account_user_setting_reply(&path, SETTINGS_USER, &store);
             assert_eq!(status, 422, "非法 sidebar_customization 应回 422: {path}");
+        }
+    }
+
+    #[test]
+    fn default_sidebar_unpins_health_and_maps_while_keeping_user_saved_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountSettingsStore::at(dir.path().join("s.json"));
+
+        // 未自定义侧栏时：回放把健康与地图设为不固定，其它默认项保留。
+        for baseline in [SETTINGS_USER, super::super::settings_user_baseline_body()] {
+            let initial: Value = serde_json::from_str(&with_saved_settings(baseline, &store)).unwrap();
+            let pins = &initial["settings"]["sidebar_customization"]["pinOverrides"];
+            assert_eq!(pins["builtin:projects"], json!(true));
+            assert_eq!(pins["builtin:health"], json!(false), "未自定义时健康应默认不固定");
+            assert_eq!(pins["builtin:maps"], json!(false), "未自定义时地图应默认不固定");
+        }
+
+        // 用户主动保存过侧栏设置（含固定健康/地图）时，原样返回。
+        let user_saved = json!({
+            "pinOverrides": {
+                "builtin:health": true,
+                "builtin:maps": true,
+                "builtin:projects": true
+            },
+            "order": ["builtin:health", "builtin:maps", "builtin:projects"]
+        });
+        let (status, _) = account_user_setting_reply(
+            &sidebar_setting_path(Some(&user_saved.to_string())),
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reloaded: Value = serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(reloaded["settings"]["sidebar_customization"], user_saved);
+    }
+
+    #[test]
+    fn concurrent_reasoning_effort_visibility_patches_do_not_lose_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let store = AccountSettingsStore::at(dir.path().join(format!("effort-{round}.json")));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut patch = serde_json::Map::new();
+                    patch.insert("ultra".into(), Value::Bool(false));
+                    patch_reasoning_effort_visibility(&patch, SETTINGS_USER, &store).unwrap();
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    let (status, _) = account_user_setting_reply(
+                        "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22persistent%22%3Atrue%7D",
+                        SETTINGS_USER,
+                        &store,
+                    );
+                    assert_eq!(status, 200);
+                });
+            });
+            let effective = effective_reasoning_effort_visibility(SETTINGS_USER, &store);
+            assert!(
+                !effective.enabled.iter().any(|item| item == "ultra"),
+                "第 {round} 轮并发丢了 ultra=false：{:?}",
+                effective.enabled
+            );
+            assert!(
+                effective.enabled.iter().any(|item| item == "persistent"),
+                "第 {round} 轮并发丢了 persistent=true：{:?}",
+                effective.enabled
+            );
         }
     }
 }
