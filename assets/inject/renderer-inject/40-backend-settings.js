@@ -359,6 +359,10 @@
     if (codexPlusBackendCheckInFlight) return;
     codexPlusBackendCheckInFlight = true;
     const seq = ++codexPlusBackendCheckSeq;
+    const wasBackendBridgeReady = typeof codexPlusBackendStatus === "object"
+      && codexPlusBackendStatus?.status === "ok"
+      && typeof codexPlusBridgeFailureCount === "number"
+      && codexPlusBridgeFailureCount === 0;
     try {
       const nextStatus = await postJson("/backend/status", {});
       if (seq !== codexPlusBackendCheckSeq || codexPlusBackendGeneration !== window.__codexPlusBackendGeneration) return;
@@ -368,6 +372,20 @@
         if (typeof nextStatus.hideOfficialUsageAlert === "boolean") {
           window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = nextStatus.hideOfficialUsageAlert;
           syncOfficialUsagePolicy();
+        }
+        // 桥接从不可用/降级恢复（或清单因桥接重注入失败）时自动补拉失败的设置项清单，
+        // 避免更新/重连后设置页永久停留在「设置项读取失败：桥接已重新连接」（#3894）；
+        // 桥接一直正常但清单报固定格式/旧路由错误时不反复轮询。
+        if (
+          (typeof codexPlusBridgeFailureCount !== "number" || codexPlusBridgeFailureCount === 0)
+          && typeof loadCodexPlusSettingsCatalog === "function"
+          && typeof codexPlusSettingsCatalog !== "undefined"
+          && !codexPlusSettingsCatalog
+          && typeof codexPlusSettingsCatalogStatus === "object"
+          && codexPlusSettingsCatalogStatus?.status === "failed"
+          && (!wasBackendBridgeReady || codexPlusSettingsCatalogStatus.message === "桥接已重新连接")
+        ) {
+          void loadCodexPlusSettingsCatalog();
         }
         // 设置没变就不拉 /settings/get：那份 JSON 有 166 KB，五秒一次的编解码本身就够把
         // 渲染进程主线程切碎。后端在 status 里带上快照版本，这里只比对字符串。
@@ -2890,14 +2908,14 @@
     return item.surfaces.includes("codex") && (!Array.isArray(item.platforms) || item.platforms.includes(platform));
   }
 
-  /** 读一次清单并缓存；失败后由设置页上的「重试」再次触发。 */
+  /** 读一次清单并缓存；桥接重注入打断时自动重试一次，其余失败由设置页「重试」或后端恢复后触发。 */
   function loadCodexPlusSettingsCatalog() {
     if (codexPlusSettingsCatalog) return Promise.resolve(codexPlusSettingsCatalog);
     if (codexPlusSettingsCatalogRequest) return codexPlusSettingsCatalogRequest;
     const retrying = codexPlusSettingsCatalogStatus.status === "failed";
     codexPlusSettingsCatalogStatus = { status: "loading", message: "" };
     if (retrying) refreshCodexPlusSettingsCatalogView();
-    codexPlusSettingsCatalogRequest = Promise.resolve()
+    const fetchCatalog = (attempt) => Promise.resolve()
       .then(() => postJson("/settings/catalog", {}))
       .then((result) => {
         const catalog = normalizeCodexPlusSettingsCatalog(result);
@@ -2906,11 +2924,15 @@
           codexPlusSettingsCatalogStatus = { status: "ok", message: "" };
           return;
         }
+        if (attempt === 0 && result?.status === "failed" && result?.message === "桥接已重新连接") {
+          return fetchCatalog(1);
+        }
         const message = result?.status === "failed" && result.message ? String(result.message) : "后端返回的设置项清单格式不正确";
         codexPlusSettingsCatalogStatus = { status: "failed", message };
       }, (error) => {
         codexPlusSettingsCatalogStatus = { status: "failed", message: error?.message || String(error) };
-      })
+      });
+    codexPlusSettingsCatalogRequest = fetchCatalog(0)
       .then(() => {
         codexPlusSettingsCatalogRequest = null;
         if (codexPlusSettingsCatalogStatus.status === "failed") {

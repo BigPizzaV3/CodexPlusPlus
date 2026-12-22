@@ -4217,6 +4217,96 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     await page.load();
     assert.deepEqual(requests, [["/settings/catalog", {}]]);
   });
+
+  it("设置项清单读取被桥接重注入打断时自动重试一次，连续重连则正常报错 (#3894)", async () => {
+    const catalog = await readCatalog();
+    const calls: string[] = [];
+    const recovered = await settingsCatalogRuntime(async (path) => {
+      calls.push(path);
+      return calls.length === 1 ? { status: "failed", message: "桥接已重新连接" } : catalog;
+    });
+    await recovered.load();
+    assert.deepEqual(calls, ["/settings/catalog", "/settings/catalog"]);
+    assert.equal(recovered.status().status, "ok");
+    assert.deepEqual(recovered.diagnostics, []);
+    assert.match(recovered.sections(), /data-codex-plus-setting-row="enhancementsEnabled"/);
+
+    let repeatedCalls = 0;
+    const repeated = await settingsCatalogRuntime(async () => {
+      repeatedCalls += 1;
+      return { status: "failed", message: "桥接已重新连接" };
+    });
+    await repeated.load();
+    assert.equal(repeatedCalls, 2, "连续遇到桥接重连时只自动重试一次，避免死循环");
+    assert.equal(repeated.status().status, "failed");
+    assert.equal(repeated.status().message, "桥接已重新连接");
+    assert.deepEqual(repeated.diagnostics.map((entry) => entry.name), ["settings_catalog_load_failed"]);
+  });
+
+  it("后端桥接恢复后自动补拉失败的设置项清单，且不因固定格式错误反复轮询 (#3894)", async () => {
+    const health = { lastSuccessAt: 0, failures: 0 };
+    let bridgeOk = false;
+    let catalogLoads = 0;
+    let catalogStatus = { status: "failed", message: "桥接不可用，请重启启动器" };
+    let catalogValue: unknown = null;
+    const window = {
+      __codexPlusBridgeHealth: health,
+      __codexSessionDeleteBridge: async () => (bridgeOk ? { status: "ok", settingsRevision: "rev-1" } : { status: "failed", message: "桥接已重新连接" }),
+    };
+    const document = { querySelector: () => null, querySelectorAll: () => [] };
+    const fetch = async () => ({ json: async () => ({ status: "ok", settingsRevision: "rev-1" }) });
+    const harness = new Function("window", "document", "fetch", "onCatalogLoad", "getCatalog", "getCatalogStatus", `
+      const helperBase = "http://helper.test", sendCodexPlusDiagnostic = () => {}, withBackendTimeout = (request) => request;
+      const syncBackendSettingsFromHeartbeat = async () => false;
+      const syncOfficialUsagePolicy = () => {};
+      let codexPlusBackendSettingsLoaded = true;
+      ${rendererSource("codexPlusSidebarNavId", "codexPlusBackendStatus", "codexPlusBackendCheckSeq", "codexPlusBackendCheckInFlight",
+        "codexPlusBackendFailureCount", "codexPlusBackendSettingsRevision", "codexPlusWeixinSyncRevision", "codexPlusWeixinSyncHeartbeat",
+        "codexPlusBridgeFailureCount", "CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD", "CODEX_PLUS_BACKEND_FAILURE_THRESHOLD",
+        "codexPlusBackendGeneration", "recordCodexPlusBridgeSuccess", "recordCodexPlusBridgeFailure", "recordCodexPlusBridgeHealth",
+        "postJson", "renderBackendStatus", "checkBackendStatus")}
+      codexPlusBackendSettingsRevision = "rev-1";
+      window.__codexPlusBackendGeneration = codexPlusBackendGeneration;
+      let codexPlusSettingsCatalog = getCatalog();
+      let codexPlusSettingsCatalogStatus = getCatalogStatus();
+      function loadCodexPlusSettingsCatalog() {
+        onCatalogLoad();
+        codexPlusSettingsCatalog = getCatalog();
+        codexPlusSettingsCatalogStatus = getCatalogStatus();
+        return Promise.resolve(codexPlusSettingsCatalog);
+      }
+      return {
+        check: checkBackendStatus,
+        syncCatalog: () => {
+          codexPlusSettingsCatalog = getCatalog();
+          codexPlusSettingsCatalogStatus = getCatalogStatus();
+        },
+      };
+    `)(window, document, fetch, () => { catalogLoads += 1; }, () => catalogValue, () => catalogStatus) as {
+      check: () => Promise<void>;
+      syncCatalog: () => void;
+    };
+
+    // 1) 桥接失败仅 HTTP 回落成功时，桥接未恢复，不应提前重试 /settings/catalog
+    await harness.check();
+    assert.equal(catalogLoads, 0, "仅 HTTP 回落成功但桥接失败时不应误触清单重试");
+
+    // 2) 桥接恢复为 ok 时，自动补拉一次清单；若返回固定错误，下轮健康心跳不应反复轮询
+    bridgeOk = true;
+    catalogStatus = { status: "failed", message: "Unknown bridge path" };
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接恢复后应自动补拉一次失败的设置项清单");
+
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接持续正常且上次为非重连固定错误时不应反复轮询");
+
+    // 3) 即使状态已是 ok，若清单因桥接重连失败，下次健康桥接心跳也应补拉恢复
+    catalogStatus = { status: "failed", message: "桥接已重新连接" };
+    harness.syncCatalog();
+    catalogValue = { groups: [], items: [] };
+    await harness.check();
+    assert.equal(catalogLoads, 2, "清单处于桥接已重新连接失败态时，健康桥接心跳应自动补拉");
+  });
 });
 
 describe("#686 上下文感知建议开关读写 Codex 自己的设置", () => {
