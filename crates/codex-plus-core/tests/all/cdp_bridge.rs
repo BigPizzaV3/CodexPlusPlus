@@ -3062,16 +3062,16 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     assert!(script.contains("props?.conversationId"));
     assert!(!script.contains("props?.threadId || props?.sessionId"));
     assert!(script.contains("|| /(?:^|[=/])(?:local:)?client-new-thread:/i.test(href)"));
-    assert!(script.contains(
-        "? canonicalHrefId || (!hrefIsTemporary ? reactConversationIdFromRow(row) : \"\")"
-    ));
+    assert!(script.contains("reactConversationIdFromRow(row)"));
+    assert!(script.contains("data-sidebar-archive-thread-id"));
+    assert!(script.contains("isSidebarListContainerProps"));
     // 正式会话按当下的行解析；临时 id 走原生 pending 清理，不发送到持久会话删除接口。
     assert!(script.contains("onActivate: ({ row, button, event }) => openDeleteConfirmForRow(row, button, sessionRefFromRow(row), event)"));
     assert!(script.contains("return deleteUncreatedSession(row, button);"));
     assert!(script.contains("function uncreatedSessionActionFromRow(row)"));
-    // 会话切换后历史容器上的 conversation id 也会变，观察器要跟着重扫（#3126 的阅读位置对齐）。
+    // 会话切换后历史容器上的 conversation id、以及 26.1215 行转正时的 archive thread id 都会变，观察器要跟着重扫（#3126 / #3900）。
     assert!(script.contains(
-        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"href\", \"data-above-composer-conversation-id\", \"data-rail-home-visit\", \"data-app-shell-active-page\"]"
+        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"data-sidebar-archive-thread-id\", \"href\", \"data-above-composer-conversation-id\", \"data-rail-home-visit\", \"data-app-shell-active-page\"]"
     ));
 
     let cases = run_session_ref_contract_harness();
@@ -3089,6 +3089,11 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     );
     assert_eq!(cases["unrelatedIds"], "");
     assert_eq!(cases["temporaryHref"], "");
+    assert_eq!(
+        cases["deep261215Row"],
+        "77777777-7777-4777-8777-777777777777"
+    );
+    assert_eq!(cases["conflictingArchiveAttr"], "");
 }
 
 fn run_session_ref_contract_harness() -> serde_json::Value {
@@ -3166,6 +3171,28 @@ const cases = {{
   temporaryHref: sessionId(row(
     {{ "data-app-action-sidebar-thread-id": placeholder, href: "/thread/client-new-thread:fixture" }},
     {{ conversationId: "66666666-6666-4666-8666-666666666666" }},
+  )),
+  deep261215Row: (() => {{
+    const value = row({{ "data-app-action-sidebar-thread-id": placeholder }});
+    let chain = {{
+      memoizedProps: {{
+        conversationId: "77777777-7777-4777-8777-777777777777",
+        sidebarThreadKey: placeholder,
+        hostId: "local",
+        dataAttributes: {{ "data-app-action-sidebar-thread-id": placeholder }},
+      }},
+      return: null,
+    }};
+    for (let i = 0; i < 22; i += 1) chain = {{ memoizedProps: {{}}, return: chain }};
+    value.__reactFiber$fixture = chain;
+    return sessionId(value);
+  }})(),
+  conflictingArchiveAttr: sessionId(row(
+    {{
+      "data-app-action-sidebar-thread-id": placeholder,
+      "data-sidebar-archive-thread-id": "77777777-7777-4777-8777-777777777777",
+    }},
+    {{ conversationId: "88888888-8888-4888-8888-888888888888" }},
   )),
 }};
 process.stdout.write(JSON.stringify(cases));

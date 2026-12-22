@@ -133,7 +133,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2187
+      "lines": 2260
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -153,7 +153,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 955
+      "lines": 962
     },
     {
       "name": "81-capacity-auto-retry.js",
