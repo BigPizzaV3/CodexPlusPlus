@@ -28,6 +28,8 @@ const LIBRARY_FAVORITES_STATUS: &str = "/backend-api/files/library/favorites/sta
 const LIBRARY_NODES: &str = "/backend-api/files/library/nodes";
 const LIBRARY_DIRECTORY_PATH: &str = "/backend-api/files/library/directories/path";
 const LIBRARY_DIRECTORIES: &str = "/backend-api/files/library/directories";
+const LIBRARY_TRASH: &str = "/backend-api/files/library/trash";
+const LIBRARY_DELETE_BATCH: &str = "/backend-api/files/library/files/delete-batch";
 const LIBRARY_FILES: &str = "/backend-api/files/library/files/";
 const LIBRARY_COLLECTION: &str = "libdir_local_generated_images";
 const LIBRARY_REFERENCES: &str = "/backend-api/files/library/reference-images";
@@ -63,6 +65,20 @@ fn library_opened_file(path: &str) -> Option<&str> {
         .and_then(|tail| tail.strip_suffix("/opened"))
         .filter(|file| request::owned_library(file))
 }
+fn library_restore_file(path: &str) -> Option<&str> {
+    path.strip_prefix(LIBRARY_FILES)
+        .and_then(|tail| tail.strip_suffix("/restore"))
+        .filter(|file| request::owned_library(file))
+}
+fn library_delete_file(path: &str) -> Option<&str> {
+    path.strip_prefix(LIBRARY_FILES)
+        .filter(|file| request::owned_library(file))
+}
+fn library_delete_directory(path: &str) -> Option<&str> {
+    path.strip_prefix(LIBRARY_DIRECTORIES)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .filter(|directory| request::owned_library_directory(directory))
+}
 fn library_favorite_id(path: &str) -> Option<&str> {
     path.strip_prefix("/backend-api/files/library/favorites/")
         .filter(|favorite| request::owned_library_favorite(favorite))
@@ -71,10 +87,13 @@ fn library_write_route(method: &str, path: &str) -> bool {
     match method {
         "POST" => matches!(
             path,
-            LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES
-        ),
+            LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES | LIBRARY_TRASH | LIBRARY_DELETE_BATCH
+        ) || library_restore_file(path).is_some(),
         "PATCH" => library_move_file(path).is_some(),
-        "DELETE" => library_favorite_id(path).is_some(),
+        "DELETE" => library_favorite_id(path).is_some()
+            || path == LIBRARY_TRASH
+            || library_delete_file(path).is_some()
+            || library_delete_directory(path).is_some(),
         _ => false,
     }
 }
@@ -85,11 +104,7 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
                 || p == "/backend-api/files/process_upload_stream"
                 || p == LIBRARY
                 || library_opened_file(p).is_some()
-                || p == LIBRARY_FAVORITES
-                || p == LIBRARY_FAVORITES_STATUS
-                || p == LIBRARY_DIRECTORIES
-                || library_move_file(p).is_some()
-                || library_favorite_id(p).is_some()
+                || ["POST", "PATCH", "DELETE"].iter().any(|method| library_write_route(method, p))
                 || p.strip_prefix(UPLOAD).is_some_and(request::owned) =>
         {
             true
@@ -102,9 +117,7 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
         ("POST", "/backend-api/files/process_upload_stream") => {
             parse(body)["file_id"].as_str().is_some_and(request::owned)
         }
-        ("POST", LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES) => true,
-        ("PATCH", p) if library_move_file(p).is_some() => true,
-        ("DELETE", p) if library_favorite_id(p).is_some() => true,
+        (method, p) if library_write_route(method, p) => true,
         ("POST", p) if library_opened_file(p).is_some() => true,
         ("PUT", p) => p.strip_prefix(UPLOAD).is_some_and(request::owned),
         ("GET", HISTORY | "/backend-api/my/recent/image_gen/conversation") => true,
@@ -277,15 +290,10 @@ pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bo
         let preflight_route = match requested_method {
             Some("POST") => matches!(
                 path,
-                "/backend-api/files"
-                    | "/backend-api/files/process_upload_stream"
-                    | LIBRARY
-                    | LIBRARY_FAVORITES
-                    | LIBRARY_FAVORITES_STATUS
-                    | LIBRARY_DIRECTORIES
-            ) || library_opened_file(path).is_some(),
-            Some("PATCH") => library_move_file(path).is_some(),
-            Some("DELETE") => library_favorite_id(path).is_some(),
+                "/backend-api/files" | "/backend-api/files/process_upload_stream" | LIBRARY
+            ) || library_opened_file(path).is_some()
+                || library_write_route("POST", path),
+            Some(method @ ("PATCH" | "DELETE")) => library_write_route(method, path),
             Some("PUT") => path.strip_prefix(UPLOAD).is_some_and(request::owned),
             _ => false,
         };
@@ -336,9 +344,11 @@ pub(super) async fn handle<S: AsyncWrite + Unpin>(
     if method == "OPTIONS" {
         let methods = if p.starts_with(UPLOAD) {
             "PUT"
-        } else if library_move_file(p).is_some() {
+        } else if p == LIBRARY_TRASH {
+            "POST, DELETE"
+        } else if library_write_route("PATCH", p) {
             "PATCH"
-        } else if library_favorite_id(p).is_some() {
+        } else if library_write_route("DELETE", p) {
             "DELETE"
         } else {
             "POST"
@@ -482,7 +492,7 @@ async fn generate<S: AsyncWrite + Unpin>(session: &Session, s: &mut S, body: &[u
                 &mid,
                 &turn,
                 &j.message,
-                "本机图片资料库已满（4 GB），未发送。请先退出 Codex++，把数据目录里的 native-images 文件夹移到别处。",
+                "本机图片资料库已满（4 GB），未发送。请先在资料库里删除不要的图片，再清空回收站。",
             )
             .await;
         }

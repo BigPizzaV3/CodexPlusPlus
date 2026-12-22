@@ -857,3 +857,136 @@ fn full_library_is_reported_before_sending() {
     j.temporary = true;
     assert!(matches!(db.claim(&j).unwrap(), Claim::Fresh), "临时对话不占资料库");
 }
+
+#[test]
+fn deleted_images_go_to_trash_and_can_be_restored() {
+    let mut db = db();
+    let file = finish_one_output(&mut db);
+    let internal = request::to_internal_file(&file).unwrap();
+    let favorite = db.add_library_favorite(&file).unwrap();
+    let folder = db.create_library_directory("旅行", None).unwrap();
+    db.move_library_file(&file, Some(&folder)).unwrap();
+    let count = |path: &str, body: Value| api_json(&db, "POST", path, &body)["items"].as_array().unwrap().len();
+    let path = format!("{LIBRARY_FILES}{file}");
+
+    assert_eq!(count(LIBRARY, json!({"trashed_only":true})), 0, "回收站不能列出没删的图片");
+    let deleted = api_json(&db, "DELETE", &format!("{path}?file_id={file}&soft_delete=true"), &json!({}));
+    assert_eq!(deleted["success"], true);
+    assert_eq!(count(LIBRARY, json!({})), 0);
+    assert_eq!(db.library_in_directory(&folder, 0, 10).unwrap().1, 0);
+    assert_eq!(db.favorite_library(0, 10).unwrap().1, 0);
+    assert_eq!(db.library_favorite_status(&file).unwrap(), None);
+    assert_eq!(api_json(&db, "GET", HISTORY, &json!({}))["items"], json!([]));
+    assert!(db.file(&internal).is_ok(), "对话里的图还看得到");
+    let old = api_json(&db, "POST", LIBRARY, &json!({"trashed_only":true}));
+    assert_eq!(old["items"][0]["id"], file);
+    assert!(old["items"][0]["trashed_at"].is_string());
+    let new = api_json(&db, "POST", LIBRARY_TRASH, &json!({"limit":1,"include_files":true}));
+    assert_eq!((&new["items"][0]["node"]["id"], &new["items"][0]["node"]["kind"]), (&json!(file), &json!("file")));
+    assert_eq!(count(LIBRARY_TRASH, json!({"include_files":false})), 0);
+
+    assert_eq!(api_json(&db, "POST", &format!("{path}/restore"), &json!({}))["success"], true);
+    assert_eq!(count(LIBRARY_TRASH, json!({})), 0);
+    assert_eq!(db.library_in_directory(&folder, 0, 10).unwrap().1, 1, "回到原来的文件夹");
+    assert_eq!(db.library_favorite_status(&file).unwrap(), Some(Some(favorite)));
+    assert!(assets::serve(&db, "POST", &format!("{path}/restore"), b"").is_err());
+
+    let missing = request::library_id(&request::file_id()).unwrap();
+    let batch = api_json(&db, "POST", LIBRARY_DELETE_BATCH, &json!({"files":[{"library_file_id":file},{"library_file_id":missing}]}));
+    assert_eq!(batch["files"], json!([{"library_file_id":file,"success":true},{"library_file_id":missing,"success":false}]));
+    assert_eq!(count(LIBRARY_TRASH, json!({})), 1);
+}
+
+#[test]
+fn permanently_deleted_images_free_disk_space_and_are_never_resent() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("library.sqlite3");
+    // 旧版建的库没有开空间回收，打开时要补上。
+    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE before(x);").unwrap();
+    let mut db = Store::open(&path).unwrap();
+    let mut noise = image::RgbImage::new(400, 400);
+    let mut seed = 1u32;
+    for pixel in noise.pixels_mut() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        pixel.0 = [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8];
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    noise.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let row = json!({"b64_json":base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())});
+    let before = std::fs::metadata(&path).unwrap().len();
+    let mut job = input();
+    job.prompt = "只属于这张图的提示词".into();
+    db.claim(&job).unwrap();
+    db.mark_sent(&job.key).unwrap();
+    db.finish(&job, "gpt-image-2", json!({"data":[row, row]}), 2, "message", "turn").unwrap();
+    let files = db.library(0, 10).unwrap().0.iter().map(|item| item["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let full = std::fs::metadata(&path).unwrap().len();
+    assert!(full > before + 600_000);
+
+    let gone = api_json(&db, "DELETE", &format!("{LIBRARY_FILES}{}?soft_delete=false", files[0]), &json!({}));
+    assert_eq!(gone["success"], true);
+    assert!(db.file(&request::to_internal_file(&files[0]).unwrap()).is_err());
+    assert_eq!(db.latest(&job.conversation).unwrap().unwrap()["parts"].as_array().unwrap().len(), 1, "同一次的另一张还在");
+    assert!(std::fs::metadata(&path).unwrap().len() < full - 300_000, "空间要还给磁盘");
+
+    db.trash_library_file(&files[1]).unwrap();
+    db.age_trash(29 * 86_400);
+    db.expire().unwrap();
+    assert_eq!(db.trashed_library(0, 10).unwrap().1, 1, "没满 30 天不删");
+    db.age_trash(86_400);
+    db.expire().unwrap();
+    assert!(db.trashed_files().unwrap().is_empty());
+    assert!(db.file(&request::to_internal_file(&files[1]).unwrap()).is_err());
+    assert!(db.latest(&job.conversation).unwrap().is_none());
+    assert!(matches!(db.claim(&job).unwrap(), Claim::Pending), "删了图也不能重发扣费");
+}
+
+#[test]
+fn deleting_a_folder_moves_its_images_to_trash_and_emptying_removes_only_those() {
+    let mut db = db();
+    let kept = finish_one_output(&mut db);
+    let inside = finish_one_output(&mut db);
+    let nested = finish_one_output(&mut db);
+    let folder = db.create_library_directory("外层", None).unwrap();
+    let child = db.create_library_directory("里层", Some(&folder)).unwrap();
+    db.move_library_file(&inside, Some(&folder)).unwrap();
+    db.move_library_file(&nested, Some(&child)).unwrap();
+    let path = format!("{LIBRARY_DIRECTORIES}/{folder}");
+    assert_eq!(api_json(&db, "DELETE", &path, &json!({}))["success"], true);
+    assert_eq!(db.library_directories().unwrap().len(), 1);
+    assert_eq!(db.library(0, 10).unwrap().0.iter().map(|item| &item["id"]).collect::<Vec<_>>(), [&json!(kept)]);
+    assert_eq!(db.trashed_library(0, 10).unwrap().1, 2);
+    db.restore_library_file(&nested).unwrap();
+    assert_eq!(db.library_in_directory(LIBRARY_COLLECTION, 0, 10).unwrap().1, 2, "文件夹没了就回到根目录");
+    assert!(assets::serve(&db, "DELETE", &path, b"").is_err());
+    assert!(db.delete_library_directory(LIBRARY_COLLECTION).is_err());
+
+    assert_eq!(api_json(&db, "DELETE", LIBRARY_TRASH, &json!({})), json!({"deleted_count":1,"failed_count":0}));
+    assert_eq!(db.trashed_library(0, 10).unwrap().1, 0);
+    assert_eq!(db.library(0, 10).unwrap().1, 2);
+}
+
+#[test]
+fn delete_routes_accept_only_local_items_from_the_app() {
+    let file = request::library_id(&request::file_id()).unwrap();
+    let folder = db().create_library_directory("旅行", None).unwrap();
+    for (method, path) in [
+        ("DELETE", format!("{LIBRARY_FILES}{file}")),
+        ("DELETE", format!("{LIBRARY_DIRECTORIES}/{folder}")),
+        ("DELETE", LIBRARY_TRASH.to_string()),
+        ("POST", LIBRARY_TRASH.to_string()),
+        ("POST", LIBRARY_DELETE_BATCH.to_string()),
+        ("POST", format!("{LIBRARY_FILES}{file}/restore")),
+    ] {
+        assert!(candidate(method, &path, b"{}") && candidate("OPTIONS", &path, b""), "{method} {path}");
+        assert!(response_cors_headers(method, &path).contains(&format!("Methods: {method}")), "{method} {path}");
+        let headers = format!("{method} {path} HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: app://-\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\nContent-Type: application/json\r\n");
+        assert!(allowed_headers_for(method, &path, &headers));
+        assert!(!allowed_headers_for(method, &path, &headers.replace("app://-", "https://unrelated.invalid")));
+        assert!(allowed_headers_for("OPTIONS", &path, &format!("{headers}Access-Control-Request-Method: {method}\r\n")));
+        assert!(!allowed_headers_for("OPTIONS", &path, &format!("{headers}Access-Control-Request-Method: PUT\r\n")));
+    }
+    for path in [format!("{LIBRARY_DIRECTORIES}/{LIBRARY_COLLECTION}"), format!("{LIBRARY_FILES}libfile_fde1_cloud"), format!("{LIBRARY_FILES}{file}/shares")] {
+        assert!(!candidate("DELETE", &path, b""), "{path}");
+    }
+}
