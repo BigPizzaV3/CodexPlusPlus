@@ -158,14 +158,30 @@ function overridesConfig(enabled: boolean) {
 
 async function runtime(
   client: ReturnType<typeof fakeClient>,
-  settings: { loaded: boolean; enabled: boolean; configEnabled?: boolean; gateOverrides?: Record<string, unknown>; recording?: boolean },
+  settings: {
+    loaded: boolean;
+    enabled: boolean;
+    configEnabled?: boolean;
+    gateOverrides?: Record<string, unknown>;
+    recording?: boolean;
+    sessionStorage?: {
+      getItem(key: string): string | null;
+      setItem(key: string, value: string): void;
+      removeItem(key: string): void;
+    };
+  },
 ) {
   const source = await readFile(SHARD_URL, "utf8");
   const window: Record<string, unknown> = {
     __STATSIG__: { firstInstance: client, instance: () => client, instances: { a: client } },
     __CODEX_PLUS_STATSIG_OVERRIDES__: overridesConfig(settings.configEnabled ?? settings.enabled),
-    __codexPlusStatsigRecording: settings.recording === true,
   };
+  if (settings.recording !== undefined) {
+    window.__codexPlusStatsigRecording = settings.recording === true;
+  }
+  if (settings.sessionStorage) {
+    window.sessionStorage = settings.sessionStorage;
+  }
   const backend: { codexAppStatsigGateOverrides?: Record<string, unknown> } = { codexAppStatsigGateOverrides: settings.gateOverrides };
   const api = new Function(
     "window",
@@ -179,6 +195,8 @@ async function runtime(
       gates: codexPlusStatsigGateOverrides,
       user: codexPlusStatsigUserGateOverrides,
       native: codexPlusStatsigNativeGateValue,
+      recording: codexPlusStatsigRecording,
+      setRecording: typeof codexPlusStatsigSetRecording === "function" ? codexPlusStatsigSetRecording : null,
     };`,
   )(window, settings.loaded, () => ({ statsigOverrides: settings.enabled }), backend) as {
     tick(): void;
@@ -187,6 +205,8 @@ async function runtime(
     gates(): Record<string, boolean>;
     user(): Record<string, string>;
     native(name: string): boolean | null;
+    recording(): boolean;
+    setRecording: ((next: boolean) => boolean) | null;
   };
   return { ...api, window, settings, backend };
 }
@@ -402,4 +422,64 @@ it("客户端还没就绪时先不派发，就绪后补上", async () => {
   client.loadingStatus = "Ready";
   app.tick();
   assert.equal(client.emitted.length, 1);
+});
+
+it("覆盖 getFeatureGate 时保留原对象不变并标记 details.reason 为 LocalOverride (#3885)", async () => {
+  const client = fakeClient({});
+  const app = await runtime(client, {
+    loaded: true,
+    enabled: true,
+    gateOverrides: { "1186680773": "on" },
+  });
+  app.tick();
+  const overridden = client.getFeatureGate("1186680773");
+  assert.equal(overridden.value, true, "1186680773 应覆盖为 true");
+  assert.equal(overridden.details.reason, "LocalOverride", "覆盖闸门应标为 LocalOverride 以通过客户端识别判定");
+  assert.equal(app.native("1186680773"), false, "远端原值仍保持 false");
+});
+
+it("查询记录器通过 sessionStorage 跨页面重载保持开启并能正常关闭 (#3885)", async () => {
+  const storage = new Map<string, string>();
+  const sessionStorage = {
+    getItem(key: string) {
+      return storage.has(key) ? storage.get(key)! : null;
+    },
+    setItem(key: string, value: string) {
+      storage.set(key, String(value));
+    },
+    removeItem(key: string) {
+      storage.delete(key);
+    },
+  };
+
+  const beforeReload = await runtime(fakeClient({ "1186680773": false }), {
+    loaded: true,
+    enabled: false,
+    sessionStorage,
+  });
+  assert.equal(typeof beforeReload.setRecording, "function", "应提供 codexPlusStatsigSetRecording 持久化记录开关");
+  beforeReload.setRecording!(true);
+  assert.equal(beforeReload.recording(), true);
+
+  // 模拟 window.location.reload()：全新 window（无 __codexPlusStatsigRecording），保留同一 sessionStorage。
+  const reloadedClient = fakeClient({ "1186680773": false });
+  const afterReload = await runtime(reloadedClient, {
+    loaded: true,
+    enabled: false,
+    sessionStorage,
+  });
+  assert.equal(afterReload.recording(), true, "页面重载后记录器应保持开启");
+  afterReload.tick();
+  assert.equal(reloadedClient.checkGate("1186680773"), false);
+  const log = afterReload.window.__codexPlusStatsigGateLog as Map<string, { native: boolean | null; count: number }>;
+  assert.equal(log.get("1186680773")?.native, false, "重载后启动阶段查询的 1186680773 应被记录");
+
+  // 停止记录后清理 sessionStorage，下次重载恢复关闭。
+  afterReload.setRecording!(false);
+  const afterStop = await runtime(fakeClient({ "1186680773": false }), {
+    loaded: true,
+    enabled: false,
+    sessionStorage,
+  });
+  assert.equal(afterStop.recording(), false, "停止记录后再重载应为关闭");
 });

@@ -1949,7 +1949,8 @@
 
     recordButton.addEventListener("click", () => {
       const next = !(typeof codexPlusStatsigRecording === "function" && codexPlusStatsigRecording());
-      window.__codexPlusStatsigRecording = next;
+      if (typeof codexPlusStatsigSetRecording === "function") codexPlusStatsigSetRecording(next);
+      else window.__codexPlusStatsigRecording = next;
       if (next && typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
       drawUnknown();
     });

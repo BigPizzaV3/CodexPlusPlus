@@ -14697,8 +14697,28 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return codexPlusStatsigEffectiveGates(codexPlusStatsigOverrideSection("gates"), codexPlusStatsigUserGateOverrides());
   }
 
+  const codexPlusStatsigRecordingStorageKey = "codex-plus-statsig-recording";
+
   function codexPlusStatsigRecording() {
-    return window.__codexPlusStatsigRecording === true;
+    if (typeof window.__codexPlusStatsigRecording === "boolean") {
+      return window.__codexPlusStatsigRecording;
+    }
+    let persisted = false;
+    try {
+      persisted = window.sessionStorage?.getItem?.(codexPlusStatsigRecordingStorageKey) === "1";
+    } catch {}
+    window.__codexPlusStatsigRecording = persisted;
+    return persisted;
+  }
+
+  function codexPlusStatsigSetRecording(next) {
+    const enabled = next === true;
+    window.__codexPlusStatsigRecording = enabled;
+    try {
+      if (enabled) window.sessionStorage?.setItem?.(codexPlusStatsigRecordingStorageKey, "1");
+      else window.sessionStorage?.removeItem?.(codexPlusStatsigRecordingStorageKey);
+    } catch {}
+    return enabled;
   }
 
   /** 记录一次开关查询（原值）。只在记录打开时写，超上限丢最早的。 */
@@ -14802,8 +14822,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         const overrides = codexPlusStatsigGateOverrides();
         const key = String(gateName);
         if (!Object.prototype.hasOwnProperty.call(overrides, key)) return result;
-        // getFeatureGate 是 memoized，同一个对象会被界面和 SDK 共享，不能就地改 value。
-        return { ...result, value: overrides[key] === true };
+        // getFeatureGate 是 memoized，同一个对象会被界面和 SDK 共享，不能就地改 value 或 details；
+        // 同时将 details.reason 标为 LocalOverride，满足 Codex 26.1212+ 的 Recognized/LocalOverride 判定。
+        const details = result && typeof result === "object" && result.details && typeof result.details === "object"
+          ? { ...result.details, reason: "LocalOverride" }
+          : { reason: "LocalOverride" };
+        return { ...(result && typeof result === "object" ? result : {}), value: overrides[key] === true, details };
       };
       client.__codexPlusStatsigFeatureGatePatched = true;
       changed = true;
@@ -53848,7 +53872,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
     recordButton.addEventListener("click", () => {
       const next = !(typeof codexPlusStatsigRecording === "function" && codexPlusStatsigRecording());
-      window.__codexPlusStatsigRecording = next;
+      if (typeof codexPlusStatsigSetRecording === "function") codexPlusStatsigSetRecording(next);
+      else window.__codexPlusStatsigRecording = next;
       if (next && typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
       drawUnknown();
     });
