@@ -858,7 +858,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     };
   };
 
-  const results: Record<string, { warnings: unknown[]; savedModels: unknown[] }> = {};
+  const results: Record<string, { warnings: unknown[][]; savedModels: unknown[] }> = {};
   const summarize = (calls: Array<[string, Record<string, unknown>]>) =>
     calls.map(([command, args]) => [command, args.agent, (args.binding as { model?: string } | undefined)?.model, args.reconnect ?? null]);
 
@@ -868,7 +868,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     ["claude-desktop", "设为 Claude Desktop 的默认模型"],
   ] as const) {
     const calls: Array<[string, Record<string, unknown>]> = [];
-    const notices: unknown[] = [];
+    const notices: unknown[][] = [];
     const ui = gatewayUI(async (command, args) => { calls.push([command, args]); return { status: "ok", message: "已保存" }; });
     ui.publishGatewayPayload(scopedPayload());
     const screen = ui.mount(ui.ClaudeProviders, { agent, notify: async (...args: unknown[]) => { notices.push(args); } });
@@ -880,7 +880,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
   // (2) ClaudeProviders.connectCodeAggregate 应保留原保存的 Agent 专属模型组
   {
     const calls: Array<[string, Record<string, unknown>]> = [];
-    const notices: unknown[] = [];
+    const notices: unknown[][] = [];
     const ui = gatewayUI(async (command, args) => { calls.push([command, args]); return { status: "ok", message: "已保存" }; });
     const base = scopedPayload();
     ui.publishGatewayPayload({
@@ -908,7 +908,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
   // (3) CodexModelGroupsSection.useGroup
   {
     const calls: Array<[string, Record<string, unknown>]> = [];
-    const notices: unknown[] = [];
+    const notices: unknown[][] = [];
     const ui = gatewayUI();
     const payload = scopedPayload();
     const section = ui.mount(ui.CodexModelGroupsSection, {
