@@ -70,11 +70,13 @@ fn library_restore_file(path: &str) -> Option<&str> {
         .and_then(|tail| tail.strip_suffix("/restore"))
         .filter(|file| request::owned_library(file))
 }
-fn library_delete_file(path: &str) -> Option<&str> {
+/// 图片本身的地址（改名、删除）。
+fn library_item_file(path: &str) -> Option<&str> {
     path.strip_prefix(LIBRARY_FILES)
         .filter(|file| request::owned_library(file))
 }
-fn library_delete_directory(path: &str) -> Option<&str> {
+/// 文件夹本身的地址（改名、移动、删除）；根目录不算。
+fn library_item_directory(path: &str) -> Option<&str> {
     path.strip_prefix(LIBRARY_DIRECTORIES)
         .and_then(|tail| tail.strip_prefix('/'))
         .filter(|directory| request::owned_library_directory(directory))
@@ -89,11 +91,13 @@ fn library_write_route(method: &str, path: &str) -> bool {
             path,
             LIBRARY_FAVORITES | LIBRARY_FAVORITES_STATUS | LIBRARY_DIRECTORIES | LIBRARY_TRASH | LIBRARY_DELETE_BATCH
         ) || library_restore_file(path).is_some(),
-        "PATCH" => library_move_file(path).is_some(),
+        "PATCH" => library_move_file(path).is_some()
+            || library_item_file(path).is_some()
+            || library_item_directory(path).is_some(),
         "DELETE" => library_favorite_id(path).is_some()
             || path == LIBRARY_TRASH
-            || library_delete_file(path).is_some()
-            || library_delete_directory(path).is_some(),
+            || library_item_file(path).is_some()
+            || library_item_directory(path).is_some(),
         _ => false,
     }
 }
@@ -351,6 +355,8 @@ pub(super) async fn handle<S: AsyncWrite + Unpin>(
             "PUT"
         } else if p == LIBRARY_TRASH {
             "POST, DELETE"
+        } else if library_write_route("PATCH", p) && library_write_route("DELETE", p) {
+            "PATCH, DELETE"
         } else if library_write_route("PATCH", p) {
             "PATCH"
         } else if library_write_route("DELETE", p) {
@@ -400,7 +406,7 @@ pub(super) async fn handle<S: AsyncWrite + Unpin>(
         match session.db().and_then(|db| assets::serve(&db, method, path, body)) {
             Ok(Some(reply)) => reply,
             Ok(None) => return Ok(false),
-            Err(_) => assets::error(),
+            Err(error) => assets::failure(&error),
         }
     };
     let assets::Reply(code, mime, bytes) = reply;

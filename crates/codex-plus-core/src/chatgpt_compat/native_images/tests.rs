@@ -974,6 +974,8 @@ fn delete_routes_accept_only_local_items_from_the_app() {
     for (method, path) in [
         ("DELETE", format!("{LIBRARY_FILES}{file}")),
         ("DELETE", format!("{LIBRARY_DIRECTORIES}/{folder}")),
+        ("PATCH", format!("{LIBRARY_FILES}{file}")),
+        ("PATCH", format!("{LIBRARY_DIRECTORIES}/{folder}")),
         ("DELETE", LIBRARY_TRASH.to_string()),
         ("POST", LIBRARY_TRASH.to_string()),
         ("POST", LIBRARY_DELETE_BATCH.to_string()),
@@ -988,7 +990,7 @@ fn delete_routes_accept_only_local_items_from_the_app() {
         assert!(!allowed_headers_for("OPTIONS", &path, &format!("{headers}Access-Control-Request-Method: PUT\r\n")));
     }
     for path in [format!("{LIBRARY_DIRECTORIES}/{LIBRARY_COLLECTION}"), format!("{LIBRARY_FILES}libfile_fde1_cloud"), format!("{LIBRARY_FILES}{file}/shares")] {
-        assert!(!candidate("DELETE", &path, b""), "{path}");
+        assert!(!candidate("DELETE", &path, b"") && !candidate("PATCH", &path, b"{}"), "{path}");
     }
 }
 
@@ -1006,4 +1008,82 @@ fn requests_sent_by_the_codex_main_process_are_accepted() {
     assert!(!allowed_headers_for("POST", LIBRARY, &format!("{own}Origin: https://unrelated.invalid\r\n")));
     assert!(!allowed_headers_for("POST", LIBRARY, &own.replace("localhost:8000", "unrelated.invalid")));
     assert!(!allowed_headers_for("POST", LIBRARY, "POST / HTTP/1.1\r\nHost: localhost:8000\r\n"));
+}
+
+#[test]
+fn renamed_images_keep_their_name_everywhere_and_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("library.sqlite3");
+    let mut db = Store::open(&path).unwrap();
+    let file = finish_one_output(&mut db);
+    let other = finish_one_output(&mut db);
+    let folder = db.create_library_directory("旅行", None).unwrap();
+    db.move_library_file(&file, Some(&folder)).unwrap();
+    db.add_library_favorite(&file).unwrap();
+    let item = format!("{LIBRARY_FILES}{file}");
+
+    let node = api_json(&db, "PATCH", &item, &json!({"file_name":" 海边 2026.png "}));
+    assert_eq!((&node["id"], &node["file_name"], &node["kind"]), (&json!(file), &json!("海边 2026.png"), &json!("file")));
+    // 界面拿 directory_id 当所在文件夹，少了它改完名图片会被当成在根目录。
+    assert_eq!(node["directory_id"], folder);
+
+    for bad in [json!({"file_name":""}), json!({"file_name":"a.jpg"}), json!({"file_name":"没有扩展名"}), json!({"file_name":"a\n.png"}),
+        json!({"file_name":format!("{}.png", "长".repeat(252))}), json!({"file_name":1}), json!({"inline_content":"x"})] {
+        assert!(assets::serve(&db, "PATCH", &item, bad.to_string().as_bytes()).is_err(), "{bad}");
+    }
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let name = json!("海边 2026.png");
+    for page in [api_json(&db, "POST", LIBRARY, &json!({})), api_json(&db, "GET", LIBRARY_FAVORITES, &json!({})), api_json(&db, "GET", &format!("{LIBRARY_NODES}?parent_directory_id={folder}"), &json!({}))] {
+        let found = page["items"].as_array().unwrap().iter().map(|entry| entry.get("item").unwrap_or(entry)).find(|entry| entry["id"] == file).unwrap().clone();
+        assert_eq!((&found["name"], &found["file_name"]), (&name, &name));
+    }
+    assert_ne!(db.library_file(&other).unwrap()["file_name"], name, "只改这一张");
+
+    db.trash_library_file(&file).unwrap();
+    assert_eq!(db.trashed_library(0, 1).unwrap().0[0]["name"], name);
+    assert!(db.rename_library_file(&file, "b.png").is_err(), "回收站里的不能改名");
+    db.restore_library_file(&file).unwrap();
+    assert_eq!(db.library_file(&file).unwrap()["file_name"], name);
+    db.delete_library_file(&file).unwrap();
+    let left: u32 = rusqlite::Connection::open(&path).unwrap().query_row("SELECT count(*) FROM library_names", [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 0, "彻底删除后名字也不留");
+}
+
+#[test]
+fn folders_can_be_renamed_and_moved_but_not_into_themselves() {
+    let mut db = db();
+    let file = finish_one_output(&mut db);
+    let outer = db.create_library_directory("外层", None).unwrap();
+    let inner = db.create_library_directory("里层", Some(&outer)).unwrap();
+    let target = db.create_library_directory("目标", None).unwrap();
+    db.move_library_file(&file, Some(&inner)).unwrap();
+    let item = |id: &str| format!("{LIBRARY_DIRECTORIES}/{id}");
+
+    let node = api_json(&db, "PATCH", &item(&outer), &json!({"name":" 新名字 "}));
+    assert_eq!((&node["name"], &node["kind"], &node["parent_directory_id"]), (&json!("新名字"), &json!("directory"), &json!(LIBRARY_COLLECTION)));
+    let node = api_json(&db, "PATCH", &item(&outer), &json!({"parent_directory_id":target}));
+    assert_eq!((&node["name"], &node["parent_directory_id"]), (&json!("新名字"), &json!(target)));
+    // 子文件夹和图片跟着走。
+    let path = db.library_directory_path(&inner).unwrap().iter().map(|node| node["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(path, ["本机资料库", "目标", "新名字", "里层"]);
+    assert_eq!(db.library_file(&file).unwrap()["parent_directory_id"], inner);
+
+    for (id, bad) in [(&target, json!({"parent_directory_id":target})), (&target, json!({"parent_directory_id":inner})), (&outer, json!({"parent_directory_id":"libdir_local_missing"})),
+        (&outer, json!({"parent_directory_id":false})), (&outer, json!({"name":" "})), (&outer, json!({"name":null})), (&outer, json!({}))] {
+        assert!(assets::serve(&db, "PATCH", &item(id), bad.to_string().as_bytes()).is_err(), "{bad}");
+    }
+    assert!(db.update_library_directory(LIBRARY_COLLECTION, Some("x"), None).is_err());
+    for root in [Value::Null, json!(LIBRARY_COLLECTION)] {
+        db.update_library_directory(&outer, None, Some(Some(&target))).unwrap();
+        assert_eq!(api_json(&db, "PATCH", &item(&outer), &json!({"parent_directory_id":root}))["parent_directory_id"], LIBRARY_COLLECTION);
+    }
+
+    // 同一层重名要报 409 和 Codex 认得的那句话；改回自己原来的名字不算重名。
+    for change in [db.update_library_directory(&outer, Some("目标"), None), db.create_library_directory("目标", None).map(|_| ())] {
+        let assets::Reply(code, _, body) = assets::failure(&change.unwrap_err());
+        assert_eq!((code, &parse(&body)["detail"]), (409, &json!("An item with this name already exists in the destination folder")));
+    }
+    db.update_library_directory(&outer, Some("新名字"), None).unwrap();
+    db.create_library_directory("目标", Some(&outer)).unwrap();
 }

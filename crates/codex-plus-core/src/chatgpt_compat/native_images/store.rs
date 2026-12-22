@@ -18,6 +18,23 @@ pub(super) enum Claim {
     Full,
 }
 
+/// 同一层已经有同名文件夹。Codex 靠状态码 409 和这句原文认出来，再显示成「名称已被使用」。
+#[derive(Debug)]
+pub(super) struct NameInUse;
+impl std::fmt::Display for NameInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An item with this name already exists in the destination folder")
+    }
+}
+impl std::error::Error for NameInUse {}
+
+/// 用户起的图片名、文件夹名：去掉首尾空格，不许为空、过长或带控制字符。
+fn library_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    ensure!(!name.is_empty() && name.chars().count() <= 255 && !name.chars().any(char::is_control), "library name");
+    Ok(name)
+}
+
 fn schema_of(j: &Job) -> &'static str {
     if j.temporary { "scratch" } else { "main" }
 }
@@ -119,15 +136,17 @@ impl Store {
           CREATE TABLE IF NOT EXISTS library_locations(file_id TEXT PRIMARY KEY,directory_id TEXT NOT NULL,
           updated INTEGER NOT NULL DEFAULT(unixepoch()));
           CREATE TABLE IF NOT EXISTS library_trash(file_id TEXT PRIMARY KEY,trashed INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE TABLE IF NOT EXISTS library_names(file_id TEXT PRIMARY KEY,name TEXT NOT NULL);
           INSERT OR IGNORE INTO library_directories(id,name,parent_directory_id)
           VALUES('libdir_local_generated_images','本机资料库',NULL);
           CREATE TEMP VIEW all_jobs AS SELECT rowid AS seq,* FROM main.jobs UNION ALL SELECT rowid AS seq,* FROM scratch.jobs;
           CREATE TEMP VIEW all_files AS SELECT id,kind,bytes FROM main.files UNION ALL SELECT id,kind,bytes FROM scratch.files;
-          CREATE TEMP VIEW library_images AS SELECT f.rowid AS seq,f.id,f.job,f.bytes,f.created,j.result,trash.trashed,
+          CREATE TEMP VIEW library_images AS SELECT f.rowid AS seq,f.id,f.job,f.bytes,f.created,j.result,trash.trashed,names.name,
             coalesce(loc.directory_id,'libdir_local_generated_images') AS directory_id
             FROM main.files f JOIN main.jobs j ON j.k=f.job
             LEFT JOIN main.library_trash trash ON trash.file_id=f.id
             LEFT JOIN main.library_locations loc ON loc.file_id=f.id
+            LEFT JOIN main.library_names names ON names.file_id=f.id
             WHERE f.kind='output' AND j.state='done' AND j.temporary=0;")?;
         db.execute_batch(&format!("PRAGMA main.max_page_count={MAX_PAGES};"))?;
         let has_favorite_id: bool = db.query_row(
@@ -377,7 +396,7 @@ impl Store {
             |row| row.get::<_, u32>(0),
         )?;
         let mut stmt = self.0.prepare(
-            "SELECT f.id,f.result,f.created,fav.favorite_id,f.directory_id,f.trashed \
+            "SELECT f.id,f.result,f.created,fav.favorite_id,f.directory_id,f.trashed,f.name \
              FROM library_images f LEFT JOIN library_favorites fav ON fav.file_id=f.id \
              WHERE (f.trashed IS NOT NULL)=(?1='trash') AND (?1<>'favorites' OR fav.file_id IS NOT NULL) \
                AND (?2 IS NULL OR f.directory_id=?2) \
@@ -392,11 +411,12 @@ impl Store {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<u64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })?;
         let mut items = Vec::new();
         for row in rows {
-            let (file, result, created, favorite_id, directory_id, trashed) = row?;
+            let (file, result, created, favorite_id, directory_id, trashed, name) = row?;
             let library_id = request::library_id(&file).context("library file id")?;
             let result: Value = serde_json::from_str(&result)?;
             let part = result["parts"]
@@ -413,7 +433,7 @@ impl Store {
             let width = part["width"].as_u64().context("image width")?;
             let height = part["height"].as_u64().context("image height")?;
             let size = part["size_bytes"].as_u64().context("image size")?;
-            let filename = library_filename(result["prompt"].as_str().unwrap_or_default(), mime);
+            let filename = name.unwrap_or_else(|| library_filename(result["prompt"].as_str().unwrap_or_default(), mime));
             let title = if result["model"] == "offline-test" {
                 "TEST"
             } else {
@@ -460,14 +480,14 @@ impl Store {
     }
     pub fn library_file(&self, file: &str) -> Result<Value> {
         let internal_file = request::to_internal_file(file).context("library file")?;
-        let (bytes, result, created, directory_id, trashed): (Vec<u8>, String, u64, String, Option<u64>) = self.0.query_row(
-            "SELECT bytes,result,created,directory_id,trashed FROM library_images WHERE id=?",
+        let (bytes, result, created, directory_id, trashed, name): (Vec<u8>, String, u64, String, Option<u64>, Option<String>) = self.0.query_row(
+            "SELECT bytes,result,created,directory_id,trashed,name FROM library_images WHERE id=?",
             [&internal_file],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )?;
         let result: Value = serde_json::from_str(&result)?;
         let (mime, width, height) = inspect(&bytes)?;
-        let filename = library_filename(result["prompt"].as_str().unwrap_or_default(), mime);
+        let filename = name.unwrap_or_else(|| library_filename(result["prompt"].as_str().unwrap_or_default(), mime));
         let part = result["parts"]
             .as_array()
             .and_then(|parts| {
@@ -520,6 +540,7 @@ impl Store {
             "is_starred":favorite_id.is_some(),
             "favorite_id":favorite_id,
             "trashed_at":trashed.map(timestamp_string),
+            "directory_id":directory_id,
             "parent_directory_id":directory_id
         }))
     }
@@ -598,24 +619,63 @@ impl Store {
         )? == 1)
     }
     pub fn create_library_directory(&self, name: &str, parent: Option<&str>) -> Result<String> {
-        let name = name.trim();
-        ensure!(
-            !name.is_empty() && name.len() <= 120 && !name.chars().any(char::is_control),
-            "directory name"
-        );
-        let parent = parent.unwrap_or("libdir_local_generated_images");
-        let parent_exists: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM library_directories WHERE id=?)",
-            [parent],
-            |row| row.get(0),
-        )?;
-        ensure!(parent_exists, "directory parent");
+        let name = library_name(name)?;
+        let parent = parent.unwrap_or(LIBRARY_COLLECTION);
+        ensure!(self.library_directory_exists(parent)?, "directory parent");
         let id = format!("libdir_local_{}", uuid::Uuid::new_v4().simple());
+        self.ensure_directory_name_free(&id, name, parent)?;
         self.0.execute(
             "INSERT INTO library_directories(id,name,parent_directory_id) VALUES(?,?,?)",
             params![id, name, parent],
         )?;
         Ok(id)
+    }
+    fn library_directory_exists(&self, directory: &str) -> Result<bool> {
+        Ok(self.0.query_row("SELECT EXISTS(SELECT 1 FROM library_directories WHERE id=?)", [directory], |row| row.get(0))?)
+    }
+    /// 同一层里不能有两个同名文件夹；`directory` 是自己，不算。
+    fn ensure_directory_name_free(&self, directory: &str, name: &str, parent: &str) -> Result<()> {
+        let taken: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_directories WHERE parent_directory_id=? AND name=? AND id<>?)",
+            [parent, name, directory],
+            |row| row.get(0),
+        )?;
+        ensure!(!taken, NameInUse);
+        Ok(())
+    }
+    /// 给文件夹改名、移到别的文件夹下，或者两样一起；`parent` 为 `Some(None)` 表示移到资料库根目录。
+    pub fn update_library_directory(&self, directory: &str, name: Option<&str>, parent: Option<Option<&str>>) -> Result<()> {
+        ensure!(directory != LIBRARY_COLLECTION, "library root");
+        ensure!(name.is_some() || parent.is_some(), "directory change");
+        let (old_name, old_parent): (String, String) = self.0.query_row(
+            "SELECT name,parent_directory_id FROM library_directories WHERE id=?",
+            [directory],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let name = name.map(library_name).transpose()?.unwrap_or(&old_name);
+        let parent = parent.map_or(old_parent.as_str(), |parent| parent.unwrap_or(LIBRARY_COLLECTION));
+        // 目标的上级里有自己，就是要把文件夹移进它自己里面，移完整棵都会从界面上消失。
+        ensure!(self.library_directory_path(parent)?.iter().all(|node| node["id"] != directory), "directory cycle");
+        self.ensure_directory_name_free(directory, name, parent)?;
+        self.0.execute(
+            "UPDATE library_directories SET name=?,parent_directory_id=?,updated=unixepoch() WHERE id=?",
+            [name, parent, directory],
+        )?;
+        Ok(())
+    }
+    /// 给图片改名。扩展名跟着图片格式走，不能改。
+    pub fn rename_library_file(&self, file: &str, name: &str) -> Result<()> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        let name = library_name(name)?;
+        let current = self.library_file(file)?;
+        ensure!(current["trashed_at"].is_null(), "library file");
+        let extension = |name: &str| name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+        ensure!(extension(name) == current["file_name"].as_str().and_then(extension), "file extension");
+        self.0.execute(
+            "INSERT INTO library_names(file_id,name) VALUES(?,?) ON CONFLICT(file_id) DO UPDATE SET name=excluded.name",
+            [internal.as_str(), name],
+        )?;
+        Ok(())
     }
     pub fn library_directories(&self) -> Result<Vec<Value>> {
         let mut stmt = self.0.prepare(
@@ -758,7 +818,7 @@ impl Store {
         let tx = self.0.unchecked_transaction()?;
         let mut deleted = 0;
         for file in files {
-            for table in ["library_trash", "library_favorites", "library_locations"] {
+            for table in ["library_trash", "library_favorites", "library_locations", "library_names"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file_id=?"), [file])?;
             }
             let Some((job, result)) = tx.query_row("SELECT job,result FROM library_images WHERE id=?", [file],
