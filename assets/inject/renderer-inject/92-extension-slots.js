@@ -233,6 +233,11 @@
     if (codexPlusMessageRefreshTimer) return;
     codexPlusMessageRefreshTimer = setTimeout(() => {
       codexPlusMessageRefreshTimer = 0;
+      // 同页重新注入后，旧一代的定时器不能清掉新一代刚渲染的插槽；顺便断开旧观察器。
+      if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) {
+        syncCodexPlusMessageObserver(false);
+        return;
+      }
       refreshCodexPlusMessageSlots();
       // 对话区里的界面插槽（每轮末尾、对话顶部 / 底部）也跟着对话内容走：切会话、新一轮出现时补上。
       if (codexPlusHasThreadUiSlots()) refreshCodexPlusUiSlots();

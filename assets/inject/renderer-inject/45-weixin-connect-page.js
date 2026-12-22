@@ -123,11 +123,11 @@
     }
   }
 
-  /** 选项目时工作目录跟着换成项目的第一个目录（同管理器微信页）。 */
+  /** 选项目时工作目录跟着换成项目的第一个有效目录（同管理器微信页）。 */
   function codexPlusWeixinProjectPatch(id) {
     const state = codexPlusWeixinPageState;
     const project = (state.projects || []).find((entry) => entry.id === id);
-    const root = project?.roots?.[0]?.path;
+    const root = project?.roots?.find((entry) => typeof entry?.path === "string" && entry.path.trim())?.path.trim();
     return root ? { weixinConnectProjectId: id, weixinConnectWorkDir: root } : { weixinConnectProjectId: id };
   }
 

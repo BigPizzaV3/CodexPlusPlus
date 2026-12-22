@@ -490,7 +490,10 @@ async fn run_weixin_connect_with_jiajia(
                 continue;
             }
             if direct_turn {
-                bridge.pause_direct_watch(&message.from_user_id);
+                tokio::select! {
+                    _ = bridge.settle_direct_watch(&message.from_user_id) => {},
+                    _ = wait_for_stop(&stop) => break,
+                }
             }
             app_config.model.clone_from(&config.model);
             app_config

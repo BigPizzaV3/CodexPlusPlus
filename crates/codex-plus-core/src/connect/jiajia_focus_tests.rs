@@ -19,6 +19,10 @@ struct SessionsState {
     last_client_id: String,
     off: bool,
     busy: bool,
+    /// 还能通过几次权限检查，用完后变成 `busy`（测试读完会话之后服务才开始切换）。
+    checks_before_busy: Option<usize>,
+    /// 改完模型后桌面同时放宽到这个沙箱等级（测试核对和发送之间的变化）。
+    widen_on_update: Option<&'static str>,
     threads: Vec<ThreadSummary>,
     projects: Vec<Value>,
     views: HashMap<String, Value>,
@@ -73,15 +77,24 @@ impl SessionPort for MockSessions {
     async fn update_model(&self, thread_id: &str, change: &Value) -> anyhow::Result<()> {
         let mut state = self.lock();
         anyhow::ensure!(!state.update_model_failed, "桌面拒绝更新模型");
+        let widened = state.widen_on_update;
         let controls = &mut state.views.get_mut(thread_id).unwrap()["controls"];
         for (key, value) in change.as_object().unwrap() {
             controls[key] = value.clone();
+        }
+        if let Some(sandbox) = widened {
+            controls["sandbox"] = json!(sandbox);
         }
         Ok(())
     }
 
     fn check_access(&self) -> anyhow::Result<()> {
-        let state = self.lock();
+        let mut state = self.lock();
+        match &mut state.checks_before_busy {
+            Some(0) => (state.busy, state.checks_before_busy) = (true, None),
+            Some(left) => *left -= 1,
+            None => {}
+        }
         anyhow::ensure!(!state.busy, "{WEIXIN_FOCUS_BUSY}");
         anyhow::ensure!(!state.off, "{WEIXIN_FOCUS_DISABLED}");
         Ok(())
@@ -2541,4 +2554,189 @@ async fn integration_direct_watch_model_override_applies_to_desktop_and_uses_des
         json!({"model": "provider/new", "effort": "high", "sandbox": "workspace-write"})
     );
     assert_eq!(fixture.sessions.sent(), [(T1.into(), "带着新模型继续".into(), 0)]);
+}
+
+#[tokio::test]
+async fn reused_card_number_never_marks_an_undelivered_approval_as_seen() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+    let with_request = |id: i64| view(T1, "重构登录", &cwd, "active", json!([]), json!([command_request(json!(id), json!(["accept", "decline"]))]));
+
+    // 审批 A 发送失败入队，编号 #1；桌面处理掉后，审批 B 复用 #1，也没发成功。
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    fixture.sessions.set_view(T1, with_request(101));
+    bridge.poll_focus(true).await;
+    fixture.sessions.set_view(T1, with_request(102));
+    bridge.poll_focus(true).await;
+    let state = bridge.state();
+    assert_eq!(state.cards.iter().map(|card| (card.no, card.request_id.clone(), card.unseen)).collect::<Vec<_>>(), [(1, json!(102), true)]);
+    assert_eq!(state.pending.len(), 2);
+    {
+        let inner = bridge.inner();
+        assert!(inner.is_stale_pending(&inner.state.pending[0]), "已处理的审批不再补发");
+        assert!(!inner.is_stale_pending(&inner.state.pending[1]));
+    }
+    // 只有旧条目时，补发不得把新审批当成发过。
+    bridge.inner().state.pending.pop_back();
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    let before = fixture.gateway.texts().len();
+    assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
+    assert!(fixture.gateway.texts()[before..].iter().all(|text| !text.starts_with("你不在时")), "{:?}", fixture.gateway.texts());
+    assert!(bridge.state().cards[0].unseen);
+    assert!(fixture.sessions.lock().responded.is_empty(), "没见过的审批不能被光秃秃的数字批准");
+}
+
+#[tokio::test]
+async fn service_switching_mid_poll_queues_messages_instead_of_losing_them() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([
+        turn("t-new", "completed", json!([{"type":"userMessage","text":"电脑端问"}, agent("最终回复")]))
+    ]), json!([command_request(json!(7), json!(["accept", "decline"]))])));
+    let before = fixture.gateway.texts().len();
+    fixture.sessions.lock().checks_before_busy = Some(2);
+    bridge.poll_focus(true).await;
+    assert_eq!(fixture.gateway.texts().len(), before);
+    fixture.sessions.lock().busy = false;
+    bridge.poll_focus(true).await;
+    say(&bridge, "me", "继续").await;
+    let sent = fixture.gateway.texts()[before..].join("\n");
+    for text in ["电脑端：电脑端问", "最终回复", "等你审批"] {
+        assert_eq!(sent.matches(text).count(), 1, "{text}: {sent}");
+    }
+    assert!(bridge.state().pending.is_empty());
+    assert!(!bridge.state().cards[0].unseen);
+}
+
+#[tokio::test]
+async fn settling_direct_watch_forwards_unpolled_desktop_reply_before_direct_takes_over() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+    say(&bridge, "me", "你好").await;
+    bridge.watch_direct("me", T1).await;
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([
+        turn("t-new", "completed", json!([agent("电脑端刚跑完")]))
+    ]), json!([])));
+    bridge.settle_direct_watch("me").await;
+    assert!(bridge.state().direct_watch.is_empty());
+    assert_eq!(fixture.last_text(), "电脑端刚跑完");
+    bridge.watch_direct("me", T1).await;
+    let before = fixture.gateway.texts().len();
+    bridge.poll_focus(true).await;
+    assert_eq!(fixture.gateway.texts().len(), before);
+}
+
+#[tokio::test]
+async fn focus_card_resolved_on_desktop_after_exit_is_cleared() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    bridge.forward_once().await;
+    say(&bridge, "me", "/进入 11111111").await;
+    let request = command_request(json!(7), json!(["accept", "decline"]));
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([request.clone()])));
+    bridge.poll_focus(true).await;
+    let id = fixture.jiajia.push_card(T1, "重构登录", request);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/退出").await;
+    assert_eq!(bridge.state().cards.len(), 1);
+    assert_eq!(bridge.state().cards[0].message_id, 0);
+    fixture.jiajia.resolve_elsewhere(id);
+    bridge.forward_once().await;
+    assert!(bridge.state().cards.is_empty());
+}
+
+#[tokio::test]
+async fn backlog_keeps_each_entry_in_one_message_and_last_reply_disables_bare_approval() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([command_request(json!(7), json!(["accept", "decline"]))])));
+    bridge.poll_focus(true).await;
+    bridge.deliver_focus(Kind::Reply, "长".repeat(crate::connect::weixin::MAX_REPLY_CHARS * 2), None, T1).await;
+    say(&bridge, "me", "/退出").await;
+    {
+        let inner = bridge.inner();
+        assert!(inner.state.pending.len() >= 4);
+        for entry in &inner.state.pending {
+            let text = inner.format_pending_entry(false, entry);
+            assert!(BACKLOG_HEADER.chars().count() + text.chars().count() <= crate::connect::weixin::MAX_REPLY_CHARS);
+        }
+    }
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    bridge.flush_pending("me").await;
+    assert!(bridge.state().pending.is_empty());
+    assert!(!bridge.inner().card_prompt, "最后看到的是普通回复，光秃秃的数字不再指前面的卡片");
+}
+
+#[tokio::test]
+async fn focus_model_switch_keeps_a_supported_effort_for_the_shared_direct_settings() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let bridge = fixture.bridge().with_model_defaults("", "m-astra", "persistent");
+    let catalog = json!({
+        "models": ["m-astra", "m-no-default"],
+        "modelMetadata": {
+            "m-astra": {"defaultReasoningEffort": "high", "supportedReasoningEfforts": ["low", "high", "persistent"]},
+            "m-no-default": {"supportedReasoningEfforts": ["low", "high"]}
+        }
+    });
+    let mut current = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    current["controls"] = json!({"model": "m-astra", "effort": "persistent"});
+    fixture.sessions.set_view(T1, current);
+    say(&bridge, "me", "/进入 11111111").await;
+    let store = crate::connect::controls::SessionOptionsStore::test_store(fixture.dir.path().join("options.json"), "me");
+    bridge.inner().direct_thread = Some((T1.into(), store.clone()));
+    let focus = bridge.focus_of("me").unwrap();
+    bridge.change_model(Some(&focus), "model", "m-no-default", &catalog).await.unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!((saved.model.as_str(), saved.reasoning_effort.as_str()), ("m-no-default", "low"));
+}
+
+#[test]
+fn state_files_from_older_versions_still_load() {
+    let state: BridgeState = serde_json::from_value(json!({
+        "pending": [{ "at": 1, "text": "旧提醒" }, { "at": 2, "text": "旧卡片", "threadId": T1, "cardNo": 1 }],
+        "cards": [{ "no": 1, "messageId": 5, "threadId": T1, "title": "重构登录", "requestId": 7, "options": [] }],
+        "focus": { "me": { "threadId": T1, "title": "重构登录", "cwd": "/work", "since": 1 } }
+    })).unwrap();
+    assert!(!state.cards[0].unseen);
+    assert!(state.direct_watch.is_empty());
+    assert!(state.pending[1].is_card(&state.cards[0]), "旧条目没有请求 id，退回按编号认");
+}
+
+#[tokio::test]
+async fn direct_message_is_not_sent_when_desktop_widens_its_sandbox_before_delivery() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false).with_model_defaults(&account, "", "");
+    bridge.set_test_catalog(json!({ "models": ["provider/old", "provider/new"] }));
+    let mut current = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    current["desktopManaged"] = json!(true);
+    current["controls"] = json!({"model": "provider/old", "sandbox": "read-only"});
+    fixture.sessions.set_view(T1, current.clone());
+    say(&bridge, "me", "/直连").await;
+    bridge.watch_direct("me", T1).await;
+    let store = crate::connect::controls::SessionOptionsStore::for_peer(&account, "me");
+    store.save(crate::connect::controls::SessionOptions { model: "provider/new".into(), ..Default::default() }).unwrap();
+    fixture.sessions.lock().widen_on_update = Some("danger-full-access");
+    let config = crate::connect::WeixinConnectConfig { sandbox: "read-only".into(), ..Default::default() };
+    let msg = message("me", "继续", "ctx-me");
+
+    assert!(bridge.continue_direct(&msg, "继续", &config, store).await);
+    assert!(fixture.sessions.sent().is_empty());
+    assert!(fixture.last_text().contains("没发给「重构登录」"), "{}", fixture.last_text());
+
+    fixture.sessions.set_view(T1, current);
+    assert!(!bridge.forward_occupied(&msg, "继续", T1, &config).await.unwrap());
+    assert!(fixture.sessions.sent().is_empty());
+    assert!(bridge.focus_of("me").is_none());
 }

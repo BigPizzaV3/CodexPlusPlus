@@ -576,8 +576,8 @@ pub fn pick_project(threads: &[ThreadSummary], text: &str) -> Option<(String, St
     threads.iter().map(|thread| &thread.cwd).find(|cwd| !cwd.is_empty() && project_name(cwd).to_lowercase() == wanted).map(|cwd| (cwd.clone(), task))
 }
 
-/// 专注或直连跟随会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片编号。微信里答不了的只发提醒、不登记。
-fn register_watch_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value, is_focused: bool, others: usize) -> (String, Option<u32>) {
+/// 专注或直连跟随会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片标识。微信里答不了的只发提醒、不登记。
+fn register_watch_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value, is_focused: bool, others: usize) -> (String, Option<CardKey>) {
     let card = CardRef {
         no: next_card_no(&state.cards),
         message_id: 0,
@@ -591,15 +591,15 @@ fn register_watch_card(state: &mut BridgeState, thread_id: &str, title: &str, re
     if card.options.is_empty() || card.request_id.is_null() {
         return (card_text(&card, request, 0), None);
     }
-    let no = card.no;
+    let key = CardKey { no: card.no, request_id: card.request_id.clone() };
     let text = card_text(&card, request, others);
     state.cards.push(card);
-    (text, Some(no))
+    (text, Some(key))
 }
 
-/// 专注会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片编号。微信里答不了的只发提醒、不登记。
+/// 专注会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片标识。微信里答不了的只发提醒、不登记。
 #[cfg(test)]
-pub(super) fn register_focus_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value) -> (String, Option<u32>) {
+pub(super) fn register_focus_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value) -> (String, Option<CardKey>) {
     let others = state.cards.iter().filter(|existing| existing.thread_id == thread_id).count();
     register_watch_card(state, thread_id, title, request, true, others)
 }
@@ -867,7 +867,17 @@ impl JiajiaBridge {
         }
     }
 
-    pub(in crate::connect) fn pause_direct_watch(&self, peer: &str) {
+    /// 直连接手前停止跟随：先把电脑端已有的新消息转发完，否则重新跟随时会被当成历史，再也不发。
+    pub(in crate::connect) async fn settle_direct_watch(&self, peer: &str) {
+        if !self.is_owner(peer) || !self.inner().state.direct_watch.contains_key(peer) {
+            return;
+        }
+        let _polling = self.poll_lock.lock().await;
+        self.poll_focus_locked(true).await;
+        self.pause_direct_watch(peer);
+    }
+
+    fn pause_direct_watch(&self, peer: &str) {
         if self.is_owner(peer) {
             let mut inner = self.inner();
             if inner.state.direct_watch.remove(peer).is_some() {
@@ -924,6 +934,7 @@ impl JiajiaBridge {
         store: crate::connect::controls::SessionOptionsStore,
     ) -> bool {
         let peer = &message.from_user_id;
+        if !self.is_owner(peer) { return false; }
         let Some(watch) = self.inner().state.direct_watch.get(peer).cloned() else { return false };
         let options = match store.load() {
             Ok(options) if options.reset_request.is_none() => options,
@@ -979,7 +990,7 @@ impl JiajiaBridge {
             self.reply(peer, &message.context_token, "会话已切换，这条消息未发送。").await;
             return true;
         }
-        self.send_to_focus(peer, &message.context_token, message, text, &watch).await;
+        self.send_to_focus_inner(peer, &message.context_token, message, text, &watch, true, Some(config)).await;
         true
     }
 
@@ -1140,7 +1151,7 @@ impl JiajiaBridge {
         // 进度基线取发送前的视图，不能漏掉发送期间产生的回复；
         // 发送成功后再写入 focus，确保失败时不留下专注状态、也不被后台轮询提前看到。
         let focus = Self::watch_start(thread_id, title, &view, snapshot.cwd);
-        if !self.send_to_focus_inner(peer, &message.context_token, message, text, &focus, false).await {
+        if !self.send_to_focus_inner(peer, &message.context_token, message, text, &focus, false, Some(config)).await {
             return Ok(false);
         }
         self.reply(
@@ -1310,11 +1321,15 @@ impl JiajiaBridge {
 
     /// 本人的消息（和附件）直接发给钉住的会话。
     pub(super) async fn send_to_focus(&self, peer: &str, token: &str, message: &WeixinMessage, text: &str, focus: &FocusState) -> bool {
-        self.send_to_focus_inner(peer, token, message, text, focus, true).await
+        self.send_to_focus_inner(peer, token, message, text, focus, true, None).await
     }
 
+    /// `limit` 是直连消息自动转到桌面会话时的微信连接设置：收附件、改模型要等一会儿，
+    /// 发送前再核对一次，免得这期间桌面放宽了权限。本人主动进入的专注会话不限制。
+    #[allow(clippy::too_many_arguments)]
     async fn send_to_focus_inner(
         &self, peer: &str, token: &str, message: &WeixinMessage, text: &str, focus: &FocusState, already_focused: bool,
+        limit: Option<&crate::connect::WeixinConnectConfig>,
     ) -> bool {
         let title = display_title(&focus.title).to_string();
         if let Err(error) = self.sessions.check_access() {
@@ -1337,6 +1352,14 @@ impl JiajiaBridge {
             return false;
         }
         let body = if body.is_empty() { "请看附件。" } else { body };
+        if let Some(config) = limit {
+            let compatible = matches!(self.sessions.thread_view(&focus.thread_id).await,
+                Ok(Some(view)) if Self::direct_sandbox_compatible(&view_controls(&view), config));
+            if !compatible {
+                self.reply(peer, token, &format!("没发给「{title}」：电脑端会话的沙箱权限刚变得比微信连接设置更宽，或暂时无法确认。")).await;
+                return false;
+            }
+        }
         match self.send_focus_turn(peer, &focus.thread_id, body, &received.attachments).await {
             Ok(_) => {
                 if !received.warnings.is_empty() {
@@ -1564,6 +1587,23 @@ impl JiajiaBridge {
     /// 看一眼本人钉住的会话：新结束的轮次把回复发回微信，新的审批发卡片，会话没了就退出。
     /// `force` 为 false 时按节奏来（忙的时候 1.5 秒一次，空闲 6 秒一次）。
     pub async fn poll_focus(&self, force: bool) {
+        let _polling = self.poll_lock.lock().await;
+        self.poll_focus_locked(force).await;
+    }
+
+    /// 会话服务切换（启动、停止远程控制）时会短暂读不到权限，稍等再看。
+    async fn access_ready(&self) -> bool {
+        for _ in 0..10 {
+            match self.sessions.check_access() {
+                Ok(()) => return true,
+                Err(error) if error.to_string() == crate::remote_control::WEIXIN_FOCUS_BUSY => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(_) => return false,
+            }
+        }
+        self.sessions.check_access().is_ok()
+    }
+
+    async fn poll_focus_locked(&self, force: bool) {
         let Some(owner) = self.owner.clone() else { return };
         let settings = self.settings();
         let focus = {
@@ -1700,18 +1740,17 @@ impl JiajiaBridge {
                     // 已经在微信里显示过的卡片不再发；只静默登记过的（专注别的会话时来的）现在补发，编号不变。
                     if card.unseen {
                         card.focus = is_focused;
-                        let (no, message_id) = (card.no, card.message_id);
+                        let key = CardKey { no: card.no, request_id: card.request_id.clone() };
                         let text = card_text(card, &request, visible.saturating_sub(1));
                         // 之前没发成功、还排着队的同一张卡片不再另外补发。
-                        inner.state.pending.retain(|entry| entry.card != Some(message_id)
-                            && !(entry.card_no == Some(no) && entry.thread_id.as_deref() == Some(focus.thread_id.as_str())));
-                        outgoing.push((Kind::Card, text, Some(no), None, Vec::new()));
+                        inner.state.pending.retain(|entry| !(entry.has_card() && entry.is_card(card)));
+                        outgoing.push((Kind::Card, text, Some(key), None, Vec::new()));
                     }
                     continue;
                 }
                 let others = visible;
-                let (text, card_no) = register_watch_card(&mut inner.state, &focus.thread_id, &title, &request, is_focused, others);
-                outgoing.push((Kind::Card, text, card_no, None, Vec::new()));
+                let (text, card) = register_watch_card(&mut inner.state, &focus.thread_id, &title, &request, is_focused, others);
+                outgoing.push((Kind::Card, text, card, None, Vec::new()));
             }
             inner.focus_busy = snapshot.phase != Phase::Idle;
             if dirty {
@@ -1721,9 +1760,25 @@ impl JiajiaBridge {
         for message_id in settled.into_iter().filter(|id| *id != 0) {
             self.port.resolve_card(message_id);
         }
-        for (kind, mut text, card_no, delivery, files) in outgoing {
-            if self.sessions.check_access().is_err() || !self.still_watching(&owner, &focus) {
+        // 进度已经存盘，后面任何一条都不能因为会话服务暂时不可用而丢：发不了的文字和卡片排队，下次补发。
+        let mut available = true;
+        for (kind, mut text, card, delivery, files) in outgoing {
+            available = available && self.access_ready().await;
+            if !self.still_watching(&owner, &focus) {
                 break;
+            }
+            if !available {
+                let missed = files.len() + delivery.as_ref().map_or(0, |delivery| delivery.files.len());
+                if missed > 0 {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("（{missed} 个附件未同步：Codex 会话服务暂时不可用）"));
+                }
+                if !text.is_empty() {
+                    self.enqueue_entry(&text, None, card, Some(&focus.thread_id));
+                }
+                continue;
             }
             if !files.is_empty() {
                 self.deliver_focus(kind, std::mem::take(&mut text), None, &focus.thread_id).await;
@@ -1752,7 +1807,11 @@ impl JiajiaBridge {
                 let mut queued = 0;
                 if let Some(export) = &delivery.export {
                     for file in &delivery.files {
-                        if !self.still_watching(&owner, &focus) || self.sessions.check_access().is_err() { return; }
+                        if !self.still_watching(&owner, &focus) { return; }
+                        if !self.access_ready().await {
+                            problems.push("Codex 会话服务暂时不可用".into());
+                            break;
+                        }
                         let result = async {
                             let kind = match file.kind.as_str() {
                                 "image" => media::AttachmentKind::Image,
@@ -1785,7 +1844,7 @@ impl JiajiaBridge {
                 return;
             }
             if !text.is_empty() {
-                self.deliver_focus(kind, text, card_no, &focus.thread_id).await;
+                self.deliver_focus(kind, text, card, &focus.thread_id).await;
             }
         }
     }

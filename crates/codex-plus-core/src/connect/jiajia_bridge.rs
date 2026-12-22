@@ -385,6 +385,34 @@ pub struct PendingPush {
     /// 专注卡片没有加加聊天记录 id，用卡片编号关联（处理掉后失效）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_no: Option<u32>,
+    /// 专注卡片对应的审批请求 id。编号会被后来的审批复用，认卡片以它为准；旧版本存的条目没有，退回按编号认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Value>,
+}
+
+/// 指向某个会话里的一张专注卡片：编号给人看，请求 id 用来认是不是同一个审批。
+#[derive(Debug, Clone, PartialEq)]
+struct CardKey {
+    no: u32,
+    request_id: Value,
+}
+
+impl PendingPush {
+    /// 这条补发是不是 `card` 这张卡片。
+    fn is_card(&self, card: &CardRef) -> bool {
+        if let Some(id) = self.card {
+            return card.message_id == id;
+        }
+        card.thread_id.as_str() == self.thread_id.as_deref().unwrap_or_default()
+            && match &self.request_id {
+                Some(request_id) => card.request_id == *request_id,
+                None => self.card_no == Some(card.no),
+            }
+    }
+
+    fn has_card(&self) -> bool {
+        self.card.is_some() || self.card_no.is_some()
+    }
 }
 
 /// 存在微信连接状态旁边的 `<账号>-jiajia.json`，和原来的连接状态分开，直连模式的文件不受影响。
@@ -705,17 +733,7 @@ impl Inner {
     }
 
     fn is_stale_pending(&self, entry: &PendingPush) -> bool {
-        if let Some(id) = entry.card {
-            return !self.state.cards.iter().any(|card| card.message_id == id);
-        }
-        if let Some(no) = entry.card_no {
-            return !self
-                .state
-                .cards
-                .iter()
-                .any(|card| card.no == no && card.thread_id.as_str() == entry.thread_id.as_deref().unwrap_or_default());
-        }
-        false
+        entry.has_card() && !self.state.cards.iter().any(|card| entry.is_card(card))
     }
 
     fn deliverable_pending_count(&self, peer: &str) -> usize {
@@ -770,6 +788,8 @@ pub struct JiajiaBridge {
     log: PushLog,
     // 推送失败入队和本人新消息触发的补发不能交错，否则新消息可能先看到空队列。
     push_lock: tokio::sync::Mutex<()>,
+    // 一次只轮询一遍同步会话；停止直连跟随前要等正在转发的这一遍发完。
+    poll_lock: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
     #[cfg(test)]
     test_catalog: Mutex<Option<Value>>,
@@ -803,6 +823,7 @@ impl JiajiaBridge {
             fallback,
             log,
             push_lock: tokio::sync::Mutex::new(()),
+            poll_lock: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 discussion: None,
                 state,
@@ -1162,6 +1183,25 @@ impl JiajiaBridge {
         self.change_direct_model_change(peer, &change, catalog)
     }
 
+    /// 若只换模型回退到默认档位且新模型未声明 defaultReasoningEffort，
+    /// 但连接默认 defaults.reasoning_effort 不被新模型支持，则选一个新模型支持的档位覆盖，避免下轮校验失败。
+    fn effort_fallback(
+        checked: &super::controls::CheckedModelChange,
+        saved: &super::controls::SessionOptions,
+        defaults: &super::controls::SessionOptions,
+        catalog: &Value,
+    ) -> Option<String> {
+        if checked.reset_effort_from.is_none()
+            || !checked.options.reasoning_effort.is_empty()
+            || defaults.reasoning_effort.is_empty()
+            || super::controls::validate_effort(catalog, &saved.resolve(defaults, catalog)).is_ok()
+        {
+            return None;
+        }
+        let levels = super::controls::supported_efforts(catalog, &saved.model)?;
+        levels.iter().find(|level| level.as_str() == "medium").or_else(|| levels.first()).cloned()
+    }
+
     fn change_direct_model_change(&self, peer: &str, change: &Value, catalog: &Value) -> anyhow::Result<String> {
         let store = super::controls::SessionOptionsStore::for_peer(&self.account_id, peer);
         let mut saved = store.load()?;
@@ -1170,20 +1210,9 @@ impl JiajiaBridge {
         let current_json = json!({ "model": current.model, "effort": current.reasoning_effort });
         let mut checked = super::controls::checked_model_change(catalog, &current_json, change)?;
         saved.apply_change(&checked.change);
-        // 若只换模型回退到默认档位且新模型未声明 defaultReasoningEffort，
-        // 但连接默认 defaults.reasoning_effort 不被新模型支持，则选一个新模型支持的档位覆盖，避免下轮校验失败。
-        if checked.reset_effort_from.is_some()
-            && checked.options.reasoning_effort.is_empty()
-            && !defaults.reasoning_effort.is_empty()
-            && super::controls::validate_effort(catalog, &saved.resolve(&defaults, catalog)).is_err()
-            && let Some(levels) = super::controls::supported_efforts(catalog, &saved.model)
-            && let Some(fallback) = levels
-                .iter()
-                .find(|level| level.as_str() == "medium")
-                .or_else(|| levels.first())
-        {
+        if let Some(fallback) = Self::effort_fallback(&checked, &saved, &defaults, catalog) {
             saved.reasoning_effort = fallback.clone();
-            checked.options.reasoning_effort = fallback.clone();
+            checked.options.reasoning_effort = fallback;
         }
         let effective = saved.resolve(&defaults, catalog);
         saved.validate_resolved(catalog, &effective)?;
@@ -1214,6 +1243,9 @@ impl JiajiaBridge {
             if let Some(store) = self.direct_options_for(&focus.thread_id) {
                 let mut saved = store.load()?;
                 saved.apply_change(&checked.change);
+                if let Some(fallback) = Self::effort_fallback(&checked, &saved, &self.initial_options(), catalog) {
+                    saved.reasoning_effort = fallback;
+                }
                 store.save(saved).context("专注设置已生效，但同步到直连失败")?;
             }
         } else if initialize {
@@ -1485,12 +1517,17 @@ impl JiajiaBridge {
             let mut dirty = false;
             for message in messages {
                 cursor.rev = cursor.rev.max(message.rev);
+                // 卡片在别处（网页、桌面）被处理了。同步会话自己登记的卡片没有聊天记录 id，按会话和请求认，
+                // 否则退出同步后没人再清它。
+                if message.resolved && let Some(info) = &message.request {
+                    let thread_id = info.get("threadId").and_then(Value::as_str).unwrap_or_default();
+                    let request_id = info.pointer("/request/id").unwrap_or(&Value::Null);
+                    let before = inner.state.cards.len();
+                    inner.state.cards.retain(|card| card.message_id != message.id
+                        && !(card.message_id == 0 && card.thread_id == thread_id && card.request_id == *request_id));
+                    dirty |= inner.state.cards.len() != before;
+                }
                 if message.id <= cursor.max_id {
-                    // 旧记录有改动：只关心卡片在别处（网页、桌面）被处理了。
-                    if message.resolved && inner.state.cards.iter().any(|card| card.message_id == message.id) {
-                        inner.state.cards.retain(|card| card.message_id != message.id);
-                        dirty = true;
-                    }
                     continue;
                 }
                 cursor.max_id = message.id;
@@ -1609,11 +1646,11 @@ impl JiajiaBridge {
     }
 
     /// 当前同步会话（专注或直连跟随）的推送：仅在仍同步该会话时发出，会话已切换或已停止同步时跳过。
-    async fn deliver_focus(&self, kind: Kind, text: String, card_no: Option<u32>, thread: &str) {
-        self.deliver_with(kind, text, None, card_no, Some(thread), true).await;
+    async fn deliver_focus(&self, kind: Kind, text: String, watch_card: Option<CardKey>, thread: &str) {
+        self.deliver_with(kind, text, None, watch_card, Some(thread), true).await;
     }
 
-    async fn deliver_with(&self, kind: Kind, text: String, card: Option<u64>, card_no: Option<u32>, thread: Option<&str>, focus_only: bool) {
+    async fn deliver_with(&self, kind: Kind, text: String, card: Option<u64>, watch_card: Option<CardKey>, thread: Option<&str>, focus_only: bool) {
         let Some(owner) = self.owner.clone() else { return };
         let _sending = self.push_lock.lock().await;
         let allowed = |inner: &Inner| {
@@ -1633,7 +1670,7 @@ impl JiajiaBridge {
             (info.filter(|info| !info.failed).map(|info| (info.token.clone(), info.at)), info.is_some_and(|info| info.failed))
         };
         let Some((token, received_at)) = token else {
-            let queued = self.enqueue_entry(&text, card, card_no, thread);
+            let queued = self.enqueue_entry(&text, card, watch_card, thread);
             let reason = if has_failed_token { "tokenFailed" } else { "noToken" };
             (self.log)("weixin.jiajia_push", json!({ "kind": kind.id(), "ok": false, "reason": reason, "queued": queued }));
             return;
@@ -1646,7 +1683,8 @@ impl JiajiaBridge {
                 let mut dirty = false;
                 if kind == Kind::Card {
                     for existing in &mut inner.state.cards {
-                        let same = card_no.is_some_and(|no| existing.no == no) || card.is_some_and(|id| existing.message_id == id);
+                        let same = watch_card.as_ref().is_some_and(|key| Some(existing.thread_id.as_str()) == thread && existing.request_id == key.request_id)
+                            || card.is_some_and(|id| existing.message_id == id);
                         if same && existing.unseen {
                             existing.unseen = false;
                             dirty = true;
@@ -1665,7 +1703,7 @@ impl JiajiaBridge {
                 if let Some(info) = self.inner().tokens.get_mut(&owner).filter(|info| info.token == token) {
                     info.failed = true;
                 }
-                let queued = self.enqueue_entry(remaining, card, card_no, thread);
+                let queued = self.enqueue_entry(remaining, card, watch_card, thread);
                 (self.log)(
                     "weixin.jiajia_push",
                     json!({ "kind": kind.id(), "ok": false, "reason": "sendFailed", "tokenAgeMs": token_age_ms, "queued": queued, "error": events::clip(&format!("{error:#}"), 160) }),
@@ -1680,17 +1718,20 @@ impl JiajiaBridge {
         self.enqueue_entry(text, card, None, thread)
     }
 
-    fn enqueue_entry(&self, text: &str, card: Option<u64>, card_no: Option<u32>, thread: Option<&str>) -> usize {
+    fn enqueue_entry(&self, text: &str, card: Option<u64>, watch_card: Option<CardKey>, thread: Option<&str>) -> usize {
         let mut inner = self.inner();
         let title = thread.and_then(|id| inner.thread_title(id));
-        for chunk in chunk_text(text, MAX_REPLY_CHARS - BACKLOG_HEADER.chars().count()) {
+        // 退出专注后补发会在前面加上会话标题：先留出位置，一条就是一条微信，发一半失败时不会整条重发。
+        let tag = if thread.is_some() { title.as_deref().map_or(0, |title| title.chars().count() + 5).clamp(64, MAX_REPLY_CHARS / 2) } else { 0 };
+        for chunk in chunk_text(text, MAX_REPLY_CHARS - BACKLOG_HEADER.chars().count() - tag) {
             inner.state.pending.push_back(PendingPush {
                 at: now_ms(),
                 text: chunk,
                 thread_id: thread.map(str::to_owned),
                 title: title.clone(),
                 card,
-                card_no,
+                card_no: watch_card.as_ref().map(|key| key.no),
+                request_id: watch_card.as_ref().map(|key| key.request_id.clone()),
             });
         }
         while inner.state.pending.len() > PENDING_LIMIT {
@@ -1735,10 +1776,9 @@ impl JiajiaBridge {
         };
         // 每批最多一条微信，确认后立即移除已发条目与已失效卡片；中途失败只重试余下的批次。
         let mut work = work.into_iter().peekable();
-        let mut has_card = false;
         while work.peek().is_some() {
             let mut text = BACKLOG_HEADER.to_string();
-            let mut batch_items = Vec::new();
+            let mut batch_items: Vec<PendingPush> = Vec::new();
             while let Some((formatted, _)) = work.peek() {
                 if !batch_items.is_empty() {
                     if text.chars().count() + 2 + formatted.chars().count() > MAX_REPLY_CHARS {
@@ -1748,7 +1788,6 @@ impl JiajiaBridge {
                 }
                 let (formatted, entry) = work.next().unwrap();
                 text.push_str(&formatted);
-                has_card |= entry.card.is_some() || entry.card_no.is_some();
                 batch_items.push(entry);
             }
             if let Err(error) = self.client.send_text_chunks(peer, &text, &token).await {
@@ -1763,26 +1802,18 @@ impl JiajiaBridge {
                 if let Some(pos) = inner.state.pending.iter().position(|entry| entry == sent) {
                     inner.state.pending.remove(pos);
                 }
-                if let Some(id) = sent.card {
-                    for card in &mut inner.state.cards {
-                        if card.message_id == id {
-                            card.unseen = false;
-                        }
-                    }
-                } else if let Some(no) = sent.card_no {
-                    for card in &mut inner.state.cards {
-                        if card.no == no && card.thread_id.as_str() == sent.thread_id.as_deref().unwrap_or_default() {
-                            card.unseen = false;
-                        }
+                if sent.has_card() {
+                    for card in inner.state.cards.iter_mut().filter(|card| sent.is_card(card)) {
+                        card.unseen = false;
                     }
                 }
             }
             let stale: Vec<bool> = inner.state.pending.iter().map(|entry| inner.is_stale_pending(entry)).collect();
             let mut stale = stale.into_iter();
             inner.state.pending.retain(|_| !stale.next().unwrap_or(false));
-            // 补发里有卡片且期间焦点没变：接下来回的数字就是审批。
+            // 最后这条补发里有卡片且期间焦点没变：接下来回的数字就是审批。
             if inner.state.focus.get(peer).map(|focus| focus.thread_id.as_str()) == focus_before.as_deref() {
-                inner.card_prompt = has_card;
+                inner.card_prompt = batch_items.iter().any(PendingPush::has_card);
             }
             self.save(&inner.state);
             (self.log)("weixin.jiajia_backlog", json!({ "ok": true, "count": batch_items.len() }));

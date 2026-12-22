@@ -528,6 +528,8 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
                         | ".bash_history"
                         | ".sh_history"
                         | ".fish_history"
+                        | "fish_history"
+                        | ".zsh_sessions"
                         | ".python_history"
                         | ".node_repl_history"
                         | ".psql_history"
@@ -563,6 +565,21 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
             Some(
                 "cookies"
                     | "cookies-journal"
+                    | "cookies-wal"
+                    | "cookies-shm"
+                    | "login data-wal"
+                    | "login data-shm"
+                    | "login data for account-wal"
+                    | "login data for account-shm"
+                    | "web data-wal"
+                    | "web data-shm"
+                    | "logins-backup.json"
+                    | "key4.db-wal"
+                    | "key4.db-shm"
+                    | "key4.db-journal"
+                    | "cert9.db-wal"
+                    | "cert9.db-shm"
+                    | "cert9.db-journal"
                     | "cookies.sqlite"
                     | "cookies.sqlite-wal"
                     | "cookies.sqlite-shm"
@@ -1766,6 +1783,18 @@ mod tests {
             assert!(read_workspace_file(&directory.join("result.txt"), workspace.path()).is_err());
             assert!(read_desktop_file(directory.join("result.txt")).is_err());
         }
+        for name in ["Cookies-wal", "Login Data-wal", "Web Data-shm", "key4.db-wal", "logins-backup.json", "fish_history"] {
+            let file = workspace.path().join(name);
+            std::fs::write(&file, b"private").unwrap();
+            assert!(read_desktop_file(file).is_err(), "{name}");
+        }
+        let sessions = workspace.path().join(".zsh_sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(sessions.join("A.history"), b"private").unwrap();
+        assert!(read_desktop_file(sessions.join("A.history")).is_err());
+        let notes = workspace.path().join("cookies-notes.txt");
+        std::fs::write(&notes, b"public").unwrap();
+        assert!(read_desktop_file(notes).is_ok());
         for name in [".gitconfig", ".git-credentials"] {
             let file = workspace.path().join(name);
             std::fs::write(&file, b"private").unwrap();

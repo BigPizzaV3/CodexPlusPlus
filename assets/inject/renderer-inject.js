@@ -29162,11 +29162,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
-  /** 选项目时工作目录跟着换成项目的第一个目录（同管理器微信页）。 */
+  /** 选项目时工作目录跟着换成项目的第一个有效目录（同管理器微信页）。 */
   function codexPlusWeixinProjectPatch(id) {
     const state = codexPlusWeixinPageState;
     const project = (state.projects || []).find((entry) => entry.id === id);
-    const root = project?.roots?.[0]?.path;
+    const root = project?.roots?.find((entry) => typeof entry?.path === "string" && entry.path.trim())?.path.trim();
     return root ? { weixinConnectProjectId: id, weixinConnectWorkDir: root } : { weixinConnectProjectId: id };
   }
 
@@ -49969,6 +49969,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (codexPlusMessageRefreshTimer) return;
     codexPlusMessageRefreshTimer = setTimeout(() => {
       codexPlusMessageRefreshTimer = 0;
+      // 同页重新注入后，旧一代的定时器不能清掉新一代刚渲染的插槽；顺便断开旧观察器。
+      if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) {
+        syncCodexPlusMessageObserver(false);
+        return;
+      }
       refreshCodexPlusMessageSlots();
       // 对话区里的界面插槽（每轮末尾、对话顶部 / 底部）也跟着对话内容走：切会话、新一轮出现时补上。
       if (codexPlusHasThreadUiSlots()) refreshCodexPlusUiSlots();

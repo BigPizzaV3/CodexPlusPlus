@@ -434,12 +434,23 @@ pub fn sandbox_level_of(settings: &Value) -> Option<&'static str> {
         .pointer("/activePermissionProfile/id")
         .or_else(|| settings.get("permissions"))
         .and_then(Value::as_str);
-    let level = match (profile, settings.pointer("/sandboxPolicy/type").and_then(Value::as_str)) {
-        (Some(":read-only"), _) | (None, Some("readOnly")) => "read-only",
-        (Some(":workspace"), _) | (None, Some("workspaceWrite")) => "workspace-write",
-        (Some(":danger-full-access"), _) | (None, Some("dangerFullAccess")) => "danger-full-access",
-        _ => return None,
+    // 从严到宽。权限档案和沙箱策略都有时取更宽的那个，任何一个认不出就不猜。
+    const LEVELS: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
+    let profile = match profile {
+        Some(":read-only") => Some(0),
+        Some(":workspace") => Some(1),
+        Some(":danger-full-access") => Some(2),
+        Some(_) => return None,
+        None => None,
     };
+    let policy = match settings.pointer("/sandboxPolicy/type").and_then(Value::as_str) {
+        Some("readOnly") => Some(0),
+        Some("workspaceWrite") => Some(1),
+        Some("dangerFullAccess") => Some(2),
+        Some(_) => return None,
+        None => None,
+    };
+    let level = LEVELS[profile.max(policy)?];
     let guardian = matches!(settings.get("approvalsReviewer").and_then(Value::as_str), Some("guardian_subagent" | "auto_review"));
     let asks = settings.get("approvalPolicy").and_then(Value::as_str) != Some("never");
     Some(if guardian && asks { "danger-full-access" } else { level })
@@ -653,6 +664,9 @@ fn sandbox_level_ignores_presets_and_counts_auto_approval_as_full_access() {
     assert_eq!(level(json!({"activePermissionProfile":{"id":":workspace"},"approvalPolicy":"never"})), Some("workspace-write"));
     assert_eq!(level(json!({"permissions":":workspace","approvalPolicy":"on-request","approvalsReviewer":"guardian_subagent"})), Some("danger-full-access"));
     assert_eq!(level(json!({"permissions":":my-profile","sandboxPolicy":{"type":"readOnly"}})), None);
+    assert_eq!(level(json!({"permissions":":read-only","sandboxPolicy":{"type":"dangerFullAccess"}})), Some("danger-full-access"));
+    assert_eq!(level(json!({"permissions":":workspace","sandboxPolicy":{"type":"readOnly"}})), Some("workspace-write"));
+    assert_eq!(level(json!({"permissions":":read-only","sandboxPolicy":{"type":"externalSandbox"}})), None);
     assert_eq!(level(Value::Null), None);
 }
 
