@@ -76,12 +76,98 @@ test("只路由明确标记的原生图片操作", () => {
       decision: "route",
       providerId: "test-api",
       model: "gpt-image-2",
+      modelOverride: false,
       operation: "generations",
       maxAttempts: 1,
       n: 1,
       aspectRatio: "3:4",
     },
   );
+});
+
+test("可以固定选择目录中的可用 API 图片模型", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary(),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+  assert.equal(result.modelOverride, true);
+});
+
+test("固定覆盖不依赖可用性缺失的全局默认模型", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary({
+      gateway: {
+        ...gateway,
+        defaultModel: "gpt-image-2",
+        options: [gateway.options[1]],
+      },
+    }),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+});
+
+test("同名模型存在多个供应商时固定完整绑定仍可用", () => {
+  const shared = {
+    ...gateway,
+    options: [
+      ...gateway.options,
+      {
+        id: "alternate-api/gpt-image-2",
+        model: "gpt-image-2",
+        providerId: "alternate-api",
+        vendorPicks: false,
+      },
+    ],
+  };
+  const result = plan.call(
+    { model: "alternate-api/gpt-image-2" },
+    summary({ gateway: shared }),
+    "route",
+  );
+  assert.equal(result.decision, "route");
+  assert.equal(result.providerId, "alternate-api");
+  assert.equal(result.model, "gpt-image-2");
+});
+
+test("固定模型使用目录中的规范大小写", () => {
+  const result = plan.call(
+    { model: "OTHER/OTHER-IMAGE" },
+    summary(),
+    "route",
+  );
+  assert.equal(result.providerId, "other");
+  assert.equal(result.model, "other-image");
+});
+
+test("固定模型大小写不敏感匹配必须唯一", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary({
+      gateway: {
+        ...gateway,
+        options: [
+          ...gateway.options,
+          {
+            id: "OTHER/OTHER-IMAGE",
+            providerId: "OTHER",
+            model: "OTHER-IMAGE",
+            vendorPicks: false,
+          },
+        ],
+      },
+    }),
+    "route",
+  );
+  assert.equal(result.decision, "reject");
+  assert.equal(result.code, "model_unavailable");
 });
 
 test("编辑请求必须使用归属本地的参考图片", () => {
@@ -113,6 +199,10 @@ test("拒绝非法数量、混合意图和未绑定模型", () => {
 
 test("离线夹具模式不能转成真实 API 请求", () => {
   assert.equal(plan(summary(), "fixture").decision, "fixture");
+  assert.equal(
+    plan.call({ model: "other/other-image" }, summary(), "fixture").decision,
+    "fixture",
+  );
   assert.equal(plan(summary(), "unexpected").decision, "inspect");
   assert.equal(plan(summary(), "inspect").decision, "inspect");
 });
