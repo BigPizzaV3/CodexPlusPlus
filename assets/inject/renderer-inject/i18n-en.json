@@ -1804,8 +1804,8 @@
     "额度已用完": "Quota reached",
     "恢复后自动继续": "Auto-continue when recovered",
     "等待额度恢复，之后自动继续": "Waiting for quota to recover, then auto-continuing",
-    "查不到这个供应商的额度，无法自动继续": "Cannot read quota for this provider; unable to auto-continue",
-    "连续 3 次自动继续后仍额度不足，已暂停": "Paused after 3 consecutive quota failures",
+    "暂时查不到额度，确认恢复后才会自动继续": "Quota can't be read right now; will continue only once recovery is confirmed",
+    "连续 3 次继续后额度仍不够，已暂停": "Paused after 3 consecutive quota failures",
     "重新开启": "Re-enable"
   },
   "patterns": [
@@ -3386,7 +3386,7 @@
       "Quota recovered; auto-continued \"$1\""
     ],
     [
-      "^「(.+)」连续 3 次自动继续后仍额度不足，已暂停自动继续$",
+      "^「(.+)」连续 3 次继续后额度仍不够，已暂停自动继续$",
       "\"$1\" hit the quota limit 3 times in a row after auto-continue; paused"
     ]
   ]

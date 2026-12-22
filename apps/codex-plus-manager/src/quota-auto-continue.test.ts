@@ -93,6 +93,7 @@ type TurnFixture = {
   error?: unknown;
   completedAtMs?: number;
   startedAtMs?: number;
+  madeProgress?: boolean;
 };
 
 type ThreadFixture = {
@@ -525,45 +526,45 @@ test("连续 3 次自动继续后都又因额度失败就停下并提示；中�
   assert.equal(h.sent.length, 1);
 
   // 自动继续 #1 的新轮次又因额度失败 → 第 2 次自动继续
-  h.threads.t1.updatedAt = base + 20_000;
-  h.threads.t1.turns.push({ id: "turn-2", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 20_000 });
-  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 25_000, resetAtMs: null };
-  h.setNow(base + 30_000);
+  h.threads.t1.updatedAt = base + 800_000;
+  h.threads.t1.turns.push({ id: "turn-2", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 800_000 });
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 1_000_000, resetAtMs: null };
+  h.setNow(base + 1_200_000);
   await h.controller.tick();
   assert.equal(h.sent.length, 2);
 
   // 中间成功一轮（turn-3 completed），然后 turn-4 额度失败 → 计数应清零，不该提前停下
-  h.threads.t1.updatedAt = base + 40_000;
+  h.threads.t1.updatedAt = base + 1_600_000;
   h.threads.t1.turns.push(
-    { id: "turn-3", status: "completed", completedAtMs: base + 35_000 },
-    { id: "turn-4", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 40_000 },
+    { id: "turn-3", status: "completed", completedAtMs: base + 1_400_000 },
+    { id: "turn-4", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 1_600_000 },
   );
-  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 45_000, resetAtMs: null };
-  h.setNow(base + 50_000);
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 1_800_000, resetAtMs: null };
+  h.setNow(base + 2_000_000);
   await h.controller.tick();
   assert.equal(h.sent.length, 3, "中间成功一轮后计数清零，这是新一轮第 1 次");
   assert.equal(h.controller.getEntry("t1")?.stopped, false);
 
   // 接下来连续第 2 次、第 3 次自动继续都又因额度失败
-  h.threads.t1.updatedAt = base + 60_000;
-  h.threads.t1.turns.push({ id: "turn-5", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 60_000 });
-  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 65_000, resetAtMs: null };
-  h.setNow(base + 70_000);
+  h.threads.t1.updatedAt = base + 2_400_000;
+  h.threads.t1.turns.push({ id: "turn-5", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 2_400_000 });
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 2_600_000, resetAtMs: null };
+  h.setNow(base + 2_800_000);
   await h.controller.tick();
   assert.equal(h.sent.length, 4, "新一轮第 2 次");
 
-  h.threads.t1.updatedAt = base + 80_000;
-  h.threads.t1.turns.push({ id: "turn-6", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 80_000 });
-  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 85_000, resetAtMs: null };
-  h.setNow(base + 90_000);
+  h.threads.t1.updatedAt = base + 3_200_000;
+  h.threads.t1.turns.push({ id: "turn-6", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 3_200_000 });
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 3_400_000, resetAtMs: null };
+  h.setNow(base + 3_600_000);
   await h.controller.tick();
   assert.equal(h.sent.length, 5, "新一轮第 3 次");
 
   // 第 3 次自动继续后的 turn-7 又因额度失败 → 停下这个会话并提示，不再发第 4 次
-  h.threads.t1.updatedAt = base + 100_000;
-  h.threads.t1.turns.push({ id: "turn-7", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 100_000 });
-  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 105_000, resetAtMs: null };
-  h.setNow(base + 110_000);
+  h.threads.t1.updatedAt = base + 4_000_000;
+  h.threads.t1.turns.push({ id: "turn-7", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: base + 4_000_000 });
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: base + 4_200_000, resetAtMs: null };
+  h.setNow(base + 4_400_000);
   await h.controller.tick();
   assert.equal(h.sent.length, 5, "连续 3 次自动继续后都又因额度失败，必须停下");
   assert.equal(h.controller.getEntry("t1")?.stopped, true);
@@ -877,4 +878,157 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
   assert.equal(chip.getAttribute("data-codex-plus-ext"), "quota-auto-continue");
   assert.equal(chip.style.display, "inline-flex");
   assert.equal(chip.style.bottom, "192px", "81 浮标显示时必须抬高避免重叠");
+});
+
+const quotaError = { codexErrorInfo: "usageLimitExceeded" };
+
+test("已处理轮次写不进存储时绝不发送，避免每次轮询都重发", async () => {
+  const failedAt = 1_750_000_000_000;
+  const storage = createMemoryStorage();
+  const h = makeHarness({
+    nowMs: failedAt + 10_000,
+    storage,
+    threads: { t1: { updatedAt: failedAt, turns: [{ id: "turn-full", status: "failed", error: quotaError, completedAtMs: failedAt }] } },
+    quota: { "*": { source: "gateway", state: "available", observedAtMs: failedAt + 5_000, resetAtMs: null } },
+  });
+  h.controller.setSelected("t1", true, "存储已满");
+  storage.setItem = () => { throw new Error("QuotaExceededError"); };
+  await h.controller.tick();
+  await h.controller.tick();
+  assert.equal(h.sent.length, 0);
+});
+
+test("临时读不到会话时保留等待状态，恢复后照常继续", async () => {
+  const failedAt = 1_750_000_000_000;
+  const error429 = { codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } };
+  const h = makeHarness({
+    nowMs: failedAt + 10_000,
+    threads: { t1: { updatedAt: failedAt, turns: [{ id: "turn-w", status: "failed", error: error429, completedAtMs: failedAt }] } },
+    quota: { "*": { source: "gateway", state: "limited", observedAtMs: null, resetAtMs: failedAt + 60_000 } },
+  });
+  h.controller.setSelected("t1", true, "临时读不到");
+  await h.controller.tick();
+  h.threads.t1.exists = false;
+  await h.controller.tick();
+  assert.equal(h.controller.getEntry("t1")?.waiting?.turnId, "turn-w");
+  h.threads.t1.exists = true;
+  h.quotaByModel["*"] = { source: "gateway", state: "available", observedAtMs: failedAt + 70_000, resetAtMs: null };
+  await h.controller.tick();
+  assert.equal(h.sent.length, 1);
+});
+
+test("更新时间只精确到秒：同一秒内从运行变成额度失败也能发现", async () => {
+  const failedAt = 1_750_000_000_000;
+  for (const busyFlag of [true, false]) {
+    const h = makeHarness({
+      nowMs: failedAt + 10_000,
+      threads: { t1: { updatedAt: 1_750_000_000, running: busyFlag, turns: [{ id: "turn-s", status: "inProgress" }] } },
+      quota: { "*": { source: "gateway", state: "available", observedAtMs: failedAt + 5_000, resetAtMs: null } },
+    });
+    h.controller.setSelected("t1", true, "同一秒");
+    await h.controller.tick();
+    h.threads.t1.running = false;
+    h.threads.t1.turns = [{ id: "turn-s", status: "failed", error: quotaError, completedAtMs: failedAt }];
+    await h.controller.tick();
+    assert.equal(h.sent.length, 1, `running=${busyFlag}`);
+  }
+});
+
+test("同一会话两次自动继续至少隔 10 分钟，不会几分钟内把 3 次机会用完", async () => {
+  const base = 1_750_000_000_000;
+  const h = makeHarness({
+    nowMs: base + 10_000,
+    threads: { t1: { updatedAt: 1, turns: [{ id: "turn-1", status: "failed", error: quotaError, completedAtMs: base }] } },
+    quota: { "*": { source: "codex", state: "available", observedAtMs: base + 9_000, resetAtMs: null } },
+  });
+  h.controller.setSelected("t1", true, "间隔");
+  await h.controller.tick();
+  assert.equal(h.sent.length, 1);
+  h.threads.t1.updatedAt = 2;
+  h.threads.t1.turns.push({ id: "turn-2", status: "failed", error: quotaError, completedAtMs: base + 11_000 });
+  h.setNow(base + 60_000);
+  h.quotaByModel["*"].observedAtMs = base + 59_000;
+  await h.controller.tick();
+  assert.equal(h.sent.length, 1, "刚继续完又失败，先等一等");
+  h.setNow(base + 11 * 60_000);
+  h.quotaByModel["*"].observedAtMs = base + 11 * 60_000 - 1_000;
+  await h.controller.tick();
+  assert.equal(h.sent.length, 2);
+});
+
+test("长任务跨很多个额度周期：每次继续后都有实际进展就不算连续失败", async () => {
+  const base = 1_750_000_000_000;
+  const h = makeHarness({
+    nowMs: base + 10_000,
+    threads: { t1: { updatedAt: 1, turns: [{ id: "turn-0", status: "failed", error: quotaError, completedAtMs: base }] } },
+    quota: { "*": { source: "gateway", state: "available", observedAtMs: base + 5_000, resetAtMs: null } },
+  });
+  h.controller.setSelected("t1", true, "长任务");
+  await h.controller.tick();
+  for (let i = 1; i <= 6; i += 1) {
+    const at = base + i * 5 * 3_600_000;
+    h.threads.t1.updatedAt = 1 + i;
+    h.threads.t1.turns.push({ id: `turn-${i}`, status: "failed", error: quotaError, completedAtMs: at, madeProgress: true });
+    h.setNow(at + 60_000);
+    h.quotaByModel["*"].observedAtMs = at + 30_000;
+    await h.controller.tick();
+    assert.equal(h.sent.length, i + 1, `第 ${i} 个周期`);
+  }
+  assert.equal(h.controller.getEntry("t1")?.stopped, false);
+});
+
+test("官方额度：用量超过 100% 或已标记受限时不能算可用", () => {
+  const { evaluateCodexRateLimits } = loadShardExports();
+  const now = 1_750_000_000_000;
+  const future = Math.floor(now / 1000) + 3600;
+  const primary = { usedPercent: 30, resetsAt: future };
+  assert.equal(evaluateCodexRateLimits({ rateLimits: { primary, secondary: { usedPercent: 101, resetsAt: future } } }, now).state, "limited");
+  assert.equal(evaluateCodexRateLimits({ rateLimits: { primary, rateLimitReachedType: "rate_limit_reached" } }, now).state, "limited");
+  assert.equal(evaluateCodexRateLimits({ rateLimits: { primary, spendControlReached: true } }, now).state, "limited");
+  assert.equal(evaluateCodexRateLimits({ rateLimits: { primary, secondary: { usedPercent: null, resetsAt: future } } }, now).state, "unknown");
+  assert.equal(evaluateCodexRateLimits({ rateLimits: { primary, rateLimitReachedType: null, spendControlReached: false } }, now).state, "available");
+});
+
+test("读取会话：临时出错要抛出，不存在才算不存在，归档按文件路径识别", async () => {
+  const source = readFileSync(path.join(fragmentDir, "83-quota-auto-continue.js"), "utf8");
+  let readThread: () => unknown = () => ({ id: "t1", status: { type: "notLoaded" }, path: "/h/sessions/a.jsonl" });
+  let turnsPage: () => unknown = () => ({ data: [] });
+  const calls: string[] = [];
+  const client = {
+    getHostId: async () => "local",
+    getThreadExecutionState: async () => null,
+    sendRequest: async (method: string) => { calls.push(method); return turnsPage(); },
+  };
+  let hasClient = true;
+  const win: Record<string, unknown> = { setTimeout: () => 1, clearTimeout() {}, addEventListener() {}, removeEventListener() {} };
+  const scope: Record<string, unknown> = {
+    window: win, globalThis: win, document: { body: null, getElementById: () => null }, navigator: {}, localStorage: createMemoryStorage(),
+    codexPlusSettings: () => ({ quotaAutoContinue: true }), codexPlusL: (zh: string) => zh, codexPlusInjectionStillCurrent: () => true,
+    codexPlusAppServerClient: async () => (hasClient ? client : null),
+    codexPlusRemoteConversation: async () => null,
+    codexPlusRemoteReadThread: async () => readThread(),
+  };
+  const api = new Function("scope", `with (scope) {\n${source}\nreturn { meta: quotaAutoContinueReadThreadMeta, turns: quotaAutoContinueReadThreadTurns };}`)(scope);
+
+  assert.equal((await api.meta("t1")).archived, false);
+  readThread = () => ({ id: "t1", status: { type: "notLoaded" }, path: "C:\\h\\archived_sessions\\a.jsonl" });
+  assert.equal((await api.meta("t1")).archived, true);
+  readThread = () => { throw new Error("thread not loaded: t1"); };
+  assert.equal((await api.meta("t1")).exists, false);
+  readThread = () => { throw new Error("app-server disconnected"); };
+  await assert.rejects(() => api.meta("t1"));
+  hasClient = false;
+  await assert.rejects(() => api.meta("t1"));
+  await assert.rejects(() => api.turns("t1"));
+  hasClient = true;
+
+  readThread = () => ({ id: "t1", historyMode: "paginated" });
+  turnsPage = () => { throw new Error("busy"); };
+  await assert.rejects(() => api.turns("t1"), /busy/);
+  turnsPage = () => ({ data: [
+    { id: "b", status: "failed", error: quotaError, completedAt: 1_750_000_000, items: [{ type: "userMessage" }, { type: "agentMessage" }] },
+    { id: "a", status: "failed", error: quotaError, completedAt: 1_740_000_000, items: [{ type: "userMessage" }] },
+  ] });
+  const turns = await api.turns("t1");
+  assert.deepEqual(turns.map((t: TurnFixture) => [t.id, t.madeProgress]), [["a", false], ["b", true]]);
 });

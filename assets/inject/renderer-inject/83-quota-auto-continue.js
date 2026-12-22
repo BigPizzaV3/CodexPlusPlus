@@ -7,7 +7,8 @@
    *   2. 拿到确认可用的额度读数，且观测时间严格晚于本次失败；
    *   3. 发送前最后一刻复核会话未运行、无待审批/待回答、最后一轮未变、未归档、非共享、开关与选中仍有效；
    *   4. 先把已处理轮次 id 写入持久存储再调 turn/start（绝不 turn/steer），发送结果不明也不重发；
-   *   5. 同一会话连续 3 次自动继续后都又因额度失败（中间无成功轮次）即停下并提示用户。
+   *   5. 同一会话连续 3 次自动继续后都马上又因额度失败（没有任何进展）即停下并提示用户，
+   *      两次自动继续至少隔 10 分钟。跨多个额度周期的长任务每次都有进展，不受次数限制。
    */
   const quotaAutoContinueChipId = "codex-plus-quota-auto-continue";
   const quotaAutoContinueStorageKey = "codex-plus-quota-auto-continue:v1";
@@ -17,6 +18,9 @@
   const quotaAutoContinueMaxBackoffMs = 300000;
   const quotaAutoContinueLeaseTtlMs = 90000;
   const quotaAutoContinueMaxConsecutiveFailures = 3;
+  const quotaAutoContinueMinGapMs = 600000;
+  // 后端可能要现查几个账号的额度，给足时间。
+  const quotaAutoContinueQuotaTimeoutMs = 45000;
   const quotaAutoContinueMaxHandledTurnIds = 200;
 
   const _quotaAutoL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
@@ -101,22 +105,28 @@
     }
 
     const windows = [];
+    let flaggedLimited = false;
+    let anyUnreadable = false;
     for (const bucket of buckets) {
+      if (bucket.rateLimitReachedType || bucket.spendControlReached === true) flaggedLimited = true;
       for (const slot of ["primary", "secondary"]) {
         const win = bucket?.[slot];
         if (!win || typeof win !== "object") continue;
         const used = Number(win.usedPercent ?? win.used_percent);
-        if (!Number.isFinite(used) || used < 0 || used > 100) continue;
+        if (win.usedPercent == null && win.used_percent == null || !Number.isFinite(used) || used < 0) {
+          anyUnreadable = true;
+          continue;
+        }
         const resetsAtMs = quotaAutoContinueToMs(win.resetsAt ?? win.resets_at ?? win.resetAt ?? win.resetsAtMs);
         windows.push({ usedPercent: used, resetsAtMs });
       }
     }
 
-    if (!windows.length) {
+    if (!windows.length && !flaggedLimited) {
       return { source: "codex", state: "unknown", observedAtMs: null, resetAtMs: null };
     }
 
-    let anyLimited = false;
+    let anyLimited = flaggedLimited;
     let latestLimitedResetMs = null;
     let anyExpiredReset = false;
 
@@ -136,7 +146,7 @@
     if (anyLimited) {
       return { source: "codex", state: "limited", observedAtMs: nowMs, resetAtMs: latestLimitedResetMs };
     }
-    if (anyExpiredReset) {
+    if (anyExpiredReset || anyUnreadable) {
       return { source: "codex", state: "unknown", observedAtMs: null, resetAtMs: null };
     }
     return { source: "codex", state: "available", observedAtMs: nowMs, resetAtMs: null };
@@ -176,6 +186,7 @@
             : null,
           consecutiveAutoContinues: Math.max(0, Number(entry.consecutiveAutoContinues) || 0),
           lastAutoContinuedTurnId: typeof entry.lastAutoContinuedTurnId === "string" ? entry.lastAutoContinuedTurnId : null,
+          lastAutoContinuedAtMs: Number(entry.lastAutoContinuedAtMs) || 0,
           stopped: entry.stopped === true,
           stoppedReason: typeof entry.stoppedReason === "string" ? entry.stoppedReason : null,
           title: typeof entry.title === "string" ? entry.title : "",
@@ -198,6 +209,7 @@
     const pollIntervalMs = deps.pollIntervalMs || quotaAutoContinuePollIntervalMs;
     const maxBackoffMs = deps.maxBackoffMs || quotaAutoContinueMaxBackoffMs;
     const leaseTtlMs = deps.leaseTtlMs || quotaAutoContinueLeaseTtlMs;
+    const minGapMs = deps.minGapMs ?? quotaAutoContinueMinGapMs;
     const maxConsecutive = deps.maxConsecutiveFailures || quotaAutoContinueMaxConsecutiveFailures;
     const ownerId = `qac-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
 
@@ -216,6 +228,7 @@
       }
     }
 
+    /** 返回是否真的写进去了：发送前必须确认，否则下次轮询会当成没处理过而重发。 */
     function saveState(state) {
       try {
         const trimmed = {
@@ -225,9 +238,12 @@
             ? state.handledTurnIds.slice(-quotaAutoContinueMaxHandledTurnIds)
             : [],
         };
-        deps.storage?.setItem?.(storageKey, JSON.stringify(trimmed));
+        const text = JSON.stringify(trimmed);
+        deps.storage?.setItem?.(storageKey, text);
+        return deps.storage?.getItem?.(storageKey) === text;
       } catch {
         // 存储不可用时不抛错打断页面。
+        return false;
       }
     }
 
@@ -306,6 +322,7 @@
             waiting: null,
             consecutiveAutoContinues: 0,
             lastAutoContinuedTurnId: null,
+            lastAutoContinuedAtMs: 0,
             stopped: false,
             stoppedReason: null,
             title: String(title || "").trim(),
@@ -317,6 +334,7 @@
             existing.stoppedReason = null;
             existing.consecutiveAutoContinues = 0;
             existing.lastAutoContinuedTurnId = null;
+            existing.lastAutoContinuedAtMs = 0;
           }
         }
       } else {
@@ -341,6 +359,7 @@
       existing.stoppedReason = null;
       existing.consecutiveAutoContinues = 0;
       existing.lastAutoContinuedTurnId = null;
+      existing.lastAutoContinuedAtMs = 0;
       saveState(state);
       inspectCache.delete(threadId);
       deps.onStateChange?.();
@@ -365,7 +384,10 @@
       } else {
         turns = await deps.readThreadTurns(threadId);
         if (!Array.isArray(turns)) turns = [];
-        inspectCache.set(threadId, { updatedAt: meta.updatedAt ?? null, turns });
+        // updatedAt 只精确到秒，运行中的一轮可能在同一秒内失败；只缓存已经结束的结果。
+        const settled = turns.length && ["completed", "failed", "interrupted"].includes(turns[turns.length - 1]?.status);
+        if (!busy && settled) inspectCache.set(threadId, { updatedAt: meta.updatedAt ?? null, turns });
+        else inspectCache.delete(threadId);
       }
       const lastTurn = turns.length ? turns[turns.length - 1] : null;
       const failureKind = classifyQuotaFailureTurn(lastTurn);
@@ -379,7 +401,8 @@
       };
     }
 
-    function anyTurnCompletedAfter(turns, previousTurnId) {
+    /** 上次自动继续之后有没有真的往前走：有一轮完成，或额度再次用完前已经有过输出。 */
+    function anyProgressAfter(turns, previousTurnId) {
       if (!Array.isArray(turns) || !turns.length) return false;
       const last = turns[turns.length - 1];
       if (last?.status === "completed") return true;
@@ -387,12 +410,12 @@
       const idx = turns.findIndex((turn) => turn?.id === previousTurnId);
       if (idx >= 0) {
         for (let i = idx + 1; i < turns.length; i += 1) {
-          if (turns[i]?.status === "completed") return true;
+          if (turns[i]?.status === "completed" || turns[i]?.madeProgress === true) return true;
         }
         return false;
       }
-      // 如果旧轮次已滑出分页窗口，只要末尾存在已完成轮次就视为中间成功过。
-      return turns.some((turn) => turn?.status === "completed");
+      // 旧轮次已滑出读取范围：读到的都是它之后的轮次。
+      return turns.some((turn) => turn?.status === "completed" || turn?.madeProgress === true);
     }
 
     async function processThread(threadId) {
@@ -411,7 +434,9 @@
 
       if (info.meta?.title) entry.title = info.meta.title;
 
-      if (!info.exists || !info.meta || info.meta.archived || info.meta.ephemeral
+      // 找不到会话时不动等待状态：可能只是还没加载好，下次再看。
+      if (!info.exists) return;
+      if (!info.meta || info.meta.archived || info.meta.ephemeral
           || info.meta.local === false || info.meta.shared || info.meta.canAcceptDirectInput === false) {
         if (entry.waiting) {
           entry.waiting = null;
@@ -427,7 +452,7 @@
       }
 
       // 检查自上次自动继续之后是否有任意一轮成功：有则清零连续失败计数。
-      if (entry.lastAutoContinuedTurnId && anyTurnCompletedAfter(info.turns, entry.lastAutoContinuedTurnId)) {
+      if (entry.lastAutoContinuedTurnId && anyProgressAfter(info.turns, entry.lastAutoContinuedTurnId)) {
         entry.consecutiveAutoContinues = 0;
         entry.lastAutoContinuedTurnId = null;
         saveState(state);
@@ -497,7 +522,7 @@
         const displayTitle = entry.title || `#${threadId.slice(-8)}`;
         deps.onToast?.(
           _quotaAutoTf(
-            "「{0}」连续 3 次自动继续后仍额度不足，已暂停自动继续",
+            "「{0}」连续 3 次继续后额度仍不够，已暂停自动继续",
             "\"{0}\" hit the quota limit 3 times in a row after auto-continue; paused",
             [displayTitle],
           ),
@@ -528,6 +553,9 @@
         return;
       }
 
+      // 刚自动继续过又失败，说明读数不可靠或只是部分模型受限：隔一段时间再试。
+      if (entry.lastAutoContinuedAtMs && deps.now() - entry.lastAutoContinuedAtMs < minGapMs) return;
+
       // 发送前最后一刻强制重读会话状态，核对所有安全边界。
       const verify = await inspectThread(threadId, { forceTurns: true });
       if (!deps.isEnabled() || !deps.isCurrent()) return;
@@ -544,9 +572,10 @@
       freshState.handledTurnIds.push(turnId);
       freshEntry.consecutiveAutoContinues = (freshEntry.consecutiveAutoContinues || 0) + 1;
       freshEntry.lastAutoContinuedTurnId = turnId;
+      freshEntry.lastAutoContinuedAtMs = deps.now();
       freshEntry.waiting = null;
       if (verify.meta.title) freshEntry.title = verify.meta.title;
-      saveState(freshState);
+      if (!saveState(freshState)) return;
       inspectCache.delete(threadId);
       deps.onStateChange?.();
 
@@ -678,9 +707,16 @@
     return client;
   }
 
+  // app-server 的会话头没有归档标记，归档后文件会移到 archived_sessions 目录。
+  function quotaAutoContinueArchived(thread) {
+    return thread?.archived === true || thread?.archivedAt != null
+      || /[\\/]archived_sessions[\\/]/.test(String(thread?.path || ""));
+  }
+
+  // 临时读不到（刚启动、连接断开）一律抛出，由轮询退避重试；只有确实没有这个会话才返回 exists: false。
   async function quotaAutoContinueReadThreadMeta(threadId) {
     const client = await quotaAutoContinueLocalClient();
-    if (!client) return { exists: false };
+    if (!client) throw new Error("本机会话服务不可用");
     let state = null;
     try {
       state = await codexPlusRemoteConversation(client, threadId);
@@ -688,20 +724,20 @@
       if (/不是本机可操作的会话/.test(String(error))) {
         return { exists: true, local: false, shared: true };
       }
-      return { exists: false };
+      throw error;
     }
     let thread = null;
     try {
       thread = await codexPlusRemoteReadThread(client, threadId, false);
-    } catch {
-      return { exists: false };
+    } catch (error) {
+      if (/thread not loaded|thread not found|no rollout found/i.test(String(error?.message ?? error))) return { exists: false };
+      throw error;
     }
     if (!thread || thread.id !== threadId) return { exists: false };
     const execution = typeof client.getThreadExecutionState === "function"
       ? await client.getThreadExecutionState(threadId).catch(() => null)
       : null;
-    const archived = thread.archived === true || thread.archivedAt != null
-      || state?.archived === true || state?.isArchived === true;
+    const archived = quotaAutoContinueArchived(thread) || state?.archived === true || state?.isArchived === true;
     const shared = state?.threadAccess === "shared" || thread.threadAccess === "shared";
     const local = (state?.hostId == null || state.hostId === "local")
       && (thread.hostId == null || thread.hostId === "local");
@@ -736,20 +772,16 @@
 
   async function quotaAutoContinueReadThreadTurns(threadId) {
     const client = await quotaAutoContinueLocalClient();
-    if (!client) return [];
-    let turns = null;
-    try {
-      const header = await codexPlusRemoteReadThread(client, threadId, false);
-      if (header?.historyMode && typeof codexPlusRemoteTurns === "function") {
-        const page = await codexPlusRemoteTurns(client, threadId, null, null, 20).catch(() => null);
-        if (Array.isArray(page?.turns)) turns = page.turns;
-      }
-      if (!turns) {
-        const full = await codexPlusRemoteReadThread(client, threadId, true);
-        turns = Array.isArray(full?.turns) ? full.turns : [];
-      }
-    } catch {
-      return [];
+    if (!client) throw new Error("本机会话服务不可用");
+    const header = await codexPlusRemoteReadThread(client, threadId, false);
+    let turns;
+    if (header?.historyMode === "paginated") {
+      // 只看最近几轮。读取失败要抛出：当成「没有轮次」会丢掉等待状态。
+      const page = await client.sendRequest("thread/turns/list", { threadId, limit: 5, sortDirection: "desc", itemsView: "full" });
+      if (!Array.isArray(page?.data)) throw new Error("会话历史读取失败");
+      turns = page.data.slice().reverse();
+    } else {
+      turns = ((await codexPlusRemoteReadThread(client, threadId, true))?.turns ?? []).slice(-5);
     }
     return turns.map((turn) => ({
       id: turn?.turnId ?? turn?.id ?? "",
@@ -757,6 +789,7 @@
       error: turn?.error ?? null,
       completedAtMs: quotaAutoContinueToMs(turn?.completedAtMs ?? turn?.completedAt),
       startedAtMs: quotaAutoContinueToMs(turn?.turnStartedAtMs ?? turn?.startedAt),
+      madeProgress: (turn?.items ?? []).some((item) => !["userMessage", "steeringUserMessage"].includes(item?.type)),
     }));
   }
 
@@ -765,7 +798,7 @@
     try {
       const payload = { model: String(model || "") };
       if (typeof readCodexAppServerPreparation === "function") {
-        response = await readCodexAppServerPreparation("/quota/availability", payload, 8000);
+        response = await readCodexAppServerPreparation("/quota/availability", payload, quotaAutoContinueQuotaTimeoutMs);
       } else if (typeof postJson === "function") {
         response = await postJson("/quota/availability", payload);
       }
@@ -807,8 +840,8 @@
       throw new Error("会话存在待处理请求");
     }
     const thread = await codexPlusRemoteReadThread(client, threadId, false);
-    if (!thread || thread.id !== threadId || thread.ephemeral || thread.archived === true
-        || thread.archivedAt != null || thread.canAcceptDirectInput === false
+    if (!thread || thread.id !== threadId || thread.ephemeral || quotaAutoContinueArchived(thread)
+        || thread.canAcceptDirectInput === false
         || thread.status?.type === "active") {
       throw new Error("会话不可直接操作");
     }
@@ -830,6 +863,8 @@
       threadId,
       input: [{ type: "text", text }],
     });
+    // 这一轮已经开始，撤掉「等待额度恢复」的浮标。
+    if (threadId === quotaAutoContinueCurrentThreadId()) quotaAutoContinueClearCurrentFailure();
   }
 
   const quotaAutoContinueMenuListeners = new Set();
@@ -865,6 +900,14 @@
       quotaAutoContinueRenderChip();
     },
   });
+
+  /** 当前会话又开始运行：失败状态已过时，先收起浮标，等这一轮结束再重新判断。 */
+  function quotaAutoContinueClearCurrentFailure() {
+    if (quotaAutoContinueCurrentView.status === "none") return;
+    quotaAutoContinueInspectSeq += 1;
+    quotaAutoContinueCurrentView = { ...quotaAutoContinueCurrentView, status: "none", resetAtMs: null };
+    quotaAutoContinueRenderChip();
+  }
 
   function quotaAutoContinueCurrentThreadId() {
     if (typeof currentSessionRef === "function") {
@@ -972,7 +1015,7 @@
 
     if (entry?.stopped) {
       label = _quotaAutoL(
-        "连续 3 次自动继续后仍额度不足，已暂停",
+        "连续 3 次继续后额度仍不够，已暂停",
         "Paused after 3 consecutive quota failures",
       );
       actionLabel = _quotaAutoL("重新开启", "Re-enable");
@@ -983,8 +1026,8 @@
       actionKind = "enable";
     } else if (entry.waiting?.checked && entry.waiting.lastAvailabilityState === "unknown") {
       label = _quotaAutoL(
-        "查不到这个供应商的额度，无法自动继续",
-        "Cannot read quota for this provider; unable to auto-continue",
+        "暂时查不到额度，确认恢复后才会自动继续",
+        "Quota can't be read right now; will continue only once recovery is confirmed",
       );
       actionLabel = _quotaAutoL("取消", "Cancel");
       actionKind = "cancel";

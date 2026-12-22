@@ -1192,6 +1192,8 @@ pub async fn prefetch(gateway: &GatewaySettings) {
 
 /// 单供应商额度读数超过此时间时经协调刷新更新一次（毫秒）。
 const SINGLE_RELAY_AVAILABILITY_MAX_AGE_MS: u64 = 60_000;
+/// 本地服务可能有很多账号，读数放宽到 2 分钟。
+const GATEWAY_AVAILABILITY_MAX_AGE_MS: u64 = 120_000;
 
 /// `/quota/availability` 返回的额度来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1499,6 +1501,26 @@ fn is_plain_direct_official_profile(relay: &RelayProfile) -> bool {
         && relay.accounts.is_empty()
 }
 
+/// 该模型会用到的账号视图（只预览，不推进轮换）。
+fn gateway_candidate_views(gateway: &GatewaySettings, requested_model: &str) -> Vec<RelayProfile> {
+    let scoped = gateway.for_agent(&crate::tools::ToolId::Codex);
+    let Some(binding) = scoped.active_binding(&crate::tools::ToolId::Codex) else {
+        return Vec::new();
+    };
+    super::route::preview_binding_model_targets(&scoped, binding, requested_model)
+        .iter()
+        .flat_map(|(relay, _)| relay.credential_views())
+        .collect()
+}
+
+async fn refresh_for_availability(views: Vec<RelayProfile>, max_age_ms: u64) {
+    stream::iter(views.into_iter().filter(supports))
+        .for_each_concurrent(4, |view| async move {
+            let _ = refresh_coordinated(&view, Some(max_age_ms), || fetch_reading(&view)).await;
+        })
+        .await;
+}
+
 /// `/quota/availability` 路由的完整判定逻辑：区分网关、单供应商与纯官方直连；
 /// 单供应商读数超过约 60 秒时经 `refresh_coordinated` 协调刷新一次（保留在途去重与失败退避）。
 pub async fn check_codex_quota_availability(
@@ -1518,6 +1540,12 @@ pub async fn check_codex_quota_availability(
                 reset_at_ms: None,
             };
         };
+        // 后台轮询只在管理器进程里跑；启动器单独运行时没人刷新读数，这里按需查一次（去重与失败退避照旧）。
+        refresh_for_availability(
+            gateway_candidate_views(&gateway, requested_model),
+            GATEWAY_AVAILABILITY_MAX_AGE_MS,
+        )
+        .await;
         return evaluate_gateway_availability_at(&gateway, requested_model, now_ms(), Instant::now());
     }
 
@@ -1545,16 +1573,7 @@ pub async fn check_codex_quota_availability(
         };
     }
 
-    for view in relay.credential_views() {
-        if supports(&view) {
-            let _ = refresh_coordinated(
-                &view,
-                Some(SINGLE_RELAY_AVAILABILITY_MAX_AGE_MS),
-                || fetch_reading(&view),
-            )
-            .await;
-        }
-    }
+    refresh_for_availability(relay.credential_views(), SINGLE_RELAY_AVAILABILITY_MAX_AGE_MS).await;
     evaluate_relay_availability_at(&relay, requested_model, now_ms(), Instant::now())
 }
 

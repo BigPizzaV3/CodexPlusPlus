@@ -198,6 +198,9 @@
     const refreshCurrent = () => {
       if (quotaAutoContinueEnabled()) void refreshQuotaAutoContinueCurrentThread({ force: true });
     };
+    ctx.on("codex/turn/started", (params) => {
+      if (quotaAutoContinueEnabled() && String(params?.threadId || "") === quotaAutoContinueCurrentThreadId()) quotaAutoContinueClearCurrentFailure();
+    });
     ctx.on("codex/turn/completed", refreshCurrent);
     ctx.on("codex/error", refreshCurrent);
     ctx.on("locale/change", () => {
