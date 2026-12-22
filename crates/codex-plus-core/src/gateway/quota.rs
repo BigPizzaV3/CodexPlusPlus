@@ -145,8 +145,8 @@ fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota)
 }
 
 /// 判断刚写入的额度快照是否权威证明该账号已从额度耗尽恢复可用（可用于解除早于本次观测的 key_pool 额度冷却）。
-fn reading_confirms_recovery(quota: &ProviderQuota, official: bool, now: u64) -> bool {
-    if official && !quota.windows_complete {
+fn reading_confirms_recovery(quota: &ProviderQuota, now: u64) -> bool {
+    if !quota.windows_complete {
         return false;
     }
     if quota
@@ -165,7 +165,7 @@ fn reading_confirms_recovery(quota: &ProviderQuota, official: bool, now: u64) ->
         return false;
     }
     if quota.windows.is_empty() {
-        return official && quota.windows_complete && quota.official_allowed == Some(true);
+        return quota.official_allowed == Some(true);
     }
     quota.windows.iter().all(|window| {
         fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
@@ -191,27 +191,8 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     let credential = relay.credential_ref();
     let observed_at_ms = quota.updated_at_ms;
     if !crate::official_login::member_uses_official_login_transport(relay) {
-        let cleared = {
-            let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let key = cache
-                .accounts
-                .get(&credential)
-                .cloned()
-                .unwrap_or_else(|| credential.clone());
-            insert_reading(&mut cache, key.clone(), quota)
-                && cache
-                    .readings
-                    .get(&key)
-                    .is_some_and(|stored| reading_confirms_recovery(stored, false, now_ms()))
-        };
-        if cleared {
-            for candidate in crate::gateway::key_pool::expand_keys(relay) {
-                crate::gateway::key_pool::clear_quota_cooldown_before_ms(
-                    &(candidate.key.relay_id, candidate.key.key_id),
-                    observed_at_ms,
-                );
-            }
-        }
+        // 中转站的读数来自某一个 Key 的响应头，说明不了其他 Key，不能据此解除冷却。
+        record(&credential, quota);
         return;
     }
     let Some(scope) = crate::native_auth::account_scope(&relay.auth_contents) else {
@@ -228,7 +209,7 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
             && cache
                 .readings
                 .get(&key)
-                .is_some_and(|stored| reading_confirms_recovery(stored, true, now_ms()))
+                .is_some_and(|stored| reading_confirms_recovery(stored, now_ms()))
         {
             cache
                 .accounts
@@ -2133,5 +2114,43 @@ mod tests {
         key_pool::reset(&alias.id);
         forget(&sub.id);
         forget(&alias.id);
+    }
+
+    #[test]
+    fn quota_recovery_keeps_known_reset_and_other_relay_keys_cooling() {
+        use crate::gateway::key_pool::{self, FailureClass, KeyRef, RequestPurpose};
+        let exhausted = |relay: &str, key: &str, reset_after| {
+            let key = KeyRef {
+                relay_id: relay.to_string(),
+                key_id: key.to_string(),
+                fingerprint: 0,
+                purpose: RequestPurpose::General,
+            };
+            key_pool::record_failure(&key, "gpt-5", &FailureClass::QuotaExhausted { reset_after }, Instant::now());
+            key
+        };
+        let healthy = || {
+            let mut quota = weekly_usage("plus", now_ms());
+            quota.windows[0].used_percent = 0.0;
+            quota.windows[0].resets_at_ms = Some(now_ms() + 18_000_000);
+            quota
+        };
+
+        // 上游说了两小时后重置（可能只是这个模型的限额）：总额度正常也不能提前解除。
+        let sub = subscription_relay("q3914-known-reset", "q3914-known-reset-scope");
+        let known = exhausted(&sub.id, key_pool::OFFICIAL_KEY_ID, Some(Duration::from_secs(7_200)));
+        record_for_relay(&sub, healthy());
+        assert!(key_pool::cooling_remaining(&known, "gpt-5", Instant::now()).is_some());
+
+        // 中转站的读数只代表发出请求的那个 Key。
+        let relay = RelayProfile { id: "q3914-multi-key".to_string(), ..RelayProfile::default() };
+        let other = exhausted(&relay.id, key_pool::PRIMARY_KEY_ID, None);
+        record_for_relay(&relay, healthy());
+        assert!(key_pool::cooling_remaining(&other, "gpt-5", Instant::now()).is_some());
+
+        for id in [&sub.id, &relay.id] {
+            key_pool::reset(id);
+            forget(id);
+        }
     }
 }

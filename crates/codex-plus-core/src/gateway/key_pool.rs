@@ -310,7 +310,8 @@ struct ModelHealth {
     rate_limit_until: Option<Instant>,
     rate_limit_source: Option<(Instant, u64)>,
     consecutive_rate_limits: u32,
-    /// (判定时间, 恢复时间, 判定墙钟毫秒)。重置或权威额度刷新只清理之前的额度耗尽，不误清新的限流。
+    /// (判定时间, 恢复时间, 从哪个墙钟毫秒起可由额度刷新提前解除)。
+    /// 上游给了重置时间就等到那时（可能是单个模型的限额，总额度看不出来）；没给才从判定时起算。
     quota: Option<(Instant, Instant, u64)>,
     consecutive_errors: u32,
     open_until: Option<Instant>,
@@ -863,12 +864,12 @@ pub fn record_failure_with_policy(
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
             let until = reset_after.and_then(|wait| now.checked_add(wait)).unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
-            let since_ms = now_unix_ms();
-            model.quota = Some((
-                now,
-                model.quota.map_or(until, |(_, prev, _)| prev.max(until)),
-                since_ms,
-            ));
+            let wait_ms = reset_after.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let clearable_ms = now_unix_ms().saturating_add(wait_ms);
+            model.quota = Some(match model.quota.filter(|(_, prev, _)| *prev > now) {
+                Some((_, prev, prev_clearable)) => (now, prev.max(until), prev_clearable.max(clearable_ms)),
+                None => (now, until, clearable_ms),
+            });
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
@@ -969,8 +970,8 @@ pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Ins
     }
 }
 
-/// 当权威额度刷新（如 `wham/usage`）确认账号已恢复可用时，解除早于本次观测时间记下的
-/// 普通通道额度冷却，避免因缺少重置时间（默认 1 小时冷却）或系统休眠导致 `Instant` 暂停而长期误拦。
+/// 权威额度刷新（`wham/usage`）确认官方账号可用时，解除普通通道的额度冷却：上游没给重置时间、按默认 1 小时
+/// 冷却的，以及重置时间已过、但系统休眠让 `Instant` 停走而还没结束的。重置时间没到的不动。
 /// 不影响普通 429 限流、5xx 熔断、鉴权冷却与自动审批通道。
 pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at_ms: u64) {
     let mut state = lock();
@@ -979,7 +980,7 @@ pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at
             if *purpose == RequestPurpose::General
                 && health
                     .quota
-                    .is_some_and(|(_, _, since_ms)| since_ms <= observed_at_ms)
+                    .is_some_and(|(_, _, clearable_ms)| clearable_ms <= observed_at_ms)
             {
                 health.quota = None;
             }
