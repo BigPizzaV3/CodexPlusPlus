@@ -30,6 +30,13 @@ pub(super) fn owned_library_favorite(favorite: &str) -> bool {
     })
 }
 
+/// 自己建的文件夹；资料库根目录不算。
+pub(super) fn owned_library_directory(directory: &str) -> bool {
+    directory.strip_prefix("libdir_local_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
 pub(super) fn to_internal_file(file: &str) -> Option<String> {
     let suffix = file.strip_prefix("libfile_")?;
     (suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))

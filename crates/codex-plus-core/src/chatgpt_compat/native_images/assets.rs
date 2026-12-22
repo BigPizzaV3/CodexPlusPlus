@@ -67,11 +67,11 @@ fn query(q: &str, key: &str) -> Option<String> {
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
 }
-fn entries(row: &Value) -> Vec<Value> {
+fn entries(row: &Value, trashed: &std::collections::HashSet<String>) -> Vec<Value> {
     let Some(parts) = row["parts"].as_array() else {
         return vec![];
     };
-    parts.iter().map(|p|{
+    parts.iter().filter(|p| !p["asset_pointer"].as_str().is_some_and(|asset| trashed.contains(asset.trim_start_matches("sediment://")))).map(|p|{
         let asset=&p["asset_pointer"];
         let file=asset.as_str().unwrap_or_default().trim_start_matches("sediment://");
         json!({"id":file,"asset_pointer":asset,"url":url(file),"download_url":url(file),"file_id":file,
@@ -82,11 +82,26 @@ fn entries(row: &Value) -> Vec<Value> {
 }
 
 fn library_page(db: &Store, body: &[u8], q: &str) -> Result<Value> {
-    library_items(db, body, q, false)
+    let trash = parse(body)["trashed_only"] == true;
+    library_items(db, body, q, if trash { "trash" } else { "all" })
+}
+
+/// 新版界面的回收站用单独的接口，每项多包一层 `node`。
+fn trash_page(db: &Store, body: &[u8]) -> Result<Value> {
+    if parse(body)["include_files"] == false {
+        return Ok(json!({"items":[],"cursor":Value::Null}));
+    }
+    let page = library_items(db, body, "", "trash")?;
+    let items = page["items"].as_array().context("trash items")?.iter().map(|item| {
+        let mut node = item.clone();
+        node["kind"] = json!("file");
+        json!({"node":node})
+    }).collect::<Vec<_>>();
+    Ok(json!({"items":items,"cursor":page["cursor"]}))
 }
 
 fn favorite_page(db: &Store, q: &str) -> Result<Value> {
-    let page = library_items(db, &[], q, true)?;
+    let page = library_items(db, &[], q, "favorites")?;
     let items = page["items"]
         .as_array()
         .context("favorite items")?
@@ -109,7 +124,7 @@ fn favorite_page(db: &Store, q: &str) -> Result<Value> {
     }))
 }
 
-fn library_items(db: &Store, body: &[u8], q: &str, favorites_only: bool) -> Result<Value> {
+fn library_items(db: &Store, body: &[u8], q: &str, filter: &str) -> Result<Value> {
     let request = parse(body);
     let cursor = request["cursor"]
         .as_str()
@@ -126,10 +141,10 @@ fn library_items(db: &Store, body: &[u8], q: &str, favorites_only: bool) -> Resu
         .or_else(|| query(q, "limit").and_then(|value| value.parse().ok()))
         .unwrap_or(30)
         .clamp(1, 60) as u32;
-    let (mut items, total) = if favorites_only {
-        db.favorite_library(offset, limit)?
-    } else {
-        db.library(offset, limit)?
+    let (mut items, total) = match filter {
+        "favorites" => db.favorite_library(offset, limit)?,
+        "trash" => db.trashed_library(offset, limit)?,
+        _ => db.library(offset, limit)?,
     };
     for item in &mut items {
         let file = item["id"].as_str().context("library file")?.to_string();
@@ -138,7 +153,7 @@ fn library_items(db: &Store, body: &[u8], q: &str, favorites_only: bool) -> Resu
         item["download_url"] = json!(asset_url);
         item["thumbnail_url"] = json!(asset_url);
         item["total_image_count"] = json!(total);
-        if favorites_only {
+        if filter == "favorites" {
             item["target_ref"] = json!({
                 "type":"library_file",
                 "library_file_id":file
@@ -173,14 +188,11 @@ fn library_node_page(db: &Store, q: &str) -> Result<Value> {
     if !directories.iter().any(|node| node["id"] == parent) {
         return Ok(json!({"items":[],"cursor":Value::Null}));
     }
-    let child_directories = if root_listing {
-        vec![db.local_library_node()]
-    } else {
-        directories
-            .into_iter()
-            .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
-            .collect::<Vec<_>>()
-    };
+    // 根目录直接列出下面的文件夹：Codex 会过滤掉标着 is_root 的节点，多套一层就没法把图片移进文件夹。
+    let child_directories = directories
+        .into_iter()
+        .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
+        .collect::<Vec<_>>();
     let directory_count = child_directories.len().min(u32::MAX as usize) as u32;
     let include_files = query(q, "include_files")
         .map(|value| value == "true")
@@ -322,6 +334,40 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
                 db.remove_library_favorite(favorite_id)?,
                 "favorite not found"
             );
+            json_reply(json!({"success":true}))
+        }
+        ("POST", super::LIBRARY_TRASH) => json_reply(trash_page(db, body)?),
+        ("DELETE", super::LIBRARY_TRASH) => {
+            json_reply(json!({"deleted_count":db.empty_library_trash()?,"failed_count":0}))
+        }
+        ("POST", super::LIBRARY_DELETE_BATCH) => {
+            let request = parse(body);
+            let files = request["files"].as_array().context("files")?;
+            ensure!(files.len() <= 60, "file count");
+            // 逐张报告结果，界面只移走删成功的。
+            let results = files.iter().map(|file| {
+                let id = &file["library_file_id"];
+                let success = id.as_str().is_some_and(|id| db.trash_library_file(id).is_ok());
+                json!({"library_file_id":id,"success":success})
+            }).collect::<Vec<_>>();
+            json_reply(json!({"files":results}))
+        }
+        ("POST", p) if super::library_restore_file(p).is_some() => {
+            db.restore_library_file(super::library_restore_file(p).context("library file")?)?;
+            json_reply(json!({"success":true}))
+        }
+        ("DELETE", p) if super::library_delete_file(p).is_some() => {
+            let file = super::library_delete_file(p).context("library file")?;
+            // 只有明确说「彻底删除」才不进回收站。
+            if query(q, "soft_delete").as_deref() == Some("false") {
+                db.delete_library_file(file)?;
+            } else {
+                db.trash_library_file(file)?;
+            }
+            json_reply(json!({"success":true}))
+        }
+        ("DELETE", p) if super::library_delete_directory(p).is_some() => {
+            db.delete_library_directory(super::library_delete_directory(p).context("directory")?)?;
             json_reply(json!({"success":true}))
         }
         ("POST", super::LIBRARY_DIRECTORIES) => {
@@ -519,7 +565,8 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
             let cursor =
                 (rows.len() > limit as usize).then(|| offset.saturating_add(limit).to_string());
             rows.truncate(limit as usize);
-            let items = rows.iter().flat_map(entries).collect::<Vec<_>>();
+            let trashed = db.trashed_files()?;
+            let items = rows.iter().flat_map(|row| entries(row, &trashed)).collect::<Vec<_>>();
             if p == HISTORY {
                 json_reply(json!({"items":items,"cursor":cursor}))
             } else {

@@ -8,6 +8,8 @@ pub(super) struct Store(Connection);
 /// 资料库最大 4 GB（按 SQLite 默认 4 KB 一页）。
 const MAX_PAGES: u32 = 1_048_576;
 const ROOM_PER_JOB: u64 = 4 * 20 * 1024 * 1024 + 1024 * 1024;
+/// 回收站里的图片保留 30 天，和 Codex 界面上写的一致。
+const TRASH_SECONDS: u32 = 30 * 24 * 60 * 60;
 pub(super) enum Claim {
     Fresh,
     Existing(Value),
@@ -90,6 +92,10 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
+        // 彻底删除后要把空间还给磁盘。这个设置只对空库直接生效，已有的库要整理一次；整理失败不影响使用。
+        if db.query_row("PRAGMA main.auto_vacuum", [], |row| row.get::<_, u32>(0))? != 2 {
+            let _ = db.execute_batch("PRAGMA main.auto_vacuum=INCREMENTAL; VACUUM main;");
+        }
         db.execute_batch("PRAGMA synchronous=FULL;
           PRAGMA temp_store=MEMORY;
           ATTACH ':memory:' AS scratch;
@@ -112,10 +118,17 @@ impl Store {
           CREATE INDEX IF NOT EXISTS by_library_directory_parent ON library_directories(parent_directory_id);
           CREATE TABLE IF NOT EXISTS library_locations(file_id TEXT PRIMARY KEY,directory_id TEXT NOT NULL,
           updated INTEGER NOT NULL DEFAULT(unixepoch()));
+          CREATE TABLE IF NOT EXISTS library_trash(file_id TEXT PRIMARY KEY,trashed INTEGER NOT NULL DEFAULT(unixepoch()));
           INSERT OR IGNORE INTO library_directories(id,name,parent_directory_id)
           VALUES('libdir_local_generated_images','本机资料库',NULL);
           CREATE TEMP VIEW all_jobs AS SELECT rowid AS seq,* FROM main.jobs UNION ALL SELECT rowid AS seq,* FROM scratch.jobs;
-          CREATE TEMP VIEW all_files AS SELECT id,kind,bytes FROM main.files UNION ALL SELECT id,kind,bytes FROM scratch.files;")?;
+          CREATE TEMP VIEW all_files AS SELECT id,kind,bytes FROM main.files UNION ALL SELECT id,kind,bytes FROM scratch.files;
+          CREATE TEMP VIEW library_images AS SELECT f.rowid AS seq,f.id,f.job,f.bytes,f.created,j.result,trash.trashed,
+            coalesce(loc.directory_id,'libdir_local_generated_images') AS directory_id
+            FROM main.files f JOIN main.jobs j ON j.k=f.job
+            LEFT JOIN main.library_trash trash ON trash.file_id=f.id
+            LEFT JOIN main.library_locations loc ON loc.file_id=f.id
+            WHERE f.kind='output' AND j.state='done' AND j.temporary=0;")?;
         db.execute_batch(&format!("PRAGMA main.max_page_count={MAX_PAGES};"))?;
         let has_favorite_id: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('library_favorites') WHERE name='favorite_id')",
@@ -135,11 +148,15 @@ impl Store {
         )?;
         Ok(Self(db))
     }
-    /// 上传的附件和临时对话的图片只保留一小时，且从不写进磁盘上的库。
+    /// 上传的附件和临时对话的图片只保留一小时，且从不写进磁盘上的库；回收站里的图片满 30 天彻底删除。
     pub fn expire(&self) -> Result<()> {
         self.0.execute_batch("DELETE FROM scratch.files WHERE (job IS NULL AND created<unixepoch()-3600) OR job IN
              (SELECT k FROM scratch.jobs WHERE created<unixepoch()-3600);
           UPDATE scratch.jobs SET result=NULL,state='expired' WHERE result IS NOT NULL AND created<unixepoch()-3600;")?;
+        let expired = self.trashed_before(TRASH_SECONDS)?;
+        if !expired.is_empty() {
+            self.purge(&expired)?;
+        }
         Ok(())
     }
     /// 库里还放不放得下一次生图（最多 4 张、每张 20 MB）。先查再发，免得花了钱却存不下。
@@ -323,7 +340,8 @@ impl Store {
         Ok(value)
     }
     pub fn history(&self, cid: Option<&str>, offset: u32, limit: u32) -> Result<Vec<Value>> {
-        let mut stmt=self.0.prepare("SELECT result FROM all_jobs WHERE state='done' AND ((?1 IS NULL AND temporary=0) OR cid=?1) ORDER BY created DESC,seq DESC LIMIT ?2 OFFSET ?3")?;
+        let mut stmt=self.0.prepare("SELECT result FROM all_jobs WHERE state='done' AND ((?1 IS NULL AND temporary=0 AND EXISTS( \
+            SELECT 1 FROM main.files f WHERE f.job=k AND f.id NOT IN (SELECT file_id FROM library_trash))) OR cid=?1) ORDER BY created DESC,seq DESC LIMIT ?2 OFFSET ?3")?;
         let rows = stmt.query_map(params![cid, limit, offset], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
@@ -332,6 +350,9 @@ impl Store {
     }
     pub fn favorite_library(&self, offset: u32, limit: u32) -> Result<(Vec<Value>, u32)> {
         self.library_page(offset, limit, "favorites", None)
+    }
+    pub fn trashed_library(&self, offset: u32, limit: u32) -> Result<(Vec<Value>, u32)> {
+        self.library_page(offset, limit, "trash", None)
     }
     pub fn library_in_directory(
         &self,
@@ -348,40 +369,34 @@ impl Store {
         filter: &str,
         directory: Option<&str>,
     ) -> Result<(Vec<Value>, u32)> {
-        let favorites_only = filter == "favorites";
         let total = self.0.query_row(
-            "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
-             LEFT JOIN library_favorites fav ON fav.file_id=f.id \
-             LEFT JOIN library_locations loc ON loc.file_id=f.id \
-             WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
-               AND (?1=0 OR fav.file_id IS NOT NULL) \
-               AND (?2 IS NULL OR coalesce(loc.directory_id,'libdir_local_generated_images')=?2)",
-            params![favorites_only, directory],
+            "SELECT count(*) FROM library_images f LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+             WHERE (f.trashed IS NOT NULL)=(?1='trash') AND (?1<>'favorites' OR fav.file_id IS NOT NULL) \
+               AND (?2 IS NULL OR f.directory_id=?2)",
+            params![filter, directory],
             |row| row.get::<_, u32>(0),
         )?;
         let mut stmt = self.0.prepare(
-            "SELECT f.id,j.result,f.created,fav.favorite_id,loc.directory_id \
-             FROM files f JOIN jobs j ON j.k=f.job \
-             LEFT JOIN library_favorites fav ON fav.file_id=f.id \
-             LEFT JOIN library_locations loc ON loc.file_id=f.id \
-             WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
-               AND (?1=0 OR fav.file_id IS NOT NULL) \
-               AND (?2 IS NULL OR coalesce(loc.directory_id,'libdir_local_generated_images')=?2) \
-             ORDER BY CASE WHEN ?1=1 THEN fav.created ELSE f.created END DESC,f.rowid DESC \
+            "SELECT f.id,f.result,f.created,fav.favorite_id,f.directory_id,f.trashed \
+             FROM library_images f LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+             WHERE (f.trashed IS NOT NULL)=(?1='trash') AND (?1<>'favorites' OR fav.file_id IS NOT NULL) \
+               AND (?2 IS NULL OR f.directory_id=?2) \
+             ORDER BY CASE ?1 WHEN 'favorites' THEN fav.created WHEN 'trash' THEN f.trashed ELSE f.created END DESC,f.seq DESC \
              LIMIT ?3 OFFSET ?4",
         )?;
-        let rows = stmt.query_map(params![favorites_only, directory, limit, offset], |row| {
+        let rows = stmt.query_map(params![filter, directory, limit, offset], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, u64>(2)?,
                 row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<u64>>(5)?,
             ))
         })?;
         let mut items = Vec::new();
         for row in rows {
-            let (file, result, created, favorite_id, directory_id) = row?;
+            let (file, result, created, favorite_id, directory_id, trashed) = row?;
             let library_id = request::library_id(&file).context("library file id")?;
             let result: Value = serde_json::from_str(&result)?;
             let part = result["parts"]
@@ -404,8 +419,6 @@ impl Store {
             } else {
                 "API 生图"
             };
-            let directory_id = directory_id
-                .unwrap_or_else(|| "libdir_local_generated_images".to_string());
             items.push(json!({
                 "id":library_id,
                 "library_file_id":library_id,
@@ -439,6 +452,7 @@ impl Store {
                 "is_favorite":favorite_id.is_some(),
                 "is_starred":favorite_id.is_some(),
                 "favorite_id":favorite_id,
+                "trashed_at":trashed.map(timestamp_string),
                 "parent_directory_id":directory_id
             }));
         }
@@ -446,11 +460,10 @@ impl Store {
     }
     pub fn library_file(&self, file: &str) -> Result<Value> {
         let internal_file = request::to_internal_file(file).context("library file")?;
-        let (bytes, result, created): (Vec<u8>, String, u64) = self.0.query_row(
-            "SELECT f.bytes,j.result,f.created FROM files f JOIN jobs j ON j.k=f.job \
-             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0",
+        let (bytes, result, created, directory_id, trashed): (Vec<u8>, String, u64, String, Option<u64>) = self.0.query_row(
+            "SELECT bytes,result,created,directory_id,trashed FROM library_images WHERE id=?",
             [&internal_file],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         let result: Value = serde_json::from_str(&result)?;
         let (mime, width, height) = inspect(&bytes)?;
@@ -473,11 +486,6 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        let directory_id: String = self.0.query_row(
-            "SELECT coalesce((SELECT directory_id FROM library_locations WHERE file_id=?), 'libdir_local_generated_images')",
-            [&internal_file],
-            |row| row.get(0),
-        )?;
         Ok(json!({
             "id":file,
             "file_id":file,
@@ -511,6 +519,7 @@ impl Store {
             "is_favorite":favorite_id.is_some(),
             "is_starred":favorite_id.is_some(),
             "favorite_id":favorite_id,
+            "trashed_at":trashed.map(timestamp_string),
             "parent_directory_id":directory_id
         }))
     }
@@ -519,10 +528,7 @@ impl Store {
         let total = self
             .0
             .query_row(
-                "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
-                 LEFT JOIN library_locations loc ON loc.file_id=f.id \
-                 WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
-                   AND coalesce(loc.directory_id,'libdir_local_generated_images')='libdir_local_generated_images'",
+                "SELECT count(*) FROM library_images WHERE trashed IS NULL AND directory_id='libdir_local_generated_images'",
                 [],
                 |row| row.get::<_, u32>(0),
             )
@@ -555,8 +561,7 @@ impl Store {
     pub fn add_library_favorite(&self, file: &str) -> Result<String> {
         let internal = request::to_internal_file(file).context("library file id")?;
         let exists: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files f JOIN jobs j ON j.k=f.job \
-             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0)",
+            "SELECT EXISTS(SELECT 1 FROM library_images WHERE id=? AND trashed IS NULL)",
             [&internal],
             |row| row.get(0),
         )?;
@@ -579,9 +584,8 @@ impl Store {
         Ok(self
             .0
             .query_row(
-                "SELECT fav.favorite_id FROM files f JOIN jobs j ON j.k=f.job \
-                 LEFT JOIN library_favorites fav ON fav.file_id=f.id \
-                 WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0",
+                "SELECT fav.favorite_id FROM library_images f LEFT JOIN library_favorites fav ON fav.file_id=f.id \
+                 WHERE f.id=? AND f.trashed IS NULL",
                 [&internal],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -629,10 +633,7 @@ impl Store {
         rows.map(|row| {
             let (id, name, parent, created, updated) = row?;
             let count: u32 = self.0.query_row(
-                "SELECT count(*) FROM files f JOIN jobs j ON j.k=f.job \
-                 LEFT JOIN library_locations loc ON loc.file_id=f.id \
-                 WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
-                 AND coalesce(loc.directory_id,'libdir_local_generated_images')=?",
+                "SELECT count(*) FROM library_images WHERE trashed IS NULL AND directory_id=?",
                 [&id],
                 |row| row.get(0),
             )?;
@@ -685,8 +686,7 @@ impl Store {
     pub fn move_library_file(&self, file: &str, directory: Option<&str>) -> Result<()> {
         let internal = request::to_internal_file(file).context("library file id")?;
         let exists: bool = self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files f JOIN jobs j ON j.k=f.job \
-             WHERE f.id=? AND f.kind='output' AND j.state='done' AND j.temporary=0)",
+            "SELECT EXISTS(SELECT 1 FROM library_images WHERE id=? AND trashed IS NULL)",
             [&internal],
             |row| row.get(0),
         )?;
@@ -709,6 +709,81 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+    /// 移到回收站，能恢复；收藏和所在文件夹都留着。已经在回收站里的保持原来的删除时间。
+    pub fn trash_library_file(&self, file: &str) -> Result<()> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        let exists: bool = self.0.query_row("SELECT EXISTS(SELECT 1 FROM library_images WHERE id=?)", [&internal], |row| row.get(0))?;
+        ensure!(exists, "library file");
+        self.0.execute("INSERT OR IGNORE INTO library_trash(file_id) VALUES(?)", [&internal])?;
+        Ok(())
+    }
+    pub fn restore_library_file(&self, file: &str) -> Result<()> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        ensure!(self.0.execute("DELETE FROM library_trash WHERE file_id=?", [&internal])? == 1, "not in trash");
+        Ok(())
+    }
+    pub fn delete_library_file(&self, file: &str) -> Result<()> {
+        let internal = request::to_internal_file(file).context("library file id")?;
+        ensure!(self.purge(&[internal])? == 1, "library file");
+        Ok(())
+    }
+    /// 清空回收站，返回彻底删掉了几张。
+    pub fn empty_library_trash(&self) -> Result<usize> {
+        self.purge(&self.trashed_before(0)?)
+    }
+    /// 删除文件夹和里面的子文件夹；里面的图片进回收站，恢复后回到资料库根目录。
+    pub fn delete_library_directory(&self, directory: &str) -> Result<()> {
+        ensure!(directory != LIBRARY_COLLECTION, "library root");
+        let tx = self.0.unchecked_transaction()?;
+        // UNION 会去重，万一目录成环也能停下来。
+        const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT id FROM library_directories WHERE id=?1 \
+            UNION SELECT d.id FROM library_directories d JOIN tree ON d.parent_directory_id=tree.id)";
+        tx.execute(&format!("{TREE} INSERT OR IGNORE INTO library_trash(file_id) SELECT id FROM library_images WHERE directory_id IN tree"), [directory])?;
+        tx.execute(&format!("{TREE} DELETE FROM library_locations WHERE directory_id IN tree"), [directory])?;
+        ensure!(tx.execute(&format!("{TREE} DELETE FROM library_directories WHERE id IN tree"), [directory])? > 0, "directory");
+        tx.commit()?;
+        Ok(())
+    }
+    fn trashed_before(&self, seconds: u32) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare("SELECT file_id FROM library_trash WHERE trashed<=unixepoch()-?")?;
+        let files = stmt.query_map([seconds], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(files)
+    }
+    pub fn trashed_files(&self) -> Result<std::collections::HashSet<String>> {
+        Ok(self.trashed_before(0)?.into_iter().collect())
+    }
+    /// 彻底删除图片，空间还给磁盘。一次生成的图全删掉后，提示词也一起删；任务记录留着，防止同一请求重发扣费。
+    fn purge(&self, files: &[String]) -> Result<usize> {
+        let tx = self.0.unchecked_transaction()?;
+        let mut deleted = 0;
+        for file in files {
+            for table in ["library_trash", "library_favorites", "library_locations"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE file_id=?"), [file])?;
+            }
+            let Some((job, result)) = tx.query_row("SELECT job,result FROM library_images WHERE id=?", [file],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()? else { continue };
+            deleted += tx.execute("DELETE FROM main.files WHERE id=?", [file])?;
+            let mut result: Value = serde_json::from_str(&result)?;
+            let asset = format!("sediment://{file}");
+            let parts = result["parts"].as_array_mut().context("image parts")?;
+            parts.retain(|part| part["asset_pointer"] != asset);
+            if parts.is_empty() {
+                tx.execute("UPDATE main.jobs SET result=NULL,state='deleted' WHERE k=?", [&job])?;
+            } else {
+                tx.execute("UPDATE main.jobs SET result=? WHERE k=?", [&result.to_string(), &job])?;
+            }
+        }
+        tx.commit()?;
+        // 每取一行才还一批页面，要取完。这一步失败只是空间晚点还，图片已经删了。
+        if let Ok(mut stmt) = self.0.prepare("PRAGMA main.incremental_vacuum") && let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(_)) = rows.next() {}
+        }
+        Ok(deleted)
+    }
+    #[cfg(test)]
+    pub fn age_trash(&self, seconds: u32) {
+        self.0.execute("UPDATE library_trash SET trashed=trashed-?", [seconds]).unwrap();
     }
     pub fn latest(&self, cid: &str) -> Result<Option<Value>> {
         let result: Option<String> = self
