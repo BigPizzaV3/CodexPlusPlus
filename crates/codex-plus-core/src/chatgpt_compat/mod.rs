@@ -1613,4 +1613,57 @@ mod tests {
             "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
         );
     }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_sidebar_customization_to_settings_user() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let expected = json!({
+            "pinOverrides": {
+                "builtin:health": false,
+                "builtin:images": true,
+                "builtin:maps": false,
+                "builtin:projects": false
+            },
+            "order": [
+                "builtin:pull-requests",
+                "builtin:images",
+                "builtin:projects"
+            ]
+        });
+        let encoded_url = reqwest::Url::parse_with_params(
+            "https://localhost/backend-api/settings/account_user_setting",
+            &[
+                ("feature", "sidebar_customization".to_string()),
+                ("value", expected.to_string()),
+            ],
+        )
+        .unwrap();
+        let patch_path = format!(
+            "{}?{}",
+            encoded_url.path(),
+            encoded_url.query().unwrap_or_default()
+        );
+        let (patch_source, patch_reply) = reply_for_with_store("PATCH", &patch_path, &store);
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["sidebar_customization"], expected,
+            "PATCH 应答必须回写更新后的 sidebar_customization"
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["sidebar_customization"], expected,
+            "GET /backend-api/settings/user 必须回放已保存的 sidebar_customization，避免原生自定义侧边栏勾选回弹（#3904）"
+        );
+    }
 }
