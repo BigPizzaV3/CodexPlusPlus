@@ -423,6 +423,73 @@ test("接入本地服务仅更新 Codex，沿用上次的排除项；空池或�
   }
 });
 
+test("直连切回聚合时旧默认模型失效会自动回退可用模型，并按 Codex 路由组校验 (#3884)", async () => {
+  // 1. 无参切回聚合：上次保存的模型已不在当前共享供应商里，自动回退到池里第一个可用模型并清空旧 defaultModelSelection。
+  {
+    const payload = gatewayData(poolEntry("test"));
+    payload.gateway.bindings.codex = {
+      ...gateway.blankBinding(),
+      model: "old-relay/deepseek-v4",
+      defaultModelSelection: {
+        providerId: "old-relay",
+        providerSource: "relay",
+        upstreamModel: "deepseek-v4",
+        providerRemoved: true,
+      },
+      poolExclude: ["skip"],
+    };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.equal(calls.length, 1);
+    assert.ok(Array.isArray(calls[0]), `expected save_gateway_binding call, got ${JSON.stringify(calls)}`);
+    const [[cmd, { agent, binding, reconnect }]] = calls;
+    assert.deepEqual(
+      [cmd, agent, binding.model, binding.defaultModelSelection, binding.poolExclude, binding.enabled, reconnect],
+      ["save_gateway_binding", "codex", "m", null, ["skip"], true, true],
+    );
+  }
+
+  // 2. Codex 专属路由组仅存在于 agentGroups["codex"]：切回聚合应直接沿用该路由组，不误报模型缺失。
+  {
+    const payload: any = gatewayData(poolEntry("test"));
+    payload.groups = [];
+    payload.agentGroups = [
+      { agent: "codex", groups: [{ id: "daily", name: "Daily", mode: "failover", disabled: false, members: [{ provider: "test", model: "m" }] }] },
+    ];
+    payload.gateway.bindings.codex = { ...gateway.blankBinding(), model: "group/daily" };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.equal(calls.length, 1);
+    assert.ok(Array.isArray(calls[0]), `expected save_gateway_binding call, got ${JSON.stringify(calls)}`);
+    const [[cmd, { agent, binding, reconnect }]] = calls;
+    assert.deepEqual([cmd, agent, binding.model, binding.enabled, reconnect], ["save_gateway_binding", "codex", "group/daily", true, true]);
+  }
+
+  // 3. 池内启用供应商都没有任何模型时无法回退：不保存并跳转 gateway。
+  {
+    const payload = gatewayData({ ...poolEntry("empty-models"), models: [] });
+    payload.gateway.bindings.codex = { ...gateway.blankBinding(), model: "old-relay/deepseek-v4" };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.deepEqual(calls, ["gateway"]);
+  }
+});
+
 test("直连引用与旧版副本不提供重复加入，只有当前聚合可以搬成模型组", async () => {
   const calls: unknown[] = [];
   const link = evaluate(functionSource("useCodexPoolLink"), {

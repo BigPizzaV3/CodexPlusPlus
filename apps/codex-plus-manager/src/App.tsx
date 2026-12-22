@@ -16,7 +16,7 @@ import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensio
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
-import { connectedAgents, draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { agentModels, bindingFromDraft, connectedAgents, draftFromBinding, maskAccountName, payloadForAgent, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
 import { chatHistoryScope, switchChatHistoryScope } from "./chatgpt-history";
@@ -3616,11 +3616,21 @@ export function App() {
     setCodexConnecting(true);
     try {
       const loaded = await invoke<GatewayResult>("load_gateway");
-      const payload = loaded.gateway && Array.isArray(loaded.pool) ? (loaded as GatewayPayload) : null;
+      const rawPayload = loaded.gateway && Array.isArray(loaded.pool) ? (loaded as GatewayPayload) : null;
+      const payload = payloadForAgent(rawPayload, "codex");
       const previous = payload?.gateway.bindings?.codex;
       // 在列表里点了某个共享供应商的「使用」：默认模型换成它的；其余接入设置沿用上次的。
-      const draft = { ...draftFromBinding(previous), ...(model ? { model } : {}) };
-      const issue = validateDraft(draft, payload);
+      let draft = { ...draftFromBinding(previous), ...(model ? { model } : {}) };
+      let issue = validateDraft(draft, payload);
+      // 未显式指定模型（点「聚合」切回本地服务）且上次默认模型已不在当前共享供应商里时，
+      // 自动改用共享池第一个可用模型，避免切直连后因旧默认模型失效被卡住（#3884）。
+      if (!model && issue === "共享供应商里没有这个模型") {
+        const fallback = agentModels(payload, draft.poolExclude)[0] ?? "";
+        if (fallback) {
+          draft = { ...draft, model: fallback };
+          issue = validateDraft(draft, payload);
+        }
+      }
       if (issue) {
         const emptyPool = issue.includes("共享供应商是空的");
         await showNotice(
