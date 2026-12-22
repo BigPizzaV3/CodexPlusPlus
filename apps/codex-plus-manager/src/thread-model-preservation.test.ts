@@ -535,7 +535,7 @@ describe("nullable restoration through existing upstream wrappers", () => {
       calls.length = 0;
       await assert.rejects(
         client.sendRequest("turn/start", { threadId: "thread", model: "gpt-6.2-sol" }),
-        /尚未卸载.*恢复默认/,
+        /重启 Codex.*恢复默认/,
       );
       assert.equal(unsubscribed, false, "subscription must be restored on override timeout");
       assert.equal(calls.some((call) => call.method === "turn/start"), false);

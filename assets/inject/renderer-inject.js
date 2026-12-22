@@ -1047,6 +1047,7 @@
     "Codex 自带、但设置里没有入口的几项。保存后新会话立即生效，已打开的会话保持原样；同时写进 Codex++ 通用配置，切换供应商不会丢。": "Built-in Codex options without native settings UI. Takes effect immediately for new chats while open chats stay unchanged; saved to Codex++ common config so switching providers won't lose them.",
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Route Codex requests through macOS / Windows system proxy settings.",
     "Codex 跑任务时让电脑不进入睡眠。": "Keep your computer awake while Codex is running tasks.",
+    "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Added \"Codex++ Extension Hooks\" to Codex config. Trust it once in Codex Hooks settings; it takes effect in new chats.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。": "“Codex++ extension hooks” was added to the Codex config. Trust it once in Codex's Hooks settings; it applies to new conversations.",
     "Codex 钩子": "Codex hooks",
@@ -1369,7 +1370,6 @@
     "会话完成时也会更新。": "Also refresh after each turn.",
     "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "The first turn has not been saved yet. Modify context settings after the first response finishes",
     "会话尚未切换到目标供应商，请重试": "The session has not switched to the target provider yet. Please try again.",
-    "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认": "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
     "会话已切换，请重新打开上下文设置": "Conversation changed. Please reopen context settings",
     "会话已删除，请点击新聊天继续": "Conversation deleted. Click New chat to continue",
     "会话已变化，请重新选择后删除": "Conversation changed. Please select it again to delete",
@@ -4298,6 +4298,7 @@
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Codex 請求使用 macOS / Windows 的系統代理設定。",
     "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
     "Codex 跑任务时让电脑不进入睡眠。": "Codex 跑任務時讓電腦不進入睡眠。",
+    "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认": "Codex 還沒有釋放此對話，自訂上下文暫時無法生效。請重新啟動 Codex 後再傳送，或將上下文恢復預設",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效。",
     "Codex 钩子": "Codex 鉤子",
@@ -4753,7 +4754,6 @@
     "会话完成时也会更新。": "會話完成時也會更新。",
     "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "會話尚未儲存首輪記錄，請在第一條回覆結束後再修改上下文",
     "会话尚未切换到目标供应商，请重试": "會話尚未切換到目標供應商，請重試",
-    "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认": "會話尚未卸載，暫時無法套用自訂上下文，請稍後重試或恢復預設",
     "会话已切换，请重新打开上下文设置": "會話已切換，請重新開啟上下文設定",
     "会话已删除，请点击新聊天继续": "會話已刪除，請點選新聊天繼續",
     "会话已变化，请重新选择后删除": "會話已變化，請重新選擇後刪除",
@@ -36553,14 +36553,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const recoveryOptions = codexManagedSessionRecoveryOptions(options);
     let needsResubscribe = false;
     let loadedBeforeRefresh = false;
+    let resumeParams;
     const restoreSubscription = async () => {
       if (!needsResubscribe) return;
       needsResubscribe = false;
       try {
         const restore = typeof originalSendRequest.restore === "function"
           ? originalSendRequest.restore
-          : (restoreParams, restoreOptions) => originalSendRequest("thread/resume", restoreParams, restoreOptions);
-        await restore({ threadId, excludeTurns: true }, recoveryOptions);
+          : (request, requestOptions) => originalSendRequest("thread/resume", request, requestOptions);
+        // 已加载的会话会忽略这些参数；如果会话已经卸载，必须沿用刚才核对过的供应商和连接，不能退回旧供应商。
+        let restoreParams = { threadId, excludeTurns: true };
+        if (resumeParams?.modelProvider) restoreParams.modelProvider = resumeParams.modelProvider;
+        restoreParams = applyCodexManagedSessionConnection("thread/resume", restoreParams, "local");
+        await restore(restoreParams, recoveryOptions);
       } catch (restoreError) {
         sendCodexPlusDiagnostic("thread_model_context_resubscribe_failed", {
           threadId,
@@ -36631,7 +36636,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
-      let resumeParams;
       if (read.thread.status.type === "notLoaded") {
         // 线程尚未加载：直接带 context.config 冷 resume，避免先无参加载再 thread/unsubscribe 等待 60 秒空闲卸载。
         resumeParams = codexThreadReloadParams(threadId, read.thread, { ...params, model: context.model });
@@ -36669,8 +36673,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
           if (!Array.isArray(loaded?.data)) {
             const invalidListError = new Error(_ctxL(
-              "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认",
-              "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
+              "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认",
+              "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
             ));
             invalidListError.code = "INVALID_LOADED_LIST";
             throw invalidListError;
@@ -36684,8 +36688,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
         if (!unloaded) {
           const unloadError = new Error(_ctxL(
-            "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认",
-            "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
+            "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认",
+            "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
           ));
           unloadError.code = "CONTEXT_UNLOAD_TIMEOUT";
           throw unloadError;

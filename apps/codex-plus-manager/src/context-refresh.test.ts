@@ -155,7 +155,7 @@ describe("runtime context refresh", () => {
       await env.refresh();
       await env.send("turn/start", env.turn, {});
     };
-    await assert.rejects(submit(), /尚未卸载/);
+    await assert.rejects(submit(), /重启 Codex.*恢复默认/);
     assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
     assert.deepEqual(env.state.sentWindows, []);
     assert.equal(env.api.session.read().override, 400000);
@@ -837,6 +837,24 @@ describe("runtime context refresh", () => {
     assert.equal(active.calls.some((call) => call.method === "thread/unsubscribe"), false);
   });
 
+  it("restores an unloaded session on the verified provider and connection, never the old one (#3915)", async () => {
+    const env = runtime();
+    env.context.applyCodexManagedSessionConnection = (_method: string, params: any) =>
+      ({ ...params, modelProvider: "managed", config: { ...params.config, model_provider: "managed" } });
+    const restores: any[] = [];
+    // 会话已经卸载，但带新配置的恢复失败：重新订阅会把会话冷加载起来。
+    const send: any = async (method: string, params: any, options: any) => {
+      if (method === "thread/resume" && params.config?.model_context_window) throw new Error("fixture failure");
+      return env.send(method, params, options);
+    };
+    send.restore = async (params: any) => { restores.push(params); env.state.unsubscribed = false; };
+    assert.equal(await env.api.refresh(env.client, send, "turn/start", env.turn, {}), false);
+    assert.equal(restores.length, 1);
+    assert.equal(restores[0].modelProvider, "managed");
+    assert.equal(restores[0].config.model_provider, "managed");
+    assert.equal(restores[0].config.model_context_window, undefined);
+  });
+
   it("restores subscription and gives an accurate error without blaming other windows when an explicit override cannot unload (#3915)", async () => {
     const env = runtime();
     await env.api.session.set("thread", "selected", 400000);
@@ -849,8 +867,7 @@ describe("runtime context refresh", () => {
       caught = error;
     }
     assert.ok(caught, "explicit override must not be silently ignored");
-    assert.match(caught.message, /尚未卸载/);
-    assert.match(caught.message, /恢复默认/);
+    assert.match(caught.message, /重启 Codex.*恢复默认/);
     assert.doesNotMatch(caught.message, /其他.*窗口/, "must not falsely claim another window is using the session");
     assert.ok(env.elapsed() <= 10000, `override unload wait must fail quickly, got ${env.elapsed()}ms`);
     assert.equal(env.state.unsubscribed, false, "must restore subscription before rejecting");

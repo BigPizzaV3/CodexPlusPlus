@@ -1584,14 +1584,19 @@
     const recoveryOptions = codexManagedSessionRecoveryOptions(options);
     let needsResubscribe = false;
     let loadedBeforeRefresh = false;
+    let resumeParams;
     const restoreSubscription = async () => {
       if (!needsResubscribe) return;
       needsResubscribe = false;
       try {
         const restore = typeof originalSendRequest.restore === "function"
           ? originalSendRequest.restore
-          : (restoreParams, restoreOptions) => originalSendRequest("thread/resume", restoreParams, restoreOptions);
-        await restore({ threadId, excludeTurns: true }, recoveryOptions);
+          : (request, requestOptions) => originalSendRequest("thread/resume", request, requestOptions);
+        // 已加载的会话会忽略这些参数；如果会话已经卸载，必须沿用刚才核对过的供应商和连接，不能退回旧供应商。
+        let restoreParams = { threadId, excludeTurns: true };
+        if (resumeParams?.modelProvider) restoreParams.modelProvider = resumeParams.modelProvider;
+        restoreParams = applyCodexManagedSessionConnection("thread/resume", restoreParams, "local");
+        await restore(restoreParams, recoveryOptions);
       } catch (restoreError) {
         sendCodexPlusDiagnostic("thread_model_context_resubscribe_failed", {
           threadId,
@@ -1662,7 +1667,6 @@
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
-      let resumeParams;
       if (read.thread.status.type === "notLoaded") {
         // 线程尚未加载：直接带 context.config 冷 resume，避免先无参加载再 thread/unsubscribe 等待 60 秒空闲卸载。
         resumeParams = codexThreadReloadParams(threadId, read.thread, { ...params, model: context.model });
@@ -1700,8 +1704,8 @@
           const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
           if (!Array.isArray(loaded?.data)) {
             const invalidListError = new Error(_ctxL(
-              "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认",
-              "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
+              "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认",
+              "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
             ));
             invalidListError.code = "INVALID_LOADED_LIST";
             throw invalidListError;
@@ -1715,8 +1719,8 @@
         }
         if (!unloaded) {
           const unloadError = new Error(_ctxL(
-            "会话尚未卸载，暂时无法应用自定义上下文，请稍后重试或恢复默认",
-            "Session has not unloaded yet, so custom context cannot be applied. Please try again later or reset to default.",
+            "Codex 还没有释放此会话，自定义上下文暂时不能生效。请重启 Codex 后再发送，或把上下文恢复默认",
+            "Codex has not released this conversation yet, so the custom context cannot take effect. Restart Codex before sending, or reset the context to default.",
           ));
           unloadError.code = "CONTEXT_UNLOAD_TIMEOUT";
           throw unloadError;
