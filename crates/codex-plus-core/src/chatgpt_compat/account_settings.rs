@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -103,6 +104,15 @@ impl AccountSettingsStore {
         crate::settings::atomic_write(&self.path, serde_json::to_string_pretty(saved)?.as_bytes())
     }
 
+    /// 读出来改一项再整份写回。各设置同存一个文件，请求又是并发处理的，不排队会用旧内容盖掉别的设置。
+    fn update(&self, change: impl FnOnce(&mut Saved)) -> anyhow::Result<()> {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _guard = WRITE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut saved = self.load();
+        change(&mut saved);
+        self.save(&saved)
+    }
+
     /// 当前强调色；没改过是 [`DEFAULT_CHAT_THEME`]。
     pub fn chat_theme(&self) -> String {
         self.load()
@@ -112,9 +122,7 @@ impl AccountSettingsStore {
     }
 
     pub fn set_chat_theme(&self, theme: &str) -> anyhow::Result<()> {
-        let mut saved = self.load();
-        saved.chat_theme = Some(theme.to_string());
-        self.save(&saved)
+        self.update(|saved| saved.chat_theme = Some(theme.to_string()))
     }
 
     /// 已保存的推理级别可见性；没改过返回 `None`（沿用录制基线）。
@@ -138,9 +146,7 @@ impl AccountSettingsStore {
         &self,
         visibility: ReasoningEffortVisibility,
     ) -> anyhow::Result<()> {
-        let mut saved = self.load();
-        saved.reasoning_effort_visibility = Some(visibility);
-        self.save(&saved)
+        self.update(|saved| saved.reasoning_effort_visibility = Some(visibility))
     }
 
     /// 已保存的原生侧边栏自定义配置；没改过或磁盘值不合法时返回 `None`（沿用录制基线）。
@@ -154,9 +160,7 @@ impl AccountSettingsStore {
         &self,
         customization: SidebarCustomization,
     ) -> anyhow::Result<()> {
-        let mut saved = self.load();
-        saved.sidebar_customization = Some(customization);
-        self.save(&saved)
+        self.update(|saved| saved.sidebar_customization = Some(customization))
     }
 }
 
@@ -743,6 +747,32 @@ mod tests {
         assert_eq!(reset.source, "default");
         assert!(reset.uses_defaults);
         assert_eq!(store.chat_theme(), "purple");
+    }
+
+    #[test]
+    fn concurrent_changes_to_different_settings_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let store = AccountSettingsStore::at(dir.path().join(format!("{round}.json")));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    store.set_chat_theme("purple").unwrap();
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    store
+                        .set_sidebar_customization(SidebarCustomization {
+                            pin_overrides: BTreeMap::new(),
+                            order: vec!["builtin:projects".to_string()],
+                        })
+                        .unwrap();
+                });
+            });
+            assert_eq!(store.chat_theme(), "purple", "第 {round} 次丢了强调色");
+            assert!(store.sidebar_customization().is_some(), "第 {round} 次丢了侧边栏设置");
+        }
     }
 
     fn sidebar_setting_path(raw: Option<&str>) -> String {
