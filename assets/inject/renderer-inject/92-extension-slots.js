@@ -249,7 +249,8 @@
     const actions = codexPlusExtensionItems(codexPlusRegistry.messageActions);
     const decorations = codexPlusExtensionItems(codexPlusRegistry.messageDecorations);
     const active = actions.length > 0 || decorations.length > 0;
-    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots());
+    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots() || !!codexPlusWeixinMessageRefresh);
+    codexPlusWeixinMessageRefresh?.();
     if (!active) {
       if (codexPlusMessageSlotsRendered) {
         document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => node.remove());

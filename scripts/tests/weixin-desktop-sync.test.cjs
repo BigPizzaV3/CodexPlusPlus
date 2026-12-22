@@ -429,8 +429,26 @@ test("assembled Weixin extension refreshes through Rspack and retries from the h
   const { arbitraryExport: appServices } = await context.loadOptionalCodexAppModule();
   context.loadOptionalCodexAppModule = async () => null;
   const runtimeSrc = "app://-/assets/348410.792d1c9584.js";
+  const marker = "WEIXIN_ATTACHMENTS " + "a".repeat(32);
+  const note = `[微信专注回传 ${marker}]仅当上面的用户请求交付图片或文件时，使用 ${marker} []。[/微信专注回传说明]`;
+  const paragraphs = [note, "用户原文" + note, note.replace("a".repeat(32), "b".repeat(32)), note + "继续"].map(textContent => ({
+    textContent, before(el) { this.note = el; el.nextElementSibling = this; el.remove = () => delete this.note; },
+  }));
+  const bubbles = paragraphs.map(p => ({ querySelector: s => s.endsWith("p:last-child") ? p : p.note }));
+  let styleRemoved = false;
+  context.ensureCodexPlusScopedStyle = (_id, css) => {
+    assert.match(css, /:not\(\[open\]\) \+ p:last-child/);
+    return { remove() { styleRemoved = true; } };
+  };
+  context.markCodexPlusExtensionNode = (node, key) => { node.owner = key; };
+  context.scheduleCodexPlusMessageSlotsRefresh = () => vm.runInContext("codexPlusWeixinMessageRefresh?.()", context);
   context.document = {
-    querySelectorAll: () => [{ src: "app://-/assets/not-an-entry.js" }, { src: runtimeSrc }],
+    createElement: tag => ({ tag, setAttribute() {}, appendChild(child) { this.child = child; } }),
+    querySelectorAll: selector => {
+      if (selector === "[data-user-message-bubble]") return bubbles;
+      if (selector === "[data-codex-plus-weixin-note]") return paragraphs.map(p=>p.note).filter(Boolean);
+      return [{ src: "app://-/assets/not-an-entry.js" }, { src: runtimeSrc }];
+    },
   };
   context.importWebpackEntry = async (src) => {
     assert.equal(src, runtimeSrc);
@@ -462,6 +480,14 @@ test("assembled Weixin extension refreshes through Rspack and retries from the h
     on(event, callback) { assert.equal(event, "settings/loaded"); onLoaded = callback; },
     effect(install) { dispose = install(); },
   });
+  const disclosure = paragraphs[0].note;
+  assert.equal(disclosure.tag, "details");
+  assert.equal(disclosure.owner, "weixin-desktop-sync");
+  assert.equal(disclosure.child.textContent, "微信附件回传说明");
+  assert.ok(paragraphs.slice(1).every(p => !p.note));
+  context.scheduleCodexPlusMessageSlotsRefresh();
+  assert.equal(paragraphs[0].note, disclosure);
+  assert.equal(paragraphs[0].textContent, note);
   context.codexPlusBackendSettings.weixinDesktopSync[0].project = project;
   onLoaded();
   await sync.flight;
@@ -478,6 +504,8 @@ test("assembled Weixin extension refreshes through Rspack and retries from the h
   assert.equal(sync.revisions.get(id), revision);
 
   dispose();
+  assert.ok(styleRemoved);
+  assert.ok(!paragraphs[0].note);
   context.codexPlusBackendSettings.weixinDesktopSync[0].revision = nextRevision;
   context.window.heartbeat();
   assert.deepEqual(notified, [id, id], "disabling the extension removes its heartbeat listener");

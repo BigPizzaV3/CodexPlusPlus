@@ -188,7 +188,7 @@
     {
       "name": "85-weixin-desktop-sync.js",
       "description": "微信线程目录与显式项目归属同步",
-      "lines": 152
+      "lines": 178
     },
     {
       "name": "90-action-groups.js",
@@ -228,7 +228,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 757
+      "lines": 758
     },
     {
       "name": "92-extension-extras.js",
@@ -283,7 +283,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 496
+      "lines": 508
     },
     {
       "name": "96-project-picker.js",

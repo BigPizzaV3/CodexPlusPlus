@@ -43055,6 +43055,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   };
   weixinDesktopSync.retries ||= new Map();
 
+  let codexPlusWeixinMessageRefresh = null;
+  const weixinNoteSelector = "[data-codex-plus-weixin-note]";
+
+  // 微信插话不一定带用户消息锚点。只折叠单独成段、带配对标记的回传说明，不改原文。
+  function refreshWeixinMessageNotes() {
+    for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
+      const note = bubble.querySelector(weixinNoteSelector);
+      const paragraph = bubble.querySelector("[data-markdown-text-tone] > p:last-child");
+      const text = paragraph?.textContent.trim() || "";
+      const header = /^\[微信专注回传 (WEIXIN_ATTACHMENTS [a-f0-9]{32})\]\s*仅当上面的用户请求交付图片或文件时，/.exec(text);
+      if (!header || !text.includes(`${header[1]} [`) || !text.endsWith("[/微信专注回传说明]")) {
+        note?.remove();
+        continue;
+      }
+      if (note?.nextElementSibling === paragraph) continue;
+      note?.remove();
+      const details = document.createElement("details");
+      details.setAttribute("data-codex-plus-weixin-note", "");
+      markCodexPlusExtensionNode(details, "weixin-desktop-sync");
+      const summary = document.createElement("summary");
+      summary.textContent = "微信附件回传说明";
+      details.appendChild(summary);
+      paragraph.before(details);
+    }
+  }
+
   async function syncWeixinThreadProject(services, entry) {
     const project = entry.project;
     if (!project) return;
@@ -49727,7 +49753,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const actions = codexPlusExtensionItems(codexPlusRegistry.messageActions);
     const decorations = codexPlusExtensionItems(codexPlusRegistry.messageDecorations);
     const active = actions.length > 0 || decorations.length > 0;
-    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots());
+    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots() || !!codexPlusWeixinMessageRefresh);
+    codexPlusWeixinMessageRefresh?.();
     if (!active) {
       if (codexPlusMessageSlotsRendered) {
         document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => node.remove());
@@ -59041,8 +59068,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const sync = () => void syncWeixinDesktopThreads();
     ctx.on("settings/loaded", sync);
     ctx.effect(() => {
+      const style = ensureCodexPlusScopedStyle("codex-plus-weixin-message-notes", `
+        ${weixinNoteSelector} > summary { cursor:pointer; font-size:12px; color:var(--color-token-text-secondary,currentColor); }
+        ${weixinNoteSelector}:not([open]) + p:last-child { display:none; }
+      `, "weixin-desktop-sync");
+      codexPlusWeixinMessageRefresh = refreshWeixinMessageNotes;
       codexPlusWeixinSyncHeartbeat = sync;
-      return () => { codexPlusWeixinSyncHeartbeat = null; };
+      scheduleCodexPlusMessageSlotsRefresh();
+      return () => {
+        codexPlusWeixinSyncHeartbeat = null;
+        codexPlusWeixinMessageRefresh = null;
+        document.querySelectorAll(weixinNoteSelector).forEach(node => node.remove());
+        style.remove();
+        scheduleCodexPlusMessageSlotsRefresh();
+      };
     });
   }
 
