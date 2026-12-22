@@ -1196,6 +1196,7 @@
     "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "WeChat connection is hosted by Codex++ Manager: you can message Codex from WeChat even when Codex is closed.",
     "微信里发起的会话及时出现在 Codex 桌面会话列表，并归到对应项目": "Makes sessions started from WeChat show up in the Codex desktop session list under the right project",
     "微信里的新会话用这个模型；推理强度跟着模型走。": "New WeChat sessions use this model; reasoning effort follows the model.",
+    "微信附件回传说明": "WeChat attachment delivery instructions",
     "微信项目的实例归属不唯一": "Ambiguous instance ownership for WeChat project",
     "微信项目的桌面归属暂不可确认": "Unable to confirm desktop ownership for WeChat project",
     "微信项目记录无效": "Invalid WeChat project record",

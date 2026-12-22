@@ -375,4 +375,13 @@ describe("renderer-inject i18n", () => {
     assert.equal(input.getAttribute("placeholder"), "搜索拓展");
     assert.equal(input.getAttribute("aria-label"), "关闭提示");
   });
+
+  it("微信附件回传说明标题支持英文与繁体中文", async () => {
+    const h = await createI18nHarness("zh-CN");
+    assert.equal(h.codexPlusT("微信附件回传说明"), "微信附件回传说明");
+    h.setUiLanguage("en");
+    assert.equal(h.codexPlusT("微信附件回传说明"), "WeChat attachment delivery instructions");
+    h.setUiLanguage("zh-TW");
+    assert.equal(h.codexPlusT("微信附件回传说明"), "微信附件回傳說明");
+  });
 });

@@ -2159,6 +2159,7 @@
     "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "WeChat connection is hosted by Codex++ Manager: you can message Codex from WeChat even when Codex is closed.",
     "微信里发起的会话及时出现在 Codex 桌面会话列表，并归到对应项目": "Makes sessions started from WeChat show up in the Codex desktop session list under the right project",
     "微信里的新会话用这个模型；推理强度跟着模型走。": "New WeChat sessions use this model; reasoning effort follows the model.",
+    "微信附件回传说明": "WeChat attachment delivery instructions",
     "微信项目的实例归属不唯一": "Ambiguous instance ownership for WeChat project",
     "微信项目的桌面归属暂不可确认": "Unable to confirm desktop ownership for WeChat project",
     "微信项目记录无效": "Invalid WeChat project record",
@@ -5642,6 +5643,7 @@
     "微信连接未启动。": "微信連線未啟動。",
     "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "微信連線由 Codex++ 管理工具託管：Codex 沒開著也能在微信裡發訊息給 Codex。",
     "微信里的新会话用这个模型；推理强度跟着模型走。": "微信裡的新會話用這個模型；推理強度跟著模型走。",
+    "微信附件回传说明": "微信附件回傳說明",
     "微信项目的实例归属不唯一": "微信專案的例項歸屬不唯一",
     "微信项目的桌面归属暂不可确认": "微信專案的桌面歸屬暫不可確認",
     "微信项目记录无效": "微信專案記錄無效",
@@ -43057,25 +43059,199 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   let codexPlusWeixinMessageRefresh = null;
   const weixinNoteSelector = "[data-codex-plus-weixin-note]";
+  const weixinNoteBodyAttr = "data-codex-plus-weixin-note-body";
+  const weixinNoteOwnedIdAttr = "data-codex-plus-weixin-note-owned-id";
+  const weixinNotePrefix = "[微信专注回传 WEIXIN_ATTACHMENTS ";
+  const weixinNoteSuffix = "[/微信专注回传说明]";
+  const weixinNoteSummaryText = "微信附件回传说明";
+  const weixinNoteStyleId = "codex-plus-weixin-message-notes";
+  const weixinNoteCss = `
+    ${weixinNoteSelector} { display: block; margin-top: 6px; }
+    ${weixinNoteSelector} > summary {
+      display: inline-flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; user-select: none;
+      font-size: 12px; line-height: 1.4; padding: 2px 6px 2px 4px; margin-left: -4px; border-radius: 6px;
+      color: var(--color-text-tertiary, var(--color-token-text-secondary, currentColor));
+      transition: color .15s ease, background-color .15s ease;
+    }
+    ${weixinNoteSelector} > summary::-webkit-details-marker { display: none; }
+    ${weixinNoteSelector} > summary::before {
+      content: ""; width: 5px; height: 5px; margin: 0 2px 1px 1px; flex-shrink: 0;
+      border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+      transform: rotate(-45deg); transition: transform .15s ease;
+    }
+    ${weixinNoteSelector}[open] > summary::before { transform: rotate(45deg); margin-bottom: 3px; }
+    ${weixinNoteSelector} > summary:hover {
+      color: var(--color-token-text-primary, var(--color-text-foreground, currentColor));
+      background: var(--color-token-list-hover-background, color-mix(in srgb, currentColor 8%, transparent));
+    }
+    ${weixinNoteSelector} > summary:focus-visible {
+      outline: 2px solid var(--color-token-focus-border, var(--color-border-focus, currentColor)); outline-offset: 1px;
+      color: var(--color-token-text-primary, var(--color-text-foreground, currentColor));
+      background: var(--color-token-list-hover-background, color-mix(in srgb, currentColor 8%, transparent));
+    }
+    ${weixinNoteSelector}:not([open]) + [${weixinNoteBodyAttr}] { display: none; }
+  `;
+  let weixinNoteIdSeq = 0;
+  let weixinNoteStyle = null;
+  let weixinNoteActive = false;
+
+  function hasWeixinDesktopSyncEntries() {
+    return typeof codexPlusBackendSettingsLoaded !== "undefined"
+      && codexPlusBackendSettingsLoaded === true
+      && typeof codexPlusBackendSettings === "object"
+      && Array.isArray(codexPlusBackendSettings?.weixinDesktopSync)
+      && codexPlusBackendSettings.weixinDesktopSync.length > 0;
+  }
+
+  function weixinNoteSummaryLabel() {
+    return typeof codexPlusT === "function" ? codexPlusT(weixinNoteSummaryText) : weixinNoteSummaryText;
+  }
+
+  // 先做便宜的前缀与结尾判断，未命中时不拷贝长文本也不跑正则；命中后返回配对标记。
+  function matchWeixinNoteMarker(raw) {
+    if (typeof raw !== "string") return null;
+    let start = 0;
+    while (start < raw.length && raw.charCodeAt(start) <= 32) start += 1;
+    if (!raw.startsWith(weixinNotePrefix, start)) return null;
+    let end = raw.length;
+    while (end > start && raw.charCodeAt(end - 1) <= 32) end -= 1;
+    if (end - start < weixinNotePrefix.length + 33 + weixinNoteSuffix.length) return null;
+    if (!raw.endsWith(weixinNoteSuffix, end)) return null;
+    const text = start === 0 && end === raw.length ? raw : raw.slice(start, end);
+    const header = /^\[微信专注回传 (WEIXIN_ATTACHMENTS [a-f0-9]{32})\]\s*仅当上面的用户请求交付图片或文件时，/.exec(text);
+    if (!header || !text.includes(`${header[1]} [`)) return null;
+    return header[1];
+  }
+
+  function clearWeixinNoteBody(paragraph) {
+    if (!paragraph) return;
+    paragraph.removeAttribute?.(weixinNoteBodyAttr);
+    if (paragraph.hasAttribute?.(weixinNoteOwnedIdAttr) || paragraph.getAttribute?.(weixinNoteOwnedIdAttr) != null) {
+      paragraph.removeAttribute?.("id");
+      paragraph.removeAttribute?.(weixinNoteOwnedIdAttr);
+    }
+  }
+
+  function ensureWeixinNoteBody(paragraph, marker) {
+    if (paragraph.getAttribute?.(weixinNoteBodyAttr) !== marker) {
+      paragraph.setAttribute?.(weixinNoteBodyAttr, marker);
+    }
+    let bodyId = paragraph.getAttribute?.("id") || "";
+    if (!bodyId) {
+      bodyId = `codex-plus-weixin-note-${++weixinNoteIdSeq}`;
+      paragraph.setAttribute?.("id", bodyId);
+      paragraph.setAttribute?.(weixinNoteOwnedIdAttr, "");
+    }
+    return bodyId;
+  }
+
+  // Codex 在 document 捕获阶段把按键截进输入框，summary 的回车 / 空格在 window 捕获阶段先接住。
+  function onWeixinNoteKeydown(event) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    const rawTarget = event.target?.nodeType === 1 ? event.target : (event.target?.parentElement || document.activeElement);
+    const summary = rawTarget?.closest
+      ? rawTarget.closest(`${weixinNoteSelector} > summary`)
+      : (rawTarget?.tagName === "SUMMARY" ? rawTarget : null);
+    if (!summary) return;
+    const details = summary.parentElement;
+    if (!details || (typeof details.matches === "function" ? !details.matches(weixinNoteSelector) : details.getAttribute?.("data-codex-plus-weixin-note") == null)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nextOpen = !details.open;
+    details.open = nextOpen;
+    if (nextOpen && !details.hasAttribute?.("open")) details.setAttribute?.("open", "");
+    else if (!nextOpen && details.hasAttribute?.("open")) details.removeAttribute?.("open");
+    summary.setAttribute?.("aria-expanded", nextOpen ? "true" : "false");
+  }
+
+  function refreshWeixinMessageNoteLabels() {
+    if (!weixinNoteActive || typeof document === "undefined") return;
+    const label = weixinNoteSummaryLabel();
+    for (const details of document.querySelectorAll(weixinNoteSelector)) {
+      const summary = details.querySelector?.(":scope > summary") || details.firstElementChild;
+      if (summary && summary.textContent !== label) summary.textContent = label;
+    }
+  }
+
+  function cleanupWeixinMessageNotes() {
+    codexPlusWeixinMessageRefresh = null;
+    weixinNoteActive = false;
+    window.removeEventListener?.("keydown", onWeixinNoteKeydown, true);
+    if (typeof document !== "undefined") {
+      document.querySelectorAll(weixinNoteSelector).forEach((node) => node.remove());
+      document.querySelectorAll(`[${weixinNoteBodyAttr}]`).forEach((node) => clearWeixinNoteBody(node));
+    }
+    weixinNoteStyle?.remove?.();
+    weixinNoteStyle = null;
+  }
+
+  function syncWeixinMessageNotesActive(enabled) {
+    const wanted = !!enabled && hasWeixinDesktopSyncEntries();
+    if (wanted) {
+      if (!weixinNoteActive) {
+        if (typeof ensureCodexPlusScopedStyle === "function") {
+          weixinNoteStyle = ensureCodexPlusScopedStyle(weixinNoteStyleId, weixinNoteCss, "weixin-desktop-sync");
+        }
+        window.removeEventListener?.("keydown", onWeixinNoteKeydown, true);
+        window.addEventListener?.("keydown", onWeixinNoteKeydown, true);
+        codexPlusWeixinMessageRefresh = refreshWeixinMessageNotes;
+        weixinNoteActive = true;
+        if (typeof scheduleCodexPlusMessageSlotsRefresh === "function") scheduleCodexPlusMessageSlotsRefresh();
+      } else {
+        refreshWeixinMessageNoteLabels();
+      }
+      return;
+    }
+    if (!weixinNoteActive) {
+      codexPlusWeixinMessageRefresh = null;
+      return;
+    }
+    cleanupWeixinMessageNotes();
+    if (typeof scheduleCodexPlusMessageSlotsRefresh === "function") scheduleCodexPlusMessageSlotsRefresh();
+  }
 
   // 微信插话不一定带用户消息锚点。只折叠单独成段、带配对标记的回传说明，不改原文。
   function refreshWeixinMessageNotes() {
+    const label = weixinNoteSummaryLabel();
     for (const bubble of document.querySelectorAll("[data-user-message-bubble]")) {
       const note = bubble.querySelector(weixinNoteSelector);
       const paragraph = bubble.querySelector("[data-markdown-text-tone] > p:last-child");
-      const text = paragraph?.textContent.trim() || "";
-      const header = /^\[微信专注回传 (WEIXIN_ATTACHMENTS [a-f0-9]{32})\]\s*仅当上面的用户请求交付图片或文件时，/.exec(text);
-      if (!header || !text.includes(`${header[1]} [`) || !text.endsWith("[/微信专注回传说明]")) {
+      const marker = matchWeixinNoteMarker(paragraph?.textContent);
+      const oldBodies = typeof bubble.querySelectorAll === "function"
+        ? bubble.querySelectorAll(`[${weixinNoteBodyAttr}]`)
+        : [note?.nextElementSibling, bubble.querySelector?.(`[${weixinNoteBodyAttr}]`)].filter(Boolean);
+      if (!marker) {
+        for (const body of oldBodies) clearWeixinNoteBody(body);
+        clearWeixinNoteBody(paragraph);
         note?.remove();
         continue;
       }
-      if (note?.nextElementSibling === paragraph) continue;
+      for (const body of oldBodies) {
+        if (body !== paragraph) clearWeixinNoteBody(body);
+      }
+      const bodyId = ensureWeixinNoteBody(paragraph, marker);
+      if (note?.nextElementSibling === paragraph && note.getAttribute?.("data-codex-plus-weixin-note") === marker) {
+        const summary = note.querySelector?.(":scope > summary") || note.firstElementChild;
+        if (summary) {
+          if (summary.textContent !== label) summary.textContent = label;
+          if (summary.getAttribute?.("aria-controls") !== bodyId) summary.setAttribute?.("aria-controls", bodyId);
+          const expanded = note.open ? "true" : "false";
+          if (summary.getAttribute?.("aria-expanded") !== expanded) summary.setAttribute?.("aria-expanded", expanded);
+        }
+        continue;
+      }
       note?.remove();
       const details = document.createElement("details");
-      details.setAttribute("data-codex-plus-weixin-note", "");
+      details.setAttribute("data-codex-plus-weixin-note", marker);
       markCodexPlusExtensionNode(details, "weixin-desktop-sync");
       const summary = document.createElement("summary");
-      summary.textContent = "微信附件回传说明";
+      summary.textContent = label;
+      summary.setAttribute("aria-expanded", "false");
+      summary.setAttribute("aria-controls", bodyId);
+      details.addEventListener?.("toggle", () => {
+        summary.setAttribute("aria-expanded", details.open ? "true" : "false");
+      });
       details.appendChild(summary);
       paragraph.before(details);
     }
@@ -49528,6 +49704,26 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return result;
   }
 
+  /** 读取消息正文文本时跳过拓展注入节点，不改动 DOM。 */
+  function codexPlusNativeTextContent(node) {
+    if (!node) return "";
+    if (node.nodeType === 3 || node.nodeType === 4) return String(node.nodeValue ?? node.textContent ?? "");
+    if (node.nodeType === 1) {
+      if (node.hasAttribute?.("data-codex-plus-ext") || node.getAttribute?.("data-codex-plus-ext") != null) return "";
+      if (typeof node.querySelector === "function" && !node.querySelector("[data-codex-plus-ext]")) {
+        return String(node.textContent || "");
+      }
+      if (node.childNodes) {
+        let text = "";
+        for (const child of node.childNodes) text += codexPlusNativeTextContent(child);
+        return text;
+      }
+      return String(node.textContent || "");
+    }
+    if (node.nodeType != null) return "";
+    return String(node.textContent || "");
+  }
+
   /** 交给拓展的消息信息。每次现取，不要缓存：同一条消息的文字在流式输出时会变。 */
   function codexPlusMessageInfo(role, node) {
     const unitKey = (node.closest("[data-content-search-unit-key]") || node).getAttribute("data-content-search-unit-key") || "";
@@ -49542,7 +49738,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       id: (role === "assistant" && node.getAttribute("data-response-annotation-target")) || unitKey,
       turnId: unitKey.split(":")[0] || "",
       conversationId,
-      text: String(body?.textContent || "").trim(),
+      text: codexPlusNativeTextContent(body).trim(),
       element: node,
     };
   }
@@ -49753,8 +49949,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const actions = codexPlusExtensionItems(codexPlusRegistry.messageActions);
     const decorations = codexPlusExtensionItems(codexPlusRegistry.messageDecorations);
     const active = actions.length > 0 || decorations.length > 0;
-    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots() || !!codexPlusWeixinMessageRefresh);
-    codexPlusWeixinMessageRefresh?.();
+    const hasWeixinNotes = typeof codexPlusWeixinMessageRefresh === "function";
+    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots() || hasWeixinNotes);
+    if (hasWeixinNotes) {
+      try {
+        codexPlusWeixinMessageRefresh();
+      } catch (error) {
+        if (typeof codexPlusMarkExtensionFailure === "function") {
+          codexPlusMarkExtensionFailure("builtin:weixin-desktop-sync", String(error?.stack || error?.message || error));
+        }
+      }
+    }
     if (!active) {
       if (codexPlusMessageSlotsRendered) {
         document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => node.remove());
@@ -59065,22 +59270,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   /** 微信会话同步：微信写入的会话通知桌面目录，读到设置（含心跳）时按设置里的待同步清单跑一次。 */
   function codexPlusWeixinDesktopSyncExtension(ctx) {
-    const sync = () => void syncWeixinDesktopThreads();
+    const sync = () => {
+      syncWeixinMessageNotesActive(true);
+      void syncWeixinDesktopThreads();
+    };
     ctx.on("settings/loaded", sync);
+    ctx.on("settings/changed", () => syncWeixinMessageNotesActive(true));
+    ctx.on("locale/change", () => refreshWeixinMessageNoteLabels());
     ctx.effect(() => {
-      const style = ensureCodexPlusScopedStyle("codex-plus-weixin-message-notes", `
-        ${weixinNoteSelector} > summary { cursor:pointer; font-size:12px; color:var(--color-token-text-secondary,currentColor); }
-        ${weixinNoteSelector}:not([open]) + p:last-child { display:none; }
-      `, "weixin-desktop-sync");
-      codexPlusWeixinMessageRefresh = refreshWeixinMessageNotes;
       codexPlusWeixinSyncHeartbeat = sync;
-      scheduleCodexPlusMessageSlotsRefresh();
+      syncWeixinMessageNotesActive(true);
       return () => {
         codexPlusWeixinSyncHeartbeat = null;
-        codexPlusWeixinMessageRefresh = null;
-        document.querySelectorAll(weixinNoteSelector).forEach(node => node.remove());
-        style.remove();
-        scheduleCodexPlusMessageSlotsRefresh();
+        syncWeixinMessageNotesActive(false);
       };
     });
   }
