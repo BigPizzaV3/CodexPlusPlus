@@ -1,8 +1,8 @@
 {
   "id": "native-image-route",
   "name": "ChatGPT 原生图片路由",
-  "version": "0.2.0",
-  "description": "需要配套 Codex++ 宿主。生图模型跟随 Codex 当前的 API 网关设置。",
+  "version": "0.3.0",
+  "description": "需要配套 Codex++ 宿主。可在拓展设置中固定 API 生图模型。",
   "engines": { "codexpp": 1 },
   "backend": {
     "script": "backend/policy.mjs",
@@ -16,8 +16,14 @@
       "options": [
         { "value": "inspect", "label": "仅检查，不发送" },
         { "value": "fixture", "label": "本地测试图，不联网" },
-        { "value": "route", "label": "API 模型，每次发送前确认" }
+        { "value": "route", "label": "API 模型路由" }
       ]
+    },
+    "model": {
+      "type": "string",
+      "title": "生图模型",
+      "description": "auto 跟随 Codex++ 当前生图模型；也可以填写已启用的 provider/model 绑定。",
+      "default": "auto"
     }
   }
 }

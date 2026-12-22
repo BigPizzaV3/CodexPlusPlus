@@ -45,6 +45,19 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+fn failure_message(error: &str) -> &'static str {
+    match error {
+        "inspect" => "原生图片路由处于仅检查模式，未发送付费请求。",
+        "cancelled" | "disabled" => "已取消本次生图，未发送。",
+        "images disabled" => "生图已关闭，本次请求未发送。",
+        "policy" | "binding" | "provider" | "selection" => {
+            "请检查当前 API 生图模型、图片数量和风格设置。未发送。"
+        }
+        _ => "生图未完成，未自动重试。若请求已发送，请先核实 API 侧记录。",
+    }
+}
+
 fn parse(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or_default()
 }
@@ -334,6 +347,21 @@ fn mode(manager: &UserScriptManager) -> Option<String> {
         .filter(|s| matches!(*s, "inspect" | "fixture" | "route"))
         .map(str::to_owned)
 }
+
+fn configured_model(manager: &UserScriptManager) -> Option<String> {
+    let (id, _, settings) = manager.enabled_extension_backend(KEY).ok()?;
+    if id != "native-image-route" {
+        return None;
+    }
+    Some(
+        settings["model"]
+            .as_str()
+            .unwrap_or("auto")
+            .trim()
+            .to_owned(),
+    )
+}
+
 pub(super) fn enabled() -> bool {
     user_scripts::default_user_scripts_config_dir()
         .join("user_scripts/native-image-route/codexpp.json")
@@ -453,18 +481,62 @@ async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value>
         let sample = assets::fixture(&fields)?;
         return session.db()?.finish(j, "offline-test", sample, n, mid, turn);
     }
+    let persisted_model = configured_model(&manager).context("disabled")?;
+    let auto_model =
+        persisted_model.is_empty() || persisted_model.eq_ignore_ascii_case("auto");
+    let configured_binding = format!("{provider_id}/{model}");
+    let allow_model_override = !auto_model;
     ensure!(
-        state == "route" && gateway::selected(&gateway::snapshot()?, provider_id, model),
+        if allow_model_override {
+            plan["modelOverride"] == true
+                && persisted_model.eq_ignore_ascii_case(&configured_binding)
+        } else {
+            plan["modelOverride"] != true
+        },
         "binding"
     );
-    let target = gateway::destination(&gateway::snapshot()?, provider_id, model, !files.is_empty())?;
-    let message = format!("将向第三方 API 发送提示词，可能产生费用。\n供应商 {provider_id} · {}\n模型 {model} · {n} 张\n参考图 {} 张 · 蒙版 {} 张。上传图片会重新编码以去除附加元数据。",
-        target.origin().ascii_serialization(), j.images.len(), usize::from(j.mask.is_some()));
+    ensure!(state == "route", "binding");
+    let gateway = gateway::snapshot()?;
+    let target = gateway::destination_with_selection(
+        &gateway,
+        provider_id,
+        model,
+        !files.is_empty(),
+        allow_model_override,
+    )?;
+    let message = format!(
+        "将向第三方 API 发送提示词，可能产生费用。\n供应商 {provider_id} · {}\n模型 {model} · {n} 张\n参考图 {} 张 · 蒙版 {} 张。上传图片会重新编码以去除附加元数据。",
+        target.origin().ascii_serialization(),
+        j.images.len(),
+        usize::from(j.mask.is_some())
+    );
     session.approve(message).await?;
-    let answer = gateway::submit(provider_id, model, &target, fields, &files, || {
-        session.current() && mode(&manager).as_deref() == Some("route")
-            && session.db().and_then(|db| db.mark_sent(&j.key)).unwrap_or(false)
-    }).await?;
+    let answer = gateway::submit_with_selection(
+        provider_id,
+        model,
+        &target,
+        fields,
+        &files,
+        allow_model_override,
+        || {
+            let current_model = configured_model(&manager);
+            let model_unchanged = current_model.as_deref().is_some_and(|value| {
+                if allow_model_override {
+                    value.eq_ignore_ascii_case(&configured_binding)
+                } else {
+                    value.is_empty() || value.eq_ignore_ascii_case("auto")
+                }
+            });
+            session.current()
+                && mode(&manager).as_deref() == Some("route")
+                && model_unchanged
+                && session
+                    .db()
+                    .and_then(|db| db.mark_sent(&j.key))
+                    .unwrap_or(false)
+        },
+    )
+    .await?;
     ensure!(session.current(), "disabled");
     session.db()?.finish(j, model, answer, n, mid, turn)
 }
@@ -530,15 +602,15 @@ async fn generate<S: AsyncWrite + Unpin>(session: &Session, s: &mut S, body: &[u
         Ok(value) => stream::success(s, &value).await,
         Err(err) => {
             let _ = session.db().and_then(|db| db.fail(&j.key));
-            let text = match err.to_string().as_str() {
-                "inspect" => "原生图片路由处于仅检查模式，未发送付费请求。",
-                "cancelled" | "disabled" => "已取消本次生图，未发送。",
-                "policy" | "binding" | "provider" | "selection" => {
-                    "请检查当前 API 生图模型、图片数量和风格设置。未发送。"
-                }
-                _ => "生图未完成，未自动重试。若请求已发送，请先核实 API 侧记录。",
-            };
-            stream::failed(s, &j.conversation, &mid, &turn, &j.message, text).await
+            stream::failed(
+                s,
+                &j.conversation,
+                &mid,
+                &turn,
+                &j.message,
+                failure_message(&err.to_string()),
+            )
+            .await
         }
     }
 }
