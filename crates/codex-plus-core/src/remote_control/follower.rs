@@ -427,7 +427,25 @@ pub fn permission_mode_of(settings: &Value) -> &'static str {
     }
 }
 
-/// 会话当前的模型、推理强度、速度档位（Fast）、权限模式、协作模式。
+/// 会话实际能做到的沙箱等级，和审批预设无关：微信直连固定 `never`，对不上任何预设，但沙箱是确定的。
+/// 越界操作由审批助手自动放行时，按「完全访问」算；认不出的返回 `None`。
+pub fn sandbox_level_of(settings: &Value) -> Option<&'static str> {
+    let profile = settings
+        .pointer("/activePermissionProfile/id")
+        .or_else(|| settings.get("permissions"))
+        .and_then(Value::as_str);
+    let level = match (profile, settings.pointer("/sandboxPolicy/type").and_then(Value::as_str)) {
+        (Some(":read-only"), _) | (None, Some("readOnly")) => "read-only",
+        (Some(":workspace"), _) | (None, Some("workspaceWrite")) => "workspace-write",
+        (Some(":danger-full-access"), _) | (None, Some("dangerFullAccess")) => "danger-full-access",
+        _ => return None,
+    };
+    let guardian = matches!(settings.get("approvalsReviewer").and_then(Value::as_str), Some("guardian_subagent" | "auto_review"));
+    let asks = settings.get("approvalPolicy").and_then(Value::as_str) != Some("never");
+    Some(if guardian && asks { "danger-full-access" } else { level })
+}
+
+/// 会话当前的模型、推理强度、速度档位（Fast）、权限模式、沙箱等级、协作模式。
 pub fn current_controls(state: &Value) -> Value {
     let settings = state.get("latestThreadSettings").cloned().unwrap_or(Value::Null);
     let model = settings
@@ -450,6 +468,7 @@ pub fn current_controls(state: &Value) -> Value {
         "effort": effort,
         "serviceTier": service_tier,
         "permissionMode": permission_mode_of(&settings),
+        "sandbox": sandbox_level_of(&settings),
         "collaborationMode": state.pointer("/latestCollaborationMode/mode").and_then(Value::as_str).unwrap_or("default"),
     })
 }
@@ -612,6 +631,16 @@ fn file_name(path: Option<&Value>) -> Value {
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| json!(name.to_string_lossy()))
         .unwrap_or(Value::Null)
+}
+
+#[test]
+fn sandbox_level_ignores_presets_and_counts_auto_approval_as_full_access() {
+    let level = |settings: Value| sandbox_level_of(&settings);
+    assert_eq!(level(json!({"sandboxPolicy":{"type":"readOnly"},"approvalPolicy":"never"})), Some("read-only"));
+    assert_eq!(level(json!({"activePermissionProfile":{"id":":workspace"},"approvalPolicy":"never"})), Some("workspace-write"));
+    assert_eq!(level(json!({"permissions":":workspace","approvalPolicy":"on-request","approvalsReviewer":"guardian_subagent"})), Some("danger-full-access"));
+    assert_eq!(level(json!({"permissions":":my-profile","sandboxPolicy":{"type":"readOnly"}})), None);
+    assert_eq!(level(Value::Null), None);
 }
 
 #[test]

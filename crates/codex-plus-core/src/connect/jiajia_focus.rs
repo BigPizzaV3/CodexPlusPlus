@@ -799,9 +799,8 @@ impl JiajiaBridge {
     /// 核对桌面会话当前控制参数是否满足微信连接直连要求：
     /// 1. 不悄悄换模型/推理强度：若联系人覆盖或微信连接设置显式指定了 model / reasoning_effort，
     ///    桌面视图中的对应字段必须严格一致；
-    /// 2. 不放大权限：桌面权限模式必须可确认为与微信连接设置的 sandbox 一致或更严；
-    ///    `custom`、缺失或未知权限（以及非 full-access 下的 `guardian-approvals` 自动审批）一律视为无法确认，
-    ///    返回 false 退回原直连路径。
+    /// 2. 不放大权限：桌面会话的沙箱等级（`controls.sandbox`）必须与微信连接设置一致或更严。
+    ///    不看权限预设名：直连建的会话审批固定为 `never`，预设名总是 `custom`。认不出等级时退回原直连路径。
     fn direct_controls_compatible(
         controls: &Value,
         config: &crate::connect::WeixinConnectConfig,
@@ -823,13 +822,10 @@ impl JiajiaBridge {
         if !expected_effort.is_empty() && controls["effort"].as_str() != Some(expected_effort) {
             return false;
         }
-        let configured_sandbox = crate::connect::normalize_sandbox(&config.sandbox);
-        match (configured_sandbox.as_str(), controls["permissionMode"].as_str()) {
-            (_, Some("read-only")) => true,
-            ("workspace-write" | "danger-full-access", Some("auto")) => true,
-            ("danger-full-access", Some("guardian-approvals" | "full-access")) => true,
-            _ => false,
-        }
+        let level = |sandbox: &str| ["read-only", "workspace-write", "danger-full-access"].iter().position(|item| *item == sandbox);
+        let allowed = level(&crate::connect::normalize_sandbox(&config.sandbox));
+        let actual = controls["sandbox"].as_str().and_then(level);
+        actual.is_some() && actual <= allowed
     }
 
     // 已经跟随同一条直连会话时，直接复用桌面发送通道。由桌面决定插话或新开一轮，

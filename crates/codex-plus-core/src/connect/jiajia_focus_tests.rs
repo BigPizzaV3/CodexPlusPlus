@@ -703,7 +703,11 @@ async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retr
         turn("mixed", "inProgress", json!([{"type":"userMessage","text":"电脑先发"}]))
     ]), json!([]));
     running["desktopManaged"] = json!(true);
-    running["controls"] = json!({ "permissionMode": "read-only" });
+    // 直连建的会话：只读沙箱 + 从不询问，权限预设名是 custom，也要能走桌面通道。
+    running["controls"] = crate::remote_control::follower::current_controls(&json!({ "latestThreadSettings": {
+        "sandboxPolicy": { "type": "readOnly" }, "approvalPolicy": "never",
+    } }));
+    assert_eq!(running["controls"]["permissionMode"], "custom");
     fixture.sessions.set_view(T1, running.clone());
     let incoming = message("me", "微信中途补充", "context");
     assert_eq!(say(&bridge, "me", "微信中途补充").await, Inbound::Direct);
@@ -754,14 +758,12 @@ async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
     // 1. 沙箱无法确认或更宽时，一律退回原直连路径（不走桌面通道）。
     for (sandbox, controls) in [
         ("read-only", json!({})),
-        ("read-only", json!({"permissionMode": "custom"})),
-        ("read-only", json!({"permissionMode": "auto"})),
-        ("read-only", json!({"permissionMode": "guardian-approvals"})),
-        ("read-only", json!({"permissionMode": "full-access"})),
-        ("workspace-write", json!({"permissionMode": "custom"})),
-        ("workspace-write", json!({"permissionMode": "guardian-approvals"})),
-        ("workspace-write", json!({"permissionMode": "full-access"})),
-        ("danger-full-access", json!({"permissionMode": "custom"})),
+        ("read-only", json!({"permissionMode": "read-only"})),
+        ("read-only", json!({"sandbox": "workspace-write"})),
+        ("read-only", json!({"sandbox": "danger-full-access"})),
+        ("workspace-write", json!({"sandbox": null})),
+        ("workspace-write", json!({"sandbox": "danger-full-access"})),
+        ("danger-full-access", json!({"sandbox": "unknown"})),
     ] {
         set_controls(controls.clone());
         let config = crate::connect::WeixinConnectConfig { sandbox: sandbox.into(), ..Default::default() };
@@ -779,9 +781,9 @@ async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
         ..Default::default()
     };
     for controls in [
-        json!({"model": "gpt-5.3", "effort": "high", "permissionMode": "auto"}),
-        json!({"model": "gpt-5.4", "effort": "low", "permissionMode": "auto"}),
-        json!({"permissionMode": "auto"}),
+        json!({"model": "gpt-5.3", "effort": "high", "sandbox": "workspace-write"}),
+        json!({"model": "gpt-5.4", "effort": "low", "sandbox": "workspace-write"}),
+        json!({"sandbox": "workspace-write"}),
     ] {
         set_controls(controls.clone());
         assert!(
@@ -795,11 +797,11 @@ async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
     for (sandbox, mode) in [
         ("read-only", "read-only"),
         ("workspace-write", "read-only"),
-        ("workspace-write", "auto"),
-        ("danger-full-access", "guardian-approvals"),
-        ("danger-full-access", "full-access"),
+        ("workspace-write", "workspace-write"),
+        ("danger-full-access", "workspace-write"),
+        ("danger-full-access", "danger-full-access"),
     ] {
-        set_controls(json!({"model": "gpt-5.4", "effort": "high", "permissionMode": mode}));
+        set_controls(json!({"model": "gpt-5.4", "effort": "high", "sandbox": mode}));
         let config = crate::connect::WeixinConnectConfig {
             model: "gpt-5.4".into(),
             reasoning_effort: "high".into(),
@@ -818,9 +820,9 @@ async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
         reasoning_effort: "low".into(),
         reset_request: None,
     }).unwrap();
-    set_controls(json!({"model": "gpt-5.4", "effort": "high", "permissionMode": "auto"}));
+    set_controls(json!({"model": "gpt-5.4", "effort": "high", "sandbox": "workspace-write"}));
     assert!(!bridge.continue_direct(&incoming, "继续", &strict_config, store.clone()).await);
-    set_controls(json!({"model": "gpt-5.4-mini", "effort": "low", "permissionMode": "auto"}));
+    set_controls(json!({"model": "gpt-5.4-mini", "effort": "low", "sandbox": "workspace-write"}));
     assert!(bridge.continue_direct(&incoming, "继续", &strict_config, store).await);
 }
 

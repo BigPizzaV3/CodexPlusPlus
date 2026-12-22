@@ -749,7 +749,7 @@ fn current_controls_prefer_thread_settings() {
         },
         "latestCollaborationMode": { "mode": "plan", "settings": {} }
     });
-    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "collaborationMode": "plan" }));
+    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "sandbox": "danger-full-access", "collaborationMode": "plan" }));
     // 会话设置还没下发时退回 latest*
     let fresh = json!({ "latestModel": "mock-model", "latestReasoningEffort": null });
     assert_eq!(current_controls(&fresh)["model"], "mock-model");
