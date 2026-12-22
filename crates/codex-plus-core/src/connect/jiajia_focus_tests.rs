@@ -15,6 +15,7 @@ const T2: &str = "22222222-bbbb-4000-8000-000000000002";
 #[derive(Default)]
 struct SessionsState {
     send_failed: bool,
+    update_model_failed: bool,
     last_client_id: String,
     off: bool,
     busy: bool,
@@ -71,6 +72,7 @@ impl MockSessions {
 impl SessionPort for MockSessions {
     async fn update_model(&self, thread_id: &str, change: &Value) -> anyhow::Result<()> {
         let mut state = self.lock();
+        anyhow::ensure!(!state.update_model_failed, "桌面拒绝更新模型");
         let controls = &mut state.views.get_mut(thread_id).unwrap()["controls"];
         for (key, value) in change.as_object().unwrap() {
             controls[key] = value.clone();
@@ -1289,7 +1291,7 @@ async fn direct_restart_resumes_mid_turn_without_inbound_or_replaying_desktop_at
     say(&again, "me", "/状态").await;
     let status = fixture.last_text();
     assert!(status.starts_with("当前模式：直连（手动选择）\n正在同步的直连会话：「重构登录」"), "{status}");
-    assert!(!status.contains("当前专注会话"), "{status}");
+    assert!(status.contains("\n当前专注会话：无\n"), "{status}");
     say(&again, "me", "/退出").await;
     assert_eq!(fixture.last_text(), "已停止同步「重构登录」。\n当前模式：直连");
     assert!(fixture.bridge().state().direct_watch.is_empty());
@@ -2252,4 +2254,239 @@ async fn poll_focus_ignores_null_error_message() {
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", turns, json!([])));
     bridge.poll_focus(true).await;
     assert_eq!(fixture.last_text(), "正常完成", "error.message 为 null 不算失败轮次");
+}
+
+#[tokio::test]
+async fn integration_direct_watch_delivers_desktop_input_reply_approval_once_and_queues_on_failure() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/直连").await;
+
+    // 另一会话先有一张待审批卡片 #1，直连跟随下未屏蔽其他会话，编号与 others 应计入全部可见卡片。
+    fixture.jiajia.push_card(T2, "写文档", command_request(json!(40), json!(["accept", "decline"])));
+    bridge.forward_once().await;
+    assert_eq!(bridge.state().cards.len(), 1);
+    assert_eq!(bridge.state().cards[0].no, 1);
+
+    bridge.watch_direct("me", T1).await;
+    let request = command_request(json!(41), json!(["accept", "decline"]));
+    let turns = json!([
+        turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+        turn("t-live", "inProgress", json!([{ "type": "userMessage", "text": "电脑端直连输入" }]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", turns, json!([request.clone()])));
+    // 加加聊天记录同时出现同一条 T1 审批请求：forward_once 必须跳过，由 poll_focus 只发一次。
+    fixture.jiajia.push_card(T1, "重构登录", request.clone());
+
+    let before = fixture.gateway.texts().len();
+    bridge.forward_once().await;
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    let delivered = &fixture.gateway.texts()[before..];
+    assert_eq!(delivered.len(), 2, "应仅送达电脑端输入和审批卡各一次：{delivered:?}");
+    assert_eq!(delivered[0], "电脑端：电脑端直连输入");
+    assert!(delivered[1].contains("#2") && delivered[1].contains("同时还有 1 张待处理"), "{}", delivered[1]);
+    assert_eq!(bridge.state().cards.len(), 2, "同一审批请求不得重复登记");
+
+    // 可用编号 #2 批准直连跟随会话的审批。
+    assert_eq!(say(&bridge, "me", "1 #2").await, Inbound::Handled);
+    assert_eq!(fixture.sessions.lock().responded, [(T1.to_string(), json!(41), json!({ "decision": "accept" }))]);
+    assert!(fixture.last_text().contains("#2"), "{}", fixture.last_text());
+
+    // 发送失败时 AI 回复入队并带会话 ID，网络恢复后下次消息能补发一次。
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    let done_turns = json!([
+        turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+        turn("t-live", "completed", json!([{ "type": "userMessage", "text": "电脑端直连输入" }, agent("直连跟随AI回复")]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", done_turns, json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(bridge.state().pending.len(), 1);
+    assert_eq!(bridge.state().pending[0].thread_id.as_deref(), Some(T1));
+
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    let before = fixture.gateway.texts().len();
+    say(&bridge, "me", "/状态").await;
+    let after = &fixture.gateway.texts()[before..];
+    assert!(after[0].contains("你不在时：") && after[0].contains("直连跟随AI回复"), "{after:?}");
+    assert!(bridge.state().pending.is_empty());
+}
+
+#[tokio::test]
+async fn integration_switching_from_direct_watch_to_another_focus_stops_old_watch_and_keeps_approvals() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/直连").await;
+    bridge.watch_direct("me", T1).await;
+    assert!(bridge.state().direct_watch.contains_key("me"));
+
+    // 切到 T2 专注：停止 T1 直连跟随并清零 card_prompt。
+    say(&bridge, "me", "/进入 22222222").await;
+    assert!(bridge.state().direct_watch.is_empty());
+    assert_eq!(bridge.state().focus["me"].thread_id, T2);
+    assert!(!bridge.inner().card_prompt);
+
+    // 旧直连会话 T1 产生新消息与回复，以及加加产生普通通知和 T1 审批卡：专注 T2 期间一律不推送。
+    let t1_turns = json!([
+        turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+        turn("t-after", "completed", json!([{ "type": "userMessage", "text": "旧直连电脑输入" }, agent("旧直连回复")]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", t1_turns, json!([])));
+    fixture.jiajia.push("notice", "旧会话普通提醒", None, None);
+    fixture.jiajia.push_card(T1, "重构登录", command_request(json!(51), json!(["accept", "decline"])));
+
+    let before = fixture.gateway.texts().len();
+    bridge.poll_focus(true).await;
+    bridge.forward_once().await;
+    assert_eq!(fixture.gateway.texts().len(), before, "切到 T2 专注后旧直连会话与全局普通消息不得推送");
+    assert_eq!(bridge.state().cards.len(), 1);
+    assert!(bridge.state().cards[0].unseen);
+
+    // 退出专注后不重放普通消息，列出等待的审批；光秃秃的 1 不批准，带编号可批准。
+    let before = fixture.gateway.texts().len();
+    say(&bridge, "me", "/退出").await;
+    bridge.forward_once().await;
+    let exit_texts = &fixture.gateway.texts()[before..];
+    assert_eq!(exit_texts.len(), 1, "退出后不应重放普通消息：{exit_texts:?}");
+    assert!(exit_texts[0].contains("仍有 1 个审批在等待") && exit_texts[0].contains("#1") && exit_texts[0].contains("重构登录"), "{}", exit_texts[0]);
+    assert!(!exit_texts[0].contains("旧会话普通提醒") && !exit_texts[0].contains("旧直连回复"));
+
+    assert_eq!(say(&bridge, "me", "1").await, Inbound::Direct, "未见过的卡片不能被光秃秃的数字批准");
+    assert!(fixture.jiajia.lock().responded.is_empty());
+    assert_eq!(say(&bridge, "me", "1 #1").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().responded, [(T1.to_string(), json!(51), json!({ "decision": "accept" }))]);
+}
+
+#[tokio::test]
+async fn integration_bare_new_clears_direct_watch_and_stops_old_session_pushes() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    say(&bridge, "me", "/直连").await;
+    bridge.sync_direct_thread(&BTreeMap::from([("me".into(), T1.into())]));
+    bridge.watch_direct("me", T1).await;
+    bridge.inner().card_prompt = true;
+    assert!(bridge.state().direct_watch.contains_key("me"));
+    assert!(bridge.direct_options_for(T1).is_some());
+
+    // 裸 /new 清掉 direct_watch、card_prompt，并返回 Inbound::NewDirect；调用方移除直连绑定后再同步。
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::NewDirect);
+    assert!(bridge.state().direct_watch.is_empty());
+    assert!(!bridge.inner().card_prompt);
+    bridge.sync_direct_thread(&BTreeMap::new());
+    assert!(bridge.direct_options_for(T1).is_none());
+
+    let t1_turns = json!([
+        turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+        turn("t-new", "completed", json!([{ "type": "userMessage", "text": "电脑端输入" }, agent("旧直连会话回复")]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", t1_turns, json!([])));
+    let before = fixture.gateway.texts().len();
+    bridge.poll_focus(true).await;
+    assert_eq!(fixture.gateway.texts().len(), before, "裸 /new 后旧直连会话不得继续推送");
+}
+
+#[tokio::test]
+async fn integration_forward_occupied_suppresses_self_echo_delivers_inflight_reply_and_blocks_wider_sandbox() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true).with_model_defaults(&account, "", "");
+    say(&bridge, "me", "/直连").await;
+    let config = crate::connect::WeixinConnectConfig { sandbox: "workspace-write".into(), ..Default::default() };
+    let msg = message("me", "微信发出的任务", "ctx-me");
+
+    // 1. 桌面沙箱更宽或无法识别时，不静默转交，回复说明原因和替代做法。
+    for controls in [json!({"sandbox": "danger-full-access"}), json!({})] {
+        let mut v = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+        v["controls"] = controls;
+        fixture.sessions.set_view(T1, v);
+        assert!(!bridge.forward_occupied(&msg, "微信发出的任务", T1, &config).await.unwrap());
+        assert!(bridge.focus_of("me").is_none());
+        assert!(fixture.sessions.sent().is_empty());
+        let reply = fixture.last_text();
+        assert!(reply.contains("沙箱权限") && reply.contains("/进入 11111111"), "{reply}");
+    }
+
+    // 2. 沙箱兼容时转交成功：清除旧 direct_watch，记住自己发送的 client_id 不回显，且不漏发送期间完成的回复。
+    let mut v = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    v["controls"] = json!({"sandbox": "workspace-write"});
+    fixture.sessions.set_view(T1, v);
+    bridge.watch_direct("me", T1).await;
+    assert!(bridge.state().direct_watch.contains_key("me"));
+
+    let cwd_for_hook = cwd.clone();
+    fixture.sessions.lock().on_send = Some(Box::new(move |views| {
+        let turns = json!([
+            turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+            turn("t-during", "completed", json!([agent("发送期间完成的回复")]))
+        ]);
+        views.insert(T1.into(), view(T1, "重构登录", &cwd_for_hook, "idle", turns, json!([])));
+    }));
+    assert!(bridge.forward_occupied(&msg, "微信发出的任务", T1, &config).await.unwrap());
+    assert!(bridge.state().direct_watch.is_empty(), "转交专注后不得残留同会话 direct_watch");
+    assert_eq!(bridge.state().focus["me"].thread_id, T1);
+
+    let client_id = fixture.sessions.lock().last_client_id.clone();
+    assert!(!client_id.is_empty());
+    let turns_with_echo = json!([
+        turn("t-old", "completed", json!([{ "type": "userMessage", "text": "重构登录" }, agent("登录页改好了")])),
+        turn("t-during", "completed", json!([agent("发送期间完成的回复")])),
+        turn("t-self", "inProgress", json!([{ "type": "userMessage", "text": "微信发出的任务", "clientUserMessageId": client_id }]))
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", turns_with_echo, json!([])));
+
+    let before = fixture.gateway.texts().len();
+    bridge.poll_focus(true).await;
+    assert_eq!(&fixture.gateway.texts()[before..], ["发送期间完成的回复"], "自己发的消息不得回显，发送期间完成的回复不能漏");
+}
+
+#[tokio::test]
+async fn integration_direct_watch_model_override_applies_to_desktop_and_uses_desktop_channel() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false).with_model_defaults(&account, "", "");
+    bridge.set_test_catalog(json!({
+        "models": ["provider/old", "provider/new"],
+        "modelMetadata": {
+            "provider/old": {"supportedReasoningEfforts": ["low", "medium"]},
+            "provider/new": {"supportedReasoningEfforts": ["low", "high"]}
+        }
+    }));
+    let mut v = fixture.sessions.thread_view(T1).await.unwrap().unwrap();
+    v["desktopManaged"] = json!(true);
+    v["controls"] = json!({"model": "provider/old", "effort": "low", "sandbox": "workspace-write"});
+    fixture.sessions.set_view(T1, v);
+
+    say(&bridge, "me", "/直连").await;
+    bridge.watch_direct("me", T1).await;
+
+    // 在直连跟随中用 /model 改过设置。
+    say(&bridge, "me", "/model provider/new high").await;
+    assert!(fixture.last_text().contains("直连设置已更新"), "{}", fixture.last_text());
+
+    let store = crate::connect::controls::SessionOptionsStore::for_peer(&account, "me");
+    let config = crate::connect::WeixinConnectConfig { sandbox: "workspace-write".into(), ..Default::default() };
+    let next = message("me", "带着新模型继续", "ctx-me");
+
+    // 写入桌面失败时应退回原直连路径，不走桌面通道。
+    fixture.sessions.lock().update_model_failed = true;
+    assert!(!bridge.continue_direct(&next, "带着新模型继续", &config, store.clone()).await);
+    assert!(fixture.sessions.sent().is_empty());
+    fixture.sessions.lock().update_model_failed = false;
+
+    // 写入桌面成功后，下一条消息带着新设置走桌面通道。
+    assert!(bridge.continue_direct(&next, "带着新模型继续", &config, store).await);
+    assert_eq!(
+        fixture.sessions.lock().views[T1]["controls"],
+        json!({"model": "provider/new", "effort": "high", "sandbox": "workspace-write"})
+    );
+    assert_eq!(fixture.sessions.sent(), [(T1.into(), "带着新模型继续".into(), 0)]);
 }

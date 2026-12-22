@@ -1720,7 +1720,7 @@ impl JiajiaBridge {
             if inner.state.pending.is_empty() {
                 return;
             }
-            let Some(token) = inner.tokens.get(peer).filter(|info| !info.failed).map(|info| info.token.clone()) else { return };
+            let Some(token) = inner.tokens.get(peer).map(|info| info.token.clone()) else { return };
             let focus_before = inner.state.focus.get(peer).map(|focus| focus.thread_id.clone());
             let focused = focus_before.is_some();
             let mut work = Vec::new();
