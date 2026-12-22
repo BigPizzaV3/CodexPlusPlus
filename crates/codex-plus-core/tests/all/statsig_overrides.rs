@@ -273,3 +273,33 @@ fn statsig_catalog_includes_26_1201_client_and_bundled_plugin_gates() {
         );
     }
 }
+
+#[test]
+fn statsig_catalog_includes_26_1212_reasoning_effort_gates() {
+    let catalog = statsig_gate_catalog();
+    let by_id = catalog
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let default_gates = statsig_overrides_config(&settings_with(true))["gates"]
+        .as_object()
+        .unwrap()
+        .clone();
+
+    // Feature Lab 客户端隐藏设置明确引导用户在 Codex 26.1212+ 通过这两个 Statsig 开关控制
+    // Ultra 档位露出（1186680773）与原生推理级别设置菜单（3693343337），清单里必须收录且保持 opt-in（#3885）。
+    for id in ["1186680773", "3693343337"] {
+        let entry = by_id
+            .get(id)
+            .unwrap_or_else(|| panic!("statsig-gates.json 应收录 26.1212+ 推理档位开关 {id}"));
+        assert_eq!(entry["risk"], json!("low"), "{id} 应为低风险客户端开关");
+        assert!(
+            entry["defaultOverride"].is_null(),
+            "{id} 必须为 opt-in（defaultOverride=null），不改变默认覆盖集合"
+        );
+        assert!(
+            !default_gates.contains_key(id),
+            "{id} 不应进入总开关默认强制覆盖集合"
+        );
+    }
+}
