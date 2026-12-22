@@ -408,7 +408,15 @@ pub trait JiajiaPort: Send + Sync {
     fn changed_since(&self, rev: u64) -> Vec<ChatMessage>;
     /// 等聊天记录有变化，最多等 `timeout`。
     async fn wait_changed(&self, timeout: Duration);
-    async fn send(&self, text: &str, by: Option<String>, role: Role, attachments: Vec<crate::remote_control::uploads::Attachment>, documents: Vec<(String, String)>) -> anyhow::Result<()>;
+    async fn send(
+        &self,
+        text: &str,
+        by: Option<String>,
+        role: Role,
+        attachments: Vec<crate::remote_control::uploads::Attachment>,
+        documents: Vec<(String, String)>,
+        guard: Option<crate::remote_control::jiajia::AttachmentGuard>,
+    ) -> anyhow::Result<()>;
     /// 会话当前还挂着的请求（请求 id 的 JSON 文本）。
     async fn live_requests(&self, thread_id: &str) -> anyhow::Result<Vec<String>>;
     async fn respond(&self, thread_id: &str, request_id: &Value, body: &Value) -> anyhow::Result<()>;
@@ -474,9 +482,20 @@ impl JiajiaPort for LiveJiajia {
         }
     }
 
-    async fn send(&self, text: &str, by: Option<String>, role: Role, attachments: Vec<crate::remote_control::uploads::Attachment>, documents: Vec<(String, String)>) -> anyhow::Result<()> {
+    async fn send(
+        &self,
+        text: &str,
+        by: Option<String>,
+        role: Role,
+        attachments: Vec<crate::remote_control::uploads::Attachment>,
+        documents: Vec<(String, String)>,
+        guard: Option<crate::remote_control::jiajia::AttachmentGuard>,
+    ) -> anyhow::Result<()> {
         let text = text.to_string();
-        Self::on_service(move |service| async move { service.jiajia().send_with_attachments(&text, by, role, attachments, documents).await.map(|_| ()) }).await
+        Self::on_service(move |service| async move {
+            service.jiajia().send_with_attachments(&text, by, role, attachments, documents, guard).await.map(|_| ())
+        })
+        .await
     }
 
     async fn live_requests(&self, thread_id: &str) -> anyhow::Result<Vec<String>> {
@@ -788,15 +807,45 @@ impl JiajiaBridge {
         }
         let workspace = self.settings.focus_workspace();
         let cwd = workspace.as_ref().map_or(&self.work_dir, |(path, _)| path);
-        let (attachments, warnings, _inbox, documents) = self.receive_attachments(message, cwd).await;
-        if let Some(reason) = warnings.first() {
-            self.reply(peer, token, &format!("有 {} 个附件没收到：{}", warnings.len(), events::clip(reason, 160))).await;
+        let received = self.receive_attachments(message, cwd).await;
+        if let Some(reason) = received.warnings.first() {
+            self.reply(peer, token, &format!("有 {} 个附件没收到：{}", received.warnings.len(), events::clip(reason, 160))).await;
         }
-        if text.trim().is_empty() && attachments.is_empty() {
+        if !received.unreadable.is_empty() {
+            let details = received
+                .unreadable
+                .iter()
+                .map(|(name, reason)| format!("{name}（{reason}）"))
+                .collect::<Vec<_>>()
+                .join("、");
+            self.reply(
+                peer,
+                token,
+                &format!("加加暂时读不了以下附件：{}。可以切到 /直连 或 /进入 会话后再发。", events::clip(&details, 600)),
+            )
+            .await;
+        }
+        // 只把图片作为附件传给加加，普通文件不传本地路径，小文本走 documents。
+        let images: Vec<crate::remote_control::uploads::Attachment> = received
+            .attachments
+            .into_iter()
+            .filter(|attachment| attachment.kind == crate::remote_control::uploads::AttachmentKind::Image)
+            .collect();
+        if text.trim().is_empty() && images.is_empty() && received.documents.is_empty() {
             return Inbound::Handled;
         }
-        let text = if text.trim().is_empty() { "请看附件。" } else { text };
-        match self.port.send(text, Some(SENDER_NAME.to_string()), Role::Full, attachments, documents).await {
+        let base = if text.trim().is_empty() { "请看附件。" } else { text };
+        let send_text = if received.unreadable.is_empty() {
+            base.to_string()
+        } else {
+            let names: Vec<&str> = received.unreadable.iter().map(|(name, _)| name.as_str()).collect();
+            let names = serde_json::to_string(&names).unwrap_or_default();
+            format!("{base}\n（以下微信附件加加未能读取，未附带内容：{names}）")
+        };
+        let guard = received
+            .inbox
+            .map(|inbox| Arc::new(inbox) as crate::remote_control::jiajia::AttachmentGuard);
+        match self.port.send(&send_text, Some(SENDER_NAME.to_string()), Role::Full, images, received.documents, guard).await {
             Ok(()) => {
                 self.inner().last_weixin_at = Some(now_ms());
                 self.start_typing(peer, token).await;

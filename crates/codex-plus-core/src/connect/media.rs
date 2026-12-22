@@ -22,6 +22,7 @@ mod tests;
 
 pub const DEFAULT_CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 pub const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 pub(super) const MAX_REFERENCE_DEPTH: usize = 4;
 const MAX_ATTACHMENTS: usize = 10;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
@@ -43,23 +44,43 @@ pub struct DownloadedAttachments {
     pub attachments: Vec<LocalAttachment>,
     pub warnings: Vec<String>,
     pub text_files: Vec<(String, String)>,
+    /// 加加无法内联读取的普通文件（文件名, 原因）；不放进共用 warnings，避免直连与专注路径多出提示。
+    pub unreadable_text_files: Vec<(String, String)>,
 }
 
 // 加加不能打开本地路径，直接使用本次下载校验过的内容。限制每条消息的总量。
-fn inline_text(filename: &str, bytes: &[u8], budget: usize) -> Option<String> {
-    let ext = Path::new(filename).extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "txt" | "md" | "csv" | "json" | "tsv") || bytes.len() > budget || bytes.contains(&0) {
-        return None;
+fn inline_text(filename: &str, bytes: &[u8], budget: usize) -> Result<String, &'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("txt" | "md" | "csv" | "json" | "tsv")) {
+        return Err("暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
     }
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
+    if bytes.len() > MAX_INLINE_TEXT_BYTES {
+        return Err("超过 32 KiB 限制");
+    }
+    if bytes.len() > budget {
+        return Err("本条消息文本附件累计超过 32 KiB 限制");
+    }
+    if bytes.contains(&0) {
+        return Err("包含二进制内容");
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| "不是有效的 UTF-8 文本")
 }
 
 #[test]
 fn only_small_text_documents_are_inlined() {
-    assert_eq!(inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(), Some("WX-SYNC-795"));
-    assert!(inline_text("report.txt", b"too long", 4).is_none());
-    assert!(inline_text("x.csv", b"x\0y", 32).is_none());
-    assert!(inline_text("x.png", b"image", 32).is_none());
+    assert_eq!(inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(), Ok("WX-SYNC-795"));
+    assert_eq!(inline_text("doc.pdf", b"%PDF-1.7", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("main.rs", b"fn main() {}", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("README", b"no ext", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("big.txt", &vec![b'a'; MAX_INLINE_TEXT_BYTES + 1], MAX_INLINE_TEXT_BYTES).unwrap_err(), "超过 32 KiB 限制");
+    assert_eq!(inline_text("second.txt", b"too long", 4).unwrap_err(), "本条消息文本附件累计超过 32 KiB 限制");
+    assert_eq!(inline_text("x.csv", b"x\0y", 32).unwrap_err(), "包含二进制内容");
+    assert_eq!(inline_text("bad.txt", b"\xff\xfe", 32).unwrap_err(), "不是有效的 UTF-8 文本");
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -183,13 +204,19 @@ impl MediaClient {
                 .push("微信附件数量或引用层数超过限制".into());
         }
         let mut remaining = MAX_ATTACHMENT_BYTES;
-        let mut text_budget = 32 * 1024;
+        let mut text_budget = MAX_INLINE_TEXT_BYTES;
         for (index, item) in items.into_iter().enumerate() {
             match self.download_item(item, directory, remaining, text_budget).await {
                 Ok((attachment, size, text)) => {
-                    if let Some((name, body)) = text {
-                        text_budget -= body.len();
-                        result.text_files.push((name, body));
+                    match text {
+                        Some(Ok((name, body))) => {
+                            text_budget -= body.len();
+                            result.text_files.push((name, body));
+                        }
+                        Some(Err((name, reason))) => {
+                            result.unreadable_text_files.push((name, reason));
+                        }
+                        None => {}
                     }
                     remaining -= size;
                     result.attachments.push(attachment);
@@ -205,6 +232,7 @@ impl MediaClient {
             // 归属登记失败的文件保留供排查，但不能作为已接收附件交给会话。
             result.attachments.clear();
             result.text_files.clear();
+            result.unreadable_text_files.clear();
             result.warnings.push("无法登记微信附件归属".into());
         }
         result
@@ -216,7 +244,11 @@ impl MediaClient {
         directory: &Inbox,
         max_bytes: usize,
         text_budget: usize,
-    ) -> anyhow::Result<(LocalAttachment, usize, Option<(String, String)>)> {
+    ) -> anyhow::Result<(
+        LocalAttachment,
+        usize,
+        Option<Result<(String, String), (String, String)>>,
+    )> {
         let (kind, media, hex_key, filename, expected_size, expected_md5, image_url) =
             match item.item_type {
                 2 => {
@@ -292,7 +324,14 @@ impl MediaClient {
             safe_filename(filename)
         };
         let path = directory.save(&filename, &bytes).await?;
-        let text = inline_text(&filename, &bytes, text_budget).map(|body| (filename, body));
+        let text = if kind == AttachmentKind::File {
+            Some(match inline_text(&filename, &bytes, text_budget) {
+                Ok(body) => Ok((filename, body)),
+                Err(reason) => Err((filename, reason.to_string())),
+            })
+        } else {
+            None
+        };
         Ok((LocalAttachment { path, kind }, bytes.len(), text))
     }
 
