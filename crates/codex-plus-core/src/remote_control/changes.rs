@@ -23,7 +23,7 @@ impl Changes {
         })
     }
 
-    fn notify(&self, ids: impl IntoIterator<Item = String>) {
+    pub(super) fn notify(&self, ids: impl IntoIterator<Item = String>) {
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for id in ids {
             if dirty.len() >= 256 { break; }

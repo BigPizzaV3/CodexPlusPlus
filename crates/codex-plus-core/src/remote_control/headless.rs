@@ -406,7 +406,14 @@ impl HeadlessSession {
                 state.token_usage = super::follower::token_usage(params.get("tokenUsage"));
             }
             "thread/name/updated" => {
-                if let Some(name) = params.get("name").and_then(Value::as_str) {
+                // Codex app-server v2 使用 `threadName`，旧路径可能使用 `name`，两者一并兼容。
+                if let Some(name) = params
+                    .get("threadName")
+                    .or_else(|| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
                     state.title = Some(name.to_string());
                 }
             }
@@ -444,7 +451,7 @@ fn upsert_item(turn: &mut Value, item: Value) {
 fn refresh_from_thread(state: &mut SessionState, thread: &Value) {
     state.title = thread
         .get("name")
-        .filter(|name| !name.is_null())
+        .filter(|name| name.as_str().is_some_and(|s| !s.trim().is_empty()))
         .or_else(|| thread.get("preview"))
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -548,4 +555,39 @@ pub fn sandbox_policy_for(profile: &str) -> Value {
 /// 后台执行是否支持这种协作模式（`turn/start` 没有协作模式字段，不支持计划模式）。
 pub fn headless_supports(collaboration_mode: &str) -> bool {
     collaboration_mode != "plan"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn thread_name_updated_notification_updates_view_title_from_thread_name_field() {
+        let mut state = SessionState {
+            title: Some("远程会话".to_string()),
+            runtime: "idle",
+            ..Default::default()
+        };
+        let (changed, _) = watch::channel(0);
+        let session = Arc::new(HeadlessSession {
+            thread_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            sidecar: Weak::new(),
+            state: Mutex::new(state),
+            lifecycle: Mutex::new(()),
+            changed,
+            alive: AtomicBool::new(true),
+            holding: AtomicBool::new(false),
+        });
+        // Codex app-server v2 ThreadNameUpdatedNotification 使用 `threadName` 字段。
+        session
+            .apply(&json!({
+                "method": "thread/name/updated",
+                "params": {
+                    "threadId": "11111111-1111-4111-8111-111111111111",
+                    "threadName": "修复远程标题更新"
+                }
+            }))
+            .await;
+        assert_eq!(session.view().await["title"], "修复远程标题更新");
+    }
 }

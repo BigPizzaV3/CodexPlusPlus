@@ -123,6 +123,11 @@ impl RemoteService {
             }
             let result = executor.call(method, params).await?;
             ensure!(result.get("deleted") != Some(&Value::Bool(false)), "排队消息已经被处理");
+            if method == "thread/queue/add" {
+                if let Some(text) = body["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.maybe_apply_auto_title(id, text, &[]).await;
+                }
+            }
         }
         let items = executor.queue(id).await.context("未能读取队列，请刷新确认，不要重复提交")?;
         Ok(json!({"items":items}))
@@ -137,18 +142,25 @@ impl RemoteService {
             "rename" => {
                 let name = field(body, "name")?;
                 ensure!(name.chars().count() <= 200, "标题不能超过 200 个字符");
+                self.cancel_auto_title(id);
                 executor.call("thread/name/set", json!({"threadId":id,"name":name})).await?;
+                self.changes.notify([id.to_string()]);
             }
             "fork" => {
                 let response = executor.call("thread/fork", json!({"threadId":id,"excludeTurns":true})).await?;
                 let fork = response.pointer("/thread/id").and_then(Value::as_str).context("未收到分叉会话 ID，请刷新确认")?;
                 if let Executor::Background(sidecar) = executor { sidecar.release(fork).await?; }
+                self.changes.notify([fork.to_string()]);
                 return Ok(json!({"threadId":fork}));
             }
             "archive" | "unarchive" => {
                 ensure!(!running, "会话正在运行，请先停止");
                 let method = if action == "archive" { "thread/archive" } else { "thread/unarchive" };
                 executor.call(method, json!({"threadId":id})).await?;
+                if action == "archive" {
+                    self.cancel_auto_title(id);
+                }
+                self.changes.notify([id.to_string()]);
             }
             "compact" | "revert" => {
                 ensure!(matches!(executor, Executor::Native(_)), "请先连接桌面 Codex 再操作");
@@ -159,6 +171,7 @@ impl RemoteService {
                     let latest = executor.call("thread/turns/list", json!({"threadId":id,"sortDirection":"desc","limit":1,"itemsView":"notLoaded"})).await?;
                     ensure!(latest.pointer("/data/0/id").and_then(Value::as_str) == Some(expected), "会话已变化，请刷新后重新确认回退");
                     executor.call("thread/revert", json!({"threadId":id,"beforeTurnId":before})).await?;
+                    self.changes.notify([id.to_string()]);
                 } else {
                     if thread.pointer("/status/type").and_then(Value::as_str) == Some("notLoaded") {
                         executor.call("thread/resume", json!({"threadId":id,"excludeTurns":true})).await?;

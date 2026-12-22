@@ -208,12 +208,12 @@
     {
       "name": "91-remote-events.js",
       "description": "远控索引变更订阅、原生历史分页和会话操作白名单",
-      "lines": 116
+      "lines": 124
     },
     {
       "name": "91-remote-sessions.js",
       "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
-      "lines": 561
+      "lines": 672
     },
     {
       "name": "91-extension-rpc.js",
