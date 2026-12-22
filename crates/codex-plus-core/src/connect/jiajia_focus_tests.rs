@@ -24,6 +24,9 @@ struct SessionsState {
     created: Vec<(String, String)>,
     created_projects: Vec<Option<String>>,
     responded: Vec<(String, Value, Value)>,
+    /// 测试竞态用：thread_view 开始时发信号、再等放行信号。
+    view_started: Option<tokio::sync::oneshot::Sender<()>>,
+    view_resume: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) struct MockSessions(Mutex<SessionsState>);
@@ -78,6 +81,16 @@ impl SessionPort for MockSessions {
     }
 
     async fn thread_view(&self, thread_id: &str) -> anyhow::Result<Option<Value>> {
+        let resume = {
+            let mut state = self.lock();
+            if let Some(started) = state.view_started.take() {
+                let _ = started.send(());
+            }
+            state.view_resume.take()
+        };
+        if let Some(resume) = resume {
+            let _ = resume.await;
+        }
         Ok(self.lock().views.get(thread_id).cloned())
     }
 
@@ -509,10 +522,18 @@ async fn focus_suppresses_global_events_cards_and_backlog_without_replay_on_exit
     fixture.jiajia.push("event", "「上下文长度问题」出错了", None, None);
     fixture.jiajia.push("bot", "「上下文长度问题」这轮报了 503", None, None);
     fixture.jiajia.push("notice", "「部署」跑完了", None, None);
-    fixture.jiajia.push_card(T2, "部署", command_request(json!(3), json!(["accept", "decline"])));
+    let kept_card = fixture.jiajia.push_card(T2, "部署", command_request(json!(3), json!(["accept", "decline"])));
+    let resolved_card = fixture.jiajia.push_card(T2, "已处理任务", command_request(json!(4), json!(["accept", "decline"])));
+    // 当前专注会话自己的卡片由 poll_focus 管，forward_once 跳过且不登记。
+    fixture.jiajia.push_card(T1, "重构登录", command_request(json!(9), json!(["accept", "decline"])));
     bridge.forward_once().await;
-    assert_eq!(fixture.gateway.texts().len(), before);
-    assert!(bridge.state().cards.is_empty());
+    assert_eq!(fixture.gateway.texts().len(), before, "专注期间不打扰");
+    assert_eq!(bridge.state().cards.len(), 2, "只登记其他会话的审批，跳过当前专注会话");
+    assert!(bridge.state().cards.iter().all(|card| card.thread_id == T2 && card.unseen));
+    fixture.jiajia.resolve_elsewhere(resolved_card);
+    bridge.forward_once().await;
+    assert_eq!(bridge.state().cards.len(), 1, "专注期间在别处处理掉的卡片照常清理");
+    assert_eq!(bridge.state().cards[0].message_id, kept_card);
     fixture.jiajia.lock().focus_request = Some(crate::remote_control::jiajia::FocusRequest { thread_id: T2.into(), title: "部署".into(), at: now_ms() });
     bridge.take_focus_request().await;
     assert_eq!(bridge.state().focus["me"].thread_id, T1);
@@ -523,11 +544,30 @@ async fn focus_suppresses_global_events_cards_and_backlog_without_replay_on_exit
     say(&bridge, "me", "/状态").await;
     let texts = fixture.gateway.texts();
     assert_eq!(texts[before], "你不在时：\n\n本会话");
-    assert!(fixture.last_text().contains("加加主动推送到微信：专注期间暂停"));
+    let status = fixture.last_text();
+    assert!(status.contains("加加主动推送到微信：专注期间暂停"));
+    assert!(!status.contains("部署"), "专注期间 /状态 隐藏其他会话审批：{status}");
+    assert!(!status.contains("没送达"), "本会话已补发完，不把其他会话算进可补发数：{status}");
+    assert_eq!(bridge.state().pending.len(), 2, "队列里全局和其他会话条目不丢");
     say(&bridge, "me", "/退出").await;
+    let exit_reply = fixture.last_text();
+    assert!(exit_reply.contains("#1") && exit_reply.contains("部署") && exit_reply.contains("1 #1"), "退出时列出仍在等待的审批：{exit_reply}");
+    assert!(!exit_reply.contains("已处理任务"), "已处理的审批不列出：{exit_reply}");
     let before = fixture.gateway.texts().len();
     bridge.forward_once().await;
-    assert_eq!(fixture.gateway.texts().len(), before);
+    assert_eq!(fixture.gateway.texts().len(), before, "普通事件和提醒不重放");
+    // 没见过的审批不能用光秃秃的数字批准，必须带编号。
+    assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
+    assert!(fixture.jiajia.lock().responded.is_empty(), "光秃秃的 1 不批准没见过的卡片");
+    assert_eq!(fixture.jiajia.sent().last().unwrap().0, "1");
+    // 退出后发消息，之前队列里保留的全局和其他会话条目一起补发，且其他会话带会话标识。
+    let backfill = fixture.gateway.texts().last().cloned().unwrap_or_default();
+    assert!(backfill.contains("旧的全局提醒") && backfill.contains("会话「部署」\n其他会话"), "{backfill}");
+    assert!(bridge.state().pending.is_empty());
+    // 用带编号的回复可以正常批准。
+    assert_eq!(say(&bridge, "me", "1 #1").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().responded, [(T2.to_string(), json!(3), json!({ "decision": "accept" }))]);
+    assert!(bridge.state().cards.is_empty());
     fixture.jiajia.push("event", "「上下文长度问题」出错了", None, None);
     fixture.jiajia.push("bot", "「上下文长度问题」这轮报了 503", None, None);
     bridge.forward_once().await;
@@ -1043,4 +1083,167 @@ async fn jiajia_focus_request_switches_weixin_into_focus() {
     // 请求只取一次。
     bridge.take_focus_request().await;
     assert!(fixture.jiajia.lock().focus_request.is_none());
+}
+
+#[tokio::test]
+async fn vanished_focus_exit_lists_waiting_cards_and_requires_number() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Jiajia, true);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/进入 11111111").await;
+    fixture.jiajia.push_card(T2, "部署", command_request(json!(3), json!(["accept", "decline"])));
+    bridge.forward_once().await;
+    fixture.sessions.remove(T1);
+    bridge.poll_focus(true).await;
+    let text = fixture.last_text();
+    assert!(text.contains("已退出专注") && text.contains("#1") && text.contains("部署") && text.contains("1 #1"), "{text}");
+    assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
+    assert!(fixture.jiajia.lock().responded.is_empty());
+    assert_eq!(say(&bridge, "me", "1 #1").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().responded, [(T2.to_string(), json!(3), json!({ "decision": "accept" }))]);
+}
+
+#[tokio::test]
+async fn pending_flush_preserves_other_sessions_and_failed_deliveries_and_matches_status_count() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    fixture.sessions.add(T2, "写文档", "/work/docs", "空闲", view(T2, "写文档", "/work/docs", "idle", json!([]), json!([])));
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Jiajia, true);
+    say(&bridge, "me", "/会话").await;
+    say(&bridge, "me", "/进入 11111111").await;
+
+    // 队列含：失效卡片、全局提醒、其他会话提醒、当前会话提醒。
+    bridge.enqueue("已处理卡片", Some(999), None);
+    bridge.enqueue("全局提醒", None, None);
+    bridge.enqueue("文档跑完了", None, Some(T2));
+    bridge.enqueue("登录跑完了", None, Some(T1));
+    assert!(bridge.status_text("me").await.contains("还有 1 条推送没送达"));
+
+    // 发送失败时全部保留（不删任何条目）。
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    bridge.flush_pending("me").await;
+    assert_eq!(bridge.state().pending.len(), 4, "补发失败时全部保留");
+    assert!(bridge.status_text("me").await.contains("还有 1 条推送没送达"));
+
+    // 发送恢复：专注中只补发 T1，只删 T1 和已失效卡片，保留全局与 T2。
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    let before = fixture.gateway.texts().len();
+    bridge.flush_pending("me").await;
+    assert_eq!(fixture.gateway.texts()[before], "你不在时：\n\n登录跑完了");
+    let remaining: Vec<String> = bridge.state().pending.iter().map(|entry| entry.text.clone()).collect();
+    assert_eq!(remaining, ["全局提醒", "文档跑完了"]);
+    assert!(!bridge.status_text("me").await.contains("没送达"));
+
+    // 退出专注后未专注状态：可补发数为 2（全部存着的有效条目）；补发失败仍全部保留。
+    say(&bridge, "me", "/退出").await;
+    assert!(bridge.status_text("me").await.contains("还有 2 条推送没送达"));
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    bridge.flush_pending("me").await;
+    assert_eq!(bridge.state().pending.len(), 2, "未专注补发失败同样全部保留");
+
+    // 恢复后补发全部，且属于 T2 的条目能看出是哪个会话。
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    bridge.flush_pending("me").await;
+    let backfill = fixture.last_text();
+    assert_eq!(backfill, "你不在时：\n\n全局提醒\n\n会话「写文档」\n文档跑完了");
+    assert!(bridge.state().pending.is_empty());
+}
+
+#[tokio::test]
+async fn switch_race_leaves_no_ghost_card_and_bare_digit_never_approves_unseen_card() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Jiajia, true);
+    bridge.forward_once().await;
+    say(&bridge, "me", "/进入 11111111").await;
+
+    // 场景 1：模拟 poll_focus 登记专注卡片后，deliver 前已切到 T2：不发送且撤掉幽灵卡片。
+    let request = command_request(json!(11), json!(["accept", "decline"]));
+    let (card_text, card_no) = {
+        let mut inner = bridge.inner();
+        let res = super::focus::register_focus_card(&mut inner.state, T1, "重构登录", &request);
+        inner.card_prompt = true;
+        res
+    };
+    say(&bridge, "me", "/切换 22222222").await;
+    assert!(!bridge.inner().card_prompt, "切换专注必须清零 card_prompt");
+    let before = fixture.gateway.texts().len();
+    bridge.deliver_focus(Kind::Card, card_text, card_no, T1).await;
+    assert_eq!(fixture.gateway.texts().len(), before, "已切换会话，不再发送旧会话卡片");
+    assert!(bridge.state().cards.is_empty(), "不留下没见过的专注幽灵卡片");
+
+    // 场景 2：未专注时登记了 T2 的加加卡片，但 deliver 前已专注 T1：不发、保留为 unseen，退出后光秃秃的 1 不会批。
+    say(&bridge, "me", "/退出").await;
+    let msg_id = fixture.jiajia.push_card(T2, "写文档", command_request(json!(12), json!(["accept", "decline"])));
+    let msg = fixture.jiajia.changed_since(0).into_iter().find(|m| m.id == msg_id).unwrap();
+    let (text, card_id) = register_card(&mut bridge.inner().state, &msg).unwrap();
+    say(&bridge, "me", "/进入 11111111").await;
+    let before = fixture.gateway.texts().len();
+    bridge.deliver(Kind::Card, text, card_id, None).await;
+    assert_eq!(fixture.gateway.texts().len(), before, "已进入专注，不再发送加加卡片");
+    assert_eq!(bridge.state().cards.len(), 1);
+    assert!(bridge.state().cards[0].unseen);
+    say(&bridge, "me", "/退出").await;
+    assert!(!bridge.inner().card_prompt, "退出专注必须清零 card_prompt");
+    assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
+    assert!(fixture.jiajia.lock().responded.is_empty(), "光秃秃的 1 不能批准没见过的卡片");
+    assert_eq!(say(&bridge, "me", "1 #1").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().responded, [(T2.to_string(), json!(12), json!({ "decision": "accept" }))]);
+    assert!(!bridge.inner().card_prompt, "处理完卡片必须清零 card_prompt");
+
+    // 场景 3：未专注时带 thread 的推送（如后续直连跟随 direct_watch）不被 matches_push 一律丢弃。
+    let before = fixture.gateway.texts().len();
+    bridge.deliver(Kind::Reply, "直连跟随回复".into(), None, Some(T2)).await;
+    assert_eq!(fixture.gateway.texts().len(), before + 1);
+    assert_eq!(fixture.last_text(), "直连跟随回复");
+}
+
+#[tokio::test]
+async fn take_focus_request_aborts_when_user_manually_focuses_during_async_wait() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
+    let bridge = Arc::new(fixture.bridge());
+    say(&bridge, "me", "先打个招呼").await;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut state = fixture.sessions.lock();
+        state.view_started = Some(started_tx);
+        state.view_resume = Some(resume_rx);
+    }
+    fixture.jiajia.lock().focus_request = Some(crate::remote_control::jiajia::FocusRequest {
+        thread_id: T2.into(),
+        title: "写文档".into(),
+        at: now_ms(),
+    });
+    let task = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.take_focus_request().await })
+    };
+    started_rx.await.unwrap();
+    // 异步等待期间，用户手动专注了 T1。
+    say(&bridge, "me", "/进入 11111111").await;
+    let texts_after_manual = fixture.gateway.texts().len();
+    let _ = resume_tx.send(());
+    task.await.unwrap();
+    assert_eq!(bridge.state().focus["me"].thread_id, T1, "不覆盖用户手动专注的会话");
+    assert_eq!(fixture.gateway.texts().len(), texts_after_manual, "放弃且不发切换通知");
+}
+
+#[tokio::test]
+async fn poll_focus_ignores_null_error_message() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+    let turns = json!([
+        turn("t-old", "completed", json!([agent("登录页改好了")])),
+        { "turnId": "t-ok", "status": "completed", "error": { "message": null }, "items": [agent("正常完成")] }
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", turns, json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(fixture.last_text(), "正常完成", "error.message 为 null 不算失败轮次");
 }

@@ -314,7 +314,7 @@ fn owner_is_linked_user_or_the_single_allowlisted_peer() {
 fn card_text_lists_the_options_the_request_supports() {
     let request = command_request(json!(7), json!(["accept", "acceptForSession", "decline"]));
     let options = card_options(&request);
-    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false };
+    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false, unseen: false };
     let text = card_text(&card, &request, 0);
     assert!(text.starts_with("⚠️ #2 会话「修 bug」等你审批：要运行命令 `cargo test`"), "{text}");
     assert!(text.ends_with("回复 1 同意 · 2 本会话都同意 · 3 拒绝"), "{text}");
@@ -586,10 +586,14 @@ async fn several_pending_cards_are_told_apart_by_number() {
     assert!(fixture.gateway.texts().last().unwrap().contains("卡片 #2 可以回复：1 同意 · 2 拒绝并停止"));
 
     say(&bridge, "me", "拒绝 #2").await;
+    // 处理完一张卡片后 card_prompt 清零：光秃秃的数字不再默认批准另一张卡片，需要带编号。
     say(&bridge, "me", "1").await;
+    assert_eq!(fixture.jiajia.lock().responded.len(), 1, "处理完卡片后光秃秃的数字不误批其他卡片");
+    assert_eq!(fixture.jiajia.sent().last().unwrap().0, "1");
+    say(&bridge, "me", "1 #1").await;
     let responded = fixture.jiajia.lock().responded.clone();
     assert_eq!(responded[0], ("thread-2".to_string(), json!(2), json!({ "decision": "cancel" })), "只有 cancel 时「拒绝」就是它");
-    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "只剩一张时不用带编号");
+    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "带编号正常批准剩下的卡片");
 }
 
 /// 卡片之后加加又说了话（比如问「选 1 还是 2」）：光秃秃的数字是在回答加加，要带编号才算审批。
