@@ -20,6 +20,15 @@ use crate::remote_control::jiajia::events::{Phase, clip, project_name};
 use crate::remote_control::jiajia::tools::relative_time;
 use crate::remote_control::uploads::{Attachment, AttachmentKind};
 
+#[derive(Default)]
+pub(super) struct ReceivedAttachments {
+    pub attachments: Vec<Attachment>,
+    pub warnings: Vec<String>,
+    pub inbox: Option<Inbox>,
+    pub documents: Vec<(String, String)>,
+    pub unreadable: Vec<(String, String)>,
+}
+
 /// `/会话` 最多列几条。
 pub const LIST_LIMIT: usize = 10;
 /// `/会话` 列出的编号多久内有效。
@@ -818,17 +827,18 @@ impl JiajiaBridge {
             self.reply(peer, token, &format!("这条没发给「{title}」：{error}\n发 /退出 回到{back}。")).await;
             return Inbound::Handled;
         }
-        let (attachments, warnings, _inbox) = if message.has_attachments() { self.receive_attachments(message, &focus.cwd).await } else { (Vec::new(), Vec::new(), None) };
+        let received = self.receive_attachments(message, &focus.cwd).await;
+        let _inbox = received.inbox;
         let body = text.trim();
-        if body.is_empty() && attachments.is_empty() {
+        if body.is_empty() && received.attachments.is_empty() {
             if message.has_attachments() {
-                let reason = warnings.first().map(String::as_str).unwrap_or("没有可用附件");
+                let reason = received.warnings.first().map(String::as_str).unwrap_or("没有可用附件");
                 self.reply(peer, token, &format!("附件没收到，没发给「{title}」：{}", clip(reason, 160))).await;
             }
             return Inbound::Handled;
         }
         let body = if body.is_empty() { "请看附件。" } else { body };
-        match self.send_focus_turn(peer, Some(token), &focus.thread_id, body, &attachments).await {
+        match self.send_focus_turn(peer, Some(token), &focus.thread_id, body, &received.attachments).await {
             Ok(_) => {
                 {
                     let mut inner = self.inner();
@@ -836,8 +846,8 @@ impl JiajiaBridge {
                     inner.focus_busy = true;
                     inner.focus_polled_at = 0;
                 }
-                if !warnings.is_empty() {
-                    self.reply(peer, token, &format!("有 {} 个附件没收到：{}", warnings.len(), clip(&warnings[0], 160))).await;
+                if !received.warnings.is_empty() {
+                    self.reply(peer, token, &format!("有 {} 个附件没收到：{}", received.warnings.len(), clip(&received.warnings[0], 160))).await;
                 }
                 self.start_typing(peer, token).await;
             }
@@ -887,8 +897,14 @@ impl JiajiaBridge {
 
     /// 微信附件下载到会话目录的 `.codex-plus/weixin/inbox/` 下（和直连一样），转成远程控制的附件。
     /// 收件目录的锁要拿到发送完，所以一起返回。
-    async fn receive_attachments(&self, message: &WeixinMessage, cwd: &str) -> (Vec<Attachment>, Vec<String>, Option<Inbox>) {
-        let failed = || (Vec::new(), vec!["无法准备微信附件收件目录".to_string()], None);
+    pub(super) async fn receive_attachments(&self, message: &WeixinMessage, cwd: &str) -> ReceivedAttachments {
+        if !message.has_attachments() {
+            return ReceivedAttachments::default();
+        }
+        let failed = || ReceivedAttachments {
+            warnings: vec!["无法准备微信附件收件目录".to_string()],
+            ..Default::default()
+        };
         let dir = if !cwd.is_empty() && Path::new(cwd).is_dir() {
             PathBuf::from(cwd)
         } else {
@@ -912,7 +928,13 @@ impl JiajiaBridge {
                 path: attachment.path.clone(),
             })
             .collect();
-        (attachments, downloaded.warnings, Some(inbox))
+        ReceivedAttachments {
+            attachments,
+            warnings: downloaded.warnings,
+            inbox: Some(inbox),
+            documents: downloaded.text_files,
+            unreadable: downloaded.unreadable_text_files,
+        }
     }
 
     // ---------- 后台：转发钉住会话的回复和审批 ----------

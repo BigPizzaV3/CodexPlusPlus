@@ -1087,6 +1087,8 @@ mod tests {
         let image = PathBuf::from("workspace/inbox/image.png");
         let file = PathBuf::from("workspace/inbox/report.txt");
         let downloaded = DownloadedAttachments {
+            text_files: Vec::new(),
+            unreadable_text_files: Vec::new(),
             attachments: vec![
                 media::LocalAttachment {
                     path: image.clone(),

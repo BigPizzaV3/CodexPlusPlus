@@ -689,3 +689,56 @@ async fn downloaded_files_are_owned_before_exposure_and_registration_failure_is_
     assert_eq!(result.warnings, ["无法登记微信附件归属"]);
     assert!(blocked.path().join("marker.backup").exists());
 }
+
+#[tokio::test]
+async fn unreadable_text_files_do_not_pollute_shared_warnings() {
+    let server = MockServer::start().await;
+    let key = parse_hex_key(KEY).unwrap();
+    let part = vec![b'x'; 20 * 1024];
+    for (route, plain) in [
+        ("/pdf", b"%PDF-1.7".as_slice()),
+        ("/first", part.as_slice()),
+        ("/second", part.as_slice()),
+        ("/binary", b"a\0b".as_slice()),
+        ("/badutf8", b"\xff\xfe".as_slice()),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(encrypt(plain, &key)))
+            .mount(&server)
+            .await;
+    }
+    let file = |name: &str, route: &str| {
+        json!({"type": 4, "file_item": {
+            "file_name": name,
+            "media": {"full_url": format!("{}{route}", server.uri()), "aes_key": STANDARD.encode(KEY)}
+        }})
+    };
+    let msg = message(json!([
+        file("report.pdf", "/pdf"),
+        file("a.txt", "/first"),
+        file("b.txt", "/second"),
+        file("c.csv", "/binary"),
+        file("d.txt", "/badutf8")
+    ]));
+    let root = tempfile::tempdir().unwrap();
+    let inbox = Inbox::create(root.path()).unwrap();
+    let result = client(&server).download_attachments(&msg, &inbox).await;
+    assert!(result.warnings.is_empty(), "读不了的文本附件不能污染共用 warnings：{:?}", result.warnings);
+    assert_eq!(result.attachments.len(), 5);
+    assert_eq!(result.text_files.len(), 1);
+    assert_eq!(result.text_files[0].0, "a.txt");
+    let reasons: Vec<(&str, &str)> = result
+        .unreadable_text_files
+        .iter()
+        .map(|(n, r)| (n.as_str(), r.as_str()))
+        .collect();
+    assert_eq!(reasons.len(), 4);
+    assert_eq!(reasons[0].0, "report.pdf");
+    assert!(reasons[0].1.contains("暂不支持"));
+    assert_eq!(reasons[1].0, "b.txt");
+    assert!(reasons[1].1.contains("累计超过 32 KiB"));
+    assert_eq!(reasons[2].0, "c.csv");
+    assert!(reasons[2].1.contains("二进制"));
+    assert_eq!(reasons[3].0, "d.txt");
+    assert!(reasons[3].1.contains("UTF-8"));
+}
