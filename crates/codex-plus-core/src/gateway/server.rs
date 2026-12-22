@@ -658,13 +658,16 @@ async fn handle_images(
                 answer = retry_answer;
             }
         }
-        if upstream.is_success() && gateway.inline_image_urls_for(agent) {
-            // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
-            if let Ok(client) =
-                crate::http_client::proxied_client_for_relay(&relay.user_agent, &relay)
+        if upstream.is_success() {
+            if gateway.inline_image_urls_for(agent)
+                && let Ok(client) =
+                    crate::http_client::proxied_client_for_relay(&relay.user_agent, &relay)
             {
+                // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
                 answer = crate::gateway::images::inline_image_urls(answer, &client).await;
             }
+            // OpenAI Images 兼容：Grok Imagine 等上游成功 JSON 响应缺少 created 时补齐 Unix 秒整数（#3907）。
+            answer = crate::gateway::images::ensure_openai_image_created(answer);
         }
         log.entry.status_code = upstream.status_code;
         log.entry.success = upstream.is_success();

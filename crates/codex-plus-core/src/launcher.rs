@@ -5954,7 +5954,10 @@ async fn handle_image_proxy_connection(
     } else {
         upstream.content_type.clone()
     };
-    let body = upstream.read_body().await?;
+    let mut body = upstream.read_body().await?;
+    if is_success {
+        body = crate::gateway::images::ensure_openai_image_created(body);
+    }
     write_http_response(stream, &status, &content_type, &body).await?;
     log_helper_response(
         if is_success {
@@ -10768,6 +10771,69 @@ mod tests {
         assert!(request_line.starts_with("POST /v1/images/generations HTTP/1.1"));
         assert_eq!(upstream_request.body, request_body);
         crate::paths::set_settings_path_for_tests(previous_settings_path);
+    }
+
+    #[tokio::test]
+    async fn helper_backfills_missing_created_for_direct_image_generation_response() {
+        let _settings_guard = crate::paths::settings_path_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let previous_settings_path =
+            crate::paths::set_settings_path_for_tests(Some(settings_path.clone()));
+        let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let settings = serde_json::json!({
+            "relayProfiles": [{
+                "id": "images",
+                "name": "Images",
+                "baseUrl": format!("http://{upstream_addr}/v1"),
+                "upstreamBaseUrl": format!("http://{upstream_addr}/v1"),
+                "apiKey": "sk-test",
+                "protocol": "responses",
+                "relayMode": "mixedApi"
+            }],
+            "activeRelayId": "images"
+        });
+        std::fs::write(settings_path, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await.unwrap();
+            let body = br#"{"data":[{"b64_json":"EEEE"}],"usage":{"total_tokens":3}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            request
+        });
+        let request_body = br#"{"model":"grok-imagine-image","prompt":"draw a cat"}"#;
+        let headers = format!(
+            "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            request_body.len()
+        );
+        let mut request = headers.into_bytes();
+        request.extend_from_slice(request_body);
+
+        let response = send_raw_helper_request(&request).await;
+        let _ = upstream.await.unwrap();
+        crate::paths::set_settings_path_for_tests(previous_settings_path);
+
+        let response_text = String::from_utf8_lossy(&response);
+        assert!(response_text.starts_with("HTTP/1.1 200 OK"), "{response_text}");
+        let body_start = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let parsed: serde_json::Value = serde_json::from_slice(&response[body_start..]).unwrap();
+        assert_eq!(parsed["data"][0]["b64_json"], "EEEE");
+        assert!(
+            parsed["created"].as_u64().is_some_and(|ts| ts > 0),
+            "直连代理生图成功响应缺少 created 时应补齐 Unix 秒整数：{parsed}"
+        );
     }
 
     #[test]
