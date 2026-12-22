@@ -58,12 +58,12 @@ https://codex.example.com/#pair=ABCD2345
 ### 局域网配对链接（可选）
 
 ```text
-https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位小写hex>[&net=<id>&ticket=<proof>][&cf=<public_host>][&alt=<ip1,ip2,...>]
+https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<proof>][&cf=<public_host>][&alt=<ip1,ip2,...>]
 ```
 
-- `fp`：局域网自签证书的 SHA-256 指纹（64 位十六进制，无冒号）。**仅用于校验该局域网自签证书，绝不可套用到公网 `cf` 域名上。**
+- `fp`：局域网自签证书的 SHA-256 指纹（64 位十六进制，无冒号，当前为大写，比对时请忽略大小写）。**仅用于校验该局域网自签证书，绝不可套用到公网 `cf` 域名上。**
 - `alt`：同证书下最多 4 个备用内网 / Tailscale IP（共用同一 `<lan_port>` 与 `fp`）。
-- `cf`：若此时公网隧道也在线，附带公网隧道主机名（无端口，走标准公网 `https://<cf>` 与系统 CA 校验）。
+- `cf`：若此时公网隧道也在线，附带公网隧道主机名（默认 443 不带端口；固定域名用了其他端口时为 `host:port`。走标准公网 `https://<cf>` 与系统 CA 校验）。
 - `net` / `ticket`：内部跨网传输参数，HTTP/WebSocket 第三方客户端应安全忽略，不要记录日志。
 
 ### 配对码约束（`devices.rs`）
@@ -413,6 +413,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位小写hex>[&net=<id>&tick
 - 校验 `meta.threadId === previous.threadId`、`base === expectedSeq`、`seq === expectedSeq + 1`、`0 <= keep <= previous.turns.length`。
   - 特殊情况：重连首帧若服务端校验通过游标续传，会直接下发 `base === lastSeq`、`seq === lastSeq + 1`；若校验未通过，会安全回退为 `seq === 1`（`type: "view"` 或 `base: 0` 的 `delta`）。
   - 当 `base === 0` 时，必须验证 `previous.prefix` 非空且等于 `frame.prefix`。
+  - 只有 0 或 1 轮的会话没有已完成前缀，`view` 帧和 `base > 0` 的 `delta` 帧里 `prefix` 都是空字符串，属于正常情况，不要因此拒收。
 - **`keep` 不包含 `append` 所在的轮次**（`sync.rs:94-99` 先写入 `frame["keep"] = keep`，再处理 `append` 后才做 `keep += 1` 切片 `turns[keep..]`）：
   1. 先保留前 `keep` 轮：`nextTurns = previous.turns.slice(0, keep)`。
   2. 如果存在 `append`：取 `previous.turns[keep]`（注意下标是 **`keep`**，不是 `keep - 1`！），将 `items[append.index].text` 追加 `append.text`，把修改后的该轮 push 进 `nextTurns`。

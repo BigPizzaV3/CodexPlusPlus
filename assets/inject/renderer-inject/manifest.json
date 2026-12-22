@@ -213,7 +213,7 @@
     {
       "name": "91-remote-sessions.js",
       "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
-      "lines": 559
+      "lines": 561
     },
     {
       "name": "91-extension-rpc.js",

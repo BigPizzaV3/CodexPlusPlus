@@ -101,7 +101,9 @@
     let page = null;
     if (!tailOnly && !before && thread.historyMode) {
       try {
-        page = await codexPlusRemoteTurns(client, threadId, null, null, limit);
+        // 刚开始的一轮可能还没进分页历史，由下面从窗口缓存补上。先给它留一个位置：补上后仍不超过上限，
+        // 这里和 Rust 端都不会裁掉第一轮，earlierCursor 才和页面看到的第一轮对得上。
+        page = await codexPlusRemoteTurns(client, threadId, null, null, live ? limit - 1 : limit);
       } catch (error) {
         if (!/unknown variant|method not found|not supported|unrecognized/i.test(String(error))) throw error;
       }
