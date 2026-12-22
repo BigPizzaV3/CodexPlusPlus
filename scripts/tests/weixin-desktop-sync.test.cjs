@@ -696,6 +696,21 @@ function setupNotesExtension({ loaded = true, entries = [], paragraphs = [] } = 
   };
 }
 
+test("focused desktop sessions fold notes when Weixin is bound but nothing is queued for sync", () => {
+  const marker = "WEIXIN_ATTACHMENTS " + "d".repeat(32);
+  const note = `[微信专注回传 ${marker}]\n仅当上面的用户请求交付图片或文件时，使用 ${marker} []。[/微信专注回传说明]`;
+  for (const settings of [{ weixinConnectEnabled: true }, { weixinConnectEnabled: false, weixinConnectAccountId: "bot" }]) {
+    const paragraph = createFakeParagraph(note);
+    const h = setupNotesExtension({ loaded: true, entries: [], paragraphs: [paragraph] });
+    assert.equal(h.context.window.getRefresh(), null);
+    Object.assign(h.context.codexPlusBackendSettings, settings);
+    h.handlers.get("settings/loaded")();
+    assert.equal(typeof h.context.window.getRefresh(), "function");
+    assert.ok(paragraph.note, "专注电脑端已有会话时也要折叠说明");
+    h.dispose();
+  }
+});
+
 test("without synced Weixin sessions, note folding stays inactive and toggles on settings changes", () => {
   const marker = "WEIXIN_ATTACHMENTS " + "c".repeat(32);
   const note = `[微信专注回传 ${marker}]\n仅当上面的用户请求交付图片或文件时，使用 ${marker} []。[/微信专注回传说明]`;

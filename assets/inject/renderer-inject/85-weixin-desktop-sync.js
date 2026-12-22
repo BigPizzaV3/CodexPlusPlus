@@ -43,12 +43,14 @@
   let weixinNoteStyle = null;
   let weixinNoteActive = false;
 
-  function hasWeixinDesktopSyncEntries() {
-    return typeof codexPlusBackendSettingsLoaded !== "undefined"
-      && codexPlusBackendSettingsLoaded === true
-      && typeof codexPlusBackendSettings === "object"
-      && Array.isArray(codexPlusBackendSettings?.weixinDesktopSync)
-      && codexPlusBackendSettings.weixinDesktopSync.length > 0;
+  // 专注的往往是电脑端已有会话，不在 weixinDesktopSync 清单里（那里只有微信新建或直连的），
+  // 所以按「开着连接、绑过账号或有同步记录」判断用没用微信；停用连接后旧说明仍保持折叠。
+  function codexPlusWeixinInUse() {
+    if (typeof codexPlusBackendSettingsLoaded === "undefined" || codexPlusBackendSettingsLoaded !== true) return false;
+    const settings = codexPlusBackendSettings;
+    return settings?.weixinConnectEnabled === true
+      || !!settings?.weixinConnectAccountId
+      || (Array.isArray(settings?.weixinDesktopSync) && settings.weixinDesktopSync.length > 0);
   }
 
   function weixinNoteSummaryLabel() {
@@ -135,7 +137,7 @@
   }
 
   function syncWeixinMessageNotesActive(enabled) {
-    const wanted = !!enabled && hasWeixinDesktopSyncEntries();
+    const wanted = !!enabled && codexPlusWeixinInUse();
     if (wanted) {
       if (!weixinNoteActive) {
         if (typeof ensureCodexPlusScopedStyle === "function") {
