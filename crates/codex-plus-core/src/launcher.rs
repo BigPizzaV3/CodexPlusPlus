@@ -989,7 +989,7 @@ where
         }
         timeline.mark("dream_skin_theme", 30);
         #[cfg(windows)]
-        crate::dream_skin::sync_dream_skin_base_theme_in_home(
+        let _ = crate::dream_skin::sync_dream_skin_base_theme_in_home(
             &home,
             &hooks.state_dir(),
             settings.enhancements_enabled

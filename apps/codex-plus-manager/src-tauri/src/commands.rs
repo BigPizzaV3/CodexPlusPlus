@@ -6224,37 +6224,37 @@ pub async fn activate_dream_skin_theme(
     let theme_changed = previous_runtime_signature
         != codex_plus_core::assets::dream_skin_runtime_content_signature(&settings);
     let (runtime, saved_for_next_launch, message) = if should_apply {
-        if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
+        match codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
             true,
             &settings.codex_app_dream_skin_theme_config,
         ) {
-            (
+            Err(error) => (
                 codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
                 true,
                 format!("主题已保存，下次启动生效；同步基础主题失败：{error}"),
-            )
-        } else if theme_changed {
-            (
+            ),
+            Ok(_) if theme_changed => (
                 codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
                     true, false,
                 ),
                 true,
                 "主题已保存；为避免不同主题样式残留，需要重启 Codex 后完整切换。".to_string(),
-            )
-        } else {
-            match codex_plus_core::dream_skin_runtime::apply_dream_skin_live(
-                request.debug_port,
-                request.helper_port,
-            )
-            .await
-            {
-                Ok(runtime) => (runtime, false, "Dream Skin 主题已应用。".to_string()),
-                Err(error) => (
-                    codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port)
-                        .await,
-                    true,
-                    format!("主题已保存，下次启动生效；实时应用失败：{error}"),
-                ),
+            ),
+            Ok(base_theme_changed) => {
+                let live = codex_plus_core::dream_skin_runtime::apply_dream_skin_live(
+                    request.debug_port,
+                    request.helper_port,
+                )
+                .await
+                .map_err(|error| error.to_string());
+                let fallback_status = if !base_theme_changed && live.is_err() {
+                    codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await
+                } else {
+                    codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(
+                        true, false,
+                    )
+                };
+                activate_dream_skin_same_theme_outcome(base_theme_changed, live, fallback_status)
             }
         }
     } else {
@@ -6286,20 +6286,81 @@ pub async fn dream_skin_status(
     )
 }
 
+fn activate_dream_skin_same_theme_outcome(
+    base_theme_changed: bool,
+    live: Result<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, String>,
+    fallback_status: codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus,
+) -> (codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, bool, String) {
+    if base_theme_changed {
+        let message = if live.is_ok() {
+            "主题已应用；基础主题配置已更新，重启 Codex 后完整生效。".to_string()
+        } else {
+            "主题已保存，基础主题配置已更新，重启 Codex 后生效。".to_string()
+        };
+        return (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                true, false,
+            ),
+            true,
+            message,
+        );
+    }
+    match live {
+        Ok(runtime) => (runtime, false, "Dream Skin 主题已应用。".to_string()),
+        Err(error) => (
+            fallback_status,
+            true,
+            format!("主题已保存，下次启动生效；实时应用失败：{error}"),
+        ),
+    }
+}
+
+fn restore_dream_skin_outcome(
+    base_theme_changed: bool,
+    codex_running: bool,
+    live: Result<(), String>,
+) -> (codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, String) {
+    match live {
+        Ok(()) if !base_theme_changed => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::restored(),
+            "已恢复 Codex 原始外观。".to_string(),
+        ),
+        Ok(()) => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                false, false,
+            ),
+            "外观配置已恢复，重启 Codex 后完整生效。".to_string(),
+        ),
+        Err(_) if !codex_running => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(false, false),
+            "已恢复 Codex 原始外观，下次启动 Codex 生效。".to_string(),
+        ),
+        Err(error) => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                false, false,
+            ),
+            format!("外观配置已恢复，重启 Codex 后完整生效；当前无法清理实时皮肤：{error}"),
+        ),
+    }
+}
+
 #[tauri::command]
 pub async fn restore_dream_skin(
     request: DreamSkinRuntimeRequest,
 ) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus> {
     let store = SettingsStore::default();
-    if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
+    let base_theme_changed = match codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
         false,
         &codex_plus_core::settings::DreamSkinThemeConfig::default(),
     ) {
-        return failed(
-            &format!("恢复 Codex 原始外观失败：{error}"),
-            codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
-        );
-    }
+        Ok(changed) => changed,
+        Err(error) => {
+            return failed(
+                &format!("恢复 Codex 原始外观失败：{error}"),
+                codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
+            );
+        }
+    };
     if let Err(error) = store.update(json!({
         "codexAppDreamSkinEnabled": false,
         "codexAppDreamSkinPaused": false
@@ -6309,16 +6370,13 @@ pub async fn restore_dream_skin(
             codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(false, false),
         );
     }
-    let live = codex_plus_core::dream_skin_runtime::pause_dream_skin_live(request.debug_port).await;
-    let status =
-        codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(false, false);
-    match live {
-        Ok(()) => ok("外观配置已恢复，重启 Codex 后完整生效。", status),
-        Err(error) => ok(
-            &format!("外观配置已恢复，重启 Codex 后完整生效；当前无法清理实时皮肤：{error}"),
-            status,
-        ),
-    }
+    let live = codex_plus_core::dream_skin_runtime::pause_dream_skin_live(request.debug_port)
+        .await
+        .map_err(|error| error.to_string());
+    let codex_running = live.is_ok()
+        || !codex_plus_core::watcher::find_session_index_cleanup_blocking_processes().is_empty();
+    let (status, message) = restore_dream_skin_outcome(base_theme_changed, codex_running, live);
+    ok(&message, status)
 }
 
 fn dream_skin_market_payload(
@@ -15314,6 +15372,48 @@ base_url = "https://example.invalid/v1"
         assert!(activation.contains("previous_runtime_signature"));
         assert!(activation.contains("theme_changed"));
         assert!(activation.contains("pending_restart"));
+    }
+
+    #[test]
+    fn restore_dream_skin_skips_restart_prompt_when_live_cleaned_and_base_theme_unchanged() {
+        let (status, message) = restore_dream_skin_outcome(false, true, Ok(()));
+        assert!(!status.restart_required, "实时清理成功且未改基础主题时不应要求重启");
+        assert_eq!(status.state, codex_plus_core::dream_skin_runtime::DreamSkinState::Pass);
+        assert!(!message.contains("重启"), "提示文案不应提示重启：{message}");
+
+        // 基础主题文件被改动（例如 Windows config.toml 被还原）时，仍应提示重启。
+        let (status, message) = restore_dream_skin_outcome(true, true, Ok(()));
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex"));
+
+        // Codex 没在运行时，不应提示重启，给出下次启动生效提示。
+        let (status, message) = restore_dream_skin_outcome(false, false, Err("connection refused".into()));
+        assert!(!status.restart_required);
+        assert_eq!(status.state, codex_plus_core::dream_skin_runtime::DreamSkinState::NotRunning);
+        assert!(message.contains("下次启动"));
+
+        // Codex 在运行但实时清理失败时，应提示重启并附带失败原因。
+        let (status, message) = restore_dream_skin_outcome(false, true, Err("cdp timeout".into()));
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex") && message.contains("cdp timeout"));
+    }
+
+    #[test]
+    fn activate_dream_skin_prompts_restart_when_base_theme_changed_without_theme_switch() {
+        let live_ok = Ok(codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::restored());
+        let fallback = codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(true, false);
+
+        let (status, saved_for_next_launch, message) =
+            activate_dream_skin_same_theme_outcome(true, live_ok.clone(), fallback.clone());
+        assert!(saved_for_next_launch, "基础主题文件改动时应标记需重启生效");
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex"));
+
+        let (status, saved_for_next_launch, message) =
+            activate_dream_skin_same_theme_outcome(false, live_ok, fallback);
+        assert!(!saved_for_next_launch, "基础主题未改动且实时应用成功时不应要求重启");
+        assert!(!status.restart_required);
+        assert!(!message.contains("重启"));
     }
 
     #[test]

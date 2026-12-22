@@ -190,7 +190,7 @@ fn change_module(install: bool) -> anyhow::Result<Value> {
     let store = SettingsStore::default();
     let directory = codex_plus_core::paths::default_app_state_dir();
     if !install {
-        codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
+        let _ = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
             false, &DreamSkinThemeConfig::default(),
         )?;
     }

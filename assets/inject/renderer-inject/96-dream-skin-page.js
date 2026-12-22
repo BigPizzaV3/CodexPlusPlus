@@ -124,8 +124,8 @@
 
   async function codexPlusSkinActivate(key) {
     const result = await codexPlusSkinRun(`activate:${key}`, "activate", { key });
-    if (result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = result.savedForNextLaunch === true;
+    if (result?.status === "ok" || result?.status === "pending_restart") {
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.savedForNextLaunch === true;
       codexPlusSkinRender();
     }
   }
@@ -133,7 +133,7 @@
   async function codexPlusSkinRestore() {
     const result = await codexPlusSkinRun("restore", "restore", {});
     if (result?.status === "pending_restart" || result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = true;
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.restartRequired === true;
       codexPlusSkinRender();
     }
   }
