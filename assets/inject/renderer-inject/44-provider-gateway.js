@@ -687,6 +687,7 @@
         break;
       // 本地账号的名字、用户名、邮箱在管理器里改（和管理器「编辑资料」同一处）。
       case "edit-local-profile": void postJson("/manager/open", { page: "relay" }); break;
+      case "toggle-unlock": await codexPlusLoginIdentityChoose(codexPlusGatewayPageState.login?.localLogin ? "none" : "local"); break;
       case "restart-codex": await codexPlusLoginIdentityRestart(); break;
       case "disconnect-cancel":
         codexPlusGatewayCloseDisconnect();
@@ -698,7 +699,7 @@
     return true;
   }
 
-  /** 下拉的值：local 本地账号、none 不登录、account:<id> ChatGPT 账号、"" 尚未指定（和管理器 nativeAuthSelection 一致）。 */
+  /** 下拉的值：local 纯 API 并解锁更多入口、none 纯 API、account:<id> ChatGPT 账号、"" 尚未指定。 */
   function codexPlusLoginIdentityValue(login) {
     if (login?.localLogin) return "local";
     if (login?.selection?.mode === "none") return "none";
@@ -788,29 +789,35 @@
     renderCodexPlusProviderPage();
   }
 
-  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号 / 本地账号 / 不登录，和管理器同一个选择。 */
+  /** 侧栏底部的「Codex 登录身份」：ChatGPT 账号或纯 API（下面带「解锁更多入口」开关），和管理器同一个选择。 */
   function renderCodexPlusLoginIdentity() {
     const state = codexPlusGatewayPageState;
     const login = state.login;
     if (!login) return "";
-    const value = codexPlusLoginIdentityValue(login);
+    const unlocked = Boolean(login.localLogin);
+    const value = unlocked ? "none" : codexPlusLoginIdentityValue(login);
     const blocked = login.localLoginBlockedReason || "";
     const accounts = login.accounts || [];
     const options = [
       ...(value ? [] : [["", login.actualLabel || "尚未指定"]]),
       ...accounts.map((account) => [`account:${account.id}`, account.name || account.email || account.id]),
       ...(value.startsWith("account:") && !accounts.some((account) => `account:${account.id}` === value) ? [[value, "已选账号不可用"]] : []),
-      // 官方登录供应商下模型请求要用真实登录：虚拟账号置灰，原因写在下面。
-      ["local", "虚拟账号", Boolean(blocked) && value !== "local"],
-      ["none", "不登录"],
+      ["none", "纯 API"],
     ];
     const blocker = login.drift || login.restartBlockedReason || "";
-    const localHelp = `代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。${login.localLoginLaunchHint ? "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。" : ""}<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>`;
     const help = blocker
       ? escapeHtml(blocker)
-      : value === "local"
-        ? localHelp
-        : escapeHtml(blocked ? `虚拟账号暂不可用：${blocked}` : "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。");
+      : value === "none" ? "不登录 ChatGPT，用供应商的 API Key。" : value ? "使用所选的 ChatGPT 账号登录。" : "选一个登录身份。";
+    // 官方登录供应商下模型请求要用真实登录：不让打开并写明原因；已经开着的仍可关。
+    const unlockHelp = blocked
+      ? escapeHtml(blocked)
+      : `<span>用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
+    const unlockDisabled = state.loginBusy || state.loginRestarting || (Boolean(blocked) && !unlocked);
+    const unlock = value === "none" ? `<div class="codex-plus-provider-login">
+      <div class="codex-plus-provider-sidebar-header"><span>解锁更多入口</span></div>
+      <div class="codex-plus-provider-login-controls">${codexPlusProviderToggleHtml(unlocked, "解锁更多入口", `data-codex-gateway-action="toggle-unlock"${unlockDisabled ? " disabled" : ""}`)}</div>
+      <div class="codex-plus-provider-help">${unlockHelp}</div>
+    </div>` : "";
     const showRestart = state.loginPendingRestart && !codexPlusIsMultiInstance();
     const restartDisabled = state.loginBusy || state.loginRestarting || Boolean(blocker);
     const restartTitle = blocker || "重启 Codex 应用登录选择";
@@ -821,7 +828,7 @@
       ? "正在保存…"
       : state.loginRestarting
         ? "正在重启 Codex…"
-        : `${help}${blocker ? "" : " 改完重启 Codex 后生效。"}`;
+        : `<span>${help}</span>${blocker ? "" : " <span>改完重启 Codex 后生效。</span>"}`;
     const restartError = state.loginRestartError
       ? `<div class="codex-plus-provider-login-error" role="alert">${escapeHtml(state.loginRestartError)}</div>`
       : "";
@@ -829,7 +836,7 @@
       <div class="codex-plus-provider-sidebar-header"><span>Codex 登录身份</span></div>
       <div class="codex-plus-provider-login-controls">${codexPlusProviderMenu("login-identity", value, options, "Codex 登录身份", state.loginBusy || state.loginRestarting ? "disabled" : "")}${restartButton}</div>
       <div class="codex-plus-provider-help">${helpBody}${restartError}</div>
-    </div>`;
+    </div>${unlock}`;
   }
 
   /** 别处（管理器）改了登录身份：变了才重绘；正在保存、重启或菜单开着时不打断。 */

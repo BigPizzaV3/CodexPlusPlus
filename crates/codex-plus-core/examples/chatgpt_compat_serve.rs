@@ -31,6 +31,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     if let Some(app) = std::env::var_os("CODEX_PLUS_MEMORY_LOGIN_APP") {
         codex_plus_core::chatgpt_compat_apply::reconcile(&home, true, false)?;
+        codex_plus_core::chatgpt_compat_apply::prefer_work_home(&home)?;
         let (key, value) = codex_plus_core::codex_login_proxy::launch_env(app.as_ref())?;
         println!("{key}={value}");
     }

@@ -7,7 +7,8 @@
   margin: 0;
   padding: 0 14px 12px 56px;
 }
-/* 展开的「编辑资料」后面，提示与资料区左缘（14px）对齐。 */
+/* 「解锁更多入口」和「编辑资料」后面，提示与它们的左缘（14px）对齐。 */
+.native-auth-control > .native-auth-unlock + .native-auth-notice,
 .native-auth-control > .local-account-profile + .native-auth-notice {
   margin-top: 0;
   padding-left: 14px;
@@ -42,6 +43,11 @@
 .subscription-policy input[type="number"]::-webkit-outer-spin-button {
   -webkit-appearance: none;
   margin: 0;
+}
+/* 说明里有「需要从 Codex++ 启动」，不能被截断。 */
+:root .shell .native-auth-unlock .cx-row-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 :root .shell .native-auth-current > .cx-row-main {
   flex: 0 0 auto;

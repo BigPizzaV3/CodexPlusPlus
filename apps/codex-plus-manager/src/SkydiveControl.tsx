@@ -12,7 +12,7 @@ const guide = "https://help.openai.com/en/articles/20001745-using-skydive-on-mac
 /** 只接收不含敏感信息的登录状态标记，用来提前提示「为什么 ChatGPT 里看不到 Skydive」。 */
 export type SkydiveControlProps = {
   onComputerUse?: () => void;
-  /** 选了「本地账号」（虚拟账号）。 */
+  /** 纯 API 下开了「解锁更多入口」。 */
   chatgptCompatEnabled?: boolean;
   /** 已开启「跳过云会话连接」。 */
   codexAppSkipCloudSession?: boolean;
@@ -74,12 +74,12 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
     <CxCard className="native-auth-control">
       {chatgptCompatEnabled === true ? (
         <p className="native-auth-error native-auth-notice" data-skydive="compat" role="status">
-          {t("当前「Codex 登录身份」是本地账号（虚拟账号），ChatGPT / Codex 不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
+          {t("当前「Codex 登录身份」是「纯 API」并解锁了更多入口，ChatGPT / Codex 仍不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
         </p>
       ) : null}
       {nativeAuthMode === "none" ? (
         <p className="native-auth-error native-auth-notice" data-skydive="noLogin" role="status">
-          {t("当前「Codex 登录身份」是「不登录」，Skydive 无法使用。请选择已保存的真实 ChatGPT 账号，应用后重启 Codex。")}{keepRelay}
+          {t("当前「Codex 登录身份」是「纯 API」，Skydive 无法使用。请选择已保存的真实 ChatGPT 账号，应用后重启 Codex。")}{keepRelay}
         </p>
       ) : null}
       {codexAppSkipCloudSession === true ? (

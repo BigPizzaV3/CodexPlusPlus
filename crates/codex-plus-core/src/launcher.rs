@@ -1285,6 +1285,12 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings, codex
     ));
     match crate::chatgpt_compat_apply::reconcile(home, enabled, codex_running) {
         Ok(()) if enabled => {
+            if !codex_running && let Err(error) = crate::chatgpt_compat_apply::prefer_work_home(home) {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.chatgpt_compat_work_home_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
             if let Err(error) = crate::chatgpt_compat::start().await {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.chatgpt_compat_start_failed",
@@ -1333,6 +1339,30 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings, app_dir: &Path) -> Vec<
                 serde_json::json!({ "error": error.to_string() }),
             );
             Vec::new()
+        }
+    }
+}
+
+/// Codex 刚退出、还没重新启动：把以前写进文件的虚拟账号换成内存登录，返回这次启动该带的环境变量。
+fn launch_env_after_codex_stopped(
+    settings: &BackendSettings,
+    app_dir: &Path,
+    instance: &LaunchInstance,
+    env: Vec<(&'static str, String)>,
+) -> Vec<(&'static str, String)> {
+    if !settings.chatgpt_compat_enabled {
+        return env;
+    }
+    let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
+    match crate::chatgpt_compat_apply::migrate_to_memory(&home) {
+        Ok(true) => codex_launch_env(settings, app_dir),
+        Ok(false) => env,
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.chatgpt_compat_migration_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            env
         }
     }
 }
@@ -1627,7 +1657,8 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
-        let launch_extra_env = codex_launch_env(_settings, app_dir);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut launch_extra_env = codex_launch_env(_settings, app_dir);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -1710,6 +1741,8 @@ impl LaunchHooks for DefaultLaunchHooks {
                                 blocking.process_ids,
                             )
                             .await?;
+                            launch_extra_env =
+                                launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env);
                         } else {
                             // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
                             let executable_name = executable
@@ -1955,26 +1988,9 @@ impl LaunchHooks for DefaultLaunchHooks {
                     MacosCleanupPolicy::QuitIfNotPreviouslyRunning
                 }
             };
-            // 老办法写进文件的假登录要等 Codex 退出才能清：刚确认没在运行（或刚把它退出），现在迁移，
-            // 并按新的办法重新算环境变量。
-            let launch_extra_env = if _settings.chatgpt_compat_enabled
-                && launch_action != MacosDebugLaunchAction::ReuseRunningDebugApp
-            {
-                let home = instance
-                    .codex_home
-                    .clone()
-                    .unwrap_or_else(crate::relay_config::default_codex_home_dir);
-                match crate::chatgpt_compat_apply::migrate_to_memory(&home) {
-                    Ok(true) => codex_launch_env(_settings, app_dir),
-                    Ok(false) => launch_extra_env,
-                    Err(error) => {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "launcher.chatgpt_compat_migration_failed",
-                            serde_json::json!({ "error": error.to_string() }),
-                        );
-                        launch_extra_env
-                    }
-                }
+            // 老办法写进文件的假登录要等 Codex 退出才能清：刚确认没在运行（或刚把它退出），现在迁移。
+            let launch_extra_env = if launch_action != MacosDebugLaunchAction::ReuseRunningDebugApp {
+                launch_env_after_codex_stopped(_settings, app_dir, instance, launch_extra_env)
             } else {
                 launch_extra_env
             };

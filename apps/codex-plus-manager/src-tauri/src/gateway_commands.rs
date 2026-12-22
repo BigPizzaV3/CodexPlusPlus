@@ -791,7 +791,7 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens))
         || codex_plus_core::codex_login_proxy::active_for(&home);
     let actual_label = name.unwrap_or_else(|| {
-        if has_native_login { "ChatGPT".into() } else if live_local { "虚拟账号".into() } else { String::new() }
+        if has_native_login { "ChatGPT".into() } else if live_local { "纯 API（已解锁更多入口）".into() } else { String::new() }
     });
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {
@@ -867,7 +867,7 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
 }
 
 const LOCAL_LOGIN_LAUNCH_HINT: &str =
-    "虚拟账号要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」";
+    "「解锁更多入口」要从 Codex++ 启动 Codex 才生效；想直接打开 Codex 也生效，请先在首页打开「自动接管官方 App」";
 
 fn codex_on_gateway(
     settings: &codex_plus_core::settings::BackendSettings,
@@ -956,7 +956,7 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
 }
 
 /// 「Codex 登录身份」三选一：`account`（ChatGPT 账号）、`local`（本地账号，用 API Key 解锁
-/// ChatGPT 入口）、`none`（不登录）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
+/// ChatGPT 入口）、`none`（纯 API）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
 /// 先还原假登录再写真账号，两边写 `auth.json` 不会互相覆盖。
 #[tauri::command]
 pub fn set_codex_login_identity(
@@ -1108,7 +1108,7 @@ pub(crate) fn notify_settings_changed() {
     }
 }
 
-/// Codex 断开网关后若落到官方登录 / 内置 OpenAI 供应商，本地账号用不了：退回「不登录」，返回要追加的提示。
+/// Codex 断开网关后若落到官方登录 / 内置 OpenAI 供应商，本地账号用不了：关掉「解锁更多入口」，返回要追加的提示。
 fn codex_login_fallback_notice(agent: &str) -> &'static str {
     if agent != "codex" {
         return "";

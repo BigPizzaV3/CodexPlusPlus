@@ -39,20 +39,18 @@ struct ProxyConfig {
     home: PathBuf,
     /// 真正的内核。
     real_cli: Option<PathBuf>,
-    /// 内核认不认工具启动目录参数。
-    launch_cwd_flags: bool,
     name: String,
     username: String,
     email: String,
 }
 
-/// 这个平台是否用内存登录。目前只在 macOS 上验证过，其余平台仍走写文件的老办法；
+/// 这个平台是否用内存登录。macOS 和 Windows（商店版）验证过，其余平台仍走写文件的老办法；
 /// `CODEX_PLUS_MEMORY_LOGIN=1/0` 可强制打开 / 关闭，供在其它平台上验证。
 pub fn supported() -> bool {
     match std::env::var("CODEX_PLUS_MEMORY_LOGIN").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => cfg!(target_os = "macos"),
+        _ => cfg!(any(target_os = "macos", windows)),
     }
 }
 
@@ -112,18 +110,31 @@ pub fn launch_env(app_dir: &Path) -> anyhow::Result<(&'static str, String)> {
     let dir = proxy_dir();
     let mut config = load_config(&dir).filter(|config| config.active).context("虚拟账号没有打开")?;
     let entry = dir.join(entry_name());
-    // 用户自己指定过内核就用那个，否则用应用自带的（Windows 商店版优先用桌面端放在用户目录的那份：
-    // 应用目录里的程序外部不一定能执行）。
+    // 用户自己指定过内核就用那个，否则用应用自带的。
     let real_cli = std::env::var_os(CLI_PATH_ENV)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_file() && *path != entry)
-        .or_else(|| crate::remote_control::sidecar::resolve_codex_cli(Some(app_dir)))
+        .or_else(|| app_kernel(app_dir))
         .context("没有找到 Codex 自带的内核程序")?;
-    config.launch_cwd_flags = supports_launch_cwd_flags(&real_cli);
     config.real_cli = Some(real_cli);
     save_config(&dir, &config)?;
     install_entry(&std::env::current_exe()?, &entry)?;
     Ok((CLI_PATH_ENV, entry.to_string_lossy().into_owned()))
+}
+
+/// 应用自带的内核。必须和界面同一个版本：旧版桌面端放在用户目录的那份副本，新版不再更新，只在别处都没有时用。
+fn app_kernel(app_dir: &Path) -> Option<PathBuf> {
+    // Windows 商店版传进来的可能是包的根目录，程序在下面的 `app` 里。
+    let nested = app_dir.join("app");
+    crate::app_paths::find_bundled_codex_cli(app_dir)
+        .or_else(|| crate::app_paths::find_bundled_codex_cli(&nested))
+        .or_else(|| {
+            // 商店目录有系统保护，在应用外面可能看不到也执行不了；代理由桌面端在应用包里拉起，那时能执行。
+            let resources = crate::app_paths::build_codex_executable(app_dir).parent()?.join("resources");
+            let kernel = resources.join("codex.exe");
+            crate::app_paths::is_windows_store_cli_path(&kernel.to_string_lossy()).then_some(kernel)
+        })
+        .or_else(|| crate::remote_control::sidecar::resolve_codex_cli(Some(app_dir)))
 }
 
 /// 代理入口就是本程序的另一个名字：Unix 用软链接；Windows 建软链接要管理员权限，用硬链接，跨盘时复制。
@@ -174,7 +185,7 @@ fn kernel_command(cli: &Path) -> Command {
     command
 }
 
-/// 内核认不认 `--mcp-launch-cwd`：老版本不认，带上会直接启动失败。
+/// 内核认不认 `--mcp-launch-cwd`：老版本不认，带上会直接启动失败。在代理里探测，商店版的内核在应用外面执行不了。
 fn supports_launch_cwd_flags(cli: &Path) -> bool {
     let mut command = kernel_command(cli);
     command
@@ -275,8 +286,8 @@ fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     }
     command.args(&args);
     if is_stdio_app_server(&text_args)
-        && config.launch_cwd_flags
         && !text_args.iter().any(|arg| arg == "--mcp-launch-cwd")
+        && supports_launch_cwd_flags(&real_cli)
     {
         command.args(launch_cwd_args(&real_cli, &home));
     }
@@ -587,6 +598,22 @@ base_url = "https://borrowed.example/v1"
         let mut text = String::new();
         reader.read_line(&mut text).unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn finds_the_kernel_of_the_running_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let kernel = temp.path().join("app/resources/codex.exe");
+        std::fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+        std::fs::write(&kernel, "").unwrap();
+        // 包的根目录和里面的 app 目录都认。
+        assert_eq!(app_kernel(temp.path()), Some(kernel.clone()));
+        assert_eq!(app_kernel(&temp.path().join("app")), Some(kernel));
+
+        // 商店目录看不到文件时按固定位置给出，不当成没有。
+        let store = temp.path().join("x\\WindowsApps\\OpenAI.Codex_1_x64__p/app");
+        let guess = app_kernel(&store).unwrap();
+        assert!(guess.ends_with("resources/codex.exe"), "{}", guess.display());
     }
 
     #[test]

@@ -71,6 +71,27 @@ pub fn migrate_to_memory(home: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// 虚拟账号的首页默认进「工作」。Codex 默认停在「聊天」，聊天要真实账号，一发消息就报错。
+///
+/// Codex 按登录身份分开记这个选择；用户自己选过的不动。只在 Codex 没运行时调。
+pub fn prefer_work_home(home: &Path) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let path = home.join(".codex-global-state.sqlite");
+    // 全新安装还没有这个库：由 Codex 自己建，下次启动再写。
+    if !path.is_file() {
+        return Ok(());
+    }
+    let owner = json!([crate::chatgpt_compat::USER_ID, crate::chatgpt_compat::ACCOUNT_ID]).to_string();
+    let owner: String = Sha256::digest(owner.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(1))?;
+    db.execute(
+        "INSERT OR IGNORE INTO settings (scope, key, value) VALUES (?1, 'home-composer-mode-v1', '\"work\"')",
+        [format!("electron-owner-atoms:{owner}")],
+    )?;
+    Ok(())
+}
+
 /// 打开：写入假登录和指向兼容服务的后端地址。
 ///
 /// 已经开着时也会补写：切换供应商会去掉 `chatgpt_base_url`、改写 `auth.json`，
@@ -179,8 +200,8 @@ pub fn fall_back_when_blocked(home: &Path, store: &crate::settings::SettingsStor
     Ok(true)
 }
 
-/// 虚拟账号退回「不登录」时给用户看的一句话。
-pub const FELL_BACK_NOTICE: &str = "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。";
+/// 「解锁更多入口」被关掉时给用户看的一句话。
+pub const FELL_BACK_NOTICE: &str = "现在的供应商要用真实登录，「解锁更多入口」用不了，已自动关闭。";
 
 /// 「虚拟账号」当前能不能用：经本地服务时总能用（不登录时网关供应商自带凭据）；
 /// 直连时只有自带凭据的自定义供应商能用，内置 OpenAI / 官方登录供应商不行。
@@ -188,7 +209,7 @@ pub fn local_login_blocker(home: &Path, on_gateway: bool) -> anyhow::Result<Opti
     if on_gateway || uses_custom_provider(home)? {
         return Ok(None);
     }
-    Ok(Some("当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能用虚拟账号"))
+    Ok(Some("当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口"))
 }
 
 /// 供应商表是否通过 `http_headers` / `env_http_headers` 自带了鉴权请求头。
@@ -895,6 +916,27 @@ mod tests {
         // 反过来换回写文件时，两种办法不会同时开着。
         reconcile_with(home, true, LoginMode::Files).unwrap();
         assert!(written() && !crate::codex_login_proxy::active());
+    }
+
+    #[test]
+    fn virtual_account_starts_in_work_unless_the_user_chose() {
+        // Codex 自己算出来的身份编号（实测），算法变了这里要跟着改。
+        const SCOPE: &str = "electron-owner-atoms:c72348f102cd5a14e8e07918d6a5b278b3823d1d24029a1d33734ef6484b8a6c";
+        let home = tempfile::tempdir().unwrap();
+        prefer_work_home(home.path()).unwrap();
+        let path = home.path().join(".codex-global-state.sqlite");
+        assert!(!path.exists(), "不替 Codex 建库");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID").unwrap();
+        let rows = || {
+            let mut query = db.prepare("SELECT scope, key, value FROM settings").unwrap();
+            query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<Vec<(String, String, String)>, _>>().unwrap()
+        };
+        prefer_work_home(home.path()).unwrap();
+        assert_eq!(rows(), [(SCOPE.to_string(), "home-composer-mode-v1".to_string(), "\"work\"".to_string())]);
+        db.execute("UPDATE settings SET value = '\"chat\"'", []).unwrap();
+        prefer_work_home(home.path()).unwrap();
+        assert_eq!(rows()[0].2, "\"chat\"", "用户选过的不动");
     }
 
     #[test]

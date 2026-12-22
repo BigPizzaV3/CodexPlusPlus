@@ -962,10 +962,10 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
 });
 
-test("Windows 聚合不登录时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {
+test("Windows 聚合用纯 API 时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {
   const auth = component("NativeAuthControl", parse(readSource("./NativeAuthControls.tsx")));
   const notice = (overrides: Props = {}) => evaluate(initial("notice", auth), {
-    pending: false, error: "", value: "none", state: { managed: true },
+    pending: false, error: "", value: "none", unlocked: false, state: { managed: true },
     enhancementPlatform: "windows", CODEX_GATEWAY_RELAY_ID: managedId,
     form: { relayProfilesEnabled: true, activeRelayId: managedId }, ...overrides,
   })?.text;
@@ -974,22 +974,35 @@ test("Windows 聚合不登录时提示原生 Computer Use 的复测方法，保�
     { enhancementPlatform: "macos" }, { enhancementPlatform: "linux" },
     { form: { relayProfilesEnabled: true, activeRelayId: "direct" } },
     { form: { relayProfilesEnabled: false, activeRelayId: managedId } },
-    { value: "account:ref" }, { value: "local" }, { pending: true },
+    { value: "account:ref" }, { unlocked: true }, { pending: true },
   ]) assert.doesNotMatch(notice(overrides), /Computer Use/);
   assert.equal(notice({ state: { managed: true, drift: "登录状态不一致" } }), "登录状态不一致");
   assert.equal(notice({ state: { managed: true, restartBlockedReason: "无法重启" } }), "无法重启");
 });
 
-test("虚拟账号与供应商登录区分，阻止不可用身份，应用选择只提交类型和引用", async () => {
+test("解锁更多入口是纯 API 下默认关闭的开关，阻止不可用身份，应用选择只提交类型和引用", async () => {
   const file = parse(readSource("./NativeAuthControls.tsx"));
   const auth = component("NativeAuthControl", file);
   const options = prop("AppSelect", "options", auth);
-  for (const current of ["none", "local"]) {
-    const items = evaluate(options, { current, state: { accounts: [], localLoginBlockedReason: "需要官方登录" } });
-    const local = items.find((item: Props) => item.value === "local");
-    assert.equal(local.disabled, current !== "local");
-    assert.equal(local.hint, "需要官方登录");
+  const items = evaluate(options, { current: "none", state: { accounts: [] } });
+  assert.deepEqual(items.map((item: Props) => [item.value, item.label]), [["none", "纯 API"]]);
+  // 官方登录供应商下不让打开并写明原因；已经开着的仍可以关。
+  const disabled = prop("Switch", "disabled", auth);
+  const blocked = { localLoginBlockedReason: "需要官方登录" };
+  assert.equal(evaluate(disabled, { state: blocked, busy: false, saving: false, unlocked: false }), true);
+  assert.equal(evaluate(disabled, { state: blocked, busy: false, saving: false, unlocked: true }), false);
+  assert.equal(evaluate(disabled, { state: {}, busy: false, saving: false, unlocked: false }), false);
+  for (const [unlocked, target] of [[false, "local"], [true, "none"]]) {
+    const saved: unknown[] = [];
+    evaluate(prop("Switch", "onToggle", auth), { unlocked, save: (value: string) => saved.push(value) })();
+    assert.deepEqual(saved, [target]);
   }
+  // 选了别的身份还没点「应用」、或当前是 ChatGPT 账号时不显示开关。
+  const pureApi = initial("pureApi", auth);
+  assert.equal(evaluate(pureApi, { value: "none", pending: false }), true);
+  assert.equal(evaluate(pureApi, { value: "none", pending: true }), false);
+  assert.equal(evaluate(pureApi, { value: "account:ref", pending: false }), false);
+  assert.match(auth.getText(), /需要从 Codex\+\+ 启动 Codex/);
   const currentOptions = evaluate(options, { current: "", state: { accounts: [], currentLoginRevision: "test-revision" } });
   assert.equal(currentOptions.find((item: Props) => item.value === "current:test-revision")?.label, "保存并使用当前 ChatGPT 登录");
   const unavailable = evaluate(options, { current: "", state: { accounts: [] } });
@@ -1004,7 +1017,7 @@ test("虚拟账号与供应商登录区分，阻止不可用身份，应用选�
   assert.deepEqual(calls, [["set_codex_login_identity", { kind: "local", accountRef: null }], ["set_codex_login_identity", { kind: "account", accountRef: "ref" }]]);
   assert.match(auth.getText(), /title=\{t\("Codex 登录身份"\)\}/);
   assert.match(component("SavedAuthAccountField", file).getText(), /供应商登录账号/);
-  assert.match(auth.getText(), /value === "local" && form && onSave \? <LocalAccountProfile/);
+  assert.match(auth.getText(), /unlocked && form && onSave \? <LocalAccountProfile/);
   const lib = readSource("../src-tauri/src/lib.rs");
   for (const cmd of ["set_codex_login_identity", "set_gateway_pool_member", "delete_agent_session"]) assert.ok(lib.includes(`gateway_commands::${cmd},`));
 });

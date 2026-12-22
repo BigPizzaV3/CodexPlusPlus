@@ -11687,7 +11687,7 @@ pub fn switch_relay_profile(
                 }
                 (None, None) => "供应商已切换。".to_string(),
             };
-            // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：退回「不登录」并说一声。
+            // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：关掉「解锁更多入口」并说一声。
             let (message, settings) = match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &store) {
                 Ok(true) => {
                     crate::gateway_commands::notify_settings_changed();
