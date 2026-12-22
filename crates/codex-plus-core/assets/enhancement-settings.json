@@ -427,6 +427,20 @@
       "descriptionTw": "模型容量不足（Selected model is at capacity）時自動點「重試」。Codex 原生只會自動重試 4 次且帶 10/30/120/300 秒倒計時，之後只剩手動按鈕；開啟後由 Codex++ 立刻接管，原生倒計時也不等。"
     },
     {
+      "key": "codexAppQuotaAutoContinue",
+      "builtin": "quota-auto-continue",
+      "group": "input",
+      "control": "bool",
+      "title": "额度恢复后自动继续",
+      "description": "默认关闭。只对在会话「…」菜单里选中的会话生效；当该会话最后一轮因额度用完而失败，且确认额度已恢复后，会自动发送一条继续消息并消耗额度。需要 Codex 保持打开。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Auto-continue after quota recovers",
+      "descriptionEn": "Off by default. Applies only to sessions you select from each session's \"...\" menu. When a selected session's last turn fails due to an exhausted quota and quota is confirmed available again, it automatically sends a continue message and consumes quota. Requires Codex to stay open.",
+      "descriptionTw": "預設關閉。只對在會話「…」選單裡選中的會話生效；當該會話最後一輪因額度用完而失敗，且確認額度已恢復後，會自動傳送一條繼續訊息並消耗額度。需要 Codex 保持開啟。"
+    },
+    {
       "key": "codexAppThreadIdBadge",
       "builtin": "thread-id-badge",
       "group": "chat",

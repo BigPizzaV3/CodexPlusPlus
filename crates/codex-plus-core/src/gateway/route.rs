@@ -3055,6 +3055,30 @@ fn group_counter(group_id: &str, advance: bool) -> u64 {
     value
 }
 
+/// 预览某个绑定和目标模型实际会命中的所有候选 `(供应商, 上游模型)`（不推进轮换 / 权重 / 会话固定状态）。
+pub(crate) fn preview_binding_model_targets(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    requested_model: &str,
+) -> Vec<(RelayProfile, String)> {
+    if binding_pool_relays(gateway, binding).is_empty() {
+        return Vec::new();
+    }
+    let default_model = binding_default_model(gateway, binding);
+    let (model, _) = effective_model_detailed(gateway, binding, &default_model, requested_model);
+    let selected = match selected_provider(gateway, binding, &model) {
+        Ok(selected) => selected,
+        Err(_) => return Vec::new(),
+    };
+    if let Some((relay, upstream)) = selected {
+        return vec![(relay.clone(), upstream)];
+    }
+    if is_disabled_group_model(gateway, &model) {
+        return Vec::new();
+    }
+    expand_model(gateway, binding, &model, 0, &mut Vec::new(), false)
+}
+
 /// 预览某个绑定和目标模型实际会命中的所有候选供应商（不推进轮换 / 权重进度）。
 /// 若目标模型是带图像输入模型的路由组，也会把图像输入模型的候选一并纳入。
 pub(crate) fn preview_binding_model_relays(

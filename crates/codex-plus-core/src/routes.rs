@@ -535,6 +535,37 @@ pub async fn handle_bridge_request(
             }
             Err(error) => Err(error),
         },
+        // 只读：额度恢复后自动继续用的额度可用性查询，不开放给第三方拓展白名单，不泄露凭据或地址。
+        "/quota/availability" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let availability = crate::gateway::quota::check_codex_quota_availability(
+                    &settings,
+                    &ctx.settings.gateway_store(),
+                    ctx.settings.chatgpt_compat_active(),
+                    model,
+                )
+                .await;
+                Ok(json!({
+                    "status": "ok",
+                    "source": availability.source,
+                    "state": availability.state,
+                    "observedAtMs": availability.observed_at_ms,
+                    "resetAtMs": availability.reset_at_ms,
+                }))
+            }
+            Err(_) => Ok(json!({
+                "status": "ok",
+                "source": "relay",
+                "state": "unknown",
+                "observedAtMs": null,
+                "resetAtMs": null,
+            })),
+        },
         "/dictation/status" => ctx.settings.get_settings().await.map(|settings| {
             let effective = crate::dictation::effective_settings(&settings);
             let mut status = crate::dictation::public_status(&effective);

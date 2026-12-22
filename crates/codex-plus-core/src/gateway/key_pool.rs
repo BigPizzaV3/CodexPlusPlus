@@ -940,13 +940,27 @@ pub(super) fn has_active_quota_cooldown(
     purpose: RequestPurpose,
     now: Instant,
 ) -> bool {
+    active_quota_cooldown_remaining(relay_id, key_id, upstream_model, purpose, now).is_some()
+}
+
+/// 该凭据在该上游模型上正在生效的「额度耗尽」冷却剩余时长（若有多个取最长的）；无冷却返回 None。
+pub(super) fn active_quota_cooldown_remaining(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> Option<Duration> {
     lock()
         .keys
         .get(&(relay_id.to_string(), key_id.to_string()))
-        .is_some_and(|health| {
+        .and_then(|health| {
             health
                 .matching(purpose, upstream_model)
-                .any(|model| model.quota.is_some_and(|(_, until, _)| until > now))
+                .filter_map(|model| model.quota.map(|(_, until, _)| until))
+                .filter(|until| *until > now)
+                .max()
+                .map(|until| until - now)
         })
 }
 

@@ -1798,7 +1798,15 @@
     "外观配置已恢复，重启 Codex 后完整生效。": "Appearance settings restored. Restart Codex for changes to take full effect.",
     "主题已应用；基础主题配置已更新，重启 Codex 后完整生效。": "Theme applied. Base theme config was updated; restart Codex for full effect.",
     "主题已保存，基础主题配置已更新，重启 Codex 后生效。": "Theme saved. Base theme config was updated; restart Codex to take effect.",
-    "皮肤已关闭，Codex 已恢复原始外观。": "Skin is off; Codex has been restored to its original appearance."
+    "皮肤已关闭，Codex 已恢复原始外观。": "Skin is off; Codex has been restored to its original appearance.",
+    "额度恢复后自动继续": "Auto-continue after quota recovers",
+    "额度已恢复，请从刚才中断的地方继续。": "Quota has recovered. Please continue from where you left off.",
+    "额度已用完": "Quota reached",
+    "恢复后自动继续": "Auto-continue when recovered",
+    "等待额度恢复，之后自动继续": "Waiting for quota to recover, then auto-continuing",
+    "查不到这个供应商的额度，无法自动继续": "Cannot read quota for this provider; unable to auto-continue",
+    "连续 3 次自动继续后仍额度不足，已暂停": "Paused after 3 consecutive quota failures",
+    "重新开启": "Re-enable"
   },
   "patterns": [
     [
@@ -3368,6 +3376,18 @@
     [
       "^退出码 (-?\\d+)$",
       "Exit code $1"
+    ],
+    [
+      "^等待额度恢复，之后自动继续（预计 (.+)）$",
+      "Waiting for quota to recover, then auto-continuing (est. $1)"
+    ],
+    [
+      "^额度已恢复，已自动继续「(.+)」$",
+      "Quota recovered; auto-continued \"$1\""
+    ],
+    [
+      "^「(.+)」连续 3 次自动继续后仍额度不足，已暂停自动继续$",
+      "\"$1\" hit the quota limit 3 times in a row after auto-continue; paused"
     ]
   ]
 }

@@ -66,6 +66,8 @@ function harness(windowState: Record<string, unknown> = {}) {
     },
     refreshDreamSkin: () => calls.push("dream:refresh"),
     syncCodexPlusCapacityAutoRetry: () => calls.push("capacity:sync"),
+    syncCodexPlusQuotaAutoContinue: () => calls.push("quota:sync"),
+    quotaAutoContinueController: { dispose: () => calls.push("quota:dispose") },
     syncWeixinDesktopThreads: async () => { calls.push("weixin:sync"); },
     codexPlusSettings: () => ({ conversationView: false }),
   };
@@ -128,14 +130,15 @@ test("读到设置后由内置拓展经 settings/loaded 自己刷新；停用后
   api.sync();
   calls.length = 0;
   emit("settings/loaded", { reason: "heartbeat" });
-  for (const call of ["dream:refresh", "capacity:sync", "weixin:sync"]) assert.ok(calls.includes(call), call);
-  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: ["weixin-desktop-sync", "capacity-auto-retry"], replacedBy: {} };
+  for (const call of ["dream:refresh", "capacity:sync", "quota:sync", "weixin:sync"]) assert.ok(calls.includes(call), call);
+  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: ["weixin-desktop-sync", "capacity-auto-retry", "quota-auto-continue"], replacedBy: {} };
   api.sync();
   assert.ok(calls.includes("capacity:sync"), "卸下时同步一次，让定时器按停用清掉");
+  assert.ok(calls.includes("quota:sync") && calls.includes("quota:dispose"), "停用额度自动继续时立即停轮询并清理");
   calls.length = 0;
   emit("settings/loaded", { reason: "heartbeat" });
   assert.ok(calls.includes("dream:refresh"));
-  assert.ok(!calls.includes("weixin:sync") && !calls.includes("capacity:sync"), "停用的内置拓展不再收到设置事件");
+  assert.ok(!calls.includes("weixin:sync") && !calls.includes("capacity:sync") && !calls.includes("quota:sync"), "停用的内置拓展不再收到设置事件");
 });
 
 test("侧聊保存挂在公开的 codex/exchange 中间件上，粘贴修复的监听随拓展装卸", async () => {

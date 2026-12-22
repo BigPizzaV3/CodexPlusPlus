@@ -3914,6 +3914,8 @@ export const EN_PLAIN: Record<string, string> = {
   "繁体中文": "Traditional Chinese",
   "容量错误自动重试": "Auto-retry on capacity errors",
   "模型容量不足（Selected model is at capacity）时自动点「重试」。Codex 原生只会自动重试 4 次且带 10/30/120/300 秒倒计时，之后只剩手动按钮；开启后由 Codex++ 立刻接管，原生倒计时也不等。": "Automatically clicks Retry when the selected model is at capacity. Codex only auto-retries four times on its own, spaced by a 10/30/120/300 second countdown, and then leaves a manual button; when enabled, Codex++ takes over immediately without waiting for that countdown.",
+  "额度恢复后自动继续": "Auto-continue after quota recovers",
+  "默认关闭。只对在会话「…」菜单里选中的会话生效；当该会话最后一轮因额度用完而失败，且确认额度已恢复后，会自动发送一条继续消息并消耗额度。需要 Codex 保持打开。": "Off by default. Applies only to sessions you select from each session's \"...\" menu. When a selected session's last turn fails due to an exhausted quota and quota is confirmed available again, it automatically sends a continue message and consumes quota. Requires Codex to stay open.",
   "索引": "Index",
   "纯 API": "Pure API",
   "纯文本模型请配置此项": "Configure this for text-only models",

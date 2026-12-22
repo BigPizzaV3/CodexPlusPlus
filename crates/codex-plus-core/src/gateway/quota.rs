@@ -1190,6 +1190,374 @@ pub async fn prefetch(gateway: &GatewaySettings) {
         .await;
 }
 
+/// 单供应商额度读数超过此时间时经协调刷新更新一次（毫秒）。
+const SINGLE_RELAY_AVAILABILITY_MAX_AGE_MS: u64 = 60_000;
+
+/// `/quota/availability` 返回的额度来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaAvailabilitySource {
+    Gateway,
+    Relay,
+    Codex,
+}
+
+/// `/quota/availability` 返回的额度可用性状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaAvailabilityState {
+    Available,
+    Limited,
+    Unknown,
+}
+
+/// `/quota/availability` 的结构化只读结果（不含账号名、凭据或内网地址）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaAvailability {
+    pub source: QuotaAvailabilitySource,
+    pub state: QuotaAvailabilityState,
+    pub observed_at_ms: Option<u64>,
+    pub reset_at_ms: Option<u64>,
+}
+
+/// 单个凭据视图提炼出的纯额度信号，便于单测和聚合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialQuotaSignal {
+    pub confirmed_available: bool,
+    pub confirmed_exhausted: bool,
+    /// 可用读数的保守观测时间（毫秒）；仅在 confirmed_available 为 true 时有效。
+    pub available_observed_at_ms: Option<u64>,
+    /// 耗尽窗口或官方受限的预计重置时间（毫秒）。
+    pub exhausted_reset_at_ms: Option<u64>,
+    /// 生效中的 key_pool 额度冷却预计结束时间（毫秒）；None 表示无生效中额度冷却。
+    pub active_cooldown_reset_at_ms: Option<u64>,
+}
+
+/// 纯函数：把一组候选凭据的额度信号归并为整体可用性。
+///
+/// 规则：
+/// - 任一凭据确认可用且不在额度冷却中 → `Available`，`observed_at_ms` 取该可用读数时间；
+/// - 全部凭据确认耗尽或处于额度冷却中 → `Limited`，`reset_at_ms` 取最早重置时间；
+/// - 其余（无候选、存在过期/未知凭据且没有可用凭据）→ `Unknown`。
+pub fn evaluate_credential_signals(
+    source: QuotaAvailabilitySource,
+    signals: &[CredentialQuotaSignal],
+) -> QuotaAvailability {
+    if signals.is_empty() {
+        return QuotaAvailability {
+            source,
+            state: QuotaAvailabilityState::Unknown,
+            observed_at_ms: None,
+            reset_at_ms: None,
+        };
+    }
+    let mut best_available_observed: Option<u64> = None;
+    let mut earliest_limited_reset: Option<u64> = None;
+    let mut any_unknown = false;
+    for signal in signals {
+        if signal.confirmed_available
+            && signal.active_cooldown_reset_at_ms.is_none()
+            && let Some(observed) = signal.available_observed_at_ms
+        {
+            best_available_observed = Some(
+                best_available_observed.map_or(observed, |prev| prev.max(observed)),
+            );
+        } else if signal.confirmed_exhausted || signal.active_cooldown_reset_at_ms.is_some() {
+            let reset = signal
+                .exhausted_reset_at_ms
+                .or(signal.active_cooldown_reset_at_ms);
+            if let Some(reset_ms) = reset {
+                earliest_limited_reset = Some(
+                    earliest_limited_reset.map_or(reset_ms, |prev| prev.min(reset_ms)),
+                );
+            }
+        } else {
+            any_unknown = true;
+        }
+    }
+    if let Some(observed_at_ms) = best_available_observed {
+        return QuotaAvailability {
+            source,
+            state: QuotaAvailabilityState::Available,
+            observed_at_ms: Some(observed_at_ms),
+            reset_at_ms: None,
+        };
+    }
+    if !any_unknown {
+        return QuotaAvailability {
+            source,
+            state: QuotaAvailabilityState::Limited,
+            observed_at_ms: None,
+            reset_at_ms: earliest_limited_reset,
+        };
+    }
+    QuotaAvailability {
+        source,
+        state: QuotaAvailabilityState::Unknown,
+        observed_at_ms: None,
+        reset_at_ms: None,
+    }
+}
+
+/// 可用读数的保守观测时间：取整体更新时间和所有窗口观测时间的最小值，避免旧窗口被新合并掩盖。
+fn conservative_available_observed_at_ms(quota: &ProviderQuota) -> u64 {
+    quota
+        .windows
+        .iter()
+        .filter_map(|window| window.observed_at_ms)
+        .fold(quota.updated_at_ms, u64::min)
+}
+
+/// 单个凭据视图处于确认耗尽时的预计重置时间（毫秒）；同一凭据有多个耗尽窗口时取最晚的。
+fn view_exhausted_reset_at_ms(
+    gateway: &GatewaySettings,
+    view: &RelayProfile,
+    quota: &ProviderQuota,
+    now: u64,
+) -> Option<u64> {
+    let policy = shared_policy(gateway, view);
+    let max_age_ms = policy
+        .as_ref()
+        .map_or(600, |p| p.max_age_seconds)
+        .saturating_mul(1000);
+    let fresh = |at: u64| at <= now && now - at <= max_age_ms;
+    let mut latest: Option<u64> = None;
+
+    let official_limit_expired = quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset <= now);
+    let official_limit_active = !official_limit_expired
+        && (fresh(quota.updated_at_ms)
+            || quota
+                .official_limit_resets_at_ms
+                .is_some_and(|reset| reset > now));
+    if official_limit_active
+        && (quota.official_allowed == Some(false)
+            || (quota.official_limit_reached == Some(true)
+                && quota.official_allowed != Some(true)))
+        && let Some(reset) = quota.official_limit_resets_at_ms.filter(|&r| r > now)
+    {
+        latest = Some(latest.map_or(reset, |prev| prev.max(reset)));
+    }
+
+    for window in &quota.windows {
+        if !fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            || !window.used_percent.is_finite()
+            || !(0.0..=100.0).contains(&window.used_percent)
+            || window.resets_at_ms.is_some_and(|reset| reset <= now)
+        {
+            continue;
+        }
+        let cap = policy
+            .as_ref()
+            .and_then(|p| {
+                window
+                    .window_minutes
+                    .and_then(|minutes| {
+                        p.window_used_percent_limits
+                            .get(&minutes.to_string())
+                            .copied()
+                    })
+                    .or(p.default_used_percent_limit)
+            })
+            .unwrap_or(100)
+            .min(100);
+        if window.used_percent >= f64::from(cap)
+            && let Some(reset) = window.resets_at_ms.filter(|&r| r > now)
+        {
+            latest = Some(latest.map_or(reset, |prev| prev.max(reset)));
+        }
+    }
+    latest
+}
+
+/// 读取一个凭据视图在指定模型上的额度信号（只读，不推进任何轮换状态）。
+fn signal_for_view(
+    gateway: &GatewaySettings,
+    view: &RelayProfile,
+    upstream_model: &str,
+    now_ms: u64,
+    now_instant: Instant,
+) -> CredentialQuotaSignal {
+    let keys = super::key_pool::expand_keys(view);
+    let mut all_keys_cooling = !keys.is_empty();
+    let mut earliest_cooldown: Option<Duration> = None;
+    for candidate in &keys {
+        if let Some(remaining) = super::key_pool::active_quota_cooldown_remaining(
+            &candidate.key.relay_id,
+            &candidate.key.key_id,
+            upstream_model,
+            super::key_pool::RequestPurpose::General,
+            now_instant,
+        ) {
+            earliest_cooldown = Some(
+                earliest_cooldown.map_or(remaining, |prev| prev.min(remaining)),
+            );
+        } else {
+            all_keys_cooling = false;
+        }
+    }
+    let active_cooldown_reset_at_ms = if all_keys_cooling {
+        earliest_cooldown.map(|rem| {
+            let add = rem.as_millis().min(u64::MAX as u128) as u64;
+            now_ms.saturating_add(add)
+        })
+    } else {
+        None
+    };
+
+    let confirmed_available = confirmed_quota_available_at(gateway, view, now_ms);
+    let confirmed_exhausted = is_view_quota_exhausted_at(gateway, view, now_ms);
+    let quota = quota_for_relay(view);
+    let available_observed_at_ms = if confirmed_available {
+        quota.as_ref().map(conservative_available_observed_at_ms)
+    } else {
+        None
+    };
+    let exhausted_reset_at_ms = if confirmed_exhausted {
+        quota
+            .as_ref()
+            .and_then(|reading| view_exhausted_reset_at_ms(gateway, view, reading, now_ms))
+    } else {
+        None
+    };
+    CredentialQuotaSignal {
+        confirmed_available,
+        confirmed_exhausted,
+        available_observed_at_ms,
+        exhausted_reset_at_ms,
+        active_cooldown_reset_at_ms,
+    }
+}
+
+/// 纯只读预览：评估网关模式下 Codex 指定模型的额度可用性（不推进轮换 / 权重 / 会话固定）。
+pub fn evaluate_gateway_availability_at(
+    gateway: &GatewaySettings,
+    requested_model: &str,
+    now_ms: u64,
+    now_instant: Instant,
+) -> QuotaAvailability {
+    let scoped = gateway.for_agent(&crate::tools::ToolId::Codex);
+    let Some(binding) = scoped.active_binding(&crate::tools::ToolId::Codex) else {
+        return QuotaAvailability {
+            source: QuotaAvailabilitySource::Gateway,
+            state: QuotaAvailabilityState::Unknown,
+            observed_at_ms: None,
+            reset_at_ms: None,
+        };
+    };
+    let targets = super::route::preview_binding_model_targets(&scoped, binding, requested_model);
+    let mut signals = Vec::new();
+    for (relay, upstream_model) in &targets {
+        for view in relay.credential_views() {
+            signals.push(signal_for_view(
+                &scoped,
+                &view,
+                upstream_model,
+                now_ms,
+                now_instant,
+            ));
+        }
+    }
+    evaluate_credential_signals(QuotaAvailabilitySource::Gateway, &signals)
+}
+
+/// 纯只读评估：评估单个直连供应商的额度可用性。
+pub fn evaluate_relay_availability_at(
+    relay: &RelayProfile,
+    requested_model: &str,
+    now_ms: u64,
+    now_instant: Instant,
+) -> QuotaAvailability {
+    let empty_gateway = GatewaySettings::default();
+    let signals = relay
+        .credential_views()
+        .into_iter()
+        .map(|view| {
+            signal_for_view(
+                &empty_gateway,
+                &view,
+                requested_model,
+                now_ms,
+                now_instant,
+            )
+        })
+        .collect::<Vec<_>>();
+    evaluate_credential_signals(QuotaAvailabilitySource::Relay, &signals)
+}
+
+/// 判断单供应商是否只是 Codex 默认的纯官方直连占位配置（没有 Codex++ 管理的凭据或 API 转发）。
+fn is_plain_direct_official_profile(relay: &RelayProfile) -> bool {
+    relay.relay_mode == crate::settings::RelayMode::Official
+        && !relay.official_mix_api_key
+        && relay.api_key.trim().is_empty()
+        && relay.api_keys.is_empty()
+        && !relay.uses_no_auth()
+        && relay.auth_contents.trim().is_empty()
+        && relay.official_account_ref.trim().is_empty()
+        && relay.accounts.is_empty()
+}
+
+/// `/quota/availability` 路由的完整判定逻辑：区分网关、单供应商与纯官方直连；
+/// 单供应商读数超过约 60 秒时经 `refresh_coordinated` 协调刷新一次（保留在途去重与失败退避）。
+pub async fn check_codex_quota_availability(
+    settings: &crate::settings::BackendSettings,
+    gateway_store: &GatewayStore,
+    chatgpt_compat_active: bool,
+    requested_model: &str,
+) -> QuotaAvailability {
+    let gateway_active = settings.relay_profiles_enabled
+        && settings.active_relay_id == super::apply::CODEX_GATEWAY_RELAY_ID;
+    if gateway_active {
+        let Ok(gateway) = gateway_store.load() else {
+            return QuotaAvailability {
+                source: QuotaAvailabilitySource::Gateway,
+                state: QuotaAvailabilityState::Unknown,
+                observed_at_ms: None,
+                reset_at_ms: None,
+            };
+        };
+        return evaluate_gateway_availability_at(&gateway, requested_model, now_ms(), Instant::now());
+    }
+
+    let virtual_account_active = settings.chatgpt_compat_enabled || chatgpt_compat_active;
+    if !settings.relay_profiles_enabled {
+        return QuotaAvailability {
+            source: if virtual_account_active {
+                QuotaAvailabilitySource::Relay
+            } else {
+                QuotaAvailabilitySource::Codex
+            },
+            state: QuotaAvailabilityState::Unknown,
+            observed_at_ms: None,
+            reset_at_ms: None,
+        };
+    }
+
+    let relay = settings.active_relay_profile();
+    if !virtual_account_active && is_plain_direct_official_profile(&relay) {
+        return QuotaAvailability {
+            source: QuotaAvailabilitySource::Codex,
+            state: QuotaAvailabilityState::Unknown,
+            observed_at_ms: None,
+            reset_at_ms: None,
+        };
+    }
+
+    for view in relay.credential_views() {
+        if supports(&view) {
+            let _ = refresh_coordinated(
+                &view,
+                Some(SINGLE_RELAY_AVAILABILITY_MAX_AGE_MS),
+                || fetch_reading(&view),
+            )
+            .await;
+        }
+    }
+    evaluate_relay_availability_at(&relay, requested_model, now_ms(), Instant::now())
+}
+
 /// 启动立即预取；之后按缓存年龄和重置时间更新。
 pub async fn watch(store: GatewayStore) {
     loop {

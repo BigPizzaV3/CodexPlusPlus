@@ -2320,7 +2320,7 @@ describe("renderer injection scan scheduling", () => {
     const inject = new Function(...Object.keys(env), `
       ${rendererSource("scan", "selectors", "codexPlusPageClass", "codexPlusSidebarNavId", "codexPlusRailNavId",
         "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailTasksId", "codexPlusRailExtensionsId",
-        "codexPlusRailSponsorId", "codexServiceTierBadgeClass", "sessionShareButtonClass", "capacityAutoRetryChipId")}
+        "codexPlusRailSponsorId", "codexServiceTierBadgeClass", "sessionShareButtonClass", "capacityAutoRetryChipId", "quotaAutoContinueChipId")}
       const noop = () => {}, runScanStep = fn => fn(), installDictationSupportPatch = noop, pruneSessionMoreMenus = noop;
       const syncOfficialUsagePolicy = noop, loadBackendSettingsForStartup = noop, pruneRemovedSessionActions = noop,
         pruneRemovedCodexPlusUiSlots = noop, codexPluginMarketplacePatchEnabled = noop, isCodexPlusExtensionNode = noop,
