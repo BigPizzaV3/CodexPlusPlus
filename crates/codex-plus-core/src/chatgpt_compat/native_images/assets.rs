@@ -188,14 +188,11 @@ fn library_node_page(db: &Store, q: &str) -> Result<Value> {
     if !directories.iter().any(|node| node["id"] == parent) {
         return Ok(json!({"items":[],"cursor":Value::Null}));
     }
-    let child_directories = if root_listing {
-        vec![db.local_library_node()]
-    } else {
-        directories
-            .into_iter()
-            .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
-            .collect::<Vec<_>>()
-    };
+    // 根目录直接列出下面的文件夹：Codex 会过滤掉标着 is_root 的节点，多套一层就没法把图片移进文件夹。
+    let child_directories = directories
+        .into_iter()
+        .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
+        .collect::<Vec<_>>();
     let directory_count = child_directories.len().min(u32::MAX as usize) as u32;
     let include_files = query(q, "include_files")
         .map(|value| value == "true")

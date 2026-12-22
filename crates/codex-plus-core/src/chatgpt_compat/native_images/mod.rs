@@ -258,6 +258,11 @@ pub(super) fn allowed_headers_for(method: &str, path: &str, headers: &str) -> bo
     if cross_site_image_get {
         return matches!(origin, None | Some("app://-" | "https://localhost:8000"));
     }
+    // 新版 Codex 由主进程代发请求，不带 Origin。网页发的请求一定标着来源，凑不出「none + empty」
+    // （地址栏打开网页是 none + document），所以只多放行这一种。
+    if origin.is_none() && method != "OPTIONS" && fetch_site == Some("none") && fetch_dest == Some("empty") {
+        return true;
+    }
     if !matches!(origin, Some("app://-" | "https://localhost:8000")) {
         return false;
     }

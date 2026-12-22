@@ -671,7 +671,8 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
         &format!("{LIBRARY_NODES}?parent_directory_id=null&cursor=null&include_files=false"),
         &json!({}),
     );
-    assert_eq!(root_nodes["items"][0]["id"], LIBRARY_COLLECTION);
+    assert_eq!(root_nodes["items"][0]["id"], directory);
+    assert_eq!(root_nodes["items"][0]["is_root"], false);
     assert_eq!(root_nodes["items"].as_array().unwrap().len(), 1);
     let directory_nodes = api_json(
         &db,
@@ -989,4 +990,20 @@ fn delete_routes_accept_only_local_items_from_the_app() {
     for path in [format!("{LIBRARY_DIRECTORIES}/{LIBRARY_COLLECTION}"), format!("{LIBRARY_FILES}libfile_fde1_cloud"), format!("{LIBRARY_FILES}{file}/shares")] {
         assert!(!candidate("DELETE", &path, b""), "{path}");
     }
+}
+
+#[test]
+fn requests_sent_by_the_codex_main_process_are_accepted() {
+    // 26.1215 实测：主进程代发，没有 Origin。
+    let headers = |site: &str, dest: &str| format!("POST {LIBRARY} HTTP/1.1\r\nHost: localhost:8000\r\ncontent-type: application/json\r\nSec-Fetch-Site: {site}\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: {dest}\r\n");
+    let own = headers("none", "empty");
+    for (method, path) in [("POST", LIBRARY), ("GET", LIBRARY_NODES), ("DELETE", LIBRARY_TRASH), ("GET", HISTORY), ("POST", CONVERSATION)] {
+        assert!(allowed_headers_for(method, path, &own), "{method} {path}");
+        for (site, dest) in [("cross-site", "empty"), ("same-site", "empty"), ("none", "document"), ("none", "image")] {
+            assert!(!allowed_headers_for(method, path, &headers(site, dest)), "{method} {path} {site} {dest}");
+        }
+    }
+    assert!(!allowed_headers_for("POST", LIBRARY, &format!("{own}Origin: https://unrelated.invalid\r\n")));
+    assert!(!allowed_headers_for("POST", LIBRARY, &own.replace("localhost:8000", "unrelated.invalid")));
+    assert!(!allowed_headers_for("POST", LIBRARY, "POST / HTTP/1.1\r\nHost: localhost:8000\r\n"));
 }
