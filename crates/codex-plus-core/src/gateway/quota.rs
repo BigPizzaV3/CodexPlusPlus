@@ -103,7 +103,7 @@ pub fn record(relay_id: &str, quota: ProviderQuota) {
     insert_reading(&mut cache, key, quota);
 }
 
-fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota) {
+fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota) -> bool {
     for window in &mut quota.windows {
         window.observed_at_ms.get_or_insert(quota.updated_at_ms);
     }
@@ -111,7 +111,7 @@ fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota)
         let old_has_limit = old.official_allowed == Some(false)
             || old.official_limit_reached == Some(true);
         if (old.windows_complete || old_has_limit) && old.updated_at_ms > quota.updated_at_ms {
-            return;
+            return false;
         }
         if quota.windows_complete {
             // 较晚才返回的完整查询不能覆写查询期间已到达的新响应头。
@@ -141,6 +141,45 @@ fn insert_reading(cache: &mut QuotaCache, key: String, mut quota: ProviderQuota)
     }
     quota.windows.sort_by_key(|window| window.window_minutes);
     cache.readings.insert(key, quota);
+    true
+}
+
+/// 判断刚写入的额度快照是否权威证明该账号已从额度耗尽恢复可用（可用于解除早于本次观测的 key_pool 额度冷却）。
+fn reading_confirms_recovery(quota: &ProviderQuota, now: u64) -> bool {
+    if !quota.windows_complete {
+        return false;
+    }
+    if quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset > now)
+    {
+        return false;
+    }
+    if quota.official_allowed == Some(false)
+        || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true))
+    {
+        return false;
+    }
+    let fresh = |at: u64| at <= now && now - at <= 600_000;
+    if !fresh(quota.updated_at_ms) {
+        return false;
+    }
+    if quota.windows.is_empty() {
+        return quota.official_allowed == Some(true);
+    }
+    quota.windows.iter().all(|window| {
+        fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            && window.used_percent.is_finite()
+            && (0.0..100.0).contains(&window.used_percent)
+            && window.resets_at_ms.is_none_or(|reset| reset > now)
+    })
+}
+
+fn credential_health_key(credential: &str, primary_key_id: &str) -> (String, String) {
+    match credential.split_once(crate::settings::ACCOUNT_REF_SEPARATOR) {
+        Some((relay_id, account_id)) => (relay_id.to_string(), account_id.to_string()),
+        None => (credential.to_string(), primary_key_id.to_string()),
+    }
 }
 
 /// Share the vendor's allowance, never rotating OAuth tokens, across aliases and login sessions.
@@ -150,7 +189,9 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     }
     // 一家多个账号时按账号记（`<供应商 id>~<账号 id>`），第一个账号仍按供应商 id。
     let credential = relay.credential_ref();
+    let observed_at_ms = quota.updated_at_ms;
     if !crate::official_login::member_uses_official_login_transport(relay) {
+        // 中转站的读数来自某一个 Key 的响应头，说明不了其他 Key，不能据此解除冷却。
         record(&credential, quota);
         return;
     }
@@ -160,10 +201,31 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
         return;
     };
     let key = format!("chatgpt:{scope}");
-    let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(credential.clone(), key.clone());
-    cache.readings.remove(&credential);
-    insert_reading(&mut cache, key, quota);
+    let keys_to_clear: Vec<(String, String)> = {
+        let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.accounts.insert(credential.clone(), key.clone());
+        cache.readings.remove(&credential);
+        if insert_reading(&mut cache, key.clone(), quota)
+            && cache
+                .readings
+                .get(&key)
+                .is_some_and(|stored| reading_confirms_recovery(stored, now_ms()))
+        {
+            cache
+                .accounts
+                .iter()
+                .filter(|(_, mapped)| mapped.as_str() == key.as_str())
+                .map(|(cred, _)| {
+                    credential_health_key(cred, crate::gateway::key_pool::OFFICIAL_KEY_ID)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for health_key in keys_to_clear {
+        crate::gateway::key_pool::clear_quota_cooldown_before_ms(&health_key, observed_at_ms);
+    }
 }
 
 /// 上游在真实请求（HTTP 或 WS）中明确返回官方订阅额度耗尽时，立即更新该官方账号的额度受限状态，
@@ -554,6 +616,158 @@ fn dispatch_for_at(
         return unknown("官方窗口已重置或读数不完整，请刷新额度");
     }
     Ok(())
+}
+
+/// 判断该凭据当前是否处于明确观测到的「额度耗尽 / 达到配额上限」状态（不含手动 0% 停用与未知/过期读数）。
+pub(super) fn is_view_quota_exhausted_at(
+    gateway: &GatewaySettings,
+    view: &RelayProfile,
+    now: u64,
+) -> bool {
+    let policy = shared_policy(gateway, view);
+    if policy
+        .as_ref()
+        .is_some_and(|p| p.default_used_percent_limit == Some(0))
+    {
+        return false;
+    }
+    let Some(quota) = quota_for_relay(view) else {
+        return false;
+    };
+    let max_age_ms = policy
+        .as_ref()
+        .map_or(600, |p| p.max_age_seconds)
+        .saturating_mul(1000);
+    let fresh = |at: u64| at <= now && now - at <= max_age_ms;
+    let official_limit_expired = quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset <= now);
+    let official_limit_active = !official_limit_expired
+        && (fresh(quota.updated_at_ms)
+            || quota
+                .official_limit_resets_at_ms
+                .is_some_and(|reset| reset > now));
+    if official_limit_active
+        && (quota.official_allowed == Some(false)
+            || (quota.official_limit_reached == Some(true)
+                && quota.official_allowed != Some(true)))
+    {
+        return true;
+    }
+    for window in &quota.windows {
+        if !fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            || !window.used_percent.is_finite()
+            || !(0.0..=100.0).contains(&window.used_percent)
+            || window.resets_at_ms.is_some_and(|reset| reset <= now)
+        {
+            continue;
+        }
+        let cap = policy
+            .as_ref()
+            .and_then(|p| {
+                window
+                    .window_minutes
+                    .and_then(|minutes| {
+                        p.window_used_percent_limits
+                            .get(&minutes.to_string())
+                            .copied()
+                    })
+                    .or(p.default_used_percent_limit)
+            })
+            .unwrap_or(100)
+            .min(100);
+        if window.used_percent >= f64::from(cap) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断该凭据是否已具备**新鲜且确认可用**的额度快照（未知、过期、未刷新旧重置点、官方受限或任一窗口达上限均返回 false）。
+/// 用于决定额度耗尽临时顶替能否提前让位切回，严格防止在未知/过期快照下乱切。
+pub(super) fn confirmed_quota_available_at(
+    gateway: &GatewaySettings,
+    view: &RelayProfile,
+    now: u64,
+) -> bool {
+    let policy = shared_policy(gateway, view);
+    if policy
+        .as_ref()
+        .is_some_and(|p| p.default_used_percent_limit == Some(0))
+    {
+        return false;
+    }
+    let Some(quota) = quota_for_relay(view) else {
+        return false;
+    };
+    let official = crate::official_login::member_uses_official_login_transport(view);
+    if official && !quota.windows_complete {
+        return false;
+    }
+    if quota
+        .official_limit_resets_at_ms
+        .is_some_and(|reset| reset > now)
+    {
+        return false;
+    }
+    if quota.official_allowed == Some(false)
+        || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true))
+    {
+        return false;
+    }
+    let max_age_ms = policy
+        .as_ref()
+        .map_or(600, |p| p.max_age_seconds)
+        .saturating_mul(1000);
+    let fresh = |at: u64| at <= now && now - at <= max_age_ms;
+    if !fresh(quota.updated_at_ms) {
+        return false;
+    }
+    if !quota.windows_complete
+        && policy.as_ref().is_some_and(|p| {
+            p.window_used_percent_limits.keys().any(|key| {
+                !quota.windows.iter().any(|window| {
+                    window
+                        .window_minutes
+                        .map(|minutes| minutes.to_string())
+                        .as_ref()
+                        == Some(key)
+                })
+            })
+        })
+    {
+        return false;
+    }
+    if quota.windows.is_empty() {
+        return official && quota.windows_complete && quota.official_allowed == Some(true);
+    }
+    for window in &quota.windows {
+        if !fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            || !window.used_percent.is_finite()
+            || !(0.0..=100.0).contains(&window.used_percent)
+            || window.resets_at_ms.is_some_and(|reset| reset <= now)
+        {
+            return false;
+        }
+        let cap = policy
+            .as_ref()
+            .and_then(|p| {
+                window
+                    .window_minutes
+                    .and_then(|minutes| {
+                        p.window_used_percent_limits
+                            .get(&minutes.to_string())
+                            .copied()
+                    })
+                    .or(p.default_used_percent_limit)
+            })
+            .unwrap_or(100)
+            .min(100);
+        if window.used_percent >= f64::from(cap) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 剩余比例（0–1），保持旧版排序：已过重置时间的窗口按满额算，不代替派发准入检查。
@@ -1810,5 +2024,133 @@ mod tests {
         forget(&a.id);
         forget(&a_alias.id);
         forget(&b.id);
+    }
+
+    #[test]
+    fn authoritative_quota_recovery_clears_stale_key_pool_quota_cooldown_only() {
+        use crate::gateway::key_pool::{self, FailureClass, KeyRef, RequestPurpose};
+
+        let sub = subscription_relay("q3914-kp-clear", "q3914-kp-clear-scope");
+        let alias = subscription_relay("q3914-kp-clear-alias", "q3914-kp-clear-scope");
+        let key_main = KeyRef {
+            relay_id: sub.id.clone(),
+            key_id: key_pool::OFFICIAL_KEY_ID.to_string(),
+            fingerprint: 0,
+            purpose: RequestPurpose::General,
+        };
+        let key_alias = KeyRef {
+            relay_id: alias.id.clone(),
+            key_id: key_pool::OFFICIAL_KEY_ID.to_string(),
+            fingerprint: 0,
+            purpose: RequestPurpose::General,
+        };
+        let key_review = KeyRef {
+            purpose: RequestPurpose::AutoReview,
+            ..key_main.clone()
+        };
+
+        // 先建立别名映射，再模拟主账号与别名分别进入 1 小时默认额度冷却，同时对另一模型记普通 429 限流。
+        let before = now_ms();
+        record_for_relay(&sub, weekly_usage("plus", before));
+        record_for_relay(&alias, weekly_usage("plus", before));
+
+        let failed_at = Instant::now();
+        key_pool::record_failure(
+            &key_main,
+            "gpt-5",
+            &FailureClass::QuotaExhausted { reset_after: None },
+            failed_at,
+        );
+        key_pool::record_failure(
+            &key_alias,
+            "gpt-5",
+            &FailureClass::QuotaExhausted { reset_after: None },
+            failed_at,
+        );
+        key_pool::record_failure(
+            &key_main,
+            "gpt-5-mini",
+            &FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(120)),
+            },
+            failed_at,
+        );
+        key_pool::record_failure(
+            &key_review,
+            "gpt-5",
+            &FailureClass::QuotaExhausted { reset_after: None },
+            failed_at,
+        );
+        assert!(key_pool::cooling_remaining(&key_main, "gpt-5", Instant::now()).is_some());
+        assert!(key_pool::cooling_remaining(&key_alias, "gpt-5", Instant::now()).is_some());
+
+        // 权威 wham/usage 确认额度恢复可用：应清除主账号和同账号别名的普通通道额度冷却，
+        // 但不得清除普通 429 限流和自动审批通道冷却。
+        let recovered_ms = now_ms();
+        let mut recovered = weekly_usage("plus", recovered_ms);
+        recovered.windows[0].used_percent = 0.0;
+        recovered.windows[0].resets_at_ms = Some(recovered_ms + 18_000_000);
+        record_for_relay(&sub, recovered);
+
+        let check_now = Instant::now();
+        assert!(
+            key_pool::cooling_remaining(&key_main, "gpt-5", check_now).is_none(),
+            "权威刷新确认可用后应清除遗留的额度耗尽冷却"
+        );
+        assert!(
+            key_pool::cooling_remaining(&key_alias, "gpt-5", check_now).is_none(),
+            "同账号别名的额度冷却也应一并清除"
+        );
+        assert!(
+            key_pool::cooling_remaining(&key_main, "gpt-5-mini", check_now).is_some(),
+            "普通 429 限流冷却不得被误清"
+        );
+        assert!(
+            key_pool::cooling_remaining(&key_review, "gpt-5", check_now).is_some(),
+            "自动审批通道的冷却不得被误清"
+        );
+
+        key_pool::reset(&sub.id);
+        key_pool::reset(&alias.id);
+        forget(&sub.id);
+        forget(&alias.id);
+    }
+
+    #[test]
+    fn quota_recovery_keeps_known_reset_and_other_relay_keys_cooling() {
+        use crate::gateway::key_pool::{self, FailureClass, KeyRef, RequestPurpose};
+        let exhausted = |relay: &str, key: &str, reset_after| {
+            let key = KeyRef {
+                relay_id: relay.to_string(),
+                key_id: key.to_string(),
+                fingerprint: 0,
+                purpose: RequestPurpose::General,
+            };
+            key_pool::record_failure(&key, "gpt-5", &FailureClass::QuotaExhausted { reset_after }, Instant::now());
+            key
+        };
+        let healthy = || {
+            let mut quota = weekly_usage("plus", now_ms());
+            quota.windows[0].used_percent = 0.0;
+            quota.windows[0].resets_at_ms = Some(now_ms() + 18_000_000);
+            quota
+        };
+
+        // 上游说了两小时后重置（可能只是这个模型的限额）：总额度正常也不能提前解除。
+        let sub = subscription_relay("q3914-known-reset", "q3914-known-reset-scope");
+        let known = exhausted(&sub.id, key_pool::OFFICIAL_KEY_ID, Some(Duration::from_secs(7_200)));
+        record_for_relay(&sub, healthy());
+        assert!(key_pool::cooling_remaining(&known, "gpt-5", Instant::now()).is_some());
+
+        // 中转站的读数只代表发出请求的那个 Key。
+        let relay = RelayProfile { id: "q3914-multi-key".to_string(), ..RelayProfile::default() };
+        let other = exhausted(&relay.id, key_pool::PRIMARY_KEY_ID, None);
+        record_for_relay(&relay, healthy());
+        assert!(key_pool::cooling_remaining(&other, "gpt-5", Instant::now()).is_some());
+
+        for id in [&sub.id, &relay.id] {
+            key_pool::reset(id);
+            forget(id);
+        }
     }
 }
