@@ -331,7 +331,8 @@ impl Store {
             |row| row.get::<_, u32>(0),
         )?;
         let mut stmt = self.0.prepare(
-            "SELECT f.id,f.bytes,j.result,f.created FROM files f JOIN jobs j ON j.k=f.job \
+            "SELECT f.id,j.result,f.created,fav.favorite_id,loc.directory_id \
+             FROM files f JOIN jobs j ON j.k=f.job \
              LEFT JOIN library_favorites fav ON fav.file_id=f.id \
              LEFT JOIN library_locations loc ON loc.file_id=f.id \
              WHERE f.kind='output' AND j.state='done' AND j.temporary=0 \
@@ -343,14 +344,15 @@ impl Store {
         let rows = stmt.query_map(params![favorites_only, directory, limit, offset], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u64>(3)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?;
         let mut items = Vec::new();
         for row in rows {
-            let (file, bytes, result, created) = row?;
+            let (file, result, created, favorite_id, directory_id) = row?;
             let library_id = request::library_id(&file).context("library file id")?;
             let result: Value = serde_json::from_str(&result)?;
             let part = result["parts"]
@@ -363,26 +365,18 @@ impl Store {
                 })
                 .cloned()
                 .unwrap_or_default();
-            let (mime, width, height) = inspect(&bytes)?;
+            let mime = part["mime_type"].as_str().context("image MIME type")?;
+            let width = part["width"].as_u64().context("image width")?;
+            let height = part["height"].as_u64().context("image height")?;
+            let size = part["size_bytes"].as_u64().context("image size")?;
             let filename = library_filename(result["prompt"].as_str().unwrap_or_default(), mime);
             let title = if result["model"] == "offline-test" {
                 "TEST"
             } else {
                 "API 生图"
             };
-            let favorite_id: Option<String> = self
-                .0
-                .query_row(
-                    "SELECT favorite_id FROM library_favorites WHERE file_id=?",
-                    [&file],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let directory_id: String = self.0.query_row(
-                "SELECT coalesce((SELECT directory_id FROM library_locations WHERE file_id=?), 'libdir_local_generated_images')",
-                [&file],
-                |row| row.get(0),
-            )?;
+            let directory_id = directory_id
+                .unwrap_or_else(|| "libdir_local_generated_images".to_string());
             items.push(json!({
                 "id":library_id,
                 "library_file_id":library_id,
@@ -398,9 +392,9 @@ impl Store {
                 "library_provider":"native",
                 "source":"generated_image",
                 "type":"image",
-                "file_size":bytes.len(),
-                "file_size_bytes":bytes.len(),
-                "size_bytes":bytes.len(),
+                "file_size":size,
+                "file_size_bytes":size,
+                "size_bytes":size,
                 "width":width,
                 "height":height,
                 "create_time":created,

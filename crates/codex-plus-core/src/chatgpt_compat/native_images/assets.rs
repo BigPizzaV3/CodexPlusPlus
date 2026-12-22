@@ -173,15 +173,18 @@ fn library_node_page(db: &Store, q: &str) -> Result<Value> {
     if !directories.iter().any(|node| node["id"] == parent) {
         return Ok(json!({"items":[],"cursor":Value::Null}));
     }
-    let mut child_directories = directories
-        .into_iter()
-        .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
-        .collect::<Vec<_>>();
-    if root_listing {
-        child_directories.insert(0, db.local_library_node());
-    }
+    let child_directories = if root_listing {
+        vec![db.local_library_node()]
+    } else {
+        directories
+            .into_iter()
+            .filter(|node| node["parent_directory_id"].as_str() == Some(parent.as_str()))
+            .collect::<Vec<_>>()
+    };
     let directory_count = child_directories.len().min(u32::MAX as usize) as u32;
-    let include_files = !root_listing || query(q, "include_files").as_deref() == Some("true");
+    let include_files = query(q, "include_files")
+        .map(|value| value == "true")
+        .unwrap_or(!root_listing);
     let total_files = if include_files {
         db.library_in_directory(&parent, 0, 0)?.1
     } else {
@@ -257,7 +260,7 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
     let reply = match (method, p) {
         ("GET", super::LIBRARY_DIRECTORY_PATH) => {
             let directory = query(q, "directory_id");
-            if let Some(directory) = directory {
+            if let Some(directory) = directory.filter(|directory| directory != "null") {
                 let path = db.library_directory_path(&directory)?;
                 json_reply(json!({"items":path.into_iter().map(|mut node| {
                     node["display_path"] = node["name"].clone();
@@ -273,7 +276,7 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
         ("POST", super::LIBRARY_FAVORITES_STATUS) => {
             let request = parse(body);
             let targets = request["target_refs"].as_array().context("target refs")?;
-            ensure!(targets.len() <= 50, "target count");
+            ensure!(targets.len() <= 60, "target count");
             let mut items = Vec::with_capacity(targets.len());
             for target in targets {
                 let target_ref = target.clone();
@@ -320,9 +323,13 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
             json_reply(json!({"success":true}))
         }
         ("POST", super::LIBRARY_DIRECTORIES) => {
-            let request = parse(body);
+            let request: Value = serde_json::from_slice(body).context("directory JSON")?;
             let name = request["name"].as_str().context("directory name")?;
-            let parent = request["parent_directory_id"].as_str();
+            let parent = match request.get("parent_directory_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(parent)) => Some(parent.as_str()),
+                _ => anyhow::bail!("directory parent id"),
+            };
             let id = db.create_library_directory(name, parent)?;
             let node = db
                 .library_directories()?
@@ -336,10 +343,11 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
                 .strip_prefix(super::LIBRARY_FILES)
                 .and_then(|tail| tail.strip_suffix("/move"))
                 .context("library move file")?;
-            let request = parse(body);
+            let request: Value = serde_json::from_slice(body).context("move JSON")?;
             let directory = match request.get("directory_id") {
-                None | Some(Value::Null) => None,
+                Some(Value::Null) => None,
                 Some(Value::String(directory)) => Some(directory.as_str()),
+                None => anyhow::bail!("missing directory id"),
                 _ => anyhow::bail!("directory id"),
             };
             db.move_library_file(file, directory)?;

@@ -517,6 +517,30 @@ fn local_library_favorites_and_sharing_state_load_without_cloud_access() {
     );
     assert_eq!(status["items"][0]["availability"], "available");
     assert!(status["items"][0].get("favorite").is_none());
+    let status_batch = json!({
+        "target_refs": (0..60).map(|_| target_ref.clone()).collect::<Vec<_>>()
+    });
+    let status_batch_reply = assets::serve(
+        &db,
+        "POST",
+        LIBRARY_FAVORITES_STATUS,
+        status_batch.to_string().as_bytes(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(parse(&status_batch_reply.2)["items"].as_array().unwrap().len(), 60);
+    let oversized_status_batch = json!({
+        "target_refs": (0..61).map(|_| target_ref.clone()).collect::<Vec<_>>()
+    });
+    assert!(
+        assets::serve(
+            &db,
+            "POST",
+            LIBRARY_FAVORITES_STATUS,
+            oversized_status_batch.to_string().as_bytes()
+        )
+        .is_err()
+    );
 
     let created = api_json(
         &db,
@@ -648,13 +672,7 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
         &json!({}),
     );
     assert_eq!(root_nodes["items"][0]["id"], LIBRARY_COLLECTION);
-    assert!(
-        root_nodes["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|node| node["id"] == directory && node["kind"] == "directory")
-    );
+    assert_eq!(root_nodes["items"].as_array().unwrap().len(), 1);
     let directory_nodes = api_json(
         &db,
         "GET",
@@ -667,6 +685,28 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
             .unwrap()
             .iter()
             .any(|node| node["id"] == directory && node["kind"] == "directory")
+    );
+    let directory_only_nodes = api_json(
+        &db,
+        "GET",
+        &format!(
+            "{LIBRARY_NODES}?parent_directory_id={directory}&include_files=false"
+        ),
+        &json!({}),
+    );
+    assert!(
+        directory_only_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == nested_id && node["kind"] == "directory")
+    );
+    assert!(
+        !directory_only_nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["kind"] == "file")
     );
     let file_nodes = api_json(
         &db,
@@ -698,6 +738,13 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
     assert_eq!(path["items"].as_array().unwrap().len(), 2);
     assert_eq!(path["items"][0]["id"], LIBRARY_COLLECTION);
     assert_eq!(path["items"][1]["id"], directory);
+    let root_path = api_json(
+        &db,
+        "GET",
+        &format!("{LIBRARY_DIRECTORY_PATH}?directory_id=null"),
+        &json!({}),
+    );
+    assert_eq!(root_path["items"][0]["id"], LIBRARY_COLLECTION);
 
     api_json(
         &db,
@@ -708,6 +755,27 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
     assert_eq!(
         db.library_file(&library_file).unwrap()["parent_directory_id"],
         LIBRARY_COLLECTION
+    );
+    let move_path = format!("{LIBRARY_FILES}{library_file}/move");
+    assert!(assets::serve(&db, "PATCH", &move_path, b"{").is_err());
+    assert!(assets::serve(&db, "PATCH", &move_path, br#"{}"#).is_err());
+    assert!(
+        assets::serve(
+            &db,
+            "PATCH",
+            &move_path,
+            br#"{"directory_id":false}"#
+        )
+        .is_err()
+    );
+    assert!(
+        assets::serve(
+            &db,
+            "POST",
+            LIBRARY_DIRECTORIES,
+            br#"{"name":"Bad parent","parent_directory_id":false}"#
+        )
+        .is_err()
     );
     assert_eq!(db.file(&internal_file).unwrap().1, original_bytes);
     assert!(
