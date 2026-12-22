@@ -10923,3 +10923,121 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
 
     server.abort();
 }
+
+/// #3879：第三方中转回 413（openresty HTML 页）时，代理自动带 Zstd 重发一次就成功；
+/// 请求轨迹记下请求体大小、413 缩小重发的尝试详情与重试原因。
+#[tokio::test]
+async fn upstream_413_is_recovered_with_zstd_and_recorded_in_trace() {
+    use codex_plus_core::protocol_proxy::{ForcedRelay, open_responses_proxy_request_for_relay};
+    use std::sync::{Arc, Mutex};
+
+    const PAGE: &str = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(bool, Value)>>> = Arc::default();
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        let mut index = 0;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let zstd = head.contains("content-encoding: zstd");
+            let raw = if zstd {
+                zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+            } else {
+                body
+            };
+            record.lock().unwrap().push((zstd, serde_json::from_slice(&raw).unwrap()));
+            let response = if index == 0 {
+                format!(
+                    "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                )
+            } else {
+                let ok = r#"{"id":"resp_it413","object":"response","status":"completed","output":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                )
+            };
+            index += 1;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let relay = RelayProfile {
+        id: format!("it-413-shrink-{}", addr.port()),
+        name: "IT 413".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-test".to_string(),
+        ..Default::default()
+    };
+    let request = json!({"model": "gpt-5", "input": "hello ".repeat(2048)});
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        open_responses_proxy_request_for_relay(
+            &request.to_string(),
+            BackendSettings::default(),
+            ForcedRelay { relay, upstream_model: None, auto_retry: false, gateway_retry: None },
+            None,
+            "/responses",
+            ProxySessionHeaders::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("413 自救不能打转")
+    .unwrap();
+    assert_eq!(response.status_code, 200);
+    let trace = response.request_trace.clone().unwrap();
+    assert!(trace.request_body_bytes.is_some_and(|bytes| bytes > 10_000), "{trace:?}");
+    assert_eq!(trace.payload_shrunk, Some(false));
+    assert_eq!(trace.inline_image_count, None);
+    assert!(trace.retry_reasons.iter().any(|reason| reason == "payload_too_large_shrink"));
+    assert!(trace.attempt_details.iter().any(|detail| {
+        detail.code.as_deref() == Some("413")
+            && detail
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("payload_too_large_shrink"))
+    }));
+    // 请求轨迹序列化后带上新字段（只有数字），旧字段不受影响。
+    let serialized = serde_json::to_value(&trace).unwrap();
+    assert!(serialized["requestBodyBytes"].as_u64().is_some());
+    assert_eq!(serialized["payloadShrunk"], false);
+
+    let seen = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(seen.len(), 2, "最初 413 + 一次 Zstd 重发");
+    assert!(!seen[0].0);
+    assert!(seen[1].0);
+    assert_eq!(seen[1].1["input"], request["input"]);
+}
+
+/// #3879：只有 413 的 HTML 错误页会被摘成一句话；502 的 HTML 原样保留。
+#[test]
+fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
+    let page = b"<html><head><title>413 Request Entity Too Large</title></head><body><center><h1>413 Request Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+    let error = responses_error_from_upstream(413, "text/html", page);
+    assert_eq!(error["error"]["message"], "413 Request Entity Too Large (nginx)");
+    assert_eq!(error["error"]["type"], "upstream_error");
+    assert_eq!(error["error"]["code"], "413");
+
+    let bad_gateway = responses_error_from_upstream(502, "text/html", b"<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["code"], "502");
+}

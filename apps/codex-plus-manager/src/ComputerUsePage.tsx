@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { appConfirm } from "./app-dialog";
 import { AlertTriangle, AppWindow, Check, CheckCircle2, ChevronRight, FolderOpen, Globe, Loader2, Play, Plus, RefreshCw, X } from "lucide-react";
 import { ComputerUsePreview } from "./ComputerUsePreview";
+import { SkydivePanel } from "./SkydivePanel";
 import { AppSelect } from "./AppSelect";
 import { Menu, MenuItem } from "./ManagementPages";
 import { TopbarActions } from "./TopbarActions";
@@ -67,7 +68,7 @@ type CuCheck = {
   failureDetail?: string;
 };
 type CuResult = { status: string; message: string };
-type CuTab = "overview" | "preview" | "diagnose";
+type CuTab = "overview" | "preview" | "skydive" | "diagnose";
 type CuApprovalMode = "auto" | "claude";
 /** 操作方式：cua_repl 的 js（默认，和 Codex 当前主要路径一致），或离散工具（直通原生 CU）。 */
 type CuMode = "tools" | "js";
@@ -546,6 +547,7 @@ function ComputerUseMacPage() {
   const cuTabs: Array<{ id: CuTab; label: string }> = [
     { id: "overview", label: t("总览") },
     { id: "preview", label: t("窗口预览") },
+    { id: "skydive", label: "Skydive" },
     { id: "diagnose", label: t("诊断") },
   ];
   const approvalMode: CuApprovalMode = approval?.mode ?? "auto";
@@ -848,7 +850,7 @@ function ComputerUseMacPage() {
       {readError || actionError ? (
         <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
       ) : null}
-      {status && !found ? (
+      {activeTab !== "skydive" && status && !found ? (
         // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
         <div role="status"><CxBanner
           icon={<AlertTriangle />}
@@ -1001,6 +1003,8 @@ function ComputerUseMacPage() {
           </CxCard> : null}
         </CxSection>
       </>}
+
+      {activeTab === "skydive" && <SkydivePanel />}
 
       {activeTab === "preview" && <>
         <ComputerUsePreview />

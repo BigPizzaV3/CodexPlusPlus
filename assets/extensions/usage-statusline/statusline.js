@@ -70,6 +70,7 @@
     turnUsageInFlight: new Map(),
     turnUsageLiveInFlight: new Map(),
     observer: null,
+    placementFrame: null,
     /** 页面里出现过新版 composer 标记后就不再走旧版兜底。 */
     modernDom: false,
     /** 已经写过的诊断原因，每个页面生命周期一条只记一次。 */
@@ -313,10 +314,11 @@
    * 可见 assistant 自己的 conversation id 是当前对话最直接的标识。
    */
   function codexPlusUsageVisibleConversationId() {
-    const nodes = [...(document.querySelectorAll?.("[data-response-annotation-conversation]") || [])]
-      .filter((node) => codexPlusUsageVisible(node))
-      .reverse();
-    for (const node of nodes) {
+    const nodes = document.querySelectorAll?.("[data-response-annotation-conversation]") || [];
+    // 只量从末尾到第一条有效消息之间的节点，长会话不必逐条读取布局。
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      if (!codexPlusUsageVisible(node)) continue;
       const id = codexPlusUsageValidThreadId(node.getAttribute("data-response-annotation-conversation"));
       if (id) return id;
     }
@@ -1096,17 +1098,33 @@
     if (!document.body || typeof MutationObserver !== "function") return;
     // 旧版 Codex 没有前三个标记，输入框结构变化只能靠旧类名感知（issue #2753）。
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
+    const optimize = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+    const selected = '[data-app-action-sidebar-thread-selected="true"], [data-app-action-sidebar-thread-active="true"], [aria-current="page"], [aria-current="true"]';
+    const sync = () => {
+      codexPlusUsageState.placementFrame = null;
+      if (!codexPlusUsageState.running) return;
+      const placement = codexPlusUsageSyncPlacement();
+      if (placement?.changed) codexPlusUsageSchedule(0);
+    };
     codexPlusUsageState.observer = new MutationObserver((records) => {
+      if (codexPlusUsageState.placementFrame !== null) return;
       const relevant = records.some((record) => {
         if (record.target?.closest?.("[data-codex-plus-ext]")) return false;
-        if (record.type === "attributes") return true;
+        if (record.type === "attributes") {
+          // 虚拟列表回收非当前行时只换 id。选中/取消、旧版激活态和输入框变化都要处理。
+          return !optimize || record.attributeName !== "data-app-action-sidebar-thread-id"
+            || record.target.matches(selected);
+        }
         return [...record.addedNodes, ...record.removedNodes].some((node) =>
           node.nodeType === 1 && !node.matches?.("[data-codex-plus-ext]")
           && (node.matches?.(selector) || node.querySelector?.(selector)));
       });
       if (!relevant) return;
-      const placement = codexPlusUsageSyncPlacement();
-      if (placement?.changed) codexPlusUsageSchedule(0);
+      if (optimize && typeof window.requestAnimationFrame === "function") {
+        codexPlusUsageState.placementFrame = window.requestAnimationFrame(sync);
+      } else {
+        sync();
+      }
     });
     codexPlusUsageState.observer.observe(document.body, {
       subtree: true,
@@ -1249,6 +1267,10 @@
     codexPlusUsageState.timer = 0;
     codexPlusUsageState.observer?.disconnect();
     codexPlusUsageState.observer = null;
+    if (codexPlusUsageState.placementFrame !== null) {
+      window.cancelAnimationFrame(codexPlusUsageState.placementFrame);
+      codexPlusUsageState.placementFrame = null;
+    }
     // 把节点整个摘掉：留一个隐藏节点等于每次重载多挂一个。
     codexPlusUsageState.node?.remove();
     codexPlusUsageState.node = null;

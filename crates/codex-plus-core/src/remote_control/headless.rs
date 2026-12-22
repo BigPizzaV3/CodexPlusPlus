@@ -17,7 +17,7 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
-use super::follower::{SettingsChange, normalize_service_tier, permission_mode_of, permission_preset, history_turn, VIEW_TURN_LIMIT};
+use super::follower::{SettingsChange, normalize_service_tier, permission_mode_of, permission_preset, sandbox_level_of, history_turn, VIEW_TURN_LIMIT};
 use super::sidecar::Sidecar;
 
 /// 一轮跑完后等多久放锁：给网页留出读完最后几条推送的时间，也避免连发两条时反复拿锁放锁。
@@ -33,6 +33,7 @@ struct SessionState {
     service_tier: Option<String>,
     /// None：还没拿过锁，不知道会话当前的权限（网页显示「沿用会话设置」）。
     permission_mode: Option<String>,
+    sandbox: Option<&'static str>,
     runtime: &'static str,
     revision: u64,
     turns: Vec<Value>,
@@ -41,6 +42,15 @@ struct SessionState {
     token_usage: Value,
     /// 网页改过、还没随 `turn/start` 发出去的设置。
     pending: SettingsChange,
+}
+
+fn preset_sandbox(mode: &str) -> Option<&'static str> {
+    let preset = permission_preset(mode)?;
+    sandbox_level_of(&json!({
+        "permissions": preset.profile,
+        "approvalPolicy": preset.approval_policy,
+        "approvalsReviewer": preset.reviewer,
+    }))
 }
 
 /// 一个会话的后台执行状态。
@@ -123,6 +133,7 @@ impl HeadlessSession {
                 "effort": match &state.pending.effort { Some(effort) => effort.clone(), None => state.effort.clone() },
                 "serviceTier": match &state.pending.service_tier { Some(tier) => tier.clone(), None => state.service_tier.clone() },
                 "permissionMode": state.pending.permission_mode.clone().or_else(|| state.permission_mode.clone()),
+                "sandbox": match &state.pending.permission_mode { Some(mode) => preset_sandbox(mode), None => state.sandbox },
                 "collaborationMode": "default",
             },
             "truncatedTurns": skip,
@@ -191,6 +202,7 @@ impl HeadlessSession {
             "approvalsReviewer": resumed.get("approvalsReviewer"),
         });
         state.permission_mode = Some(permission_mode_of(&settings).to_string());
+        state.sandbox = sandbox_level_of(&settings);
         self.touch(&mut state);
         Ok(())
     }
@@ -241,6 +253,7 @@ impl HeadlessSession {
             state.service_tier = service_tier;
         }
         if let Some(mode) = pending.permission_mode {
+            state.sandbox = preset_sandbox(&mode);
             state.permission_mode = Some(mode);
         }
         self.touch(&mut state);

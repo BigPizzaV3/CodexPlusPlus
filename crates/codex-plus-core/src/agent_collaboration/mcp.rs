@@ -14,7 +14,7 @@ pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
 const MAX_CONCURRENT_WAITS: usize = 8;
 
-const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity。明确要求 WorkBuddy 或 TRAE 时用 delegate_task，显式传 agentId 为 workbuddy 或 trae，用于分析和回答。不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，显式 agentId 始终优先。省略 agentId 时传入 role，先按角色映射选择执行器，未映射的角色使用默认 Agent。无法确认角色时请询问用户。用户明确要求默认子 Agent 时先用 list_agents 确认 defaultAgentId 并显式指定。按任务分配 worker/reviewer/coordinator 角色；代码审查、安全审计和高风险改动复核优先 reviewer，架构设计、复杂规划与任务拆分优先 coordinator，常规实现交给 worker。提供完整、自包含的 prompt 和已存在的绝对 cwd。每个 MCP 委派任务都会进入 awaiting_approval，必须等待用户在 Codex++ 管理器批准后才能启动；queued/awaiting_approval 只代表已接收，不代表执行。返回 taskId 后用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续独立工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1）；并发任务应使用不同 cwd（例如各自的 git worktree），不要在共享工作目录中并行编辑。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
+const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity。明确点名 WorkBuddy 或 TRAE 的某个模型进行单次问答时用 ask_model，显式传 agentId、model 和自包含的 prompt，需逐次手动批准；需要工作目录或续聊时用 delegate_task，显式传 agentId 为 workbuddy 或 trae。不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，显式 agentId 始终优先。省略 agentId 时传入 role，先按角色映射选择执行器，未映射的角色使用默认 Agent。无法确认角色时请询问用户。用户明确要求默认子 Agent 时先用 list_agents 确认 defaultAgentId 并显式指定。按任务分配 worker/reviewer/coordinator 角色；代码审查、安全审计和高风险改动复核优先 reviewer，架构设计、复杂规划与任务拆分优先 coordinator，常规实现交给 worker。提供完整、自包含的 prompt。ask_model 仅传 agentId、model、prompt，其他委派工具还须提供已存在的绝对 cwd。每个 MCP 委派任务都会进入 awaiting_approval，必须等待用户在 Codex++ 管理器批准后才能启动；queued/awaiting_approval 只代表已接收，不代表执行。返回 taskId 后用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续独立工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1）；并发任务应使用不同 cwd（例如各自的 git worktree），不要在共享工作目录中并行编辑。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
 
 enum InputLine {
     Data(Vec<u8>),
@@ -272,8 +272,21 @@ struct SendTaskArguments {
     model_group: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelQuestion {
+    agent_id: String,
+    model: String,
+    prompt: String,
+}
+
 fn submit_delegation(store: &Store, name: &str, arguments: Value) -> anyhow::Result<TaskRecord> {
     // 只有通用委派完全省略 agentId 时才允许自动选择。空串、null 等无效点名不回退。
+    if name == "ask_model" {
+        let request: ModelQuestion = serde_json::from_value(arguments)
+            .context("单次问答仅接受 agentId、model、prompt")?;
+        return store.submit_model_question(request.agent_id, request.model, request.prompt);
+    }
     if name == "send_task" || (name == "delegate_task" && arguments.get("agentId").is_some()) {
         let arguments: SendTaskArguments =
             serde_json::from_value(arguments).context("请指定有效的 agentId 和任务参数")?;
@@ -409,7 +422,8 @@ fn call_tool(store: &Store, name: &str, arguments: Value) -> anyhow::Result<Valu
                 "availabilityMeaning": "available 仅表示找到可执行文件，未验证登录或协议兼容"}),
             )
         }
-        "delegate_task"
+        "ask_model"
+        | "delegate_task"
         | "delegate_to_deepseek"
         | "delegate_to_claude_code"
         | "delegate_to_codex"
@@ -469,6 +483,20 @@ fn tool_definitions() -> Vec<Value> {
         json!({"name": "delegate_to_claude_code", "description": "把用户指定的子任务交给 Claude Code。用户点名 Claude/Claude Code 时使用本工具，固定目标不受默认 Agent 设置影响。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动 CLI；可能编辑 cwd 并消耗账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收取结果带回当前对话。调用的是 Claude Code harness，不是 Claude Desktop 普通 Chat，也不接管已有会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
         json!({"name": "delegate_to_codex", "description": "把子任务交给另一个 Codex CLI 会话。用户明确要求另一个 Codex 时使用本工具，固定目标不受默认 Agent 设置影响。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动 CLI；可能编辑 cwd 并消耗账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收结果。不是当前对话原生 spawn_agent 子树，也不接管已有桌面会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
         json!({"name": "delegate_to_antigravity", "description": "把用户指定的子任务交给 Google Antigravity CLI。用户明确要求 Google Antigravity、Antigravity 或反重力时使用本工具，固定目标不受默认 Agent 设置影响。使用官方 agy CLI 的 stream-json 协议，可能编辑 cwd 并消耗账户额度；返回 taskId 后再 wait_task/get_task 收取结果。支持显式会话续聊，不接管已经打开的 Antigravity 桌面会话。只有 CLI 退出成功、根 conversation_id 一致、result.status=SUCCESS 且存在 result.response 才算完成。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
+        json!({
+            "name": "ask_model",
+            "description": "按用户指定的模型向本机 WorkBuddy Code 或 TRAE CLI 单次提问。只传自包含文本，不传工作区或会话。每次都需用户在 Codex++ 手动批准，可能消耗目标 CLI 的额度。用 wait_task 或 get_task 收取答案，不要自动重试。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agentId": {"type": "string", "enum": ["workbuddy", "trae"]},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 128, "description": "目标 CLI 支持的模型 ID，不要猜测或改用默认模型"},
+                    "prompt": {"type": "string", "maxLength": 65536, "description": "仅发送用户同意提供给该模型的文本"}
+                },
+                "required": ["agentId", "model", "prompt"],
+                "additionalProperties": false
+            }
+        }),
         json!({"name": "delegate_task", "description": "用户泛指委派给其他 Agent 时使用：显式 agentId 始终优先。省略 agentId 时按 role 选择执行器，未映射的角色使用默认 Agent；配置了映射时必须提供 role 或 agentId。目标未启用或不可用时直接报错，不改派别家。任务进入 awaiting_approval，用户批准后才启动；可能编辑 cwd 并消耗原生 CLI 账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收取终态及答案并带回当前对话。不是原生 spawn_agent 子树，不接管已有桌面会话。", "inputSchema": delegate_schema, "annotations": dispatch_annotations}),
         json!({"name": "send_task", "description": "兼容入口：向显式 agentId 提交真实 CLI 任务。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动；可能编辑 cwd 并消耗账户额度。continueTaskId 只续本工具创建的同 Agent、同目录已完成会话。返回 taskId 后先做独立工作，再 wait_task/get_task 收结果；queued 不代表成功；同一 Agent 运行中的任务达到并发上限时排队，失败不自动重发；并发任务请使用不同 cwd。不唤醒已有桌面会话。", "inputSchema": send_schema, "annotations": dispatch_annotations}),
         json!({"name": "wait_task", "description": "只读：用 taskId 等待先前委派任务，timeoutMs 为 0..30000，默认最多等待 30 秒；终态立即返回。返回 task、pending、timedOut、succeeded。pending=true 时继续独立工作并稍后查询同一 taskId；只有 task.status=completed 才成功，failed/cancelled/interrupted 必须如实报告，绝不因此自动重发。", "inputSchema": {"type": "object", "properties": {"taskId": {"type": "string"}, "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 30000}}, "required": ["taskId"], "additionalProperties": false}, "annotations": {"readOnlyHint": true}}),
@@ -501,6 +529,59 @@ mod tests {
 
     fn delegate_arguments(directory: &tempfile::TempDir) -> Value {
         json!({"prompt": "检查给定实现并返回结论", "cwd": directory.path().to_str().unwrap()})
+    }
+
+    #[test]
+    fn one_off_model_requires_manual_matching_approval_and_never_changes_defaults() {
+        let (_dir, store) = configured_store();
+        let definitions = tool_definitions();
+        let schema = &definitions.iter().find(|t| t["name"] == "ask_model").unwrap()["inputSchema"];
+        assert_eq!(schema["required"], json!(["agentId", "model", "prompt"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let original = serde_json::to_value(store.config().unwrap()).unwrap();
+        for agent in ["workbuddy", "trae"] {
+            let args = json!({"agentId": agent, "model": "demo/pro-v2.1", "prompt": "审查这段文字"});
+            let result = call_tool(&store, "ask_model", args).unwrap();
+            let id = result["taskId"].as_str().unwrap();
+            let reopened = Store::new(store.path().to_owned());
+            assert_eq!(result["task"]["status"], "awaiting_approval");
+            assert_eq!(result["task"]["cliModel"], "demo/pro-v2.1");
+            assert_eq!(result["task"]["cwd"], "");
+            assert_eq!(result["pending"], true);
+            assert!(reopened.approve(id).is_err());
+            assert!(reopened.approve_model(id, agent, "other").is_err());
+            let other = if agent == "workbuddy" { "trae" } else { "workbuddy" };
+            assert!(reopened.approve_model(id, other, "demo/pro-v2.1").is_err());
+            assert_eq!(store.task(id).unwrap().status, "awaiting_approval");
+            let queued = reopened.approve_model(id, agent, "demo/pro-v2.1").unwrap();
+            assert_eq!(queued.status, "queued");
+            assert!(store.approve_model(id, agent, "demo/pro-v2.1").is_err());
+            let done = store.finish(id, "completed", "answer", "", "no-reuse").unwrap();
+            assert!(done.session_id.is_empty());
+            assert_eq!(call_tool(&store, "get_task", json!({"taskId":id})).unwrap()["answer"], "answer");
+        }
+        assert_eq!(serde_json::to_value(store.config().unwrap()).unwrap(), original);
+    }
+
+    #[test]
+    fn invalid_model_question_cannot_inject_a_path_flags_or_bypass_disabled_agents() {
+        let (_dir, store) = configured_store();
+        let args = json!({"agentId": "trae", "model": "demo", "prompt": "question"});
+        for (name, invalid) in [
+            ("agentId", json!("codex")), ("model", json!("")), ("model", json!("--help")),
+            ("model", json!("a\nother")), ("model", json!("a%ENV%")), ("model", json!("a&b")),
+            ("model", json!("a".repeat(129))), ("cwd", json!("/")), ("requiresApproval", json!(false)),
+            ("continueTaskId", json!("id")), ("prompt", json!("  ")), ("modelGroup", json!("group")),
+        ] {
+            let mut input = args.clone();
+            input[name] = invalid;
+            assert!(call_tool(&store, "ask_model", input).is_err(), "{name}");
+        }
+        let mut config = store.config().unwrap();
+        config.agents.iter_mut().find(|a| a.id == "trae").unwrap().enabled = false;
+        store.save_config(config).unwrap();
+        assert!(call_tool(&store, "ask_model", args).is_err());
+        assert_eq!(store.snapshot().unwrap()["tasks"], json!([]));
     }
 
     #[test]

@@ -41,6 +41,20 @@ pub struct RetentionMaintenanceLock {
     _coordination: File,
 }
 
+#[cfg(unix)]
+impl Drop for RetentionMaintenanceLock {
+    fn drop(&mut self) {
+        // flock 跟随打开文件描述，其他线程启动子进程时可能短暂持有副本。
+        // 明确结束本次维护，仍先释放线程锁再释放协调锁。失败时由字段析构兜底。
+        if let Some(thread) = &self._thread
+            && thread.unlock().is_err()
+        {
+            return;
+        }
+        let _ = self._coordination.unlock();
+    }
+}
+
 pub fn native_writer_lock_protocol_status(codex_home: &Path) -> NativeWriterLockProtocolStatus {
     match open_coordination_file(codex_home) {
         Ok(_) => NativeWriterLockProtocolStatus::Verified,
@@ -82,6 +96,10 @@ pub fn acquire_retention_maintenance_lock(
         .try_lock()
         .map_err(|err| GuardDeferReason::WriterLockBusy(format!("{COORDINATION_FILE}: {err}")))?;
 
+    let mut guard = RetentionMaintenanceLock {
+        _thread: None,
+        _coordination: coordination,
+    };
     let path = codex_home
         .join(LOCK_DIRECTORY)
         .join(format!("{thread_id}.lock"));
@@ -100,11 +118,8 @@ pub fn acquire_retention_maintenance_lock(
             }
         }
     };
-    let thread = probe().map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
-    Ok(RetentionMaintenanceLock {
-        _thread: thread,
-        _coordination: coordination,
-    })
+    guard._thread = probe().map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
+    Ok(guard)
 }
 
 fn is_windows_device_name(name: &str) -> bool {
@@ -403,6 +418,24 @@ mod tests {
         drop(guard);
         coordination.try_lock().unwrap();
         thread.try_lock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_maintenance() {
+        let (_dir, home) = fixture();
+        let directory = native_lock_dir(&home);
+        File::create(directory.join("thread-1.lock")).unwrap();
+        let guard = acquire_retention_maintenance_lock(&home, "thread-1").unwrap();
+        // 模拟另一个线程创建子进程时短暂持有同一打开文件的副本。
+        let inherited_coordination = guard._coordination.try_clone().unwrap();
+        let inherited_thread = guard._thread.as_ref().unwrap().try_clone().unwrap();
+        assert!(acquire_retention_maintenance_lock(&home, "thread-1").is_err());
+        drop(guard);
+        let next = acquire_retention_maintenance_lock(&home, "thread-1").unwrap();
+        drop((inherited_coordination, inherited_thread));
+        assert!(acquire_retention_maintenance_lock(&home, "thread-1").is_err());
+        drop(next);
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub enum DoneReports {
 pub struct Settings {
     /// 第一次打开时选过模型了。
     pub configured: bool,
+    #[serde(default)]
+    pub chat_start_after: u64,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// 会话有动静时唤醒加加主动说（关掉就只发固定格式的提醒，不花模型调用）。
@@ -58,6 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             configured: false,
+            chat_start_after: 0,
             model: None,
             effort: None,
             proactive: true,
@@ -278,6 +281,8 @@ impl Store {
 
     /// 清空聊天记录（记忆、回访、盯着的会话都保留）。
     pub fn clear_chat(&mut self) {
+        self.settings.chat_start_after = 0;
+        self.save_settings();
         self.messages.clear();
         self.read_upto = self.next_id.saturating_sub(1);
         let _ = std::fs::write(self.dir.join("chat.jsonl"), b"");

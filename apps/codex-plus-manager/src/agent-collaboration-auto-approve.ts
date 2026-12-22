@@ -1,4 +1,4 @@
-type AutoApproveTask = { id: string; status: string; createdAtMs: number; cancelRequested?: boolean };
+type AutoApproveTask = { id: string; status: string; createdAtMs: number; cancelRequested?: boolean; cliModel?: string | null };
 type Config = { enabled: boolean };
 type Snapshot = { config: Config; tasks: readonly AutoApproveTask[] };
 
@@ -26,7 +26,8 @@ export class AutoApproveSession {
     if (!this.ignored || !this.matches(snapshot.config, dirty)) return null;
     let next: AutoApproveTask | undefined;
     for (const task of snapshot.tasks) {
-      if (task.status !== "awaiting_approval" || task.cancelRequested || this.ignored.has(task.id)) continue;
+      // 单次问答可以覆盖配置里的模型，必须逐次核对账号计费和模型。
+      if (task.cliModel != null || task.status !== "awaiting_approval" || task.cancelRequested || this.ignored.has(task.id)) continue;
       if (!next || task.createdAtMs < next.createdAtMs
         || (task.createdAtMs === next.createdAtMs && task.id < next.id)) next = task;
     }

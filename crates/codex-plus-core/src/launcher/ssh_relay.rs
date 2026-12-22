@@ -63,7 +63,7 @@ pub(crate) async fn handle(mut stream: TcpStream, token: String) {
         return;
     };
     let encoding = header_value_from_headers(headers, "content-encoding");
-    let Some(mut request) = decode_proxy_body_limited(&body, encoding.as_deref(), max).ok()
+    let Some(mut request) = decode_proxy_body_limited(body, encoding.as_deref(), max).ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .filter(|request| request.is_object())
     else {

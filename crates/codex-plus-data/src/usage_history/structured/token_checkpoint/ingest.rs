@@ -34,10 +34,7 @@ pub(super) struct SourceReader {
 
 impl SourceReader {
     pub(super) fn restore(store: &Store, source: &Path) -> Result<Self> {
-        let (revision, mut state) = match store.checkpoint(source)? {
-            Some((revision, state)) => (Some(revision), state),
-            None => (None, FileState::default()),
-        };
+        let (revision, mut state) = store.writer_checkpoint(source)?;
         state.executions = Some(Default::default());
         Ok(Self {
             source: source.to_path_buf(),

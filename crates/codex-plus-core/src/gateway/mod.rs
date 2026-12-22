@@ -71,6 +71,7 @@ pub use responses_files::set_default_upload_provider;
 pub mod route;
 pub mod server;
 pub mod sessions;
+pub mod skydive;
 pub mod speed;
 pub mod store;
 mod subagent_models;

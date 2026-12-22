@@ -202,12 +202,12 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
       {value === "local" && form && onSave ? <LocalAccountProfile form={form} onSave={onSave} /> : null}
       {repairAccount && !error ? (
         <p className="native-auth-pending native-auth-notice" role="status">
-          {t("已选 ChatGPT 账号的登录标记不完整，可能影响 Dot 和远程控制。修复会保留现有令牌和代理 Key，完成后请重启 Codex。")}
+          {t("已选 ChatGPT 账号的登录标记不完整，可能影响 Dot、远程控制和 Skydive。修复会保留现有令牌和代理 Key，完成后请重启 Codex。")}
         </p>
       ) : notice ? <p className={notice.tone === "error" ? "native-auth-error native-auth-notice" : "native-auth-pending native-auth-notice"} role={notice.role}>{notice.text}</p> : null}
       {form?.codexAppSkipCloudSession && value.startsWith("account:") && !pending ? (
         <p className="native-auth-pending native-auth-notice">
-          {t("已开启「跳过云会话连接」。使用 Dot 或远程控制前，请在设置中关闭该选项并重启 Codex。")}
+          {t("已开启「跳过云会话连接」。使用 Dot、远程控制或 Skydive 前，请在设置中关闭该选项并重启 Codex。")}
         </p>
       ) : null}
       {noSavedAccounts ? (

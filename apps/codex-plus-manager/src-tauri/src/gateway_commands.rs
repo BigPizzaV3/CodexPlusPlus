@@ -173,7 +173,7 @@ pub struct AgentGroupsView {
     pub unavailable: std::collections::BTreeMap<String, String>,
 }
 
-/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
+/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置 + 是否存有自定义成员顺序。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupView {
@@ -181,6 +181,7 @@ pub struct AutoGroupView {
     pub group: GatewayGroup,
     pub hidden: bool,
     pub customized: bool,
+    pub order_customized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +269,8 @@ pub struct GatewayPayload {
     pub image_options: Vec<codex_plus_core::gateway::images::ImageOption>,
     /// 生图选「自动」时先用的那一项。
     pub image_auto: Option<codex_plus_core::gateway::images::ImageOption>,
+    /// Codex WebSocket 连接的实际配置与就绪状态。
+    pub codex_websocket_status: codex_plus_core::gateway::diagnostics::CodexWebsocketStatus,
 }
 
 const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok];
@@ -448,6 +451,23 @@ fn default_model_view(
     (model, status, differs)
 }
 
+/// 界面上显示的自动组列表，附带是否隐藏、是否修改过设置以及是否存有自定义成员顺序。
+fn auto_group_views(gateway: &GatewaySettings) -> Vec<AutoGroupView> {
+    codex_plus_core::gateway::route::auto_groups(gateway)
+        .into_iter()
+        .map(|group| {
+            let key = group.name.to_ascii_lowercase();
+            let saved = gateway.auto_groups.get(&key);
+            AutoGroupView {
+                hidden: saved.is_some_and(|settings| settings.hidden),
+                customized: saved.is_some(),
+                order_customized: saved.is_some_and(|settings| !settings.member_order.is_empty()),
+                group,
+            }
+        })
+        .collect()
+}
+
 /// 路由页的 Agent 列表：已接入的在前，其余保持「Agent 接入」里的顺序；Claude Desktop 完整功能模式
 /// 的内部绑定不单列（它和 Claude Desktop 共用一份路由组）。成员的可用性按带拓展供应商的运行视图算。
 fn agent_group_views(
@@ -600,7 +620,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
                 default_model,
                 default_selection_status,
                 default_model_differs,
-                models: codex_plus_core::gateway::server::exposed_models(&gateway, agent),
+                // 与默认模型、独立 Claude 窗口和 /models 使用同一次运行时供应商合并。
+                models: codex_plus_core::gateway::server::exposed_models(&runtime_gateway, agent),
                 drift: binding
                     .filter(|binding| binding.enabled)
                     .and_then(|_| codex_plus_core::gateway::drift::check(&drift_ctx, agent))
@@ -655,28 +676,25 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .unwrap_or_default();
     let groups = gateway.groups.clone();
     let agent_groups = agent_group_views(&gateway, &runtime_gateway, &visible_agents);
-    let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
-        .into_iter()
-        .map(|group| {
-            let key = group.name.to_ascii_lowercase();
-            AutoGroupView {
-                hidden: gateway
-                    .auto_groups
-                    .get(&key)
-                    .is_some_and(|settings| settings.hidden),
-                customized: gateway.auto_groups.contains_key(&key),
-                group,
-            }
-        })
-        .collect();
-    // 生图选项要在清掉供应商之前算。
+    let auto_groups = auto_group_views(&gateway);
+    // 生图选项和 Codex WebSocket 状态都要在清掉供应商之前算。
     let image_options = codex_plus_core::gateway::images::options(&gateway);
     let image_auto = codex_plus_core::gateway::images::auto_choice(&gateway);
+    let codex_connected = gateway
+        .binding(&ToolId::Codex)
+        .is_some_and(|binding| binding.enabled);
+    let codex_websocket_status = codex_plus_core::gateway::diagnostics::codex_websocket_status(
+        &drift_ctx.codex_home,
+        settings,
+        &gateway,
+        codex_connected,
+    );
     let mut gateway = gateway;
     gateway.providers.clear();
     GatewayPayload {
         image_options,
         image_auto,
+        codex_websocket_status,
         gateway,
         port,
         helper_running,
@@ -1735,14 +1753,35 @@ pub fn save_gateway_local_login_discovery(enabled: bool) -> CommandResult<Option
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
-/// 「Codex 用 WebSocket 连接」开关（默认关）：只改握手判断，已建立的 WS 连接用到断开为止。
+/// 「Codex 用 WebSocket 连接」开关（默认关）：保存后立即刷新已接入的 Agent 配置（保留用户显式 `false`）。
 #[tauri::command]
 pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<GatewayPayload>> {
-    let result = GatewayStore::default().update(|gateway| {
-        gateway.responses_websocket = enabled;
-        Ok(())
-    });
+    let result = GatewayStore::default()
+        .update(|gateway| {
+            gateway.responses_websocket = enabled;
+            Ok(())
+        })
+        .and_then(|saved| {
+            if let Err(error) = apply::refresh_enabled_coalesced_wait(&context()) {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "gateway.refresh_agents_failed",
+                    serde_json::json!({ "message": format!("{error:#}") }),
+                );
+            }
+            Ok(saved)
+        });
     respond("网关选项已保存。", "保存网关选项失败", result)
+}
+
+/// 一键把 `supports_websockets = true` 写入已接入网关的 Codex 托管 `[model_providers.custom]` 配置。
+#[tauri::command]
+pub fn sync_codex_websocket_config() -> CommandResult<Option<GatewayPayload>> {
+    let result = apply::force_enable_codex_websocket(&context());
+    respond(
+        "已同步 Codex WebSocket 配置，重启或新建 Codex 会话后生效。",
+        "同步 Codex WebSocket 配置失败",
+        result,
+    )
 }
 
 #[tauri::command]
@@ -2010,6 +2049,17 @@ pub fn reorder_gateway_auto_group_members(
             &GatewayStore::default(),
             &model,
             &models,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn sync_gateway_auto_groups_to_provider_order() -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组顺序已按共享供应商同步。",
+        "同步自动组顺序失败",
+        refresh_agents(apply::sync_auto_groups_to_provider_order(
+            &GatewayStore::default(),
         )),
     )
 }
@@ -3474,6 +3524,40 @@ mod tests {
     use super::parse_version;
 
     #[test]
+    fn auto_group_views_report_order_customized_independently_from_other_settings() {
+        use codex_plus_core::gateway::store::GatewaySettings;
+        use serde_json::json;
+
+        let gateway: GatewaySettings = serde_json::from_value(json!({
+            "providers": [
+                { "relay": { "id": "a", "name": "A", "modelList": "m1\nm2\nm3" } },
+                { "relay": { "id": "b", "name": "B", "modelList": "m1\nm2\nm3" } }
+            ],
+            "autoGroups": {
+                "m1": { "memberOrder": ["b", "a"] },
+                "m2": { "mode": "rotate" }
+            }
+        }))
+        .unwrap();
+        let views = super::auto_group_views(&gateway);
+        let by_name = |name: &str| {
+            let view = views.iter().find(|v| v.group.name == name).unwrap();
+            serde_json::to_value(view).unwrap()
+        };
+        let m1 = by_name("m1");
+        assert_eq!(m1["customized"], true);
+        assert_eq!(m1["orderCustomized"], true);
+
+        let m2 = by_name("m2");
+        assert_eq!(m2["customized"], true);
+        assert_eq!(m2["orderCustomized"], false);
+
+        let m3 = by_name("m3");
+        assert_eq!(m3["customized"], false);
+        assert_eq!(m3["orderCustomized"], false);
+    }
+
+    #[test]
     fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {
         use codex_plus_core::gateway::store::GatewaySettings;
         use codex_plus_core::tools::ToolId;
@@ -3554,6 +3638,14 @@ mod tests {
             "providers": [{ "id": "b", "baseUrl": "http://127.0.0.1:9000/v1", "models": ["fallback"] }]
         }).to_string()).unwrap();
         let added = disabled.clone().with_extension_providers_from(&manager);
+        let mut runtime = added.clone();
+        let agent = codex_plus_core::tools::ToolId::Unknown("vscode".into());
+        runtime.bindings.insert(agent.as_str().into(), AgentBinding {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(codex_plus_core::gateway::server::exposed_models(&runtime, &agent)
+            .iter().any(|model| model == "fallback"));
         assert_eq!(super::default_model_view(&disabled, &added, &binding), ("fallback".into(), Some("fallback"), true));
 
         let empty: AgentBinding = serde_json::from_value(json!({ "model": "" })).unwrap();

@@ -824,16 +824,23 @@
   function uncreatedSessionActionFromRow(row) {
     const rawId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
     if (!isClientNewThreadId(rawId) || sessionRefFromRow(row).session_id) return null;
+    // 行上已带正式会话属性（例如与 fiber 冲突导致 session_id 被拒）时，绝不能走未创建关闭回调。
+    if (normalizedCodexThreadUuid(row.getAttribute("data-sidebar-archive-thread-id"))) return null;
     const clientId = rawId.replace(/^local:/i, "");
     const fiberKey = Object.getOwnPropertyNames(row).find((key) => key.startsWith("__reactFiber$"));
     let fiber = fiberKey ? row[fiberKey] : null;
     let onArchive = null;
-    for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
+    for (let depth = 0; fiber && depth < sidebarRowFiberMaxDepth; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps || fiber.pendingProps;
+      if (isSidebarListContainerProps(props)) break;
+      if (sidebarRowFiberBindingState(props, rawId) === "mismatch") return null;
+      if (normalizedCodexThreadUuid(props?.conversationId)
+          || normalizedCodexThreadUuid(props?.entry?.conversationId)) return null;
       // 原生 pending 行把清理回调和同一行的 dataAttributes 一起传给行组件。
       if (props?.dataAttributes?.["data-app-action-sidebar-thread-id"] === rawId
           && typeof props.onArchive === "function") onArchive = props.onArchive;
-      const pending = props?.pending;
+      const pending = props?.pending
+        ?? (props?.task && typeof props.task.clientThreadId === "string" ? props.task : null);
       if (!pending) continue;
       const hostId = row.getAttribute("data-app-action-sidebar-thread-host-id");
       if (pending.clientThreadId !== clientId || !pending.hostId

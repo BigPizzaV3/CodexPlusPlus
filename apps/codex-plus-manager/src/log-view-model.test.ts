@@ -102,3 +102,33 @@ test("诊断报告挑出版本、Codex 应用、快捷方式和最近启动；�
   assert.equal(facts[0].value, "2.2.0");
   assert.deepEqual(diagnosticFacts("尚未生成诊断报告。"), []);
 });
+
+test("仅为最近一次管理器错误显示核实的终止位置和同进程数值，不归因于 Codex", () => {
+  const memory = { minAvailableCommitBytes: 512 * 1024, maxProcessPrivateBytes: 268435456 };
+  const manager = {
+    app: "codex-plus-plus.exe", version: "2.9.7.0", exceptionCode: "0xC0000409",
+    knownLocation: "rust_allocation_failure_x64", precedingActivity: { windowSecs: 30, memory },
+  };
+  const summary = (...events: unknown[]) => diagnosticFacts(JSON.stringify({ windowsCrashes: { status: "ok", events } }));
+  const other = { ...manager, app: "codex.exe" };
+  assert.equal(summary(other).length, 1);
+  const facts = summary(other, manager);
+  const localized = diagnosticFacts(
+    JSON.stringify({ windowsCrashes: { status: "ok", events: [other, manager] } }),
+    (key) => "translated-" + key,
+  );
+  assert.deepEqual(localized, facts.map((fact) => ({
+    ...fact,
+    label: "translated-" + fact.label,
+    ...(fact.status ? { status: "translated-" + fact.status } : {}),
+  })));
+  assert.equal(facts[1].status, "内存分配失败");
+  assert.match(facts[1].value ?? "", /2\.9\.7\.0/);
+  assert.deepEqual(facts.slice(2).map((f) => f.value), ["0.5 MiB", "256.0 MiB"]);
+  const unknown = { app: manager.app, exceptionCode: manager.exceptionCode };
+  assert.equal(summary(unknown, manager).length, 1);
+  assert.equal(summary({ ...unknown, precedingActivity: { windowSecs: 30,
+    memory: { minAvailableCommitBytes: -1, maxProcessPrivateBytes: "unknown" },
+  } }).length, 1);
+  assert.equal(summary({ ...unknown, precedingActivity: { windowSecs: 60, memory } }).length, 1);
+});

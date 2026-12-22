@@ -507,10 +507,13 @@ pub fn ensure_wsl_listener(addr: Ipv4Addr, port: u16) -> anyhow::Result<()> {
     }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    const WSL_GATEWAY_STACK_SIZE: usize = 8 * 1024 * 1024;
     let thread = std::thread::Builder::new()
         .name("codex-plus-wsl-gateway".to_string())
+        .stack_size(WSL_GATEWAY_STACK_SIZE)
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(WSL_GATEWAY_STACK_SIZE)
                 .enable_all()
                 .build()
             {

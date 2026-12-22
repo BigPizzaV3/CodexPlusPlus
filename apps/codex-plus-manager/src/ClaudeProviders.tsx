@@ -21,6 +21,7 @@ import {
   groupModelId,
   maskAccountName,
   memberStatus,
+  payloadForAgent,
   pendingImports,
   providerEnabled,
   validateDraft,
@@ -154,13 +155,14 @@ export function ClaudeProviders({
 
   /** Claude Code 改为聚合：沿用上次默认模型；没选过或已失效时自动挑第一个可用模型，一步切过去。 */
   const connectCodeAggregate = async () => {
+    const scopedPayload = payloadForAgent(payload, CODE);
     let draft = draftFromBinding(binding);
-    const invalid = !draft.model.trim() || Boolean(validateDraft(draft, payload, undefined, null));
+    const invalid = !draft.model.trim() || Boolean(validateDraft(draft, scopedPayload, undefined, null));
     if (invalid) {
-      const fallback = agentModels(payload, draft.poolExclude)[0] ?? "";
+      const fallback = agentModels(scopedPayload, draft.poolExclude)[0] ?? "";
       if (fallback) draft = { ...draft, model: fallback };
     }
-    const error = draft.model.trim() ? validateDraft(draft, payload, undefined, null) : null;
+    const error = draft.model.trim() ? validateDraft(draft, scopedPayload, undefined, null) : null;
     if (!draft.model.trim() || error) {
       // 切到聚合视图：标题行的默认模型下拉随之出现，先在那里挑一个。
       setViewMode("aggregate");
@@ -201,10 +203,11 @@ export function ClaudeProviders({
 
   /** 把一个模型组设成当前 Agent 的默认模型：和默认模型下拉里选「我的组」一样，会经本地服务接入。 */
   const useGroup = async (groupId: string) => {
+    const scopedPayload = payloadForAgent(payload, agentId);
     const previous = payload?.gateway.bindings[agentId];
     const connected = payload?.agents.find((item) => item.agent === agentId)?.enabled ?? false;
     const next = { ...draftFromBinding(previous), model: groupModelId(groupId) };
-    const error = validateDraft(next, payload, connected ? previous?.model : undefined, null);
+    const error = validateDraft(next, scopedPayload, connected ? previous?.model : undefined, null);
     if (error) {
       void notify(t("还不能接入"), t(error), "warning");
       return;

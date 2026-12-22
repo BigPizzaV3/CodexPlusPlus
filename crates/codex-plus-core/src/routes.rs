@@ -1667,6 +1667,7 @@ fn model_catalog_fingerprint(settings: &BackendSettings) -> String {
             crate::relay_config::upstream_rejects_tool_search(profile),
         )
             .hash(&mut *hasher);
+        profile.strips_responses_image_detail().hash(hasher);
         crate::relay_rotation::member_relay_ready(profile).hash(hasher);
     };
     settings.relay_profiles_enabled.hash(&mut hasher);

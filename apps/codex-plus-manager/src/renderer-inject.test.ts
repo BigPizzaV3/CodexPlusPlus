@@ -4217,6 +4217,96 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     await page.load();
     assert.deepEqual(requests, [["/settings/catalog", {}]]);
   });
+
+  it("设置项清单读取被桥接重注入打断时自动重试一次，连续重连则正常报错 (#3894)", async () => {
+    const catalog = await readCatalog();
+    const calls: string[] = [];
+    const recovered = await settingsCatalogRuntime(async (path) => {
+      calls.push(path);
+      return calls.length === 1 ? { status: "failed", message: "桥接已重新连接" } : catalog;
+    });
+    await recovered.load();
+    assert.deepEqual(calls, ["/settings/catalog", "/settings/catalog"]);
+    assert.equal(recovered.status().status, "ok");
+    assert.deepEqual(recovered.diagnostics, []);
+    assert.match(recovered.sections(), /data-codex-plus-setting-row="enhancementsEnabled"/);
+
+    let repeatedCalls = 0;
+    const repeated = await settingsCatalogRuntime(async () => {
+      repeatedCalls += 1;
+      return { status: "failed", message: "桥接已重新连接" };
+    });
+    await repeated.load();
+    assert.equal(repeatedCalls, 2, "连续遇到桥接重连时只自动重试一次，避免死循环");
+    assert.equal(repeated.status().status, "failed");
+    assert.equal(repeated.status().message, "桥接已重新连接");
+    assert.deepEqual(repeated.diagnostics.map((entry) => entry.name), ["settings_catalog_load_failed"]);
+  });
+
+  it("后端桥接恢复后自动补拉失败的设置项清单，且不因固定格式错误反复轮询 (#3894)", async () => {
+    const health = { lastSuccessAt: 0, failures: 0 };
+    let bridgeOk = false;
+    let catalogLoads = 0;
+    let catalogStatus = { status: "failed", message: "桥接不可用，请重启启动器" };
+    let catalogValue: unknown = null;
+    const window = {
+      __codexPlusBridgeHealth: health,
+      __codexSessionDeleteBridge: async () => (bridgeOk ? { status: "ok", settingsRevision: "rev-1" } : { status: "failed", message: "桥接已重新连接" }),
+    };
+    const document = { querySelector: () => null, querySelectorAll: () => [] };
+    const fetch = async () => ({ json: async () => ({ status: "ok", settingsRevision: "rev-1" }) });
+    const harness = new Function("window", "document", "fetch", "onCatalogLoad", "getCatalog", "getCatalogStatus", `
+      const helperBase = "http://helper.test", sendCodexPlusDiagnostic = () => {}, withBackendTimeout = (request) => request;
+      const syncBackendSettingsFromHeartbeat = async () => false;
+      const syncOfficialUsagePolicy = () => {};
+      let codexPlusBackendSettingsLoaded = true;
+      ${rendererSource("codexPlusSidebarNavId", "codexPlusBackendStatus", "codexPlusBackendCheckSeq", "codexPlusBackendCheckInFlight",
+        "codexPlusBackendFailureCount", "codexPlusBackendSettingsRevision", "codexPlusWeixinSyncRevision", "codexPlusWeixinSyncHeartbeat",
+        "codexPlusBridgeFailureCount", "CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD", "CODEX_PLUS_BACKEND_FAILURE_THRESHOLD",
+        "codexPlusBackendGeneration", "recordCodexPlusBridgeSuccess", "recordCodexPlusBridgeFailure", "recordCodexPlusBridgeHealth",
+        "postJson", "renderBackendStatus", "checkBackendStatus")}
+      codexPlusBackendSettingsRevision = "rev-1";
+      window.__codexPlusBackendGeneration = codexPlusBackendGeneration;
+      let codexPlusSettingsCatalog = getCatalog();
+      let codexPlusSettingsCatalogStatus = getCatalogStatus();
+      function loadCodexPlusSettingsCatalog() {
+        onCatalogLoad();
+        codexPlusSettingsCatalog = getCatalog();
+        codexPlusSettingsCatalogStatus = getCatalogStatus();
+        return Promise.resolve(codexPlusSettingsCatalog);
+      }
+      return {
+        check: checkBackendStatus,
+        syncCatalog: () => {
+          codexPlusSettingsCatalog = getCatalog();
+          codexPlusSettingsCatalogStatus = getCatalogStatus();
+        },
+      };
+    `)(window, document, fetch, () => { catalogLoads += 1; }, () => catalogValue, () => catalogStatus) as {
+      check: () => Promise<void>;
+      syncCatalog: () => void;
+    };
+
+    // 1) 桥接失败仅 HTTP 回落成功时，桥接未恢复，不应提前重试 /settings/catalog
+    await harness.check();
+    assert.equal(catalogLoads, 0, "仅 HTTP 回落成功但桥接失败时不应误触清单重试");
+
+    // 2) 桥接恢复为 ok 时，自动补拉一次清单；若返回固定错误，下轮健康心跳不应反复轮询
+    bridgeOk = true;
+    catalogStatus = { status: "failed", message: "Unknown bridge path" };
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接恢复后应自动补拉一次失败的设置项清单");
+
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接持续正常且上次为非重连固定错误时不应反复轮询");
+
+    // 3) 即使状态已是 ok，若清单因桥接重连失败，下次健康桥接心跳也应补拉恢复
+    catalogStatus = { status: "failed", message: "桥接已重新连接" };
+    harness.syncCatalog();
+    catalogValue = { groups: [], items: [] };
+    await harness.check();
+    assert.equal(catalogLoads, 2, "清单处于桥接已重新连接失败态时，健康桥接心跳应自动补拉");
+  });
 });
 
 describe("#686 上下文感知建议开关读写 Codex 自己的设置", () => {
@@ -5106,6 +5196,112 @@ describe("拓展运行时内核", () => {
       h.api.prune([{ target: h.anchor, removedNodes: [host] }]);
       assert.equal(cleanups, 1);
     });
+  });
+
+  it("codexPlusMessageInfo 读取用户气泡文本时排除 data-codex-plus-ext 节点且不改动 DOM", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const makeText = (nodeValue: string) => ({ nodeType: 3, nodeValue, textContent: nodeValue });
+    const makeEl = (tag: string, attrs: Record<string, string>, childNodes: any[]) => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes,
+      get textContent(): string { return this.childNodes.map((child: any) => child.textContent ?? child.nodeValue ?? "").join(""); },
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      querySelector(selector: string): any {
+        for (const child of this.childNodes) {
+          if (child.nodeType !== 1) continue;
+          if (selector === "[data-codex-plus-ext]" && child.hasAttribute("data-codex-plus-ext")) return child;
+          const found = child.querySelector?.(selector);
+          if (found) return found;
+        }
+        return null;
+      },
+      remove() { assert.fail("codexPlusMessageInfo 不得改动 DOM"); },
+    });
+    const noteText = "[微信专注回传 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n仅当上面的用户请求交付图片或文件时，使用 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa []。[/微信专注回传说明]";
+    const details = makeEl("details", { "data-codex-plus-ext": "weixin-desktop-sync", "data-codex-plus-weixin-note": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [
+      makeEl("summary", {}, [makeText("微信附件回传说明")]),
+    ]);
+    const userP = makeEl("p", {}, [makeText("帮我生成图表\n")]);
+    const noteP = makeEl("p", { "data-codex-plus-weixin-note-body": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [makeText(noteText)]);
+    const markdown = makeEl("div", { "data-markdown-text-tone": "" }, [userP, details, noteP]);
+    const bubble = makeEl("div", { "data-user-message-bubble": "" }, [markdown]);
+    const anchor = {
+      closest: () => anchor,
+      getAttribute: (name: string) => (name === "data-content-search-unit-key" ? "turn-1:user-0" : null),
+      querySelector: (selector: string) => (selector === "[data-user-message-bubble]" ? bubble : null),
+    };
+    const messageInfo = new Function(`${slots}\n return codexPlusMessageInfo;`)();
+    const info = messageInfo("user", anchor);
+    assert.ok(!info.text.includes("微信附件回传说明"), "message.text 不得混入折叠标题");
+    assert.equal(info.text, `帮我生成图表\n${noteText}`, "原文与被折叠的说明必须原样返回");
+    assert.deepEqual(markdown.childNodes, [userP, details, noteP], "读取文本不得改动 DOM");
+  });
+
+  it("refreshCodexPlusMessageSlots 对微信刷新回调做 typeof 保护与异常隔离，无回调时不启观察器", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const observerStates: boolean[] = [];
+    const failures: Array<{ key: string; message: string }> = [];
+    const rendered: string[] = [];
+    const registry = {
+      messageActions: new Map<string, any>(),
+      messageDecorations: new Map<string, any>(),
+      slots: new Map<string, any>(),
+    };
+    const runWith = (weixinRefresh: unknown, hasDecoration = false, declareRefresh = true) => {
+      registry.messageDecorations.clear();
+      if (hasDecoration) {
+        registry.messageDecorations.set("user:demo:dec:1", {
+          id: "user:demo:dec:1",
+          scriptKey: "user:demo",
+          render: () => { rendered.push("decorated"); },
+        });
+      }
+      const doc = {
+        querySelectorAll: () => [],
+      };
+      const params = [
+        "document", "codexPlusRegistry", "codexPlusExtensionItems", "codexPlusMarkExtensionFailure",
+        "observerStates", "hasDecoration",
+      ];
+      const args: unknown[] = [
+        doc,
+        registry,
+        (items: Map<string, unknown>) => [...items.values()],
+        (key: string, message: string) => failures.push({ key, message }),
+        observerStates,
+        hasDecoration,
+      ];
+      if (declareRefresh) {
+        params.push("codexPlusWeixinMessageRefresh");
+        args.push(weixinRefresh);
+      }
+      const fn = new Function(
+        ...params,
+        `${slots}
+        syncCodexPlusMessageObserver = (active) => { observerStates.push(Boolean(active)); };
+        installCodexPlusSlotStyle = () => {};
+        codexPlusMessageNodes = () => hasDecoration ? [{ role: "user", node: {} }] : [];
+        codexPlusMessageInfo = () => ({ role: "user", id: "u1", turnId: "t1", conversationId: "c1", text: "hi", element: {} });
+        codexPlusMessageSlotHosts = () => ({ actionParent: null, decorationParent: {}, decorationBefore: null });
+        codexPlusRenderMessageDecorations = (_hosts, _role, items) => { items.forEach((item) => item.render()); };
+        return refreshCodexPlusMessageSlots;`,
+      );
+      fn(...args)();
+    };
+
+    runWith(undefined, false, false);
+    runWith(null, false);
+    runWith("not-a-function", false);
+    assert.deepEqual(observerStates, [false, false, false], "未声明或无有效微信刷新回调且无消息插槽时不启用观察器");
+
+    runWith(() => { throw new Error("weixin boom"); }, true);
+    assert.deepEqual(observerStates, [false, false, false, true]);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].key, "builtin:weixin-desktop-sync");
+    assert.match(failures[0].message, /weixin boom/);
+    assert.deepEqual(rendered, ["decorated"], "微信刷新抛错不得中断其他拓展的消息插槽");
   });
 
   it("服务：inject 的拓展等依赖齐全才应用，提供者卸载即卸载、换提供者后重新应用", async () => {

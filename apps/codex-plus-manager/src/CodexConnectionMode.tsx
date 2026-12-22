@@ -16,6 +16,7 @@ import {
   groupModelId,
   maskAccountName,
   memberStatus,
+  payloadForAgent,
   providerEnabled,
   validateDraft,
   type GatewayPayload,
@@ -737,9 +738,10 @@ export function CodexModelGroupsSection({
   const currentModel = (codexAgent?.enabled ? codexAgent.defaultModel : codexBinding?.model ?? "").trim().toLowerCase();
 
   const useGroup = async (groupId: string) => {
+    const scopedPayload = payloadForAgent(payload, "codex");
     const connected = codexAgent?.enabled ?? false;
     const next = { ...draftFromBinding(codexBinding), model: groupModelId(groupId) };
-    const error = validateDraft(next, payload, connected ? codexBinding?.model : undefined, null);
+    const error = validateDraft(next, scopedPayload, connected ? codexBinding?.model : undefined, null);
     if (error) {
       void notify(t("还不能接入"), t(error), "warning");
       return;

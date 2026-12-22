@@ -456,6 +456,52 @@ struct Outcome {
     session_id: String,
 }
 
+// 按次问答不接收 cwd。不在项目或协作状态库旁运行，也不允许把此次会话用于续聊。
+struct QuestionDir(PathBuf);
+
+impl QuestionDir {
+    fn new() -> anyhow::Result<Self> {
+        let path = std::env::temp_dir().join(format!("codex-plus-question-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).context("无法创建单次问答临时目录")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for QuestionDir {
+    fn drop(&mut self) {
+        // 只回收本次创建且仍为空的目录，不递归清理 CLI 可能写入的内容。
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn configure_question(command: &mut Command, provider: Provider, model: &str) {
+    // 不把父终端的工作区或临时 API 覆盖交给 CLI。实际可用模型和扣费由 CLI 登录决定。
+    for name in [
+        "PWD", "OLDPWD", "INIT_CWD", "VSCODE_CWD", "GIT_DIR", "GIT_WORK_TREE",
+        // CodeBuddy 的平台令牌比 API Key 优先，不能由父进程替换用户批准的本机登录。
+        "CODEBUDDY_AUTH_TOKEN", "CODEBUDDY_API_KEY", "CODEBUDDY_BASE_URL",
+        "TRAE_API_KEY", "TRAE_BASE_URL",
+        "TRAECLI_API_KEY", "TRAECLI_BASE_URL",
+    ] {
+        command.env_remove(name);
+    }
+    remove_parent_credentials(command, provider);
+    let mut args = cli_args(provider, "", model);
+    match provider {
+        Provider::WorkBuddy => args.extend(["--max-turns".into(), "1".into()]),
+        // stdin 的 "-" 必须留在最后。
+        Provider::Trae => args.insert(args.len() - 1, "--ephemeral".into()),
+        _ => unreachable!("问答只支持已校验的两个 CLI"),
+    }
+    command.args(args);
+}
+
 async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     let task = store.task(id)?;
     if store.worker_should_stop(id)? {
@@ -485,7 +531,20 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     if task.prompt.trim().is_empty() || task.prompt.len() > MAX_PROMPT_BYTES {
         bail!("协作提示词为空或超过 64 KiB 限制");
     }
-    let requested_cwd = Path::new(&task.cwd);
+    let question_dir = if let Some(model) = &task.cli_model {
+        super::validate_cli_model(&task.agent_id, model)?;
+        if !task.requires_approval || !task.cwd.is_empty() || !task.session_id.is_empty()
+            || task.parent_task_id.is_some() || task.model_group.is_some()
+        {
+            bail!("单次模型问答不能使用工作区、续聊或路由组");
+        }
+        Some(QuestionDir::new()?)
+    } else {
+        None
+    };
+    let requested_cwd = question_dir.as_ref()
+        .map(|directory| directory.0.as_path())
+        .unwrap_or_else(|| Path::new(&task.cwd));
     if !requested_cwd.is_absolute() {
         bail!("协作工作目录必须是绝对路径");
     }
@@ -513,7 +572,6 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     } else {
         None
     };
-    let mut command = Command::new(executable);
     let model = if provider == Provider::Codex {
         if let Some(group_id) = task.model_group.as_deref() {
             let gateway = GatewayStore::default()
@@ -528,13 +586,18 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     } else {
         agent.model.clone()
     };
-    configure_cli(
-        &mut command,
-        provider,
-        &task.session_id,
-        &model,
-        overlay.as_deref(),
-    );
+    let mut command = Command::new(executable);
+    if let Some(cli_model) = &task.cli_model {
+        configure_question(&mut command, provider, cli_model);
+    } else {
+        configure_cli(
+            &mut command,
+            provider,
+            &task.session_id,
+            &model,
+            overlay.as_deref(),
+        );
+    }
     command
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -590,13 +653,7 @@ fn antigravity_help_compatible(help: &str) -> bool {
     .all(|flag| help.contains(flag))
 }
 
-fn configure_cli(
-    command: &mut Command,
-    provider: Provider,
-    session_id: &str,
-    model: &str,
-    overlay: Option<&Path>,
-) {
+fn remove_parent_credentials(command: &mut Command, provider: Provider) {
     if provider.delegated_client().is_some() {
         // 用目标 CLI 自己的登录和模型，不把父 Agent 的中转凭据注入另一家客户端。
         for name in [
@@ -611,6 +668,16 @@ fn configure_cli(
             command.env_remove(name);
         }
     }
+}
+
+fn configure_cli(
+    command: &mut Command,
+    provider: Provider,
+    session_id: &str,
+    model: &str,
+    overlay: Option<&Path>,
+) {
+    remove_parent_credentials(command, provider);
     let args = cli_args(provider, session_id, model);
     if let Some(overlay) = overlay.filter(|_| provider == Provider::DeepSeek) {
         // --patch 是 launcher 参数，必须位于 headless 的 --json 之前。
@@ -1715,11 +1782,49 @@ mod tests {
         (directory, store, task)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_question_executes_the_recorded_model_outside_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        for id in ["workbuddy", "trae"] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(directory.path().join("questions.sqlite3"));
+            let script = directory.path().join("test-cli.cjs");
+            let setup = format!(
+                "#!/usr/bin/env node\nprocess.env.FIXTURE_MODE='question';\n\
+                 process.env.FIXTURE_PROVIDER='{id}';\nprocess.env.FIXTURE_PROMPT='test question';\n"
+            );
+            let fixture = include_str!("../../tests/fixtures/collaboration-client.cjs");
+            std::fs::write(&script, setup + fixture).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut config = super::super::CollaborationConfig::default();
+            config.enabled = true;
+            let agent = config.agents.iter_mut().find(|a| a.id == id).unwrap();
+            agent.enabled = true;
+            agent.executable = script.to_string_lossy().into_owned();
+            agent.model = "configured-default".to_owned();
+            store.save_config(config).unwrap();
+            let task = store.submit_model_question(
+                id.to_owned(), "my model".to_owned(), "test question".to_owned(),
+            ).unwrap();
+            store.approve_model(&task.id, id, "my model").unwrap();
+            assert!(store.claim(&task.id).unwrap());
+            let outcome = run_task(&store, &task.id).await.unwrap();
+            assert_eq!(outcome.status, "completed", "{id}: {}", outcome.error);
+            assert_eq!(outcome.answer, "根会话答案");
+            let done = store.finish(
+                &task.id, outcome.status, &outcome.answer, &outcome.error, &outcome.session_id,
+            ).unwrap();
+            assert!(done.session_id.is_empty());
+            assert!(done.cwd.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn client_clis_use_stdin_and_require_the_root_session_answer_and_terminal_event() {
         for id in ["workbuddy", "trae"] {
             let provider = Provider::from_id(id).unwrap();
-            for mode in ["start", "resume", "truncated", "mismatch", "missing-id", "denied", "nonzero"] {
+            for mode in ["start", "resume", "question", "truncated", "mismatch", "missing-id", "denied", "nonzero"] {
                 let (directory, store, mut task) = fixture_task(id);
                 if matches!(mode, "resume" | "mismatch" | "missing-id") {
                     task.session_id = "fixture-root".to_owned();
@@ -1736,9 +1841,21 @@ mod tests {
                     .env("FIXTURE_PROVIDER", id)
                     .env("FIXTURE_MODE", mode);
                 let model = if mode == "start" { "" } else { "my model" };
-                configure_cli(&mut command, provider, &task.session_id, model, None);
+                let question_dir = (mode == "question").then(|| QuestionDir::new().unwrap());
+                let cwd = if let Some(folder) = &question_dir {
+                    task.cli_model = Some(model.to_string());
+                    command
+                        .env("CODEBUDDY_API_KEY", "parent-only")
+                        .env("CODEBUDDY_AUTH_TOKEN", "parent-only")
+                        .env("TRAE_BASE_URL", "parent-only");
+                    configure_question(&mut command, provider, model);
+                    folder.0.as_path()
+                } else {
+                    configure_cli(&mut command, provider, &task.session_id, model, None);
+                    directory.path()
+                };
                 command
-                    .current_dir(directory.path())
+                    .current_dir(cwd)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1756,7 +1873,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let success = matches!(mode, "start" | "resume");
+                let success = matches!(mode, "start" | "resume" | "question");
                 assert_eq!(
                     result.status,
                     if success { "completed" } else { "failed" },

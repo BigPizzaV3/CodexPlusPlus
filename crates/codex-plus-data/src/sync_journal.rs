@@ -150,6 +150,10 @@ pub(crate) struct JournalRollout {
     pub recovery_path: Option<PathBuf>,
     pub before_sha256: String,
     pub after_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_bytes: Option<u64>,
     pub original_meta_lines: Vec<String>,
     pub original_mtime: Option<std::time::SystemTime>,
     pub applied: Option<bool>,
@@ -176,6 +180,39 @@ pub struct ProviderSyncDatabaseOutcome {
     pub remaining_rows: usize,
 }
 
+fn rollout_meta_thread_id(rollout: &JournalRollout) -> Option<String> {
+    if rollout.original_meta_lines.is_empty() {
+        return None;
+    }
+    let mut resolved: Option<String> = None;
+    for line in &rollout.original_meta_lines {
+        let meta = serde_json::from_str::<serde_json::Value>(line).ok()?;
+        if meta["type"].as_str() != Some("session_meta") {
+            return None;
+        }
+        let id = meta
+            .pointer("/payload/id")
+            .and_then(|id| id.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        match &resolved {
+            Some(existing) if existing != id => return None,
+            None => resolved = Some(id.to_string()),
+            Some(_) => {}
+        }
+    }
+    resolved
+}
+
+fn managed_session_roots(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let home = std::fs::canonicalize(home)?;
+    Ok(["sessions", "archived_sessions"]
+        .iter()
+        .filter_map(|name| std::fs::canonicalize(home.join(name)).ok())
+        .filter(|root| root.parent() == Some(home.as_path()))
+        .collect())
+}
+
 impl SyncJournal {
     pub(crate) fn permits_thread_prepare(&self, thread_id: &str) -> bool {
         // 只放行能确认范围的会话文件作业；不要让续接写入干扰待补偿的数据库或全局状态。
@@ -186,15 +223,107 @@ impl SyncJournal {
             && self.rollouts.iter().all(|rollout| {
                 rollout.restored
                     || rollout.applied == Some(false)
-                    || (!rollout.original_meta_lines.is_empty()
-                        && rollout.original_meta_lines.iter().all(|line| {
-                            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|meta| {
-                                meta["type"].as_str() == Some("session_meta")
-                                    && meta.pointer("/payload/id").and_then(|id| id.as_str())
-                                        .is_some_and(|id| !id.trim().is_empty() && id != thread_id)
-                            })
-                        }))
+                    || rollout_meta_thread_id(rollout)
+                        .as_deref()
+                        .is_some_and(|id| id != thread_id)
             })
+    }
+
+    pub(crate) fn can_resolve_thread_rollouts_for_prepare(&self, thread_id: &str) -> bool {
+        // 仅当 journal 不含数据库/全局状态待补偿，且所有未恢复 rollout 均有明确会话身份并命中当前会话时，
+        // 才允许在发送前按会话执行安全恢复。
+        matches!(self.state.as_str(), "prepared" | "partial_failure")
+            && self.entries.is_empty()
+            && self.files.is_empty()
+            && !self.rollouts.is_empty()
+            && self.rollouts.iter().all(|rollout| {
+                rollout.restored
+                    || rollout.applied == Some(false)
+                    || rollout_meta_thread_id(rollout).is_some()
+            })
+            && self.rollouts.iter().any(|rollout| {
+                !rollout.restored
+                    && rollout.applied != Some(false)
+                    && rollout_meta_thread_id(rollout).as_deref() == Some(thread_id)
+            })
+    }
+
+    pub(crate) fn load_for_thread_prepare_recovery(
+        path: &Path,
+        home: &Path,
+        thread_id: &str,
+    ) -> anyhow::Result<Self> {
+        let mut journal: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if journal.version != 1 || !journal.can_resolve_thread_rollouts_for_prepare(thread_id) {
+            anyhow::bail!("journal cannot be resolved per-thread");
+        }
+        let roots = managed_session_roots(home)?;
+        for rollout in &mut journal.rollouts {
+            if rollout.restored
+                || rollout.applied == Some(false)
+                || rollout_meta_thread_id(rollout).as_deref() != Some(thread_id)
+            {
+                continue;
+            }
+            rollout.recovery_path = Some(recovery_rollout_path(&rollout.path, &roots)?);
+        }
+        journal.path = path.to_path_buf();
+        Ok(journal)
+    }
+
+    pub(crate) fn inspect_thread_rollouts_for_prepare(&self, thread_id: &str) -> anyhow::Result<()> {
+        for rollout in &self.rollouts {
+            if rollout.restored
+                || rollout.applied == Some(false)
+                || rollout_meta_thread_id(rollout).as_deref() != Some(thread_id)
+            {
+                continue;
+            }
+            crate::provider_sync::inspect_recovery_rollout(rollout)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_thread_rollouts_for_prepare(
+        &mut self,
+        thread_id: &str,
+    ) -> anyhow::Result<()> {
+        let mut changed = false;
+        let mut failed: Option<anyhow::Error> = None;
+        for rollout in self.rollouts.iter_mut().rev() {
+            if rollout.restored
+                || rollout.applied == Some(false)
+                || rollout_meta_thread_id(rollout).as_deref() != Some(thread_id)
+            {
+                continue;
+            }
+            match crate::provider_sync::restore_recovery_rollout(rollout) {
+                Ok(()) => {
+                    rollout.restored = true;
+                    changed = true;
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.state = if self.remaining_rollouts() == 0
+                && self.entries.is_empty()
+                && self.files.is_empty()
+            {
+                "rolled_back"
+            } else {
+                "partial_failure"
+            }
+            .into();
+            self.persist()?;
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn load_for_recovery(

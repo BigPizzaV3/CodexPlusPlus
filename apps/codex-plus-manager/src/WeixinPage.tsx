@@ -306,7 +306,7 @@ export function WeixinConnectScreen({
     setImportError(null);
     // 切换校验策略或离开页面时，旧请求不能再写入父级表单。
     return () => { importRequest.current += 1; };
-  }, [form.weixinConnectWorkDir, form.weixinConnectProjectId, form.weixinConnectAllowFrom, form.weixinConnectAllowOutboundAttachments]);
+  }, [form.weixinConnectWorkDir, form.weixinConnectProjectId, form.weixinConnectAllowFrom, form.weixinConnectAllowOutboundAttachments, form.weixinConnectOutboundScope]);
   const importWorkDir = async (source: Pick<WorkDirSource, "id" | "cwd" | "projectId"> | null) => {
     clearImport();
     if (!source) return;
@@ -317,7 +317,7 @@ export function WeixinConnectScreen({
         await invoke("weixin_connect_check_import_directory", {
           workDir: source.cwd,
           allowFrom: form.weixinConnectAllowFrom,
-          allowOutboundAttachments: form.weixinConnectAllowOutboundAttachments,
+          allowOutboundAttachments: form.weixinConnectAllowOutboundAttachments && form.weixinConnectOutboundScope === "workspace",
         });
       } catch (error) {
         if (request === importRequest.current) setImportError({ project: !source.id, message: t(String(error)) });
@@ -332,6 +332,7 @@ export function WeixinConnectScreen({
       if (current.weixinConnectWorkDir !== form.weixinConnectWorkDir
         || current.weixinConnectProjectId !== form.weixinConnectProjectId
         || current.weixinConnectAllowFrom !== form.weixinConnectAllowFrom
+        || current.weixinConnectOutboundScope !== form.weixinConnectOutboundScope
         || current.weixinConnectAllowOutboundAttachments !== form.weixinConnectAllowOutboundAttachments) return current;
       return {
         ...current,
@@ -499,10 +500,11 @@ export function WeixinConnectScreen({
   const statusTone = runtimeState === "running" ? "ok" : runtimeState === "error" ? "danger" : running ? "warn" : "off";
   const accountLabel = status?.accountId || form.weixinConnectAccountId || t("未登录");
   const loggedIn = Boolean(form.weixinConnectToken);
+  const allFiles = form.weixinConnectOutboundScope === "all";
   const outboundBlocked = !form.weixinConnectAllowOutboundAttachments && (
     !form.weixinConnectAllowFrom.split(",").some((peer) => peer.trim())
     || form.weixinConnectAllowFrom.split(",").some((peer) => peer.trim() === "*")
-    || !form.weixinConnectWorkDir.trim()
+    || (!allFiles && !form.weixinConnectWorkDir.trim())
   );
   const resetSession = async () => {
     setResetPending(true);
@@ -697,7 +699,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectAllowFrom}
             />
           </SettingRow>
-          <SettingRow description={form.weixinConnectAllowOutboundAttachments
+          <SettingRow description={form.weixinConnectAllowOutboundAttachments && !allFiles
             ? t("附件回传需要指定工作目录。关闭回传后可恢复默认。")
             : t("留空时，直连新会话优先使用所选项目的目录，否则使用连接的默认目录。")} title={t("工作目录")}>
             <div className="weixin-path-row">
@@ -719,7 +721,7 @@ export function WeixinConnectScreen({
               <button
                 aria-label={t("恢复默认工作目录")}
                 className="cx-icon-button"
-                disabled={!form.weixinConnectWorkDir || form.weixinConnectAllowOutboundAttachments}
+                disabled={!form.weixinConnectWorkDir || (form.weixinConnectAllowOutboundAttachments && !allFiles)}
                 onClick={() => {
                   clearImport();
                   onFormChange({ ...form, weixinConnectWorkDir: "" });
@@ -819,7 +821,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectDefaultMode}
             />
           </SettingRow>
-          <SettingRow description={t("没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批")} title={t("推送到微信")}>
+          <SettingRow description={t("加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。")} title={t("推送到微信")}>
             <Switch
               label={t("推送到微信")}
               on={form.weixinConnectPushToWeixin}
@@ -856,14 +858,27 @@ export function WeixinConnectScreen({
             />
           </SettingRow>
           <SettingRow
-            description={outboundBlocked ? t("先填允许的微信用户 ID（不能是 *）并选好工作目录，才能打开") : t("允许向指定微信用户回传工作区文件")}
-            title={t("工作区附件回传")}
+            description={outboundBlocked ? t("需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。") : t("允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。")}
+            title={t("AI 附件回传")}
           >
             <Switch
-              label={t("允许向指定微信用户回传工作区文件")}
+              label={t("AI 附件回传")}
               on={form.weixinConnectAllowOutboundAttachments}
               disabled={outboundBlocked}
               onToggle={() => onFormChange({ ...form, weixinConnectAllowOutboundAttachments: !form.weixinConnectAllowOutboundAttachments })}
+            />
+          </SettingRow>
+          <SettingRow title={t("回传范围")} description={allFiles
+            ? t("允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。")
+            : t("AI 只能回传微信连接工作目录内的文件。")}>
+            <AppSelect
+              ariaLabel={t("回传范围")}
+              value={form.weixinConnectOutboundScope}
+              onChange={(next) => onFormChange({ ...form, weixinConnectOutboundScope: next })}
+              options={[
+                { value: "workspace", label: t("仅工作目录") },
+                { value: "all", label: t("所有文件") },
+              ]}
             />
           </SettingRow>
         </CxCard>

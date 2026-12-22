@@ -206,12 +206,14 @@ fn view_flattens_turn_history_in_display_order() {
 #[test]
 fn offline_view_reads_sidecar_thread() {
     let thread = json!({
-        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m",
+        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m", "reasoningEffort": "medium",
         "turns": [{ "id": "t1", "status": "completed", "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "第一句话" }] }] }]
     });
     let view = build_offline_view(&thread);
     assert_eq!(view["live"], false);
     assert_eq!(view["title"], "第一句话", "没有名字时用 preview");
+    assert_eq!(view["controls"]["model"], "m");
+    assert_eq!(view["controls"]["effort"], "medium");
     assert_eq!(view["turns"][0]["items"][0]["text"], "第一句话");
     assert_eq!(view["requests"], json!([]));
 }
@@ -749,7 +751,7 @@ fn current_controls_prefer_thread_settings() {
         },
         "latestCollaborationMode": { "mode": "plan", "settings": {} }
     });
-    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "collaborationMode": "plan" }));
+    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "sandbox": "danger-full-access", "collaborationMode": "plan" }));
     // 会话设置还没下发时退回 latest*
     let fresh = json!({ "latestModel": "mock-model", "latestReasoningEffort": null });
     assert_eq!(current_controls(&fresh)["model"], "mock-model");
@@ -966,8 +968,11 @@ fn background_permission_presets_map_to_sandbox_policies() {
 #[test]
 fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote_control/service.rs")).unwrap();
-    // send() 转给 send_with()（带附件的那个），检查真正干活的那个。
-    let send = &service[service.find("pub async fn send_with(").unwrap()..];
+    // send() 转给 send_with() 再转给 send_with_id()，检查真正干活的那个。
+    let send_with = &service[service.find("pub async fn send_with(").unwrap()..];
+    let send_with = &send_with[..send_with.find("\n    }\n").unwrap()];
+    assert!(send_with.contains("self.send_with_id("));
+    let send = &service[service.find("pub(crate) async fn send_with_id(").unwrap()..];
     let send = &send[..send.find("\n    }\n").unwrap()];
     assert!(!send.contains("open_thread"), "发消息不能让桌面打开会话");
     assert!(send.find("desktop_for").unwrap() < send.find("self.follower").unwrap());

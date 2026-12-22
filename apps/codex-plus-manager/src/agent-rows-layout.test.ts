@@ -10,7 +10,7 @@ import * as providers from "./codex-unified-providers.ts";
 import { EN_PLAIN } from "./i18n-en.ts";
 
 const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
-const source = ts.transpileModule(`${read("./GatewayAgents.tsx")}\nexport { AgentRow, AgentDetail, ModelPicker };`, {
+const source = ts.transpileModule(`${read("./GatewayAgents.tsx")}\nexport { AgentRow, AgentDetail, ModelPicker, VsCodeClaudeLauncher };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
@@ -27,7 +27,7 @@ function one(tree: any, type: Element["type"]) {
 }
 
 // 实际执行行、下拉和详情，只替换宿主命令、叶子组件和 React 的状态存储。
-function mount(agent: string, codexRun?: object, status = {}, payload = {}) {
+function mount(agent: string, codexRun?: object, status = {}, payload = {}, confirmLaunch = false) {
   const calls: any[][] = [];
   const state: any[] = [];
   let cursor = 0;
@@ -46,8 +46,10 @@ function mount(agent: string, codexRun?: object, status = {}, payload = {}) {
     },
     "./gateway-model": model, "./gateway-agent-safety": safety, "./codex-unified-providers": providers,
     "./i18n": { t: (value: string) => value, tf: (value: string, args: string[]) => value.replace("{0}", args[0]) },
+    "./app-dialog": { appConfirm: async (message: string) => { calls.push(["confirm", message]); return confirmLaunch; } },
     "@tauri-apps/api/core": { invoke: async (command: string, args?: unknown) => {
       calls.push([command, args]);
+      if (command === "launch_vscode_claude") return "requested";
       return command === "claude_local_status" ? { status: "ok", supported: true, ...status } : { status: "failed", message: "启动失败" };
     } },
   };
@@ -76,7 +78,11 @@ function mount(agent: string, codexRun?: object, status = {}, payload = {}) {
     assert.deepEqual(order.filter((item) => [components.ModelPicker, "run", "Switch"].includes(item)), [components.ModelPicker, "run", "Switch"]);
     return button.props;
   }
-  return { row, render, components, calls, runButtons, runButton };
+  function renderLauncher(props: any) {
+    cursor = 100;
+    return components.VsCodeClaudeLauncher(props);
+  }
+  return { row, render, components, calls, runButtons, runButton, renderLauncher };
 }
 
 test("已接入行显示状态，点击主体展开，点击开关先预览，确认时携带本行 token", () => {
@@ -210,4 +216,51 @@ test("仅 Codex 详情提供直达生图设置的按钮，不会顺带切换模�
     open?.props.onClick();
     assert.deepEqual(calls, agent === "codex" ? [["openImageSettings"]] : []);
   }
+});
+
+test("内置 Claude 只在确认后携带本行 Agent 和所选模型，取消、断开及过期选择不会发送", async () => {
+  for (const confirmed of [false, true]) {
+    const { row, components, calls, renderLauncher } = mount("vscode-insiders", undefined, {}, {}, confirmed);
+    const detail = components.AgentDetail(one(row, components.AgentDetail));
+    const props = one(detail, components.VsCodeClaudeLauncher);
+    const agent = { ...props.agent, defaultModel: "a", models: ["a", "b"] };
+    const render = () => renderLauncher({ ...props, agent });
+    assert.equal(renderLauncher({ ...props, agent: { ...agent, enabled: false } }), null);
+    assert.equal(renderLauncher({ ...props, agent: { ...agent, agent: "claude" } }), null);
+    assert.equal(one(render(), "AppSelect").value, "a");
+    one(render(), "AppSelect").onChange("b");
+    assert.equal(one(render(), "AppSelect").value, "b");
+    one(render(), "button").onClick();
+    await setImmediate();
+    assert.equal(calls[0][0], "confirm");
+    assert.match(calls[0][1], /用 b .*本机网关令牌/);
+    if (confirmed) {
+      assert.deepEqual(calls[1], ["launch_vscode_claude", { agent: "vscode-insiders", model: "b" }]);
+      assert.equal(calls[2][2], "info");
+    } else {
+      assert.equal(calls.length, 1);
+    }
+    agent.models = ["a"];
+    assert.equal(one(render(), "AppSelect").value, "a");
+    agent.models = [];
+    assert.equal(one(render(), "button").disabled, true);
+  }
+});
+
+test("内置 Claude 模型组展示本 Agent 的组名，提交仍使用原始 ID", async () => {
+  const { row, components, calls, renderLauncher } = mount("vscode", undefined, {}, {
+    groups: [{ id: "chat", name: "日常编码", members: [{ model: "a" }] }],
+  }, true);
+  const detail = components.AgentDetail(one(row, components.AgentDetail));
+  const props = one(detail, components.VsCodeClaudeLauncher);
+  const agent = { ...props.agent, defaultModel: "group/chat", models: ["group/chat", "custom/name"] };
+  const launcher = renderLauncher({ ...props, agent });
+  assert.deepEqual(one(launcher, "AppSelect").options, [
+    { value: "group/chat", label: "日常编码" },
+    { value: "custom/name", label: "custom/name" },
+  ]);
+  one(launcher, "button").onClick();
+  await setImmediate();
+  assert.match(calls[0][1], /日常编码/);
+  assert.deepEqual(calls[1], ["launch_vscode_claude", { agent: "vscode", model: "group/chat" }]);
 });

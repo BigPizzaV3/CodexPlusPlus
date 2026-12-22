@@ -50,6 +50,10 @@ fn sample_entry(id: &str, thread_id: Option<&str>) -> RequestLogEntry {
         phase: None,
         error: None,
         stream_outcome: None,
+        request_body_bytes: None,
+        inline_image_count: None,
+        inline_image_bytes: None,
+        payload_shrunk: None,
         usage: Some(RequestUsage {
             input_tokens: 1200,
             output_tokens: 350,

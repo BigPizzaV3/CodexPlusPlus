@@ -203,6 +203,8 @@ enum RuntimeCommand {
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Windows 默认线程栈仅 1 MiB，异步启动/协议代理状态机在深层嵌套下容易栈溢出；统一加大到 8 MiB。
+const RUNTIME_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 struct EmbeddedSession {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -240,8 +242,10 @@ impl EmbeddedSession {
         let (done, finished) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("codex-plus-session".into())
+            .stack_size(RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
+                    .thread_stack_size(RUNTIME_THREAD_STACK_SIZE)
                     .enable_all()
                     .build()
                 {
@@ -324,8 +328,10 @@ impl RuntimeWorker {
         let (ready, initialized) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("codex-plus-runtime".into())
+            .stack_size(RUNTIME_THREAD_STACK_SIZE)
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .thread_stack_size(RUNTIME_THREAD_STACK_SIZE)
                     .enable_all()
                     .build()
                 {
@@ -2264,6 +2270,9 @@ fn default_user_script_manager() -> UserScriptManager {
 
 #[cfg(test)]
 mod idle_bridge;
+
+#[cfg(test)]
+mod usage_history_bridge;
 
 #[cfg(all(test, target_os = "macos"))]
 mod isolated_injection;

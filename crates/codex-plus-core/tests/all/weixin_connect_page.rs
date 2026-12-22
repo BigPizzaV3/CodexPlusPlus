@@ -23,6 +23,7 @@ fn page_settings_hide_the_token_and_report_login_state() {
     assert_eq!(view["loggedIn"], true);
     assert_eq!(view["weixinConnectAccountId"], "bot@im.bot");
     assert_eq!(view["weixinConnectAllowFrom"], "me@im.wechat");
+    assert_eq!(view["weixinConnectOutboundScope"], "workspace");
     assert_eq!(view["weixinConnectSandbox"], settings.weixin_connect_sandbox.as_str());
     assert_eq!(view["weixinConnectDefaultMode"], settings.weixin_connect_default_mode.as_str());
     assert_eq!(page_settings(&BackendSettings::default())["loggedIn"], false);
@@ -43,6 +44,7 @@ fn apply_page_settings_round_trips_whitelisted_fields() {
             "weixinConnectSandbox": "workspace-write",
             "weixinConnectPushToWeixin": true,
             "weixinConnectAllowOutboundAttachments": true,
+            "weixinConnectOutboundScope": "all",
         }),
     )
     .unwrap();
@@ -56,6 +58,7 @@ fn apply_page_settings_round_trips_whitelisted_fields() {
     assert_eq!(view["weixinConnectSandbox"], "workspace-write");
     assert_eq!(view["weixinConnectPushToWeixin"], true);
     assert_eq!(view["weixinConnectAllowOutboundAttachments"], true);
+    assert_eq!(view["weixinConnectOutboundScope"], "all");
     assert_eq!(settings.weixin_connect_token, "secret-bot-token", "凭据不受影响");
 }
 
@@ -71,6 +74,7 @@ fn apply_page_settings_rejects_unknown_keys_and_bad_values_without_partial_write
         json!({ "weixinConnectAllowFrom": "x@im.wechat", "weixinConnectAccountId": "evil" }),
         json!({ "weixinConnectAllowFrom": "x@im.wechat", "weixinConnectSandbox": "root" }),
         json!({ "weixinConnectDefaultMode": "auto" }),
+        json!({ "weixinConnectAllowFrom": "x@im.wechat", "weixinConnectOutboundScope": "any" }),
         json!({ "weixinConnectPushToWeixin": "yes" }),
         json!({ "weixinConnectWorkDir": 42 }),
         json!(["weixinConnectAllowFrom"]),

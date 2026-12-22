@@ -22,9 +22,13 @@ mod tests;
 
 pub const DEFAULT_CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
 pub const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 pub(super) const MAX_REFERENCE_DEPTH: usize = 4;
 const MAX_ATTACHMENTS: usize = 10;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 32_000_000;
+const MAX_IMAGE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
@@ -42,6 +46,44 @@ pub struct LocalAttachment {
 pub struct DownloadedAttachments {
     pub attachments: Vec<LocalAttachment>,
     pub warnings: Vec<String>,
+    pub text_files: Vec<(String, String)>,
+    /// 加加无法内联读取的普通文件（文件名, 原因）；不放进共用 warnings，避免直连与专注路径多出提示。
+    pub unreadable_text_files: Vec<(String, String)>,
+}
+
+// 加加不能打开本地路径，直接使用本次下载校验过的内容。限制每条消息的总量。
+fn inline_text(filename: &str, bytes: &[u8], budget: usize) -> Result<String, &'static str> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("txt" | "md" | "csv" | "json" | "tsv")) {
+        return Err("暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    }
+    if bytes.len() > MAX_INLINE_TEXT_BYTES {
+        return Err("超过 32 KiB 限制");
+    }
+    if bytes.len() > budget {
+        return Err("本条消息文本附件累计超过 32 KiB 限制");
+    }
+    if bytes.contains(&0) {
+        return Err("包含二进制内容");
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| "不是有效的 UTF-8 文本")
+}
+
+#[test]
+fn only_small_text_documents_are_inlined() {
+    assert_eq!(inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(), Ok("WX-SYNC-795"));
+    assert_eq!(inline_text("doc.pdf", b"%PDF-1.7", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("main.rs", b"fn main() {}", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("README", b"no ext", 32).unwrap_err(), "暂不支持该格式（仅支持 txt/md/csv/json/tsv 文本）");
+    assert_eq!(inline_text("big.txt", &vec![b'a'; MAX_INLINE_TEXT_BYTES + 1], MAX_INLINE_TEXT_BYTES).unwrap_err(), "超过 32 KiB 限制");
+    assert_eq!(inline_text("second.txt", b"too long", 4).unwrap_err(), "本条消息文本附件累计超过 32 KiB 限制");
+    assert_eq!(inline_text("x.csv", b"x\0y", 32).unwrap_err(), "包含二进制内容");
+    assert_eq!(inline_text("bad.txt", b"\xff\xfe", 32).unwrap_err(), "不是有效的 UTF-8 文本");
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,7 +128,18 @@ pub(super) struct MediaApiResponse {
     pub upload_full_url: Option<String>,
 }
 
+impl MediaApiResponse {
+    pub fn check_status(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ret == 0 && self.errcode == 0,
+            "微信媒体 API 被拒绝：ret={} errcode={}", self.ret, self.errcode
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct PreparedUpload {
+    pub kind: AttachmentKind,
     pub ciphertext: Vec<u8>,
     pub plaintext_size: usize,
     pub md5: String,
@@ -95,32 +148,107 @@ pub(super) struct PreparedUpload {
     pub filename: String,
 }
 
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES);
+    limits
+}
+
+/// 先读宽高并限制单边与总像素上限，再在有内存上限的条件下解码校验完整性。
+fn validate_decoded_image(bytes: &[u8], format: image::ImageFormat) -> anyhow::Result<()> {
+    let limits = image_decode_limits();
+    let mut dim_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    dim_reader.limits(limits.clone());
+    let (width, height) = dim_reader.into_dimensions().context("图片尺寸无效或超出限制")?;
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && width <= MAX_IMAGE_DIMENSION
+            && height <= MAX_IMAGE_DIMENSION
+            && (width as u64).saturating_mul(height as u64) <= MAX_IMAGE_PIXELS,
+        "图片分辨率超过限制（单边上限 {MAX_IMAGE_DIMENSION}，总像素上限 {MAX_IMAGE_PIXELS}）"
+    );
+    let mut decode_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    decode_reader.limits(limits);
+    decode_reader.decode().context("图片无法解码")?;
+    Ok(())
+}
+
+/// 两种回传范围与电脑端同步共用：PNG/JPEG 校验宽高和像素完整性，WebP/GIF 未开启解码特性时按普通文件发送。
+fn resolve_upload_kind(bytes: &[u8], requested: AttachmentKind) -> anyhow::Result<AttachmentKind> {
+    if requested == AttachmentKind::File {
+        return Ok(AttachmentKind::File);
+    }
+    match image::guess_format(bytes).context("图片格式不支持或无法识别")? {
+        format @ (image::ImageFormat::Png | image::ImageFormat::Jpeg) => {
+            validate_decoded_image(bytes, format)?;
+            Ok(AttachmentKind::Image)
+        }
+        image::ImageFormat::WebP | image::ImageFormat::Gif => Ok(AttachmentKind::File),
+        _ => bail!("图片格式不支持"),
+    }
+}
+
 impl PreparedUpload {
-    pub(super) async fn read_workspace(path: &Path, workspace: &Path) -> anyhow::Result<Self> {
+    pub(super) async fn desktop_file(path: PathBuf, kind: AttachmentKind) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (canonical, bytes) = super::outbound::read_desktop_file(path)?;
+            let kind = resolve_upload_kind(&bytes, kind)?;
+            Self::prepare(&canonical, &bytes, kind)
+        }).await.context("读取电脑端附件任务失败")?
+    }
+
+    pub(super) async fn inline_image(url: String) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (header, encoded) = url.split_once(',').context("图片数据不完整")?;
+            let (ext, format) = match header {
+                "data:image/png;base64" => ("png", image::ImageFormat::Png),
+                "data:image/jpeg;base64" => ("jpg", image::ImageFormat::Jpeg),
+                _ => bail!("图片格式不支持"),
+            };
+            if encoded.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+                bail!("图片超过 100 MiB 限制");
+            }
+            let bytes = STANDARD.decode(encoded).context("图片编码无效")?;
+            anyhow::ensure!(bytes.len() <= MAX_ATTACHMENT_BYTES, "图片超过 100 MiB 限制");
+            validate_decoded_image(&bytes, format).context("内嵌图片无法解码")?;
+            Self::prepare(Path::new(&format!("image.{ext}")), &bytes, AttachmentKind::Image)
+        }).await.context("准备内嵌图片任务失败")?
+    }
+
+    pub(super) async fn read_workspace(path: &Path, workspace: &Path, kind: AttachmentKind) -> anyhow::Result<Self> {
         let path = path.to_owned();
         let workspace = workspace.to_owned();
         tokio::task::spawn_blocking(move || {
             let (path, bytes) = super::outbound::read_workspace_file(&path, &workspace)?;
-            let mut key = [0u8; 16];
-            OsRng
-                .try_fill_bytes(&mut key)
-                .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
-            Ok(Self {
-                plaintext_size: bytes.len(),
-                md5: hex(&Md5::digest(&bytes)),
-                ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
-                    .encrypt_padded_vec_mut::<Pkcs7>(&bytes),
-                key_hex: hex(&key),
-                filekey: uuid::Uuid::new_v4().to_string(),
-                filename: safe_filename(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file.bin"),
-                ),
-            })
+            let kind = resolve_upload_kind(&bytes, kind)?;
+            Self::prepare(&path, &bytes, kind)
         })
         .await
         .context("读取外发附件任务失败")?
+    }
+
+    fn prepare(path: &Path, bytes: &[u8], kind: AttachmentKind) -> anyhow::Result<Self> {
+        let mut key = [0u8; 16];
+        OsRng
+            .try_fill_bytes(&mut key)
+            .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
+        Ok(Self {
+            kind,
+            plaintext_size: bytes.len(),
+            md5: hex(&Md5::digest(bytes)),
+            ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
+                .encrypt_padded_vec_mut::<Pkcs7>(bytes),
+            key_hex: hex(&key),
+            filekey: uuid::Uuid::new_v4().to_string(),
+            filename: safe_filename(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file.bin"),
+            ),
+        })
     }
 }
 
@@ -165,9 +293,20 @@ impl MediaClient {
                 .push("微信附件数量或引用层数超过限制".into());
         }
         let mut remaining = MAX_ATTACHMENT_BYTES;
+        let mut text_budget = MAX_INLINE_TEXT_BYTES;
         for (index, item) in items.into_iter().enumerate() {
-            match self.download_item(item, directory, remaining).await {
-                Ok((attachment, size)) => {
+            match self.download_item(item, directory, remaining, text_budget).await {
+                Ok((attachment, size, text)) => {
+                    match text {
+                        Some(Ok((name, body))) => {
+                            text_budget -= body.len();
+                            result.text_files.push((name, body));
+                        }
+                        Some(Err((name, reason))) => {
+                            result.unreadable_text_files.push((name, reason));
+                        }
+                        None => {}
+                    }
                     remaining -= size;
                     result.attachments.push(attachment);
                 }
@@ -181,6 +320,8 @@ impl MediaClient {
         if directory.record(&result.attachments).is_err() {
             // 归属登记失败的文件保留供排查，但不能作为已接收附件交给会话。
             result.attachments.clear();
+            result.text_files.clear();
+            result.unreadable_text_files.clear();
             result.warnings.push("无法登记微信附件归属".into());
         }
         result
@@ -191,7 +332,12 @@ impl MediaClient {
         item: &WeixinMessageItem,
         directory: &Inbox,
         max_bytes: usize,
-    ) -> anyhow::Result<(LocalAttachment, usize)> {
+        text_budget: usize,
+    ) -> anyhow::Result<(
+        LocalAttachment,
+        usize,
+        Option<Result<(String, String), (String, String)>>,
+    )> {
         let (kind, media, hex_key, filename, expected_size, expected_md5, image_url) =
             match item.item_type {
                 2 => {
@@ -267,7 +413,15 @@ impl MediaClient {
             safe_filename(filename)
         };
         let path = directory.save(&filename, &bytes).await?;
-        Ok((LocalAttachment { path, kind }, bytes.len()))
+        let text = if kind == AttachmentKind::File {
+            Some(match inline_text(&filename, &bytes, text_budget) {
+                Ok(body) => Ok((filename, body)),
+                Err(reason) => Err((filename, reason.to_string())),
+            })
+        } else {
+            None
+        };
+        Ok((LocalAttachment { path, kind }, bytes.len(), text))
     }
 
     fn download_url(&self, media: Option<&WeixinCdnMedia>, image_url: &str) -> anyhow::Result<Url> {

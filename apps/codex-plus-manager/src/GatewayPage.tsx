@@ -15,6 +15,7 @@ import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
 import {
   glanceAgents,
+  codexWebsocketPresentation,
   orderGatewayAgents,
   appendGroupMembers,
   batchMemberRows,
@@ -47,6 +48,7 @@ import {
   type GroupSticky,
   maskAccountName,
   memberTarget,
+  autoGroupOrderSyncScope,
   type AutoGroupEntry,
   type GatewayPortInfo,
   MAX_GATEWAY_PORT,
@@ -188,7 +190,7 @@ export function GatewayPage({
         {tab === "agents" && !loadFailed ? (
           <>
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
-            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
@@ -196,7 +198,7 @@ export function GatewayPage({
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
-            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             {payload ? extraSections : null}
           </>
         ) : null}
@@ -272,6 +274,8 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
     !needle || group.name.toLowerCase().includes(needle) || group.members.some((member) => member.model.toLowerCase().includes(needle));
   const mine = ownGroups.filter(hit);
   const autos = (payload?.autoGroups ?? []).filter(hit);
+  // 受影响的自定义顺序数量按全量自动组及后端历史记录统计，不受搜索框过滤影响。
+  const orderSyncScope = useMemo(() => autoGroupOrderSyncScope(payload), [payload]);
   const hasAnyGroups = ownGroups.length + (payload?.autoGroups?.length ?? 0) > 0;
   // 编辑器的成员候选只来自这个 Agent 已接入、已打开的供应商。
   const editorPayload = useMemo(() => (agent ? payloadForGroupEditor(payload, agent) : payload), [payload, agent]);
@@ -303,6 +307,16 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       model: group.name,
       settings: patch,
     }, t("保存自动组"), true);
+  const syncAutoGroupOrder = async () => {
+    if (orderSyncScope.total === 0) return;
+    const message = orderSyncScope.inactive === 0
+      ? tf("将清空 {0} 个自动组的自定义成员顺序，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total])
+      : orderSyncScope.visible > 0
+        ? tf("将清空 {0} 个自动组的自定义成员顺序（含 {1} 条当前未显示的模型记录），恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total, orderSyncScope.inactive])
+        : tf("将清空 {0} 条当前未显示的自动组自定义成员顺序记录，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total]);
+    const ok = await appConfirm(message, { title: t("按供应商顺序同步"), confirmText: t("同步") });
+    if (ok) await run("auto:sync-order", "sync_gateway_auto_groups_to_provider_order", {}, t("按供应商顺序同步"));
+  };
   const remove = async (group: GatewayGroupEntry) => {
     const message = group.sharedWith?.length
       ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
@@ -383,15 +397,29 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       {payload ? (
         <SectionLabel
           aside={(
-            <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
-              <span>{t("自动建组")}</span>
-              <Switch
-                disabled={busy !== null || !payload}
-                label={t("自动建组")}
-                on={autoOn}
-                onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
-              />
-            </div>
+            <>
+              {autoOn && orderSyncScope.total > 0 ? (
+                <button
+                  className="gw-text-button"
+                  disabled={busy !== null}
+                  onClick={() => void syncAutoGroupOrder()}
+                  title={t("清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列")}
+                  type="button"
+                >
+                  <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+                  {t("按供应商顺序同步")}
+                </button>
+              ) : null}
+              <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
+                <span>{t("自动建组")}</span>
+                <Switch
+                  disabled={busy !== null || !payload}
+                  label={t("自动建组")}
+                  on={autoOn}
+                  onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
+                />
+              </div>
+            </>
           )}
         >
           <button aria-expanded={autosShown} className="cx-section-toggle" onClick={() => setAutosOpen(!autosShown)} title={t("多家都有的模型自动成组，Agent 选不带供应商的模型名时走它")} type="button">
@@ -636,6 +664,9 @@ const GroupCard = memo(function GroupCard({
             <span className="gw-pill gw-pill-outline gw-shared-with" title={sharedWith}>{tf("共享给 {0}", [sharedWith])}</span>
           ) : null}
           {auto ? <span className="gw-pill gw-pill-outline">{t("自动")}</span> : null}
+          {auto && (group as AutoGroupEntry).orderCustomized ? (
+            <span className="gw-pill gw-pill-outline" title={t("已单独调整成员顺序，不会自动跟随共享供应商顺序")}>{t("自定义顺序")}</span>
+          ) : null}
           {!auto && group.imageInputModel ? (
             <span className="gw-pill gw-pill-outline" data-tone={imageBlocked ? "warning" : undefined} title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>
               {t("图像输入")}{imageBlocked ? ` · ${t(imageBlocked)}` : ""}
@@ -1407,6 +1438,7 @@ function GatewayView({
   run,
   notify,
   extraSettings,
+  onOpenCodexProviderSettings,
   defaultAdvancedOpen = false,
 }: {
   payload: GatewayPayload | null;
@@ -1414,6 +1446,7 @@ function GatewayView({
   run: Run;
   notify: Notify;
   extraSettings?: ReactNode;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   defaultAdvancedOpen?: boolean;
 }) {
   // 刚复制的那一行，图标短暂换成对勾。
@@ -1438,7 +1471,11 @@ function GatewayView({
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
-  const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
+  const websocketPresentation = codexWebsocketPresentation(
+    responsesWebsocket,
+    payload.codexWebsocketStatus,
+    payload.relayProfilesEnabled,
+  );
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
   const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
   const redactionEnabled = redaction.enabled === true;
@@ -1557,6 +1594,7 @@ function GatewayView({
         <details className="cx-set-disclosure" open={defaultAdvancedOpen || undefined}>
           <summary>
             {t("连接与接入地址")}
+            {websocketPresentation.summaryAlert ? <CxBadge tone="warn">{t("WebSocket 未生效")}</CxBadge> : null}
             <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 接入地址")}</span>
           </summary>
           <CxRow detail={suffixHint} title={t("模型名后带供应商")}>
@@ -1567,7 +1605,32 @@ function GatewayView({
               onToggle={() => void run("model-suffix", "save_gateway_model_suffix", { enabled: !modelSuffix }, t("保存本地服务选项"), true)}
             />
           </CxRow>
-          <CxRow detail={websocketHint} title={t("Codex 用 WebSocket 连接")}>
+          <CxRow
+            badges={websocketPresentation.badgeLabel ? <CxBadge tone={websocketPresentation.badgeTone}>{t(websocketPresentation.badgeLabel)}</CxBadge> : null}
+            className="gw-ws-row"
+            detail={t(websocketPresentation.detail)}
+            title={t("Codex 用 WebSocket 连接")}
+          >
+            {websocketPresentation.canSync && websocketPresentation.syncButtonLabel ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => void run("sync-codex-websocket", "sync_codex_websocket_config", undefined, t("同步 Codex WebSocket 配置"))}
+                type="button"
+              >
+                {t(websocketPresentation.syncButtonLabel)}
+              </button>
+            ) : null}
+            {websocketPresentation.blockedByRelaySwitch && onOpenCodexProviderSettings ? (
+              <button
+                className="cx-secondary"
+                disabled={busy !== null}
+                onClick={() => onOpenCodexProviderSettings()}
+                type="button"
+              >
+                {t("打开供应商页")}
+              </button>
+            ) : null}
             <Switch
               pending={busy !== null}
               label={t("Codex 用 WebSocket 连接")}

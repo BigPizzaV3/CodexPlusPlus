@@ -45,12 +45,20 @@ fn post_status(port: u16) -> String {
 const JSON_BYTES: usize = 525_411;
 const SSE_BYTES: usize = 1_046_520;
 
-fn large_request(stream: bool) -> Value {
-    let (size, fill) = if stream {
-        (SSE_BYTES, "s")
+// 原始两笔请求默认总共约 1.5 MiB。单独做内存实测时可放大 8 倍，
+// 固定上界，不从外部读请求或使用任何真实账号。
+fn request_size(stream: bool) -> usize {
+    let bytes = if stream { SSE_BYTES } else { JSON_BYTES };
+    if std::env::var("CODEX_PLUS_TEST_RESIDENT_PRESSURE").as_deref() == Ok("1") {
+        bytes * 8
     } else {
-        (JSON_BYTES, "j")
-    };
+        bytes
+    }
+}
+
+fn large_request(stream: bool) -> Value {
+    let size = request_size(stream);
+    let fill = if stream { "s" } else { "j" };
     let mut request = json!({"model": "fixture", "stream": stream, "input": ""});
     request["input"] = Value::String(fill.repeat(size - request.to_string().len()));
     request
@@ -82,12 +90,12 @@ async fn receive_upstream(listener: &tokio::net::TcpListener) -> (tokio::net::Tc
     }
     let length = length.expect("上游请求缺少 Content-Length");
     assert!(
-        matches!(length, JSON_BYTES | SSE_BYTES),
+        length == request_size(false) || length == request_size(true),
         "上游正文长度 {length}"
     );
     let mut body = vec![0; length];
     reader.read_exact(&mut body).await.unwrap();
-    let stream = length == SSE_BYTES;
+    let stream = length == request_size(true);
     let actual: Value = serde_json::from_slice(&body).unwrap();
     assert!(
         actual == large_request(stream),
@@ -98,7 +106,7 @@ async fn receive_upstream(listener: &tokio::net::TcpListener) -> (tokio::net::Tc
 
 async fn send_large_request(client: &reqwest::Client, helper: &str, stream: bool) {
     let body = large_request(stream).to_string();
-    assert_eq!(body.len(), if stream { SSE_BYTES } else { JSON_BYTES });
+    assert_eq!(body.len(), request_size(stream));
     let response = client
         .post(format!("{helper}/v1/responses"))
         .header("content-type", "application/json")
@@ -152,13 +160,24 @@ async fn concurrent_large_responses_wait_for_headers(port: u16) {
         .build()
         .unwrap();
     let helper = format!("http://127.0.0.1:{port}");
+    let pressure = request_size(true) > SSE_BYTES;
+    if pressure {
+        eprintln!("resident pressure ready pid={} bytes={}", std::process::id(),
+            request_size(true) + request_size(false));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     let upstream = async {
         let (a, b) = tokio::join!(receive_upstream(&listener), receive_upstream(&listener));
         assert_ne!(a.1, b.1, "应收到一笔流式和一笔非流式请求");
 
         // 两笔正文均收齐后才开始计时，覆盖反馈中约 200 ms 的等待窗口。
         // 在发回任何响应头之前，第三条连接仍要能查到两笔独立的进行中请求。
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if pressure {
+            eprintln!("resident pressure waiting");
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let status: Value = client
             .get(format!("{helper}/proxy-status"))
             .send()

@@ -199,6 +199,157 @@ fn claude_request(stream: bool) -> Value {
     })
 }
 
+// VS Code 内置 Claude 通过原生 SDK 使用 Bearer 和 Messages，沿用 VS Code 的绑定。
+async fn vscode_native_claude_roundtrips(port: u16) {
+    for agent in ["vscode", "vscode-insiders"] {
+        let token = format!("cpx-gw-{agent}-test");
+        let (base, seen) = mock_upstream(vec![(200, "text/event-stream", chat_sse("editor"))]).await;
+        let (other, other_seen) = mock_upstream(vec![
+            (200, "application/json", json!({"input_tokens": 98765}).to_string()),
+        ]).await;
+        // VS Code 会把点号版本和带日期的模型归一成同一个 SDK 名。必须能分别命中。
+        let available = [
+            "editor-model",
+            "claude-sonnet-4.5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-5",
+        ];
+        let list = format!("primary-model\n{}", available.join("\n"));
+        let mut gateway = GatewaySettings {
+            providers: providers(vec![
+                relay("editor-provider", &base, "sk-upstream", RelayProtocol::ChatCompletions, &list),
+                relay("other-provider", &other, "sk-other", RelayProtocol::AnthropicMessages, &list),
+            ]),
+            ..GatewaySettings::default()
+        };
+        let mut editor = binding("primary-model", &token);
+        editor.pool_exclude.push("other-provider".into());
+        let mut dsh = editor.clone();
+        dsh.token = "dsh-only".into();
+        gateway.bindings.insert("dsh".into(), dsh);
+        gateway.bindings.insert(agent.into(), editor);
+        let mut claude = binding("primary-model", "claude-only");
+        claude.pool_exclude.push("editor-provider".into());
+        gateway.bindings.insert("claude".into(), claude);
+        gateway.redaction = serde_json::from_value(json!({
+            "enabled": true, "builtinPatterns": false,
+            "rules": [{ "id": "test", "pattern": "private-test-string" }]
+        })).unwrap();
+        save(&gateway);
+        let api = format!("http://127.0.0.1:{port}/gw/{agent}/v1");
+        let client = reqwest::Client::new();
+        let models = client.get(format!("{api}/models")).bearer_auth(&token)
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert!(models["data"].as_array().unwrap().iter().any(|m| {
+            m["id"] == "editor-model" && m["display_name"].is_string()
+        }), "{models}");
+        let mut request = claude_request(true);
+        request["model"] = json!("editor-model");
+        // VS Code 和其他通用 Agent 走 Chat 上游，计数应在本机估算，不发送给独立 Claude。
+        for (id, key) in [(agent, token.as_str()), ("dsh", "dsh-only")] {
+            let counts = client.post(format!("http://127.0.0.1:{port}/gw/{id}/v1/messages/count_tokens"))
+                .bearer_auth(key).json(&request).send().await.unwrap()
+                .error_for_status().unwrap().json::<Value>().await.unwrap();
+            assert!(other_seen.lock().unwrap().is_empty(), "{id} 的计数请求越过了绑定");
+            assert!(counts["input_tokens"].as_u64().unwrap() > 0);
+        }
+        for (key, expected) in [("claude-only", 401), (token.as_str(), 200)] {
+            let reply = client.post(format!("{api}/messages")).bearer_auth(key)
+                .header("anthropic-version", "2023-06-01").json(&request).send().await.unwrap();
+            let status = reply.status().as_u16();
+            let body = reply.text().await.unwrap();
+            assert_eq!(status, expected, "{body}");
+            if expected == 200 {
+                let events = sse_events(&body);
+                assert!(events.iter().any(|e| e["delta"]["text"] == "editor"), "{body}");
+                assert_eq!(events.last().unwrap()["type"], "message_stop");
+            }
+        }
+        // 只有 SDK 的发现请求使用兼容别名，普通 Copilot 的目录不受影响。
+        let sdk_models = client.get(format!("{api}/models?limit=1000")).bearer_auth(&token)
+            .header("x-codex-plus-vscode-claude", "1")
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        // 同一个发现头也不能改变其他绑定的目录。
+        let standalone = client.get(format!("http://127.0.0.1:{port}/gw/claude/v1/models"))
+            .bearer_auth("claude-only").header("x-codex-plus-vscode-claude", "1")
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert!(standalone["data"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-4.5"));
+        let rows = sdk_models["data"].as_array().unwrap();
+        assert_eq!(sdk_models["first_id"], rows.first().unwrap()["id"]);
+        assert_eq!(sdk_models["last_id"], rows.last().unwrap()["id"]);
+        for original in available {
+            assert!(models["data"].as_array().unwrap().iter().any(|m| m["id"] == original));
+            let row = rows.iter().find(|m| m["display_name"] == original).unwrap();
+            let alias = row["id"].as_str().unwrap();
+            assert_eq!(alias, codex_plus_core::gateway::server::vscode_claude_model(original));
+            assert!(alias.starts_with("claude-cpx-vscode-"), "{row}");
+            request["model"] = json!(alias);
+            let reply = client.post(format!("{api}/messages")).bearer_auth(&token)
+                .header("x-codex-plus-vscode-claude", "1")
+                .header("anthropic-version", "2023-06-01").json(&request).send().await.unwrap();
+            let body = reply.error_for_status().unwrap().text().await.unwrap();
+            assert_eq!(sse_events(&body).last().unwrap()["type"], "message_stop");
+            assert_eq!(seen.lock().unwrap().last().unwrap().1["model"], original);
+        }
+        // 缓存内的旧别名不能错误地转给绑定的默认模型。
+        request["model"] = json!(codex_plus_core::gateway::server::vscode_claude_model("removed-model"));
+        for endpoint in ["messages", "messages/count_tokens"] {
+            let stale = client.post(format!("{api}/{endpoint}")).bearer_auth(&token)
+                .json(&request).send().await.unwrap();
+            assert_eq!(stale.status(), 400);
+        }
+        assert!(other_seen.lock().unwrap().is_empty());
+        // 同一上游对独立 Claude 确实可用。网关鉴权及本机发现头不能随计数请求外发。
+        request["model"] = json!("editor-model");
+        let counts = client.post(format!("http://127.0.0.1:{port}/gw/claude/v1/messages/count_tokens"))
+            .bearer_auth("claude-only").header("x-codex-plus-vscode-claude", "1")
+            .json(&request).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(counts["input_tokens"], 98765);
+        // 计数请求带有同一份上下文。切换到 Anthropic 上游后实测压缩、脱敏和错误格式。
+        let editor = gateway.bindings.get_mut(agent).unwrap();
+        editor.pool_exclude = vec!["editor-provider".into()];
+        save(&gateway);
+        let url = format!("{api}/messages/count_tokens");
+        request["model"] = json!(codex_plus_core::gateway::server::vscode_claude_model("editor-model"));
+        request["messages"][0]["content"] = json!("before private-test-string after");
+        for compressed in [false, true] {
+            let query = client.post(&url).bearer_auth(&token);
+            let query = if compressed {
+                let bytes = zstd::encode_all(serde_json::to_vec(&request).unwrap().as_slice(), 1).unwrap();
+                query.header("content-encoding", "zstd").body(bytes)
+            } else {
+                query.json(&request)
+            };
+            let counts = query.send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            assert_eq!(counts["input_tokens"], 98765);
+            let other = other_seen.lock().unwrap();
+            let body = &other.last().unwrap().1;
+            assert_eq!(body["model"], "editor-model");
+            assert!(!body.to_string().contains("private-test-string"));
+            assert!(body["messages"][0]["content"].to_string().contains("before "));
+        }
+        for encoding in ["identity", "zstd"] {
+            let bad = client.post(&url).bearer_auth(&token).header("content-encoding", encoding)
+                .body("{").send().await.unwrap();
+            assert_eq!(bad.status(), 400);
+            assert_eq!(bad.json::<Value>().await.unwrap()["type"], "error");
+        }
+        let other = other_seen.lock().unwrap();
+        assert_eq!(other.len(), 3);
+        assert!(other[0].0.starts_with("POST /v1/messages/count_tokens"));
+        assert!(!other[0].0.to_ascii_lowercase().contains("x-codex-plus-vscode-claude"));
+        assert!(!other[0].0.contains("claude-only"));
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), available.len() + 1);
+        assert!(captured.iter().all(|(head, _)| !head.to_ascii_lowercase().contains("x-codex-plus-vscode-claude")));
+        let (head, body) = &captured[0];
+        assert!(head.starts_with("POST /v1/chat/completions"));
+        assert!(!head.contains(&token));
+        assert!(head.to_ascii_lowercase().contains("authorization: bearer sk-upstream"));
+        assert_eq!(body["model"], "editor-model");
+    }
+}
+
 async fn native_auth_compatibility(home: &std::path::Path) {
     use base64::Engine;
     use codex_plus_core::native_auth;
@@ -537,6 +688,7 @@ async fn gateway_end_to_end() {
         listener.local_addr().unwrap().port()
     };
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
+    vscode_native_claude_roundtrips(port).await;
     let token = "cpx-gw-claude-e2e";
 
     // —— 1. Claude → Chat 上游，流式文本；未知模型名改写成主模型 ——
@@ -2209,6 +2361,7 @@ async fn gateway_end_to_end() {
         assert_eq!(recorded[2].1["model"], "model-name");
     }
 
+    skydive_local_connector(port).await;
     stop_during_helper_replacement(port);
 }
 
@@ -2234,6 +2387,114 @@ fn stop_during_helper_replacement(old_port: u16) {
     let result = replacing.join().unwrap();
     assert_eq!(resident_helper_port(), None, "停止返回后 helper 又启动了");
     assert!(result.is_err(), "换端口时应仍被占用");
+}
+
+/// 在常驻 helper 单例里验证两种身份设置，独立于 /gw/codex 的绑定与令牌。
+async fn skydive_local_connector(port: u16) {
+    use codex_plus_core::gateway::skydive::{self, Protocol};
+    use codex_plus_core::settings::{RelayMode, SettingsStore};
+
+    let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    let answer = json!({"session":{"id":"fixture-call"},"transport":{"type":"webrtc","sdp":sdp}});
+    let cases = [
+        (false, RelayMode::PureApi, Protocol::CliProxyApi, "/v1/skydive", "/v1/skydive"),
+        (true, RelayMode::MixedApi, Protocol::CliProxyApi, "/realtime/sd", "/v1/skydive"),
+        (false, RelayMode::PureApi, Protocol::CodexPool, "/realtime/sd", "/realtime/sd"),
+        (true, RelayMode::MixedApi, Protocol::OpenDive, "/realtime/sd", "/realtime/sd"),
+        (false, RelayMode::PureApi, Protocol::SkyBridge, "/v1/connect", "/realtime/sd?dcid=0"),
+        (true, RelayMode::MixedApi, Protocol::SkyBridge, "/v1/connect", "/realtime/sd?dcid=0"),
+    ];
+    let replies = cases.iter().map(|(_, _, kind, _, _)| {
+        let status = if *kind == Protocol::OpenDive { 200 } else { 201 };
+        (status, "application/json", answer.to_string())
+    }).collect();
+    let (base, requests) = mock_upstream(replies).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let local = format!("http://127.0.0.1:{port}");
+    let offer = json!({
+        "session":{"type":"skydive","computer":{"platform":"macos"},"context":"fixture"},
+        "transport":{"type":"webrtc","dcid":0,"sdp":sdp}
+    });
+    save(&GatewaySettings::default());
+    assert!(skydive::status().is_none());
+    let mut previous = "cpx-gw-codex-e2e".to_owned();
+    for &(compat, mode, kind, path, _) in &cases {
+        let mut api = relay("sd-fixture", &base, "sd-upstream", RelayProtocol::Responses, "default-model");
+        api.relay_mode = mode;
+        api.direct_only = compat;
+        let mut settings = SettingsStore::default().load().unwrap();
+        settings.relay_profiles_enabled = true;
+        settings.chatgpt_compat_enabled = compat;
+        settings.active_relay_id = api.id.clone();
+        settings.relay_profiles = vec![api];
+        SettingsStore::default().save(&settings).unwrap();
+        let saved = std::fs::read(codex_plus_core::paths::default_settings_path()).unwrap();
+
+        let url = format!("{local}{path}");
+        let post = || client.post(&url).json(&offer);
+        assert_eq!(post().send().await.unwrap().status(), 404);
+        let items = skydive::providers().unwrap();
+        let selected = items.iter().find(|p| p.name == "sd-fixture").unwrap();
+        let status = skydive::enable(&selected.id, kind).unwrap();
+        assert_eq!(status.base_url, local);
+        assert_eq!(status.protocol, kind);
+        if kind != Protocol::CliProxyApi {
+            assert_eq!(status.signaling_url, url);
+        }
+        let token = skydive::local_token(&status.generation).unwrap();
+        assert_ne!(token, previous);
+        assert!(skydive::disable_generation("previous-generation").is_err());
+        assert_eq!(skydive::enable(&selected.id, kind).err(), Some("connector_active"));
+        assert_eq!(skydive::local_token(&status.generation).unwrap(), token);
+        assert_eq!(post().bearer_auth(&previous).send().await.unwrap().status(), 401);
+        assert_eq!(post().bearer_auth(&token).header("origin", "null").send().await.unwrap().status(), 403);
+        let request = if kind == Protocol::SkyBridge {
+            let ready = client.get(format!("{local}/healthz")).send().await.unwrap();
+            assert_eq!(ready.status(), 200);
+            assert_eq!(ready.json::<Value>().await.unwrap(), json!({"ok":true,"protocol":"skydive-v1"}));
+            let bad = post().query(&[("dcid", "1")]).bearer_auth(&token).send().await.unwrap();
+            assert_eq!(bad.status(), 400);
+            post().query(&[("dcid", "0")])
+        } else {
+            post()
+        };
+        let response = request.bearer_auth(&token).send().await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["transport"]["sdp"], sdp);
+        assert_eq!(body["session"]["id"], "fixture-call");
+        let activity = skydive::status().unwrap().activity;
+        assert_eq!((activity.answered, activity.failed, activity.pending), (1, 0, 0));
+        skydive::disable_generation(&status.generation).unwrap();
+        assert!(skydive::local_token(&status.generation).is_err());
+        assert_eq!(post().bearer_auth(&token).send().await.unwrap().status(), 404);
+        assert_eq!(std::fs::read(codex_plus_core::paths::default_settings_path()).unwrap(), saved);
+        previous = token;
+    }
+    // 退出或更换 helper 后不能恢复旧绑定；重启要显式选择供应商、签发新令牌。
+    let items = skydive::providers().unwrap();
+    let selected = items.iter().find(|p| p.name == "sd-fixture").unwrap();
+    let before = skydive::enable(&selected.id, Protocol::SkyBridge).unwrap();
+    let expired = skydive::local_token(&before.generation).unwrap();
+    codex_plus_core::resident_helper::stop_resident_helper();
+    assert!(skydive::status().is_none());
+    assert!(skydive::local_token(&before.generation).is_err());
+    codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
+    let after = skydive::enable(&selected.id, Protocol::SkyBridge).unwrap();
+    assert_ne!(after.generation, before.generation);
+    assert_eq!(after.activity.answered, 0);
+    let rejected = client.post(&after.signaling_url).bearer_auth(expired).json(&offer).send().await.unwrap();
+    assert_eq!(rejected.status(), 401);
+    skydive::disable();
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), cases.len());
+    for ((head, body), (_, _, _, _, upstream)) in seen.iter().zip(&cases) {
+        assert!(head.starts_with(&format!("POST {upstream} ")));
+        assert!(head.to_lowercase().contains("authorization: bearer sd-upstream"));
+        assert!(!head.contains("cpx-sd-"));
+        assert_eq!(body, &offer);
+    }
 }
 
 /// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。

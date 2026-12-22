@@ -70,6 +70,8 @@ export type GatewaySettings = {
   trayPanel?: boolean;
   /** 多家都有的模型额外列一份「自动」（按顺序在各家之间切换）。默认关。 */
   autoModels?: boolean;
+  /** 自动组上已保存的自定义设置（键是小写模型名）；仅在后端有保存记录时出现。 */
+  autoGroups?: Record<string, { memberOrder?: string[] }>;
   /** 多家都有的模型在 Codex 里名字后面带不带「（供应商）」（旧版后端没有，视为带）。 */
   modelSuffix?: boolean;
   /** 发现本机已登录的订阅账号，供应商页提示导入（旧版后端没有，视为关）。 */
@@ -363,7 +365,28 @@ export function orderGroupMembers<T extends { model: string }>(members: readonly
 }
 
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
-export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
+export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean; orderCustomized?: boolean };
+
+/**
+ * 计算一键「按供应商顺序同步」实际会清空自定义成员顺序的范围（不受搜索框过滤影响）。
+ * `visible` 是当前界面显示的自动组中有独立顺序的数量；`inactive` 是后端仍存有 `memberOrder`、
+ * 但当前因可用供应商不足两家而未显示的历史模型记录数；`total = visible + inactive`。
+ */
+export function autoGroupOrderSyncScope(payload: GatewayPayload | null): { visible: number; inactive: number; total: number } {
+  if (!payload) return { visible: 0, inactive: 0, total: 0 };
+  const visibleKeys = new Set<string>();
+  let visible = 0;
+  for (const group of payload.autoGroups ?? []) {
+    visibleKeys.add(group.name.toLowerCase());
+    if (group.orderCustomized) visible += 1;
+  }
+  let inactive = 0;
+  for (const [key, settings] of Object.entries(payload.gateway.autoGroups ?? {})) {
+    if (visibleKeys.has(key.toLowerCase())) continue;
+    if (Array.isArray(settings?.memberOrder) && settings.memberOrder.length > 0) inactive += 1;
+  }
+  return { visible, inactive, total: visible + inactive };
+}
 
 /** 订阅账号的一个额度窗口：windowMinutes 300 是 5 小时、10080 是每周，null 是按月（Copilot 高级请求）。 */
 export type QuotaWindow = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs?: number | null };
@@ -525,6 +548,148 @@ export type AgentActivityView = {
   last?: RouteRecordView | null;
 };
 
+export type CodexWebsocketEffectiveState =
+  | "off"
+  | "notConnected"
+  | "ready"
+  | "missingConfig"
+  | "explicitlyDisabled"
+  | "blockedMixedProtocol"
+  | "upstreamHttpFallback"
+  | "unreadableConfig";
+
+export interface CodexWebsocketStatus {
+  gatewayEnabled: boolean;
+  codexConnected: boolean;
+  activeProvider: string;
+  customProviderSupportsWebsockets?: boolean | null;
+  customPointsToGateway: boolean;
+  blockReason?: string | null;
+  effectiveState: CodexWebsocketEffectiveState;
+  canSyncConfig: boolean;
+}
+
+export type CodexWebsocketPresentation = {
+  badgeLabel: string | null;
+  badgeTone: "neutral" | "ok" | "warn";
+  detail: string;
+  summaryAlert: boolean;
+  canSync: boolean;
+  syncButtonLabel: string | null;
+  blockedByRelaySwitch: boolean;
+};
+
+/**
+ * Codex Responses WebSocket 设置行展示模型（#3881）。
+ * 根据网关开关、后端诊断状态与直连供应商切换开关，给出状态标签、详细说明及是否允许一键同步配置。
+ */
+export function codexWebsocketPresentation(
+  gatewayEnabled: boolean,
+  status?: CodexWebsocketStatus | null,
+  relayProfilesEnabled?: boolean,
+): CodexWebsocketPresentation {
+  const state: CodexWebsocketEffectiveState | "legacyEnabled" =
+    !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+  switch (state) {
+    case "off":
+      return {
+        badgeLabel: null,
+        badgeTone: "neutral",
+        detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "legacyEnabled":
+      return {
+        badgeLabel: "网关已开启",
+        badgeTone: "neutral",
+        detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "notConnected":
+      return {
+        badgeLabel: "网关已开启",
+        badgeTone: "neutral",
+        detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "ready":
+      return {
+        badgeLabel: "配置已生效",
+        badgeTone: "ok",
+        detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "missingConfig": {
+      const blockedByRelaySwitch = relayProfilesEnabled === false;
+      const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+      return {
+        badgeLabel: "未写入配置",
+        badgeTone: "warn",
+        detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+        summaryAlert: true,
+        canSync,
+        syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+        blockedByRelaySwitch,
+      };
+    }
+    case "explicitlyDisabled": {
+      const blockedByRelaySwitch = relayProfilesEnabled === false;
+      const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+      return {
+        badgeLabel: "配置已禁用",
+        badgeTone: "warn",
+        detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+        summaryAlert: true,
+        canSync,
+        syncButtonLabel: canSync ? "改为启用并同步" : null,
+        blockedByRelaySwitch,
+      };
+    }
+    case "blockedMixedProtocol":
+      return {
+        badgeLabel: "协议池受限",
+        badgeTone: "warn",
+        detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+        summaryAlert: true,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "upstreamHttpFallback":
+      return {
+        badgeLabel: "已回退 HTTP",
+        badgeTone: "warn",
+        detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "unreadableConfig":
+      return {
+        badgeLabel: "配置无法读取",
+        badgeTone: "warn",
+        detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+        summaryAlert: true,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+  }
+}
+
 export type GatewayPayload = {
   gateway: GatewaySettings;
   port: number;
@@ -532,6 +697,8 @@ export type GatewayPayload = {
   codexProxyPending?: boolean;
   /** Codex 旧版供应商配置总开关；旧版后端没有这个字段。 */
   relayProfilesEnabled?: boolean;
+  /** Codex Responses WebSocket 配置与生效状态（#3881）；旧版后端没有这个字段。 */
+  codexWebsocketStatus?: CodexWebsocketStatus | null;
   /** 网关自己的共享供应商（不含 Key）。 */
   pool: GatewayPoolEntry[];
   /** 共用的那份路由组（还没单独配置的 Agent 沿用它）；换成某个 Agent 的视角后是它自己的（见 `payloadForAgent`）。 */

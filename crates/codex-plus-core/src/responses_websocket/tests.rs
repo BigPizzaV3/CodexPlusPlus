@@ -2408,14 +2408,18 @@ async fn gateway_ws_continuation_on_exhausted_account_returns_previous_response_
     send(&mut ws, create("")).await;
     assert_eq!(next(&mut ws).await["response"]["id"], "resp-a-base");
 
-    // 第 2 轮带 previous_response_id 在 A 触发额度耗尽：不得跨账号直接复用旧响应 ID。
+    // 第 2 轮带 previous_response_id 在 A 首次触发额度耗尽：组内仍有可用候选 B，
+    // 不得跨账号直接复用旧响应 ID，直接回 previous_response_not_found 引导客户端重发完整上下文，且不触发 HTTP 回退。
     let mut cont = create("");
     cont["previous_response_id"] = json!("resp-a-base");
     send(&mut ws, cont.clone()).await;
-    let fail = next(&mut ws).await;
-    assert_eq!(fail["type"], "response.failed");
+    let first_lost = next(&mut ws).await;
+    assert_eq!(first_lost["status"], 400, "{first_lost}");
+    assert_eq!(first_lost["error"]["code"], "previous_response_not_found", "{first_lost}");
+    assert_eq!(first_lost["error"]["param"], "previous_response_id", "{first_lost}");
+    assert!(!http_fallback_active(), "额度冷却不得误触发全局 WS HTTP 回退");
 
-    // 第 3 轮再次携带 A 的 previous_response_id：应返回 previous_response_not_found 引导客户端重发完整上下文，且不触发 HTTP 回退。
+    // 第 3 轮若客户端仍携带旧的 previous_response_id：依然返回 previous_response_not_found，不重复命中已冷却的 A。
     send(&mut ws, cont).await;
     let lost = next(&mut ws).await;
     assert_eq!(lost["status"], 400, "{lost}");
@@ -2504,5 +2508,6 @@ async fn gateway_ws_all_candidates_exhausted_returns_429_without_http_fallback()
     upstream_b.abort();
 }
 
+mod continuation_quota;
 mod lifecycle;
 mod origin;

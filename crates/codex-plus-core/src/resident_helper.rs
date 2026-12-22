@@ -184,6 +184,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
         .stack_size(RESIDENT_HELPER_STACK_SIZE)
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(RESIDENT_HELPER_STACK_SIZE)
                 .enable_all()
                 .build()
             {
@@ -200,8 +201,8 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                     return;
                 }
                 let scripts_config = crate::user_scripts::default_user_scripts_config_dir().join("user_scripts.json");
-                let revision = || std::fs::read(&scripts_config).ok();
-                let mut scripts_revision = revision();
+                let mut scripts_cache = ScriptsConfigCache::new(scripts_config);
+                let mut scripts_revision = scripts_cache.revision().await;
                 let mut models_revision = crate::gateway::store::discovered_models_revision();
                 let _ = ready_tx.send(Ok(()));
                 // 启动时先记录拓展基线，不主动改写 Agent 配置；
@@ -213,7 +214,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                     tokio::select! {
                         _ = &mut stop_rx => break,
                         _ = interval.tick() => {
-                            let next_scripts = revision();
+                            let next_scripts = scripts_cache.revision().await;
                             let next_models = crate::gateway::store::discovered_models_revision();
                             if next_scripts != scripts_revision || next_models != models_revision || providers.is_none() {
                                 let previous = providers.clone();
@@ -251,6 +252,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                         }
                     }
                 }
+                crate::gateway::skydive::shutdown().await;
                 hooks.shutdown_helper(port).await;
             });
         })
@@ -299,5 +301,56 @@ fn stop_helper(mut helper: ResidentHelper, reason: &str) {
     }
     if let Some(thread) = helper.thread.take() {
         let _ = thread.join();
+    }
+}
+
+struct ScriptsConfigCache {
+    path: std::path::PathBuf,
+}
+
+impl ScriptsConfigCache {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// 异步读取配置摘要，避免阻塞常驻单线程 Tokio 循环，同时能识别等长且 mtime 相同的原地改写。
+    async fn revision(&mut self) -> Option<[u8; 32]> {
+        let bytes = tokio::fs::read(&self.path).await.ok()?;
+        use sha2::Digest;
+        let hash: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        Some(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scripts_config_cache_detects_equal_length_same_mtime_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_scripts.json");
+        let mut cache = ScriptsConfigCache::new(path.clone());
+
+        assert_eq!(cache.revision().await, None);
+
+        let a = br#"{"enabled":true }"#;
+        let b = br#"{"enabled":false}"#;
+        assert_eq!(a.len(), b.len());
+        tokio::fs::write(&path, a).await.unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let first = cache.revision().await;
+        assert!(first.is_some());
+        assert_eq!(cache.revision().await, first);
+
+        // 等长且修改时间相同的原地改写也必须立即察觉。
+        tokio::fs::write(&path, b).await.unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let second = cache.revision().await;
+        assert!(second.is_some());
+        assert_ne!(second, first);
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert_eq!(cache.revision().await, None);
     }
 }

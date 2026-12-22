@@ -120,6 +120,7 @@ pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
 pub(crate) mod rollout_file;
+pub mod rollout_read_cache;
 pub mod routes;
 pub mod script_market;
 pub mod session_names;
@@ -180,6 +181,11 @@ mod windows_taskbar;
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
+}
+
+/// 当前进程是否以 Windows 管理员（提权）身份运行；非 Windows 平台恒返回 `false`。
+pub fn windows_current_process_is_elevated() -> bool {
+    windows_integration::current_process_is_elevated()
 }
 
 #[cfg(windows)]

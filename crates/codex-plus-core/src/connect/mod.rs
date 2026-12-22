@@ -44,6 +44,8 @@ pub struct WeixinConnectConfig {
     #[serde(default)]
     pub allow_outbound_attachments: bool,
     #[serde(default)]
+    pub outbound_scope: outbound::OutboundScope,
+    #[serde(default)]
     pub route_tag: String,
     #[serde(default)]
     pub work_dir: String,
@@ -76,6 +78,7 @@ impl Default for WeixinConnectConfig {
             account_id: String::new(),
             allow_from: String::new(),
             allow_outbound_attachments: false,
+            outbound_scope: Default::default(),
             route_tag: String::new(),
             work_dir: String::new(),
             model: String::new(),
@@ -264,10 +267,12 @@ pub async fn run_weixin_connect_with_codex_path(
     status: SharedWeixinConnectStatus,
     codex_path: WeixinCodexPath,
 ) -> anyhow::Result<()> {
-    let outbound = outbound::OutboundPolicy::new(
+    let outbound = outbound::OutboundPolicy::with_scope(
         config.allow_outbound_attachments,
         &config.allow_from,
         &config.work_dir,
+        config.outbound_scope,
+        &config.linked_user_id,
     );
     run_weixin_connect_with_outbound(config, stop, status, codex_path, outbound).await
 }
@@ -349,8 +354,11 @@ async fn run_weixin_connect_with_jiajia(
         config.bridge_settings(),
         push_log,
     )
+    .with_model_defaults(&config.account_id, &config.model, &config.reasoning_effort)
     .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, &config.project_id, outbound.clone()));
     bridge.seed_tokens(&state.context_tokens);
+    // 转发器第一次轮询前先核对已保存的直连监听，不能等到下一条微信消息。
+    bridge.sync_direct_thread(&state.thread_ids);
     let _forwarder = AbortOnDrop(tokio::spawn(Arc::clone(&bridge).run_forwarder(Arc::clone(&stop))));
     let mut app_config = AppServerConfig {
         executable: config.codex_path.clone(),
@@ -454,11 +462,22 @@ async fn run_weixin_connect_with_jiajia(
                 .context_tokens
                 .insert(message.from_user_id.clone(), message.context_token.clone());
             codex_path.apply_defaults(&mut config);
+            bridge.sync_direct_thread(&state.thread_ids);
             let routed = tokio::select! {
                 routed = bridge.handle_inbound(&message, &text) => routed,
                 _ = wait_for_stop(&stop) => break,
             };
-            if routed == jiajia_bridge::Inbound::Handled {
+            if routed == jiajia_bridge::Inbound::NewDirect {
+                state.thread_ids.remove(&message.from_user_id);
+                bridge.sync_direct_thread(&state.thread_ids);
+            }
+            let direct_turn = routed == jiajia_bridge::Inbound::Direct
+                && (message.has_attachments()
+                    || !matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments"));
+            if routed != jiajia_bridge::Inbound::Direct || (direct_turn && tokio::select! {
+                handled = bridge.continue_direct(&message, &text, &config, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
+                _ = wait_for_stop(&stop) => break,
+            }) {
                 state.mark_processed(&message_key);
                 update_status(&status, &config, |current| {
                     current.state = "running".to_string();
@@ -469,6 +488,12 @@ async fn run_weixin_connect_with_jiajia(
                 });
                 store.save(&state)?;
                 continue;
+            }
+            if direct_turn {
+                tokio::select! {
+                    _ = bridge.settle_direct_watch(&message.from_user_id) => {},
+                    _ = wait_for_stop(&stop) => break,
+                }
             }
             app_config.model.clone_from(&config.model);
             app_config
@@ -483,14 +508,14 @@ async fn run_weixin_connect_with_jiajia(
                     server.close().await;
                 }
             }
-            let typing_ticket = tokio::time::timeout(
+            let mut typing_ticket = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 client.start_typing(&message.from_user_id, &message.context_token),
             )
             .await
             .ok()
             .and_then(|result| result.ok());
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                 result = process_weixin_message(
                     &client,
                     &app_config,
@@ -511,7 +536,26 @@ async fn run_weixin_connect_with_jiajia(
                 server.close().await;
             }
 
+            let mut attempted_handoff = false;
+            // 仅 resume 明确被拒绝时转交；turn/start 后的错误不能重发。
+            if !stop.load(Ordering::SeqCst)
+                && result.as_ref().is_err_and(|error| error.is::<app_server::ActiveWriter>())
+                && let Some(thread_id) = state.thread_ids.get(&message.from_user_id)
+            {
+                attempted_handoff = true;
+                let handed_off = bridge.forward_occupied(&message, &text, thread_id, &config).await;
+                if matches!(handed_off, Ok(true)) {
+                    // 转交专注成功后输入状态交由 bridge 接管，避免外层立刻熄灭。
+                    typing_ticket = None;
+                }
+                result = handed_off.map(|_| ());
+            }
+
+            bridge.sync_direct_thread(&state.thread_ids);
             if !stop.load(Ordering::SeqCst) {
+                if direct_turn && !attempted_handoff && result.is_ok() && let Some(id) = state.thread_ids.get(&message.from_user_id) {
+                    bridge.watch_direct(&message.from_user_id, id).await;
+                }
                 match result {
                     Ok(()) => {
                         state.mark_processed(&message_key);
@@ -692,7 +736,7 @@ async fn process_weixin_message(
     explicit_work_dir: bool,
 ) -> anyhow::Result<()> {
     let options_store = controls::SessionOptionsStore::for_peer(account_id, &message.from_user_id);
-    if matches!(text.trim(), "/reset" | "/reset-session") {
+    if !message.has_attachments() && matches!(text.trim(), "/reset" | "/reset-session") {
         options_store.request_reset()?;
         state.thread_ids.remove(&message.from_user_id);
         state.completed_resets.remove(&message.from_user_id);
@@ -703,7 +747,7 @@ async fn process_weixin_message(
         return client
             .send_text_chunks(
                 &message.from_user_id,
-                "已重置当前微信会话并清除模型、推理强度覆盖值。下一条消息将按当前连接默认设置创建新会话，原会话历史保留。",
+                "已重置直连会话，原会话历史保留。\n模型和推理强度已恢复为微信连接的默认设置。\n下次直连时将新开会话。",
                 &message.context_token,
             )
             .await;
@@ -712,14 +756,14 @@ async fn process_weixin_message(
         .permit(&message.from_user_id)
         .ok()
         .filter(|permit| {
-            app_config.work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
+            permit.all_files() || app_config.work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
         });
-    if text.trim() == "/reset-attachments" {
+    if !message.has_attachments() && text.trim() == "/reset-attachments" {
         let reply = if permit.is_some() {
             state.thread_ids.remove(&message.from_user_id);
-            "已重置当前联系人的微信会话。下一条消息将创建带附件工具的新会话；原会话历史保留。"
+            "已重置直连会话，原会话历史保留。\n下次直连时将新开支持附件回传的会话。"
         } else {
-            "请先开启附件回传并配置允许的微信用户和工作区，再发送 /reset-attachments。"
+            "请先开启 AI 附件回传，确认允许的微信用户和回传范围，再发送 /reset-attachments。"
         };
         return client
             .send_text_chunks(&message.from_user_id, reply, &message.context_token)
@@ -730,10 +774,6 @@ async fn process_weixin_message(
     if let Some(reason) = local_model_endpoint_unreachable_reason().await {
         bail!("{reason}");
     }
-    let input = tokio::select! {
-        input = prepare_weixin_input(client, &app_config.work_dir, message, text) => input?,
-        _ = wait_for_stop(stop) => bail!("微信连接已停止"),
-    };
     if app_server
         .as_ref()
         .map(|server| !server.is_running())
@@ -825,7 +865,12 @@ async fn process_weixin_message(
             allow_attachments,
         )
         .await
-        .map_err(|error| anyhow::anyhow!("无法准备微信会话，原映射已保留：{error}；可发送 /reset 重置当前微信会话后重试"))?;
+        .map_err(|error| {
+            if error.is::<app_server::ActiveWriter>() {
+                return error;
+            }
+            anyhow::anyhow!("无法准备微信会话，原映射已保留：{error}；可发送 /reset 重置当前微信会话后重试")
+        })?;
     state
         .thread_ids
         .insert(message.from_user_id.clone(), thread_id.clone());
@@ -850,6 +895,10 @@ async fn process_weixin_message(
     }
     let _ = desktop_sync::record(&thread_id, project.as_ref());
 
+    let input = tokio::select! {
+        input = prepare_weixin_input(client, &app_config.work_dir, message, text) => input?,
+        _ = wait_for_stop(stop) => bail!("微信连接已停止"),
+    };
     let turn_result = {
         let turn = server.run_turn_with_images_and_release(
             &thread_id,
@@ -933,20 +982,17 @@ fn append_reply_footer(
 }
 
 fn compact_work_dir(work_dir: &std::path::Path) -> String {
-    let path = work_dir.to_string_lossy();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::Path::new(&home).to_string_lossy();
-        if path == home {
+    let work_dir = crate::paths::strip_verbatim_prefix(work_dir);
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+        let home = dirs.home_dir();
+        if work_dir == home {
             return "~".to_string();
         }
-        if let Some(relative) = path
-            .strip_prefix(home.as_ref())
-            .and_then(|value| value.strip_prefix('/').filter(|value| !value.is_empty()))
-        {
-            return format!("~/{relative}");
+        if let Ok(relative) = work_dir.strip_prefix(home) {
+            return format!("~/{}", relative.to_string_lossy().replace('\\', "/"));
         }
     }
-    path.into_owned()
+    work_dir.to_string_lossy().into_owned()
 }
 
 /// 提取脱敏后的单行失败原因：隐去用户家目录并截断，不包含聊天正文或长堆栈（#2349、#3278）。
@@ -1087,6 +1133,8 @@ mod tests {
         let image = PathBuf::from("workspace/inbox/image.png");
         let file = PathBuf::from("workspace/inbox/report.txt");
         let downloaded = DownloadedAttachments {
+            text_files: Vec::new(),
+            unreadable_text_files: Vec::new(),
             attachments: vec![
                 media::LocalAttachment {
                     path: image.clone(),
@@ -1467,6 +1515,7 @@ mod tests {
             account_id: "unit-test-ignore".to_string(),
             allow_from: "only-me@im.wechat".to_string(),
             allow_outbound_attachments: false,
+            outbound_scope: Default::default(),
             route_tag: String::new(),
             work_dir: work_dir.path().display().to_string(),
             model: String::new(),
@@ -1745,6 +1794,9 @@ mod tests {
         );
         assert!(footer.contains("gpt-5.5 · ctx 4%"));
         assert!(footer.ends_with("/Users/tester/project"));
+        let home = crate::user_dirs::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        assert_eq!(compact_work_dir(&home), "~");
+        assert_eq!(compact_work_dir(&home.join("work/demo")), "~/work/demo");
     }
 
     #[test]

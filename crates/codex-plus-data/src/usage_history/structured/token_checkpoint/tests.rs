@@ -293,11 +293,7 @@ fn sqlite_full_rolls_back_cursor_observations_and_revision_then_reopens() {
     assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
     let mut store = store::Store::open(Connection::open(&db).unwrap()).unwrap();
     let first = store.save(key, None, &state, false).unwrap();
-    let reader = store::Store {
-        db: Connection::open(&db).unwrap(),
-        classification_rechecks: Default::default(),
-        historical_dirty_from: NaiveDate::MAX,
-    };
+    let reader = store::Store::from_initialized(Connection::open(&db).unwrap());
     reader.db.execute_batch("BEGIN").unwrap();
     let (_, old) = reader.checkpoint(key).unwrap().unwrap();
     let (_, mut tail) = store.checkpoint(key).unwrap().unwrap();
@@ -589,12 +585,8 @@ fn assert_batched_projection(count: usize, event_limit: usize, read_bytes: u64) 
     let started = Instant::now();
     let mut batches = 0;
     loop {
-        let (revision, mut state) = store
-            .checkpoint(key)
-            .unwrap()
-            .map_or((None, FileState::default()), |(revision, state)| {
-                (Some(revision), state)
-            });
+        let (revision, mut state) = store.writer_checkpoint(key).unwrap();
+        assert!(state.append_guard.is_some(), "每批重开时应复用已提交的前缀样本");
         assert_eq!(revision, previous);
         let old_offset = state.offset;
         let mut budget = Budget::new(std::iter::empty());

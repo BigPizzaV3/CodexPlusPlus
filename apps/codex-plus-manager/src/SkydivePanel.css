@@ -1,0 +1,60 @@
+.cu-skydive {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+}
+:root .shell .cu-skydive .cx-row-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: unset;
+}
+.cu-skydive .cx-row-controls {
+  flex-wrap: wrap;
+}
+.cu-skydive .cx-row-controls > button {
+  white-space: nowrap;
+  flex: none;
+}
+.cu-skydive-aside-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cu-skydive-advanced {
+  display: grid;
+  gap: 12px;
+}
+.cu-skydive-chevron {
+  color: hsl(var(--text-tertiary, var(--muted-foreground)));
+  flex: none;
+}
+.cu-skydive-warn-text {
+  color: hsl(var(--status-warning, var(--status-error)));
+}
+.cu-skydive-diag-grid {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+}
+.cu-skydive-diag-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: baseline;
+}
+.cu-skydive-diag-label {
+  min-width: 112px;
+  font-weight: 500;
+  color: hsl(var(--text-primary, var(--foreground)));
+}
+.cu-skydive .app-select { max-width: min(230px, 32vw); }
+.cu-skydive [role="alert"] { color: hsl(var(--status-error)); }
+@media (max-width: 720px) {
+  :root .shell .cu-skydive .cx-row { flex-wrap: wrap; }
+  :root .shell .cu-skydive .cx-row-controls {
+    margin-left: auto;
+    flex-wrap: wrap;
+    padding-bottom: 4px;
+  }
+  .cu-skydive .app-select { max-width: min(250px, 55vw); }
+}

@@ -1163,3 +1163,56 @@ test("挂载结果写进诊断：旧版兜底与挂不上各记一次，首页�
   empty.report(null, { id: "", source: "", reason: "no-card", placement: "" });
   assert.equal(empty.sent.length, 0);
 });
+
+test("侧栏虚拟滚动不会反复量输入框，切换时每帧合并，卸载取消待办", () => {
+  let changed: (records: unknown[]) => void;
+  const frames = new Map<number, () => void>();
+  let placements = 0;
+  class Observer {
+    constructor(callback: typeof changed) { changed = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  const win = {
+    requestAnimationFrame(callback: () => void) { frames.set(1, callback); return 1; },
+    cancelAnimationFrame(id: number) { frames.delete(id); },
+  };
+  const stop = new Function("MutationObserver", "window", "document", "onPlacement", [
+    shardSource,
+    "codexPlusUsageState.running = true; codexPlusUsageSyncPlacement = onPlacement;",
+    "codexPlusUsageObserve(); return stopCodexPlusUsageStatusLine;",
+  ].join("\n"))(Observer, win, { body: {}, querySelectorAll: () => [], getElementById: () => null }, () => { placements++; });
+  const id = "data-app-action-sidebar-thread-id";
+  const attr = (attributeName: string, selected = false) => changed([{
+    type: "attributes", attributeName, target: { matches: () => selected, closest: () => null },
+  }]);
+  for (let i = 0; i < 90; i++) attr(id);
+  assert.equal(placements, 0);
+  assert.equal(frames.size, 0);
+  attr(id, true);
+  assert.equal(frames.size, 1);
+  for (const key of ["data-composer-placement", "data-app-action-sidebar-thread-active", "aria-current"]) attr(key);
+  const run = frames.get(1)!;
+  frames.clear();
+  run();
+  assert.equal(placements, 1);
+  attr("data-app-action-sidebar-thread-selected");
+  assert.equal(frames.size, 1);
+  stop();
+  assert.equal(frames.size, 0);
+});
+
+test("长会话从最后一条可见有效消息取 id，找到后不再量历史消息", () => {
+  let measures = 0;
+  const row = (id: string, visible = true) => ({
+    getAttribute: () => id,
+    getBoundingClientRect: () => { measures++; return { width: 10, height: visible ? 10 : 0 }; },
+  });
+  const nodes = [row("skip-this-row"), row("active-thread"), row("short"), row("hidden-row", false)];
+  const resolve = new Function("document", [
+    declaration("codexPlusUsageVisible"), declaration("codexPlusUsageValidThreadId"),
+    declaration("codexPlusUsageVisibleConversationId"), "return codexPlusUsageVisibleConversationId;",
+  ].join("\n"))({ querySelectorAll: () => nodes });
+  assert.equal(resolve(), "active-thread");
+  assert.equal(measures, 3);
+});

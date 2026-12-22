@@ -60,6 +60,7 @@ pub(in super::super) struct ReadState {
     requests: Vec<RequestEvidence>,
     classification_error: Option<String>,
     storage_error: Option<String>,
+    wal_reclamation_blocked: bool,
     failed_sources: usize,
     retention_days: Option<u64>,
     historical: Option<Arc<Historical>>,
@@ -153,6 +154,13 @@ impl Runtime {
     }
 
     pub(in super::super) fn pin_refresh_readers(&self) -> Result<Option<RefreshReaders>> {
+        self.pin_refresh_readers_with(|| {})
+    }
+
+    fn pin_refresh_readers_with(
+        &self,
+        mut between_pins: impl FnMut(),
+    ) -> Result<Option<RefreshReaders>> {
         // 旧进程可能在入库与分类之间退出，冷启动先完成本轮刷新。
         if self.store.is_none() {
             return Ok(None);
@@ -163,19 +171,27 @@ impl Runtime {
         if used == 0 || used >= budget * 3 / 4 || self.retry_full {
             return Ok(None);
         }
-        let summary = open_database(&self.storage, false)?;
-        // A read transaction must not block the first transition to WAL.
-        if summary.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))? != "wal" {
-            return Ok(None);
+        // 在写者启动前固定同一版本，趋势读取不会让前台摘要排队；
+        // 若打开两个读取器之间恰好发生并发写者提交，重试一次，仍不一致则放弃固定而不让前台查询不可用。
+        for _ in 0..2 {
+            let summary = open_database(&self.storage, false)?;
+            // A read transaction must not block the first transition to WAL.
+            if summary.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?
+                != "wal"
+            {
+                return Ok(None);
+            }
+            let revision = pin_reader(&summary)?;
+            between_pins();
+            let detail = open_database(&self.storage, false)?;
+            if pin_reader(&detail)? == revision {
+                return Ok(Some(RefreshReaders {
+                    summary: Arc::new(Mutex::new(summary)),
+                    detail: Arc::new(Mutex::new(detail)),
+                }));
+            }
         }
-        // 在写者启动前固定同一版本，趋势读取不会让前台摘要排队。
-        let revision = pin_reader(&summary)?;
-        let detail = open_database(&self.storage, false)?;
-        ensure!(pin_reader(&detail)? == revision, "usage snapshot changed while opening refresh readers");
-        Ok(Some(RefreshReaders {
-            summary: Arc::new(Mutex::new(summary)),
-            detail: Arc::new(Mutex::new(detail)),
-        }))
+        Ok(None)
     }
 
     fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> ReadState {
@@ -535,10 +551,10 @@ impl Runtime {
         // 给 WAL 留出余量；按目标回收，而不是用页数硬配额阻止新记录入库。
         let page_limit = budget * 3 / 4 / page_size;
         prune_cache(&self.storage, archive_cache_allowance(&self.storage, budget)?)?;
-        let within_budget =
+        let mut wal_checkpoint =
             checkpoint_wal_if_needed(&store.db, &self.storage, budget, self.retry_full)?;
         let (allocated, _) = allocated_pages(&store.db)?;
-        if !within_budget || allocated >= page_limit || self.retry_full {
+        if !wal_checkpoint.within_budget || allocated >= page_limit || self.retry_full {
             let batch = RECLAIM_BATCH * 16;
             let pending = self.scan.maintain_batch(store, cutoff, batch)?;
             let (allocated, free) = allocated_pages(&store.db)?;
@@ -564,8 +580,10 @@ impl Runtime {
                 let mut rows = vacuum.query([])?;
                 while rows.next()?.is_some() {}
             }
-            checkpoint_wal_if_needed(&store.db, &self.storage, budget, self.retry_full)?;
+            wal_checkpoint =
+                checkpoint_wal_if_needed(&store.db, &self.storage, budget, self.retry_full)?;
         }
+        state.wal_reclamation_blocked = wal_checkpoint.busy;
         store
             .db
             .pragma_update(None, "journal_size_limit", budget / 8)?;
@@ -607,12 +625,19 @@ fn archive_cache_allowance(storage: &Path, budget: u64) -> Result<u64> {
     Ok((budget / 4).min(budget.saturating_sub(database_bytes(storage, TOKEN_INDEX_DB)?)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalCheckpoint {
+    within_budget: bool,
+    // 长读事务阻止 WAL 截断（占用达到/超过预算，或磁盘满后重试回收）；与正常软超额区分。
+    busy: bool,
+}
+
 fn checkpoint_wal_if_needed(
     db: &Connection,
     storage: &Path,
     budget: u64,
     retry_full: bool,
-) -> Result<bool> {
+) -> Result<WalCheckpoint> {
     // 长读事务只推迟 WAL 回收；写入仍使用自身的忙等待设置。
     if retry_full || working_index_bytes(storage)? >= budget {
         let timeout: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
@@ -621,9 +646,17 @@ fn checkpoint_wal_if_needed(
             row.get::<_, u32>(0)
         });
         db.pragma_update(None, "busy_timeout", timeout)?;
-        return Ok(checkpoint? == 0 && working_index_bytes(storage)? < budget);
+        let busy = checkpoint? != 0;
+        let over_budget = working_index_bytes(storage)? >= budget;
+        return Ok(WalCheckpoint {
+            within_budget: !busy && !over_budget,
+            busy: busy && (over_budget || retry_full),
+        });
     }
-    Ok(true)
+    Ok(WalCheckpoint {
+        within_budget: true,
+        busy: false,
+    })
 }
 
 impl ReadState {
@@ -722,6 +755,9 @@ impl ReadState {
             if let Some(scope) = response.get_mut("scopedUsage") {
                 scope["classificationStatus"]["complete"] = json!(false);
             }
+        }
+        if self.wal_reclamation_blocked {
+            response["scan"]["storageBlocked"] = json!(true);
         }
         if let Some(error) = &self.storage_error {
             response["scan"]["storageError"] = json!(error);
@@ -1270,7 +1306,8 @@ mod tests {
                 .execute("UPDATE token_revision SET revision = revision + 1", [])
                 .unwrap();
         }
-        assert!(!checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap());
+        let blocked = checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap();
+        assert!(!blocked.within_budget && blocked.busy);
         assert_eq!(
             store.db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0)).unwrap(),
             5_000
@@ -1283,8 +1320,241 @@ mod tests {
         );
         assert_eq!(read_revision(root.path()), snapshot + 64,);
         pin.commit().unwrap();
-        assert!(checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap());
+        let cleared = checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap();
+        assert!(cleared.within_budget && !cleared.busy);
         assert_eq!(read_revision(root.path()), snapshot + 64);
+    }
+
+    #[test]
+    fn unrelated_v0_and_versioned_databases_are_rejected_without_modification() -> Result<()> {
+        for (version, with_table) in [
+            (0_i64, true),
+            (1_i64, true),
+            (1_i64, false),
+            (2_i64, true),
+            (2_i64, false),
+        ] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join(TOKEN_INDEX_DB);
+            let db = Connection::open(&path)?;
+            let mut setup = format!(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA user_version={version};"
+            );
+            if with_table {
+                setup.push_str(
+                    "CREATE TABLE unrelated_notes(body TEXT);
+                     INSERT INTO unrelated_notes VALUES('keep untouched');",
+                );
+            }
+            db.execute_batch(&setup)?;
+            drop(db);
+            let original = fs::read(&path)?;
+
+            assert!(
+                Store::open(open_database(root.path(), true)?).is_err(),
+                "version={version} with_table={with_table}"
+            );
+            assert!(
+                open_database(root.path(), false).is_err(),
+                "version={version} with_table={with_table}"
+            );
+
+            let settings = root.path().join("settings.json");
+            let home = root.path().join("home");
+            let log = root.path().join("requests.jsonl");
+            fs::create_dir_all(home.join("sessions"))?;
+            fs::write(
+                &settings,
+                r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+            )?;
+            let mut runtime = Runtime::new(root.path().to_path_buf(), settings);
+            let state = runtime.update_with_request_log(&home, &log);
+            assert!(
+                state.storage_error.is_some(),
+                "version={version} with_table={with_table}"
+            );
+
+            let check = Connection::open(&path)?;
+            assert_eq!(
+                check.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?,
+                "delete"
+            );
+            assert_eq!(
+                check.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+                version
+            );
+            let has_revision: bool = check.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_revision')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(!has_revision, "version={version} with_table={with_table}");
+            if with_table {
+                assert_eq!(
+                    check.query_row("SELECT body FROM unrelated_notes", [], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                    "keep untouched"
+                );
+            }
+            drop(check);
+            assert_eq!(
+                fs::read(&path)?,
+                original,
+                "version={version} with_table={with_table}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_reader_blocking_wal_reclamation_reports_storage_blocked() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let storage = root.path().join("index");
+        let settings = root.path().join("settings.json");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions"))?;
+        fs::write(
+            &settings,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )?;
+        let today = Local::now().date_naive();
+        let cutoff = today - Days::new(7);
+        let request = json!({"period":"today","includeFingerprints":false});
+        let query = Query::parse(&request, today).unwrap();
+
+        let mut runtime = Runtime::new(storage.clone(), settings);
+        let mut initial = runtime.initial_state();
+        runtime.refresh(&home, cutoff, 64 << 20, &mut initial)?;
+        let db = &runtime.store.as_ref().unwrap().db;
+        db.pragma_update(None, "wal_autocheckpoint", 0)?;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let base_bytes = working_index_bytes(&storage)?;
+        let tight_budget = base_bytes + 64 * 1024;
+
+        // 正常软超额（无固定读事务阻挡 WAL 截断）不得上报 storageBlocked。
+        let mut soft_state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, base_bytes, &mut soft_state)?;
+        assert!(!soft_state.wal_reclamation_blocked);
+        let soft_view = soft_state.read(&storage, &query, &request, None, false);
+        assert_eq!(soft_view["scan"]["storageBlocked"], false);
+
+        // 固定读事务后持续写 WAL 直到超过预算，WAL 截断被阻塞，必须上报 scan.storageBlocked = true。
+        let mut pinned = open_database(&storage, false)?;
+        let tx = pinned.transaction()?;
+        let _rev: i64 = tx.query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        let store_db = &runtime.store.as_ref().unwrap().db;
+        for _ in 0..64 {
+            store_db.execute("UPDATE token_revision SET updated_at = updated_at + 1", [])?;
+        }
+        assert!(working_index_bytes(&storage)? >= tight_budget);
+
+        let mut blocked_state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, tight_budget, &mut blocked_state)?;
+        assert!(blocked_state.storage_error.is_none());
+        assert!(blocked_state.wal_reclamation_blocked);
+        let blocked_view = blocked_state.read(&storage, &query, &request, None, false);
+        assert_eq!(blocked_view["scan"]["storageBlocked"], true);
+
+        // 读事务释放后下一轮成功截断 WAL，storageBlocked 恢复为 false。
+        tx.commit()?;
+        drop(pinned);
+        let mut recovered_state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, tight_budget, &mut recovered_state)?;
+        assert!(!recovered_state.wal_reclamation_blocked);
+        let recovered_view = recovered_state.read(&storage, &query, &request, None, false);
+        assert_eq!(recovered_view["scan"]["storageBlocked"], false);
+
+        // 即使低于配置预算，磁盘满后的 retry_full WAL 截断被固定读事务阻塞时也必须上报 storageBlocked = true。
+        let mut pinned_retry = open_database(&storage, false)?;
+        let retry_tx = pinned_retry.transaction()?;
+        let _rev: i64 =
+            retry_tx.query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        runtime
+            .store
+            .as_ref()
+            .unwrap()
+            .db
+            .execute("UPDATE token_revision SET updated_at = updated_at + 1", [])?;
+        let generous_budget = 64 << 20;
+        assert!(working_index_bytes(&storage)? < generous_budget);
+        runtime.retry_full = true;
+        let mut retry_blocked_state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, generous_budget, &mut retry_blocked_state)?;
+        assert!(retry_blocked_state.storage_error.is_none());
+        assert!(retry_blocked_state.wal_reclamation_blocked);
+        let retry_blocked_view =
+            retry_blocked_state.read(&storage, &query, &request, None, false);
+        assert_eq!(retry_blocked_view["scan"]["storageBlocked"], true);
+
+        retry_tx.commit()?;
+        drop(pinned_retry);
+        runtime.retry_full = true;
+        let mut retry_cleared_state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, generous_budget, &mut retry_cleared_state)?;
+        assert!(!retry_cleared_state.wal_reclamation_blocked);
+        let retry_cleared_view =
+            retry_cleared_state.read(&storage, &query, &request, None, false);
+        assert_eq!(retry_cleared_view["scan"]["storageBlocked"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn pin_refresh_readers_handles_concurrent_revision_bump_gracefully() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let storage = root.path().join("index");
+        let settings = root.path().join("settings.json");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions"))?;
+        fs::write(
+            &settings,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )?;
+        let mut runtime = Runtime::new(storage.clone(), settings);
+        let mut state = runtime.initial_state();
+        runtime.refresh(&home, Local::now().date_naive(), 64 << 20, &mut state)?;
+        let before = read_revision(&storage);
+
+        // 首次打开两个读取器之间发生一次并发版本推进：重试一次后应在同一新版本上固定成功。
+        let bump_once = open_database(&storage, true)?;
+        let mut calls = 0usize;
+        let retried = runtime
+            .pin_refresh_readers_with(|| {
+                calls += 1;
+                if calls == 1 {
+                    bump_once
+                        .execute("UPDATE token_revision SET revision = revision + 1", [])
+                        .unwrap();
+                }
+            })?
+            .expect("single concurrent bump should succeed on retry");
+        assert_eq!(calls, 2);
+        let summary_rev: i64 = retried
+            .reader(false)
+            .lock()
+            .unwrap()
+            .query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        let detail_rev: i64 = retried
+            .reader(true)
+            .lock()
+            .unwrap()
+            .query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        assert_eq!(summary_rev, before + 1);
+        assert_eq!(detail_rev, before + 1);
+        drop(retried);
+
+        // 连续两次都撞上并发提交：返回 Ok(None) 而非 Err，避免前台查询返回 unavailable。
+        let mut continuous = 0usize;
+        let skipped = runtime.pin_refresh_readers_with(|| {
+            continuous += 1;
+            bump_once
+                .execute("UPDATE token_revision SET revision = revision + 1", [])
+                .unwrap();
+        })?;
+        assert_eq!(continuous, 2);
+        assert!(skipped.is_none());
+        Ok(())
     }
 
     fn read_revision(storage: &Path) -> i64 {

@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 # Claude Desktop 完整功能模式核心（ClaudeMom 仓库，两边共用一份）。
-claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "3ba610bb990db3e75a0cbc6e3b1f3fe2d70e7fc9" }
+claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "0bf778b5c4dc5d3b120d9400d1a324a7336bf3c3" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
@@ -81,6 +81,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",

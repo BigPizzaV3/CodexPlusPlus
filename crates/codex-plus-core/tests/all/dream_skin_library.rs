@@ -2,11 +2,12 @@ use std::path::Path;
 
 use codex_plus_core::dream_skin_library::{
     DreamSkinThemeDraft, DreamSkinThemeKind, create_dream_skin_theme_from_image,
-    delete_dream_skin_theme, list_dream_skin_themes, load_stored_dream_skin_theme,
-    prepare_dream_skin_activation, prepare_instance_theme_snapshot, rename_dream_skin_theme,
-    save_dream_skin_theme,
+    delete_dream_skin_theme, delete_dream_skin_theme_with_settings, list_dream_skin_themes,
+    load_stored_dream_skin_theme, prepare_dream_skin_activation, prepare_instance_theme_snapshot,
+    rename_dream_skin_theme, rename_dream_skin_theme_with_settings,
+    restore_builtin_dream_skin_theme, save_dream_skin_theme, save_dream_skin_theme_with_settings,
 };
-use codex_plus_core::settings::{BackendSettings, DreamSkinThemeConfig};
+use codex_plus_core::settings::{BackendSettings, DreamSkinThemeConfig, SettingsStore};
 
 fn write_test_png(path: &Path) {
     std::fs::write(
@@ -373,4 +374,253 @@ fn create_directory_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(unix)]
 fn create_directory_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
+}
+
+#[test]
+fn editing_builtin_replaces_in_place_and_hands_over_active_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinPaused": false,
+        }))
+        .unwrap();
+
+    let mut edited_config = DreamSkinThemeConfig::default();
+    edited_config.tagline = "就地修改后的标语".into();
+    let draft = DreamSkinThemeDraft {
+        config: edited_config,
+        image_path: String::new(),
+        builtin: true,
+    };
+
+    let outcome =
+        save_dream_skin_theme_with_settings(temp.path(), &store, &draft, true).unwrap();
+
+    assert_eq!(outcome.library.themes.len(), 1);
+    assert!(outcome.library.builtin_hidden);
+    let only = &outcome.library.themes[0];
+    assert_eq!(only.kind, DreamSkinThemeKind::Stored);
+    assert!(!only.builtin);
+    assert_eq!(only.name, "Dream Skin");
+    assert_ne!(only.id, DreamSkinThemeConfig::default().id);
+    assert_eq!(only.id, outcome.summary.id);
+    assert!(only.active);
+    assert!(only.modified);
+
+    let saved_settings = store.load().unwrap();
+    assert!(saved_settings.codex_app_dream_skin_builtin_hidden);
+    assert_eq!(saved_settings.codex_app_dream_skin_theme_config.id, only.id);
+    let stored = load_stored_dream_skin_theme(temp.path(), &only.id).unwrap();
+    assert_eq!(stored.config.tagline, "就地修改后的标语");
+}
+
+#[test]
+fn editing_non_active_builtin_replaces_in_place_without_stealing_active_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    let other = stored_test_draft(temp.path(), "sakura", "Sakura");
+    save_dream_skin_theme(temp.path(), &other).unwrap();
+    let activation = prepare_dream_skin_activation(temp.path(), &other).unwrap();
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinThemeConfig": serde_json::to_value(&activation.config).unwrap(),
+            "codexAppDreamSkinImagePath": activation.active_image_path,
+        }))
+        .unwrap();
+
+    let mut edited_config = DreamSkinThemeConfig::default();
+    edited_config.tagline = "备用版本".into();
+    let draft = DreamSkinThemeDraft {
+        config: edited_config,
+        image_path: String::new(),
+        builtin: true,
+    };
+
+    let outcome =
+        save_dream_skin_theme_with_settings(temp.path(), &store, &draft, true).unwrap();
+
+    assert_eq!(outcome.library.themes.len(), 2);
+    assert!(!outcome.library.themes.iter().any(|item| item.builtin));
+    assert!(outcome.library.builtin_hidden);
+    let active = outcome
+        .library
+        .themes
+        .iter()
+        .find(|item| item.active)
+        .unwrap();
+    assert_eq!(active.id, "sakura");
+    assert!(outcome.library.themes.iter().any(|item| item.id == outcome.summary.id && !item.active));
+}
+
+#[test]
+fn renaming_builtin_replaces_in_place_and_hands_over_active_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinPaused": false,
+        }))
+        .unwrap();
+
+    let outcome = rename_dream_skin_theme_with_settings(
+        temp.path(),
+        &store,
+        &DreamSkinThemeConfig::default().id,
+        "我的柔光",
+    )
+    .unwrap();
+
+    assert_eq!(outcome.library.themes.len(), 1);
+    assert!(outcome.library.builtin_hidden);
+    let only = &outcome.library.themes[0];
+    assert_eq!(only.kind, DreamSkinThemeKind::Stored);
+    assert!(!only.builtin);
+    assert_eq!(only.name, "我的柔光");
+    assert!(only.active);
+    assert!(!only.modified);
+    let saved_settings = store.load().unwrap();
+    assert_eq!(saved_settings.codex_app_dream_skin_theme_config.id, only.id);
+    assert_eq!(saved_settings.codex_app_dream_skin_theme_config.name, "我的柔光");
+
+    // 重命名正在使用的 stored 主题也不应误报为已修改。
+    let renamed_again =
+        rename_dream_skin_theme_with_settings(temp.path(), &store, &only.id, "极光工作台").unwrap();
+    let active = &renamed_again.library.themes[0];
+    assert_eq!(active.id, only.id);
+    assert_eq!(active.name, "极光工作台");
+    assert!(active.active);
+    assert!(!active.modified);
+}
+
+#[test]
+fn delete_builtin_allowed_when_disabled_or_paused_and_blocked_when_in_use() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+
+    // 全新用户未启用皮肤，默认配置等于内置主题（active=true），必须允许删除。
+    let library = delete_dream_skin_theme_with_settings(
+        temp.path(),
+        &store,
+        &DreamSkinThemeConfig::default().id,
+    )
+    .unwrap();
+    assert!(library.themes.is_empty());
+    assert!(library.builtin_hidden);
+    assert!(store.load().unwrap().codex_app_dream_skin_builtin_hidden);
+
+    // 恢复后再测暂停态：同样允许删除。
+    let restored = restore_builtin_dream_skin_theme(temp.path(), &store).unwrap();
+    assert_eq!(restored.themes.len(), 1);
+    assert!(!restored.builtin_hidden);
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinPaused": true,
+        }))
+        .unwrap();
+    let paused_deleted =
+        delete_dream_skin_theme_with_settings(temp.path(), &store, "builtin").unwrap();
+    assert!(paused_deleted.themes.is_empty());
+    assert!(paused_deleted.builtin_hidden);
+
+    // 恢复并启用且未暂停（正在使用内置主题）：禁止删除。
+    restore_builtin_dream_skin_theme(temp.path(), &store).unwrap();
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinPaused": false,
+        }))
+        .unwrap();
+    assert!(
+        delete_dream_skin_theme_with_settings(
+            temp.path(),
+            &store,
+            &DreamSkinThemeConfig::default().id
+        )
+        .is_err()
+    );
+
+    // 切换到另一个 stored 主题后，内置主题允许删，而正在使用的 stored 主题禁止删。
+    let other = stored_test_draft(temp.path(), "night-owl", "Night Owl");
+    save_dream_skin_theme(temp.path(), &other).unwrap();
+    let activation = prepare_dream_skin_activation(temp.path(), &other).unwrap();
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinThemeConfig": serde_json::to_value(&activation.config).unwrap(),
+            "codexAppDreamSkinImagePath": activation.active_image_path,
+        }))
+        .unwrap();
+    let after_delete_builtin =
+        delete_dream_skin_theme_with_settings(temp.path(), &store, "dream-neutral").unwrap();
+    assert_eq!(after_delete_builtin.themes.len(), 1);
+    assert_eq!(after_delete_builtin.themes[0].id, "night-owl");
+    assert!(after_delete_builtin.builtin_hidden);
+    assert!(delete_dream_skin_theme_with_settings(temp.path(), &store, "night-owl").is_err());
+
+    // 关闭皮肤后删除上次选中的 stored 主题：应成功且不冒出 active-unsaved。
+    store
+        .update(serde_json::json!({ "codexAppDreamSkinEnabled": false }))
+        .unwrap();
+    let after_delete_stored =
+        delete_dream_skin_theme_with_settings(temp.path(), &store, "night-owl").unwrap();
+    assert!(after_delete_stored.themes.is_empty());
+    assert!(after_delete_stored.builtin_hidden);
+}
+
+#[test]
+fn hidden_builtin_suppresses_unsaved_when_disabled_but_shows_when_enabled_and_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = BackendSettings::default();
+    settings.codex_app_dream_skin_builtin_hidden = true;
+
+    // 皮肤未启用：空列表，不冒出 active-unsaved。
+    let disabled = list_dream_skin_themes(temp.path(), &settings).unwrap();
+    assert!(disabled.themes.is_empty());
+    assert!(disabled.builtin_hidden);
+
+    // 皮肤已启用且正在使用内置默认配置：照常显示内置主题。
+    settings.codex_app_dream_skin_enabled = true;
+    settings.codex_app_dream_skin_paused = false;
+    let enabled = list_dream_skin_themes(temp.path(), &settings).unwrap();
+    assert_eq!(enabled.themes.len(), 1);
+    assert_eq!(enabled.themes[0].kind, DreamSkinThemeKind::Builtin);
+    assert!(enabled.themes[0].active);
+    assert!(!enabled.builtin_hidden);
+}
+
+#[test]
+fn hidden_builtin_sorts_all_stored_themes_and_restores_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    write_theme_pack(temp.path(), "zulu", "zulu", "Zulu");
+    write_theme_pack(temp.path(), "alpha", "alpha", "Alpha");
+    store
+        .update(serde_json::json!({ "codexAppDreamSkinBuiltinHidden": true }))
+        .unwrap();
+
+    let hidden = list_dream_skin_themes(temp.path(), &store.load().unwrap()).unwrap();
+    let names: Vec<&str> = hidden.themes.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, vec!["Alpha", "Zulu"]);
+    assert!(hidden.builtin_hidden);
+
+    let restored = restore_builtin_dream_skin_theme(temp.path(), &store).unwrap();
+    let restored_names: Vec<&str> = restored.themes.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(restored_names, vec!["Dream Skin", "Alpha", "Zulu"]);
+    assert!(!restored.builtin_hidden);
+}
+
+#[test]
+fn legacy_settings_without_builtin_hidden_deserialize_false_and_reserved_ids_rejected() {
+    let legacy: BackendSettings = serde_json::from_str("{}").unwrap();
+    assert!(!legacy.codex_app_dream_skin_builtin_hidden);
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut reserved = stored_test_draft(temp.path(), "dream-neutral", "Reserved");
+    assert!(save_dream_skin_theme(temp.path(), &reserved).is_err());
+    reserved.config.id = "builtin".into();
+    assert!(save_dream_skin_theme(temp.path(), &reserved).is_err());
 }

@@ -249,131 +249,96 @@ fn output_text(output: &Value) -> String {
 /// 把 rollout 整理成事件日志：`{ type, seq, time, data }`，seq 从 0 连续编号。
 /// 类型：`turn/start`、`user/message`、`assistant/message`、`assistant/reasoning`、`tool/call`、`tool/result`、
 /// `turn/complete`（含耗时）、`turn/aborted`（含原因）、`token/usage`、`session/compacted`。
-fn rollout_events(path: &Path) -> anyhow::Result<Vec<Value>> {
-    let content = std::fs::read_to_string(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
-    let mut events = Vec::new();
-    let mut turn = String::new();
-    let mut push = |events: &mut Vec<Value>, kind: &str, time: &str, data: Value| {
-        let seq = events.len();
+fn parse_rollout_line(line: &str, base_seq: usize, turn: &mut String, events: &mut Vec<Value>) {
+    let push = |events: &mut Vec<Value>, kind: &str, time: &str, data: Value| {
+        let seq = base_seq + events.len();
         events.push(json!({ "type": kind, "seq": seq, "time": time, "data": data }));
     };
-    for line in content.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let payload = &event["payload"];
-        let time = event.get("timestamp").and_then(Value::as_str).unwrap_or_default();
-        match (event["type"].as_str(), payload["type"].as_str()) {
-            (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
-                if let Some(id) = payload["turn_id"].as_str().filter(|id| *id != turn) {
-                    turn = id.to_string();
-                    push(&mut events, "turn/start", time, json!({ "turn": turn }));
-                }
+    let Ok(event) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let payload = &event["payload"];
+    let time = event.get("timestamp").and_then(Value::as_str).unwrap_or_default();
+    match (event["type"].as_str(), payload["type"].as_str()) {
+        (Some("turn_context"), _) | (Some("event_msg"), Some("task_started")) => {
+            if let Some(id) = payload["turn_id"].as_str().filter(|id| *id != turn.as_str()) {
+                *turn = id.to_string();
+                push(events, "turn/start", time, json!({ "turn": turn }));
             }
-            (Some("response_item"), Some("message")) => {
-                let role = payload["role"].as_str().unwrap_or_default();
-                if role != "user" && role != "assistant" {
-                    continue;
-                }
-                let text = content_text(&payload["content"]);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let mut data = json!({ "turn": turn, "id": payload["id"].as_str().unwrap_or_default(), "text": truncate(&text, MAX_TEXT) });
-                if role == "assistant" {
-                    data["phase"] = payload.get("phase").cloned().unwrap_or(Value::Null);
-                }
-                push(&mut events, if role == "user" { "user/message" } else { "assistant/message" }, time, data);
-            }
-            (Some("response_item"), Some(kind @ ("function_call" | "custom_tool_call"))) => {
-                let input = if kind == "function_call" { &payload["arguments"] } else { &payload["input"] };
-                let input = input.as_str().map(str::to_string).unwrap_or_else(|| input.to_string());
-                push(&mut events, "tool/call", time, json!({
-                    "turn": turn, "name": payload["name"].as_str().unwrap_or_default(),
-                    "callId": payload["call_id"].as_str().unwrap_or_default(), "input": truncate(&input, MAX_TEXT),
-                }));
-            }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                push(&mut events, "tool/result", time, json!({
-                    "turn": turn, "callId": payload["call_id"].as_str().unwrap_or_default(),
-                    "output": truncate(&output_text(&payload["output"]), MAX_TEXT),
-                }));
-            }
-            (Some("event_msg"), Some("task_complete")) => {
-                push(&mut events, "turn/complete", time, json!({
-                    "turn": payload["turn_id"].as_str().unwrap_or(&turn),
-                    "durationMs": payload.get("duration_ms").cloned().unwrap_or(Value::Null),
-                    "lastMessage": truncate(payload["last_agent_message"].as_str().unwrap_or_default(), MAX_TEXT),
-                }));
-            }
-            (Some("event_msg"), Some("turn_aborted")) => {
-                push(&mut events, "turn/aborted", time, json!({
-                    "turn": payload["turn_id"].as_str().unwrap_or(&turn),
-                    "reason": payload.get("reason").cloned().unwrap_or(Value::Null),
-                }));
-            }
-            (Some("event_msg"), Some("token_count")) => {
-                if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
-                    push(&mut events, "token/usage", time, json!({
-                        "turn": turn,
-                        "total": info.get("total_token_usage").cloned().unwrap_or(Value::Null),
-                        "last": info.get("last_token_usage").cloned().unwrap_or(Value::Null),
-                        "contextWindow": info.get("model_context_window").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-            }
-            (Some("compacted"), _) | (Some("event_msg"), Some("context_compacted")) => {
-                push(&mut events, "session/compacted", time, json!({ "turn": turn }));
-            }
-            (Some("response_item"), Some("reasoning")) => {
-                let summary = payload["summary"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|part| part.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if !summary.trim().is_empty() {
-                    push(&mut events, "assistant/reasoning", time, json!({ "turn": turn, "text": truncate(&summary, MAX_TEXT) }));
-                }
-            }
-            _ => {}
         }
+        (Some("response_item"), Some("message")) => {
+            let role = payload["role"].as_str().unwrap_or_default();
+            if role != "user" && role != "assistant" {
+                return;
+            }
+            let text = content_text(&payload["content"]);
+            if text.trim().is_empty() {
+                return;
+            }
+            let mut data = json!({ "turn": turn, "id": payload["id"].as_str().unwrap_or_default(), "text": truncate(&text, MAX_TEXT) });
+            if role == "assistant" {
+                data["phase"] = payload.get("phase").cloned().unwrap_or(Value::Null);
+            }
+            push(events, if role == "user" { "user/message" } else { "assistant/message" }, time, data);
+        }
+        (Some("response_item"), Some(kind @ ("function_call" | "custom_tool_call"))) => {
+            let input = if kind == "function_call" { &payload["arguments"] } else { &payload["input"] };
+            let input = input.as_str().map(str::to_string).unwrap_or_else(|| input.to_string());
+            push(events, "tool/call", time, json!({
+                "turn": turn, "name": payload["name"].as_str().unwrap_or_default(),
+                "callId": payload["call_id"].as_str().unwrap_or_default(), "input": truncate(&input, MAX_TEXT),
+            }));
+        }
+        (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+            push(events, "tool/result", time, json!({
+                "turn": turn, "callId": payload["call_id"].as_str().unwrap_or_default(),
+                "output": truncate(&output_text(&payload["output"]), MAX_TEXT),
+            }));
+        }
+        (Some("event_msg"), Some("task_complete")) => {
+            push(events, "turn/complete", time, json!({
+                "turn": payload["turn_id"].as_str().unwrap_or(turn.as_str()),
+                "durationMs": payload.get("duration_ms").cloned().unwrap_or(Value::Null),
+                "lastMessage": truncate(payload["last_agent_message"].as_str().unwrap_or_default(), MAX_TEXT),
+            }));
+        }
+        (Some("event_msg"), Some("turn_aborted")) => {
+            push(events, "turn/aborted", time, json!({
+                "turn": payload["turn_id"].as_str().unwrap_or(turn.as_str()),
+                "reason": payload.get("reason").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        (Some("event_msg"), Some("token_count")) => {
+            if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
+                push(events, "token/usage", time, json!({
+                    "turn": turn,
+                    "total": info.get("total_token_usage").cloned().unwrap_or(Value::Null),
+                    "last": info.get("last_token_usage").cloned().unwrap_or(Value::Null),
+                    "contextWindow": info.get("model_context_window").cloned().unwrap_or(Value::Null),
+                }));
+            }
+        }
+        (Some("compacted"), _) | (Some("event_msg"), Some("context_compacted")) => {
+            push(events, "session/compacted", time, json!({ "turn": turn }));
+        }
+        (Some("response_item"), Some("reasoning")) => {
+            let summary = payload["summary"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !summary.trim().is_empty() {
+                push(events, "assistant/reasoning", time, json!({ "turn": turn, "text": truncate(&summary, MAX_TEXT) }));
+            }
+        }
+        _ => {}
     }
-    Ok(events)
 }
 
-/// 解析结果缓存：rollout 路径 → (修改时间, 大小, 事件)。文件没变就不重新解析；
-/// 订阅会话（每隔几秒增量读）和全量搜索都靠它。条目上限防止长期占用过多内存。
-const EVENT_CACHE_LIMIT: usize = 64;
-type CachedEvents = (std::time::SystemTime, u64, std::sync::Arc<Vec<Value>>);
-static EVENT_CACHE: std::sync::LazyLock<std::sync::Mutex<(std::collections::HashMap<PathBuf, CachedEvents>, std::collections::VecDeque<PathBuf>)>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn cached_rollout_events(path: &Path) -> anyhow::Result<std::sync::Arc<Vec<Value>>> {
-    let meta = std::fs::metadata(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
-    let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-    {
-        let cache = EVENT_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((modified, len, events)) = cache.0.get(path) {
-            if (*modified, *len) == stamp {
-                return Ok(events.clone());
-            }
-        }
-    }
-    let events = std::sync::Arc::new(rollout_events(path)?);
-    let mut cache = EVENT_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (map, order) = &mut *cache;
-    if map.insert(path.to_path_buf(), (stamp.0, stamp.1, events.clone())).is_none() {
-        order.push_back(path.to_path_buf());
-    }
-    while order.len() > EVENT_CACHE_LIMIT {
-        if let Some(oldest) = order.pop_front() {
-            map.remove(&oldest);
-        }
-    }
-    Ok(events)
-}
+mod rollout_cache;
+use rollout_cache::cached_rollout_events;
 
 /// 线程 rollout 路径缓存：(home, thread_id) → (db_path, db+wal 文件指纹, rollout_path)。
 /// 仅在数据库主文件与 WAL 文件指纹未变且 rollout 仍存在时跳过打开 SQLite。
@@ -543,23 +508,28 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             title
         }
         "listEvents" => {
-            let events = session_events_only(home, &id_param()?)?;
             let types = type_filter(&options);
-            let matched = events.iter().filter(|event| matches_types(event, &types)).collect::<Vec<_>>();
             let (offset, limit) = page(&options, 100);
-            let total = matched.len();
-            let offset = offset.min(total);
-            let (start, end) = if options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false) {
-                ((total - offset).saturating_sub(limit), total - offset)
+            let from_end = options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false);
+            let path = rollout_path_for_thread(home, &id_param()?)?;
+            let (first, events) = if from_end && types.is_none() && offset == 0 && limit == 1 {
+                (0, rollout_cache::cached_rollout_tail(&path)?)
+            } else if !from_end && types.is_none() {
+                // 预热发现新事件时会按绝对偏移往前回补。按类型筛选后的偏移不再等于 seq。
+                rollout_cache::cached_rollout_window(&path, offset)?
             } else {
-                (offset, (offset + limit).min(total))
+                (0, cached_rollout_events(&path)?)
             };
-            Value::Array(
-                matched[start..end]
-                    .iter()
-                    .map(|event| lightweight(clone_event(event)))
-                    .collect(),
-            )
+            let matched = events.iter().filter(|event| matches_types(event, &types));
+            let light = |event: &Value| lightweight(clone_event(event));
+            if from_end {
+                // watcher 只要末尾一条，不用在每次注入时收集整份会话的事件引用。
+                let mut page: Vec<_> = matched.rev().skip(offset).take(limit).map(light).collect();
+                page.reverse();
+                Value::Array(page)
+            } else {
+                Value::Array(matched.skip(offset - first).take(limit).map(light).collect())
+            }
         }
         "filterEvents" => {
             let events = session_events_only(home, &id_param()?)?;
@@ -577,10 +547,11 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             )
         }
         "readEventsSince" => {
-            let events = session_events_only(home, &id_param()?)?;
             let seq = options.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let path = rollout_path_for_thread(home, &id_param()?)?;
+            let (first, events) = rollout_cache::cached_rollout_window(&path, seq)?;
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).min(MAX_PAGE as u64) as usize;
-            let slice = events.get(seq..).unwrap_or(&[]);
+            let slice = events.get(seq - first..).unwrap_or(&[]);
             Value::Array(slice.iter().take(limit).map(clone_event).collect())
         }
         "readEvent" => {
@@ -664,13 +635,53 @@ mod performance_tests {
     use super::*;
     use std::io::Write;
 
+    /// 同一份长会话，先预热再逐条落盘，每条后立即按序号取增量，包含真实线程表查询。
+    #[test]
+    #[ignore = "manual history append latency measurement"]
+    fn history_append_latency() {
+        let home = tempfile::tempdir().unwrap();
+        let rollout = home.path().join("long.jsonl");
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER, archived INTEGER);").unwrap();
+        db.execute("INSERT INTO threads VALUES ('bench', ?1, 1, 0)", [rollout.to_str().unwrap()]).unwrap();
+        let record = json!({
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "fixture ".repeat(96)}]}
+        }).to_string() + "\n";
+        const INITIAL: usize = 12_000;
+        std::fs::write(&rollout, record.repeat(INITIAL)).unwrap();
+        let poll = |seq: usize| {
+            let reply = route_at(home.path(), &json!({
+                "method": "readEventsSince", "params": {"sessionId": "bench", "seq": seq, "limit": 200}
+            })).unwrap();
+            assert_eq!(reply["result"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["result"][0]["seq"], seq);
+        };
+        let start = std::time::Instant::now();
+        poll(INITIAL - 1);
+        let cold = start.elapsed();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        let mut durations = Vec::new();
+        for n in 0..40 {
+            file.write_all(record.as_bytes()).unwrap();
+            let start = std::time::Instant::now();
+            poll(INITIAL + n);
+            durations.push(start.elapsed());
+        }
+        durations.sort();
+        eprintln!("history append: initial_bytes={} cold_us={} median_us={} p95_us={} max_us={}",
+            record.len() * INITIAL, cold.as_micros(), durations[19].as_micros(),
+            durations[37].as_micros(), durations[39].as_micros());
+    }
+
     #[test]
     fn read_events_since_avoids_reopening_db_and_cloning_all_events_on_idle_polls() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let rollout = home.join("rollout-long.jsonl");
         let mut lines = Vec::new();
-        for index in 0..100 {
+        for index in 0..500 {
             lines.push(
                 json!({
                     "type": "response_item",
@@ -700,6 +711,7 @@ mod performance_tests {
         let tail = call(home, "listEvents", &json!({"id": "t-long", "options": {"fromEnd": true, "limit": 1}})).unwrap();
         assert_eq!(tail.as_array().unwrap().len(), 1);
         let next_seq = tail[0]["seq"].as_u64().unwrap() + 1;
+        assert_eq!(next_seq, 500);
 
         TEST_THREAD_DB_OPENS.with(|c| c.set(0));
         TEST_EVENT_CLONES.with(|c| c.set(0));
@@ -746,5 +758,18 @@ mod performance_tests {
             1,
             "仅应克隆返回给调用方的新增 1 条事件"
         );
+        let page = call(home, "listEvents", &json!({"id":"t-long","options":{"offset":468,"limit":32}})).unwrap();
+        assert_eq!(page[0]["seq"], 468);
+        assert_eq!(page[31]["seq"], 499);
+        // 早于已缓存尾部的请求不得丢失历史，类型过滤发生在分页之前。
+        let filtered = call(home, "listEvents", &json!({
+            "id":"t-long","options":{"types":["user/message"],"fromEnd":true,"offset":499,"limit":1}
+        })).unwrap();
+        assert_eq!(filtered[0]["seq"], 0);
+        let earlier = call(home, "readEventsSince", &json!({"sessionId": "t-long", "seq": 1, "limit": 3})).unwrap();
+        assert_eq!(earlier[0]["data"]["text"], "msg-1");
+        assert_eq!(earlier[2]["seq"], 3);
+        let first = call(home, "listEvents", &json!({"id": "t-long", "options": {"limit": 1}})).unwrap();
+        assert_eq!(first[0]["seq"], 0);
     }
 }

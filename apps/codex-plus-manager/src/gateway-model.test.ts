@@ -712,6 +712,7 @@ test("网关页接入导航，命令已注册", () => {
     "save_gateway_auto_group_settings",
     "reorder_gateway_group_members",
     "reorder_gateway_auto_group_members",
+    "sync_gateway_auto_groups_to_provider_order",
     "set_gateway_group_enabled",
     "set_gateway_auto_group_enabled",
     "delete_gateway_group",

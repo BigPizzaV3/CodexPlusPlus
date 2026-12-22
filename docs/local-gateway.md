@@ -128,7 +128,16 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 
 **在 VS Code 切换框架后找不到模型。** 「VS Code Chat」写入本机的 `chatLanguageModels.json` 与 `chat.defaultModel`。在本地 Copilot 框架下选 `codexplus` 分组，必要时执行 `Developer: Reload Window`。新版使用 `customendpoint` 与 `chat-completions`，旧版 Copilot Chat 可能使用 `customoai`。更改协议字段不会替 Claude 或 Codex 框架完成认证。使用这两个框架时，请按各自的要求登录或配置模型。要接入独立的 Claude Code 或 Codex 客户端，在「Agent 接入」里分别选择对应的 Agent。
 
+**在 VS Code 内置 Claude 中使用网关模型（#3839）。** 在「Agent 接入」启用 VS Code Chat 或 Insiders，保存供应商和模型。展开同一行，在「内置 Claude 框架」选择模型，确认「打开独立窗口」。在新窗口的本机 Agents 会话选择 Claude，并在 Anthropic 组选择该模型。首次使用时按 VS Code 提示安装官方 SDK。到网关查看该 VS Code 绑定的请求可以确认走向。需要版本支持[内置 Claude 的原生模型](https://github.com/microsoft/vscode-docs/blob/main/docs/agents/run/agent-harnesses.md)，且组织允许使用该框架与自带模型。找不到 Claude 时检查 `chat.agentHost.claudeAgent.enabled`。旧版本、仅允许 Copilot 的工作区及远程宿主不适用。
+
+- [专用用户目录](https://code.visualstudio.com/docs/configure/command-line#_isolating-vs-code-instances)按版本复用，扩展目录和 Claude 配置目录也独立。切换模型或轮换令牌后先退出此前的专用窗口，再从这里启动。普通窗口、独立 Claude Code 配置和网关默认模型保持原样。支持标准安装路径。
+- 启动环境传给[原生 SDK](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts)的是对应 VS Code 的回环地址、本机绑定令牌和[所选模型](https://code.claude.com/docs/en/model-config)，并开启[网关模型发现](https://code.claude.com/docs/en/llm-gateway)。网关处理 Messages 和 Chat Completions 的转换。选择支持工具调用的模型。窗口、扩展和集成终端可能继承令牌，请只打开受信任的项目。断开接入会停用该绑定。
+
+- 独立窗口通过 `ANTHROPIC_CUSTOM_HEADERS` 标识[网关模型发现](https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery)请求，通过 `ANTHROPIC_AUTH_TOKEN` 传递[本机绑定令牌](https://code.claude.com/docs/en/authentication)。VS Code 的原生 SDK 会关闭非必要流量，完整的网关发现需要其内置的 Claude Code 至少为 2.1.257。列表受组织策略和 SDK 本地缓存影响，请在 Anthropic 分组核对实际选择。网关将模型名映射为稳定的 Claude 传输名，避免 [VS Code 规范化点号、日期后缀](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeModelId.ts)后指向其他模型。模型组显示当前 Agent 的组名，普通 Copilot 仍用原名。消息和 Token 计数都按调用方绑定选择上游，并在向外发送时遵守已启用的脱敏规则。已从该绑定移除的传输名会被拒绝，请刷新模型列表后重选。
+
 按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
+
+**让其他 Agent 按次指定模型。** 从已接入协作 MCP 的 Codex 或 Claude Code 调用 [`ask_model`](agent-collaboration.md#从另一个-agent-指定模型提问3779)，传入目标 CLI、模型 ID 和文字。每次在管理器核对问题、目标及计费后批准。此操作不会更改默认模型，也不会把当前项目作为工作目录。
 
 **在其他 Agent 中委派给 WorkBuddy 或 TRAE。** 在「Agent 协作 → 子 Agent」中按需启用 WorkBuddy Code 或 TRAE CLI。先在本机安装并登录对应的官方 CLI，路径留空时查找 `codebuddy` 或 `traecli`，也可以指定可信的可执行文件绝对路径。模型留空使用该 CLI 的默认值。两项默认关闭，升级不会更改已选的默认子 Agent。
 
@@ -167,6 +176,17 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 在「本地服务 → Agent 接入」搜索 `dsh`，结果包含折叠的实验 Agent。刚安装时点右上角刷新，立即重新探测。检测不会执行命令，也不会为了显示入口创建配置。
 
 桌面启动器可能没有加载终端的 PATH。除了 PATH 和 `~/.local/bin` 等常用路径，Linux 还会检查 `~/bin`、pnpm 的目录（含 `PNPM_HOME`）、npm 自定义前缀的 `bin`、mise 和 asdf 的 shims。自定义位置可先运行一次 dsh，让它生成 `~/.dsh`，或给启动管理器的进程设置正确的 `DSH_HOME` 后重新打开。
+
+## Onlook 等以 Codex 为内核的客户端（#3903）
+
+有些桌面应用自己启动 `codex app-server`，并读取同一份 `CODEX_HOME`（默认 `~/.codex`），例如 [Onlook](https://github.com/onlook-dev/onlook)。
+它们用的就是 Codex 的配置，不是新的 Agent：
+
+- 在「Agent 接入」里接入 Codex 即可，不需要也不提供单独的绑定或 `/gw/onlook` 地址，不要把供应商 Key 再复制到这些应用里。
+- 供应商、模型组、故障转移和用量都沿用 Codex 的绑定；断开 Codex，这些客户端也会一起断开。
+- 没登录 ChatGPT 时，Codex++ 写入的供应商带 `requires_openai_auth = false`。能不能用取决于客户端是否接受这种免登录配置。
+- **Onlook 目前会拦截**：它启动前只认 ChatGPT 或 API Key 登录，免登录的本地供应商会被判为未登录，需要 Onlook 上游放行。
+  在此之前需要先在 Codex 里登录 ChatGPT。不要为了绕过检查往 `auth.json` 写假的 Key，会影响 Codex 自己的登录状态。
 
 ## 通用 Agent
 
@@ -346,8 +366,9 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
 
 ### 在管理器里打开 Skydive（#3869）
 
-在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive，点「打开 Skydive」。
-管理器会检查桌面端安装包并把打开请求交给 ChatGPT，不会申请屏幕、麦克风、辅助功能权限或读取账号凭据。
+在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive。点「检查安装」只检查系统和本机安装位置，不启动桌面端，也不判断账号资格。找不到桌面端、安装缺少组件和目录读取受限会分别提示。旧版 Codex 与新版 ChatGPT 同时安装时，若原路径缺少 Skydive，可另点「打开另一版本」临时使用含组件的安装，原启动路径保留。
+
+点「打开 Skydive」后由 ChatGPT 处理请求。初次使用请在官方窗口完成设置。管理器不会申请屏幕、麦克风或辅助功能权限。macOS 用户也可从下方的「设置 Computer Use」进入独立的工具接入页，让支持工具调用的第三方模型通过客户端使用电脑操作。进入设置不会自动授权或开启控制。
 Skydive 属于 ChatGPT 桌面功能，不能通过模型同步或中转 Key 开通。Mac 需要 macOS 26 或更高版本。
 如果没有窗口，请确认安装的是新版 ChatGPT，检查应用路径、登录身份和工作区权限。
 支持范围见 [OpenAI 使用说明](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)。

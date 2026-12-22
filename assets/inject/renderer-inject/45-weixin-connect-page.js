@@ -123,11 +123,11 @@
     }
   }
 
-  /** 选项目时工作目录跟着换成项目的第一个目录（同管理器微信页）。 */
+  /** 选项目时工作目录跟着换成项目的第一个有效目录（同管理器微信页）。 */
   function codexPlusWeixinProjectPatch(id) {
     const state = codexPlusWeixinPageState;
     const project = (state.projects || []).find((entry) => entry.id === id);
-    const root = project?.roots?.[0]?.path;
+    const root = project?.roots?.find((entry) => typeof entry?.path === "string" && entry.path.trim())?.path.trim();
     return root ? { weixinConnectProjectId: id, weixinConnectWorkDir: root } : { weixinConnectProjectId: id };
   }
 
@@ -458,13 +458,14 @@
           ? "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。"
           : "加加需要先打开远程控制；没开时消息先按直连处理。",
           `${remoteRunning ? "" : '<button type="button" class="codex-plus-action-button" data-codex-weixin-action="openRemote">打开远程控制</button>'}${codexPlusWeixinMenu("weixinConnectDefaultMode", settings.weixinConnectDefaultMode || "jiajia", codexPlusWeixinModeOptions, "微信默认模式")}`)}
-        ${codexPlusWeixinRow("推送到微信", "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。",
+        ${codexPlusWeixinRow("推送到微信", "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。",
           codexPlusWeixinToggle("weixinConnectPushToWeixin", Boolean(settings.weixinConnectPushToWeixin), "推送到微信"))}
       </div>
     </section>`;
     const allowFrom = String(settings.weixinConnectAllowFrom || "").split(",").map((peerId) => peerId.trim());
     const outboundOn = Boolean(settings.weixinConnectAllowOutboundAttachments);
-    const outboundBlocked = !outboundOn && (!allowFrom.some(Boolean) || allowFrom.includes("*") || !String(settings.weixinConnectWorkDir || "").trim());
+    const allFiles = settings.weixinConnectOutboundScope === "all";
+    const outboundBlocked = !outboundOn && (!allowFrom.some(Boolean) || allowFrom.includes("*") || (!allFiles && !String(settings.weixinConnectWorkDir || "").trim()));
     const permissionSection = `<section class="codex-plus-settings-section" aria-label="权限">
       <h2 class="codex-plus-settings-section-title">权限</h2>
       <div class="codex-plus-settings-card">
@@ -472,8 +473,10 @@
           codexPlusWeixinToggle("weixinFocusEnabled", Boolean(data.weixinFocusEnabled), "允许微信专注操作桌面会话"))}
         ${codexPlusWeixinRow("沙箱权限", "Codex 在工作目录里能做什么。",
           codexPlusWeixinMenu("weixinConnectSandbox", settings.weixinConnectSandbox || "read-only", codexPlusWeixinSandboxOptions, "沙箱权限"))}
-        ${codexPlusWeixinRow("工作区附件回传", outboundBlocked ? "先填允许的微信用户 ID（不能是 *）并填好工作目录，才能打开。" : "允许向指定微信用户回传工作区文件。",
-          codexPlusWeixinToggle("weixinConnectAllowOutboundAttachments", outboundOn, "允许向指定微信用户回传工作区文件", outboundBlocked))}
+        ${codexPlusWeixinRow("AI 附件回传", outboundBlocked ? "需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。" : "允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。",
+          codexPlusWeixinToggle("weixinConnectAllowOutboundAttachments", outboundOn, "AI 附件回传", outboundBlocked))}
+        ${codexPlusWeixinRow("回传范围", allFiles ? "允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。" : "AI 只能回传微信连接工作目录内的文件。",
+          codexPlusWeixinMenu("weixinConnectOutboundScope", allFiles ? "all" : "workspace", [["workspace", "仅工作目录"], ["all", "所有文件"]], "回传范围"))}
       </div>
     </section>`;
     const moreSection = `<section class="codex-plus-settings-section" aria-label="更多设置">

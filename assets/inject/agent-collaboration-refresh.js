@@ -5,7 +5,7 @@
     "codexpp_extension_guide", "codexpp_extension_read", "codexpp_extension_write", "codexpp_extension_publish_check",
   ] : [
     "list_agents", "delegate_task", "delegate_to_deepseek", "delegate_to_claude_code",
-    "delegate_to_codex", "delegate_to_antigravity", "send_task", "get_task", "wait_task", "list_tasks", "cancel_task",
+    "delegate_to_codex", "delegate_to_antigravity", "ask_model", "send_task", "get_task", "wait_task", "list_tasks", "cancel_task",
   ];
   const report = {
     status: "unavailable", message: "当前 Codex 尚未建立可用的本机连接，未重读配置。",

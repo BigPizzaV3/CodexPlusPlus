@@ -29,15 +29,141 @@ use crate::gateway::pipeline::{
 use crate::gateway::route;
 use crate::gateway::store::{GatewaySettings, GatewayStore, token_matches};
 use crate::launcher::{
-    ProxyOpener, ProxyRequestLog, SseSink, current_time_ms, decode_protocol_proxy_request_body,
-    handle_protocol_proxy_connection, header_value_from_headers, log_helper_response,
-    non_stream_body_to_responses, write_http_response,
+    ProxyOpener, ProxyRequestLog, SseSink, current_time_ms,
+    decode_protocol_proxy_request_body_owned, handle_protocol_proxy_connection,
+    header_value_from_headers, log_helper_response, non_stream_body_to_responses, proxy_memory,
+    write_http_response,
 };
 use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse, UpstreamWireApi};
 use crate::settings::SettingsStore;
 use crate::tools::ToolId;
 
 const JSON: &str = "application/json; charset=utf-8";
+/// 上游错误体最多读这么多（#3362）：上游异常时可能回一整页 HTML 或超长原文，不必整段收进内存。
+const ERROR_BODY_READ_LIMIT: usize = 4 * 1024 * 1024;
+/// 与 protocol_proxy 里压缩触发项的类型一致：裁剪流式上下文时要保留它。
+const COMPACTION_TRIGGER_TYPE: &str = "compaction_trigger";
+
+/// 按上限读取响应体。返回的布尔值表示是否因超限被截断（此时不再继续读剩余部分）。
+async fn read_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
+}
+
+/// 流式回调（响应中间件、工具还原、非流式转换）用的请求上下文。
+///
+/// 长请求不再整份克隆 Responses 正文：只复制裁剪后留得下的部分（顶层字段、最后一条用户消息、
+/// 工具搜索输出和压缩触发项），其余 input 项保留占位。与直连代理对长请求的裁剪口径一致
+/// （见 `crate::protocol_proxy::trim_response_context`）。
+fn stream_context(responses_body: &Value, raw_body_len: usize) -> Value {
+    if raw_body_len < crate::launcher::LARGE_REQUEST_BYTES {
+        return responses_body.clone();
+    }
+    let Some(map) = responses_body.as_object() else {
+        return responses_body.clone();
+    };
+    let mut slim = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let value = if key == "input" {
+            match value.as_array() {
+                Some(items) => {
+                    let last_user = items.iter().rposition(|item| {
+                        item.get("role").and_then(Value::as_str) == Some("user")
+                    });
+                    Value::Array(
+                        items
+                            .iter()
+                            .enumerate()
+                            .map(|(index, item)| {
+                                let keep = Some(index) == last_user
+                                    || matches!(
+                                        item.get("type").and_then(Value::as_str),
+                                        Some("tool_search_output" | COMPACTION_TRIGGER_TYPE)
+                                    );
+                                if keep { item.clone() } else { Value::Null }
+                            })
+                            .collect(),
+                    )
+                }
+                None => Value::Null,
+            }
+        } else {
+            value.clone()
+        };
+        slim.insert(key.clone(), value);
+    }
+    let mut slim = Value::Object(slim);
+    crate::protocol_proxy::trim_response_context(&mut slim);
+    slim
+}
+
+/// 本机提交余量不足：按客户端的错误格式回 503，带 local_memory_pressure 标记（#3362）。
+async fn write_memory_pressure(
+    stream: &mut tokio::net::TcpStream,
+    dialect: &Dialect,
+) -> anyhow::Result<()> {
+    let mut body = dialect.error_body(503, proxy_memory::PRESSURE_MESSAGE);
+    // Gemini 的 error.code 是数字状态码，不改写；其余格式补上字符串 code。
+    if !matches!(dialect, Dialect::Gemini { .. })
+        && let Some(error) = body.get_mut("error").and_then(Value::as_object_mut)
+    {
+        error.insert(
+            "code".to_string(),
+            Value::String(proxy_memory::PRESSURE_CODE.to_string()),
+        );
+    }
+    proxy_memory::write_pressure_response_with_body(stream, JSON, &serde_json::to_vec(&body)?).await
+}
+
+/// #3839：同一绑定也供 Copilot 使用，只有独立 Claude 窗口请求另一套发现列表。
+pub const VSCODE_CLAUDE_HEADER: &str = "x-codex-plus-vscode-claude";
+const VSCODE_CLAUDE_PREFIX: &str = "claude-cpx-vscode-";
+
+/// SDK 只发现名称中带 claude 或 anthropic 的模型；VS Code 还会去掉 Claude 版本的
+/// 日期并替换点号。传输名按原始 ID 生成，组改名、列表换序、重启均不受影响。
+pub fn vscode_claude_model(model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{VSCODE_CLAUDE_PREFIX}{:x}", Sha256::digest(model.as_bytes()))
+}
+
+fn is_vscode(agent: &ToolId) -> bool {
+    matches!(agent.as_str(), "vscode" | "vscode-insiders")
+}
+
+fn restore_vscode_claude_model(
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    request: &mut Value,
+) -> Result<(), &'static str> {
+    if is_vscode(agent)
+        && let Some(Value::String(id)) = request.get_mut("model")
+        && id.trim_start().starts_with(VSCODE_CLAUDE_PREFIX)
+    {
+        let (alias, _) = crate::model_suffix::parse_model_suffix(id);
+        // 仅处理本机生成的完整传输名，供应商模型也可能恰好以同一前缀开头。
+        let suffix = &alias[VSCODE_CLAUDE_PREFIX.len()..];
+        if suffix.len() != 64 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        // SDK 会缓存发现结果。已移除的别名不能按未知模型策略偷偷落到默认模型。
+        *id = exposed_models(gateway, agent)
+            .into_iter()
+            .find(|model| vscode_claude_model(model).eq_ignore_ascii_case(&alias))
+            .ok_or("VS Code 的网关模型已不可用，请刷新列表后重新选择")?;
+    }
+    Ok(())
+}
 
 /// 把 `/gw/claude/v1/messages` 拆成 (Agent, `/messages`)：去掉 `/v1` 前缀，兼容不带版本的写法。
 pub fn split_gateway_path(path: &str) -> Option<(ToolId, String)> {
@@ -129,15 +255,19 @@ async fn write_files_response(
 }
 
 /// `/gw/*` 的总入口，由 helper 连接处理函数调用。
+///
+/// 正文按值传入：helper 把已经收完的缓冲整份移交进来，解码时直接变成 String，
+/// 不再在整个流式响应期间另外保留一份原文（#3362）。
 pub(crate) async fn handle(
     stream: &mut tokio::net::TcpStream,
     method: &str,
     path: &str,
     headers: &str,
-    body: &[u8],
+    body: impl Into<Vec<u8>>,
     read_ahead: Vec<u8>,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
+    let body: Vec<u8> = body.into();
     // `path` 带查询串：取出 Gemini 的 `?key=` 后去掉，后面的日志、路由都只用路径。
     let query_key = query_param(path, "key");
     let path = path.split('?').next().unwrap_or(path);
@@ -224,7 +354,8 @@ pub(crate) async fn handle(
             )).await
         }
         (ToolId::Unknown(_), "POST", "/chat/completions") => {
-            handle_claude_messages(
+            // 装箱：对话入口的 future 很大，内联会把整个分派 future 撑大（#3362）。
+            Box::pin(handle_claude_messages(
                 stream,
                 &gateway,
                 agent.clone(),
@@ -237,14 +368,14 @@ pub(crate) async fn handle(
                 headers,
                 body,
                 remote_addr_text,
-            )
+            ))
             .await
         }
         (ToolId::Unknown(_), "GET", "/v1beta/models") => {
             handle_gemini_models(stream, &gateway, &agent).await
         }
         (ToolId::Claude | ToolId::Unknown(_), "POST", "/messages") => {
-            handle_claude_messages(
+            Box::pin(handle_claude_messages(
                 stream,
                 &gateway,
                 agent.clone(),
@@ -254,15 +385,15 @@ pub(crate) async fn handle(
                 headers,
                 body,
                 remote_addr_text,
-            )
+            ))
             .await
         }
         (ToolId::Claude | ToolId::Unknown(_), "POST", "/messages/count_tokens") => {
-            handle_claude_count_tokens(stream, &gateway, headers, body).await
+            handle_claude_count_tokens(stream, &gateway, &agent, headers, body).await
         }
-        (_, "GET", "/models") => handle_models(stream, &gateway, &agent).await,
+        (_, "GET", "/models") => handle_models(stream, &gateway, &agent, headers).await,
         (ToolId::Codex, "POST", "/files") => {
-            let result = super::responses_files::upload(&gateway, headers, body).await;
+            let result = super::responses_files::upload(&gateway, headers, &body).await;
             write_files_response(stream, result).await
         }
         (ToolId::Codex, "DELETE", file) if file.starts_with("/files/") => {
@@ -273,11 +404,14 @@ pub(crate) async fn handle(
         // 旧版 Codex 以 ChatGPT 身份接入时远程压缩发 `/responses/compact`，原路径一路带给上游。
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "POST", "/responses")
         | (ToolId::Codex, "POST", "/responses/compact") => {
-            let request_body = match decode_protocol_proxy_request_body(
+            let request_body = match decode_protocol_proxy_request_body_owned(
                 body,
                 header_value_from_headers(headers, "content-encoding").as_deref(),
             ) {
                 Ok(body) => body,
+                Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+                    return proxy_memory::write_pressure_response(stream).await;
+                }
                 Err(error) => return write_error(stream, &agent, 400, &error.to_string()).await,
             };
             let user_agent = header_value_from_headers(headers, "user-agent");
@@ -316,7 +450,7 @@ pub(crate) async fn handle(
                 &agent,
                 ImageRequest {
                     edits: tail == "/images/edits",
-                    body,
+                    body: &body,
                     content_type: &content_type,
                     user_agent: user_agent.as_deref(),
                 },
@@ -1056,7 +1190,7 @@ async fn handle_gemini(
     method: &str,
     path: &str,
     headers: &str,
-    body: &[u8],
+    body: Vec<u8>,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::gateway::gemini_inbound::GeminiAction;
@@ -1068,15 +1202,22 @@ async fn handle_gemini(
         return write_dialect_error(stream, &dialect, 405, "只支持 POST").await;
     }
     if matches!(action, GeminiAction::CountTokens) {
+        let _memory = match proxy_memory::reserve(body.len(), proxy_memory::Route::Gateway).await {
+            Ok(reservation) => reservation,
+            Err(proxy_memory::MemoryPressure) => {
+                return write_memory_pressure(stream, &dialect).await;
+            }
+        };
         // 本地粗估，不发上游。
-        let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        drop(body);
         let total = crate::gateway::gemini_inbound::estimate_input_tokens(&request);
         let reply = json!({ "totalTokens": total });
         write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&reply)?).await?;
         stream.shutdown().await?;
         return Ok(());
     }
-    handle_claude_messages(
+    Box::pin(handle_claude_messages(
         stream,
         gateway,
         agent,
@@ -1086,7 +1227,7 @@ async fn handle_gemini(
         headers,
         body,
         remote_addr_text,
-    )
+    ))
     .await
 }
 
@@ -1169,17 +1310,28 @@ async fn handle_claude_messages(
     method: &str,
     path: &str,
     headers: &str,
-    body: &[u8],
+    body: Vec<u8>,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
-    let request_text = match decode_protocol_proxy_request_body(
+    let request_text = match decode_protocol_proxy_request_body_owned(
         body,
         header_value_from_headers(headers, "content-encoding").as_deref(),
     ) {
         Ok(text) => text,
+        Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+            return write_memory_pressure(stream, &dialect).await;
+        }
         Err(error) => return write_dialect_error(stream, &dialect, 400, &error.to_string()).await,
     };
-    let request: Value = match serde_json::from_str(&request_text) {
+    let raw_body_len = request_text.len();
+    // 在解析、入站转换和转发上游之前做网关预留，持有到响应结束（#3362）。
+    let _memory = match proxy_memory::reserve(raw_body_len, proxy_memory::Route::Gateway).await {
+        Ok(reservation) => reservation,
+        Err(proxy_memory::MemoryPressure) => {
+            return write_memory_pressure(stream, &dialect).await;
+        }
+    };
+    let mut request: Value = match serde_json::from_str(&request_text) {
         Ok(value) => value,
         Err(error) => {
             return write_dialect_error(
@@ -1191,6 +1343,13 @@ async fn handle_claude_messages(
             .await;
         }
     };
+    // 解析完立刻释放原文；只有开了请求检查器才保留到 begin_capture（仍在首个 .await 之前释放，#3362）。
+    let capture_text = super::capture::is_enabled().then_some(request_text);
+    if matches!(dialect, Dialect::Anthropic)
+        && let Err(reason) = restore_vscode_claude_model(gateway, &agent, &mut request)
+    {
+        return write_dialect_error(stream, &dialect, 400, reason).await;
+    }
     // Gemini 的模型名和是否流式在路径里，不在请求体里。
     let (client_model, wants_stream) = match &dialect {
         Dialect::Gemini { model, stream } => (model.clone(), *stream),
@@ -1213,7 +1372,6 @@ async fn handle_claude_messages(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
-    let mut request = request;
     // DSH 会将会话头补进已脱敏的正文，所有来源都要先检查。单独匹配，避免把
     // 只存在于请求头的原值加入模型回复的占位符还原表。
     let mut cache_redaction = if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. }) {
@@ -1257,7 +1415,7 @@ async fn handle_claude_messages(
     );
     request_log.set_agent(&agent);
     let live_request_id = request_log.entry.id.clone();
-    if super::capture::is_enabled() {
+    if let Some(capture_text) = capture_text {
         let header_pairs = parse_raw_header_pairs(headers);
         super::capture::begin_capture(
             &live_request_id,
@@ -1267,7 +1425,7 @@ async fn handle_claude_messages(
             &client_model,
             wants_stream,
             &header_pairs,
-            request_text.as_bytes(),
+            capture_text.as_bytes(),
         );
     }
 
@@ -1351,6 +1509,10 @@ async fn handle_claude_messages(
         }
     };
     let input_estimate = dialect.estimate_input_tokens(&request);
+    // 流式回调只留裁剪后的轻量上下文，整份 Responses 正文直接移交给上游管道，不再克隆（#3362）。
+    let response_context = stream_context(&responses_body, raw_body_len);
+    // 非 Anthropic 入站（Chat / Gemini）不需要原样透传，立刻释放入站 JSON（#3362）。
+    let passthrough_request = matches!(dialect, Dialect::Anthropic).then_some(request);
     let session_headers = ProxySessionHeaders {
         session_id: session.as_deref(),
         thread_id: None,
@@ -1361,10 +1523,10 @@ async fn handle_claude_messages(
         &settings,
         &plan,
         GatewayRequest {
-            responses_body: responses_body.clone(),
+            responses_body,
             // 只有 Anthropic 入站能原样转发给 Anthropic 上游。
-            anthropic: matches!(dialect, Dialect::Anthropic).then_some(AnthropicPassthrough {
-                body: &request,
+            anthropic: passthrough_request.as_ref().map(|body| AnthropicPassthrough {
+                body,
                 beta: beta.as_deref(),
             }),
             user_agent: user_agent.as_deref(),
@@ -1380,9 +1542,28 @@ async fn handle_claude_messages(
         cache_session.as_deref(),
     )
     .await;
+    // 上游请求已结束握手或失败，不再把整份 Anthropic 原始请求留到流式转发阶段（#3362）。
+    drop(passthrough_request);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
+            if error
+                .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
+                .is_some()
+                || error.downcast_ref::<proxy_memory::MemoryPressure>().is_some()
+            {
+                let message = crate::protocol_proxy::error_chain(&error);
+                request_log.entry.locally_rejected = true;
+                request_log.record_error("503 Service Unavailable", message);
+                log_helper_response(
+                    "gateway.claude_memory_pressure",
+                    method,
+                    path,
+                    "503",
+                    remote_addr_text,
+                );
+                return write_memory_pressure(stream, &dialect).await;
+            }
             let message = crate::protocol_proxy::error_chain(&error);
             let status = if is_client_rejection(&error) {
                 400
@@ -1443,7 +1624,22 @@ async fn handle_claude_messages(
             request_log.record_trace(&trace, response.status_code, wants_stream);
             if !response.is_success() {
                 let content_type = response.content_type.clone();
-                let raw_body = response.read_body().await.unwrap_or_default();
+                let raw_body = if response.buffered_body.is_none()
+                    && let Some(inner) = response.response.take()
+                {
+                    let mut bytes = std::mem::take(&mut response.stream_prefix);
+                    if let Ok((chunk, _)) = read_capped(
+                        inner,
+                        ERROR_BODY_READ_LIMIT.saturating_sub(bytes.len()),
+                    )
+                    .await
+                    {
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    bytes
+                } else {
+                    response.read_body().await.unwrap_or_default()
+                };
                 if super::capture::is_enabled() {
                     super::capture::set_upstream_response(
                         &live_request_id,
@@ -1472,7 +1668,7 @@ async fn handle_claude_messages(
             let upstream_json = response.content_type.to_ascii_lowercase().contains("json");
             if wants_stream && upstream_json {
                 // 上游没理会 stream:true、回了整段 JSON：转成完整消息后再拆成事件流。
-                let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body, Some(live_request_id.as_str())).await {
+                let (responses_json, usage) = match read_pipeline_json(&mut response, &response_context, Some(live_request_id.as_str())).await {
                     Ok(json) => json,
                     Err(error) => {
                         return write_bad_upstream(
@@ -1521,9 +1717,9 @@ async fn handle_claude_messages(
                     live_request_id: Some(live_request_id.as_str()),
                 };
                 // 与直连共用搜索编排和用量记录，在转换成客户端格式前应用响应中间件。
-                let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
+                let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&response_context)).await;
                 let (upstream_failure, upstream_detail) = crate::launcher::forward_upstream_stream(
-                    &mut filtered, &mut response, Some(&responses_body), session_headers,
+                    &mut filtered, &mut response, Some(&response_context), session_headers,
                     session.as_deref(), false, &mut None, &mut request_log,
                 ).await?;
                 let explicit_chat_zero = filtered.is_unmodified()
@@ -1586,7 +1782,7 @@ async fn handle_claude_messages(
                 }
                 return Ok(());
             }
-            let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body, Some(live_request_id.as_str())).await {
+            let (responses_json, usage) = match read_pipeline_json(&mut response, &response_context, Some(live_request_id.as_str())).await {
                 Ok(json) => json,
                 Err(error) => {
                     return write_bad_upstream(
@@ -1710,7 +1906,11 @@ async fn write_native(
         anyhow::bail!("缺少上游响应");
     };
     if !response.is_stream {
-        let body = upstream.bytes().await?;
+        let body = if (200..300).contains(&response.status_code) {
+            upstream.bytes().await?.to_vec()
+        } else {
+            read_capped(upstream, ERROR_BODY_READ_LIMIT).await?.0
+        };
         if super::capture::is_enabled() {
             super::capture::set_upstream_response(&request_log.entry.id, response.status_code, &body);
         }
@@ -1934,36 +2134,64 @@ impl AnthropicSseObserver {
     }
 }
 
-/// count_tokens：第一个候选是 Anthropic 上游时原样问它，否则本地估算。
+/// count_tokens 也包含完整上下文，只能使用当前已鉴权的 Agent 绑定。
+/// 第一个候选是 Anthropic 上游时按相同的脱敏策略询问，否则本地估算。
 async fn handle_claude_count_tokens(
     stream: &mut tokio::net::TcpStream,
     gateway: &GatewaySettings,
+    agent: &ToolId,
     headers: &str,
-    body: &[u8],
+    body: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let agent = ToolId::Claude;
-    let mut request: Value = match serde_json::from_slice(body) {
-        Ok(value) => value,
+    let text = match decode_protocol_proxy_request_body_owned(
+        body,
+        header_value_from_headers(headers, "content-encoding").as_deref(),
+    ) {
+        Ok(text) => text,
+        Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+            return write_memory_pressure(stream, &Dialect::Anthropic).await;
+        }
+        Err(error) => return write_dialect_error(stream, &Dialect::Anthropic, 400, &error.to_string()).await,
+    };
+    let _memory = match proxy_memory::reserve(text.len(), proxy_memory::Route::Gateway).await {
+        Ok(reservation) => reservation,
+        Err(proxy_memory::MemoryPressure) => {
+            return write_memory_pressure(stream, &Dialect::Anthropic).await;
+        }
+    };
+    let mut request: Value = match serde_json::from_str(&text) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(_) => {
+            return write_dialect_error(stream, &Dialect::Anthropic, 400, "请求体必须是 JSON 对象").await;
+        }
         Err(error) => {
-            return write_error(
+            return write_dialect_error(
                 stream,
-                &agent,
+                &Dialect::Anthropic,
                 400,
                 &format!("请求体不是有效的 JSON：{error}"),
             )
             .await;
         }
     };
+    // 解析完立刻释放原文（#3362）。
+    drop(text);
+    if let Err(reason) = restore_vscode_claude_model(gateway, agent, &mut request) {
+        return write_dialect_error(stream, &Dialect::Anthropic, 400, reason).await;
+    }
     let model = request
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     // 只是数 token，不真正发请求：用预览，别推进模型组轮换和 Key 轮询的进度。
-    if let Ok(plan) = route::preview_plan_for_request(gateway, &agent, &model, None, &request)
+    if let Ok(plan) = route::preview_plan_for_request(gateway, agent, &model, None, &request)
         && let Some(candidate) = plan.candidates.first()
         && candidate.relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
     {
+        if let Some(mut session) = super::redaction::RedactionSession::from_settings(&gateway.redaction) {
+            session.redact_json_value(&mut request);
+        }
         request["model"] = Value::String(candidate.upstream_model.clone());
         anthropic_inbound::sanitize_for_native_anthropic(&mut request);
         let relay = &candidate.relay;
@@ -1980,7 +2208,7 @@ async fn handle_claude_count_tokens(
             }
             if let Ok(response) = crate::protocol_proxy::send_upstream_request(builder).await
                 && response.status().is_success()
-                && let Ok(bytes) = response.bytes().await
+                && let Ok((bytes, false)) = read_capped(response, ERROR_BODY_READ_LIMIT).await
             {
                 write_http_response(stream, "200 OK", JSON, &bytes).await?;
                 stream.shutdown().await?;
@@ -1999,8 +2227,13 @@ async fn handle_models(
     stream: &mut tokio::net::TcpStream,
     gateway: &GatewaySettings,
     agent: &ToolId,
+    headers: &str,
 ) -> anyhow::Result<()> {
     let models = exposed_models(gateway, agent);
+    let sdk_ids = (is_vscode(agent)
+        && header_value_from_headers(headers, VSCODE_CLAUDE_HEADER).as_deref() == Some("1"))
+        .then(|| models.iter().map(|model| vscode_claude_model(model)).collect::<Vec<_>>());
+    let ids = sdk_ids.as_ref().unwrap_or(&models);
     let body = match agent {
         ToolId::Claude => json!({
             "data": models.iter().map(|model| json!({
@@ -2057,9 +2290,9 @@ async fn handle_models(
         // 通用 Agent 不知道用哪种协议来问：一份同时符合 OpenAI 与 Anthropic 格式的列表。
         ToolId::Unknown(_) => json!({
             "object": "list",
-            "data": models.iter().map(|model| {
+            "data": models.iter().zip(ids).map(|(model, id)| {
                 let mut row = json!({
-                    "id": model,
+                    "id": id,
                     "object": "model",
                     "type": "model",
                     "display_name": route::model_display_name(gateway, model),
@@ -2075,8 +2308,8 @@ async fn handle_models(
                 row
             }).collect::<Vec<_>>(),
             "has_more": false,
-            "first_id": models.first(),
-            "last_id": models.last()
+            "first_id": ids.first(),
+            "last_id": ids.last()
         }),
         ToolId::Codex => json!({
             "object": "list",
@@ -2148,6 +2381,33 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn vscode_claude_only_interprets_complete_transport_aliases() {
+        let gateway = GatewaySettings::default();
+        let tool = ToolId::Unknown("vscode".into());
+        for model in ["claude-cpx-vscode-local".to_owned(), format!("{VSCODE_CLAUDE_PREFIX}{}", "z".repeat(64))] {
+            let mut request = json!({"model": model});
+            restore_vscode_claude_model(&gateway, &tool, &mut request).unwrap();
+            assert_eq!(request["model"], model);
+        }
+        use sha2::Digest;
+        let mut gateway = gateway;
+        gateway.bindings.insert("vscode".into(), AgentBinding {
+            enabled: true,
+            model: "test".into(),
+            ..Default::default()
+        });
+        let id = format!("{VSCODE_CLAUDE_PREFIX}{:X}", sha2::Sha256::digest(b"test"));
+        let mut spaced = json!({"model": format!("  {id}[1M]  ")});
+        restore_vscode_claude_model(&gateway, &tool, &mut spaced).unwrap();
+        assert_eq!(spaced["model"], "test");
+        let removed = vscode_claude_model("no-longer-available");
+        let mut request = json!({"model": format!("{removed}[1M]")});
+        assert!(restore_vscode_claude_model(&gateway, &tool, &mut request).is_err());
+        restore_vscode_claude_model(&gateway, &ToolId::Claude, &mut request).unwrap();
+        assert_eq!(request["model"], format!("{removed}[1M]"));
+    }
 
     #[test]
     fn cooling_response_identifies_requested_channel_without_disclosing_provider() {
@@ -2262,7 +2522,7 @@ mod tests {
             "POST",
             "/gw/dsh/v1/chat/completions",
             &format!("POST / HTTP/1.1\r\n{header}\r\n"),
-            &serde_json::to_vec(body).unwrap(),
+            serde_json::to_vec(body).unwrap(),
             None,
         )
         .await
@@ -2420,7 +2680,7 @@ mod tests {
                 .await
                 .unwrap();
         } else {
-            handle_models(&mut server, gateway, agent).await.unwrap();
+            handle_models(&mut server, gateway, agent, "").await.unwrap();
         }
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
@@ -2700,5 +2960,82 @@ mod tests {
             observer.push(format!("data: {event}\n\n").as_bytes());
             assert_eq!(observer.usage().unwrap().cached_tokens_known, known);
         }
+    }
+
+    #[tokio::test]
+    async fn handle_claude_messages_preserves_local_memory_pressure_headers_and_code() {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": {
+                    "type": "server_error",
+                    "code": crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE,
+                    "message": "本机内存不足，本次请求尚未转发"
+                }
+            })))
+            .mount(&upstream)
+            .await;
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "claude-mem-pressure".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", upstream.uri()),
+                api_key: "mock".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.bindings.insert(
+            "claude".into(),
+            AgentBinding {
+                enabled: true,
+                model: "m".into(),
+                ..Default::default()
+            },
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let body = serde_json::to_vec(&json!({
+            "model": "m",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        handle_claude_messages(
+            &mut server,
+            &gateway,
+            ToolId::Claude,
+            Dialect::Anthropic,
+            "POST",
+            "/gw/claude/v1/messages",
+            "POST /gw/claude/v1/messages HTTP/1.1\r\n",
+            body,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        let (head, json_body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable"), "{head}");
+        assert!(
+            head.contains(&format!("{}: 1", proxy_memory::PRESSURE_HEADER)),
+            "{head}"
+        );
+        let parsed: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["error"]["code"], proxy_memory::PRESSURE_CODE);
     }
 }

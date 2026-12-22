@@ -9,17 +9,29 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 #[derive(Default)]
 struct MockState {
+    chats: usize,
+    model_settings: Value,
     unavailable: Option<String>,
     messages: Vec<ChatMessage>,
     rev: u64,
     next_id: u64,
     sent: Vec<(String, Option<String>, Role)>,
+    sent_details: Vec<SentToJiajia>,
     /// 会话还挂着的请求（请求 id 的 JSON 文本）。
     live: HashMap<String, Vec<String>>,
     responded: Vec<(String, Value, Value)>,
     resolved: Vec<u64>,
     /// 加加的 focus_thread 留下的请求。
     focus_request: Option<crate::remote_control::jiajia::FocusRequest>,
+}
+
+struct SentToJiajia {
+    text: String,
+    by: Option<String>,
+    role: Role,
+    attachments: Vec<crate::remote_control::uploads::Attachment>,
+    documents: Vec<(String, String)>,
+    guard: Option<crate::remote_control::jiajia::AttachmentGuard>,
 }
 
 struct MockJiajia(Mutex<MockState>);
@@ -84,7 +96,26 @@ impl MockJiajia {
 
 #[async_trait]
 impl JiajiaPort for MockJiajia {
+    fn needs_model(&self) -> bool {
+        self.lock().model_settings["configured"] == false
+    }
+    async fn new_chat(&self) -> anyhow::Result<()> {
+        self.lock().chats += 1;
+        Ok(())
+    }
+
+    async fn model_settings(&self, change: &Value) -> anyhow::Result<Value> {
+        let mut state = self.lock();
+        for (key, value) in change.as_object().unwrap() {
+            state.model_settings[key] = value.clone();
+        }
+        Ok(state.model_settings.clone())
+    }
+
     async fn unavailable_reason(&self) -> Option<String> {
+        if self.needs_model() {
+            return Some("加加还没选模型".into());
+        }
         self.lock().unavailable.clone()
     }
 
@@ -104,8 +135,27 @@ impl JiajiaPort for MockJiajia {
         tokio::time::sleep(timeout.min(Duration::from_millis(20))).await;
     }
 
-    async fn send(&self, text: &str, by: Option<String>, role: Role) -> anyhow::Result<()> {
-        self.lock().sent.push((text.to_string(), by.clone(), role));
+    async fn send(
+        &self,
+        text: &str,
+        by: Option<String>,
+        role: Role,
+        attachments: Vec<crate::remote_control::uploads::Attachment>,
+        documents: Vec<(String, String)>,
+        guard: Option<crate::remote_control::jiajia::AttachmentGuard>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut state = self.lock();
+            state.sent.push((text.to_string(), by.clone(), role));
+            state.sent_details.push(SentToJiajia {
+                text: text.to_string(),
+                by: by.clone(),
+                role,
+                attachments,
+                documents,
+                guard,
+            });
+        }
         self.push("user", text, by.as_deref(), None);
         Ok(())
     }
@@ -314,7 +364,7 @@ fn owner_is_linked_user_or_the_single_allowlisted_peer() {
 fn card_text_lists_the_options_the_request_supports() {
     let request = command_request(json!(7), json!(["accept", "acceptForSession", "decline"]));
     let options = card_options(&request);
-    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false };
+    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false, unseen: false };
     let text = card_text(&card, &request, 0);
     assert!(text.starts_with("⚠️ #2 会话「修 bug」等你审批：要运行命令 `cargo test`"), "{text}");
     assert!(text.ends_with("回复 1 同意 · 2 本会话都同意 · 3 拒绝"), "{text}");
@@ -330,6 +380,105 @@ fn card_text_lists_the_options_the_request_supports() {
 }
 
 // ---------- 模式 ----------
+
+#[tokio::test]
+async fn unconfigured_jiajia_inherits_once_and_handles_weixin_effort_before_direct_routing() {
+    let fixture = Fixture::new().await;
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    let bridge = fixture.bridge().with_model_defaults("test", "provider/sol", "medium");
+    say(&bridge, "me", "/status").await;
+    assert!(fixture.gateway.texts().last().unwrap().contains("当前模式：加加"));
+    assert!(fixture.gateway.texts().last().unwrap().contains("模型：provider/sol\n推理强度：medium"));
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], false);
+    assert_eq!(say(&bridge, "me", "你好").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().model_settings, json!({"configured":true,"model":"provider/sol","effort":"medium"}));
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert_eq!(fixture.jiajia.lock().chats, 1);
+    fixture.jiajia.lock().model_settings = json!({"configured":false});
+    for text in ["切换强度为low", "切换模型推理强度为 low", "把推理强度设置为 LOW。"] {
+        assert_eq!(say(&bridge, "me", text).await, Inbound::Handled);
+        assert!(fixture.gateway.texts().last().unwrap().contains("加加设置已更新"));
+    }
+    assert_eq!(fixture.jiajia.lock().model_settings["configured"], true);
+    assert_eq!(fixture.jiajia.lock().model_settings["model"], "provider/sol");
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "low");
+    assert_eq!(fixture.jiajia.sent().len(), 1);
+    assert_eq!(say(&bridge, "friend", "切换强度为low").await, Inbound::Handled);
+    assert!(fixture.gateway.texts().last().unwrap().contains("直连设置已更新"));
+}
+
+#[tokio::test]
+async fn natural_language_tasks_pass_through_and_model_effort_fallback_is_consistent_across_modes() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let account = uuid::Uuid::new_v4().to_string();
+    let catalog = json!({
+        "models": ["cpx-a/gpt-6.3-astra", "cpx-a/gpt-5", "cpx-a/gpt-no-default"],
+        "modelMetadata": {
+            "cpx-a/gpt-6.3-astra": {
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": ["low", "high", "persistent"]
+            },
+            "cpx-a/gpt-5": {
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": ["low", "medium", "high"]
+            },
+            "cpx-a/gpt-no-default": {
+                "supportedReasoningEfforts": ["low", "high"]
+            }
+        }
+    });
+    let bridge = fixture
+        .bridge()
+        .with_model_defaults(&account, "cpx-a/gpt-6.3-astra", "persistent");
+    bridge.set_test_catalog(catalog);
+
+    // 1. 普通任务句子不被自然语言设置拦截，正常交给加加
+    for sentence in [
+        "把模型切换到 gpt-5 后帮我排查登录报错",
+        "模型切换到 X 之后还是很慢，怎么回事",
+    ] {
+        assert_eq!(say(&bridge, "me", sentence).await, Inbound::Handled);
+        assert_eq!(fixture.jiajia.sent().last().unwrap().0, sentence);
+    }
+
+    // 2. 加加路径：先设 persistent，再只换模型到不支持 persistent 的 gpt-5 -> 回退到 medium 并说明
+    fixture.jiajia.lock().model_settings = json!({"configured": true, "model": "cpx-a/gpt-6.3-astra", "effort": "persistent"});
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("加加设置已更新") && reply.contains("模型：cpx-a/gpt-5") && reply.contains("推理强度：medium"), "{reply}");
+    assert!(reply.contains("persistent") && reply.contains("默认档位"), "{reply}");
+    assert_eq!(fixture.jiajia.lock().model_settings["effort"], "medium");
+    // 明确指定不支持的档位：报错并提示可用档位
+    assert_eq!(say(&bridge, "me", "/Effort persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+
+    // 3. 专注路径：只换模型回退默认档位并说明；明确指定不支持档位报错提示可用档位
+    let mut view = fixture.sessions.thread_view("11111111-aaaa-4000-8000-000000000001").await.unwrap().unwrap();
+    view["controls"] = json!({"model": "cpx-a/gpt-6.3-astra", "effort": "persistent"});
+    fixture.sessions.set_view("11111111-aaaa-4000-8000-000000000001", view);
+    say(&bridge, "me", "/focus 11111111").await;
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("专注会话设置已更新") && reply.contains("推理强度：medium") && reply.contains("persistent"), "{reply}");
+    assert_eq!(say(&bridge, "me", "/Model gpt-5 persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+    say(&bridge, "me", "/exit").await;
+
+    // 4. 直连路径：同样只换模型回退默认档位并说明，明确指定不支持档位报错并提示可用档位
+    say(&bridge, "me", "/direct").await;
+    assert_eq!(say(&bridge, "me", "/Model gpt-5").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("直连设置已更新") && reply.contains("模型：cpx-a/gpt-5") && reply.contains("推理强度：medium"), "{reply}");
+    assert!(reply.contains("persistent") && reply.contains("默认档位"), "{reply}");
+    assert_eq!(say(&bridge, "me", "/Effort persistent").await, Inbound::Handled);
+    let err = fixture.gateway.texts().pop().unwrap();
+    assert!(err.contains("模型设置失败") && err.contains("low / medium / high"), "{err}");
+    // 确认普通消息在直连模式下同样放行
+    assert_eq!(say(&bridge, "me", "把模型切换到 gpt-5 后帮我排查登录报错").await, Inbound::Direct);
+}
 
 #[tokio::test]
 async fn default_mode_uses_jiajia_when_available_and_falls_back_once_when_not() {
@@ -484,7 +633,7 @@ async fn status_reports_mode_availability_and_push() {
     let text = fixture.gateway.texts().pop().unwrap();
     assert!(text.contains("当前模式：加加（默认）"), "{text}");
     assert!(text.contains("加加：可用"), "{text}");
-    assert!(text.contains("推送到微信：关"), "{text}");
+    assert!(text.contains("推送到微信：已关闭"), "{text}");
     fixture.jiajia.set_unavailable(Some("远程控制没开"));
     say(&bridge, "me", "/status").await;
     let text = fixture.gateway.texts().pop().unwrap();
@@ -494,7 +643,7 @@ async fn status_reports_mode_availability_and_push() {
 }
 
 #[tokio::test]
-async fn attachments_sent_to_jiajia_get_a_text_only_note() {
+async fn failed_attachment_download_does_not_send_empty_jiajia_turn() {
     let fixture = Fixture::new().await;
     let bridge = fixture.bridge();
     let image: WeixinMessage = serde_json::from_value(json!({
@@ -503,14 +652,274 @@ async fn attachments_sent_to_jiajia_get_a_text_only_note() {
     }))
     .unwrap();
     assert_eq!(bridge.handle_inbound(&image, "").await, Inbound::Handled);
-    assert!(fixture.gateway.texts()[0].contains("加加暂时只看文字，切到 /直连 可以发图片"));
+    assert!(fixture.gateway.texts()[0].contains("附件没收到"));
     assert!(fixture.jiajia.sent().is_empty());
+}
+
+fn encrypt_weixin_media(plaintext: &[u8]) -> (Vec<u8>, String) {
+    use aes_gcm::aes::{Aes128, cipher::{BlockEncryptMut, KeyInit, block_padding::Pkcs7}};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let ciphertext = ecb::Encryptor::<Aes128>::new((&key).into()).encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+    (ciphertext, STANDARD.encode("000102030405060708090a0b0c0d0e0f"))
+}
+
+fn file_item_json(name: &str, url: &str, aes_key: &str) -> Value {
+    json!({
+        "type": 4,
+        "file_item": {
+            "file_name": name,
+            "media": { "full_url": url, "aes_key": aes_key }
+        }
+    })
+}
+
+fn inbound_items(items: Vec<Value>) -> WeixinMessage {
+    serde_json::from_value(json!({
+        "from_user_id": "me",
+        "context_token": "ctx-me",
+        "item_list": items
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn jiajia_forwards_images_and_holds_inbox_guard() {
+    use crate::remote_control::uploads::AttachmentKind;
+    let fixture = Fixture::new().await;
+    let png = b"\x89PNG\r\n\x1a\nfixture-img".to_vec();
+    Mock::given(method("GET"))
+        .and(path("/img"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+        .mount(&fixture.gateway.server)
+        .await;
+    let bridge = fixture.bridge();
+    let img_url = format!("{}/img", fixture.gateway.server.uri());
+
+    // 图片 + 正文
+    let with_text = inbound_items(vec![
+        json!({ "type": 1, "text_item": { "text": "看看这张图" } }),
+        json!({ "type": 2, "image_item": { "url": img_url } }),
+    ]);
+    assert_eq!(bridge.handle_inbound(&with_text, "看看这张图").await, Inbound::Handled);
+
+    // 只有图片没有正文
+    let image_only = inbound_items(vec![json!({ "type": 2, "image_item": { "url": img_url } })]);
+    assert_eq!(bridge.handle_inbound(&image_only, "").await, Inbound::Handled);
+
+    assert!(fixture.gateway.texts().is_empty(), "成功发图不应多出错误提示");
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 2);
+    assert_eq!(details.sent_details[0].text, "看看这张图");
+    assert_eq!(details.sent_details[0].by.as_deref(), Some(SENDER_NAME));
+    assert_eq!(details.sent_details[0].role, Role::Full);
+    assert_eq!(details.sent_details[0].attachments.len(), 1);
+    assert_eq!(details.sent_details[0].attachments[0].kind, AttachmentKind::Image);
+    assert_eq!(std::fs::read(&details.sent_details[0].attachments[0].path).unwrap(), png);
+    assert!(details.sent_details[0].documents.is_empty());
+    assert!(details.sent_details[0].guard.is_some(), "收件目录守卫应交给加加持有");
+
+    assert_eq!(details.sent_details[1].text, "请看附件。");
+    assert_eq!(details.sent_details[1].attachments.len(), 1);
+    assert_eq!(details.sent_details[1].attachments[0].kind, AttachmentKind::Image);
+    assert!(details.sent_details[1].documents.is_empty());
+    assert!(details.sent_details[1].guard.is_some());
+}
+
+#[tokio::test]
+async fn jiajia_inlines_small_text_files_without_exposing_local_paths() {
+    let fixture = Fixture::new().await;
+    let (txt_cipher, aes_key) = encrypt_weixin_media(b"hello jiajia");
+    let (md_cipher, _) = encrypt_weixin_media("# 小结\n内容".as_bytes());
+    Mock::given(method("GET"))
+        .and(path("/note"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(txt_cipher))
+        .mount(&fixture.gateway.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/spec"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(md_cipher))
+        .mount(&fixture.gateway.server)
+        .await;
+    let bridge = fixture.bridge();
+    let dir_str = fixture.dir.path().to_string_lossy().to_string();
+
+    // 小文本 + 正文
+    let with_text = inbound_items(vec![
+        json!({ "type": 1, "text_item": { "text": "帮我总结" } }),
+        file_item_json("notes.txt", &format!("{}/note", fixture.gateway.server.uri()), &aes_key),
+    ]);
+    assert_eq!(bridge.handle_inbound(&with_text, "帮我总结").await, Inbound::Handled);
+
+    // 只有小文本没有正文
+    let doc_only = inbound_items(vec![file_item_json("spec.md", &format!("{}/spec", fixture.gateway.server.uri()), &aes_key)]);
+    assert_eq!(bridge.handle_inbound(&doc_only, "").await, Inbound::Handled);
+
+    assert!(fixture.gateway.texts().is_empty());
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 2);
+    assert_eq!(details.sent_details[0].text, "帮我总结");
+    assert!(details.sent_details[0].attachments.is_empty(), "普通文件不再作为附件传给加加");
+    assert_eq!(details.sent_details[0].documents, [("notes.txt".to_string(), "hello jiajia".to_string())]);
+    assert!(!details.sent_details[0].text.contains(&dir_str) && !details.sent_details[0].text.contains(".codex-plus"));
+
+    assert_eq!(details.sent_details[1].text, "请看附件。");
+    assert!(details.sent_details[1].attachments.is_empty());
+    assert_eq!(details.sent_details[1].documents, [("spec.md".to_string(), "# 小结\n内容".to_string())]);
+}
+
+#[tokio::test]
+async fn jiajia_reports_unreadable_files_without_leaking_paths_or_sending_empty_turns() {
+    let fixture = Fixture::new().await;
+    let (pdf_cipher, aes_key) = encrypt_weixin_media(b"%PDF-1.7");
+    let (rs_cipher, _) = encrypt_weixin_media(b"fn main() {}");
+    let (big_cipher, _) = encrypt_weixin_media(&vec![b'a'; 32 * 1024 + 1]);
+    let (bin_cipher, _) = encrypt_weixin_media(b"a\0b");
+    let (utf8_cipher, _) = encrypt_weixin_media(b"\xff\xfe");
+    for (route, body) in [("/pdf", pdf_cipher), ("/rs", rs_cipher), ("/big", big_cipher), ("/bin", bin_cipher), ("/utf8", utf8_cipher)] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&fixture.gateway.server)
+            .await;
+    }
+    let bridge = fixture.bridge();
+    let dir_str = fixture.dir.path().to_string_lossy().to_string();
+
+    // 只有读不了的文件、没有正文：回复提示并说明切到 /直连 或 /进入，不发“请看附件。”空轮次。
+    let unreadable_only = inbound_items(vec![
+        file_item_json("../../secret-dir/report.pdf", &format!("{}/pdf", fixture.gateway.server.uri()), &aes_key),
+        file_item_json("main.rs", &format!("{}/rs", fixture.gateway.server.uri()), &aes_key),
+        file_item_json("huge.txt", &format!("{}/big", fixture.gateway.server.uri()), &aes_key),
+        file_item_json("bin.csv", &format!("{}/bin", fixture.gateway.server.uri()), &aes_key),
+        file_item_json("gbk.txt", &format!("{}/utf8", fixture.gateway.server.uri()), &aes_key),
+    ]);
+    assert_eq!(bridge.handle_inbound(&unreadable_only, "").await, Inbound::Handled);
+    assert!(fixture.jiajia.sent().is_empty(), "只有读不了的文件时不能发空轮次");
+    let reply = fixture.gateway.texts().pop().unwrap();
+    for expected in ["report.pdf", "main.rs", "huge.txt", "bin.csv", "gbk.txt", "32 KiB", "二进制", "UTF-8", "/直连", "/进入"] {
+        assert!(reply.contains(expected), "提示缺少 {expected}：{reply}");
+    }
+    for forbidden in ["secret-dir", ".codex-plus", "inbox", dir_str.as_str()] {
+        assert!(!reply.contains(forbidden), "提示泄露路径 {forbidden}：{reply}");
+    }
+
+    // 有正文 + 读不了的文件：正文照发，让加加知道未读到的文件名且不泄露路径。
+    let with_text = inbound_items(vec![
+        json!({ "type": 1, "text_item": { "text": "帮我看看这份报告" } }),
+        file_item_json("../../secret-dir/report.pdf", &format!("{}/pdf", fixture.gateway.server.uri()), &aes_key),
+    ]);
+    assert_eq!(bridge.handle_inbound(&with_text, "帮我看看这份报告").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("report.pdf") && reply.contains("/直连") && reply.contains("/进入"), "{reply}");
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 1);
+    let sent = &details.sent_details[0];
+    assert!(sent.text.contains("帮我看看这份报告") && sent.text.contains("report.pdf"), "{}", sent.text);
+    for forbidden in ["secret-dir", ".codex-plus", "inbox", dir_str.as_str()] {
+        assert!(!sent.text.contains(forbidden), "发给加加的文字泄露路径 {forbidden}：{}", sent.text);
+    }
+    assert!(sent.attachments.is_empty());
+    assert!(sent.documents.is_empty());
+}
+
+#[tokio::test]
+async fn jiajia_enforces_cumulative_text_budget_per_message() {
+    let fixture = Fixture::new().await;
+    let first_body = "a".repeat(20 * 1024);
+    let second_body = "b".repeat(20 * 1024);
+    let (first_cipher, aes_key) = encrypt_weixin_media(first_body.as_bytes());
+    let (second_cipher, _) = encrypt_weixin_media(second_body.as_bytes());
+    Mock::given(method("GET"))
+        .and(path("/p1"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first_cipher))
+        .mount(&fixture.gateway.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second_cipher))
+        .mount(&fixture.gateway.server)
+        .await;
+    let bridge = fixture.bridge();
+    let msg = inbound_items(vec![
+        json!({ "type": 1, "text_item": { "text": "合并看看" } }),
+        file_item_json("part1.txt", &format!("{}/p1", fixture.gateway.server.uri()), &aes_key),
+        file_item_json("part2.txt", &format!("{}/p2", fixture.gateway.server.uri()), &aes_key),
+    ]);
+    assert_eq!(bridge.handle_inbound(&msg, "合并看看").await, Inbound::Handled);
+    let reply = fixture.gateway.texts().pop().unwrap();
+    assert!(reply.contains("part2.txt") && reply.contains("累计超过 32 KiB") && reply.contains("/直连") && reply.contains("/进入"), "{reply}");
+    assert!(!reply.contains("part1.txt"), "第一个文件在预算内不应报错：{reply}");
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 1);
+    let sent = &details.sent_details[0];
+    assert!(sent.attachments.is_empty());
+    assert_eq!(sent.documents, [("part1.txt".to_string(), first_body)]);
+    assert!(sent.text.contains("合并看看") && sent.text.contains("part2.txt"));
+    assert!(!sent.text.contains(".codex-plus"));
+}
+
+#[tokio::test]
+async fn jiajia_handles_partial_attachment_failures() {
+    use crate::remote_control::uploads::AttachmentKind;
+    let fixture = Fixture::new().await;
+    let png = b"\x89PNG\r\n\x1a\npartial-ok".to_vec();
+    let (pdf_cipher, aes_key) = encrypt_weixin_media(b"%PDF-1.7");
+    Mock::given(method("GET"))
+        .and(path("/ok-img"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+        .mount(&fixture.gateway.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/denied"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&fixture.gateway.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/manual"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(pdf_cipher))
+        .mount(&fixture.gateway.server)
+        .await;
+    let bridge = fixture.bridge();
+    let msg = inbound_items(vec![
+        json!({ "type": 2, "image_item": { "url": format!("{}/ok-img", fixture.gateway.server.uri()) } }),
+        json!({ "type": 2, "image_item": { "url": format!("{}/denied", fixture.gateway.server.uri()) } }),
+        file_item_json("manual.pdf", &format!("{}/manual", fixture.gateway.server.uri()), &aes_key),
+    ]);
+    assert_eq!(bridge.handle_inbound(&msg, "").await, Inbound::Handled);
+    let texts = fixture.gateway.texts();
+    assert!(texts.iter().any(|t| t.contains("附件没收到")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("manual.pdf") && t.contains("/直连") && t.contains("/进入")), "{texts:?}");
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 1);
+    let sent = &details.sent_details[0];
+    assert!(sent.text.starts_with("请看附件。") && sent.text.contains("manual.pdf"), "{}", sent.text);
+    assert_eq!(sent.attachments.len(), 1);
+    assert_eq!(sent.attachments[0].kind, AttachmentKind::Image);
+    assert_eq!(std::fs::read(&sent.attachments[0].path).unwrap(), png);
+    assert!(sent.documents.is_empty());
+}
+
+#[tokio::test]
+async fn jiajia_plain_text_does_not_download_or_create_inbox() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge();
+    assert_eq!(say(&bridge, "me", "今天有什么进展").await, Inbound::Handled);
+    let requests = fixture.gateway.server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|req| req.method != "GET"), "无附件消息不应发起任何媒体下载请求");
+    assert!(!fixture.dir.path().join(".codex-plus").exists(), "无附件消息不应创建收件目录");
+    let details = fixture.jiajia.lock();
+    assert_eq!(details.sent_details.len(), 1);
+    assert_eq!(details.sent_details[0].text, "今天有什么进展");
+    assert!(details.sent_details[0].attachments.is_empty());
+    assert!(details.sent_details[0].documents.is_empty());
+    assert!(details.sent_details[0].guard.is_none());
 }
 
 // ---------- 转发 ----------
 
 #[tokio::test]
-async fn forwarder_sends_jiajia_replies_and_cards_but_not_user_messages() {
+async fn forwarder_sends_jiajia_web_inputs_replies_and_cards_without_echo() {
     let fixture = Fixture::new().await;
     fixture.jiajia.push("bot", "很早以前的回复", None, None);
     let bridge = fixture.bridge();
@@ -525,11 +934,12 @@ async fn forwarder_sends_jiajia_replies_and_cards_but_not_user_messages() {
     fixture.jiajia.push_card("thread-1", "部署", command_request(json!(7), json!(["accept", "decline"])));
     bridge.forward_once().await;
     let texts = fixture.gateway.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts.len(), 4, "{texts:?}");
     assert_eq!(texts[0], "都在跑，没什么事");
-    assert_eq!(texts[1], "回网页的话", "正在对话时网页上的对话也同步（共用聊天记录）");
-    assert!(texts[2].starts_with("⚠️ #1 会话「部署」等你审批") && texts[2].contains("回复 1 同意 · 2 拒绝"), "{texts:?}");
-    assert!(!texts.iter().any(|text| text.contains("网页上说的话") || text.contains("帮我看看会话") || text.contains("「部署」跑完了")));
+    assert_eq!(texts[1], "电脑端：网页上说的话");
+    assert_eq!(texts[2], "回网页的话");
+    assert!(texts[3].starts_with("⚠️ #1 会话「部署」等你审批") && texts[3].contains("回复 1 同意 · 2 拒绝"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("帮我看看会话") || text.contains("「部署」跑完了")));
     assert!(fixture.gateway.tokens.lock().unwrap().iter().all(|token| token == "ctx-me"), "用本人最近一次的 token");
     assert_eq!(fixture.gateway.typing.lock().unwrap().as_slice(), [1, 2], "回复送到后收起正在输入");
     let logs = fixture.logs();
@@ -586,10 +996,14 @@ async fn several_pending_cards_are_told_apart_by_number() {
     assert!(fixture.gateway.texts().last().unwrap().contains("卡片 #2 可以回复：1 同意 · 2 拒绝并停止"));
 
     say(&bridge, "me", "拒绝 #2").await;
+    // 处理完一张卡片后 card_prompt 清零：光秃秃的数字不再默认批准另一张卡片，需要带编号。
     say(&bridge, "me", "1").await;
+    assert_eq!(fixture.jiajia.lock().responded.len(), 1, "处理完卡片后光秃秃的数字不误批其他卡片");
+    assert_eq!(fixture.jiajia.sent().last().unwrap().0, "1");
+    say(&bridge, "me", "1 #1").await;
     let responded = fixture.jiajia.lock().responded.clone();
     assert_eq!(responded[0], ("thread-2".to_string(), json!(2), json!({ "decision": "cancel" })), "只有 cancel 时「拒绝」就是它");
-    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "只剩一张时不用带编号");
+    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "带编号正常批准剩下的卡片");
 }
 
 /// 卡片之后加加又说了话（比如问「选 1 还是 2」）：光秃秃的数字是在回答加加，要带编号才算审批。
@@ -687,12 +1101,69 @@ async fn push_in_direct_mode_queues_failures_and_backfills_on_the_next_message()
     fixture.gateway.fail.store(false, Ordering::SeqCst);
     assert_eq!(say(&bridge, "me", "我回来了").await, Inbound::Direct);
     let backfill = fixture.gateway.texts().pop().unwrap();
-    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 「测试」出错了"), "{backfill}");
+    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 会话「测试」出错了"), "{backfill}");
     assert_eq!(fixture.gateway.tokens.lock().unwrap().last().unwrap(), "ctx-me", "补发用新 token");
     assert!(bridge.state().pending.is_empty());
     assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
     assert_eq!(fixture.jiajia.lock().responded, [("thread-1".to_string(), json!(5), json!({ "decision": "accept" }))]);
     assert!(fixture.logs().iter().any(|(event, detail)| event == "weixin.jiajia_backlog" && detail["ok"] == true));
+}
+
+#[tokio::test]
+async fn fresh_inbound_during_a_rejected_push_flushes_it_without_a_second_prompt() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.note_token("me", "old");
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    Mock::given(method("POST"))
+        .and(path("/ilink/bot/sendmessage"))
+        .respond_with(move |_: &Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200).set_body_json(json!({"ret":-2})).set_delay(Duration::from_millis(100))
+        })
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&fixture.gateway.server).await;
+    tokio::join!(bridge.deliver(Kind::Reply, "同步".into(), None, None), async {
+        tokio::time::timeout(Duration::from_secs(3), received.notified()).await.unwrap();
+        say(&bridge, "me", "继续").await;
+    });
+    assert!(bridge.state().pending.is_empty());
+    assert_eq!(fixture.gateway.texts(), [format!("{BACKLOG_HEADER}同步")]);
+    assert_eq!(fixture.gateway.tokens.lock().unwrap().as_slice(), ["ctx-me"]);
+}
+
+#[tokio::test]
+async fn long_replies_resume_after_each_confirmed_chunk_even_across_restart() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.note_token("me", "old");
+    let first = "甲".repeat(MAX_REPLY_CHARS);
+    let second = "乙".repeat(MAX_REPLY_CHARS - BACKLOG_HEADER.chars().count());
+    let tail = "丙".repeat(1500);
+    for failed_text in [format!("{second}{}", "丙".repeat(BACKLOG_HEADER.chars().count())), format!("{BACKLOG_HEADER}{tail}")] {
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .and(move |r: &Request| {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                body["msg"]["item_list"][0]["text_item"]["text"] == failed_text
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":-2})))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&fixture.gateway.server).await;
+    }
+    bridge.deliver(Kind::Reply, format!("{first}{second}{tail}"), None, None).await;
+    assert_eq!(fixture.gateway.texts(), [first.clone()]);
+    assert_eq!(bridge.state().pending.len(), 2);
+    say(&bridge, "me", "继续").await;
+    assert_eq!(bridge.state().pending.len(), 1);
+    assert_eq!(bridge.state().pending[0].text, tail);
+    let restarted = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    say(&restarted, "me", "继续").await;
+    assert!(restarted.state().pending.is_empty());
+    assert_eq!(fixture.gateway.texts(), [first, format!("{BACKLOG_HEADER}{second}"), format!("{BACKLOG_HEADER}{tail}")]);
 }
 
 #[tokio::test]

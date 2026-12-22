@@ -2238,6 +2238,93 @@ fn conflicting_receipt_versions_all_compete_during_persistent_replay() {
 }
 
 #[test]
+fn reopened_snapshot_matches_independent_legacy_scan_at_the_same_cutoff() -> anyhow::Result<()> {
+    use crate::usage_history::structured::{Index, RETENTION_DAYS};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let settings = home.join("settings.json");
+    let log = home.join("request-log.jsonl");
+    fs::write(&settings,
+        br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#)?;
+    fs::write(&log, "")?;
+    let today = Local::now().date_naive();
+    let cutoff = today - chrono::Days::new((RETENTION_DAYS - 1) as u64);
+    let day = today.pred_opt().unwrap();
+    let start = Local.from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap()).earliest().unwrap();
+    let at = |second| (start + chrono::Duration::seconds(second)).to_rfc3339();
+    for (session, offset) in [(PARENT, 0), (CHILD, 2), (OTHER, 4)] {
+        let mut meta = header(session, 0);
+        meta["timestamp"] = json!(at(0));
+        if session == CHILD {
+            meta["payload"]["source"] =
+                json!({"subagent":{"thread_spawn":{"parent_thread_id":PARENT}}});
+        }
+        let mut file = fs::File::create(sessions.join(format!("rollout-{session}.jsonl")))?;
+        writeln!(file, "{meta}")?;
+        for n in 1..=2 {
+            let mut item = count(n, n, n as u64, true);
+            item["timestamp"] = json!(at(offset + n as i64));
+            if session == OTHER {
+                for key in ["last_token_usage", "total_token_usage"] {
+                    item["payload"]["info"][key].as_object_mut().unwrap().remove("cached_input_tokens");
+                }
+            }
+            writeln!(file, "{item}")?;
+        }
+    }
+
+    // 两个读取器分别从同一批原文起步，禁止用新索引里的事件反推旧结果。
+    let old = Index {
+        settings_path: Some(settings),
+        storage_dir: Some(home.join("old-evidence")),
+        ..Index::default()
+    }.update_with_request_log(&home, &log);
+    assert_eq!(old.events.len(), 6);
+    let (_, members) = old.scope_members(PARENT);
+    assert_eq!(members, HashSet::from([PARENT.to_owned(), CHILD.to_owned()]));
+    let db = home.join("index.sqlite");
+    let mut store = Store::open(Connection::open(&db)?)?;
+    let report = super::scan::Scan::default().round(&mut store, &home, cutoff, &BTreeMap::new(), 8 << 20);
+    assert!(report.complete);
+    drop(store);
+    let mut reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let ms = start.timestamp_millis();
+    for request in [
+        json!({"from":day.to_string(),"to":day.to_string()}),
+        json!({"sessionId":CHILD}),
+        json!({"startAt":ms+2000,"endAt":ms+6000}),
+    ] {
+        let query = Query::parse(&request, today).unwrap();
+        let bounds = request["startAt"].as_i64().zip(request["endAt"].as_i64());
+        let projected = Store::read_response(&mut reader, &query, &request, Some(PARENT), &old.provider_names)?;
+        for (days, scope) in [
+            (&projected["days"], None), (&projected["scopedUsage"]["days"], Some(&members)),
+        ] {
+            let expected = old.usage_days(&query, bounds, scope);
+            assert_eq!(days.as_array().unwrap().len(), 1);
+            assert_eq!(expected.len(), 1);
+            let (actual, expected) = (&days[0], &expected[0]);
+            for key in ["date", "usage", "recordCount", "accountingFingerprint"] {
+                assert_eq!(actual[key], expected[key], "{key} {request}");
+            }
+            let breakdowns = |day: &Value| day["breakdowns"].as_array().unwrap().iter()
+                .map(|row| {
+                    let priceable = &row["priceableUsage"];
+                    (row["membershipFingerprint"].as_str().unwrap().to_owned(), json!([
+                        row["provider"], row["model"], row["role"], row["recordCount"], row["usage"],
+                        priceable["inputTokens"], priceable["cachedInputTokens"], priceable["outputTokens"]
+                    ]))
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(breakdowns(actual), breakdowns(expected), "{request}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compatibility_fingerprints_bind_the_selected_events_and_allow_a_summary_only_read() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().canonicalize().unwrap();

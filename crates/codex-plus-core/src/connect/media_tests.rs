@@ -10,14 +10,46 @@ use wiremock::{
 const KEY: &str = "000102030405060708090a0b0c0d0e0f";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nweixin-test-image";
 
+fn valid_png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
+/// 构造只含合法签名与 IHDR 块的 PNG，用于测试宽高与总像素前置校验（无需分配巨大缓冲区）。
+fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    let mut crc = 0xffff_ffffu32;
+    for &byte in &ihdr {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    crc ^= 0xffff_ffffu32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
 #[tokio::test]
 async fn outbound_encrypts_snapshot_and_preserves_protocol_lengths_and_recipient() {
     use crate::connect::outbound::OutboundPolicy;
     let workspace = tempfile::tempdir().unwrap();
     let policy = OutboundPolicy::new(true, "peer", workspace.path().to_str().unwrap());
     let permit = policy.permit("peer").unwrap();
+    let png = valid_png();
     for (index, (kind, bytes)) in [
-        (AttachmentKind::Image, PNG),
+        (AttachmentKind::Image, png.as_slice()),
         (AttachmentKind::File, b"".as_slice()),
         (AttachmentKind::File, b"0123456789abcdef".as_slice()),
         (AttachmentKind::File, "{\"result\":\"测试\"}".as_bytes()),
@@ -228,6 +260,26 @@ async fn outbound_revocation_between_http_stages_stops_remaining_requests() {
         assert!(error.to_string().contains("权限已改变"));
         assert!(permit.check().is_err());
     }
+}
+
+#[tokio::test]
+async fn direct_all_files_can_send_an_absolute_file_without_a_working_directory() {
+    use crate::connect::outbound::{OutboundPolicy, OutboundScope};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("报告.txt");
+    std::fs::write(&file, b"report").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/ilink/bot/getuploadurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})))
+        .expect(1).mount(&server).await;
+    Mock::given(path("/cdn/upload"))
+        .respond_with(ResponseTemplate::new(200).insert_header("x-encrypted-param", "test"))
+        .expect(1).mount(&server).await;
+    Mock::given(path("/ilink/bot/sendmessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+        .expect(1).mount(&server).await;
+    let permit = OutboundPolicy::with_scope(true, "peer", "", OutboundScope::All, "").permit("peer").unwrap();
+    client(&server).send_workspace_attachment("peer", &file, AttachmentKind::File, "context", &permit).await.unwrap();
 }
 
 #[tokio::test]
@@ -688,4 +740,125 @@ async fn downloaded_files_are_owned_before_exposure_and_registration_failure_is_
     assert!(result.attachments.is_empty());
     assert_eq!(result.warnings, ["无法登记微信附件归属"]);
     assert!(blocked.path().join("marker.backup").exists());
+}
+
+#[tokio::test]
+async fn unreadable_text_files_do_not_pollute_shared_warnings() {
+    let server = MockServer::start().await;
+    let key = parse_hex_key(KEY).unwrap();
+    let part = vec![b'x'; 20 * 1024];
+    for (route, plain) in [
+        ("/pdf", b"%PDF-1.7".as_slice()),
+        ("/first", part.as_slice()),
+        ("/second", part.as_slice()),
+        ("/binary", b"a\0b".as_slice()),
+        ("/badutf8", b"\xff\xfe".as_slice()),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(encrypt(plain, &key)))
+            .mount(&server)
+            .await;
+    }
+    let file = |name: &str, route: &str| {
+        json!({"type": 4, "file_item": {
+            "file_name": name,
+            "media": {"full_url": format!("{}{route}", server.uri()), "aes_key": STANDARD.encode(KEY)}
+        }})
+    };
+    let msg = message(json!([
+        file("report.pdf", "/pdf"),
+        file("a.txt", "/first"),
+        file("b.txt", "/second"),
+        file("c.csv", "/binary"),
+        file("d.txt", "/badutf8")
+    ]));
+    let root = tempfile::tempdir().unwrap();
+    let inbox = Inbox::create(root.path()).unwrap();
+    let result = client(&server).download_attachments(&msg, &inbox).await;
+    assert!(result.warnings.is_empty(), "读不了的文本附件不能污染共用 warnings：{:?}", result.warnings);
+    assert_eq!(result.attachments.len(), 5);
+    assert_eq!(result.text_files.len(), 1);
+    assert_eq!(result.text_files[0].0, "a.txt");
+    let reasons: Vec<(&str, &str)> = result
+        .unreadable_text_files
+        .iter()
+        .map(|(n, r)| (n.as_str(), r.as_str()))
+        .collect();
+    assert_eq!(reasons.len(), 4);
+    assert_eq!(reasons[0].0, "report.pdf");
+    assert!(reasons[0].1.contains("暂不支持"));
+    assert_eq!(reasons[1].0, "b.txt");
+    assert!(reasons[1].1.contains("累计超过 32 KiB"));
+    assert_eq!(reasons[2].0, "c.csv");
+    assert!(reasons[2].1.contains("二进制"));
+    assert_eq!(reasons[3].0, "d.txt");
+    assert!(reasons[3].1.contains("UTF-8"));
+}
+
+#[tokio::test]
+async fn outbound_images_enforce_dimension_limits_and_send_webp_gif_as_files_in_both_scopes() {
+    use crate::connect::outbound::{OutboundPolicy, OutboundScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    // 超过单边上限（8193x1）和总像素上限（6000x6000 > 32_000_000）的 PNG 必须在解码前拒绝。
+    let too_wide = dir.path().join("wide.png");
+    let too_many_pixels = dir.path().join("huge.png");
+    let truncated = dir.path().join("broken.png");
+    std::fs::write(&too_wide, png_with_dimensions(8193, 1)).unwrap();
+    std::fs::write(&too_many_pixels, png_with_dimensions(6000, 6000)).unwrap();
+    std::fs::write(&truncated, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+
+    for bad in [&too_wide, &too_many_pixels, &truncated] {
+        assert!(PreparedUpload::desktop_file(bad.clone(), AttachmentKind::Image).await.is_err(), "{bad:?}");
+        assert!(PreparedUpload::read_workspace(bad, dir.path(), AttachmentKind::Image).await.is_err(), "{bad:?}");
+    }
+    let wide_url = format!("data:image/png;base64,{}", STANDARD.encode(png_with_dimensions(8193, 1)));
+    assert!(PreparedUpload::inline_image(wide_url).await.is_err());
+
+    // WebP 与 GIF 在 Workspace 和 All 两种回传范围下行为一致：统一降级按普通文件发送。
+    let webp = dir.path().join("sample.webp");
+    let gif = dir.path().join("sample.gif");
+    let mut webp_bytes = Vec::new();
+    webp_bytes.extend_from_slice(b"RIFF");
+    webp_bytes.extend_from_slice(&12u32.to_le_bytes());
+    webp_bytes.extend_from_slice(b"WEBPVP8 ");
+    webp_bytes.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&webp, &webp_bytes).unwrap();
+    std::fs::write(&gif, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+
+    for scope in [OutboundScope::Workspace, OutboundScope::All] {
+        let workspace_arg = if scope == OutboundScope::Workspace {
+            dir.path().to_str().unwrap()
+        } else {
+            ""
+        };
+        let permit = OutboundPolicy::with_scope(true, "peer", workspace_arg, scope, "").permit("peer").unwrap();
+        for file in [&webp, &gif] {
+            let server = MockServer::start().await;
+            Mock::given(path("/ilink/bot/getuploadurl"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/cdn/upload"))
+                .respond_with(ResponseTemplate::new(200).insert_header("x-encrypted-param", "dl"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/ilink/bot/sendmessage"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            client(&server)
+                .send_workspace_attachment("peer", file, AttachmentKind::Image, "context", &permit)
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let upload_req: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(upload_req["media_type"], 3, "scope={scope:?} file={file:?} 应按普通文件上传");
+            let msg_req: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+            assert_eq!(msg_req["msg"]["item_list"][0]["type"], 4, "scope={scope:?} file={file:?} 应按文件消息发送");
+        }
+    }
 }

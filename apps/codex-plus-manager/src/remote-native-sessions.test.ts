@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
-const source = await readFile(new URL("../../../assets/inject/renderer-inject/91-remote-sessions.js", import.meta.url), "utf8");
+const inject = (name: string) => readFile(new URL(`../../../assets/inject/renderer-inject/${name}`, import.meta.url), "utf8");
+// 分页读取在 91-remote-events.js，和会话视图在同一个作用域里。
+const source = await inject("91-remote-events.js") + await inject("91-remote-sessions.js");
 
 type Args = Record<string, unknown>;
 function bind(client: Args, ready: boolean | Args = true) {
@@ -118,6 +120,30 @@ test("合并原生历史与进行中的流式正文，增量订阅结束时释�
   assert.equal(disposed, 1);
   const { value: page } = await call("view", { threadId, limit: 2, before: "b" });
   assert.equal(page.turns[0].id, "a");
+});
+
+test("新一轮还没进分页历史时，窗口第一轮仍和更早历史的游标对得上，整页不超过上限", async () => {
+  const saved = ["a", "b", "c", "d", "e"].map(id => ({ id, status: "completed", items: [] }));
+  let state: Args = running;
+  const call = bind({
+    getConversation: () => state,
+    getLoadedConversationHistory: () => ({ turns: [{ turnId: "f", status: "inProgress", items: [] }] }),
+    sendRequest: (method: string, { cursor, limit }: { cursor?: string; limit: number }) => {
+      if (method === "thread/read") return { thread: { id: threadId, historyMode: "paginated" } };
+      assert.equal(method, "thread/turns/list");
+      const rows = saved.slice().reverse(), start = Number(cursor ?? 0), end = start + limit;
+      return { data: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
+    },
+  });
+  const ids = (value: { turns: Args[] }) => value.turns.map(t => t.turnId ?? t.id);
+  const { value } = await call("view", { threadId, limit: 3 });
+  // Rust 端的 build_view 还会按同一上限再裁一次，多出一轮同样会丢掉游标对应的那轮。
+  assert.deepEqual(ids(value), ["d", "e", "f"]);
+  assert.equal(value.truncatedTurns, 3);
+  const { value: older } = await call("view", { threadId, limit: 3, before: value.turns[0].turnId, cursor: value.earlierCursor });
+  assert.deepEqual(ids(older), ["a", "b", "c"]);
+  state = { ...running, threadRuntimeStatus: { type: "idle" } };
+  assert.deepEqual(ids((await call("view", { threadId, limit: 3 })).value), ["c", "d", "e"]);
 });
 
 test("只应答当前会话待处理的请求，包括编号 0；拒绝串会话与重复审批", async () => {

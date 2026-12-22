@@ -77,6 +77,67 @@ mod request_policy_tests {
     use super::*;
 
     #[test]
+    fn trimmed_response_keeps_summary_compaction_and_tool_namespaces() {
+        use crate::protocol_proxy::{
+            chat_completion_to_response_with_request, request_has_compaction_trigger,
+            trim_response_context,
+        };
+        let mut request = json!({
+            "model": "test", "stream": true, "prompt_cache_key": "thread",
+            "instructions": "instructions", "reasoning": {"effort":"high"},
+            "tools": [{"type":"function","name":"lookup"}],
+            "input": [
+                {"role":"user","content":"old"},
+                {"role":"user","content":[{"text":"new"},{"image_url":"x".repeat(524288)},{"text":"line"}]},
+                {"type":"function_call_output","output":"x".repeat(524288)},
+                {"type":"tool_search_output","tools":[{"type":"namespace","name":"mcp__memory",
+                    "tools":[{"type":"function","name":"search","parameters":{"type":"object"}}]}]},
+                {"type":"compaction_trigger"}
+            ]
+        });
+        let summary = request_summary(Some(&request));
+        let reply = json!({"id":"fixed","choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"mcp__memory__search","arguments":"{}"}}]
+        }}]});
+        let before = chat_completion_to_response_with_request(reply.clone(), &request).unwrap();
+        trim_response_context(&mut request);
+        let after = chat_completion_to_response_with_request(reply, &request).unwrap();
+        assert_eq!(request_summary(Some(&request)), summary);
+        assert_eq!(summary["lastUserText"], "new\nline");
+        assert_eq!(summary["inputItems"], 5);
+        assert_eq!(before["output"][0]["name"], after["output"][0]["name"]);
+        assert_eq!(before["output"][0]["namespace"], after["output"][0]["namespace"]);
+        assert_eq!(after["tools"], request["tools"]);
+        assert!(request_has_compaction_trigger(&request));
+        assert!(request.to_string().len() < 1024);
+        let mut plain = json!({"input":"x".repeat(524288)});
+        let summary = request_summary(Some(&plain));
+        trim_response_context(&mut plain);
+        assert_eq!(request_summary(Some(&plain)), summary);
+        assert!(plain.to_string().len() < 64);
+    }
+
+    #[tokio::test]
+    async fn tool_result_substitution_requires_snapshot_even_without_post_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = UserScriptManager::new(
+            dir.path().join("builtin"), dir.path().join("scripts"), dir.path().join("state.json"),
+        );
+        let mut request = json!({"input": [{
+            "type": "function_call_output", "call_id": "a", "output": "[[codexpp-exec:ab12]]"
+        }]});
+        assert!(!apply_tool_pipeline(&manager, &[], &mut request).await);
+        std::fs::create_dir_all(manager.tool_exec_dir()).unwrap();
+        std::fs::write(
+            manager.tool_exec_dir().join("ab12.json"),
+            br#"{"callId":"a","output":"restored"}"#,
+        ).unwrap();
+        assert!(apply_tool_pipeline(&manager, &[], &mut request).await);
+        assert_eq!(request["input"][0]["output"], "restored");
+        assert!(!apply_tool_pipeline(&manager, &[], &mut request).await);
+    }
+
+    #[test]
     fn local_permission_requires_confirmation_and_can_be_revoked() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mode");
@@ -532,22 +593,30 @@ pub async fn apply_request(request: &mut Value, request_path: &str) -> Result<()
     apply_request_with_limits(request, request_path).await.map(|_| ())
 }
 
+#[derive(Default)]
+pub(crate) struct PreparedRequest {
+    pub limits: RequestLimits,
+    // 工具结果替换或中间件改写过的请求，重试时不能退回到上游改写前的原文。
+    pub needs_snapshot: bool,
+}
+
 pub(crate) async fn apply_request_with_limits(
     request: &mut Value,
     request_path: &str,
-) -> Result<RequestLimits, String> {
+) -> Result<PreparedRequest, String> {
     if already_applied() {
-        return Ok(RequestLimits::default());
+        return Ok(PreparedRequest::default());
     }
     let manager = crate::user_scripts::default_user_script_manager();
-    apply_tool_pipeline(&manager, &cached_post_execute(), request).await;
+    let needs_snapshot = apply_tool_pipeline(&manager, &cached_post_execute(), request).await;
     let middlewares = stage_middlewares(&cached_middlewares(), "request");
     if middlewares.is_empty() {
-        return Ok(RequestLimits::default());
+        return Ok(PreparedRequest { needs_snapshot, ..Default::default() });
     }
     // 不随中间件清单缓存授权，关闭后下一次请求即失效。读取失败按未授权处理。
     let enabled = request_policy_mode().unwrap_or(false);
-    apply_chain(&middlewares, request, request_path, Value::Null, None, enabled).await
+    let limits = apply_chain(&middlewares, request, request_path, Value::Null, None, enabled).await?;
+    Ok(PreparedRequest { limits, needs_snapshot: true })
 }
 
 pub async fn apply_request_with(manager: &UserScriptManager, request: &mut Value, request_path: &str) -> Result<(), String> {
@@ -722,8 +791,8 @@ fn is_tool_output(item: &Value) -> bool {
 /// 工具输出里的代执行令牌（输出可能是字符串，也可能是内容块数组）。
 fn exec_token(output: &Value) -> Option<String> {
     let text = match output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        other => std::borrow::Cow::Owned(other.to_string()),
     };
     // 标记由钩子追加在拒绝理由末尾：取最后一个，且其后只能剩空白或引号等收尾字符。
     let start = text.rfind("[[codexpp-exec:")? + "[[codexpp-exec:".len();
@@ -739,21 +808,23 @@ async fn apply_tool_pipeline(
     manager: &UserScriptManager,
     post_execute: &[(String, crate::user_scripts::ExtensionHook)],
     request: &mut Value,
-) {
+) -> bool {
     let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
+    let mut changed = false;
     // 代执行结果换回。
     for item in input.iter_mut().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
         if let Some(token) = item.get("output").and_then(exec_token) {
             if let Some(output) = crate::extension_hooks::load_tool_execution(manager, &token, &call_id) {
                 item["output"] = Value::String(output);
+                changed = true;
             }
         }
     }
     if post_execute.is_empty() {
-        return;
+        return changed;
     }
     // 结果改写：调用 id → (工具名, 参数)。
     let calls = input
@@ -782,8 +853,8 @@ async fn apply_tool_pipeline(
     let mut pending = Vec::new();
     for item in input.iter().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-        let output = item.get("output").cloned().unwrap_or(Value::Null);
-        let key = key_of(call_id, &output);
+        let output = item.get("output").unwrap_or(&Value::Null);
+        let key = key_of(call_id, output);
         let known = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&key);
         if !known {
             let (name, arguments) = calls.get(call_id).cloned().unwrap_or_default();
@@ -791,7 +862,7 @@ async fn apply_tool_pipeline(
         }
     }
     if !pending.is_empty() {
-        match run_post_execute(post_execute, pending.clone()).await {
+        match run_post_execute(post_execute, &pending).await {
             Ok(reply) => {
                 for error in reply["errors"].as_array().into_iter().flatten() {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -819,21 +890,23 @@ async fn apply_tool_pipeline(
                         cache.insert(key.to_string(), None);
                     }
                 }
-                return;
+                return changed;
             }
         }
     }
     let cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for item in input.iter_mut().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
-        let output = item.get("output").cloned().unwrap_or(Value::Null);
-        if let Some(Some(next)) = cache.get(&key_of(&call_id, &output)) {
+        let output = item.get("output").unwrap_or(&Value::Null);
+        if let Some(Some(next)) = cache.get(&key_of(&call_id, output)) {
             item["output"] = next.clone();
+            changed = true;
         }
     }
+    changed
 }
 
-async fn run_post_execute(handlers: &[(String, crate::user_scripts::ExtensionHook)], items: Vec<Value>) -> anyhow::Result<Value> {
+async fn run_post_execute(handlers: &[(String, crate::user_scripts::ExtensionHook)], items: &[Value]) -> anyhow::Result<Value> {
     let node = crate::extension_node::require_node()?;
     let input = json!({
         "items": items,
@@ -1017,7 +1090,7 @@ async fn apply_chain(
         .and_then(|map| map.remove("__credential"))
         .filter(|_| credential_owners.is_some());
     match run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref()), allow_limits).await {
-        Ok(result) => {
+        Ok(mut result) => {
             if let Some(rejected) = result.get("rejected").filter(|value| value.is_object()) {
                 let reason = rejected.get("reason").and_then(Value::as_str).unwrap_or("拓展拒绝了这一步").to_string();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1033,7 +1106,8 @@ async fn apply_chain(
                 );
             }
             if result["changed"] == true && result["body"].is_object() {
-                *request = result["body"].clone();
+                // 直接移走改写后的正文，不再整份克隆（#3362：长上下文时多一份就是数十 MiB）。
+                *request = result["body"].take();
             }
             // upstream 段加的请求头接在 request 段的后面。
             let mut headers = if upstream_stage { extension_headers() } else { Vec::new() };

@@ -265,6 +265,8 @@ fn reply_for_with_store(
         if canonical_path == SETTINGS_USER_PATH {
             // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
             body = account_settings::with_saved_settings(&body, &store());
+        } else if canonical_path == STATSIG_BOOTSTRAP_PATH {
+            body = statsig_bootstrap_body(recording.body);
         }
         return (
             ReplySource::Recorded,
@@ -440,6 +442,55 @@ const JSON: &str = "application/json";
 
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
+/// Statsig 启动引导录制路径。
+const STATSIG_BOOTSTRAP_PATH: &str = "/backend-api/wham/statsig/bootstrap";
+/// 虚拟账号下必须保持关闭的云端 Work / 本地执行器开关（#3904）：
+/// - `1625797156`：个人付费套餐的云端 Work 开关（关闭后回退本地 Work 路径，走自定义供应商）；
+/// - `1315865107`：`desktop.local-executor` / `work.cloud-orchestration`（关闭后不再注册 `/flora/cca/executor`）。
+const VIRTUAL_ACCOUNT_FORCE_OFF_GATES: &[&str] = &["1625797156", "1315865107"];
+
+/// 规范化虚拟账号的 Statsig bootstrap 响应（缓存一次，避免每次请求重复解析 1.3MB JSON）：
+/// 1. 在 `user.custom` 补齐 `desktop_app_beta_enabled: false`，桌面端发现缺这个字段会立刻
+///    向远端重新拉开关，把本地录制覆盖掉；
+/// 2. 确保 `1625797156` / `1315865107` 保持 `false`（即使未来重新录制 Pro 账号快照也安全）。
+fn statsig_bootstrap_body(raw: &'static str) -> String {
+    static NORMALIZED: OnceLock<String> = OnceLock::new();
+    NORMALIZED
+        .get_or_init(|| normalize_statsig_bootstrap_body(raw))
+        .clone()
+}
+
+fn normalize_statsig_bootstrap_body(raw: &str) -> String {
+    let Ok(mut outer) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(payload_str) = outer.get("statsigPayload").and_then(Value::as_str) else {
+        return raw.to_string();
+    };
+    let Ok(mut inner) = serde_json::from_str::<Value>(payload_str) else {
+        return raw.to_string();
+    };
+    if let Some(user) = inner.get_mut("user").and_then(Value::as_object_mut) {
+        let custom = user.entry("custom").or_insert_with(|| json!({}));
+        if let Some(custom_obj) = custom.as_object_mut() {
+            custom_obj
+                .entry("desktop_app_beta_enabled")
+                .or_insert_with(|| json!(false));
+        }
+    }
+    if let Some(gates) = inner.get_mut("feature_gates").and_then(Value::as_object_mut) {
+        for gate_id in VIRTUAL_ACCOUNT_FORCE_OFF_GATES {
+            if let Some(gate) = gates.get_mut(*gate_id).and_then(Value::as_object_mut) {
+                gate.insert("value".to_string(), json!(false));
+            }
+        }
+    }
+    let Ok(next_payload) = serde_json::to_string(&inner) else {
+        return raw.to_string();
+    };
+    outer["statsigPayload"] = Value::String(next_payload);
+    serde_json::to_string(&outer).unwrap_or_else(|_| raw.to_string())
+}
 
 /// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
 pub fn settings_user_baseline_body() -> &'static str {
@@ -1612,5 +1663,111 @@ mod tests {
             }),
             "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
         );
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_sidebar_customization_to_settings_user() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let expected = json!({
+            "pinOverrides": {
+                "builtin:health": false,
+                "builtin:images": true,
+                "builtin:maps": false,
+                "builtin:projects": false
+            },
+            "order": [
+                "builtin:pull-requests",
+                "builtin:images",
+                "builtin:projects"
+            ]
+        });
+        let encoded_url = reqwest::Url::parse_with_params(
+            "https://localhost/backend-api/settings/account_user_setting",
+            &[
+                ("feature", "sidebar_customization".to_string()),
+                ("value", expected.to_string()),
+            ],
+        )
+        .unwrap();
+        let patch_path = format!(
+            "{}?{}",
+            encoded_url.path(),
+            encoded_url.query().unwrap_or_default()
+        );
+        let (patch_source, patch_reply) = reply_for_with_store("PATCH", &patch_path, &store);
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["sidebar_customization"], expected,
+            "PATCH 应答必须回写更新后的 sidebar_customization"
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["sidebar_customization"], expected,
+            "GET /backend-api/settings/user 必须回放已保存的 sidebar_customization，避免原生自定义侧边栏勾选回弹（#3904）"
+        );
+    }
+
+    #[test]
+    fn statsig_bootstrap_keeps_virtual_account_work_local_and_sets_beta_flag() {
+        let (source, reply) = reply_for("POST", "/backend-api/wham/statsig/bootstrap");
+        assert_eq!(source, ReplySource::Recorded);
+        assert_eq!(reply.status, 200);
+        let outer: Value = serde_json::from_str(&reply.body).unwrap();
+        let inner_str = outer["statsigPayload"]
+            .as_str()
+            .expect("statsigPayload 应为 JSON 字符串");
+        let inner: Value = serde_json::from_str(inner_str).unwrap();
+
+        assert_eq!(
+            inner["user"]["custom"]["desktop_app_beta_enabled"],
+            json!(false),
+            "bootstrap 的 user.custom 必须包含 desktop_app_beta_enabled=false，避免启动即触发 updateUserAsync 被远端覆盖（#3904）"
+        );
+        assert_eq!(
+            inner["user"]["custom"]["plan_type"],
+            json!("pro"),
+            "保留 Pro 身份与已解锁入口"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1625797156"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中云端 Work 闸门 1625797156 必须为 false"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1315865107"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中本地执行器闸门 1315865107 必须为 false"
+        );
+
+        // 即使未来重新录制到两个开关为 true 且缺少 desktop_app_beta_enabled 的快照，也会被强制规范化。
+        let synthetic = json!({
+            "statsigPayload": json!({
+                "user": { "userID": "user-local", "custom": { "plan_type": "pro" } },
+                "feature_gates": {
+                    "1625797156": { "name": "1625797156", "value": true },
+                    "1315865107": { "name": "1315865107", "value": true },
+                    "999999": { "name": "999999", "value": true }
+                }
+            }).to_string()
+        })
+        .to_string();
+        let normalized: Value = serde_json::from_str(&normalize_statsig_bootstrap_body(&synthetic)).unwrap();
+        let normalized_inner: Value =
+            serde_json::from_str(normalized["statsigPayload"].as_str().unwrap()).unwrap();
+        assert_eq!(normalized_inner["user"]["custom"]["desktop_app_beta_enabled"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1625797156"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1315865107"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["999999"]["value"], json!(true));
     }
 }

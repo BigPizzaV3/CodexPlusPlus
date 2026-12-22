@@ -9,13 +9,23 @@ import { useModalFocus } from "./use-modal-focus";
 
 export type { PaletteCommand };
 
+/** 页面命令的额外搜索词（按路由 id）：Skydive 的入口在「连接与供应商」页，⌘K 搜 skydive 直接跳过去。 */
+const routeSearchAliases: Record<string, string> = { relay: "skydive" };
+
+function withRouteAliases(commands: PaletteCommand[]): PaletteCommand[] {
+  return commands.map((command) => {
+    const alias = routeSearchAliases[command.id.slice(command.id.lastIndexOf(":") + 1)];
+    return alias ? { ...command, keywords: `${command.keywords ?? ""} ${alias}`.trim() } : command;
+  });
+}
+
 export function CommandPalette({ open, commands, onClose }: { open: boolean; commands: PaletteCommand[]; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
   const dialog = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const results = useMemo(() => filterCommands(commands, query), [commands, query]);
+  const results = useMemo(() => filterCommands(withRouteAliases(commands), query), [commands, query]);
   // 登记进 Esc 栈：面板盖在弹窗上时，Esc 只关面板，不关下面的弹窗。
   useEscapeLayer(open, onClose);
   useModalFocus(dialog, open);

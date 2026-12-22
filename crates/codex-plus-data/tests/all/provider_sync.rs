@@ -661,6 +661,488 @@ fn thread_provider_prepare_blocks_overlapping_or_unverifiable_journals() {
 }
 
 #[test]
+fn rollout_recovery_handles_provable_append_only_for_plain_and_compressed_and_unblocks_prepare() {
+    use sha2::{Digest, Sha256};
+
+    let meta_before = r#"{"type":"session_meta","payload":{"id":"thread-1","model_provider":"openai","cwd":"/fixture"}}"#;
+    let history_event = r#"{"type":"turn_context","payload":{"model":"fixture","effort":"high"}}"#;
+    let p_text = format!("{meta_before}\r\n{history_event}\n");
+    let q_text = p_text.replace(r#""model_provider":"openai""#, r#""model_provider":"custom""#);
+    // 故意保留非规范空格与键序，验证追加区 E 必须逐字节原样保留而不被重新序列化。
+    let appended_e = "{\"type\":\"thread_settings_applied\",  \"payload\": { \"b\": 2, \"a\": 1 }}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"text\":\"keep-exact\"}}\n";
+    let p_sha = format!("{:x}", Sha256::digest(p_text.as_bytes()));
+    let q_sha = format!("{:x}", Sha256::digest(q_text.as_bytes()));
+    let compress = |bytes: &[u8]| zstd::stream::encode_all(bytes, 1).unwrap();
+
+    for compressed in [false, true] {
+        for include_lengths in [false, true] {
+            for (label, current_text, expect_unchanged_file) in [
+                ("p_only", p_text.clone(), true),
+                ("q_only", q_text.clone(), false),
+                ("p_append", format!("{p_text}{appended_e}"), true),
+                ("q_append", format!("{q_text}{appended_e}"), false),
+            ] {
+                let temp = tempdir().unwrap();
+                let home = temp.path();
+                let sessions = home.join("sessions");
+                let backup = home.join("backups_state/provider-sync/unfinished");
+                fs::create_dir_all(&sessions).unwrap();
+                fs::create_dir_all(&backup).unwrap();
+                write_provider_config(home, "custom");
+                let db = home.join("state_5.sqlite");
+                create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
+                create_local_thread_catalog_db(&db, &[("thread-1", "openai")]);
+
+                let plain_path = sessions.join("rollout-thread-1.jsonl");
+                let storage_path = if compressed {
+                    plain_path.with_extension("jsonl.zst")
+                } else {
+                    plain_path.clone()
+                };
+                let initial_bytes = if compressed {
+                    compress(current_text.as_bytes())
+                } else {
+                    current_text.as_bytes().to_vec()
+                };
+                fs::write(&storage_path, &initial_bytes).unwrap();
+
+                let mut rollout_entry = json!({
+                    "path": plain_path,
+                    "before_sha256": p_sha,
+                    "after_sha256": q_sha,
+                    "original_meta_lines": [meta_before],
+                    "original_mtime": null,
+                    "applied": null,
+                    "restored": false
+                });
+                if include_lengths {
+                    rollout_entry["before_bytes"] = json!(p_text.len() as u64);
+                    rollout_entry["after_bytes"] = json!(q_text.len() as u64);
+                }
+                fs::write(
+                    backup.join("metadata.json"),
+                    br#"{"version":2,"managedBy":"Codex++ provider sync","namespace":"provider-sync"}"#,
+                )
+                .unwrap();
+                fs::write(
+                    backup.join("recovery-journal.json"),
+                    json!({
+                        "version": 1,
+                        "state": "partial_failure",
+                        "entries": [],
+                        "files": [],
+                        "rollouts": [rollout_entry]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+
+                let first = codex_plus_data::recover_provider_sync_from_backup(home, &backup)
+                    .expect("recover should succeed");
+                assert!(
+                    first.completed,
+                    "case {label} (compressed={compressed}, lengths={include_lengths}) failed: {:?}",
+                    first.recovery_errors
+                );
+                assert_eq!(first.remaining_rollout_files, 0, "case {label}");
+                assert!(first.recovery_errors.is_empty(), "case {label}");
+
+                let raw_after = fs::read(&storage_path).unwrap();
+                if expect_unchanged_file {
+                    assert_eq!(
+                        raw_after, initial_bytes,
+                        "case {label} should not rewrite file when history is already P"
+                    );
+                }
+                let decoded_after = if compressed {
+                    assert!(!plain_path.exists());
+                    zstd::stream::decode_all(fs::File::open(&storage_path).unwrap()).unwrap()
+                } else {
+                    raw_after
+                };
+                let expected_decoded = if label.ends_with("append") {
+                    format!("{p_text}{appended_e}")
+                } else {
+                    p_text.clone()
+                };
+                assert_eq!(
+                    decoded_after,
+                    expected_decoded.as_bytes(),
+                    "case {label} decoded bytes mismatch"
+                );
+
+                // 重复恢复幂等
+                let second = codex_plus_data::recover_provider_sync_from_backup(home, &backup)
+                    .expect("second recover should be idempotent");
+                assert!(second.completed, "case {label} repeat failed");
+                assert_eq!(second.remaining_rollout_files, 0);
+                assert!(codex_plus_data::pending_recovery_journal(home).is_none());
+
+                // 恢复后准备发送索引应成功对齐 A -> B
+                let prepared = prepare_thread_provider(home, true, &thread_provider_prepare_request())
+                    .expect("prepare_thread_provider should succeed after recovery");
+                assert_eq!(prepared["status"], "ok");
+                assert_eq!(prepared["sqlite_rows_updated"], 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn prepare_thread_provider_resolves_provable_append_for_current_thread_even_with_unrelated_conflict() {
+    use sha2::{Digest, Sha256};
+
+    let meta_before = r#"{"type":"session_meta","payload":{"id":"thread-1","model_provider":"openai","cwd":"/fixture"}}"#;
+    let history_event = r#"{"type":"event_msg","payload":{"type":"user_message","text":"hi"}}"#;
+    let p_text = format!("{meta_before}\n{history_event}\n");
+    let q_text = p_text.replace(r#""model_provider":"openai""#, r#""model_provider":"custom""#);
+    let appended_e = "{\"type\":\"thread_settings_applied\", \"payload\": {\"effort\":\"high\"}}\n";
+    let p_sha = format!("{:x}", Sha256::digest(p_text.as_bytes()));
+    let q_sha = format!("{:x}", Sha256::digest(q_text.as_bytes()));
+    let other_meta = r#"{"type":"session_meta","payload":{"id":"thread-other","model_provider":"openai"}}"#;
+    let compress = |bytes: &[u8]| zstd::stream::encode_all(bytes, 1).unwrap();
+
+    for compressed in [false, true] {
+        for is_q_prefix in [false, true] {
+            let temp = tempdir().unwrap();
+            let home = temp.path();
+            let sessions = home.join("sessions");
+            let backup = home.join("backups_state/provider-sync/unfinished");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::create_dir_all(&backup).unwrap();
+            write_provider_config(home, "custom");
+            let db = home.join("state_5.sqlite");
+            create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
+            create_local_thread_catalog_db(&db, &[("thread-1", "openai")]);
+
+            let plain_t = sessions.join("rollout-thread-1.jsonl");
+            let storage_t = if compressed {
+                plain_t.with_extension("jsonl.zst")
+            } else {
+                plain_t.clone()
+            };
+            let current_t = format!("{}{}", if is_q_prefix { &q_text } else { &p_text }, appended_e);
+            let initial_t_bytes = if compressed {
+                compress(current_t.as_bytes())
+            } else {
+                current_t.as_bytes().to_vec()
+            };
+            fs::write(&storage_t, &initial_t_bytes).unwrap();
+
+            // 另一个无关会话存在真实内容冲突，不能因为放行当前会话就跳过整个 journal。
+            let plain_other = sessions.join("rollout-thread-other.jsonl");
+            let other_conflict_bytes = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-other\",\"model_provider\":\"tampered\"}}\n";
+            fs::write(&plain_other, other_conflict_bytes).unwrap();
+
+            fs::write(
+                backup.join("metadata.json"),
+                br#"{"version":2,"managedBy":"Codex++ provider sync","namespace":"provider-sync"}"#,
+            )
+            .unwrap();
+            let journal_path = backup.join("recovery-journal.json");
+            fs::write(
+                &journal_path,
+                json!({
+                    "version": 1,
+                    "state": "partial_failure",
+                    "entries": [],
+                    "files": [],
+                    "rollouts": [
+                        {
+                            "path": plain_t,
+                            "before_sha256": p_sha,
+                            "after_sha256": q_sha,
+                            "original_meta_lines": [meta_before],
+                            "original_mtime": null,
+                            "applied": null,
+                            "restored": false
+                        },
+                        {
+                            "path": plain_other,
+                            "before_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "after_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                            "original_meta_lines": [other_meta],
+                            "original_mtime": null,
+                            "applied": null,
+                            "restored": false
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let prepared = prepare_thread_provider(home, true, &thread_provider_prepare_request())
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "prepare should resolve provable append (compressed={compressed}, is_q={is_q_prefix}): {err:#}"
+                    )
+                });
+            assert_eq!(prepared["status"], "ok");
+            assert_eq!(prepared["sqlite_rows_updated"], 2);
+
+            let raw_t_after = fs::read(&storage_t).unwrap();
+            if !is_q_prefix {
+                assert_eq!(raw_t_after, initial_t_bytes, "P||E should not be rewritten");
+            }
+            let decoded_t_after = if compressed {
+                zstd::stream::decode_all(fs::File::open(&storage_t).unwrap()).unwrap()
+            } else {
+                raw_t_after
+            };
+            assert_eq!(decoded_t_after, format!("{p_text}{appended_e}").as_bytes());
+
+            // 无关冲突会话文件与 journal 仍须保留，不能跳过整个 journal。
+            assert_eq!(fs::read(&plain_other).unwrap(), other_conflict_bytes);
+            assert_eq!(
+                codex_plus_data::pending_recovery_journal(home),
+                Some(journal_path.clone())
+            );
+            let journal_value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+            assert_eq!(journal_value["state"], "partial_failure");
+            assert_eq!(journal_value["rollouts"][0]["restored"], true);
+            assert_eq!(journal_value["rollouts"][1]["restored"], false);
+        }
+    }
+}
+
+#[test]
+fn rollout_recovery_and_prepare_reject_tampered_truncated_conflicting_meta_or_db_entries() {
+    use sha2::{Digest, Sha256};
+
+    let meta_before = r#"{"type":"session_meta","payload":{"id":"thread-1","model_provider":"openai","cwd":"/fixture"}}"#;
+    let history_event = r#"{"type":"event_msg","payload":{"type":"user_message","text":"history"}}"#;
+    let p_text = format!("{meta_before}\n{history_event}\n");
+    let q_text = p_text.replace(r#""model_provider":"openai""#, r#""model_provider":"custom""#);
+    let valid_append = r#"{"type":"thread_settings_applied","payload":{}}"#;
+    let p_sha = format!("{:x}", Sha256::digest(p_text.as_bytes()));
+    let q_sha = format!("{:x}", Sha256::digest(q_text.as_bytes()));
+    let compress = |bytes: &[u8]| zstd::stream::encode_all(bytes, 1).unwrap();
+
+    // 1. 历史中间被修改、历史被截断、追加区截断、追加区含冲突 session_meta、原始元数据身份不符/额外字段变更
+    let cases: Vec<(&str, String, String, String, String)> = vec![
+        (
+            "history_modified",
+            format!("{}\n{valid_append}\n", q_text.replace("history", "tampered")),
+            meta_before.to_string(),
+            p_sha.clone(),
+            q_sha.clone(),
+        ),
+        (
+            "history_truncated",
+            q_text[..q_text.len() - 10].to_string(),
+            meta_before.to_string(),
+            p_sha.clone(),
+            q_sha.clone(),
+        ),
+        (
+            "append_truncated",
+            format!("{q_text}{{\"type\":\"thread_settings_applied\",\"payload\":"),
+            meta_before.to_string(),
+            p_sha.clone(),
+            q_sha.clone(),
+        ),
+        (
+            "append_conflicting_session_meta",
+            format!(
+                "{q_text}{valid_append}\n{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"thread-1\",\"model_provider\":\"other\"}}}}\n"
+            ),
+            meta_before.to_string(),
+            p_sha.clone(),
+            q_sha.clone(),
+        ),
+        (
+            "meta_identity_mismatch",
+            format!("{}{valid_append}\n", q_text.replace("thread-1", "thread-other")),
+            meta_before.to_string(),
+            p_sha.clone(),
+            format!(
+                "{:x}",
+                Sha256::digest(q_text.replace("thread-1", "thread-other").as_bytes())
+            ),
+        ),
+        (
+            "meta_extra_field_changed",
+            format!("{}{valid_append}\n", q_text.replace("/fixture", "/other-cwd")),
+            meta_before.to_string(),
+            p_sha.clone(),
+            format!(
+                "{:x}",
+                Sha256::digest(q_text.replace("/fixture", "/other-cwd").as_bytes())
+            ),
+        ),
+    ];
+
+    for compressed in [false, true] {
+        for (name, file_text, original_meta, case_p_sha, case_q_sha) in &cases {
+            let temp = tempdir().unwrap();
+            let home = temp.path();
+            let sessions = home.join("sessions");
+            let backup = home.join("backups_state/provider-sync/unfinished");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::create_dir_all(&backup).unwrap();
+            write_provider_config(home, "custom");
+            let db = home.join("state_5.sqlite");
+            create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
+            let db_before = fs::read(&db).unwrap();
+
+            let plain_path = sessions.join("rollout-thread-1.jsonl");
+            let storage_path = if compressed {
+                plain_path.with_extension("jsonl.zst")
+            } else {
+                plain_path.clone()
+            };
+            let initial_bytes = if compressed {
+                compress(file_text.as_bytes())
+            } else {
+                file_text.as_bytes().to_vec()
+            };
+            fs::write(&storage_path, &initial_bytes).unwrap();
+
+            fs::write(
+                backup.join("metadata.json"),
+                br#"{"version":2,"managedBy":"Codex++ provider sync","namespace":"provider-sync"}"#,
+            )
+            .unwrap();
+            fs::write(
+                backup.join("recovery-journal.json"),
+                json!({
+                    "version": 1,
+                    "state": "partial_failure",
+                    "entries": [],
+                    "files": [],
+                    "rollouts": [{
+                        "path": plain_path,
+                        "before_sha256": case_p_sha,
+                        "after_sha256": case_q_sha,
+                        "original_meta_lines": [original_meta],
+                        "original_mtime": null,
+                        "applied": null,
+                        "restored": false
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let report = codex_plus_data::recover_provider_sync_from_backup(home, &backup).unwrap();
+            assert!(
+                !report.completed,
+                "case {name} (compressed={compressed}) must NOT auto-complete"
+            );
+            assert_eq!(report.remaining_rollout_files, 1, "case {name}");
+            assert!(!report.recovery_errors.is_empty(), "case {name}");
+            assert_eq!(
+                fs::read(&storage_path).unwrap(),
+                initial_bytes,
+                "case {name} must preserve original file untouched"
+            );
+
+            let prepare_err =
+                prepare_thread_provider(home, true, &thread_provider_prepare_request()).unwrap_err();
+            assert!(
+                prepare_err.to_string().contains("recovery is pending"),
+                "case {name}: {prepare_err}"
+            );
+            assert_eq!(fs::read(&storage_path).unwrap(), initial_bytes);
+            assert_eq!(fs::read(&db).unwrap(), db_before);
+        }
+    }
+
+    // 2. 当 journal 仍有数据库 entries 待补偿时，即使当前会话是可证明的 Q || E，也不得绕过事务约束放行。
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let sessions = home.join("sessions");
+    let backup = home.join("backups_state/provider-sync/unfinished");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&backup).unwrap();
+    write_provider_config(home, "custom");
+    let db = home.join("state_5.sqlite");
+    create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
+    let db_before = fs::read(&db).unwrap();
+    let plain_path = sessions.join("rollout-thread-1.jsonl");
+    let q_append = format!("{q_text}{valid_append}\n");
+    fs::write(&plain_path, &q_append).unwrap();
+    fs::write(
+        backup.join("metadata.json"),
+        br#"{"version":2,"managedBy":"Codex++ provider sync","namespace":"provider-sync"}"#,
+    )
+    .unwrap();
+    fs::write(
+        backup.join("recovery-journal.json"),
+        json!({
+            "version": 1,
+            "state": "partial_failure",
+            "entries": [{
+                "database": db,
+                "state": "commit_intent",
+                "changes": [{
+                    "table": "threads",
+                    "keys": {"id": {"Text": "thread-1"}},
+                    "before": {"model_provider": {"Text": "openai"}},
+                    "after": {"model_provider": {"Text": "custom"}}
+                }]
+            }],
+            "files": [],
+            "rollouts": [{
+                "path": plain_path,
+                "before_sha256": p_sha,
+                "after_sha256": q_sha,
+                "original_meta_lines": [meta_before],
+                "original_mtime": null,
+                "applied": null,
+                "restored": false
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let err = prepare_thread_provider(home, true, &thread_provider_prepare_request()).unwrap_err();
+    assert!(err.to_string().contains("recovery is pending"), "{err}");
+    assert_eq!(fs::read_to_string(&plain_path).unwrap(), q_append);
+    assert_eq!(fs::read(&db).unwrap(), db_before);
+}
+
+#[test]
+fn provider_sync_journal_records_before_and_after_byte_lengths() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(home.join("sqlite")).unwrap();
+    write_provider_config(&home, "target");
+    let rollout = home.join("sessions/rollout-thread-1.jsonl");
+    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
+    let expected_before_len = fs::metadata(&rollout).unwrap().len();
+    let expected_after_len = fs::read_to_string(&rollout)
+        .unwrap()
+        .replace(r#""model_provider":"openai""#, r#""model_provider":"target""#)
+        .len() as u64;
+    let db = home.join("sqlite/state.db");
+    create_state_db_with_providers(&db, &[("thread-1", "openai", 0)]);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fixture_abort BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+        )
+        .unwrap();
+
+    let result = run_provider_sync(Some(&home));
+    assert_eq!(result.status, ProviderSyncStatus::Failed);
+    let journal_path = result.recovery_journal_path.unwrap();
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(
+        journal["rollouts"][0]["before_bytes"].as_u64(),
+        Some(expected_before_len)
+    );
+    assert_eq!(
+        journal["rollouts"][0]["after_bytes"].as_u64(),
+        Some(expected_after_len)
+    );
+}
+
+#[test]
 fn pending_full_sync_journal_blocks_both_remote_control_writers_without_changes() {
     let temp=tempdir().unwrap();let home=temp.path().join("home");fs::create_dir_all(&home).unwrap();write_provider_config(&home,"apigather");
     let db=home.join("state_5.sqlite");create_state_db_with_providers(&db,&[("thread-1","openai",0)]);

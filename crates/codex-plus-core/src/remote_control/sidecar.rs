@@ -24,9 +24,9 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
-struct RpcFailure {
-    code: i64,
-    text: String,
+pub(super) struct RpcFailure {
+    pub(super) code: i64,
+    pub(super) text: String,
 }
 
 impl std::fmt::Display for RpcFailure {

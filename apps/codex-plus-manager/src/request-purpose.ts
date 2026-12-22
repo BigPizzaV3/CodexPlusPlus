@@ -37,6 +37,7 @@ export function requestDiagnostic(entry: RequestLogEntry) {
     : reason.includes("stream ended before completion event") ? "early_eof"
     : reason.includes("请求已在请求日志中手动取消") ? "cancelled"
     : reason.includes("客户端提前断开") ? "client_disconnected"
+    : isPayloadTooLarge(entry) ? "payload_too_large"
     : entry.stream ? "stream_failed" : "request_failed";
   const protocol = ["responses", "chatcompletions", "anthropicmessages", "gemini"].find(p => p === entry.wireApi?.toLowerCase());
   return JSON.stringify({
@@ -44,5 +45,99 @@ export function requestDiagnostic(entry: RequestLogEntry) {
     stream: !!entry.stream, durationMs: entry.durationMs, firstTokenMs: entry.firstTokenMs ?? null,
     attempts: entry.attempts, retries: entry.autoRetries, cooldownMs: entry.route?.coolingMs ?? null,
     upstreamStatuses: (entry.route?.steps ?? []).map(step => step.status).filter(Number.isInteger),
+    // 只输出体积类数字，不含任何内容；旧日志没有这些字段时不输出。
+    bodyBytes: nonNegativeInt(entry.requestBodyBytes),
+    imageCount: nonNegativeInt(entry.inlineImageCount),
+    imageBytes: nonNegativeInt(entry.inlineImageBytes),
+    payloadShrunk: entry.payloadShrunk === true ? true : undefined,
   }, null, 2);
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+}
+
+/** HTTP 413：请求体超过上游（或本地代理）的体积上限。 */
+export function isPayloadTooLarge(entry: Pick<RequestLogEntry, "statusCode" | "success">): boolean {
+  return !entry.success && entry.statusCode === 413;
+}
+
+/** 字节数格式化为 B / KiB / MiB / GiB（保留一位小数）。 */
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "-";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KiB", "MiB", "GiB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(1)} ${units[unit]}`;
+}
+
+export type RequestPayloadFacts = {
+  bodySize: string;
+  imageCount: number;
+  imageSize: string | null;
+  shrunk: boolean;
+};
+
+/** 展开明细里的请求体体积信息；没有 requestBodyBytes（旧日志）时返回 null，不显示。 */
+export function requestPayloadFacts(entry: Pick<RequestLogEntry, "requestBodyBytes" | "inlineImageCount" | "inlineImageBytes" | "payloadShrunk">): RequestPayloadFacts | null {
+  const body = nonNegativeInt(entry.requestBodyBytes);
+  if (body === undefined) return null;
+  const imageCount = nonNegativeInt(entry.inlineImageCount) ?? 0;
+  const imageBytes = nonNegativeInt(entry.inlineImageBytes);
+  return {
+    bodySize: formatByteSize(body),
+    imageCount,
+    imageSize: imageCount > 0 && imageBytes !== undefined ? formatByteSize(imageBytes) : null,
+    shrunk: entry.payloadShrunk === true,
+  };
+}
+
+function htmlText(fragment: string): string {
+  return fragment
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * 失败请求在列表里直接显示的错误摘要：上游返回 JSON 时取里面的 message；
+ * 返回 nginx / OpenResty 等 HTML 错误页时取 title（或 h1）加服务端标识；否则取第一行。
+ */
+export function requestErrorSummary(error: string): string {
+  const text = error.trim();
+  try {
+    const value = JSON.parse(text) as { error?: { message?: unknown } | string; message?: unknown };
+    const message = typeof value.error === "string" ? value.error : value.error?.message ?? value.message;
+    if (typeof message === "string" && message.trim()) return message.trim();
+  } catch {
+    // 不是 JSON，按原文处理。
+  }
+  const htmlStart = text.search(/<!doctype\s+html|<html[\s>]/i);
+  if (htmlStart >= 0) {
+    const prefix = text.slice(0, htmlStart).replace(/\s+/g, " ").trim();
+    const html = text.slice(htmlStart);
+    const title = htmlText(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? "")
+      || htmlText(/<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1] ?? "");
+    // nginx / OpenResty 错误页的服务端标识在最后一个不含 h1 的 <center> 里。
+    const centers = [...html.matchAll(/<center[^>]*>([\s\S]*?)<\/center>/gi)]
+      .filter((match) => !/<h1/i.test(match[1]))
+      .map((match) => htmlText(match[1]))
+      .filter(Boolean);
+    const server = centers.at(-1);
+    const detail = title || htmlText(html);
+    const summary = server && server !== title ? `${detail}（${server}）` : detail;
+    if (summary) return prefix ? `${prefix}${/[：:]$/.test(prefix) ? "" : " "}${summary}` : summary;
+  }
+  return text.split("\n")[0] ?? text;
 }

@@ -11,7 +11,7 @@ const mode = process.argv[2];
 const uuid = '01a14973-0aa5-72a1-850f-79e8462acfc1';
 const creator = mode.startsWith('creator-');
 const service = creator ? 'codex_plus_extensions' : 'codex_plus_collaboration';
-const names = creator ? ['codexpp_extension_guide','codexpp_extension_read','codexpp_extension_write','codexpp_extension_publish_check'] : ['list_agents','delegate_task','delegate_to_deepseek','delegate_to_claude_code','delegate_to_codex','delegate_to_antigravity','send_task','get_task','wait_task','list_tasks','cancel_task'];
+const names = creator ? ['codexpp_extension_guide','codexpp_extension_read','codexpp_extension_write','codexpp_extension_publish_check'] : ['list_agents','delegate_task','delegate_to_deepseek','delegate_to_claude_code','delegate_to_codex','delegate_to_antigravity','ask_model','send_task','get_task','wait_task','list_tasks','cancel_task'];
 const tools = Object.fromEntries(names.map(name => [name,{name,inputSchema:{type:'object'}}]));
 const item = runtimeStatus => ({name:service,runtimeStatus,tools,toolsError:null});
 const key = ['mcp','servers','status','local','full'];

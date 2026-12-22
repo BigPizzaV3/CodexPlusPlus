@@ -10,6 +10,7 @@ mod chatgpt_history_commands;
 mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
+mod skydive_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
@@ -27,6 +28,7 @@ mod layout_snapshot;
 mod prompt_presets_commands;
 mod provider_lookup_commands;
 mod skydive;
+mod vscode_claude;
 mod remote_control_commands;
 mod remote_control_worker;
 mod request_inspect_commands;
@@ -525,6 +527,24 @@ pub fn run() {
             cu_pip::cu_pip_activate,
             computer_use_commands::computer_use_custom_remove,
             computer_use_commands::computer_use_check,
+            skydive_commands::skydive_official_status,
+            skydive_commands::skydive_official_open,
+            skydive_commands::skydive_official_restart,
+            skydive_commands::skydive_providers,
+            skydive_commands::skydive_status,
+            skydive_commands::skydive_enable,
+            skydive_commands::skydive_disable,
+            skydive_commands::skydive_local_token,
+            skydive_commands::skydive_probe,
+            skydive_commands::skydive_hangup,
+            skydive_commands::skydive_bridge_status,
+            skydive_commands::skydive_bridge_diagnose,
+            skydive_commands::skydive_bridge_trust_ca,
+            skydive_commands::skydive_bridge_untrust_ca,
+            skydive_commands::skydive_bridge_install_route,
+            skydive_commands::skydive_bridge_uninstall_route,
+            skydive_commands::skydive_bridge_enable,
+            skydive_commands::skydive_bridge_disable,
             computer_use_commands::computer_use_open_app,
             computer_use_commands::computer_use_browser_extension_status,
             computer_use_commands::computer_use_open_extension_store,
@@ -571,11 +591,13 @@ pub fn run() {
             gateway_commands::save_gateway_model_suffix,
             gateway_commands::save_gateway_local_login_discovery,
             gateway_commands::save_gateway_responses_websocket,
+            gateway_commands::sync_codex_websocket_config,
             gateway_commands::save_gateway_redaction,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
             gateway_commands::save_gateway_auto_group_settings,
             gateway_commands::reorder_gateway_auto_group_members,
+            gateway_commands::sync_gateway_auto_groups_to_provider_order,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
@@ -766,7 +788,9 @@ pub fn run() {
             commands::inspect_skill_repo,
             commands::delete_skill_repo,
             commands::open_external_url,
+            skydive::check_chatgpt_skydive,
             skydive::open_chatgpt_skydive,
+            vscode_claude::launch_vscode_claude,
             commands::repair_shortcuts,
             commands::check_update,
             commands::skip_update_version,
@@ -877,6 +901,10 @@ pub fn run() {
                     claude_auto_takeover::stop_supervisor();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        // 最先释放 Skydive 透明路由租约并恢复系统网络，避免被后续慢任务拖入 10s 强杀。
+                        tauri::async_runtime::block_on(
+                            codex_plus_core::gateway::skydive::shutdown(),
+                        );
                         session_retention::wait_for_mutations();
                         // 退出前先等待自有 CLI 任务清理，避免进程退出后遗留执行器。
                         tauri::async_runtime::block_on(
@@ -899,6 +927,9 @@ pub fn run() {
                         app.exit(0);
                     });
                 }
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                codex_plus_core::gateway::skydive::disable();
             }
             #[cfg(target_os = "macos")]
             match event {

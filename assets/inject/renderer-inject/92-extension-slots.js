@@ -24,6 +24,26 @@
     return result;
   }
 
+  /** 读取消息正文文本时跳过拓展注入节点，不改动 DOM。 */
+  function codexPlusNativeTextContent(node) {
+    if (!node) return "";
+    if (node.nodeType === 3 || node.nodeType === 4) return String(node.nodeValue ?? node.textContent ?? "");
+    if (node.nodeType === 1) {
+      if (node.hasAttribute?.("data-codex-plus-ext") || node.getAttribute?.("data-codex-plus-ext") != null) return "";
+      if (typeof node.querySelector === "function" && !node.querySelector("[data-codex-plus-ext]")) {
+        return String(node.textContent || "");
+      }
+      if (node.childNodes) {
+        let text = "";
+        for (const child of node.childNodes) text += codexPlusNativeTextContent(child);
+        return text;
+      }
+      return String(node.textContent || "");
+    }
+    if (node.nodeType != null) return "";
+    return String(node.textContent || "");
+  }
+
   /** 交给拓展的消息信息。每次现取，不要缓存：同一条消息的文字在流式输出时会变。 */
   function codexPlusMessageInfo(role, node) {
     const unitKey = (node.closest("[data-content-search-unit-key]") || node).getAttribute("data-content-search-unit-key") || "";
@@ -38,7 +58,7 @@
       id: (role === "assistant" && node.getAttribute("data-response-annotation-target")) || unitKey,
       turnId: unitKey.split(":")[0] || "",
       conversationId,
-      text: String(body?.textContent || "").trim(),
+      text: codexPlusNativeTextContent(body).trim(),
       element: node,
     };
   }
@@ -213,6 +233,11 @@
     if (codexPlusMessageRefreshTimer) return;
     codexPlusMessageRefreshTimer = setTimeout(() => {
       codexPlusMessageRefreshTimer = 0;
+      // 同页重新注入后，旧一代的定时器不能清掉新一代刚渲染的插槽；顺便断开旧观察器。
+      if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) {
+        syncCodexPlusMessageObserver(false);
+        return;
+      }
       refreshCodexPlusMessageSlots();
       // 对话区里的界面插槽（每轮末尾、对话顶部 / 底部）也跟着对话内容走：切会话、新一轮出现时补上。
       if (codexPlusHasThreadUiSlots()) refreshCodexPlusUiSlots();
@@ -249,7 +274,17 @@
     const actions = codexPlusExtensionItems(codexPlusRegistry.messageActions);
     const decorations = codexPlusExtensionItems(codexPlusRegistry.messageDecorations);
     const active = actions.length > 0 || decorations.length > 0;
-    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots());
+    const hasWeixinNotes = typeof codexPlusWeixinMessageRefresh === "function";
+    syncCodexPlusMessageObserver(active || codexPlusHasThreadUiSlots() || hasWeixinNotes);
+    if (hasWeixinNotes) {
+      try {
+        codexPlusWeixinMessageRefresh();
+      } catch (error) {
+        if (typeof codexPlusMarkExtensionFailure === "function") {
+          codexPlusMarkExtensionFailure("builtin:weixin-desktop-sync", String(error?.stack || error?.message || error));
+        }
+      }
+    }
     if (!active) {
       if (codexPlusMessageSlotsRendered) {
         document.querySelectorAll(`[${codexPlusMessageSlotAttribute}]`).forEach((node) => node.remove());

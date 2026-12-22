@@ -17,7 +17,7 @@ import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
 import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
@@ -145,9 +145,9 @@ export function SharedServiceSettings({
         </CxRow>
       ))}
       <CxRow
-        detail={t("长上下文会话超过上限会报 413；调大会增加本地服务的内存占用。")}
+        detail={t("仅限制 Codex++ 本地代理；上游中转返回的 413 与此无关。调大会增加本地服务的内存占用。")}
         title={t("请求体上限")}
-        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
+        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。此项只控制 Codex++ 本地代理，不影响上游中转自身的体积限制；若请求日志里是上游中转返回的 413，请在该供应商的「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact。")}
       >
         <ClampedUnitNumberInput
           ariaLabel={t("请求体上限")}
@@ -1170,7 +1170,8 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
 function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
   // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
   const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
+  const language = getLanguage();
+  const facts = useMemo(() => diagnosticFacts(report, t), [report, language]);
   return (
     <CxSection
       aside={
@@ -1189,9 +1190,9 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
     >
       <CxCard className="cx-set-mono-card cx-diagnostic-card">
         {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
+          <CxRow key={fact.label} title={fact.label}>
             <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
+              {[fact.status, fact.value].filter(Boolean).join(" · ")}
             </span>
           </CxRow>
         ))}

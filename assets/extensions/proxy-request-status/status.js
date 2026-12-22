@@ -335,10 +335,10 @@
       state.pollJob = scheduler.watch(async (active) => {
         state.nowMs = Date.now();
         await codexPlusProxyStatusRefresh();
-        if (state.failures) return Math.min(30000, 2500 * 2 ** Math.min(state.failures - 1, 4));
+        if (state.failures) return { retryMs: Math.min(30000, 2500 * 2 ** Math.min(state.failures - 1, 4)) };
         if (active || state.requests.length) return codexPlusProxyStatusPollMs;
         return state.slotHosts.size ? 12000 : 20000;
-      });
+      }, { onTurn: true });
     } else {
       state.pollTimer = window.setInterval(() => void codexPlusProxyStatusRefresh(), codexPlusProxyStatusPollMs);
       void codexPlusProxyStatusRefresh();

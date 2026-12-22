@@ -334,7 +334,7 @@
       description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
       kind: "boolean",
       defaultValue: false,
-      hint: "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。",
+      hint: "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。",
     },
     {
       group: "模型与推理",
@@ -700,6 +700,20 @@
     return order.filter((id) => set.has(id));
   }
 
+  /**
+   * 打开「模型滑块显示 Ultra 档位」时，如 enabled-reasoning-efforts 已被用户存成不含 ultra 的列表，
+   * 把 ultra 补入（插在 persistent 之前或末尾，并保留其它已有档位）；未存过或已含 ultra 返回 null。
+   */
+  function codexPlusFeatureLabEnsureUltraInReasoningEfforts(current) {
+    if (!Array.isArray(current)) return null;
+    if (current.includes("ultra")) return null;
+    const next = [...current];
+    const persistentIndex = next.indexOf("persistent");
+    if (persistentIndex >= 0) next.splice(persistentIndex, 0, "ultra");
+    else next.push("ultra");
+    return next;
+  }
+
   /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
   function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
     const map = new Map();
@@ -972,6 +986,9 @@
     }
   }
 
+  /** 最近一次 codexPlusFeatureLabReadPersistedAtoms 是否真正从宿主/桥接/全局状态拿到有效快照。 */
+  let codexPlusFeatureLabLastPersistedAtomsReadOk = false;
+
   /**
    * 读取 Codex 客户端隐藏设置与持久化原子状态。
    * Codex Desktop 26.1209/26.1212 起将客户端隐藏设置统一迁入宿主服务 settings（config.toml [desktop]），
@@ -980,6 +997,7 @@
    * 均不可用时再回退 applicationState.read、旧版 persisted-atom-sync-request 与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
+    codexPlusFeatureLabLastPersistedAtomsReadOk = false;
     const host = await codexPlusFeatureLabHostServices();
     const settingsSvc = host?.settings || null;
     const appState = host?.applicationState || null;
@@ -1010,13 +1028,19 @@
       }
     }
 
-    if (merged) return merged;
+    if (merged) {
+      codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+      return merged;
+    }
 
     if (appState && typeof appState.read === "function") {
       try {
         const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
         const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
-        if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+          return { ...raw };
+        }
       } catch {
         // 宿主服务读取异常时继续走旧桥接与全局状态回退。
       }
@@ -1042,11 +1066,17 @@
         window.addEventListener("message", onMessage);
         Promise.resolve(bridge.sendMessageFromView({ type: "persisted-atom-sync-request" })).catch(() => finish(null));
       });
-      if (fromSync) return fromSync;
+      if (fromSync) {
+        codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+        return fromSync;
+      }
     }
     if (typeof getCodexGlobalState === "function") {
       const raw = await getCodexGlobalState("electron-persisted-atom-state");
-      if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        codexPlusFeatureLabLastPersistedAtomsReadOk = true;
+        return { ...raw };
+      }
     }
     return {};
   }
@@ -1746,6 +1776,11 @@
     const userOverrides = () => (typeof codexPlusStatsigUserGateOverrides === "function" ? codexPlusStatsigUserGateOverrides() : {});
     const catalog = () => (typeof codexPlusStatsigGateCatalog === "function" ? codexPlusStatsigGateCatalog() : []);
     const effective = () => (typeof codexPlusStatsigGateOverrides === "function" ? codexPlusStatsigGateOverrides() : {});
+    const activeOverrides = () => (
+      typeof codexPlusStatsigActiveGateOverrides === "function"
+        ? codexPlusStatsigActiveGateOverrides()
+        : (masterOn() ? effective() : {})
+    );
     const nativeValue = (id) => (typeof codexPlusStatsigNativeGateValue === "function" ? codexPlusStatsigNativeGateValue(id) : null);
     const onOff = (value) => (value === true ? "开" : value === false ? "关" : "未读取");
 
@@ -1760,8 +1795,8 @@
     const buildRow = ({ id, title, description, note, risk, defaultLabel, native, extra }) => {
       const overrides = userOverrides();
       const choice = codexPlusStatsigLabChoice(overrides, id);
-      const effectiveMap = effective();
-      const now = masterOn() && Object.prototype.hasOwnProperty.call(effectiveMap, id) ? effectiveMap[id] === true : native;
+      const activeMap = activeOverrides();
+      const now = Object.prototype.hasOwnProperty.call(activeMap, id) ? activeMap[id] === true : native;
 
       const row = document.createElement("div");
       row.className = "cpl-row";
@@ -1906,6 +1941,7 @@
       setStatus("正在保存…");
       try {
         await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", codexPlusStatsigLabNextOverrides(userOverrides(), gate.id, choice));
+        if (typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
         setStatus(masterOn()
           ? `已保存「${gate.title}」：${codexPlusStatsigLabChoiceLabels[choice]}。点「重新加载 Codex 页面」后生效。`
           : `已保存「${gate.title}」。总开关还关着，打开后才生效。`, "ok");
@@ -1949,7 +1985,8 @@
 
     recordButton.addEventListener("click", () => {
       const next = !(typeof codexPlusStatsigRecording === "function" && codexPlusStatsigRecording());
-      window.__codexPlusStatsigRecording = next;
+      if (typeof codexPlusStatsigSetRecording === "function") codexPlusStatsigSetRecording(next);
+      else window.__codexPlusStatsigRecording = next;
       if (next && typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
       drawUnknown();
     });
@@ -2098,6 +2135,22 @@
         });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
+        if (spec.key === "show-ultra-in-model-picker-slider") {
+          const ultraEnabled = deleted ? spec.defaultValue === true : nextValue === true;
+          if (ultraEnabled) {
+            // 若用户此前存过不含 ultra 的推理档位列表，自动补入 ultra；未存过或关闭时不动它。
+            const nextEfforts = codexPlusFeatureLabEnsureUltraInReasoningEfforts(state.atoms["enabled-reasoning-efforts"]);
+            if (nextEfforts) {
+              try {
+                await codexPlusFeatureLabWritePersistedAtom("enabled-reasoning-efforts", nextEfforts);
+                state.atoms["enabled-reasoning-efforts"] = nextEfforts;
+              } catch {}
+            }
+          }
+          if (typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
+            codexPlusStatsigSetUltraSliderEnabled(ultraEnabled);
+          }
+        }
         setStatus(
           deleted
             ? `已将「${spec.title}」恢复默认。`
@@ -2287,6 +2340,9 @@
           codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
+        if (codexPlusFeatureLabLastPersistedAtomsReadOk && typeof codexPlusStatsigSetUltraSliderEnabled === "function") {
+          codexPlusStatsigSetUltraSliderEnabled(state.atoms["show-ultra-in-model-picker-slider"] === true);
+        }
         state.miniOpen = miniOpen;
         state.accountVisibility = accountVisibility;
         state.accountId = codexPlusFeatureLabDetectAccountId();

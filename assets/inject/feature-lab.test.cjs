@@ -166,6 +166,7 @@ function loadFeatureLab(overrides = {}) {
     setCodexGlobalState: overrides.setCodexGlobalState,
     codexPlusBackendSettings: overrides.backendSettings,
     postJson: overrides.postJson,
+    codexPlusStatsigSetUltraSliderEnabled: overrides.setUltraSliderEnabled,
     codexPlusCreateSelectMenu: ({ value, options }) => {
       const el = fakeDom.document.createElement("div");
       el.className = "codex-plus-menu-mock";
@@ -185,6 +186,7 @@ function loadFeatureLab(overrides = {}) {
       `    presets: codexPlusStatsigLabPresets,\n` +
       `    mergeGateIdsOn: codexPlusFeatureLabMergeGateIdsOn,\n` +
       `    nextReasoningEfforts: codexPlusFeatureLabNextReasoningEfforts,\n` +
+      `    ensureUltraInReasoningEfforts: typeof codexPlusFeatureLabEnsureUltraInReasoningEfforts === "function" ? codexPlusFeatureLabEnsureUltraInReasoningEfforts : null,\n` +
       `    indexBundledPlugins: codexPlusFeatureLabIndexBundledPlugins,\n` +
       `    filterCatalog: codexPlusStatsigLabFilterCatalog,\n` +
       `    readPersistedAtoms: codexPlusFeatureLabReadPersistedAtoms,\n` +
@@ -702,4 +704,99 @@ test("real ChatGPT login disables ineffective local reasoning effort chips with 
   chips[0].click();
   await flushAsync();
   assert.equal(localAtomWrites.length, 0);
+});
+
+test("enabling show-ultra-in-model-picker-slider patches stored enabled-reasoning-efforts with ultra and syncs gate 1186680773 (#3885)", async () => {
+  // 场景 1：enabled-reasoning-efforts 已被存成不含 ultra 的列表 → 打开 Ultra 滑块时自动补入 ultra；关闭时不动它
+  const writes1 = [];
+  const ultraCalls1 = [];
+  const stored1 = {
+    "show-ultra-in-model-picker-slider": false,
+    "enabled-reasoning-efforts": ["low", "medium", "high", "xhigh"],
+  };
+  const { lab: lab1, createContainer: createContainer1 } = loadFeatureLab({
+    setUltraSliderEnabled: (val) => ultraCalls1.push(val),
+    codexHostServices: async () => ({
+      settings: {
+        readAll: async () => ({ configuredValues: { ...stored1 }, values: { ...stored1 } }),
+        write: async (key, value) => {
+          writes1.push([key, plain(value)]);
+          stored1[key] = plain(value);
+        },
+      },
+    }),
+    onHostMessage(msg, emit) {
+      if (msg.type === "avatar-overlay-open-state-request") {
+        emit({ type: "avatar-overlay-open-state-changed", isOpen: false });
+      }
+    },
+  });
+
+  assert.equal(typeof lab1.ensureUltraInReasoningEfforts, "function", "应提供 codexPlusFeatureLabEnsureUltraInReasoningEfforts");
+  assert.equal(lab1.ensureUltraInReasoningEfforts(undefined), null, "未存过时不生成补丁");
+  assert.equal(lab1.ensureUltraInReasoningEfforts(["low", "ultra"]), null, "已含 ultra 时不重复写入");
+  assert.deepEqual(
+    plain(lab1.ensureUltraInReasoningEfforts(["low", "medium", "high", "xhigh", "persistent"])),
+    ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+    "不含 ultra 时插入到 persistent 之前",
+  );
+  assert.deepEqual(
+    plain(lab1.ensureUltraInReasoningEfforts(["none", "low", "high"])),
+    ["none", "low", "high", "ultra"],
+    "保留其它原生档位并补入 ultra",
+  );
+
+  const container1 = createContainer1();
+  lab1.renderHiddenSettings({ container: container1 });
+  await flushAsync();
+
+  const toggleOn = container1.querySelector('[data-atom-key="show-ultra-in-model-picker-slider"]')?.querySelector(".cpl-switch");
+  assert.ok(toggleOn, "show-ultra-in-model-picker-slider switch should render");
+  toggleOn.click();
+  await flushAsync();
+
+  assert.deepEqual(writes1, [
+    ["show-ultra-in-model-picker-slider", true],
+    ["enabled-reasoning-efforts", ["low", "medium", "high", "xhigh", "ultra"]],
+  ]);
+  assert.equal(ultraCalls1.at(-1), true, "打开设置时立即通知 Statsig 联动为 true");
+
+  // 关闭设置时不动 enabled-reasoning-efforts，并通知 Statsig 联动为 false
+  const toggleOff = container1.querySelector('[data-atom-key="show-ultra-in-model-picker-slider"]')?.querySelector(".cpl-switch");
+  toggleOff.click();
+  await flushAsync();
+  assert.deepEqual(writes1.slice(2), [["show-ultra-in-model-picker-slider", false]]);
+  assert.equal(ultraCalls1.at(-1), false, "关闭设置时立即通知 Statsig 联动为 false");
+
+  // 场景 2：enabled-reasoning-efforts 从未存过 → 打开 Ultra 滑块时绝不额外写入 enabled-reasoning-efforts
+  const writes2 = [];
+  const ultraCalls2 = [];
+  const stored2 = {};
+  const { lab: lab2, createContainer: createContainer2 } = loadFeatureLab({
+    setUltraSliderEnabled: (val) => ultraCalls2.push(val),
+    codexHostServices: async () => ({
+      settings: {
+        readAll: async () => ({ configuredValues: { ...stored2 }, values: { "show-ultra-in-model-picker-slider": false } }),
+        write: async (key, value) => {
+          writes2.push([key, plain(value)]);
+          stored2[key] = plain(value);
+        },
+      },
+    }),
+    onHostMessage(msg, emit) {
+      if (msg.type === "avatar-overlay-open-state-request") {
+        emit({ type: "avatar-overlay-open-state-changed", isOpen: false });
+      }
+    },
+  });
+
+  const container2 = createContainer2();
+  lab2.renderHiddenSettings({ container: container2 });
+  await flushAsync();
+
+  const toggle2 = container2.querySelector('[data-atom-key="show-ultra-in-model-picker-slider"]')?.querySelector(".cpl-switch");
+  toggle2.click();
+  await flushAsync();
+  assert.deepEqual(writes2, [["show-ultra-in-model-picker-slider", true]], "未存过 enabled-reasoning-efforts 时不应写入");
+  assert.equal(ultraCalls2.at(-1), true);
 });

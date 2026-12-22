@@ -451,6 +451,54 @@ test("route identity must match rather than merely sharing the same pathname", (
   assert.equal(f.context.isCurrentSessionRow(f.rows[0], f.context.sessionRefFromRow(f.rows[0])), false);
 });
 
+test("当前会话只为可能命中的行解析标题和主机，保留旧版路由兜底", () => {
+  const f = deleteFixture();
+  f.setLocation("app://-/index.html");
+  f.rows[0].removeAttribute("data-app-action-sidebar-thread-active");
+  f.rows[1].setAttribute("data-app-action-sidebar-thread-active", "true");
+  let parsed = 0;
+  const parse = f.context.sessionRefFromRow;
+  f.context.sessionRefFromRow = (element: Element) => { parsed++; return parse(element); };
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  assert.equal(parsed, 1);
+  f.rows[1].setAttribute("data-app-action-sidebar-thread-active", "false");
+  f.rows[1].setAttribute("aria-current", "page");
+  assert.equal(f.context.currentSessionRef().session_id, "");
+  f.rows[1].removeAttribute("data-app-action-sidebar-thread-active");
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  f.setLocation("app://-/index.html?thread=" + otherUuid);
+  f.rows[1].removeAttribute("aria-current");
+  parsed = 0;
+  assert.equal(f.context.currentSessionRef().host_id, "local");
+  assert.equal(parsed, 1);
+  f.rows[1].removeAttribute("data-app-action-sidebar-thread-id");
+  f.rows[1].setAttribute("href", "/thread/" + otherUuid);
+  assert.equal(f.context.currentSessionRef().session_id, otherUuid);
+  assert.equal(f.context.currentSessionRef().host_id, "local");
+});
+
+test("Esc 关闭更多菜单时只纠正紧随其后的原生输入框抢焦点，尊重后续操作", () => {
+  for (const interrupt of ["", "pointerdown", "keydown", "blur", "removed", "reopened", "other"]) {
+    const target = new EventTarget();
+    const editor = { matches: () => true };
+    const doc = { activeElement: null as unknown };
+    const button = { isConnected: true, setAttribute() {}, focus() { doc.activeElement = button; } };
+    const menu = { hidden: false, isConnected: true, __codexSessionMoreGroup: { querySelector: () => button } };
+    let expire!: () => void;
+    const win = Object.assign(target, { setTimeout(fn: () => void) { expire = fn; return 1; }, clearTimeout() {} });
+    const ctx = vm.createContext({ document: doc, window: win, moreButtonClass: "more", AbortController });
+    vm.runInContext(singleFunction(actionGroups, "closeSessionMoreMenu"), ctx);
+    ctx.closeSessionMoreMenu(menu, { refocus: true });
+    assert.equal(doc.activeElement, button);
+    if (interrupt === "removed") button.isConnected = false;
+    else if (interrupt === "reopened") menu.hidden = false;
+    else if (interrupt) target.dispatchEvent(new Event(interrupt));
+    doc.activeElement = interrupt === "other" ? { matches: () => false } : editor;
+    expire();
+    assert.equal(doc.activeElement === button, !interrupt);
+  }
+});
+
 test("native new-chat affordances never trigger a reload", async () => {
   for (const ambiguous of [false, true]) {
     const f = deleteFixture();
@@ -614,4 +662,357 @@ test("quick delete skips confirmation only for local sessions (#48)", async () =
   remote.rows[0].setAttribute("data-app-action-sidebar-thread-host-id", "ssh:fixture");
   await remote.begin();
   assert.equal(remote.confirmations.length, 1, "远端会话仍需确认");
+});
+
+// 26.1215 实测结构：新建并已创建成功的侧栏行仍保留 `local:client-new-thread:<clientUuid>`，
+// DOM 上多出 `data-sidebar-archive-thread-id=<realUuid>`，无 href；fiber 链经 ~20 层 Radix
+// Popover/Slot 包装后到达 y/S（depth 20-21）、e6/e5（22-23）、t2（28）、em（29）。
+function buildFiberChain(layers: any[]) {
+  let head: any = null;
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    head = { memoizedProps: layers[i], pendingProps: layers[i], return: head };
+  }
+  return head;
+}
+
+function createdClientRow261215(options: {
+  clientId?: string;
+  conversationId?: string;
+  hostId?: string;
+  includeArchiveAttr?: boolean;
+  includeHostAttr?: boolean;
+  wrapperDepth?: number;
+  title?: string;
+} = {}) {
+  const clientId = options.clientId ?? `client-new-thread:${otherUuid}`;
+  const rawId = `local:${clientId}`;
+  const conversationId = options.conversationId ?? uuid;
+  const hostId = options.hostId ?? "local";
+  const wrapperDepth = options.wrapperDepth ?? 19;
+  const attrs: Record<string, string> = {
+    "data-app-action-sidebar-thread-id": rawId,
+    "data-app-action-sidebar-thread-kind": "local",
+    "data-app-action-sidebar-thread-active": "true",
+  };
+  if (options.includeArchiveAttr !== false) attrs["data-sidebar-archive-thread-id"] = conversationId;
+  if (options.includeHostAttr !== false) attrs["data-app-action-sidebar-thread-host-id"] = hostId;
+  const element = new Element(attrs);
+  element.textContent = options.title ?? "Created new chat";
+  const dataAttributes = {
+    "data-sidebar-archive-thread-id": conversationId,
+    "data-app-action-sidebar-thread-id": rawId,
+    "data-app-action-sidebar-thread-host-id": hostId,
+    "data-app-action-sidebar-thread-kind": "local",
+    "data-app-action-sidebar-thread-active": "true",
+  };
+  const layers: any[] = [
+    { ...attrs },
+    ...Array.from({ length: wrapperDepth }, () => ({})),
+    // depth 20-21: y / S (TaskRow)
+    { href: `/local/${conversationId}`, hostId, dataAttributes, onArchive: () => {} },
+    { href: `/local/${conversationId}`, hostId, dataAttributes, onArchive: () => {} },
+    // depth 22-23: e6 / e5
+    { conversationId, hostId, href: `/local/${conversationId}`, dataAttributes },
+    { conversationId, hostId, dataAttributes },
+    // depth 24-25: wrappers
+    {}, {},
+    // depth 26: l
+    { conversationId, hostId },
+    // depth 27: memo wrapper
+    {},
+    // depth 28: t2 (Z.E)
+    { conversationId, sidebarThreadKey: rawId, hostId, dataAttributes },
+    // depth 29: em
+    { threadKey: rawId, entry: { kind: "local", key: rawId, conversationId, hostId } },
+    // depth 30-31: R / ep
+    {},
+    { threadKey: rawId },
+    // list container boundary
+    { "data-sidebar-archive-list": "codex:chats:project", keys: [`codex:thread:${rawId}`] },
+  ];
+  element.__reactFiber$fixture = buildFiberChain(layers);
+  return { element, rawId, clientId, conversationId, hostId, layers };
+}
+
+test("created thread keeping client-new-thread row id deletes by real UUID in 26.1215 (#3900)", async () => {
+  // 完整 26.1215 DOM + 深层 fiber、仅靠深层 fiber（无 archive 属性）、无 host 属性仅靠深层 fiber。
+  for (const variant of [
+    {},
+    { includeArchiveAttr: false },
+    { includeHostAttr: false },
+    { includeArchiveAttr: false, includeHostAttr: false },
+  ]) {
+    const f = deleteFixture();
+    f.setLocation("app://-/index.html");
+    const created = createdClientRow261215(variant);
+    f.rows[0] = created.element;
+    f.rows[1].setAttribute("data-app-action-sidebar-thread-active", "false");
+    const resolved = f.context.sessionRefFromRow(created.element);
+    assert.equal(resolved.session_id, uuid, JSON.stringify(variant));
+    assert.equal(resolved.host_id, "local", JSON.stringify(variant));
+
+    await f.begin(created.element);
+    assert.equal(f.confirmations.length, 1);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].session_id, uuid);
+    assert.equal(f.requests[0].host_id, "local");
+    await f.finish();
+    assert.equal(f.native.clicks, 1, "删除当前新建会话应触发原生新聊天导航");
+    assert.equal(created.element.removed, true, "删除完成后应移除侧栏行");
+    assert.equal(f.rows[1].removed, false, "其它会话不受影响");
+    assert.doesNotMatch(f.toasts.join(" "), /未找到.*原生关闭入口/);
+  }
+});
+
+test("attachButton mounts export and custom actions on created 26.1215 client-new-thread row (#3900)", () => {
+  // 26.1215 已创建成功的行不能再被当成 uncreated，导出和拓展行操作应一并挂载。
+  class ActionElement extends Element {
+    dataset: Record<string, string> = {};
+    children: ActionElement[] = [];
+    className = "";
+    appendChild(child: ActionElement) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+  }
+  const created = createdClientRow261215();
+  const element = new ActionElement(Object.fromEntries(created.element.attributes));
+  element.__reactFiber$fixture = created.element.__reactFiber$fixture;
+  const body = new ActionElement();
+  const items = [
+    { id: "delete", scriptKey: "builtin:session-delete", placement: "inline" },
+    { id: "export", scriptKey: "builtin:session-export", placement: "menu" },
+    { id: "custom-inline", scriptKey: "fixture", placement: "inline" },
+  ].map((item) => ({ ...item, onActivate() {} }));
+  const context = vm.createContext({
+    Element: ActionElement,
+    selectors: { threadTitle: ".title" },
+    document: { body, createElement: () => new ActionElement() },
+    codexPlusBackendSettings: {},
+    codexPlusRegistry: { rowActions: items },
+    codexPlusExtensionItems: (registered: unknown) => registered,
+    actionGroupClass: "actions",
+    actionButtonClass: "action",
+    moreButtonClass: "more",
+    moreMenuClass: "menu",
+    codexActionGroupVersion: "fixture",
+    removeActionGroups: () => { element.children = []; },
+    actionGroupFromRow: () => null,
+    configureSvgActionButton() {},
+    ellipsisIconSvg: () => "",
+    sessionRowActionIconMarkup: () => "",
+    applyNativeSessionActionStyle() {},
+    installMoreButtonEvents() {},
+    installSessionMoreMenuAutoClose() {},
+    installActionButtonEvents() {},
+    syncNativeSessionActionStyle() {},
+    installNativeSessionActionStyleSync() {},
+    syncActionGroupLayout() {},
+    setTimeout() {},
+    runCodexPlusExtensionCallback: (_key: string, _name: string, callback: Function) => ({ ok: true, value: callback() }),
+    markCodexPlusExtensionNode: (node: ActionElement, key: string) => node.setAttribute("data-codex-plus-ext", key),
+    createSessionMoreMenuItem: () => new ActionElement(),
+  });
+  vm.runInContext(`${refHelpers}\n${singleFunction(actionGroups, "sessionRowActionItems")}\n${singleFunction(extensionHost, "appendCodexPlusExtensionRowActions")}\n${singleFunction(actionGroups, "attachButton")}`, context);
+  context.attachButton(element);
+  const inline = element.children.flatMap((group) => group.children)
+    .map((button) => button.getAttribute("data-codex-plus-row-action")).filter(Boolean);
+  const menu = body.children.flatMap((container) => container.children)
+    .map((item) => item.dataset.codexPlusExtensionItem);
+  assert.deepEqual(inline, ["delete", "custom-inline"]);
+  assert.deepEqual(menu, ["export"]);
+});
+
+test("truly uncreated creating/failed rows in 26.1215 still invoke native onArchive (#3900)", async () => {
+  for (const status of ["creating", "failed"]) {
+    const f = deleteFixture();
+    const clientId = `client-new-thread:${otherUuid}`;
+    const rawId = `local:${clientId}`;
+    const calls: string[] = [];
+    const pending = { clientThreadId: clientId, hostId: "local", title: "Pending", status };
+    const attrs = {
+      "data-app-action-sidebar-thread-id": rawId,
+      "data-app-action-sidebar-thread-host-id": "local",
+      "data-app-action-sidebar-thread-kind": "local",
+    };
+    const element = new Element(attrs);
+    // 实测 creating / failed 结构（7-8 层 y/S，10 层 eh，11 层 em），且列表容器带其它会话字段不串台。
+    element.__reactFiber$fixture = buildFiberChain([
+      { ...attrs },
+      {}, {}, {}, {}, {}, {},
+      { dataAttributes: { ...attrs }, hostId: "local", statusState: { type: status === "failed" ? "error" : "loading" }, onArchive: () => { calls.push(`${status}:${clientId}`); } },
+      { dataAttributes: { ...attrs }, hostId: "local", onArchive: () => { calls.push(`${status}:${clientId}`); } },
+      {},
+      { pending, dataAttributes: { ...attrs } },
+      { threadKey: rawId, entry: { kind: "local", key: rawId, conversationId: null, hostId: "local", pendingThreadStart: pending } },
+      {},
+      { threadKey: rawId },
+      { "data-sidebar-archive-list": "codex:chats:project", conversationId: uuid, keys: [`codex:thread:${rawId}`] },
+    ]);
+    f.rows[0] = element;
+    assert.equal(f.context.sessionRefFromRow(element).session_id, "");
+    await f.begin(element);
+    assert.deepEqual(calls, [`${status}:${clientId}`]);
+    assert.equal(f.requests.length, 0);
+    assert.match(f.toasts.join(" "), /已关闭未创建成功/);
+  }
+});
+
+test("row transitioning from client-new-thread id to real UUID during confirmation (#3900)", async () => {
+  // 同一个会话从临时 ID 转成正式 ID：继续删除。
+  const same = deleteFixture();
+  same.setLocation("app://-/index.html");
+  const created = createdClientRow261215();
+  same.rows[0] = created.element;
+  const confirmSame = deferred<boolean>();
+  same.context.confirmDelete = () => confirmSame.promise;
+  await same.begin(created.element);
+  assert.equal(same.requests.length, 0);
+  created.element.setAttribute("data-app-action-sidebar-thread-id", `local:${uuid}`);
+  created.element.removeAttribute("data-sidebar-archive-thread-id");
+  confirmSame.resolve(true);
+  await flush();
+  assert.equal(same.requests.length, 1);
+  assert.equal(same.requests[0].session_id, uuid);
+  assert.equal(same.requests[0].host_id, "local");
+  await same.finish();
+  assert.equal(created.element.removed, true);
+
+  // 确认期间变成另一个会话或另一个主机：拒绝删除并提示重新选择。
+  for (const mutate of [
+    (el: Element) => {
+      el.setAttribute("data-app-action-sidebar-thread-id", `local:${otherUuid}`);
+      el.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+    },
+    (el: Element) => {
+      el.setAttribute("data-app-action-sidebar-thread-id", `local:${uuid}`);
+      el.setAttribute("data-app-action-sidebar-thread-host-id", "ssh:fixture");
+    },
+  ]) {
+    const changed = deleteFixture();
+    changed.setLocation("app://-/index.html");
+    const rowInfo = createdClientRow261215();
+    changed.rows[0] = rowInfo.element;
+    const confirmChanged = deferred<boolean>();
+    changed.context.confirmDelete = () => confirmChanged.promise;
+    await changed.begin(rowInfo.element);
+    mutate(rowInfo.element);
+    confirmChanged.resolve(true);
+    await flush();
+    assert.equal(changed.requests.length, 0);
+    assert.equal(rowInfo.element.removed, false);
+    assert.match(changed.toasts.join(" "), /会话已变化/);
+  }
+});
+
+test("missing or conflicting client-new-thread mappings never delete or dismiss (#3900)", async () => {
+  const clientId = `client-new-thread:${otherUuid}`;
+  const rawId = `local:${clientId}`;
+  const otherRawId = `local:client-new-thread:${uuid}`;
+  const cases: Array<{ name: string; build: () => { element: Element; calls: string[] } }> = [
+    {
+      name: "mapping missing completely",
+      build: () => {
+        const element = new Element({ "data-app-action-sidebar-thread-id": rawId, "data-app-action-sidebar-thread-host-id": "local" });
+        element.__reactFiber$fixture = buildFiberChain([{}, {}, {}]);
+        return { element, calls: [] };
+      },
+    },
+    {
+      name: "DOM archive attr conflicts with deep fiber conversationId",
+      build: () => {
+        const created = createdClientRow261215({ conversationId: uuid });
+        created.element.setAttribute("data-sidebar-archive-thread-id", otherUuid);
+        return { element: created.element, calls: [] };
+      },
+    },
+    {
+      name: "deep fiber bound to another row key",
+      build: () => {
+        const element = new Element({
+          "data-app-action-sidebar-thread-id": rawId,
+          "data-app-action-sidebar-thread-host-id": "local",
+        });
+        element.__reactFiber$fixture = buildFiberChain([
+          ...Array.from({ length: 20 }, () => ({})),
+          {
+            conversationId: uuid,
+            sidebarThreadKey: otherRawId,
+            hostId: "local",
+            dataAttributes: { "data-app-action-sidebar-thread-id": otherRawId, "data-sidebar-archive-thread-id": uuid },
+          },
+        ]);
+        return { element, calls: [] };
+      },
+    },
+    {
+      name: "unscoped deep ancestor conversationId is not trusted",
+      build: () => {
+        const element = new Element({
+          "data-app-action-sidebar-thread-id": rawId,
+          "data-app-action-sidebar-thread-host-id": "local",
+        });
+        element.__reactFiber$fixture = buildFiberChain([
+          ...Array.from({ length: 20 }, () => ({})),
+          { conversationId: uuid, hostId: "local" },
+        ]);
+        return { element, calls: [] };
+      },
+    },
+    {
+      name: "formal archive attr conflicts with pending state on same row",
+      build: () => {
+        const calls: string[] = [];
+        const attrs = {
+          "data-app-action-sidebar-thread-id": rawId,
+          "data-app-action-sidebar-thread-host-id": "local",
+          "data-sidebar-archive-thread-id": uuid,
+        };
+        const element = new Element(attrs);
+        const pending = { clientThreadId: clientId, hostId: "local", status: "creating" };
+        element.__reactFiber$fixture = buildFiberChain([
+          { ...attrs },
+          { dataAttributes: { "data-app-action-sidebar-thread-id": rawId }, onArchive: () => { calls.push("dismiss"); } },
+          { pending },
+        ]);
+        return { element, calls };
+      },
+    },
+  ];
+  for (const item of cases) {
+    const f = deleteFixture();
+    const built = item.build();
+    f.rows[0] = built.element;
+    assert.equal(f.context.sessionRefFromRow(built.element).session_id, "", item.name);
+    await f.begin(built.element);
+    assert.equal(f.requests.length, 0, item.name);
+    assert.equal(built.calls.length, 0, item.name);
+    assert.equal(built.element.removed, false, item.name);
+    assert.match(f.toasts.join(" "), /未找到.*原生关闭入口/, item.name);
+  }
+});
+
+test("remote host newly-created client-new-thread row deletes via remote host flow (#3900)", async () => {
+  const f = deleteFixture();
+  f.settings.sessionDeleteSkipConfirm = true;
+  f.setLocation("app://-/index.html");
+  const created = createdClientRow261215({ hostId: "ssh:fixture", includeHostAttr: false });
+  f.rows[0] = created.element;
+  const resolved = f.context.sessionRefFromRow(created.element);
+  assert.equal(resolved.session_id, uuid);
+  assert.equal(resolved.host_id, "ssh:fixture");
+  await f.begin(created.element);
+  assert.equal(f.confirmations.length, 1, "远端会话即使开启快速删除也必须确认");
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].session_id, uuid);
+  assert.equal(f.requests[0].host_id, "ssh:fixture");
+  await f.finish({ status: "server_deleted", session_id: uuid, message: "deleted" });
+  assert.equal(created.element.removed, false, "远端由原生通知更新，不直接移除本地 DOM");
+  assert.equal(f.styles.size, 0);
+});
+
+test("startup observer watches data-sidebar-archive-thread-id for in-place row promotion (#3900)", () => {
+  const startup = shard("99-startup.js");
+  assert.match(startup, /attributeFilter:\s*\[[^\]]*"data-sidebar-archive-thread-id"/);
 });

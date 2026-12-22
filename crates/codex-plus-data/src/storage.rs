@@ -8,10 +8,14 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 mod session_paging;
+mod usage_tail;
+use usage_tail::read_rollout_usage_tail;
+#[cfg(test)]
+mod usage_tail_tests;
 pub mod session_retention;
 pub use session_paging::{
     LocalSessionFilter, LocalSessionPage, LocalSessionPager, normalized_project_path,
@@ -683,7 +687,7 @@ impl SQLiteStorageAdapter {
                 thread_id,
                 rollout_path,
                 rollout,
-            }) => match read_rollout_usage_tail(&rollout, USAGE_TAIL_EVENT_LIMIT) {
+            }) => match read_rollout_usage_tail(&rollout) {
                 Ok(events) => json!({
                     "status": "ok",
                     "session_id": thread_id,
@@ -1242,42 +1246,10 @@ const USAGE_TAIL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 返回给渲染侧的 token_count 事件条数上限，够算速度与最近一轮用量即可。
 const USAGE_TAIL_EVENT_LIMIT: usize = 24;
 
-/// 只读 rollout 尾部，取出最近的 `token_count` 事件。
-fn read_rollout_usage_tail(rollout: &Path, limit: usize) -> anyhow::Result<Vec<Value>> {
-    let file = File::open(rollout)?;
-    let len = file.metadata()?.len();
-    let mut window = USAGE_TAIL_INITIAL_BYTES;
-    loop {
-        let start = len.saturating_sub(window);
-        let mut events = Vec::new();
-        read_rollout_usage_window(&file, start, limit, &mut events)?;
-        // 至少两条事件渲染侧才算得出输出吞吐。还要找到真实轮边界：
-        // total_token_usage 是会话累计，不能靠输出计数回落判断换轮。
-        let latest_turn_known = events
-            .last()
-            .and_then(|event| event.get("turn_id"))
-            .and_then(Value::as_str)
-            .is_some();
-        // 到顶或已经从头开始读时不再尝试，避免退化成整文件解析。
-        if events.len() >= 2 && latest_turn_known || start == 0 || window >= USAGE_TAIL_MAX_BYTES {
-            return Ok(events);
-        }
-        window = (window * 4).min(USAGE_TAIL_MAX_BYTES);
-    }
-}
-
-fn read_rollout_usage_window(
-    file: &File,
-    start: u64,
-    limit: usize,
-    out: &mut Vec<Value>,
-) -> anyhow::Result<()> {
-    let mut handle = file.try_clone()?;
-    handle.seek(SeekFrom::Start(start))?;
-    let mut buffer = Vec::new();
-    handle.read_to_end(&mut buffer)?;
-    // 起始处多半落在行中间；UTF-8 的续字节不会等于 b'\n'，按字节切行不会切坏字符。
-    let text = String::from_utf8_lossy(&buffer);
+fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Value> {
+    let mut out = std::collections::VecDeque::<Value>::new();
+    // start 非零时 buffer 包含起点前一字节。越过首个换行，只解析完整行。
+    let text = String::from_utf8_lossy(buffer);
     let mut lines = text.split('\n');
     if start > 0 {
         lines.next();
@@ -1330,7 +1302,7 @@ fn read_rollout_usage_window(
             ) => {
                 // 起始标记可能在尾部窗口之外，结束标记仍可确认它前面的用量归属。
                 if let Some(id) = turn_id {
-                    for event in &mut out[segment_start..] {
+                    for event in out.iter_mut().skip(segment_start) {
                         if event.get("turn_id").is_none() {
                             event["turn_id"] = json!(id);
                         }
@@ -1343,13 +1315,14 @@ fn read_rollout_usage_window(
             _ => {}
         }
         if let Some(event) = rollout_usage_event(&value, current_turn_id.as_deref()) {
-            out.push(event);
+            out.push_back(event);
+            if out.len() > limit {
+                out.pop_front();
+                segment_start = segment_start.saturating_sub(1);
+            }
         }
     }
-    if out.len() > limit {
-        out.drain(..out.len() - limit);
-    }
-    Ok(())
+    out.into()
 }
 
 fn rollout_usage_event(value: &Value, turn_id: Option<&str>) -> Option<Value> {

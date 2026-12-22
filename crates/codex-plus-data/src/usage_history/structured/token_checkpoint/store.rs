@@ -1,9 +1,10 @@
 use super::{Checkpoint, Counter, FileState, Observation, UsageEvent};
+use crate::usage_history::structured::append_guard::{AppendGuard, SAMPLE_BYTES};
 use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -59,8 +60,23 @@ pub(super) struct SourceInventory {
     pub(super) has_copies: bool,
 }
 
+// 只复用已完整解码且无缺口的检查点。字节、偏移或磁盘身份改变都要重新校验。
+// 缓存按字节计费，不限制可以入账的来源或记录数量；写者关闭时一起释放。
+struct VerifiedCheckpoint {
+    bytes: Box<[u8]>,
+    offset: u64,
+    stamp: super::SourceStamp,
+}
+
+const VERIFIED_BYTES: usize = 4 << 20;
+const ENTRY_BYTES: usize = 2 * std::mem::size_of::<(i64, VerifiedCheckpoint)>();
+
 pub(super) struct Store {
     pub(super) db: Connection,
+    verified: HashMap<i64, VerifiedCheckpoint>,
+    verified_bytes: usize,
+    #[cfg(test)]
+    pub(super) inventory_decodes: usize,
     pub(super) classification_rechecks: BTreeSet<String>,
     // Earliest resolved day changed by this writer since the historical overlay was built.
     pub(super) historical_dirty_from: NaiveDate,
@@ -77,6 +93,22 @@ impl Store {
     pub(super) fn checked_version(db: &Connection) -> Result<i64> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
+        let has_objects: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master)",
+            [],
+            |row| row.get(0),
+        )?;
+        if version > 0 || has_objects {
+            let has_revision: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_revision')",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                has_revision,
+                "unrelated SQLite database at usage index path"
+            );
+        }
         Ok(version)
     }
 
@@ -116,6 +148,13 @@ impl Store {
                 offset INTEGER NOT NULL,
                 checkpoint BLOB NOT NULL,
                 activity_truncated INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS token_append_guards (
+                source_id INTEGER PRIMARY KEY REFERENCES token_sources(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                digest BLOB NOT NULL CHECK(length(digest) = 32),
+                version INTEGER NOT NULL DEFAULT 1 CHECK(version IN (1, 2))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS token_sessions (
                 id INTEGER PRIMARY KEY,
@@ -255,6 +294,18 @@ impl Store {
                 SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM token_sources)
                     THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) END;",
         ))?;
+        let has_guard_version: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_append_guards')
+                WHERE name = 'version')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_guard_version {
+            tx.execute_batch(
+                "ALTER TABLE token_append_guards
+                    ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK(version IN (1, 2));",
+            )?;
+        }
         if version == 0 {
             // 已标记截断的旧来源需要重查活动，保留原检查点格式供旧版读取。
             tx.execute(
@@ -296,11 +347,19 @@ impl Store {
                 WHERE is_terminal = 1;",
         )?;
         tx.commit()?;
-        Ok(Self {
+        Ok(Self::from_initialized(db))
+    }
+
+    pub(super) fn from_initialized(db: Connection) -> Self {
+        Self {
             db,
+            verified: HashMap::new(),
+            verified_bytes: 0,
+            #[cfg(test)]
+            inventory_decodes: 0,
             classification_rechecks: BTreeSet::new(),
             historical_dirty_from: NaiveDate::MAX,
-        })
+        }
     }
 
     pub(super) fn record_scoped_coverage(
@@ -539,6 +598,20 @@ impl Store {
             params![path, revision, offset, serde_json::to_vec(&checkpoint)?, state.activity_truncated],
             |row| row.get::<_, i64>(0),
         )?;
+        // 与来源及其观测在同一事务发布。检查点 JSON 禁止未知字段，故用独立附表兼容旧客户端。
+        if offset != 0
+            && let Some(guard) = &state.append_guard
+            && let Some((_, _, Some(id))) = state.stamp
+            && let Some((digest, version)) = guard.digest(id, offset)
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO token_append_guards (source_id, revision, offset, digest, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source_id, revision, offset, digest.as_slice(), version],
+            )?;
+        } else if previous.is_some() {
+            tx.execute("DELETE FROM token_append_guards WHERE source_id = ?1", [source_id])?;
+        }
         if previous.is_none() {
             tx.execute("DELETE FROM token_source_copies WHERE source = ?1", [&path])?;
         }
@@ -699,6 +772,54 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    // 仅写者读取附表。存量无护栏断点缺少样本时保持不启用护栏（沿用原有增量续读），直到自然替换或重建时安装 v2 护栏。
+    pub(super) fn writer_checkpoint(&self, source: &Path) -> Result<(Option<i64>, FileState)> {
+        let (revision, mut state) = match self.checkpoint(source)? {
+            Some((revision, state)) => (Some(revision), state),
+            None => (None, FileState::default()),
+        };
+        if source.extension().is_some_and(|ext| ext == "jsonl") {
+            state.append_guard = match revision {
+                Some(revision) if state.offset != 0 => self
+                    .append_digest(source, revision, state.offset)?
+                    .map(|(digest, version)| Box::new(AppendGuard::restore(digest, version))),
+                _ => Some(Box::default()),
+            };
+        }
+        Ok((revision, state))
+    }
+
+    // 旧客户端续写导致版本或偏移变化后，不能沿用旧样本。
+    pub(super) fn append_digest(
+        &self,
+        source: &Path,
+        revision: i64,
+        offset: u64,
+    ) -> Result<Option<([u8; 32], u8)>> {
+        let row: Option<(Vec<u8>, i64)> = self
+            .db
+            .prepare_cached(
+                "SELECT g.digest, g.version FROM token_append_guards g JOIN token_sources s ON s.id = g.source_id
+                    AND s.revision = g.revision AND s.offset = g.offset
+                 WHERE s.source = ?1 AND s.revision = ?2 AND s.offset = ?3",
+            )?
+            .query_row(params![encode_path(source), revision, offset], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        row.map(|(bytes, version)| {
+            let digest: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid rollout digest"))?;
+            let version = u8::try_from(version)
+                .ok()
+                .filter(|v| matches!(v, 1 | 2))
+                .ok_or_else(|| anyhow::anyhow!("invalid rollout guard version {version}"))?;
+            Ok((digest, version))
+        })
+        .transpose()
     }
 
     pub(super) fn checkpoint(&self, source: &Path) -> Result<Option<(i64, FileState)>> {
@@ -868,7 +989,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn sealed_queued_sources(&self, discovered: &[PathBuf]) -> Result<SourceInventory> {
+    pub(super) fn sealed_queued_sources(&mut self, discovered: &[PathBuf]) -> Result<SourceInventory> {
         let present: HashSet<_> = discovered.iter().map(PathBuf::as_path).collect();
         let current = |source: &Path| -> Result<Option<super::SourceStamp>> {
             match FileState::source_stamp(source) {
@@ -892,15 +1013,37 @@ impl Store {
             if !present.contains(path.as_path()) {
                 continue;
             }
-            // 完整校验检查点再决定是否免排队，不能让损坏或未知版本的字段被局部反序列化掩盖。
-            let saved: Checkpoint = serde_json::from_slice(row.get_ref(3)?.as_blob()?)?;
+            let id = row.get::<_, i64>(0)?;
+            let offset = row.get::<_, u64>(2)?;
+            let bytes = row.get_ref(3)?.as_blob()?;
+            let compressed = path.extension().is_some_and(|ext| ext == "zst");
+            if let Some(hit) = self.verified.get(&id)
+                && hit.offset == offset
+                && hit.bytes.as_ref() == bytes
+                && (compressed || hit.stamp.0 == offset)
+                && current(&path)? == Some(hit.stamp)
+            {
+                owners.insert(id);
+                sealed.insert(path, hit.stamp);
+                continue;
+            }
+            if let Some(previous) = self.verified.remove(&id) {
+                self.verified_bytes -= previous.bytes.len() + ENTRY_BYTES;
+            }
+            // 不能只比较来源修订号，旧格式迁移或损坏可能原地修改检查点。
+            #[cfg(test)]
+            {
+                self.inventory_decodes += 1;
+            }
+            let saved: Checkpoint = serde_json::from_slice(bytes)?;
             let Some(stamp @ (size, Some(_), Some(_))) = saved.stamp else {
                 continue;
             };
+            // 调度时先为增长源预留追加核对输入。旧库缺少样本时只扣实际读取量。
+            let growth = |length: u64| (length - size).saturating_add(offset.min(SAMPLE_BYTES));
             let scoped_gap = !saved.session.is_empty()
                 && saved.issues != 0
                 && saved.issues == saved.malformed_token_counts;
-            let offset = row.get::<_, u64>(2)?;
             if super::recheck_prefix(
                 offset,
                 saved.legacy_identity_prefix,
@@ -931,7 +1074,7 @@ impl Store {
                         && length > size
                         && identity == stamp.2
                     {
-                        growing.insert(path.clone(), length - size);
+                        growing.insert(path.clone(), growth(length));
                     }
                     unchecked.insert(path, stamp);
                 }
@@ -941,8 +1084,7 @@ impl Store {
                 || saved.skipping
                 || saved.identity_conflict
                 || (saved.issues != 0 || saved.invalid_counts) && !scoped_gap
-                || !path.extension().is_some_and(|ext| ext == "zst")
-                    && size != row.get::<_, u64>(2)?
+                || !compressed && size != offset
             {
                 continue;
             }
@@ -955,14 +1097,23 @@ impl Store {
                     && length > size
                     && id == stamp.2
                 {
-                    growing.insert(path, length - size);
+                    growing.insert(path, growth(length));
                 }
                 continue;
             }
             if scoped_gap {
                 gaps.insert(path.clone());
             } else {
-                owners.insert(row.get::<_, i64>(0)?);
+                owners.insert(id);
+                let charge = bytes.len() + ENTRY_BYTES;
+                if charge <= VERIFIED_BYTES - self.verified_bytes {
+                    self.verified_bytes += charge;
+                    self.verified.insert(id, VerifiedCheckpoint {
+                        bytes: bytes.into(),
+                        offset,
+                        stamp,
+                    });
+                }
             }
             sealed.insert(path, stamp);
         }
@@ -982,6 +1133,15 @@ impl Store {
                 }
             }
         }
+        // 来源移走或失去有效断点后归还占用，常驻写者不能永久缓存已消失的来源。
+        let used = &mut self.verified_bytes;
+        self.verified.retain(|id, entry| {
+            if owners.contains(id) {
+                return true;
+            }
+            *used -= entry.bytes.len() + ENTRY_BYTES;
+            false
+        });
         Ok(SourceInventory { sealed, gaps, growing, unchecked, scoped_prefixes, has_copies })
     }
 

@@ -620,12 +620,96 @@ fn child_path(toolchain: &Toolchain) -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+const MAX_CHILD_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 struct Output {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_truncated: bool,
 }
 
-/// 运行子进程并限时；超时会杀掉它。stdout/stderr 在后台线程读，避免管道写满卡死。
+/// 读取子进程管道输出并限制内存上限；超过上限后继续排空管道，避免子进程因写满管道而阻塞。
+/// `keep_tail == false` 保留前 `limit` 字节（适合 JSON stdout）；
+/// `keep_tail == true` 保留末尾 `limit` 字节（适合报错日志 stderr）。
+fn read_pipe_bounded(
+    mut reader: impl std::io::Read,
+    limit: usize,
+    keep_tail: bool,
+) -> (Vec<u8>, bool) {
+    let mut scratch = [0u8; 8192];
+    let mut truncated = false;
+    if !keep_tail {
+        let mut buffer = Vec::new();
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = limit.saturating_sub(buffer.len());
+                    if remaining > 0 {
+                        let take = remaining.min(n);
+                        buffer.extend_from_slice(&scratch[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        return (buffer, truncated);
+    }
+
+    let mut buffer = Vec::new();
+    let mut head = 0usize;
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if limit == 0 {
+                    truncated = true;
+                    continue;
+                }
+                let mut chunk = &scratch[..n];
+                if !truncated {
+                    let remaining = limit - buffer.len();
+                    if chunk.len() <= remaining {
+                        buffer.extend_from_slice(chunk);
+                        continue;
+                    }
+                    buffer.extend_from_slice(&chunk[..remaining]);
+                    chunk = &chunk[remaining..];
+                    truncated = true;
+                    head = 0;
+                }
+                if chunk.len() >= limit {
+                    buffer.copy_from_slice(&chunk[chunk.len() - limit..]);
+                    head = 0;
+                } else {
+                    let first = (limit - head).min(chunk.len());
+                    buffer[head..head + first].copy_from_slice(&chunk[..first]);
+                    let rest = chunk.len() - first;
+                    if rest > 0 {
+                        buffer[..rest].copy_from_slice(&chunk[first..]);
+                        head = rest;
+                    } else {
+                        head = (head + first) % limit;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if truncated && head > 0 {
+        buffer.rotate_left(head);
+    }
+    (buffer, truncated)
+}
+
+/// 运行子进程并限时；超时会杀掉它。stdout/stderr 在后台线程按 4 MiB 上限读取并排空，避免管道写满卡死或失控输出 OOM。
 fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) -> anyhow::Result<Output> {
     command
         .stdin(Stdio::null())
@@ -636,22 +720,13 @@ fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) -> any
         .with_context(|| format!("无法启动{label}"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let read = |pipe: Option<std::process::ChildStdout>| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
-            }
-            buffer
-        })
-    };
-    let stdout_reader = read(stdout);
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
-        }
-        buffer
+    let stdout_reader = std::thread::spawn(move || match stdout {
+        Some(pipe) => read_pipe_bounded(pipe, MAX_CHILD_OUTPUT_BYTES, false),
+        None => (Vec::new(), false),
+    });
+    let stderr_reader = std::thread::spawn(move || match stderr {
+        Some(pipe) => read_pipe_bounded(pipe, MAX_CHILD_OUTPUT_BYTES, true).0,
+        None => Vec::new(),
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -665,9 +740,11 @@ fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) -> any
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_default();
     let output = Output {
-        stdout: stdout_reader.join().unwrap_or_default(),
+        stdout,
         stderr: stderr_reader.join().unwrap_or_default(),
+        stdout_truncated,
     };
     if !status.success() {
         bail!("{label}失败：{}", tail_text(&output.stderr, &output.stdout));
@@ -1453,7 +1530,7 @@ fn inspect_package(
     let result = run_with_timeout(command, INSPECT_TIMEOUT, "分析插件");
     let _ = std::fs::remove_file(&options);
     let output = result?;
-    if output.stdout.len() > MAX_REPORT_BYTES {
+    if output.stdout_truncated || output.stdout.len() > MAX_REPORT_BYTES {
         bail!("插件分析报告过大");
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -2200,5 +2277,53 @@ mod tests {
             record("live", true, &present),
         ]);
         assert!(plugins.has_enabled_plugins().unwrap(), "有一个能用的就算");
+    }
+
+    #[test]
+    fn read_pipe_bounded_caps_memory_and_drains_excess_bytes() {
+        use std::io::Cursor;
+
+        // 超过 4 MiB 的 stdout 只保留前 4 MiB，同时排空剩余字节直到 EOF。
+        let oversized = vec![b'a'; MAX_CHILD_OUTPUT_BYTES + 128 * 1024];
+        let mut cursor = Cursor::new(oversized.as_slice());
+        let (captured, truncated) = read_pipe_bounded(&mut cursor, MAX_CHILD_OUTPUT_BYTES, false);
+        assert!(truncated);
+        assert_eq!(captured.len(), MAX_CHILD_OUTPUT_BYTES);
+        assert_eq!(cursor.position() as usize, oversized.len());
+
+        // 超过上限的 stderr 保留精确末尾窗口，并按小分片验证环形回绕与排空。
+        struct Chunked<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl std::io::Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = self.step.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+        let payload = b"0123456789abcdefghijk";
+        let mut reader = Chunked { data: payload, pos: 0, step: 4 };
+        let (tail, truncated) = read_pipe_bounded(&mut reader, 7, true);
+        assert!(truncated);
+        assert_eq!(tail, b"efghijk");
+        assert_eq!(reader.pos, payload.len());
+
+        // 恰好等于上限时不截断；limit == 0 时仍完整排空。
+        let (exact, truncated) = read_pipe_bounded(Cursor::new(b"hello"), 5, true);
+        assert!(!truncated);
+        assert_eq!(exact, b"hello");
+
+        let mut drained = Cursor::new(b"discard-me");
+        let (empty, truncated) = read_pipe_bounded(&mut drained, 0, true);
+        assert!(truncated);
+        assert!(empty.is_empty());
+        assert_eq!(drained.position(), 10);
     }
 }

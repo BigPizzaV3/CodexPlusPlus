@@ -273,3 +273,93 @@ fn statsig_catalog_includes_26_1201_client_and_bundled_plugin_gates() {
         );
     }
 }
+
+#[test]
+fn statsig_catalog_includes_26_1212_reasoning_effort_gates() {
+    let catalog = statsig_gate_catalog();
+    let by_id = catalog
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let default_gates = statsig_overrides_config(&settings_with(true))["gates"]
+        .as_object()
+        .unwrap()
+        .clone();
+
+    // Feature Lab 客户端隐藏设置明确引导用户在 Codex 26.1212+ 通过这两个 Statsig 开关控制
+    // Ultra 档位露出（1186680773）与原生推理级别设置菜单（3693343337），清单里必须收录且保持 opt-in（#3885）。
+    for id in ["1186680773", "3693343337"] {
+        let entry = by_id
+            .get(id)
+            .unwrap_or_else(|| panic!("statsig-gates.json 应收录 26.1212+ 推理档位开关 {id}"));
+        assert_eq!(entry["risk"], json!("low"), "{id} 应为低风险客户端开关");
+        assert!(
+            entry["defaultOverride"].is_null(),
+            "{id} 必须为 opt-in（defaultOverride=null），不改变默认覆盖集合"
+        );
+        assert!(
+            !default_gates.contains_key(id),
+            "{id} 不应进入总开关默认强制覆盖集合"
+        );
+    }
+}
+
+#[test]
+fn ultra_slider_gate_1186680773_auto_links_without_enabling_master_switch() {
+    let off = injection_script_with_settings(1234, &settings_with(false));
+    let marker = "window.__CODEX_PLUS_STATSIG_OVERRIDES__ = ";
+    let start = off.find(marker).expect("注入脚本应带 Statsig 覆盖配置") + marker.len();
+    let rest = &off[start..];
+    let end = rest.find(";\n").expect("配置应以分号结尾");
+    let parsed: Value = serde_json::from_str(&rest[..end]).unwrap();
+    assert_eq!(parsed["enabled"], json!(false), "总开关关着时仍下发 enabled:false");
+
+    // 注入产物必须包含隐藏设置 show-ultra-in-model-picker-slider 与 1186680773 的自动联动逻辑，
+    // 让总开关关着时打开「模型滑块显示 Ultra 档位」也能独立覆盖 1186680773 (#3885)。
+    assert!(
+        off.contains("codexPlusStatsigSetUltraSliderEnabled"),
+        "注入脚本应包含 Ultra 滑块设置与 1186680773 的联动入口"
+    );
+    assert!(
+        off.contains("codexPlusStatsigActiveGateOverrides"),
+        "注入脚本应支持在总开关关着时仅覆盖 1186680773"
+    );
+
+    let catalog = statsig_gate_catalog();
+    let ultra = catalog
+        .iter()
+        .find(|entry| entry["id"] == json!("1186680773"))
+        .expect("清单里应包含 1186680773");
+    assert!(ultra["defaultOverride"].is_null(), "1186680773 仍保持 opt-in");
+    assert!(
+        ultra["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("模型滑块显示 Ultra 档位")),
+        "1186680773 的 note 应说明与「模型滑块显示 Ultra 档位」的自动联动与优先级"
+    );
+}
+
+#[test]
+fn virtual_account_work_local_guard_is_embedded_without_polluting_default_gates() {
+    let off = injection_script_with_settings(1234, &settings_with(false));
+    let marker = "window.__CODEX_PLUS_STATSIG_OVERRIDES__ = ";
+    let start = off.find(marker).expect("注入脚本应带 Statsig 覆盖配置") + marker.len();
+    let rest = &off[start..];
+    let end = rest.find(";\n").expect("配置应以分号结尾");
+    let parsed: Value = serde_json::from_str(&rest[..end]).unwrap();
+    assert_eq!(parsed["enabled"], json!(false));
+
+    // 默认覆盖集合绝不能包含 1625797156 / 1315865107，避免影响真实 ChatGPT 账号
+    let on = statsig_overrides_config(&settings_with(true));
+    let default_gates = on["gates"].as_object().unwrap();
+    assert!(!default_gates.contains_key("1625797156"));
+    assert!(!default_gates.contains_key("1315865107"));
+
+    // 注入脚本里应包含仅针对虚拟账号（acc-local）的 Work 本地路径守护逻辑（#3904）
+    assert!(
+        off.contains("codexPlusStatsigVirtualAccountWorkLocalActive"),
+        "注入脚本应包含虚拟账号 Work 本地路径守护函数"
+    );
+    assert!(off.contains("1625797156"), "应包含云端 Work 个人套餐闸门 1625797156");
+    assert!(off.contains("1315865107"), "应包含本地执行器闸门 1315865107");
+}
