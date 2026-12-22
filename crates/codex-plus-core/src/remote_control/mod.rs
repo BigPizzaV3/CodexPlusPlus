@@ -1097,7 +1097,7 @@ pub fn status() -> Value {
 mod tests {
     use super::*;
 
-    static HOSTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static HOSTS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn focus_poll_does_not_wait_for_the_hosts_lock() {
