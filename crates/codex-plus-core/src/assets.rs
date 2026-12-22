@@ -1084,11 +1084,16 @@ mod tests {
             live = serde_json::to_string(&live).unwrap(),
             injected = serde_json::to_string(&injected).unwrap(),
         );
-        let output = std::process::Command::new("node")
-            .arg("-e")
-            .arg(test)
-            .output()
+        // 脚本含整套皮肤资源，超过 Windows 命令行长度上限，只能走标准输入。
+        let mut child = std::process::Command::new("node")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), test.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "snow-skin runtime failed: {}",
