@@ -122,33 +122,14 @@ impl Input {
     }
 }
 
+/// app-server 明确说「现在插不进这一轮」：没有被接收，等下一轮再发即可。
+/// 文案取自 Codex：`no active turn to steer`、`expected active turn id … but found …`、
+/// `cannot steer a review turn`、`cannot steer a compact turn`（正在压缩上下文）。
 fn is_retryable_steer_error(error: &anyhow::Error) -> bool {
-    let Some(failure) = error.downcast_ref::<super::sidecar::RpcFailure>() else {
-        return false;
-    };
-    let lower = failure.text.to_ascii_lowercase();
-    [
-        "no active turn",
-        "expected active turn",
-        "expected turn id",
-        "expectedturnid",
-        "expected_turn_id",
-        "turn id mismatch",
-        "turn mismatch",
-        "does not match active turn",
-        "turn already completed",
-        "turn already finished",
-        "turn already ended",
-        "turn has ended",
-        "turn is not active",
-        "turn not active",
-        "turn is not running",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-        || ["本轮已结束", "这一轮已经结束", "轮次不匹配"]
-            .iter()
-            .any(|needle| failure.text.contains(needle))
+    error.downcast_ref::<super::sidecar::RpcFailure>().is_some_and(|failure| {
+        let text = failure.text.to_ascii_lowercase();
+        ["no active turn", "expected active turn", "cannot steer a"].iter().any(|needle| text.contains(needle))
+    })
 }
 
 /// 加加背后那个临时会话。
@@ -1327,7 +1308,9 @@ mod tests {
         for (label, turn_id, error) in [
             ("missing_turn_id", None, None),
             ("no_active_turn", Some("turn-1".into()), Some(rpc_err(-32600, "no active turn to steer"))),
-            ("turn_mismatch", Some("turn-1".into()), Some(rpc_err(-32600, "expected active turn id `t1`, got `t2`"))),
+            ("turn_mismatch", Some("turn-1".into()), Some(rpc_err(-32600, "expected active turn id `t1` but found `t2`"))),
+            ("compacting", Some("turn-1".into()), Some(rpc_err(-32600, "cannot steer a compact turn"))),
+            ("reviewing", Some("turn-1".into()), Some(rpc_err(-32600, "cannot steer a review turn"))),
         ] {
             let (_dir, jiajia) = test_jiajia();
             let guard_token = Arc::new(());
