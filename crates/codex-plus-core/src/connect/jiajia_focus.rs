@@ -796,9 +796,51 @@ impl JiajiaBridge {
         }
     }
 
+    /// 核对桌面会话当前控制参数是否满足微信连接直连要求：
+    /// 1. 不悄悄换模型/推理强度：若联系人覆盖或微信连接设置显式指定了 model / reasoning_effort，
+    ///    桌面视图中的对应字段必须严格一致；
+    /// 2. 不放大权限：桌面权限模式必须可确认为与微信连接设置的 sandbox 一致或更严；
+    ///    `custom`、缺失或未知权限（以及非 full-access 下的 `guardian-approvals` 自动审批）一律视为无法确认，
+    ///    返回 false 退回原直连路径。
+    fn direct_controls_compatible(
+        controls: &Value,
+        config: &crate::connect::WeixinConnectConfig,
+        options: &crate::connect::controls::SessionOptions,
+    ) -> bool {
+        let expected_model = if !options.model.trim().is_empty() {
+            options.model.trim()
+        } else {
+            config.model.trim()
+        };
+        if !expected_model.is_empty() && controls["model"].as_str() != Some(expected_model) {
+            return false;
+        }
+        let expected_effort = if !options.reasoning_effort.trim().is_empty() {
+            options.reasoning_effort.trim()
+        } else {
+            config.reasoning_effort.trim()
+        };
+        if !expected_effort.is_empty() && controls["effort"].as_str() != Some(expected_effort) {
+            return false;
+        }
+        let configured_sandbox = crate::connect::normalize_sandbox(&config.sandbox);
+        match (configured_sandbox.as_str(), controls["permissionMode"].as_str()) {
+            (_, Some("read-only")) => true,
+            ("workspace-write" | "danger-full-access", Some("auto")) => true,
+            ("danger-full-access", Some("guardian-approvals" | "full-access")) => true,
+            _ => false,
+        }
+    }
+
     // 已经跟随同一条直连会话时，直接复用桌面发送通道。由桌面决定插话或新开一轮，
     // 避免第二个 app-server 争抢写入权，或重新绑定时把尚未转发的桌面输入当作历史。
-    pub(in crate::connect) async fn continue_direct(&self, message: &WeixinMessage, text: &str, store: crate::connect::controls::SessionOptionsStore) -> bool {
+    pub(in crate::connect) async fn continue_direct(
+        &self,
+        message: &WeixinMessage,
+        text: &str,
+        config: &crate::connect::WeixinConnectConfig,
+        store: crate::connect::controls::SessionOptionsStore,
+    ) -> bool {
         let peer = &message.from_user_id;
         let Some(watch) = self.inner().state.direct_watch.get(peer).cloned() else { return false };
         let options = match store.load() {
@@ -821,8 +863,7 @@ impl JiajiaBridge {
         if view["desktopManaged"] != true && events::snapshot(&view).phase == Phase::Idle {
             return false;
         }
-        if (!options.model.is_empty() && view["controls"]["model"] != options.model)
-            || (!options.reasoning_effort.is_empty() && view["controls"]["effort"] != options.reasoning_effort) {
+        if !Self::direct_controls_compatible(&view["controls"], config, &options) {
             return false;
         }
         if !self.still_watching(peer, &watch) {
@@ -1266,9 +1307,16 @@ impl JiajiaBridge {
             }
             let turns = view["turns"].as_array().map(Vec::as_slice).unwrap_or_default();
             let visible: BTreeSet<_> = turns.iter().filter_map(turn_id).collect();
-            let before = current.seen_inputs.len();
-            current.seen_inputs.retain(|id, _| visible.contains(id));
-            dirty |= before != current.seen_inputs.len();
+            // 桌面和后台返回的历史长度不同，不因单次快照缺失立刻删除 seen_inputs，只按容量上限淘汰失踪条目。
+            let mut expired_inputs = current.seen_inputs.keys().filter(|id| !visible.contains(*id)).count().saturating_sub(SEEN_LIMIT);
+            dirty |= expired_inputs > 0;
+            current.seen_inputs.retain(|id, _| {
+                if expired_inputs > 0 && !visible.contains(id) {
+                    expired_inputs -= 1;
+                    return false;
+                }
+                true
+            });
             // 桌面和后台返回的历史长度不同，保留可见历史以及最近离开视图的轮次。
             let mut expired = current.seen_turns.iter().filter(|id| !visible.contains(*id)).count().saturating_sub(SEEN_LIMIT);
             dirty |= expired > 0;

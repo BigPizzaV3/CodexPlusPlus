@@ -695,6 +695,7 @@ async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retr
     let fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();
     let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+    let config = crate::connect::WeixinConnectConfig::default();
     let store = crate::connect::controls::SessionOptionsStore::test_store(fixture.dir.path().join("options.json"), "me");
     bridge.watch_direct("me", T1).await;
     bridge.inner().state.direct_watch.get_mut("me").unwrap().since -= CONVERSATION_WINDOW_MS + 1;
@@ -702,10 +703,11 @@ async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retr
         turn("mixed", "inProgress", json!([{"type":"userMessage","text":"电脑先发"}]))
     ]), json!([]));
     running["desktopManaged"] = json!(true);
+    running["controls"] = json!({ "permissionMode": "read-only" });
     fixture.sessions.set_view(T1, running.clone());
     let incoming = message("me", "微信中途补充", "context");
     assert_eq!(say(&bridge, "me", "微信中途补充").await, Inbound::Direct);
-    assert!(bridge.continue_direct(&incoming, "微信中途补充", store.clone()).await);
+    assert!(bridge.continue_direct(&incoming, "微信中途补充", &config, store.clone()).await);
     assert_eq!(fixture.sessions.sent(), [(T1.into(), "微信中途补充".into(), 0)]);
     assert!(bridge.focus_of("me").is_none());
     running["turns"][0]["items"].as_array_mut().unwrap().extend([
@@ -722,15 +724,189 @@ async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retr
     bridge.poll_focus(true).await;
     assert_eq!(texts_sent(&fixture), ["电脑端：电脑先发", "电脑端：电脑再发", "两端都收到了"]);
     fixture.sessions.lock().send_failed = true;
-    assert!(bridge.continue_direct(&incoming, "发送失败", store.clone()).await);
+    assert!(bridge.continue_direct(&incoming, "发送失败", &config, store.clone()).await);
     assert!(fixture.last_text().contains("桌面拒绝发送"));
     assert_eq!(fixture.sessions.sent().len(), 1);
     assert!(bridge.inner().focus_sent_inputs.is_empty());
     store.request_reset().unwrap();
-    assert!(!bridge.continue_direct(&incoming, "重置后新消息", store).await);
+    assert!(!bridge.continue_direct(&incoming, "重置后新消息", &config, store).await);
     bridge.sync_direct_thread(&BTreeMap::from([("me".into(), T2.into())]));
     assert!(bridge.state().direct_watch.is_empty());
     assert_eq!(say(&bridge, "me", "新会话").await, Inbound::Direct);
+}
+
+#[tokio::test]
+async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+    let store = crate::connect::controls::SessionOptionsStore::test_store(fixture.dir.path().join("options.json"), "me");
+    bridge.watch_direct("me", T1).await;
+    let incoming = message("me", "继续", "context");
+
+    let set_controls = |controls: Value| {
+        let mut desktop = view(T1, "重构登录", &cwd, "idle", json!([]), json!([]));
+        desktop["desktopManaged"] = json!(true);
+        desktop["controls"] = controls;
+        fixture.sessions.set_view(T1, desktop);
+    };
+
+    // 1. 沙箱无法确认或更宽时，一律退回原直连路径（不走桌面通道）。
+    for (sandbox, controls) in [
+        ("read-only", json!({})),
+        ("read-only", json!({"permissionMode": "custom"})),
+        ("read-only", json!({"permissionMode": "auto"})),
+        ("read-only", json!({"permissionMode": "guardian-approvals"})),
+        ("read-only", json!({"permissionMode": "full-access"})),
+        ("workspace-write", json!({"permissionMode": "custom"})),
+        ("workspace-write", json!({"permissionMode": "guardian-approvals"})),
+        ("workspace-write", json!({"permissionMode": "full-access"})),
+        ("danger-full-access", json!({"permissionMode": "custom"})),
+    ] {
+        set_controls(controls.clone());
+        let config = crate::connect::WeixinConnectConfig { sandbox: sandbox.into(), ..Default::default() };
+        assert!(
+            !bridge.continue_direct(&incoming, "继续", &config, store.clone()).await,
+            "sandbox={sandbox} controls={controls} 应退回原直连"
+        );
+    }
+
+    // 2. 微信连接设置了 model 或 reasoning_effort 时，桌面不一致必须退回原直连路径。
+    let strict_config = crate::connect::WeixinConnectConfig {
+        model: "gpt-5.4".into(),
+        reasoning_effort: "high".into(),
+        sandbox: "workspace-write".into(),
+        ..Default::default()
+    };
+    for controls in [
+        json!({"model": "gpt-5.3", "effort": "high", "permissionMode": "auto"}),
+        json!({"model": "gpt-5.4", "effort": "low", "permissionMode": "auto"}),
+        json!({"permissionMode": "auto"}),
+    ] {
+        set_controls(controls.clone());
+        assert!(
+            !bridge.continue_direct(&incoming, "继续", &strict_config, store.clone()).await,
+            "controls={controls} 模型或推理强度不符应退回"
+        );
+    }
+    assert!(fixture.sessions.sent().is_empty());
+
+    // 3. 沙箱一致或更严，且 model / reasoning_effort 一致时放行。
+    for (sandbox, mode) in [
+        ("read-only", "read-only"),
+        ("workspace-write", "read-only"),
+        ("workspace-write", "auto"),
+        ("danger-full-access", "guardian-approvals"),
+        ("danger-full-access", "full-access"),
+    ] {
+        set_controls(json!({"model": "gpt-5.4", "effort": "high", "permissionMode": mode}));
+        let config = crate::connect::WeixinConnectConfig {
+            model: "gpt-5.4".into(),
+            reasoning_effort: "high".into(),
+            sandbox: sandbox.into(),
+            ..Default::default()
+        };
+        assert!(
+            bridge.continue_direct(&incoming, "继续", &config, store.clone()).await,
+            "sandbox={sandbox} mode={mode} 应允许走桌面通道"
+        );
+    }
+
+    // 4. 联系人覆盖优先于连接默认：覆盖为 gpt-5.4-mini 时，桌面为连接默认 gpt-5.4 也必须退回。
+    store.save(crate::connect::controls::SessionOptions {
+        model: "gpt-5.4-mini".into(),
+        reasoning_effort: "low".into(),
+        reset_request: None,
+    }).unwrap();
+    set_controls(json!({"model": "gpt-5.4", "effort": "high", "permissionMode": "auto"}));
+    assert!(!bridge.continue_direct(&incoming, "继续", &strict_config, store.clone()).await);
+    set_controls(json!({"model": "gpt-5.4-mini", "effort": "low", "permissionMode": "auto"}));
+    assert!(bridge.continue_direct(&incoming, "继续", &strict_config, store).await);
+}
+
+#[tokio::test]
+async fn transient_missing_turn_preserves_seen_inputs_without_dropping_or_duplicating() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+
+    // 进入前已在运行的轮次（startedAtMs 早于 since）+ 进入后新开始的轮次都必须经得起单次快照消失。
+    let mut pre_focus = turn(
+        "t-pre",
+        "inProgress",
+        json!([{"type": "userMessage", "text": "进入前先发"}]),
+    );
+    pre_focus["startedAtMs"] = json!(now_ms() - 60_000);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([pre_focus.clone()]), json!([])));
+    say(&bridge, "me", "/进入 11111111").await;
+    let before = texts_sent(&fixture).len();
+
+    // 第一次轮询：进入前那条已记过，电脑追加一条新输入，转发一次。
+    pre_focus["items"].as_array_mut().unwrap().push(json!({"type": "steeringUserMessage", "text": "电脑第一条"}));
+    let mut post_focus = turn(
+        "t-post",
+        "inProgress",
+        json!([{"type": "userMessage", "text": "进入后第一条"}]),
+    );
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([pre_focus.clone(), post_focus.clone()]), json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：电脑第一条", "电脑端：进入后第一条"]);
+
+    // 第二次轮询：快照临时丢失这两个轮次（空列表），seen_inputs 不能立刻删除。
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(bridge.state().focus["me"].seen_inputs.get("t-pre"), Some(&2));
+    assert_eq!(bridge.state().focus["me"].seen_inputs.get("t-post"), Some(&1));
+
+    // 第三次轮询：两个轮次再次出现，带追加输入并完成；既不重发之前的输入，也不漏发新输入与回复。
+    pre_focus["items"].as_array_mut().unwrap().extend([
+        json!({"type": "steeringUserMessage", "text": "电脑第二条"}),
+        agent("进入前那轮完成"),
+    ]);
+    pre_focus["status"] = json!("completed");
+    post_focus["items"].as_array_mut().unwrap().extend([
+        json!({"type": "steeringUserMessage", "text": "进入后第二条"}),
+        agent("进入后那轮完成"),
+    ]);
+    post_focus["status"] = json!("completed");
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([pre_focus, post_focus]), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(
+        &texts_sent(&fixture)[before..],
+        [
+            "电脑端：电脑第一条",
+            "电脑端：进入后第一条",
+            "电脑端：电脑第二条",
+            "进入前那轮完成",
+            "电脑端：进入后第二条",
+            "进入后那轮完成",
+        ]
+    );
+    // 轮次结束后 seen_inputs 正常移除，进入 seen_turns。
+    let focus = &bridge.state().focus["me"];
+    assert!(!focus.seen_inputs.contains_key("t-pre"));
+    assert!(!focus.seen_inputs.contains_key("t-post"));
+    assert!(focus.seen_turns.contains(&"t-pre".to_string()));
+    assert!(focus.seen_turns.contains(&"t-post".to_string()));
+
+    // 失踪条目超过容量上限时按 SEEN_LIMIT 淘汰，且不影响当前可见轮次。
+    {
+        let mut inner = bridge.inner();
+        let focus = inner.state.focus.get_mut("me").unwrap();
+        for index in 0..70 {
+            focus.seen_inputs.insert(format!("ghost-{index:03}"), 1);
+        }
+        focus.seen_inputs.insert("visible-active".into(), 1);
+    }
+    fixture.sessions.set_view(
+        T1,
+        view(T1, "重构登录", &cwd, "active", json!([turn("visible-active", "inProgress", json!([{"type": "userMessage", "text": "已看过"}]))]), json!([])),
+    );
+    bridge.poll_focus(true).await;
+    let seen_inputs = &bridge.state().focus["me"].seen_inputs;
+    assert_eq!(seen_inputs.get("visible-active"), Some(&1));
+    assert_eq!(seen_inputs.len(), 65, "可见轮次 1 个 + 不可见轮次上限 64 个");
 }
 
 #[tokio::test]

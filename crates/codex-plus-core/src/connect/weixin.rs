@@ -171,16 +171,17 @@ impl WeixinClient {
     ) -> anyhow::Result<serde_json::Value> {
         permit.check_peer(to_user_id)?;
         permit.guard(async {
-            let (upload, kind) = match source {
+            let upload = match source {
                 MediaSource::Model(path, kind) if permit.all_files() && path.is_absolute() => {
-                    (media::PreparedUpload::desktop_file(path, kind).await?, kind)
+                    media::PreparedUpload::desktop_file(path, kind).await?
                 }
                 MediaSource::Model(path, kind) => {
-                    (media::PreparedUpload::read_workspace(&path, &permit.workspace).await?, kind)
+                    media::PreparedUpload::read_workspace(&path, &permit.workspace, kind).await?
                 }
-                MediaSource::Desktop(path, kind) => (media::PreparedUpload::desktop_file(path, kind).await?, kind),
-                MediaSource::InlineImage(url) => (media::PreparedUpload::inline_image(url).await?, AttachmentKind::Image),
+                MediaSource::Desktop(path, kind) => media::PreparedUpload::desktop_file(path, kind).await?,
+                MediaSource::InlineImage(url) => media::PreparedUpload::inline_image(url).await?,
             };
+            let kind = upload.kind;
             permit.check_peer(to_user_id)?;
             let response = self.post_media_api("ilink/bot/getuploadurl", &json!({
                 "filekey": upload.filekey,

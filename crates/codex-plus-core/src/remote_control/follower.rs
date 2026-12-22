@@ -185,33 +185,9 @@ impl Follower {
     /// 运行中插话。`restoreMessage` 不能为 null：owner 会读它的 cwd 与 context.commentAttachments。
     pub async fn steer(&self, text: &str, input: Vec<Value>, attachments: Vec<Value>, id: String) -> anyhow::Result<Value> {
         let state = self.state();
-        let cwd = state
-            .as_ref()
-            .and_then(|state| state.get("cwd").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default();
-        let service_tier = state
-            .as_ref()
-            .and_then(|state| current_controls(state).get("serviceTier").and_then(Value::as_str).map(str::to_string));
-        let id = uuid::Uuid::new_v4().to_string();
         self.call(
             "thread-follower-steer-turn",
-            json!({
-                "input": input,
-                "clientUserMessageId": id,
-                "restoreMessage": {
-                    "id": id,
-                    "text": text,
-                    "cwd": cwd,
-                    "context": {
-                        "workspaceRoots": [cwd],
-                        "commentAttachments": [],
-                        "fileAttachments": attachments,
-                        "collaborationMode": null,
-                    },
-                },
-                "attachments": attachments,
-                "serviceTier": service_tier,
-            }),
+            steer_params(state.as_ref(), text, input, attachments, &id),
         )
         .await
     }
@@ -268,6 +244,31 @@ impl Follower {
         };
         build_view(&self.thread_id, state, inner.revision)
     }
+}
+
+fn steer_params(state: Option<&Value>, text: &str, input: Vec<Value>, attachments: Vec<Value>, id: &str) -> Value {
+    let cwd = state
+        .and_then(|state| state.get("cwd").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let service_tier = state
+        .and_then(|state| current_controls(state).get("serviceTier").and_then(Value::as_str).map(str::to_string));
+    json!({
+        "input": input,
+        "clientUserMessageId": id,
+        "restoreMessage": {
+            "id": id,
+            "text": text,
+            "cwd": cwd,
+            "context": {
+                "workspaceRoots": [cwd],
+                "commentAttachments": [],
+                "fileAttachments": attachments,
+                "collaborationMode": null,
+            },
+        },
+        "attachments": attachments,
+        "serviceTier": service_tier,
+    })
 }
 
 /// 远程改会话设置的入参；没给的字段保持不变。`effort: Some(None)` 表示改回模型默认档位；
@@ -611,6 +612,107 @@ fn file_name(path: Option<&Value>) -> Value {
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| json!(name.to_string_lossy()))
         .unwrap_or(Value::Null)
+}
+
+#[test]
+fn steer_params_preserves_caller_client_user_message_id() {
+    let state = json!({
+        "cwd": "/work/repo",
+        "latestThreadSettings": { "serviceTier": "fast" },
+    });
+    let params = steer_params(
+        Some(&state),
+        "微信插话",
+        vec![json!({ "type": "text", "text": "微信插话" })],
+        vec![json!({ "label": "a.txt", "path": "/work/a.txt" })],
+        "wx-client-id-123",
+    );
+    assert_eq!(params["clientUserMessageId"], "wx-client-id-123");
+    assert_eq!(params["restoreMessage"]["id"], "wx-client-id-123");
+    assert_eq!(params["restoreMessage"]["text"], "微信插话");
+    assert_eq!(params["restoreMessage"]["cwd"], "/work/repo");
+    assert_eq!(params["serviceTier"], "fast");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follower_steer_forwards_client_user_message_id_over_ipc() {
+    use super::ipc::{IpcEndpoint, encode_frame};
+    use super::versions::default_versions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_msg(stream: &mut tokio::net::UnixStream) -> Value {
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).await.unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(head) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+    async fn write_msg(stream: &mut tokio::net::UnixStream, message: Value) {
+        stream.write_all(&encode_frame(&message).unwrap()).await.unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("follower-steer.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let expected_id = "wx-steer-id-999";
+
+    let router = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let init = read_msg(&mut stream).await;
+        write_msg(&mut stream, json!({
+            "type": "response", "requestId": init["requestId"],
+            "resultType": "success", "result": { "clientId": "follower-1" }
+        })).await;
+
+        let owner = read_msg(&mut stream).await;
+        assert_eq!(owner["method"], "thread-owner-discovery");
+        write_msg(&mut stream, json!({
+            "type": "response", "requestId": owner["requestId"],
+            "resultType": "success", "handledByClientId": "owner-1", "result": {}
+        })).await;
+
+        // 消费 following-changed 广播，然后响应 load-complete-history 并推送快照。
+        let first = read_msg(&mut stream).await;
+        let load = if first["type"] == "broadcast" { read_msg(&mut stream).await } else { first };
+        assert_eq!(load["method"], "thread-follower-load-complete-history");
+        write_msg(&mut stream, json!({
+            "type": "response", "requestId": load["requestId"],
+            "resultType": "success", "result": {}
+        })).await;
+        write_msg(&mut stream, json!({
+            "type": "broadcast",
+            "method": "thread-stream-state-changed",
+            "sourceClientId": "owner-1",
+            "params": {
+                "conversationId": "thread-steer",
+                "change": {
+                    "type": "snapshot",
+                    "revision": 1,
+                    "conversationState": { "cwd": "/work/demo", "turns": [] }
+                }
+            }
+        })).await;
+
+        let steer = read_msg(&mut stream).await;
+        assert_eq!(steer["method"], "thread-follower-steer-turn");
+        assert_eq!(steer["params"]["clientUserMessageId"], expected_id);
+        assert_eq!(steer["params"]["restoreMessage"]["id"], expected_id);
+        assert_eq!(steer["params"]["restoreMessage"]["cwd"], "/work/demo");
+        write_msg(&mut stream, json!({
+            "type": "response", "requestId": steer["requestId"],
+            "resultType": "success", "result": { "ok": true }
+        })).await;
+    });
+
+    let conn = IpcConnection::connect(&IpcEndpoint::Socket(socket), "test-follower", default_versions()).await.unwrap();
+    let follower = Follower::start(conn, "thread-steer").await.unwrap().unwrap();
+    let reply = follower
+        .steer("微信插话", vec![json!({ "type": "text", "text": "微信插话" })], vec![], expected_id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true);
+    router.await.unwrap();
 }
 
 #[test]

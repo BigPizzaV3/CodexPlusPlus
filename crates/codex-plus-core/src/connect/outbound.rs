@@ -303,17 +303,100 @@ pub(super) fn outbound_workspace(workspace: &Path) -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
+fn collect_windows_msix_state_dirs(local: &Path, states: &mut Vec<PathBuf>) {
+    let packages = local.join("Packages");
+    #[cfg(windows)]
+    for family in crate::app_paths::OPENAI_PACKAGE_FAMILY_NAMES {
+        states.push(
+            packages
+                .join(family)
+                .join("LocalCache")
+                .join("Roaming")
+                .join("Codex"),
+        );
+    }
+    if let Ok(entries) = std::fs::read_dir(&packages) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let starts_with_any = |prefixes: &[&str]| {
+                prefixes.iter().any(|prefix| {
+                    name.get(..prefix.len())
+                        .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+                })
+            };
+            let roaming = entry.path().join("LocalCache").join("Roaming");
+            if starts_with_any(&["OpenAI.Codex_", "OpenAI.CodexBeta_", "OpenAI.ChatGPT-Desktop_"]) {
+                states.push(roaming.join("Codex"));
+            }
+            if starts_with_any(&["AnthropicPBC.Claude_", "Claude_"]) {
+                states.push(roaming.join("Claude"));
+                states.push(roaming.join("Claude-3p"));
+            }
+        }
+    }
+}
+
+fn collect_state_dirs_for_base(
+    home: &Path,
+    config: &Path,
+    data: &Path,
+    data_local: &Path,
+) -> Vec<PathBuf> {
+    let mut states = Vec::new();
+    // macOS：Codex 与 Claude 的应用数据目录（含 OpenAI/Codex、Claude、Claude-3p）。
+    let mac_support = home.join("Library").join("Application Support");
+    states.extend([
+        mac_support.join("Codex++"),
+        mac_support.join("Codex"),
+        mac_support.join("OpenAI").join("Codex"),
+        mac_support.join("Claude"),
+        mac_support.join("Claude-3p"),
+    ]);
+    // Linux / Windows：通过 user_dirs 推导出的 config/data/data_local 下的应用数据目录。
+    for base in [config, data, data_local] {
+        states.extend([
+            base.join("Codex++"),
+            base.join("Codex"),
+            base.join("OpenAI").join("Codex"),
+            base.join("Claude"),
+            base.join("Claude-3p"),
+        ]);
+    }
+    // Linux 仓库约定目录（agent_cache.rs / claude_localization.rs / tools/mod.rs）。
+    let dot_config = home.join(".config");
+    states.extend([
+        dot_config.join("Codex"),
+        dot_config.join("OpenAI").join("Codex"),
+        dot_config.join("Claude"),
+        dot_config.join("Claude-3p"),
+        home.join(".claude"),
+    ]);
+    // Windows MSIX 虚拟化目录。
+    collect_windows_msix_state_dirs(data_local, &mut states);
+    states
+}
+
 fn reject_state_path(path: &Path) -> anyhow::Result<()> {
     let mut states = vec![
         crate::paths::default_app_state_dir(),
         crate::relay_config::default_codex_home_dir(),
+        crate::tools::default_claude_home_dir(),
     ];
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+        states.extend(collect_state_dirs_for_base(
+            dirs.home_dir(),
+            dirs.config_dir(),
+            dirs.data_dir(),
+            dirs.data_local_dir(),
+        ));
+    }
     states.extend(
         [
             "CODEX_HOME",
             "CODEX_SQLITE_HOME",
             "CODEX_PLUS_STATE_DIR",
             "CODEX_ELECTRON_USER_DATA_PATH",
+            "CLAUDE_CONFIG_DIR",
         ]
         .into_iter()
         .filter_map(std::env::var_os)
@@ -321,16 +404,24 @@ fn reject_state_path(path: &Path) -> anyhow::Result<()> {
         .map(PathBuf::from),
     );
     if let Some(appdata) = std::env::var_os("APPDATA") {
+        let appdata = PathBuf::from(appdata);
         states.extend([
-            PathBuf::from(&appdata).join("Codex++"),
-            PathBuf::from(appdata).join("Codex"),
+            appdata.join("Codex++"),
+            appdata.join("Codex"),
+            appdata.join("OpenAI").join("Codex"),
+            appdata.join("Claude"),
+            appdata.join("Claude-3p"),
         ]);
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
         states.extend([
-            PathBuf::from(&local).join("OpenAI").join("Codex"),
-            PathBuf::from(local).join("Codex"),
+            local.join("OpenAI").join("Codex"),
+            local.join("Codex"),
+            local.join("Claude"),
+            local.join("Claude-3p"),
         ]);
+        collect_windows_msix_state_dirs(&local, &mut states);
     }
     require_outside_states(path, states)
 }
@@ -350,24 +441,32 @@ fn require_outside_states(
 }
 
 fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
+    let mut components = Vec::new();
     for component in path.components() {
         if let Component::Normal(name) = component {
             let name = name.to_string_lossy().to_ascii_lowercase();
-            let name = name.trim_end_matches([' ', '.']);
+            let name = name.trim_end_matches([' ', '.']).to_string();
             if name.contains(':')
                 || name.starts_with(".env")
                 || name.ends_with(".pem")
                 || name.ends_with(".key")
                 || name.ends_with(".p12")
                 || name.ends_with(".pfx")
+                || name.ends_with(".keychain-db")
+                || name.ends_with(".keychain")
+                || name.ends_with(".keychain-db-wal")
+                || name.ends_with(".keychain-db-shm")
                 || [
                     "auth.json",
                     "config.toml",
                     "settings.json",
                     "credentials",
                     "credentials.json",
+                    ".credentials.json",
                     "secrets.json",
                     ".codex",
+                    ".claude",
+                    ".claude.json",
                     ".ssh",
                     ".aws",
                     ".gnupg",
@@ -376,6 +475,16 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
                     "id_rsa",
                     "id_ed25519",
                     "id_ecdsa",
+                    ".zsh_history",
+                    ".bash_history",
+                    ".sh_history",
+                    ".fish_history",
+                    ".zshrc",
+                    ".zshenv",
+                    ".zprofile",
+                    ".bashrc",
+                    ".bash_profile",
+                    ".profile",
                 ]
                 .iter()
                 .any(|sensitive| {
@@ -383,7 +492,7 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
                         .is_some_and(|suffix| suffix.starts_with(['.', '-', '_']))
                 })
                 || matches!(
-                    name,
+                    name.as_str(),
                     ".git"
                         | ".gitconfig"
                         | ".git-credentials"
@@ -397,6 +506,9 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
                         | ".codex"
                         | ".codex-session-delete"
                         | "codex++"
+                        | ".claude"
+                        | ".claude.json"
+                        | ".credentials.json"
                         | "auth.json"
                         | "config.toml"
                         | "settings.json"
@@ -409,12 +521,69 @@ fn reject_sensitive_path(path: &Path) -> anyhow::Result<()> {
                         | "id_rsa"
                         | "id_ed25519"
                         | "id_ecdsa"
+                        | "keychains"
                         | "login.keychain-db"
+                        | ".zsh_history"
+                        | ".zhistory"
+                        | ".bash_history"
+                        | ".sh_history"
+                        | ".fish_history"
+                        | ".python_history"
+                        | ".node_repl_history"
+                        | ".psql_history"
+                        | ".mysql_history"
+                        | ".sqlite_history"
+                        | ".lesshst"
+                        | ".zshrc"
+                        | ".zshenv"
+                        | ".zprofile"
+                        | ".zlogin"
+                        | ".zlogout"
+                        | ".bashrc"
+                        | ".bash_profile"
+                        | ".bash_login"
+                        | ".bash_logout"
+                        | ".profile"
+                        | ".cshrc"
+                        | ".tcshrc"
+                        | ".kshrc"
+                        | "consolehost_history.txt"
                 )
             {
                 bail!("不能外发敏感配置、凭据或状态目录中的文件");
             }
+            components.push(name);
         }
+    }
+    if components
+        .windows(2)
+        .any(|pair| pair[0] == "library" && pair[1] == "cookies")
+        || matches!(
+            components.last().map(String::as_str),
+            Some(
+                "cookies"
+                    | "cookies-journal"
+                    | "cookies.sqlite"
+                    | "cookies.sqlite-wal"
+                    | "cookies.sqlite-shm"
+                    | "cookies.binarycookies"
+                    | "login data"
+                    | "login data-journal"
+                    | "login data for account"
+                    | "login data for account-journal"
+                    | "logins.json"
+                    | "key4.db"
+                    | "key3.db"
+                    | "cert9.db"
+                    | "cert8.db"
+                    | "web data"
+                    | "web data-journal"
+                    | "local state"
+                    | "network persistent state"
+            )
+        )
+    {
+        bail!("不能外发敏感配置、凭据或状态目录中的文件");
     }
     Ok(())
 }
@@ -448,7 +617,7 @@ pub(super) fn read_workspace_file(path: &Path, root: &Path) -> anyhow::Result<(P
     } else {
         root.join(path)
     };
-    read_verified_file(candidate, root, None)
+    read_verified_file(candidate, root, false)
 }
 
 pub(super) fn read_desktop_file(path: PathBuf) -> anyhow::Result<(PathBuf, Vec<u8>)> {
@@ -459,15 +628,34 @@ pub(super) fn read_desktop_file(path: PathBuf) -> anyhow::Result<(PathBuf, Vec<u
     anyhow::ensure!(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir), "电脑端附件路径无效");
     // 跨目录时只读取指定文件，不跟随文件链接。
     let root = path.parent().context("缺少附件目录")?.canonicalize().context("无法解析附件目录")?;
-    let expected = root.join(path.file_name().context("缺少附件文件名")?);
-    read_verified_file(path, root, Some(&expected))
+    let _ = path.file_name().context("缺少附件文件名")?;
+    read_verified_file(path, root, true)
 }
 
-fn read_verified_file(candidate: PathBuf, root: PathBuf, exact: Option<&Path>) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+/// 判断目标自身是否为链接，返回位于规范化父目录下的直接路径；不比较文件名大小写，兼容大小写不敏感文件系统。
+fn ensure_direct_leaf(candidate: &Path, root: &Path) -> anyhow::Result<PathBuf> {
+    let candidate_meta = std::fs::symlink_metadata(candidate).context("无法解析附件路径")?;
+    if candidate_meta.file_type().is_symlink() || !candidate_meta.is_file() {
+        bail!("电脑端附件不能是链接");
+    }
+    let leaf = root.join(candidate.file_name().context("缺少附件文件名")?);
+    let leaf_meta = std::fs::symlink_metadata(&leaf).context("无法解析附件路径")?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.is_file() {
+        bail!("电脑端附件不能是链接");
+    }
+    Ok(leaf)
+}
+
+fn read_verified_file(candidate: PathBuf, root: PathBuf, no_follow_leaf: bool) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     let root_identity = file_identity(&open_directory(&root)?)?;
     reject_sensitive_path(&candidate)?;
+    let direct_leaf = if no_follow_leaf {
+        Some(ensure_direct_leaf(&candidate, &root)?)
+    } else {
+        None
+    };
     let canonical = candidate.canonicalize().context("无法解析附件路径")?;
-    if exact.is_some_and(|expected| canonical != expected) {
+    if no_follow_leaf && canonical.parent() != Some(root.as_path()) {
         bail!("电脑端附件不能是链接");
     }
     require_path(&canonical, &root)?;
@@ -477,6 +665,12 @@ fn read_verified_file(candidate: PathBuf, root: PathBuf, exact: Option<&Path>) -
         bail!("附件必须是不超过 100 MiB 的普通文件");
     }
     verify_file(&file, &canonical, &root)?;
+    if let Some(leaf) = &direct_leaf {
+        let leaf_file = open_verified(leaf)?;
+        if !leaf_file.metadata()?.is_file() || file_identity(&leaf_file)? != file_identity(&file)? {
+            bail!("电脑端附件不能是链接");
+        }
+    }
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_ATTACHMENT_BYTES as u64 + 1)
@@ -501,6 +695,16 @@ fn read_verified_file(candidate: PathBuf, root: PathBuf, exact: Option<&Path>) -
         || file_identity(&open_directory(&root)?)? != root_identity
     {
         bail!("附件路径在读取期间发生变化");
+    }
+    if let Some(leaf) = &direct_leaf {
+        ensure_direct_leaf(&candidate, &root)?;
+        let leaf_file = open_verified(leaf)?;
+        if canonical.parent() != Some(root.as_path())
+            || !leaf_file.metadata()?.is_file()
+            || file_identity(&leaf_file)? != file_identity(&file)?
+        {
+            bail!("附件路径在读取期间发生变化");
+        }
     }
     Ok((canonical, bytes))
 }
@@ -1350,6 +1554,11 @@ mod tests {
         }
         for name in [
             ".codex/result.txt",
+            ".claude/settings.json",
+            ".claude/notes.txt",
+            ".claude.json",
+            ".claude.json.bak",
+            ".credentials.json",
             ".ssh/key",
             ".aws/credentials",
             ".env.local",
@@ -1362,8 +1571,145 @@ mod tests {
             ".codex.bak/result.txt",
             "file:stream",
             ".git/config",
+            "Library/Keychains/login.keychain-db",
+            "Library/Keychains/metadata.txt",
+            "backup/custom.keychain-db",
+            "backup/old.keychain",
+            ".zsh_history",
+            ".bash_history",
+            ".zshrc",
+            ".zshrc.bak",
+            ".bashrc",
+            ".zprofile",
+            ".bash_profile",
+            ".profile",
+            ".zshenv",
+            "PSReadLine/ConsoleHost_history.txt",
+            "Google/Chrome/Default/Cookies",
+            "Google/Chrome/Default/Network/Cookies",
+            "Google/Chrome/Default/Login Data",
+            "Google/Chrome/Default/Login Data For Account",
+            "Google/Chrome/Local State",
+            "Firefox/Profiles/p1/logins.json",
+            "Firefox/Profiles/p1/cookies.sqlite",
+            "Firefox/Profiles/p1/key4.db",
+            "Library/Cookies/Cookies.binarycookies",
+            "Library/Cookies/HSTS.plist",
         ] {
             assert!(reject_sensitive_path(Path::new(name)).is_err(), "{name}");
+        }
+        // 普通文档与常规项目路径不能误拒。
+        for safe in [
+            "docs/report.pdf",
+            "notes/profile.md",
+            "notes/claude-usage.md",
+            "notes/keychains-notes.txt",
+            "notes/cookies.txt",
+            "notes/cookies.json",
+            "src/cookies/parser.ts",
+            "docs/login-data.csv",
+            "docs/login_data.json",
+            "docs/zsh-history-guide.md",
+            "docs/local-state.json",
+            "images/screenshot.png",
+        ] {
+            assert!(reject_sensitive_path(Path::new(safe)).is_ok(), "{safe}");
+        }
+    }
+
+    #[test]
+    fn outbound_rejects_codex_and_claude_app_data_dirs_across_platforms_and_allows_normal_docs() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("xdg-config");
+        let data = home.path().join("AppData").join("Roaming");
+        let data_local = home.path().join("AppData").join("Local");
+
+        let blocked_dirs = [
+            home.path().join("Library/Application Support/Codex"),
+            home.path().join("Library/Application Support/OpenAI/Codex"),
+            home.path().join("Library/Application Support/Claude"),
+            home.path().join("Library/Application Support/Claude-3p"),
+            config.join("Codex"),
+            config.join("Claude"),
+            data.join("Claude"),
+            data.join("Claude-3p"),
+            data_local.join("Claude"),
+            data_local.join("Claude-3p"),
+            data_local.join("Packages/AnthropicPBC.Claude_test/LocalCache/Roaming/Claude"),
+            data_local.join("Packages/AnthropicPBC.Claude_test/LocalCache/Roaming/Claude-3p"),
+            data_local.join("Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Roaming/Codex"),
+        ];
+        for dir in &blocked_dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = dir.join("state.json");
+            std::fs::write(&file, b"secret").unwrap();
+            let states = collect_state_dirs_for_base(home.path(), &config, &data, &data_local);
+            assert!(
+                require_outside_states(&file.canonicalize().unwrap(), states).is_err(),
+                "{file:?}"
+            );
+        }
+
+        let docs = home.path().join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let normal = docs.join("claude-summary.md");
+        std::fs::write(&normal, b"hello").unwrap();
+        let states = collect_state_dirs_for_base(home.path(), &config, &data, &data_local);
+        assert!(require_outside_states(&normal.canonicalize().unwrap(), states).is_ok());
+
+        // 真实沙箱家目录下验证工作目录和所有文件两条路径都拒绝应用数据目录和敏感文件，放行普通文档。
+        let sandbox_home = crate::user_dirs::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        let mac_codex = sandbox_home.join("Library/Application Support/Codex");
+        let mac_openai_codex = sandbox_home.join("Library/Application Support/OpenAI/Codex");
+        let mac_claude = sandbox_home.join("Library/Application Support/Claude");
+        let mac_claude_3p = sandbox_home.join("Library/Application Support/Claude-3p");
+        for dir in [&mac_codex, &mac_openai_codex, &mac_claude, &mac_claude_3p] {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = dir.join("session.txt");
+            std::fs::write(&file, b"state").unwrap();
+            assert!(read_desktop_file(file.clone()).is_err(), "{file:?}");
+            assert!(outbound_workspace(dir).is_err(), "{dir:?}");
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        for rel in [".claude/config.txt", ".claude.json", ".credentials.json", ".zshrc", ".zsh_history", "Chrome/Cookies", "Chrome/Login Data", "Keychains/a.txt", "a.keychain-db"] {
+            let file = workspace.path().join(rel);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&file, b"secret").unwrap();
+            assert!(read_workspace_file(&file, workspace.path()).is_err(), "workspace should reject {rel}");
+            assert!(read_desktop_file(file).is_err(), "desktop/all should reject {rel}");
+        }
+        let safe_doc = workspace.path().join("cookies").join("recipe.md");
+        std::fs::create_dir_all(safe_doc.parent().unwrap()).unwrap();
+        std::fs::write(&safe_doc, b"normal doc").unwrap();
+        assert_eq!(read_workspace_file(&safe_doc, workspace.path()).unwrap().1, b"normal doc");
+        assert_eq!(read_desktop_file(safe_doc).unwrap().1, b"normal doc");
+    }
+
+    #[test]
+    fn desktop_file_handles_case_mismatch_on_case_insensitive_fs_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Report.TXT");
+        std::fs::write(&real, b"hello").unwrap();
+        let lower = dir.path().join("report.txt");
+        if lower.exists() {
+            // 大小写不敏感文件系统（如 macOS APFS / Windows NTFS）：大小写不同不应误判为链接。
+            let (canonical, bytes) = read_desktop_file(lower).unwrap();
+            assert_eq!(canonical, real.canonicalize().unwrap());
+            assert_eq!(bytes, b"hello");
+        }
+        #[cfg(unix)]
+        {
+            let same_dir_link = dir.path().join("link-same.txt");
+            std::os::unix::fs::symlink(&real, &same_dir_link).unwrap();
+            assert!(read_desktop_file(same_dir_link).is_err(), "同目录符号链接必须拒绝");
+
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            let cross_dir_link = dir.path().join("link-cross.txt");
+            std::os::unix::fs::symlink(outside.path(), &cross_dir_link).unwrap();
+            assert!(read_desktop_file(cross_dir_link).is_err(), "跨目录符号链接必须拒绝");
         }
     }
 

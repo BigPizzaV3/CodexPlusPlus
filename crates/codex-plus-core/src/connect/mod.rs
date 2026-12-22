@@ -468,7 +468,7 @@ async fn run_weixin_connect_with_jiajia(
             let direct_turn = routed == jiajia_bridge::Inbound::Direct
                 && !matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments");
             if routed == jiajia_bridge::Inbound::Handled || (direct_turn && tokio::select! {
-                handled = bridge.continue_direct(&message, &text, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
+                handled = bridge.continue_direct(&message, &text, &config, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
                 _ = wait_for_stop(&stop) => break,
             }) {
                 state.mark_processed(&message_key);
