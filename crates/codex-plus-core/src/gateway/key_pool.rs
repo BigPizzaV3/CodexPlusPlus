@@ -310,15 +310,15 @@ struct ModelHealth {
     rate_limit_until: Option<Instant>,
     rate_limit_source: Option<(Instant, u64)>,
     consecutive_rate_limits: u32,
-    /// (判定时间, 恢复时间)。重置只清理之前的额度耗尽，不误清新的限流。
-    quota: Option<(Instant, Instant)>,
+    /// (判定时间, 恢复时间, 判定墙钟毫秒)。重置或权威额度刷新只清理之前的额度耗尽，不误清新的限流。
+    quota: Option<(Instant, Instant, u64)>,
     consecutive_errors: u32,
     open_until: Option<Instant>,
 }
 
 impl ModelHealth {
     fn cooldown_until(&self) -> Option<Instant> {
-        self.rate_limit_until.max(self.quota.map(|(_, until)| until))
+        self.rate_limit_until.max(self.quota.map(|(_, until, _)| until))
     }
 }
 
@@ -793,7 +793,7 @@ pub(super) fn probe_rate_limit(
     };
     if !target.rate_limit_source.is_some_and(|(since, fp)| since < started && fp == key.fingerprint)
         || !target.rate_limit_until.is_some_and(|until| until > now)
-        || target.quota.is_some_and(|(_, until)| until > now)
+        || target.quota.is_some_and(|(_, until, _)| until > now)
     {
         return false;
     }
@@ -863,7 +863,12 @@ pub fn record_failure_with_policy(
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
             let until = reset_after.and_then(|wait| now.checked_add(wait)).unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
-            model.quota = Some((now, model.quota.map_or(until, |(_, prev)| prev.max(until))));
+            let since_ms = now_unix_ms();
+            model.quota = Some((
+                now,
+                model.quota.map_or(until, |(_, prev, _)| prev.max(until)),
+                since_ms,
+            ));
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
@@ -926,13 +931,55 @@ pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
     (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
 }
 
+/// 该凭据在该上游模型上是否存在正在生效的「额度耗尽」冷却（不含普通 429 限流、5xx 熔断或鉴权冷却）。
+pub(super) fn has_active_quota_cooldown(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> bool {
+    lock()
+        .keys
+        .get(&(relay_id.to_string(), key_id.to_string()))
+        .is_some_and(|health| {
+            health
+                .matching(purpose, upstream_model)
+                .any(|model| model.quota.is_some_and(|(_, until, _)| until > now))
+        })
+}
+
 /// 只解除对应账号在本次重置之前的普通模型额度冷却。
 pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Instant) {
     let mut state = lock();
     if let Some(entry) = state.keys.get_mut(key) {
         for ((purpose, _), health) in &mut entry.models {
             if *purpose == RequestPurpose::General
-                && health.quota.is_some_and(|(since, _)| since <= reset_started_at)
+                && health.quota.is_some_and(|(since, _, _)| since <= reset_started_at)
+            {
+                health.quota = None;
+            }
+        }
+        if entry.last_failure.as_deref() == Some("quota_exhausted")
+            && entry.models.values().all(|m| m.quota.is_none())
+        {
+            entry.last_failure = None;
+            entry.last_failure_at_ms = None;
+        }
+    }
+}
+
+/// 当权威额度刷新（如 `wham/usage`）确认账号已恢复可用时，解除早于本次观测时间记下的
+/// 普通通道额度冷却，避免因缺少重置时间（默认 1 小时冷却）或系统休眠导致 `Instant` 暂停而长期误拦。
+/// 不影响普通 429 限流、5xx 熔断、鉴权冷却与自动审批通道。
+pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at_ms: u64) {
+    let mut state = lock();
+    if let Some(entry) = state.keys.get_mut(key) {
+        for ((purpose, _), health) in &mut entry.models {
+            if *purpose == RequestPurpose::General
+                && health
+                    .quota
+                    .is_some_and(|(_, _, since_ms)| since_ms <= observed_at_ms)
             {
                 health.quota = None;
             }
