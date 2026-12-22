@@ -1591,6 +1591,7 @@
     "加入 Discord 获取更新消息、反馈问题或交流使用体验。": "Join Discord for updates, bug reports, and community discussion.",
     "加入 Telegram 获取更新消息和交流使用体验。": "Join Telegram for updates and community discussion.",
     "加加": "Jiajia",
+    "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。": "Jiajia sends approval cards and alerts. Only the current conversation syncs during focus. Alerts resume when you exit focus.",
     "加加需要先打开远程控制；没开时消息先按直连处理。": "Jiajia requires Remote Control to be enabled; until then, messages are handled in Direct mode.",
     "加载中": "Loading",
     "加载失败": "Failed to load",
@@ -2736,7 +2737,6 @@
     "沙箱与审批说明": "Sandbox and approval instructions",
     "沙箱权限": "Sandbox access",
     "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。": "Default mode for contacts without a custom setting. Send /加加 or /直连 in WeChat to switch individually.",
-    "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。": "Even outside active chats, Jiajia's approval cards and alerts are sent to WeChat; reply with a number to approve.",
     "没填 API Key 时从这个环境变量读取。": "Read from this environment variable when API Key is blank.",
     "没填项目时，用 Codex 当前选中的项目": "Uses Codex's currently selected project if left blank",
     "没填项目，用 Codex 当前选中的项目": "No project set; using Codex's current project",
@@ -29287,7 +29287,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           ? "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。"
           : "加加需要先打开远程控制；没开时消息先按直连处理。",
           `${remoteRunning ? "" : '<button type="button" class="codex-plus-action-button" data-codex-weixin-action="openRemote">打开远程控制</button>'}${codexPlusWeixinMenu("weixinConnectDefaultMode", settings.weixinConnectDefaultMode || "jiajia", codexPlusWeixinModeOptions, "微信默认模式")}`)}
-        ${codexPlusWeixinRow("推送到微信", "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。",
+        ${codexPlusWeixinRow("推送到微信", "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。",
           codexPlusWeixinToggle("weixinConnectPushToWeixin", Boolean(settings.weixinConnectPushToWeixin), "推送到微信"))}
       </div>
     </section>`;

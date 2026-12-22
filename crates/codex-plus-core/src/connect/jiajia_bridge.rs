@@ -11,7 +11,7 @@
 //! 加加的回复是异步的：后台转发任务（[`JiajiaBridge::run_forwarder`]）盯着加加的聊天记录，
 //! 把新的回复和审批卡片用本人最近一次的 `context_token` 发回微信；网页端用户自己发的话不回显。
 //! 审批卡片转成文字（带编号 `#n`），回复数字或「同意 / 拒绝」即可审批，发出前先核对请求还挂着。
-//! 「推送到微信」打开后，没在对话时加加的卡片和提醒也会推过来（直连模式也可以）；
+//! 「推送到微信」打开后，没在对话时加加的卡片和提醒也会推过来（专注期间除外）；
 //! 发送失败（token 失效等）就先存起来，本人下次发消息时补发「你不在时：…」。
 //!
 //! 微信连接和远程控制在同一个进程：经 [`crate::remote_control::hosted_service`] 直接调用，不走 HTTP。
@@ -336,7 +336,7 @@ pub fn card_text(card: &CardRef, request: &Value, others: usize) -> String {
     let title = if card.title.is_empty() { "未命名会话" } else { card.title.as_str() };
     let summary = events::request_summary(request);
     let is_question = request.get("method").and_then(Value::as_str) == Some("item/tool/requestUserInput");
-    let tag = if card.focus { String::new() } else { format!("#{} ", card.no) };
+    let tag = if card.focus && others == 0 { String::new() } else { format!("#{} ", card.no) };
     let mut text = if is_question {
         format!("❓ {tag}会话「{title}」{summary}")
     } else {
@@ -348,7 +348,7 @@ pub fn card_text(card: &CardRef, request: &Value, others: usize) -> String {
     }
     text.push_str("\n回复 ");
     text.push_str(&options_line(&card.options));
-    if others > 0 && !card.focus {
+    if others > 0 {
         text.push_str(&format!("\n同时还有 {others} 张待处理，回复时带上编号，如「1 #{}」", card.no));
     }
     text
@@ -370,6 +370,8 @@ fn next_card_no(cards: &[CardRef]) -> u32 {
 pub struct PendingPush {
     pub at: i64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     /// 是审批卡片时记下它在加加聊天记录里的 id：补发前已经处理掉的卡片就不发了。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<u64>,
@@ -588,6 +590,17 @@ struct Inner {
     focus_exports: VecDeque<focus::FocusExport>,
 }
 
+impl Inner {
+    fn visible_cards(&self, peer: &str) -> impl Iterator<Item = &CardRef> {
+        let focus = self.state.focus.get(peer);
+        self.state.cards.iter().filter(move |card| focus.is_none_or(|f| card.thread_id == f.thread_id))
+    }
+
+    fn matches_push(&self, peer: &str, thread: Option<&str>) -> bool {
+        self.state.focus.get(peer).map(|f| f.thread_id.as_str()) == thread
+    }
+}
+
 pub struct JiajiaBridge {
     port: Arc<dyn JiajiaPort>,
     /// 专注模式用的会话操作（远程控制的会话），测试里换成假的。
@@ -711,7 +724,7 @@ impl JiajiaBridge {
         let is_owner = self.is_owner(peer);
         let approval = (is_owner && !message.has_attachments()).then(|| parse_approval(text)).flatten();
         let command = parse_command(text);
-        if approval.is_none() && command.is_none() {
+        if is_owner && approval.is_none() && command.is_none() {
             // 本人说了别的：之后光秃秃的数字不再默认指卡片。
             self.inner().card_prompt = false;
         }
@@ -741,13 +754,13 @@ impl JiajiaBridge {
         // 带 `#编号` 的总算；不带的只在微信里最近显示的就是卡片时才算。
         let (has_cards, card_prompt) = {
             let inner = self.inner();
-            (!inner.state.cards.is_empty(), inner.card_prompt)
+            (inner.visible_cards(peer).next().is_some(), inner.card_prompt)
         };
         if has_cards
             && let Some(reply) = approval
             && (reply.card.is_some() || card_prompt)
         {
-            let answer = self.approve(reply).await;
+            let answer = self.approve(peer, reply).await;
             self.reply(peer, token, &answer).await;
             return Inbound::Handled;
         }
@@ -886,10 +899,11 @@ impl JiajiaBridge {
             None => "加加：可用".to_string(),
             Some(reason) => format!("加加：不可用（{reason}）"),
         });
-        lines.push(format!("推送到微信：{}", if settings.push { "开" } else { "关（在 Codex++ 管理器的微信设置里打开）" }));
+        let focused = inner.state.focus.contains_key(peer);
+        lines.push(format!("加加主动推送到微信：{}", if !settings.push { "已关闭" } else if focused { "专注期间暂停" } else { "已开启" }));
         lines.extend(focus_line);
         if self.is_owner(peer) {
-            let cards = &inner.state.cards;
+            let cards: Vec<_> = inner.visible_cards(peer).collect();
             if !cards.is_empty() {
                 let list = cards.iter().map(|card| format!("#{}「{}」", card.no, if card.title.is_empty() { "未命名会话" } else { &card.title })).collect::<Vec<_>>().join("、");
                 lines.push(format!("待处理：{list}（回复「1 #编号」这样带编号处理）"));
@@ -904,21 +918,17 @@ impl JiajiaBridge {
 
     // ---------- 审批 ----------
 
-    async fn approve(&self, reply: ApprovalReply) -> String {
+    async fn approve(&self, peer: &str, reply: ApprovalReply) -> String {
         let card = {
             let inner = self.inner();
-            let cards = &inner.state.cards;
+            let cards: Vec<_> = inner.visible_cards(peer).collect();
             let numbers = || cards.iter().map(|card| format!("#{}", card.no)).collect::<Vec<_>>().join(" ");
-            let focused = self.focused_thread(&inner);
-            let focus_cards: Vec<&CardRef> = cards.iter().filter(|card| Some(&card.thread_id) == focused.as_ref()).collect();
             match reply.card {
-                Some(no) => match cards.iter().find(|card| card.no == no) {
+                Some(no) => match cards.iter().copied().find(|card| card.no == no) {
                     Some(card) => card.clone(),
                     None => return format!("没有编号 #{no} 的待处理卡片。现在待处理的是：{}", numbers()),
                 },
                 None if cards.len() == 1 => cards[0].clone(),
-                // 专注会话的卡片不带编号：它只有一张时，光秃秃的数字就是答它。
-                None if focus_cards.len() == 1 => focus_cards[0].clone(),
                 None => {
                     let last = cards.last().map(|card| card.no).unwrap_or(1);
                     return format!("现在有 {} 张待处理的卡片（{}），回复时带上编号，例如「1 #{last}」。", cards.len(), numbers());
@@ -936,7 +946,7 @@ impl JiajiaBridge {
             return format!("卡片 #{} 可以回复：{}", card.no, options_line(&card.options));
         };
         // 和网页端一样，先核对这张卡片的请求还是当前待处理的请求：已处理 / 过期的不再发。
-        let result = if card.focus {
+        let result = if card.message_id == 0 {
             if let Err(error) = self.sessions.check_access() {
                 return error.to_string();
             }
@@ -1052,11 +1062,6 @@ impl JiajiaBridge {
                         if (kind == Kind::Card && message.resolved) || !self.should_deliver(&inner, kind, &settings, now) {
                             continue;
                         }
-                        // 专注会话的审批由专注那边直接发（不带编号），这里不重复发。
-                        let card_thread = message.request.as_ref().and_then(|info| info.get("threadId")).and_then(Value::as_str);
-                        if kind == Kind::Card && card_thread.is_some() && card_thread.map(str::to_string) == self.focused_thread(&inner) {
-                            continue;
-                        }
                         match kind {
                             Kind::Card => {
                                 if let Some((text, card)) = register_card(&mut inner.state, &message) {
@@ -1064,8 +1069,14 @@ impl JiajiaBridge {
                                     outgoing.push((kind, text, card));
                                 }
                             }
-                            Kind::Reply => outgoing.push((kind, message.text.trim().to_string(), None)),
-                            Kind::Notice => outgoing.push((kind, format!("🔔 {}", message.text.trim()), None)),
+                            Kind::Reply | Kind::Notice => {
+                                let text = message.text.trim();
+                                let prefix = if text.starts_with('「') && (kind == Kind::Notice || inner.last_input == LastInput::Event) {
+                                    "会话"
+                                } else { "" };
+                                let alert = if kind == Kind::Notice { "🔔 " } else { "" };
+                                outgoing.push((kind, format!("{alert}{prefix}{text}"), None));
+                            }
                         }
                     }
                     _ => {}
@@ -1083,21 +1094,23 @@ impl JiajiaBridge {
             if kind == Kind::Reply {
                 self.stop_typing().await;
             }
-            self.deliver(kind, text, card).await;
+            self.deliver(kind, text, card, None).await;
         }
     }
 
     /// 这条加加的消息要不要发到本人的微信。
     fn should_deliver(&self, inner: &Inner, kind: Kind, settings: &BridgeSettings, now: i64) -> bool {
         let Some(owner) = self.owner.as_deref() else { return false };
+        // 专注只走 poll_focus；仍推进加加游标，退出后不重放期间的全局事件。
+        if inner.state.focus.contains_key(owner) {
+            return false;
+        }
         // 回本人在微信里说的话：总是发回去。
         if kind == Kind::Reply && inner.last_input == LastInput::Weixin {
             return true;
         }
         // 加加模式下正在对话：网页上和加加的对话、卡片、提醒都同步到微信（共用一份聊天记录）。
-        // 专注中不算在和加加对话（消息没经过加加）。
         let conversing = self.mode_of(inner, owner, settings) == PeerMode::Jiajia
-            && !inner.state.focus.contains_key(owner)
             && inner.last_weixin_at.is_some_and(|at| now - at < CONVERSATION_WINDOW_MS);
         if conversing {
             return true;
@@ -1111,15 +1124,18 @@ impl JiajiaBridge {
     }
 
     /// 用本人最近的 token 发出去；没有 token、token 刚失败过或这次发送失败，就存起来等补发。
-    async fn deliver(&self, kind: Kind, text: String, card: Option<u64>) {
+    async fn deliver(&self, kind: Kind, text: String, card: Option<u64>, thread: Option<&str>) {
         let Some(owner) = self.owner.clone() else { return };
         let (token, has_failed_token) = {
             let inner = self.inner();
+            if !inner.matches_push(&owner, thread) {
+                return;
+            }
             let info = inner.tokens.get(&owner);
             (info.filter(|info| !info.failed).map(|info| (info.token.clone(), info.at)), info.is_some_and(|info| info.failed))
         };
         let Some((token, received_at)) = token else {
-            let queued = self.enqueue(&text, card);
+            let queued = self.enqueue(&text, card, thread);
             let reason = if has_failed_token { "tokenFailed" } else { "noToken" };
             (self.log)("weixin.jiajia_push", json!({ "kind": kind.id(), "ok": false, "reason": reason, "queued": queued }));
             return;
@@ -1134,7 +1150,7 @@ impl JiajiaBridge {
                 if let Some(info) = self.inner().tokens.get_mut(&owner).filter(|info| info.token == token) {
                     info.failed = true;
                 }
-                let queued = self.enqueue(&text, card);
+                let queued = self.enqueue(&text, card, thread);
                 (self.log)(
                     "weixin.jiajia_push",
                     json!({ "kind": kind.id(), "ok": false, "reason": "sendFailed", "tokenAgeMs": token_age_ms, "queued": queued, "error": events::clip(&format!("{error:#}"), 160) }),
@@ -1144,10 +1160,10 @@ impl JiajiaBridge {
     }
 
     /// 存一条待补发的推送，返回现在存了几条。
-    fn enqueue(&self, text: &str, card: Option<u64>) -> usize {
+    fn enqueue(&self, text: &str, card: Option<u64>, thread: Option<&str>) -> usize {
         let mut inner = self.inner();
         let text: String = text.chars().take(PENDING_TEXT_LIMIT).collect();
-        inner.state.pending.push_back(PendingPush { at: now_ms(), text, card });
+        inner.state.pending.push_back(PendingPush { at: now_ms(), text, card, thread_id: thread.map(str::to_owned) });
         while inner.state.pending.len() > PENDING_LIMIT {
             inner.state.pending.pop_front();
         }
@@ -1155,7 +1171,7 @@ impl JiajiaBridge {
         inner.state.pending.len()
     }
 
-    /// 本人发来消息时先补发存着的推送（已经处理掉的卡片跳过）。
+    /// 本人发来消息时只补发当前会话的推送（已经处理掉的卡片跳过）。
     async fn flush_pending(&self, peer: &str) {
         let (entries, taken, token, has_card) = {
             let mut inner = self.inner();
@@ -1164,7 +1180,8 @@ impl JiajiaBridge {
             }
             let Some(token) = inner.tokens.get(peer).map(|info| info.token.clone()) else { return };
             let cards: Vec<u64> = inner.state.cards.iter().map(|card| card.message_id).collect();
-            let kept: Vec<&PendingPush> = inner.state.pending.iter().filter(|entry| entry.card.is_none_or(|id| cards.contains(&id))).collect();
+            let kept: Vec<_> = inner.state.pending.iter().filter(|entry| inner.matches_push(peer, entry.thread_id.as_deref())
+                && entry.card.is_none_or(|id| cards.contains(&id))).collect();
             let has_card = kept.iter().any(|entry| entry.card.is_some());
             let entries: Vec<String> = kept.iter().map(|entry| entry.text.clone()).collect();
             let taken = inner.state.pending.len();

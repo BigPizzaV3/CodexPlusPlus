@@ -484,7 +484,7 @@ async fn status_reports_mode_availability_and_push() {
     let text = fixture.gateway.texts().pop().unwrap();
     assert!(text.contains("当前模式：加加（默认）"), "{text}");
     assert!(text.contains("加加：可用"), "{text}");
-    assert!(text.contains("推送到微信：关"), "{text}");
+    assert!(text.contains("推送到微信：已关闭"), "{text}");
     fixture.jiajia.set_unavailable(Some("远程控制没开"));
     say(&bridge, "me", "/status").await;
     let text = fixture.gateway.texts().pop().unwrap();
@@ -687,7 +687,7 @@ async fn push_in_direct_mode_queues_failures_and_backfills_on_the_next_message()
     fixture.gateway.fail.store(false, Ordering::SeqCst);
     assert_eq!(say(&bridge, "me", "我回来了").await, Inbound::Direct);
     let backfill = fixture.gateway.texts().pop().unwrap();
-    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 「测试」出错了"), "{backfill}");
+    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 会话「测试」出错了"), "{backfill}");
     assert_eq!(fixture.gateway.tokens.lock().unwrap().last().unwrap(), "ctx-me", "补发用新 token");
     assert!(bridge.state().pending.is_empty());
     assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
