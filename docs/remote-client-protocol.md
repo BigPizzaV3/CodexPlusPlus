@@ -446,7 +446,11 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 }
 ```
 
-- `cwd` 必须是桌面端已存在的绝对目录路径；`name` 省略时默认 `"远程会话"`；若提供 `text` 或 `attachments`，创建后会直接发第一条消息。
+- `cwd` 必须是桌面端已存在的绝对目录路径；若提供 `text` 或 `attachments`，创建后会直接发第一条消息。
+- **默认标题与自动命名规则**：
+  - 客户端显式传了非空 `name` 时按原样固定命名，后续不会自动改写。
+  - 未传 `name` 且同时带 `text` 或 `attachments` 时，桌面端直接以首条消息摘要落盘并在桌面连接可用时异步尝试 Codex 原生标题生成。
+  - 未传 `name` 且为空会话时，先以占位标题 `"远程会话"` 落盘以便空会话立刻出现在列表中；用户发出第一条消息后，桌面端会自动将其替换为首条消息摘要，并在桌面连接可用时异步尝试 Codex 原生标题生成（若用户在此前或生成期间已手动改名，绝不覆盖；已有旧 `"远程会话"` 不会被批量或被动改名）。标题变更后会同步反映到 `GET /api/threads`、`GET /api/threads/:id` 并唤醒 `GET /api/changes`。
 - 响应：`{ "ok": true, "data": { "threadId": "<uuid>" } }`。
 
 **`POST /api/threads/:id/messages`**（发送或运行中插话，`message`）

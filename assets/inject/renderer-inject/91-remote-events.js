@@ -22,11 +22,17 @@
     for (const wake of state.listeners) wake();
   }
 
+  function codexPlusTouchRemoteIndexLease() {
+    const state = codexPlusRemoteIndex;
+    clearTimeout(state.timer);
+    state.timer = setTimeout(codexPlusReleaseRemoteIndex, 30000);
+    state.timer?.unref?.();
+  }
+
   async function codexPlusIndexChanges(client, since) {
     const state = codexPlusRemoteIndex;
     const cursor = () => `${state.epoch}:${state.version}`;
-    clearTimeout(state.timer);
-    state.timer = setTimeout(codexPlusReleaseRemoteIndex, 30000);
+    codexPlusTouchRemoteIndexLease();
     if (!state.pending) {
       state.pending = (async () => {
         const lease = await client.subscribe({ type: "notification", key: { hostId: "local" },
@@ -49,9 +55,11 @@
     if (since === cursor()) {
       const event = Promise.withResolvers();
       const timer = setTimeout(event.resolve, 10000);
+      timer?.unref?.();
       state.listeners.add(event.resolve);
       try { await event.promise; } finally { clearTimeout(timer); state.listeners.delete(event.resolve); }
     }
+    codexPlusTouchRemoteIndexLease();
     const ids = Array.from(state.ids);
     state.ids.clear();
     return { cursor: cursor(), ids };
