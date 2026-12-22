@@ -44,6 +44,8 @@ pub struct WeixinConnectConfig {
     #[serde(default)]
     pub allow_outbound_attachments: bool,
     #[serde(default)]
+    pub outbound_scope: outbound::OutboundScope,
+    #[serde(default)]
     pub route_tag: String,
     #[serde(default)]
     pub work_dir: String,
@@ -76,6 +78,7 @@ impl Default for WeixinConnectConfig {
             account_id: String::new(),
             allow_from: String::new(),
             allow_outbound_attachments: false,
+            outbound_scope: Default::default(),
             route_tag: String::new(),
             work_dir: String::new(),
             model: String::new(),
@@ -264,10 +267,12 @@ pub async fn run_weixin_connect_with_codex_path(
     status: SharedWeixinConnectStatus,
     codex_path: WeixinCodexPath,
 ) -> anyhow::Result<()> {
-    let outbound = outbound::OutboundPolicy::new(
+    let outbound = outbound::OutboundPolicy::with_scope(
         config.allow_outbound_attachments,
         &config.allow_from,
         &config.work_dir,
+        config.outbound_scope,
+        &config.linked_user_id,
     );
     run_weixin_connect_with_outbound(config, stop, status, codex_path, outbound).await
 }
@@ -351,6 +356,8 @@ async fn run_weixin_connect_with_jiajia(
     )
     .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, &config.project_id, outbound.clone()));
     bridge.seed_tokens(&state.context_tokens);
+    // 转发器第一次轮询前先核对已保存的直连监听，不能等到下一条微信消息。
+    bridge.sync_direct_thread(&state.thread_ids);
     let _forwarder = AbortOnDrop(tokio::spawn(Arc::clone(&bridge).run_forwarder(Arc::clone(&stop))));
     let mut app_config = AppServerConfig {
         executable: config.codex_path.clone(),
@@ -458,7 +465,12 @@ async fn run_weixin_connect_with_jiajia(
                 routed = bridge.handle_inbound(&message, &text) => routed,
                 _ = wait_for_stop(&stop) => break,
             };
-            if routed == jiajia_bridge::Inbound::Handled {
+            let direct_turn = routed == jiajia_bridge::Inbound::Direct
+                && !matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments");
+            if routed == jiajia_bridge::Inbound::Handled || (direct_turn && tokio::select! {
+                handled = bridge.continue_direct(&message, &text, &config, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
+                _ = wait_for_stop(&stop) => break,
+            }) {
                 state.mark_processed(&message_key);
                 update_status(&status, &config, |current| {
                     current.state = "running".to_string();
@@ -469,6 +481,9 @@ async fn run_weixin_connect_with_jiajia(
                 });
                 store.save(&state)?;
                 continue;
+            }
+            if direct_turn {
+                bridge.pause_direct_watch(&message.from_user_id);
             }
             app_config.model.clone_from(&config.model);
             app_config
@@ -511,7 +526,11 @@ async fn run_weixin_connect_with_jiajia(
                 server.close().await;
             }
 
+            bridge.sync_direct_thread(&state.thread_ids);
             if !stop.load(Ordering::SeqCst) {
+                if direct_turn && result.is_ok() && let Some(id) = state.thread_ids.get(&message.from_user_id) {
+                    bridge.watch_direct(&message.from_user_id, id).await;
+                }
                 match result {
                     Ok(()) => {
                         state.mark_processed(&message_key);
@@ -703,7 +722,7 @@ async fn process_weixin_message(
         return client
             .send_text_chunks(
                 &message.from_user_id,
-                "已重置当前微信会话并清除模型、推理强度覆盖值。下一条消息将按当前连接默认设置创建新会话，原会话历史保留。",
+                "已重置直连会话，原会话历史保留。\n模型和推理强度已恢复为微信连接的默认设置。\n下次直连时将新开会话。",
                 &message.context_token,
             )
             .await;
@@ -712,14 +731,14 @@ async fn process_weixin_message(
         .permit(&message.from_user_id)
         .ok()
         .filter(|permit| {
-            app_config.work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
+            permit.all_files() || app_config.work_dir.canonicalize().ok().as_ref() == Some(&permit.workspace)
         });
     if text.trim() == "/reset-attachments" {
         let reply = if permit.is_some() {
             state.thread_ids.remove(&message.from_user_id);
-            "已重置当前联系人的微信会话。下一条消息将创建带附件工具的新会话；原会话历史保留。"
+            "已重置直连会话，原会话历史保留。\n下次直连时将新开支持附件回传的会话。"
         } else {
-            "请先开启附件回传并配置允许的微信用户和工作区，再发送 /reset-attachments。"
+            "请先开启 AI 附件回传，确认允许的微信用户和回传范围，再发送 /reset-attachments。"
         };
         return client
             .send_text_chunks(&message.from_user_id, reply, &message.context_token)
@@ -1469,6 +1488,7 @@ mod tests {
             account_id: "unit-test-ignore".to_string(),
             allow_from: "only-me@im.wechat".to_string(),
             allow_outbound_attachments: false,
+            outbound_scope: Default::default(),
             route_tag: String::new(),
             work_dir: work_dir.path().display().to_string(),
             model: String::new(),

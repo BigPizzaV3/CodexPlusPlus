@@ -22,7 +22,8 @@ pub const SANDBOX_VALUES: [&str; 3] = ["read-only", "workspace-write", "danger-f
 pub const DEFAULT_MODE_VALUES: [&str; 2] = ["jiajia", "direct"];
 
 /// 页面能改的字符串字段。
-const TEXT_FIELDS: [&str; 7] = [
+const TEXT_FIELDS: [&str; 8] = [
+    "weixinConnectOutboundScope",
     "weixinConnectAllowFrom",
     "weixinConnectWorkDir",
     "weixinConnectProjectId",
@@ -49,6 +50,7 @@ pub fn page_settings(settings: &BackendSettings) -> Value {
         "weixinConnectSandbox": settings.weixin_connect_sandbox,
         "weixinConnectPushToWeixin": settings.weixin_connect_push_to_weixin,
         "weixinConnectAllowOutboundAttachments": settings.weixin_connect_allow_outbound_attachments,
+        "weixinConnectOutboundScope": settings.weixin_connect_outbound_scope,
         "weixinConnectAccountId": settings.weixin_connect_account_id,
         "weixinConnectEnabled": settings.weixin_connect_enabled,
         "loggedIn": !settings.weixin_connect_token.trim().is_empty(),
@@ -61,12 +63,16 @@ pub fn apply_page_settings(settings: &mut BackendSettings, patch: &Value) -> any
         bail!("微信设置必须是对象");
     };
     // 先整体校验，再写入：任何一项不对都不动原设置。
+    let mut scope = settings.weixin_connect_outbound_scope;
     for (key, value) in patch {
         if TEXT_FIELDS.contains(&key.as_str()) {
             let Some(text) = value.as_str() else {
                 bail!("{key} 必须是字符串");
             };
             match key.as_str() {
+                "weixinConnectOutboundScope" => {
+                    scope = serde_json::from_value(value.clone())?;
+                }
                 "weixinConnectSandbox" if !SANDBOX_VALUES.contains(&text) => {
                     bail!("不支持的沙箱权限：{text}")
                 }
@@ -94,6 +100,7 @@ pub fn apply_page_settings(settings: &mut BackendSettings, patch: &Value) -> any
             "weixinConnectReasoningEffort" => settings.weixin_connect_reasoning_effort = text(),
             "weixinConnectDefaultMode" => settings.weixin_connect_default_mode = text(),
             "weixinConnectSandbox" => settings.weixin_connect_sandbox = text(),
+            "weixinConnectOutboundScope" => settings.weixin_connect_outbound_scope = scope,
             "weixinConnectPushToWeixin" => settings.weixin_connect_push_to_weixin = flag,
             "weixinConnectAllowOutboundAttachments" => {
                 settings.weixin_connect_allow_outbound_attachments = flag

@@ -26,6 +26,9 @@ const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 pub(super) const MAX_REFERENCE_DEPTH: usize = 4;
 const MAX_ATTACHMENTS: usize = 10;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 32_000_000;
+const MAX_IMAGE_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
@@ -125,7 +128,18 @@ pub(super) struct MediaApiResponse {
     pub upload_full_url: Option<String>,
 }
 
+impl MediaApiResponse {
+    pub fn check_status(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.ret == 0 && self.errcode == 0,
+            "微信媒体 API 被拒绝：ret={} errcode={}", self.ret, self.errcode
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct PreparedUpload {
+    pub kind: AttachmentKind,
     pub ciphertext: Vec<u8>,
     pub plaintext_size: usize,
     pub md5: String,
@@ -134,32 +148,107 @@ pub(super) struct PreparedUpload {
     pub filename: String,
 }
 
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES);
+    limits
+}
+
+/// 先读宽高并限制单边与总像素上限，再在有内存上限的条件下解码校验完整性。
+fn validate_decoded_image(bytes: &[u8], format: image::ImageFormat) -> anyhow::Result<()> {
+    let limits = image_decode_limits();
+    let mut dim_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    dim_reader.limits(limits.clone());
+    let (width, height) = dim_reader.into_dimensions().context("图片尺寸无效或超出限制")?;
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && width <= MAX_IMAGE_DIMENSION
+            && height <= MAX_IMAGE_DIMENSION
+            && (width as u64).saturating_mul(height as u64) <= MAX_IMAGE_PIXELS,
+        "图片分辨率超过限制（单边上限 {MAX_IMAGE_DIMENSION}，总像素上限 {MAX_IMAGE_PIXELS}）"
+    );
+    let mut decode_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    decode_reader.limits(limits);
+    decode_reader.decode().context("图片无法解码")?;
+    Ok(())
+}
+
+/// 两种回传范围与电脑端同步共用：PNG/JPEG 校验宽高和像素完整性，WebP/GIF 未开启解码特性时按普通文件发送。
+fn resolve_upload_kind(bytes: &[u8], requested: AttachmentKind) -> anyhow::Result<AttachmentKind> {
+    if requested == AttachmentKind::File {
+        return Ok(AttachmentKind::File);
+    }
+    match image::guess_format(bytes).context("图片格式不支持或无法识别")? {
+        format @ (image::ImageFormat::Png | image::ImageFormat::Jpeg) => {
+            validate_decoded_image(bytes, format)?;
+            Ok(AttachmentKind::Image)
+        }
+        image::ImageFormat::WebP | image::ImageFormat::Gif => Ok(AttachmentKind::File),
+        _ => bail!("图片格式不支持"),
+    }
+}
+
 impl PreparedUpload {
-    pub(super) async fn read_workspace(path: &Path, workspace: &Path) -> anyhow::Result<Self> {
+    pub(super) async fn desktop_file(path: PathBuf, kind: AttachmentKind) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (canonical, bytes) = super::outbound::read_desktop_file(path)?;
+            let kind = resolve_upload_kind(&bytes, kind)?;
+            Self::prepare(&canonical, &bytes, kind)
+        }).await.context("读取电脑端附件任务失败")?
+    }
+
+    pub(super) async fn inline_image(url: String) -> anyhow::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let (header, encoded) = url.split_once(',').context("图片数据不完整")?;
+            let (ext, format) = match header {
+                "data:image/png;base64" => ("png", image::ImageFormat::Png),
+                "data:image/jpeg;base64" => ("jpg", image::ImageFormat::Jpeg),
+                _ => bail!("图片格式不支持"),
+            };
+            if encoded.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+                bail!("图片超过 100 MiB 限制");
+            }
+            let bytes = STANDARD.decode(encoded).context("图片编码无效")?;
+            anyhow::ensure!(bytes.len() <= MAX_ATTACHMENT_BYTES, "图片超过 100 MiB 限制");
+            validate_decoded_image(&bytes, format).context("内嵌图片无法解码")?;
+            Self::prepare(Path::new(&format!("image.{ext}")), &bytes, AttachmentKind::Image)
+        }).await.context("准备内嵌图片任务失败")?
+    }
+
+    pub(super) async fn read_workspace(path: &Path, workspace: &Path, kind: AttachmentKind) -> anyhow::Result<Self> {
         let path = path.to_owned();
         let workspace = workspace.to_owned();
         tokio::task::spawn_blocking(move || {
             let (path, bytes) = super::outbound::read_workspace_file(&path, &workspace)?;
-            let mut key = [0u8; 16];
-            OsRng
-                .try_fill_bytes(&mut key)
-                .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
-            Ok(Self {
-                plaintext_size: bytes.len(),
-                md5: hex(&Md5::digest(&bytes)),
-                ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
-                    .encrypt_padded_vec_mut::<Pkcs7>(&bytes),
-                key_hex: hex(&key),
-                filekey: uuid::Uuid::new_v4().to_string(),
-                filename: safe_filename(
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("file.bin"),
-                ),
-            })
+            let kind = resolve_upload_kind(&bytes, kind)?;
+            Self::prepare(&path, &bytes, kind)
         })
         .await
         .context("读取外发附件任务失败")?
+    }
+
+    fn prepare(path: &Path, bytes: &[u8], kind: AttachmentKind) -> anyhow::Result<Self> {
+        let mut key = [0u8; 16];
+        OsRng
+            .try_fill_bytes(&mut key)
+            .map_err(|_| anyhow::anyhow!("无法生成微信媒体加密密钥"))?;
+        Ok(Self {
+            kind,
+            plaintext_size: bytes.len(),
+            md5: hex(&Md5::digest(bytes)),
+            ciphertext: ecb::Encryptor::<Aes128>::new((&key).into())
+                .encrypt_padded_vec_mut::<Pkcs7>(bytes),
+            key_hex: hex(&key),
+            filekey: uuid::Uuid::new_v4().to_string(),
+            filename: safe_filename(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file.bin"),
+            ),
+        })
     }
 }
 
