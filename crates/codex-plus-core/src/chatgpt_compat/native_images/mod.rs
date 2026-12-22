@@ -33,6 +33,19 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+fn failure_message(error: &str) -> &'static str {
+    match error {
+        "inspect" => "原生图片路由处于仅检查模式，未发送付费请求。",
+        "cancelled" | "disabled" => "已取消本次生图，未发送。",
+        "images disabled" => "生图已关闭，本次请求未发送。",
+        "policy" | "binding" | "provider" | "selection" => {
+            "请检查当前 API 生图模型、图片数量和风格设置。未发送。"
+        }
+        _ => "生图未完成，未自动重试。若请求已发送，请先核实 API 侧记录。",
+    }
+}
+
 fn parse(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or_default()
 }
@@ -346,15 +359,15 @@ async fn generate<S: AsyncWrite + Unpin>(session: &Session, s: &mut S, body: &[u
         Ok(value) => stream::success(s, &value).await,
         Err(err) => {
             let _ = session.db().and_then(|db| db.fail(&j.key));
-            let text = match err.to_string().as_str() {
-                "inspect" => "原生图片路由处于仅检查模式，未发送付费请求。",
-                "cancelled" | "disabled" => "已取消本次生图，未发送。",
-                "policy" | "binding" | "provider" | "selection" => {
-                    "请检查当前 API 生图模型、图片数量和风格设置。未发送。"
-                }
-                _ => "生图未完成，未自动重试。若请求已发送，请先核实 API 侧记录。",
-            };
-            stream::failed(s, &j.conversation, &mid, &turn, &j.message, text).await
+            stream::failed(
+                s,
+                &j.conversation,
+                &mid,
+                &turn,
+                &j.message,
+                failure_message(&err.to_string()),
+            )
+            .await
         }
     }
 }

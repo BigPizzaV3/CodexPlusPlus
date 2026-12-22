@@ -105,8 +105,8 @@ pub(crate) fn available(gateway: &GatewaySettings, provider_id: &str, model: &st
     api_provider(gateway, provider_id).is_some()
         && images::options(gateway).iter().any(|option| {
             !option.vendor_picks
-                && option.provider_id.eq_ignore_ascii_case(provider_id)
-                && option.model.eq_ignore_ascii_case(model)
+                && option.provider_id == provider_id
+                && option.model == model
         })
 }
 
@@ -196,6 +196,7 @@ fn inline_image_payload(src: &str) -> Result<Option<&str>> {
 }
 
 /// 确认绑定实际 URL。确认后重新读取网关，在选择凭据后还会再次确认最终请求地址。
+#[cfg(test)]
 pub(crate) fn destination(
     gateway: &GatewaySettings,
     provider_id: &str,
@@ -279,6 +280,7 @@ pub(crate) async fn submit_with_selection(
     .await
 }
 
+#[cfg(test)]
 async fn dispatch(
     gateway: &GatewaySettings,
     provider_id: &str,
@@ -757,6 +759,14 @@ mod tests {
             .push(GatewayProvider::new(duplicate, "custom"));
         gateway.image_models.remove("codex");
         assert!(configured_target(&gateway).is_none());
+    }
+
+    #[test]
+    fn available_requires_exact_provider_and_model_case() {
+        let gateway = fixture("https://api.example");
+        assert!(available(&gateway, "test-api", "gpt-image-2"));
+        assert!(!available(&gateway, "TEST-API", "gpt-image-2"));
+        assert!(!available(&gateway, "test-api", "GPT-IMAGE-2"));
     }
 
     #[tokio::test]

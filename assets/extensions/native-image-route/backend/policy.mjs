@@ -93,8 +93,9 @@ export function plan(input, mode = "inspect") {
     const models = apiModels(input.gateway);
     if (!models) return reject("invalid_catalog");
     if (input.gateway.selection.toLowerCase() === "off") return reject("images_off");
-    const selected = models.find((entry) => entry.id.toLowerCase() === configuredModel.trim().toLowerCase());
-    if (!selected) return reject("model_unavailable");
+    const matches = models.filter((entry) => entry.id.toLowerCase() === configuredModel.trim().toLowerCase());
+    if (matches.length !== 1) return reject("model_unavailable");
+    const selected = matches[0];
     target = {
       providerId: selected.providerId,
       model: selected.model,

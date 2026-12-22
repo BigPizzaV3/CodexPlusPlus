@@ -20,6 +20,15 @@ fn answer() -> Value {
 fn input() -> Job {
     Job::parse(&example()).unwrap()
 }
+
+#[test]
+fn disabled_images_are_reported_as_not_sent() {
+    assert_eq!(
+        failure_message("images disabled"),
+        "生图已关闭，本次请求未发送。"
+    );
+}
+
 fn db() -> Store {
     Store::open(std::path::Path::new(":memory:")).unwrap()
 }

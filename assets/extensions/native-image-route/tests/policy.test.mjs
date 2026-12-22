@@ -147,6 +147,29 @@ test("固定模型使用目录中的规范大小写", () => {
   assert.equal(result.model, "other-image");
 });
 
+test("固定模型大小写不敏感匹配必须唯一", () => {
+  const result = plan.call(
+    { model: "other/other-image" },
+    summary({
+      gateway: {
+        ...gateway,
+        options: [
+          ...gateway.options,
+          {
+            id: "OTHER/OTHER-IMAGE",
+            providerId: "OTHER",
+            model: "OTHER-IMAGE",
+            vendorPicks: false,
+          },
+        ],
+      },
+    }),
+    "route",
+  );
+  assert.equal(result.decision, "reject");
+  assert.equal(result.code, "model_unavailable");
+});
+
 test("编辑请求必须使用归属本地的参考图片", () => {
   assert.equal(plan(summary({
     systemHints: [],
