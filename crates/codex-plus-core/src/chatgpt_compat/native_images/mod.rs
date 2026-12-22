@@ -475,6 +475,17 @@ async fn generate<S: AsyncWrite + Unpin>(session: &Session, s: &mut S, body: &[u
     match claim {
         Ok(Claim::Existing(r)) => return stream::success(s, &r).await,
         Ok(Claim::Fresh) => {}
+        Ok(Claim::Full) => {
+            return stream::failed(
+                s,
+                &j.conversation,
+                &mid,
+                &turn,
+                &j.message,
+                "本机图片资料库已满（4 GB），未发送。请先退出 Codex++，把数据目录里的 native-images 文件夹移到别处。",
+            )
+            .await;
+        }
         _ => {
             return stream::failed(
                 s,

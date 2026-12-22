@@ -817,3 +817,42 @@ fn local_library_favorite_and_directory_metadata_survive_database_reopen() {
     assert_eq!(favorites.1, 1);
     assert_eq!(favorites.0[0]["id"], library_file);
 }
+
+#[test]
+fn uploads_and_temporary_images_never_reach_the_library_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("library.sqlite3");
+    let bytes = pixel();
+    let mut j = input();
+    j.temporary = true;
+    let upload;
+    {
+        let mut db = Store::open(&path).unwrap();
+        upload = db.reserve("input", bytes.len() as u64).unwrap();
+        db.upload(&upload, &bytes).unwrap();
+        db.claim(&j).unwrap();
+        assert!(db.mark_sent(&j.key).unwrap());
+        db.finish(&j, "gpt-image-2", answer(), 1, "m", "t").unwrap();
+        assert_eq!(db.history(Some(&j.conversation), 0, 10).unwrap().len(), 1);
+        assert!(db.file(&upload).is_ok());
+    }
+    let raw = std::fs::read(&path).unwrap();
+    for secret in [j.conversation.as_bytes(), j.key.as_bytes(), upload.as_bytes(), bytes.as_slice()] {
+        assert!(!raw.windows(secret.len()).any(|part| part == secret));
+    }
+    let db = Store::open(&path).unwrap();
+    assert!(db.state(&j.conversation).unwrap().is_none());
+    assert!(db.file(&upload).is_err());
+}
+
+#[test]
+fn full_library_is_reported_before_sending() {
+    let db = db();
+    db.limit_pages(20_000);
+    let mut j = input();
+    assert!(matches!(db.claim(&j).unwrap(), Claim::Full));
+    assert!(!db.mark_sent(&j.key).unwrap(), "满了就不能再发出付费请求");
+    j = input();
+    j.temporary = true;
+    assert!(matches!(db.claim(&j).unwrap(), Claim::Fresh), "临时对话不占资料库");
+}
