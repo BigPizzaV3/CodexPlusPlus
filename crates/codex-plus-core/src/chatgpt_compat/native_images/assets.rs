@@ -56,6 +56,13 @@ fn json_reply(value: Value) -> Reply {
 pub(super) fn error() -> Reply {
     Reply(422,"application/json",json!({"detail":{"code":"native_image_error","message":"本地图片不可用","retryable":false},"retryable":false}).to_string().into_bytes())
 }
+/// 重名单独报 409，界面会提示换个名字；其余都按通用错误处理。
+pub(super) fn failure(error: &anyhow::Error) -> Reply {
+    match error.downcast_ref::<store::NameInUse>() {
+        Some(taken) => Reply(409, "application/json", json!({"detail":taken.to_string()}).to_string().into_bytes()),
+        None => self::error(),
+    }
+}
 fn url(id: &str) -> String {
     let file = request::to_internal_file(id).unwrap_or_else(|| id.to_string());
     format!("https://localhost:8000{DOWNLOAD}{file}")
@@ -244,6 +251,19 @@ fn library_node_page(db: &Store, q: &str) -> Result<Value> {
     Ok(json!({"items":items,"cursor":next}))
 }
 
+fn file_node(db: &Store, file: &str) -> Result<Value> {
+    let mut node = db.library_file(file)?;
+    node["kind"] = json!("file");
+    for key in ["content_url", "download_url", "thumbnail_url"] {
+        node[key] = json!(url(file));
+    }
+    Ok(node)
+}
+
+fn directory_node(db: &Store, directory: &str) -> Result<Value> {
+    db.library_directories()?.into_iter().find(|node| node["id"] == directory).context("directory")
+}
+
 fn detail(mut rows: Vec<Value>) -> Result<Reply> {
     let latest = rows.first().context("history")?;
     let mut result = json!({"conversation_id":latest["cid"],"id":latest["cid"],"title":if latest["model"]=="offline-test" {"TEST"}else{"API 生图"},
@@ -356,8 +376,8 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
             db.restore_library_file(super::library_restore_file(p).context("library file")?)?;
             json_reply(json!({"success":true}))
         }
-        ("DELETE", p) if super::library_delete_file(p).is_some() => {
-            let file = super::library_delete_file(p).context("library file")?;
+        ("DELETE", p) if super::library_item_file(p).is_some() => {
+            let file = super::library_item_file(p).context("library file")?;
             // 只有明确说「彻底删除」才不进回收站。
             if query(q, "soft_delete").as_deref() == Some("false") {
                 db.delete_library_file(file)?;
@@ -366,8 +386,8 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
             }
             json_reply(json!({"success":true}))
         }
-        ("DELETE", p) if super::library_delete_directory(p).is_some() => {
-            db.delete_library_directory(super::library_delete_directory(p).context("directory")?)?;
+        ("DELETE", p) if super::library_item_directory(p).is_some() => {
+            db.delete_library_directory(super::library_item_directory(p).context("directory")?)?;
             json_reply(json!({"success":true}))
         }
         ("POST", super::LIBRARY_DIRECTORIES) => {
@@ -379,12 +399,26 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
                 _ => anyhow::bail!("directory parent id"),
             };
             let id = db.create_library_directory(name, parent)?;
-            let node = db
-                .library_directories()?
-                .into_iter()
-                .find(|node| node["id"] == id)
-                .context("created directory")?;
-            json_reply(node)
+            json_reply(directory_node(db, &id)?)
+        }
+        ("PATCH", p) if super::library_item_directory(p).is_some() => {
+            let directory = super::library_item_directory(p).context("directory")?;
+            let request: Value = serde_json::from_slice(body).context("directory JSON")?;
+            let name = request.get("name").map(|name| name.as_str().context("directory name")).transpose()?;
+            let parent = match request.get("parent_directory_id") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(parent)) => Some(Some(parent.as_str())),
+                _ => anyhow::bail!("directory parent id"),
+            };
+            db.update_library_directory(directory, name, parent)?;
+            json_reply(directory_node(db, directory)?)
+        }
+        ("PATCH", p) if super::library_item_file(p).is_some() => {
+            let file = super::library_item_file(p).context("library file")?;
+            let request: Value = serde_json::from_slice(body).context("file JSON")?;
+            db.rename_library_file(file, request["file_name"].as_str().context("file name")?)?;
+            json_reply(file_node(db, file)?)
         }
         ("PATCH", p) if p.starts_with(super::LIBRARY_FILES) => {
             let file = p
@@ -449,14 +483,7 @@ pub(super) fn serve(db: &Store, method: &str, path: &str, body: &[u8]) -> Result
                     "file_name":library["file_name"],
                     "file_size_bytes":library["file_size_bytes"]
                 })),
-                "node" | "" => {
-                    let mut node = library;
-                    node["kind"] = json!("file");
-                    node["content_url"] = json!(url(id));
-                    node["download_url"] = json!(url(id));
-                    node["thumbnail_url"] = json!(url(id));
-                    json_reply(node)
-                }
+                "node" | "" => json_reply(file_node(db, id)?),
                 "sharing-state" => json_reply(json!({
                     "is_shared":false,
                     "share_id":Value::Null,
