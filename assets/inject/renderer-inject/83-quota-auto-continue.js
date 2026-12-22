@@ -1119,7 +1119,7 @@
     button.style.cssText = "justify-content:space-between;gap:8px";
 
     const left = document.createElement("span");
-    left.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0";
+    left.style.cssText = "display:inline-flex;align-items:center;gap:8px;min-width:0";
     const icon = document.createElement("span");
     icon.className = "codex-session-more-menu-icon";
     icon.textContent = "↻";
