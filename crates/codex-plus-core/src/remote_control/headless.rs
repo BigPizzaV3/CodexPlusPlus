@@ -241,8 +241,16 @@ impl HeadlessSession {
         };
         let mut state = self.state.lock().await;
         // 先记下这一轮，免得 turn/started 还没到时插话、中断找不到轮次，或者放锁抢在前面。
-        state.runtime = "active";
-        state.turn_id = result.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
+        // 很快结束的一轮，turn/completed 可能已经先处理完：不能再改回运行中，否则下一条消息会被当成插话而失败。
+        let turn_id = result.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
+        let finished = turn_id.is_some() && state.turns.iter().any(|turn| {
+            turn.get("id").and_then(Value::as_str) == turn_id.as_deref()
+                && turn.get("status").and_then(Value::as_str).is_some_and(|status| status != "inProgress")
+        });
+        if !finished {
+            state.runtime = "active";
+            state.turn_id = turn_id;
+        }
         if let Some(model) = pending.model {
             state.model = Some(model);
         }

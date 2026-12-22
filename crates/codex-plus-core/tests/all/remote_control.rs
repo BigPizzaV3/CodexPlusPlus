@@ -1829,7 +1829,7 @@ rl.on("line", line => {
     assert_eq!(ch_after_msg["data"]["changed"], true, "/api/changes 应反映标题与会话变化");
 
     // 发送第二条消息不应再次覆盖标题
-    let (st, _) = http_json(
+    let (st, sent2) = http_json(
         port,
         token,
         "POST",
@@ -1837,7 +1837,7 @@ rl.on("line", line => {
         Some(json!({ "text": "第二条消息不要覆盖标题" })),
     )
     .await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 200, "send second msg failed: {sent2}");
     let (_, view3) = http_json(port, token, "GET", &format!("/api/threads/{empty_id}"), None).await;
     assert_eq!(view3["data"]["title"], "帮我排查登录超时的问题 附详细日志");
 
