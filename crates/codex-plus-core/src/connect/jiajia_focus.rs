@@ -818,7 +818,7 @@ impl JiajiaBridge {
             self.reply(peer, token, &format!("这条没发给「{title}」：{error}\n发 /退出 回到{back}。")).await;
             return Inbound::Handled;
         }
-        let (attachments, warnings, _inbox) = if message.has_attachments() { self.receive_attachments(message, &focus.cwd).await } else { (Vec::new(), Vec::new(), None) };
+        let (attachments, warnings, _inbox, _) = self.receive_attachments(message, &focus.cwd).await;
         let body = text.trim();
         if body.is_empty() && attachments.is_empty() {
             if message.has_attachments() {
@@ -887,8 +887,11 @@ impl JiajiaBridge {
 
     /// 微信附件下载到会话目录的 `.codex-plus/weixin/inbox/` 下（和直连一样），转成远程控制的附件。
     /// 收件目录的锁要拿到发送完，所以一起返回。
-    async fn receive_attachments(&self, message: &WeixinMessage, cwd: &str) -> (Vec<Attachment>, Vec<String>, Option<Inbox>) {
-        let failed = || (Vec::new(), vec!["无法准备微信附件收件目录".to_string()], None);
+    pub(super) async fn receive_attachments(&self, message: &WeixinMessage, cwd: &str) -> (Vec<Attachment>, Vec<String>, Option<Inbox>, Vec<(String, String)>) {
+        if !message.has_attachments() {
+            return Default::default();
+        }
+        let failed = || (Vec::new(), vec!["无法准备微信附件收件目录".to_string()], None, Vec::new());
         let dir = if !cwd.is_empty() && Path::new(cwd).is_dir() {
             PathBuf::from(cwd)
         } else {
@@ -912,7 +915,7 @@ impl JiajiaBridge {
                 path: attachment.path.clone(),
             })
             .collect();
-        (attachments, downloaded.warnings, Some(inbox))
+        (attachments, downloaded.warnings, Some(inbox), downloaded.text_files)
     }
 
     // ---------- 后台：转发钉住会话的回复和审批 ----------

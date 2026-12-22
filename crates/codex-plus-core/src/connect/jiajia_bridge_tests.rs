@@ -104,7 +104,7 @@ impl JiajiaPort for MockJiajia {
         tokio::time::sleep(timeout.min(Duration::from_millis(20))).await;
     }
 
-    async fn send(&self, text: &str, by: Option<String>, role: Role) -> anyhow::Result<()> {
+    async fn send(&self, text: &str, by: Option<String>, role: Role, _attachments: Vec<crate::remote_control::uploads::Attachment>, _documents: Vec<(String, String)>) -> anyhow::Result<()> {
         self.lock().sent.push((text.to_string(), by.clone(), role));
         self.push("user", text, by.as_deref(), None);
         Ok(())
@@ -494,7 +494,7 @@ async fn status_reports_mode_availability_and_push() {
 }
 
 #[tokio::test]
-async fn attachments_sent_to_jiajia_get_a_text_only_note() {
+async fn failed_attachment_download_does_not_send_empty_jiajia_turn() {
     let fixture = Fixture::new().await;
     let bridge = fixture.bridge();
     let image: WeixinMessage = serde_json::from_value(json!({
@@ -503,7 +503,7 @@ async fn attachments_sent_to_jiajia_get_a_text_only_note() {
     }))
     .unwrap();
     assert_eq!(bridge.handle_inbound(&image, "").await, Inbound::Handled);
-    assert!(fixture.gateway.texts()[0].contains("加加暂时只看文字，切到 /直连 可以发图片"));
+    assert!(fixture.gateway.texts()[0].contains("附件没收到"));
     assert!(fixture.jiajia.sent().is_empty());
 }
 
