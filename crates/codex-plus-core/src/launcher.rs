@@ -8036,7 +8036,7 @@ async fn launch_packaged_main_in_package_context(
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
             if direct_for_env {
-                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+                anyhow::bail!("通过包上下文启动 Codex（以注入「解锁更多入口」/启动环境变量）失败：{error:#}");
             }
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }

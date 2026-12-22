@@ -1219,8 +1219,8 @@
         value: accountVisibility.visibility.enabled,
         custom: accountVisibility.visibility.source === "user",
         disabled: false,
-        badge: "虚拟账号偏好",
-        hint: "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
+        badge: "解锁入口偏好",
+        hint: "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
       };
     }
     if (accountId && accountId !== "acc-local") {
@@ -1240,7 +1240,7 @@
         custom: false,
         disabled: true,
         badge: "账号偏好控制",
-        hint: "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
+        hint: "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
       };
     }
     return {
@@ -2109,14 +2109,14 @@
     };
 
     const updateAccountReasoningEfforts = async ({ patch = null, reset = false } = {}) => {
-      setStatus("正在更新虚拟账号推理档位偏好…");
+      setStatus("正在更新推理档位偏好…");
       try {
         const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch, reset });
         state.accountVisibility = { active: true, visibility };
         setStatus(
           reset
-            ? "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
-            : "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
+            ? "已将「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
+            : "已更新「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
           "ok",
         );
       } catch (error) {
