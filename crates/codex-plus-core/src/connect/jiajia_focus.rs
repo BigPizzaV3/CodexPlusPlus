@@ -725,7 +725,7 @@ impl JiajiaBridge {
         let title = display_title(view["title"].as_str().unwrap_or_default());
         let (focus, _) = self.bind_focus(peer, thread_id, title, &view);
         if self.send_to_focus(peer, &message.context_token, message, text, &focus).await {
-            self.reply(peer, &message.context_token, &format!("已同步原会话「{title}」，两端可继续发消息。/退出 停止同步。")).await;
+            self.reply(peer, &message.context_token, &format!("已同步原会话\n当前专注会话：「{title}」\n电脑和微信都可以继续发消息。\n发送 /退出 停止同步。")).await;
         } else {
             self.drop_focus(peer, thread_id);
         }
@@ -825,17 +825,16 @@ impl JiajiaBridge {
             (None, Some(cwd)) => format!("在 {} ", project_name(&cwd)),
             (None, None) => String::new(),
         };
-        if blank {
-            return format!("已{location}新开空白会话，之后的消息直接发给它；/退出 回到{back}");
-        }
-        let token = self.inner().tokens.get(peer).map(|info| info.token.clone());
-        match self.send_focus_turn(peer, token.as_deref(), &thread_id, &task, &[]).await {
-            Ok(_) => format!("已{location}新开「{title}」并发出任务，之后的消息直接发给它；/退出 回到{back}"),
-            Err(error) => format!(
-                "已{location}新开「{title}」并进入，但任务没发出去：{}。直接再发一次就行；/退出 回到{back}",
-                clip(&format!("{error:#}"), 160)
-            ),
-        }
+        let result = if blank {
+            format!("已{location}新开空白会话。")
+        } else {
+            let token = self.inner().tokens.get(peer).map(|info| info.token.clone());
+            match self.send_focus_turn(peer, token.as_deref(), &thread_id, &task, &[]).await {
+                Ok(_) => format!("已{location}新开会话并发出任务。"),
+                Err(error) => format!("已{location}新开会话，任务未发送。\n原因：{}", clip(&format!("{error:#}"), 160)),
+            }
+        };
+        format!("{result}\n当前专注会话：「{title}」\n发送 /退出 回到{back}。")
     }
 
     /// `/状态` 里的一行。
@@ -848,26 +847,25 @@ impl JiajiaBridge {
                 Ok(Some(view)) => {
                     let phase = phase_label(events::snapshot(&view).phase);
                     let model = crate::connect::controls::SessionOptions::model_line(&view["controls"]);
-                    return format!("当前专注：{}（{phase}）\n{model}\n{}", display_title(&focus.title), self.focus_outbound_status(peer, &focus));
+                    format!("{phase}\n{model}")
                 }
-                Ok(None) => "会话已经不在了",
-                Err(_) => "读不到状态",
-            }.to_string()
+                Ok(None) => "会话已经不在了".to_string(),
+                Err(error) => format!("读取失败（{}）", clip(&error.to_string(), 100)),
+            }
         };
-        format!("当前专注：{}（{state}）\n{}", display_title(&focus.title), self.focus_outbound_status(peer, &focus))
+        format!("当前专注会话：「{}」\n会话状态：{state}\n{}", display_title(&focus.title), self.focus_outbound_status(peer, &focus))
     }
 
     fn focus_outbound_status(&self, peer: &str, focus: &FocusState) -> String {
         // 回传目录是微信连接设置里的工作目录，不一定是会话的项目目录：说清楚文件要放哪。
-        let outbound = match self.outbound.permit(peer) {
+        match self.outbound.permit(peer) {
             Ok(permit) => {
                 let elsewhere = !focus.cwd.is_empty() && Path::new(&focus.cwd).canonicalize().ok().as_deref() != Some(permit.workspace.as_path());
                 let note = if elsewhere { "（不是这个会话的项目目录）" } else { "" };
                 format!("附件回传可用，要回传的文件放在 {}{note}", permit.workspace.display())
             }
             Err(error) => format!("附件回传不可用（{}）", clip(&error.to_string(), 100)),
-        };
-        outbound
+        }
     }
 
     // ---------- 专注中收到的消息 ----------

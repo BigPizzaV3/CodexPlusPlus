@@ -545,6 +545,8 @@ pub fn diagnostic_push_log() -> PushLog {
 pub enum Inbound {
     /// 桥已经处理完（命令、审批、交给了加加），不再走直连。
     Handled,
+    /// 已回复新建命令，只解除旧的直连绑定，保留模型设置。
+    NewDirect,
     /// 照原来的直连流程处理。
     Direct,
 }
@@ -820,9 +822,10 @@ impl JiajiaBridge {
                     self.save(&inner.state);
                 }
                 if !jiajia {
-                    return Inbound::Direct;
+                    self.reply(peer, token, "当前模式：直连\n下一条消息将新开直连会话。\n模型和推理强度保持不变。").await;
+                    return Inbound::NewDirect;
                 }
-                self.reply(peer, token, "已按设置新开加加会话，保留模型和推理强度。").await;
+                self.reply(peer, token, "已按默认设置新开加加会话。\n当前专注会话：无\n模型和推理强度保持不变。").await;
                 return Inbound::Handled;
             }
             if let Some((key, arg)) = model_command {

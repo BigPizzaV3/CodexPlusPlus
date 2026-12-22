@@ -460,7 +460,10 @@ async fn run_weixin_connect_with_jiajia(
                 routed = bridge.handle_inbound(&message, &text) => routed,
                 _ = wait_for_stop(&stop) => break,
             };
-            if routed == jiajia_bridge::Inbound::Handled {
+            if routed == jiajia_bridge::Inbound::NewDirect {
+                state.thread_ids.remove(&message.from_user_id);
+            }
+            if routed != jiajia_bridge::Inbound::Direct {
                 state.mark_processed(&message_key);
                 update_status(&status, &config, |current| {
                     current.state = "running".to_string();
@@ -702,11 +705,6 @@ async fn process_weixin_message(
     explicit_work_dir: bool,
 ) -> anyhow::Result<()> {
     let options_store = controls::SessionOptionsStore::for_peer(account_id, &message.from_user_id);
-    if !message.has_attachments() && matches!(jiajia_bridge::parse_command(text), Some(jiajia_bridge::Command::NewSession(arg)) if arg.is_empty()) {
-        state.thread_ids.remove(&message.from_user_id);
-        return client.send_text_chunks(&message.from_user_id,
-            "当前模式：直连\n下一条消息将新开直连会话。\n模型和推理强度保持不变。", &message.context_token).await;
-    }
     if !message.has_attachments() && matches!(text.trim(), "/reset" | "/reset-session") {
         options_store.request_reset()?;
         state.thread_ids.remove(&message.from_user_id);

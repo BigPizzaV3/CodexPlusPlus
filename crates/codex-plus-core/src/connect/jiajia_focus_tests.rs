@@ -335,7 +335,7 @@ async fn new_session_picks_explicit_directory_without_assigning_a_project() {
 
     say(&bridge, "me", "/新会话 codexplusplus 修一下登录页").await;
     let text = fixture.last_text();
-    assert!(text.starts_with("已在 CodexPlusPlus 新开「修一下登录页」并发出任务，之后的消息直接发给它"), "{text}");
+    assert!(text.starts_with("已在 CodexPlusPlus 新开会话并发出任务。\n当前专注会话：「修一下登录页」"), "{text}");
     let created = fixture.sessions.lock().created.clone();
     assert_eq!(created, [(cwd.clone(), "修一下登录页".to_string())]);
     let new_id = bridge.state().focus["me"].thread_id.clone();
@@ -351,7 +351,7 @@ async fn new_session_picks_explicit_directory_without_assigning_a_project() {
     let bridge = fresh.bridge();
     say(&bridge, "me", "/新会话 随便干点啥").await;
     assert_eq!(fresh.sessions.lock().created, [(fresh.dir.path().display().to_string(), "随便干点啥".to_string())]);
-    assert!(fresh.last_text().contains("新开「随便干点啥」"));
+    assert!(fresh.last_text().contains("当前专注会话：「随便干点啥」"));
 }
 
 #[tokio::test]
@@ -442,7 +442,8 @@ async fn bare_new_returns_to_configured_jiajia_and_preserves_settings() {
         work_dir: String::new(), sandbox: "read-only".into(), default_mode: "direct".into(), push_to_weixin: false,
     });
     say(&bridge, "me", "/focus 11111111").await;
-    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Direct);
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::NewDirect);
+    assert!(fixture.last_text().starts_with("当前模式：直连\n下一条消息将新开直连会话。"));
     assert!(bridge.focus_of("me").is_none());
     assert_eq!(say(&bridge, "me", "下一条消息").await, Inbound::Direct);
     assert_eq!(fixture.jiajia.lock().chats, 1);
@@ -482,7 +483,7 @@ async fn status_reports_the_current_focus() {
     say(&bridge, "me", "/进入 11111111").await;
     say(&bridge, "me", "/状态").await;
     let text = fixture.last_text();
-    assert!(text.contains("当前专注：重构登录（空闲）"), "{text}");
+    assert!(text.contains("当前专注会话：「重构登录」\n会话状态：空闲"), "{text}");
     assert!(text.contains("/会话"), "命令列表带上专注命令：{text}");
     say(&bridge, "friend", "/状态").await;
     assert!(!fixture.last_text().contains("专注"), "非本人不显示专注");
@@ -696,7 +697,7 @@ async fn non_owners_and_remote_control_off_get_an_explanation() {
     assert!(fixture.sessions.lock().responded.is_empty() && fixture.jiajia.lock().responded.is_empty());
     assert_eq!(bridge.state().cards.len(), 1, "权限关闭不删除待处理卡片");
     say(&bridge, "me", "/状态").await;
-    assert!(fixture.last_text().contains(&format!("当前专注：重构登录（{WEIXIN_FOCUS_DISABLED}）")));
+    assert!(fixture.last_text().contains(&format!("当前专注会话：「重构登录」\n会话状态：{WEIXIN_FOCUS_DISABLED}")));
     bridge.poll_focus(true).await;
     assert!(bridge.state().focus.contains_key("me"), "远程控制没开不算会话没了");
     fixture.sessions.lock().off = false;
