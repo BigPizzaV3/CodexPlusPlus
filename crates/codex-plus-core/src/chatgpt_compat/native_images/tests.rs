@@ -745,6 +745,7 @@ fn local_library_directories_move_files_without_changing_image_bytes() {
         &json!({}),
     );
     assert_eq!(root_path["items"][0]["id"], LIBRARY_COLLECTION);
+    assert_eq!(root_path["items"][0]["display_path"], "本机资料库");
 
     api_json(
         &db,
