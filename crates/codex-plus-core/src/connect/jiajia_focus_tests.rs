@@ -14,6 +14,8 @@ const T2: &str = "22222222-bbbb-4000-8000-000000000002";
 
 #[derive(Default)]
 struct SessionsState {
+    send_failed: bool,
+    last_client_id: String,
     off: bool,
     busy: bool,
     threads: Vec<ThreadSummary>,
@@ -81,11 +83,13 @@ impl SessionPort for MockSessions {
         Ok(self.lock().views.get(thread_id).cloned())
     }
 
-    async fn send(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<bool> {
+    async fn send(&self, thread_id: &str, text: &str, attachments: &[Attachment], client_id: String) -> anyhow::Result<bool> {
         let mut sessions = self.lock();
+        anyhow::ensure!(!sessions.send_failed, "桌面拒绝发送");
         if !sessions.views.contains_key(thread_id) {
             anyhow::bail!("找不到这个会话");
         }
+        sessions.last_client_id = client_id;
         sessions.sent.push((thread_id.into(), text.into(), attachments.to_vec()));
         Ok(false)
     }
@@ -250,8 +254,8 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
     // 会话 ID 前 8 位也能进入；附上它最近一条回复。
     assert_eq!(say(&bridge, "me", "/进入 11111111").await, Inbound::Handled);
     let text = fixture.last_text();
-    assert!(text.starts_with("已进入「重构登录」，之后的消息直接发给它；/退出 回到加加"), "{text}");
-    assert!(text.contains("上次 Codex 说：登录页改好了"), "{text}");
+    assert!(text.starts_with("已进入专注模式\n当前专注会话：「重构登录」"), "{text}");
+    assert!(text.contains("上一条 Codex 回复：\n登录页改好了"), "{text}");
     let focus = fixture.bridge().state().focus["me"].clone();
     assert_eq!((focus.thread_id.as_str(), focus.seen_turns.clone()), (T1, vec!["t-old".to_string()]), "专注状态落盘，进入前的轮次记为已看过");
 
@@ -270,17 +274,17 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
     assert!(fixture.last_text().contains("1. 写文档"), "新加的会话排最前");
     assert!(fixture.last_text().contains("重构登录 · CodexPlusPlus · 空闲 · 3 分钟前（当前专注）"));
     say(&restarted, "me", "/切换 1").await;
-    assert!(fixture.last_text().starts_with("已切换到「写文档」"), "{}", fixture.last_text());
+    assert!(fixture.last_text().starts_with("已切换专注会话\n当前专注会话：「写文档」"), "{}", fixture.last_text());
     say(&restarted, "me", "改一下 README").await;
     assert_eq!(fixture.sessions.sent().last().unwrap(), &(T2.to_string(), "改一下 README".to_string(), 0));
 
     say(&restarted, "me", "/退出").await;
-    assert_eq!(fixture.last_text(), "已退出「写文档」，回到加加。");
+    assert_eq!(fixture.last_text(), "已退出专注会话「写文档」\n当前模式：加加");
     assert!(restarted.state().focus.is_empty());
     assert_eq!(say(&restarted, "me", "现在给加加").await, Inbound::Handled);
     assert_eq!(fixture.jiajia.sent().len(), 1);
     say(&restarted, "me", "/exit").await;
-    assert!(fixture.last_text().contains("现在没有专注的会话"));
+    assert!(fixture.last_text().contains("当前专注会话：无"));
 
     // 原来是直连的：退出后回到直连。
     let direct = Fixture::new().await;
@@ -290,7 +294,7 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
     assert!(direct.last_text().contains("/退出 回到直连"));
     assert_eq!(say(&bridge, "me", "跑测试").await, Inbound::Handled);
     say(&bridge, "me", "/退出").await;
-    assert_eq!(direct.last_text(), "已退出「重构登录」，回到直连。");
+    assert_eq!(direct.last_text(), "已退出专注会话「重构登录」\n当前模式：直连");
     assert_eq!(say(&bridge, "me", "跑测试").await, Inbound::Direct);
 }
 
@@ -461,7 +465,7 @@ async fn only_replies_that_finish_after_entering_are_forwarded_once() {
     ]);
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", running, json!([])));
     say(&bridge, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("它正在跑"), "{}", fixture.last_text());
+    assert!(fixture.last_text().contains("会话状态：运行中，可继续追加消息。"), "{}", fixture.last_text());
     let before = fixture.gateway.texts().len();
     bridge.poll_focus(true).await;
     assert_eq!(fixture.gateway.texts().len(), before, "旧回复不重发，跑着的这一轮还没结束");
@@ -515,7 +519,7 @@ async fn focus_cards_have_no_number_and_bare_digits_approve_them() {
     let request = command_request(json!(7), json!(["accept", "decline"]));
     fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([]), json!([request.clone()])));
     say(&bridge, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("它在等你处理"));
+    assert!(fixture.last_text().contains("会话状态：等待你处理审批。"));
     fixture.jiajia.push_card(T1, "重构登录", request.clone());
     let before = fixture.gateway.texts().len();
     bridge.forward_once().await;
@@ -593,7 +597,7 @@ async fn non_owners_and_remote_control_off_get_an_explanation() {
     assert_eq!(fixture.sessions.sent(), [(T1.into(), "继续".into(), 0)]);
     fixture.sessions.lock().off = true;
     say(&bridge, "me", "/退出").await;
-    assert!(fixture.last_text().starts_with("已退出「重构登录」"), "退出不需要远程控制");
+    assert!(fixture.last_text().starts_with("已退出专注会话「重构登录」"), "退出不需要远程控制");
 }
 
 #[tokio::test]
@@ -634,7 +638,7 @@ async fn export_setup(uploads: u64) -> (Fixture, JiajiaBridge, String) {
     let mut fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();
     fixture.outbound = crate::connect::outbound::OutboundPolicy::new(true, "me", &cwd);
-    std::fs::write(Path::new(&cwd).join("apple.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+    image::RgbImage::new(2, 2).save(Path::new(&cwd).join("apple.png")).unwrap();
     std::fs::write(Path::new(&cwd).join("result.txt"), b"completed").unwrap();
     let gateway = &fixture.gateway.server;
     Mock::given(method("POST"))
@@ -684,6 +688,620 @@ async fn attachments_sent(fixture: &Fixture) -> Vec<Value> {
 /// 发到微信的文字（附件消息不算）。
 fn texts_sent(fixture: &Fixture) -> Vec<String> {
     fixture.gateway.texts().into_iter().filter(|text| !text.is_empty()).collect()
+}
+
+#[tokio::test]
+async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retry_a_send() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+    let store = crate::connect::controls::SessionOptionsStore::test_store(fixture.dir.path().join("options.json"), "me");
+    bridge.watch_direct("me", T1).await;
+    bridge.inner().state.direct_watch.get_mut("me").unwrap().since -= CONVERSATION_WINDOW_MS + 1;
+    let mut running = view(T1, "重构登录", &cwd, "active", json!([
+        turn("mixed", "inProgress", json!([{"type":"userMessage","text":"电脑先发"}]))
+    ]), json!([]));
+    running["desktopManaged"] = json!(true);
+    fixture.sessions.set_view(T1, running.clone());
+    let incoming = message("me", "微信中途补充", "context");
+    assert_eq!(say(&bridge, "me", "微信中途补充").await, Inbound::Direct);
+    assert!(bridge.continue_direct(&incoming, "微信中途补充", store.clone()).await);
+    assert_eq!(fixture.sessions.sent(), [(T1.into(), "微信中途补充".into(), 0)]);
+    assert!(bridge.focus_of("me").is_none());
+    running["turns"][0]["items"].as_array_mut().unwrap().extend([
+        json!({"type":"steeringUserMessage","text":"微信中途补充"}),
+        json!({"type":"steeringUserMessage","text":"电脑再发"}),
+    ]);
+    fixture.sessions.set_view(T1, running.clone());
+    bridge.poll_focus(true).await;
+    running["turns"][0]["status"] = json!("completed");
+    running["runtime"] = json!("idle");
+    running["turns"][0]["items"].as_array_mut().unwrap().push(agent("两端都收到了"));
+    fixture.sessions.set_view(T1, running);
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(texts_sent(&fixture), ["电脑端：电脑先发", "电脑端：电脑再发", "两端都收到了"]);
+    fixture.sessions.lock().send_failed = true;
+    assert!(bridge.continue_direct(&incoming, "发送失败", store.clone()).await);
+    assert!(fixture.last_text().contains("桌面拒绝发送"));
+    assert_eq!(fixture.sessions.sent().len(), 1);
+    assert!(bridge.inner().focus_sent_inputs.is_empty());
+    store.request_reset().unwrap();
+    assert!(!bridge.continue_direct(&incoming, "重置后新消息", store).await);
+    bridge.sync_direct_thread(&BTreeMap::from([("me".into(), T2.into())]));
+    assert!(bridge.state().direct_watch.is_empty());
+    assert_eq!(say(&bridge, "me", "新会话").await, Inbound::Direct);
+}
+
+#[tokio::test]
+async fn direct_watch_follows_only_the_owners_new_desktop_turn_until_mode_change() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/直连").await;
+    bridge.watch_direct("friend", T1).await;
+    assert!(bridge.state().direct_watch.is_empty());
+    bridge.watch_direct("me", T1).await;
+    assert!(bridge.state().focus.is_empty());
+    assert_eq!(bridge.focused_thread(&bridge.inner()).as_deref(), Some(T1));
+    let before = texts_sent(&fixture).len();
+    bridge.poll_focus(true).await;
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([
+        turn("desktop", "completed", json!([{"type":"userMessage","text":"继续"},agent("完成")]))
+    ]), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：继续", "完成"]);
+    say(&bridge, "me", "/加加").await;
+    assert!(fixture.bridge().state().direct_watch.is_empty());
+    assert!(bridge.focused_thread(&bridge.inner()).is_none());
+    let before = texts_sent(&fixture).len();
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([
+        turn("other", "completed", json!([agent("不应转发")]))
+    ]), json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(texts_sent(&fixture).len(), before);
+}
+
+#[tokio::test]
+async fn direct_restart_resumes_mid_turn_without_inbound_or_replaying_desktop_attachments() {
+    let (fixture, bridge, cwd) = export_setup(2).await;
+    say(&bridge, "me", "/直连").await;
+    bridge.watch_direct("me", T1).await;
+    let before = texts_sent(&fixture).len();
+    let mut running = view(T1, "重构登录", &cwd, "active", json!([
+        turn("mixed", "inProgress", json!([{"type":"userMessage","text":"电脑先发"}]))
+    ]), json!([]));
+    fixture.sessions.set_view(T1, running.clone());
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：电脑先发"]);
+    drop(bridge);
+
+    let tokens = BTreeMap::from([("me".into(), "saved".into())]);
+    let threads = BTreeMap::from([("me".into(), T1.into())]);
+    let restarted = fixture.bridge();
+    restarted.seed_tokens(&tokens);
+    restarted.sync_direct_thread(&threads);
+    running["turns"][0]["items"].as_array_mut().unwrap().extend([
+        json!({"type":"steeringUserMessage","text":"电脑追加","attachments":[
+            {"kind":"image","fsPath":Path::new(&cwd).join("apple.png")},
+            {"kind":"file","fsPath":Path::new(&cwd).join("result.txt")}
+        ]}),
+        agent("完成"),
+    ]);
+    running["turns"][0]["status"] = json!("completed");
+    running["runtime"] = json!("idle");
+    fixture.sessions.set_view(T1, running);
+    restarted.poll_focus(true).await;
+    restarted.poll_focus(true).await;
+    drop(restarted);
+    let again = fixture.bridge();
+    again.seed_tokens(&tokens);
+    again.sync_direct_thread(&threads);
+    again.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：电脑先发", "电脑端：电脑追加", "完成"]);
+    let media = attachments_sent(&fixture).await;
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0]["msg"]["item_list"][0]["type"], 2);
+    assert_eq!(media[1]["msg"]["item_list"][0]["type"], 4);
+    assert!(again.focus_of("me").is_none());
+    say(&again, "me", "/状态").await;
+    let status = fixture.last_text();
+    assert!(status.starts_with("当前模式：直连（手动选择）\n正在同步的直连会话：「重构登录」"), "{status}");
+    assert!(!status.contains("当前专注会话"), "{status}");
+    say(&again, "me", "/退出").await;
+    assert_eq!(fixture.last_text(), "已停止同步「重构登录」。\n当前模式：直连");
+    assert!(fixture.bridge().state().direct_watch.is_empty());
+}
+
+#[tokio::test]
+async fn direct_restart_discards_old_binding_when_owner_or_thread_changes() {
+    for (peer, id) in [("friend", T1), ("me", T2)] {
+        let fixture = Fixture::new().await;
+        fixture.add_login_thread();
+        let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+        bridge.watch_direct("me", T1).await;
+        let restarted = fixture.bridge_with(Some(peer), PeerMode::Direct, false);
+        assert!(restarted.state().direct_watch.contains_key("me"));
+        restarted.sync_direct_thread(&BTreeMap::from([("me".into(), id.into())]));
+        assert!(fixture.bridge().state().direct_watch.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reselecting_same_thread_preserves_unpolled_turn_and_avoids_replaying_preview() {
+    for direct in [false, true] {
+        let (fixture, bridge, cwd) = export_setup(1).await;
+        if direct {
+            say(&bridge, "me", "/直连").await;
+            bridge.watch_direct("me", T1).await;
+        }
+        let items = json!([{"type":"userMessage","text":"同步进度","attachments":[
+            {"kind":"file","fsPath":Path::new(&cwd).join("result.txt")}
+        ]},agent("已处理")]);
+        fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("next","completed",items)]), json!([])));
+        say(&bridge, "me", "/switch 11111111").await;
+        assert!(fixture.last_text().starts_with("已在同步此会话\n当前专注会话：「重构登录」"));
+        assert!(!fixture.last_text().contains("已处理"));
+        let before = texts_sent(&fixture).len();
+        bridge.poll_focus(true).await;
+        bridge.poll_focus(true).await;
+        assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：同步进度", "已处理"]);
+        assert_eq!(attachments_sent(&fixture).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_composer_does_not_consume_same_text_weixin_echo_before_it_arrives() {
+    for input in [
+        json!({"type":"userMessage","text":"继续","clientId":"desktop"}),
+        json!({"type":"steeringUserMessage","text":"继续","clientUserMessageId":"steer"}),
+    ] {
+        let fixture = Fixture::new().await;
+        let cwd = fixture.add_login_thread();
+        let bridge = fixture.bridge();
+        say(&bridge, "me", "/focus 11111111").await;
+        say(&bridge, "me", "继续").await;
+        let before = texts_sent(&fixture).len();
+        let mut items = vec![input];
+        fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([turn("t","inProgress",json!(items))]), json!([])));
+        bridge.poll_focus(true).await;
+        assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：继续"]);
+        say(&bridge, "me", "/focus 11111111").await;
+        let before = texts_sent(&fixture).len();
+        items.extend([json!({"type":"userMessage","text":"继续","clientId":null}), agent("收到")]);
+        fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("t","completed",json!(items))]), json!([])));
+        bridge.poll_focus(true).await;
+        assert_eq!(&texts_sent(&fixture)[before..], ["收到"]);
+        assert!(bridge.inner().focus_sent_inputs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn follower_echo_matches_only_the_weixin_client_id_for_start_and_steer() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/focus 11111111").await;
+    say(&bridge, "me", "继续").await;
+    let first = fixture.sessions.lock().last_client_id.clone();
+    say(&bridge, "me", "继续").await;
+    let second = fixture.sessions.lock().last_client_id.clone();
+    assert_ne!(first, second);
+    let before = texts_sent(&fixture).len();
+    let items = json!([
+        {"type":"userMessage","text":"继续","clientId":first},
+        {"type":"steeringUserMessage","text":"继续","clientUserMessageId":"desktop"},
+        {"type":"steeringUserMessage","text":"继续","clientUserMessageId":second},
+        agent("收到")
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("t","completed",items)]), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：继续", "收到"]);
+    assert!(bridge.inner().focus_sent_inputs.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_inputs_and_steering_are_forwarded_once_without_weixin_echo() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    let mut turns: Vec<_> = (0..80).map(|i| turn(&format!("old-{i}"), "completed",
+        json!([{"type":"userMessage","text":"旧消息"},agent("旧回复")]))).collect();
+    turns.push(turn("active", "inProgress", json!([{"type":"userMessage","text":"进入前"}])));
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!(turns), json!([])));
+    say(&bridge, "me", "/switch 11111111").await;
+    say(&bridge, "me", "微信插话").await;
+    let before = texts_sent(&fixture).len();
+    let active = turns.last_mut().unwrap();
+    active["items"].as_array_mut().unwrap().extend([
+        json!({"type":"steeringUserMessage","text":"微信插话"}),
+        json!({"type":"steeringUserMessage","text":"电脑追加"}),
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!(turns), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：电脑追加"]);
+    let restarted = fixture.bridge();
+    say(&restarted, "me", "/status").await;
+    let before = texts_sent(&fixture).len();
+    let active = turns.last_mut().unwrap();
+    active["status"] = json!("completed");
+    active["items"].as_array_mut().unwrap().push(agent("已完成"));
+    turns.push(turn("next", "completed", json!([{"type":"userMessage","text":"下一轮"},agent("收到")])));
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!(turns), json!([])));
+    restarted.poll_focus(true).await;
+    restarted.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["已完成", "电脑端：下一轮", "收到"]);
+}
+
+#[tokio::test]
+async fn expanded_history_never_sends_pre_focus_inputs_or_media() {
+    let (fixture, bridge, cwd) = export_setup(0).await;
+    let before = texts_sent(&fixture);
+    let mut old = turn("previous-page", "completed", json!([
+        {"type":"userMessage","text":"历史消息","attachments":[{"fsPath":Path::new(&cwd).join("result.txt")}]},
+        agent("历史回复")
+    ]));
+    old["startedAtMs"] = json!(now_ms() - 60_000);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([old]), json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(texts_sent(&fixture), before);
+    assert!(attachments_sent(&fixture).await.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_steer_with_native_image_card_sends_image_once_not_as_a_file() {
+    let (fixture, bridge, cwd) = export_setup(2).await;
+    let before = texts_sent(&fixture).len();
+    let dir = cwd.replace('\\', "/");
+    let input = json!({
+        "type":"steeringUserMessage", "status":"accepted",
+        "input":[{"type":"text","text":"电脑补充"},{"type":"localImage","path":Path::new(&cwd).join("apple.png")}],
+        "attachments":[
+            {"label":"result.txt","fsPath":format!("{dir}/result.txt")},
+            {"label":"apple.png","fsPath":format!("{dir}/apple.png"),"isImageAttachment":true}
+        ]
+    });
+    let state = json!({"threadId":T1,"cwd":cwd,"threadRuntimeStatus":{"type":"active"},
+        "turns":[{"turnId":"desktop","status":"inProgress","items":[input]}]});
+    fixture.sessions.set_view(T1, crate::remote_control::follower::build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：电脑补充"]);
+    let media = attachments_sent(&fixture).await;
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0]["msg"]["item_list"][0]["file_item"]["file_name"], "result.txt");
+    assert_eq!(media[1]["msg"]["item_list"][0]["type"], 2);
+}
+
+#[tokio::test]
+async fn desktop_mixed_steer_reaches_weixin_once_across_live_and_completed_views() {
+    use crate::remote_control::follower::build_view;
+
+    let (fixture, bridge, cwd) = export_setup(2).await;
+    let (prompt, _) = ask(&fixture, &bridge, "微信开头", "mixed-context").await;
+    let before = texts_sent(&fixture).len();
+    let path = Path::new(&cwd).join("result.txt");
+    let mut state = json!({
+        "threadId": T1, "cwd": cwd, "threadRuntimeStatus": {"type":"active"},
+        "turns":[{"turnId":"mixed-825", "status":"inProgress", "items":[
+            {"type":"userMessage","content":[{"type":"text","text":prompt}]}
+        ]}]
+    });
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    let caption = format!("# Files mentioned by the user:\n\n## result.txt: {}\n\n## My request:\n桌面测试 825", path.display());
+    use base64::Engine;
+    let bytes = std::fs::read(Path::new(&cwd).join("apple.png")).unwrap();
+    let image = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    state["turns"][0]["items"].as_array_mut().unwrap().push(json!({
+        "type":"steeringUserMessage",
+        "attachments":[{"label":"result.txt","fsPath":path,"path":path}],
+        "input":[{"type":"text","text":caption},{"type":"image","imageUrl":image}]
+    }));
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：桌面测试 825"]);
+    let media = attachments_sent(&fixture).await;
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0]["msg"]["item_list"][0]["type"], 4);
+    assert_eq!(media[0]["msg"]["item_list"][0]["file_item"]["file_name"], "result.txt");
+    assert_eq!(media[1]["msg"]["item_list"][0]["type"], 2);
+    for message in &media {
+        assert_eq!(message["msg"]["to_user_id"], "me");
+        assert_eq!(message["msg"]["context_token"], "mixed-context");
+    }
+
+    // 完成态从历史重读，插话会变成普通用户消息，文件只剩正文里的展示路径。
+    state["threadRuntimeStatus"]["type"] = json!("idle");
+    state["turns"][0]["status"] = json!("completed");
+    state["turns"][0]["items"][1] = json!({"type":"userMessage", "content":[
+        {"type":"text","text":caption}, {"type":"image","url":image}
+    ]});
+    state["turns"][0]["items"].as_array_mut().unwrap().push(agent("收到 825"));
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&texts_sent(&fixture)[before..], ["电脑端：桌面测试 825", "收到 825"]);
+    assert_eq!(attachments_sent(&fixture).await, media);
+}
+
+#[tokio::test]
+async fn native_clipboard_png_is_forwarded_once_only_as_a_desktop_image() {
+    use crate::remote_control::follower::build_view;
+
+    let (fixture, bridge, cwd) = export_setup(1).await;
+    let clipboard = || tempfile::Builder::new()
+        .prefix(&format!("codex-clipboard-{}", uuid::Uuid::new_v4()))
+        .rand_bytes(0).suffix(".png").tempfile().unwrap().into_temp_path();
+    let png = clipboard();
+    image::RgbImage::new(2, 2).save(&png).unwrap();
+    let path: &Path = png.as_ref();
+    let display = path.to_string_lossy().replace('\\', "/");
+    let caption = format!("# Files mentioned by the user:\n\n## paste.png: {display}\nImage attachment: true\n\n## My request:\n");
+    let mut state = json!({"threadId":T1,"cwd":cwd,"threadRuntimeStatus":{"type":"active"},
+        "turns":[{"turnId":"paste","status":"inProgress","items":[
+            {"type":"userMessage","content":[{"type":"text","text":caption},{"type":"localImage","path":path}]}
+        ]}]});
+    let before = texts_sent(&fixture).len();
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    state["turns"][0]["status"] = json!("completed");
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    assert_eq!(&fixture.gateway.texts()[before..], ["电脑端：1 张图片", ""]);
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["msg"]["item_list"][0]["type"], 2);
+
+    let invalid = clipboard();
+    std::fs::write(&invalid, b"\x89PNG\r\n\x1a\nnot a png").unwrap();
+    let items = json!([
+        {"type":"userMessage","content":[{"type":"text","text":caption}]},
+        {"type":"userMessage","attachments":[{"kind":"image","path":path}]},
+        {"type":"userMessage","content":[{"type":"localImage","path":invalid.to_str().unwrap()}]},
+        {"type":"steeringUserMessage","input":[{"type":"mention","path":path}]}
+    ]);
+    state["turns"] = json!([turn("blocked", "completed", items)]);
+    fixture.sessions.set_view(T1, build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    assert_eq!(attachments_sent(&fixture).await, messages);
+    assert!(crate::connect::outbound::read_workspace_file(path, Path::new(&cwd)).is_err());
+}
+
+#[tokio::test]
+async fn selected_desktop_files_outside_workspace_send_source_before_media_only_once() {
+    let (fixture, bridge, cwd) = export_setup(3).await;
+    fixture.outbound.set(false, "me", "");
+    let dir = fixture.dir.path().join("屏幕截图 (moss)");
+    std::fs::create_dir(&dir).unwrap();
+    let png = dir.join("截图.png");
+    let jpg = dir.join("照片.jpg");
+    let doc = dir.join("附件.txt");
+    image::RgbImage::new(2, 2).save(&png).unwrap();
+    image::RgbImage::new(2, 2).save(&jpg).unwrap();
+    std::fs::write(&doc, "test").unwrap();
+    let before = fixture.gateway.texts().len();
+    let state = json!({"threadId":T1,"cwd":cwd,"threadRuntimeStatus":{"type":"active"},
+        "turns":[{"turnId":"selected","status":"inProgress","items":[
+            {"type":"userMessage","content":[{"type":"localImage","path":png},{"type":"localImage","path":jpg}]},
+            {"type":"steeringUserMessage","input":[{"type":"text","text":"说明"}],
+                "attachments":[{"kind":"file","path":doc,"fsPath":doc}]}
+        ]}]});
+    fixture.sessions.set_view(T1, crate::remote_control::follower::build_view(T1, &state, None));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    assert_eq!(&fixture.gateway.texts()[before..], ["电脑端：2 张图片", "", "", "电脑端：说明", ""]);
+    let media = attachments_sent(&fixture).await;
+    assert_eq!(media.iter().map(|m| m["msg"]["item_list"][0]["type"].as_i64().unwrap()).collect::<Vec<_>>(), [2, 2, 4]);
+    for path in [png, jpg, doc] {
+        assert!(crate::connect::outbound::read_workspace_file(&path, Path::new(&cwd)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn desktop_pasted_image_uploads_once_but_remote_or_mislabeled_images_never_upload() {
+    let (fixture, bridge, cwd) = export_setup(1).await;
+    fixture.outbound.set(false, "me", "");
+    use base64::Engine;
+    let bytes = std::fs::read(Path::new(&cwd).join("apple.png")).unwrap();
+    let png = json!({"kind":"image","url":format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))});
+    let input = json!({"type":"steeringUserMessage","text":"粘贴图片","attachments":[png,png,
+        {"kind":"image","url":"data:image/png;base64,iVBORw0KGgo="},
+        {"kind":"image","url":"data:image/png;base64,not-valid!"},
+        {"kind":"image","url":"https://example.invalid/paste.png"}
+    ]});
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
+        json!([turn("paste","inProgress",json!([input]))]), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["msg"]["item_list"][0]["type"], 2);
+    let text = texts_sent(&fixture).join("\n");
+    assert!(text.contains("电脑端：粘贴图片") && text.contains("未同步"));
+    assert!(!text.contains("base64") && !text.contains("example.invalid"));
+}
+
+#[tokio::test]
+async fn desktop_attachments_follow_the_bound_peer_and_authorized_workspace_only() {
+    let (fixture, bridge, cwd) = export_setup(2).await;
+    let (prompt, _) = ask(&fixture, &bridge, "微信的消息", "fresh-context").await;
+    let outside = fixture.dir.path().join("outside.txt");
+    std::fs::write(&outside, b"not for sharing").unwrap();
+    let image = Path::new(&cwd).join("apple.png");
+    let file = Path::new(&cwd).join("result.txt");
+    let input = json!({"type":"userMessage","text":"电脑附件","attachments":[
+        {"kind":"image","fsPath":image},{"fsPath":file,"label":"result.txt"},{"kind":"file","path":file},
+        {"kind":"file","path":outside},{"kind":"image","url":"https://example.invalid/no-fetch"}
+    ]});
+    let items = json!([input,{"type":"steeringUserMessage","text":prompt,"attachments":[{"kind":"file","path":file}]}]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
+        json!([turn("sync","inProgress",items)]), json!([])));
+    bridge.poll_focus(true).await;
+    bridge.poll_focus(true).await;
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["msg"]["item_list"][0]["type"], 2);
+    assert_eq!(messages[1]["msg"]["item_list"][0]["type"], 4);
+    for message in messages {
+        assert_eq!(message["msg"]["to_user_id"], "me");
+        assert_eq!(message["msg"]["context_token"], "fresh-context");
+    }
+    let text = texts_sent(&fixture).join("\n");
+    assert!(text.contains("电脑端：电脑附件") && text.contains("未同步"), "{text}");
+    assert!(!text.contains("微信的消息") && !text.contains("WEIXIN_ATTACHMENTS"));
+}
+
+#[tokio::test]
+async fn rejected_desktop_notice_precedes_queued_image_and_export() {
+    let (fixture, bridge, cwd) = export_setup(2).await;
+    let (prompt, marker) = ask(&fixture, &bridge, "回传文件", "old").await;
+    let image = Path::new(&cwd).join("apple.png");
+    let reply = format!("完成\n{marker} {}", json!([{"kind":"file","path":"result.txt"}]));
+    let items = json!([
+        {"type":"userMessage","text":prompt},
+        {"type":"steeringUserMessage","text":"电脑插话","attachments":[{"kind":"image","fsPath":image}]},
+        agent(&reply)
+    ]);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([turn("mixed","completed",items)]), json!([])));
+    fixture.gateway.fail.store(true, Ordering::SeqCst);
+    bridge.poll_focus(true).await;
+    assert_eq!(bridge.inner().pending_media.len(), 2);
+    assert_eq!(bridge.state().pending.len(), 2);
+    assert!(!std::fs::read_to_string(fixture.path()).unwrap().contains("aes_key"));
+    assert!(attachments_sent(&fixture).await.is_empty());
+    say(&bridge, "friend", "/status").await;
+    assert!(attachments_sent(&fixture).await.is_empty());
+    say(&bridge, "me", "/status").await;
+    assert_eq!(bridge.inner().pending_media.len(), 2);
+    std::fs::write(image, b"changed after upload").unwrap();
+    fixture.gateway.fail.store(false, Ordering::SeqCst);
+    bridge.handle_inbound(&message("me", "/status", "fresh"), "/status").await;
+    say(&bridge, "me", "/status").await;
+    bridge.poll_focus(true).await;
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 2, "来源提示被拒收，随后成功补发图片、文件各一次");
+    assert_eq!(messages[0]["msg"]["item_list"][0]["type"], 2);
+    assert_eq!(messages[1]["msg"]["item_list"][0]["type"], 4);
+    assert!(messages.iter().all(|m| m["msg"]["context_token"] == "fresh"));
+    let sent = fixture.gateway.texts();
+    let notice = sent.iter().position(|s| s.contains("电脑端：电脑插话")).unwrap();
+    assert_eq!(&sent[notice+1..notice+3], ["", ""]);
+    assert!(bridge.inner().pending_media.is_empty() && bridge.state().pending.is_empty());
+    let texts = texts_sent(&fixture);
+    assert_eq!(texts.iter().filter(|s| s.contains("电脑端：电脑插话") && s.contains("完成")).count(), 1);
+}
+
+#[tokio::test]
+async fn rejected_media_reuses_upload_without_repeating_desktop_notice() {
+    let (fixture, bridge, cwd) = export_setup(1).await;
+    Mock::given(method("POST")).and(path("/ilink/bot/sendmessage"))
+        .and(|r: &wiremock::Request| r.body_json::<Value>().unwrap()["msg"]["item_list"][0]["type"] == 2)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":-14})))
+        .with_priority(1).up_to_n_times(1).expect(1).mount(&fixture.gateway.server).await;
+    let image = Path::new(&cwd).join("apple.png");
+    let input = json!({"type":"userMessage","attachments":[{"kind":"image","fsPath":image}]});
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
+        json!([turn("sync","inProgress",json!([input]))]), json!([])));
+    bridge.poll_focus(true).await;
+    assert_eq!(bridge.inner().pending_media.len(), 1);
+    std::fs::write(image, b"changed").unwrap();
+    bridge.handle_inbound(&message("me", "/status", "fresh"), "/status").await;
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["msg"]["item_list"], messages[1]["msg"]["item_list"]);
+    assert_eq!(messages[1]["msg"]["context_token"], "fresh");
+    assert_eq!(texts_sent(&fixture).iter().filter(|s| *s == "电脑端：1 张图片").count(), 1);
+}
+
+#[tokio::test]
+async fn pending_media_respects_reselection_switch_exit_and_revoked_authorization() {
+    for action in ["/退出", "/status", "/状态", "/switch 11111111", "/switch 22222222"] {
+        let (fixture, bridge, cwd) = export_setup(1).await;
+        fixture.sessions.add(T2, "写文档", &cwd, "空闲", view(T2, "写文档", &cwd, "idle", json!([]), json!([])));
+        let file = Path::new(&cwd).join("result.txt");
+        let items = json!([{"type":"userMessage","text":"电脑附件","attachments":[{"kind":"file","fsPath":file}]}]);
+        fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active", json!([turn("sync","inProgress",items)]), json!([])));
+        fixture.gateway.fail.store(true, Ordering::SeqCst);
+        bridge.poll_focus(true).await;
+        assert_eq!(bridge.inner().pending_media.len(), 1);
+        fixture.gateway.fail.store(false, Ordering::SeqCst);
+        if action == "/status" {
+            fixture.outbound.set(false, "me", &cwd);
+        } else if action == "/状态" {
+            fixture.outbound.set(false, "other", &cwd);
+        }
+        if action == "/switch 11111111" {
+            say(&bridge, "me", "/switch 99999999").await;
+            assert_eq!(bridge.inner().pending_media.len(), 1);
+            assert!(attachments_sent(&fixture).await.is_empty());
+        }
+        say(&bridge, "me", action).await;
+        assert!(bridge.inner().pending_media.is_empty());
+        bridge.poll_focus(true).await;
+        let media = attachments_sent(&fixture).await;
+        if matches!(action, "/switch 11111111" | "/status") {
+            assert_eq!(media.len(), 1);
+        } else {
+            assert!(media.is_empty());
+        }
+        if action == "/状态" {
+            assert!(texts_sent(&fixture).iter().any(|s| s.contains("附件未能补发")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn desktop_plain_path_is_not_an_upload_and_changed_owner_stops_media() {
+    let (fixture, bridge, cwd) = export_setup(0).await;
+    let file = Path::new(&cwd).join("result.txt");
+    let plain = json!({"type":"userMessage","text":format!("[result]({})",file.display()),
+        "attachments":[{"kind":"file","path":file,"fromText":true},{"kind":"file","path":file}]});
+    let attached = json!({"type":"userMessage","text":"附件","attachments":[{"kind":"file","fsPath":file}]});
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "active",
+        json!([turn("plain","inProgress",json!([plain]))]), json!([])));
+    bridge.poll_focus(true).await;
+    assert!(fixture.last_text().contains("电脑端：[result]"));
+    fixture.outbound.set(false, "other", &cwd);
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle",
+        json!([turn("revoked","completed",json!([attached]))]), json!([])));
+    bridge.poll_focus(true).await;
+    assert!(fixture.last_text().contains("电脑端附件未同步"));
+    assert!(attachments_sent(&fixture).await.is_empty());
+}
+
+#[tokio::test]
+async fn focus_all_files_accepts_absolute_paths_but_not_old_declarations_or_secrets() {
+    use crate::connect::outbound::{OutboundPolicy, OutboundScope};
+    let (fixture, mut bridge, cwd) = export_setup(2).await;
+    let (first, old) = ask(&fixture, &bridge, "发文件", "first").await;
+    bridge.outbound = OutboundPolicy::with_scope(true, "me", "", OutboundScope::All, "");
+    let (second, marker) = ask(&fixture, &bridge, "再发图片和文档", "last").await;
+    assert!(second.contains("本机绝对路径"));
+    let image = fixture.dir.path().join("图片.png");
+    let file = fixture.dir.path().join("文档.txt");
+    let secret = fixture.dir.path().join(".env");
+    image::RgbImage::new(2, 2).save(&image).unwrap();
+    std::fs::write(&file, "hello").unwrap();
+    std::fs::write(&secret, "fake").unwrap();
+    let reply = format!("结果\n{old} {}\n{marker} {}",
+        json!([{"kind":"file","path":Path::new(&cwd).join("result.txt")}]),
+        json!([{"kind":"image","path":image},{"kind":"file","path":file},{"kind":"file","path":secret}]));
+    let finished = turn("mixed", "completed", json!([
+        {"type":"userMessage","text":first},{"type":"steeringUserMessage","text":second},agent(&reply)
+    ]));
+    fixture.sessions.set_view(T1, view(T1, "重构登录", &cwd, "idle", json!([finished]), json!([])));
+    bridge.poll_focus(true).await;
+    let messages = attachments_sent(&fixture).await;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["msg"]["item_list"][0]["type"], 2);
+    assert_eq!(messages[1]["msg"]["item_list"][0]["file_item"]["file_name"], "文档.txt");
+    assert!(fixture.last_text().contains("权限已变更"));
+    assert!(fixture.last_text().contains("敏感"));
 }
 
 #[tokio::test]
@@ -749,7 +1367,7 @@ async fn declarations_are_stripped_even_when_the_registration_is_gone() {
     // 再进入时附上的上一条回复也不带声明行（只有声明的那一轮跳过）。
     say(&restarted, "me", "/退出").await;
     say(&restarted, "me", "/进入 11111111").await;
-    assert!(fixture.last_text().contains("上次 Codex 说：登录页改好了"), "{}", fixture.last_text());
+    assert!(fixture.last_text().contains("上一条 Codex 回复：\n登录页改好了"), "{}", fixture.last_text());
 
     // /退出 清掉了进行中那一轮的登记：照样去掉声明行，说明附件没发。
     let (prompt, marker) = ask(&fixture, &restarted, "再发一次", "token-2").await;
@@ -982,7 +1600,7 @@ async fn jiajia_focus_request_switches_weixin_into_focus() {
     say(&bridge, "me", "帮我进入重构登录那个会话").await;
     fixture.jiajia.lock().focus_request = Some(crate::remote_control::jiajia::FocusRequest { thread_id: T1.into(), title: "重构登录".into(), at: now_ms() });
     bridge.take_focus_request().await;
-    assert!(fixture.last_text().starts_with("已进入「重构登录」，之后的消息直接发给它；/退出 回到加加"), "{}", fixture.last_text());
+    assert!(fixture.last_text().starts_with("已进入专注模式\n当前专注会话：「重构登录」"), "{}", fixture.last_text());
     assert_eq!(bridge.state().focus["me"].thread_id, T1);
     assert_eq!(say(&bridge, "me", "继续改").await, Inbound::Handled);
     assert_eq!(fixture.sessions.sent(), [(T1.to_string(), "继续改".to_string(), 0)]);

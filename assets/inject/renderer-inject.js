@@ -988,8 +988,10 @@
     "5. 关键事实：文件路径、命令、报错原文、版本号、用户明确提出的要求和偏好。": "5. Key facts: file paths, commands, exact error messages, versions, and explicit user requirements or preferences.",
     "7 天": "7 days",
     "90 天": "90 days",
+    "AI 只能回传微信连接工作目录内的文件。": "The AI can only send files from the WeChat working directory.",
     "AI 已报告操作回滚完成，会话已回退到选中轮之前。\n选中轮、后续轮次和回滚请求已移出原会话。恢复记录保存在本机，可导出查看。": "AI reported all actions rolled back, and the conversation has been rewound to before the selected turn.\nThe selected turn, later turns, and rollback request were removed. A recovery log is saved locally and can be exported.",
     "AI 没有返回唯一的回滚结果，已保留会话记录。": "AI did not return a unique rollback result; conversation kept unchanged.",
+    "AI 附件回传": "AI attachment replies",
     "API Key 模式发现模型": "Model Discovery in API Key Mode",
     "API Key 环境变量": "API Key environment variable",
     "API Key 环境变量名只能包含字母、数字和下划线，且不能以数字开头。": "API Key environment variable name can only contain letters, digits, and underscores, and cannot start with a digit.",
@@ -1309,6 +1311,7 @@
     "仅供这台电脑使用。链接含访问令牌，请勿分享。": "This computer only. The link contains an access token. Do not share it.",
     "仅可查看会话和输出，不能发送消息。": "View conversations and output only. Cannot send messages.",
     "仅在界面运行脚本或样式，不启动后台或改写网关流量": "Runs UI scripts or styles only; does not launch background processes or rewrite gateway traffic.",
+    "仅工作目录": "Working directory only",
     "仅支持 PNG、JPEG、WebP 或 GIF 图片": "Only PNG, JPEG, WebP, and GIF images are supported.",
     "仅支持另一种模式的供应商": "Providers only supported in the other mode",
     "仅新标签页（new-tab）": "New tab only (new-tab)",
@@ -1464,12 +1467,12 @@
     "停用": "Disable",
     "停用后 Codex 里不再提供这个插件的工具": "When disabled, Codex no longer gets this plugin's tools",
     "停用此行": "Disable row",
+    "允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。": "The AI can send files from any local folder to specified WeChat users, except sensitive files.",
     "允许 Codex 启动语言服务器提供符号跳转、诊断、引用与代码导航。": "Allow Codex to run language servers for go-to-definition, diagnostics, references, and code navigation.",
     "允许 MCP 服务提供内嵌交互式 App 界面。": "Allow MCP servers to render embedded interactive app UIs.",
     "允许 TUI 同时连接并切换多个后端实例。": "Allow TUI to connect to and switch between multiple backend instances.",
+    "允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。": "Let WeChat users request files from the AI. Files you attach on desktop always sync with the conversation.",
     "允许修改工作目录": "Allow workspace changes",
-    "允许向指定微信用户回传工作区文件": "Allow sending workspace files back to specified WeChat users",
-    "允许向指定微信用户回传工作区文件。": "Allow sending workspace files back to specified WeChat users.",
     "允许在 Code mode 脚本执行中途即时打断。": "Allow interrupting a running Code mode script immediately.",
     "允许局域网访问": "Allow LAN access",
     "允许微信专注操作桌面会话": "Allow WeChat Focus to control desktop chats",
@@ -1485,7 +1488,6 @@
     "先发一条普通消息开始会话，再用 ! 运行命令": "Send a regular message to start the conversation before running ! commands",
     "先启用远程控制": "Enable Remote Control first",
     "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换": "First enable provider switching under Codex++ → Connection & providers → More settings.",
-    "先填允许的微信用户 ID（不能是 *）并填好工作目录，才能打开。": "Enter allowed WeChat user IDs (cannot be *) and a working directory before enabling.",
     "先添加至少 1 个可用的 API 供应商或官方登录账号，再把它加为成员。": "Add at least one available API provider or official signed-in account before adding it as a member.",
     "免费": "Free",
     "全局听写热键": "Global dictation hotkey",
@@ -1737,6 +1739,7 @@
     "命名成员": "Title member",
     "品牌副标题": "Brand subtitle",
     "响应 MCP 工具列表变更": "React to MCP Tool List Changes",
+    "回传范围": "File access for replies",
     "回包处理超时": "Response handling timed out",
     "回合结束": "Turn end",
     "回合结束后压缩": "Compact after turn",
@@ -1966,7 +1969,6 @@
     "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex": "Workspace requests still point to the disabled virtual account service. Reconnect and restart Codex.",
     "工作区依赖": "Workspace Dependencies",
     "工作区用量提醒": "Workspace Usage Alerts",
-    "工作区附件回传": "Workspace attachment replies",
     "工作目录": "Working directory",
     "工作目录、shell、日期等，约 900 字": "Working directory, shell, date, etc. (~900 chars)",
     "工具与关于": "Tools & About",
@@ -2186,6 +2188,7 @@
     "我的主题": "My themes",
     "我的组": "My groups",
     "所有图片按统一规则缩放。": "Resize all images using a single consistent rule.",
+    "所有文件": "All files",
     "扇出": "Fan-Out",
     "手动": "Manual",
     "手动刷新": "Manual refresh",
@@ -3354,6 +3357,7 @@
     "隐藏（never）": "Hidden (never)",
     "需 Codex++": "Needs Codex++",
     "需在「Statsig 开关」开启 Toys 彩蛋套件（1485025891）后生效。": "Requires enabling the Toys Easter Egg suite (1485025891) in Statsig Flags.",
+    "需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。": "Specify WeChat user IDs (not *). Working directory mode also requires a folder.",
     "需要更新 Codex++": "Needs a newer Codex++",
     "需要重新登录时在会话里直接追问。": "Prompt directly in-thread when re-authentication is needed.",
     "需要重置的联系人 ID": "Contact ID to reset",
@@ -4220,8 +4224,10 @@
     "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收最早日期的明细。保留 Token 日汇总、供应商证明及当天记录，必要时可超出容量；不删除原会话。": "64 MiB 至 64 GiB，預設 4 GiB。空間不足時優先淘汰可重建的歸檔回放快取，再回收最早日期的明細。保留 Token 日彙總、供應商證明及當天記錄，必要時可超出容量；不刪除原會話。",
     "7 天": "7 天",
     "90 天": "90 天",
+    "AI 只能回传微信连接工作目录内的文件。": "AI 只能回傳微信連線工作目錄內的檔案。",
     "AI 已报告操作回滚完成，会话已回退到选中轮之前。\n选中轮、后续轮次和回滚请求已移出原会话。恢复记录保存在本机，可导出查看。": "AI 已報告操作回滾完成，會話已回退到選中輪之前。\n選中輪、後續輪次和回滾請求已移出原會話。恢復記錄儲存在本機，可匯出檢視。",
     "AI 没有返回唯一的回滚结果，已保留会话记录。": "AI 沒有返回唯一的回滾結果，已保留會話記錄。",
+    "AI 附件回传": "AI 附件回傳",
     "API Key 模式发现模型": "API Key 模式發現模型",
     "API Key 环境变量": "API Key 環境變數",
     "API Key 环境变量名只能包含字母、数字和下划线，且不能以数字开头。": "API Key 環境變數名只能包含字母、數字和下劃線，且不能以數字開頭。",
@@ -4679,6 +4685,7 @@
     "仅供这台电脑使用。链接含访问令牌，请勿分享。": "僅供這臺電腦使用。連結含存取令牌，請勿分享。",
     "仅可查看会话和输出，不能发送消息。": "僅可檢視會話和輸出，不能傳送訊息。",
     "仅在界面运行脚本或样式，不启动后台或改写网关流量": "僅在介面執行指令碼或樣式，不啟動後臺或改寫閘道器流量",
+    "仅工作目录": "僅工作目錄",
     "仅支持 PNG、JPEG、WebP 或 GIF 图片": "僅支援 PNG、JPEG、WebP 或 GIF 圖片",
     "仅支持另一种模式的供应商": "僅支援另一種模式的供應商",
     "仅新标签页（new-tab）": "僅新標籤頁（new-tab）",
@@ -4856,12 +4863,12 @@
     "停用": "停用",
     "停用后 Codex 里不再提供这个插件的工具": "停用後 Codex 裡不再提供這個外掛的工具",
     "停用此行": "停用此行",
+    "允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。": "允許 AI 向指定微信使用者傳送本機各目錄的檔案，敏感檔案除外。",
     "允许 Codex 启动语言服务器提供符号跳转、诊断、引用与代码导航。": "允許 Codex 啟動語言伺服器提供符號跳轉、診斷、引用與程式碼導航。",
     "允许 MCP 服务提供内嵌交互式 App 界面。": "允許 MCP 服務提供內嵌互動式 App 介面。",
     "允许 TUI 同时连接并切换多个后端实例。": "允許 TUI 同時連線並切換多個後端例項。",
+    "允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。": "允許從微信請求 AI 傳送檔案。電腦端主動新增的附件一律隨會話同步。",
     "允许修改工作目录": "允許修改工作目錄",
-    "允许向指定微信用户回传工作区文件": "允許向指定微信使用者回傳工作區檔案",
-    "允许向指定微信用户回传工作区文件。": "允許向指定微信使用者回傳工作區檔案。",
     "允许在 Code mode 脚本执行中途即时打断。": "允許在 Code mode 指令碼執行中途即時打斷。",
     "允许局域网访问": "允許區域網存取",
     "允许微信专注操作桌面会话": "允許微信專注操作桌面會話",
@@ -4876,7 +4883,6 @@
     "先发一条普通消息开始会话，再用 ! 运行命令": "先發一條普通訊息開始會話，再用 ! 執行命令",
     "先启用远程控制": "先啟用遠端控制",
     "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换": "先在 Codex++「連線與供應商」的「更多設定」裡開啟供應商組態切換",
-    "先填允许的微信用户 ID（不能是 *）并填好工作目录，才能打开。": "先填允許的微信使用者 ID（不能是 *）並填好工作目錄，才能開啟。",
     "先添加至少 1 个可用的 API 供应商或官方登录账号，再把它加为成员。": "先新增至少 1 個可用的 API 供應商或官方登入帳號，再把它加為成員。",
     "免 Key 转发": "免 Key 轉發",
     "免费": "免費",
@@ -5158,6 +5164,7 @@
     "品牌副标题": "品牌副標題",
     "响应 MCP 工具列表变更": "響應 MCP 工具列表變更",
     "响应流 {0} 个": "響應流 {0} 個",
+    "回传范围": "回傳範圍",
     "回包处理超时": "回包處理超時",
     "回合结束": "回合結束",
     "回合结束后压缩": "回合結束後壓縮",
@@ -5403,7 +5410,6 @@
     "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex": "工作區仍指向已停用的虛擬帳號服務，請重新接入後重啟 Codex",
     "工作区依赖": "工作區依賴",
     "工作区用量提醒": "工作區用量提醒",
-    "工作区附件回传": "工作區附件回傳",
     "工作目录": "工作目錄",
     "工作目录、shell、日期等，约 900 字": "工作目錄、shell、日期等，約 900 字",
     "工具与关于": "工具與關於",
@@ -5676,6 +5682,7 @@
     "我的组": "我的組",
     "所有 Key 都在冷却，约 {0} 后恢复。": "所有 Key 都在冷卻，約 {0} 後恢復。",
     "所有图片按统一规则缩放。": "所有圖片按統一規則縮放。",
+    "所有文件": "所有檔案",
     "扇出": "扇出",
     "手动": "手動",
     "手动刷新": "手動重新整理",
@@ -7047,6 +7054,7 @@
     "隐藏（never）": "隱藏（never）",
     "需 Codex++": "需 Codex++",
     "需在「Statsig 开关」开启 Toys 彩蛋套件（1485025891）后生效。": "需在「Statsig 開關」開啟 Toys 彩蛋套件（1485025891）後生效。",
+    "需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。": "需指定微信使用者 ID（不能是 *）。僅工作目錄模式還需選擇目錄。",
     "需要 Codex++ {0}，当前版本不兼容": "需要 Codex++ {0}，當前版本不相容",
     "需要拓展 API v{0}，请先更新 Codex++": "需要擴充套件 API v{0}，請先更新 Codex++",
     "需要更新 Codex++": "需要更新 Codex++",
@@ -29493,7 +29501,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     </section>`;
     const allowFrom = String(settings.weixinConnectAllowFrom || "").split(",").map((peerId) => peerId.trim());
     const outboundOn = Boolean(settings.weixinConnectAllowOutboundAttachments);
-    const outboundBlocked = !outboundOn && (!allowFrom.some(Boolean) || allowFrom.includes("*") || !String(settings.weixinConnectWorkDir || "").trim());
+    const allFiles = settings.weixinConnectOutboundScope === "all";
+    const outboundBlocked = !outboundOn && (!allowFrom.some(Boolean) || allowFrom.includes("*") || (!allFiles && !String(settings.weixinConnectWorkDir || "").trim()));
     const permissionSection = `<section class="codex-plus-settings-section" aria-label="权限">
       <h2 class="codex-plus-settings-section-title">权限</h2>
       <div class="codex-plus-settings-card">
@@ -29501,8 +29510,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           codexPlusWeixinToggle("weixinFocusEnabled", Boolean(data.weixinFocusEnabled), "允许微信专注操作桌面会话"))}
         ${codexPlusWeixinRow("沙箱权限", "Codex 在工作目录里能做什么。",
           codexPlusWeixinMenu("weixinConnectSandbox", settings.weixinConnectSandbox || "read-only", codexPlusWeixinSandboxOptions, "沙箱权限"))}
-        ${codexPlusWeixinRow("工作区附件回传", outboundBlocked ? "先填允许的微信用户 ID（不能是 *）并填好工作目录，才能打开。" : "允许向指定微信用户回传工作区文件。",
-          codexPlusWeixinToggle("weixinConnectAllowOutboundAttachments", outboundOn, "允许向指定微信用户回传工作区文件", outboundBlocked))}
+        ${codexPlusWeixinRow("AI 附件回传", outboundBlocked ? "需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。" : "允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。",
+          codexPlusWeixinToggle("weixinConnectAllowOutboundAttachments", outboundOn, "AI 附件回传", outboundBlocked))}
+        ${codexPlusWeixinRow("回传范围", allFiles ? "允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。" : "AI 只能回传微信连接工作目录内的文件。",
+          codexPlusWeixinMenu("weixinConnectOutboundScope", allFiles ? "all" : "workspace", [["workspace", "仅工作目录"], ["all", "所有文件"]], "回传范围"))}
       </div>
     </section>`;
     const moreSection = `<section class="codex-plus-settings-section" aria-label="更多设置">
@@ -47133,6 +47144,34 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return state;
   }
 
+  // 新版桌面提交时有文件卡片，thread/read 却只保留正文中的路径。只认提交时的
+  // 结构化附件和同一条消息的 clientId，不能把粘贴的路径当成上传授权。
+  const codexPlusSubmittedFiles = new Map();
+  function codexPlusRememberSubmittedFiles(threadId, request, cards) {
+    const id = request?.clientUserMessageId;
+    if (!id || !Array.isArray(cards?.[0])) return;
+    const files = cards[0].filter(card => typeof card?.fsPath === "string" && card.fsPath)
+      .map(({ label, fsPath }) => ({ kind: "file", name: label, path: fsPath, fsPath }));
+    if (!files.length) return;
+    codexPlusSubmittedFiles.set(id, { threadId, files });
+    if (codexPlusSubmittedFiles.size > 64) codexPlusSubmittedFiles.delete(codexPlusSubmittedFiles.keys().next().value);
+  }
+
+  function codexPlusRestoreSubmittedFiles(threadId, item) {
+    if (item.type !== "userMessage" && item.type !== "steeringUserMessage") return item;
+    const saved = codexPlusSubmittedFiles.get(item.clientUserMessageId ?? item.clientId);
+    if (!saved || saved.threadId !== threadId) return item;
+    const paths = new Set();
+    for (const card of item.attachments || []) {
+      if (card.fsPath) paths.add(card.fsPath.replaceAll("\\", "/"));
+    }
+    for (const part of item.content || item.input || []) {
+      if (part.type === "localImage" && part.path) paths.add(part.path.replaceAll("\\", "/"));
+    }
+    const files = saved.files.filter(file => !paths.has(file.path.replaceAll("\\", "/")));
+    return files.length ? { ...item, attachments: [...(item.attachments || []), ...files] } : item;
+  }
+
   // thread/read 能补齐不在窗口缓存里的历史，但尚未完成的助手增量只在管理器中。
   async function codexPlusDesktopSessionState(client, { threadId, before, cursor, wait, active, limit, idleStamp }) {
     const notified = wait && await codexPlusWaitForDesktopChange(client, threadId, active);
@@ -47186,7 +47225,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       readState: header?.readState, earlierCursor: page?.earlierCursor,
       tailOnly, idleStamp: stamp, truncatedTurns: (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
       turns: turns.slice(-limit).map(t => ({ turnId: t.turnId ?? t.id, status: t.status, error: t.error,
-        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000), items: t.items || [] })),
+        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000),
+        items: (t.items || []).map(item => codexPlusRestoreSubmittedFiles(threadId, item)) })),
     };
   }
 
@@ -47994,8 +48034,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (expr[2][0] === "startConversation") {
       // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接/上下文快照记到这个会话上。
       const hostId = codexPlusRpcReceiverHost(port, expr);
-      if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
-      handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
+      const request = expr[3][0];
+      const hasFiles = hostId === "local" && request?.attachments?.[0]?.length;
+      if (!hasFiles && !codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
+      handler = { extend: (result) => {
+        codexPlusRpcNoteConversationStart(frame, result);
+        if (hasFiles && result?.conversationId) {
+          codexPlusRememberSubmittedFiles(result.conversationId, request, request.attachments);
+        }
+        return null;
+      } };
     } else if (
       (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork", "thread/resume"].includes(expr[3][0]))
       || expr[2][0] === "resumeThread"
@@ -48363,6 +48411,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!hasStart && !hasSteer) return null;
     const localTurn = value.executionHostId === "local" && typeof value.conversationId === "string"
       && (value.start?.request?.threadId === undefined || value.start.request.threadId === value.conversationId);
+    if (localTurn && hasStart && value.start.context?.attachments) {
+      codexPlusRememberSubmittedFiles(value.conversationId, value.start.request, value.start.context.attachments);
+    }
+    if (localTurn && hasSteer && value.steer.attachments) {
+      codexPlusRememberSubmittedFiles(value.conversationId, value.steer, value.steer.attachments);
+    }
     const refreshContext = hasStart && localTurn && codexPlusRpcContextEnabled();
     const localResume = localTurn && codexPlusRpcIsPlainObject(value.resume)
       && value.conversationId === value.resume.conversationId;

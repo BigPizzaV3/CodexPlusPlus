@@ -510,7 +510,7 @@ async fn attachments_sent_to_jiajia_get_a_text_only_note() {
 // ---------- 转发 ----------
 
 #[tokio::test]
-async fn forwarder_sends_jiajia_replies_and_cards_but_not_user_messages() {
+async fn forwarder_sends_jiajia_web_inputs_replies_and_cards_without_echo() {
     let fixture = Fixture::new().await;
     fixture.jiajia.push("bot", "很早以前的回复", None, None);
     let bridge = fixture.bridge();
@@ -525,11 +525,12 @@ async fn forwarder_sends_jiajia_replies_and_cards_but_not_user_messages() {
     fixture.jiajia.push_card("thread-1", "部署", command_request(json!(7), json!(["accept", "decline"])));
     bridge.forward_once().await;
     let texts = fixture.gateway.texts();
-    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(texts.len(), 4, "{texts:?}");
     assert_eq!(texts[0], "都在跑，没什么事");
-    assert_eq!(texts[1], "回网页的话", "正在对话时网页上的对话也同步（共用聊天记录）");
-    assert!(texts[2].starts_with("⚠️ #1 会话「部署」等你审批") && texts[2].contains("回复 1 同意 · 2 拒绝"), "{texts:?}");
-    assert!(!texts.iter().any(|text| text.contains("网页上说的话") || text.contains("帮我看看会话") || text.contains("「部署」跑完了")));
+    assert_eq!(texts[1], "电脑端：网页上说的话");
+    assert_eq!(texts[2], "回网页的话");
+    assert!(texts[3].starts_with("⚠️ #1 会话「部署」等你审批") && texts[3].contains("回复 1 同意 · 2 拒绝"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("帮我看看会话") || text.contains("「部署」跑完了")));
     assert!(fixture.gateway.tokens.lock().unwrap().iter().all(|token| token == "ctx-me"), "用本人最近一次的 token");
     assert_eq!(fixture.gateway.typing.lock().unwrap().as_slice(), [1, 2], "回复送到后收起正在输入");
     let logs = fixture.logs();
@@ -693,6 +694,63 @@ async fn push_in_direct_mode_queues_failures_and_backfills_on_the_next_message()
     assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
     assert_eq!(fixture.jiajia.lock().responded, [("thread-1".to_string(), json!(5), json!({ "decision": "accept" }))]);
     assert!(fixture.logs().iter().any(|(event, detail)| event == "weixin.jiajia_backlog" && detail["ok"] == true));
+}
+
+#[tokio::test]
+async fn fresh_inbound_during_a_rejected_push_flushes_it_without_a_second_prompt() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.note_token("me", "old");
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    Mock::given(method("POST"))
+        .and(path("/ilink/bot/sendmessage"))
+        .respond_with(move |_: &Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200).set_body_json(json!({"ret":-2})).set_delay(Duration::from_millis(100))
+        })
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&fixture.gateway.server).await;
+    tokio::join!(bridge.deliver(Kind::Reply, "同步".into(), None), async {
+        tokio::time::timeout(Duration::from_secs(3), received.notified()).await.unwrap();
+        say(&bridge, "me", "继续").await;
+    });
+    assert!(bridge.state().pending.is_empty());
+    assert_eq!(fixture.gateway.texts(), [format!("{BACKLOG_HEADER}同步")]);
+    assert_eq!(fixture.gateway.tokens.lock().unwrap().as_slice(), ["ctx-me"]);
+}
+
+#[tokio::test]
+async fn long_replies_resume_after_each_confirmed_chunk_even_across_restart() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    bridge.note_token("me", "old");
+    let first = "甲".repeat(MAX_REPLY_CHARS);
+    let second = "乙".repeat(MAX_REPLY_CHARS - BACKLOG_HEADER.chars().count());
+    let tail = "丙".repeat(1500);
+    for failed_text in [format!("{second}{}", "丙".repeat(BACKLOG_HEADER.chars().count())), format!("{BACKLOG_HEADER}{tail}")] {
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .and(move |r: &Request| {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                body["msg"]["item_list"][0]["text_item"]["text"] == failed_text
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":-2})))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&fixture.gateway.server).await;
+    }
+    bridge.deliver(Kind::Reply, format!("{first}{second}{tail}"), None).await;
+    assert_eq!(fixture.gateway.texts(), [first.clone()]);
+    assert_eq!(bridge.state().pending.len(), 2);
+    say(&bridge, "me", "继续").await;
+    assert_eq!(bridge.state().pending.len(), 1);
+    assert_eq!(bridge.state().pending[0].text, tail);
+    let restarted = fixture.bridge_with(Some("me"), PeerMode::Direct, true);
+    say(&restarted, "me", "继续").await;
+    assert!(restarted.state().pending.is_empty());
+    assert_eq!(fixture.gateway.texts(), [first, format!("{BACKLOG_HEADER}{second}"), format!("{BACKLOG_HEADER}{tail}")]);
 }
 
 #[tokio::test]

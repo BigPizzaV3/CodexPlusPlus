@@ -231,6 +231,26 @@ async fn outbound_revocation_between_http_stages_stops_remaining_requests() {
 }
 
 #[tokio::test]
+async fn direct_all_files_can_send_an_absolute_file_without_a_working_directory() {
+    use crate::connect::outbound::{OutboundPolicy, OutboundScope};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("报告.txt");
+    std::fs::write(&file, b"report").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/ilink/bot/getuploadurl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"upload_param":"test"})))
+        .expect(1).mount(&server).await;
+    Mock::given(path("/cdn/upload"))
+        .respond_with(ResponseTemplate::new(200).insert_header("x-encrypted-param", "test"))
+        .expect(1).mount(&server).await;
+    Mock::given(path("/ilink/bot/sendmessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+        .expect(1).mount(&server).await;
+    let permit = OutboundPolicy::with_scope(true, "peer", "", OutboundScope::All, "").permit("peer").unwrap();
+    client(&server).send_workspace_attachment("peer", &file, AttachmentKind::File, "context", &permit).await.unwrap();
+}
+
+#[tokio::test]
 async fn outbound_invalid_binding_and_files_make_no_http_requests() {
     use crate::connect::outbound::OutboundPolicy;
     let workspace = tempfile::tempdir().unwrap();
