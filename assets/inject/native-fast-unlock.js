@@ -813,9 +813,9 @@
     const active = activeRewriters();
     const features = { fast: runtime.status().enabled, picker: root.__codexPlusGatewayPickerPatchRequested === true };
     if (!active.length && !features.picker) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
-    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个，
-    // 只取前 4 个会漏掉 runtime 而退回 Vite 发现（missing-app-initial，issue #3103）。上限只防异常页面。
-    const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
+    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个（#3103），
+    // 26.1215 起增至 24 个（#3908）。上限只防异常页面，超限时保留头部与尾部入口避免截断 runtime。
+    const matchedEntries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
       try {
         const parsed = new URL(src);
         // app:// 是 Electron 注册的标准协议；按协议 + 主机比较，不依赖非特殊协议的 origin 序列化。
@@ -824,7 +824,11 @@
       } catch {
         return false;
       }
-    }).slice(0, 12);
+    });
+    const maxEntries = 64;
+    const entries = matchedEntries.length <= maxEntries
+      ? matchedEntries
+      : [...matchedEntries.slice(0, 16), ...matchedEntries.slice(-(maxEntries - 16))];
     const rspack = root.__codexPlusNativeFastRspack;
     if ((features.fast || features.picker) && rspack) {
       const candidates = [];

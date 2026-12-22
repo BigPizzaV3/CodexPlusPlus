@@ -688,6 +688,34 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
     serde_json::to_vec(&value).unwrap_or(body)
 }
 
+/// OpenAI Images API 兼容补齐（#3907）：Codex 内置 `image_gen` 解码器要求顶层整数 `created`（Unix 秒），
+/// 而 Grok Imagine 等上游的 2xx JSON 响应只返回 `data` / `usage`、缺少 `created` 或为 `null`。
+/// 仅对包含数组 `data` 的 JSON 对象生效；已有非 null `created` 或非 JSON 内容原样返回。
+pub fn ensure_openai_image_created(body: Vec<u8>) -> Vec<u8> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    ensure_openai_image_created_at(body, now_secs)
+}
+
+fn ensure_openai_image_created_at(body: Vec<u8>, now_secs: u64) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(map) = value.as_object_mut() else {
+        return body;
+    };
+    if !map.get("data").is_some_and(serde_json::Value::is_array) {
+        return body;
+    }
+    if !matches!(map.get("created"), None | Some(serde_json::Value::Null)) {
+        return body;
+    }
+    map.insert("created".to_string(), serde_json::Value::from(now_secs));
+    serde_json::to_vec(&value).unwrap_or(body)
+}
+
 async fn download_base64(client: &reqwest::Client, url: &str) -> Option<String> {
     use base64::Engine;
     let response = client
@@ -1152,5 +1180,40 @@ mod tests {
         let explicit_val: serde_json::Value = serde_json::from_slice(&out_explicit).unwrap();
         assert_eq!(explicit_val["size"], "1536x1024");
         assert_eq!(explicit_val["aspect_ratio"], "3:4");
+    }
+
+    #[test]
+    fn ensure_openai_image_created_backfills_missing_or_null_only_for_image_payloads() {
+        let missing = br#"{"data":[{"b64_json":"QUJD"}],"usage":{"total_tokens":7}}"#.to_vec();
+        let normalized = ensure_openai_image_created_at(missing, 1_760_000_000);
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["created"], 1_760_000_000);
+        assert_eq!(value["data"][0]["b64_json"], "QUJD");
+        assert_eq!(value["usage"]["total_tokens"], 7);
+
+        let null_created = br#"{"created":null,"data":[{"b64_json":"QUJD"}]}"#.to_vec();
+        let normalized = ensure_openai_image_created_at(null_created, 1_760_000_001);
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["created"], 1_760_000_001);
+
+        let existing = br#"{"created":1700000123,"data":[{"b64_json":"QUJD"}]}"#.to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(existing.clone(), 1_760_000_002),
+            existing,
+            "已有合法 created 时应原样保留，不改动响应"
+        );
+
+        let error_json = br#"{"error":{"message":"bad request"}}"#.to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(error_json.clone(), 1_760_000_003),
+            error_json,
+            "不含 data 数组的 JSON 原样保留"
+        );
+
+        let raw = b"plain-text".to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(raw.clone(), 1_760_000_004),
+            raw
+        );
     }
 }
