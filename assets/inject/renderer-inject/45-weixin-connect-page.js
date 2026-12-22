@@ -458,7 +458,7 @@
           ? "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。"
           : "加加需要先打开远程控制；没开时消息先按直连处理。",
           `${remoteRunning ? "" : '<button type="button" class="codex-plus-action-button" data-codex-weixin-action="openRemote">打开远程控制</button>'}${codexPlusWeixinMenu("weixinConnectDefaultMode", settings.weixinConnectDefaultMode || "jiajia", codexPlusWeixinModeOptions, "微信默认模式")}`)}
-        ${codexPlusWeixinRow("推送到微信", "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。",
+        ${codexPlusWeixinRow("推送到微信", "加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。",
           codexPlusWeixinToggle("weixinConnectPushToWeixin", Boolean(settings.weixinConnectPushToWeixin), "推送到微信"))}
       </div>
     </section>`;

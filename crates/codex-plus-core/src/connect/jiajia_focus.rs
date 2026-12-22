@@ -393,7 +393,8 @@ fn display_title(title: &str) -> &str {
 
 /// `/会话` 的一行：「1. 重构登录 · CodexPlusPlus · 运行中 · 3 分钟前」。
 pub fn session_line(no: usize, thread: &ThreadSummary, now_secs: i64, current: bool) -> String {
-    let mut parts = vec![clip(display_title(&thread.title), 30)];
+    let title = clip(display_title(&thread.title), 30);
+    let mut parts = vec![if current { format!("「{title}」") } else { title }];
     let project = project_name(&thread.cwd);
     if !project.is_empty() {
         parts.push(project);
@@ -404,7 +405,7 @@ pub fn session_line(no: usize, thread: &ThreadSummary, now_secs: i64, current: b
     if thread.updated_at > 0 {
         parts.push(relative_time(thread.updated_at, now_secs));
     }
-    format!("{no}. {}{}", parts.join(" · "), if current { "（当前专注）" } else { "" })
+    format!("{no}. {}{}", parts.join(" · "), if current { "（当前专注会话）" } else { "" })
 }
 
 fn is_turn_end(status: &str) -> bool {
@@ -565,27 +566,32 @@ pub fn pick_project(threads: &[ThreadSummary], text: &str) -> Option<(String, St
     threads.iter().map(|thread| &thread.cwd).find(|cwd| !cwd.is_empty() && project_name(cwd).to_lowercase() == wanted).map(|cwd| (cwd.clone(), task))
 }
 
-/// 专注会话的审批登记成卡片，返回要发的文字。微信里答不了的只发提醒、不登记。
-fn register_focus_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value) -> String {
-    let mut card = CardRef {
+/// 专注或直连跟随会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片编号。微信里答不了的只发提醒、不登记。
+fn register_watch_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value, is_focused: bool, others: usize) -> (String, Option<u32>) {
+    let card = CardRef {
         no: next_card_no(&state.cards),
         message_id: 0,
         thread_id: thread_id.to_string(),
         title: title.to_string(),
         request_id: request.get("id").cloned().unwrap_or(Value::Null),
         options: card_options(request),
-        focus: true,
+        focus: is_focused,
+        unseen: true,
     };
     if card.options.is_empty() || card.request_id.is_null() {
-        return card_text(&card, request, 0);
+        return (card_text(&card, request, 0), None);
     }
-    // 同一个会话还有一张没答的（少见）：这张带上编号，免得分不清。
-    if state.cards.iter().any(|existing| existing.thread_id == thread_id) {
-        card.focus = false;
-    }
-    let text = card_text(&card, request, if card.focus { 0 } else { state.cards.len() });
+    let no = card.no;
+    let text = card_text(&card, request, others);
     state.cards.push(card);
-    text
+    (text, Some(no))
+}
+
+/// 专注会话的审批登记成卡片，返回要发的文字和（能在微信里处理时）卡片编号。微信里答不了的只发提醒、不登记。
+#[cfg(test)]
+pub(super) fn register_focus_card(state: &mut BridgeState, thread_id: &str, title: &str, request: &Value) -> (String, Option<u32>) {
+    let others = state.cards.iter().filter(|existing| existing.thread_id == thread_id).count();
+    register_watch_card(state, thread_id, title, request, true, others)
 }
 
 // ---------- 桥上的专注模式 ----------
@@ -595,10 +601,10 @@ impl JiajiaBridge {
         self.inner().state.focus.get(peer).cloned()
     }
 
-    /// 本人现在钉住的会话。
+    /// 本人当前同步的会话（专注优先，否则直连跟随）。
     pub(super) fn focused_thread(&self, inner: &Inner) -> Option<String> {
         let owner = self.owner.as_deref()?;
-        inner.state.focus.get(owner).or_else(|| inner.state.direct_watch.get(owner)).map(|focus| focus.thread_id.clone())
+        inner.synced_thread(owner).map(|watch| watch.thread_id.clone())
     }
 
     /// 退出专注后回到哪儿（加加 / 直连）。
@@ -618,6 +624,28 @@ impl JiajiaBridge {
         inner.clear_watch_messages();
         self.save(&inner.state);
         true
+    }
+
+    /// 退出专注后列出仍在等待处理的审批（编号、会话名、选项及回复方式）。
+    fn waiting_cards_note(&self, peer: &str) -> Option<String> {
+        let inner = self.inner();
+        let cards: Vec<&CardRef> = inner.visible_cards(peer).collect();
+        if cards.is_empty() {
+            return None;
+        }
+        let example = cards[0].no;
+        let lines: Vec<String> = cards
+            .iter()
+            .map(|card| {
+                let title = display_title(&card.title);
+                format!("- #{} 会话「{title}」（{}）", card.no, options_line(&card.options))
+            })
+            .collect();
+        Some(format!(
+            "仍有 {} 个审批在等待：\n{}\n回复带编号即可处理，如「1 #{example}」。",
+            cards.len(),
+            lines.join("\n")
+        ))
     }
 
     /// /会话 /进入 /切换 /新会话 /退出。
@@ -718,15 +746,32 @@ impl JiajiaBridge {
 
     /// 钉住一个会话：记下进入时已经结束的轮次（之后只转新的），回一句并附上它最近一条回复。
     pub(super) async fn enter_focus(&self, peer: &str, thread_id: &str, title_hint: &str, switching: bool) -> String {
+        self.enter_focus_inner(peer, thread_id, title_hint, switching, false).await.map(|(text, _)| text).unwrap_or_default()
+    }
+
+    /// `only_if_unfocused` 为 true 时，异步拉完视图后会在锁内再次确认用户没有手动专注，否则放弃返回 `None`。
+    async fn enter_focus_inner(&self, peer: &str, thread_id: &str, title_hint: &str, switching: bool, only_if_unfocused: bool) -> Option<(String, bool)> {
         let view = match self.sessions.thread_view(thread_id).await {
             Ok(Some(view)) => view,
-            Ok(None) => return "这个会话已经不在了，重新发 /会话 看看。".into(),
-            Err(error) => return format!("没打开这个会话：{}", clip(&format!("{error:#}"), 160)),
+            Ok(None) => {
+                if only_if_unfocused && self.inner().state.focus.contains_key(peer) {
+                    return None;
+                }
+                return Some(("这个会话已经不在了，重新发 /会话 看看。".into(), false));
+            }
+            Err(error) => {
+                if only_if_unfocused && self.inner().state.focus.contains_key(peer) {
+                    return None;
+                }
+                return Some((format!("没打开这个会话：{}", clip(&format!("{error:#}"), 160)), false));
+            }
         };
         let snapshot = events::snapshot(&view);
         let title = [snapshot.title.as_str(), title_hint].into_iter().find(|title| !title.trim().is_empty()).unwrap_or("未命名会话").to_string();
+        let Some(previous) = self.bind_focus(peer, thread_id, &title, &view, &snapshot, only_if_unfocused) else {
+            return None;
+        };
         let back = self.back_label(peer);
-        let previous = self.bind_focus(peer, thread_id, &title, &view, &snapshot);
         let same = previous.as_ref().is_some_and(|previous| previous.thread_id == thread_id);
         if same && !self.inner().pending_media.is_empty() {
             let _sending = self.push_lock.lock().await;
@@ -743,7 +788,7 @@ impl JiajiaBridge {
         if !same && let Some(reply) = last_reply(&view) {
             text.push_str(&format!("\n\n上一条 Codex 回复：\n{}", clip(&reply, ENTRY_REPLY_LIMIT)));
         }
-        text
+        Some((text, true))
     }
 
     fn watch_start(thread_id: &str, title: &str, view: &Value, cwd: String) -> FocusState {
@@ -780,6 +825,7 @@ impl JiajiaBridge {
             let snapshot = events::snapshot(&view);
             let watch = Self::watch_start(thread_id, display_title(&snapshot.title), &view, snapshot.cwd);
             inner.state.direct_watch.insert(peer.to_string(), watch);
+            inner.card_prompt = false;
             inner.focus_polled_at = 0;
             self.save(&inner.state);
         }
@@ -885,8 +931,11 @@ impl JiajiaBridge {
             .is_some_and(|current| current.thread_id == focus.thread_id && current.since == focus.since)
     }
 
-    fn bind_focus(&self, peer: &str, thread_id: &str, title: &str, view: &Value, snapshot: &events::Snapshot) -> Option<FocusState> {
+    fn bind_focus(&self, peer: &str, thread_id: &str, title: &str, view: &Value, snapshot: &events::Snapshot, only_if_unfocused: bool) -> Option<Option<FocusState>> {
         let mut inner = self.inner();
+        if only_if_unfocused && inner.state.focus.contains_key(peer) {
+            return None;
+        }
         let previous = inner.state.focus.remove(peer).or_else(|| inner.state.direct_watch.remove(peer));
         // 重选同一会话（包括直连转专注）不应把尚未轮询到的消息当成进入前的历史。
         let focus = if let Some(current) = previous.as_ref().filter(|current| current.thread_id == thread_id) {
@@ -896,10 +945,11 @@ impl JiajiaBridge {
             Self::watch_start(thread_id, title, view, snapshot.cwd.clone())
         };
         inner.state.focus.insert(peer.to_owned(), focus);
+        inner.card_prompt = false;
         inner.focus_polled_at = 0;
         inner.focus_busy = snapshot.phase != Phase::Idle;
         self.save(&inner.state);
-        previous
+        Some(previous)
     }
 
     async fn exit_focus(&self, peer: &str) -> String {
@@ -918,14 +968,20 @@ impl JiajiaBridge {
             removed
         };
         let result = match removed {
-            Some(focus) => format!("已退出专注会话「{}」", display_title(&focus.title)),
+            Some(ref focus) => format!("已退出专注会话「{}」", display_title(&focus.title)),
             None => "当前专注会话：无".to_string(),
         };
         let mode = self.mode_of(&self.inner(), peer, &self.settings());
-        if mode == PeerMode::Jiajia && let Some(reason) = self.port.unavailable_reason().await {
-            return format!("{result}\n当前模式：直连（临时）\n加加：不可用（{reason}）");
+        let mut text = if mode == PeerMode::Jiajia && let Some(reason) = self.port.unavailable_reason().await {
+            format!("{result}\n当前模式：直连（临时）\n加加：不可用（{reason}）")
+        } else {
+            format!("{result}\n当前模式：{}", mode.label())
+        };
+        if removed.is_some() && let Some(note) = self.waiting_cards_note(peer) {
+            text.push('\n');
+            text.push_str(&note);
         }
-        format!("{result}\n当前模式：{}", mode.label())
+        text
     }
 
     /// `/新会话` 新开空白会话；项目名或目录后的文字才作为首条任务。
@@ -1019,7 +1075,7 @@ impl JiajiaBridge {
 
     /// `/状态` 里的一行。
     pub(super) async fn focus_status_line(&self, peer: &str) -> String {
-        let Some(focus) = self.focus_of(peer) else { return "未专注".into() };
+        let Some(focus) = self.focus_of(peer) else { return "当前专注会话：无".into() };
         let state = if let Err(error) = self.sessions.check_access() {
             error.to_string()
         } else {
@@ -1039,7 +1095,7 @@ impl JiajiaBridge {
             }
             Err(error) => format!("附件回传不可用（{}）", clip(&error.to_string(), 100)),
         };
-        format!("当前专注：{}（{state}）\n{outbound}", display_title(&focus.title))
+        format!("当前专注会话：「{}」\n会话状态：{state}\n{outbound}", display_title(&focus.title))
     }
 
     // ---------- 专注中收到的消息 ----------
@@ -1079,7 +1135,12 @@ impl JiajiaBridge {
             Err(error) => {
                 if matches!(self.sessions.thread_view(&focus.thread_id).await, Ok(None)) && self.drop_focus(peer, &focus.thread_id) {
                     let back = self.back_label(peer);
-                    self.reply(peer, token, &format!("「{title}」已经不在了，已退出专注，回到{back}。这条没发出去，再发一次就交给{back}。")).await;
+                    let mut text = format!("「{title}」已经不在了，已退出专注，回到{back}。这条没发出去，再发一次就交给{back}。");
+                    if let Some(note) = self.waiting_cards_note(peer) {
+                        text.push('\n');
+                        text.push_str(&note);
+                    }
+                    self.reply(peer, token, &text).await;
                 } else {
                     self.reply(peer, token, &format!("没发给「{title}」：{}", clip(&format!("{error:#}"), 160))).await;
                 }
@@ -1225,6 +1286,7 @@ impl JiajiaBridge {
                 }
                 (pending, token)
             };
+            let thread_id = pending.thread_id.clone();
             let result = async {
                 self.sessions.check_access()?;
                 let response = self.client.send_uploaded(peer, &pending.item, &token, &pending.permit).await?;
@@ -1247,7 +1309,7 @@ impl JiajiaBridge {
                 }
                 Err(error) => {
                     (self.log)("weixin.media_backlog", json!({"ok":false,"reason":"failed"}));
-                    self.enqueue(&format!("附件未能补发：{}", clip(&error.to_string(), 160)), None);
+                    self.enqueue_entry(&format!("附件未能补发：{}", clip(&error.to_string(), 160)), None, None, Some(&thread_id));
                     self.flush_pending(peer).await;
                 }
             }
@@ -1258,12 +1320,21 @@ impl JiajiaBridge {
     pub async fn take_focus_request(&self) {
         let Some(request) = self.port.take_focus_request() else { return };
         let Some(owner) = self.owner.clone() else { return };
-        if let Err(error) = self.sessions.check_access() {
-            self.deliver(Kind::Notice, error.to_string(), None).await;
+        if self.inner().state.focus.contains_key(&owner) {
             return;
         }
-        let text = self.enter_focus(&owner, &request.thread_id, &request.title, true).await;
-        self.deliver(Kind::Notice, text, None).await;
+        if let Err(error) = self.sessions.check_access() {
+            self.deliver(Kind::Notice, error.to_string(), None, None).await;
+            return;
+        }
+        let Some((text, entered)) = self.enter_focus_inner(&owner, &request.thread_id, &request.title, true, true).await else {
+            return;
+        };
+        if entered {
+            self.deliver_focus(Kind::Notice, text, None, &request.thread_id).await;
+        } else {
+            self.deliver(Kind::Notice, text, None, None).await;
+        }
     }
 
     /// 看一眼本人钉住的会话：新结束的轮次把回复发回微信，新的审批发卡片，会话没了就退出。
@@ -1296,8 +1367,12 @@ impl JiajiaBridge {
                 self.pause_direct_watch(&owner);
                 if self.drop_focus(&owner, &focus.thread_id) {
                     let back = self.back_label(&owner);
-                    let text = format!("专注的会话「{}」已经不在了，已退出专注，回到{back}。", display_title(&focus.title));
-                    self.deliver(Kind::Notice, text, None).await;
+                    let mut text = format!("专注的会话「{}」已经不在了，已退出专注，回到{back}。", display_title(&focus.title));
+                    if let Some(note) = self.waiting_cards_note(&owner) {
+                        text.push('\n');
+                        text.push_str(&note);
+                    }
+                    self.deliver(Kind::Notice, text, None, None).await;
                 }
                 return;
             }
@@ -1357,7 +1432,7 @@ impl JiajiaBridge {
                     *seen += 1;
                     dirty = true;
                     if let Some((text, files)) = desktop_input(item, &mut inner.focus_sent_inputs) {
-                        outgoing.push((Kind::Notice, text, None, files));
+                        outgoing.push((Kind::Notice, text, None, None, files));
                     }
                 }
                 if !turn["status"].as_str().is_some_and(is_turn_end) {
@@ -1369,7 +1444,10 @@ impl JiajiaBridge {
                 let mut report_turn = turn.clone();
                 let delivery = take_focus_export(&mut inner.focus_exports, &focus.thread_id, &mut report_turn);
                 if let Some(report) = turn_report(&report_turn).or_else(|| delivery.as_ref().map(|_| String::new())) {
-                    outgoing.push((Kind::Reply, report, delivery, Vec::new()));
+                    let report = if turn["status"] == "failed" || turn.pointer("/error/message").and_then(Value::as_str).is_some() {
+                        format!("会话「{}」\n{report}", display_title(&current.title))
+                    } else { report };
+                    outgoing.push((Kind::Reply, report, None, delivery, Vec::new()));
                 }
             }
             let live: Vec<String> = snapshot.requests.iter().map(|(key, _)| key.clone()).collect();
@@ -1389,12 +1467,15 @@ impl JiajiaBridge {
                 keep
             });
             dirty |= !settled.is_empty();
+            let is_focused = inner.state.focus.contains_key(&owner);
             for (key, request) in fresh {
                 // 进入专注前加加那边已经贴过的卡片不再发。
                 if inner.state.cards.iter().any(|card| card.thread_id == focus.thread_id && card.request_id.to_string() == key) {
                     continue;
                 }
-                outgoing.push((Kind::Card, register_focus_card(&mut inner.state, &focus.thread_id, &title, &request), None, Vec::new()));
+                let others = inner.visible_cards(&owner).count();
+                let (text, card_no) = register_watch_card(&mut inner.state, &focus.thread_id, &title, &request, is_focused, others);
+                outgoing.push((Kind::Card, text, card_no, None, Vec::new()));
             }
             inner.focus_busy = snapshot.phase != Phase::Idle;
             if dirty {
@@ -1404,12 +1485,12 @@ impl JiajiaBridge {
         for message_id in settled.into_iter().filter(|id| *id != 0) {
             self.port.resolve_card(message_id);
         }
-        for (kind, mut text, delivery, files) in outgoing {
+        for (kind, mut text, card_no, delivery, files) in outgoing {
             if self.sessions.check_access().is_err() || !self.still_watching(&owner, &focus) {
                 break;
             }
             if !files.is_empty() {
-                self.deliver(kind, std::mem::take(&mut text), None).await;
+                self.deliver_focus(kind, std::mem::take(&mut text), None, &focus.thread_id).await;
             }
             for file in files {
                 if !self.still_watching(&owner, &focus) {
@@ -1468,7 +1549,7 @@ impl JiajiaBridge {
                 return;
             }
             if !text.is_empty() {
-                self.deliver(kind, text, None).await;
+                self.deliver_focus(kind, text, card_no, &focus.thread_id).await;
             }
         }
     }

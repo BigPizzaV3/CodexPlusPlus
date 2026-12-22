@@ -821,7 +821,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectDefaultMode}
             />
           </SettingRow>
-          <SettingRow description={t("没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批")} title={t("推送到微信")}>
+          <SettingRow description={t("加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。")} title={t("推送到微信")}>
             <Switch
               label={t("推送到微信")}
               on={form.weixinConnectPushToWeixin}

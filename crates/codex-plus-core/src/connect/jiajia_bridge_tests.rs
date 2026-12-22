@@ -343,7 +343,7 @@ fn owner_is_linked_user_or_the_single_allowlisted_peer() {
 fn card_text_lists_the_options_the_request_supports() {
     let request = command_request(json!(7), json!(["accept", "acceptForSession", "decline"]));
     let options = card_options(&request);
-    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false };
+    let card = CardRef { no: 2, message_id: 9, thread_id: "t".into(), title: "修 bug".into(), request_id: json!(7), options, focus: false, unseen: false };
     let text = card_text(&card, &request, 0);
     assert!(text.starts_with("⚠️ #2 会话「修 bug」等你审批：要运行命令 `cargo test`"), "{text}");
     assert!(text.ends_with("回复 1 同意 · 2 本会话都同意 · 3 拒绝"), "{text}");
@@ -513,7 +513,7 @@ async fn status_reports_mode_availability_and_push() {
     let text = fixture.gateway.texts().pop().unwrap();
     assert!(text.contains("当前模式：加加（默认）"), "{text}");
     assert!(text.contains("加加：可用"), "{text}");
-    assert!(text.contains("推送到微信：关"), "{text}");
+    assert!(text.contains("推送到微信：已关闭"), "{text}");
     fixture.jiajia.set_unavailable(Some("远程控制没开"));
     say(&bridge, "me", "/status").await;
     let text = fixture.gateway.texts().pop().unwrap();
@@ -876,10 +876,14 @@ async fn several_pending_cards_are_told_apart_by_number() {
     assert!(fixture.gateway.texts().last().unwrap().contains("卡片 #2 可以回复：1 同意 · 2 拒绝并停止"));
 
     say(&bridge, "me", "拒绝 #2").await;
+    // 处理完一张卡片后 card_prompt 清零：光秃秃的数字不再默认批准另一张卡片，需要带编号。
     say(&bridge, "me", "1").await;
+    assert_eq!(fixture.jiajia.lock().responded.len(), 1, "处理完卡片后光秃秃的数字不误批其他卡片");
+    assert_eq!(fixture.jiajia.sent().last().unwrap().0, "1");
+    say(&bridge, "me", "1 #1").await;
     let responded = fixture.jiajia.lock().responded.clone();
     assert_eq!(responded[0], ("thread-2".to_string(), json!(2), json!({ "decision": "cancel" })), "只有 cancel 时「拒绝」就是它");
-    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "只剩一张时不用带编号");
+    assert_eq!(responded[1], ("thread-1".to_string(), json!(1), json!({ "decision": "accept" })), "带编号正常批准剩下的卡片");
 }
 
 /// 卡片之后加加又说了话（比如问「选 1 还是 2」）：光秃秃的数字是在回答加加，要带编号才算审批。
@@ -977,7 +981,7 @@ async fn push_in_direct_mode_queues_failures_and_backfills_on_the_next_message()
     fixture.gateway.fail.store(false, Ordering::SeqCst);
     assert_eq!(say(&bridge, "me", "我回来了").await, Inbound::Direct);
     let backfill = fixture.gateway.texts().pop().unwrap();
-    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 「测试」出错了"), "{backfill}");
+    assert!(backfill.starts_with("你不在时：") && backfill.contains("⚠️ #1 会话「部署」") && backfill.contains("🔔 会话「测试」出错了"), "{backfill}");
     assert_eq!(fixture.gateway.tokens.lock().unwrap().last().unwrap(), "ctx-me", "补发用新 token");
     assert!(bridge.state().pending.is_empty());
     assert_eq!(say(&bridge, "me", "1").await, Inbound::Handled);
@@ -1001,7 +1005,7 @@ async fn fresh_inbound_during_a_rejected_push_flushes_it_without_a_second_prompt
         .with_priority(1)
         .up_to_n_times(1)
         .mount(&fixture.gateway.server).await;
-    tokio::join!(bridge.deliver(Kind::Reply, "同步".into(), None), async {
+    tokio::join!(bridge.deliver(Kind::Reply, "同步".into(), None, None), async {
         tokio::time::timeout(Duration::from_secs(3), received.notified()).await.unwrap();
         say(&bridge, "me", "继续").await;
     });
@@ -1030,7 +1034,7 @@ async fn long_replies_resume_after_each_confirmed_chunk_even_across_restart() {
             .up_to_n_times(1)
             .mount(&fixture.gateway.server).await;
     }
-    bridge.deliver(Kind::Reply, format!("{first}{second}{tail}"), None).await;
+    bridge.deliver(Kind::Reply, format!("{first}{second}{tail}"), None, None).await;
     assert_eq!(fixture.gateway.texts(), [first.clone()]);
     assert_eq!(bridge.state().pending.len(), 2);
     say(&bridge, "me", "继续").await;

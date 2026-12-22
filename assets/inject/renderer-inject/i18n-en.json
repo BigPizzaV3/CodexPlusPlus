@@ -1313,7 +1313,6 @@
     "水平偏移": "Horizontal offset",
     "沙箱与审批说明": "Sandbox and approval instructions",
     "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。": "Default mode for contacts without a custom setting. Send /加加 or /直连 in WeChat to switch individually.",
-    "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。": "Even outside active chats, Jiajia's approval cards and alerts are sent to WeChat; reply with a number to approve.",
     "没填 API Key 时从这个环境变量读取。": "Read from this environment variable when API Key is blank.",
     "没填项目时，用 Codex 当前选中的项目": "Uses Codex's currently selected project if left blank",
     "没填项目，用 Codex 当前选中的项目": "No project set; using Codex's current project",
