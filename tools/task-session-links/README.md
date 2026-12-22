@@ -17,11 +17,11 @@ Copy the entire `tools/task-session-links` folder into the Codex++ `user_scripts
 ## 使用 / Usage
 
 1. **关联已有会话**：在任务详情中勾选多个本地未归档会话，点击「关联」。默认按最近活动排序，每页 20 条。可按侧栏名称、原始标题、首条消息、项目路径或会话 ID 跨页搜索。支持忽略大小写、全半角、跳字（`演文PPT`）与多个关键词（`PPT 演示`）。换页或修改搜索词时保留选择。
-2. **继续或解除**：点击标题回到原会话。「解除」只移除当前任务的关联，不会删除聊天。同一会话可以关联到多个任务。
+2. **继续或解除**：点击标题或日期，按会话 ID 在当前窗口打开原会话。「解除」只移除当前任务的关联，不会删除聊天。同一会话可以关联到多个任务。
 3. **在 Codex 中开始**：在当前窗口预填新草稿。确认项目，保留首条消息中的 `[T-编号]` 并手动发送。重复操作可新开多个会话。若原任务为「待验收」，确认草稿已填好后即回到「进行中」。放弃发送时可在面板中「取消等待」，输入框内容不会被清空。
 
 1. **Link existing chats (关联已有会话).** Select local, unarchived chats and confirm with **关联**. The picker shows 20 chats per page, most recent first. Search across pages by sidebar name, original title, first message, project path or ID. Matching ignores case and character width. Type letters in order or combine words with spaces. Selections survive page and query changes.
-2. **Resume or unlink.** Click a title to open the chat. **解除** removes only this link. A chat can belong to several tasks.
+2. **Resume or unlink.** Click a title or date to open the chat by ID in the current window. **解除** removes only this link. A chat can belong to several tasks.
 3. **Start in Codex (在 Codex 中开始).** Check the project, keep the `[T-<number>]` marker in the draft and send it yourself. Repeat to start more chats in this window. A task in review returns to **In progress** once the draft is confirmed. If you abandon the draft, **取消等待** resumes tracking the existing chats without clearing the composer.
 
 ## 状态与存储 / Status and storage

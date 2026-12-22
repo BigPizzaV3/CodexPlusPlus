@@ -155,8 +155,93 @@ const css=style.slice(style.indexOf('/* 「任务面板」页'),style.indexOf('/
  assert.equal(await row(1).getAttribute('aria-pressed'),'true');
  await row(1).click();
  await submit();await wait('[data-codex-task-thread="demo-32"]');
+ // 同名会话、错误主机、被保留的后台页面都不能当作跳转成功。
+ await page.evaluate(()=>{
+   const workspace=document.querySelector('[data-app-shell-workspace]');
+   workspace.insertAdjacentHTML('afterbegin',`
+     <div data-app-shell-active-page="false"><span data-above-composer-conversation-id="demo-2"></span></div>
+     <div data-app-shell-active-page="true"><span data-above-composer-conversation-id="previous"></span></div>`);
+   window.activeMarker=document.querySelector('[data-app-shell-active-page=true] span');
+   const nav=document.createElement('nav');
+   nav.dataset.sidebarNavigationRoot='';
+   document.body.prepend(nav);
+   window.clicked=[];
+   for(const id of ['local:demo-20','remote:demo-2','local:demo-2']){
+     const row=document.createElement('div');
+     row.dataset.appActionSidebarThreadId=id;
+     row.dataset.appActionSidebarThreadHostId=id.split(':')[0];
+     row.innerHTML='<button>菜单</button><button data-interactive-row-button="true">同名会话</button>';
+     row.firstChild.onclick=()=>clicked.push('menu');
+     row.lastChild.onclick=()=>{
+       clicked.push(id);
+       setTimeout(()=>{activeMarker.dataset.aboveComposerConversationId=id.split(':')[1]},80);
+     };
+     nav.append(row);
+   }
+   window.routes=[];
+   window.addEventListener('message',e=>{
+     if(e.data.type!=='navigate-to-route'||!e.data.path.startsWith('/local/'))return;
+     routes.push(e.data.path);
+     if(e.origin===location.origin && e.source===window && e.data.path==='/local/demo-3')
+       activeMarker.dataset.aboveComposerConversationId='demo-3';
+   });
+ });
+ const active=()=>page.evaluate(()=>activeMarker.dataset.aboveComposerConversationId);
+ const closed=()=>page.waitForSelector('.codex-plus-task-page',{state:'detached',timeout:2500});
+ const reopenLinks=async()=>{
+   await page.evaluate(()=>openCodexPlusTaskBoardPage());
+   await wait('[data-codex-task-thread="demo-2"]');
+ };
+ await click('[data-codex-task-thread="demo-2"] .tsl-meta');
+ await closed();
+ assert.equal(await active(),'demo-2');
+ assert.deepEqual(await page.evaluate(()=>clicked),['local:demo-2']);
+ assert.deepEqual(await page.evaluate(()=>routes),[]);
+ await reopenLinks();
+ // 原生侧栏行存在，但正在重绘，点击无响应；应改为在当前窗口导航。
+ await page.evaluate(()=>{
+   document.querySelector('nav[data-sidebar-navigation-root]').insertAdjacentHTML('beforeend',
+     '<div data-app-action-sidebar-thread-id="local:demo-3"><button data-interactive-row-button="true">未就绪</button></div>');
+ });
+ await click('[data-codex-task-thread="demo-3"] .tsl-title');
+ await closed();
+ assert.equal(await active(),'demo-3');
+ assert.deepEqual(await page.evaluate(()=>routes),['/local/demo-3']);
+ await reopenLinks();
+ await page.evaluate(()=>{
+   const pane=activeMarker.parentElement;
+   pane.__reactFiber$test={memoizedProps:{value:{router:{
+     state:{location:{pathname:'/local/demo-3'}},
+     navigate(path){
+       window.routerTarget=path;
+       if(path==='/local/demo-32')activeMarker.dataset.aboveComposerConversationId='demo-32';
+     }
+   }}}};
+ });
+ await click('[data-codex-task-thread="demo-32"]');
+ await closed();
+ assert.equal(await active(),'demo-32');
+ assert.equal(await page.evaluate(()=>window.routerTarget),'/local/demo-32');
+ // 已在目标会话时直接显示，不再触发导航。
+ await reopenLinks();
+ await page.evaluate(()=>{window.routerTarget=null});
+ await click('[data-codex-task-thread="demo-32"] .tsl-title');
+ await closed();
+ assert.equal(await page.evaluate(()=>window.routerTarget),null);
+ assert.deepEqual(await page.evaluate(()=>routes),['/local/demo-3']);
+ await reopenLinks();
+ await page.evaluate(()=>{
+   document.querySelector('nav[data-sidebar-navigation-root]').remove();
+   delete activeMarker.parentElement.__reactFiber$test;
+ });
  await click('[data-codex-task-thread="demo-2"]');
- assert.equal(await page.evaluate(()=>window.opened),'/local/demo-2');
+ await page.waitForFunction(()=>window.lastToast?.includes('未能打开'),null,{timeout:5500});
+ assert.equal(await active(),'demo-32');
+ assert.equal(await count('.codex-plus-task-page'),1);
+ await page.evaluate(()=>{
+   closeCodexPlusPage();
+   document.querySelectorAll('[data-app-shell-active-page]').forEach(node=>node.remove());
+ });
  const previous=await page.evaluate(()=>window.syncCalls);
  await page.waitForFunction(n=>window.syncCalls>n,previous,{timeout:4500});
  assert.deepEqual(await page.evaluate(()=>links[1]),['demo-2','demo-3','demo-32']);
@@ -239,6 +324,6 @@ const css=style.slice(style.indexOf('/* 「任务面板」页'),style.indexOf('/
  assert.equal(await page.evaluate(()=>tasks[0].status),'in_review');
  assert.deepEqual(await page.evaluate(()=>actions.filter(a=>a.action==='start')),[]);
  assert.deepEqual(errors,[]);
- console.log('PASS: multi-select, stale results, escape, redraw, task isolation, unlink, reload, fuzzy search, paging, navigation and repeated starts.');
+ console.log('PASS: multi-select, stale results, escape, redraw, task isolation, unlink, reload, fuzzy search, paging, linked chat identity, sidebar fallback, failed navigation and repeated starts.');
  } finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1})

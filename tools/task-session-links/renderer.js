@@ -156,6 +156,92 @@ window.codexPlus.extension({
       }
     }
 
+    // 不按标题猜测：同名会话、不同主机以及侧栏里的菜单按钮都可能同时存在。
+    function sidebarTarget(id) {
+      const rows = document.querySelectorAll(`[data-app-action-sidebar-thread-id="local:${id}"], [data-app-action-sidebar-thread-id="${id}"]`);
+      for (const row of rows) {
+        const host = row.dataset.appActionSidebarThreadHostId;
+        if (host && host !== "local") continue;
+        const selector = `button[data-interactive-row-button], a[data-interactive-row-link][href="/local/${id}"]`;
+        const target = row.matches(selector) ? row : row.querySelector(selector);
+        if (target?.getClientRects().length && !target.matches(':disabled,[aria-disabled=true]') &&
+            !target.closest('[inert],[aria-hidden=true],[data-app-shell-active-page=false]')) return target;
+      }
+    }
+
+    function activeThread() {
+      // 同一窗口会保留后台标签页，优先核对当前页已挂载的会话。
+      for (const marker of document.querySelectorAll("[data-above-composer-conversation-id]")) {
+        if (marker.closest('[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],[hidden],[inert],[aria-hidden=true]')) continue;
+        const pane = marker.closest('[data-codex-composer-root],[data-app-shell-active-page=true]');
+        if (pane?.getClientRects().length && marker.dataset.aboveComposerConversationId) {
+          return marker.dataset.aboveComposerConversationId;
+        }
+      }
+      return ctx.currentSessionId?.() || "";
+    }
+
+    // 旧会话可能不在侧栏。只使用本窗口当前工作区的内存路由，不打开系统深链。
+    function workspaceRouter() {
+      const root = document.querySelector('[data-app-shell-active-page=true]') || document.querySelector('[data-app-shell-workspace]');
+      if (!root) return;
+      const key = Object.keys(root).find(k => k.startsWith("__reactFiber$"));
+      for (let fiber = root[key]; fiber; fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        const router = props?.value?.router ?? props?.router;
+        if (typeof router?.navigate === "function" && router.state?.location) return router;
+      }
+    }
+
+    let opening = 0;
+    async function openLinked(event) {
+      const button = event.currentTarget;
+      const board = button.closest(".codex-plus-task-page");
+      const id = button.dataset.codexTaskThread;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!board || !valid(id)) return;
+      const request = ++opening;
+      const before = activeThread();
+      const path = "/local/" + id;
+      const target = before !== id && sidebarTarget(id);
+      const aside = button.closest("[data-codex-task-detail]");
+      const key = taskKey(aside);
+      const stillHere = () => !ctx.disposed && request === opening && aside.isConnected && taskKey(aside) === key;
+      const message = () => {
+        const current = activeThread();
+        if (!stillHere() || (current && current !== before)) return;
+        window.dispatchEvent(new MessageEvent("message", {
+          data: { type: "navigate-to-route", path }, source: window, origin: window.location.origin,
+        }));
+      };
+      const route = () => {
+        const router = workspaceRouter();
+        if (!router) return message();
+        if (router.state.location.pathname === path || router.state.navigation?.location?.pathname === path) return;
+        try { Promise.resolve(router.navigate(path)).catch(message); }
+        catch { message(); }
+      };
+      if (target) target.click();
+      else if (before !== id) route();
+      for (let attempt = 0; attempt < 60; attempt++) {
+        if (ctx.disposed || request !== opening || (board.isConnected && !stillHere())) return;
+        const current = activeThread();
+        if (current === id) {
+          // 部分宿主会自行收起覆盖页；否则复用与新建草稿相同的页面清理机制。
+          if (board.isConnected && window.__codexPlusPageLayoutTargets?.overlay === board) board.remove();
+          return;
+        }
+        if (current && current !== before) return;
+        // 侧栏可能还在渲染或已失效。只在用户仍停留在同一任务时补一次路由。
+        if (target && attempt === 10 && stillHere()) route();
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      if (!ctx.disposed && request === opening) {
+        ctx.toast("未能打开关联会话，请从当前窗口的侧栏搜索该会话后重试。", { type: "warn" });
+      }
+    }
+
     function newChatButton() {
       const area = ":is(aside.app-shell-left-panel, nav[data-app-navigation-rail], [data-sidebar-navigation-root])";
       const candidates = [...document.querySelectorAll(area + " :is(button,a,[role=button])")].filter(node => {
@@ -444,7 +530,7 @@ window.codexPlus.extension({
       for (const id of ids) {
         if (!rows.isConnected) break;
         const row = el("div", "tsl-row");
-        const open = button("codex-plus-task-run", "读取中…");
+        const open = button("codex-plus-task-run", "读取中…", openLinked);
         open.disabled = true;
         const unlink = button("tsl-remove", "解除", () => {
           if (taskKey(aside) !== key) return;
@@ -469,7 +555,6 @@ window.codexPlus.extension({
           }
           describe(open, session);
           unlink.setAttribute("aria-label", "解除关联：" + title(session));
-          // 让原面板关闭页面并跳转，保持原生返回与导航行为。
           open.dataset.codexTaskThread = id;
           open.disabled = false;
         } catch {
