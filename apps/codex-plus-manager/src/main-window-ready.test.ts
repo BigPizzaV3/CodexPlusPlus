@@ -5,7 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { coordinateMainWindowReady, waitForPaintedFrames } from "./main-window-ready.ts";
 
-function runIndexHtmlHeadScripts(storedTheme: string | null, systemDark: boolean) {
+function runIndexHtmlHeadScripts(storedTheme: string | null, systemDark: boolean, hash = "") {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
   assert.ok(headMatch, "index.html 必须包含 <head>");
@@ -29,6 +29,7 @@ function runIndexHtmlHeadScripts(storedTheme: string | null, systemDark: boolean
     style,
   };
   const windowObj = {
+    location: { hash },
     localStorage: {
       getItem: (key: string) => (key === "codex-plus-theme" ? storedTheme : null),
     },
@@ -253,4 +254,11 @@ test("Rust 宿主建窗与主题切换同步 HWND / WebView2 底色并处理最�
   assert.match(libRs, /WindowEvent::ThemeChanged/, "主窗口必须监听系统主题变化以同步底色");
   assert.match(libRs, /sync_main_window_theme/, "后端必须提供运行期主题底色同步命令");
   assert.match(libRs, /windows_ensure_window_clip_children/, "Windows 主窗口需补充 WS_CLIPCHILDREN 防止最大化时父窗口背景擦除覆盖 WebView2");
+});
+
+test("Computer Use 悬浮预览固定深色，首帧主题脚本不改它", () => {
+  const preview = runIndexHtmlHeadScripts("light", false, "#cu-pip");
+  assert.equal(preview.classes.size, 0);
+  assert.equal(preview.style.backgroundColor, undefined);
+  assert.equal(runIndexHtmlHeadScripts("light", false, "#tray-panel").classes.has("light"), true);
 });
