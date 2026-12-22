@@ -42,6 +42,24 @@ pub struct LocalAttachment {
 pub struct DownloadedAttachments {
     pub attachments: Vec<LocalAttachment>,
     pub warnings: Vec<String>,
+    pub text_files: Vec<(String, String)>,
+}
+
+// 加加不能打开本地路径，直接使用本次下载校验过的内容。限制每条消息的总量。
+fn inline_text(filename: &str, bytes: &[u8], budget: usize) -> Option<String> {
+    let ext = Path::new(filename).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "txt" | "md" | "csv" | "json" | "tsv") || bytes.len() > budget || bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+#[test]
+fn only_small_text_documents_are_inlined() {
+    assert_eq!(inline_text("report.TXT", b"WX-SYNC-795", 11).as_deref(), Some("WX-SYNC-795"));
+    assert!(inline_text("report.txt", b"too long", 4).is_none());
+    assert!(inline_text("x.csv", b"x\0y", 32).is_none());
+    assert!(inline_text("x.png", b"image", 32).is_none());
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -165,9 +183,14 @@ impl MediaClient {
                 .push("微信附件数量或引用层数超过限制".into());
         }
         let mut remaining = MAX_ATTACHMENT_BYTES;
+        let mut text_budget = 32 * 1024;
         for (index, item) in items.into_iter().enumerate() {
-            match self.download_item(item, directory, remaining).await {
-                Ok((attachment, size)) => {
+            match self.download_item(item, directory, remaining, text_budget).await {
+                Ok((attachment, size, text)) => {
+                    if let Some((name, body)) = text {
+                        text_budget -= body.len();
+                        result.text_files.push((name, body));
+                    }
                     remaining -= size;
                     result.attachments.push(attachment);
                 }
@@ -181,6 +204,7 @@ impl MediaClient {
         if directory.record(&result.attachments).is_err() {
             // 归属登记失败的文件保留供排查，但不能作为已接收附件交给会话。
             result.attachments.clear();
+            result.text_files.clear();
             result.warnings.push("无法登记微信附件归属".into());
         }
         result
@@ -191,7 +215,8 @@ impl MediaClient {
         item: &WeixinMessageItem,
         directory: &Inbox,
         max_bytes: usize,
-    ) -> anyhow::Result<(LocalAttachment, usize)> {
+        text_budget: usize,
+    ) -> anyhow::Result<(LocalAttachment, usize, Option<(String, String)>)> {
         let (kind, media, hex_key, filename, expected_size, expected_md5, image_url) =
             match item.item_type {
                 2 => {
@@ -267,7 +292,8 @@ impl MediaClient {
             safe_filename(filename)
         };
         let path = directory.save(&filename, &bytes).await?;
-        Ok((LocalAttachment { path, kind }, bytes.len()))
+        let text = inline_text(&filename, &bytes, text_budget).map(|body| (filename, body));
+        Ok((LocalAttachment { path, kind }, bytes.len(), text))
     }
 
     fn download_url(&self, media: Option<&WeixinCdnMedia>, image_url: &str) -> anyhow::Result<Url> {
