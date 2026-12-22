@@ -11041,3 +11041,246 @@ fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
     assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
     assert_eq!(bad_gateway["error"]["code"], "502");
 }
+
+async fn spawn_gateway_hop_mock(
+    replies: Vec<(u16, &'static str, String)>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        for (status, content_type, reply_body) in replies {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head_str = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head_str
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            record.lock().unwrap().push(parsed);
+            let status_line = match status {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                429 => "429 Too Many Requests",
+                502 => "502 Bad Gateway",
+                _ => "500 Internal Server Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, seen, server)
+}
+
+fn gateway_hop_settings(addr: std::net::SocketAddr) -> BackendSettings {
+    let relay = RelayProfile {
+        id: codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.to_string(),
+        name: "Codex++ 本地服务".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/gw/codex/v1"),
+        upstream_base_url: format!("http://{addr}/gw/codex/v1"),
+        api_key: "cpx-gw-fixture".to_string(),
+        model: "gpt-5.4".to_string(),
+        model_list: "gpt-5.4".to_string(),
+        ..Default::default()
+    };
+    BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: relay.id.clone(),
+        relay_profiles: vec![relay],
+        ..Default::default()
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得在开启目录外模型映射时提前改写模型名，
+/// 否则自动审批（codex-auto-review）、停用模型拦截、起名与动态路由会与 /gw/codex/v1 不一致。
+#[tokio::test]
+async fn gateway_hop_preserves_unlisted_model_names_for_gateway_routing() {
+    let ok = json!({
+        "id": "resp_ok", "object": "response", "status": "completed", "output": []
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (200, "application/json", ok.clone()),
+        (200, "application/json", ok),
+    ])
+    .await;
+    let mut settings = gateway_hop_settings(addr);
+    settings.protocol_proxy_map_unlisted_models = true;
+
+    for model in ["codex-auto-review", "retired-custom-model"] {
+        let body = json!({
+            "model": model,
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 200);
+    }
+
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0]["model"], "codex-auto-review",
+        "第一跳不能把自动审批模型改成默认模型"
+    );
+    assert_eq!(
+        recorded[1]["model"], "retired-custom-model",
+        "第一跳不能把未发布/已停用模型静默改成默认模型"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得再跑一遍请求避震，
+/// 否则 429 gateway_keys_cooling 与已耗尽重试的 502 会在第一跳被重复重发。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_auto_retry_for_cooling_and_upstream_errors() {
+    let cooling = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "gateway_keys_cooling",
+            "message": "当前模型的可用凭据正在冷却，约 30 秒后恢复"
+        }
+    })
+    .to_string();
+    let bad_gateway = json!({
+        "error": { "type": "upstream_error", "message": "upstream 502" }
+    })
+    .to_string();
+
+    for (expected_status, reply) in [(429, cooling), (502, bad_gateway)] {
+        let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply),
+        ])
+        .await;
+        let mut settings = gateway_hop_settings(addr);
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_max_attempts = 2;
+        settings.protocol_proxy_auto_retry_interval_seconds = 0;
+        settings.protocol_proxy_auto_retry_status_codes = vec![429, 502, 503];
+
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings)
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, expected_status);
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(
+            count, 1,
+            "状态码 {expected_status} 在网关第一跳只应发一次，不能重复触发请求避震"
+        );
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得执行 exec 兼容改写或写入全局缓存，
+/// exec 协商必须只在网关第二跳按真实上游供应商各自隔离执行。
+#[tokio::test]
+async fn gateway_hop_skips_exec_adaptation_and_cache_pollution() {
+    let exec_rejection = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.",
+            "param": "tools[0]"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", exec_rejection.clone()),
+        (400, "application/json", exec_rejection),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "tools": [{ "type": "custom", "name": "exec", "description": "run command" }],
+        "input": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    assert!(!response.exec_adapted);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳收到 exec 400 不得自行改写重发并污染缓存"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得重复执行 v2 压缩探测与降级重发，
+/// 否则网关第二跳已返回压缩错误时，第一跳会剥掉 compaction_trigger 再发一次普通请求。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_v2_compaction_probe_and_fallback() {
+    let rejected = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported input item type: compaction_trigger"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", rejected.clone()),
+        (200, "application/json", json!({"id": "resp_unexpected", "output": []}).to_string()),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            {"type": "compaction_trigger"}
+        ]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳不得在第二跳返回 400 后剥掉 compaction_trigger 重发一次"
+    );
+    assert!(
+        recorded[0]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "compaction_trigger"),
+        "第一跳必须原样带 compaction_trigger 转给第二跳网关"
+    );
+}

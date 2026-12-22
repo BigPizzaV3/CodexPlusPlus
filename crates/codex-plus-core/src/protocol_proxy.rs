@@ -5530,7 +5530,11 @@ async fn open_responses_proxy_request_once(
         .is_some_and(|scope| scope.has_more_candidates);
     // 「请求避震」默认关闭，开着才有状态。拓展用 gateway.replaces 关掉了它：上游错误原样交回，
     // 要不要重发交给拓展的 gateway.error。
+    // 转给本机网关的第一跳（forced 为 None 且命中 CODEX_GATEWAY_RELAY_ID）不再另跑一遍请求避震：
+    // 冷却、换候选与最后候选避震全部由第二跳网关统一执行，避免 429 gateway_keys_cooling
+    // 或已耗尽重试的上游错误在第一跳被重复重发与二次整段缓冲（#3916）。
     let mut auto_retry = if forced.as_ref().is_some_and(|forced| !forced.auto_retry)
+        || (forced.is_none() && relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID)
         || crate::extension_gateway::builtin_replaced("builtin:auto-retry")
     {
         None
@@ -5637,13 +5641,17 @@ async fn open_responses_proxy_request_once(
         };
         let web_search_execution =
             web_search_execution_enabled(&settings, &relay, &request_json, request_path);
+        // Codex 托管的网关供应商：这一跳的上游就是本机网关，超时、压缩探测、exec 适配与
+        // 加密历史兼容均由第二跳按真实上游各自执行，第一跳只做原样透传（#3916）。
+        let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
         let preserve_native_request = relay.protocol == RelayProtocol::Responses
             && (request_has_compaction_trigger(&request_json)
                 || is_responses_compact_proxy_path(request_path));
         // v2 压缩把 compaction_trigger 放在 input 里。即使客户端打到旧的
         // /responses/compact 端点，也要先带 trigger 探测，被明确拒收后再走摘要降级。
         // 不能因为路径是 compact 就当成旧版原生压缩直接透传 400。
-        let probe_native_compaction = request_has_compaction_trigger(&request_json)
+        let probe_native_compaction = !via_gateway
+            && request_has_compaction_trigger(&request_json)
             && relay.protocol == RelayProtocol::Responses;
         let mut logical_body = request_json.clone();
         if relay.local_compaction_prompt_at_end_enabled()
@@ -5720,8 +5728,6 @@ async fn open_responses_proxy_request_once(
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
         }
-        // Codex 托管的网关供应商：这一跳的上游就是本机网关，它自己按候选控制超时。
-        let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
         // 起名/摘要请求只要求返回简短标题或结构化 JSON，不执行任何工具调用；
         // 但 Codex 26.1209 的临时起名 turn（如 model=gpt-6-luna）仍会随带默认工具列表
         // （含自定义工具 exec 等），转发给第三方上游时极易被 400 拒收（#3696）。
@@ -5766,7 +5772,8 @@ async fn open_responses_proxy_request_once(
                     return native_compaction_unsupported_result(error);
                 }
             };
-        let legacy_native_compaction = relay.protocol == RelayProtocol::Responses
+        let legacy_native_compaction = !via_gateway
+            && relay.protocol == RelayProtocol::Responses
             && is_responses_compact_proxy_path(request_path)
             && !request_has_compaction_trigger(&request_json);
         let is_compaction_request = compaction || probe_native_compaction || legacy_native_compaction;
@@ -5821,8 +5828,9 @@ async fn open_responses_proxy_request_once(
         // relay.api_key 里；官方登录成员按账号）。
         let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
         // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
-        // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
-        if crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
+        // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。转给本机网关的第一跳由第二跳按真实上游处理。
+        if !via_gateway
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
             && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
                 session_headers.thread_id,
                 session_headers.session_id,
@@ -5939,6 +5947,7 @@ async fn open_responses_proxy_request_once(
             crate::responses_exec::ToolAdaptation::exec()
         };
         let eligible = wire_api == UpstreamWireApi::Responses
+            && !via_gateway
             && !xai_upstream
             && !is_compaction_request
             && !experimental_local_compaction
@@ -6286,7 +6295,8 @@ async fn open_responses_proxy_request_once(
         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
         // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
-        let foreign_compaction_possible = !foreign_compaction_handoff_retried
+        let foreign_compaction_possible = !via_gateway
+            && !foreign_compaction_handoff_retried
             && wire_api == UpstreamWireApi::Responses
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
@@ -6914,7 +6924,8 @@ async fn open_responses_proxy_request_once(
         // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
         // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
         // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
-        let foreign_compaction_stream_watch = !foreign_compaction_handoff_retried
+        let foreign_compaction_stream_watch = !via_gateway
+            && !foreign_compaction_handoff_retried
             && wire_api == UpstreamWireApi::Responses
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_stream_watch = foreign_reasoning_handled
@@ -7814,8 +7825,11 @@ fn unlisted_model_replacement(
     settings: &crate::settings::BackendSettings,
     model: &str,
 ) -> Option<String> {
+    // 托管本地网关（CODEX_GATEWAY_RELAY_ID）有独立的自动审批、起名、停用模型拦截与未知模型策略，
+    // 第一跳不得提前把模型改写成默认模型（#3916）。
     if !settings.protocol_proxy_map_unlisted_models
         || settings.active_aggregate_relay_profile().is_some()
+        || settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
     {
         return None;
     }
