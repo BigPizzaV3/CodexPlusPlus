@@ -181,6 +181,8 @@ pub(crate) struct ContinuationLost(pub(crate) &'static str);
 
 /// 客户端据此重发完整上下文的错误码（OpenAI Responses WebSocket 的约定）。
 const CONTINUATION_LOST_CODE: &str = "previous_response_not_found";
+const CONTINUATION_QUOTA_RECOVERY_MESSAGE: &str =
+    "WS 续接的原供应商或 Key 额度受限，请使用完整上下文开始新响应";
 const LOCAL_ERROR_CODE: &str = "local_responses_websocket_error";
 const SUBSCRIPTION_LIMIT_CODE: &str = "subscription_limit_reached";
 const GATEWAY_KEYS_COOLING_CODE: &str = "gateway_keys_cooling";
@@ -684,6 +686,8 @@ struct ActiveResponse {
     forwarded_any_event: bool,
     /// 请求是否携带 `previous_response_id`；续接请求绝不直接切到其他账号复用旧响应 ID。
     has_previous_response_id: bool,
+    /// 原始请求携带的 `previous_response_id`，用于额度恢复时清理本地亲和映射。
+    previous_response_id: Option<String>,
     /// 失败分类标签，供路由动态记录（`RouteRecorder::step`）展示。
     failure_class: Option<&'static str>,
     /// 仅独立网关请求保存的故障转移上下文。
@@ -823,10 +827,97 @@ fn sanitize_error_identifier(raw: Option<&str>) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsFailureAction {
+    /// 非续接请求，尚未转发事件，直接由网关在本请求内切到下一个候选重发。
+    Failover,
+    /// 续接请求，尚未转发事件，原 Key 已冷却且当前路由仍有其他可用 WS 候选：
+    /// 返回 `previous_response_not_found` 引导客户端重发完整上下文重新选路。
+    RecoverResendFullContext,
+    /// 原样透传上游错误；网关模式下附带未切换原因标签。
+    PassThrough(Option<&'static str>),
+}
+
+impl WsFailureAction {
+    fn will_failover(self) -> bool {
+        matches!(self, Self::Failover)
+    }
+
+    fn no_failover_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Failover => None,
+            Self::RecoverResendFullContext => Some("continuation"),
+            Self::PassThrough(reason) => reason,
+        }
+    }
+
+    fn recovery(self) -> Option<&'static str> {
+        match self {
+            Self::RecoverResendFullContext => Some("resend_full_context"),
+            Self::Failover | Self::PassThrough(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContinuationRecoveryProbe {
+    Available,
+    NotCooled,
+    NoOtherCandidate,
+}
+
+fn candidate_supports_ws(candidate: &GatewayCandidate) -> bool {
+    let mut relay = candidate.relay.clone();
+    if crate::gateway::opencode::prepare(&mut relay, &candidate.upstream_model, None).is_err() {
+        return false;
+    }
+    relay.protocol == crate::settings::RelayProtocol::Responses
+}
+
+/// 复用现有只读路由预览（不推进轮询、不占名额、不写粘性）确认：
+/// 1. 原 Key 确实已从可用候选中排除（防止重发后又选中原 Key 死循环）；
+/// 2. 当前路由里至少存在另一个此刻可用且支持原生 Responses WS 的候选。
+fn probe_continuation_recovery(
+    gateway: &GatewayResponse,
+    request_body: &Value,
+) -> ContinuationRecoveryProbe {
+    let Ok(settings) = crate::gateway::store::GatewayStore::default().load() else {
+        return ContinuationRecoveryProbe::NoOtherCandidate;
+    };
+    let scoped = settings
+        .with_extension_providers()
+        .into_agent_scope(&gateway.plan.agent);
+    let Ok(preview) = crate::gateway::route::preview_plan_for_request(
+        &scoped,
+        &gateway.plan.agent,
+        &gateway.plan.source_model,
+        gateway.plan.conversation.as_deref(),
+        request_body,
+    ) else {
+        return ContinuationRecoveryProbe::NoOtherCandidate;
+    };
+    if preview
+        .candidates
+        .iter()
+        .any(|candidate| candidate.key == gateway.candidate.key)
+    {
+        return ContinuationRecoveryProbe::NotCooled;
+    }
+    if preview
+        .candidates
+        .iter()
+        .any(|candidate| candidate.key != gateway.candidate.key && candidate_supports_ws(candidate))
+    {
+        ContinuationRecoveryProbe::Available
+    } else {
+        ContinuationRecoveryProbe::NoOtherCandidate
+    }
+}
+
 fn ws_failure_log_detail(
     event: &Value,
     recorded: Option<&(crate::gateway::key_pool::FailureClass, Option<u64>)>,
-    will_failover: bool,
+    action: WsFailureAction,
 ) -> String {
     let error = event.pointer("/response/error").unwrap_or(&event["error"]);
     let error_type = sanitize_error_identifier(error["type"].as_str());
@@ -844,8 +935,13 @@ fn ws_failure_log_detail(
     if let Some(code) = error_code {
         parts.push(format!("code={code}"));
     }
-    if will_failover {
+    if action.will_failover() {
         parts.push("failover=true".to_string());
+    } else if let Some(reason) = action.no_failover_reason() {
+        parts.push(format!("noFailover={reason}"));
+    }
+    if let Some(recovery) = action.recovery() {
+        parts.push(format!("recovery={recovery}"));
     }
     if parts.is_empty() {
         "failed".to_string()
@@ -875,12 +971,61 @@ fn can_failover_active_response(
         && !crate::extension_gateway::builtin_replaced("builtin:gateway-failover")
 }
 
-fn record_failure(
+fn decide_ws_failure_action(
+    response: &ActiveResponse,
+    class: &crate::gateway::key_pool::FailureClass,
+    cooldown_secs: Option<u64>,
+    draining: bool,
+) -> WsFailureAction {
+    let Some(gateway) = &response.ready.gateway else {
+        return WsFailureAction::PassThrough(None);
+    };
+    if !matches!(
+        class,
+        crate::gateway::key_pool::FailureClass::QuotaExhausted { .. }
+            | crate::gateway::key_pool::FailureClass::RateLimited { .. }
+    ) {
+        return WsFailureAction::PassThrough(Some("non_quota_error"));
+    }
+    if draining {
+        return WsFailureAction::PassThrough(Some("draining"));
+    }
+    if response.forwarded_any_event {
+        return WsFailureAction::PassThrough(Some("events_forwarded"));
+    }
+    if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
+        return WsFailureAction::PassThrough(Some("failover_disabled"));
+    }
+    if !response.has_previous_response_id {
+        if can_failover_active_response(response, class, draining) {
+            return WsFailureAction::Failover;
+        }
+        return if gateway.plan.candidates.len() <= 1 {
+            WsFailureAction::PassThrough(Some("no_other_candidate"))
+        } else {
+            WsFailureAction::PassThrough(Some("retry_exhausted"))
+        };
+    }
+    // 续接请求不直接切候选（can_failover_active_response 严格要求 !has_previous_response_id）；
+    // 仅在原 Key 确实已冷却且路由中存在其他可用 WS 候选时，返回 previous_response_not_found 引导重发完整上下文。
+    if cooldown_secs.is_none()
+        || crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
+    {
+        return WsFailureAction::PassThrough(Some("not_cooled"));
+    }
+    match probe_continuation_recovery(gateway, &response.ready.body) {
+        ContinuationRecoveryProbe::Available => WsFailureAction::RecoverResendFullContext,
+        ContinuationRecoveryProbe::NotCooled => WsFailureAction::PassThrough(Some("not_cooled")),
+        ContinuationRecoveryProbe::NoOtherCandidate => {
+            WsFailureAction::PassThrough(Some("no_other_candidate"))
+        }
+    }
+}
+
+fn record_failure_effects(
     response: &mut ActiveResponse,
     status: u16,
     body: &[u8],
-    event: Option<&Value>,
-    will_failover: bool,
 ) -> Option<(crate::gateway::key_pool::FailureClass, Option<u64>)> {
     let mut recorded = None;
     if let Some(gateway) = &response.ready.gateway {
@@ -903,30 +1048,47 @@ fn record_failure(
             Instant::now(),
         )
         .map(|dur| dur.as_secs().max(1));
-        let error = event.map(|ev| ev.pointer("/response/error").unwrap_or(&ev["error"]));
-        let error_type = error.and_then(|err| sanitize_error_identifier(err["type"].as_str()));
-        let error_code = error.and_then(|err| sanitize_error_identifier(err["code"].as_str()));
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "gateway.ws_upstream_failed",
-            json!({
-                "relayId": candidate.relay.id,
-                "relayName": crate::gateway::accounts::mask_account_name(&candidate.relay.name),
-                "keyId": candidate.key.key_id,
-                "upstreamModel": candidate.upstream_model,
-                "status": status,
-                "errorType": error_type,
-                "errorCode": error_code,
-                "failureClass": class.label(),
-                "cooldownSecs": cooldown_secs,
-                "willFailover": will_failover,
-            }),
-        );
         recorded = Some((class, cooldown_secs));
     }
     if let Some(settings) = &response.ready.rotation {
         crate::relay_rotation::record_relay_request_failure(settings);
     }
     recorded
+}
+
+fn log_ws_upstream_failure(
+    response: &ActiveResponse,
+    status: u16,
+    event: Option<&Value>,
+    recorded: Option<&(crate::gateway::key_pool::FailureClass, Option<u64>)>,
+    action: WsFailureAction,
+) {
+    let (Some(gateway), Some((class, cooldown_secs))) = (&response.ready.gateway, recorded) else {
+        return;
+    };
+    let candidate = &gateway.candidate;
+    let error = event.map(|ev| ev.pointer("/response/error").unwrap_or(&ev["error"]));
+    let error_type = error.and_then(|err| sanitize_error_identifier(err["type"].as_str()));
+    let error_code = error.and_then(|err| sanitize_error_identifier(err["code"].as_str()));
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.ws_upstream_failed",
+        json!({
+            "relayId": candidate.relay.id,
+            "relayName": crate::gateway::accounts::mask_account_name(&candidate.relay.name),
+            "keyId": candidate.key.key_id,
+            "upstreamModel": candidate.upstream_model,
+            "status": status,
+            "errorType": error_type,
+            "errorCode": error_code,
+            "failureClass": class.label(),
+            "cooldownSecs": cooldown_secs,
+            "willFailover": action.will_failover(),
+            "noFailoverReason": action.no_failover_reason(),
+            "recovery": action.recovery(),
+            "hasPreviousResponseId": response.has_previous_response_id,
+            "forwardedAnyEvent": response.forwarded_any_event,
+        }),
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1460,9 +1622,10 @@ async fn open_request(
     let previous_id = body
         .get("previous_response_id")
         .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty());
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string);
     let has_previous_response_id = previous_id.is_some();
-    let previous = previous_id.and_then(|id| {
+    let previous = previous_id.as_deref().and_then(|id| {
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1606,6 +1769,7 @@ async fn open_request(
             response_id: None,
             forwarded_any_event: false,
             has_previous_response_id,
+            previous_response_id: previous_id,
             failure_class: None,
             retry,
         };
@@ -1742,6 +1906,114 @@ async fn finish_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     send_sse(ws, lane, &bytes).await?;
     if let Some(filter) = response.filter.as_mut() {
         send_sse(ws, lane, &filter.finish().await).await?;
+    }
+    Ok(())
+}
+
+struct FailureContext<'a> {
+    path: &'a str,
+    opener: &'a crate::launcher::ProxyOpener,
+    registry: &'a Arc<Mutex<Registry>>,
+    opened_tx: &'a tokio::sync::mpsc::Sender<Result<Opened, OpenFailure>>,
+    preparing: &'a mut HashMap<String, tokio::task::JoinHandle<()>>,
+    draining: bool,
+}
+
+/// 统一处理上游 WS 终态失败（连接级 error 与 lane 级 error / response.failed）：
+/// 只记账冷却一次，再按决策执行直接切候选、续接引导重发完整上下文或原样透传。
+#[allow(clippy::too_many_arguments)]
+async fn handle_upstream_terminal_failure<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    lane: String,
+    mut response: ActiveResponse,
+    status: u16,
+    payload: &[u8],
+    event: &Value,
+    text: &str,
+    record_usage: bool,
+    ctx: &mut FailureContext<'_>,
+) -> anyhow::Result<()> {
+    let recorded = record_failure_effects(&mut response, status, payload);
+    let action = match recorded.as_ref() {
+        Some((class, cooldown_secs)) => {
+            decide_ws_failure_action(&response, class, *cooldown_secs, ctx.draining)
+        }
+        None => WsFailureAction::PassThrough(None),
+    };
+    log_ws_upstream_failure(&response, status, Some(event), recorded.as_ref(), action);
+    response.log.entry.status_code = status;
+    response.log.record_stream(
+        Some("failed"),
+        None,
+        Some(ws_failure_log_detail(event, recorded.as_ref(), action)),
+    );
+    match action {
+        WsFailureAction::Failover => {
+            if let Some(mut retry) = response.retry.take()
+                && let Some(gateway) = &response.ready.gateway
+            {
+                retry.tried_keys.insert(gateway.candidate.key.clone());
+                retry.remaining = retry.remaining.saturating_sub(1);
+                retry.fallback_error = Some(text.to_string());
+                let retry_body = if retry.remaining == 0 {
+                    std::mem::take(&mut retry.body)
+                } else {
+                    retry.body.clone()
+                };
+                let retry_headers = retry.headers.clone();
+                drop(response);
+                let (opener, registry, path, sender) = (
+                    ctx.opener.clone(),
+                    ctx.registry.clone(),
+                    ctx.path.to_string(),
+                    ctx.opened_tx.clone(),
+                );
+                let task_lane = lane.clone();
+                ctx.preparing.insert(
+                    lane,
+                    tokio::spawn(async move {
+                        let result = prepare_request_with_retry(
+                            task_lane,
+                            retry_body,
+                            retry_headers,
+                            path,
+                            opener,
+                            registry,
+                            retry,
+                        )
+                        .await;
+                        let _ = sender.send(result).await;
+                    }),
+                );
+            } else {
+                forward_response_event(ws, &lane, &mut response, text, record_usage).await?;
+                finish_response(ws, &lane, &mut response).await?;
+            }
+        }
+        WsFailureAction::RecoverResendFullContext => {
+            if let Some(prev_id) = response.previous_response_id.as_deref() {
+                ctx.registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .responses
+                    .remove(prev_id);
+            }
+            drop(response);
+            send_message(
+                ws,
+                error_event_with_code(
+                    &lane,
+                    400,
+                    CONTINUATION_LOST_CODE,
+                    CONTINUATION_QUOTA_RECOVERY_MESSAGE,
+                ),
+            )
+            .await?;
+        }
+        WsFailureAction::PassThrough(_) => {
+            forward_response_event(ws, &lane, &mut response, text, record_usage).await?;
+            finish_response(ws, &lane, &mut response).await?;
+        }
     }
     Ok(())
 }
@@ -2033,7 +2305,14 @@ async fn handle_with_limit(
                             response.log.entry.status_code = 502;
                             response.log.record_stream(Some("disconnected"), None, Some(detail.clone()));
                             finish_response(&mut ws, &lane, &mut response).await?;
-                            record_failure(&mut response, 502, b"", None, false);
+                            let recorded = record_failure_effects(&mut response, 502, b"");
+                            log_ws_upstream_failure(
+                                &response,
+                                502,
+                                None,
+                                recorded.as_ref(),
+                                WsFailureAction::PassThrough(Some("upstream_closed")),
+                            );
                         }
                         send_message(&mut ws, error_event(&lane, 502, client_message)).await?;
                     }
@@ -2056,62 +2335,28 @@ async fn handle_with_limit(
                         let failed: Vec<_> = active.iter().filter(|(_, r)| r.ready.connection == id).map(|(lane, _)| lane.clone()).collect();
                         let status = error_status(&event);
                         let payload = failure_payload(&event);
-                        let class = crate::gateway::key_pool::classify_failure(
-                            status,
-                            &reqwest::header::HeaderMap::new(),
-                            &payload,
-                        );
+                        let mut ctx = FailureContext {
+                            path,
+                            opener: &opener,
+                            registry: &registry,
+                            opened_tx: &opened_tx,
+                            preparing: &mut preparing.0,
+                            draining,
+                        };
                         for lane in failed {
-                            if let Some(mut response) = active.remove(&lane) {
-                                let will_failover = can_failover_active_response(&response, &class, draining);
-                                let recorded = record_failure(&mut response, status, &payload, Some(&event), will_failover);
-                                response.log.entry.status_code = status;
-                                response.log.record_stream(
-                                    Some("failed"),
-                                    None,
-                                    Some(ws_failure_log_detail(&event, recorded.as_ref(), will_failover)),
-                                );
-                                if will_failover
-                                    && let Some(mut retry) = response.retry.take()
-                                    && let Some(gateway) = &response.ready.gateway
-                                {
-                                    retry.tried_keys.insert(gateway.candidate.key.clone());
-                                    retry.remaining = retry.remaining.saturating_sub(1);
-                                    retry.fallback_error = Some(text.to_string());
-                                    let retry_body = if retry.remaining == 0 {
-                                        std::mem::take(&mut retry.body)
-                                    } else {
-                                        retry.body.clone()
-                                    };
-                                    let retry_headers = retry.headers.clone();
-                                    drop(response);
-                                    let (opener, registry, path, sender) = (
-                                        opener.clone(),
-                                        registry.clone(),
-                                        path.to_string(),
-                                        opened_tx.clone(),
-                                    );
-                                    let task_lane = lane.clone();
-                                    preparing.0.insert(
-                                        lane,
-                                        tokio::spawn(async move {
-                                            let result = prepare_request_with_retry(
-                                                task_lane,
-                                                retry_body,
-                                                retry_headers,
-                                                path,
-                                                opener,
-                                                registry,
-                                                retry,
-                                            )
-                                            .await;
-                                            let _ = sender.send(result).await;
-                                        }),
-                                    );
-                                } else {
-                                    forward_response_event(&mut ws, &lane, &mut response, &text, false).await?;
-                                    finish_response(&mut ws, &lane, &mut response).await?;
-                                }
+                            if let Some(response) = active.remove(&lane) {
+                                handle_upstream_terminal_failure(
+                                    &mut ws,
+                                    lane,
+                                    response,
+                                    status,
+                                    &payload,
+                                    &event,
+                                    &text,
+                                    false,
+                                    &mut ctx,
+                                )
+                                .await?;
                             }
                         }
                         continue;
@@ -2130,67 +2375,33 @@ async fn handle_with_limit(
                             .pointer("/response/status")
                             .and_then(Value::as_str)
                             .is_none_or(|s| s == "completed");
-                    // 上游在输出任何内容前直接以额度耗尽 / 限流拒绝：先记账冷却并尝试在当前请求内安全切换下一候选。
+                    // lane 级终态失败（error / response.failed）：先统一记账冷却，再决定切候选、引导续接重发完整上下文或原样透传。
                     if terminal && !success && kind != "response.incomplete" {
-                        let status = error_status(&event);
-                        let payload = failure_payload(&event);
-                        let class = crate::gateway::key_pool::classify_failure(
-                            status,
-                            &reqwest::header::HeaderMap::new(),
-                            &payload,
-                        );
-                        let should_failover = active
-                            .get(&lane)
-                            .is_some_and(|response| can_failover_active_response(response, &class, draining));
-                        if should_failover
-                            && let Some(mut response) = active.remove(&lane)
-                        {
-                            let recorded = record_failure(&mut response, status, &payload, Some(&event), true);
-                            response.log.entry.status_code = status;
-                            response.log.record_stream(
-                                Some("failed"),
-                                None,
-                                Some(ws_failure_log_detail(&event, recorded.as_ref(), true)),
-                            );
-                            if let Some(mut retry) = response.retry.take()
-                                && let Some(gateway) = &response.ready.gateway
-                            {
-                                retry.tried_keys.insert(gateway.candidate.key.clone());
-                                retry.remaining = retry.remaining.saturating_sub(1);
-                                retry.fallback_error = Some(text.to_string());
-                                let retry_body = if retry.remaining == 0 {
-                                    std::mem::take(&mut retry.body)
-                                } else {
-                                    retry.body.clone()
-                                };
-                                let retry_headers = retry.headers.clone();
-                                drop(response);
-                                let (opener, registry, path, sender) = (
-                                    opener.clone(),
-                                    registry.clone(),
-                                    path.to_string(),
-                                    opened_tx.clone(),
-                                );
-                                let task_lane = lane.clone();
-                                preparing.0.insert(
-                                    lane,
-                                    tokio::spawn(async move {
-                                        let result = prepare_request_with_retry(
-                                            task_lane,
-                                            retry_body,
-                                            retry_headers,
-                                            path,
-                                            opener,
-                                            registry,
-                                            retry,
-                                        )
-                                        .await;
-                                        let _ = sender.send(result).await;
-                                    }),
-                                );
-                                continue;
-                            }
+                        if let Some(response) = active.remove(&lane) {
+                            let status = error_status(&event);
+                            let payload = failure_payload(&event);
+                            let mut ctx = FailureContext {
+                                path,
+                                opener: &opener,
+                                registry: &registry,
+                                opened_tx: &opened_tx,
+                                preparing: &mut preparing.0,
+                                draining,
+                            };
+                            handle_upstream_terminal_failure(
+                                &mut ws,
+                                lane,
+                                response,
+                                status,
+                                &payload,
+                                &event,
+                                &text,
+                                true,
+                                &mut ctx,
+                            )
+                            .await?;
                         }
+                        continue;
                     }
                     let Some(response) = active.get_mut(&lane) else {
                         continue;
@@ -2212,8 +2423,7 @@ async fn handle_with_limit(
                     }
                     if terminal {
                         finish_response(&mut ws, &lane, response).await?;
-                        let status = error_status(&event);
-                        response.log.entry.status_code = if success || kind == "response.incomplete" { 200 } else { status };
+                        response.log.entry.status_code = 200;
                         if success {
                             response.log.record_stream(None, None, None);
                             response.log.record_final_response(response.transformer.final_response_usage());
@@ -2228,16 +2438,8 @@ async fn handle_with_limit(
                             if let Some(settings) = &response.ready.rotation {
                                 crate::relay_rotation::record_relay_request_event(settings, crate::relay_rotation::RotationEvent::Success);
                             }
-                        } else if kind == "response.incomplete" {
-                            response.log.record_stream(Some("incomplete"), None, None);
                         } else {
-                            let payload = failure_payload(&event);
-                            let recorded = record_failure(response, status, &payload, Some(&event), false);
-                            response.log.record_stream(
-                                Some("failed"),
-                                None,
-                                Some(ws_failure_log_detail(&event, recorded.as_ref(), false)),
-                            );
+                            response.log.record_stream(Some("incomplete"), None, None);
                         }
                         active.remove(&lane);
                     }
@@ -2319,6 +2521,7 @@ mod retry_state_tests {
             response_id: None,
             forwarded_any_event: false,
             has_previous_response_id: false,
+            previous_response_id: None,
             failure_class: None,
             retry: Some(multi),
         };
