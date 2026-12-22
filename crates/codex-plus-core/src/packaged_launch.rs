@@ -921,9 +921,9 @@ pub fn existing_main_instance_compat_mismatch_message(
         .collect::<Vec<_>>()
         .join(", ");
     let state_hint = if compat_enabled {
-        "未携带当前虚拟账号（本地账号）所需的本地证书与后端环境变量"
+        "未携带「解锁更多入口」所需的本地证书与启动环境变量"
     } else {
-        "仍携带旧的虚拟账号（本地账号）证书参数，而当前设置已关闭虚拟账号"
+        "仍携带旧的「解锁更多入口」证书参数，而当前设置已关闭「解锁更多入口」"
     };
     format!(
         "检测到正在运行的同包 Codex 主进程（{executable_name}，PID {ids}）{state_hint}。\
@@ -2862,13 +2862,15 @@ mod tests {
             existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], true);
         assert!(enabled_msg.contains("ChatGPT.exe"));
         assert!(enabled_msg.contains("28480"));
-        assert!(enabled_msg.contains("虚拟账号"));
+        assert!(enabled_msg.contains("解锁更多入口"));
+        assert!(!enabled_msg.contains("虚拟账号"));
         assert!(enabled_msg.contains("重启 Codex"));
         assert!(enabled_msg.contains("432"));
 
         let disabled_msg =
             existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], false);
-        assert!(disabled_msg.contains("已关闭虚拟账号"));
+        assert!(disabled_msg.contains("已关闭「解锁更多入口」"));
+        assert!(!disabled_msg.contains("虚拟账号"));
         assert!(disabled_msg.contains("重启 Codex"));
     }
 

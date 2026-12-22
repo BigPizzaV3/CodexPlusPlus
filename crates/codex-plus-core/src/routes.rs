@@ -618,7 +618,7 @@ pub async fn handle_bridge_request(
             Ok(settings) => {
                 let active = settings.chatgpt_compat_enabled && ctx.settings.chatgpt_compat_active();
                 if !active {
-                    Err(anyhow::anyhow!("当前未启用虚拟账号，无法写入兼容账号推理偏好"))
+                    Err(anyhow::anyhow!("当前未开启「解锁更多入口」，无法写入账号推理偏好"))
                 } else {
                     let store = ctx.settings.chatgpt_account_settings_store();
                     let baseline = crate::chatgpt_compat::settings_user_baseline_body();
@@ -2727,6 +2727,7 @@ mod chatgpt_compat_visibility_route_tests {
         )
         .await;
         assert_eq!(res["status"], "failed");
-        assert!(res["message"].as_str().unwrap().contains("虚拟账号"));
+        assert!(res["message"].as_str().unwrap().contains("解锁更多入口"));
+        assert!(!res["message"].as_str().unwrap().contains("虚拟账号"));
     }
 }

@@ -360,11 +360,14 @@ describe("dream skin theme helpers", () => {
         const run = fn => fn(), refreshSettings = () => {}, t = x => x, isSuccessStatus = status => status === "ok";
         ${js}
         return restoreDreamSkin;
-      `)((...args: unknown[]) => { calls.push(args); return { status }; }, (flag: boolean) => pending.push(flag),
-        (_title: string, result: unknown) => notices.push(result));
+      `)(
+        (...args: unknown[]) => { calls.push(args); return { status, restartRequired: status === "ok" }; },
+        (flag: boolean) => pending.push(flag),
+        (_title: string, result: unknown) => notices.push(result),
+      );
       await restore();
       assert.deepEqual(calls, [["restore_dream_skin", { request: { debugPort: 9333, helperPort: 58000 } }]]);
-      assert.deepEqual(notices, [{ status }]);
+      assert.deepEqual(notices, [{ status, restartRequired: status === "ok" }]);
       assert.deepEqual(pending, status === "ok" ? [true] : []);
     }
     assert.match(readAppSource(), /skinRestartPending=\{dreamSkinRestartPending\}/);
@@ -372,7 +375,71 @@ describe("dream skin theme helpers", () => {
     const restoreCommand = commands.match(/pub async fn restore_dream_skin\b[^]*?^\}/m)?.[0];
     assert.ok(restoreCommand);
     assert.doesNotMatch(restoreCommand, /reload_dream_skin_live/);
-    assert.match(restoreCommand, /pending_restart\(false, false\)/);
+  });
+
+  it("only sets restart pending on restore when backend reports restartRequired", async () => {
+    const source = ts.createSourceFile("App.tsx", await readFile(new URL("App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const handlers: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isVariableDeclaration(node) && ["dreamSkinRequest", "restoreDreamSkin"].includes(node.name.getText())) handlers.push(`const ${node.getText()};`);
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    const js = ts.transpileModule(handlers.join("\n"), { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText;
+    for (const [restartRequired, expectedPending] of [[false, false], [true, true]] as const) {
+      const pending: boolean[] = [];
+      const restore = new Function("call", "setDreamSkinRestartPending", "showResultNotice", `
+        const overview = { latest_launch: { debug_port: 9333, helper_port: 58000 } };
+        const run = fn => fn(), refreshSettings = () => {}, t = x => x, isSuccessStatus = status => status === "ok";
+        ${js}
+        return restoreDreamSkin;
+      `)(() => ({ status: "ok", restartRequired, message: "" }), (flag: boolean) => pending.push(flag), () => {});
+      await restore();
+      assert.deepEqual(pending, [expectedPending], `restartRequired=${restartRequired}`);
+    }
+
+    // Codex 内皮肤页：实时清理成功且无需重启时不展示「重启 Codex」按钮；需重启时展示。
+    const root = { isConnected: true, innerHTML: "", closest: () => null, querySelector: () => null };
+    let restoreReply: Record<string, unknown> = {
+      status: "ok",
+      restartRequired: false,
+      message: "已恢复 Codex 原始外观。",
+      moduleInstalled: true,
+      enabled: false,
+      paused: false,
+      themes: [],
+    };
+    const skinApi = new Function("codexPlusDreamSkinPlatform", "postJson", "escapeHtml", "root", `
+      ${page}
+      codexPlusSkinState.root = root;
+      return { load: codexPlusSkinLoad, restore: codexPlusSkinRestore, activate: codexPlusSkinActivate, state: codexPlusSkinState };
+    `)(
+      "macos",
+      async (_route: string, payload: Record<string, unknown>) => (
+        payload.action === "restore"
+          ? restoreReply
+          : { status: "ok", moduleInstalled: true, enabled: true, paused: false, themes: [] }
+      ),
+      String,
+      root,
+    );
+    await skinApi.load();
+    await skinApi.restore();
+    assert.equal(skinApi.state.pendingRestart, false, "无需重启时 pendingRestart 应为 false");
+    assert.ok(!root.innerHTML.includes('data-skin-action="restart"'), "无需重启时不应渲染重启按钮");
+
+    restoreReply = {
+      status: "ok",
+      restartRequired: true,
+      message: "外观配置已恢复，重启 Codex 后完整生效。",
+      moduleInstalled: true,
+      enabled: false,
+      paused: false,
+      themes: [],
+    };
+    await skinApi.restore();
+    assert.equal(skinApi.state.pendingRestart, true, "需要重启时 pendingRestart 应为 true");
+    assert.ok(root.innerHTML.includes('data-skin-action="restart"'), "需要重启时应渲染重启按钮");
   });
 
   it("no longer opens the asset protocol now that skin images are shown inside Codex", async () => {

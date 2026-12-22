@@ -153,24 +153,37 @@ fn install_entry(program: &Path, entry: &Path) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let same = |a: &Path, b: &Path| -> Option<bool> {
-            let (a, b) = (std::fs::metadata(a).ok()?, std::fs::metadata(b).ok()?);
-            Some(a.len() == b.len() && a.modified().ok()? == b.modified().ok()?)
-        };
-        if same(&program, entry) == Some(true) {
-            return Ok(());
-        }
-        // 旧入口可能正被还没退出的 Codex 占用：先改名让开，下次再清。
-        let old = entry.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        if entry.exists() {
-            std::fs::rename(entry, &old).context("旧的登录代理入口正在使用")?;
-        }
-        if std::fs::hard_link(&program, entry).is_err() {
-            std::fs::copy(&program, entry).context("写入登录代理入口失败")?;
-        }
-        Ok(())
+        install_entry_by_replace(&program, entry)
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn install_entry_by_replace(program: &Path, entry: &Path) -> anyhow::Result<()> {
+    let same = |a: &Path, b: &Path| -> Option<bool> {
+        let (a, b) = (std::fs::metadata(a).ok()?, std::fs::metadata(b).ok()?);
+        Some(a.len() == b.len() && a.modified().ok()? == b.modified().ok()?)
+    };
+    if same(program, entry) == Some(true) {
+        return Ok(());
+    }
+    // 旧入口可能正被还没退出的 Codex 占用：先改名让开，下次再清。
+    let old = entry.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    let moved_old = if entry.exists() {
+        std::fs::rename(entry, &old).context("旧的登录代理入口正在使用")?;
+        true
+    } else {
+        false
+    };
+    if std::fs::hard_link(program, entry).is_err() {
+        if let Err(error) = std::fs::copy(program, entry) {
+            if moved_old {
+                let _ = std::fs::rename(&old, entry);
+            }
+            return Err(error).context("写入登录代理入口失败");
+        }
+    }
+    Ok(())
 }
 
 /// 内核是命令行程序，本程序不是：Windows 上不压住会弹出黑窗口。
@@ -692,5 +705,22 @@ base_url = "https://borrowed.example/v1"
         let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
         assert_eq!(envs[std::ffi::OsStr::new(CLI_PATH_ENV)], None);
         assert_eq!(envs[std::ffi::OsStr::new(RUNTIME_CLI_PATH_ENV)].unwrap(), "/App/bin/codex");
+    }
+
+    #[test]
+    fn windows_install_entry_restores_previous_entry_when_link_and_copy_both_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("codex.exe");
+        let missing_program = dir.path().join("missing-program.exe");
+        std::fs::write(&entry, "previous-binary").unwrap();
+
+        let err = install_entry_by_replace(&missing_program, &entry);
+        assert!(err.is_err(), "源程序不存在时应失败");
+        assert_eq!(
+            std::fs::read_to_string(&entry).unwrap(),
+            "previous-binary",
+            "硬链接和复制都失败时必须把旧入口改回来"
+        );
+        assert!(!entry.with_extension("old").exists(), "旧入口还原后不应残留 .old 文件");
     }
 }

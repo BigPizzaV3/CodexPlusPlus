@@ -49,6 +49,7 @@ pub struct DreamSkinRuntimeStatus {
     pub enabled: bool,
     pub paused: bool,
     pub live_applied: bool,
+    pub restart_required: bool,
     pub checks: Vec<DreamSkinCheck>,
 }
 
@@ -59,6 +60,7 @@ impl DreamSkinRuntimeStatus {
             enabled,
             paused,
             live_applied: false,
+            restart_required: false,
             checks: vec![check(
                 "runtime",
                 "Codex 运行状态",
@@ -74,11 +76,28 @@ impl DreamSkinRuntimeStatus {
             enabled,
             paused,
             live_applied: false,
+            restart_required: true,
             checks: vec![check(
                 "runtime",
                 "Codex 运行状态",
                 DreamSkinCheckLevel::Warning,
                 "主题已保存，需要重启 Codex 后完整切换。",
+            )],
+        }
+    }
+
+    pub fn restored() -> Self {
+        Self {
+            state: DreamSkinState::Pass,
+            enabled: false,
+            paused: false,
+            live_applied: false,
+            restart_required: false,
+            checks: vec![check(
+                "runtime",
+                "Codex 运行状态",
+                DreamSkinCheckLevel::Pass,
+                "皮肤已关闭，Codex 已恢复原始外观。",
             )],
         }
     }
@@ -226,6 +245,7 @@ pub async fn dream_skin_status(debug_port: u16) -> DreamSkinRuntimeStatus {
             enabled: false,
             paused: settings.codex_app_dream_skin_paused,
             live_applied: false,
+            restart_required: false,
             checks: vec![check(
                 "settings",
                 "皮肤设置",
@@ -240,6 +260,7 @@ pub async fn dream_skin_status(debug_port: u16) -> DreamSkinRuntimeStatus {
             enabled: true,
             paused: true,
             live_applied: false,
+            restart_required: false,
             checks: vec![check(
                 "settings",
                 "皮肤设置",
@@ -256,6 +277,7 @@ pub async fn dream_skin_status(debug_port: u16) -> DreamSkinRuntimeStatus {
             enabled: true,
             paused: false,
             live_applied: false,
+            restart_required: false,
             checks: vec![identity],
         };
     }
@@ -273,6 +295,7 @@ pub async fn dream_skin_status(debug_port: u16) -> DreamSkinRuntimeStatus {
         enabled: true,
         paused: false,
         live_applied,
+        restart_required: false,
         checks,
     }
 }
@@ -361,7 +384,7 @@ pub async fn reload_dream_skin_live(debug_port: u16) -> anyhow::Result<()> {
 
 pub async fn restore_dream_skin(debug_port: u16) -> anyhow::Result<()> {
     let live_result = pause_dream_skin_live(debug_port).await;
-    crate::dream_skin::sync_default_dream_skin_base_theme(
+    let _ = crate::dream_skin::sync_default_dream_skin_base_theme(
         false,
         &crate::settings::DreamSkinThemeConfig::default(),
     )?;

@@ -989,7 +989,7 @@ where
         }
         timeline.mark("dream_skin_theme", 30);
         #[cfg(windows)]
-        crate::dream_skin::sync_dream_skin_base_theme_in_home(
+        let _ = crate::dream_skin::sync_dream_skin_base_theme_in_home(
             &home,
             &hooks.state_dir(),
             settings.enhancements_enabled
@@ -1285,11 +1285,8 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings, codex
     ));
     match crate::chatgpt_compat_apply::reconcile(home, enabled, codex_running) {
         Ok(()) if enabled => {
-            if !codex_running && let Err(error) = crate::chatgpt_compat_apply::prefer_work_home(home) {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.chatgpt_compat_work_home_failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+            if !codex_running {
+                prefer_work_home_nonfatal(home);
             }
             if let Err(error) = crate::chatgpt_compat::start().await {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1343,6 +1340,15 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings, app_dir: &Path) -> Vec<
     }
 }
 
+fn prefer_work_home_nonfatal(home: &Path) {
+    if let Err(error) = crate::chatgpt_compat_apply::prefer_work_home(home) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_work_home_failed",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
+}
+
 /// Codex 刚退出、还没重新启动：把以前写进文件的虚拟账号换成内存登录，返回这次启动该带的环境变量。
 fn launch_env_after_codex_stopped(
     settings: &BackendSettings,
@@ -1355,8 +1361,20 @@ fn launch_env_after_codex_stopped(
     }
     let home = instance.codex_home.clone().unwrap_or_else(crate::relay_config::default_codex_home_dir);
     match crate::chatgpt_compat_apply::migrate_to_memory(&home) {
-        Ok(true) => codex_launch_env(settings, app_dir),
-        Ok(false) => env,
+        Ok(true) => {
+            // 刚迁移到内存登录且旧 Codex 已退出：补写「工作」首页偏好。
+            if crate::chatgpt_compat_apply::written() || crate::codex_login_proxy::active_for(&home) {
+                prefer_work_home_nonfatal(&home);
+            }
+            codex_launch_env(settings, app_dir)
+        }
+        Ok(false) => {
+            // 兼容登录已在内存或文件模式下生效时，补调一次首页默认「工作」，弥补运行中跳过写入的情况。
+            if crate::chatgpt_compat_apply::written() || crate::codex_login_proxy::active_for(&home) {
+                prefer_work_home_nonfatal(&home);
+            }
+            env
+        }
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.chatgpt_compat_migration_failed",
@@ -8018,7 +8036,7 @@ async fn launch_packaged_main_in_package_context(
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
             if direct_for_env {
-                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+                anyhow::bail!("通过包上下文启动 Codex（以注入「解锁更多入口」/启动环境变量）失败：{error:#}");
             }
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
@@ -12666,5 +12684,102 @@ mod injection_budget_tests {
             ),
             Some(super::proxy_memory::Route::Gateway)
         );
+    }
+
+    #[test]
+    fn launch_env_after_codex_stopped_prefers_work_home_when_compat_active() {
+        let _lock = crate::paths::settings_path_test_guard();
+        let state_dir = tempfile::tempdir().unwrap();
+        let prev_state = std::env::var_os(crate::paths::STATE_DIR_ENV);
+        unsafe { std::env::set_var(crate::paths::STATE_DIR_ENV, state_dir.path()) };
+
+        let setup_home = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("config.toml"),
+                "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"sk-x\"\n",
+            )
+            .unwrap();
+            let db = rusqlite::Connection::open(dir.path().join(".codex-global-state.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID",
+            )
+            .unwrap();
+            dir
+        };
+        let work_mode = |home: &std::path::Path| -> Option<String> {
+            let db = rusqlite::Connection::open(home.join(".codex-global-state.sqlite")).unwrap();
+            db.query_row(
+                "SELECT value FROM settings WHERE key = 'home-composer-mode-v1'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()
+        };
+
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.chatgpt_compat_enabled = true;
+        let fake_app = tempfile::tempdir().unwrap();
+
+        // 1. 兼容登录未实际生效时，不应写入工作首页偏好。
+        let inactive_home = setup_home();
+        let inactive_instance = super::LaunchInstance {
+            codex_home: Some(inactive_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &inactive_instance,
+            Vec::new(),
+        );
+        assert_eq!(work_mode(inactive_home.path()), None, "兼容登录未生效时不应写入");
+
+        // 2. 内存登录已生效（migrate_to_memory 返回 Ok(false)）：停止旧 Codex 后应补写「工作」首页。
+        let memory_home = setup_home();
+        crate::codex_login_proxy::activate(memory_home.path()).unwrap();
+        let memory_instance = super::LaunchInstance {
+            codex_home: Some(memory_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &memory_instance,
+            Vec::new(),
+        );
+        let memory_mode = work_mode(memory_home.path());
+        crate::codex_login_proxy::deactivate().unwrap();
+
+        // 3. 文件登录迁移到内存登录（migrate_to_memory 返回 Ok(true)）：同样应补写「工作」首页。
+        let files_home = setup_home();
+        crate::chatgpt_compat_apply::reconcile_with(
+            files_home.path(),
+            true,
+            crate::chatgpt_compat_apply::LoginMode::Files,
+        )
+        .unwrap();
+        let files_instance = super::LaunchInstance {
+            codex_home: Some(files_home.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _ = super::launch_env_after_codex_stopped(
+            &settings,
+            fake_app.path(),
+            &files_instance,
+            Vec::new(),
+        );
+        let files_mode = work_mode(files_home.path());
+        let _ = crate::chatgpt_compat_apply::disable(files_home.path());
+
+        unsafe {
+            match prev_state {
+                Some(prev) => std::env::set_var(crate::paths::STATE_DIR_ENV, prev),
+                None => std::env::remove_var(crate::paths::STATE_DIR_ENV),
+            }
+        }
+
+        assert_eq!(memory_mode.as_deref(), Some("\"work\""), "Ok(false) 路径应补调 prefer_work_home");
+        assert_eq!(files_mode.as_deref(), Some("\"work\""), "Ok(true) 路径应补调 prefer_work_home");
     }
 }

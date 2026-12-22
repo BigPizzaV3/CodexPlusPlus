@@ -3342,13 +3342,13 @@ export function App() {
     return result;
   };
 
-  /// 皮肤急救入口：关掉皮肤并恢复 Codex 原始外观；命令只记为待应用，重启 Codex 后完整生效（提示文案来自命令结果）。
+  /// 皮肤急救入口：关掉皮肤并恢复 Codex 原始外观；仅在基础主题文件变动或无法实时清理时标记需重启。
   const restoreDreamSkin = async () => {
     const result = await run(() => call<DreamSkinRuntimeResult>("restore_dream_skin", dreamSkinRequest()));
     if (!result) return;
     await refreshSettings(true);
     showResultNotice(t("皮肤管理"), result);
-    if (isSuccessStatus(result.status)) setDreamSkinRestartPending(true);
+    if (isSuccessStatus(result.status)) setDreamSkinRestartPending(result.restartRequired === true);
   };
 
   // 页面拿到的操作：方法引用整个生命周期不变、调用时总读最新 state（以前是依赖列表很长的 useMemo，

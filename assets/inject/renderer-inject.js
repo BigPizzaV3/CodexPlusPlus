@@ -1034,6 +1034,7 @@
     "Codex 插件市场暂时不可用": "Codex plugin marketplace is temporarily unavailable",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex Plugin Marketplace currently only supports local installation. Please switch to the local host.",
     "Codex 插件市场请求失败": "Codex plugin marketplace request failed",
+    "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex local service connection is off. Sign-in selection is saved; connect it before applying.",
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex is currently aggregated via Local Service. Click Use on any provider to switch directly (Local Service will disconnect automatically).",
     "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex UI and built-in Plugin availability is mostly controlled by Statsig remote flags. Overrides here affect only local UI and local Plugin capabilities; server-side features (Cloud tasks, real quotas) are unchanged. Selections are saved in Codex++ settings and ",
@@ -1047,6 +1048,7 @@
     "Codex 自带、但设置里没有入口的几项。保存后新会话立即生效，已打开的会话保持原样；同时写进 Codex++ 通用配置，切换供应商不会丢。": "Built-in Codex options without native settings UI. Takes effect immediately for new chats while open chats stay unchanged; saved to Codex++ common config so switching providers won't lose them.",
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Route Codex requests through macOS / Windows system proxy settings.",
     "Codex 跑任务时让电脑不进入睡眠。": "Keep your computer awake while Codex is running tasks.",
+    "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Another tool has taken over the Codex configuration. Restore the local service connection first.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Added \"Codex++ Extension Hooks\" to Codex config. Trust it once in Codex Hooks settings; it takes effect in new chats.",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。": "“Codex++ extension hooks” was added to the Codex config. Trust it once in Codex's Hooks settings; it applies to new conversations.",
     "Codex 钩子": "Codex hooks",
@@ -1140,6 +1142,7 @@
     "UI 配置已刷新，enable_i18n=true": "UI config refreshed, enable_i18n=true",
     "Ultrafast 模式": "Ultrafast Mode",
     "Visualize（交互式图表与 3D 可视化）": "Visualize (Interactive Charts & 3D)",
+    "WSL 连接不使用官方登录身份；当前选择无法在此连接生效": "The WSL connection does not use official sign-in identity. This selection cannot apply there.",
     "Windows 上的沙箱服务。": "Sandbox service on Windows.",
     "Windows 上精准探测 PowerShell 版本以适配命令语法。": "Detect the exact PowerShell version on Windows to adapt command syntax.",
     "Windows 侧 CODEX_HOME": "Windows-side CODEX_HOME",
@@ -1291,6 +1294,8 @@
     "主页": "Homepage",
     "主题 id 只能是字母、数字、_、-": "Theme ID may only contain letters, numbers, _, and -",
     "主题名称": "Theme name",
+    "主题已保存，基础主题配置已更新，重启 Codex 后生效。": "Theme saved. Base theme config was updated; restart Codex to take effect.",
+    "主题已应用；基础主题配置已更新，重启 Codex 后完整生效。": "Theme applied. Base theme config was updated; restart Codex for full effect.",
     "主题市场": "Theme marketplace",
     "主题库是空的。": "Theme library is empty.",
     "主题来源": "Theme source",
@@ -1839,6 +1844,7 @@
     "外观": "Appearance",
     "外观与阅读": "Appearance and reading",
     "外观模式": "Appearance",
+    "外观配置已恢复，重启 Codex 后完整生效。": "Appearance settings restored. Restart Codex for changes to take full effect.",
     "外部抓取或不可信文本按工具输出边界封装，降低提示注入风险。": "Wrap fetched or untrusted text inside tool output boundaries to reduce prompt injection risk.",
     "外部浏览器": "External Browser",
     "多个代理之间通过留言板交换消息。": "Let multiple agents exchange messages via a shared board.",
@@ -1968,7 +1974,7 @@
     "局域网监听未启动，请关闭后重新开启。": "The LAN listener is not running. Turn LAN access off and on again.",
     "屏蔽模型切换提示": "Suppress Model Switch Notice",
     "嵌套审批上下文": "Nested Approval Context",
-    "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex": "Workspace requests still point to the disabled virtual account service. Reconnect and restart Codex.",
+    "工作区仍指向已关闭的「解锁更多入口」服务，请重新接入后重启 Codex": "Workspace requests still point to the disabled \"Unlock more entries\" service. Reconnect and restart Codex.",
     "工作区依赖": "Workspace Dependencies",
     "工作区用量提醒": "Workspace Usage Alerts",
     "工作目录": "Working directory",
@@ -2030,16 +2036,18 @@
     "已安装人物壁纸，可单独卸载。": "The portrait wallpaper is installed. You can uninstall it separately.",
     "已安装（停用）": "Installed (Disabled)",
     "已导入": "Imported",
-    "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Reset virtual account Available Reasoning Efforts to defaults and verified (reload Codex if new chats in this window do not update immediately).",
+    "已将「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Reset Available Reasoning Efforts to defaults and verified (reload Codex if new chats in this window do not update immediately).",
     "已弃用": "Deprecated",
     "已归档": "Archived",
+    "已恢复 Codex 原始外观。": "Restored Codex to its original appearance.",
+    "已恢复 Codex 原始外观，下次启动 Codex 生效。": "Original Codex appearance restored. Takes effect the next time you launch Codex.",
     "已打开": "Open",
     "已打开：下面的覆盖在页面重新加载后生效。": "Enabled: overrides below take effect after reloading the page.",
     "已扫码，请在手机上确认": "Scanned. Confirm on your phone",
     "已按 prompt 展开参数，按回车发送": "Arguments expanded from prompt; press Enter to send",
     "已收藏（在 Codex++ 里收藏的模型）": "Starred (models starred in Codex++)",
     "已断开本地服务，Codex 改回直连。": "Disconnected from Local Service; Codex switched back to Direct.",
-    "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Updated virtual account Available Reasoning Efforts and verified (reload Codex if new chats in this window do not update immediately).",
+    "已更新「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Updated Available Reasoning Efforts and verified (reload Codex if new chats in this window do not update immediately).",
     "已添加消息书签": "Message bookmarked",
     "已添加的项目目录": "Added project directories",
     "已生效": "Active",
@@ -2087,6 +2095,7 @@
     "开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。": "In-development or deprecated features may destabilize sessions or cause data loss; removed ones may have no effect when written—the panel reads back and reports actual status. Descriptions are supplemented by Codex++, with server-provided descriptions taking priority. Server-enforced capabilities (Cloud tasks, real quotas) are unaffected.",
     "开启": "On",
     "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。": "When enabled, switching to this pool also writes the default member's ChatGPT credentials into Codex (keeping the proxy key) so the account stays signed in.",
+    "开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "Opens Code review, Images, Library, and more while models still use the selected provider. Launch Codex from Codex++.",
     "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。": "Automatically overrides Statsig flag 1186680773 when enabled (no Statsig master switch needed) and adds Ultra if Available Reasoning Levels was customized; the model must still support ultra.",
     "开启远程控制会中断正在独立后台运行的微信专注轮次。": "Enabling remote control interrupts WeChat Focus turns running independently in the background.",
     "开始记录": "Start Recording",
@@ -2105,8 +2114,8 @@
     "当前 Codex 构建没有可用的 Statsig 刷新接口": "This Codex build has no available Statsig refresh interface",
     "当前 Codex 版本无法登记项目归属，原旁支已保留": "This Codex version cannot register project ownership; original branch kept",
     "当前 Codex 版本的旁支接口尚未就绪": "Branch API is not ready in this Codex version",
-    "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "Virtual account mode active, but compat account preferences could not be loaded. Adjust this in native Settings → General → Persistent mode instead of editing unused local hidden settings.",
-    "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "Virtual account mode active: new chats read the compat account preference (model_picker_reasoning_effort_visibility). Changes here read and update that preference only; reload Codex or use native Settings → General → Persistent mode if this window does not refresh immediately.",
+    "当前 auth 与显式选择不一致": "auth.json does not match the selected login identity",
+    "当前 auth 仍有登录凭据": "auth.json still contains sign-in credentials",
     "当前主题": "Current theme",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "The skin engine used by the current theme does not support wallpaper translucency.",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "The session provider does not match Local Service. This message will be handled by the native session and may still use the previous provider.",
@@ -2122,6 +2131,8 @@
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "No native Save As API is available in this client; recovery log is still saved locally.",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "No file-save API is available in this client to export the recovery log.",
     "当前宿主未启用会话上下文设置": "Session context settings are not enabled on this host",
+    "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "\"Unlock more entries\" is on, but the account preference could not be loaded. Adjust this in native Settings → General → Persistent mode instead of editing unused local hidden settings.",
+    "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "\"Unlock more entries\" is on: new chats read the account preference (model_picker_reasoning_effort_visibility). Changes here update that preference only; reload Codex or use native Settings → General → Persistent mode if this window does not refresh immediately.",
     "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "Signed in to a ChatGPT account: new chats use account-level preferences instead of local hidden settings. Adjust this in native Settings → General → Persistent mode or the reasoning effort menu.",
     "当前文件": "Current file",
     "当前无法安全还原，请先处理上面的文件问题。": "Restoration is blocked. Resolve the file issues above first.",
@@ -2139,7 +2150,10 @@
     "当前版本不支持这种类型，Codex 会跳过": "Unsupported hook type in this version; Codex will skip it",
     "当前环境不支持麦克风录音": "Microphone recording is not supported in this environment",
     "当前环境无法转换本地 SenseVoice 音频": "Unable to convert local SenseVoice audio in this environment",
+    "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口": "The current provider is an official sign-in or the built-in OpenAI provider, whose model requests need a real sign-in. Switch to an API key provider or the local service to unlock more entries",
+    "当前直连配置不支持所选登录状态；请先调整连接身份": "The direct connection does not support the selected sign-in state. Change its session identity first.",
     "当前纯 API 供应商不可用": "The current API-only provider is unavailable.",
+    "当前连接尚未切换到所选登录身份，请重新应用": "The active connection has not switched to the selected login identity yet. Apply again.",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "Page is not connected to the Codex desktop bridge (electronBridge unavailable)",
     "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "This page is not connected to the Codex desktop bridge (settings, applicationState, and electronBridge are all unavailable)",
     "当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）": "Page is not connected to the Codex++ bridge (cannot update compat account reasoning preference)",
@@ -2682,7 +2696,7 @@
     "正在导入…": "Importing…",
     "正在导出…": "Exporting…",
     "正在接入…": "Connecting…",
-    "正在更新虚拟账号推理档位偏好…": "Updating virtual account reasoning effort preference…",
+    "正在更新推理档位偏好…": "Updating reasoning effort preference…",
     "正在查询本地内置插件状态…": "Checking local bundled Plugin status…",
     "正在检查…": "Checking…",
     "正在检查后端": "Checking backend",
@@ -2850,7 +2864,6 @@
     "用手机微信扫码，或在手机微信里打开登录链接完成确认。": "Scan with WeChat on your phone, or open the sign-in link in WeChat to confirm.",
     "用手机相机扫码，在打开的页面里确认设备名称即可。扫不了码时，在手机浏览器打开上面的访问地址，再输入配对码。": "Scan with your phone's camera and confirm the device name on the page. If scanning fails, open the URL above in your mobile browser and enter the pairing code.",
     "用示例事件在本机跑一次命令（真的会执行），不经过 Codex，不影响会话。stdin 可以改。": "Runs the command locally once with sample event data (actually executes), bypassing Codex and without affecting any chat. stdin is editable.",
-    "用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "Uses a virtual account to open Code review, Images, Library and more; models still go through the selected provider. Codex must be launched from Codex++.",
     "用量库占用": "Usage DB size",
     "由本地服务维护": "Managed by Local Service",
     "电脑操控": "Computer Use",
@@ -2870,6 +2883,7 @@
     "登录身份已保存，重启 Codex 后生效": "Sign-in identity saved. Restart Codex to take effect.",
     "皮肤": "Skin",
     "皮肤主题": "Skin theme",
+    "皮肤已关闭，Codex 已恢复原始外观。": "Skin is off; Codex has been restored to its original appearance.",
     "皮肤已关闭，Codex 显示原始外观。": "Dream Skin is off; Codex shows its original look.",
     "皮肤拓展": "Skin extension",
     "皮肤拓展已卸载。个人主题和素材已保留。": "Skin extension uninstalled. Personal themes and media were kept.",
@@ -2949,6 +2963,7 @@
     "纯 API": "Pure API",
     "纯 API Key 也能从上游拉模型清单。": "Fetch the model list from upstream even in API Key-only mode.",
     "纯 API 模式禁用 Work 视图": "Disable Work view in Pure API mode",
+    "纯 API（已解锁更多入口）": "Pure API (extra entries unlocked)",
     "组合包": "Bundle",
     "细节": "Details",
     "终端可视化提示指令": "Terminal Visualization Instructions",
@@ -3016,7 +3031,6 @@
     "至少填一个模型": "Enter at least one model",
     "获取": "Fetch",
     "获取中…": "Fetching…",
-    "虚拟账号偏好": "Virtual account preference",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
@@ -3026,6 +3040,7 @@
     "要填一个 JSON 对象": "Must be a JSON object",
     "要填一个 JSON 数组": "Must be a JSON array",
     "覆盖推理强度": "Override Reasoning Effort",
+    "解锁入口偏好": "Unlocked entries preference",
     "解锁前置开关": "Unlock Prerequisites",
     "解锁更多入口": "Unlock more entries",
     "解锁界面与导航增强": "Unlock UI & Navigation Enhancements",
@@ -4283,6 +4298,7 @@
     "Codex 插件市场暂时不可用": "Codex 外掛市場暫時不可用",
     "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex 外掛市場目前僅支援本機安裝，請切換到本機。",
     "Codex 插件市场请求失败": "Codex 外掛市場請求失敗",
+    "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex 本機服務連線未啟用；登入選擇已儲存，接入後再應用",
     "Codex 没有返回授权地址": "Codex 沒有返回授權地址",
     "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex 現在經本機服務聚合。點任一家「使用」就直接切過去（自動斷開本機服務）。",
@@ -4297,6 +4313,7 @@
     "Codex 请求使用 macOS / Windows 的系统代理设置。": "Codex 請求使用 macOS / Windows 的系統代理設定。",
     "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
     "Codex 跑任务时让电脑不进入睡眠。": "Codex 跑任務時讓電腦不進入睡眠。",
+    "Codex 配置已由其他工具接管；请先恢复本地服务连接": "Codex 組態已由其他工具接管；請先恢復本機服務連線",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效",
     "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效。",
     "Codex 钩子": "Codex 鉤子",
@@ -4410,6 +4427,7 @@
     "UI 配置已刷新，enable_i18n=true": "UI 組態已重新整理，enable_i18n=true",
     "Ultrafast 模式": "Ultrafast 模式",
     "Visualize（交互式图表与 3D 可视化）": "Visualize（互動式圖表與 3D 視覺化）",
+    "WSL 连接不使用官方登录身份；当前选择无法在此连接生效": "WSL 連線不使用官方登入身分；當前選擇無法在此連線生效",
     "Windows 上的沙箱服务。": "Windows 上的沙箱服務。",
     "Windows 上精准探测 PowerShell 版本以适配命令语法。": "Windows 上精準探測 PowerShell 版本以適配命令語法。",
     "Windows 侧 CODEX_HOME": "Windows 側 CODEX_HOME",
@@ -4666,6 +4684,8 @@
     "主题 id 只能是字母、数字、_、-": "主題 id 只能是字母、數字、_、-",
     "主题 {0} 需要 variables 或 css": "主題 {0} 需要 variables 或 css",
     "主题名称": "主題名稱",
+    "主题已保存，基础主题配置已更新，重启 Codex 后生效。": "主題已儲存，基礎主題設定已更新，重新啟動 Codex 後生效。",
+    "主题已应用；基础主题配置已更新，重启 Codex 后完整生效。": "主題已套用；基礎主題設定已更新，重新啟動 Codex 後完整生效。",
     "主题市场": "主題市場",
     "主题库是空的。": "主題庫是空的。",
     "主题来源": "主題來源",
@@ -5265,6 +5285,7 @@
     "外观": "外觀",
     "外观与阅读": "外觀與閱讀",
     "外观模式": "外觀模式",
+    "外观配置已恢复，重启 Codex 后完整生效。": "外觀設定已恢復，重新啟動 Codex 後完整生效。",
     "外部抓取或不可信文本按工具输出边界封装，降低提示注入风险。": "外部抓取或不可信文本按工具輸出邊界封裝，降低提示注入風險。",
     "外部浏览器": "外部瀏覽器",
     "多个代理之间通过留言板交换消息。": "多個代理之間通過留言板交換訊息。",
@@ -5410,7 +5431,7 @@
     "屏蔽模型切换提示": "遮蔽模型切換提示",
     "嵌套审批上下文": "巢狀審批上下文",
     "工作位置为 WSL 时 app-server 使用 WSL 内的 ~/.codex，与 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。": "工作位置為 WSL 時 app-server 使用 WSL 內的 ~/.codex，與 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。",
-    "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex": "工作區仍指向已停用的虛擬帳號服務，請重新接入後重啟 Codex",
+    "工作区仍指向已关闭的「解锁更多入口」服务，请重新接入后重启 Codex": "工作區仍指向已關閉的「解鎖更多入口」服務，請重新接入後重啟 Codex",
     "工作区依赖": "工作區依賴",
     "工作区用量提醒": "工作區用量提醒",
     "工作目录": "工作目錄",
@@ -5492,10 +5513,12 @@
     "已导入": "已匯入",
     "已导入 Skills：{0}": "已匯入 Skills：{0}",
     "已将「{0}」恢复默认。": "已將「{0}」恢復預設。",
-    "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已將虛擬帳號「可用推理強度檔位」還原為預設值並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
+    "已将「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已將「可用推理強度檔位」還原為預設值並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
     "已开启 {0} 项开关并打开总开关，点「重新加载 Codex 页面」后完整生效。": "已開啟 {0} 項開關並開啟總開關，點「重新載入 Codex 頁面」後完整生效。",
     "已弃用": "已棄用",
     "已归档": "已歸檔",
+    "已恢复 Codex 原始外观。": "已恢復 Codex 原始外觀。",
+    "已恢复 Codex 原始外观，下次启动 Codex 生效。": "已恢復 Codex 原始外觀，下次啟動 Codex 生效。",
     "已打开": "已開啟",
     "已打开：下面的覆盖在页面重新加载后生效。": "已開啟：下面的覆蓋在頁面重新載入後生效。",
     "已扫码，请在手机上确认": "已掃碼，請在手機上確認",
@@ -5505,7 +5528,7 @@
     "已收藏（在 Codex++ 里收藏的模型）": "已收藏（在 Codex++ 裡收藏的模型）",
     "已断开本地服务，Codex 改回直连。": "已斷開本機服務，Codex 改回直連。",
     "已更新「{0}」（已同步到 Codex 窗口）。": "已更新「{0}」（已同步到 Codex 視窗）。",
-    "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已更新虛擬帳號「可用推理強度檔位」並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
+    "已更新「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已更新「可用推理強度檔位」並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
     "已添加「{0}」。": "已新增「{0}」。",
     "已添加消息书签": "已新增訊息書籤",
     "已添加的项目目录": "已新增的專案目錄",
@@ -5565,6 +5588,7 @@
     "开启": "開啟",
     "开启「{0}」？": "開啟「{0}」？",
     "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。": "開啟後切換到本聚合時，會把預設成員的 ChatGPT 憑證一併寫進 Codex（代理 Key 保留），帳號在 Codex 裡就是登入態。",
+    "开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "開啟後可打開程式碼審查、影像、資料庫等入口，模型仍走所選供應商。需要從 Codex++ 啟動 Codex。",
     "开启后自动覆写 Statsig 开关 1186680773（无需打开 Statsig 总开关），并在已自定义「可用推理强度档位」时自动补入 Ultra；模型本身需支持 ultra 档位。": "開啟後自動覆寫 Statsig 開關 1186680773（無需打開 Statsig 總開關），並在已自訂「可用推理強度檔位」時自動補入 Ultra；模型本身需支援 ultra 檔位。",
     "开启远程控制会中断正在独立后台运行的微信专注轮次。": "開啟遠端控制會中斷正在獨立後臺執行的微信專注輪次。",
     "开始记录": "開始記錄",
@@ -5589,8 +5613,8 @@
     "当前 Codex 版本的旁支接口尚未就绪": "當前 Codex 版本的旁支介面尚未就緒",
     "当前 Codex 版本读不到这项设置{0}。": "當前 Codex 版本讀不到這項設定{0}。",
     "当前 Codex++ 多开身份：{0}": "當前 Codex++ 多重啟動身份：{0}",
-    "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "目前為虛擬帳號模式，但無法讀取相容帳號偏好；請前往 Codex 原生「設定 → 一般 → 持續模式」調整，避免修改無效的本機隱藏設定。",
-    "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "目前為虛擬帳號模式：新對話的模型選擇器讀取相容帳號偏好（model_picker_reasoning_effort_visibility），這裡僅讀寫該帳號偏好；若目前視窗未立即生效，可重新載入 Codex 頁面或使用原生「設定 → 一般 → 持續模式」。",
+    "当前 auth 与显式选择不一致": "目前 auth 與所選登入身分不一致",
+    "当前 auth 仍有登录凭据": "目前 auth 仍有登入憑證",
     "当前主题": "當前主題",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "當前主題使用的主題引擎不支援調節桌布透出。",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "當前會話供應商與本機服務不一致，訊息將交由原生會話處理，可能仍使用舊連線。",
@@ -5608,6 +5632,8 @@
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "當前客戶端沒有可用的原生另存為介面，恢復記錄仍保留在本機。",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "當前客戶端沒有可用的檔案儲存介面，無法匯出恢復記錄。",
     "当前宿主未启用会话上下文设置": "當前宿主未啟用會話上下文設定",
+    "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "目前已開啟「解鎖更多入口」，但無法讀取帳號偏好；請前往 Codex 原生「設定 → 一般 → 持續模式」調整，避免修改無效的本機隱藏設定。",
+    "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "目前已開啟「解鎖更多入口」：新對話的模型選擇器讀取帳號偏好（model_picker_reasoning_effort_visibility），這裡僅讀寫該偏好；若目前視窗未立即生效，可重新載入 Codex 頁面或使用原生「設定 → 一般 → 持續模式」。",
     "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "目前已登入 ChatGPT 帳號：新對話的模型選擇器採用帳號偏好，而非本機隱藏設定。請前往 Codex 原生「設定 → 一般 → 持續模式」或推理檔位選單調整。",
     "当前文件": "當前檔案",
     "当前无法安全还原，请先处理上面的文件问题。": "當前無法安全還原，請先處理上面的檔案問題。",
@@ -5625,7 +5651,10 @@
     "当前版本不支持这种类型，Codex 会跳过": "當前版本不支援這種型別，Codex 會跳過",
     "当前环境不支持麦克风录音": "當前環境不支援麥克風錄音",
     "当前环境无法转换本地 SenseVoice 音频": "當前環境無法轉換本機 SenseVoice 音訊",
+    "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口": "目前用的是官方登入或內建 OpenAI 供應商，模型請求要用真實登入；切到 API Key 供應商或本機服務後才能解鎖更多入口",
+    "当前直连配置不支持所选登录状态；请先调整连接身份": "當前直連組態不支援所選登入狀態；請先調整連線身分",
     "当前纯 API 供应商不可用": "當前純 API 供應商不可用",
+    "当前连接尚未切换到所选登录身份，请重新应用": "目前連線尚未切換到所選登入身分，請重新套用",
     "当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）": "當前頁面未連線到 Codex 桌面橋接（applicationState / electronBridge 均不可用）",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "當前頁面未連線到 Codex 桌面橋接（electronBridge 不可用）",
     "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "目前頁面未連接到 Codex 桌面橋接（settings / applicationState / electronBridge 皆無法使用）",
@@ -6261,7 +6290,7 @@
     "正在应用「{0}」…": "正在應用程式「{0}」…",
     "正在接入…": "正在接入…",
     "正在撤销选中轮次及后续 {0} 轮的操作。\n可能需要在原聊天中处理权限请求。完成前请勿发送其他消息。": "正在撤銷選中輪次及後續 {0} 輪的操作。\n可能需要在原聊天中處理權限請求。完成前請勿傳送其他訊息。",
-    "正在更新虚拟账号推理档位偏好…": "正在更新虛擬帳號推理檔位偏好…",
+    "正在更新推理档位偏好…": "正在更新推理檔位偏好…",
     "正在查询本地内置插件状态…": "正在查詢本機內建外掛狀態…",
     "正在检查…": "正在檢查…",
     "正在检查后端": "正在檢查後端",
@@ -6443,7 +6472,6 @@
     "用手机微信扫码，或在手机微信里打开登录链接完成确认。": "用手機微信掃碼，或在手機微信裡開啟登入連結完成確認。",
     "用手机相机扫码，在打开的页面里确认设备名称即可。扫不了码时，在手机浏览器打开上面的访问地址，再输入配对码。": "用手機相機掃碼，在開啟的頁面裡確認裝置名稱即可。掃不了碼時，在手機瀏覽器開啟上面的存取地址，再輸入配對碼。",
     "用示例事件在本机跑一次命令（真的会执行），不经过 Codex，不影响会话。stdin 可以改。": "用示例事件在本機跑一次命令（真的會執行），不經過 Codex，不影響會話。stdin 可以改。",
-    "用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。": "用虛擬帳號開啟程式碼審查、影像、資料庫等入口，模型仍走所選供應商。需要從 Codex++ 啟動 Codex。",
     "用量库占用": "用量庫佔用",
     "用量库容量": "用量庫容量",
     "用量明细保留天数": "用量明細保留天數",
@@ -6465,6 +6493,7 @@
     "登录身份已保存，重启 Codex 后生效": "登入身份已儲存，重啟 Codex 後生效",
     "皮肤": "主題",
     "皮肤主题": "主題",
+    "皮肤已关闭，Codex 已恢复原始外观。": "主題已關閉，Codex 已恢復原始外觀。",
     "皮肤已关闭，Codex 显示原始外观。": "主題已關閉，Codex 顯示原始外觀。",
     "皮肤拓展": "主題擴充套件",
     "皮肤拓展已卸载。个人主题和素材已保留。": "主題擴充套件已解除安裝。已保留個人主題和素材。",
@@ -6561,6 +6590,7 @@
     "纯 API Key 也能从上游拉模型清单。": "純 API Key 也能從上游拉模型清單。",
     "纯 API 原生生图": "純 API 原生生圖",
     "纯 API 模式禁用 Work 视图": "純 API 模式停用 Work 檢視",
+    "纯 API（已解锁更多入口）": "純 API（已解鎖更多入口）",
     "组件出错：{0}": "元件出錯：{0}",
     "组合包": "組合包",
     "细节": "細節",
@@ -6653,7 +6683,6 @@
     "范围 {0}–{1}": "範圍 {0}–{1}",
     "获取": "獲取",
     "获取中…": "獲取中…",
-    "虚拟账号偏好": "虛擬帳號偏好",
     "补丁号 +1": "補丁號 +1",
     "补丁流式事件": "補丁流式事件",
     "补开失败：": "補開失敗：",
@@ -6666,6 +6695,7 @@
     "要填一个 JSON 数组": "要填一個 JSON 陣列",
     "覆盖失败：": "覆蓋失敗：",
     "覆盖推理强度": "覆蓋推理強度",
+    "解锁入口偏好": "解鎖入口偏好",
     "解锁前置开关": "解鎖前置開關",
     "解锁失败：{0}": "解鎖失敗：{0}",
     "解锁更多入口": "解鎖更多入口",
@@ -25417,7 +25447,7 @@ ${count + 1}`;
       endpoint_host_mismatch: "主机与本地服务配置不符",
       endpoint_port_mismatch: "端口与本地服务配置不符",
       endpoint_path_mismatch: "路径与本地服务配置不符",
-      workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
+      workspace_backend_stale: "工作区仍指向已关闭的「解锁更多入口」服务，请重新接入后重启 Codex",
       selection_changed: "当前供应商或模型已改变",
       managed_config_changed: "托管配置已改变"
     };
@@ -28569,7 +28599,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 官方登录供应商下模型请求要用真实登录：不让打开并写明原因；已经开着的仍可关。
     const unlockHelp = blocked
       ? escapeHtml(blocked)
-      : `<span>用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
+      : `<span>开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
     const unlockDisabled = state.loginBusy || state.loginRestarting || (Boolean(blocked) && !unlocked);
     const unlock = value === "none" ? `<div class="codex-plus-provider-login">
       <div class="codex-plus-provider-sidebar-header"><span>解锁更多入口</span></div>
@@ -53854,8 +53884,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         value: accountVisibility.visibility.enabled,
         custom: accountVisibility.visibility.source === "user",
         disabled: false,
-        badge: "虚拟账号偏好",
-        hint: "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
+        badge: "解锁入口偏好",
+        hint: "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
       };
     }
     if (accountId && accountId !== "acc-local") {
@@ -53875,7 +53905,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         custom: false,
         disabled: true,
         badge: "账号偏好控制",
-        hint: "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
+        hint: "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
       };
     }
     return {
@@ -54744,14 +54774,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     };
 
     const updateAccountReasoningEfforts = async ({ patch = null, reset = false } = {}) => {
-      setStatus("正在更新虚拟账号推理档位偏好…");
+      setStatus("正在更新推理档位偏好…");
       try {
         const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch, reset });
         state.accountVisibility = { active: true, visibility };
         setStatus(
           reset
-            ? "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
-            : "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
+            ? "已将「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
+            : "已更新「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
           "ok",
         );
       } catch (error) {
@@ -58418,8 +58448,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   async function codexPlusSkinActivate(key) {
     const result = await codexPlusSkinRun(`activate:${key}`, "activate", { key });
-    if (result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = result.savedForNextLaunch === true;
+    if (result?.status === "ok" || result?.status === "pending_restart") {
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.savedForNextLaunch === true;
       codexPlusSkinRender();
     }
   }
@@ -58427,7 +58457,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   async function codexPlusSkinRestore() {
     const result = await codexPlusSkinRun("restore", "restore", {});
     if (result?.status === "pending_restart" || result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = true;
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.restartRequired === true;
       codexPlusSkinRender();
     }
   }

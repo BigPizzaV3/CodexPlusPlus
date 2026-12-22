@@ -197,7 +197,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
         <CxRow
           className="native-auth-unlock"
           // 官方登录供应商下模型请求要用真实登录，解锁后就连不上：不让打开并说明原因；已经开着的仍可关。
-          detail={state?.localLoginBlockedReason ? t(state.localLoginBlockedReason) : t("用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex，重启后生效。")}
+          detail={state?.localLoginBlockedReason ? t(state.localLoginBlockedReason) : t("开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex，重启后生效。")}
           title={t("解锁更多入口")}
         >
           <Switch
