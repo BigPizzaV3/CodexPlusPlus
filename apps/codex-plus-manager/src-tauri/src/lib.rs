@@ -597,6 +597,7 @@ pub fn run() {
             gateway_commands::save_gateway_auto_group,
             gateway_commands::save_gateway_auto_group_settings,
             gateway_commands::reorder_gateway_auto_group_members,
+            gateway_commands::sync_gateway_auto_groups_to_provider_order,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,

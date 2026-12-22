@@ -48,6 +48,7 @@ import {
   type GroupSticky,
   maskAccountName,
   memberTarget,
+  autoGroupOrderSyncScope,
   type AutoGroupEntry,
   type GatewayPortInfo,
   MAX_GATEWAY_PORT,
@@ -273,6 +274,8 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
     !needle || group.name.toLowerCase().includes(needle) || group.members.some((member) => member.model.toLowerCase().includes(needle));
   const mine = ownGroups.filter(hit);
   const autos = (payload?.autoGroups ?? []).filter(hit);
+  // 受影响的自定义顺序数量按全量自动组及后端历史记录统计，不受搜索框过滤影响。
+  const orderSyncScope = useMemo(() => autoGroupOrderSyncScope(payload), [payload]);
   const hasAnyGroups = ownGroups.length + (payload?.autoGroups?.length ?? 0) > 0;
   // 编辑器的成员候选只来自这个 Agent 已接入、已打开的供应商。
   const editorPayload = useMemo(() => (agent ? payloadForGroupEditor(payload, agent) : payload), [payload, agent]);
@@ -304,6 +307,16 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       model: group.name,
       settings: patch,
     }, t("保存自动组"), true);
+  const syncAutoGroupOrder = async () => {
+    if (orderSyncScope.total === 0) return;
+    const message = orderSyncScope.inactive === 0
+      ? tf("将清空 {0} 个自动组的自定义成员顺序，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total])
+      : orderSyncScope.visible > 0
+        ? tf("将清空 {0} 个自动组的自定义成员顺序（含 {1} 条当前未显示的模型记录），恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total, orderSyncScope.inactive])
+        : tf("将清空 {0} 条当前未显示的自动组自定义成员顺序记录，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。", [orderSyncScope.total]);
+    const ok = await appConfirm(message, { title: t("按供应商顺序同步"), confirmText: t("同步") });
+    if (ok) await run("auto:sync-order", "sync_gateway_auto_groups_to_provider_order", {}, t("按供应商顺序同步"));
+  };
   const remove = async (group: GatewayGroupEntry) => {
     const message = group.sharedWith?.length
       ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
@@ -384,15 +397,29 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       {payload ? (
         <SectionLabel
           aside={(
-            <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
-              <span>{t("自动建组")}</span>
-              <Switch
-                disabled={busy !== null || !payload}
-                label={t("自动建组")}
-                on={autoOn}
-                onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
-              />
-            </div>
+            <>
+              {autoOn && orderSyncScope.total > 0 ? (
+                <button
+                  className="gw-text-button"
+                  disabled={busy !== null}
+                  onClick={() => void syncAutoGroupOrder()}
+                  title={t("清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列")}
+                  type="button"
+                >
+                  <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+                  {t("按供应商顺序同步")}
+                </button>
+              ) : null}
+              <div className="gw-models-auto" title={t("多家都有的模型自动成一个组：Agent 选不带供应商的模型名时走它。关掉后只列出你建的组，不带供应商的模型名按共享供应商的顺序依次尝试。")}>
+                <span>{t("自动建组")}</span>
+                <Switch
+                  disabled={busy !== null || !payload}
+                  label={t("自动建组")}
+                  on={autoOn}
+                  onToggle={() => void run("auto-models", "save_gateway_auto_models", { enabled: !autoOn }, t("自动建组"), true)}
+                />
+              </div>
+            </>
           )}
         >
           <button aria-expanded={autosShown} className="cx-section-toggle" onClick={() => setAutosOpen(!autosShown)} title={t("多家都有的模型自动成组，Agent 选不带供应商的模型名时走它")} type="button">
@@ -637,6 +664,9 @@ const GroupCard = memo(function GroupCard({
             <span className="gw-pill gw-pill-outline gw-shared-with" title={sharedWith}>{tf("共享给 {0}", [sharedWith])}</span>
           ) : null}
           {auto ? <span className="gw-pill gw-pill-outline">{t("自动")}</span> : null}
+          {auto && (group as AutoGroupEntry).orderCustomized ? (
+            <span className="gw-pill gw-pill-outline" title={t("已单独调整成员顺序，不会自动跟随共享供应商顺序")}>{t("自定义顺序")}</span>
+          ) : null}
           {!auto && group.imageInputModel ? (
             <span className="gw-pill gw-pill-outline" data-tone={imageBlocked ? "warning" : undefined} title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>
               {t("图像输入")}{imageBlocked ? ` · ${t(imageBlocked)}` : ""}

@@ -376,9 +376,9 @@ const gateway = ok({
     ] },
   ],
   autoGroups: [
-    { id: "auto:gpt-5.5", name: "gpt-5.5", mode: "usage", sticky: "cache", members: [{ model: "chatgpt-pro/gpt-5.5", weight: 1 }, { model: "sub2api-pool/gpt-5.5", weight: 1 }], hidden: false, customized: true },
-    { id: "auto:deepseek-v4-pro", name: "deepseek-v4-pro", mode: "inOrder", sticky: "cache", members: [{ model: "deepseek/deepseek-v4-pro", weight: 1 }, { model: "sub2api-pool/deepseek-v4-pro", weight: 1 }], hidden: false, customized: false },
-    { id: "auto:kimi-k2-turbo", name: "kimi-k2-turbo", mode: "inOrder", sticky: "cache", members: [{ model: "kimi/kimi-k2-turbo", weight: 1 }, { model: "newapi-pool/kimi-k2-turbo", weight: 1 }], hidden: false, customized: false },
+    { id: "auto:gpt-5.5", name: "gpt-5.5", mode: "usage", sticky: "cache", members: [{ model: "chatgpt-pro/gpt-5.5", weight: 1 }, { model: "sub2api-pool/gpt-5.5", weight: 1 }], hidden: false, customized: true, orderCustomized: false },
+    { id: "auto:deepseek-v4-pro", name: "deepseek-v4-pro", mode: "inOrder", sticky: "cache", members: [{ model: "sub2api-pool/deepseek-v4-pro", weight: 1 }, { model: "deepseek/deepseek-v4-pro", weight: 1 }], hidden: false, customized: true, orderCustomized: true },
+    { id: "auto:kimi-k2-turbo", name: "kimi-k2-turbo", mode: "inOrder", sticky: "cache", members: [{ model: "kimi/kimi-k2-turbo", weight: 1 }, { model: "newapi-pool/kimi-k2-turbo", weight: 1 }], hidden: false, customized: false, orderCustomized: false },
   ],
   agents: [
     { agent: "codex", name: "Codex", version: "26.1029", enabled: true, baseUrl: "http://127.0.0.1:63130/codex", defaultModel: "group/coding", models: ["group/coding", "deepseek-v4-pro", "kimi-k2-turbo"] },
@@ -790,11 +790,47 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
     }
     case "reorder_gateway_providers": {
-      // 拖动排序：演示数据跟着换顺序。
+      // 拖动排序：演示数据跟着换顺序；未自定义顺序的自动组同步按池顺序重排。
       const ids = (args.ids as string[] | undefined) ?? [];
       const rank = (id: string) => (ids.includes(id) ? ids.indexOf(id) : ids.length);
       gateway.pool.sort((a, b) => rank(a.id) - rank(b.id));
-      return { ...gateway, pool: [...gateway.pool] } as T;
+      const poolIndex = (memberModel: string) => {
+        const providerId = memberModel.split("/")[0] ?? "";
+        const idx = gateway.pool.findIndex((p) => p.id === providerId);
+        return idx < 0 ? gateway.pool.length : idx;
+      };
+      for (const group of gateway.autoGroups) {
+        if (!group.orderCustomized) {
+          group.members.sort((a, b) => poolIndex(a.model) - poolIndex(b.model));
+        }
+      }
+      return { ...gateway, pool: [...gateway.pool], autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
+    }
+    case "reorder_gateway_auto_group_members": {
+      const model = String(args.model ?? "").toLowerCase();
+      const models = (args.models as string[] | undefined) ?? [];
+      const group = gateway.autoGroups.find((item) => item.name.toLowerCase() === model);
+      if (group) {
+        const rank = (name: string) => (models.includes(name) ? models.indexOf(name) : models.length);
+        group.members.sort((a, b) => rank(a.model) - rank(b.model));
+        group.customized = true;
+        group.orderCustomized = true;
+      }
+      return { ...gateway, autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
+    }
+    case "sync_gateway_auto_groups_to_provider_order": {
+      const poolIndex = (memberModel: string) => {
+        const providerId = memberModel.split("/")[0] ?? "";
+        const idx = gateway.pool.findIndex((p) => p.id === providerId);
+        return idx < 0 ? gateway.pool.length : idx;
+      };
+      for (const group of gateway.autoGroups) {
+        group.members.sort((a, b) => poolIndex(a.model) - poolIndex(b.model));
+        group.orderCustomized = false;
+        const hasOtherCustom = group.mode !== "inOrder" || group.sticky !== "cache" || group.hidden || group.members.some((m) => m.weight > 1);
+        group.customized = hasOtherCustom;
+      }
+      return { ...gateway, message: "自动组顺序已按共享供应商同步。", autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
     }
     case "load_gateway_quota_history": return quotaHistory(String(args.id ?? "")) as T;
     case "load_gateway_quota_value": return {

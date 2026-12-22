@@ -5849,6 +5849,9 @@ export const EN_PLAIN: Record<string, string> = {
   "任务已拒绝，未启动。": "Task rejected; not started.",
   "角色": "Role",
   "模型组快照": "Model group snapshot",
+  "按供应商顺序同步": "Sync to provider order",
+  "已单独调整成员顺序，不会自动跟随共享供应商顺序": "Member order was customized and will not follow the shared provider order automatically",
+  "清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列": "Clear custom member order on all auto groups to follow the shared provider order",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -6848,6 +6851,9 @@ export const EN_TEMPLATE: Record<string, string> = {
   "OpenTelemetry (OTLP) 导出": "OpenTelemetry (OTLP) export",
   "累计等待上限 {0} 秒": "Cumulative wait cap: {0}s",
   "上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。": "When the upstream returns a selected status code or reports overload in the stream, Codex++ backs off and retries the current model locally. The error is returned to the agent when attempts run out or cumulative wait reaches {0}s.",
+  "将清空 {0} 个自动组的自定义成员顺序，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear the custom member order for {0} auto group(s) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
+  "将清空 {0} 个自动组的自定义成员顺序（含 {1} 条当前未显示的模型记录），恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear the custom member order for {0} auto group(s) (including {1} currently hidden model record(s)) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
+  "将清空 {0} 条当前未显示的自动组自定义成员顺序记录，恢复按共享供应商顺序排列。权重、路由方式、会话固定等设置会保留，之后调整供应商顺序或新增供应商时也会继续自动跟随。": "This will clear {0} currently hidden auto-group custom member order record(s) so they follow the shared provider order. Weights, routing mode, session stickiness, and other settings will be kept, and future provider order changes or newly added providers will be followed automatically.",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
@@ -7317,6 +7323,8 @@ export const EN_BACKEND: Record<string, string> = {
   "没有进行中的验证。": "No verification is running.",
   "没有可验证的档位。": "No levels to verify.",
   "上游返回了成功状态，但没有任何内容": "The upstream returned success but no content",
+  "自动组顺序已按共享供应商同步。": "Auto group order synced to shared providers.",
+  "同步自动组顺序失败": "Failed to sync auto group order",
 };
 
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：

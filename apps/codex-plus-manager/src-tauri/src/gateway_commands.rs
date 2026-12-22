@@ -173,7 +173,7 @@ pub struct AgentGroupsView {
     pub unavailable: std::collections::BTreeMap<String, String>,
 }
 
-/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
+/// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置 + 是否存有自定义成员顺序。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupView {
@@ -181,6 +181,7 @@ pub struct AutoGroupView {
     pub group: GatewayGroup,
     pub hidden: bool,
     pub customized: bool,
+    pub order_customized: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,6 +451,23 @@ fn default_model_view(
     (model, status, differs)
 }
 
+/// 界面上显示的自动组列表，附带是否隐藏、是否修改过设置以及是否存有自定义成员顺序。
+fn auto_group_views(gateway: &GatewaySettings) -> Vec<AutoGroupView> {
+    codex_plus_core::gateway::route::auto_groups(gateway)
+        .into_iter()
+        .map(|group| {
+            let key = group.name.to_ascii_lowercase();
+            let saved = gateway.auto_groups.get(&key);
+            AutoGroupView {
+                hidden: saved.is_some_and(|settings| settings.hidden),
+                customized: saved.is_some(),
+                order_customized: saved.is_some_and(|settings| !settings.member_order.is_empty()),
+                group,
+            }
+        })
+        .collect()
+}
+
 /// 路由页的 Agent 列表：已接入的在前，其余保持「Agent 接入」里的顺序；Claude Desktop 完整功能模式
 /// 的内部绑定不单列（它和 Claude Desktop 共用一份路由组）。成员的可用性按带拓展供应商的运行视图算。
 fn agent_group_views(
@@ -658,20 +676,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .unwrap_or_default();
     let groups = gateway.groups.clone();
     let agent_groups = agent_group_views(&gateway, &runtime_gateway, &visible_agents);
-    let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
-        .into_iter()
-        .map(|group| {
-            let key = group.name.to_ascii_lowercase();
-            AutoGroupView {
-                hidden: gateway
-                    .auto_groups
-                    .get(&key)
-                    .is_some_and(|settings| settings.hidden),
-                customized: gateway.auto_groups.contains_key(&key),
-                group,
-            }
-        })
-        .collect();
+    let auto_groups = auto_group_views(&gateway);
     // 生图选项和 Codex WebSocket 状态都要在清掉供应商之前算。
     let image_options = codex_plus_core::gateway::images::options(&gateway);
     let image_auto = codex_plus_core::gateway::images::auto_choice(&gateway);
@@ -2044,6 +2049,17 @@ pub fn reorder_gateway_auto_group_members(
             &GatewayStore::default(),
             &model,
             &models,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn sync_gateway_auto_groups_to_provider_order() -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组顺序已按共享供应商同步。",
+        "同步自动组顺序失败",
+        refresh_agents(apply::sync_auto_groups_to_provider_order(
+            &GatewayStore::default(),
         )),
     )
 }
@@ -3506,6 +3522,40 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn auto_group_views_report_order_customized_independently_from_other_settings() {
+        use codex_plus_core::gateway::store::GatewaySettings;
+        use serde_json::json;
+
+        let gateway: GatewaySettings = serde_json::from_value(json!({
+            "providers": [
+                { "relay": { "id": "a", "name": "A", "modelList": "m1\nm2\nm3" } },
+                { "relay": { "id": "b", "name": "B", "modelList": "m1\nm2\nm3" } }
+            ],
+            "autoGroups": {
+                "m1": { "memberOrder": ["b", "a"] },
+                "m2": { "mode": "rotate" }
+            }
+        }))
+        .unwrap();
+        let views = super::auto_group_views(&gateway);
+        let by_name = |name: &str| {
+            let view = views.iter().find(|v| v.group.name == name).unwrap();
+            serde_json::to_value(view).unwrap()
+        };
+        let m1 = by_name("m1");
+        assert_eq!(m1["customized"], true);
+        assert_eq!(m1["orderCustomized"], true);
+
+        let m2 = by_name("m2");
+        assert_eq!(m2["customized"], true);
+        assert_eq!(m2["orderCustomized"], false);
+
+        let m3 = by_name("m3");
+        assert_eq!(m3["customized"], false);
+        assert_eq!(m3["orderCustomized"], false);
+    }
 
     #[test]
     fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {

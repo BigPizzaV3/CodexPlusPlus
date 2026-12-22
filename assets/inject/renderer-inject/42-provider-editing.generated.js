@@ -1799,6 +1799,7 @@ ${key} = ${value}`]);
     agentPoolProviders: () => agentPoolProviders,
     allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
+    autoGroupOrderSyncScope: () => autoGroupOrderSyncScope,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
     batchMemberRows: () => batchMemberRows,
@@ -2270,6 +2271,21 @@ ${count + 1}`;
       ordered.push(...remaining.splice(index, 1));
     }
     return ordered;
+  }
+  function autoGroupOrderSyncScope(payload) {
+    if (!payload) return { visible: 0, inactive: 0, total: 0 };
+    const visibleKeys = /* @__PURE__ */ new Set();
+    let visible = 0;
+    for (const group of payload.autoGroups ?? []) {
+      visibleKeys.add(group.name.toLowerCase());
+      if (group.orderCustomized) visible += 1;
+    }
+    let inactive = 0;
+    for (const [key, settings] of Object.entries(payload.gateway.autoGroups ?? {})) {
+      if (visibleKeys.has(key.toLowerCase())) continue;
+      if (Array.isArray(settings?.memberOrder) && settings.memberOrder.length > 0) inactive += 1;
+    }
+    return { visible, inactive, total: visible + inactive };
   }
   function matchesGatewayAgent(agent, text) {
     const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");

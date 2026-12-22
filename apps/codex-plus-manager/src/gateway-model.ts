@@ -70,6 +70,8 @@ export type GatewaySettings = {
   trayPanel?: boolean;
   /** 多家都有的模型额外列一份「自动」（按顺序在各家之间切换）。默认关。 */
   autoModels?: boolean;
+  /** 自动组上已保存的自定义设置（键是小写模型名）；仅在后端有保存记录时出现。 */
+  autoGroups?: Record<string, { memberOrder?: string[] }>;
   /** 多家都有的模型在 Codex 里名字后面带不带「（供应商）」（旧版后端没有，视为带）。 */
   modelSuffix?: boolean;
   /** 发现本机已登录的订阅账号，供应商页提示导入（旧版后端没有，视为关）。 */
@@ -363,7 +365,28 @@ export function orderGroupMembers<T extends { model: string }>(members: readonly
 }
 
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
-export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
+export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean; orderCustomized?: boolean };
+
+/**
+ * 计算一键「按供应商顺序同步」实际会清空自定义成员顺序的范围（不受搜索框过滤影响）。
+ * `visible` 是当前界面显示的自动组中有独立顺序的数量；`inactive` 是后端仍存有 `memberOrder`、
+ * 但当前因可用供应商不足两家而未显示的历史模型记录数；`total = visible + inactive`。
+ */
+export function autoGroupOrderSyncScope(payload: GatewayPayload | null): { visible: number; inactive: number; total: number } {
+  if (!payload) return { visible: 0, inactive: 0, total: 0 };
+  const visibleKeys = new Set<string>();
+  let visible = 0;
+  for (const group of payload.autoGroups ?? []) {
+    visibleKeys.add(group.name.toLowerCase());
+    if (group.orderCustomized) visible += 1;
+  }
+  let inactive = 0;
+  for (const [key, settings] of Object.entries(payload.gateway.autoGroups ?? {})) {
+    if (visibleKeys.has(key.toLowerCase())) continue;
+    if (Array.isArray(settings?.memberOrder) && settings.memberOrder.length > 0) inactive += 1;
+  }
+  return { visible, inactive, total: visible + inactive };
+}
 
 /** 订阅账号的一个额度窗口：windowMinutes 300 是 5 小时、10080 是每周，null 是按月（Copilot 高级请求）。 */
 export type QuotaWindow = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs?: number | null };
