@@ -440,21 +440,6 @@ pub fn ensure_active_protocol_proxy_config_in_home(
             .map(str::trim)
             .map(ToString::to_string);
         changed |= before != after;
-    } else if active_provider_id(&doc).is_some_and(|provider| provider != "openai") {
-        // 设置与实时配置都已明确切到非 openai 身份（例如 custom）：只清理本工具写过的
-        // 托管 openai_base_url 残留，用户手写地址与仍处 openai 身份的配置一律不动（#3916）。
-        let before = doc
-            .get(OPENAI_BASE_URL_KEY)
-            .and_then(Item::as_str)
-            .map(str::trim)
-            .map(ToString::to_string);
-        update_remote_control_openai_base_url_with_known(&mut doc, false, managed.clone(), &known_managed);
-        let after = doc
-            .get(OPENAI_BASE_URL_KEY)
-            .and_then(Item::as_str)
-            .map(str::trim)
-            .map(ToString::to_string);
-        changed |= before != after;
     }
 
     if settings.active_relay_id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
