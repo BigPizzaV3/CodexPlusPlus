@@ -24,9 +24,13 @@
     signature: "",
     // 聚合列表是否也列别的 Agent（Claude）的供应商；和管理器一样默认不列。
     showOthers: false,
-    // 「Codex 登录身份」：get_native_auth_state 的结果。
+    // 「Codex 登录身份」：get_native_auth_state 的结果与待重启状态。
     login: null,
     loginBusy: false,
+    loginBaseline: undefined,
+    loginPendingRestart: false,
+    loginRestarting: false,
+    loginRestartError: "",
   };
 
   function codexPlusGatewayCall(command, args = {}) {
@@ -683,6 +687,7 @@
         break;
       // 本地账号的名字、用户名、邮箱在管理器里改（和管理器「编辑资料」同一处）。
       case "edit-local-profile": void postJson("/manager/open", { page: "relay" }); break;
+      case "restart-codex": await codexPlusLoginIdentityRestart(); break;
       case "disconnect-cancel":
         codexPlusGatewayCloseDisconnect();
         break;
@@ -701,28 +706,84 @@
     return "";
   }
 
+  /** 多开实例里启动器会注入 __CODEX_PLUS_INSTANCE_LABEL__（或兼容的 __CODEX_PLUS_INSTANCE_ID__）。 */
+  function codexPlusIsMultiInstance() {
+    const scope = typeof window !== "undefined" ? window : globalThis;
+    return Boolean(String(scope?.__CODEX_PLUS_INSTANCE_LABEL__ || scope?.__CODEX_PLUS_INSTANCE_ID__ || "").trim());
+  }
+
+  /** 同步登录身份状态并按当前会话基线判断是否仍有待重启生效的改动。 */
+  function codexPlusLoginIdentityApplyState(login, { initializeBaseline = false } = {}) {
+    const state = codexPlusGatewayPageState;
+    state.login = login;
+    const current = codexPlusLoginIdentityValue(login);
+    if (initializeBaseline && state.loginBaseline === undefined) {
+      state.loginBaseline = current;
+    }
+    if (state.loginBaseline !== undefined) {
+      state.loginPendingRestart = current !== state.loginBaseline;
+      if (!state.loginPendingRestart) state.loginRestartError = "";
+    }
+  }
+
   async function codexPlusLoginIdentityLoad() {
     const result = await codexPlusGatewayCall("get_native_auth_state");
-    if (result?.status === "ok") codexPlusGatewayPageState.login = result;
+    if (result?.status === "ok") codexPlusLoginIdentityApplyState(result, { initializeBaseline: true });
   }
 
   /** 选了就写：后端一起改原生登录选择和解锁开关（先还原假登录再写真账号），重启 Codex 后生效。 */
   async function codexPlusLoginIdentityChoose(value) {
     const state = codexPlusGatewayPageState;
-    if (state.loginBusy || value === codexPlusLoginIdentityValue(state.login) || !value) return;
+    if (state.loginBusy || state.loginRestarting || value === codexPlusLoginIdentityValue(state.login) || !value) return;
+    if (state.loginBaseline === undefined) state.loginBaseline = codexPlusLoginIdentityValue(state.login);
     const args = value.startsWith("account:")
       ? { kind: "account", accountRef: value.slice("account:".length) }
       : { kind: value === "local" ? "local" : "none", accountRef: null };
     state.loginBusy = true;
+    state.loginRestartError = "";
     renderCodexPlusProviderPage();
     const result = await codexPlusGatewayCall("set_codex_login_identity", args);
     state.loginBusy = false;
     if (result?.status === "ok") {
-      state.login = result;
+      codexPlusLoginIdentityApplyState(result);
       showToast("登录身份已保存，重启 Codex 后生效", { type: "success" });
     } else {
       await codexPlusLoginIdentityLoad();
       showToast(result?.message || "保存登录身份失败", { type: "error" });
+    }
+    renderCodexPlusProviderPage();
+  }
+
+  /**
+   * 复用皮肤页的 /dream-skin restart 通道重启主 Codex。
+   * 多开实例不走此通道（该通道固定重启主实例且多开 worker 未注册 /dream-skin），界面不显示按钮，这里也二次拦截。
+   */
+  async function codexPlusLoginIdentityRestart() {
+    const state = codexPlusGatewayPageState;
+    const login = state.login;
+    if (state.loginBusy || state.loginRestarting || !state.loginPendingRestart || codexPlusIsMultiInstance()) return;
+    if (login?.drift || login?.restartBlockedReason) return;
+    state.loginRestarting = true;
+    state.loginRestartError = "";
+    renderCodexPlusProviderPage();
+    let result;
+    try {
+      result = await postJson("/dream-skin", { action: "restart" });
+    } catch (error) {
+      result = { status: "failed", message: error?.message || "重启 Codex 失败" };
+    }
+    if (result?.status === "accepted" || result?.status === "ok") {
+      showToast("正在重启 Codex…", { type: "success" });
+      // 重启成功时这个页面会随 Codex 一起关掉。过了这么久还在，说明没退出成功，放开按钮让用户重试。
+      setTimeout(() => {
+        state.loginRestarting = false;
+        renderCodexPlusProviderPage();
+      }, 30000);
+    } else {
+      state.loginRestarting = false;
+      const message = String(result?.message || "重启 Codex 失败");
+      state.loginRestartError = message;
+      showToast(message, { type: "error" });
     }
     renderCodexPlusProviderPage();
   }
@@ -743,25 +804,43 @@
       ["local", "虚拟账号", Boolean(blocked) && value !== "local"],
       ["none", "不登录"],
     ];
-    const help = value === "local"
-      ? `代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。${login.localLoginLaunchHint ? "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。" : ""}<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>`
-      : escapeHtml(login.drift || login.restartBlockedReason || (blocked ? `虚拟账号暂不可用：${blocked}` : "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。"));
+    const blocker = login.drift || login.restartBlockedReason || "";
+    const localHelp = `代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。${login.localLoginLaunchHint ? "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。" : ""}<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>`;
+    const help = blocker
+      ? escapeHtml(blocker)
+      : value === "local"
+        ? localHelp
+        : escapeHtml(blocked ? `虚拟账号暂不可用：${blocked}` : "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。");
+    const showRestart = state.loginPendingRestart && !codexPlusIsMultiInstance();
+    const restartDisabled = state.loginBusy || state.loginRestarting || Boolean(blocker);
+    const restartTitle = blocker || "重启 Codex 应用登录选择";
+    const restartButton = showRestart
+      ? `<button type="button" class="codex-plus-action-button codex-plus-provider-login-restart" data-codex-gateway-action="restart-codex" aria-label="${escapeHtml(restartTitle)}" title="${escapeHtml(restartTitle)}"${restartDisabled ? " disabled" : ""}>${state.loginRestarting ? "正在重启…" : "重启 Codex"}</button>`
+      : "";
+    const helpBody = state.loginBusy
+      ? "正在保存…"
+      : state.loginRestarting
+        ? "正在重启 Codex…"
+        : `${help}${blocker ? "" : " 改完重启 Codex 后生效。"}`;
+    const restartError = state.loginRestartError
+      ? `<div class="codex-plus-provider-login-error" role="alert">${escapeHtml(state.loginRestartError)}</div>`
+      : "";
     return `<div class="codex-plus-provider-login">
       <div class="codex-plus-provider-sidebar-header"><span>Codex 登录身份</span></div>
-      ${codexPlusProviderMenu("login-identity", value, options, "Codex 登录身份", state.loginBusy ? "disabled" : "")}
-      <div class="codex-plus-provider-help">${state.loginBusy ? "正在保存…" : help}${state.loginBusy ? "" : " 改完重启 Codex 后生效。"}</div>
+      <div class="codex-plus-provider-login-controls">${codexPlusProviderMenu("login-identity", value, options, "Codex 登录身份", state.loginBusy || state.loginRestarting ? "disabled" : "")}${restartButton}</div>
+      <div class="codex-plus-provider-help">${helpBody}${restartError}</div>
     </div>`;
   }
 
-  /** 别处（管理器）改了登录身份：变了才重绘；正在保存或菜单开着时不打断。 */
+  /** 别处（管理器）改了登录身份：变了才重绘；正在保存、重启或菜单开着时不打断。 */
   function codexPlusLoginIdentityPoll() {
     const state = codexPlusGatewayPageState;
-    if (state.loginBusy || document.hidden) return;
+    if (state.loginBusy || state.loginRestarting || document.hidden) return;
     void codexPlusGatewayCall("get_native_auth_state").then((result) => {
-      if (result?.status !== "ok" || state.loginBusy) return;
+      if (result?.status !== "ok" || state.loginBusy || state.loginRestarting) return;
       const pick = (login) => JSON.stringify([login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint, login?.drift, login?.restartBlockedReason, login?.actualLabel, (login?.accounts || []).map((account) => account.id)]);
       if (pick(result) === pick(state.login)) return;
-      state.login = result;
+      codexPlusLoginIdentityApplyState(result, { initializeBaseline: true });
       if (document.querySelector(".codex-plus-provider-menu-popover")) return;
       renderCodexPlusProviderPage();
     });

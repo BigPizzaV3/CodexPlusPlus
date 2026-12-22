@@ -5857,6 +5857,7 @@ export const EN_PLAIN: Record<string, string> = {
   "按供应商顺序同步": "Sync to provider order",
   "已单独调整成员顺序，不会自动跟随共享供应商顺序": "Member order was customized and will not follow the shared provider order automatically",
   "清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列": "Clear custom member order on all auto groups to follow the shared provider order",
+  "重启 Codex 失败": "Failed to restart Codex",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.

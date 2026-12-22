@@ -6339,6 +6339,7 @@ export const TW_PLAIN: Record<string, string> = {
   "清空所有自动组的自定义成员顺序，恢复按共享供应商顺序排列": "清空所有自動組的自訂成員順序，恢復按共享供應商順序排列",
   "自动组顺序已按共享供应商同步。": "自動組順序已按共享供應商同步。",
   "同步自动组顺序失败": "同步自動組順序失敗",
+  "重启 Codex 失败": "重啟 Codex 失敗",
 };
 
 // Interpolated templates: tf("…{0}…", args) -> TW_TEMPLATE[key].
