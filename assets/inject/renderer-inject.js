@@ -15309,7 +15309,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     if (codexPlusBackendCheckInFlight) return;
     codexPlusBackendCheckInFlight = true;
     const seq = ++codexPlusBackendCheckSeq;
-    const wasBackendBridgeReady = codexPlusBackendStatus?.status === "ok" && codexPlusBridgeFailureCount === 0;
+    const wasBackendBridgeReady = typeof codexPlusBackendStatus === "object"
+      && codexPlusBackendStatus?.status === "ok"
+      && typeof codexPlusBridgeFailureCount === "number"
+      && codexPlusBridgeFailureCount === 0;
     try {
       const nextStatus = await postJson("/backend/status", {});
       if (seq !== codexPlusBackendCheckSeq || codexPlusBackendGeneration !== window.__codexPlusBackendGeneration) return;
@@ -15324,7 +15327,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         // 避免更新/重连后设置页永久停留在「设置项读取失败：桥接已重新连接」（#3894）；
         // 桥接一直正常但清单报固定格式/旧路由错误时不反复轮询。
         if (
-          codexPlusBridgeFailureCount === 0
+          (typeof codexPlusBridgeFailureCount !== "number" || codexPlusBridgeFailureCount === 0)
           && typeof loadCodexPlusSettingsCatalog === "function"
           && typeof codexPlusSettingsCatalog !== "undefined"
           && !codexPlusSettingsCatalog
