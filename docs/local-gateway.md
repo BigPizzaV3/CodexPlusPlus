@@ -177,6 +177,17 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 
 桌面启动器可能没有加载终端的 PATH。除了 PATH 和 `~/.local/bin` 等常用路径，Linux 还会检查 `~/bin`、pnpm 的目录（含 `PNPM_HOME`）、npm 自定义前缀的 `bin`、mise 和 asdf 的 shims。自定义位置可先运行一次 dsh，让它生成 `~/.dsh`，或给启动管理器的进程设置正确的 `DSH_HOME` 后重新打开。
 
+## Onlook 等以 Codex 为内核的客户端（#3903）
+
+有些桌面应用自己启动 `codex app-server`，并读取同一份 `CODEX_HOME`（默认 `~/.codex`），例如 [Onlook](https://github.com/onlook-dev/onlook)。
+它们用的就是 Codex 的配置，不是新的 Agent：
+
+- 在「Agent 接入」里接入 Codex 即可，不需要也不提供单独的绑定或 `/gw/onlook` 地址，不要把供应商 Key 再复制到这些应用里。
+- 供应商、模型组、故障转移和用量都沿用 Codex 的绑定；断开 Codex，这些客户端也会一起断开。
+- 没登录 ChatGPT 时，Codex++ 写入的供应商带 `requires_openai_auth = false`。能不能用取决于客户端是否接受这种免登录配置。
+- **Onlook 目前会拦截**：它启动前只认 ChatGPT 或 API Key 登录，免登录的本地供应商会被判为未登录，需要 Onlook 上游放行。
+  在此之前需要先在 Codex 里登录 ChatGPT。不要为了绕过检查往 `auth.json` 写假的 Key，会影响 Codex 自己的登录状态。
+
 ## 通用 Agent
 
 Codex / Claude Code / Grok 之外的 Agent 由规格表接入（`gateway/agents/`，`catalog_*.rs` 各一批）：每条规格写明怎么
