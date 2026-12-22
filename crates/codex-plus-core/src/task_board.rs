@@ -11,8 +11,10 @@
 //! 编号对外写作 `T-12`。frontmatter 里不认识的键原样保留，以后加字段不会被旧版本抹掉。
 //! 手改文件写坏了也不报错：状态不认识时归到「收集」，没有 frontmatter 时第一行当标题。
 //!
-//! 任务可以交给 Codex 去做（见「交给 Codex」一节）：对话按首条消息里的 `[T-12]` 认回任务，
-//! 对话开始跑时任务进「进行中」，跑完进「待验收」。
+//! 对话通过首条消息里的 `[T-12]` 或手动关联的 `linkedThreads` 认回任务。
+//! 只响应新事件，全部正常结束后才进入「待验收」。
+
+mod sessions;
 
 use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
@@ -91,9 +93,19 @@ pub struct Task {
     pub updated_at: i64,
     /// 最近一次改状态的时间，看板上显示「在这一列待了多久」。
     pub status_at: i64,
+    /// 手动关联的会话 ID → 关联时间。历史完成事件只供展示，不能推进状态。
+    pub linked_threads: BTreeMap<String, i64>,
+    /// 仅在确认填好新草稿后等待；手动改状态时清除。
+    pub pending_draft: Option<PendingDraft>,
     /// 不认识的 frontmatter 键，写回时原样保留。
     #[serde(skip)]
     pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingDraft {
+    from: TaskStatus,
+    before: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,6 +172,12 @@ pub fn render_task(task: &Task) -> String {
     push("createdAt", json!(task.created_at));
     push("updatedAt", json!(task.updated_at));
     push("statusAt", json!(task.status_at));
+    if !task.linked_threads.is_empty() {
+        push("linkedThreads", json!(task.linked_threads));
+    }
+    if let Some(draft) = &task.pending_draft {
+        push("pendingDraft", json!(draft));
+    }
     for (key, value) in &task.extra {
         push(key, value.clone());
     }
@@ -223,7 +241,12 @@ pub fn parse_task(id: u64, text: &str, fallback_time: i64) -> Task {
     let created_at = take_time(&mut fields, "createdAt").unwrap_or(fallback_time);
     let updated_at = take_time(&mut fields, "updatedAt").unwrap_or(created_at.max(fallback_time));
     let status_at = take_time(&mut fields, "statusAt").unwrap_or(created_at);
-    Task { id, title, status, project, body, created_at, updated_at, status_at, extra: fields }
+    let linked_threads = fields.remove("linkedThreads").and_then(|value| value.as_object().map(|links| {
+        links.iter().filter(|(id, _)| sessions::valid_id(id))
+            .filter_map(|(id, at)| Some((id.clone(), at.as_i64()?))).collect()
+    })).unwrap_or_default();
+    let pending_draft = fields.remove("pendingDraft").and_then(|v| serde_json::from_value(v).ok());
+    Task { id, title, status, project, body, created_at, updated_at, status_at, linked_threads, pending_draft, extra: fields }
 }
 
 // ---------- 目录操作 ----------
@@ -272,6 +295,13 @@ pub fn read_task(dir: &Path, id: u64) -> anyhow::Result<Task> {
     Ok(parse_task(id, &text, modified_ms(&meta)))
 }
 
+// 锁定稳定的旁文件，不能锁原子替换时会换掉的任务文件。多个实例也共用同一把锁。
+fn write_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join(".tasks.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 /// 新建任务。编号取 `.tasks.json` 的 `next`，并跳过已被占用的编号（手动放进来的文件）。
 pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
     let title = clean_title(&input.title);
@@ -281,6 +311,7 @@ pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
         bail!("任务标题不能为空");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("创建任务目录 {} 失败", dir.display()))?;
+    let _lock = write_lock(dir)?;
     let mut id = read_next(dir);
     while task_path(dir, id).exists() {
         id += 1;
@@ -295,6 +326,8 @@ pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
         created_at: now,
         updated_at: now,
         status_at: now,
+        linked_threads: BTreeMap::new(),
+        pending_draft: None,
         extra: BTreeMap::new(),
     };
     // create_new：并发新建时撞号直接失败，不会互相覆盖。
@@ -312,8 +345,22 @@ pub fn create_task(dir: &Path, input: NewTask) -> anyhow::Result<Task> {
 }
 
 pub fn update_task(dir: &Path, id: u64, patch: TaskPatch) -> anyhow::Result<Task> {
+    edit_task(dir, id, |task| apply_patch(task, patch))
+}
+
+fn edit_task(dir: &Path, id: u64, edit: impl FnOnce(&mut Task) -> anyhow::Result<()>) -> anyhow::Result<Task> {
+    let _lock = write_lock(dir)?;
     let mut task = read_task(dir, id)?;
     let before = task.clone();
+    edit(&mut task)?;
+    if task != before {
+        task.updated_at = now_ms();
+        write_atomic(&task_path(dir, id), &render_task(&task))?;
+    }
+    Ok(task)
+}
+
+fn apply_patch(task: &mut Task, patch: TaskPatch) -> anyhow::Result<()> {
     if let Some(title) = patch.title {
         let title = clean_title(&title);
         if title.is_empty() {
@@ -327,21 +374,17 @@ pub fn update_task(dir: &Path, id: u64, patch: TaskPatch) -> anyhow::Result<Task
     if let Some(project) = patch.project {
         task.project = clean_project(Some(&project));
     }
-    let now = now_ms();
     if let Some(status) = patch.status.filter(|status| *status != task.status) {
         task.status = status;
-        task.status_at = now;
+        task.status_at = now_ms();
+        task.pending_draft = None;
     }
-    if task == before {
-        return Ok(task);
-    }
-    task.updated_at = now;
-    write_atomic(&task_path(dir, id), &render_task(&task))?;
-    Ok(task)
+    Ok(())
 }
 
 /// 删除一个任务文件。编号不回收，免得以后的 `T-12` 指到另一件事。
 pub fn delete_task(dir: &Path, id: u64) -> anyhow::Result<()> {
+    let _lock = write_lock(dir)?;
     let path = task_path(dir, id);
     if !path.is_file() {
         bail!("任务 T-{id} 不存在");
@@ -356,12 +399,11 @@ pub fn delete_task(dir: &Path, id: u64) -> anyhow::Result<()> {
 // 存进线程表的 `first_user_message`，靠它把对话认回任务；手动新开的对话里写上 `[T-12]` 也算。
 // 对话的运行状态读 rollout 末尾的 `task_started` / `task_complete` / `turn_aborted` 事件。
 
-/// rollout 只读末尾这么多字节找最近一次回合事件。
+/// rollout 优先读末尾这么多字节找最近一次回合事件。
 const ROLLOUT_TAIL_BYTES: u64 = 256 * 1024;
 /// 首条消息里只在开头这么多字符内找 `[T-N]`（前面可能有 Codex 拼进去的附件说明）。
 const MARKER_SCAN_CHARS: usize = 4000;
-/// 最多认这么多条带编号的对话。
-const MAX_LINKED_THREADS: usize = 500;
+const MAX_MANUAL_LINKS: usize = 500;
 const LAST_MESSAGE_CHARS: usize = 240;
 
 /// 交给 Codex 的提示词：`[T-12] 标题`，有正文时空一行接正文。
@@ -472,106 +514,112 @@ pub fn parse_rollout_timestamp(text: &str) -> Option<i64> {
     Some(((days_from_civil(year, month, day) * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis)
 }
 
-/// 从 rollout 末尾倒着找最近的回合事件：运行状态、开始 / 结束时间、最后一句话。
-pub fn rollout_run_state(path: &Path) -> (RunState, Option<i64>, Option<i64>, Option<String>) {
-    use std::io::{Read, Seek, SeekFrom};
-    let idle = (RunState::Idle, None, None, None);
-    let Ok(mut file) = std::fs::File::open(path) else { return idle };
-    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let start = len.saturating_sub(ROLLOUT_TAIL_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return idle;
+type Turn = (RunState, Option<i64>, Option<i64>, Option<String>);
+const IDLE: Turn = (RunState::Idle, None, None, None);
+
+/// 未变的压缩日志不必在每次刷新时重新解压；缓存只保留最后一次回合摘要。
+pub fn rollout_run_state(path: &Path) -> Turn {
+    use std::io::{BufReader, Seek, SeekFrom};
+    use std::sync::OnceLock;
+    type Cache = BTreeMap<PathBuf, (SystemTime, u64, Turn)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let Ok(meta) = path.metadata() else { return IDLE };
+    if !meta.is_file() {
+        return IDLE;
     }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return idle;
+    let cache = || CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((time, len, turn)) = cache().get(path)
+        && meta.modified().ok() == Some(*time)
+        && *len == meta.len()
+    {
+        return turn.clone();
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0); // 从中间开始读，第一行不完整。
+    let Ok(mut file) = std::fs::File::open(path) else { return IDLE };
+    let result = if path.extension().is_some_and(|ext| ext == "zst") {
+        zstd::stream::read::Decoder::new(file).and_then(|reader| scan_turn(BufReader::new(reader), false))
+    } else {
+        let start = meta.len().saturating_sub(ROLLOUT_TAIL_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return IDLE;
+        }
+        let tail = scan_turn(BufReader::new(&file), start > 0);
+        // 长工具输出可能把最近一次开始事件挤出尾部。
+        if start > 0 && matches!(tail, Ok((RunState::Idle, ..))) {
+            file.rewind().and_then(|_| scan_turn(BufReader::new(file), false))
+        } else {
+            tail
+        }
+    };
+    let Ok(turn) = result else { return IDLE };
+    if let Ok(time) = meta.modified() {
+        let mut entries = cache();
+        if entries.len() >= 1024 {
+            entries.clear();
+        }
+        entries.insert(path.to_owned(), (time, meta.len(), turn.clone()));
     }
-    let (mut state, mut finished_at, mut last_message) = (None, None, None);
-    for line in lines.iter().rev() {
-        if !line.contains("\"event_msg\"") || !(line.contains("task_started") || line.contains("task_complete") || line.contains("turn_aborted")) {
+    turn
+}
+
+fn scan_turn(mut reader: impl std::io::BufRead, partial: bool) -> std::io::Result<Turn> {
+    use std::io::{BufRead, Read};
+    if partial {
+        reader.skip_until(b'\n')?;
+    }
+    let mut turn = IDLE;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.by_ref().take(4 * 1024 * 1024).read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") && line.len() == 4 * 1024 * 1024 {
+            reader.skip_until(b'\n')?;
+            if line.windows(11).any(|w| w == b"\"event_msg\"") {
+                turn = IDLE;
+            }
             continue;
         }
-        let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
-        let at = event.get("timestamp").and_then(Value::as_str).and_then(parse_rollout_timestamp);
-        let payload = event.get("payload").unwrap_or(&Value::Null);
-        match payload.get("type").and_then(Value::as_str) {
-            Some("task_started") => return (state.unwrap_or(RunState::Running), at, finished_at, last_message),
-            Some("task_complete") if state.is_none() => {
-                state = Some(RunState::Finished);
-                finished_at = at;
-                last_message = payload
-                    .get("last_agent_message")
-                    .and_then(Value::as_str)
+        let Ok(text) = std::str::from_utf8(&line) else { continue };
+        if !text.contains("\"event_msg\"")
+            || !(text.contains("task_started") || text.contains("task_complete") || text.contains("turn_aborted"))
+        {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(text) else {
+            turn = IDLE;
+            continue;
+        };
+        if event["type"] != "event_msg" {
+            continue;
+        }
+        let at = event["timestamp"].as_str().and_then(parse_rollout_timestamp);
+        let payload = &event["payload"];
+        match payload["type"].as_str() {
+            Some("task_started") => turn = (RunState::Running, at, None, None),
+            Some("task_complete") => {
+                let message = payload["last_agent_message"]
+                    .as_str()
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
                     .map(|text| text.chars().take(LAST_MESSAGE_CHARS).collect());
+                turn = (RunState::Finished, turn.1, at, message);
             }
-            Some("turn_aborted") if state.is_none() => {
-                state = Some(RunState::Aborted);
-                finished_at = at;
-            }
+            Some("turn_aborted") => turn = (RunState::Aborted, turn.1, at, None),
             _ => {}
         }
     }
-    match state {
-        Some(state) => (state, None, finished_at, last_message),
-        None => idle,
-    }
+    Ok(turn)
 }
 
-/// 秒或毫秒都转成毫秒（线程表的时间列在不同版本里单位不一样）。
-fn to_ms(value: i64) -> i64 {
-    if value.abs() < 100_000_000_000 { value * 1000 } else { value }
-}
-
-/// 从 Codex 线程表找首条消息带 `[T-N]` 的对话（不含已归档），新的在前。读不到数据库时为空。
+/// 只读编号关联，供不带任务目录的调用方使用。
 pub fn linked_runs(home: &Path) -> Vec<TaskRun> {
-    let Ok((connection, columns)) = crate::extension_history::thread_db(home) else { return Vec::new() };
-    let has = |column: &str| columns.iter().any(|existing| existing == column);
-    if !has("first_user_message") {
-        return Vec::new();
-    }
-    let column = |name: &str| if has(name) { name.to_string() } else { format!("NULL AS {name}") };
-    let archived = if has("archived") { " AND (archived = 0 OR archived IS NULL)" } else { "" };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
-    let sql = format!(
-        "SELECT id, {}, {}, {}, {}, first_user_message FROM threads WHERE instr(first_user_message, '[T-') > 0{archived}{order} LIMIT {MAX_LINKED_THREADS}",
-        column("title"),
-        column("cwd"),
-        column("updated_at"),
-        column("rollout_path"),
-    );
-    let Ok(mut statement) = connection.prepare(&sql) else { return Vec::new() };
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-        ))
-    });
-    let Ok(rows) = rows else { return Vec::new() };
-    rows.filter_map(Result::ok)
-        .filter_map(|(thread_id, title, cwd, updated_at, rollout, message)| {
-            let task_id = task_marker_id(&message)?;
-            let (state, started_at, finished_at, last_message) =
-                rollout.as_deref().filter(|path| !path.is_empty()).map(|path| rollout_run_state(Path::new(path))).unwrap_or((RunState::Idle, None, None, None));
-            let title = if title.trim().is_empty() { message.lines().next().unwrap_or("").chars().take(MAX_TITLE_CHARS).collect() } else { title };
-            Some(TaskRun { task_id, thread_id, title, cwd, state, updated_at: to_ms(updated_at), started_at, finished_at, last_message })
-        })
-        .collect()
+    sessions::runs(home, None).unwrap_or_default()
 }
 
 /// 按对话的进展推任务状态。只看「进入当前状态之后」发生的事，手动挪过的状态不会被旧事件拽回去：
 /// - 有回合在跑，且开始于进入当前状态之后：收集 / 待办 / 待验收 → 进行中。
-/// - 没有回合在跑，最近一次正常结束在进入当前状态之后：收集 / 待办 / 进行中 → 待验收。
+/// - 所有对话均正常结束，且有新的完成事件在进入当前状态之后：收集 / 待办 / 进行中 → 待验收。
 ///
 /// 卡住、完成、已取消不自动动。
 pub fn auto_status(task: &Task, runs: &[TaskRun]) -> Option<TaskStatus> {
@@ -579,19 +627,54 @@ pub fn auto_status(task: &Task, runs: &[TaskRun]) -> Option<TaskStatus> {
     let running_since = runs.iter().filter(|run| run.state == RunState::Running).filter_map(|run| run.started_at).max();
     if runs.iter().any(|run| run.state == RunState::Running) {
         let fresh = running_since.is_some_and(|at| at > task.status_at);
-        return (fresh && matches!(task.status, TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::InReview)).then_some(TaskStatus::InProgress);
+        return (fresh && matches!(task.status, TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::InReview))
+            .then_some(TaskStatus::InProgress);
     }
-    let finished = runs.iter().filter(|run| run.state == RunState::Finished).filter_map(|run| run.finished_at).max()?;
-    (finished > task.status_at && matches!(task.status, TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::InProgress)).then_some(TaskStatus::InReview)
+    if runs.iter().any(|run| run.state != RunState::Finished || run.finished_at.is_none())
+        || task.linked_threads.keys().any(|id| !runs.iter().any(|run| run.thread_id == *id))
+        || waiting_for_draft(task, &runs)
+    {
+        return None;
+    }
+    let fresh = runs.iter().any(|run| {
+        let since = task.linked_threads.get(&run.thread_id).copied().unwrap_or_default().max(task.status_at);
+        run.finished_at.is_some_and(|at| at > since)
+    });
+    (fresh && matches!(task.status, TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::InProgress))
+        .then_some(TaskStatus::InReview)
 }
 
-/// 把对话进展写回任务文件，返回改了几个。
+fn waiting_for_draft(task: &Task, runs: &[&TaskRun]) -> bool {
+    task.pending_draft.as_ref().is_some_and(|draft| {
+        task.status == TaskStatus::InProgress
+            && !runs.iter().any(|r| !task.linked_threads.contains_key(&r.thread_id) && !draft.before.contains(&r.thread_id))
+    })
+}
+
+/// 读日志不占写锁。拿到锁后再核对快照，期间任何编辑都优先于这轮同步。
 pub fn apply_auto_status(dir: &Path, tasks: &[Task], runs: &[TaskRun]) -> usize {
-    tasks
-        .iter()
-        .filter_map(|task| auto_status(task, runs).map(|status| (task.id, status)))
-        .filter(|(id, status)| update_task(dir, *id, TaskPatch { status: Some(*status), ..Default::default() }).is_ok())
-        .count()
+    let mut changed = 0;
+    for task in tasks {
+        let status = auto_status(task, runs);
+        let release = task.pending_draft.is_some()
+            && !waiting_for_draft(task, &runs.iter().filter(|run| run.task_id == task.id).collect::<Vec<_>>());
+        if status.is_none() && !release {
+            continue;
+        }
+        let saved = edit_task(dir, task.id, |current| {
+            if current != task {
+                bail!("任务已变更");
+            }
+            if release {
+                current.pending_draft = None;
+            }
+            apply_patch(current, TaskPatch { status, ..Default::default() })
+        });
+        if saved.is_ok() {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 // ---------- 项目 ----------
@@ -798,13 +881,11 @@ fn codex_home() -> PathBuf {
 }
 
 fn board_payload(dir: &Path) -> Value {
-    let runs = linked_runs(&codex_home());
     let mut tasks = list_tasks(dir);
+    let runs = if tasks.is_empty() { vec![] } else { sessions::runs(&codex_home(), Some(&tasks)).unwrap_or_default() };
     if apply_auto_status(dir, &tasks, &runs) > 0 {
         tasks = list_tasks(dir);
     }
-    // 只回传认得出任务的对话。
-    let runs: Vec<&TaskRun> = runs.iter().filter(|run| tasks.iter().any(|task| task.id == run.task_id)).collect();
     json!({ "dir": dir.display().to_string(), "tasks": tasks, "runs": runs, "projects": recent_projects(&codex_home()) })
 }
 
@@ -830,13 +911,69 @@ pub fn bridge_route(payload: &Value) -> anyhow::Result<Value> {
     Ok(value)
 }
 
-/// 动作分发：每个动作都返回整个面板（任务不多，整表刷新最简单，也不会和手改文件对不上）。
+/// 动作分发：写操作返回整个面板；搜索和准备草稿只返回请求的内容。
 pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
     let dir = tasks_dir();
     let id = || -> anyhow::Result<u64> { args.get("id").and_then(Value::as_u64).ok_or_else(|| anyhow!("缺少任务编号")) };
     let decode = |key: &str| -> anyhow::Result<Value> { Ok(args.get(key).cloned().unwrap_or_else(|| Value::Object(Map::new()))) };
     match action {
         "list" => {}
+        // 没有可自动跟进的任务时，定时刷新只检查 Markdown 文件，不访问会话库。
+        "taskFiles" => return Ok(json!({ "tasks": list_tasks(&dir) })),
+        "searchThreads" => return sessions::search(&codex_home(), args),
+        "linkThreads" | "unlinkThreads" => {
+            let id = id()?;
+            let ids: Vec<String> = serde_json::from_value(decode("threadIds")?).context("会话列表格式不对")?;
+            if ids.is_empty() || ids.len() > MAX_MANUAL_LINKS || ids.iter().any(|key| !sessions::valid_id(key)) {
+                bail!("会话编号或数量无效");
+            }
+            if action == "linkThreads" {
+                sessions::check_links(&codex_home(), id, &ids)?;
+            }
+            edit_task(&dir, id, |task| {
+                let now = now_ms();
+                for key in ids {
+                    if action == "linkThreads" {
+                        task.linked_threads.entry(key).or_insert(now);
+                    } else {
+                        task.linked_threads.remove(&key);
+                    }
+                }
+                if task.linked_threads.len() > MAX_MANUAL_LINKS {
+                    bail!("每个任务最多手动关联 {MAX_MANUAL_LINKS} 条会话");
+                }
+                Ok(())
+            })?;
+        }
+        // 只给发起请求的窗口返回草稿，不经系统深链打开默认实例。
+        "prepareDraft" => {
+            let task = read_task(&dir, id()?)?;
+            let project = task.project.as_deref().and_then(|root| sessions::project_id(&codex_home(), root));
+            return Ok(json!({"prompt": task_prompt(&task), "projectId": project, "project": task.project,
+                "statusAt": task.status_at, "statusFrom": task.status}));
+        }
+        "draftReady" | "cancelDraft" => {
+            edit_task(&dir, id()?, |task| {
+                if args["statusAt"].as_i64() != Some(task.status_at) {
+                    return Ok(());
+                }
+                if action == "cancelDraft" {
+                    if let Some(draft) = task.pending_draft.take() {
+                        apply_patch(task, TaskPatch { status: Some(draft.from), ..Default::default() })?;
+                    }
+                } else if matches!(task.status, TaskStatus::InReview | TaskStatus::InProgress) {
+                    let before: Vec<String> = serde_json::from_value(decode("before")?)?;
+                    if before.len() > 10000 || before.iter().any(|id| !sessions::valid_id(id)) {
+                        bail!("会话列表无效");
+                    }
+                    let from = task.pending_draft.as_ref().map_or(task.status, |draft| draft.from);
+                    task.status = TaskStatus::InProgress;
+                    task.status_at = now_ms();
+                    task.pending_draft = Some(PendingDraft { from, before });
+                }
+                Ok(())
+            })?;
+        }
         "create" => {
             let input: NewTask = serde_json::from_value(decode("task")?).context("任务内容格式不对")?;
             let task = create_task(&dir, input)?;

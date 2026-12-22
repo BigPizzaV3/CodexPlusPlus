@@ -170,12 +170,14 @@ test("管理器里不再有任务面板页面", async () => {
   assert.doesNotMatch(lib, /task_board/);
 });
 
-test("交给 Codex：开始按钮走 core 的 start，对话行跳到那条对话，状态值与 core 的 RunState 一致", async () => {
+test("交给 Codex：当前窗口准备并确认草稿，对话行跳到那条对话，状态值与 core 的 RunState 一致", async () => {
   const shard = await loadShard();
   const page = await read(shardPath);
   const core = await read("../../../crates/codex-plus-core/src/task_board.rs");
   assert.ok(core.includes(`"start" =>`), "后端有 start 动作");
-  assert.match(page, /codexPlusTaskRun\("start", \{ id: task\.id \}\) && page\.isConnected\) returnFromCodexPlusPage\(\);/, "开始成功且仍停留在该页时才退出功能页路由");
+  assert.match(page, /codexPlusTaskRequest\("prepareDraft"/);
+  assert.match(page, /codexPlusTaskRequest\("draftReady"/);
+  assert.doesNotMatch(page, /__reactFiber|__codexPlusPageLayoutTargets|codexPlusTaskRun\("start"/);
   assert.match(page, /await state\.lastWrite;/, "等失焦保存写完，新对话里是最新的标题和正文");
   assert.match(page, /type: "navigate-to-route", path: `\/local\/\$\{threadId\}`/);
   assert.match(page, /JSON\.stringify\(\[data\.tasks, data\.runs\]\)/, "定时重读也比对对话进展");
@@ -191,4 +193,91 @@ test("交给 Codex：开始按钮走 core 的 start，对话行跳到那条对�
   ];
   assert.deepEqual(shard.codexPlusTaskRunsFor(1, runs).map((run) => run.threadId), ["new", "old"], "只取这个任务的，最近有动静的在前");
   assert.deepEqual(shard.codexPlusTaskRunsFor(3, runs), []);
+});
+
+test("关联入口和等待提示只在对应任务显示；自动关联不能手动解除，特殊字符按文本显示", async () => {
+  const source = await read(shardPath);
+  const api = new Function("escapeHtml", source + "\nreturn { codexPlusTaskRunList, codexPlusTaskStartSection };")(
+    (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+  );
+  const taskA = { ...task(1), linkedThreads: { manual: 123 }, pendingDraft: { from: "in_review" } };
+  const runs = ["manual", "automatic"].map(threadId => ({ threadId, title: '<demo>"', state: "running" }));
+  const rows = api.codexPlusTaskRunList(runs, taskA);
+  assert.equal(rows.match(/data-codex-task-action="unlink"/g)?.length, 1);
+  assert.match(rows, /data-thread="manual"/);
+  assert.doesNotMatch(rows, /<demo>/);
+  assert.doesNotMatch(api.codexPlusTaskRunList(runs, task(2)), /data-codex-task-action="unlink"/);
+  assert.match(api.codexPlusTaskStartSection(taskA, runs), /data-codex-task-action="cancelDraft"/);
+  assert.doesNotMatch(api.codexPlusTaskStartSection(task(2), []), /cancelDraft/);
+  assert.match(api.codexPlusTaskStartSection(task(2), []), /data-codex-task-action="link"/);
+});
+
+test("同名会话只点击当前主机中 ID 一致的行；侧栏外的会话走本窗口路由", async () => {
+  const source = await read(shardPath);
+  const page = { isConnected: true };
+  const clicks: string[] = [];
+  let active = "previous";
+  const button = {
+    getClientRects: () => [1], closest: () => null, matches: () => false,
+    click() { active = "demo-2"; clicks.push(active); },
+  };
+  const doc = {
+    querySelectorAll(selector: string) {
+      if (!selector.includes('="local:demo-2"')) return [];
+      return ["remote", "local"].map(host => ({
+        dataset: { appActionSidebarThreadHostId: host },
+        matches: () => false,
+        querySelector() { assert.equal(host, "local"); return button; },
+      }));
+    },
+  };
+  const win = {
+    location: { origin: "app://local" },
+    dispatchEvent(event: { data: { path: string }; source: unknown; origin: string }) {
+      assert.equal(event.source, win);
+      assert.equal(event.origin, win.location.origin);
+      clicks.push(event.data.path);
+      active = event.data.path.slice(7);
+    },
+  };
+  const open = new Function("document", "window", "MessageEvent", "codexPlusCurrentSessionId", "closeCodexPlusPage",
+    source + "\nreturn codexPlusTaskOpenThread;")(
+    doc, win, class { constructor(_name: string, values: object) { Object.assign(this, values); } },
+    () => active, () => { page.isConnected = false; },
+  );
+  await open("demo-2", page);
+  assert.equal(page.isConnected, false);
+  page.isConnected = true;
+  await open("demo-2", page);
+  page.isConnected = true;
+  await open("demo-20", page);
+  assert.equal(active, "demo-20");
+  assert.deepEqual(clicks, ["demo-2", "/local/demo-20"]);
+});
+
+test("关页、窗口隐藏或仅剩终态时，不定时扫描会话库", async () => {
+  const source = await read(shardPath);
+  const actions: string[] = [];
+  const tasks = [task(1, { status: "done" }), task(2, { status: "cancelled" })];
+  let open = true;
+  const doc = { hidden: true, querySelector: () => open };
+  const { state, poll } = new Function("document", "postJson",
+    source + "\nreturn {state: codexPlusTaskBoardState, poll: codexPlusTaskPoll};")(
+    doc, async (_: string, { action }: { action: string }) => {
+      actions.push(action);
+      return { status: "ok", tasks, runs: [] };
+    },
+  );
+  state.data = { tasks, runs: [] };
+  await poll();
+  open = false;
+  doc.hidden = false;
+  await poll();
+  assert.deepEqual(actions, []);
+  open = true;
+  await poll();
+  assert.deepEqual(actions, ["taskFiles"]);
+  tasks[0].status = "in_progress";
+  await Promise.all([poll(), poll()]);
+  assert.deepEqual(actions, ["taskFiles", "list"]);
 });
