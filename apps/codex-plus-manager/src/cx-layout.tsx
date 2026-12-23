@@ -184,16 +184,19 @@ export function CxBanner({ icon, title, detail, children, tone = "info" }: {
   );
 }
 
-export function CxStats({ items }: { items: Array<{ label: ReactNode; value: ReactNode; hint?: ReactNode; tone?: "ok" | "warn" | "danger" }> }) {
+export function CxStats({ items }: { items: Array<{ label: ReactNode; value: ReactNode; hint?: ReactNode; hintTitle?: string; tone?: "ok" | "warn" | "danger" }> }) {
   return (
     <div className="cx-stats" style={{ gridTemplateColumns: `repeat(${Math.max(items.length, 1)}, minmax(0, 1fr))` }}>
-      {items.map((item, index) => (
-        <div className="cx-stat" key={index}>
-          <span className="cx-stat-label">{item.label}</span>
-          <strong className="cx-stat-value" data-tone={item.tone}>{item.value}</strong>
-          {item.hint ? <span className="cx-stat-hint">{item.hint}</span> : null}
-        </div>
-      ))}
+      {items.map((item, index) => {
+        const hintTitle = item.hintTitle ?? (typeof item.hint === "string" ? item.hint : undefined);
+        return (
+          <div className="cx-stat" key={index}>
+            <span className="cx-stat-label">{item.label}</span>
+            <strong className="cx-stat-value" data-tone={item.tone}>{item.value}</strong>
+            {item.hint ? <span className="cx-stat-hint" title={hintTitle}>{item.hint}</span> : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
