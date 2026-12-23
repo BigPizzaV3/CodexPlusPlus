@@ -13,6 +13,8 @@
   function installStyle() {
     if (!installStyle.sheet) {
       const text = `
+      html[${codexPlusVirtualAccountAttribute}] ${codexPlusHomeModeToggleSelector},
+      html[${codexPlusVirtualAccountAttribute}] [${codexPlusTemporaryChatAttribute}] { display: none !important; }
       .${actionGroupClass} {
         position: absolute;
         right: var(--codex-session-actions-right, 28px);

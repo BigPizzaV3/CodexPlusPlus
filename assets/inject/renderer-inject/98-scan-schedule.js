@@ -50,6 +50,9 @@
       "[data-codex-approval-surface]",
       // Codex 设置页导航出现时补上 settings.nav 插槽。
       "[data-settings-panel-slug]",
+      // 虚拟账号下「聊天 / 工作」切换、「临时聊天」按钮一出现就收起。
+      ".bg-background-mode-toggle-track",
+      "[data-app-shell-floating-page-actions]",
       ...(codexPluginMarketplacePatchEnabled() ? [selectors.disabledInstallButton] : []),
     ].join(", ");
   }

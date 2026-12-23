@@ -996,8 +996,8 @@ pub fn set_native_auth_account(account_ref: Option<String>) -> CommandResult<Nat
     set_codex_login_identity(kind.to_string(), account_ref)
 }
 
-/// 「Codex 登录身份」三选一：`account`（ChatGPT 账号）、`local`（本地账号，用 API Key 解锁
-/// ChatGPT 入口）、`none`（纯 API）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
+/// 「Codex 登录身份」：`account` / `current`（ChatGPT 账号）、`api`（切回纯 API，解锁开关照上次的来）、
+/// `local`（打开「解锁更多入口」）、`none`（关掉解锁的纯 API）。原生登录选择和解锁开关在这里一起改，不再是两个开关：
 /// 先还原假登录再写真账号，两边写 `auth.json` 不会互相覆盖。
 #[tauri::command]
 pub fn set_codex_login_identity(
@@ -1006,6 +1006,7 @@ pub fn set_codex_login_identity(
 ) -> CommandResult<NativeAuthState> {
     let result = (|| -> anyhow::Result<NativeAuthState> {
         let home = codex_plus_core::relay_config::default_codex_home_dir();
+        let mut local = kind == "local";
         let account_ref = match kind.as_str() {
             "account" => {
                 let account_ref = account_ref.context("没有选 ChatGPT 账号")?;
@@ -1035,9 +1036,20 @@ pub fn set_codex_login_identity(
             }
             "current" => Some(account_ref.context("请刷新当前桌面登录")?),
             "none" => None,
+            "api" => {
+                let settings = SettingsStore::default().load()?;
+                let gateway = GatewayStore::default().load()?;
+                // 上次开着但现在的供应商用不了：先按关着处理，不挡住切换。
+                local = (settings.chatgpt_compat_restore || settings.chatgpt_compat_enabled)
+                    && codex_plus_core::chatgpt_compat_apply::local_login_blocker(
+                        &home,
+                        codex_on_gateway(&settings, &gateway),
+                    )?
+                    .is_none();
+                None
+            }
             other => anyhow::bail!("未知的登录身份：{other}"),
         };
-        let local = kind == "local";
         if kind == "current" {
             codex_plus_core::native_auth::select_current_native_login(
                 account_ref.as_deref().context("请刷新当前桌面登录")?,
@@ -1046,7 +1058,9 @@ pub fn set_codex_login_identity(
             // 先还原假登录：之后写原生登录时读到的是接入前的真实 auth.json。
             codex_plus_core::chatgpt_compat_apply::release(&home)?;
             let store = SettingsStore::default();
-            apply_chatgpt_compat_and_native_selection(&store, local, || {
+            // 用户在纯 API 下亲手开关过，就以这次为准；切账号、或想恢复却用不了时才继续记着。
+            let explicit = matches!(kind.as_str(), "local" | "none") || local;
+            apply_chatgpt_compat_and_native_selection(&store, local, explicit, || {
                 codex_plus_core::native_auth::set_native_auth_selection(account_ref.as_deref())
             })?;
         }
@@ -1085,18 +1099,20 @@ pub fn set_codex_login_identity(
 fn apply_chatgpt_compat_and_native_selection(
     store: &SettingsStore,
     local: bool,
+    explicit: bool,
     apply_selection: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut settings = store.load()?;
-    let previous = settings.chatgpt_compat_enabled;
-    let changed = previous != local;
+    let previous = (settings.chatgpt_compat_enabled, settings.chatgpt_compat_restore);
+    let next = (local, !explicit && (previous.0 || previous.1));
+    let changed = previous != next;
     if changed {
-        settings.chatgpt_compat_enabled = local;
+        (settings.chatgpt_compat_enabled, settings.chatgpt_compat_restore) = next;
         store.save(&settings)?;
     }
     if let Err(error) = apply_selection() {
         if changed && let Ok(mut current) = store.load() {
-            current.chatgpt_compat_enabled = previous;
+            (current.chatgpt_compat_enabled, current.chatgpt_compat_restore) = previous;
             let _ = store.save(&current);
         }
         return Err(error);
@@ -1155,7 +1171,7 @@ mod native_auth_restart_tests {
         initial.chatgpt_compat_enabled = false;
         store.save(&initial).unwrap();
 
-        let err = apply_chatgpt_compat_and_native_selection(&store, true, || {
+        let err = apply_chatgpt_compat_and_native_selection(&store, true, true, || {
             anyhow::bail!("simulated native auth selection failure")
         });
         assert!(err.is_err());
@@ -1168,7 +1184,7 @@ mod native_auth_restart_tests {
         let mut enabled = store.load().unwrap();
         enabled.chatgpt_compat_enabled = true;
         store.save(&enabled).unwrap();
-        let err = apply_chatgpt_compat_and_native_selection(&store, false, || {
+        let err = apply_chatgpt_compat_and_native_selection(&store, false, true, || {
             anyhow::bail!("simulated native auth selection failure")
         });
         assert!(err.is_err());
@@ -1176,6 +1192,36 @@ mod native_auth_restart_tests {
             store.load().unwrap().chatgpt_compat_enabled,
             "从 true 切到 false 失败时应恢复为 true"
         );
+    }
+
+    #[test]
+    fn unlock_choice_survives_a_round_trip_through_a_chatgpt_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = codex_plus_core::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let state = || {
+            let settings = store.load().unwrap();
+            (settings.chatgpt_compat_enabled, settings.chatgpt_compat_restore)
+        };
+        let apply = |local, explicit| {
+            apply_chatgpt_compat_and_native_selection(&store, local, explicit, || Ok(())).unwrap()
+        };
+        apply(true, true);
+        assert_eq!(state(), (true, false));
+        // 切到 ChatGPT 账号、再换一个账号：都记得原来开着。
+        apply(false, false);
+        apply(false, false);
+        assert_eq!(state(), (false, true));
+        // 切换失败时两个值一起回滚。
+        assert!(
+            apply_chatgpt_compat_and_native_selection(&store, true, true, || anyhow::bail!("x")).is_err()
+        );
+        assert_eq!(state(), (false, true));
+        // 切回纯 API 后恢复；用户自己关掉的不再恢复。
+        apply(true, true);
+        assert_eq!(state(), (true, false));
+        apply(false, true);
+        apply(false, false);
+        assert_eq!(state(), (false, false));
     }
 
     #[test]

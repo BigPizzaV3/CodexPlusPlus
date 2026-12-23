@@ -41,11 +41,14 @@ export function savedAuthLabel(account: SavedAuthAccount): string {
   return `${label}${email}${workspace}`;
 }
 
-/** 下拉的值换成 `set_codex_login_identity` 的参数；"local" 是纯 API 并解锁更多入口。 */
-export function loginIdentityArgs(value: string): { kind: "account" | "current" | "local" | "none"; accountRef: string | null } {
+/**
+ * 下拉的值换成 `set_codex_login_identity` 的参数。
+ * 在下拉里选「纯 API」传 "api"：解锁开关照上次的来（#3904）；"local" / "none" 只由「解锁更多入口」开关发，表示用户亲手开 / 关。
+ */
+export function loginIdentityArgs(value: string): { kind: "account" | "current" | "api" | "local" | "none"; accountRef: string | null } {
   if (value.startsWith("current:")) return { kind: "current", accountRef: value.slice("current:".length) };
   if (value.startsWith("account:")) return { kind: "account", accountRef: value.slice("account:".length) };
-  return { kind: value === "local" ? "local" : "none", accountRef: null };
+  return { kind: value === "local" || value === "api" ? value : "none", accountRef: null };
 }
 
 /**

@@ -5763,6 +5763,7 @@ fn save_settings_inner(
     };
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
+    settings.chatgpt_compat_restore = previous.chatgpt_compat_restore;
     // 导入草稿使用预览时的版本，最终由 SettingsStore 在写锁内校验。
     if importing {
         settings.session_retention_policies = previous.session_retention_policies.clone();

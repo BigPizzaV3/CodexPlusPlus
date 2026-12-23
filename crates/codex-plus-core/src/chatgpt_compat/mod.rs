@@ -1397,6 +1397,16 @@ mod tests {
         let (_, wham_check) = reply_for("GET", "/backend-api/wham/accounts/check");
         let wham_check: Value = serde_json::from_str(&wham_check.body).unwrap();
         assert_eq!(wham_check["accounts"][0]["plan_type"], "pro");
+        // Dot 要真实账号，虚拟账号用不了。Codex 只看 `tbo_available` 决定给不给入口（#3904）；
+        // `plan_eligible` 不能写 false，那样会改成显示「套餐不支持」的页面，不给才是整个收起。
+        for tbo in [
+            &check["accounts"]["acc-local"]["account"]["tbo_config"],
+            &check["accounts"]["default"]["account"]["tbo_config"],
+            &wham_check["accounts"][0]["tbo_config"],
+        ] {
+            assert_eq!(tbo["tbo_available"], false);
+            assert!(tbo.get("plan_eligible").is_none());
+        }
 
         let (_, usage) = reply_for("GET", "/backend-api/wham/usage");
         let usage: Value = serde_json::from_str(&usage.body).unwrap();

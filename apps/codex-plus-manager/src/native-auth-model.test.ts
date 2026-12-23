@@ -27,6 +27,7 @@ test("解锁更多入口是纯 API 下的开关，以前选虚拟账号的用户
   assert.equal(nativeAuthSelection({ ...state, selection: null, localLogin: true }), "none");
   assert.deepEqual(loginIdentityArgs("local"), { kind: "local", accountRef: null });
   assert.deepEqual(loginIdentityArgs("none"), { kind: "none", accountRef: null });
+  assert.deepEqual(loginIdentityArgs("api"), { kind: "api", accountRef: null }, "下拉里切回纯 API：解锁开关照上次的来");
   assert.deepEqual(loginIdentityArgs("account:a"), { kind: "account", accountRef: "a" });
 });
 

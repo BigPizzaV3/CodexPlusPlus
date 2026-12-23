@@ -71,9 +71,10 @@ pub fn migrate_to_memory(home: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// 虚拟账号的首页默认进「工作」。Codex 默认停在「聊天」，聊天要真实账号，一发消息就报错。
+/// 虚拟账号的首页固定进「工作」。Codex 默认停在「聊天」，聊天要真实账号，一发消息就报错；
+/// 注入层已把「聊天 / 工作」切换藏起来，以前选过「聊天」的也要改回来。
 ///
-/// Codex 按登录身份分开记这个选择；用户自己选过的不动。只在 Codex 没运行时调。
+/// Codex 按登录身份分开记这个选择，不影响真实账号。只在 Codex 没运行时调。
 pub fn prefer_work_home(home: &Path) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
     let path = home.join(".codex-global-state.sqlite");
@@ -86,7 +87,8 @@ pub fn prefer_work_home(home: &Path) -> anyhow::Result<()> {
     let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(std::time::Duration::from_secs(1))?;
     db.execute(
-        "INSERT OR IGNORE INTO settings (scope, key, value) VALUES (?1, 'home-composer-mode-v1', '\"work\"')",
+        "INSERT INTO settings (scope, key, value) VALUES (?1, 'home-composer-mode-v1', '\"work\"') \
+         ON CONFLICT (scope, key) DO UPDATE SET value = excluded.value",
         [format!("electron-owner-atoms:{owner}")],
     )?;
     Ok(())
@@ -192,6 +194,8 @@ pub fn fall_back_when_blocked(home: &Path, store: &crate::settings::SettingsStor
     }
     release(home)?;
     settings.chatgpt_compat_enabled = false;
+    // 不是用户自己关的：之后切回纯 API 时照原样打开。
+    settings.chatgpt_compat_restore = true;
     store.save(&settings)?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.fell_back",
@@ -861,6 +865,7 @@ mod tests {
         assert!(fall_back_when_blocked(home, &store).unwrap());
         assert!(!enabled());
         assert!(!store.load().unwrap().chatgpt_compat_enabled);
+        assert!(store.load().unwrap().chatgpt_compat_restore, "不是用户自己关的，切回纯 API 时要能恢复");
         // 已退回过，再调不重复提示。
         assert!(!fall_back_when_blocked(home, &store).unwrap());
     }
@@ -921,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_account_starts_in_work_unless_the_user_chose() {
+    fn virtual_account_always_starts_in_work() {
         // Codex 自己算出来的身份编号（实测），算法变了这里要跟着改。
         const SCOPE: &str = "electron-owner-atoms:c72348f102cd5a14e8e07918d6a5b278b3823d1d24029a1d33734ef6484b8a6c";
         let home = tempfile::tempdir().unwrap();
@@ -938,7 +943,8 @@ mod tests {
         assert_eq!(rows(), [(SCOPE.to_string(), "home-composer-mode-v1".to_string(), "\"work\"".to_string())]);
         db.execute("UPDATE settings SET value = '\"chat\"'", []).unwrap();
         prefer_work_home(home.path()).unwrap();
-        assert_eq!(rows()[0].2, "\"chat\"", "用户选过的不动");
+        assert_eq!(rows().len(), 1);
+        assert_eq!(rows()[0].2, "\"work\"", "切换已隐藏，以前选过「聊天」的也要回到「工作」");
     }
 
     #[test]

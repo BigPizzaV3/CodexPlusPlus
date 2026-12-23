@@ -4882,9 +4882,9 @@ describe("拓展运行时内核", () => {
   it("轻量扫描每轮补齐导航、消息、面板与插槽", () => {
     const calls: string[] = [];
     const hooks = ["installCodexPlusNavigationEntries", "installCodexPlusProjectFolderPicker", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
-      "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler"];
+      "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler", "codexPlusKeepVirtualAccountInWork"];
     const scan = new Function(...hooks, `
-      const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, installStyle = noop,
+      const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, runScanStep = (step) => step(), installStyle = noop,
         installCodexServiceTierDispatcherPatch = noop, installCodexAppServerClientPrototypePatch = noop,
         installCodexRemoteSessionRecoveryListener = noop, scheduleBackendHeartbeat = noop;
       ${rendererSource("scanLightweight")}

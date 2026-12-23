@@ -126,7 +126,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
       unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
-      login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, gwSignature: codexPlusGatewaySignature };`,
+      login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, menuChanged: codexPlusProviderMenuChanged, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -701,6 +701,23 @@ describe("供应商页的网关页签（44 分片）", () => {
     const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
     assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1" }]);
     assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
+  });
+
+  it("下拉里从账号切回「纯 API」传 api，由后端恢复之前的解锁；已经是纯 API 时再选不动开关", async () => {
+    const login = { status: "ok", managed: true, selection: { mode: "account", accountRef: "chatgpt-1" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
+    const unlocked = { ...login, selection: { mode: "none" }, localLogin: true };
+    const page = loadPage({ postJson: (_path, payload) => (payload?.command === "set_codex_login_identity" ? unlocked : listResult()) });
+    const sent = () => page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
+    page.gw.login = login;
+    page.menuChanged("login-identity", "none", null);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(sent(), [{ kind: "api", accountRef: null }]);
+    for (const current of [unlocked, { ...unlocked, localLogin: false }]) {
+      page.gw.login = current;
+      page.menuChanged("login-identity", "none", null);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sent().length, 1);
   });
 
   it("Key 冷却 / 熔断时，直连关联行与纯共享行的三点菜单都提供「重置 Key 状态」并走网关重置", async () => {

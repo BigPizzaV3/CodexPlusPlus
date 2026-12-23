@@ -1464,6 +1464,10 @@ pub struct BackendSettings {
     /// 关闭时还原。默认关闭。
     #[serde(rename = "chatgptCompatEnabled", default)]
     pub chatgpt_compat_enabled: bool,
+    /// 改用 ChatGPT 账号（或供应商用不了）时上面的开关会关掉；这里记着「原来是开的」，切回纯 API 时照样打开（#3904）。
+    /// 用户在纯 API 下自己关掉就不再记。只由后端维护，普通设置表单改不了。
+    #[serde(rename = "chatgptCompatRestore", default, skip_serializing_if = "std::ops::Not::not")]
+    pub chatgpt_compat_restore: bool,
     /// 上面那个本地账号显示的名字、用户名、邮箱。留空用默认值（Local / local / local@codexplus.invalid）。
     #[serde(rename = "chatgptCompatName", default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_compat_name: String,
@@ -2077,6 +2081,7 @@ impl Default for BackendSettings {
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             chatgpt_compat_enabled: false,
+            chatgpt_compat_restore: false,
             chatgpt_compat_name: String::new(),
             chatgpt_compat_username: String::new(),
             chatgpt_compat_email: String::new(),

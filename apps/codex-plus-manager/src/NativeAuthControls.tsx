@@ -171,7 +171,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
         />
         {/* 下拉里换了账号还没应用：给一个带字的「应用」按钮，不再只是一个容易漏看的 ✓ 图标。 */}
         {pending || saving ? (
-          <button aria-label={saving ? t("保存中") : t("应用当前登录选择")} className="cx-primary native-auth-apply" disabled={!state || !value || busy} onClick={() => void save()} title={t("应用当前登录选择")} type="button">
+          <button aria-label={saving ? t("保存中") : t("应用当前登录选择")} className="cx-primary native-auth-apply" disabled={!state || !value || busy} onClick={() => void save(value === "none" ? "api" : value)} title={t("应用当前登录选择")} type="button">
             {saving ? <Loader2 className="animate-spin" /> : <Check />}
             {saving ? t("保存中") : t("应用")}
           </button>
