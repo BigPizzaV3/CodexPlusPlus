@@ -1119,6 +1119,8 @@ fn current_uid() -> u32 {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
+    // SAFETY: POSIX `getuid(2)` takes no parameters, cannot fail, and has no memory-safety
+    // preconditions; Linux `uid_t` is `u32`.
     unsafe { getuid() }
 }
 

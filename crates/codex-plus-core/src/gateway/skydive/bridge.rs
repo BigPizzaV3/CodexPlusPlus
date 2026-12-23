@@ -110,6 +110,8 @@ mod darwin_libproc {
     static RECENT_MATCH_PID: Mutex<Option<u32>> = Mutex::new(None);
 
     fn list_process_fds(pid: i32) -> Vec<ProcFdInfo> {
+        // SAFETY: Passing a null buffer with `buffersize = 0` queries the required byte length
+        // for `PROC_PIDLISTFDS` without writing any memory.
         let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if needed <= 0 {
             return Vec::new();
@@ -117,6 +119,8 @@ mod darwin_libproc {
         let item_size = std::mem::size_of::<ProcFdInfo>();
         let cap = ((needed as usize) / item_size).saturating_add(64).min(65_536);
         let mut fds = vec![ProcFdInfo::default(); cap];
+        // SAFETY: `fds` is an initialized, properly aligned `#[repr(C)]` `proc_fdinfo` buffer of
+        // `fds.len() * item_size` bytes (`<= 65_536 * 8`, fits in `i32`).
         let bytes = unsafe {
             proc_pidinfo(
                 pid,
@@ -151,6 +155,8 @@ mod darwin_libproc {
             if entry.proc_fdtype != PROX_FDTYPE_SOCKET {
                 continue;
             }
+            // SAFETY: `sfi` is a writable stack buffer of `SOCKET_FDINFO_SIZE` bytes matching
+            // `sizeof(struct socket_fdinfo)` on macOS.
             let r = unsafe {
                 proc_pidfdinfo(
                     pid,
@@ -160,7 +166,7 @@ mod darwin_libproc {
                     SOCKET_FDINFO_SIZE as i32,
                 )
             };
-            if (r as usize) < OFFSET_INSI_LADDR_V4 + 4 {
+            if r <= 0 || (r as usize) < OFFSET_INSI_LADDR_V4 + 4 {
                 continue;
             }
             let soi_proto = i32::from_ne_bytes(
@@ -216,15 +222,20 @@ mod darwin_libproc {
 
     fn pid_identity(pid: u32) -> ProcessIdentity {
         let mut path_buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
-        let len = unsafe {
-            proc_pidpath(
-                pid as i32,
-                path_buf.as_mut_ptr().cast::<c_void>(),
-                PROC_PIDPATHINFO_MAXSIZE,
-            )
+        // SAFETY: `path_buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes matching `buffersize`.
+        let len = match i32::try_from(pid) {
+            Ok(pid_i32) => unsafe {
+                proc_pidpath(
+                    pid_i32,
+                    path_buf.as_mut_ptr().cast::<c_void>(),
+                    PROC_PIDPATHINFO_MAXSIZE,
+                )
+            },
+            Err(_) => 0,
         };
         let exe_path = if len > 0 {
-            String::from_utf8_lossy(&path_buf[..len as usize]).into_owned()
+            let valid_len = (len as usize).min(path_buf.len());
+            String::from_utf8_lossy(&path_buf[..valid_len]).into_owned()
         } else {
             String::new()
         };
@@ -241,20 +252,20 @@ mod darwin_libproc {
     }
 
     pub fn lookup_pid_uid(pid: u32) -> Option<u32> {
-        if pid == 0 {
-            return None;
-        }
+        let pid_i32 = i32::try_from(pid).ok().filter(|&p| p > 0)?;
         let mut buf = [0u8; PROC_BSDINFO_BUFFER_SIZE];
+        // SAFETY: `buf` is a writable stack buffer of `PROC_BSDINFO_BUFFER_SIZE` bytes
+        // (`>= sizeof(struct proc_bsdinfo)`) matching `buffersize`.
         let bytes = unsafe {
             proc_pidinfo(
-                pid as i32,
+                pid_i32,
                 PROC_PIDTBSDINFO,
                 0,
                 buf.as_mut_ptr().cast::<c_void>(),
                 buf.len() as i32,
             )
         };
-        if (bytes as usize) < OFFSET_PBI_UID + 4 {
+        if bytes <= 0 || (bytes as usize) < OFFSET_PBI_UID + 4 {
             return None;
         }
         Some(u32::from_ne_bytes(
@@ -276,6 +287,8 @@ mod darwin_libproc {
         {
             return Some(pid_identity(cached));
         }
+        // SAFETY: Passing a null buffer with `buffersize = 0` queries the required byte length
+        // for `PROC_ALL_PIDS` without writing any memory.
         let needed = unsafe { proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
         if needed <= 0 {
             return None;
@@ -284,6 +297,8 @@ mod darwin_libproc {
             .saturating_add(128)
             .min(32_768);
         let mut pids = vec![0i32; cap];
+        // SAFETY: `pids` is a writable, properly aligned buffer of `pids.len() * 4` bytes
+        // (`<= 32_768 * 4`, fits in `i32`).
         let bytes = unsafe {
             proc_listpids(
                 PROC_ALL_PIDS,
@@ -789,6 +804,8 @@ fn spawn_local_proxy_loop(
                 .flatten();
                 #[cfg(unix)]
                 if let Some(ref proc_id) = owner {
+                    // SAFETY: POSIX `getuid(2)` takes no parameters, cannot fail, and has no
+                    // memory-safety preconditions.
                     let current_uid = unsafe { libc::getuid() };
                     let peer_pid = proc_id.pid;
                     let peer_uid =
