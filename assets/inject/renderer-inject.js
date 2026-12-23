@@ -1219,6 +1219,7 @@
     "◉  选择项目": "◉  Select project",
     "⚠ 未经 Codex++ 审核，作者可以在新版本里加入任意代码。只安装你信任的作者的拓展。": "⚠ Not reviewed by Codex++. Authors can add arbitrary code in future updates. Only install extensions from authors you trust.",
     "【新增】": "[New]",
+    "一个会话里最多同时跑几个子代理，不含主代理。不填时 Codex 默认 3 个（经典多代理是 6 个）。调得越高，用量涨得越快。": "How many subagents can run at once in a session, not counting the main agent. Leave empty for the Codex default of 3 (6 with classic multi-agent). The higher it is, the faster quota is used.",
     "一次任务扇出到多个代理。": "Fan out a single task across multiple agents.",
     "一直用排在前面的，用完才换下一个；前面的恢复后再回来": "Keep using the first one; move on only when it runs out, and come back once it recovers",
     "一行一个": "One per line",
@@ -1230,7 +1231,7 @@
     "一键解锁内置插件套件": "Unlock Bundled Plugin Suite",
     "万物皆拓展": "Everything is an extension",
     "上一张": "Previous",
-    "上下文与压缩": "Context & compaction",
+    "上下文与子代理": "Context & subagents",
     "上下文微调": "Context Tuning",
     "上下文感知建议（Context-aware suggestions）": "Context-aware suggestions",
     "上下文窗口": "Context window",
@@ -1277,6 +1278,7 @@
     "与本地服务配置一致": "Matches local service config",
     "与本地服务配置不符": "Does not match the local service configuration",
     "两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。": "Join the same Tailscale network on both devices, or choose remote access for the mobile app or browser under Remote Control in the Codex++ manager.",
+    "个": "",
     "个人微信连接": "Personal WeChat connection",
     "中": "Medium",
     "中断": "Interrupt",
@@ -1781,7 +1783,7 @@
     "在 Codex 的回合事件上挂命令：会话开始、工具调用前后、回合结束等。改的是 hooks.json，开关和信任与原生「Hooks」页共用；保存后新会话立即生效，已打开的会话下一轮生效。": "Run commands on Codex turn events (session start, before/after tool calls, turn end, etc.). Edits hooks.json and shares toggles and trust with the native Hooks page; applies immediately to new chats and on the next turn for open chats.",
     "在 Codex 设置页列出原生实验开关（阶段 / 默认值 / 说明），可直接启停": "Lists native experimental features in Codex settings, with stage, default value and description, and lets you toggle them",
     "在 Codex 设置页按模板新建、编辑、启停 hooks.json 里的 hook，并能喂示例事件试运行": "Create hooks from templates, edit and toggle the hooks in hooks.json from Codex settings, and test-run them with a sample event",
-    "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限，并能给第三方模型精简系统提示": "Edit the compaction prompt, post-turn compaction, tool output limit and trim the system prompt for third-party models from Codex settings",
+    "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限、子代理并发数，并能给第三方模型精简系统提示": "Edit the compaction prompt, post-turn compaction, tool output limit and subagent concurrency, and trim the system prompt for third-party models from Codex settings",
     "在 Codex++ 中打开": "Open in Codex++",
     "在 Codex++ 中添加": "Add in Codex++",
     "在 Codex++ 设置页选择新任务模式、新项目目录和可见侧栏项目，收藏消息以便回看": "Choose the mode for new tasks, the folder for new projects and visible sidebar entries in Codex++ settings, and bookmark messages to revisit them.",
@@ -1878,6 +1880,8 @@
     "子 Agent": "Sub-agents",
     "子 agent 开始": "Subagent start",
     "子 agent 结束": "Subagent end",
+    "子代理": "Subagent",
+    "子代理并发数": "Concurrent subagents",
     "子代理独立环境": "Isolated Subagent Environment",
     "子代理邮箱消息不立刻打断正在进行的步骤。": "Avoid immediately preempting an in-progress step when Subagent mailbox messages arrive.",
     "子代理默认上下文上限": "Subagent Default Context Limit",
@@ -3434,6 +3438,7 @@
     "默认模型": "Default model",
     "默认模式可主动提问": "Proactive Questions in Default Mode",
     "默认顺序": "Default order",
+    "默认（随 Codex）": "Default (set by Codex)",
     "默认（随模型）": "Default (per model)",
     "（stderr 为空）": "(stderr is empty)",
     "（已开）": " (on)",
@@ -4608,6 +4613,7 @@
     "「{2}」的权重": "「{2}」的權重",
     "【Codex 回退执行请求 {0}】": "【Codex 回退執行請求 {0}】",
     "【新增】": "【新增】",
+    "一个会话里最多同时跑几个子代理，不含主代理。不填时 Codex 默认 3 个（经典多代理是 6 个）。调得越高，用量涨得越快。": "一個工作階段裡最多同時跑幾個子代理，不含主代理。不填時 Codex 預設 3 個（經典多代理是 6 個）。調得越高，用量漲得越快。",
     "一次任务扇出到多个代理。": "一次任務扇出到多個代理。",
     "一直用排在前面的，用完才换下一个；前面的恢复后再回来": "一直用排在前面的，用完才換下一個；前面的恢復後再回來",
     "一行一个": "一行一個",
@@ -4619,7 +4625,7 @@
     "一键解锁内置插件套件": "一鍵解鎖內建外掛套件",
     "万物皆拓展": "萬物皆擴充套件",
     "上一张": "上一張",
-    "上下文与压缩": "上下文與壓縮",
+    "上下文与子代理": "上下文與子代理",
     "上下文微调": "上下文微調",
     "上下文感知建议保存失败：{0}": "上下文感知建議儲存失敗：{0}",
     "上下文感知建议（Context-aware suggestions）": "上下文感知建議（Context-aware suggestions）",
@@ -4677,6 +4683,7 @@
     "与本地服务配置不符": "與本機服務組態不符",
     "两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。": "兩臺裝置可加入同一個 Tailscale 網路，或在 Codex++ 管理器的「遠端控制」中選擇手機 App 或瀏覽器跨網連線。",
     "严格推理兼容": "嚴格推理相容",
+    "个": "個",
     "个人微信连接": "個人微信連線",
     "中": "中",
     "中断": "中斷",
@@ -5332,6 +5339,8 @@
     "子 Agent": "子 Agent",
     "子 agent 开始": "子 agent 開始",
     "子 agent 结束": "子 agent 結束",
+    "子代理": "子代理",
+    "子代理并发数": "子代理並行數",
     "子代理独立环境": "子代理獨立環境",
     "子代理邮箱消息不立刻打断正在进行的步骤。": "子代理郵箱訊息不立刻打斷正在進行的步驟。",
     "子代理默认上下文上限": "子代理預設上下文上限",
@@ -7167,6 +7176,7 @@
     "默认模型": "預設模型",
     "默认模式可主动提问": "預設模式可主動提問",
     "默认顺序": "預設順序",
+    "默认（随 Codex）": "預設（隨 Codex）",
     "默认（随模型）": "預設（隨模型）",
     "默认：{0}": "預設：{0}",
     "（stderr 为空）": "（stderr 為空）",
@@ -10368,7 +10378,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-daily-status { padding: 0 0 10px; }
       .codex-plus-daily-status:empty { display: none; }
       .codex-plus-daily-bookmarks > .codex-plus-row { border-top: 1px solid var(--codex-plus-settings-card-border); }
-      /* 拓展设置分区（Feature Lab / 上下文与压缩 / Hooks）的复选框统一单色主题样式，跟随深浅主题。 */
+      /* 拓展设置分区（Feature Lab / 上下文与子代理 / Hooks）的复选框统一单色主题样式，跟随深浅主题。 */
       .codex-plus-settings-extension-section input[type="checkbox"] {
         appearance: none;
         -webkit-appearance: none;
@@ -18042,7 +18052,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     // 拓展注册的设置分区（registerSettingsSection）：内置分组各自配独立线性图标，其余第三方分区用「模块」图标兜底。
     "dream-skin": ['0 0 16 16', '<path d="M8 2a6 6 0 1 0 1.4 11.83c.6-.15.92-.82.68-1.39-.24-.56.16-1.19.77-1.19h1.15a2.5 2.5 0 0 0 2.5-2.5C14.5 4.95 11.6 2 8 2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"></path><circle cx="5.4" cy="7.2" r=".85" fill="currentColor"></circle><circle cx="7.9" cy="5.2" r=".85" fill="currentColor"></circle><circle cx="10.7" cy="6.6" r=".85" fill="currentColor"></circle>'], // 皮肤（调色板）
     "daily-ui": ['0 0 16 16', '<rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.35"></rect><path d="M6 2.5v11" stroke="currentColor" stroke-width="1.35"></path><path d="M8.5 6h3M8.5 9.5h2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path>'], // 界面与日常操作（侧栏布局）
-    "context-tuning": ['0 0 16 16', '<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path><circle cx="5.5" cy="4.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="10.5" cy="8" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="6.5" cy="11.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle>'], // 上下文与压缩（调节滑块）
+    "context-tuning": ['0 0 16 16', '<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path><circle cx="5.5" cy="4.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="10.5" cy="8" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="6.5" cy="11.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle>'], // 上下文与子代理（调节滑块）
     "hooks-editor": ['0 0 16 16', '<path fill-rule="evenodd" clip-rule="evenodd" d="M8 1.59766C9.39452 1.59766 10.5254 2.72853 10.5254 4.12305C10.5254 5.33728 9.66764 6.34981 8.52539 6.5918V11.0342C8.52556 12.2139 9.47942 13.1717 10.6592 13.1758C11.8447 13.1798 12.8084 12.2197 12.8086 11.0342V9.95215L11.8086 10.6797C11.5742 10.8498 11.2457 10.7977 11.0752 10.5635C10.9049 10.329 10.9571 10.0006 11.1914 9.83008L12.7324 8.70898C13.2008 8.36838 13.8581 8.70314 13.8584 9.28223V11.0342C13.8582 12.801 12.4221 14.2316 10.6553 14.2256C9.5416 14.2216 8.56418 13.6464 7.99609 12.7793C7.42476 13.6433 6.44623 14.2148 5.33301 14.2148C3.57068 14.2147 2.14197 12.7857 2.1416 11.0234V9.28223C2.1416 8.70306 2.79918 8.36833 3.26758 8.70898L4.80859 9.83008C5.04289 10.0006 5.09511 10.329 4.9248 10.5635C4.75431 10.7977 4.42581 10.8498 4.19141 10.6797L3.19141 9.95215V11.0234C3.19178 12.2058 4.15058 13.1649 5.33301 13.165C6.51559 13.165 7.47424 12.2059 7.47461 11.0234V6.5918C6.33236 6.34981 5.47461 5.33728 5.47461 4.12305C5.47461 2.72853 6.60548 1.59766 8 1.59766ZM8 2.64844C7.18538 2.64844 6.52539 3.30843 6.52539 4.12305C6.52539 4.93767 7.18538 5.59766 8 5.59766C8.81462 5.59766 9.47461 4.93767 9.47461 4.12305C9.47461 3.30843 8.81462 2.64844 8 2.64844Z" fill="currentColor"></path>'], // 原生「钩子」
     "feature-lab": ['0 0 16 16', '<path d="M10.7639 7.975C11.0539 7.975 11.2893 8.21044 11.2893 8.50039C11.2891 8.79017 11.0537 9.02578 10.7639 9.02578H8.69751C8.40779 9.02565 8.17232 8.79009 8.17212 8.50039C8.17212 8.21052 8.40767 7.97513 8.69751 7.975H10.7639Z" fill="currentColor"></path><path d="M5.02661 5.46231C5.23163 5.25729 5.56377 5.2573 5.7688 5.46231L6.98462 6.67813C7.25433 6.94821 7.25444 7.38565 6.98462 7.65567L5.7688 8.87149C5.56381 9.07623 5.23158 9.07627 5.02661 8.87149C4.82168 8.66653 4.82182 8.33433 5.02661 8.1293L5.98853 7.16641L5.02661 6.20449C4.82163 5.99949 4.82165 5.66733 5.02661 5.46231Z" fill="currentColor"></path><path fill-rule="evenodd" clip-rule="evenodd" d="M7.2561 1.13418C7.73078 0.92667 8.2717 0.926585 8.74634 1.13418L12.7405 2.88125C13.4166 3.17717 13.8536 3.84633 13.8538 4.58438V8.38125C13.8538 10.1831 13.2191 11.5903 12.2014 12.6684C11.1953 13.7339 9.83514 14.4574 8.40356 14.9564L8.39966 14.9574C8.14413 15.044 7.86712 15.041 7.61353 14.9496C6.17841 14.454 4.81353 13.7338 3.80396 12.6693C2.78265 11.5924 2.14575 10.1849 2.14575 8.38125V4.58438C2.14594 3.84613 2.58358 3.17705 3.26001 2.88125L7.2561 1.13418ZM8.32544 2.0961C8.11904 2.00585 7.88342 2.00589 7.677 2.0961L3.68091 3.84414C3.38676 3.97277 3.19672 4.26336 3.19653 4.58438V8.38125C3.19653 9.91061 3.72656 11.0608 4.56665 11.9467C5.31218 12.7326 6.31853 13.3274 7.45923 13.7748L7.9563 13.9574L7.96802 13.9613C7.99845 13.9726 8.03201 13.9737 8.06274 13.9633C9.40244 13.4958 10.5895 12.8452 11.4377 11.9467C12.2751 11.0596 12.804 9.90981 12.804 8.38125V4.58438C12.8038 4.26348 12.6136 3.97187 12.3196 3.84317L8.32544 2.0961Z" fill="currentColor"></path>'], // 原生「配置」
     "ext-permissions": ['0 0 20 20', '<path fill-rule="evenodd" clip-rule="evenodd" d="M6.99512 2.7002C7.44919 2.7002 7.89367 2.83504 8.27148 3.08691L9.93164 4.19336C10.1014 4.30652 10.3009 4.36719 10.5049 4.36719H15.2998C16.8645 4.36719 18.1335 5.6356 18.1338 7.2002V14.334C18.1338 15.9723 16.8053 17.3006 15.167 17.3008H4.83301C3.19471 17.3006 1.86621 15.9723 1.86621 14.334V5.66699C1.86639 4.0288 3.19482 2.70037 4.83301 2.7002H6.99512ZM16.8662 9.80078H3.13379V14.334C3.13379 15.2728 3.89427 16.034 4.83301 16.0342H15.167C16.1057 16.034 16.8662 15.2728 16.8662 14.334V9.80078ZM3.13379 8.5332H16.8662V7.2002C16.866 6.33516 16.1649 5.63379 15.2998 5.63379H10.5049C10.0508 5.63379 9.60633 5.49992 9.22852 5.24805L7.56836 4.14062C7.39867 4.02757 7.19902 3.96777 6.99512 3.96777H4.83301C3.89438 3.96795 3.13396 4.72837 3.13379 5.66699V8.5332Z" fill="currentColor"></path>'], // 原生「存储」
@@ -58585,9 +58595,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }, { capture: true });
   }
   /**
-   * 内置拓展「上下文与压缩」。
+   * 内置拓展「上下文与子代理」。
    *
-   * Codex 自带、但原生界面没有入口的几项会话设置：压缩提示词、回合结束后压缩、工具输出上限，
+   * Codex 自带、但原生界面没有入口的几项会话设置：压缩提示词、回合结束后压缩、工具输出上限、子代理并发数，
    * 以及给第三方模型精简系统提示的 include_* 开关。实测（CLI 0.169）都写进 config.toml、不用重启，
    * 新会话立即生效；已打开的会话保持原配置。
    *
@@ -58598,10 +58608,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 2. 同步进 Codex++ 的通用配置（`/session-tuning/write`）。否则切换供应商重写 config.toml 时，
    *    这些键会被回存进旧供应商的快照、换到别的供应商就没了。
    */
+  // 子代理并发数统一用「不含主代理的个数」。写在 `[agents]` 里时经典多代理和 v2 都按它来；
+  // 用户在 `[features.multi_agent_v2]` 里也写过这个键时，那边优先、并且数值含主代理，要一起改。
+  // 那张表没有这个键时绝不新建：表一出现就可能把 v2 打开（#3918）。
+  const codexPlusSubagentLimitKey = "agents.max_concurrent_threads_per_session";
+  const codexPlusSubagentLimitLegacyKey = "agents.max_threads";
+  const codexPlusSubagentLimitV2Key = "features.multi_agent_v2.max_concurrent_threads_per_session";
   const codexPlusContextTuningFields = [
     { key: "compact_prompt", kind: "text", maxChars: 20000 },
     { key: "model_post_turn_compact_threshold_percent", kind: "int", min: 1, max: 100 },
     { key: "tool_output_token_limit", kind: "int", min: 1, max: 10000000 },
+    // 写 0 会让 Codex 每次新建会话都失败。
+    { key: codexPlusSubagentLimitKey, kind: "int", min: 1, max: 1000 },
     // include_* 默认是 true；界面上勾选「不发送」= 写 false，取消勾选 = 删掉键回到默认。
     { key: "include_environment_context", kind: "drop", label: "环境信息", hint: "工作目录、shell、日期等，约 900 字" },
     { key: "include_environment_context_time", kind: "drop", label: "环境信息里的当前时间", hint: "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存" },
@@ -58645,6 +58663,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return codexPlusContextTuningFields.find((field) => field.key === key) || null;
   }
 
+  function codexPlusContextTuningPath(config, keyPath) {
+    return keyPath.split(".").reduce((node, part) => node?.[part], config);
+  }
+
+  /** 某一项在 config/read 结果里的原始值；子代理并发数按实际生效的那一处算。 */
+  function codexPlusContextTuningRaw(config, key) {
+    const raw = codexPlusContextTuningPath(config, key);
+    if (key !== codexPlusSubagentLimitKey) return raw;
+    const total = codexPlusContextTuningPath(config, codexPlusSubagentLimitV2Key);
+    const v2Off = codexPlusContextTuningPath(config, "features.multi_agent_v2.enabled") === false;
+    return Number.isInteger(total) && total > 1 && !v2Off ? total - 1 : raw;
+  }
+
   /** config/read 里的生效值 → 规范化的「写入值」：null 表示没设置（用 Codex 默认）。 */
   function codexPlusContextTuningValueFromConfig(field, raw) {
     if (field.kind === "drop") return raw === false ? false : null;
@@ -58655,7 +58686,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function codexPlusContextTuningValuesFromConfig(config) {
     const values = {};
     for (const field of codexPlusContextTuningFields) {
-      values[field.key] = codexPlusContextTuningValueFromConfig(field, config?.[field.key]);
+      values[field.key] = codexPlusContextTuningValueFromConfig(field, codexPlusContextTuningRaw(config, field.key));
     }
     return values;
   }
@@ -58710,6 +58741,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       .map((field) => ({ key: field.key, value: values?.[field.key] ?? null }));
   }
 
+  /** 子代理并发数落到 config.toml 的哪几个键；`config` 是改之前读到的配置。 */
+  function codexPlusContextTuningExpand(edits, config) {
+    return edits.flatMap(({ key, value }) => {
+      if (key !== codexPlusSubagentLimitKey) return [{ key, value }];
+      const total = codexPlusContextTuningPath(config, codexPlusSubagentLimitV2Key);
+      return [
+        // 旧名字留着的话，删掉新键后它会重新生效。
+        { key: codexPlusSubagentLimitLegacyKey, value: null },
+        { key, value },
+        ...(Number.isInteger(total) ? [{ key: codexPlusSubagentLimitV2Key, value: value == null ? null : value + 1 }] : []),
+      ];
+    });
+  }
+
   /** [{ key, value }] → config/batchWrite 的 edits；null 用 replace 删键。 */
   function codexPlusContextTuningBatchEdits(edits) {
     return edits.map(({ key, value }) => ({
@@ -58724,7 +58769,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return edits
       .filter(({ key, value }) => {
         const field = codexPlusContextTuningField(key);
-        return field && codexPlusContextTuningValueFromConfig(field, config?.[key]) !== (value ?? null);
+        return field && codexPlusContextTuningValueFromConfig(field, codexPlusContextTuningRaw(config, key)) !== (value ?? null);
       })
       .map(({ key }) => key);
   }
@@ -58742,16 +58787,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /**
-   * 写 live 并回读；回读失败或值对不上就把这些键写回 previous 里的原值。返回回读到的 config。
+   * 写 live 并回读；回读失败或值对不上就把这些键写回原值（previous 是各项的原值，
+   * previousConfig 是改之前读到的整份配置，嵌套键按它还原）。返回回读到的 config。
    */
-  async function codexPlusContextTuningApply(client, edits, previous) {
+  async function codexPlusContextTuningApply(client, edits, previous, previousConfig = null) {
+    const planned = codexPlusContextTuningExpand(edits, previousConfig);
     const write = (items) => client.sendRequest("config/batchWrite", {
       edits: codexPlusContextTuningBatchEdits(items),
       filePath: null,
       expectedVersion: null,
       reloadUserConfig: true,
     });
-    await write(edits);
+    await write(planned);
     let config = null;
     let failure = "";
     try {
@@ -58763,7 +58810,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     if (!failure) return config;
     try {
-      await write(edits.map(({ key }) => ({ key, value: previous?.[key] ?? null })));
+      await write(planned.map(({ key }) => ({
+        key,
+        value: (key.includes(".") ? codexPlusContextTuningPath(previousConfig, key) : previous?.[key]) ?? null,
+      })));
     } catch (error) {
       failure += `；恢复原值也失败了：${error?.message || error}`;
       throw new Error(failure);
@@ -58843,7 +58893,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!container) return;
     codexPlusContextTuningEnsureStyles();
     const el = codexPlusContextTuningEl;
-    const state = { loaded: null, busy: false };
+    const state = { config: null, loaded: null, busy: false };
     const inputs = {};
     const errors = {};
 
@@ -58953,6 +59003,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           "token",
         ),
       ),
+      el("h3", { text: "子代理" }),
+      el(
+        "div",
+        { className: "cct-card" },
+        numberRow(
+          codexPlusSubagentLimitKey,
+          "子代理并发数",
+          "一个会话里最多同时跑几个子代理，不含主代理。不填时 Codex 默认 3 个（经典多代理是 6 个）。调得越高，用量涨得越快。",
+          "默认（随 Codex）",
+          "个",
+        ),
+      ),
       el("h3", { text: "精简系统提示" }),
       el("p", { className: "cct-hint", text: "每轮都会随请求发出去的说明。官方模型建议保留；第三方模型上下文小、或者不认这些说明时再去掉。" }),
       el("div", { className: "cct-card" }, dropRows),
@@ -59001,6 +59063,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       try {
         const client = await codexPlusAppServerClient("local");
         const config = await codexPlusContextTuningConfigRead(client);
+        state.config = config;
         state.loaded = codexPlusContextTuningValuesFromConfig(config);
         fillDraft(state.loaded);
         setStatus("");
@@ -59025,7 +59088,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       setStatus("保存中…");
       try {
         const client = await codexPlusAppServerClient("local");
-        const config = await codexPlusContextTuningApply(client, edits, state.loaded);
+        const config = await codexPlusContextTuningApply(client, edits, state.loaded, state.config);
+        state.config = config;
         state.loaded = codexPlusContextTuningValuesFromConfig(config);
         fillDraft(state.loaded);
         try {
@@ -59048,7 +59112,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function codexPlusContextTuningExtension(ctx) {
     ctx.registerSettingsSection({
       id: "context-tuning",
-      title: "上下文与压缩",
+      title: "上下文与子代理",
       order: 70,
       render: ({ container }) => codexPlusContextTuningRender({ container, ctx }),
     });
@@ -60806,7 +60870,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       { id: "paste-fix", name: "粘贴修复", apply: codexPlusPasteFixExtension },
       { id: "prompt-args", name: "自定义 prompt 参数", apply: codexPlusPromptArgsExtension },
       { id: "shell-command", name: "! 命令", apply: codexPlusShellCommandExtension },
-      { id: "context-tuning", name: "上下文与压缩", apply: codexPlusContextTuningExtension },
+      { id: "context-tuning", name: "上下文与子代理", apply: codexPlusContextTuningExtension },
       { id: "daily-ui", name: "界面与日常操作", apply: codexPlusDailyUiExtension },
       { id: "offline-auto-review", name: "拿不到远程开关时补开「替我审批」", apply: codexPlusOfflineAutoReviewExtension },
       { id: "statsig-overrides", name: "Statsig 界面增强", apply: codexPlusStatsigOverridesExtension },

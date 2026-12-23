@@ -3,14 +3,15 @@ import { it } from "node:test";
 import { readFile } from "node:fs/promises";
 
 /**
- * 内置拓展「上下文与压缩」。
+ * 内置拓展「上下文与子代理」。
  *
  * 钉死：
  *   1. config/read 的生效值（include_* 默认 true）→ 「没设置」用 null 表示；
  *   2. 草稿校验范围，超范围不写（batchWrite 不查范围，写进去 Codex 就拒载）；
  *   3. 只写改过的键，删除用 replace + null；
  *   4. 回读不一致或读不了时把改过的键写回原值；
- *   5. 四处登记一致。
+ *   5. 四处登记一致；
+ *   6. 子代理并发数按「不含主代理」显示和保存，v2 表里手写过的数值跟着改，没写过时绝不新建。
  */
 
 const SHARD_URL = new URL("../../../assets/inject/renderer-inject/96-context-tuning.js", import.meta.url);
@@ -38,7 +39,7 @@ async function runtime() {
     parse(draft: Values): { values: Values; errors: Record<string, string> };
     edits(loaded: Values, values: Values): Edit[];
     batch(edits: Edit[]): Array<{ keyPath: string; value: unknown; mergeStrategy: string }>;
-    apply(client: unknown, edits: Edit[], previous: Values): Promise<Values>;
+    apply(client: unknown, edits: Edit[], previous: Values, config?: unknown): Promise<Values>;
     templates: Array<{ id: string; text: string }>;
   };
 }
@@ -143,6 +144,71 @@ it("回读失败时把改过的键写回原值", async () => {
   await assert.rejects(api.apply(client, [{ key: "tool_output_token_limit", value: 999 }], previous), /已恢复原值/);
   assert.equal(client.writes.length, 2);
   assert.deepEqual(client.writes[1], [{ keyPath: "tool_output_token_limit", value: 200, mergeStrategy: "upsert" }]);
+});
+
+const LIMIT = "agents.max_concurrent_threads_per_session";
+const V2_LIMIT = "features.multi_agent_v2.max_concurrent_threads_per_session";
+
+/** 按点号路径读写的假 app-server。 */
+function nestedClient(config: Record<string, any>, { failReads = 0 } = {}) {
+  const writes: Array<Array<{ keyPath: string; value: unknown }>> = [];
+  let failing = failReads;
+  return {
+    writes,
+    config,
+    sendRequest: async (method: string, params: any) => {
+      if (method === "config/read") {
+        if (failing > 0) { failing -= 1; throw new Error("invalid config"); }
+        return { config: structuredClone(config) };
+      }
+      writes.push(params.edits.map(({ keyPath, value }: any) => ({ keyPath, value })));
+      for (const { keyPath, value } of params.edits) {
+        const parts = keyPath.split(".");
+        const last = parts.pop();
+        const table = parts.reduce((node: any, part: string) => (node[part] ??= {}), config);
+        table[last] = value;
+      }
+      return {};
+    },
+  };
+}
+
+it("子代理并发数：显示实际生效的个数，0 不让填", async () => {
+  const api = await runtime();
+  assert.equal(api.fromConfig(defaults)[LIMIT], null);
+  assert.equal(api.fromConfig({ agents: { max_concurrent_threads_per_session: 5 } })[LIMIT], 5);
+  const v2 = (table: unknown) => ({ agents: { max_concurrent_threads_per_session: 5 }, features: { multi_agent_v2: table } });
+  assert.equal(api.fromConfig(v2({ enabled: true, max_concurrent_threads_per_session: 3 }))[LIMIT], 2, "v2 表里的数值优先，且含主代理");
+  assert.equal(api.fromConfig(v2({ enabled: false, max_concurrent_threads_per_session: 3 }))[LIMIT], 5, "v2 关着时看 [agents]");
+  assert.equal(api.fromConfig(v2(true))[LIMIT], 5);
+  const base = api.draftFrom(api.fromConfig(defaults));
+  assert.ok(api.parse({ ...base, [LIMIT]: "0" }).errors[LIMIT], "写 0 会让新会话全部失败");
+  assert.equal(api.parse({ ...base, [LIMIT]: "8" }).values[LIMIT], 8);
+});
+
+it("子代理并发数：没写过 v2 数值就只写 [agents]，写过就一起改", async () => {
+  const api = await runtime();
+  const plain = nestedClient({ agents: null, features: { multi_agent_v2: true } });
+  plain.config.agents = {};
+  await api.apply(plain, [{ key: LIMIT, value: 5 }], api.fromConfig(plain.config), structuredClone(plain.config));
+  assert.deepEqual(plain.writes[0], [{ keyPath: "agents.max_threads", value: null }, { keyPath: LIMIT, value: 5 }]);
+  assert.equal(plain.config.features.multi_agent_v2, true);
+
+  const custom = nestedClient({ agents: {}, features: { multi_agent_v2: { enabled: true, max_concurrent_threads_per_session: 3 } } });
+  const config = await api.apply(custom, [{ key: LIMIT, value: 5 }], api.fromConfig(custom.config), structuredClone(custom.config));
+  assert.deepEqual(custom.writes[0].at(-1), { keyPath: V2_LIMIT, value: 6 });
+  assert.equal(api.fromConfig(config)[LIMIT], 5);
+  const cleared = await api.apply(custom, [{ key: LIMIT, value: null }], api.fromConfig(config), config);
+  assert.equal(api.fromConfig(cleared)[LIMIT], null);
+});
+
+it("子代理并发数：回读失败时两处都还原", async () => {
+  const api = await runtime();
+  const client = nestedClient({ agents: { max_concurrent_threads_per_session: 4 }, features: { multi_agent_v2: { enabled: true, max_concurrent_threads_per_session: 3 } } }, { failReads: 1 });
+  const before = structuredClone(client.config);
+  await assert.rejects(api.apply(client, [{ key: LIMIT, value: 9 }], api.fromConfig(before), before), /已恢复原值/);
+  assert.equal(client.config.agents.max_concurrent_threads_per_session, 4);
+  assert.equal(client.config.features.multi_agent_v2.max_concurrent_threads_per_session, 3);
 });
 
 it("模板非空，四处登记一致", async () => {

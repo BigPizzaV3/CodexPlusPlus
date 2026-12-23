@@ -1,4 +1,4 @@
-//! Codex 页面「上下文与压缩」（96-context-tuning.js）的后端：把 Codex 原生的会话调优键同步进
+//! Codex 页面「上下文与子代理」（96-context-tuning.js）的后端：把 Codex 原生的会话调优键同步进
 //! Codex++ 的通用配置。
 //!
 //! 为什么要同步：Codex++ 切换供应商 / 重启时会按「供应商快照 + 通用配置」重写 config.toml，
@@ -12,7 +12,7 @@
 
 use anyhow::Context;
 use serde_json::{Map, Value, json};
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::settings::SettingsStore;
 
@@ -24,12 +24,20 @@ enum KeyKind {
     Bool,
 }
 
+const SUBAGENT_LIMIT_KEY: &str = "agents.max_concurrent_threads_per_session";
+/// 上面那个键的旧名字。两个同时存在时老版本 Codex 会拒载，所以改新键时顺手清掉。
+const SUBAGENT_LIMIT_LEGACY_KEY: &str = "agents.max_threads";
+/// 用户手写过时优先于 `[agents]`，数值含主代理。没有就不新建：表一出现就可能打开 v2。
+const SUBAGENT_LIMIT_V2_KEY: &str = "features.multi_agent_v2.max_concurrent_threads_per_session";
+
 /// 允许经页面写进通用配置的键。只放实测过「写进 config.toml 新会话就生效」的。
 const SESSION_TUNING_KEYS: &[(&str, KeyKind)] = &[
     ("compact_prompt", KeyKind::Text { max_chars: 20_000 }),
     // Codex 自己的校验是 0~100，0 等于关闭；页面用「不设置」表示关闭，所以这里从 1 起。
     ("model_post_turn_compact_threshold_percent", KeyKind::Int { min: 1, max: 100 }),
     ("tool_output_token_limit", KeyKind::Int { min: 1, max: 10_000_000 }),
+    // 子代理并发数（不含主代理）。写 0 会让 Codex 每次新建会话都失败。
+    (SUBAGENT_LIMIT_KEY, KeyKind::Int { min: 1, max: 1000 }),
     ("include_environment_context", KeyKind::Bool),
     ("include_environment_context_time", KeyKind::Bool),
     ("include_permissions_instructions", KeyKind::Bool),
@@ -44,6 +52,44 @@ fn key_kind(key: &str) -> Option<KeyKind> {
 fn parse_common(text: &str) -> anyhow::Result<DocumentMut> {
     text.parse::<DocumentMut>()
         .context("通用配置不是合法的 TOML，请先在 Codex++ 管理器「通用配置」里修好")
+}
+
+/// 按 `表.键` 取值，键本身不含点。
+fn get_path<'a>(doc: &'a DocumentMut, path: &str) -> Option<&'a Item> {
+    path.split('.').try_fold(doc.as_item(), |item, part| item.as_table_like()?.get(part))
+}
+
+/// 按 `表.键` 写值，中间的表不存在就新建。
+fn set_path(doc: &mut DocumentMut, path: &str, value: toml_edit::Value) -> anyhow::Result<()> {
+    let (parents, key) = path.rsplit_once('.').map_or((None, path), |(parents, key)| (Some(parents), key));
+    let mut table = doc.as_table_mut() as &mut dyn TableLike;
+    for part in parents.into_iter().flat_map(|parents| parents.split('.')) {
+        table = table
+            .entry(part)
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .with_context(|| format!("通用配置里的 {part} 不是表"))?;
+    }
+    table.insert(key, Item::Value(value));
+    Ok(())
+}
+
+/// 按 `表.键` 删除；`agents` 因此变空时一起去掉。
+fn remove_path(doc: &mut DocumentMut, path: &str) {
+    let Some((parents, key)) = path.rsplit_once('.') else {
+        doc.remove(path);
+        return;
+    };
+    let table = parents.split('.').try_fold(doc.as_item_mut(), |item, part| {
+        item.as_table_like_mut()?.get_mut(part)
+    });
+    let Some(table) = table.and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    table.remove(key);
+    if parents == "agents" && table.is_empty() {
+        doc.remove(parents);
+    }
 }
 
 fn item_to_json(item: &Item) -> Value {
@@ -95,7 +141,7 @@ fn toml_value(key: &str, kind: KeyKind, value: &Value) -> anyhow::Result<Option<
 fn values_of(doc: &DocumentMut) -> Value {
     let mut values = Map::new();
     for (key, _) in SESSION_TUNING_KEYS {
-        values.insert((*key).to_string(), doc.get(key).map(item_to_json).unwrap_or(Value::Null));
+        values.insert((*key).to_string(), get_path(doc, key).map(item_to_json).unwrap_or(Value::Null));
     }
     Value::Object(values)
 }
@@ -120,7 +166,7 @@ fn state_value(settings: &crate::settings::BackendSettings, doc: &DocumentMut) -
 /// 所以改一个键前，把各供应商快照里「和旧通用值相同」的副本删掉；值不同的是用户给单个供应商
 /// 专门设的，不动。只看套用通用配置的供应商。
 fn forget_snapshot_copies(settings: &mut crate::settings::BackendSettings, common: &DocumentMut, key: &str) {
-    let Some(old) = common.get(key).and_then(Item::as_value).map(|value| item_to_json(&Item::Value(value.clone()))) else {
+    let Some(old) = get_path(common, key).and_then(Item::as_value).map(|value| item_to_json(&Item::Value(value.clone()))) else {
         return;
     };
     if old.is_null() {
@@ -130,11 +176,39 @@ fn forget_snapshot_copies(settings: &mut crate::settings::BackendSettings, commo
         let Ok(mut snapshot) = profile.config_contents.parse::<DocumentMut>() else {
             continue;
         };
-        if snapshot.get(key).map(item_to_json).as_ref() != Some(&old) {
+        if get_path(&snapshot, key).map(item_to_json).as_ref() != Some(&old) {
             continue;
         }
-        snapshot.remove(key);
+        remove_path(&mut snapshot, key);
         profile.config_contents = crate::relay_config::normalize_config_text(&snapshot.to_string());
+    }
+}
+
+/// 子代理并发数改完后，把同一含义的另外两处对齐：旧名字清掉，通用配置里手写过的 v2 数值跟着改。
+fn align_subagent_limit(
+    settings: &mut crate::settings::BackendSettings,
+    common: &mut DocumentMut,
+    value: Option<&toml_edit::Value>,
+) {
+    remove_path(common, SUBAGENT_LIMIT_LEGACY_KEY);
+    if get_path(common, SUBAGENT_LIMIT_V2_KEY).is_some() {
+        match value.and_then(toml_edit::Value::as_integer) {
+            // 路径已存在，写入不会失败。
+            Some(count) => drop(set_path(common, SUBAGENT_LIMIT_V2_KEY, (count + 1).into())),
+            None => remove_path(common, SUBAGENT_LIMIT_V2_KEY),
+        }
+    }
+    if value.is_none() {
+        return;
+    }
+    for profile in settings.relay_profiles.iter_mut().filter(|profile| profile.use_common_config) {
+        let Ok(mut snapshot) = profile.config_contents.parse::<DocumentMut>() else {
+            continue;
+        };
+        if get_path(&snapshot, SUBAGENT_LIMIT_LEGACY_KEY).is_some() {
+            remove_path(&mut snapshot, SUBAGENT_LIMIT_LEGACY_KEY);
+            profile.config_contents = crate::relay_config::normalize_config_text(&snapshot.to_string());
+        }
     }
 }
 
@@ -147,7 +221,7 @@ pub fn forget_changed_template_copies(
         return;
     };
     for &(key, _) in SESSION_TUNING_KEYS {
-        if common.get(key).map(item_to_json) != draft.get(key).map(item_to_json) {
+        if get_path(&common, key).map(item_to_json) != get_path(draft, key).map(item_to_json) {
             forget_snapshot_copies(settings, &common, key);
         }
     }
@@ -182,10 +256,11 @@ pub fn write(store: &SettingsStore, payload: &Value) -> anyhow::Result<Value> {
         for (key, value) in &planned {
             forget_snapshot_copies(&mut settings, &doc, key);
             match value {
-                Some(value) => doc[key.as_str()] = Item::Value(value.clone()),
-                None => {
-                    doc.remove(key);
-                }
+                Some(value) => set_path(&mut doc, key, value.clone())?,
+                None => remove_path(&mut doc, key),
+            }
+            if key == SUBAGENT_LIMIT_KEY {
+                align_subagent_limit(&mut settings, &mut doc, value.as_ref());
             }
         }
         settings.relay_common_config_contents = crate::relay_config::normalize_config_text(&doc.to_string());

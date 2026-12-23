@@ -731,12 +731,12 @@
     },
     {
       "id": "context-tuning",
-      "title": "上下文与压缩",
-      "description": "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限，并能给第三方模型精简系统提示",
+      "title": "上下文与子代理",
+      "description": "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限、子代理并发数，并能给第三方模型精简系统提示",
       "group": "chat",
-      "titleEn": "Context & compaction",
-      "descriptionEn": "Edit the compaction prompt, post-turn compaction, tool output limit and trim the system prompt for third-party models from Codex settings",
-      "descriptionTw": "在 Codex 設定頁改壓縮提示詞、回合結束後壓縮、工具輸出上限，並能給第三方模型精簡系統提示"
+      "titleEn": "Context & subagents",
+      "descriptionEn": "Edit the compaction prompt, post-turn compaction, tool output limit and subagent concurrency, and trim the system prompt for third-party models from Codex settings",
+      "descriptionTw": "在 Codex 設定頁改壓縮提示詞、回合結束後壓縮、工具輸出上限、子代理並行數，並能給第三方模型精簡系統提示"
     },
     {
       "id": "daily-ui",

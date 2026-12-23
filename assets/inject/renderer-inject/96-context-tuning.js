@@ -1,7 +1,7 @@
   /**
-   * 内置拓展「上下文与压缩」。
+   * 内置拓展「上下文与子代理」。
    *
-   * Codex 自带、但原生界面没有入口的几项会话设置：压缩提示词、回合结束后压缩、工具输出上限，
+   * Codex 自带、但原生界面没有入口的几项会话设置：压缩提示词、回合结束后压缩、工具输出上限、子代理并发数，
    * 以及给第三方模型精简系统提示的 include_* 开关。实测（CLI 0.169）都写进 config.toml、不用重启，
    * 新会话立即生效；已打开的会话保持原配置。
    *
@@ -12,10 +12,18 @@
    * 2. 同步进 Codex++ 的通用配置（`/session-tuning/write`）。否则切换供应商重写 config.toml 时，
    *    这些键会被回存进旧供应商的快照、换到别的供应商就没了。
    */
+  // 子代理并发数统一用「不含主代理的个数」。写在 `[agents]` 里时经典多代理和 v2 都按它来；
+  // 用户在 `[features.multi_agent_v2]` 里也写过这个键时，那边优先、并且数值含主代理，要一起改。
+  // 那张表没有这个键时绝不新建：表一出现就可能把 v2 打开（#3918）。
+  const codexPlusSubagentLimitKey = "agents.max_concurrent_threads_per_session";
+  const codexPlusSubagentLimitLegacyKey = "agents.max_threads";
+  const codexPlusSubagentLimitV2Key = "features.multi_agent_v2.max_concurrent_threads_per_session";
   const codexPlusContextTuningFields = [
     { key: "compact_prompt", kind: "text", maxChars: 20000 },
     { key: "model_post_turn_compact_threshold_percent", kind: "int", min: 1, max: 100 },
     { key: "tool_output_token_limit", kind: "int", min: 1, max: 10000000 },
+    // 写 0 会让 Codex 每次新建会话都失败。
+    { key: codexPlusSubagentLimitKey, kind: "int", min: 1, max: 1000 },
     // include_* 默认是 true；界面上勾选「不发送」= 写 false，取消勾选 = 删掉键回到默认。
     { key: "include_environment_context", kind: "drop", label: "环境信息", hint: "工作目录、shell、日期等，约 900 字" },
     { key: "include_environment_context_time", kind: "drop", label: "环境信息里的当前时间", hint: "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存" },
@@ -59,6 +67,19 @@
     return codexPlusContextTuningFields.find((field) => field.key === key) || null;
   }
 
+  function codexPlusContextTuningPath(config, keyPath) {
+    return keyPath.split(".").reduce((node, part) => node?.[part], config);
+  }
+
+  /** 某一项在 config/read 结果里的原始值；子代理并发数按实际生效的那一处算。 */
+  function codexPlusContextTuningRaw(config, key) {
+    const raw = codexPlusContextTuningPath(config, key);
+    if (key !== codexPlusSubagentLimitKey) return raw;
+    const total = codexPlusContextTuningPath(config, codexPlusSubagentLimitV2Key);
+    const v2Off = codexPlusContextTuningPath(config, "features.multi_agent_v2.enabled") === false;
+    return Number.isInteger(total) && total > 1 && !v2Off ? total - 1 : raw;
+  }
+
   /** config/read 里的生效值 → 规范化的「写入值」：null 表示没设置（用 Codex 默认）。 */
   function codexPlusContextTuningValueFromConfig(field, raw) {
     if (field.kind === "drop") return raw === false ? false : null;
@@ -69,7 +90,7 @@
   function codexPlusContextTuningValuesFromConfig(config) {
     const values = {};
     for (const field of codexPlusContextTuningFields) {
-      values[field.key] = codexPlusContextTuningValueFromConfig(field, config?.[field.key]);
+      values[field.key] = codexPlusContextTuningValueFromConfig(field, codexPlusContextTuningRaw(config, field.key));
     }
     return values;
   }
@@ -124,6 +145,20 @@
       .map((field) => ({ key: field.key, value: values?.[field.key] ?? null }));
   }
 
+  /** 子代理并发数落到 config.toml 的哪几个键；`config` 是改之前读到的配置。 */
+  function codexPlusContextTuningExpand(edits, config) {
+    return edits.flatMap(({ key, value }) => {
+      if (key !== codexPlusSubagentLimitKey) return [{ key, value }];
+      const total = codexPlusContextTuningPath(config, codexPlusSubagentLimitV2Key);
+      return [
+        // 旧名字留着的话，删掉新键后它会重新生效。
+        { key: codexPlusSubagentLimitLegacyKey, value: null },
+        { key, value },
+        ...(Number.isInteger(total) ? [{ key: codexPlusSubagentLimitV2Key, value: value == null ? null : value + 1 }] : []),
+      ];
+    });
+  }
+
   /** [{ key, value }] → config/batchWrite 的 edits；null 用 replace 删键。 */
   function codexPlusContextTuningBatchEdits(edits) {
     return edits.map(({ key, value }) => ({
@@ -138,7 +173,7 @@
     return edits
       .filter(({ key, value }) => {
         const field = codexPlusContextTuningField(key);
-        return field && codexPlusContextTuningValueFromConfig(field, config?.[key]) !== (value ?? null);
+        return field && codexPlusContextTuningValueFromConfig(field, codexPlusContextTuningRaw(config, key)) !== (value ?? null);
       })
       .map(({ key }) => key);
   }
@@ -156,16 +191,18 @@
   }
 
   /**
-   * 写 live 并回读；回读失败或值对不上就把这些键写回 previous 里的原值。返回回读到的 config。
+   * 写 live 并回读；回读失败或值对不上就把这些键写回原值（previous 是各项的原值，
+   * previousConfig 是改之前读到的整份配置，嵌套键按它还原）。返回回读到的 config。
    */
-  async function codexPlusContextTuningApply(client, edits, previous) {
+  async function codexPlusContextTuningApply(client, edits, previous, previousConfig = null) {
+    const planned = codexPlusContextTuningExpand(edits, previousConfig);
     const write = (items) => client.sendRequest("config/batchWrite", {
       edits: codexPlusContextTuningBatchEdits(items),
       filePath: null,
       expectedVersion: null,
       reloadUserConfig: true,
     });
-    await write(edits);
+    await write(planned);
     let config = null;
     let failure = "";
     try {
@@ -177,7 +214,10 @@
     }
     if (!failure) return config;
     try {
-      await write(edits.map(({ key }) => ({ key, value: previous?.[key] ?? null })));
+      await write(planned.map(({ key }) => ({
+        key,
+        value: (key.includes(".") ? codexPlusContextTuningPath(previousConfig, key) : previous?.[key]) ?? null,
+      })));
     } catch (error) {
       failure += `；恢复原值也失败了：${error?.message || error}`;
       throw new Error(failure);
@@ -257,7 +297,7 @@
     if (!container) return;
     codexPlusContextTuningEnsureStyles();
     const el = codexPlusContextTuningEl;
-    const state = { loaded: null, busy: false };
+    const state = { config: null, loaded: null, busy: false };
     const inputs = {};
     const errors = {};
 
@@ -367,6 +407,18 @@
           "token",
         ),
       ),
+      el("h3", { text: "子代理" }),
+      el(
+        "div",
+        { className: "cct-card" },
+        numberRow(
+          codexPlusSubagentLimitKey,
+          "子代理并发数",
+          "一个会话里最多同时跑几个子代理，不含主代理。不填时 Codex 默认 3 个（经典多代理是 6 个）。调得越高，用量涨得越快。",
+          "默认（随 Codex）",
+          "个",
+        ),
+      ),
       el("h3", { text: "精简系统提示" }),
       el("p", { className: "cct-hint", text: "每轮都会随请求发出去的说明。官方模型建议保留；第三方模型上下文小、或者不认这些说明时再去掉。" }),
       el("div", { className: "cct-card" }, dropRows),
@@ -415,6 +467,7 @@
       try {
         const client = await codexPlusAppServerClient("local");
         const config = await codexPlusContextTuningConfigRead(client);
+        state.config = config;
         state.loaded = codexPlusContextTuningValuesFromConfig(config);
         fillDraft(state.loaded);
         setStatus("");
@@ -439,7 +492,8 @@
       setStatus("保存中…");
       try {
         const client = await codexPlusAppServerClient("local");
-        const config = await codexPlusContextTuningApply(client, edits, state.loaded);
+        const config = await codexPlusContextTuningApply(client, edits, state.loaded, state.config);
+        state.config = config;
         state.loaded = codexPlusContextTuningValuesFromConfig(config);
         fillDraft(state.loaded);
         try {
@@ -462,7 +516,7 @@
   function codexPlusContextTuningExtension(ctx) {
     ctx.registerSettingsSection({
       id: "context-tuning",
-      title: "上下文与压缩",
+      title: "上下文与子代理",
       order: 70,
       render: ({ container }) => codexPlusContextTuningRender({ container, ctx }),
     });

@@ -54,7 +54,7 @@
       { id: "paste-fix", name: "粘贴修复", apply: codexPlusPasteFixExtension },
       { id: "prompt-args", name: "自定义 prompt 参数", apply: codexPlusPromptArgsExtension },
       { id: "shell-command", name: "! 命令", apply: codexPlusShellCommandExtension },
-      { id: "context-tuning", name: "上下文与压缩", apply: codexPlusContextTuningExtension },
+      { id: "context-tuning", name: "上下文与子代理", apply: codexPlusContextTuningExtension },
       { id: "daily-ui", name: "界面与日常操作", apply: codexPlusDailyUiExtension },
       { id: "offline-auto-review", name: "拿不到远程开关时补开「替我审批」", apply: codexPlusOfflineAutoReviewExtension },
       { id: "statsig-overrides", name: "Statsig 界面增强", apply: codexPlusStatsigOverridesExtension },

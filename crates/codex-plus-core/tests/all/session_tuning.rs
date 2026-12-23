@@ -3,7 +3,7 @@ use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayP
 use codex_plus_core::session_tuning::{forget_changed_template_copies, read, write};
 use serde_json::{Value, json};
 
-// 「上下文与压缩」后端：把压缩 / 精简系统提示等键同步进通用配置。只碰临时目录。
+// 「上下文与子代理」后端：把压缩 / 精简系统提示等键同步进通用配置。只碰临时目录。
 
 fn profile(id: &str, model: &str, extra: &str) -> RelayProfile {
     RelayProfile {
@@ -154,4 +154,52 @@ fn edits_survive_switching_and_clear_stale_snapshot_copies() {
     apply_relay_profile_to_home_with_switch_rules(home.path(), b, &settings.relay_common_config_contents).unwrap();
     let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
     assert!(!config.contains("tool_output_token_limit"), "{config}");
+}
+
+const LIMIT: &str = "agents.max_concurrent_threads_per_session";
+
+/// #3918：子代理并发数写进 `[agents]`，换供应商后仍在；从不新建 v2 表，旧名字一起清掉。
+#[test]
+fn subagent_limit_follows_every_provider_without_enabling_v2() {
+    let home = tempfile::tempdir().unwrap();
+    let (_temp, store) = store_with(
+        "",
+        vec![profile("a", "glm-5.2", ""), profile("b", "qwen-4", "[agents]\nmax_threads = 9\nmax_depth = 2\n")],
+    );
+    let state = write(&store, &edits(json!([{ "key": LIMIT, "value": 5 }]))).unwrap();
+    assert_eq!(state["values"][LIMIT], 5);
+    let settings = store.load().unwrap();
+    assert!(!settings.relay_common_config_contents.contains("multi_agent_v2"));
+    for id in ["a", "b"] {
+        let relay = settings.relay_profiles.iter().find(|item| item.id == id).unwrap();
+        apply_relay_profile_to_home_with_switch_rules(home.path(), relay, &settings.relay_common_config_contents).unwrap();
+        let live = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        let doc = live.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(doc["agents"]["max_concurrent_threads_per_session"].as_integer(), Some(5), "{live}");
+        assert!(!live.contains("max_threads"), "{live}");
+        assert!(!live.contains("[features.multi_agent_v2]"), "{live}");
+    }
+
+    let state = write(&store, &edits(json!([{ "key": LIMIT, "value": null }]))).unwrap();
+    assert_eq!(state["values"][LIMIT], Value::Null);
+    let settings = store.load().unwrap();
+    assert!(!settings.relay_common_config_contents.contains("agents"));
+    assert!(settings.relay_profiles[1].config_contents.contains("max_depth = 2"), "用户自己的键不动");
+}
+
+#[test]
+fn subagent_limit_keeps_a_handwritten_v2_total_in_step() {
+    let common = "[features.multi_agent_v2]\nenabled = true\nmax_concurrent_threads_per_session = 3\n";
+    let (_temp, store) = store_with(common, vec![profile("a", "glm-5.2", "")]);
+    write(&store, &edits(json!([{ "key": LIMIT, "value": 5 }]))).unwrap();
+    let common = store.load().unwrap().relay_common_config_contents;
+    assert!(common.contains("max_concurrent_threads_per_session = 6"), "v2 的数值含主代理：{common}");
+    write(&store, &edits(json!([{ "key": LIMIT, "value": null }]))).unwrap();
+    let common = store.load().unwrap().relay_common_config_contents;
+    assert!(!common.contains("max_concurrent"), "{common}");
+    assert!(common.contains("enabled = true"), "{common}");
+
+    for bad in [json!(0), json!(1001), json!("5")] {
+        assert!(write(&store, &edits(json!([{ "key": LIMIT, "value": bad }]))).is_err());
+    }
 }

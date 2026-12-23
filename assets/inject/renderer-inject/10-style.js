@@ -2091,7 +2091,7 @@
       .codex-plus-daily-status { padding: 0 0 10px; }
       .codex-plus-daily-status:empty { display: none; }
       .codex-plus-daily-bookmarks > .codex-plus-row { border-top: 1px solid var(--codex-plus-settings-card-border); }
-      /* 拓展设置分区（Feature Lab / 上下文与压缩 / Hooks）的复选框统一单色主题样式，跟随深浅主题。 */
+      /* 拓展设置分区（Feature Lab / 上下文与子代理 / Hooks）的复选框统一单色主题样式，跟随深浅主题。 */
       .codex-plus-settings-extension-section input[type="checkbox"] {
         appearance: none;
         -webkit-appearance: none;

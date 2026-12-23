@@ -699,7 +699,7 @@ pub async fn handle_bridge_request(
         "/hooks/test-run" => {
             crate::hooks_editor::test_run(&crate::codex_home::default_codex_home_dir(), &payload).await
         }
-        // Codex++ 设置页「上下文与压缩」（96-context-tuning.js）：把压缩 / 精简系统提示等键同步进通用配置。
+        // Codex++ 设置页「上下文与子代理」（96-context-tuning.js）：把压缩 / 精简系统提示等键同步进通用配置。
         // 不在拓展路由白名单里：会改 Codex++ 设置。
         "/session-tuning/read" => tokio::task::spawn_blocking(|| {
             crate::session_tuning::read(&crate::settings::SettingsStore::default())
