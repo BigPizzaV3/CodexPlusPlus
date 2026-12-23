@@ -47,6 +47,9 @@ impl RuntimeEvaluateException {
 }
 // 25MiB 音频的 base64 与 JSON 封装约 33.4MiB；限制单 frame 和完整 message 的内存上限。
 pub const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
+/// 单个桥接会话内待处理 binding 队列与并发执行请求上限，防止渲染页异常洪泛耗尽内存。
+const MAX_BRIDGE_BINDING_CALLS: usize = 64;
+const MAX_BRIDGE_PENDING_CALLS: usize = 64;
 /// 陈旧会话的 generation 轮询间隔。旧会话只会在"socket 再收到消息"时走到循环顶部的
 /// generation 检查；bridge 失效场景下旧 socket 不会再有任何消息，没有这个轮询，
 /// 被顶替的会话会带着 Runtime.enable 订阅和脚本注册无限期滞留。
@@ -1471,6 +1474,9 @@ pub async fn install_bridge(
             }
 
             session.enqueue_binding_calls(&mut pending_calls);
+            if session.flush_rejected_binding_calls().await.is_err() {
+                break;
+            }
             tokio::select! {
                 completed = pending_calls.next(), if !pending_calls.is_empty() => {
                     let Some(completed) = completed else {
@@ -1604,6 +1610,7 @@ struct CdpSession<S> {
     socket: S,
     responses: HashMap<u64, Value>,
     binding_calls: VecDeque<Value>,
+    rejected_binding_calls: VecDeque<(String, String)>,
     fetch_requests: VecDeque<Value>,
     paused_events: VecDeque<(Value, usize, u64)>,
     paused_event_bytes: usize,
@@ -1628,6 +1635,7 @@ where
             socket,
             responses: HashMap::new(),
             binding_calls: VecDeque::new(),
+            rejected_binding_calls: VecDeque::new(),
             fetch_requests: VecDeque::new(),
             paused_events: VecDeque::new(),
             paused_event_bytes: 0,
@@ -1816,7 +1824,16 @@ where
         }
 
         if value.get("method").and_then(Value::as_str) == Some("Runtime.bindingCalled") {
-            self.binding_calls.push_back(value.clone());
+            if self.binding_calls.len() < MAX_BRIDGE_BINDING_CALLS {
+                self.binding_calls.push_back(value.clone());
+            } else if let Some(request_id) = binding_call_request_id(&value)
+                && self.rejected_binding_calls.len() < MAX_BRIDGE_BINDING_CALLS
+            {
+                self.rejected_binding_calls.push_back((
+                    request_id,
+                    format!("bridge binding queue exceeded limit ({MAX_BRIDGE_BINDING_CALLS})"),
+                ));
+            }
         }
         if value.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") {
             anyhow::ensure!(
@@ -1858,6 +1875,15 @@ where
                 let Some(request_id) = extract_string_field(payload_text, "id") else {
                     return;
                 };
+                if pending_calls.len() >= MAX_BRIDGE_PENDING_CALLS {
+                    if self.rejected_binding_calls.len() < MAX_BRIDGE_BINDING_CALLS {
+                        self.rejected_binding_calls.push_back((
+                            request_id,
+                            format!("failed to parse bridge payload: {error}"),
+                        ));
+                    }
+                    return;
+                }
                 self.enqueue_completed_binding_call(
                     request_id,
                     Err(format!("failed to parse bridge payload: {error}")),
@@ -1877,6 +1903,23 @@ where
                     "generation": self.generation.as_ref().map(|generation| generation.id)
                 }),
             );
+            return;
+        }
+        if pending_calls.len() >= MAX_BRIDGE_PENDING_CALLS {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "bridge.concurrency_limit_rejected",
+                json!({
+                    "request_id": request_id,
+                    "pending_calls": pending_calls.len(),
+                    "limit": MAX_BRIDGE_PENDING_CALLS,
+                }),
+            );
+            if self.rejected_binding_calls.len() < MAX_BRIDGE_BINDING_CALLS {
+                self.rejected_binding_calls.push_back((
+                    request_id,
+                    format!("bridge concurrency limit ({MAX_BRIDGE_PENDING_CALLS}) exceeded"),
+                ));
+            }
             return;
         }
         let path = parsed
@@ -1912,6 +1955,17 @@ where
                 response,
             }
         }));
+    }
+
+    async fn flush_rejected_binding_calls(&mut self) -> anyhow::Result<()> {
+        while let Some((request_id, message)) = self.rejected_binding_calls.pop_front() {
+            if !self.is_current() {
+                self.rejected_binding_calls.clear();
+                return Ok(());
+            }
+            self.reject_bridge_request(&request_id, &message).await?;
+        }
+        Ok(())
     }
 
     async fn finish_binding_call(&mut self, completed: CompletedBridgeCall) -> anyhow::Result<()> {
@@ -2064,6 +2118,17 @@ fn runtime_evaluate_result_is_false(response: &Value) -> bool {
         .and_then(|result| result.get("result"))
         .and_then(|result| result.get("value"))
         .is_some_and(|value| value == false)
+}
+
+fn binding_call_request_id(message: &Value) -> Option<String> {
+    let payload_text = message
+        .get("params")
+        .and_then(|params| params.get("payload"))
+        .and_then(Value::as_str)?;
+    serde_json::from_str::<Value>(payload_text)
+        .ok()
+        .and_then(|parsed| parsed.get("id").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| extract_string_field(payload_text, "id"))
 }
 
 fn extract_string_field(input: &str, field: &str) -> Option<String> {

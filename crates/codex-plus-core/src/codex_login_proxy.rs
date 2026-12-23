@@ -388,6 +388,9 @@ fn line(value: &Value) -> Vec<u8> {
     bytes
 }
 
+/// 单行缓冲超过 256 KiB 后在转发完成时释放，避免偶发大消息永久占住峰值内存。
+const PUMP_MESSAGE_SHRINK_THRESHOLD: usize = 256 * 1024;
+
 /// 在界面和内核之间转发，并在握手完成时登录。
 ///
 /// 界面 → 内核：第一条是握手，记下它的 id，之后整块转发。
@@ -433,6 +436,9 @@ fn pump(
                 let Some(kernel) = kernel.as_mut() else { break };
                 if kernel.write_all(&message).and_then(|()| kernel.flush()).is_err() {
                     break;
+                }
+                if message.capacity() > PUMP_MESSAGE_SHRINK_THRESHOLD {
+                    message = Vec::new();
                 }
             }
             // 界面关了：关掉内核的输入，内核收到后自己退出。
@@ -495,6 +501,9 @@ fn pump(
         }
         client_out.write_all(&message)?;
         client_out.flush()?;
+        if message.capacity() > PUMP_MESSAGE_SHRINK_THRESHOLD {
+            message = Vec::new();
+        }
     }
     if let Some(held) = held {
         client_out.write_all(&held)?;

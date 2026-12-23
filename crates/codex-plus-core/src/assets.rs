@@ -362,7 +362,11 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
             &serde_json::to_string(&payload_revision).unwrap(),
         );
     if payload.contains("__DREAM_") || payload.contains("__GLASS_VISION_") {
-        panic!("dream skin target renderer contains unresolved placeholders");
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "assets.dream_skin_unresolved_placeholder",
+            json!({ "engine": engine }),
+        );
+        return String::new();
     }
 
     let art_assignment = include_art.then(|| {

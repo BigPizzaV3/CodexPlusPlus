@@ -174,13 +174,19 @@ pub struct RuntimeBackendShutdown(tokio::runtime::Id);
 
 impl Drop for RuntimeBackendShutdown {
     fn drop(&mut self) {
-        STOPPING_RUNTIMES.lock().unwrap().remove(&self.0);
+        STOPPING_RUNTIMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 
 pub async fn stop_current_runtime_backends() -> RuntimeBackendShutdown {
     let id = tokio::runtime::Handle::current().id();
-    STOPPING_RUNTIMES.lock().unwrap().insert(id);
+    STOPPING_RUNTIMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id);
     let shutdown = RuntimeBackendShutdown(id);
     // Windows child stdout reads can keep the runtime's blocking pool alive.
     // Drop (and kill) its children before waiting for that pool to shut down.
@@ -193,7 +199,10 @@ pub async fn stop_current_runtime_backends() -> RuntimeBackendShutdown {
 
 fn ensure_runtime_accepting_backends(id: tokio::runtime::Id) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !STOPPING_RUNTIMES.lock().unwrap().contains(&id),
+        !STOPPING_RUNTIMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id),
         "拓展后台所在的 Codex 会话正在退出"
     );
     Ok(())
@@ -567,13 +576,20 @@ static BACKEND_SCAN: ScanCache<Result<(String, PathBuf, Value), String>> = std::
 static SERVICE_SCAN: ScanCache<Vec<(String, String)>> = std::sync::LazyLock::new(Default::default);
 
 fn cached<T: Clone>(cache: &ScanCache<T>, key: &str, load: impl FnOnce() -> T) -> T {
-    if let Some((at, value)) = cache.lock().unwrap().get(key) {
+    if let Some((at, value)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+    {
         if at.elapsed() < SCAN_CACHE_TTL {
             return value.clone();
         }
     }
     let value = load();
-    cache.lock().unwrap().insert(key.to_string(), (std::time::Instant::now(), value.clone()));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string(), (std::time::Instant::now(), value.clone()));
     value
 }
 
@@ -584,20 +600,33 @@ fn declared_backend(manager: &UserScriptManager, key: &str) -> anyhow::Result<(S
 
 fn backend_services(manager: &UserScriptManager) -> anyhow::Result<Vec<(String, String)>> {
     let cache_key = manager.config_path().display().to_string();
-    if let Some((at, value)) = SERVICE_SCAN.lock().unwrap().get(&cache_key) {
+    if let Some((at, value)) = SERVICE_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+    {
         if at.elapsed() < SCAN_CACHE_TTL {
             return Ok(value.clone());
         }
     }
     let value = manager.enabled_backend_services()?;
-    SERVICE_SCAN.lock().unwrap().insert(cache_key, (std::time::Instant::now(), value.clone()));
+    SERVICE_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, (std::time::Instant::now(), value.clone()));
     Ok(value)
 }
 
 /// 清掉扫描缓存（热重载、启停拓展后立即生效用）。
 pub fn invalidate_scan_cache() {
-    BACKEND_SCAN.lock().unwrap().clear();
-    SERVICE_SCAN.lock().unwrap().clear();
+    BACKEND_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SERVICE_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// 按服务名调用提供它的后台：`{ name, method, args, timeoutMs? }`。后台没起就先起。
@@ -638,7 +667,10 @@ struct StartingGuard {
 
 impl Drop for StartingGuard {
     fn drop(&mut self) {
-        STARTING.lock().unwrap().remove(&self.key);
+        STARTING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
         self.notify.notify_waiters();
     }
 }
@@ -668,7 +700,7 @@ async fn ensure_started(
             }
         }
         let (notify, starter) = {
-            let mut starting = STARTING.lock().unwrap();
+            let mut starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
             match starting.get(key) {
                 Some(notify) => (notify.clone(), false),
                 None => {
@@ -690,7 +722,11 @@ async fn ensure_started(
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !STARTING.lock().unwrap().contains_key(key) {
+        if !STARTING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+        {
             continue;
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -1192,7 +1228,7 @@ pub fn start_scheduler() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let mut scheduler = SCHEDULER.lock().unwrap();
+    let mut scheduler = SCHEDULER.lock().unwrap_or_else(|e| e.into_inner());
     if scheduler.as_ref().is_some_and(|task| !task.is_finished()) {
         return;
     }

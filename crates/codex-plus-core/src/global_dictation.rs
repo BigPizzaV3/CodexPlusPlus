@@ -143,7 +143,7 @@ fn parse_hotkey(value: &str) -> anyhow::Result<(u32, u32)> {
 
 #[cfg(windows)]
 pub fn start<F>(hotkey: &str, callback: F) -> anyhow::Result<GlobalHotkeyHandle>
-where F: Fn() + Send + 'static {
+where F: Fn() + Send + Sync + 'static {
     use std::ffi::c_void;
     #[repr(C)] struct Msg { hwnd: *mut c_void, message: u32, w_param: usize, l_param: isize, time: u32, point: [i32; 2], private: u32 }
     unsafe extern "system" {
@@ -184,7 +184,7 @@ where F: Fn() + Send + 'static {
 
 #[cfg(not(windows))]
 pub fn start<F>(_hotkey: &str, _callback: F) -> anyhow::Result<GlobalHotkeyHandle>
-where F: Fn() + Send + 'static {
+where F: Fn() + Send + Sync + 'static {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::c_void;
@@ -219,12 +219,17 @@ where F: Fn() + Send + 'static {
         let event_type = EventTypeSpec { event_class: u32::from_be_bytes(*b"keyb"), event_kind: 5 };
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let callback: Box<dyn Fn() + Send> = Box::new(_callback);
+        let callback: Box<dyn Fn() + Send + Sync> = Box::new(_callback);
         let callback_ptr = Box::into_raw(Box::new(callback));
         unsafe extern "C" fn carbon_handler(_call: EventHandlerCallRef, _event: EventRef, user_data: *mut c_void) -> Status {
+            if user_data.is_null() {
+                return 0;
+            }
             // SAFETY: user_data is the boxed callback allocated for this handler and is
             // freed only after the event loop and handler are removed.
-            unsafe { (&*user_data.cast::<Box<dyn Fn() + Send>>())(); }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (&*user_data.cast::<Box<dyn Fn() + Send + Sync>>())();
+            }));
             0
         }
         let handler_proc: EventHandlerProc = carbon_handler;
@@ -244,11 +249,11 @@ where F: Fn() + Send + 'static {
         let hot_key_addr = hot_key as usize;
         let handler_addr = handler as usize;
         let callback_addr = callback_ptr as usize;
-        let thread = std::thread::Builder::new().name("codex-plus-global-dictation".into()).spawn(move || {
+        let thread = match std::thread::Builder::new().name("codex-plus-global-dictation".into()).spawn(move || {
             let target = target_addr as EventTargetRef;
             let hot_key = hot_key_addr as EventHotKeyRef;
             let handler = handler_addr as EventHandlerRef;
-            let callback_ptr = callback_addr as *mut Box<dyn Fn() + Send>;
+            let callback_ptr = callback_addr as *mut Box<dyn Fn() + Send + Sync>;
             while !thread_stop.load(Ordering::SeqCst) {
                 let mut event: EventRef = std::ptr::null_mut();
                 let status = unsafe { ReceiveNextEvent(1, &event_type, 0.1, 1, &mut event) };
@@ -261,7 +266,17 @@ where F: Fn() + Send + 'static {
                 RemoveEventHandler(handler);
                 drop(Box::from_raw(callback_ptr));
             }
-        })?;
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                unsafe {
+                    UnregisterEventHotKey(hot_key);
+                    RemoveEventHandler(handler);
+                    drop(Box::from_raw(callback_ptr));
+                }
+                return Err(error.into());
+            }
+        };
         return Ok(GlobalHotkeyHandle { stop, thread: Some(thread) });
     }
     #[cfg(not(target_os = "macos"))]
@@ -272,7 +287,7 @@ static HANDLE: OnceLock<Mutex<Option<GlobalHotkeyHandle>>> = OnceLock::new();
 
 pub fn replace_handle(handle: Option<GlobalHotkeyHandle>) {
     let slot = HANDLE.get_or_init(|| Mutex::new(None));
-    *slot.lock().unwrap() = handle;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = handle;
 }
 
 pub fn validate_hotkey(value: &str) -> anyhow::Result<()> {
