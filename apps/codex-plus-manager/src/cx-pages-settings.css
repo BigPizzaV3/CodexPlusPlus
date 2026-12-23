@@ -149,11 +149,10 @@
 
 :root .shell .cx-set-switches .switch-row small {
   margin-top: 2px;
-  overflow: hidden;
   color: hsl(var(--muted-foreground));
   font-size: var(--fs-small);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 /* 从属开关缩进一级。 */
@@ -356,6 +355,14 @@
 
 :root .shell .cx-cache-page .tp-foot {
   margin: 4px 0 0;
+  padding: 0 4px;
+  color: hsl(var(--muted-foreground));
+}
+
+/* 讨论议题和上面的角色行隔一条细线。 */
+:root .shell .cx-collab-page .cx-row + .agent-collaboration-form.cx-set-block {
+  padding-top: 12px;
+  border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
 /* ── 首页：Agent 双卡启动台、今日数字、精选推荐、更多赞助商 ───────────
@@ -946,13 +953,16 @@
 }
 
 :root .shell .home-sponsor-chip {
-  flex: none;
+  overflow: hidden;
+  flex: 0 1 auto;
+  min-width: 0;
   padding: 0 6px;
   border-radius: var(--radius-full);
   background: hsl(var(--accent));
   color: hsl(var(--foreground) / 0.78);
   font-size: var(--fs-micro);
   line-height: 18px;
+  text-overflow: ellipsis;
 }
 
 :root .shell .home-sponsor-text {
@@ -1078,8 +1088,9 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
-/* 示例提示：一行胶囊。 */
+/* 示例提示：一行胶囊。横向可滚动的行没有最小高度，不写 flex: none 会被压成 0。 */
 :root .shell .cx-collab-examples {
+  flex: none;
   flex-wrap: nowrap;
   overflow-x: auto;
 }
@@ -1115,7 +1126,8 @@
 /* 没启用的行没有箭头，占同样宽度让开关对齐。 */
 :root .shell .cx-collab-chevron-space {
   display: inline-block;
-  width: 14px;
+  /* 和展开按钮同宽，关着的行开关才对得齐。 */
+  width: 30px;
 }
 
 :root .shell .cx-collab-input {
@@ -1244,7 +1256,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 14px 14px 6px;
+  padding: 12px 14px;
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 

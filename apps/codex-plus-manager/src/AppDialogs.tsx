@@ -155,7 +155,7 @@ export function LiveConflictDialog({
           <Button onClick={() => onChoose("discardLiveChanges")} variant="secondary">
             {t("放弃实时改动、继续切换")}
           </Button>
-          <Button onClick={close} variant="ghost">{t("取消")}</Button>
+          <Button onClick={close} variant="secondary">{t("取消")}</Button>
         </Toolbar>
       </div>
     </div>

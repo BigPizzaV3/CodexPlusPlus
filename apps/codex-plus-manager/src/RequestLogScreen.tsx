@@ -231,7 +231,6 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                 event.stopPropagation();
                 void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
               }}
-              style={{ marginLeft: 6, fontSize: 11 }}
               title={t("主动中断这条正在等待或流式中的请求")}
               type="button"
             >
@@ -254,7 +253,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
         )}
         <span className="request-log-ellipsis request-log-source" role="cell" title={`${agentName(requestLogAgent(entry))} · ${provider}`}>
           <AgentGlyph agent={requestLogAgent(entry)} />
-          {provider || "-"}
+          <span className="request-log-ellipsis">{provider || "-"}</span>
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {purpose && <em className="request-log-kind">{t(purpose)}</em>}
@@ -295,14 +294,13 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                   : (isImageRequest(entry) ? t("生成中") : t("流式中"))
                 : formatRequestLogTokens(entry.usage?.outputTokens)}
             </span>
-            <span role="cell">
+            <span className="request-log-cache" role="cell">
               {running ? (
                 <span className="request-log-muted">{(isImageRequest(entry) ? t("生成中") : t("流式中"))}</span>
               ) : entry.usage?.cachedTokens ? (
                 <>
                   {formatRequestLogTokens(entry.usage.cachedTokens)}
                   <small>
-                    {" · "}
                     {formatRequestLogCacheHitRatio(
                       entry.usage.inputTokens,
                       entry.usage.cachedTokens,

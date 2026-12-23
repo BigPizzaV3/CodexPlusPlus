@@ -1018,7 +1018,7 @@ export function RelayProfileDetail({
               <span className="pf-error" role={blockingIssue ? "alert" : undefined}>
                 {blockingIssue || ""}
               </span>
-              <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">
+              <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">
                 {t("取消")}
               </Button>
               <Button
@@ -2953,7 +2953,7 @@ function RelayProfileEditor({
         </>
       ) : null}
       {activeTab === "advanced" ? (
-        <section className="pf-section relay-advanced-block">
+        <section className="pf-section">
           <h4>{t("上下文默认值")}<small>{t("留空即沿用全局默认值")}</small></h4>
           <div className="relay-two-col">
             <label className="pf-field relay-field-context-window">

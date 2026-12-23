@@ -105,8 +105,9 @@
   align-items: center;
   gap: 8px;
   margin: 0;
-  color: hsl(var(--foreground));
-  font-size: var(--fs-heading);
+  padding-inline: 4px;
+  color: hsl(var(--foreground) / 0.92);
+  font-size: var(--fs-body);
   font-weight: 500;
   line-height: 24px;
   letter-spacing: 0;
@@ -429,12 +430,14 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   object-fit: cover;
 }
 
+.shell-portal .ext-row-menu-item,
 :root .shell .ext-row-menu-item {
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
+.shell-portal .ext-row-menu-item svg,
 :root .shell .ext-row-menu-item svg {
   flex: none;
 }
@@ -871,6 +874,11 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   margin-top: 6px;
 }
 
+/* 收起的分组只剩标题行，不需要再留分区间距。 */
+:root .shell .cx-session-group:has(.cx-session-group-toggle[aria-expanded="false"]) + .cx-session-group {
+  margin-top: -12px;
+}
+
 :root .shell .cx-session-group-head {
   display: flex;
   min-height: 28px;
@@ -961,7 +969,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .mg-session-page > .session-maintenance > .session-maintenance-content {
   max-height: none;
-  padding: 4px 16px 16px;
+  padding: 0;
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
@@ -994,7 +1002,12 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .session-repair-rows > .settings-autosave {
   justify-content: flex-end;
-  padding-top: 8px;
+  padding: 10px 14px;
+}
+
+/* 行间细线贯通整张卡，文字和标题行左边对齐。 */
+:root .shell .session-repair-rows > :not(.settings-autosave) {
+  padding-inline: 14px;
 }
 
 :root .shell .ext-community-toggle-wrap {

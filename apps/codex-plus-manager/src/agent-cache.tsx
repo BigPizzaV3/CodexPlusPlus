@@ -3,6 +3,7 @@ import { appConfirm } from "./app-dialog";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import { t, tf } from "./i18n";
+import { homePath } from "./lib/utils";
 import { cacheApps, cacheCleanupSummary, cacheSelection, selectableCacheGroups, type CacheGroup } from "./agent-cache-model";
 import { APP_LOGO_URL } from "./gateway-ui";
 import { AgentGlyph } from "./hub-shared";
@@ -195,7 +196,7 @@ export function AgentCachePanel() {
               const showEligibleDiff = group.cleanable && group.eligibleBytes !== group.totalBytes;
               return <CxRow key={group.id}
                 badges={group.kind === "logs" ? <CxBadge>{t("单独选择")}</CxBadge> : group.kind === "temporary" ? <CxBadge>{t("仅统计")}</CxBadge> : null}
-                detail={<code className="cx-set-path">{group.path.replace(/^\/(?:Users|home)\/[^/]+\//, "~/").replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, "~\\")}</code>}
+                detail={<code className="cx-set-path">{homePath(group.path)}</code>}
                 title={kindShortLabel(group.kind)}
                 tooltip={`${group.path}\n${tf("占用 {0} · 可清理 {1} / {2} 个文件 · 跳过 {3} 个", [bytes(group.totalBytes), bytes(group.eligibleBytes), group.eligibleFiles, group.skippedFiles])}`}>
                 <span className="cx-cache-bar" aria-hidden="true" data-kind={group.kind}><i style={{ width: ratioOf(group.totalBytes, app.totalBytes) }} /></span>

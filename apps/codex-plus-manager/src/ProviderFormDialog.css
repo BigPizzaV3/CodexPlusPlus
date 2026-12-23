@@ -582,6 +582,7 @@
   margin-left: auto;
 }
 
+.gw-portal .pf-section h4 .pf-action + .pf-action,
 .gw-portal .pf-section h4 .pf-currency + .pf-action {
   margin-left: 0;
 }
@@ -657,6 +658,11 @@
   align-items: center;
   gap: 8px;
   font-size: var(--fs-small);
+}
+
+.gw-portal .pf-tool-mode > span:first-child {
+  flex: none;
+  white-space: nowrap;
 }
 
 .gw-portal .pf-reasoning-levels {

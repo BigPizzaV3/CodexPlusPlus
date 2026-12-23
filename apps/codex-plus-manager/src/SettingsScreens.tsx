@@ -1351,7 +1351,7 @@ export function WebSearchSettingsPanel({ form, onFormChange, focusRequested, onF
           </details>
           {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
           <div className="hint-line enhance-service-note">
-            <CxStatusIcon tone="off"><Info /></CxStatusIcon>
+            <Info aria-hidden="true" size={14} />
             <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
           </div>
         </div>

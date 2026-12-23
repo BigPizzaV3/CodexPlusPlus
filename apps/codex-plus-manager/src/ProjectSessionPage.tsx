@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, FolderSymlink, ListFilter, Loader2, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { t, tf } from "./i18n";
+import { homePath } from "./lib/utils";
 import { matchesManagementQuery, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionArchiveView, type SessionProjectCount, type SessionSourceGroupSummary, type SessionSourceRule } from "./management-model";
 import type { LocalSessionsResult, SaveSessionRetentionPolicyResult, SaveSessionSourceRulesResult, SessionRetentionPolicy, SessionRetentionPolicyInput } from "./app-types";
 import { isSuccessStatus } from "./app-shared";
@@ -483,7 +484,7 @@ export function ProjectSessionPage({
             <strong title={label}>{label}</strong>
             {summary ? <><small className="cx-session-source-kind">{caption}</small><span className="cx-section-count">{summary.count}</span></>
               : <span className="cx-section-count" title={partial ? tf("本页 {0} 个，这个项目共 {1} 个", [group.sessions.length, group.total!]) : undefined}>{partial ? `${group.sessions.length} / ${group.total}` : group.sessions.length}</span>}
-            {group.path ? <small title={group.path}>{group.path.replace(/^\/(?:Users|home)\/[^/]+\//, "~/").replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, "~\\")}</small> : null}
+            {group.path ? <small title={group.path}>{homePath(group.path)}</small> : null}
           </button>
           {mode === "project" && group.path ? <button type="button" className="mg-icon-button cx-session-relocate" onClick={() => void relocateProject(group.path)} aria-label={tf("重新定位目录：{0}", [group.path])} title={t("重新定位目录：项目文件夹挪了位置时，把这个目录下的全部会话改到新的文件夹")}><FolderSymlink size={15} aria-hidden="true" /></button> : null}
           {selection && mode === "project" && group.path ? <Button className="cx-secondary" disabled={projectLoading !== null || sourceLoading !== null || Boolean(sourceGroupKey && !sessions?.sourceRulesRevision)} onClick={() => void selectProject(group.path)}>{projectLoading === group.path ? t("读取中…") : t("全选项目")}</Button> : null}
@@ -500,7 +501,7 @@ export function ProjectSessionPage({
             icon={selection ? <input type="checkbox" aria-label={tf("选择会话：{0}", [session.title || session.id])} checked={selected.has(session.id)} onClick={(event) => event.stopPropagation()} onChange={() => toggle(session)} /> : undefined}
             title={session.title || t("未命名会话")}
             badges={session.archived ? <CxBadge>{t("已归档")}</CxBadge> : undefined}
-            detail={<span title={mode !== "project" ? session.cwd : `model_provider = ${session.modelProvider || "openai"}`}>{mode !== "project" ? session.cwd || t("未记录项目路径") : sessionProviderLabel(session.modelProvider)}</span>}
+            detail={<span title={mode !== "project" ? session.cwd : `model_provider = ${session.modelProvider || "openai"}`}>{mode !== "project" ? homePath(session.cwd) || t("未记录项目路径") : sessionProviderLabel(session.modelProvider)}</span>}
             updatedAtMs={session.updatedAtMs}
             now={now}
             selected={selection && selected.has(session.id)}
@@ -542,7 +543,7 @@ export function ProjectSessionPage({
       <Button className="cx-secondary" onClick={() => copyResume(detail)}>{copied === detail.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copied === detail.id ? t("已复制") : copyFailed === detail.id ? t("复制失败") : t("复制恢复命令")}</Button>
       <Button className="cx-secondary" onClick={() => void copy(`id:${detail.id}`, detail.id)}>{copied === `id:${detail.id}` ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copied === `id:${detail.id}` ? t("已复制") : copyFailed === `id:${detail.id}` ? t("复制失败") : t("复制会话 ID")}</Button>
       <Button className="cx-secondary" danger onClick={() => void deleteOne(detail)}><Trash2 size={14} aria-hidden="true" />{t("删除会话")}</Button>
-    </>}><dl className="mg-detail"><dt>{t("会话 ID")}</dt><dd>{detail.id}</dd><dt>{t("项目目录")}</dt><dd>{detail.cwd || "—"}</dd><dt>{t("模型供应商")}</dt><dd title={`model_provider = ${detail.modelProvider || "openai"}`}>{sessionProviderLabel(detail.modelProvider)}</dd><dt>{t("状态")}</dt><dd>{detail.archived ? t("已归档") : t("未归档")}</dd><dt>{t("数据库")}</dt><dd>{detail.dbPath || "—"}</dd>
+    </>}><dl className="mg-detail"><dt>{t("会话 ID")}</dt><dd>{detail.id}</dd><dt>{t("项目目录")}</dt><dd title={detail.cwd || undefined}>{homePath(detail.cwd) || "—"}</dd><dt>{t("模型供应商")}</dt><dd title={`model_provider = ${detail.modelProvider || "openai"}`}>{sessionProviderLabel(detail.modelProvider)}</dd><dt>{t("状态")}</dt><dd>{detail.archived ? t("已归档") : t("未归档")}</dd><dt>{t("数据库")}</dt><dd title={detail.dbPath || undefined}>{homePath(detail.dbPath) || "—"}</dd>
       {(["source", "originator"] as const).map((field) => {
         const value = detail[field];
         const copyKey = `${field}:${detail.id}`;

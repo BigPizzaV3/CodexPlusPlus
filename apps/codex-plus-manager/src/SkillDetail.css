@@ -4,11 +4,10 @@
   background: hsl(var(--surface-raised));
 }
 :root .shell .mg-drawer:has(.mg-skill-detail) > header {
-  padding-inline: 24px;
   background: transparent;
 }
 :root .shell .mg-drawer:has(.mg-skill-detail) > header h2 {
-  font-size: var(--fs-page);
+  font-size: var(--fs-heading);
   font-weight: 600;
   letter-spacing: 0;
 }

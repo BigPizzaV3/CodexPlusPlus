@@ -22,6 +22,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { t, tf } from "./i18n";
+import { homePath } from "./lib/utils";
 import { appConfirm } from "./app-dialog";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import {
@@ -845,7 +846,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                   }
                   detail={
                     <span className="cx-prompts-path" title={agent.filePath}>
-                      {agent.filePath}
+                      {homePath(agent.filePath)}
                     </span>
                   }
                   icon={
@@ -1195,7 +1196,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         >
           <div className="cx-prompts-preview-meta">
             <div className="cx-prompts-preview-meta-row">
-              <span className="cx-prompts-preview-path">{previewAgent.filePath}</span>
+              <span className="cx-prompts-preview-path" title={previewAgent.filePath}>{homePath(previewAgent.filePath)}</span>
               <PageButton onClick={() => void handleCopyRaw(previewAgent.filePath, t("文件路径"))}>
                 <Copy size={13} />
                 {t("复制路径")}

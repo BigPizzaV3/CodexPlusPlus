@@ -17,7 +17,7 @@
 :root .shell .cloud-sync-eye:hover:not(:disabled) { background:hsl(var(--accent)); color:hsl(var(--accent-foreground)); }
 :root .shell .cloud-sync-eye:disabled { opacity:.5; cursor:not-allowed; }
 :root .shell .cloud-sync-eye svg { width:14px; height:14px; }
-:root .shell .cloud-sync-security-note { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--muted) / .45); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
+:root .shell .cloud-sync-security-note { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:var(--radius-md); background:hsl(var(--muted) / .45); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
 :root .shell .cloud-sync-security-note > svg { width:14px; height:14px; flex:none; color:hsl(var(--status-success)); }
 :root .shell .cloud-sync-security-note > span { flex:1; min-width:0; }
 :root .shell .cloud-sync-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:12px 14px; border-top:1px solid hsl(var(--border)); }

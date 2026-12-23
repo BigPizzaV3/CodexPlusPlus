@@ -512,6 +512,11 @@
   white-space: nowrap;
 }
 
+:root .shell .request-log-page .request-log-cache small {
+  display: block;
+  color: hsl(var(--muted-foreground));
+}
+
 :root .shell .request-log-page .request-log-duration small {
   display: block;
   font-size: var(--fs-micro);
@@ -555,6 +560,23 @@
 :root .shell .request-log-page .request-log-status,
 :root .shell .request-log-page .request-log-status.running {
   white-space: nowrap;
+}
+
+/* 「取消」放在「运行中」下面一行：并排放不下，会压到来源列。 */
+:root .shell .request-log-page .request-log-status.running {
+  flex-wrap: wrap;
+}
+
+:root .shell .request-log-page .request-log-status.running .cx-link-button {
+  flex-basis: 100%;
+  text-align: left;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-micro);
+}
+
+:root .shell .request-log-page .request-log-status.running .cx-link-button:hover {
+  color: hsl(var(--foreground));
+  text-decoration: underline;
 }
 
 @container request-logs (max-width: 810px) {
@@ -738,6 +760,7 @@
   font-size: var(--fs-small);
 }
 
+:root .gw-portal .gw-editor-agent,
 :root .shell .gw-editor-agent {
   margin-left: 6px;
   font-size: var(--fs-body);

@@ -561,7 +561,8 @@
   display: contents;
 }
 
-:root .shell .cx-page-head .topbar-actions:has(.cx-primary) .cx-primary {
+:root .shell .cx-page-head .topbar-actions:has(.cx-primary) .cx-primary,
+:root .shell .cx-page-head .topbar-actions .ext-creator {
   order: 2;
 }
 
@@ -660,13 +661,13 @@
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 3;
   color: hsl(var(--muted-foreground));
   font-size: var(--fs-small);
   line-height: 1.5;
 }
 
-/* 说明固定一行（参照 Cursor 设置页）：悬停不展开，行高不跳；全文在悬停提示里。 */
+/* 说明最多三行，读得全；悬停不展开，行高不跳。 */
 
 /* ── 开关：绿色，不发光 ──────────────────────────────────────── */
 
@@ -900,7 +901,7 @@
   background: hsl(var(--primary) / 0.88);
 }
 
-:root :is(.shell, .gw-portal, .modal-card) .cx-primary:disabled {
+:root :is(.shell, .gw-portal, .modal-card) :is(.cx-primary, button.bg-primary):disabled {
   /* 禁用时不再是半透明的白块（深色下一大坨灰）：淡灰底 + 灰字。 */
   opacity: 1;
   background: hsl(var(--muted));
@@ -1230,7 +1231,8 @@
 }
 
 /* 设置与功能开关页里的长说明自然折行，避免关键解释被单行截断。 */
-:root .shell :is(.cx-set-switches, .cx-enhance-body, .claude-local-settings) .cx-row-detail {
+:root .shell :is(.cx-set-switches, .cx-set-disclosure, .settings-page, .cx-enhance-body, .claude-local-settings) .cx-row-detail,
+:root .shell .cx-chat-link.cx-row .cx-row-detail {
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -1295,6 +1297,11 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+:root .shell .cx-card > * + .cx-add-row {
+  border-top: 1px solid hsl(var(--cx-row-divider));
+  border-radius: 0 0 var(--cx-radius) var(--cx-radius);
 }
 
 :root .shell .cx-add-row:hover:not(:disabled) {
@@ -1582,7 +1589,8 @@
   font-size: var(--fs-small);
 }
 
-:root .shell .cx-enhance-bar .cx-enhance-save [role="status"]:not(.is-dirty) {
+/* 没有待保存的改动时整行不占位，页面顶部间距和其它页一致。 */
+:root .shell .cx-enhance-bar:has([role="status"]:not(.is-dirty)) {
   display: none;
 }
 
@@ -1615,6 +1623,33 @@
 
 :root .shell .cx-page > * {
   flex-shrink: 0;
+}
+
+/* 没有单独做箭头的折叠标题：统一用细箭头，不用系统自带的实心三角。
+   :where 不占优先级，已有自己样式的折叠区照旧；自带图标或箭头的在这里排除。 */
+:where(summary) {
+  list-style: none;
+  cursor: pointer;
+}
+
+:where(summary)::-webkit-details-marker {
+  display: none;
+}
+
+:where(summary:not(.relay-fold-summary, .session-maintenance-summary, .cx-set-disclosure > *, .weixin-advanced > *, .claude-local-advanced > *, .gw-detail-advanced > *, .pf-fold > *, .relay-compat-group > *, .cx-log-row > *, .curation-files *))::before {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 9px 2px 2px;
+  border: solid hsl(var(--muted-foreground));
+  border-width: 1.2px 1.2px 0 0;
+  content: "";
+  transform: rotate(45deg);
+  transition: transform 0.16s;
+}
+
+:where(details[open] > summary:not(.relay-fold-summary, .session-maintenance-summary, .cx-set-disclosure > *, .weixin-advanced > *, .claude-local-advanced > *, .gw-detail-advanced > *, .pf-fold > *, .relay-compat-group > *, .cx-log-row > *, .curation-files *))::before {
+  transform: rotate(135deg);
 }
 
 /* 挂在 body 上的三点菜单（不在 .shell 里，所以不带 .shell 前缀）。 */
@@ -1686,7 +1721,7 @@
 }
 
 :root .shell .gw-switch.is-on:disabled span {
-  background: hsl(var(--foreground) / 0.85);
+  background: hsl(0 0% 100% / 0.85);
 }
 
 /* ── macOS 无系统标题栏（mac-titlebar.ts） ─────────────────────────
@@ -1824,6 +1859,11 @@
   width: min(680px, 100%);
 }
 
+/* 直连供应商编辑带模型表格，窄于 860px 时右侧的导入、删除按钮会被裁掉。 */
+:root .gw-portal .pf-modal.relay-edit-modal {
+  width: min(860px, 100%);
+}
+
 :root .gw-modal.gw-catalog-modal {
   width: min(860px, 100%);
   height: min(640px, 100%);
@@ -1918,6 +1958,11 @@
 :root .gw-modal > .gw-modal-body {
   flex: 1 1 auto;
   min-height: 0;
+}
+
+/* 弹窗高度固定，内容不够高时靠上排，不要把各行拉开填满。 */
+:root .pf-modal > .pf-body {
+  align-content: start;
 }
 
 :root .pf-modal .pf-section {
@@ -2197,6 +2242,14 @@
 
 :root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > :is(button.bg-primary, .cx-primary):not(.app-dialog-danger):hover:not(:disabled) {
   background: hsl(var(--primary) / 0.88);
+}
+
+/* 弹窗底部的主按钮禁用时也是淡灰底，和页面里一致。 */
+:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > :is(button.bg-primary, .cx-primary):not(.app-dialog-danger):disabled {
+  border-color: transparent;
+  opacity: 1;
+  background: hsl(var(--muted));
+  color: hsl(var(--muted-foreground));
 }
 
 :root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button:disabled {

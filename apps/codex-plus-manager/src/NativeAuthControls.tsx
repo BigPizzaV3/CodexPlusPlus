@@ -7,6 +7,7 @@ import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
 import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
+import { maskAccountName } from "./gateway-model";
 import { AGENT_ICONS, Switch } from "./gateway-ui";
 import { LocalAccountProfile } from "./ChatgptCompatSection";
 import type { BackendSettings } from "./app-types";
@@ -145,7 +146,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
     <CxCard className="native-auth-control">
       <CxRow
         className="native-auth-current"
-        detail={state ? `${t("当前身份：")}${state.actualLabel ? t(state.actualLabel) : t("未登录")}` : undefined}
+        detail={state ? `${t("当前身份：")}${state.actualLabel ? maskAccountName(t(state.actualLabel)) : t("未登录")}` : undefined}
         icon={<i aria-hidden="true" className="gw-agent-mono native-auth-codex-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} />}
         // 「Codex 登录身份」：Codex 自己用哪个身份登录；和各供应商绑定的「供应商登录账号」区分开。
         title={t("Codex 登录身份")}
@@ -164,7 +165,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
               hint: t("保存在本机，不启用账号轮换"),
             }] : []),
             { value: "none", label: t("纯 API"), hint: t("不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留") },
-            ...(state?.accounts.map((account) => ({ value: `account:${account.id}`, label: savedAuthLabel(account) })) ?? []),
+            ...(state?.accounts.map((account) => ({ value: `account:${account.id}`, label: maskAccountName(savedAuthLabel(account)) })) ?? []),
             ...(current.startsWith("account:") && !state?.accounts.some((account) => `account:${account.id}` === current) ? [{ value: current, label: t("已选账号不可用") }] : []),
           ]}
           value={value}
@@ -243,7 +244,7 @@ export function SavedAuthAccountField({ value, onChange }: { value: string; onCh
             onChange={onChange}
             options={[
               { value: "", label: t("未绑定账号") },
-              ...(state?.accounts.map((account) => ({ value: account.id, label: savedAuthLabel(account) })) ?? []),
+              ...(state?.accounts.map((account) => ({ value: account.id, label: maskAccountName(savedAuthLabel(account)) })) ?? []),
               ...(value && !state?.accounts.some((account) => account.id === value) ? [{ value, label: t("已绑定账号不可用") }] : []),
             ]}
             value={value}

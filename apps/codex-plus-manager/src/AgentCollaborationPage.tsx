@@ -13,7 +13,7 @@ import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurren
 import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { intlLocale, t, tf } from "./i18n";
-import { errorText } from "./lib/utils";
+import { errorText, homePath } from "./lib/utils";
 import { usePolling } from "./use-polling";
 import { isWindowVisible } from "./window-visibility";
 import "./AgentCollaborationPage.css";
@@ -697,7 +697,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           return <div className="cx-collab-agent" data-open={expanded || undefined} key={agent.id}>
             <CxRow
               badges={agent.enabled || available === false ? <CxBadge tone={stateTone} title={stateText}>{available === true && !availability?.recovered ? t("已找到 CLI") : available === false ? t("未找到 CLI") : availability?.recovered ? t("已自动改用当前 CLI") : !savedPath ? t("未保存") : t("待验证")}</CxBadge> : null}
-              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
+              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{homePath(availability.path)}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
               muted={!agent.enabled}
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}

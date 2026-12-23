@@ -28,6 +28,8 @@
 .route-history-heading h3 { margin: 0; font-size: var(--fs-body); font-weight: 600; }
 .route-history-heading small { font-size: var(--fs-micro); color: hsl(var(--muted-foreground)); }
 .route-list-metrics { flex: none; display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+/* 每条固定占同样宽度，左边的耗时列上下对齐。 */
+.route-observatory-list .route-list-metrics { min-width: 156px; }
 .route-list-metrics small { background: hsl(var(--muted)); border-radius: var(--radius-xs); padding: 2px 4px; }
 .route-observatory-list > button > .rf-row { flex: 1; min-width: 0; }
 .route-path-map { display: grid; grid-template-columns: minmax(0, .9fr) auto minmax(0, .8fr) auto minmax(0, 1.4fr); align-items: center; gap: 8px; }
@@ -44,14 +46,11 @@
 .route-snapshot-totals { padding-inline: 4px; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-micro); color: hsl(var(--muted-foreground)); }
 .route-snapshot-totals button:hover { text-decoration: underline; }
 .route-snapshot-totals b { color: hsl(var(--foreground)); }
-.route-exchange { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
-.route-exchange > details { flex: 1; min-width: 0; font-size: var(--fs-micro); }
+.route-exchange { position: relative; min-width: 0; }
+/* 「查看用量」停在标题行右侧，展开后的两列用满整行。 */
+.route-exchange > .hub-routing-more { position: absolute; top: -4px; right: 0; }
+.route-exchange > details { min-width: 0; font-size: var(--fs-micro); }
 .route-exchange summary { cursor: pointer; width: fit-content; }
-/* 折叠箭头和其它页一致，不用系统自带的实心三角。 */
-.route-observatory summary { list-style: none; }
-.route-observatory summary::-webkit-details-marker { display: none; }
-.route-observatory summary::before { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 9px 2px 2px; border: solid hsl(var(--muted-foreground)); border-width: 1.2px 1.2px 0 0; transform: rotate(45deg); transition: transform .16s; }
-.route-observatory details[open] > summary::before { transform: rotate(135deg); }
 .route-exchange-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 8px; margin-block: 6px; }
 .route-exchange-columns dl { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 4px 8px; margin: 0; border-radius: var(--radius-md); background: hsl(var(--muted) / .5); padding: 8px 10px; }
 .route-exchange-columns dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }

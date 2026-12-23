@@ -724,7 +724,7 @@ export function ProviderFormDialog({
           ) : (
             <span className="pf-error" />
           )}
-          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button disabled={busy !== null || Boolean(validation)} size="sm" type="submit">{busy ? t("保存中") : editing ? t("保存") : (submitLabel ?? t("添加供应商"))}</Button>
         </footer>
       </form>

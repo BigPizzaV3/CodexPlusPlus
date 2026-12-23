@@ -135,7 +135,7 @@ export function AgentDisconnectDialog({
         <footer>
           {loaded.state !== "loading" ? <Button disabled={blocked} onClick={() => void load()} size="sm" type="button" variant="ghost"><RefreshCw className="h-3.5 w-3.5" />{t("重新获取预览")}</Button> : null}
           <span className="gw-disconnect-foot-space" />
-          <Button data-autofocus disabled={blocked} onClick={close} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button data-autofocus disabled={blocked} onClick={close} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button className="gw-disconnect-confirm" disabled={blocked || !ready} onClick={() => void apply()} size="sm" type="button">
             {applying ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" /> : <Unplug aria-hidden="true" className="h-3.5 w-3.5" />}
             {applying ? t("正在还原…") : ownModel ? t("断开并直连") : fullSwitch ? t("完整切换并断开") : t("断开并还原")}

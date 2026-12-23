@@ -1753,6 +1753,10 @@ input:disabled ~ .toggle-switch-visual,
   line-height: 1.45;
 }
 
+/* 折叠标题和下面的参数隔开一点。 */
+.enhance-service-advanced > .form-row { margin-top: 10px; }
+.shell .enhance-service-note svg { margin-top: 2px; color: hsl(var(--muted-foreground)); }
+
 .hint-line svg {
   flex: 0 0 auto;
   margin-top: 1px;
@@ -4173,13 +4177,9 @@ select {
 
 /* ── 供应商编辑弹窗（对齐登录账号 / 共享供应商的 .pf-modal 规范） ── */
 .gw-portal .pf-modal.relay-edit-modal {
-  width: min(740px, calc(100vw - 32px));
-  max-height: min(86vh, 780px);
-  transition: width 160ms var(--motion-ease);
-}
-
-.gw-portal .pf-modal.relay-edit-modal[data-tab="models"] {
+  /* 各页签同一宽度：切换时页签不会从鼠标下移走。 */
   width: min(860px, calc(100vw - 32px));
+  max-height: min(86vh, 780px);
 }
 
 .gw-portal .pf-modal.relay-edit-modal .relay-edit-modal-body {
@@ -5713,10 +5713,6 @@ select {
 }
 
 /* 「用量」页：统计 / 请求两个页签；统计表的行可点，点了看对应的请求。 */
-.shell .usage-tabs {
-  margin-bottom: 12px;
-}
-
 .shell .gw-usage-row-link {
   cursor: pointer;
 }

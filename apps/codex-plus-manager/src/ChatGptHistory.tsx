@@ -114,15 +114,15 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
         disabled={loading} value={links} onChange={event => { setLinks(event.currentTarget.value); setLinkNotice(""); setError(""); }} />
       <button className="cx-secondary" type="button" disabled={loading || !links.trim()} onClick={addLinks}>{t("添加")}</button>
     </CxRow></CxCard>
-    {linkNotice && <p role="status" className="cx-muted">{linkNotice}</p>}
+    {linkNotice && <p role="status" className="cx-set-note">{linkNotice}</p>}
     {error && <CxBanner tone="warn" title={error} />}
     <CxSection title={t("ChatGPT 会话索引")} count={filtered.length} aside={rows.length > 0 && <>
       <button type="button" className="cx-link" disabled={loading} onClick={() => void saveIndex()}>{t("另存索引")}</button>
       <button type="button" className="cx-link" disabled={loading} onClick={() => { replaceChatHistory([]); setLinks(""); setLinkNotice(""); setCopied(""); setQuery(""); setError(""); }}>{t("清空临时索引")}</button>
     </>}>
-      <p className="cx-muted">{t("索引仅保留到关闭窗口或切换管理器账号。另存会将全部标题、ID、时间和归档状态写入明文 JSON，可稍后重新读取。")}</p>
-      {loading && <p role="status" className="cx-muted">{t("处理中…")}</p>}
-      {saved && <p role="status" className="cx-muted">{t("索引已保存")}</p>}
+      <p className="cx-set-note">{t("索引仅保留到关闭窗口或切换管理器账号。另存会将全部标题、ID、时间和归档状态写入明文 JSON，可稍后重新读取。")}</p>
+      {loading && <p role="status" className="cx-set-note">{t("处理中…")}</p>}
+      {saved && <p role="status" className="cx-set-note">{t("索引已保存")}</p>}
       <CxCard>
         {!rows.length ? <CxEmpty title={t("查看 ChatGPT 模式下的对话")} detail={t("可从桌面侧栏导入已显示的会话。查看完整历史时，请选择 ChatGPT 导出的原始 ZIP 或 conversations.json 分卷。")}/> : !filtered.length ? <CxEmpty title={t("没有匹配的会话")} /> : null}
         {filtered.slice(0, limit).map(item => <CxRow key={item.id} title={item.title || t("未命名会话")} detail={[item.archived && t("已归档"), item.updated && new Date(item.updated).toLocaleString(), item.id].filter(Boolean).join(" · ")}>

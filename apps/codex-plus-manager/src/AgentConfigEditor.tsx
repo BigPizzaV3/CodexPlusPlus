@@ -108,7 +108,7 @@ export function AgentConfigDialog({ agent, name, onClose }: ConfigTarget & {
         </> : null}
         {error ? <p role="alert" className="gw-disconnect-error">{error}</p> : null}
       </div>
-      <footer><Button size="sm" type="button" variant="ghost" disabled={saving} onClick={requestClose}>{t("关闭")}</Button>
+      <footer><Button size="sm" type="button" variant="secondary" disabled={saving} onClick={requestClose}>{t("关闭")}</Button>
         {view?.editable ? <Button size="sm" type="button" disabled={saving || draft === view.contents} onClick={() => void save()}>{t("保存")}</Button> : null}
       </footer>
     </div>

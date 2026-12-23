@@ -149,8 +149,8 @@
 }
 
 /* 设置卡：SettingRow 行，左标题 + 说明，右控件。 */
-:root .shell .weixin-settings-card {
-  padding: 0 14px;
+:root .shell .weixin-settings-card > .setting-row {
+  padding-inline: 14px;
 }
 
 :root .shell .weixin-settings-card .setting-row {
@@ -162,7 +162,7 @@
 }
 
 :root .shell .weixin-settings-card .setting-row-control input {
-  height: 32px;
+  height: var(--control-h);
 }
 
 :root .shell .weixin-connect-page .weixin-path-row {
@@ -461,7 +461,7 @@
 /* 增强开关：一张卡里一行一项（原来是三列小卡）。 */
 :root .shell .claude-localization-page .claude-l10n-feature-grid {
   display: block;
-  padding: 0 14px;
+  padding: 0;
 }
 
 :root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row,
@@ -469,7 +469,7 @@
   height: auto;
   align-items: center;
   margin: 0;
-  padding: 13px 0;
+  padding: 13px 14px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -538,6 +538,7 @@
 }
 
 :root .shell .remote-control-page :is(.remote-local-only, .remote-role-hint) { display: block; white-space: normal; }
+:root .shell .remote-control-page .cx-set-disclosure + .remote-pair-row { border-top: 1px solid hsl(var(--cx-row-divider)); }
 :root .shell .remote-control-page .remote-pair-row .cx-row-controls { flex: 0 0 auto; flex-wrap: wrap; gap: 8px; }
 :root .shell .remote-control-page .remote-pair-row .app-select { flex: none; width: 136px; }
 :root .shell .remote-control-page .remote-pair-button { flex: none; width: auto; min-width: max-content; white-space: nowrap; }

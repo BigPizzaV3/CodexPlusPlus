@@ -15,6 +15,7 @@
 .mg-drawer { height:100%;width:min(560px,100vw);background:hsl(var(--background));border-left:1px solid hsl(var(--border));box-shadow:var(--shadow-xl);display:flex;flex-direction:column }
 .mg-drawer>header { height:56px;min-height:56px;padding:0 18px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid hsl(var(--border)) }
 .mg-drawer h2 { font-size:var(--fs-heading);margin:0 }
+.mg-drawer>header h2 { font-weight:600; }
 .mg-drawer-body { flex:1 1 auto;min-height:0;padding:18px;overflow:auto;display:flex;flex-direction:column;gap:14px }
 .mg-drawer>footer { display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid hsl(var(--border)) }
 .mg-field { display:flex;flex-direction:column;gap:6px;color:hsl(var(--muted-foreground));font-size:var(--fs-small) }
@@ -221,6 +222,7 @@
 
 /* 多 Agent 矩阵：名称 | 每个 Agent 一列开关 | 操作 */
 .mg-target-list { display:flex; flex-wrap:wrap; gap:6px 16px; }
+.mg-target-list .mg-check-line { white-space:nowrap; }
 .mg-target-list .hub-agent-glyph { width:14px; height:14px; }
 
 
@@ -290,6 +292,7 @@
 .mg-session-source-rules > .cx-secondary { justify-self:start; }
 .mg-session-source-section-head, .mg-session-source-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
 .mg-session-source-actions { justify-content:flex-end; }
+* + .mg-session-source-section-head { margin-top:6px; }
 .mg-session-source-list { margin:0; padding:0; list-style:none; }
 .mg-session-source-list > li, .mg-session-retention-row { display:flex; min-width:0; align-items:center; gap:8px; }
 .mg-session-source-list > li { min-height:48px; padding:6px 0; border-bottom:1px solid hsl(var(--border)); }

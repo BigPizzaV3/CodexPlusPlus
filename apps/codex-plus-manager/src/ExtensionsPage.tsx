@@ -921,7 +921,7 @@ function ExtensionsHero({ host, onHostChange, onOpenPluginMarket }: { host: Exte
 }
 
 /// 工具条右侧的主按钮「对话造拓展」：一键把拓展创作 MCP 接入 Codex；接入后按钮变成「已接入」，再点一次取消接入。
-/// 说明放在悬停里，不再单独占一张卡。
+/// 说明放在悬停里，不再单独占一张卡。接入前后停在同一位置（.ext-creator 的 order），「重启 Codex」不会换到它原来的地方。
 function ExtensionCreatorCard() {
   const [state, setState] = useState<ExtensionCreatorStatus | null>(null);
   const [busy, setBusy] = useState<"connect" | "disconnect" | null>(null);

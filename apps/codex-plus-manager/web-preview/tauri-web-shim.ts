@@ -683,6 +683,13 @@ const demoComputerUseTargets = () => ({
   workBuddy: demoComputerUseTarget("workBuddy", "WorkBuddy AI", "~/.workbuddy/mcp.json", false),
   devin: demoComputerUseTarget("devin", "Devin", "~/.config/devin/mcp_config.json", false),
 });
+// 生效方式与两种方式共用的设置；缺它时 Desktop 增强页会一直停在占位条。
+const demoEnhanceState = {
+  delivery: "full",
+  bashTimeout: { enabled: false, defaultEnabled: false, defaultSeconds: 120, maxEnabled: false, maxSeconds: 600 },
+  claudeExtensions: true,
+};
+
 const demoClaudeEnhance = {
   supported: true,
   sourceApp: "/Applications/Claude.app",
@@ -892,6 +899,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "save_agent_mcp": return ok({ config: demoAgentMcp[String(args.agent)] }) as T;
     case "load_gateway_usage": return gatewayUsage as T;
     // Agent 概览仪表板的演示数据
+    case "get_session_retention_status": return ok({
+      running: false, protectedCount: 1, deferredReason: null, stateError: null,
+      lastSweep: { status: "completed", finishedAtMs: Date.now() - 3_600_000, deleted: 2, skipped: {}, failed: 0 },
+      records: [
+        { operationId: "demo-op-1", threadId: "0199a1b2-demo-7c31-9d40-5e6f7a8b9c0d", status: "deleted" },
+        { operationId: "demo-op-2", threadId: "0199a1b2-demo-7c31-9d40-0d9c8b7a6f5e", status: "restored" },
+      ],
+    }) as T;
     case "list_agent_sessions": return ok({ sessions: args.agent === "claude" ? [
       { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
       { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
@@ -1016,6 +1031,9 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "computer_use_approval_get": return ok({ mode: "auto", cuMode: "js", pip: true, approvals: [], lastClient: { name: "claude-code", version: "2.9.19", at: Date.now() - 120_000 } }) as T;
     // Claude 增强演示数据：增强版已制作，开了界面汉化与 Computer Use。
     case "claude_localization_status": return ok(demoClaudeEnhance) as T;
+    case "claude_enhance_status": return ok(demoEnhanceState) as T;
+    case "claude_enhance_set_delivery": demoEnhanceState.delivery = (args as { mode?: string }).mode ?? "full"; return ok(demoEnhanceState) as T;
+    case "claude_enhance_set_bash_timeout": Object.assign(demoEnhanceState.bashTimeout, (args as { timeout?: object }).timeout ?? {}); return ok(demoEnhanceState) as T;
     case "claude_local_status":
     case "claude_local_action": return ok(demoClaudeLocal) as T;
     case "claude_local_configure": {

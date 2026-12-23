@@ -301,7 +301,7 @@ export function ProviderModelsDialog({
         <footer className="pf-foot">
           <span className="pf-error">{finalModels.length ? "" : t("至少保留一个模型")}</span>
           {picks.add.length || picks.remove.length ? <span className="pf-sync-summary">{tf("新增 {0} · 移除 {1}", [picks.add.length, picks.remove.length])}</span> : null}
-          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button disabled={busy || !finalModels.length} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>

@@ -16,6 +16,7 @@ import { isSuccessStatus, stringifyError } from "./app-shared";
 import { protocolLabel } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { t, tf } from "@/i18n";
+import { homePath } from "./lib/utils";
 import {
   THIRD_PARTY_SOURCES,
   THIRD_PARTY_SOURCE_NAME,
@@ -254,12 +255,12 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
               {ccsPathDirty ? <small className="tpi-warning">{t("路径已修改，点「应用」读取新数据库后再导入。")}</small> : null}
               {ccsProviders?.fallbackReason ? <small className="tpi-warning">{ccsProviders.fallbackReason}</small> : null}
               {ccsProviders && isSuccessStatus(ccsProviders.status) ? (
-                <small className="tpi-meta" title={ccsProviders.dbPath}>{t("实际来源")}：{ccsProviders.dbPath}</small>
+                <small className="tpi-meta" title={ccsProviders.dbPath}>{t("实际来源")}：{homePath(ccsProviders.dbPath)}</small>
               ) : null}
             </div>
           ) : magpie?.path ? (
             <div className="tpi-origin">
-              <small className="tpi-meta" title={magpie.path}>{t("实际来源")}：{magpie.path}</small>
+              <small className="tpi-meta" title={magpie.path}>{t("实际来源")}：{homePath(magpie.path)}</small>
             </div>
           ) : null}
           {/* Magpie 的两种导入方式二选一（默认当作上游）：先选方式，下面只列这种方式要导的。别的来源只有复制，不出这一排。 */}

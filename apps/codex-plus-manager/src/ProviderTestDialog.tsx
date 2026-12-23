@@ -253,9 +253,9 @@ export function ProviderTestDialog({
             <Button onClick={() => { close(); onEditSubscription(); }} size="sm" type="button" variant="ghost">{t("设置订阅额度")}</Button>
           ) : null}
           {running ? (
-            <Button onClick={cancel} size="sm" type="button" variant="ghost">{t("取消测试")}</Button>
+            <Button onClick={cancel} size="sm" type="button" variant="secondary">{t("取消测试")}</Button>
           ) : (
-            <Button onClick={close} size="sm" type="button" variant="ghost">{t("关闭")}</Button>
+            <Button onClick={close} size="sm" type="button" variant="secondary">{t("关闭")}</Button>
           )}
           <Button disabled={running || !model || Boolean(subscriptionBlocked)} size="sm" type="submit">
             <Zap className="h-3.5 w-3.5" />

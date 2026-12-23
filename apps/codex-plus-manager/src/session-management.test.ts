@@ -5,6 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionSourceGroupSummary } from "./management-model.ts";
 import { relativeTime } from "./gateway-model.ts";
+import { homePath } from "./lib/utils.ts";
 import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
 import { readAppComponentSource } from "./app-source.test-helper.ts";
 
@@ -53,7 +54,7 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules
     ? type({ ...props, children: children.length === 1 ? children[0] : children })
     : { type, props: props ?? {}, children };
   const context = vm.createContext({
-    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, relativeTime,
+    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, relativeTime, homePath,
     sameLocalSessionFilter, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, isSuccessStatus,
     t: options.translate ?? ((value: string) => value),
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),

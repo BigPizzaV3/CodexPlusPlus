@@ -331,7 +331,7 @@ export function ProviderWindowsDialog({
                   ? t("自动压缩阈值要写成 1 到 100 之间的数字")
                   : ""}
           </span>
-          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button disabled={busy || invalid.length > 0 || invalidMaxOutput.length > 0 || invalidPercent.length > 0} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>

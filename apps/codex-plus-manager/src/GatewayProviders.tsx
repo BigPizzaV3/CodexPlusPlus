@@ -1890,7 +1890,7 @@ function PasteAuthJsonDialog({
             <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
             <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
           </div>
-          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="pf-body" style={{ display: "grid", gap: 10 }}>
           <p className="pf-note">

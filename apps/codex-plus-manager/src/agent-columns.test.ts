@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import * as columns from "./agent-columns.ts";
+import { homePath } from "./lib/utils.ts";
 import { maskAccountName } from "./gateway-model.ts";
 import * as mcp from "./agent-mcp-model.ts";
 import * as image from "./image-mcp-model.ts";
@@ -56,7 +57,7 @@ function fixture(storage = new Map<string, string>(), scrollBar?: object) {
       },
       lazy: () => "Dialog",
     },
-    "./gateway-model": { maskAccountName },
+    "./gateway-model": { maskAccountName }, "./lib/utils": { homePath },
     "./agent-columns": columns, "./agent-mcp-model": mcp,
     "./image-mcp-model": image, "./deepseek-tools-model": deepseek, "./management-model": { matchesManagementQuery },
     "./skill-agent-batch": { skillAgentLabel, skillBatchRegistry },

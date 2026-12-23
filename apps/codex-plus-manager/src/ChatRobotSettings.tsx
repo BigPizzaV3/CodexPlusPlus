@@ -50,7 +50,7 @@ function RobotForm({ provider, status, busy, run }: {
     }
   };
 
-  return <CxCard>
+  return <>
     <CxRow title={name} detail={status.lastResult || (status.hasWebhook ? t("已保存机器人") : t("尚未配置机器人"))}>
       <button className="cx-secondary" disabled={busy} type="button" onClick={toggleEditing}>{editing ? t("取消") : t("配置机器人")}</button>
       {status.hasWebhook && <button className="cx-secondary" disabled={busy || editing} type="button" onClick={() => void run("test", provider)}>{t("测试通知")}</button>}
@@ -76,7 +76,7 @@ function RobotForm({ provider, status, busy, run }: {
         <button className="cx-primary" type="button" disabled={busy || (!status.hasWebhook && !webhook.trim())} onClick={() => void save()}>{t("保存")}</button>
       </CxRow>
     </>}
-  </CxCard>;
+  </>;
 }
 
 export function ChatRobotSettings({ running, lanRunning }: { running: boolean; lanRunning: boolean }) {
@@ -101,6 +101,6 @@ export function ChatRobotSettings({ running, lanRunning }: { running: boolean; l
     {running && !lanRunning && <CxBanner tone="info" title={t("要在手机上打开会话，请启用局域网访问并配对设备。")}/>}
     {error && <div role="alert"><CxBanner tone="warn" title={error} /></div>}
     {/* 后端没给某个机器人的状态（旧版本、出错）时跳过那一行，不让整页渲染失败。 */}
-    {robots && (["dingtalk", "feishu"] as const).map(provider => robots[provider] ? <RobotForm key={provider} provider={provider} status={robots[provider]} busy={busy} run={run} /> : null)}
+    {robots && <CxCard>{(["dingtalk", "feishu"] as const).map(provider => robots[provider] ? <RobotForm key={provider} provider={provider} status={robots[provider]} busy={busy} run={run} /> : null)}</CxCard>}
   </CxSection>;
 }

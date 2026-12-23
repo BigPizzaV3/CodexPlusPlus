@@ -130,11 +130,9 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: var(--gw-mute);
-  font-size: var(--fs-small);
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  color: var(--gw-ink);
+  font-size: var(--fs-body);
+  font-weight: 500;
 }
 
 .gw-section-label em,
@@ -432,8 +430,6 @@
   color: var(--gw-mute);
   font-size: var(--fs-micro);
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 
 /* 展开的档位 / 高级设置 */
@@ -449,8 +445,12 @@
   font-weight: 500;
 }
 
-.gw-field small {
+/* 跟在标题后面的小字隔开一点；单独成行的说明和输入框左边对齐。 */
+.gw-field :is(span, label, strong) > small {
   margin-left: 4px;
+}
+
+.gw-field small {
   color: var(--gw-mute);
   font-weight: 400;
 }
@@ -3409,8 +3409,11 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 }
 
 .shell .gw-route-member-row {
-  --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
+  /* 名称之后有几项就占几列（状态、额度、首包耗时不一定都有），最后一项始终贴右边对齐。 */
+  --gw-route-member-columns: 22px 22px minmax(0, 1fr);
   display: grid;
+  grid-auto-columns: auto;
+  grid-auto-flow: column;
   grid-template-columns: var(--gw-route-member-columns);
   align-items: center;
   gap: 10px;
@@ -3926,7 +3929,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 
 .gw-portal .pf-body > .subscription-expiry {
   display: flex;
-  padding: 12px 16px 0;
+  padding: 12px 20px 0;
 }
 
 .gw-portal .pf-body > .gw-reset-row {
@@ -3934,7 +3937,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   align-items: start;
   gap: 6px;
   min-height: auto;
-  padding: 12px 16px;
+  padding: 12px 20px;
 }
 
 .gw-portal .pf-body > .gw-reset-row .gw-detail-actions {
