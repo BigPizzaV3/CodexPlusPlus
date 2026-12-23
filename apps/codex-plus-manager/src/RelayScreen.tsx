@@ -498,7 +498,7 @@ export function RelayScreen({
   const normalized = useMemo(() => normalizeSettings(form), [form]);
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const actualMode: CodexConnectionMode = takenOverByGateway ? "aggregate" : "direct";
-  // 顶部「聚合 / 直连」先切展示视图（聚合时点直连直接看直连列表，不立刻断开），真正点某家「使用」才切走。
+  // 顶部「聚合 / 直连」只切展示视图，不立刻改实际连接方式：聚合态点直连先看列表再点「使用」，直连态点聚合先看列表再点「切换到聚合」。
   const [viewMode, setViewMode] = useState<CodexConnectionMode>(actualMode);
   useEffect(() => {
     setViewMode(actualMode);
@@ -850,11 +850,7 @@ export function RelayScreen({
                   hiddenProviders={hiddenProviders}
                   mode={mode}
                   notify={actions.showMessage}
-                  onAggregate={() => {
-                    // 即使共享供应商池还是空的，也先切到聚合视图，让用户能直接在这里添加共享供应商（#3414）。
-                    setViewMode("aggregate");
-                    if (!takenOverByGateway) onConnectGateway?.();
-                  }}
+                  onAggregate={() => setViewMode("aggregate")}
                   onDirect={() => setViewMode("direct")}
                   payload={gatewayPayload}
                   run={runGateway}
@@ -911,6 +907,7 @@ export function RelayScreen({
             onFormChange={saveRelaySettings}
             onShowOtherAgents={() => setShowOtherAgents(true)}
             onSwitchChatgptDirect={onSwitchChatgptDirect}
+            onConnectGateway={onConnectGateway}
             onDisconnectGateway={onDisconnectGateway}
             onSwitchProfile={switchRelayProfileFromList}
             payload={gatewayPayload}

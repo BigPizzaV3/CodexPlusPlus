@@ -1443,12 +1443,17 @@
     ].filter(Boolean).join("");
     const hint = !aggregate && gatewayMode
       ? "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。"
-      : codexPlusProviderModeHint(aggregate);
+      : aggregate && !gatewayMode
+        ? "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。"
+        : codexPlusProviderModeHint(aggregate);
     return `<div class="codex-plus-provider-detail-header">
         <div><div class="codex-plus-provider-title">供应商</div><div class="codex-plus-provider-subtitle">${escapeHtml(hint)}</div></div>
         <div class="codex-plus-provider-actions">${renderCodexPlusProviderModeSwitch(aggregate, gatewayMode)}</div>
       </div>
       ${state.settings.relayProfilesEnabled ? "" : '<div class="codex-plus-provider-banner" data-tone="warn">供应商配置总开关已关闭：可以编辑，但不会写入 Codex。</div>'}
+      ${aggregate && !gatewayMode && state.settings.relayProfilesEnabled !== false
+        ? `<div class="codex-plus-provider-banner codex-plus-provider-banner-action" data-tone="info"><span>当前仍处于直连模式，点击右侧按钮即可切换到聚合模式</span><button type="button" class="codex-plus-action-button" data-primary="true" data-codex-gateway-action="connect" ${busy ? "disabled" : ""}>${codexPlusGatewayPageState.busy === "connect" ? "正在切换…" : "切换到聚合"}</button></div>`
+        : ""}
       ${[state, codexPlusGatewayPageState].filter((source) => source.statusTone === "error" && source.status)
         .map((source) => `<div class="codex-plus-provider-banner" data-tone="error" role="alert">${escapeHtml(source.status)}</div>`).join("")}
       ${connection ? `<section class="codex-plus-provider-section codex-plus-provider-group"><div class="codex-plus-provider-section-title">连接</div><div class="codex-plus-provider-card codex-plus-provider-connection-card">${connection}</div></section>` : ""}

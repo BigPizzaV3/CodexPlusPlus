@@ -1037,6 +1037,7 @@
     "Codex 插件市场请求失败": "Codex plugin marketplace request failed",
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex local service connection is off. Sign-in selection is saved; connect it before applying.",
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
+    "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。": "Codex is currently in direct mode. Browse aggregate providers below, then click Switch to aggregate to connect to Local Service.",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex is currently aggregated via Local Service. Click Use on any provider to switch directly (Local Service will disconnect automatically).",
     "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex UI and built-in Plugin availability is mostly controlled by Statsig remote flags. Overrides here affect only local UI and local Plugin capabilities; server-side features (Cloud tasks, real quotas) are unchanged. Selections are saved in Codex++ settings and ",
     "Codex 界面语言": "Codex UI Language",
@@ -1564,6 +1565,7 @@
     "切换为列表视图": "Switch to list view",
     "切换为图标视图": "Switch to grid view",
     "切换供应商时同步会话归属": "Sync thread ownership when switching providers",
+    "切换到聚合": "Switch to aggregate",
     "切换对话保留位置": "Preserve scroll position across threads",
     "切换模型后旧会话跟随新默认": "Existing sessions follow the new default model",
     "切换模型时不再在会话中插入模型变更公告。": "Stop inserting model-change notices into the thread when switching models.",
@@ -2128,6 +2130,7 @@
     "当前 auth 仍有登录凭据": "auth.json still contains sign-in credentials",
     "当前主题": "Current theme",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "The skin engine used by the current theme does not support wallpaper translucency.",
+    "当前仍处于直连模式，点击右侧按钮即可切换到聚合模式": "Still in direct mode; click the button on the right to switch to aggregate mode",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "The session provider does not match Local Service. This message will be handled by the native session and may still use the previous provider.",
     "当前会话可能仍使用旧供应商连接，切换尚未确认；继续操作可能沿用旧连接。": "This session may still be using the previous provider connection because the switch has not been confirmed yet; continuing may reuse the old connection.",
     "当前使用": "In use",
@@ -2641,6 +2644,7 @@
     "柔和背景壁纸，减少对代码阅读的干扰（0–24px），仅作用于壁纸层不影响文字。": "Soften the background wallpaper to reduce distraction while reading code (0–24px). Applies only to the wallpaper layer.",
     "查看检查详情": "View check details",
     "查看直连供应商列表，点任一家「使用」即可直接切换过去": "View direct providers and click Use on any provider to switch directly",
+    "查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务": "View aggregate providers, then click Switch to aggregate to connect to Local Service",
     "标签": "Tags",
     "标识符": "Identifier",
     "标题": "Title",
@@ -4324,6 +4328,7 @@
     "Codex 本地服务连接未启用；登录选择已保存，接入后再应用": "Codex 本機服務連線未啟用；登入選擇已儲存，接入後再應用",
     "Codex 没有返回授权地址": "Codex 沒有返回授權地址",
     "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
+    "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。": "Codex 現在為直連模式。可先檢視聚合列表，確認後點選下方「切換到聚合」接入本機服務。",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex 現在經本機服務聚合。點任一家「使用」就直接切過去（自動斷開本機服務）。",
     "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex 介面與內建外掛的可用性大多由 Statsig 遠端開關決定。這裡可逐項覆蓋，只改本機介面與本機外掛能力，服務端能力（雲端任務、真實配額）不變。選擇儲存在 Codex++ 設定裡，",
     "Codex 界面语言": "Codex 介面語言",
@@ -5005,6 +5010,7 @@
     "切换为列表视图": "切換為列表檢視",
     "切换为图标视图": "切換為圖示檢視",
     "切换供应商时同步会话归属": "切換供應商時同步會話歸屬",
+    "切换到聚合": "切換到聚合",
     "切换容量单位（MiB / GiB）": "切換容量單位（MiB / GiB）",
     "切换对话保留位置": "切換對話保留位置",
     "切换模型后旧会话跟随新默认": "切換模型後舊會話跟隨新預設",
@@ -5649,6 +5655,7 @@
     "当前 auth 仍有登录凭据": "目前 auth 仍有登入憑證",
     "当前主题": "當前主題",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "當前主題使用的主題引擎不支援調節桌布透出。",
+    "当前仍处于直连模式，点击右侧按钮即可切换到聚合模式": "當前仍處於直連模式，點選右側按鈕即可切換到聚合模式",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "當前會話供應商與本機服務不一致，訊息將交由原生會話處理，可能仍使用舊連線。",
     "当前会话可能仍使用旧供应商连接，切换尚未确认；继续操作可能沿用旧连接。": "當前會話可能仍使用舊供應商連線，切換尚未確認；繼續操作可能沿用舊連線。",
     "当前使用": "當前使用",
@@ -6232,6 +6239,7 @@
     "查看 {1}": "檢視 {1}",
     "查看检查详情": "檢視檢查詳情",
     "查看直连供应商列表，点任一家「使用」即可直接切换过去": "檢視直連供應商列表，點任一家「使用」即可直接切換過去",
+    "查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务": "檢視聚合供應商列表，確認後點選「切換到聚合」即可接入本機服務",
     "查询 {0} 次": "查詢 {0} 次",
     "标签": "標籤",
     "标记": "標記",
@@ -9053,6 +9061,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-provider-banner[data-tone="ok"] { color: var(--codex-plus-success, #10a37f); border-color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 35%, transparent); }
       .codex-plus-provider-banner[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); border-color: color-mix(in srgb, var(--codex-plus-warning, #d97706) 40%, transparent); }
       .codex-plus-provider-banner[data-tone="error"] { color: var(--codex-plus-danger, #dc2626); background: var(--codex-plus-danger-bg, rgba(220,38,38,.08)); border-color: color-mix(in srgb, var(--codex-plus-danger, #dc2626) 40%, transparent); }
+      .codex-plus-provider-banner-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .codex-plus-provider-banner-action > button { flex: 0 0 auto; }
       /* 模型行编辑器：星标 | 模型名 | 窗口下拉 | 移除。 */
       .codex-plus-provider-model-list { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
       .codex-plus-provider-model-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 120px auto; align-items: center; gap: 8px; }
@@ -27544,12 +27554,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     ].filter(Boolean).join("");
     const hint = !aggregate && gatewayMode
       ? "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。"
-      : codexPlusProviderModeHint(aggregate);
+      : aggregate && !gatewayMode
+        ? "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。"
+        : codexPlusProviderModeHint(aggregate);
     return `<div class="codex-plus-provider-detail-header">
         <div><div class="codex-plus-provider-title">供应商</div><div class="codex-plus-provider-subtitle">${escapeHtml(hint)}</div></div>
         <div class="codex-plus-provider-actions">${renderCodexPlusProviderModeSwitch(aggregate, gatewayMode)}</div>
       </div>
       ${state.settings.relayProfilesEnabled ? "" : '<div class="codex-plus-provider-banner" data-tone="warn">供应商配置总开关已关闭：可以编辑，但不会写入 Codex。</div>'}
+      ${aggregate && !gatewayMode && state.settings.relayProfilesEnabled !== false
+        ? `<div class="codex-plus-provider-banner codex-plus-provider-banner-action" data-tone="info"><span>当前仍处于直连模式，点击右侧按钮即可切换到聚合模式</span><button type="button" class="codex-plus-action-button" data-primary="true" data-codex-gateway-action="connect" ${busy ? "disabled" : ""}>${codexPlusGatewayPageState.busy === "connect" ? "正在切换…" : "切换到聚合"}</button></div>`
+        : ""}
       ${[state, codexPlusGatewayPageState].filter((source) => source.statusTone === "error" && source.status)
         .map((source) => `<div class="codex-plus-provider-banner" data-tone="error" role="alert">${escapeHtml(source.status)}</div>`).join("")}
       ${connection ? `<section class="codex-plus-provider-section codex-plus-provider-group"><div class="codex-plus-provider-section-title">连接</div><div class="codex-plus-provider-card codex-plus-provider-connection-card">${connection}</div></section>` : ""}
@@ -28288,8 +28303,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const state = codexPlusGatewayPageState;
     const payload = state.payload;
     const previous = payload?.gateway?.bindings?.codex;
-    const draft = { ...codexPlusGatewayModel.draftFromBinding(previous), ...(model ? { model } : {}) };
-    const issue = codexPlusGatewayModel.validateDraft(draft, payload);
+    let draft = { ...codexPlusGatewayModel.draftFromBinding(previous), ...(model ? { model } : {}) };
+    let issue = codexPlusGatewayModel.validateDraft(draft, payload);
+    if (!model && issue === "共享供应商里没有这个模型") {
+      const fallback = codexPlusGatewayModel.agentModels(payload, draft.poolExclude)[0] || "";
+      if (fallback) {
+        draft = { ...draft, model: fallback };
+        issue = codexPlusGatewayModel.validateDraft(draft, payload);
+      }
+    }
     if (issue) {
       codexPlusGatewaySetStatus(`${issue}（请先在共享供应商里添加可用的供应商，或在 Codex++「Agent 接入」里调整默认模型）`, "error");
       return renderCodexPlusProviderPage();
@@ -28379,8 +28401,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   /**
    * 供应商列表页标题行的连接方式（和管理器同一个「聚合 / 直连」切换）。aggregate 是列表看的模式，gatewayMode 是 Codex 实际的连接方式。
-   * 和管理器一样：点「直连」只把列表换成直连视图，点某家「使用」才真的切过去（自动断开本地服务）；
-   * 点「聚合」时已经经本地服务就只换视图，没接入就接入。
+   * 和管理器一样：点「直连」或「聚合」都只切换查看视图，不立即改实际连接方式；
+   * 聚合态点某家「使用」才切到直连，直连态点「切换到聚合」才接入本地服务。
    */
   function renderCodexPlusProviderModeSwitch(aggregate, gatewayMode = aggregate) {
     const busy = Boolean(codexPlusGatewayPageState.busy || codexPlusProviderPageState.busy);
@@ -28388,7 +28410,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const button = (mode, label, title, active, enabled) => `<button type="button" role="radio" aria-checked="${active}" aria-selected="${active}" data-codex-gateway-action="mode-${mode}" title="${escapeHtml(title)}" ${busy || !enabled ? "disabled" : ""}>${escapeHtml(label)}</button>`;
     return `<div class="codex-plus-provider-tabs codex-plus-provider-mode-switch">
       <div class="codex-plus-provider-tab-group" role="radiogroup" aria-label="Codex 的连接方式">
-        ${button("aggregate", "聚合", canSwitch ? "聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行" : "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换", aggregate, canSwitch)}
+        ${button("aggregate", "聚合", !canSwitch ? "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换" : !gatewayMode ? "查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务" : "聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行", aggregate, canSwitch)}
         ${button("direct", "直连", gatewayMode ? "查看直连供应商列表，点任一家「使用」即可直接切换过去" : "直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」", !aggregate, true)}
       </div>
     </div>`;
@@ -28719,15 +28741,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       case "add-account": if (entry) await codexPlusGatewayAddAccount(entry); break;
       case "cancel-login": void codexPlusGatewayCall("cancel_gateway_login"); break;
-      case "connect": await codexPlusGatewayConnect(); break;
+      case "connect":
+        if (await codexPlusProviderConfirmDiscard()) await codexPlusGatewayConnect();
+        break;
       case "disconnect": await codexPlusGatewayOpenDisconnect(); break;
       case "mode-aggregate":
         if (actionNode.getAttribute?.("aria-checked") === "true") break;
-        // 已经经本地服务：只把列表换回聚合视图；还没接入：接入。
-        if (codexPlusProviderPageState.data?.gatewayMode === true) {
-          codexPlusProviderPageState.viewMode = "aggregate";
-          renderCodexPlusProviderPage();
-        } else if (await codexPlusProviderConfirmDiscard()) await codexPlusGatewayConnect();
+        // 只换成聚合视图；点「切换到聚合」才真的接入（codexPlusGatewayConnect）。
+        codexPlusProviderPageState.viewMode = "aggregate";
+        renderCodexPlusProviderPage();
         break;
       case "mode-direct":
         if (actionNode.getAttribute?.("aria-checked") === "true") break;

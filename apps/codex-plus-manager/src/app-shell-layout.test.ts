@@ -340,6 +340,32 @@ test("接管时统一列表不露出托管档案，按归属过滤供应商、�
   assert.deepEqual(calls, ["mine"]);
 });
 
+test("直连态点顶部「聚合」只切换查看视图，不立即接入本地服务；点横幅「切换到聚合」才触发接入", () => {
+  const ui = gatewayUI();
+  const payload = gatewayData(poolEntry("mine", { owner: "codex", linkedCodexRelay: "mine" }));
+  payload.gateway.bindings.codex = { ...gateway.blankBinding(), enabled: false };
+  ui.publishGatewayPayload(payload);
+  const relayProfiles = [{ id: "mine", name: "mine", protocol: "responses", relayMode: "pureApi", baseUrl: "https://example.test", configContents: "", authContents: "", model: "m" }];
+  const calls: unknown[] = [];
+  const view = ui.mount(ui.RelayScreen, {
+    form: { relayProfiles, relayProfilesEnabled: true, activeRelayId: "mine" },
+    actions: {},
+    onConnectGateway: () => calls.push("connect"),
+  });
+  const section = () => find(view(), (props) => props.title === "供应商").props;
+  const controls = () => find(section().aside, (props) => props.onAggregate);
+  const listNode = () => find(view(), (props) => props.onSwitchProfile);
+  assert.equal(listNode().props.mode, "direct");
+  controls().props.onAggregate();
+  assert.equal(listNode().props.mode, "aggregate");
+  assert.deepEqual(calls, [], "只切换到聚合视图浏览，不得触发接入");
+  assert.ok(!views(ui.mount(controls())()).some(({ props }) => props.agentId === "codex"), "未实际接入聚合时不展示默认模型下拉");
+  const renderedList = ui.mount(listNode())();
+  assert.ok(views(renderedList).some(({ props }) => props.title === "当前仍处于直连模式，点击右侧按钮即可切换到聚合模式"));
+  action(renderedList, "切换到聚合").onClick();
+  assert.deepEqual(calls, ["connect"]);
+});
+
 test("网关接管时保留导入、添加；总开关关闭后只恢复写入，不改当前供应商", () => {
   const { view } = relay();
   const actions = find(view(), (props) => props.actions && props.title === "连接与供应商").props.actions;
@@ -877,7 +903,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     results[`useGroup:${agent}`] = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
   }
 
-  // (2) ClaudeProviders.connectCodeAggregate 应保留原保存的 Agent 专属模型组
+  // (2) ClaudeProviders.connectCodeAggregate：点「聚合」只换视图不连接，点「切换到聚合」才接入并保留 Agent 专属模型组
   {
     const calls: Array<[string, Record<string, unknown>]> = [];
     const notices: unknown[][] = [];
@@ -901,6 +927,10 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     const screen = ui.mount(ui.ClaudeProviders, { agent: "claude", notify: async (...args: unknown[]) => { notices.push(args); } });
     const switchNode = find(screen(), (p) => typeof p.onAggregate === "function");
     switchNode.props.onAggregate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [], "点顶部「聚合」只切换视图，不立即接入本地服务");
+    assert.ok(!views(screen()).some(({ props }) => props.agentId === "claude"), "未真正切到聚合时不展示默认模型下拉");
+    action(screen(), "切换到聚合").onClick();
     await new Promise<void>((resolve) => setImmediate(resolve));
     results.connectCodeAggregate = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
   }

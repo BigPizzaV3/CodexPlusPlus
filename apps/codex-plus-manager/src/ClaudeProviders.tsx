@@ -136,8 +136,8 @@ export function ClaudeProviders({
   // 极端情况无法自动断开时兜底弹出的断开预览对话框。
   const [directTarget, setDirectTarget] = useState<"restore" | { id: string; name: string } | null>(null);
 
-  // 默认模型和 Codex 页一样放在「供应商」标题行右侧，跟在「聚合 / 直连」后面；直连视图不显示（直连用的是那一家自己的模型）。
-  const showModelPicker = isCode ? Boolean(claudeCode) && mode === "aggregate" : true;
+  // 默认模型和 Codex 页一样放在「供应商」标题行右侧，跟在「聚合 / 直连」后面；仅实际处于聚合模式且查看聚合视图时显示。
+  const showModelPicker = isCode ? Boolean(claudeCode) && mode === "aggregate" && codeMode === "aggregate" : true;
   // 页面上没列出来的供应商（别的 Agent 的）：默认模型的候选也不列，和 Codex 页一致。
   const hiddenProviders = allPool.filter((entry) => !pool.includes(entry)).map((entry) => entry.id);
   // 只在有话要说时在列表上方给一条提示：没装 Claude Code、配置被别的工具改掉。
@@ -424,17 +424,16 @@ export function ClaudeProviders({
             {claudeCode ? (
               <ConnectionModeSwitch
                 actualMode={codeMode}
-                aggregateTitle={t("Claude Code 改走 Codex++ 本地服务，用下面打开的全部供应商；新开的会话生效")}
+                aggregateTitle={codeMode === "direct"
+                  ? t("查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务")
+                  : t("Claude Code 改走 Codex++ 本地服务，用下面打开的全部供应商；新开的会话生效")}
                 connecting={busy === "code:aggregate" || busy === "disable:claude"}
-                directTitle={mode === "aggregate"
+                directTitle={codeMode === "aggregate"
                   ? t("查看直连供应商列表，点任一家「使用」即可直接切换过去")
                   : t("直连：Claude Code 不经 Codex++ 直接连一家 Anthropic 协议供应商，关掉 Codex++ 也能用")}
                 label={t("Claude Code 的连接方式")}
                 mode={mode}
-                onAggregate={() => {
-                  if (codeMode === "aggregate") setViewMode("aggregate");
-                  else void connectCodeAggregate();
-                }}
+                onAggregate={() => setViewMode("aggregate")}
                 onDirect={() => setViewMode("direct")}
               />
             ) : null}
@@ -459,6 +458,13 @@ export function ClaudeProviders({
         title={t("供应商")}
       >
         <div className="gw-pool-lists">
+          {isCode && codeMode === "direct" && mode === "aggregate" ? (
+            <CxBanner title={t("当前仍处于直连模式，点击右侧按钮即可切换到聚合模式")} tone="info">
+              <button className="cx-primary" disabled={busy !== null} onClick={() => void connectCodeAggregate()} type="button">
+                {busy === "code:aggregate" ? t("正在切换…") : t("切换到聚合")}
+              </button>
+            </CxBanner>
+          ) : null}
           {isCode && codeMode === "aggregate" && mode === "direct" ? (
             <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
           ) : null}

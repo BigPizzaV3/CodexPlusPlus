@@ -126,7 +126,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       modelEditor: codexPlusProviderModelEditor, windowLabel: codexPlusProviderWindowLabel,
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
-      unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
+      unifiedList: renderCodexPlusProviderUnifiedList, listView: renderCodexPlusProviderListView, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
       login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, menuChanged: codexPlusProviderMenuChanged, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
@@ -531,23 +531,32 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "disable_gateway_binding" || call.path === "/providers/commit"), false);
   });
 
-  it("连接方式和管理器一样：点「直连」只换视图，不断开；已经聚合时点「聚合」也只换视图", async () => {
+  it("连接方式和管理器一样：点「直连」或「聚合」都只换视图，不自动切换实际连接方式", async () => {
     const page = loadPage({ postJson: (path, payload) => (payload?.command ? gatewayResult() : { ...listResult(), gatewayMode: true }) });
     page.applyList({ ...listResult(), gatewayMode: true });
     const aggregate = page.modeSwitch(true);
     assert.match(aggregate, /role="radiogroup" aria-label="Codex 的连接方式"/);
     assert.match(aggregate, /aria-checked="true" aria-selected="true" data-codex-gateway-action="mode-aggregate"/);
     assert.match(page.modeSwitch(false, true), /查看直连供应商列表，点任一家「使用」即可直接切换过去/);
+    assert.match(page.modeSwitch(false, false), /查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务/);
     const action = (name: string) => ({ closest: (selector: string) => (selector === "[data-codex-gateway-action]" ? { dataset: { codexGatewayAction: name }, disabled: false } : null) });
     await page.gwClick(action("mode-direct"));
     assert.equal(page.state.viewMode, "direct");
     await page.gwClick(action("mode-aggregate"));
     assert.equal(page.state.viewMode, "aggregate");
     assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command), false, "只换视图，不调本地服务命令");
-    // Codex 实际的连接方式变了：列表回到跟着实际走。
+    // Codex 实际的连接方式变了：列表回到跟着实际走；直连态下点「聚合」也只换视图，点「切换到聚合」才真正接入。
     page.state.viewMode = "direct";
     page.applyList({ ...listResult(), gatewayMode: false });
     assert.equal(page.state.viewMode, "");
+    page.gwApply(gatewayResult());
+    await page.gwClick(action("mode-aggregate"));
+    assert.equal(page.state.viewMode, "aggregate");
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "save_gateway_binding"), false, "直连态点「聚合」只换视图，不接入本地服务");
+    assert.match(page.listView(false), /当前仍处于直连模式，点击右侧按钮即可切换到聚合模式/);
+    assert.match(page.listView(false), /data-codex-gateway-action="connect"[^>]*>切换到聚合</);
+    await page.gwClick(action("connect"));
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "save_gateway_binding"), true, "点「切换到聚合」才调用 save_gateway_binding");
   });
 
   it("聚合时左栏顶部可以选完整的默认模型，候选与管理器一致", async () => {
