@@ -219,6 +219,18 @@ fn encode_uri_segments(segments: &[&str]) -> String {
     format!("/{}", encoded.join("/"))
 }
 
+fn is_valid_s3_bucket(bucket: &str) -> bool {
+    (3..=63).contains(&bucket.len())
+        && !bucket.starts_with('.')
+        && !bucket.ends_with('.')
+        && !bucket.starts_with('-')
+        && !bucket.ends_with('-')
+        && !bucket.contains("..")
+        && bucket
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+}
+
 /// 根据 `force_path_style` 构造 S3 请求的目标 URL、Host 头与规范 URI。
 pub fn resolve_s3_target(config: &S3Config, key: Option<&str>) -> anyhow::Result<S3Target> {
     let endpoint_raw = config.endpoint.trim();
@@ -226,7 +238,7 @@ pub fn resolve_s3_target(config: &S3Config, key: Option<&str>) -> anyhow::Result
     let bucket = config.bucket.trim();
     ensure!(!bucket.is_empty(), "S3 Bucket 不能为空");
     ensure!(
-        !bucket.contains('/') && bucket != "." && bucket != "..",
+        is_valid_s3_bucket(bucket),
         "S3 Bucket 名称不合法：{bucket}"
     );
 
@@ -235,6 +247,14 @@ pub fn resolve_s3_target(config: &S3Config, key: Option<&str>) -> anyhow::Result
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),
         "S3 Endpoint 仅支持 http 或 https 协议"
+    );
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "S3 Endpoint 不允许包含用户信息"
+    );
+    ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "S3 Endpoint 不允许包含查询参数或片段"
     );
     let endpoint_host = parsed
         .host_str()
@@ -248,7 +268,7 @@ pub fn resolve_s3_target(config: &S3Config, key: Option<&str>) -> anyhow::Result
         .filter(|segment| !segment.is_empty())
         .collect();
 
-    let (host, canonical_uri) = if config.force_path_style {
+    let (expected_host, host, canonical_uri) = if config.force_path_style {
         let host = match port {
             Some(p) => format!("{endpoint_host}:{p}"),
             None => endpoint_host.to_string(),
@@ -259,22 +279,37 @@ pub fn resolve_s3_target(config: &S3Config, key: Option<&str>) -> anyhow::Result
                 base_segments.push(seg);
             }
         }
-        (host, encode_uri_segments(&base_segments))
+        (
+            endpoint_host.to_string(),
+            host,
+            encode_uri_segments(&base_segments),
+        )
     } else {
         let virtual_host = format!("{bucket}.{endpoint_host}");
         let host = match port {
             Some(p) => format!("{virtual_host}:{p}"),
-            None => virtual_host,
+            None => virtual_host.clone(),
         };
         if let Some(key) = key {
             for seg in key.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
                 base_segments.push(seg);
             }
         }
-        (host, encode_uri_segments(&base_segments))
+        (virtual_host, host, encode_uri_segments(&base_segments))
     };
 
     let url = format!("{}://{}{}", parsed.scheme(), host, canonical_uri);
+    let verified = Url::parse(&url)
+        .with_context(|| format!("构造的 S3 目标 URL 无效：{url}"))?;
+    ensure!(
+        verified.host_str() == Some(expected_host.as_str())
+            && verified.port() == port
+            && verified.username().is_empty()
+            && verified.password().is_none()
+            && verified.query().is_none()
+            && verified.fragment().is_none(),
+        "S3 目标 URL 校验失败"
+    );
     Ok(S3Target {
         url,
         host,

@@ -1,29 +1,25 @@
-const MAX_BODY_BYTES = 23_000_000;
-const MAX_CIPHERTEXT_LENGTH = 22_500_000;
-const ALLOWED_TTLS = new Set([86_400, 604_800, 2_592_000]);
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS" && url.pathname.startsWith("/api/shares")) {
-      return new Response(null, { status: 204, headers: corsHeaders() });
+      return new Response(null, { status: 204, headers: corsHeaders(url) });
     }
 
     if (url.pathname === "/api/shares" && request.method === "POST") {
-      return createShare(request, env);
+      return json({ error: "Share creation has been disabled" }, 410, {}, url);
     }
 
     const match = url.pathname.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,32})$/);
     if (match && request.method === "GET") {
-      return getShare(match[1], env);
+      return getShare(match[1], env, url);
     }
     if (match && request.method === "DELETE") {
-      return deleteShare(request, match[1], env);
+      return deleteShare(request, match[1], env, url);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
-      return json({ error: "Method not allowed" }, 405);
+      return json({ error: "Method not allowed" }, 405, {}, url);
     }
 
     if (url.pathname.startsWith("/s/")) {
@@ -41,61 +37,10 @@ export default {
   },
 };
 
-async function createShare(request, env) {
-  if (!isJsonRequest(request)) {
-    return json({ error: "Content-Type must be application/json" }, 415);
-  }
-
-  const contentLength = Number(request.headers.get("content-length") || 0);
-  if (contentLength > MAX_BODY_BYTES) {
-    return json({ error: "Share is too large" }, 413);
-  }
-
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ error: "Invalid JSON" }, 400);
-  }
-
-  const ttl = Number(body.ttl);
-  const encrypted = body.encrypted;
-  if (
-    !ALLOWED_TTLS.has(ttl) ||
-    !encrypted ||
-    encrypted.v !== 1 ||
-    typeof encrypted.iv !== "string" ||
-    !/^[A-Za-z0-9_-]{16}$/.test(encrypted.iv) ||
-    typeof encrypted.ciphertext !== "string" ||
-    encrypted.ciphertext.length < 24 ||
-    encrypted.ciphertext.length > MAX_CIPHERTEXT_LENGTH ||
-    !/^[A-Za-z0-9_-]+$/.test(encrypted.ciphertext)
-  ) {
-    return json({ error: "Invalid encrypted payload" }, 400);
-  }
-
-  const id = randomToken(16);
-  const deleteToken = randomToken(24);
-  const deleteTokenHash = await sha256(deleteToken);
-  const now = Date.now();
-  const record = {
-    encrypted,
-    deleteTokenHash,
-    createdAt: now,
-    expiresAt: now + ttl * 1000,
-  };
-
-  await env.SHARES.put(`share:${id}`, JSON.stringify(record), {
-    expirationTtl: ttl,
-  });
-
-  return json({ id, deleteToken, expiresAt: record.expiresAt }, 201);
-}
-
-async function getShare(id, env) {
+async function getShare(id, env, url) {
   const record = await env.SHARES.get(`share:${id}`, "json");
   if (!record || record.expiresAt <= Date.now()) {
-    return json({ error: "Share not found or expired" }, 404);
+    return json({ error: "Share not found or expired" }, 404, {}, url);
   }
 
   return json(
@@ -106,38 +51,28 @@ async function getShare(id, env) {
     },
     200,
     { "Cache-Control": "private, no-store" },
+    url,
   );
 }
 
-async function deleteShare(request, id, env) {
+async function deleteShare(request, id, env, url) {
   const deleteToken = request.headers.get("x-delete-token");
   if (!deleteToken || deleteToken.length > 64) {
-    return json({ error: "Invalid delete token" }, 401);
+    return json({ error: "Invalid delete token" }, 401, {}, url);
   }
 
   const record = await env.SHARES.get(`share:${id}`, "json");
   if (!record) {
-    return new Response(null, { status: 204, headers: corsHeaders() });
+    return new Response(null, { status: 204, headers: corsHeaders(url) });
   }
 
   const suppliedHash = await sha256(deleteToken);
   if (!timingSafeEqual(suppliedHash, record.deleteTokenHash)) {
-    return json({ error: "Invalid delete token" }, 403);
+    return json({ error: "Invalid delete token" }, 403, {}, url);
   }
 
   await env.SHARES.delete(`share:${id}`);
-  return new Response(null, { status: 204, headers: corsHeaders() });
-}
-
-function isJsonRequest(request) {
-  return (request.headers.get("content-type") || "")
-    .toLowerCase()
-    .startsWith("application/json");
-}
-
-function randomToken(byteLength) {
-  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
-  return base64Url(bytes);
+  return new Response(null, { status: 204, headers: corsHeaders(url) });
 }
 
 async function sha256(value) {
@@ -163,23 +98,24 @@ function timingSafeEqual(left, right) {
   return result === 0;
 }
 
-function json(body, status, extraHeaders = {}) {
+function json(body, status, extraHeaders = {}, url = null) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      ...corsHeaders(),
+      ...(url ? corsHeaders(url) : {}),
       ...extraHeaders,
     },
   });
 }
 
-function corsHeaders() {
+function corsHeaders(url) {
   return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Delete-Token",
+    "Access-Control-Allow-Origin": url.origin,
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "X-Delete-Token",
   };
 }

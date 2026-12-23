@@ -201,9 +201,13 @@ impl CloudSyncConfig {
                 "WebDAV 地址或用户名已变更，请重新输入密码。");
         }
         if incoming.s3.secret_access_key == SECRET_MASK && existing.has_s3_secret() {
-            anyhow::ensure!(incoming.s3.endpoint == existing.s3.endpoint
-                && incoming.s3.access_key_id == existing.s3.access_key_id,
-                "S3 地址或 Access Key ID 已变更，请重新输入密钥。");
+            anyhow::ensure!(
+                incoming.s3.endpoint == existing.s3.endpoint
+                    && incoming.s3.access_key_id == existing.s3.access_key_id
+                    && incoming.s3.bucket == existing.s3.bucket
+                    && incoming.s3.force_path_style == existing.s3.force_path_style,
+                "S3 地址、Bucket、路径风格或 Access Key ID 已变更，请重新输入密钥。"
+            );
         }
         Ok(Self::merge_from_ui(existing, incoming))
     }

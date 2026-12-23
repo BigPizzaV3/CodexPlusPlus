@@ -26,11 +26,11 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createConnection, createServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EVENT_HOOKS, Host, INSTRUCTIONS_TARGET, MIRROR_HOOKS, MIRROR_TARGET, errorText, guardProcessExit, hostExit } from './host.mjs'
@@ -785,27 +785,48 @@ async function webRouteFor(host, request = {}) {
 /** 常驻进程里接协议升级的本机 socket（与控制 socket 区分开）。 */
 function upgradeSocketPath(configPath) {
   const control = socketPath(configPath)
-  return process.platform === 'win32' ? `${control}-upgrade` : control.replace(/\.sock$/, '-upgrade.sock')
+  if (process.platform === 'win32') return `${control}-upgrade`
+  return join(dirname(control), `u-${socketHash(configPath)}.sock`)
 }
+
+const UPGRADE_TICKET_TTL_MS = 15 * 1000
 
 /**
  * webServer.registerUpgrade 的落点：常驻进程里起一个只听本机 socket 的 Node http 服务，Codex++ 本地代理把
  * /ext/<配套拓展>/<路径> 的升级请求原样写进来，'upgrade' 事件按路径（去掉 /ext/<配套拓展> 前缀）交给插件的处理器。
  * 返回给 Rust 的是 socket 路径；路径没有处理器时返回 error。
  */
-async function upgradeFor(host, configPath, request = {}) {
+async function upgradeFor(host, configPath, request = {}, authToken = '') {
+  if (!authToken) return { error: '未授权的协议升级请求' }
   const path = String(request.path ?? '/').split('?')[0] || '/'
   if (!host.webUpgrades.has(path)) return { error: `没有插件处理 ${path} 的协议升级` }
   if (!host.upgradeServer) {
     const socket = upgradeSocketPath(configPath)
     const sockets = new Set()
+    const pendingTickets = new Map()
+    const pruneTickets = () => {
+      const now = Date.now()
+      for (const [key, expiresAt] of pendingTickets) {
+        if (expiresAt <= now) pendingTickets.delete(key)
+      }
+    }
     const server = createHttpServer((_req, res) => {
       res.writeHead(426, { connection: 'close' })
       res.end()
     })
     server.on('upgrade', (req, socket, head) => {
+      pruneTickets()
       const url = String(req.url ?? '/').replace(/^\/ext\/[^/?]+/, '') || '/'
-      const route = host.webUpgrades.get(new URL(url, 'http://codexpp.local').pathname)
+      const pathname = new URL(url, 'http://codexpp.local').pathname
+      const headerToken = typeof req.headers['x-codexpp-dsh-token'] === 'string' ? req.headers['x-codexpp-dsh-token'] : ''
+      const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'].trim() : ''
+      const ticketKey = wsKey ? `${pathname}\0${wsKey}` : ''
+      const hasTicket = Boolean(ticketKey && pendingTickets.delete(ticketKey))
+      if (!tokenMatches(authToken, headerToken) && !hasTicket) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        return
+      }
+      const route = host.webUpgrades.get(pathname)
       if (!route) {
         socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
         return
@@ -829,10 +850,21 @@ async function upgradeFor(host, configPath, request = {}) {
       server.once('error', reject)
       server.listen(socket, () => {
         server.off('error', reject)
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(socket, 0o600)
+          } catch {}
+        }
         resolve()
       })
     })
-    host.upgradeServer = { server, socket, sockets }
+    host.upgradeServer = { server, socket, sockets, pendingTickets }
+  }
+  const wsKey = typeof request.headers?.['sec-websocket-key'] === 'string'
+    ? request.headers['sec-websocket-key'].trim()
+    : ''
+  if (wsKey) {
+    host.upgradeServer.pendingTickets.set(`${path}\0${wsKey}`, Date.now() + UPGRADE_TICKET_TTL_MS)
   }
   return { socket: host.upgradeServer.socket }
 }
@@ -868,7 +900,7 @@ async function commandFor(host, { name, rawInput, sessionId }) {
 // 常驻进程
 // ---------------------------------------------------------------------------
 
-function socketPath(configPath) {
+function socketHash(configPath) {
   let key = configPath
   try {
     // Windows 的普通 realpath 不展开 8.3 短名；各入口必须按系统解析出的同一路径连接。
@@ -876,8 +908,75 @@ function socketPath(configPath) {
   } catch {
     // 配置不在了也照样算出路径，连接会失败再退回。
   }
-  const hash = createHash('sha256').update(`${process.getuid?.() ?? ''}:${key}`).digest('hex').slice(0, 16)
-  return process.platform === 'win32' ? `\\\\.\\pipe\\codexpp-dsh-${hash}` : join(tmpdir(), `codexpp-dsh-${hash}.sock`)
+  return createHash('sha256').update(`${process.getuid?.() ?? ''}:${key}`).digest('hex').slice(0, 16)
+}
+
+function ensurePrivateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    const st = lstatSync(dir)
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw new Error(`运行时目录不是普通目录：${dir}`)
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`运行时目录属主不匹配：${dir}`)
+    }
+    chmodSync(dir, 0o700)
+  }
+  return dir
+}
+
+function runtimeDir() {
+  const primary = join(homedir(), '.config', 'Codex++', 'run')
+  if (process.platform === 'win32') {
+    mkdirSync(primary, { recursive: true })
+    return primary
+  }
+  // Unix 域套接字 sun_path 在 macOS 上限 104 字节；深层沙箱 HOME 超长时退回用户私有 0700 子目录。
+  const sample = join(primary, 'd-0123456789abcdef.sock')
+  if (Buffer.byteLength(sample) <= 96) {
+    return ensurePrivateDir(primary)
+  }
+  const homeTag = createHash('sha256').update(homedir()).digest('hex').slice(0, 8)
+  const fallback = join(tmpdir(), `cxpp-${process.getuid?.() ?? 0}-${homeTag}`)
+  return ensurePrivateDir(fallback)
+}
+
+function socketPath(configPath) {
+  const hash = socketHash(configPath)
+  return process.platform === 'win32' ? `\\\\.\\pipe\\codexpp-dsh-${hash}` : join(runtimeDir(), `d-${hash}.sock`)
+}
+
+function tokenFilePath(configPath) {
+  return join(runtimeDir(), `d-${socketHash(configPath)}.tok`)
+}
+
+function writeDaemonToken(configPath, token) {
+  const target = tokenFilePath(configPath)
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  writeFileSync(tmp, `${token}\n`, { encoding: 'utf8', mode: 0o600 })
+  if (process.platform !== 'win32') {
+    chmodSync(tmp, 0o600)
+  }
+  renameSync(tmp, target)
+  if (process.platform !== 'win32') {
+    chmodSync(target, 0o600)
+  }
+}
+
+function readDaemonToken(configPath) {
+  try {
+    return readFileSync(tokenFilePath(configPath), 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function tokenMatches(expected, provided) {
+  if (typeof expected !== 'string' || typeof provided !== 'string' || !expected || !provided) return false
+  const a = Buffer.from(expected, 'utf8')
+  const b = Buffer.from(provided, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -997,7 +1096,7 @@ async function busDispatch(host, message) {
   const event = String(message.event ?? '')
   const args = Array.isArray(message.args) ? message.args : []
   const next = message.mode === 'waterfall' && message.origin && message.token
-    ? async () => (await exchange(socketPath(message.origin), { kind: 'bus-next', token: message.token }, BUS_TIMEOUT_MS)).output?.value
+    ? async () => (await exchange(socketPath(message.origin), { kind: 'bus-next', token: message.token, authToken: readDaemonToken(message.origin) }, BUS_TIMEOUT_MS)).output?.value
     : () => undefined
   let value
   switch (message.mode) {
@@ -1068,7 +1167,7 @@ function startDaemon(configPath) {
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 const unreachable = (error) => ['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(error?.code)
 
-const ping = (path) => exchange(path, { kind: 'ping', version: '' }, DAEMON_PING_TIMEOUT_MS)
+const ping = (configPath, path) => exchange(path, { kind: 'ping', version: '', authToken: readDaemonToken(configPath) }, DAEMON_PING_TIMEOUT_MS)
 
 /**
  * 本进程正在拉起的常驻进程：socket 路径 → 等它应答的 Promise。
@@ -1086,12 +1185,13 @@ function daemonStarted(configPath, path, deadline) {
       for (;;) {
         await sleep(50)
         try {
-          await ping(path)
-          return
+          const reply = await ping(configPath, path)
+          if (reply?.ok) return
         } catch (error) {
           // 连上了但回得慢、或者到点了：交给调用方自己的请求去重试或报错。
           if (!unreachable(error) || Date.now() > deadline) return
         }
+        if (Date.now() > deadline) return
       }
     })().finally(() => pendingStarts.delete(path))
     pendingStarts.set(path, started)
@@ -1102,11 +1202,12 @@ function daemonStarted(configPath, path, deadline) {
 /** 经常驻进程处理一条请求；返回 { output }。常驻进程起不来时抛出 { unreachable: true } 的错误。 */
 async function viaDaemon(configPath, plugin, request, timeoutMs = DAEMON_REPLY_TIMEOUT_MS) {
   const path = socketPath(configPath)
-  const message = { ...request, version: versionOf(plugin) }
+  const version = versionOf(plugin)
   const deadline = Date.now() + DAEMON_START_TIMEOUT_MS
   for (;;) {
     // 本进程正在拉起它：排在先来的请求后面，不抢先连。
     if (pendingStarts.has(path)) await pendingStarts.get(path)
+    const message = { ...request, version, authToken: readDaemonToken(configPath) }
     let reply
     try {
       reply = await exchange(path, message, timeoutMs)
@@ -1116,8 +1217,8 @@ async function viaDaemon(configPath, plugin, request, timeoutMs = DAEMON_REPLY_T
       await daemonStarted(configPath, path, deadline)
       continue
     }
-    if (reply?.restart) {
-      // 旧进程正在退出；等它让出 socket 再起新的。
+    if (reply?.restart || reply?.unauthorized) {
+      // 旧进程正在退出或新进程刚轮换令牌；等它就绪后再试。
       if (Date.now() > deadline) throw Object.assign(new Error('dsh 插件常驻进程没有重启'), { unreachable: true })
       await sleep(50)
       continue
@@ -1131,12 +1232,12 @@ async function viaDaemon(configPath, plugin, request, timeoutMs = DAEMON_REPLY_T
  * socket 那头有没有常驻进程在听。一次连不上不算数：另一个常驻进程可能刚绑定了路径、还没开始监听
  * （机器忙时两步之间会被调度出去），这时把文件当残留清掉，它就成了谁也连不上的孤儿，插件状态分成两份。
  */
-async function daemonListening(path) {
+async function daemonListening(configPath, path) {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     if (attempt > 0) await sleep(100)
     try {
-      await ping(path)
-      return true
+      const reply = await ping(configPath, path)
+      if (reply?.ok) return true
     } catch {
       // 再问一次。
     }
@@ -1154,6 +1255,7 @@ async function runDaemon(configPath) {
   // 插件间自定义事件转给别的包的常驻进程。
   host.bus = createEventBus(configPath, plugin)
   const path = socketPath(configPath)
+  const authToken = randomBytes(32).toString('hex')
   let idle
   let closing = false
   const server = createServer({ allowHalfOpen: true })
@@ -1178,6 +1280,11 @@ async function runDaemon(configPath) {
         // 已被新进程接管或清理。
       }
     }
+    try {
+      if (readDaemonToken(configPath) === authToken) {
+        unlinkSync(tokenFilePath(configPath))
+      }
+    } catch {}
     host.mirror.flushAll()
     await host.dispose().catch(() => {})
     hostExit(0)
@@ -1188,6 +1295,9 @@ async function runDaemon(configPath) {
     idle = setTimeout(() => (host.upgradeServer?.sockets.size ? touch() : shutdown()), DAEMON_IDLE_MS)
   }
   const handle = async (message) => {
+    if (!tokenMatches(authToken, message?.authToken)) {
+      return { error: '未授权的本地请求', unauthorized: true }
+    }
     if (message?.kind === 'ping') return { ok: true }
     // 别的包的监听器调 next() 回到本进程续接事件链：发起方不知道本进程的版本号，放在版本检查前。
     if (message?.kind === 'bus-next') return { output: await host.bus.next(message.token) }
@@ -1210,7 +1320,7 @@ async function runDaemon(configPath) {
     if (message.kind === 'rpc-close') return { output: host.closeRpcStream(message.request) }
     if (message.kind === 'webhook') return { output: await webhookFor(host, message.request) }
     if (message.kind === 'bus') return { output: await busDispatch(host, message) }
-    if (message.kind === 'upgrade') return { output: await upgradeFor(host, configPath, message.request) }
+    if (message.kind === 'upgrade') return { output: await upgradeFor(host, configPath, message.request, authToken) }
     return { error: `不认识的请求 ${message.kind}` }
   }
   server.on('connection', (socket) => {
@@ -1237,7 +1347,15 @@ async function runDaemon(configPath) {
     server.once('error', reject)
     server.listen(path, () => {
       server.off('error', reject)
-      resolve()
+      try {
+        if (process.platform !== 'win32') {
+          chmodSync(path, 0o600)
+        }
+        writeDaemonToken(configPath, authToken)
+        resolve()
+      } catch (error) {
+        reject(error)
+      }
     })
   })
   try {
@@ -1246,7 +1364,7 @@ async function runDaemon(configPath) {
     // 两个进程同时绑定同一路径时，macOS 上后到的可能报 EEXIST 而不是 EADDRINUSE。
     if (!['EADDRINUSE', 'EEXIST'].includes(error?.code) || process.platform === 'win32') throw error
     // 有人在听就让给它；是崩溃留下的 socket 文件就清掉重来。
-    if (await daemonListening(path)) {
+    if (await daemonListening(configPath, path)) {
       await host.dispose()
       return
     }

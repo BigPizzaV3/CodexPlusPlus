@@ -135,29 +135,98 @@ pub fn set_codex_goals_feature_in_home(home: &Path, enabled: bool) -> anyhow::Re
         }
         Err(_) => set_codex_goals_feature_text_fallback(&existing, enabled),
     };
-    crate::settings::atomic_write(&config_path, updated.as_bytes())
+    crate::settings::atomic_write_secret(&config_path, updated.as_bytes())
 }
 
 fn set_codex_goals_feature_text_fallback(existing: &str, enabled: bool) -> String {
-    let mut kept = Vec::new();
-    let mut skipping_features = false;
+    let mut output: Vec<String> = Vec::new();
+    let mut in_features = false;
+    let mut features_header_idx: Option<usize> = None;
+    let mut features_has_other_content = false;
+    let mut wrote_goals = false;
+
+    let finalize_features = |output: &mut Vec<String>,
+                             header_idx: &mut Option<usize>,
+                             has_other: &mut bool,
+                             wrote_goals: &mut bool| {
+        let Some(start) = header_idx.take() else {
+            return;
+        };
+        if enabled {
+            if !*wrote_goals {
+                let mut insert_at = output.len();
+                while insert_at > start + 1 && output[insert_at - 1].trim().is_empty() {
+                    insert_at -= 1;
+                }
+                output.insert(insert_at, "goals = true".to_string());
+                *wrote_goals = true;
+            }
+        } else if !*has_other {
+            // 关闭 goals 且 [features] 中无其他键或注释时，移除空的表头与尾随空行。
+            output.truncate(start);
+        }
+        *has_other = false;
+    };
 
     for line in existing.lines() {
         let trimmed = line.trim();
-        if trimmed == "[features]" {
-            skipping_features = true;
-            continue;
+        let is_table_header = trimmed.starts_with('[')
+            && !trimmed.starts_with("[[")
+            && trimmed
+                .split_once('#')
+                .map_or(trimmed, |(head, _)| head.trim_end())
+                .ends_with(']');
+        let is_array_header = trimmed.starts_with("[[");
+
+        if is_table_header || is_array_header {
+            if in_features {
+                finalize_features(
+                    &mut output,
+                    &mut features_header_idx,
+                    &mut features_has_other_content,
+                    &mut wrote_goals,
+                );
+                in_features = false;
+            }
+            let header_without_comment = trimmed
+                .split_once('#')
+                .map_or(trimmed, |(head, _)| head.trim_end());
+            if header_without_comment == "[features]" {
+                in_features = true;
+                features_header_idx = Some(output.len());
+                features_has_other_content = false;
+                output.push(line.to_string());
+                continue;
+            }
         }
-        if skipping_features && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping_features = false;
+
+        if in_features {
+            if root_line_key(line) == Some("goals") {
+                if enabled && !wrote_goals {
+                    output.push("goals = true".to_string());
+                    wrote_goals = true;
+                }
+                continue;
+            }
+            if !trimmed.is_empty() {
+                features_has_other_content = true;
+            }
         }
-        if !skipping_features {
-            kept.push(line);
-        }
+
+        output.push(line.to_string());
     }
 
-    let mut updated = kept.join("\n").trim_end().to_string();
-    if enabled {
+    if in_features {
+        finalize_features(
+            &mut output,
+            &mut features_header_idx,
+            &mut features_has_other_content,
+            &mut wrote_goals,
+        );
+    }
+
+    let mut updated = output.join("\n").trim_end().to_string();
+    if enabled && !wrote_goals {
         if !updated.is_empty() {
             updated.push_str("\n\n");
         }
@@ -449,7 +518,7 @@ pub fn ensure_active_protocol_proxy_config_in_home(
     if !changed {
         return Ok(false);
     }
-    crate::settings::atomic_write(
+    crate::settings::atomic_write_secret(
         &config_path,
         ensure_trailing_newline(doc.to_string()).as_bytes(),
     )?;
@@ -694,7 +763,7 @@ fn repair_managed_session_provider_in_home(
         anyhow::bail!("Codex 配置已被其他窗口更新，请重试");
     }
     create_live_backup(home, Some(text.as_bytes()), None)?;
-    crate::settings::atomic_write(&path, ensure_trailing_newline(doc.to_string()).as_bytes())?;
+    crate::settings::atomic_write_secret(&path, ensure_trailing_newline(doc.to_string()).as_bytes())?;
     Ok(true)
 }
 
@@ -1074,7 +1143,7 @@ pub fn align_live_config_model_with_goal_thread(
     }
     let mut doc = parse_toml_document(&text)?;
     doc["model"] = toml_edit::value(goal_model.as_str());
-    crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "launcher.goal_thread_model_aligned",
         serde_json::json!({
@@ -3100,8 +3169,12 @@ fn write_codex_live_atomic(
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
 ) -> anyhow::Result<Option<String>> {
-    let result =
-        write_codex_live_atomic_with(home, config_text, auth_bytes, crate::settings::atomic_write)?;
+    let result = write_codex_live_atomic_with(
+        home,
+        config_text,
+        auth_bytes,
+        crate::settings::atomic_write_secret,
+    )?;
     if config_text.is_some() {
         // 「工作位置：WSL」同步开着时把新配置带到 WSL 侧（#3235）；后台线程做，非 Windows 不动。
         crate::wsl_sync::sync_after_codex_write(home);
@@ -3346,7 +3419,7 @@ pub fn cleanup_legacy_official_marketplace_overrides_in_home(home: &Path) -> any
     if read_optional_text(&config_path)? != text {
         anyhow::bail!("Codex 配置已被其他窗口更新，请刷新插件列表重试");
     }
-    crate::settings::atomic_write(
+    crate::settings::atomic_write_secret(
         &config_path,
         ensure_trailing_newline(doc.to_string()).as_bytes(),
     )?;
@@ -4456,7 +4529,7 @@ pub fn align_isolated_instance_windows_settings(
         None => doc.as_table_mut().remove("windows").is_some(),
     };
     if changed {
-        crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+        crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     }
     Ok(changed)
 }
@@ -4495,7 +4568,7 @@ fn ensure_windows_sandbox_usable_with(home: &Path, process_elevated: bool) -> an
         return Ok(false);
     }
     windows["sandbox"] = toml_edit::value("unelevated");
-    crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     // 这是替用户改写了他的配置，留一条诊断记录，方便排障时回溯。
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "launcher.windows_sandbox_downgraded",
@@ -4633,7 +4706,7 @@ pub fn cleanup_unsupported_approval_policies_in_home(home: &Path) -> anyhow::Res
     if !remove_unsupported_approval_policies(&mut doc) {
         return Ok(false);
     }
-    crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     Ok(true)
 }
 
@@ -5182,7 +5255,7 @@ pub fn release_managed_catalog_in_home(
             toml_edit::ImDocument::parse(next.as_str()).is_ok_and(|updated| !updated.contains_key(key)),
             "无法安全注释目录指针，未修改配置。"
         );
-        crate::settings::atomic_write(&path, next.as_bytes())
+        crate::settings::atomic_write_secret(&path, next.as_bytes())
             .map_err(|_| anyhow::anyhow!("无法保存 Codex 配置文件。"))?;
     }
     Ok(Some(preview))
@@ -5228,7 +5301,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
         && filename == std::ffi::OsStr::new(&format!("{}.json", sanitize_catalog_filename(&profile.id)))
     {
         doc.remove("model_catalog_json");
-        crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
+        crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())
             .context("恢复官方模型目录失败")?;
         return Ok(true);
     }
@@ -5269,7 +5342,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     let pointer = managed_catalog_pointer(home, &relative.to_string_lossy(), &contents)?;
     if raw_path == pointer { return Ok(false); }
     doc["model_catalog_json"] = toml_edit::value(pointer);
-    crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
+    crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())
         .context("更新升级后的模型目录指针失败")?;
     Ok(true)
 }
@@ -8246,7 +8319,7 @@ fn read_optional_text(path: &Path) -> anyhow::Result<String> {
             let backup_result = if backup.exists() {
                 Ok(())
             } else {
-                std::fs::write(&backup, &bytes)
+                crate::settings::atomic_write_secret(&backup, &bytes)
             };
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "relay_config.non_utf8_config",
@@ -8278,7 +8351,7 @@ fn read_optional_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 fn restore_optional_file(path: &Path, contents: Option<&[u8]>) -> anyhow::Result<()> {
     match contents {
-        Some(contents) => crate::settings::atomic_write(path, contents),
+        Some(contents) => crate::settings::atomic_write_secret(path, contents),
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -8309,15 +8382,68 @@ pub fn create_live_backup(
         return Ok(None);
     }
 
-    let backup_dir = home
-        .join("backups")
-        .join(format!("codex-plus-live-{}", timestamp_millis()));
-    std::fs::create_dir_all(&backup_dir)?;
+    let backups_root = home.join("backups");
+    std::fs::create_dir_all(&backups_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backups_root, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let base_name = format!("codex-plus-live-{}", timestamp_millis());
+    let mut backup_dir = None;
+    for suffix in 0usize..1000 {
+        let name = if suffix == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{suffix}")
+        };
+        let candidate = backups_root.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+                }
+                backup_dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let backup_dir = match backup_dir {
+        Some(dir) => dir,
+        None => {
+            let candidate = backups_root.join(format!("{base_name}-{}", uuid::Uuid::new_v4().simple()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&candidate)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+            }
+            candidate
+        }
+    };
+
     if let Some(config) = config {
-        std::fs::write(backup_dir.join("config.toml"), config)?;
+        crate::settings::atomic_write_secret(&backup_dir.join("config.toml"), config)?;
     }
     if let Some(auth) = auth {
-        std::fs::write(backup_dir.join("auth.json"), auth)?;
+        crate::settings::atomic_write_secret(&backup_dir.join("auth.json"), auth)?;
     }
     Ok(Some(backup_dir.to_string_lossy().to_string()))
 }
@@ -9990,17 +10116,52 @@ fn table_values(contents: &str, table: &str) -> Option<std::collections::HashMap
     in_table.then_some(values)
 }
 
+fn strip_inline_toml_comment(value: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return value[..idx].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    value.trim_end()
+}
+
 fn unquote_toml_string(value: &str) -> String {
-    let value = value.trim();
-    value
+    let trimmed = value.trim();
+    if let Ok(doc) = format!("v = {trimmed}\n").parse::<DocumentMut>()
+        && let Some(parsed) = doc.get("v").and_then(Item::as_str)
+    {
+        return parsed.to_string();
+    }
+    let cleaned = strip_inline_toml_comment(trimmed).trim();
+    cleaned
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .or_else(|| {
-            value
+            cleaned
                 .strip_prefix('\'')
                 .and_then(|value| value.strip_suffix('\''))
         })
-        .unwrap_or(value)
+        .unwrap_or(cleaned)
         .to_string()
 }
 

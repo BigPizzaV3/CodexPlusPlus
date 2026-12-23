@@ -1303,11 +1303,13 @@ fn thread_markdown_image_extraction_and_validation() {
     let canonical_jpg = jpg.canonicalize().unwrap();
     let canonical_png = png.canonicalize().unwrap();
 
-    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), None, "缺少会话 cwd 时不得放行工作区外任意本地图片");
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
     assert_eq!(resolve_local_image_path("鹈鹕/计算器-123×999.jpg", Some(dir.path())), Some(canonical_jpg.clone()));
-    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), None, "无 cwd 边界时拒绝 file:// 本地图片");
     assert_eq!(resolve_local_image_path("https://example.com/a.jpg", None), None);
-    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), None), None, "非图片文件必须拒绝");
+    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), Some(dir.path())), None, "非图片文件必须拒绝");
 
     #[cfg(unix)]
     {

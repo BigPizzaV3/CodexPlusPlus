@@ -220,7 +220,13 @@ impl OutboundPolicy {
             anyhow::ensure!(state.enabled && !self.stopped(), "微信附件回传未开启");
             validate_allow_from(&state.peers)?;
         }
-        if peer.trim().is_empty() || !super::is_allowed_peer(&state.peers, peer) {
+        if peer.trim().is_empty()
+            || !super::is_allowed_peer(
+                &state.peers,
+                state.desktop_owner.as_deref().unwrap_or(""),
+                peer,
+            )
+        {
             bail!("附件接收方不在允许发送方名单中");
         }
         let (workspace, workspace_identity) = if desktop || state.scope == OutboundScope::All {

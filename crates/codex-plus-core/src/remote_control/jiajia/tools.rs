@@ -223,8 +223,8 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 impl Jiajia {
     /// 执行一个工具，返回给模型读的文本。
     pub async fn call_tool(&self, name: &str, args: &Value) -> anyhow::Result<String> {
-        // 工具清单是加加会话共用的（网页和微信是同一个加加），所以 focus_thread 不按入口隐藏，而是看这句话是谁说的。
-        if name == "focus_thread" && !self.last_sender_is_weixin() {
+        // 工具清单是加加会话共用的（网页和微信是同一个加加），所以 focus_thread 不按入口隐藏，而是按当前轮次的强类型来源校验。
+        if name == "focus_thread" && self.turn_origin() != super::SenderOrigin::Weixin {
             bail!("这个操作只在微信里有效：用户现在是在网页上和你说话，网页上点会话卡片就能进去");
         }
         let service = self.service()?;

@@ -245,8 +245,45 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
+fn has_sensitive_path_component(path: &Path) -> bool {
+    const SENSITIVE_DIRS: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".codex",
+        ".git",
+        "keychains",
+    ];
+    path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        SENSITIVE_DIRS.contains(&lower.as_str())
+    })
+}
+
+fn safe_image_cwd_root(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.canonicalize().ok()?;
+    if !root.is_dir() || root.parent().is_none() {
+        return None;
+    }
+    let home = home_dir().canonicalize().unwrap_or_else(|_| home_dir());
+    // 拒绝将用户家目录本身或其祖先目录（如 /Users、/home、C:\Users）作为图片根目录。
+    if home.starts_with(&root) {
+        return None;
+    }
+    if has_sensitive_path_component(&root) {
+        return None;
+    }
+    Some(root)
+}
+
 /// 将 Markdown 图片路径解析为本机已存在的规范化图片文件路径。
-/// 只放行常见位图图片格式，且在规范化后再校验扩展名（防止符号链接指向非图片文件）。
+/// 只放行常见位图图片格式，且严格限制在当前会话工作目录（非根目录、非家目录、非敏感目录、
+/// 不允许符号链接逃逸）或远程控制上传目录内；拒绝越界绝对路径、`file://`、`~/`。
 pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
     if trimmed.is_empty() {
@@ -294,7 +331,18 @@ pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf
     if !resolved.is_file() || !is_image_name(&resolved.to_string_lossy()) {
         return None;
     }
-    Some(resolved)
+    if let Ok(uploads_root) = uploads_dir().canonicalize()
+        && resolved.starts_with(&uploads_root)
+    {
+        return Some(resolved);
+    }
+    if let Some(cwd_root) = cwd.and_then(safe_image_cwd_root)
+        && resolved.starts_with(&cwd_root)
+        && !has_sensitive_path_component(&resolved)
+    {
+        return Some(resolved);
+    }
+    None
 }
 
 /// 从会话视图或历史分页 JSON 中收集所有被引用的本地图片路径（助手 Markdown 图片 + 用户图片附件）。

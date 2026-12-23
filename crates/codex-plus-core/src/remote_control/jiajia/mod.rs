@@ -66,11 +66,70 @@ pub struct FocusRequest {
 /// 类型擦除的外部资源守卫（例如微信收件目录锁），持有到消息交给模型后再释放。
 pub type AttachmentGuard = Arc<dyn std::any::Any + Send + Sync>;
 
+/// 发送方来源（强类型绑定到每条输入与轮次，避免用可变全局名称字符串判断来源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderOrigin {
+    Local,
+    Weixin,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnContext {
+    role: Role,
+    origin: SenderOrigin,
+}
+
+impl TurnContext {
+    fn from_inputs(inputs: &[Input]) -> Self {
+        let mut role: Option<Role> = None;
+        let mut all_weixin = true;
+        let mut any_device = false;
+        let mut has_user = false;
+        for input in inputs {
+            if let Input::User { role: r, origin, .. } = input {
+                has_user = true;
+                role = Some(role.map_or(*r, |current| current.min(*r)));
+                if *origin != SenderOrigin::Weixin {
+                    all_weixin = false;
+                }
+                if *origin == SenderOrigin::Device {
+                    any_device = true;
+                }
+            }
+        }
+        if !has_user {
+            return Self { role: Role::Message, origin: SenderOrigin::Local };
+        }
+        let origin = if all_weixin {
+            SenderOrigin::Weixin
+        } else if any_device {
+            SenderOrigin::Device
+        } else {
+            SenderOrigin::Local
+        };
+        Self { role: role.unwrap_or(Role::Message), origin }
+    }
+
+    fn narrow(self, incoming: Self) -> Self {
+        let origin = if self.origin == SenderOrigin::Weixin && incoming.origin == SenderOrigin::Weixin {
+            SenderOrigin::Weixin
+        } else if self.origin == SenderOrigin::Device || incoming.origin == SenderOrigin::Device {
+            SenderOrigin::Device
+        } else {
+            SenderOrigin::Local
+        };
+        Self { role: self.role.min(incoming.role), origin }
+    }
+}
+
 /// 交给加加的一条输入。
 #[derive(Clone)]
 enum Input {
     User {
         text: String,
+        role: Role,
+        origin: SenderOrigin,
         attachments: Vec<super::uploads::Attachment>,
         guard: Option<AttachmentGuard>,
     },
@@ -91,7 +150,7 @@ impl Input {
 
     fn without_attachments(self) -> Self {
         match self {
-            Input::User { text, .. } => Input::User { text, attachments: Vec::new(), guard: None },
+            Input::User { text, role, origin, .. } => Input::User { text, role, origin, attachments: Vec::new(), guard: None },
             other => other,
         }
     }
@@ -140,6 +199,8 @@ struct BotThread {
     running: bool,
     /// 下一轮前换新会话（上下文太长、清空了聊天、改了记忆）。
     rotate: bool,
+    /// 当前轮次绑定的发送方权限与来源，本轮结束后清除。
+    turn_context: Option<TurnContext>,
     /// 当前轮次携带的外部资源守卫（例如微信收件目录锁），本轮结束后释放。
     guards: Vec<AttachmentGuard>,
 }
@@ -170,12 +231,12 @@ pub struct Jiajia {
     watcher: tokio::sync::Mutex<Watcher>,
     /// thinking 时正在做什么（给网页显示「正在查看会话…」）。
     status: Mutex<(bool, Option<String>)>,
-    /// 最近一次和加加说话的设备权限：改会话设置这类工具要「完全控制」。
-    sender_role: Mutex<Role>,
+    /// 当前正在执行轮次绑定的权限与来源（不因并发的新消息而提权或篡改来源）。
+    active_turn_context: Mutex<Option<TurnContext>>,
+    /// 尚无运行中轮次时的最近一次输入上下文（仅在无活跃轮次时兜底）。
+    fallback_turn_context: Mutex<Option<TurnContext>>,
     /// 加加用 read_thread 看过的每个会话的最后一轮：这一轮的跑完 / 出错不用再告诉它（它已经知道了）。
     seen_ends: Mutex<HashMap<String, String>>,
-    /// 最近一条用户消息是从哪儿来的（`by`）：`focus_thread` 只在用户是从微信说话时有效。
-    last_sender: Mutex<Option<String>>,
     /// 等微信桥取走的「进入专注」请求。
     focus_request: Mutex<Option<FocusRequest>>,
     changed: watch::Sender<u64>,
@@ -193,9 +254,9 @@ impl Jiajia {
             queue: Mutex::new(VecDeque::new()),
             watcher: tokio::sync::Mutex::new(Watcher::default()),
             status: Mutex::new((false, None)),
-            sender_role: Mutex::new(Role::Message),
+            active_turn_context: Mutex::new(None),
+            fallback_turn_context: Mutex::new(None),
             seen_ends: Mutex::new(HashMap::new()),
-            last_sender: Mutex::new(None),
             focus_request: Mutex::new(None),
             changed: watch::channel(0).0,
             tool_token: super::generate_token(),
@@ -232,13 +293,28 @@ impl Jiajia {
         self.changed.send_modify(|version| *version += 1);
     }
 
-    pub fn sender_role(&self) -> Role {
-        *self.sender_role.lock().unwrap_or_else(|e| e.into_inner())
+    fn current_turn_context(&self) -> TurnContext {
+        if let Some(active) = *self.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) {
+            return active;
+        }
+        self.fallback_turn_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(TurnContext { role: Role::Message, origin: SenderOrigin::Local })
     }
 
-    /// 最近一条用户消息是不是本人从微信发的。
+    pub fn sender_role(&self) -> Role {
+        self.current_turn_context().role
+    }
+
+    /// 当前轮次的发送方来源（强类型）。
+    pub fn turn_origin(&self) -> SenderOrigin {
+        self.current_turn_context().origin
+    }
+
+    /// 当前轮次是不是本人从微信发的。
     pub fn last_sender_is_weixin(&self) -> bool {
-        self.last_sender.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(WEIXIN_SENDER)
+        self.turn_origin() == SenderOrigin::Weixin
     }
 
     /// 微信桥取走「进入专注」请求（取一次就没了；过期的丢掉）。
@@ -540,9 +616,25 @@ impl Jiajia {
 
     // ---------- 聊天 ----------
 
-    /// 用户发来一条消息。
+    /// 用户发来一条消息（兼容旧签名：由 `by` 推断本地/微信来源；远程设备请调用 [`send_from`]）。
     pub async fn send(self: &Arc<Self>, text: &str, by: Option<String>, role: Role) -> anyhow::Result<Value> {
-        self.send_with_attachments(text, by, role, Vec::new(), Vec::new(), None).await
+        let origin = if by.as_deref() == Some(WEIXIN_SENDER) {
+            SenderOrigin::Weixin
+        } else {
+            SenderOrigin::Local
+        };
+        self.send_from(text, by, role, origin).await
+    }
+
+    /// 带显式强类型来源地发送一条消息，避免远程设备通过将名称设为「微信」伪造微信来源。
+    pub async fn send_from(
+        self: &Arc<Self>,
+        text: &str,
+        by: Option<String>,
+        role: Role,
+        origin: SenderOrigin,
+    ) -> anyhow::Result<Value> {
+        self.send_with_attachments_and_origin(text, by, role, origin, Vec::new(), Vec::new(), None).await
     }
 
     pub(crate) async fn send_with_attachments(
@@ -554,6 +646,24 @@ impl Jiajia {
         documents: Vec<(String, String)>,
         guard: Option<AttachmentGuard>,
     ) -> anyhow::Result<Value> {
+        let origin = if by.as_deref() == Some(WEIXIN_SENDER) {
+            SenderOrigin::Weixin
+        } else {
+            SenderOrigin::Local
+        };
+        self.send_with_attachments_and_origin(text, by, role, origin, attachments, documents, guard).await
+    }
+
+    async fn send_with_attachments_and_origin(
+        self: &Arc<Self>,
+        text: &str,
+        by: Option<String>,
+        role: Role,
+        origin: SenderOrigin,
+        attachments: Vec<super::uploads::Attachment>,
+        documents: Vec<(String, String)>,
+        guard: Option<AttachmentGuard>,
+    ) -> anyhow::Result<Value> {
         let text = text.trim();
         if text.is_empty() {
             bail!("缺少 text");
@@ -561,8 +671,7 @@ impl Jiajia {
         if !self.store().settings.configured {
             bail!("先选一个模型");
         }
-        *self.sender_role.lock().unwrap_or_else(|e| e.into_inner()) = role;
-        *self.last_sender.lock().unwrap_or_else(|e| e.into_inner()) = by.clone();
+        *self.fallback_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnContext { role, origin });
         let id = self.store().push(ChatMessage {
             id: 0,
             at: 0,
@@ -586,6 +695,8 @@ impl Jiajia {
             .collect();
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(Input::User {
             text: prompt,
+            role,
+            origin,
             attachments: images,
             guard,
         });
@@ -714,6 +825,12 @@ impl Jiajia {
             if let Some(running) = bot.as_mut() {
                 if let Some(sidecar) = running.sidecar.upgrade().filter(|sidecar| sidecar.is_alive()) {
                     let thread_id = running.thread_id.clone();
+                    let steered_ctx = TurnContext::from_inputs(&user);
+                    let next_ctx = running
+                        .turn_context
+                        .map_or(steered_ctx, |current| current.narrow(steered_ctx));
+                    running.turn_context = Some(next_ctx);
+                    *self.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_ctx);
                     let guards = self
                         .steer_with(running.turn_id.clone(), user, |turn_id, parts| {
                             let sidecar = sidecar.clone();
@@ -739,12 +856,22 @@ impl Jiajia {
         if inputs.is_empty() {
             return;
         }
+        let turn_ctx = TurnContext::from_inputs(&inputs);
         let result = async {
             self.ensure_thread(&mut bot).await?;
             let running = bot.as_mut().context("加加的会话没建起来")?;
             let sidecar = running.sidecar.upgrade().context("后台进程已退出")?;
+            running.turn_context = Some(turn_ctx);
+            *self.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(turn_ctx);
             let params = self.build_turn_start_params(&running.thread_id, &inputs, now_ms());
-            let started = sidecar.call("turn/start", params).await?;
+            let started = match sidecar.call("turn/start", params).await {
+                Ok(started) => started,
+                Err(error) => {
+                    running.turn_context = None;
+                    *self.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(error);
+                }
+            };
             running.turn_id = started.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
             running.running = true;
             running.guards = Input::take_guards(inputs);
@@ -788,7 +915,7 @@ impl Jiajia {
         let started = sidecar.call("thread/start", params).await.context("建加加的会话失败")?;
         let thread_id = started.pointer("/thread/id").and_then(Value::as_str).context("thread/start 没有返回会话 ID")?.to_string();
         tokio::spawn(listen_boxed(Arc::downgrade(self), sidecar.events(), thread_id.clone()));
-        *bot = Some(BotThread { thread_id, sidecar: Arc::downgrade(&sidecar), turn_id: None, running: false, rotate: false, guards: Vec::new() });
+        *bot = Some(BotThread { thread_id, sidecar: Arc::downgrade(&sidecar), turn_id: None, running: false, rotate: false, turn_context: None, guards: Vec::new() });
         Ok(())
     }
 
@@ -888,8 +1015,10 @@ impl Jiajia {
                     if let Some(bot) = bot.as_mut() {
                         bot.running = false;
                         bot.turn_id = None;
+                        bot.turn_context = None;
                         bot.guards.clear();
                     }
+                    *self.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 if let Some(error) = params.pointer("/turn/error/message").and_then(Value::as_str) {
                     self.push_message("notice", format!("加加这一轮出错了：{}", events::clip(error, 300)), vec![], None);
@@ -1207,6 +1336,7 @@ async fn listen(jiajia: Weak<Jiajia>, mut events: tokio::sync::broadcast::Receiv
         let mut bot = jiajia.bot.lock().await;
         if bot.as_ref().is_some_and(|bot| bot.thread_id == thread_id && bot.running) {
             *bot = None;
+            *jiajia.active_turn_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
             drop(bot);
             jiajia.set_status(false, None);
             jiajia.push_message("notice", "后台进程退出了，加加这一轮没说完。再发一次试试。".into(), vec![], None);
@@ -1275,6 +1405,7 @@ mod tests {
             turn_id: None,
             running: true,
             rotate: false,
+            turn_context: None,
             guards: Vec::new(),
         });
 
@@ -1334,8 +1465,8 @@ mod tests {
             let (_dir, jiajia) = test_jiajia();
             let guard_token = Arc::new(());
             let user = vec![
-                Input::User { text: "第一句".into(), attachments: vec![img("a.png", "/inbox/a.png")], guard: Some(guard_token.clone()) },
-                Input::User { text: "第二句".into(), attachments: vec![], guard: None },
+                Input::User { text: "第一句".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![img("a.png", "/inbox/a.png")], guard: Some(guard_token.clone()) },
+                Input::User { text: "第二句".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![], guard: None },
             ];
             let mut calls = 0usize;
             let guards = jiajia
@@ -1363,8 +1494,8 @@ mod tests {
         let (_dir, jiajia) = test_jiajia();
         let guard_token = Arc::new(());
         let user = vec![
-            Input::User { text: "先帮我跑单测".into(), attachments: vec![], guard: None },
-            Input::User { text: "顺便看截图".into(), attachments: vec![img("err.png", "/inbox/err.png")], guard: Some(guard_token.clone()) },
+            Input::User { text: "先帮我跑单测".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![], guard: None },
+            Input::User { text: "顺便看截图".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![img("err.png", "/inbox/err.png")], guard: Some(guard_token.clone()) },
         ];
         let mut calls: Vec<Vec<Value>> = Vec::new();
         let guards = jiajia
@@ -1395,8 +1526,8 @@ mod tests {
         let (_dir, jiajia) = test_jiajia();
         let guard_token = Arc::new(());
         let user = vec![
-            Input::User { text: "纯文字".into(), attachments: vec![], guard: None },
-            Input::User { text: "带图文字".into(), attachments: vec![img("err.png", "/inbox/err.png")], guard: Some(guard_token.clone()) },
+            Input::User { text: "纯文字".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![], guard: None },
+            Input::User { text: "带图文字".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![img("err.png", "/inbox/err.png")], guard: Some(guard_token.clone()) },
         ];
         jiajia
             .steer_with(Some("turn-1".into()), user, |_, parts| {
@@ -1421,7 +1552,7 @@ mod tests {
         let (_dir, jiajia) = test_jiajia();
         let mut calls = 0usize;
         jiajia
-            .steer_with(Some("turn-1".into()), vec![Input::User { text: "纯文字".into(), attachments: vec![], guard: None }], |_, _| {
+            .steer_with(Some("turn-1".into()), vec![Input::User { text: "纯文字".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![], guard: None }], |_, _| {
                 calls += 1;
                 async { Err(rpc_err(-32602, "invalid input")) }
             })
@@ -1437,7 +1568,7 @@ mod tests {
         jiajia
             .steer_with(
                 Some("turn-1".into()),
-                vec![Input::User { text: "带图".into(), attachments: vec![img("a.png", "/inbox/a.png")], guard: Some(guard_token.clone()) }],
+                vec![Input::User { text: "带图".into(), role: Role::Full, origin: SenderOrigin::Weixin, attachments: vec![img("a.png", "/inbox/a.png")], guard: Some(guard_token.clone()) }],
                 |_, _| {
                     calls += 1;
                     async { Err(anyhow::anyhow!("侧车 turn/steer 超时")) }
@@ -1479,6 +1610,7 @@ mod tests {
             turn_id: None,
             running: false,
             rotate: false,
+            turn_context: None,
             guards: Vec::new(),
         });
 
@@ -1516,6 +1648,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             running: true,
             rotate: false,
+            turn_context: None,
             guards: Vec::new(),
         });
         assert!(jiajia.new_chat().await.is_err());
@@ -1523,7 +1656,7 @@ mod tests {
 
         // 队列非空时拒绝
         jiajia.bot.lock().await.as_mut().unwrap().running = false;
-        jiajia.queue.lock().unwrap().push_back(Input::User { text: "排队中".into(), attachments: vec![], guard: None });
+        jiajia.queue.lock().unwrap().push_back(Input::User { text: "排队中".into(), role: Role::Full, origin: SenderOrigin::Local, attachments: vec![], guard: None });
         assert!(jiajia.new_chat().await.is_err());
         assert_eq!(jiajia.store().settings.chat_start_after, 0);
 
