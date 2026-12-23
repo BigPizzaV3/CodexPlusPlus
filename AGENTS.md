@@ -1,150 +1,122 @@
 # AGENTS.md
 
-本文件为 CodexPlusPlus 的工作规范，指导 agent 在本仓库工作。
+本文件记录 CodexPlusPlus 仓库中需要长期遵守的工作约定。路径、命令和架构描述应以当前源码、manifest 与脚本为准，功能或目录迁移后同步更新本文件。
 
-## 项目概述
+## 项目结构
 
-本仓库是用户自己的 [CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus) 仓库，支持按模型粒度配置上下文窗口与自动压缩阈值（对应 issue #1171 / #931）。
+这是一个 Rust workspace 与 Tauri 桌面应用。核心能力包括 Codex 配置与启动管理、供应商和模型目录、网关、数据管理，以及 Codex / Claude Desktop 扩展。
 
-采用 codex 原生 `model_catalog_json` 机制：通过 `model_list` 后缀语法（如 `deepseek-v4-pro[1M]`）声明每模型窗口，由 CodexPlusPlus 生成 catalog 文件并注入 config.toml 指针，codex 客户端运行时按模型识别各自窗口。
+- `crates/codex-plus-core/`：核心逻辑、配置、网关、启动与扩展运行时
+- `crates/codex-plus-data/`：持久化与数据访问
+- `apps/codex-plus-manager/`：Tauri 管理器，React + TypeScript 前端
+- `apps/codex-plus-launcher/`：独立启动器
+- `assets/inject/renderer-inject/`：注入 Codex 页面并由脚本组装的分片
+- `assets/extensions/`、`assets/inject/`：内置扩展和页面运行时
+- `docs/`：设计、调研、计划、测试记录与发布说明
+- `scripts/`：构建、组装、验证、发布和本地开发脚本
 
-## 仓库结构
+不要仅凭本文件中的示例推断当前实现。先用 `rg` 查找符号，再阅读调用方和相邻测试。
 
-- `crates/codex-plus-core/` — 核心 Rust 库（配置生成、catalog 解析、数据模型）
-- `apps/codex-plus-manager/` — Tauri 桌面应用，前端 React+TS
-- `crates/codex-plus-data/` — 数据持久化
-- `docs/` — 项目的设计文档、调研、计划
+## 常用代码入口
 
-## 关键代码位置
+- 供应商模型与窗口数据：`crates/codex-plus-core/src/settings.rs` 中的 `RelayProfile`
+- 供应商应用和配置生成：`crates/codex-plus-core/src/relay_config.rs`
+- 模型目录解析和生成：`crates/codex-plus-core/src/model_catalog.rs`
+- 管理器供应商编辑器：`apps/codex-plus-manager/src/RelayEditor.tsx`
+- 管理器模型窗口序列化：`apps/codex-plus-manager/src/model-windows.ts`
+- 管理器应用入口：`apps/codex-plus-manager/src/App.tsx`
+- 拓展公开接口：`assets/inject/renderer-inject/91-extension-api.js`
+- 注入样式和菜单：`assets/inject/renderer-inject/10-style.js`、`20-menu.js`
 
-- 数据模型：`crates/codex-plus-core/src/settings.rs` 的 `RelayProfile` 结构体
-- 配置生成：`crates/codex-plus-core/src/relay_config.rs` 的 `apply_context_limits_to_config`
-- catalog 解析：`crates/codex-plus-core/src/model_catalog.rs` 的 `parse_model_catalog_json_models`
-- apply 流程入口：`crates/codex-plus-core/src/relay_config.rs` 的 `apply_relay_profile_to_home_with_switch_rules`
-- 前端模型列表：`apps/codex-plus-manager/src/App.tsx` 的 `modelList` textarea
+符号名和 UI 结构可能变化，修改前再次确认定义与调用位置。
 
-## 安全规则
+## 通用约定
 
-- 禁止批量删除、rm -rf、rmdir /s
-- 删除只能单个文件，删除前确认
-- 清理历史本地构建统一走 `node scripts/prune-local-builds.mjs --apply`（移入废纸篓，可恢复），不要自行 rm -rf
-- 禁止 sudo、提权、curl | bash
-- 禁止泄露密钥、.env、auth.json、config.toml 凭据
-- 不擅自改 Cargo.toml、package.json、.gitignore（除非任务必需）
+- 对话使用中文，代码可用英文，注释优先中文。
+- 保持 Rust、React 和 TypeScript 现有风格，做满足需求的最小改动。
+- 新行为优先显式 opt-in，并保留既有数据和调用方依赖的行为。
+- 不擅自安装依赖或运行来源、作用不明的脚本。
+- 不擅自改 `Cargo.toml`、`package.json`、锁文件或 `.gitignore`。确属任务所需时只改必要项，并一并验证依赖与锁文件一致。
 
-## 命令执行
+## 安全与本机数据
 
-- 不运行未知脚本、不擅自装依赖
-- 测试用 cargo test，不另起工具链
+- 不批量删除文件，不使用 `rm -rf`、`rmdir /s` 或提权命令。需要清理本地历史构建时使用下文指定脚本。
+- 不输出、复制或提交密钥、`.env`、`auth.json` 及含凭据的 `config.toml`。日志、测试样例和截图先检查脱敏。
+- 测试不得读写用户真实的 Codex、Claude 或应用状态目录。
+- 获取家目录、配置目录、数据目录和桌面目录时复用 `codex-plus-core::user_dirs`，不要在业务代码中绕过它直接调用 `directories`。Windows 上 `directories` 可能使用系统已知文件夹而忽略测试环境变量。
+- 不把访问真实服务、账户或用户数据作为普通测试的隐含前提。确需联机或本机应用的测试应沿用已有测试标记和夹具。
 
-## 编码规范
+## 测试与验证
 
-- 对话用中文，代码可用英文，注释尽量中文
-- 保持现有代码风格统一（Rust 标准、React+TS）
-- 改动隔离 + opt-in，不破坏现有 per-profile 单值行为
-- 不做需求外的操作
+### Rust
 
-## 拓展接口约定
+- core 与 data 的普通集成测试集中在各自的 `tests/all/` 测试程序。新增文件要在同目录 `main.rs` 登记。
+- core 中需要独占进程的测试可以单独留在 `crates/codex-plus-core/tests/`，例如会修改进程级端口环境或启动常驻 helper 的测试。
+- 每个测试程序在 main 之前调用 `codex_plus_core::test_sandbox::enter()`。沿用现有 `#[ctor::ctor]` 写法。新增测试程序须覆盖到 `tests/all/test_sandbox.rs` 的契约检查。
+- 合并在同一测试程序中的用例如需改进程级路径覆盖、诊断日志路径或环境变量，先拿 `common::global_state_lock()`。
+- 单独跑 core 测试文件可用 `cargo test -p codex-plus-core --test all relay_config::`。data 对应示例为 `cargo test -p codex-plus-data --test all provider_sync::`。
+- 断言配置结果时检查最终写出的 TOML 或 JSON。修改行为时同步调整对应测试。
 
-`window.codexPlus` 是开放给第三方用户脚本的接口层（`assets/inject/renderer-inject/91-extension-api.js`）。
-改动这里要遵守：
+### 管理器前端
 
-- **已发布的类名与 `codexPlus.constants` 不再更名**，新增用新名字。第三方脚本按字面量依赖它们。
-- **路由默认不开放**。`codexPlusExtensionRoutes` 是白名单，新增路由时要显式决定是否放给拓展；
-  `/settings/set`、`/delete` 这类写能力不开放。契约测试会守住这条。
-- **注册表持久、DOM 瞬态**。消费方不能缓存 DOM 引用，每次重建都要从注册中心读数据。
-  见 `01-registry.js` 顶部的生命周期说明。
-- **扫描调度**：拓展插入的节点必须带 `data-codex-plus-ext` 属性，否则会触发自喂扫描循环
-  （issue #1960）。选择器按「有归属/无归属」两档登记，不要按脚本逐个登记，会耗尽配额。
-- 改分片后必须跑 `node scripts/assemble-renderer-inject.mjs` 重新组装产物。
+管理器自己的 npm manifest 在 `apps/codex-plus-manager/`，仓库根目录没有 npm manifest。按改动范围选择验证命令：
 
-## 注入 Codex 的界面：和 Codex 原生一样
+- `npm test --prefix apps/codex-plus-manager`
+- `npm run check --prefix apps/codex-plus-manager`
+- `npm run vite:build --prefix apps/codex-plus-manager`
 
-注入到 Codex 里的界面（拓展页、供应商页、任务面板等 `renderer-inject` 分片）要尽量复用 Codex 自己的样式，
-做得和 Codex 原生组件一样，减少割裂感。
+避免为了验证而引入新的依赖或改写锁文件。
 
-- **先量原生组件再动手**：在隔离 Codex 实例（独立 `--user-data-dir` + 调试端口）里找到同类原生组件，
-  用 CDP 读计算样式和它 class 引用的 CSS 变量（尺寸、圆角、内边距、颜色、阴影、模糊），照着实现，不自己另定一套。
-- **不用原生 HTML 控件**：`<select>` 这类控件的弹出层不跟主题，样子也和 Codex 不一样。下拉、菜单复用
-  `10-style.js` 里的 `.codex-plus-menu-trigger` / `.codex-plus-menu-popover` / `.codex-plus-menu-item`
-  （照 Codex「更改权限」「推理强度」菜单实测），用法见 `41-extension-sources.js` 的排序菜单。
-- **颜色、阴影引用 Codex 变量并给兜底**，浅色主题会自动跟着变，例如：
-  - `--color-surface-elevated-secondary`：浮层底
-  - `--shadow-dropdown-overlay`：已包含 0.5px 描边
-  - `--color-token-list-hover-background`：悬停底色
-  - `--color-text-tertiary`：次要文字
-- **按键在 window 捕获阶段接**：Codex 会在 document 捕获阶段把按键截进输入框。
-- **改了 CSS 不用手动加版本号**：`installStyle` 按样式全文哈希判断，同页重新注入也会换成新样式表。
-- 交付前把截图和对应的原生组件并排对照。
+## Renderer 注入与拓展 API
 
-## 测试约定
+`window.codexPlus` 是供第三方脚本使用的公开接口，按长期兼容接口维护。
 
-- 沿用现有 `#[test]` + tempfile 风格（见 `crates/codex-plus-core/tests/all/relay_config.rs`）
-- core / data 的集成测试合并为一个测试程序 `tests/all/`（每个文件是 `main.rs` 里的一个 `mod`），
-  新测试文件放进 `tests/all/` 并在 `main.rs` 登记，不要再在 `tests/` 下直接加文件（每个都会多链接一次整个 core）。
-  只跑某个文件：`cargo test -p codex-plus-core --test all relay_config::`
-- 合并后各文件的用例在同一进程并行：改进程级状态（设置路径覆盖、诊断日志路径、环境变量）的用例
-  必须先拿 `common::global_state_lock()`；需要独占进程的（改 `CODEX_PLUS_STATE_DIR`、常驻 helper 单例）
-  才单独留在 `tests/` 下
-- 测试不许碰用户的真实目录：每个测试程序在 main 之前进家目录沙箱（`codex_plus_core::test_sandbox`，
-  `#[ctor::ctor]` 调 `test_sandbox::enter()`，HOME 指到临时目录、清掉 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` /
-  `CODEX_PLUS_STATE_DIR` 等）。新增测试程序照 `tests/all/main.rs` 末尾接上，契约测试 `test_sandbox::` 会查
-- 代码里取家目录 / 配置 / 数据 / 桌面目录统一走 `codex_plus_core::user_dirs`，不直接用 `directories`：
-  Windows 上 `directories` 走已知文件夹接口、不看环境变量，绕过它沙箱就挡不住（契约测试同样会查）
-- 断言读 config.toml 文本，如 `assert!(config.contains("model_catalog_json"))`
-- 改行为要同步改/加对应测试
+- 已发布的类名和 `codexPlus.constants` 不重命名，新增接口使用新名称。
+- `codexPlusExtensionRoutes` 是路由白名单。新增路由要显式判断是否对拓展开放。设置写入、删除等有副作用的内部路由默认不开放。
+- 注册表数据可持久保存，DOM 节点会被页面重建。消费方每次需要 DOM 时从注册中心重新查询，不缓存失效引用。
+- 扩展插入的 DOM 节点需带 `data-codex-plus-ext`，避免扫描器反复扫描自己插入的节点。选择器按有归属和无归属的类别登记，不按脚本逐个登记。
+- 修改 `assets/inject/renderer-inject/` 分片后运行 `node scripts/assemble-renderer-inject.mjs` 更新组装产物。可用 `node scripts/assemble-renderer-inject.mjs --check` 检查产物是否同步。
 
-## 改完即构建启动（硬性要求）
+## Codex 内注入界面
 
-每次改动完成、测试通过后，必须构建并启动本地实例，供用户在应用里实测。
+注入 Codex 的拓展页、供应商页、任务面板等界面应尽量复用 Codex 原生视觉和交互。
 
-推荐一条命令：`node scripts/relaunch-local.mjs`
-（它会 `npm run vite:build` → `cargo build --release -p codex-plus-manager` → 原地替换固定 bundle 的二进制
-→ `codesign` → `open` → 清理旧构建；`--skip-build` / `--no-open` 可分别跳过构建和启动。）
+- 动手前在隔离的 Codex 实例中检查同类原生组件，用 CDP 核对计算样式和 CSS 变量，再实现尺寸、圆角、间距、颜色、阴影和模糊。
+- 避免用原生 `<select>` 等主题不一致的控件。菜单复用 `10-style.js` 中 `.codex-plus-menu-trigger`、`.codex-plus-menu-popover`、`.codex-plus-menu-item`，参考 `41-extension-sources.js` 的排序菜单。
+- 颜色和阴影优先用 Codex CSS 变量并提供 fallback，例如 `--color-surface-elevated-secondary`、`--shadow-dropdown-overlay`、`--color-token-list-hover-background`、`--color-text-tertiary`。
+- Codex 会在 document 捕获阶段处理部分按键。需要接管时在 `window` 捕获阶段处理，并验证输入框、菜单和快捷键行为。
+- `installStyle` 根据样式全文哈希识别更新，修改 CSS 不需要手工递增版本号。
+- 完成注入界面改动后，将实现截图与对应原生组件截图并排核对。
 
-固定 bundle 的规则：
+## Claude Desktop 完整功能模式
 
-- 固定使用 `dist/local-build/Codex++.app`，只替换 `Contents/MacOS/CodexPlusPlus`
-- 保留 bundle 的 `Info.plist` / `LSEnvironment` 和同级 `state/`，测试配置才能跨构建延续
-- 若旧实例在运行，先 `pkill -f 'dist/local-build/Codex++.app/Contents/MacOS'` 再替换
-- 交付前清理历史构建：`node scripts/prune-local-builds.mjs --apply`（移入废纸篓，可恢复；relaunch 脚本会自动执行）
+Claude Desktop 完整功能模式的共享核心来自 ClaudeMom 仓库 `crates/claude-local`，由 `crates/codex-plus-core/Cargo.toml` 以 git `rev` 固定版本。
 
-**不要再新建 `dist/local-build-<任务名>-<时间戳>` 目录，也不要按任务改名或改 bundle id。**
-每个副本都会以独立 bundle id 注册进 LaunchServices，Finder / Launchpad 里就会堆出一排同名 Codex++（已踩过坑）。
+- Codex++ 宿主逻辑位于 `crates/codex-plus-core/src/claude_local_backend.rs`，补丁版 Desktop 的宿主集成在 `claude_localization.rs` 及 `assets/claude-localization/`。
+- 完整功能模式的本地服务、证书、真实 profile 切换和启动流程改到 ClaudeMom 仓库。先在上游测试并提交，再运行 `node scripts/bump-claude-local.mjs` 更新本仓库依赖和 `Cargo.lock`。
+- `node scripts/bump-claude-local.mjs --check` 只检查依赖是否落后。`.github/workflows/check-claude-local.yml` 会定期检查。
+- 本地联调如需临时使用 ClaudeMom 工作树，在根 `Cargo.toml` 配置 `[patch]`，验证后移除，不提交该临时配置。
 
-`dist/local-build/Codex++.app` 丢失时，从 `/Applications/Codex++.app` 复制一份，补 `LSEnvironment`
-（`CODEX_PLUS_STATE_DIR=<仓库>/dist/local-build/state`、`CODEX_PLUS_MANAGER_GUARD_PORT=63122`、
-`CODEX_PLUS_LAUNCHER_GUARD_PORT=63123`）后按上面流程使用。
+## 本地构建与实测
 
-不要在只跑完测试就交付；构建启动属于交付的一部分。
+修改会影响应用行为、界面或注入资源的代码后，先跑对应测试和前端检查，再构建并启动固定本地实例：
 
-## Claude Desktop 完整功能模式（claude-local，与 ClaudeMom 共用）
+```sh
+node scripts/relaunch-local.mjs
+```
 
-完整功能模式的核心不在本仓库：在 [ClaudeMom](https://github.com/BigPizzaV3/ClaudeMom) 仓库的
-`crates/claude-local`（本地兼容服务 Node 脚本、证书、真实 profile 切换、启动 / 停止、会话同步、Desktop 探测），
-`codex-plus-core` 以 git 依赖按 `rev` 钉住引用它。ClaudeMom 是只做这件事的独立程序，两边只维护这一份。
+脚本会构建前端和 release manager，替换固定 bundle、签名并启动。`--skip-build` 可复用现有 release 二进制，`--no-open` 可跳过启动。仅改文档时不需要重建应用。
 
-- Codex++ 这边只有宿主实现 `crates/codex-plus-core/src/claude_local_backend.rs`：设置（`claudeDesktopLocal`）、
-  经网关的上游（`claude-desktop-local` 绑定）、常驻 helper 听写、3p 模式。对外函数名不变，管理器不用关心拆分。
-- 改完整功能模式的行为（代理脚本、证书、profile、启动流程）去 ClaudeMom 仓库改、测、推，再把这里的 `rev` 升上去。
-  升级用 `node scripts/bump-claude-local.mjs`（改 `rev`、更新 `Cargo.lock`、列出带进来的提交）；加 `--check` 只检查是否落后，
-  `check-claude-local.yml` 每天跑一次，落后时失败。
-  本地联调可在根 `Cargo.toml` 临时加
-  `[patch."https://github.com/BigPizzaV3/ClaudeMom"] claude-local = { path = "../ClaudeMom/crates/claude-local" }`，**不要提交**。
-- 补丁 Desktop（汉化副本，`claude_localization.rs` + `assets/claude-localization/`）仍在本仓库，Desktop 探测调 claude-local。
+- 固定 bundle 为 `dist/local-build/Codex++.app`。只替换应用二进制及脚本明确维护的图标资源，保留 `Info.plist`、`LSEnvironment` 和同级 `state/`。
+- 不创建按任务或时间命名的 `dist/local-build-*`。脚本会识别并停止固定实例中的管理器进程，保留仍被客户端使用的 MCP 与 hook 进程。
+- `dist/local-build/Codex++.app` 缺失时，复制 `/Applications/Codex++.app` 到固定位置，并设置 `LSEnvironment`。本机状态目录设为 `<仓库>/dist/local-build/state`，guard 端口使用 63122 和 63123。
+- 交付前按需预览并清理历史本地构建：先运行 `node scripts/prune-local-builds.mjs` 检查清单，再运行 `node scripts/prune-local-builds.mjs --apply`。旧构建移入废纸篓，固定实例、正在使用、近期变更和带 `.keep` 的目录会受保护。
 
-## 提交与合入
+## 提交与发布
 
-- 默认直接提交并合入 `main`。
-- 仅在用户明确要求时创建 PR。
-- 提交信息、PR 描述里不加 `Co-Authored-By: Claude …` 等 AI 署名；本地 `.git/hooks/commit-msg` 也会自动删掉这一行。
-
-## 发版
-
-- 先在 `CHANGELOG.md` 顶部写好 `## X.Y.Z - YYYY-MM-DD` 一节（这一节原样成为 Release 说明），
-  再跑 `node scripts/release.mjs X.Y.Z`（可先加 `--dry-run` 预览）：改 6 处版本号 → 提交 `release: vX.Y.Z` → 打 tag → 原子推送。
-- 推 `v*` tag 触发 `release-assets.yml`：校验版本号 → 建草稿 Release → 构建 Windows / macOS / Linux(.deb + pacman) → 上传 `SHA256SUMS.txt`、`latest.json` → Windows、macOS 齐了自动发布，只有最新版本才标 Latest。
-  Linux 不卡发布：它失败只少 .deb / pacman 这一个附件，事后补跑。
-- 不要再手动 `gh release create` / 在网页上点发布；网页发布不会触发构建。补跑某个平台用
-  `gh workflow run "Release assets" -f tag=vX.Y.Z -f platform=macos -f publish=true`（`platform` 可选 all / windows / macos / linux）。
-- 版本号文件清单在 `scripts/release-meta.mjs` 的 `VERSION_FILES`，新增带版本号的文件要登记进去。
+- 默认在 `main` 上直接提交合入。只有用户明确要求时才创建 PR。
+- 提交信息和 PR 描述不添加 AI `Co-Authored-By` 署名。
+- 发版前在 `CHANGELOG.md` 顶部准备 `## X.Y.Z - YYYY-MM-DD`。用 `node scripts/release.mjs X.Y.Z --dry-run` 预览，再用 `node scripts/release.mjs X.Y.Z` 执行版本更新、提交、打 tag 和原子推送。
+- 版本文件清单以 `scripts/release-meta.mjs` 中的 `VERSION_FILES` 为准。新增带版本号的文件时同步登记。
+- 推送 `v*` tag 会触发 `.github/workflows/release-assets.yml`，构建 Windows、macOS 和 Linux 安装包（DEB、pacman、RPM），生成 `SHA256SUMS.txt` 与 `latest.json`。Windows x64 和 macOS 是发布门槛，Linux 包失败不会阻止它们发布，可用 `workflow_dispatch` 的 `platform=linux` 补跑。
+- 不手动在网页发布以绕过构建。手动重跑平台构建时使用 Release assets workflow，并在需要时显式启用发布。
