@@ -7791,11 +7791,13 @@ fn normalize_settings_before_save(mut settings: BackendSettings) -> BackendSetti
         codex_plus_core::relay_config::sanitize_common_config_contents(
             &settings.relay_context_config_contents,
         );
-    for profile in &mut settings.relay_profiles {
+    let mut failed_normalization_indices = std::collections::HashSet::new();
+    for (index, profile) in settings.relay_profiles.iter_mut().enumerate() {
         let mut normalized = profile.clone();
         if let Err(error) =
             codex_plus_core::relay_config::normalize_relay_profile_for_storage(&mut normalized)
         {
+            failed_normalization_indices.insert(index);
             log_manager_event(
                 "manager.normalize_relay_profile_for_storage.failed",
                 json!({
@@ -7810,8 +7812,11 @@ fn normalize_settings_before_save(mut settings: BackendSettings) -> BackendSetti
     }
     let common_config = relay_combined_common_config(&settings);
     if !common_config.trim().is_empty() {
-        for profile in &mut settings.relay_profiles {
-            if !profile.use_common_config || profile.config_contents.trim().is_empty() {
+        for (index, profile) in settings.relay_profiles.iter_mut().enumerate() {
+            if failed_normalization_indices.contains(&index)
+                || !profile.use_common_config
+                || profile.config_contents.trim().is_empty()
+            {
                 continue;
             }
             let goals_override = relay_config_goals_value(&profile.config_contents);
@@ -8898,6 +8903,24 @@ pub fn set_manager_agent_focus(mode: String) -> CommandResult<SettingsPayload> {
     match SettingsStore::default().update(serde_json::json!({ "managerAgentFocus": mode })) {
         Ok(_) => settings_payload("已记下使用模式。", "记下使用模式失败"),
         Err(error) => failed(&format!("记下使用模式失败：{error}"), fallback_settings_payload()),
+    }
+}
+
+/// 切换侧栏聚焦的 Agent（纯 UI 状态）：仅增量更新 settings.json 的 `activeTool`，
+/// 不重传整份 `relayProfiles`，避免无关的旧供应商快照阻断侧栏切换并刷爆日志（#3930）。
+#[tauri::command]
+pub fn set_active_tool(tool_id: String) -> CommandResult<SettingsPayload> {
+    let tool_id = tool_id.trim();
+    if tool_id.is_empty() {
+        return failed("无效的工具标识。", fallback_settings_payload());
+    }
+    let parsed = codex_plus_core::tools::ToolId::parse(tool_id);
+    match SettingsStore::default().update(serde_json::json!({ "activeTool": parsed })) {
+        Ok(_) => settings_payload("已切换工具。", "切换工具失败"),
+        Err(error) => failed(
+            &format!("切换工具失败：{error:#}"),
+            fallback_settings_payload(),
+        ),
     }
 }
 
@@ -19622,5 +19645,80 @@ model_reasoning_effort = "high"
         let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
         assert!(!config.contains("stitch"));
         assert!(config.contains("[mcp_servers.node_repl]"));
+    }
+
+    #[test]
+    fn normalize_settings_before_save_preserves_invalid_legacy_gateway_snapshot_config_contents() {
+        // #3930：旧网关快照在 normalize_relay_profile_for_storage 校验失败后，
+        // 不能再被公共配置剥离改写 config_contents，否则会破坏 settings.rs 的「未改旧快照放行」比对。
+        let legacy_config = "model_reasoning_effort = \"high\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\nwire_api = \"responses\"\n";
+        let mut settings = BackendSettings::default();
+        settings.relay_common_config_contents = "model_reasoning_effort = \"high\"\n".to_string();
+        settings.relay_profiles = vec![codex_plus_core::settings::RelayProfile {
+            id: "relay-legacy-gw".to_string(),
+            name: "系统默认".to_string(),
+            relay_mode: codex_plus_core::settings::RelayMode::PureApi,
+            upstream_base_url: "http://127.0.0.1:57321/gw/codex/v1".to_string(),
+            config_contents: legacy_config.to_string(),
+            auth_contents: "{\"OPENAI_API_KEY\":\"cpx_stale\"}".to_string(),
+            use_common_config: true,
+            ..Default::default()
+        }];
+
+        let normalized = normalize_settings_before_save(settings);
+        let profile = normalized
+            .relay_profiles
+            .iter()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap();
+        assert_eq!(
+            profile.config_contents, legacy_config,
+            "校验失败的旧网关快照应保持原 config_contents 不变"
+        );
+    }
+
+    #[test]
+    fn set_active_tool_succeeds_when_inactive_legacy_gateway_snapshot_exists() {
+        // #3930：仅切换侧栏 Agent 时走独立稀疏更新，不被未激活的旧网关快照拦截。
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let legacy_config = "model_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\nwire_api = \"responses\"\n";
+        let raw = json!({
+            "activeTool": "claude-desktop",
+            "activeRelayId": "healthy",
+            "relayProfiles": [
+                {
+                    "id": "healthy",
+                    "name": "正常直连",
+                    "upstreamBaseUrl": "https://api.example.com/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "apiKeys": [{ "id": "default", "name": "默认", "apiKey": "sk-healthy" }],
+                    "activeApiKeyId": "default"
+                },
+                {
+                    "id": "relay-legacy-gw",
+                    "name": "系统默认",
+                    "upstreamBaseUrl": "http://127.0.0.1:57321/gw/codex/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "configContents": legacy_config,
+                    "authContents": "{\"OPENAI_API_KEY\":\"cpx_stale_token\"}",
+                    "useCommonConfig": true
+                }
+            ]
+        });
+        std::fs::write(&settings_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let previous =
+            codex_plus_core::paths::set_settings_path_for_tests(Some(settings_path.clone()));
+
+        let result = set_active_tool("codex".to_string());
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+
+        assert_eq!(result.status, "ok", "message: {}", result.message);
+        assert_eq!(result.payload.settings.active_tool, codex_plus_core::tools::ToolId::Codex);
+        let reloaded = SettingsStore::new(settings_path).load().unwrap();
+        assert_eq!(reloaded.active_tool, codex_plus_core::tools::ToolId::Codex);
     }
 }

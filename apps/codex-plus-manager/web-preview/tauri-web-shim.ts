@@ -951,12 +951,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       return ok({ models: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-reasoner", "deepseek-chat"] }) as T;
     case "load_settings":
     case "save_settings":
+    case "set_active_tool":
     case "reset_settings":
     case "set_settings_path":
     case "reset_settings_path":
     case "refresh_user_script_inventory":
       if (command === "save_settings" && args.settings) {
         Object.assign(demoSettings, args.settings);
+        tools.activeTool = demoSettings.activeTool;
+      } else if (command === "set_active_tool" && typeof args.toolId === "string" && args.toolId.trim()) {
+        demoSettings.activeTool = args.toolId.trim() as typeof demoSettings.activeTool;
         tools.activeTool = demoSettings.activeTool;
       }
       return settingsResult() as T;

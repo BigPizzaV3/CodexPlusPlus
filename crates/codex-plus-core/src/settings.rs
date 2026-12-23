@@ -4793,13 +4793,29 @@ fn settings_revision(bytes: Option<&[u8]>) -> String {
         .unwrap_or_else(|| "missing".to_string())
 }
 
+fn persisted_profile_matches(old: &RelayProfile, candidate: &RelayProfile) -> bool {
+    if old == candidate {
+        return true;
+    }
+    // `base_url` / `api_key` / `model` 标记了 `skip_serializing`，前端回传时可能带上派生值，
+    // 只要最终落盘的持久字段与原存档完全一致，就视为未改动旧快照（#3930）。
+    matches!(
+        (serde_json::to_value(old), serde_json::to_value(candidate)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>) -> anyhow::Result<()> {
     let previous: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
     for profile in &settings.relay_profiles {
         let mut normalized = profile.clone();
         if let Err(error) = crate::relay_config::normalize_relay_profile_for_storage(&mut normalized) {
             // 旧的不支持快照允许原样保留，不能阻断用户修改无关设置。
-            if previous.relay_profiles.iter().any(|old| old.id == profile.id && old == profile) {
+            if previous
+                .relay_profiles
+                .iter()
+                .any(|old| old.id == profile.id && persisted_profile_matches(old, profile))
+            {
                 continue;
             }
             if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key
@@ -8246,6 +8262,78 @@ experimental_bearer_token = "sk-existing""#
             .update(json!({ "codexAppSessionDeleteSkipConfirm": false }))
             .unwrap();
         assert!(!store.load().unwrap().codex_app_session_delete_skip_confirm);
+    }
+
+    #[test]
+    fn save_unrelated_setting_preserves_untouched_legacy_gateway_snapshot_with_hydrated_skip_serializing_fields() {
+        // #3930：磁盘上残留未激活的旧网关快照时，前端回传设置了 skip_serializing 字段的同一份快照，
+        // 修改无关设置（如 activeTool）不能被整份拒绝；真正篡改旧快照的持久字段仍必须拦截。
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let legacy_config = "model_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\nwire_api = \"responses\"\n";
+        let raw = json!({
+            "activeTool": "claude",
+            "activeRelayId": "healthy",
+            "relayProfiles": [
+                {
+                    "id": "healthy",
+                    "name": "正常直连",
+                    "upstreamBaseUrl": "https://api.example.com/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "apiKeys": [{ "id": "default", "name": "默认", "apiKey": "sk-healthy" }],
+                    "activeApiKeyId": "default"
+                },
+                {
+                    "id": "relay-legacy-gw",
+                    "name": "系统默认",
+                    "upstreamBaseUrl": "http://127.0.0.1:57321/gw/codex/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "configContents": legacy_config,
+                    "authContents": "{\"OPENAI_API_KEY\":\"cpx_stale_token\"}",
+                    "useCommonConfig": true
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.active_tool, crate::tools::ToolId::Claude);
+        // 模拟前端 normalizeSettings / normalizeRelayProfile 回填 skip_serializing 派生字段。
+        let legacy = loaded
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap();
+        legacy.base_url = "http://127.0.0.1:57321/gw/codex/v1".to_string();
+        legacy.api_key = "cpx_stale_token".to_string();
+        legacy.model = "gpt-5.4".to_string();
+        loaded.active_tool = crate::tools::ToolId::Codex;
+
+        store
+            .save(&loaded)
+            .expect("修改无关设置时应保留未改动持久字段的旧网关快照");
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.active_tool, crate::tools::ToolId::Codex);
+        assert!(reloaded
+            .relay_profiles
+            .iter()
+            .any(|item| item.id == "relay-legacy-gw"));
+
+        // 若调用方真正修改了旧无效快照的持久字段且仍未修复成合法直连配置，仍应拒绝保存。
+        let mut mutated = reloaded.clone();
+        mutated
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap()
+            .name = "改名但仍无效".to_string();
+        assert!(
+            store.save(&mutated).is_err(),
+            "真正改动了旧无效快照的持久字段时仍应拒绝保存"
+        );
     }
 
 }
