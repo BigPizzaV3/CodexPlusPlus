@@ -130,8 +130,22 @@ fn app_kernel(app_dir: &Path) -> Option<PathBuf> {
         .or_else(|| crate::app_paths::find_bundled_codex_cli(&nested))
         .or_else(|| {
             // 商店目录有系统保护，在应用外面可能看不到也执行不了；代理由桌面端在应用包里拉起，那时能执行。
-            let resources = crate::app_paths::build_codex_executable(app_dir).parent()?.join("resources");
-            let kernel = resources.join("codex.exe");
+            // 传入包根目录（未带 `app` 子目录）时，Windows Store 版实际结构为 `<pkg>\app\resources\codex.exe`，
+            // 不能直接拼 `<pkg>\resources\codex.exe`（否则包上下文里找不到内核、登录代理启动即失败）。
+            let in_app_subdir = app_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("app"));
+            let base = if in_app_subdir {
+                app_dir.to_path_buf()
+            } else if crate::app_paths::is_windows_store_cli_path(&app_dir.to_string_lossy()) {
+                nested.clone()
+            } else {
+                crate::app_paths::build_codex_executable(app_dir)
+                    .parent()?
+                    .to_path_buf()
+            };
+            let kernel = base.join("resources").join("codex.exe");
             crate::app_paths::is_windows_store_cli_path(&kernel.to_string_lossy()).then_some(kernel)
         })
         .or_else(|| crate::remote_control::sidecar::resolve_codex_cli(Some(app_dir)))
@@ -158,19 +172,74 @@ fn install_entry(program: &Path, entry: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(any(not(unix), test))]
+fn cleanup_stale_backup_entries(entry: &Path) {
+    let Some(dir) = entry.parent() else {
+        return;
+    };
+    let stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codex");
+    let prefix = format!("{stem}.old");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for item in entries.flatten() {
+            let path = item.path();
+            if path == entry {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(&prefix)
+                || name
+                    .get(..prefix.len() + 1)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(&format!("{prefix}.")))
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn unique_backup_entry_path(entry: &Path) -> PathBuf {
+    let stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codex");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let dir = entry.parent().unwrap_or_else(|| Path::new("."));
+    for attempt in 0u32..32 {
+        let candidate = if attempt == 0 {
+            dir.join(format!("{stem}.old.{pid}.{nanos}"))
+        } else {
+            dir.join(format!("{stem}.old.{pid}.{nanos}.{attempt}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    entry.with_extension("old")
+}
+
+#[cfg(any(not(unix), test))]
 fn install_entry_by_replace(program: &Path, entry: &Path) -> anyhow::Result<()> {
     let same = |a: &Path, b: &Path| -> Option<bool> {
         let (a, b) = (std::fs::metadata(a).ok()?, std::fs::metadata(b).ok()?);
         Some(a.len() == b.len() && a.modified().ok()? == b.modified().ok()?)
     };
+    cleanup_stale_backup_entries(entry);
     if same(program, entry) == Some(true) {
         return Ok(());
     }
-    // 旧入口可能正被还没退出的 Codex 占用：先改名让开，下次再清。
-    let old = entry.with_extension("old");
-    let _ = std::fs::remove_file(&old);
+    // 旧入口可能正被还没退出的 Codex 占用：先改名到唯一备份路径让开，避免上一次残留且被占用的
+    // 固定 `codex.old` 导致 rename 失败、连带丢掉全部虚拟账号启动环境变量。
+    let backup = unique_backup_entry_path(entry);
     let moved_old = if entry.exists() {
-        std::fs::rename(entry, &old).context("旧的登录代理入口正在使用")?;
+        std::fs::rename(entry, &backup).context("旧的登录代理入口正在使用")?;
         true
     } else {
         false
@@ -178,10 +247,14 @@ fn install_entry_by_replace(program: &Path, entry: &Path) -> anyhow::Result<()> 
     if std::fs::hard_link(program, entry).is_err() {
         if let Err(error) = std::fs::copy(program, entry) {
             if moved_old {
-                let _ = std::fs::rename(&old, entry);
+                let _ = std::fs::rename(&backup, entry);
             }
             return Err(error).context("写入登录代理入口失败");
         }
+    }
+    if moved_old {
+        // 如果没人占用就立刻清掉，占用中则留到下次启动时由 cleanup_stale_backup_entries 回收。
+        let _ = std::fs::remove_file(&backup);
     }
     Ok(())
 }
@@ -227,17 +300,22 @@ fn launch_cwd_args(real_cli: &Path, home: &Path) -> Vec<String> {
     args
 }
 
+fn proxy_dir_from_path(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let dir_name = dir.file_name()?.to_str()?;
+    let stem = path.file_stem()?.to_str()?;
+    (dir_name.eq_ignore_ascii_case(PROXY_DIR) && stem.eq_ignore_ascii_case("codex"))
+        .then(|| dir.to_path_buf())
+}
+
 /// 从代理入口被拉起时按代理运行并返回退出码；否则返回 None，按正常程序启动。
 pub fn run_if_invoked() -> Option<i32> {
     // `codex` 可能是经 PATH 找到的，argv[0] 不带目录，要看可执行文件的位置；
-    // Linux 的 current_exe 会解开链接，再看 argv[0]。
+    // Linux 的 current_exe 会解开链接，再看 argv[0]。Windows 下路径大小写可能变化，按 ASCII 不区分大小写匹配。
     let dir = [std::env::current_exe().ok(), std::env::args_os().next().map(PathBuf::from)]
         .into_iter()
         .flatten()
-        .find_map(|path| {
-            let dir = path.parent()?;
-            (dir.file_name()? == PROXY_DIR && path.file_stem()? == "codex").then(|| dir.to_path_buf())
-        })?;
+        .find_map(|path| proxy_dir_from_path(&path))?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     Some(match run(&dir, args) {
         Ok(code) => code,
@@ -281,14 +359,49 @@ fn is_stdio_app_server(args: &[String]) -> bool {
     !listens_elsewhere && !one_shot && !subcommand
 }
 
+/// 运行期自愈内核路径：外部探测 WindowsApps 时若因 ACL 误记成 `<pkg>\resources\codex.exe`（缺少 `app`）
+/// 或内核升级换了子目录，在包上下文内真正启动前自动探测正确位置。
+fn resolve_runtime_cli(recorded: &Path) -> PathBuf {
+    if recorded.is_file() {
+        return recorded.to_path_buf();
+    }
+    let mut candidates = Vec::new();
+    if let Some(resources_dir) = recorded.parent() {
+        let exe_name = recorded
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(entry_name()));
+        candidates.push(resources_dir.join("codex-cli").join("bin").join(exe_name));
+        if let Some(root) = resources_dir.parent() {
+            candidates.push(root.join("app").join("resources").join(exe_name));
+            candidates.push(
+                root.join("app")
+                    .join("resources")
+                    .join("codex-cli")
+                    .join("bin")
+                    .join(exe_name),
+            );
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        return found;
+    }
+    if let Some(managed) = crate::app_paths::find_desktop_managed_codex_cli() {
+        return managed;
+    }
+    recorded.to_path_buf()
+}
+
 fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
     let config = load_config(dir).context("读取登录代理配置失败")?;
-    let real_cli = config.real_cli.clone().context("没有记录 Codex 内核的位置")?;
+    let recorded_cli = config.real_cli.clone().context("没有记录 Codex 内核的位置")?;
+    let real_cli = resolve_runtime_cli(&recorded_cli);
     let mut command = kernel_command(&real_cli);
     restore_native_env(&mut command, dir, &real_cli);
 
     let text_args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    let home = std::env::var_os("CODEX_HOME").map_or_else(|| config.home.clone(), PathBuf::from);
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| config.home.clone(), PathBuf::from);
     let overrides = (is_stdio_app_server(&text_args) && config.active)
         .then(|| login_overrides(&std::fs::read_to_string(home.join("config.toml")).unwrap_or_default()))
         .flatten();
@@ -731,5 +844,63 @@ base_url = "https://borrowed.example/v1"
             "硬链接和复制都失败时必须把旧入口改回来"
         );
         assert!(!entry.with_extension("old").exists(), "旧入口还原后不应残留 .old 文件");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "旧入口还原后不应残留任何 .old 备份：{leftovers:?}");
+    }
+
+    #[test]
+    fn windows_install_entry_replaces_even_when_stale_old_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("codex.exe");
+        let program = dir.path().join("CodexPlusPlus.exe");
+        std::fs::write(&entry, "v1").unwrap();
+        std::fs::write(dir.path().join("codex.old"), "stale-v0").unwrap();
+        std::fs::write(&program, "v2-binary-longer").unwrap();
+
+        install_entry_by_replace(&program, &entry).unwrap();
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), "v2-binary-longer");
+        assert!(!dir.path().join("codex.old").exists(), "未占用的旧 .old 应被清理");
+    }
+
+    #[test]
+    fn app_kernel_resolves_windows_store_package_root_to_app_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("x\\WindowsApps\\OpenAI.Codex_26.1219.0.0_x64__2p2nqsd0c76g0");
+        let guess = app_kernel(&store_root).unwrap();
+        assert!(
+            guess.ends_with("app/resources/codex.exe") || guess.ends_with("app\\resources\\codex.exe"),
+            "商店包根目录必须指向 app/resources/codex.exe，实际：{}",
+            guess.display()
+        );
+    }
+
+    #[test]
+    fn resolve_runtime_cli_recovers_when_store_root_missed_app_subdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_root = temp.path().join("OpenAI.Codex_26.1219.0.0_x64__2p2nqsd0c76g0");
+        let real = pkg_root.join("app").join("resources").join("codex.exe");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "exe").unwrap();
+
+        let broken_recorded = pkg_root.join("resources").join("codex.exe");
+        assert_eq!(resolve_runtime_cli(&broken_recorded), real);
+    }
+
+    #[test]
+    fn proxy_dir_from_path_matches_case_insensitively() {
+        assert_eq!(
+            proxy_dir_from_path(Path::new("/state/codex-login-proxy/codex")),
+            Some(PathBuf::from("/state/codex-login-proxy"))
+        );
+        assert_eq!(
+            proxy_dir_from_path(Path::new("/state/Codex-Login-Proxy/CODEX.EXE")),
+            Some(PathBuf::from("/state/Codex-Login-Proxy"))
+        );
+        assert_eq!(proxy_dir_from_path(Path::new("/state/other/codex.exe")), None);
     }
 }

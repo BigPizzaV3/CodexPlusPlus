@@ -38,6 +38,7 @@ mod claude_page_api_contract;
 mod claude_page_extensions;
 mod cloud_sync;
 mod codex_app_state;
+mod codex_compat_bugs;
 mod codex_sqlite;
 mod composer_readiness;
 mod config_doctor;

@@ -1349,7 +1349,14 @@ fn prefer_work_home_nonfatal(home: &Path) {
     }
 }
 
+fn compat_launch_env_incomplete(env: &[(&str, String)]) -> bool {
+    let has = |key: &str| env.iter().any(|(name, value)| *name == key && !value.trim().is_empty());
+    !has("CODEX_API_BASE_URL")
+        || (crate::codex_login_proxy::active() && !has(crate::codex_login_proxy::CLI_PATH_ENV))
+}
+
 /// Codex 刚退出、还没重新启动：把以前写进文件的虚拟账号换成内存登录，返回这次启动该带的环境变量。
+/// 若停止 Codex 之前因旧代理入口被占用而算出了残缺环境变量，退出后也一并重算补全。
 fn launch_env_after_codex_stopped(
     settings: &BackendSettings,
     app_dir: &Path,
@@ -1373,14 +1380,22 @@ fn launch_env_after_codex_stopped(
             if crate::chatgpt_compat_apply::written() || crate::codex_login_proxy::active_for(&home) {
                 prefer_work_home_nonfatal(&home);
             }
-            env
+            if crate::chatgpt_compat_apply::enabled() && compat_launch_env_incomplete(&env) {
+                codex_launch_env(settings, app_dir)
+            } else {
+                env
+            }
         }
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.chatgpt_compat_migration_failed",
                 serde_json::json!({ "error": error.to_string() }),
             );
-            env
+            if crate::chatgpt_compat_apply::enabled() && compat_launch_env_incomplete(&env) {
+                codex_launch_env(settings, app_dir)
+            } else {
+                env
+            }
         }
     }
 }
@@ -7541,7 +7556,7 @@ async fn launch_packaged_multi_instance(
     // 端口选择在写脚本之前定：脚本里的端口就是实例身份的一部分，必须能让调用方
     // 知道（否则注入会打到旧端口）。
     let known_ports = [debug_port, crate::ports::find_available_loopback_port()];
-    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port_and_env(
+    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port_args_and_env(
         state_dir,
         &executable,
         &resolved_codex_home,
@@ -7549,6 +7564,7 @@ async fn launch_packaged_multi_instance(
         &user_data_dir,
         debug_port,
         &known_ports,
+        extra_args,
         extra_env,
     )?;
     let actual_port = wrapper.debug_port;
@@ -12886,18 +12902,32 @@ mod injection_budget_tests {
         );
         assert_eq!(work_mode(inactive_home.path()), None, "兼容登录未生效时不应写入");
 
-        // 2. 内存登录已生效（migrate_to_memory 返回 Ok(false)）：停止旧 Codex 后应补写「工作」首页。
+        // 2. 内存登录已生效（migrate_to_memory 返回 Ok(false)）：停止旧 Codex 后应补写「工作」首页，
+        // 且若停止前算出的环境变量为空（如 Windows 上旧代理入口被占用），停止后必须重算补全。
         let memory_home = setup_home();
+        let fake_cli = fake_app.path().join("resources").join("codex");
+        std::fs::create_dir_all(fake_cli.parent().unwrap()).unwrap();
+        std::fs::write(&fake_cli, "stub").unwrap();
         crate::codex_login_proxy::activate(memory_home.path()).unwrap();
         let memory_instance = super::LaunchInstance {
             codex_home: Some(memory_home.path().to_path_buf()),
             ..Default::default()
         };
-        let _ = super::launch_env_after_codex_stopped(
+        let recovered_env = super::launch_env_after_codex_stopped(
             &settings,
             fake_app.path(),
             &memory_instance,
             Vec::new(),
+        );
+        assert!(
+            recovered_env.iter().any(|(k, _)| *k == "CODEX_API_BASE_URL"),
+            "停止旧 Codex 后应补齐 CODEX_API_BASE_URL：{recovered_env:?}"
+        );
+        assert!(
+            recovered_env
+                .iter()
+                .any(|(k, _)| *k == crate::codex_login_proxy::CLI_PATH_ENV),
+            "停止旧 Codex 后应补齐 CODEX_CLI_PATH：{recovered_env:?}"
         );
         let memory_mode = work_mode(memory_home.path());
         crate::codex_login_proxy::deactivate().unwrap();

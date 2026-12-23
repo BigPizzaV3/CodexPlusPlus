@@ -324,7 +324,7 @@ fn port() -> u16 {
         .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port)
 }
 
-fn context() -> ApplyContext {
+pub(crate) fn context() -> ApplyContext {
     ApplyContext::default_paths(port())
 }
 

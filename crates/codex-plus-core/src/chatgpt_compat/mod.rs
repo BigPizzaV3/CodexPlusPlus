@@ -327,6 +327,10 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.ends_with("/wham/settings/user") {
+        // Codex 启动及设置页拉取自定义指令偏好（`GET /backend-api/wham/settings/user`）。
+        r#"{"custom_instructions":null,"communication_guide":"","communication_guide_enabled":false}"#
+            .to_string()
     } else if path.contains("/accounts/") && path.ends_with("/settings") {
         // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
         // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。

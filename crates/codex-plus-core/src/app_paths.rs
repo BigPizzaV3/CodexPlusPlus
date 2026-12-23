@@ -1260,10 +1260,15 @@ pub fn build_codex_executable(app_dir: &Path) -> PathBuf {
 pub fn find_bundled_codex_cli(app_dir: &Path) -> Option<PathBuf> {
     let mut candidates = if app_dir.extension() == Some(OsStr::new("app")) {
         let resources = app_dir.join("Contents/Resources");
-        vec![resources.join("codex-cli/bin/codex"), resources.join("codex")]
+        vec![
+            resources.join("codex-cli/bin/codex"),
+            resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            resources.join("codex"),
+        ]
     } else {
         vec![
             app_dir.join("resources").join("codex.exe"),
+            app_dir.join("resources").join("codex-cli").join("bin").join("codex.exe"),
             app_dir.join("Resources").join("codex.exe"),
             app_dir.join("resources").join("codex"),
             app_dir.join("Resources").join("codex"),

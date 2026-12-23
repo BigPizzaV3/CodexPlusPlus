@@ -374,6 +374,35 @@ fn build_wrapper_script_for_port_with_env(
     port: u16,
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<String> {
+    build_wrapper_script_for_port_with_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        port,
+        &[],
+        extra_env,
+    )
+}
+
+fn is_wrapper_managed_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    trimmed.starts_with("--remote-debugging-port")
+        || trimmed.starts_with("--remote-allow-origins")
+        || trimmed.starts_with("--user-data-dir")
+}
+
+fn build_wrapper_script_for_port_with_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let state_dir_literal = batch_path_literal(state_dir)?;
     let executable_literal = batch_path_literal(executable)?;
     let codex_home_literal = batch_path_literal(codex_home)?;
@@ -384,6 +413,28 @@ fn build_wrapper_script_for_port_with_env(
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(batch_path_literal)
         .transpose()?;
+    // 透传附加参数（例如虚拟账号自签证书白名单 `--ignore-certificate-errors-spki-list=...`），
+    // 跳过 wrapper 自己负责的调试端口与隔离目录参数，避免重复传入冲突值。
+    let mut forwarded_args = Vec::new();
+    let mut skip_next = false;
+    for arg in extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed == "--user-data-dir"
+            || trimmed == "--remote-debugging-port"
+            || trimmed == "--remote-allow-origins"
+        {
+            skip_next = true;
+            continue;
+        }
+        if is_wrapper_managed_flag(trimmed) {
+            continue;
+        }
+        forwarded_args.push(batch_argument_literal(trimmed)?);
+    }
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
@@ -413,10 +464,16 @@ fn build_wrapper_script_for_port_with_env(
     }
     // `start` 的第一个参数是窗口标题，必须是空标题，否则含空格的 exe 路径会被当成标题。
     // `/b` 不新建控制台窗口；`start` 立即返回，cmd 退出后应用继续跑。
-    script.push_str(&format!(
+    let mut start_line = format!(
         "start \"\" /b \"{executable_literal}\" --remote-debugging-port={port} \
-         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\"\r\n"
-    ));
+         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\""
+    );
+    for arg in &forwarded_args {
+        start_line.push(' ');
+        start_line.push_str(arg);
+    }
+    start_line.push_str("\r\n");
+    script.push_str(&start_line);
     script.push_str("endlocal\r\n");
     Ok(script)
 }
@@ -491,6 +548,30 @@ pub fn prepare_wrapper_script_with_port_and_env(
     known_ports: &[u16],
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<PreparedWrapper> {
+    prepare_wrapper_script_with_port_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        debug_port,
+        known_ports,
+        &[],
+        extra_env,
+    )
+}
+
+pub fn prepare_wrapper_script_with_port_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    debug_port: u16,
+    known_ports: &[u16],
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
         debug_port,
@@ -500,13 +581,14 @@ pub fn prepare_wrapper_script_with_port_and_env(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port_with_env(
+    let script = build_wrapper_script_for_port_with_args_and_env(
         state_dir,
         executable,
         codex_home,
         sqlite_home,
         user_data_dir,
         debug_port,
+        extra_args,
         extra_env,
     )?;
     Ok(PreparedWrapper {

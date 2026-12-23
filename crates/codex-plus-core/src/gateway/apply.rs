@@ -3491,7 +3491,29 @@ pub fn sync_codex_identity_after_selection(ctx: &ApplyContext) -> anyhow::Result
 
 pub fn sync_codex_identity(ctx: &ApplyContext) -> anyhow::Result<bool> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let gateway = ctx.gateway.load()?;
+    // 必须与 write_agent_config / images::status 保持一致，并入拓展供应商并切到 Codex 作用域：
+    // 否则拓展提供的生图模型在启动同步时会被判为不可用，反向摘掉 `x-openai-actor-authorization` 导致会话内 `image_gen` 消失。
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
+    sync_codex_identity_with_gateway(ctx, &gateway)
+}
+
+#[doc(hidden)]
+pub fn sync_codex_identity_with_gateway_for_test(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+) -> anyhow::Result<bool> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    sync_codex_identity_with_gateway(ctx, gateway)
+}
+
+fn sync_codex_identity_with_gateway(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+) -> anyhow::Result<bool> {
     let Some(binding) = gateway
         .binding(&ToolId::Codex)
         .filter(|binding| binding.enabled)
@@ -3518,30 +3540,44 @@ pub fn sync_codex_identity(ctx: &ApplyContext) -> anyhow::Result<bool> {
         settings.active_relay_session_provider() == crate::settings::RelaySessionProvider::Openai;
     let can_sign_in = codex_signed_in(&ctx.codex_home)
         || (crate::native_auth::selection_allows_auto_lend(&settings)
-            && lendable_login(&gateway).is_some());
+            && lendable_login(gateway).is_some());
     let image_config_matches = if can_sign_in {
         true
     } else {
-        let config = std::fs::read_to_string(ctx.codex_home.join("config.toml"))?
-            .parse::<toml_edit::DocumentMut>()?;
-        let provider = config
-            .get("model_provider")
-            .and_then(toml_edit::Item::as_str)
-            .unwrap_or("openai");
-        let registered = config
-            .get("model_providers")
-            .and_then(|providers| providers.get(provider))
-            .and_then(|provider| provider.get("http_headers"))
-            .and_then(|headers| headers.get("x-openai-actor-authorization"))
-            .and_then(toml_edit::Item::as_str)
-            == Some("codex-plus-gateway-image-generation");
-        registered == crate::gateway::images::targets(&gateway, &ToolId::Codex, None).is_ok()
+        // Codex 的 `ModelProviderInfo::uses_openai_actor_authorization()` 同时要求
+        // `requires_openai_auth = false` 与 `http_headers["x-openai-actor-authorization"]`；
+        // 两者缺一不可，且 config.toml 异常时应按未就绪触发重写修复而非报错中止。
+        let registered = std::fs::read_to_string(ctx.codex_home.join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+            .is_some_and(|config| {
+                let provider = config
+                    .get("model_provider")
+                    .and_then(toml_edit::Item::as_str)
+                    .unwrap_or("openai");
+                let Some(table) = config
+                    .get("model_providers")
+                    .and_then(|providers| providers.get(provider))
+                else {
+                    return false;
+                };
+                let requires_openai_auth = table
+                    .get("requires_openai_auth")
+                    .and_then(toml_edit::Item::as_bool);
+                let has_actor_header = table
+                    .get("http_headers")
+                    .and_then(|headers| headers.get("x-openai-actor-authorization"))
+                    .and_then(toml_edit::Item::as_str)
+                    == Some("codex-plus-gateway-image-generation");
+                requires_openai_auth == Some(false) && has_actor_header
+            });
+        registered == crate::gateway::images::targets(gateway, &ToolId::Codex, None).is_ok()
     };
     if keeps_login == can_sign_in && image_config_matches {
         release_signed_out_selection_after_native_login(ctx, &mut settings)?;
         return Ok(false);
     }
-    if write_codex(ctx, &gateway, &binding.clone(), false)? {
+    if write_codex(ctx, gateway, &binding.clone(), false)? {
         crate::gateway::connection_generation::publish(&ctx.codex_home)?;
     }
     Ok(true)
@@ -3557,7 +3593,11 @@ pub fn sync_codex_wsl_endpoint(ctx: &ApplyContext) -> anyhow::Result<bool> {
 }
 
 fn sync_codex_wsl_endpoint_locked(ctx: &ApplyContext) -> anyhow::Result<bool> {
-    let gateway = ctx.gateway.load()?;
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
     let Some(binding) = gateway.active_binding(&ToolId::Codex).cloned() else {
         return Ok(false);
     };
