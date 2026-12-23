@@ -747,7 +747,16 @@
     state.loginBusy = false;
     if (result?.status === "ok") {
       codexPlusLoginIdentityApplyState(result);
-      showToast("登录身份已保存，重启 Codex 后生效", { type: "success" });
+      const canRestart = state.loginPendingRestart
+        && !codexPlusIsMultiInstance()
+        && !result.drift
+        && !result.restartBlockedReason;
+      showToast(
+        "登录身份已保存，重启 Codex 后生效",
+        canRestart
+          ? { type: "success", actionLabel: "重启 Codex", onAction: () => codexPlusLoginIdentityRestart(), durationMs: 10000 }
+          : { type: "success" },
+      );
     } else {
       await codexPlusLoginIdentityLoad();
       showToast(result?.message || "保存登录身份失败", { type: "error" });
