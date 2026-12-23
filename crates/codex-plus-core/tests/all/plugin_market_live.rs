@@ -4,7 +4,8 @@ use codex_plus_core::plugin_market;
 #[tokio::test]
 #[ignore = "需要访问 GitHub 上的插件缓存仓库"]
 async fn index_only_then_install_selected_plugin() {
-    let home = tempfile::tempdir().unwrap().keep();
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_dir.path().to_path_buf();
     std::fs::write(home.join("config.toml"), "model = \"test-preserved\"\n").unwrap();
     // 一个 2026-10-08 就有的插件，一个 2026-11-21 新增分组里的插件。
     for (index, (source, name)) in [("full", "life-sciences-databases"), ("full", "1social-scheduler")]

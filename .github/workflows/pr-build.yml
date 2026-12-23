@@ -453,6 +453,17 @@ jobs:
       - name: Check native browser inspector bundle
         run: node scripts/assemble-native-browser-inspector.mjs --check
 
+      - name: Check i18n dictionary coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(node tools/i18n-verify.mjs 2>&1 || true)"
+          echo "$out" | grep -E '^(plain|template|  MISSING|Dictionary)' || true
+          if echo "$out" | grep -q 'MISSING from dictionary'; then
+            echo "$out"
+            exit 1
+          fi
+
       - name: TypeScript check
         working-directory: apps/codex-plus-manager
         run: npm run check

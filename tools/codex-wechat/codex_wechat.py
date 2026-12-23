@@ -760,6 +760,69 @@ def poll_loop(cfg: BridgeConfig) -> None:
                 failures = 0
 
 
+ILINK_HOST_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.weixin\.qq\.com$")
+
+
+def validate_ilink_host(host: str) -> str:
+    if not host or any(ch.isspace() for ch in host) or any(ch in host for ch in "@/?#\\"):
+        raise SystemExit(f"非法的 iLink redirect_host：{host!r}")
+    parsed = urllib.parse.urlsplit(f"https://{host}")
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or not parsed.hostname
+        or not ILINK_HOST_RE.fullmatch(parsed.hostname)
+    ):
+        raise SystemExit(f"不允许的 iLink redirect_host：{host!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SystemExit(f"非法的 iLink redirect_host 端口：{host!r}") from exc
+    return f"https://{parsed.netloc}"
+
+
+def validate_ilink_base_url(raw_url: str) -> str:
+    if not raw_url or any(ch.isspace() for ch in raw_url):
+        raise SystemExit(f"非法的 iLink baseurl：{raw_url!r}")
+    parsed = urllib.parse.urlsplit(raw_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or not parsed.hostname
+        or not ILINK_HOST_RE.fullmatch(parsed.hostname)
+    ):
+        raise SystemExit(f"不允许的 iLink baseurl：{raw_url!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SystemExit(f"非法的 iLink baseurl 端口：{raw_url!r}") from exc
+    return f"https://{parsed.netloc}"
+
+
+def write_private_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(payload)
+    os.chmod(path, 0o600)
+
+
 def qr_login(output: Path, bot_type: str, timeout_seconds: int) -> None:
     resp = api_get(ILINK_BASE_URL, f"{EP_GET_BOT_QR}?bot_type={urllib.parse.quote(bot_type)}", timeout=35)
     qrcode = str(resp.get("qrcode") or "")
@@ -787,12 +850,13 @@ def qr_login(output: Path, bot_type: str, timeout_seconds: int) -> None:
         elif status == "scaned_but_redirect":
             redirect_host = str(status_resp.get("redirect_host") or "")
             if redirect_host:
-                current_base = "https://" + redirect_host
+                current_base = validate_ilink_host(redirect_host)
                 print(f"\n切换 iLink base_url：{current_base}")
         elif status == "confirmed":
             token = str(status_resp.get("bot_token") or "")
             account_id = str(status_resp.get("ilink_bot_id") or "")
-            base_url = str(status_resp.get("baseurl") or current_base or ILINK_BASE_URL)
+            raw_base_url = str(status_resp.get("baseurl") or current_base or ILINK_BASE_URL)
+            base_url = validate_ilink_base_url(raw_base_url)
             user_id = str(status_resp.get("ilink_user_id") or "")
             if not token or not account_id:
                 raise SystemExit("扫码成功但没有拿到 bot_token/account_id。")
@@ -801,8 +865,7 @@ def qr_login(output: Path, bot_type: str, timeout_seconds: int) -> None:
             config.update({"base_url": base_url, "token": token, "account_id": account_id})
             if user_id:
                 config["login_user_id"] = user_id
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", "utf-8")
+            write_private_json_file(output, config)
             print(f"\n登录成功，配置已写入：{output}")
             print("注意：该文件包含微信 iLink token，不要提交到 Git。")
             return
