@@ -766,3 +766,61 @@ test("Rspack 26.1215 discovers runtime at 24th entry and matches literal local h
   assert.equal(dupPlan.diagnostics.reason, "ambiguous-gates");
   assert.equal(dupPlan.diagnostics.matches["ui-access"], 2);
 });
+
+test("Rspack 26.1215 patches optional model-speed-restore gate, member host fallback, and keeps Fast waiting when picker is absent", async () => {
+  const modelSpeedFactory = {
+    key: "ModelSpeed",
+    source: 'ModelSpeed(e,t,n){const tierHelper=n.tierHelper,ui=n.ui,reqKey=n.reqKey;let storageKey="composer-speed-by-model-v1";e.exports={restore:function(scope,auth,host,profile,model,localSpeeds){let owner={model:model.model,key:storageKey};if(null==owner||null==auth)return;let saved=localSpeeds?.get(model.model)??"priority";if(null==saved)return;let tier=tierHelper.resolve(model,saved);if(null==tier||!ui.isOfficial(auth.authMethod))return{tier:null,owner:owner};let query={hostId:host,authMethod:auth.authMethod},state=scope.get(reqKey,query),check=data=>data?.fast?tier:null;return state.isLoading?{tier:null,owner:owner,pending:Promise.resolve(check(state.data))}:{tier:check(state.data),owner:owner}}}}',
+  };
+  const withMemberHost = literalLocalHostFixtures().map((item) => (
+    item.key === "UI"
+      ? { ...item, source: item.source.replace('arg?.hostId??"local"', 'arg?.hostId??n.defaultHost') }
+      : item
+  ));
+  const plan = rspack.planFactories([...withMemberHost, modelSpeedFactory]);
+  assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
+  assert.deepEqual(plan.diagnostics.matches, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+    "model-speed-restore": 1,
+  });
+
+  const window = context(true, false);
+  const ui = load(plan.factories.find(f => f.key === "UI").source, window, {
+    defaultHost: "local",
+    account: () => ({ authMethod: "apikey" }),
+  });
+  assert.deepEqual({ ...ui({}).serviceTierAccess }, { fast: true });
+  assert.equal(ui({ hostId: "remote" }).serviceTierAccess, null);
+
+  const modelSpeed = load(plan.factories.find(f => f.key === "ModelSpeed").source, window, {
+    tierHelper: { resolve: (_m, s) => s },
+    ui: { isOfficial: auth => auth === "chatgpt" },
+    reqKey: "req",
+  });
+  const scope = { get: () => ({ isLoading: false, data: { fast: true } }) };
+  const model = { model: "gpt-6.3-astra" };
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "local", null, model).tier, "priority");
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "remote", null, model).tier, null);
+  assert.equal(modelSpeed.restore(scope, { authMethod: "copilot" }, "local", null, model).tier, null);
+  window.__codexPlusNativeFastUnlock.runtime.update({ enhancementsEnabled: false, codexAppNativeFastUnlock: true });
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "local", null, model).tier, null);
+  assert.equal(modelSpeed.restore(scope, { authMethod: "chatgpt" }, "local", null, model).tier, "priority");
+
+  // 重复出现 model-speed-restore 门控时仍安全拒绝（ambiguous-gates）。
+  const dupSpeed = rspack.planFactories([
+    ...withMemberHost,
+    modelSpeedFactory,
+    { key: "ModelSpeed2", source: modelSpeedFactory.source.replace(/^ModelSpeed/, "ModelSpeed2") },
+  ]);
+  assert.equal(dupSpeed.ok, false);
+  assert.equal(dupSpeed.diagnostics.reason, "ambiguous-gates");
+  assert.equal(dupSpeed.diagnostics.matches["model-speed-restore"], 2);
+
+  // 同时开启 fast 与 picker 时，picker 缺失不得截断 fast 的冷启动等待。
+  const delayedSource = `export const __webpack_require__={m:{}};setTimeout(()=>Object.assign(__webpack_require__.m,{${fixtures().map(f => f.source).join(",")}}),20);`;
+  const waited = await rspack.readFactories("data:text/javascript," + encodeURIComponent(delayedSource), 5, { fast: true, picker: true });
+  assert.equal(rspack.planFactories(waited).ok, true);
+});

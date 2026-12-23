@@ -61,6 +61,37 @@ test("Fast support declarations stay available for model metadata without enforc
   assert.equal(supported("gpt-5.4"), true);
 });
 
+test("20-menu.js Fast allowlist covers GPT-6.1/6.2/6.3 and handles snake_case/suffix catalog metadata", () => {
+  const menu = fragment("20-menu.js");
+  const allowlistInit = menu.match(/  const codexServiceTierSupportedFastModels = [\s\S]*?\.forEach\(\(model\) => codexServiceTierSupportedFastModels\.add\(model\)\);/)?.[0];
+  assert.ok(allowlistInit, "codexServiceTierSupportedFastModels");
+  const metadata: Record<string, unknown> = {};
+  const context = vm.createContext({
+    codexPlusModelMetadata: (model: string) => metadata[model.toLowerCase()],
+    codexServiceTierUiModelName: () => "gpt-6.3-astra",
+  });
+  vm.runInContext([
+    allowlistInit,
+    ...["normalizeCodexServiceTierModelName", "codexServiceTierFastSupportedForModel", "codexServiceTierFastAvailability"]
+      .map((name) => extract(menu, name)),
+  ].join("\n"), context);
+  const supported = (model: string) => context.codexServiceTierFastAvailability(model).supported;
+  for (const model of ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra[1M]"]) {
+    assert.equal(supported(model), true, model);
+  }
+  assert.equal(supported("relay/gpt-6.3-astra"), false, "带第三方前缀且无目录声明不得按裸名放行");
+  metadata["relay/gpt-6.3-astra"] = { service_tiers: [{ id: "priority", name: "Fast" }] };
+  assert.equal(supported("relay/gpt-6.3-astra"), true);
+  metadata["relay/custom-fast"] = { additional_speed_tiers: ["fast"] };
+  assert.equal(supported("relay/custom-fast"), true);
+  metadata["relay/named-fast"] = { serviceTiers: [{ id: "fast", name: "Fast" }] };
+  assert.equal(supported("relay/named-fast"), true);
+  metadata["gpt-6.3-astra"] = { codex_plus_fast_support: "unsupported" };
+  assert.equal(supported("gpt-6.3-astra"), false);
+  metadata["relay/explicit-fast"] = { codex_plus_fast_support: "supported" };
+  assert.equal(supported("relay/explicit-fast"), true);
+});
+
 test("retired Fast preferences cannot rewrite the native service tier or enable native unlock", () => {
   const style = fragment("10-style.js");
   const map = style.match(/  const codexPlusBackendSettingMap = \{[^]*?^  \};/m)?.[0];

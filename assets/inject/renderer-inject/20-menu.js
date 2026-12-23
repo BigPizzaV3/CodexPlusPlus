@@ -91,7 +91,19 @@
   // 「Fast 仅支持 …」的提示文案，塞进没验证过的模型等于对用户做出错误承诺。
   // 第三方模型（deepseek 等）走下面 codexServiceTierFastSupportedForModel 里的
   // 模型元数据判定：上游自己声明了 priority 才认。
-  ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"].forEach((model) => codexServiceTierSupportedFastModels.add(model));
+  [
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.3-astra",
+  ].forEach((model) => codexServiceTierSupportedFastModels.add(model));
 
   function uniqueCodexAppAssetUrls(urls) {
     return Array.from(new Set((urls || []).filter((url) => typeof url === "string" && url.includes("/assets/") && url.split("?")[0].endsWith(".js"))));
@@ -678,16 +690,37 @@
     const normalized = normalizeCodexServiceTierModelName(modelName);
     if (!normalized) return false;
     // 不按名字猜：模型叫 deepseek 不代表它的中转站支持 priority tier。
-    // 只认上游模型元数据里明确声明的 priority。
+    // 只认上游模型元数据里明确声明的 priority / fast。
     try {
       const metadata = typeof codexPlusModelMetadata === "function" ? codexPlusModelMetadata(modelName) : null;
       if (typeof metadata?.prioritySupportOverride === "boolean") return metadata.prioritySupportOverride;
-      const tierIs = (tier, expected) => String(typeof tier === "string" ? tier : tier?.id || "").trim().toLowerCase() === expected;
-      if (Array.isArray(metadata?.serviceTiers) && metadata.serviceTiers.some((tier) => tierIs(tier, "priority"))) return true;
-      if (Array.isArray(metadata?.additionalSpeedTiers) && metadata.additionalSpeedTiers.some((tier) => tierIs(tier, "fast"))) return true;
+      const explicitSupport = typeof metadata?.codex_plus_fast_support === "string"
+        ? metadata.codex_plus_fast_support.trim().toLowerCase()
+        : "";
+      if (explicitSupport === "supported") return true;
+      if (explicitSupport === "unsupported") return false;
+      const serviceTiers = Array.isArray(metadata?.serviceTiers)
+        ? metadata.serviceTiers
+        : Array.isArray(metadata?.service_tiers) ? metadata.service_tiers : null;
+      const speedTiers = Array.isArray(metadata?.additionalSpeedTiers)
+        ? metadata.additionalSpeedTiers
+        : Array.isArray(metadata?.additional_speed_tiers) ? metadata.additional_speed_tiers : null;
+      const isFastServiceTier = (tier) => {
+        const id = String(typeof tier === "string" ? tier : tier?.id || "").trim().toLowerCase();
+        const name = String(typeof tier === "object" && tier ? tier.name || "" : "").trim().toLowerCase();
+        return id === "priority" || id === "fast" || name === "fast";
+      };
+      const isFastSpeedTier = (tier) => {
+        const id = String(typeof tier === "string" ? tier : tier?.id || "").trim().toLowerCase();
+        return id === "fast" || id === "priority";
+      };
+      if (serviceTiers && serviceTiers.some(isFastServiceTier)) return true;
+      if (speedTiers && speedTiers.some(isFastSpeedTier)) return true;
     } catch {}
-    // 未声明仍沿用已验证的内置模型；第三方模型不能因名字含 fast 就自动放行。
-    return codexServiceTierSupportedFastModels.has(normalized);
+    // 未声明仍沿用已验证的内置模型（兼容带窗口后缀如 gpt-6.3-astra[1M]）；第三方模型不能因名字含 fast 就自动放行。
+    const baseNormalized = normalized.replace(/\[[^\]]+\]$/, "").trim();
+    return codexServiceTierSupportedFastModels.has(normalized)
+      || (baseNormalized !== normalized && codexServiceTierSupportedFastModels.has(baseNormalized));
   }
 
   // UI 侧「Fast 是否可用」的唯一判据。这里必须复用 codexServiceTierFastSupportedForModel，

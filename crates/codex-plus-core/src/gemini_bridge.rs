@@ -235,7 +235,7 @@ fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str
                     "high"
                 }
             }
-            "xhigh" | "max" if generation >= 4 => "xhigh",
+            "xhigh" | "max" | "ultra" | "persistent" if generation >= 4 => "xhigh",
             _ => "high",
         };
         return Some(json!({
@@ -255,7 +255,7 @@ fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str
         "minimal" => 1024,
         "low" => 4096,
         "medium" => 8192,
-        "high" | "xhigh" | "max" => 16384,
+        "high" | "xhigh" | "max" | "ultra" | "persistent" => 16384,
         _ => 8192,
     };
     if budget == 0 {
@@ -1506,6 +1506,34 @@ mod tests {
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "read_file");
         assert_eq!(contents[2]["parts"][0]["functionResponse"]["id"], "call_1");
         assert_eq!(contents[3]["parts"][0]["text"], "summarize");
+    }
+
+    #[test]
+    fn gemini_thinking_config_maps_persistent_and_ultra_to_highest_tier() {
+        for effort in ["persistent", "ultra"] {
+            let gen4 = responses_to_gemini_request(json!({
+                "model": "gemini-4-pro",
+                "reasoning": { "effort": effort },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                gen4["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "xhigh",
+                "Gemini 4 {effort}"
+            );
+            let gen25 = responses_to_gemini_request(json!({
+                "model": "gemini-2.5-pro",
+                "reasoning": { "effort": effort },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                gen25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                16384,
+                "Gemini 2.5 {effort}"
+            );
+        }
     }
 
     #[test]

@@ -18900,6 +18900,15 @@ pub(crate) mod response_compatibility_tests {
         ] {
             assert_eq!(map_chat_reasoning_effort("persistent", style), Some(expected));
         }
+
+        // Responses 协议中转链路原样透传 reasoning.effort = "persistent"，不改写为 high。
+        let mut responses_body = json!({
+            "model": "gpt-6.3-astra",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "reasoning": {"effort": "persistent"},
+        });
+        crate::gateway::chatgpt_backend::adapt_request_for_transport(&mut responses_body, None, false);
+        assert_eq!(responses_body["reasoning"]["effort"], "persistent");
     }
 
     #[test]
