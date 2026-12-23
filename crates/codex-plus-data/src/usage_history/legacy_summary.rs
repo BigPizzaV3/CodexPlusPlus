@@ -144,7 +144,7 @@ fn load(path: &Path) -> Result<Option<Arc<LegacySummary>>, String> {
         return Err("旧摘要不是普通文件".into());
     }
     let modified = metadata.modified().map_err(|error| error.to_string())?;
-    let mut cache = cache().lock().expect("legacy summary cache poisoned");
+    let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     if let Some(cached) = cache.as_ref().filter(|cached| {
         cached.path == path && cached.length == metadata.len() && cached.modified == modified
     }) {

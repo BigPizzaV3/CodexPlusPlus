@@ -687,7 +687,8 @@ fn relay_profile_model_ids(profile: &RelayProfile) -> Vec<String> {
             .chain(std::iter::once(profile.model.as_str()))
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
+            .map(|value| crate::model_suffix::parse_model_suffix(value).0)
+            .filter(|value| !value.is_empty())
             .collect(),
     )
 }
@@ -720,12 +721,18 @@ pub fn active_published_model_ids(settings: &crate::settings::BackendSettings) -
         return HashSet::new();
     }
     let mut ids = HashSet::new();
-    for model in relay_profile_model_ids(&profile) {
-        let (stripped, _) = crate::model_suffix::parse_model_suffix(&model);
+    for model in profile
+        .model_list
+        .split(['\r', '\n', ','])
+        .chain(std::iter::once(profile.model.as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (stripped, _) = crate::model_suffix::parse_model_suffix(model);
         if !stripped.is_empty() {
             ids.insert(stripped);
         }
-        ids.insert(model);
+        ids.insert(model.to_string());
     }
     for route in &profile.model_routes {
         let model = route.model.trim();
@@ -760,9 +767,20 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
         serde_json::from_str::<Value>(&profile.model_windows)
             .ok()
             .and_then(|value| value.as_object().cloned())
-            .map(|object| object.into_iter()
-                .filter_map(|(key, value)| value.as_str().map(|text| (key, text.to_string())))
-                .collect())
+            .map(|object| {
+                object
+                    .into_iter()
+                    .filter_map(|(key, value)| {
+                        let token = value.as_str().map(ToString::to_string).or_else(|| {
+                            value
+                                .as_u64()
+                                .filter(|tokens| *tokens > 0)
+                                .map(|tokens| tokens.to_string())
+                        })?;
+                        Some((key, token))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
     let fallback = crate::model_suffix::parse_window_token(&profile.context_window);
     for model in models {

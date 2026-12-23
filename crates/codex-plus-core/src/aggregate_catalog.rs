@@ -705,7 +705,10 @@ pub fn build_catalog_json(
                 let raw = model["display_name"].as_str().unwrap_or(&upstream).to_string();
                 strip_member_model_prefix(&relay.id, &raw)
             };
-            model["slug"] = if is_default_member {
+            // 默认成员一般发布裸名；若上游模型 ID 本身命中 `is_aggregate_model`（`cpx-*/...`），
+            // 发布裸名会在路由阶段被按前缀归因到别家或报错，因此仍须加本成员前缀以防劫持。
+            let publish_bare = is_default_member && !is_aggregate_model(&upstream);
+            model["slug"] = if publish_bare {
                 json!(upstream)
             } else {
                 json!(aggregate_model_id(&relay.id, &upstream))

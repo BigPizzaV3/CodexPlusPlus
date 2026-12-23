@@ -216,13 +216,18 @@ pub struct CcsProviderSource {
 }
 
 pub fn default_ccs_db_path() -> PathBuf {
-    home_dir()
-        .join(format!(".{}-{}", "cc", "switch"))
+    let Some(home) = home_dir() else {
+        return PathBuf::new();
+    };
+    home.join(format!(".{}-{}", "cc", "switch"))
         .join(format!("{}-{}.db", "cc", "switch"))
 }
 
 pub fn default_ccs_skills_dir() -> PathBuf {
-    home_dir().join(".cc-switch").join("skills")
+    let Some(home) = home_dir() else {
+        return PathBuf::new();
+    };
+    home.join(".cc-switch").join("skills")
 }
 
 pub fn list_codex_providers_from_default_db() -> anyhow::Result<Vec<CcsProviderImport>> {
@@ -650,7 +655,28 @@ fn build_auth_json(api_key: &str) -> String {
 }
 
 fn toml_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    out.push_str(&format!("\\u{code:04X}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn ccs_import_key(name: &str, base_url: &str) -> String {
@@ -699,12 +725,19 @@ fn unique_profile_id(base: &str, existing_ids: &[String]) -> String {
     }
 }
 
-fn home_dir() -> PathBuf {
+fn home_dir() -> Option<PathBuf> {
     crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 #[cfg(test)]

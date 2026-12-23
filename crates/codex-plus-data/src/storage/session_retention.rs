@@ -206,7 +206,11 @@ fn plan(
             skip(&mut result.skipped, "timestamp_unverified");
             continue;
         }
-        let updated = copies.iter().filter_map(|copy| copy.updated).max().unwrap();
+        let updated = copies
+            .iter()
+            .filter_map(|copy| copy.updated)
+            .max()
+            .context("missing verified thread timestamp")?;
         groups.entry(group.clone()).or_default().push(Candidate {
             id,
             group,
@@ -218,7 +222,7 @@ fn plan(
         let policy = policies
             .iter()
             .find(|policy| policy.enabled && policy.group_key == group)
-            .unwrap();
+            .context("missing enabled retention policy for group")?;
         if policy.keep_latest_count.is_some() && (unknown_schema || uncertain.contains(&group)) {
             *result
                 .skipped
@@ -723,7 +727,9 @@ fn prepare(
     for copy in &candidate.copies {
         let db = open_read(&copy.db)?;
         let tables = codex_thread_backup_rows(&db, &candidate.id, DeleteIntent::Retention)?;
-        let rows = tables["threads"].as_array().unwrap();
+        let rows = tables["threads"]
+            .as_array()
+            .context("missing backed-up threads array")?;
         if rows.is_empty() {
             return Err(SkipCandidate::Vanished.into());
         }
@@ -815,10 +821,15 @@ fn prepare(
         })?;
     let catalog_dbs: Vec<_> = sidebar["catalog"]
         .as_array()
-        .unwrap()
+        .context("missing sidebar catalog array")?
         .iter()
-        .map(|entry| PathBuf::from(entry["db_path"].as_str().unwrap()))
-        .collect();
+        .map(|entry| {
+            entry["db_path"]
+                .as_str()
+                .context("missing sidebar catalog db_path")
+                .map(PathBuf::from)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let writable = retention_writable_db_paths(home)?;
     ensure!(
         catalog_dbs.iter().all(|path| writable.contains(path)),
@@ -1060,7 +1071,9 @@ fn commit_delete(
     }
     let mut dbs = Vec::new();
     for manifest in manifests {
-        let path = manifest["source_db"].as_str().unwrap();
+        let path = manifest["source_db"]
+            .as_str()
+            .context("missing manifest source_db")?;
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1074,8 +1087,14 @@ fn commit_delete(
     for (db, manifest) in dbs.iter_mut().zip(manifests) {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actual = codex_thread_backup_rows(&tx, id, DeleteIntent::Retention)?;
-        let expected = manifest["tables"].as_object().unwrap();
-        if actual["threads"].as_array().unwrap().is_empty() {
+        let expected = manifest["tables"]
+            .as_object()
+            .context("missing manifest tables object")?;
+        if actual["threads"]
+            .as_array()
+            .context("missing actual threads array")?
+            .is_empty()
+        {
             return Err(SkipCandidate::Vanished.into());
         }
         if !actual.iter().eq(expected
@@ -1084,7 +1103,11 @@ fn commit_delete(
         {
             return Err(SkipCandidate::Changed.into());
         }
-        let row = expected["threads"][0].as_object().unwrap();
+        let row = expected["threads"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(Value::as_object)
+            .context("missing expected thread row")?;
         let conditions = row
             .keys()
             .map(|column| format!("\"{}\" COLLATE BINARY IS ?", column.replace('"', "\"\"")))
@@ -1105,10 +1128,13 @@ fn commit_delete(
             }
             .into());
         }
-        let expected_changes: u64 = actual
-            .values()
-            .map(|rows| rows.as_array().unwrap().len() as u64)
-            .sum();
+        let mut expected_changes = 0_u64;
+        for rows in actual.values() {
+            expected_changes += rows
+                .as_array()
+                .context("invalid actual backup rows")?
+                .len() as u64;
+        }
         let changes: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         ensure!(
             changes - old_changes == expected_changes,
@@ -1125,10 +1151,16 @@ fn commit_delete(
         "sidebars changed after database commit"
     );
     for file in &targets.files {
-        let path = checked_rollout_path(home, file["path"].as_str().unwrap())?;
+        let path = checked_rollout_path(
+            home,
+            file["path"].as_str().context("missing backup file path")?,
+        )?;
         backups.source_file_unchanged(file)?;
         fs::remove_file(&path)?;
-        sync_directory(path.parent().unwrap())?;
+        sync_directory(
+            path.parent()
+                .context("rollout path has no parent directory")?,
+        )?;
     }
     let removed = remove_session_index_entry(home, id)?;
     ensure!(
@@ -1372,7 +1404,9 @@ fn missing_db_rows(
         .context("missing session ID")?;
     let mut missing = Map::new();
     for (table, rows) in retention_db_rows(db, id, Some(manifest))? {
-        let present = rows.as_array().unwrap();
+        let present = rows
+            .as_array()
+            .context("invalid present retention table rows")?;
         let expected = manifest["tables"][&table]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
@@ -1435,7 +1469,9 @@ fn record_presence(
             .iter()
             .find(|manifest| manifest["source_db"].as_str() == Some(path_str));
         for (table, rows) in retention_db_rows(&db, id, manifest)? {
-            let rows = rows.as_array().unwrap();
+            let rows = rows
+                .as_array()
+                .context("invalid database retention table rows")?;
             let expected = manifest.and_then(|m| m["tables"][&table].as_array());
             removed &= rows.is_empty();
             original &= expected.map_or(rows.is_empty(), |expected| {
@@ -1444,7 +1480,7 @@ fn record_presence(
         }
     }
     for file in &targets.files {
-        let path = Path::new(file["path"].as_str().unwrap());
+        let path = Path::new(file["path"].as_str().context("missing backup file path")?);
         let present = checked_entry(path, false)?.is_some();
         removed &= !present;
         original &= present && original_rollout(backups, path, file)?;
@@ -1457,8 +1493,14 @@ fn record_presence(
         && remaining["catalog"].as_array().is_some_and(Vec::is_empty)
         && remaining["global_state"].as_object().is_some_and(Map::is_empty);
     removed &= index.is_empty()
-        && sidebar["catalog"].as_array().unwrap().is_empty()
-        && sidebar["global_state"].as_object().unwrap().is_empty();
+        && sidebar["catalog"]
+            .as_array()
+            .context("invalid sidebar catalog snapshot")?
+            .is_empty()
+        && sidebar["global_state"]
+            .as_object()
+            .context("invalid sidebar global_state snapshot")?
+            .is_empty();
     Ok(match (original, removed) {
         (true, false) => Presence::Original,
         (false, true) => Presence::Removed,
@@ -1587,9 +1629,9 @@ fn inspect_record(
     for token in &record.tokens {
         let (mut part, backup) = backups.inspect_manifest(token, discovery.unwrap_or(&[]));
         if let Some(backup) = backup {
-            let delta = missing.as_mut().map(|plans| {
+            let delta = missing.as_mut().and_then(|plans| {
                 plans.push(Map::new());
-                plans.last_mut().unwrap()
+                plans.last_mut()
             });
             match inspect_manifest_conflicts(home, record, &backup, &backups, delta) {
                 Ok(true) => {
@@ -1632,26 +1674,47 @@ fn inspect_record(
             let index = strict_index_lines(home, &record.thread_id)?;
             if let Some(plans) = &mut missing {
                 for path in discovery.map_err(|error| anyhow::anyhow!("{error}"))? {
-                    if !manifests.iter().any(|m| m["source_db"].as_str() == path.to_str())
-                        && retention_db_rows(&open_read(path)?, &record.thread_id, None)?
-                            .values()
-                            .any(|rows| !rows.as_array().unwrap().is_empty())
+                    if !manifests
+                        .iter()
+                        .any(|m| m["source_db"].as_str() == path.to_str())
                     {
-                        return Ok(true);
+                        for rows in retention_db_rows(&open_read(path)?, &record.thread_id, None)?
+                            .values()
+                        {
+                            if !rows
+                                .as_array()
+                                .context("invalid retention db rows")?
+                                .is_empty()
+                            {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
-                let owner = plans.iter_mut().find(|p| p.contains_key("__sidebar")).unwrap();
+                let owner = plans
+                    .iter_mut()
+                    .find(|p| p.contains_key("__sidebar"))
+                    .context("missing sidebar plan owner")?;
                 if !index.is_empty() {
                     if index != targets.index {
                         return Ok(true);
                     }
                     owner.remove("__session_index");
                 }
-                return Ok(!subtract_sidebar(owner.get_mut("__sidebar").unwrap(), &sidebar));
+                let owner_sidebar = owner
+                    .get_mut("__sidebar")
+                    .context("missing sidebar snapshot in plan")?;
+                return Ok(!subtract_sidebar(owner_sidebar, &sidebar));
             }
             Ok(!index.is_empty()
-                || !sidebar["catalog"].as_array().unwrap().is_empty()
-                || !sidebar["global_state"].as_object().unwrap().is_empty())
+                || !sidebar["catalog"]
+                    .as_array()
+                    .context("invalid sidebar catalog snapshot")?
+                    .is_empty()
+                || !sidebar["global_state"]
+                    .as_object()
+                    .context("invalid sidebar global_state snapshot")?
+                    .is_empty())
         })();
         match verification {
             Ok(false) => {}
@@ -1699,7 +1762,10 @@ fn inspect_record(
 
 // 全局状态按文件原子更新，侧栏数据库按库提交。保留快照外壳以便恢复后清除墓碑。
 fn subtract_sidebar(expected: &mut Value, present: &Value) -> bool {
-    if !present["global_state"].as_object().unwrap().is_empty() {
+    let Some(present_global) = present["global_state"].as_object() else {
+        return false;
+    };
+    if !present_global.is_empty() {
         if expected["global_state"] != present["global_state"] {
             return false;
         }
@@ -1708,21 +1774,34 @@ fn subtract_sidebar(expected: &mut Value, present: &Value) -> bool {
     let Some(entries) = expected["catalog"].as_array_mut() else {
         return false;
     };
-    for current in present["catalog"].as_array().unwrap() {
+    let Some(present_catalog) = present["catalog"].as_array() else {
+        return false;
+    };
+    for current in present_catalog {
         let Some(entry) = entries.iter_mut().find(|entry| {
             entry["db_path"] == current["db_path"] && entry["table"] == current["table"]
         }) else {
             return false;
         };
-        let Some(rows) = missing_rows(
-            entry["rows"].as_array().unwrap(),
-            current["rows"].as_array().unwrap(),
+        let (Some(expected_rows), Some(current_rows)) = (
+            entry["rows"].as_array(),
+            current["rows"].as_array(),
         ) else {
+            return false;
+        };
+        let Some(rows) = missing_rows(expected_rows, current_rows) else {
             return false;
         };
         entry["rows"] = Value::Array(rows);
     }
-    entries.retain(|entry| !entry["rows"].as_array().unwrap().is_empty());
+    if entries.iter().any(|entry| entry["rows"].as_array().is_none()) {
+        return false;
+    }
+    entries.retain(|entry| {
+        entry["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    });
     true
 }
 
@@ -1742,7 +1821,10 @@ fn inspect_manifest_conflicts(
             .as_str()
             .context("source DB missing")?,
     ))?;
-    for (table, rows) in manifest["tables"].as_object().unwrap() {
+    for (table, rows) in manifest["tables"]
+        .as_object()
+        .context("missing manifest tables object")?
+    {
         if table.starts_with("__") {
             continue;
         }
@@ -1751,8 +1833,13 @@ fn inspect_manifest_conflicts(
             !columns.is_empty(),
             "restore table no longer exists: {table}"
         );
-        for row in rows.as_array().unwrap() {
-            let row = row.as_object().unwrap();
+        for row in rows
+            .as_array()
+            .with_context(|| format!("invalid manifest rows for table {table}"))?
+        {
+            let row = row
+                .as_object()
+                .with_context(|| format!("invalid manifest row object for table {table}"))?;
             ensure!(
                 (missing.is_none() || row.len() == columns.len())
                     && row.keys().all(|key| columns.contains(key)),
@@ -1773,7 +1860,12 @@ fn inspect_manifest_conflicts(
         .into_iter()
         .flatten()
     {
-        let path = checked_rollout_path(home, file["path"].as_str().unwrap())?;
+        let path = checked_rollout_path(
+            home,
+            file["path"]
+                .as_str()
+                .context("missing manifest file path")?,
+        )?;
         if checked_entry(&path, false)?.is_none() {
             files.push(file.clone());
         } else if missing.is_none() || !original_rollout(backups, &path, file)? {

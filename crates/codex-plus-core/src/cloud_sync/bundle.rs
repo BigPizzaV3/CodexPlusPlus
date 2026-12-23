@@ -47,6 +47,39 @@ const GATEWAY_FILE: &str = "gateway.json";
 const RELAY_PROXIES_FILE: &str = "relay-proxies.json";
 const RELAY_FEATURES_FILE: &str = "relay-features.json";
 const PROMPT_PRESETS_FILE: &str = "prompt-presets.json";
+const RESTORE_LOCK_FILE: &str = "cloud-sync.restore.lock";
+
+struct RestoreLock(fs::File);
+
+impl Drop for RestoreLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn acquire_restore_lock(state_dir: &Path) -> anyhow::Result<RestoreLock> {
+    fs::create_dir_all(state_dir).context("创建云同步状态目录失败")?;
+    let lock_path = state_dir.join(RESTORE_LOCK_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "云同步恢复锁路径不能是符号链接：{}",
+            lock_path.display()
+        );
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .with_context(|| format!("打开云同步恢复锁失败：{}", lock_path.display()))?;
+    fs2::FileExt::lock_exclusive(&file).context("获取云同步恢复排他锁失败")?;
+    Ok(RestoreLock(file))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -409,6 +442,9 @@ pub(super) fn restore_at(
         "不支持的云同步数据包格式版本：{}",
         bundle.schema
     );
+
+    // 跨进程串行化整个恢复流程（含备份与 include_settings == false 恢复），防止并发恢复/推送互相覆盖。
+    let _restore_lock = acquire_restore_lock(state_dir)?;
 
     // 在修改任何本地文件之前，先校验将要写入的结构，避免部分恢复。
     let store = SettingsStore::new(settings_path.to_path_buf());

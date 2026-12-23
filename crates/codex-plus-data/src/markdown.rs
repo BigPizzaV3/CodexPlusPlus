@@ -1,8 +1,9 @@
 use codex_plus_core::models::{ExportResult, ExportStatus, SessionRef};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn export_markdown_from_paths(
     db_paths: impl IntoIterator<Item = PathBuf>,
@@ -56,7 +57,11 @@ impl MarkdownExportService {
         }
         let thread_id = normalize_session_id(&session.session_id);
         let result = (|| -> anyhow::Result<ExportResult> {
-            let db = Connection::open(db_path)?;
+            let db = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            db.busy_timeout(Duration::from_millis(500))?;
             let record = match lookup_thread_record(&db, db_path, &thread_id)? {
                 ThreadLookup::Found(record) => record,
                 ThreadLookup::Missing => return Ok(failed(&thread_id, "未找到对应会话")),

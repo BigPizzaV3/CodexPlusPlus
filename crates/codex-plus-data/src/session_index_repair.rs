@@ -54,6 +54,49 @@ pub struct PendingDetail {
 // 不改写原生轮次状态；连续等待 30 分钟后明确告知需核查，后续仍重新核验。
 const WAIT_LIMIT_MS: i64 = 30 * 60 * 1000;
 const OLD_SOURCE_MS: i64 = 24 * 60 * 60 * 1000;
+const REPAIR_BACKUP_KEEP_COUNT: usize = 5;
+
+fn prune_repair_backups(work: &Path, preserve: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(work) else {
+        return;
+    };
+    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("before-repair-") || !name.ends_with(".sqlite") {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        backups.push((modified, path));
+    }
+    backups.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    let has_preserve = preserve.is_some_and(|keep| backups.iter().any(|(_, path)| path == keep));
+    let others_keep = if has_preserve {
+        REPAIR_BACKUP_KEEP_COUNT.saturating_sub(1)
+    } else {
+        REPAIR_BACKUP_KEEP_COUNT
+    };
+    let mut kept_others = 0usize;
+    for (_, path) in backups {
+        if preserve.is_some_and(|keep| keep == path.as_path()) {
+            continue;
+        }
+        if kept_others < others_keep {
+            kept_others += 1;
+            continue;
+        }
+        let _ = fs::remove_file(path);
+    }
+}
 
 struct PendingObservation {
     candidate: Option<Candidate>,
@@ -249,7 +292,11 @@ fn rollout_owners(home: &Path) -> anyhow::Result<HashMap<PathBuf, RolloutOwner>>
     if !path.is_file() {
         return Ok(owners);
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(500))?;
     let mut stmt =
         db.prepare("SELECT id,rollout_path FROM threads WHERE rollout_path IS NOT NULL")?;
     let mut ambiguous = std::collections::HashSet::new();
@@ -935,6 +982,7 @@ fn repair_session_index_observed(
     db.prepare("SELECT thread_id,turn_id,first_user_item_id,status FROM thread_turns LIMIT 0")?;
     db.prepare("SELECT thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal FROM thread_items LIMIT 0")?;
     let mut cache = Connection::open(work.join("scan-cache.sqlite"))?;
+    cache.busy_timeout(Duration::from_secs(2))?;
     cache.execute_batch("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,stamp TEXT NOT NULL,candidates TEXT NOT NULL);")?;
     cache.execute_batch("CREATE TABLE IF NOT EXISTS pending(key TEXT PRIMARY KEY,first_seen INTEGER NOT NULL,last_seen INTEGER NOT NULL,checks INTEGER NOT NULL);")?;
     let mut files = Vec::new();
@@ -957,7 +1005,7 @@ fn repair_session_index_observed(
     let mut thread_sources = HashMap::<String, HashSet<PathBuf>>::new();
     let mut verified_sources = HashSet::new();
     let mut pending_observations = Vec::new();
-    let cache_tx = cache.transaction()?;
+    let cache_tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for path in files {
         report.scanned_files += 1;
         let result: anyhow::Result<ScanResult> = (|| {
@@ -1126,6 +1174,7 @@ fn repair_session_index_observed(
     if !pending.is_empty() {
         let backup = work.join(format!("before-repair-{}.sqlite", uuid::Uuid::new_v4()));
         db.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+        prune_repair_backups(&work, Some(&backup));
         report.backup_path = Some(backup);
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let before_tx_report = report.clone();
