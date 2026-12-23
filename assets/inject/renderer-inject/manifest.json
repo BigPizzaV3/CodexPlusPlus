@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3274
+      "lines": 3271
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3419
+      "lines": 3416
     },
     {
       "name": "01-registry.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3619
+      "lines": 3618
     },
     {
       "name": "20-menu.js",
@@ -103,12 +103,12 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1954
+      "lines": 1949
     },
     {
       "name": "44-provider-gateway.js",
       "description": "「供应商」页的网关页签：在 Codex 里管理网关供应商池、接入 / 断开网关（经 /providers/gateway 走管理器的网关命令）",
-      "lines": 886
+      "lines": 882
     },
     {
       "name": "45-remote-control-page.js",
@@ -158,7 +158,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 962
+      "lines": 964
     },
     {
       "name": "81-capacity-auto-retry.js",

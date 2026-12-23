@@ -70,7 +70,7 @@
     const text = String(message || "");
     codexPlusSkinState.status = text;
     codexPlusSkinState.tone = tone;
-    // 非重启的成功提示几秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
+    // 非重启的成功提示 2.5 秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
     if (text && tone === "ok") {
       codexPlusSkinState.statusTimer = setTimeout(() => {
         codexPlusSkinState.statusTimer = null;
@@ -78,7 +78,7 @@
         codexPlusSkinState.status = "";
         codexPlusSkinState.tone = "";
         codexPlusSkinRender();
-      }, 5000);
+      }, 2500);
     }
   }
 

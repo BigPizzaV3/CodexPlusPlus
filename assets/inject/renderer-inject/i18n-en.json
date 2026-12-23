@@ -1809,7 +1809,8 @@
     "等待额度恢复，之后自动继续": "Waiting for quota to recover, then auto-continuing",
     "暂时查不到额度，确认恢复后才会自动继续": "Quota can't be read right now; will continue only once recovery is confirmed",
     "连续 3 次继续后额度仍不够，已暂停": "Paused after 3 consecutive quota failures",
-    "重新开启": "Re-enable"
+    "重新开启": "Re-enable",
+    "已恢复原来的登录身份": "Restored original sign-in identity"
   },
   "patterns": [
     [
