@@ -9,7 +9,8 @@
   font-weight: 500;
 }
 
-:root .shell .screen[data-settings-mode="true"] .cx-section + .cx-section {
+:root .shell .screen[data-settings-mode="true"] .cx-section + .cx-section,
+:root .shell .screen[data-settings-mode="true"] .cx-section + .cloud-sync-panel {
   margin-top: 20px;
 }
 
@@ -849,8 +850,8 @@
   flex: none;
   align-items: center;
   gap: 5px;
-  padding: 4px 12px;
-  border-radius: var(--radius-full);
+  padding: 5px 12px;
+  border-radius: var(--radius-md);
   background: hsl(var(--foreground));
   color: hsl(var(--background));
   font-size: var(--fs-small);
@@ -1028,6 +1029,11 @@
 
 /* ── Computer Use ─────────────────────────────────────────── */
 
+/* 开关外面包了一层 span（挂提示用），行内排版会让它比旁边的按钮高 2px。 */
+:root .shell .cx-cu-page .cx-row-controls > span:has(> .gw-switch) {
+  display: inline-flex;
+}
+
 :root .shell .cx-cu-page .cu-content {
   gap: 16px;
 }
@@ -1064,6 +1070,12 @@
 
 :root .shell .cx-collab-page .agent-collaboration-content > .cx-section + .cx-section {
   margin-top: 6px;
+}
+
+/* 卡片末尾的说明和行内文字对齐，上面留一条细线。 */
+:root .shell .cx-collab-page .cx-card > .agent-collaboration-hint {
+  padding: 10px 14px 12px;
+  border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
 /* 示例提示：一行胶囊。 */

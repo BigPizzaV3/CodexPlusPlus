@@ -29,7 +29,7 @@
 :root .shell .config-doctor-finding[data-level="error"] .config-doctor-fix { color:hsl(var(--status-error) / .85); }
 :root .shell .config-doctor-fix { color:hsl(var(--foreground) / .75); }
 :root .shell .config-doctor-ai { margin-top:10px; }
-:root .shell .config-doctor-privacy { display:flex; align-items:center; gap:8px; margin-top:10px; padding:8px 12px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--muted) / .5); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
+:root .shell .config-doctor-privacy { display:flex; align-items:center; gap:8px; margin-top:10px; padding:10px 14px; border-radius:var(--radius-lg); background:hsl(var(--muted) / .5); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
 :root .shell .config-doctor-privacy > span { flex:1; min-width:0; }
 :root .shell .config-doctor-privacy > svg { width:14px; height:14px; flex:none; color:hsl(var(--status-success)); }
 :root .shell .config-doctor-privacy-close { display:inline-flex; flex:none; padding:2px; border:0; border-radius:var(--radius-sm); background:transparent; color:hsl(var(--muted-foreground)); cursor:pointer; }

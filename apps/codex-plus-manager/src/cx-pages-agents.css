@@ -30,6 +30,18 @@
   box-shadow: none;
 }
 
+:root .shell .cx-feature-card .feature-toggle + .feature-toggle {
+  border-top: 1px solid hsl(var(--cx-row-divider));
+}
+
+/* 顶部说明和下面的卡片同一种外形，不再描边。 */
+:root .shell .cx-enhance-body .cx-enhance-moved {
+  margin: 0;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+}
+
 :root .shell .cx-feature-card .feature-toggle strong {
   display: flex;
   align-items: center;
@@ -313,10 +325,6 @@
   color: hsl(var(--foreground) / 0.85);
   font-size: var(--fs-small);
   font-weight: 600;
-}
-
-:root .shell .multi-launch-page .cx-row-icon {
-  background: transparent;
 }
 
 :root .shell .multi-launch-page [data-failed="true"] {

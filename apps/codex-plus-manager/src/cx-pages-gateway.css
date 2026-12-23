@@ -326,17 +326,6 @@
   border: 0;
 }
 
-/* 明细的「按供应商 / 按模型 / 按 Agent」：小号胶囊，放在小标题右侧。 */
-:root .shell .gw-usage .gw-split-pills {
-  gap: 4px;
-}
-
-:root .shell .gw-usage .gw-split-pills > button {
-  height: 26px;
-  padding: 0 10px;
-  font-size: var(--fs-small);
-}
-
 :root .shell .gw-usage .gw-usage-table {
   border: 0;
 }

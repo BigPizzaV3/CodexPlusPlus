@@ -552,6 +552,12 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   scrollbar-width: none;
 }
 
+/* 右边还有没露出来的 Agent 时淡出，不留半截胶囊。 */
+:root .shell [data-agents-more="true"] .cx-agent-toggles {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+}
+
 :root .shell .cx-skill-agent-scroll {
   position: sticky;
   top: 0;

@@ -5,7 +5,7 @@
 }
 
 .cx-prompts-subtitle {
-  margin: -2px 0 2px;
+  margin: -2px 4px 2px;
   color: hsl(var(--muted-foreground));
   font-size: var(--fs-small);
   line-height: 1.5;

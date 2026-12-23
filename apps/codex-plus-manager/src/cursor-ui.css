@@ -508,8 +508,27 @@
   gap: 8px;
 }
 
+/* 自动保存平时不出字，空壳不能再占一份 gap，否则右侧按钮会比别的页面靠左。 */
+:root .shell .cx-page-head .topbar-page-actions > .cx-set-autosave:not(:has(.is-dirty, .is-error)) {
+  display: none;
+}
+
 :root .shell .cx-page-head .topbar-page-actions:empty {
   display: none;
+}
+
+/* 页面自己有滚动区时，滚动区一直铺到窗口底边，底部留白放进滚动内容里，不在窗口底部截断。 */
+:root .shell .screen:has(> .mg-page > :is(.gw-content, .cu-content, .agent-collaboration-content)) {
+  padding-bottom: 0;
+}
+
+:root .shell .screen > .mg-page > :is(.gw-content, .cu-content, .agent-collaboration-content) {
+  padding-bottom: 56px;
+}
+
+/* 下拉框默认与同一行的按钮、输入框同高；.app-select-sm 等紧凑尺寸不变。 */
+:root .shell .app-select:not(.app-select-sm) > .app-select-trigger {
+  min-height: var(--control-h);
 }
 
 /* ── 标题行右侧的按钮：同一种外形 ──────────────────────────────
@@ -652,17 +671,17 @@
 /* ── 开关：绿色，不发光 ──────────────────────────────────────── */
 
 :root .shell .toggle-switch-visual {
-  width: 36px;
-  height: 21px;
+  width: 32px;
+  height: 18px;
   background: hsl(var(--switch-track));
   box-shadow: none;
 }
 
 :root .shell .toggle-switch-thumb {
-  top: 2.5px;
-  left: 2.5px;
-  width: 16px;
-  height: 16px;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
   box-shadow: 0 1px 2px hsl(0 0% 0% / 0.25);
 }
 
@@ -670,6 +689,10 @@
 :root .shell input:checked ~ .toggle-switch-visual {
   background: hsl(var(--switch-on));
   box-shadow: none;
+}
+
+:root .shell input:checked ~ .toggle-switch-visual .toggle-switch-thumb {
+  transform: translateX(14px);
 }
 
 :root .shell [role="switch"][aria-checked="true"] {
@@ -724,7 +747,7 @@
 
 /* 分段控件：页内换视图、筛选、二选一。整体与按钮同高，内块 6px 圆角。
    列表页的筛选（CxFilters）是 .tp-tabs 的结构，放在 .cx-filters 里时也长这样，不和页面页签混淆。 */
-:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs) {
+:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs, .gw-split-pills) {
   display: inline-flex;
   width: max-content;
   max-width: 100%;
@@ -738,7 +761,7 @@
   background: transparent;
 }
 
-:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs) button {
+:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs, .gw-split-pills) button {
   display: inline-flex;
   height: 24px;
   align-items: center;
@@ -755,11 +778,11 @@
   cursor: pointer;
 }
 
-:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs) button:hover:not(:disabled) {
+:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs, .gw-split-pills) button:hover:not(:disabled) {
   color: hsl(var(--foreground));
 }
 
-:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs) button:is([data-active="true"], [aria-pressed="true"], [aria-selected="true"]) {
+:root .shell :is(.mg-segmented, .cx-session-mode, .cx-filters .tp-tabs, .gw-split-pills) button:is([data-active="true"], [aria-pressed="true"], [aria-selected="true"]) {
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
   box-shadow: none;
@@ -1051,7 +1074,9 @@
   padding: 0 14px 0 0;
 }
 
-:root .shell .cx-row + .cx-row {
+/* 可拖动列表会在行之间插入看不见的辅助节点，用 ~ 才不会漏线。 */
+:root .shell .cx-row + .cx-row,
+:root .shell .cx-card > .cx-row ~ .cx-row {
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 

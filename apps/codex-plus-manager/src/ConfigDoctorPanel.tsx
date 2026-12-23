@@ -157,7 +157,7 @@ export function ConfigDoctorPanel() {
       >
         <CxCard>
           <div className="config-doctor-source">
-            <div aria-label={t("AI 模型来源")} className="config-doctor-source-pills tp-tabs" role="radiogroup">
+            <div aria-label={t("AI 模型来源")} className="config-doctor-source-pills mg-segmented" role="radiogroup">
               {sourceOptions(state?.sources).map((option) => {
                 const active = draft.source === option.value;
                 return (
