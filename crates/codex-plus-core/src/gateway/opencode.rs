@@ -954,7 +954,12 @@ mod tests {
                 base_url: "https://opencode.ai/inference/openai/v1".into(),
             }))
         );
-        assert!(zen_free_route(Some(go("paid", "https://example.test", false))).is_none());
+        // `go` 造出的条目都是免费的，付费用例要显式改掉。
+        let paid = CatalogEntry {
+            free: false,
+            ..go("paid", "https://example.test", false)
+        };
+        assert!(zen_free_route(Some(paid)).is_none());
         assert!(zen_free_route(Some(go("old", "https://example.test", true))).is_none());
     }
 
