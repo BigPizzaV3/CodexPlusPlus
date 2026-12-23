@@ -55,3 +55,9 @@ test("支持选择目标 Computer Use 包（Codex / Claude Desktop）及自定�
   assert.ok(page.includes("Claude 包路径"));
   assert.ok(page.includes("antigravityT3Code"));
 });
+
+test("概览页针对纯 API 登录提示 computer use is unavailable 给出解锁与 codex-plus-cu 指引", () => {
+  assert.ok(page.includes("Codex 纯 API 登录提示 computer use is unavailable？"));
+  assert.ok(page.includes("解锁更多入口"));
+  assert.ok(page.includes("codex-plus-cu"));
+});

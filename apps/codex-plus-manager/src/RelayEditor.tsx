@@ -1953,6 +1953,9 @@ function RelayProfileEditor({
                       );
                     })}
                   </div>
+                  {normalizedApiKeys.apiKeys.length > 1 ? (
+                    <small className="pf-note">{t("多账号与多 Key 自动切换/轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。")}</small>
+                  ) : null}
                 </div>
               </>
             ) : (

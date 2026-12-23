@@ -29,6 +29,9 @@ pub const CLI_PATH_ENV: &str = "CODEX_CLI_PATH";
 const RUNTIME_CLI_PATH_ENV: &str = "CODEX_APP_RUNTIME_CLI_PATH";
 const LOGIN_REQUEST_ID: &str = "codex-plus-virtual-login";
 const REFRESH_METHOD: &str = "account/chatgptAuthTokens/refresh";
+const LOGOUT_METHOD: &str = "account/logout";
+const MANAGED_LOGOUT_MESSAGE: &str =
+    "当前账号由 Codex++「解锁更多入口」托管，请前往 Codex++「连接与供应商 → Codex 登录身份」切换账号";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -428,7 +431,7 @@ fn run(dir: &Path, args: Vec<std::ffi::OsString>) -> anyhow::Result<i32> {
         .with_context(|| format!("启动 {} 失败", real_cli.display()))?;
     let input = child.stdin.take().context("内核没有标准输入")?;
     let output = child.stdout.take().context("内核没有标准输出")?;
-    pump(std::io::stdin(), std::io::stdout().lock(), input, output, |message| log(dir, message))?;
+    pump(std::io::stdin(), std::io::stdout(), input, output, |message| log(dir, message))?;
     Ok(child.wait()?.code().unwrap_or(1))
 }
 
@@ -511,12 +514,13 @@ const PUMP_MESSAGE_SHRINK_THRESHOLD: usize = 256 * 1024;
 /// 内核要求刷新登录时由代理回答：界面不认识这个请求，没人答会一直等。
 fn pump(
     client_in: impl Read + Send + 'static,
-    mut client_out: impl Write,
+    client_out: impl Write + Send + 'static,
     kernel_in: impl Write + Send + 'static,
     kernel_out: impl Read,
     log: impl Fn(&str),
 ) -> anyhow::Result<()> {
     let kernel_in = Arc::new(Mutex::new(Some(kernel_in)));
+    let client_out = Arc::new(Mutex::new(client_out));
     let handshake: Arc<Mutex<Option<Value>>> = Arc::default();
     let send = |bytes: &[u8]| -> std::io::Result<()> {
         let mut kernel = kernel_in.lock().unwrap_or_else(|error| error.into_inner());
@@ -525,9 +529,16 @@ fn pump(
             None => Err(std::io::ErrorKind::BrokenPipe.into()),
         }
     };
+    let send_client = {
+        let client_out = client_out.clone();
+        move |bytes: &[u8]| -> std::io::Result<()> {
+            let mut out = client_out.lock().unwrap_or_else(|error| error.into_inner());
+            out.write_all(bytes).and_then(|()| out.flush())
+        }
+    };
 
     std::thread::spawn({
-        let (kernel_in, handshake) = (kernel_in.clone(), handshake.clone());
+        let (kernel_in, handshake, client_out) = (kernel_in.clone(), handshake.clone(), client_out.clone());
         move || {
             let mut client = BufReader::with_capacity(64 * 1024, client_in);
             let mut seen_handshake = false;
@@ -538,12 +549,30 @@ fn pump(
                 if !matches!(client.read_until(b'\n', &mut message), Ok(read) if read > 0) {
                     break;
                 }
-                if !seen_handshake
+                let maybe_logout = message.len() < 4096
+                    && message.windows(LOGOUT_METHOD.len()).any(|part| part == LOGOUT_METHOD.as_bytes());
+                if (!seen_handshake || maybe_logout)
                     && let Ok(value) = serde_json::from_slice::<Value>(&message)
-                    && value["method"] == "initialize"
                 {
-                    seen_handshake = true;
-                    *handshake.lock().unwrap_or_else(|error| error.into_inner()) = value.get("id").cloned();
+                    if !seen_handshake && value["method"] == "initialize" {
+                        seen_handshake = true;
+                        *handshake.lock().unwrap_or_else(|error| error.into_inner()) = value.get("id").cloned();
+                    } else if value["method"] == LOGOUT_METHOD && value.get("id").is_some() {
+                        // 虚拟账号由 Codex++ 内存托管：拦截原生 account/logout 并返回明确切换指引，
+                        // 避免内核丢弃内存 token 后又在刷新或重启时被重新登回虚拟账号。
+                        let reply = line(&json!({
+                            "id": value["id"],
+                            "error": {
+                                "code": -32000,
+                                "message": MANAGED_LOGOUT_MESSAGE,
+                            }
+                        }));
+                        let mut out = client_out.lock().unwrap_or_else(|error| error.into_inner());
+                        if out.write_all(&reply).and_then(|()| out.flush()).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                 }
                 let mut kernel = kernel_in.lock().unwrap_or_else(|error| error.into_inner());
                 let Some(kernel) = kernel.as_mut() else { break };
@@ -592,8 +621,7 @@ fn pump(
                         None => log("已登录虚拟账号"),
                     }
                     if let Some(held) = held.take() {
-                        client_out.write_all(&held)?;
-                        client_out.flush()?;
+                        send_client(&held)?;
                     }
                     continue;
                 }
@@ -612,15 +640,13 @@ fn pump(
                 }
             }
         }
-        client_out.write_all(&message)?;
-        client_out.flush()?;
+        send_client(&message)?;
         if message.capacity() > PUMP_MESSAGE_SHRINK_THRESHOLD {
             message = Vec::new();
         }
     }
     if let Some(held) = held {
-        client_out.write_all(&held)?;
-        client_out.flush()?;
+        send_client(&held)?;
     }
     Ok(())
 }
@@ -791,6 +817,22 @@ base_url = "https://borrowed.example/v1"
         // 正文里提到这个方法名的普通消息不受影响。
         talk.kernel_sends(json!({"method": "item/completed", "params": {"text": REFRESH_METHOD}}));
         assert_eq!(talk.client_gets()["method"], "item/completed");
+    }
+
+    #[test]
+    fn rejects_native_logout_with_guidance_while_virtual_login_is_active() {
+        let mut talk = Harness::start();
+        talk.handshake();
+        talk.kernel_sends(json!({"id": LOGIN_REQUEST_ID, "result": {}}));
+        talk.client_gets();
+        talk.client_sends(json!({"id": 99, "method": LOGOUT_METHOD, "params": {}}));
+        let reply = talk.client_gets();
+        assert_eq!(reply["id"], 99);
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(reply["error"]["message"].as_str().unwrap_or("").contains("Codex 登录身份"));
+        // 后续普通请求仍正常转发给内核。
+        talk.client_sends(json!({"id": 100, "method": "thread/list"}));
+        assert_eq!(talk.kernel_gets()["method"], "thread/list");
     }
 
     #[test]

@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3275
+      "lines": 3281
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3420
+      "lines": 3426
     },
     {
       "name": "01-registry.js",
@@ -73,7 +73,7 @@
     {
       "name": "35-virtual-account-work.js",
       "description": "虚拟账号下收起「聊天 / 工作」切换，固定用「工作」（#3904）",
-      "lines": 108
+      "lines": 320
     },
     {
       "name": "40-backend-settings.js",
@@ -148,7 +148,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2352
+      "lines": 2402
     },
     {
       "name": "71-model-picker-groups.js",

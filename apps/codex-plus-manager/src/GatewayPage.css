@@ -3954,6 +3954,16 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   gap: 18px;
 }
 
+.gw-portal .pcd-direct-note {
+  padding: 10px 12px;
+  border: 1px solid var(--gw-border);
+  border-radius: 8px;
+  background: var(--gw-subtle);
+  color: var(--gw-mute);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .gw-portal .pcd-title {
   display: grid;
   flex: 1;

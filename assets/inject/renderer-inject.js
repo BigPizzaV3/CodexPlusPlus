@@ -1599,6 +1599,7 @@
     "刷新拓展": "Refresh extensions",
     "刷新本地项目": "Refresh local projects",
     "刷新状态": "Refresh state",
+    "前往切换账号": "Switch Account",
     "前往配对": "Go to pairing",
     "前端请求路由": "Front-end request routes",
     "剩余": "Remaining",
@@ -2144,6 +2145,7 @@
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "No native Save As API is available in this client; recovery log is still saved locally.",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "No file-save API is available in this client to export the recovery log.",
     "当前宿主未启用会话上下文设置": "Session context settings are not enabled on this host",
+    "当前已开启「解锁更多入口」（由 Codex++ 托管登录状态），Codex 原生「退出登录」不会生效。请前往 Codex++「连接与供应商 → Codex 登录身份」切换账号或关闭解锁，修改后重启 Codex 生效。": "\"Unlock more entries\" is enabled (sign-in state is managed by Codex++), so native Codex Log Out will not take effect. Go to Codex++ Connection & Providers → Codex sign-in identity to switch accounts or disable unlock, then restart Codex.",
     "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "\"Unlock more entries\" is on, but the account preference could not be loaded. Adjust this in native Settings → General → Persistent mode instead of editing unused local hidden settings.",
     "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "\"Unlock more entries\" is on: new chats read the account preference (model_picker_reasoning_effort_visibility). Changes here update that preference only; reload Codex or use native Settings → General → Persistent mode if this window does not refresh immediately.",
     "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "Signed in to a ChatGPT account: new chats use account-level preferences instead of local hidden settings. Adjust this in native Settings → General → Persistent mode or the reasoning effort menu.",
@@ -2164,8 +2166,10 @@
     "当前环境不支持麦克风录音": "Microphone recording is not supported in this environment",
     "当前环境无法转换本地 SenseVoice 音频": "Unable to convert local SenseVoice audio in this environment",
     "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口": "The current provider is an official sign-in or the built-in OpenAI provider, whose model requests need a real sign-in. Switch to an API key provider or the local service to unlock more entries",
+    "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。": "Your sign-in identity is managed by Codex++ under Codex sign-in identity, so native Log Out may not switch accounts. Go to Codex++ Connection & Providers → Codex sign-in identity to switch or sign out, then restart Codex.",
     "当前直连配置不支持所选登录状态；请先调整连接身份": "The direct connection does not support the selected sign-in state. Change its session identity first.",
     "当前纯 API 供应商不可用": "The current API-only provider is unavailable.",
+    "当前账号由 Codex++ 管理": "Account Managed by Codex++",
     "当前连接尚未切换到所选登录身份，请重新应用": "The active connection has not switched to the selected login identity yet. Apply again.",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "Page is not connected to the Codex desktop bridge (electronBridge unavailable)",
     "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "This page is not connected to the Codex desktop bridge (settings, applicationState, and electronBridge are all unavailable)",
@@ -2921,6 +2925,7 @@
     "直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」": "Direct: Codex talks to one provider directly and keeps working with Codex++ closed (except providers that need protocol conversion); click Use to change provider",
     "省略技能描述": "Omit Skill Descriptions",
     "看图工具": "Image Viewer Tool",
+    "知道了": "Got it",
     "确定": "OK",
     "确认 Codex 里的皮肤有没有装上、素材有没有加载。": "Verify whether Dream Skin is active in Codex and assets have loaded.",
     "确认 GitHub 账号": "Verify GitHub account",
@@ -3324,7 +3329,8 @@
     "通过：退出码 0。": "Passed: exit code 0.",
     "速度优先": "Fastest first",
     "速度优先：最近响应最快的先试；还没测过的先试一次，之后按实测速度排。": "Fastest first: the one that answered fastest lately goes first; untested ones are tried once, then ranked by measured speed.",
-    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。": "Some macOS Plugins (Record &amp; Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory.",
+    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record & Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page.",
+    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record &amp; Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page.",
     "部分兼容": "Partially compatible",
     "部分完成": "Partially completed",
     "部分操作无法撤销，原对话保留。": "Some actions could not be undone; original conversation kept.",
@@ -5050,6 +5056,7 @@
     "刷新拓展": "重新整理擴充套件",
     "刷新本地项目": "重新整理本機專案",
     "刷新状态": "重新整理狀態",
+    "前往切换账号": "前往切換帳號",
     "前往配对": "前往配對",
     "前端请求路由": "前端請求路由",
     "剩余": "剩餘",
@@ -5671,6 +5678,7 @@
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "當前客戶端沒有可用的原生另存為介面，恢復記錄仍保留在本機。",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "當前客戶端沒有可用的檔案儲存介面，無法匯出恢復記錄。",
     "当前宿主未启用会话上下文设置": "當前宿主未啟用會話上下文設定",
+    "当前已开启「解锁更多入口」（由 Codex++ 托管登录状态），Codex 原生「退出登录」不会生效。请前往 Codex++「连接与供应商 → Codex 登录身份」切换账号或关闭解锁，修改后重启 Codex 生效。": "目前已開啟「解鎖更多入口」（由 Codex++ 託管登入狀態），Codex 原生「退出登入」不會生效。請前往 Codex++「連線與供應商 → Codex 登入身分」切換帳號或關閉解鎖，修改後重啟 Codex 生效。",
     "当前已开启「解锁更多入口」，但未能读取账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "目前已開啟「解鎖更多入口」，但無法讀取帳號偏好；請前往 Codex 原生「設定 → 一般 → 持續模式」調整，避免修改無效的本機隱藏設定。",
     "当前已开启「解锁更多入口」：新会话模型选择器读取账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "目前已開啟「解鎖更多入口」：新對話的模型選擇器讀取帳號偏好（model_picker_reasoning_effort_visibility），這裡僅讀寫該偏好；若目前視窗未立即生效，可重新載入 Codex 頁面或使用原生「設定 → 一般 → 持續模式」。",
     "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "目前已登入 ChatGPT 帳號：新對話的模型選擇器採用帳號偏好，而非本機隱藏設定。請前往 Codex 原生「設定 → 一般 → 持續模式」或推理檔位選單調整。",
@@ -5691,8 +5699,10 @@
     "当前环境不支持麦克风录音": "當前環境不支援麥克風錄音",
     "当前环境无法转换本地 SenseVoice 音频": "當前環境無法轉換本機 SenseVoice 音訊",
     "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口": "目前用的是官方登入或內建 OpenAI 供應商，模型請求要用真實登入；切到 API Key 供應商或本機服務後才能解鎖更多入口",
+    "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。": "目前登入身分由 Codex++「Codex 登入身分」統一管理，直接點擊原生「退出登入」可能無法完成切號。請前往 Codex++「連線與供應商 → Codex 登入身分」切換或退出帳號，修改後重啟 Codex 生效。",
     "当前直连配置不支持所选登录状态；请先调整连接身份": "當前直連組態不支援所選登入狀態；請先調整連線身分",
     "当前纯 API 供应商不可用": "當前純 API 供應商不可用",
+    "当前账号由 Codex++ 管理": "目前帳號由 Codex++ 管理",
     "当前连接尚未切换到所选登录身份，请重新应用": "目前連線尚未切換到所選登入身分，請重新套用",
     "当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）": "當前頁面未連線到 Codex 桌面橋接（applicationState / electronBridge 均不可用）",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "當前頁面未連線到 Codex 桌面橋接（electronBridge 不可用）",
@@ -6558,6 +6568,7 @@
     "相比本机已装的版本，这一版新增了 {0} 项能力（上面标了【新增】）。": "相比本機已裝的版本，這一版新增了 {0} 項能力（上面標了【新增】）。",
     "省略技能描述": "省略技能描述",
     "看图工具": "看圖工具",
+    "知道了": "知道了",
     "确定": "確定",
     "确定从共享供应商删除「{0}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。": "確定從共享供應商刪除「{0}」？它的 Key、模型和用量設定一起刪除，模型組和各 Agent 裡對它的引用也會清掉。",
     "确定删除「{0}」？它的 Key 和配置快照会一起删掉。": "確定刪除「{0}」？它的 Key 和組態快照會一起刪掉。",
@@ -7057,7 +7068,8 @@
     "通过：退出码 0。": "通過：退出碼 0。",
     "速度优先": "速度優先",
     "速度优先：最近响应最快的先试；还没测过的先试一次，之后按实测速度排。": "速度優先：最近響應最快的先試；還沒測過的先試一次，之後按實測速度排。",
-    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。": "部分 macOS 外掛（Record &amp; Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。",
+    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "部分 macOS 外掛（Record & Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。純 API 登入未開啟「解鎖更多入口」時 Codex 原生會提示 computer use is unavailable，請先在「連線與供應商 → Codex 登入身分」開啟「解鎖更多入口」並重啟 Codex，或登入 ChatGPT 帳號；Claude Code 等其他用戶端可在 Codex++ 管理器的「Computer Use」頁接入 codex-plus-cu。",
+    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "部分 macOS 外掛（Record &amp; Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。純 API 登入未開啟「解鎖更多入口」時 Codex 原生會提示 computer use is unavailable，請先在「連線與供應商 → Codex 登入身分」開啟「解鎖更多入口」並重啟 Codex，或登入 ChatGPT 帳號；Claude Code 等其他用戶端可在 Codex++ 管理器的「Computer Use」頁接入 codex-plus-cu。",
     "部分兼容": "部分相容",
     "部分完成": "部分完成",
     "部分操作无法撤销，原对话保留。": "部分操作無法撤銷，原對話保留。",
@@ -15424,11 +15436,223 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       } catch {}
     }
     codexPlusVirtualAccountWorkObservers.clear();
+    if (codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutClickHandler && typeof document !== "undefined") {
+      try {
+        document.removeEventListener?.("click", codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutClickHandler, true);
+      } catch {}
+      codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutClickHandler = null;
+    }
+    if (codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutBridgeHandler) {
+      try {
+        codexPlusVirtualAccountWorkHost.removeEventListener?.("codex-message-from-view", codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutBridgeHandler, true);
+      } catch {}
+      codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutBridgeHandler = null;
+    }
     if (codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup === codexPlusVirtualAccountWorkCleanup) {
       codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup = null;
     }
   };
   codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup = codexPlusVirtualAccountWorkCleanup;
+
+  /**
+   * 识别当前 Codex 登录状态是否由 Codex++ 托管：
+   * - "virtual"：已开启「解锁更多入口」（acc-local 虚拟账号 / chatgptCompatEnabled）；
+   * - "managed"：在 Codex++ 里显式指定了「Codex 登录身份」（ChatGPT 账号或纯 API）；
+   * - null：未托管，放行原生退出登录。
+   */
+  function codexPlusManagedLoginMode() {
+    if (typeof codexPlusStatsigVirtualAccountWorkLocalActive === "function"
+        && codexPlusStatsigVirtualAccountWorkLocalActive()) {
+      return "virtual";
+    }
+    const settings = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
+      ? codexPlusBackendSettings : null;
+    if (!settings) return null;
+    if (settings.chatgptCompatEnabled === true) return "virtual";
+    const selection = settings.nativeAuthSelection;
+    if (selection && typeof selection === "object"
+        && (selection.mode === "account" || selection.mode === "none")) {
+      return "managed";
+    }
+    return null;
+  }
+
+  const codexPlusNativeLogoutLabels = new Set(["退出登录", "退出登入", "登出", "log out", "sign out"]);
+  const codexPlusNativeLogoutTestIdPattern = /^(?:log[-_]?out|sign[-_]?out)(?:[-_]?button|[-_]?item|[-_]?menu[-_]?item)?$/i;
+  const codexPlusNativeLogoutExtensionSelector = '[data-codex-plus-ext], .codex-delete-confirm-overlay, .codex-plus-modal-overlay, .codex-plus-page-overlay, #codex-plus-menu';
+
+  function codexPlusNormalizedControlLabel(value) {
+    return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  /** 判断点击目标是否为 Codex 原生「退出登录」控件（排除 Codex++ 自身界面和普通正文）。 */
+  function codexPlusIsNativeLogoutControl(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    if (target.closest(codexPlusNativeLogoutExtensionSelector)) return false;
+    const control = target.closest('button, [role="menuitem"], [role="button"], a');
+    if (!control || control.closest?.(codexPlusNativeLogoutExtensionSelector)) return false;
+    const text = codexPlusNormalizedControlLabel(control.innerText || control.textContent);
+    if (text && codexPlusNativeLogoutLabels.has(text)) return true;
+    const ariaLabel = codexPlusNormalizedControlLabel(control.getAttribute?.("aria-label"));
+    if (ariaLabel && codexPlusNativeLogoutLabels.has(ariaLabel)) return true;
+    const testId = String(control.getAttribute?.("data-testid") || "").trim();
+    if (testId && codexPlusNativeLogoutTestIdPattern.test(testId)) return true;
+    const fiberProps = codexPlusReactOwnerProps(control, 6, (props, type) => {
+      if (typeof props.onClick !== "function") return false;
+      const fnName = String(props.onClick.name || "");
+      if (/^(?:bound\s+)?(?:handle|on)?(?:Log|Sign)Out$/i.test(fnName)) return true;
+      if (typeof type === "function") {
+        const source = Function.prototype.toString.call(type);
+        if (source.includes("account/logout") || source.includes("signOut") || source.includes("logOut")) return true;
+      }
+      return false;
+    });
+    return Boolean(fiberProps);
+  }
+
+  /** 跳转到 Codex++「连接与供应商 → Codex 登录身份」并滚动到登录身份区块。 */
+  function codexPlusOpenLoginIdentityPage() {
+    if (typeof openCodexPlusProviderPage === "function") {
+      openCodexPlusProviderPage();
+      let attempts = 0;
+      const focusLoginSection = () => {
+        const stillCurrent = typeof codexPlusInjectionStillCurrent === "function"
+          ? codexPlusInjectionStillCurrent()
+          : (codexPlusVirtualAccountWorkHost.__codexPlusRuntimeGeneration || 0) === codexPlusVirtualAccountWorkGeneration;
+        if (!stillCurrent) return;
+        const section = document.querySelector?.(".codex-plus-provider-login");
+        if (section) {
+          section.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          return;
+        }
+        if ((attempts += 1) < 8 && typeof setTimeout === "function") {
+          setTimeout(focusLoginSection, 120);
+        }
+      };
+      if (typeof setTimeout === "function") setTimeout(focusLoginSection, 80);
+      return true;
+    }
+    if (typeof postJson === "function") {
+      void postJson("/manager/open", { page: "relay" }).catch?.(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  /** 托管登录态下点击原生「退出登录」时展示原生风格提示框，提供一键跳转切号入口。 */
+  function codexPlusShowManagedLogoutGuide(mode) {
+    const message = mode === "virtual"
+      ? "当前已开启「解锁更多入口」（由 Codex++ 托管登录状态），Codex 原生「退出登录」不会生效。请前往 Codex++「连接与供应商 → Codex 登录身份」切换账号或关闭解锁，修改后重启 Codex 生效。"
+      : "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。";
+    if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") {
+      if (typeof showToast === "function") {
+        showToast(message, {
+          type: "info",
+          actionLabel: "前往切换账号",
+          onAction: () => { codexPlusOpenLoginIdentityPage(); },
+          durationMs: 10000,
+        });
+      }
+      return;
+    }
+    document.querySelectorAll?.('[data-codex-plus-ext="builtin-managed-logout-guide"]').forEach?.((node) => {
+      node.__codexManagedLogoutCleanup?.();
+      node.remove?.();
+    });
+    const overlay = document.createElement("div");
+    overlay.className = "codex-delete-confirm-overlay";
+    overlay.setAttribute("data-codex-plus-ext", "builtin-managed-logout-guide");
+    overlay.innerHTML = `
+      <div class="codex-delete-confirm-content" role="dialog" aria-modal="true" aria-label="当前账号由 Codex++ 管理">
+        <div class="codex-delete-confirm-title">当前账号由 Codex++ 管理</div>
+        <div class="codex-delete-confirm-message">${message}</div>
+        <div class="codex-delete-confirm-actions">
+          <button type="button" data-codex-managed-logout-close="true">知道了</button>
+          <button type="button" data-codex-managed-logout-open="true" style="border-color:transparent;background:var(--codex-plus-text);color:var(--codex-plus-bg-primary);">前往切换账号</button>
+        </div>
+      </div>
+    `;
+    if (typeof codexPlusTranslateInjectedSubtree === "function"
+        && typeof codexPlusUiWantsTranslation === "function" && codexPlusUiWantsTranslation()) {
+      codexPlusTranslateInjectedSubtree(overlay);
+    }
+    let closed = false;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") close(event);
+    };
+    const cleanup = () => {
+      codexPlusVirtualAccountWorkHost.removeEventListener?.("keydown", onKeyDown, true);
+    };
+    overlay.__codexManagedLogoutCleanup = cleanup;
+    const close = (event) => {
+      if (closed) return;
+      closed = true;
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      cleanup();
+      overlay.remove?.();
+    };
+    overlay.addEventListener?.("click", (event) => {
+      if (event.target === overlay || event.target?.closest?.("[data-codex-managed-logout-close]")) {
+        close(event);
+        return;
+      }
+      if (event.target?.closest?.("[data-codex-managed-logout-open]")) {
+        close(event);
+        codexPlusOpenLoginIdentityPage();
+      }
+    }, true);
+    codexPlusVirtualAccountWorkHost.addEventListener?.("keydown", onKeyDown, true);
+    document.body.appendChild(overlay);
+    overlay.querySelector?.("[data-codex-managed-logout-open]")?.focus?.();
+  }
+
+  /** 拦截托管登录态下的原生登出动作，展示引导提示；未托管时返回 false 放行。 */
+  function codexPlusInterceptManagedLogout(source = "click") {
+    const mode = codexPlusManagedLoginMode();
+    if (!mode) return false;
+    if (typeof sendCodexPlusDiagnostic === "function") {
+      sendCodexPlusDiagnostic("managed_logout_intercepted", { mode, source });
+    }
+    codexPlusShowManagedLogoutGuide(mode);
+    return true;
+  }
+
+  function codexPlusBridgeDetailIsLogout(detail) {
+    if (!detail || typeof detail !== "object") return false;
+    const type = String(detail.type || "").trim();
+    if (type === "logout" || type === "sign-out" || type === "account-logout") return true;
+    if (type === "mcp-request" && String(detail.request?.method || "") === "account/logout") return true;
+    if (type === "send-cli-request-for-host" && String(detail.method || "") === "account/logout") return true;
+    return false;
+  }
+
+  function installCodexPlusManagedLogoutGuard() {
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      const onClick = (event) => {
+        if (!codexPlusIsNativeLogoutControl(event?.target)) return;
+        if (!codexPlusInterceptManagedLogout("click")) return;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+      };
+      codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutClickHandler = onClick;
+      document.addEventListener("click", onClick, true);
+    }
+    if (typeof codexPlusVirtualAccountWorkHost.addEventListener === "function") {
+      const onBridgeMessage = (event) => {
+        if (!codexPlusBridgeDetailIsLogout(event?.detail)) return;
+        if (!codexPlusInterceptManagedLogout("bridge")) return;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+      };
+      codexPlusVirtualAccountWorkHost.__codexPlusManagedLogoutBridgeHandler = onBridgeMessage;
+      codexPlusVirtualAccountWorkHost.addEventListener("codex-message-from-view", onBridgeMessage, true);
+    }
+  }
+
+  installCodexPlusManagedLogoutGuard();
 
   /** 沿 React 组件往上找第一个满足条件的，返回它的属性；不靠按钮文字（界面语言会变）。认不出来返回 null。 */
   function codexPlusReactOwnerProps(element, maxDepth, matches) {
@@ -35656,6 +35880,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     settingsKey: previousCodexModelCatalogRuntime?.settingsKey || "",
     // 当前成功快照是在哪套供应商 / 目录指纹下读到的；判断不出归属时为空。
     catalogIdentity: previousCodexModelCatalogRuntime?.catalogIdentity || "",
+    inFlightIdentity: previousCodexModelCatalogRuntime?.inFlightIdentity || "",
     retryAt: previousCodexModelCatalogRuntime?.retryAt || 0,
     failure: previousCodexModelCatalogRuntime?.failure || null,
     modelListRequests: previousCodexModelCatalogRuntime?.modelListRequests || new Map(),
@@ -35903,6 +36128,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexModelCatalogRuntime.settingsKey = codexModelSettingsKey(codexPlusBackendSettings);
       identity = codexModelCatalogIdentity(codexPlusBackendSettings);
     }
+    codexModelCatalogRuntime.inFlightIdentity = identity;
     let failedCatalog = null;
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
@@ -35984,7 +36210,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return failure;
       })
       .finally(() => {
-        if (codexModelCatalogPromise === request) codexModelCatalogPromise = null;
+        if (codexModelCatalogPromise === request) {
+          codexModelCatalogPromise = null;
+          codexModelCatalogRuntime.inFlightIdentity = "";
+        }
       });
     codexModelCatalogPromise = request;
     return codexModelCatalogPromise;
@@ -36969,16 +37198,39 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
-    const catalog = codexModelCatalogSnapshotAfterFailure(
-      await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
+  async function codexThreadRuntimeContext(params, useThreadOverride = false, allowFreshCache = false) {
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    let catalog = null;
+    // turn/start 热路径：目录 10 秒内已刷新且归属指纹未变、目标模型已在运行时目录中，
+    // 直接复用内存快照（或合并同指纹在途请求），避免切模型后发送前再阻塞一次 /codex-model-catalog IPC。
+    if (allowFreshCache && typeof codexPlusBackendSettingsLoaded !== "undefined" && codexPlusBackendSettingsLoaded === true) {
+      const currentIdentity = typeof codexModelCatalogIdentity === "function"
+        ? codexModelCatalogIdentity(codexPlusBackendSettings) : "";
+      if (currentIdentity && typeof codexModelCatalogRuntime === "object" && codexModelCatalogRuntime) {
+        const freshEnough = typeof codexModelCatalogLoadedAt === "number"
+          && codexModelCatalogLoadedAt > 0 && Date.now() - codexModelCatalogLoadedAt < 10000;
+        const snapshot = codexModelCatalog;
+        const requestedModel = model || snapshot?.model || "";
+        if (freshEnough && snapshot?.status === "ok" && snapshot.runtimeContext?.status === "ok"
+            && codexModelCatalogRuntime.catalogIdentity === currentIdentity
+            && requestedModel && Object.hasOwn(snapshot.runtimeContext.models || {}, requestedModel)) {
+          catalog = snapshot;
+        } else if (typeof codexModelCatalogPromise !== "undefined" && codexModelCatalogPromise
+            && codexModelCatalogRuntime.inFlightIdentity === currentIdentity) {
+          catalog = codexModelCatalogSnapshotAfterFailure(await codexModelCatalogPromise);
+        }
+      }
+    }
+    if (!catalog) {
+      catalog = codexModelCatalogSnapshotAfterFailure(
+        await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
+    }
     const runtime = catalog.runtimeContext;
     if (!runtime && catalog.status === "failed") {
       throw new Error(catalog.message || "读取上下文配置失败，请稍后重新发送");
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const { threadId, model } = codexThreadModelRequestState("", params);
     return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
@@ -37150,11 +37402,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }
 
-  // 上下文刷新卸载等待上限：无手动覆盖时刷新仅作优化，短等即放行；有覆盖时尽快给出准确提示。
+  // 上下文刷新卸载等待上限：无手动覆盖时刷新仅作优化，快轮询短等即放行；有覆盖时尽快给出准确提示。
   const codexContextUnloadWaitOptions = (hasOverride) => ({
-    timeoutMs: window.__codexPlusContextUnloadTimeoutMs ?? (hasOverride ? 5000 : 3000),
-    pollMs: window.__codexPlusContextUnloadPollMs ?? 300,
+    timeoutMs: window.__codexPlusContextUnloadTimeoutMs ?? (hasOverride ? 5000 : 1200),
+    pollMs: window.__codexPlusContextUnloadPollMs ?? 50,
+    maxPollMs: window.__codexPlusContextUnloadPollMs ?? 200,
   });
+  // 已加载会话一次卸载超时后，说明服务端/桌面端仍持有该会话（如 60s 空闲延迟或其它订阅者），
+  // 同一打开期内再切到别的模型也不必重复触发 unsubscribe + 等待，待自然卸载（notLoaded）后自动清除。
+  const codexContextUnloadBlockedMarker = "__unload_blocked__";
 
   async function refreshCodexThreadModelBeforeTurn(client, originalSendRequest, method, params, options) {
     if (method === "send-cli-request-for-host" && params?.method) {
@@ -37168,7 +37424,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params, true);
+    const context = await codexThreadRuntimeContext(params, true, true);
     if (!context) return null;
     const hasOverride = context.override !== null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
@@ -37239,9 +37495,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return null;
       }
       loadedBeforeRefresh = read.thread.status.type !== "notLoaded";
-      // 同一已加载会话此前在无手动覆盖下刷新失败时，后续发送不再重复卸载等待；
-      // 会话自然卸载（notLoaded）后清掉标记，走下方冷恢复路径立即用上新配置。
-      if (!hasOverride && loadedBeforeRefresh && skipped.get(threadId) === skipKey) {
+      // 同一已加载会话此前在无手动覆盖下刷新失败或卸载被占用时，后续发送（含再切其它模型）
+      // 不再重复卸载等待；会话自然卸载（notLoaded）后清掉标记，走下方冷恢复路径立即用上新配置。
+      const skippedEntry = skipped.get(threadId);
+      if (!hasOverride && loadedBeforeRefresh
+          && (skippedEntry === skipKey || skippedEntry === codexContextUnloadBlockedMarker)) {
         return false;
       }
       if (!loadedBeforeRefresh) {
@@ -37322,6 +37580,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
         const waitOptions = codexContextUnloadWaitOptions(hasOverride);
         const unloadDeadline = Date.now() + waitOptions.timeoutMs;
+        let pollDelay = waitOptions.pollMs;
         let unloaded = false;
         for (;;) {
           const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
@@ -37338,7 +37597,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             break;
           }
           if (Date.now() >= unloadDeadline) break;
-          await new Promise((resolve) => setTimeout(resolve, waitOptions.pollMs));
+          await new Promise((resolve) => setTimeout(resolve, pollDelay));
+          pollDelay = Math.min(waitOptions.maxPollMs ?? waitOptions.pollMs, pollDelay + 50);
         }
         if (!unloaded) {
           const unloadError = new Error(_ctxL(
@@ -37380,8 +37640,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       await restoreSubscription();
       if (!hasOverride) {
         // 无手动覆盖时刷新仅作优化：任何步骤失败都放行原生发送，用当前已加载配置继续。
+        // 若卸载超时，按线程级标记免去后续再切模型时重复等待，待线程自然卸载后自动恢复。
         if (loadedBeforeRefresh) {
-          skipped.set(threadId, skipKey);
+          skipped.set(
+            threadId,
+            error?.code === "CONTEXT_UNLOAD_TIMEOUT" ? codexContextUnloadBlockedMarker : skipKey,
+          );
           if (skipped.size > 256) skipped.delete(skipped.keys().next().value);
         }
         sendCodexPlusDiagnostic("thread_model_context_refresh_failed", {
@@ -37438,6 +37702,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         (nextOptions) => originalSendRequest(method, params, nextOptions), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
+      if (requestMethod === "account/logout"
+          && typeof codexPlusInterceptManagedLogout === "function"
+          && codexPlusInterceptManagedLogout("rpc")) {
+        return {};
+      }
       let providerRefreshFailed = false;
       const managedAggregateTurn = requestMethod === "turn/start"
         && client.hostId === "local" && !!codexManagedSessionConnection();
@@ -37696,6 +37965,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         (nextOptions) => originalSendRequest.call(client, method, params, nextOptions), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
+      if (requestMethod === "account/logout"
+          && typeof codexPlusInterceptManagedLogout === "function"
+          && codexPlusInterceptManagedLogout("rpc")) {
+        return {};
+      }
       let providerRefreshFailed = false;
       const managedAggregateTurn = requestMethod === "turn/start"
         && client.hostId === "local" && !!codexManagedSessionConnection();
@@ -57493,7 +57767,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       </div>
       <div class="cpl-status" role="status"></div>
       <div class="cpl-list cpl-bundled-list"></div>
-      <div class="cpl-note">部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。</div>
+      <div class="cpl-note">部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。</div>
     `;
     container.replaceChildren(root);
 

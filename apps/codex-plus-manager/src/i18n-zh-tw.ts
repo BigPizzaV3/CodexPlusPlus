@@ -6571,6 +6571,12 @@ export const TW_PLAIN: Record<string, string> = {
   "需排查": "需排查",
   "本机信令服务（第三方客户端）": "本機信令服務（第三方用戶端）",
   "仅本次运行有效。关闭后令牌失效，已建立的媒体连接需由客户端关闭。": "僅本次執行有效。關閉後令牌失效，已建立的媒體連線需由用戶端關閉。",
+  "多账号与多 Key 自动切换/轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。": "多帳號與多 Key 自動切換／輪換僅在聚合模式生效，直連模式只使用目前選取的單一 Key。",
+  "Codex 当前为直连模式：多账号自动切换与轮换仅在聚合模式生效，直连模式只使用当前选中的单个账号。": "Codex 目前為直連模式：多帳號自動切換與輪換僅在聚合模式生效，直連模式只使用目前選取的單一帳號。",
+  "Codex 当前为直连模式：多 Key 自动切换与轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。": "Codex 目前為直連模式：多 Key 自動切換與輪換僅在聚合模式生效，直連模式只使用目前選取的單一 Key。",
+  "再登录一个账号加进这一家；切换到聚合模式后可自动轮换额度": "再登入一個帳號加進這一家；切換到聚合模式後可自動輪換額度",
+  "Codex 纯 API 登录提示 computer use is unavailable？": "Codex 純 API 登入提示 computer use is unavailable？",
+  "Codex 内置桌面操控需要登录 ChatGPT 账号，或在「连接与供应商 → Codex 登录身份」保持「纯 API」并开启「解锁更多入口」（重启 Codex 后在「功能实验室 → 内置插件套件」解锁 Computer Use）。本页的 codex-plus-cu 用于将本机 Computer Use 运行时通过 MCP 接入 Claude Code、Antigravity 等其他客户端。": "Codex 內建桌面操控需要登入 ChatGPT 帳號，或在「連線與供應商 → Codex 登入身分」保持「純 API」並開啟「解鎖更多入口」（重啟 Codex 後在「功能實驗室 → 內建外掛套件」解鎖 Computer Use）。本頁的 codex-plus-cu 用於將本機 Computer Use 執行階段透過 MCP 接入 Claude Code、Antigravity 等其他用戶端。",
 };
 
 // Interpolated templates: tf("…{0}…", args) -> TW_TEMPLATE[key].

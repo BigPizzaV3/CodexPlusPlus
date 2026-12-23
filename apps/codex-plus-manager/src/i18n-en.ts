@@ -6411,6 +6411,12 @@ export const EN_PLAIN: Record<string, string> = {
   "部分计量": "Partially measured",
   "用量图例": "Usage legend",
   "较高": "Higher",
+  "多账号与多 Key 自动切换/轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。": "Multi-account and multi-key auto-switching/rotation only work in Aggregate mode. Direct mode uses only the currently selected Key.",
+  "Codex 当前为直连模式：多账号自动切换与轮换仅在聚合模式生效，直连模式只使用当前选中的单个账号。": "Codex is currently in Direct mode: multi-account auto-switching and rotation only work in Aggregate mode. Direct mode uses only the currently selected account.",
+  "Codex 当前为直连模式：多 Key 自动切换与轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。": "Codex is currently in Direct mode: multi-key auto-switching and rotation only work in Aggregate mode. Direct mode uses only the currently selected Key.",
+  "再登录一个账号加进这一家；切换到聚合模式后可自动轮换额度": "Sign in to another account under this provider; switch to Aggregate mode to rotate quotas automatically",
+  "Codex 纯 API 登录提示 computer use is unavailable？": "Seeing \"computer use is unavailable\" under Codex API-only login?",
+  "Codex 内置桌面操控需要登录 ChatGPT 账号，或在「连接与供应商 → Codex 登录身份」保持「纯 API」并开启「解锁更多入口」（重启 Codex 后在「功能实验室 → 内置插件套件」解锁 Computer Use）。本页的 codex-plus-cu 用于将本机 Computer Use 运行时通过 MCP 接入 Claude Code、Antigravity 等其他客户端。": "Codex built-in Computer Use requires signing in to a ChatGPT account, or keeping \"API only\" with \"Unlock more entries\" enabled under Connection & Providers → Codex sign-in identity (restart Codex, then unlock Computer Use in Feature Lab → Built-in Plugins). codex-plus-cu on this page bridges the local Computer Use runtime via MCP to other clients such as Claude Code and Antigravity.",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
