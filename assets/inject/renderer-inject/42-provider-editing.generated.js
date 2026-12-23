@@ -1866,6 +1866,7 @@ ${key} = ${value}`]);
     parseContextWindow: () => parseContextWindow,
     parseGatewayPort: () => parseGatewayPort,
     parseKeyLimit: () => parseKeyLimit,
+    parseMaxOutputTokens: () => parseMaxOutputTokens,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
     payloadForAgent: () => payloadForAgent,
@@ -1915,7 +1916,8 @@ ${key} = ${value}`]);
     usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
-    visibleOwnModels: () => visibleOwnModels
+    visibleOwnModels: () => visibleOwnModels,
+    withUnlistedMaxOutputTokens: () => withUnlistedMaxOutputTokens
   });
 
   // apps/codex-plus-manager/src/presets.ts
@@ -2454,6 +2456,22 @@ ${count + 1}`;
     const base = Number(match[1]);
     const scale = match[2] === "m" ? 1e6 : match[2] === "k" ? 1e3 : 1;
     return Math.round(base * scale);
+  }
+  function parseMaxOutputTokens(value) {
+    const text = value.trim().toLowerCase();
+    if (!text) return null;
+    const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/.exec(text);
+    if (!match) return Number.NaN;
+    const base = Number(match[1]);
+    const scale = match[2] === "m" ? 1e6 : match[2] === "k" ? 1e3 : 1;
+    const tokens = Math.round(base * scale);
+    return Number.isFinite(tokens) && tokens >= 1 && tokens <= 2e6 ? tokens : Number.NaN;
+  }
+  function withUnlistedMaxOutputTokens(entry, shown, maxOutputTokens) {
+    const kept = Object.entries(entry.modelMaxOutputTokens ?? {}).filter(
+      ([model]) => !shown.some((item) => item.toLowerCase() === model.toLowerCase())
+    );
+    return { ...maxOutputTokens, models: { ...Object.fromEntries(kept), ...maxOutputTokens.models } };
   }
   function parseKeyLimit(value) {
     const text = value.trim();
@@ -3240,7 +3258,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "", maxOutputTokens: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -3276,10 +3294,12 @@ ${count + 1}`;
       localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       compactionModel: entry.compactionModel?.trim() ?? "",
+      maxOutputTokens: entry.maxOutputTokens ? String(entry.maxOutputTokens) : "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
   function providerInput(draft) {
+    const parsedMaxOutput = draft.maxOutputTokens === void 0 ? void 0 : parseMaxOutputTokens(draft.maxOutputTokens);
     return {
       name: draft.name.trim(),
       baseUrl: draft.baseUrl.trim(),
@@ -3300,6 +3320,7 @@ ${count + 1}`;
       localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       compactionModel: draft.compactionModel?.trim() ?? "",
+      ...draft.maxOutputTokens !== void 0 ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 } : {},
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
@@ -3325,6 +3346,9 @@ ${count + 1}`;
     if (!/^https?:\/\/\S+$/i.test(draft.baseUrl.trim())) return "地址要以 http:// 或 https:// 开头";
     if (!editing && !draft.keys.trim()) return "请填写 API Key";
     if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
+    if (draft.maxOutputTokens !== void 0 && Number.isNaN(parseMaxOutputTokens(draft.maxOutputTokens))) {
+      return "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法";
+    }
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
   function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {

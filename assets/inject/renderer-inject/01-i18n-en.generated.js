@@ -1568,6 +1568,7 @@
     "最大自动重试次数": "Maximum auto retries",
     "最大输入字符": "Max input characters",
     "最大输出 tokens": "Max output tokens",
+    "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法": "Write max output tokens as a positive integer or like 8k / 64k",
     "最新版本": "Latest version",
     "最近": "Recent",
     "最近一次检查": "Last check",
