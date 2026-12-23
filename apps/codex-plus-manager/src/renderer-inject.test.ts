@@ -740,6 +740,12 @@ function installRendererStyle(sidebarOptimization?: boolean) {
   return appended;
 }
 
+it("hides the native conversation toolbar when a Codex++ page is open", () => {
+  const [style] = installRendererStyle();
+  assert.match(style.textContent ?? "",
+    /html\[data-codex-plus-page-open\] \[data-app-shell-titlebar\] \[data-app-shell-main-titlebar\]\s*\{\s*visibility: hidden !important;/);
+});
+
 const settingsCatalogUrl = new URL("../../../crates/codex-plus-core/assets/enhancement-settings.json", import.meta.url);
 
 /**
