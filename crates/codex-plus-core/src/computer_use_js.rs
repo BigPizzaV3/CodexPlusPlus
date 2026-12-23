@@ -38,6 +38,8 @@ pub(crate) enum ClientFrame {
     Forward,
     /// 已改写（注入了回合信息），转发改写后的内容。
     Rewritten(Value),
+    /// 拒绝该请求：不转发给子进程，如有响应体则直接回给客户端。
+    Reject(Option<Value>),
 }
 
 /// 子进程 → 客户端的一帧要怎么处理。
@@ -88,6 +90,23 @@ impl JsBridge {
                 ClientFrame::Forward
             }
             Some("tools/call") => {
+                let tool_name = message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !VISIBLE_TOOLS.contains(&tool_name) {
+                    let reply = message.get("id").cloned().map(|id| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!("Tool not allowed: {tool_name}"),
+                            }
+                        })
+                    });
+                    return ClientFrame::Reject(reply);
+                }
                 inject_turn_metadata(&mut message, &self.session_id, &self.turn_id());
                 self.touched_turn = true;
                 ClientFrame::Rewritten(message)
@@ -260,5 +279,20 @@ mod tests {
         let text = "## Computer Use\nlots of docs\n@@CU-APPS@@\nFinder\nQQ\n@@CU-END@@\n";
         assert_eq!(probe_apps(text), Some("Finder\nQQ"));
         assert_eq!(probe_apps("no markers"), None);
+    }
+
+    #[test]
+    fn tool_calls_reject_hidden_tools_with_invalid_params() {
+        let mut bridge = bridge();
+        let hidden = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "turn_ended", "arguments": {} }
+        });
+        let ClientFrame::Reject(Some(reply)) = bridge.on_client(hidden) else {
+            panic!("hidden tool must be rejected");
+        };
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(bridge.end_turn().is_none(), "被拒绝的调用不应标记本回合已使用");
     }
 }

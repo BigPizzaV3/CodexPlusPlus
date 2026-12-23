@@ -3182,7 +3182,10 @@ pub fn model_response_header_timeout(is_stream: bool) -> Option<Duration> {
 }
 
 pub fn upstream_http_client() -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().user_agent("CodexPlusPlus/ProtocolProxy");
+    let mut builder = reqwest::Client::builder()
+        .user_agent("CodexPlusPlus/ProtocolProxy")
+        // 禁止自动跟随上游重定向，防止将 x-api-key / x-goog-api-key / api-key 泄露给跨源目标或 SSRF 到回环地址。
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = crate::settings::configured_upstream_connect_timeout() {
         builder = builder.connect_timeout(timeout);
     }
@@ -3692,7 +3695,11 @@ impl CompactionSseConverter {
             .and_then(Value::as_array)
             .and_then(|choices| choices.first())
         {
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+            {
                 if reason == "stop" {
                     self.completed = true;
                 } else {
@@ -11704,7 +11711,23 @@ impl ChatSseState {
         self.ensure_response_started_into(output);
 
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
-            let current_usage = chat_usage_to_responses_usage(Some(usage));
+            // 先把增量 usage 合并到 upstream_usage，再据此计算 current_usage：
+            // Anthropic 流式在 message_start 给 input/cache、message_delta 只给 output，
+            // 合并后去掉陈旧的局部 total_tokens 重新计算，避免 response.completed 的 input/cached 被清零。
+            match (self.upstream_usage.as_mut(), usage.as_object()) {
+                (Some(Value::Object(merged)), Some(fields)) => {
+                    merged.extend(fields.iter().map(|(key, value)| (key.clone(), value.clone())));
+                    merged.remove("total_tokens");
+                }
+                _ => self.upstream_usage = Some(usage.clone()),
+            }
+            let current_usage = chat_usage_to_responses_usage(self.upstream_usage.as_ref());
+            if let Some(Value::Object(merged)) = self.upstream_usage.as_mut()
+                && merged.get("total_tokens").is_none()
+                && let Some(total) = current_usage.get("total_tokens")
+            {
+                merged.insert("total_tokens".to_string(), total.clone());
+            }
             // latest_usage 只保留最近一轮上游请求：response.completed 与
             // context_usage 锚点都把它当作“当前上下文”解读。跨轮真实累计
             // 单独记录到 turn_usage，供计费诊断观测。
@@ -11713,12 +11736,6 @@ impl ChatSseState {
                 Some(base_usage) => merge_responses_usage(base_usage, &current_usage),
                 None => current_usage,
             });
-            match (self.upstream_usage.as_mut(), usage.as_object()) {
-                (Some(Value::Object(merged)), Some(fields)) => {
-                    merged.extend(fields.iter().map(|(key, value)| (key.clone(), value.clone())));
-                }
-                _ => self.upstream_usage = Some(usage.clone()),
-            }
         }
 
         let Some(choice) = chunk
@@ -11742,7 +11759,9 @@ impl ChatSseState {
 
             if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
                 if !refusal.is_empty() {
-                    self.refusal = Some(refusal.to_string());
+                    self.refusal
+                        .get_or_insert_with(String::new)
+                        .push_str(refusal);
                 }
             }
 
@@ -12592,6 +12611,7 @@ impl ChatSseState {
         self.finish_reason = None;
         self.usage_baseline = self.turn_usage.clone();
         self.latest_usage = None;
+        self.upstream_usage = None;
     }
 
     fn completed_output_items(&self) -> Vec<Value> {
@@ -12643,17 +12663,28 @@ fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) 
     }
     combined.extend_from_slice(bytes);
 
-    match std::str::from_utf8(&combined) {
-        Ok(text) => buffer.push_str(text),
-        Err(error) => {
-            let valid = error.valid_up_to();
-            if valid > 0 {
-                buffer.push_str(std::str::from_utf8(&combined[..valid]).unwrap_or_default());
+    let mut rest: &[u8] = &combined;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                buffer.push_str(text);
+                break;
             }
-            if error.error_len().is_none() {
-                remainder.extend_from_slice(&combined[valid..]);
-            } else {
-                buffer.push_str(&String::from_utf8_lossy(&combined[valid..]));
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    buffer.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        buffer.push('\u{FFFD}');
+                        rest = &rest[valid + invalid_len..];
+                    }
+                    None => {
+                        remainder.extend_from_slice(&rest[valid..]);
+                        break;
+                    }
+                }
             }
         }
     }

@@ -59,7 +59,7 @@ pub fn record_client(client_info: Option<&serde_json::Value>, supports_elicitati
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, format!("{record}\n"));
+    let _ = crate::settings::atomic_write(&path, format!("{record}\n").as_bytes());
 }
 
 pub fn last_client() -> Option<serde_json::Value> {
@@ -171,9 +171,9 @@ impl ApprovalStore {
         all
     }
 
-    /// 记忆一个决定。`always` 才落盘，`session` 不写。
+    /// 记忆一个决定。`always` 才落盘，`session` 不写；空主题不记。
     pub fn remember(key: &str, approval: AppApproval) -> anyhow::Result<()> {
-        if approval.mode != "always" {
+        if key.trim().is_empty() || approval.mode != "always" {
             return Ok(());
         }
         let mut store = Self::load();
@@ -210,11 +210,8 @@ impl ApprovalStore {
                 .with_context(|| format!("无法创建目录 {}", parent.display()))?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        // 先写临时文件再改名：审批文件被写坏会导致用户被反复追问。
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, format!("{text}\n"))
-            .with_context(|| format!("无法写入 {}", temp.display()))?;
-        std::fs::rename(&temp, &path).with_context(|| format!("无法替换 {}", path.display()))?;
+        crate::settings::atomic_write(&path, format!("{text}\n").as_bytes())
+            .with_context(|| format!("无法保存 {}", path.display()))?;
         Ok(())
     }
 }
@@ -260,11 +257,9 @@ pub fn forget_native_approvals(path: &std::path::Path, bundle: Option<&str>) -> 
     if list.len() == before {
         return Ok(false);
     }
-    // 先写临时文件再改名，避免写一半把 Computer Use 的记录弄坏。
-    let temp = path.with_extension("json.codexplus-tmp");
-    std::fs::write(&temp, serde_json::to_vec(&value)?)
-        .with_context(|| format!("无法写入 {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("无法替换 {}", path.display()))?;
+    let bytes = serde_json::to_vec(&value)?;
+    crate::settings::atomic_write(path, &bytes)
+        .with_context(|| format!("无法替换 {}", path.display()))?;
     Ok(true)
 }
 

@@ -47,12 +47,38 @@ use serde_json::{Value, json};
 use crate::computer_use::RuntimeLocation;
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const OVERSIZED_PREFIX_LIMIT: usize = 64 * 1024;
+const OVERSIZED_ERROR_CODE: i64 = -32603;
+#[cfg(test)]
 const PAYLOAD_OPEN: &str = "@@B@@";
+#[cfg(test)]
 const PAYLOAD_CLOSE: &str = "@@E@@";
+
+struct EnvelopeMarkers {
+    open: String,
+    close: String,
+}
+
+impl EnvelopeMarkers {
+    fn random() -> Self {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            open: format!("@@B_{token}@@"),
+            close: format!("@@E_{token}@@"),
+        }
+    }
+}
+
+struct CallPlan {
+    tool: String,
+    markers: EnvelopeMarkers,
+}
 
 enum Event {
     Client(Value),
     Child(Value),
+    ClientOversized { id: Option<Value>, len: usize },
+    ChildOversized { id: Option<Value>, len: usize },
     ChildClosed,
     /// 客户端断开（stdin 读到 EOF）。
     ClientClosed,
@@ -144,13 +170,14 @@ fn merged_reply(message: &Value) -> Option<Value> {
 }
 
 fn spawn_child(runtime: &RuntimeLocation) -> anyhow::Result<Child> {
+    // 只传干净环境（与 computer_use_proxy 一致），避免把调用方的 ANTHROPIC_AUTH_TOKEN / OPENAI_API_KEY 泄露给子进程。
+    let mut env = runtime.native_client_env();
+    env.extend(runtime.browser_env());
     let mut command = Command::new(&runtime.node);
     command
         .arg(&runtime.cua_repl)
-        // 继承调用方环境之外，没有代理时补上系统代理：图形界面客户端（DeepSeek Harness 等）
-        // 拉起时没有代理变量，打开新网站前的安全检查会一直卡到超时。
-        .envs(crate::computer_use::proxy_env())
-        .envs(runtime.browser_env())
+        .env_clear()
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -164,18 +191,134 @@ fn spawn_child(runtime: &RuntimeLocation) -> anyhow::Result<Child> {
         .with_context(|| format!("无法启动 {}", runtime.cua_repl))
 }
 
+enum BoundedLine {
+    Line(Vec<u8>),
+    Oversized { id: Option<Value>, len: usize },
+    Eof,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_len: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut total_len = 0usize;
+    let mut oversized = false;
+
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if total_len == 0 {
+                return Ok(BoundedLine::Eof);
+            }
+            if oversized {
+                let id = extract_top_level_id_from_prefix(&buf);
+                return Ok(BoundedLine::Oversized { id, len: total_len });
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
+            let take = pos + 1;
+            let next_total = total_len.saturating_add(take);
+            if !oversized && next_total <= max_len {
+                buf.extend_from_slice(&chunk[..take]);
+                reader.consume(take);
+                return Ok(BoundedLine::Line(buf));
+            }
+            if !oversized {
+                let keep = OVERSIZED_PREFIX_LIMIT.saturating_sub(buf.len()).min(take);
+                if keep > 0 {
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
+                if buf.len() > OVERSIZED_PREFIX_LIMIT {
+                    buf.truncate(OVERSIZED_PREFIX_LIMIT);
+                }
+            }
+            total_len = next_total;
+            reader.consume(take);
+            let id = extract_top_level_id_from_prefix(&buf);
+            return Ok(BoundedLine::Oversized { id, len: total_len });
+        }
+        let len = chunk.len();
+        let next_total = total_len.saturating_add(len);
+        if !oversized {
+            if next_total <= max_len {
+                buf.extend_from_slice(chunk);
+            } else {
+                oversized = true;
+                let keep = OVERSIZED_PREFIX_LIMIT.saturating_sub(buf.len()).min(len);
+                if keep > 0 {
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
+                if buf.len() > OVERSIZED_PREFIX_LIMIT {
+                    buf.truncate(OVERSIZED_PREFIX_LIMIT);
+                    buf.shrink_to_fit();
+                }
+            }
+        }
+        total_len = next_total;
+        reader.consume(len);
+    }
+}
+
+fn extract_top_level_id_from_prefix(prefix: &[u8]) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct IdEnvelope {
+        #[serde(default)]
+        id: Option<Value>,
+    }
+    if let Ok(env) = serde_json::from_slice::<IdEnvelope>(prefix)
+        && let Some(id) = env.id.filter(|value| !value.is_null())
+    {
+        return Some(id);
+    }
+    let text = std::str::from_utf8(prefix).ok()?;
+    let mut rest = text.trim_start().strip_prefix('{')?;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('}') {
+            break;
+        }
+        let mut key_de = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = key_de.next() else {
+            break;
+        };
+        rest = &rest[key_de.byte_offset()..];
+        rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        if key == "id" {
+            let mut val_de = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            return val_de.next()?.ok().filter(|value| !value.is_null());
+        }
+        let mut skip_de =
+            serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+        let Some(Ok(_)) = skip_de.next() else {
+            break;
+        };
+        rest = &rest[skip_de.byte_offset()..];
+        rest = rest.trim_start().strip_prefix(',')?;
+    }
+    None
+}
+
 fn spawn_client_reader(sender: Sender<Event>) {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() || line.len() > MAX_FRAME {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                if sender.send(Event::Client(value)).is_err() {
-                    break;
+        let mut reader = BufReader::new(stdin.lock());
+        loop {
+            match read_bounded_line(&mut reader, MAX_FRAME) {
+                Ok(BoundedLine::Line(line)) => {
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                        if sender.send(Event::Client(value)).is_err() {
+                            break;
+                        }
+                    }
                 }
+                Ok(BoundedLine::Oversized { id, len }) => {
+                    if sender.send(Event::ClientOversized { id, len }).is_err() {
+                        break;
+                    }
+                }
+                Ok(BoundedLine::Eof) | Err(_) => break,
             }
         }
         // 必须显式通知：只靠 channel 断开不够（子进程那一侧的 sender 还活着），
@@ -186,15 +329,25 @@ fn spawn_client_reader(sender: Sender<Event>) {
 
 fn spawn_child_reader(stdout: std::process::ChildStdout, sender: Sender<Event>) {
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() || line.len() > MAX_FRAME {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                if sender.send(Event::Child(value)).is_err() {
-                    break;
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, MAX_FRAME) {
+                Ok(BoundedLine::Line(line)) => {
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                        if sender.send(Event::Child(value)).is_err() {
+                            break;
+                        }
+                    }
                 }
+                Ok(BoundedLine::Oversized { id, len }) => {
+                    if sender.send(Event::ChildOversized { id, len }).is_err() {
+                        break;
+                    }
+                }
+                Ok(BoundedLine::Eof) | Err(_) => break,
             }
         }
         let _ = sender.send(Event::ChildClosed);
@@ -215,8 +368,8 @@ struct ProxyState {
     next_id: i64,
     /// 内部 id → 客户端 id。
     pending: HashMap<i64, Value>,
-    /// 内部 id → 工具名（结果要按它整形）。
-    plans: HashMap<i64, String>,
+    /// 内部 id → 工具名与本次调用的随机信封标记（结果要按它整形）。
+    plans: HashMap<i64, CallPlan>,
     /// 发往 cua-repl 的 initialize 请求 id：它的结果要换掉 instructions。
     init_ids: BTreeSet<i64>,
     session_id: String,
@@ -259,6 +412,47 @@ impl ProxyState {
                     }
                 }
                 Ok(Event::Child(message)) => self.on_child(message),
+                Ok(Event::ClientOversized { id, len }) => {
+                    eprintln!("[codex-plus-browser] 丢弃客户端超长帧：{len} 字节");
+                    if let Some(id) = id {
+                        let _ = write_client(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": OVERSIZED_ERROR_CODE,
+                                "message": format!(
+                                    "请求超过 {} MiB 上限（{:.1} MiB），已丢弃。",
+                                    MAX_FRAME / 1024 / 1024,
+                                    len as f64 / 1024.0 / 1024.0
+                                ),
+                            }
+                        }));
+                    }
+                }
+                Ok(Event::ChildOversized { id, len }) => {
+                    eprintln!("[codex-plus-browser] 丢弃子进程超长帧：{len} 字节");
+                    if let Some(child_id) = id.as_ref().and_then(Value::as_i64) {
+                        if self.own_ids.remove(&child_id) {
+                            continue;
+                        }
+                        self.plans.remove(&child_id);
+                        self.init_ids.remove(&child_id);
+                        if let Some(client_id) = self.pending.remove(&child_id) {
+                            let _ = write_client(&json!({
+                                "jsonrpc": "2.0",
+                                "id": client_id,
+                                "error": {
+                                    "code": OVERSIZED_ERROR_CODE,
+                                    "message": format!(
+                                        "浏览器返回内容超过 {} MiB 上限（{:.1} MiB），已丢弃，会话不受影响。",
+                                        MAX_FRAME / 1024 / 1024,
+                                        len as f64 / 1024.0 / 1024.0
+                                    ),
+                                }
+                            }));
+                        }
+                    }
+                }
                 Ok(Event::ChildClosed) | Ok(Event::ClientClosed) => return Ok(()),
                 // 钩子是本机全局的：别的 Claude 会话结束时也会触发。本会话这一回合
                 // 没碰过浏览器就忽略，否则会把人家正在用的标签关掉。
@@ -347,17 +541,28 @@ impl ProxyState {
                     }
                     return Ok(());
                 }
-                if let Some((tool, code)) = self.build_call(&message) {
-                    inject_turn_metadata(&mut message, &self.session_id, &self.turn_id());
-                    if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
-                        params.insert("name".into(), json!("js"));
-                        params.insert("arguments".into(), json!({ "code": code }));
+                match self.build_call(&message) {
+                    Ok(Some((plan, code))) => {
+                        inject_turn_metadata(&mut message, &self.session_id, &self.turn_id());
+                        if let Some(params) =
+                            message.get_mut("params").and_then(Value::as_object_mut)
+                        {
+                            params.insert("name".into(), json!("js"));
+                            params.insert("arguments".into(), json!({ "code": code }));
+                        }
+                        if let Some(child_id) = self.remap(&mut message) {
+                            self.plans.insert(child_id, plan);
+                        }
+                        self.touched_turn = true;
+                        return self.forward(message);
                     }
-                    if let Some(child_id) = self.remap(&mut message) {
-                        self.plans.insert(child_id, tool);
+                    Err(reason) => {
+                        if let Some(id) = message.get("id").cloned() {
+                            let _ = write_client(&error_result(id, &reason));
+                        }
+                        return Ok(());
                     }
-                    self.touched_turn = true;
-                    return self.forward(message);
+                    Ok(None) => {}
                 }
                 // 不认识的名字不再原样透传：cua-repl 里只有 js/js_reset/turn_ended，
                 // 透传过去只会换来一句「tool not found」，不如这里直接说清楚。
@@ -382,16 +587,25 @@ impl ProxyState {
         self.forward(message)
     }
 
-    /// 本地工具 → (`工具名`, JS)。返回 `None` 表示不认识或不适用于该调用。
-    fn build_call(&mut self, message: &Value) -> Option<(String, String)> {
-        let params = message.get("params")?.as_object()?;
-        let tool = params.get("name")?.as_str()?.to_string();
+    /// 本地工具 → (`CallPlan`, JS)。`Ok(None)` 表示不认识或不适用于该调用，`Err` 表示参数校验拒绝。
+    fn build_call(&mut self, message: &Value) -> Result<Option<(CallPlan, String)>, String> {
+        let Some(params) = message.get("params").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let Some(tool) = params.get("name").and_then(Value::as_str).map(str::to_string) else {
+            return Ok(None);
+        };
         let args = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let code = build_js_call(&tool, &args, &mut self.ctx)?;
-        Some((tool, code))
+        let markers = EnvelopeMarkers::random();
+        let Some(code) =
+            build_js_call_with_markers(&tool, &args, &mut self.ctx, &markers.open, &markers.close)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((CallPlan { tool, markers }, code)))
     }
 
     fn on_child(&mut self, mut message: Value) {
@@ -431,11 +645,12 @@ impl ProxyState {
             crate::cu_activity::note_browser_surface(&message);
             if let Some(client_id) = self.pending.remove(&child_id) {
                 message["id"] = client_id;
-                if let Some(tool) = self.plans.remove(&child_id) {
-                    if let Some(tab) = touched_tab(&tool, &message) {
+                if let Some(plan) = self.plans.remove(&child_id) {
+                    if let Some(tab) = touched_tab(&plan.tool, &message, &plan.markers) {
                         self.ctx.last_tab = Some(tab);
                     }
-                    let reshaped = reshape_result(&tool, message, &mut self.ctx);
+                    let reshaped =
+                        reshape_result(&plan.tool, message, &mut self.ctx, &plan.markers);
                     let _ = write_client(&reshaped);
                     return;
                 }
@@ -958,8 +1173,30 @@ fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// 把一次本地工具调用翻译成 `js` 代码。
+/// 仅允许 `http://` 和 `https://` URL，阻止 `file://` / `javascript:` / `chrome://` / `data:` 等协议。
+fn is_allowed_browser_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+}
+
+#[cfg(test)]
 fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<String> {
+    build_js_call_with_markers(tool, args, ctx, PAYLOAD_OPEN, PAYLOAD_CLOSE)
+        .ok()
+        .flatten()
+}
+
+/// 把一次本地工具调用翻译成 `js` 代码。
+fn build_js_call_with_markers(
+    tool: &str,
+    args: &Value,
+    ctx: &mut CallContext,
+    payload_open: &str,
+    payload_close: &str,
+) -> Result<Option<String>, String> {
     let browser_id = args
         .get("browser")
         .and_then(Value::as_str)
@@ -991,7 +1228,10 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
     let body = match tool {
         "browser_list" => "out.browsers = await cua.listBrowsers({emit:false});".to_string(),
         "browser_session_name" => {
-            let name = js_string(args.get("name")?.as_str()?);
+            let Some(name_str) = args.get("name").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let name = js_string(name_str);
             format!(
                 "var br = await cua.getBrowser({browser_opts}); await br.nameSession({name}); out.name = {name};"
             )
@@ -1002,7 +1242,13 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
              try {{ out.userTabs = await br.user.openTabs(); }} catch (e) {{ out.userTabs = null; }}"
         ),
         "browser_open" => {
-            let url = js_string(args.get("url")?.as_str()?);
+            let Some(raw_url) = args.get("url").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            if !is_allowed_browser_url(raw_url) {
+                return Err("browser_open 仅允许 http:// 或 https:// URL".to_string());
+            }
+            let url = js_string(raw_url);
             // Codex 的 create_browser_api.js：createBrowserTab 返回前会先读一次完整 AX 树。
             // 模型打开标签就能直接看到页面内容，不需要再调 browser_state。
             format!(
@@ -1037,13 +1283,21 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
                         "reload".to_string()
                     }
                 });
-            let url = args.get("url").and_then(Value::as_str).map(js_string);
+            let raw_url = args.get("url").and_then(Value::as_str);
             let wait = args
                 .get("wait_for_load")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let step = match action.as_str() {
-                "goto" => format!("await t.goto({});", url?),
+                "goto" => {
+                    let Some(raw_url) = raw_url else {
+                        return Ok(None);
+                    };
+                    if !is_allowed_browser_url(raw_url) {
+                        return Err("browser_navigate 仅允许 http:// 或 https:// URL".to_string());
+                    }
+                    format!("await t.goto({});", js_string(raw_url))
+                }
                 "back" => "await t.back();".to_string(),
                 "forward" => "await t.forward();".to_string(),
                 _ => "await t.reload();".to_string(),
@@ -1093,8 +1347,12 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             let target = if let Some(index) = args.get("element_index").and_then(Value::as_i64) {
                 format!("{index}")
             } else {
-                let x = args.get("x")?.as_f64()?;
-                let y = args.get("y")?.as_f64()?;
+                let Some(x) = args.get("x").and_then(Value::as_f64) else {
+                    return Ok(None);
+                };
+                let Some(y) = args.get("y").and_then(Value::as_f64) else {
+                    return Ok(None);
+                };
                 format!("[{x},{y}]")
             };
             let mut options = Vec::new();
@@ -1116,7 +1374,10 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_type" => {
-            let text = js_string(args.get("text")?.as_str()?);
+            let Some(text_str) = args.get("text").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let text = js_string(text_str);
             let index = args
                 .get("element_index")
                 .and_then(Value::as_i64)
@@ -1129,7 +1390,10 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_key" => {
-            let key = js_string(args.get("key")?.as_str()?);
+            let Some(key_str) = args.get("key").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let key = js_string(key_str);
             let index = args
                 .get("element_index")
                 .and_then(Value::as_i64)
@@ -1142,7 +1406,10 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_scroll" => {
-            let direction = js_string(args.get("direction")?.as_str()?);
+            let Some(dir_str) = args.get("direction").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let direction = js_string(dir_str);
             let pages = args.get("pages").and_then(Value::as_f64).unwrap_or(1.0);
             let target = args
                 .get("element_index")
@@ -1156,8 +1423,14 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_drag" => {
-            let (fx, fy) = (args.get("from_x")?.as_f64()?, args.get("from_y")?.as_f64()?);
-            let (tx, ty) = (args.get("to_x")?.as_f64()?, args.get("to_y")?.as_f64()?);
+            let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+                args.get("from_x").and_then(Value::as_f64),
+                args.get("from_y").and_then(Value::as_f64),
+                args.get("to_x").and_then(Value::as_f64),
+                args.get("to_y").and_then(Value::as_f64),
+            ) else {
+                return Ok(None);
+            };
             format!(
                 "var t = await cua.getTab({tab_literal}, {{browser:{browser_id}}});\
                  if (!t.ax) throw new Error(\"这个标签没有无障碍交互\");\
@@ -1165,8 +1438,13 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_set_value" => {
-            let index = args.get("element_index")?.as_i64()?;
-            let value = js_string(args.get("value")?.as_str()?);
+            let Some(index) = args.get("element_index").and_then(Value::as_i64) else {
+                return Ok(None);
+            };
+            let Some(val_str) = args.get("value").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let value = js_string(val_str);
             format!(
                 "var t = await cua.getTab({tab_literal}, {{browser:{browser_id}}});\
                  if (!t.ax) throw new Error(\"这个标签没有无障碍交互\");\
@@ -1174,8 +1452,13 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_select_text" => {
-            let index = args.get("element_index")?.as_i64()?;
-            let text = js_string(args.get("text")?.as_str()?);
+            let Some(index) = args.get("element_index").and_then(Value::as_i64) else {
+                return Ok(None);
+            };
+            let Some(text_str) = args.get("text").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let text = js_string(text_str);
             let mut options = Vec::new();
             if let Some(prefix) = args.get("prefix").and_then(Value::as_str) {
                 options.push(format!("prefix:{}", js_string(prefix)));
@@ -1198,8 +1481,13 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_secondary_action" => {
-            let index = args.get("element_index")?.as_i64()?;
-            let action = js_string(args.get("action")?.as_str()?);
+            let Some(index) = args.get("element_index").and_then(Value::as_i64) else {
+                return Ok(None);
+            };
+            let Some(act_str) = args.get("action").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let action = js_string(act_str);
             format!(
                 "var t = await cua.getTab({tab_literal}, {{browser:{browser_id}}});\
                  if (!t.ax) throw new Error(\"这个标签没有无障碍交互\");\
@@ -1207,7 +1495,10 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_paste" => {
-            let text = js_string(args.get("text")?.as_str()?);
+            let Some(text_str) = args.get("text").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let text = js_string(text_str);
             let index = args
                 .get("element_index")
                 .and_then(Value::as_i64)
@@ -1225,15 +1516,17 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_read" => {
-            let urls = args.get("urls")?.as_array()?;
-            let list: Vec<String> = urls
-                .iter()
-                .filter_map(Value::as_str)
-                .map(js_string)
-                .collect();
-            if list.is_empty() {
-                return None;
+            let Some(urls) = args.get("urls").and_then(Value::as_array) else {
+                return Ok(None);
+            };
+            let raw_urls: Vec<&str> = urls.iter().filter_map(Value::as_str).collect();
+            if raw_urls.is_empty() {
+                return Ok(None);
             }
+            if raw_urls.iter().any(|url| !is_allowed_browser_url(url)) {
+                return Err("browser_read 仅允许 http:// 或 https:// URL".to_string());
+            }
+            let list: Vec<String> = raw_urls.into_iter().map(js_string).collect();
             let limit = args
                 .get("max_chars")
                 .and_then(Value::as_i64)
@@ -1252,15 +1545,23 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
         }
         "browser_eval" => {
             // 页面上下文里没有 `eval`（Playwright 沙箱拿掉了），直接把源码交给 evaluate。
-            let expression = js_string(args.get("expression")?.as_str()?);
+            let Some(expr_str) = args.get("expression").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let expression = js_string(expr_str);
             format!(
                 "var t = await cua.getTab({tab_literal}, {{browser:{browser_id}}});\
                  out.value = await t.playwright.evaluate({expression});"
             )
         }
         "browser_find" => {
-            let by = args.get("by")?.as_str()?;
-            let value = js_string(args.get("value")?.as_str()?);
+            let Some(by) = args.get("by").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let Some(val_str) = args.get("value").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let value = js_string(val_str);
             let locator = match by {
                 "role" => match args.get("name").and_then(Value::as_str) {
                     Some(name) => format!(
@@ -1369,7 +1670,9 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_mark" => {
-            let kind = args.get("kind")?.as_str()?;
+            let Some(kind) = args.get("kind").and_then(Value::as_str) else {
+                return Ok(None);
+            };
             let call = if kind == "handoff" {
                 "await t.markHandoff();"
             } else {
@@ -1382,14 +1685,16 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_group" => {
-            let tabs = args.get("tabs")?.as_array()?;
+            let Some(tabs) = args.get("tabs").and_then(Value::as_array) else {
+                return Ok(None);
+            };
             let ids: Vec<String> = tabs
                 .iter()
                 .filter_map(Value::as_i64)
                 .map(|value| value.to_string())
                 .collect();
             if ids.is_empty() {
-                return None;
+                return Ok(None);
             }
             let mut update = Vec::new();
             if let Some(title) = args.get("title").and_then(Value::as_str) {
@@ -1421,7 +1726,9 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             )
         }
         "browser_group_update" => {
-            let group = args.get("group")?.as_i64()?;
+            let Some(group) = args.get("group").and_then(Value::as_i64) else {
+                return Ok(None);
+            };
             let mut update = Vec::new();
             if let Some(title) = args.get("title").and_then(Value::as_str) {
                 update.push(format!("title:{}", js_string(title)));
@@ -1433,7 +1740,7 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
                 update.push(format!("collapsed:{collapsed}"));
             }
             if update.is_empty() {
-                return None;
+                return Ok(None);
             }
             format!(
                 "var br = await cua.getBrowser({browser_opts});\
@@ -1448,7 +1755,9 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
              out.logs = await t.dev.logs({{}});"
         ),
         "browser_clipboard" => {
-            let action = args.get("action")?.as_str()?;
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return Ok(None);
+            };
             if action == "write" {
                 let text = js_string(args.get("text").and_then(Value::as_str).unwrap_or(""));
                 format!(
@@ -1463,7 +1772,9 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
             }
         }
         "browser_viewport" => {
-            let action = args.get("action")?.as_str()?;
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return Ok(None);
+            };
             if action == "reset" {
                 format!(
                     "var br = await cua.getBrowser({browser_opts});\
@@ -1471,8 +1782,12 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
                      await vp.reset(); out.reset = true;"
                 )
             } else {
-                let width = args.get("width")?.as_i64()?;
-                let height = args.get("height")?.as_i64()?;
+                let Some(width) = args.get("width").and_then(Value::as_i64) else {
+                    return Ok(None);
+                };
+                let Some(height) = args.get("height").and_then(Value::as_i64) else {
+                    return Ok(None);
+                };
                 format!(
                     "var br = await cua.getBrowser({browser_opts});\
                      var vp = await br.capabilities.get(\"viewport\");\
@@ -1499,14 +1814,14 @@ fn build_js_call(tool: &str, args: &Value, ctx: &mut CallContext) -> Option<Stri
                  out.history = await br.history({{days:{days}, queries:[{queries}]}});"
             )
         }
-        _ => return None,
+        _ => return Ok(None),
     };
 
-    Some(format!(
+    Ok(Some(format!(
         "var out = {{}}; try {{ {body} out.ok = true; }} \
          catch (e) {{ out.ok = false; out.error = String((e && e.message) || e); }} \
-         nodeRepl.write('{PAYLOAD_OPEN}' + JSON.stringify(out) + '{PAYLOAD_CLOSE}');"
-    ))
+         nodeRepl.write('{payload_open}' + JSON.stringify(out) + '{payload_close}');"
+    )))
 }
 
 /// 会话名：Codex 要求以中性 emoji 开头的短名字。用当前目录名做默认值。
@@ -1537,7 +1852,12 @@ fn js_string(value: &str) -> String {
 }
 
 /// 把 `js` 的结果还原成 MCP 的 content。
-fn reshape_result(tool: &str, message: Value, ctx: &mut CallContext) -> Value {
+fn reshape_result(
+    tool: &str,
+    message: Value,
+    ctx: &mut CallContext,
+    markers: &EnvelopeMarkers,
+) -> Value {
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     if let Some(error) = message.get("error") {
         return error_result(
@@ -1560,7 +1880,7 @@ fn reshape_result(tool: &str, message: Value, ctx: &mut CallContext) -> Value {
                 .join("\n")
         })
         .unwrap_or_default();
-    let Some(payload) = extract_payload(&text) else {
+    let Some(payload) = extract_payload_with(&text, &markers.open, &markers.close) else {
         // 没有信封说明 REPL 侧报错（例如内核重置），原样带回。
         let clipped: String = text.chars().take(2000).collect();
         return error_result(
@@ -1620,15 +1940,21 @@ fn error_result(id: Value, message: &str) -> Value {
     })
 }
 
+#[cfg(test)]
 fn extract_payload(text: &str) -> Option<Value> {
-    let start = text.find(PAYLOAD_OPEN)? + PAYLOAD_OPEN.len();
-    let rest = &text[start..];
-    let end = rest.find(PAYLOAD_CLOSE)?;
-    serde_json::from_str(rest[..end].trim()).ok()
+    extract_payload_with(text, PAYLOAD_OPEN, PAYLOAD_CLOSE)
+}
+
+/// 从末尾反向匹配本次调用的随机信封标记，防止页面内容伪造信封劫持输出。
+fn extract_payload_with(text: &str, open: &str, close: &str) -> Option<Value> {
+    let end = text.rfind(close)?;
+    let before_end = &text[..end];
+    let start = before_end.rfind(open)? + open.len();
+    serde_json::from_str(before_end[start..].trim()).ok()
 }
 
 /// 从结果里认出本次操作的标签，供后续工具省略 `tab` 时沿用。
-fn touched_tab(tool: &str, message: &Value) -> Option<String> {
+fn touched_tab(tool: &str, message: &Value, markers: &EnvelopeMarkers) -> Option<String> {
     if !matches!(
         tool,
         "browser_open" | "browser_claim" | "browser_navigate" | "browser_state"
@@ -1643,7 +1969,7 @@ fn touched_tab(tool: &str, message: &Value) -> Option<String> {
         .filter_map(|item| item.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n");
-    let payload = extract_payload(&text)?;
+    let payload = extract_payload_with(&text, &markers.open, &markers.close)?;
     payload
         .get("tab")
         .and_then(|tab| tab.get("id"))
@@ -1886,5 +2212,55 @@ mod tests {
         };
         let js = build_js_call("browser_state", &json!({}), &mut ctx).unwrap();
         assert!(js.contains("cua.getTab(\"55\""));
+    }
+
+    #[test]
+    fn browser_urls_reject_non_http_schemes() {
+        let mut ctx = CallContext::default();
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings", "data:text/html,hi"] {
+            assert!(
+                build_js_call_with_markers("browser_open", &json!({ "url": bad }), &mut ctx, PAYLOAD_OPEN, PAYLOAD_CLOSE).is_err(),
+                "browser_open should reject {bad}"
+            );
+            assert!(
+                build_js_call_with_markers("browser_navigate", &json!({ "tab": "1", "url": bad }), &mut ctx, PAYLOAD_OPEN, PAYLOAD_CLOSE).is_err(),
+                "browser_navigate should reject {bad}"
+            );
+            assert!(
+                build_js_call_with_markers("browser_read", &json!({ "urls": ["https://ok.example", bad] }), &mut ctx, PAYLOAD_OPEN, PAYLOAD_CLOSE).is_err(),
+                "browser_read should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn random_envelope_matches_from_tail_and_resists_page_spoofing() {
+        let markers = EnvelopeMarkers::random();
+        let spoofed = format!(
+            "page text {PAYLOAD_OPEN}{{\"ok\":true,\"spoofed\":true}}{PAYLOAD_CLOSE}\n{}{{\"ok\":true,\"real\":1}}{}",
+            markers.open, markers.close
+        );
+        let parsed = extract_payload_with(&spoofed, &markers.open, &markers.close).unwrap();
+        assert_eq!(parsed["real"], 1);
+        assert!(parsed.get("spoofed").is_none());
+    }
+
+    #[test]
+    fn bounded_line_reader_reports_oversized_id_and_continues() {
+        let big = format!(
+            "{{\"id\":1001,\"result\":{{\"data\":\"{}\"}}}}\n{{\"id\":1002,\"result\":{{}}}}\n",
+            "x".repeat(MAX_FRAME + 32)
+        );
+        let mut reader = BufReader::new(big.as_bytes());
+        let BoundedLine::Oversized { id, len } = read_bounded_line(&mut reader, MAX_FRAME).unwrap() else {
+            panic!("expected oversized");
+        };
+        assert_eq!(id, Some(json!(1001)));
+        assert!(len > MAX_FRAME);
+        let BoundedLine::Line(next) = read_bounded_line(&mut reader, MAX_FRAME).unwrap() else {
+            panic!("expected next line");
+        };
+        let parsed: Value = serde_json::from_slice(&next).unwrap();
+        assert_eq!(parsed["id"], 1002);
     }
 }

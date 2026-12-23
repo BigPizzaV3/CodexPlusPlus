@@ -394,6 +394,7 @@ mod imp {
         }
         #[link(name = "System", kind = "dylib")] unsafe extern "C" {
             fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
+            fn dispatch_release(object: *mut c_void);
         }
 
         // 全局静态槽：callback 无法捕获闭包，用静态槽传递 sender
@@ -416,39 +417,55 @@ mod imp {
                 _output_type: i64,
             ) {
                 // 不能 panic：外部 ObjC 调用帧
+                if sample_buf.is_null() {
+                    return;
+                }
                 let pixel_buf = unsafe { CMSampleBufferGetImageBuffer(sample_buf) };
-                if pixel_buf.is_null() { return; }
+                if pixel_buf.is_null() {
+                    return;
+                }
 
                 let jpeg = unsafe {
-                    CVPixelBufferLockBaseAddress(pixel_buf, 1);
-                    let w   = CVPixelBufferGetWidth(pixel_buf);
-                    let h   = CVPixelBufferGetHeight(pixel_buf);
-                    let bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
-                    let base = CVPixelBufferGetBaseAddress(pixel_buf);
-                    let cs  = CGColorSpaceCreateDeviceRGB();
-                    let ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs, 0x2002);
-                    let img = CGBitmapContextCreateImage(ctx);
-                    CGContextRelease(ctx);
-                    CGColorSpaceRelease(cs);
+                    if CVPixelBufferLockBaseAddress(pixel_buf, 1) != 0 {
+                        return;
+                    }
+                    let img = (|| -> *mut CGImage {
+                        unsafe {
+                            let w = CVPixelBufferGetWidth(pixel_buf);
+                            let h = CVPixelBufferGetHeight(pixel_buf);
+                            let bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
+                            let base = CVPixelBufferGetBaseAddress(pixel_buf);
+                            if base.is_null() || w == 0 || h == 0 || bpr == 0 {
+                                return std::ptr::null_mut();
+                            }
+                            let cs = CGColorSpaceCreateDeviceRGB();
+                            if cs.is_null() {
+                                return std::ptr::null_mut();
+                            }
+                            let ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs, 0x2002);
+                            if ctx.is_null() {
+                                CGColorSpaceRelease(cs);
+                                return std::ptr::null_mut();
+                            }
+                            let img = CGBitmapContextCreateImage(ctx);
+                            CGContextRelease(ctx);
+                            CGColorSpaceRelease(cs);
+                            img
+                        }
+                    })();
                     CVPixelBufferUnlockBaseAddress(pixel_buf, 1);
-                    if img.is_null() { return; }
+                    if img.is_null() {
+                        return;
+                    }
                     let r = encode_jpeg(&*img);
                     let _ = Retained::from_raw(img);
-                    match r { Ok(b) => b, Err(_) => return }
+                    match r {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    }
                 };
 
                 // 把帧发到接帧循环
-                if let Ok(guard) = STREAM_SENDER
-                    .get()
-                    .and_then(|s| s.lock().ok())
-                    .into_iter()
-                    .next()
-                    .map(|g| g)
-                    .ok_or(())
-                {
-                    // 无法直接用 guard，重新 lock
-                    drop(guard);
-                }
                 if let Some(slot) = STREAM_SENDER.get() {
                     if let Ok(g) = slot.lock() {
                         if let Some(tx) = g.as_ref() {
@@ -512,27 +529,74 @@ mod imp {
                     *g = Some(sync_tx);
                 }
 
+                struct StreamResources {
+                    slot: &'static Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+                    output_obj: *mut objc2::runtime::AnyObject,
+                    queue: *mut c_void,
+                }
+                impl Drop for StreamResources {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.slot.lock() {
+                            *g = None;
+                        }
+                        unsafe {
+                            if !self.output_obj.is_null() {
+                                let _: () = objc2::msg_send![self.output_obj, release];
+                            }
+                            if !self.queue.is_null() {
+                                dispatch_release(self.queue);
+                            }
+                        }
+                    }
+                }
+
                 unsafe {
                     use objc2::runtime::AnyClass;
                     use std::ffi::CString;
 
-                    let cls = AnyClass::get(c"CodPlusStreamOutput").unwrap();
+                    let mut resources = StreamResources {
+                        slot,
+                        output_obj: std::ptr::null_mut(),
+                        queue: std::ptr::null_mut(),
+                    };
+
+                    let Some(cls) = AnyClass::get(c"CodPlusStreamOutput") else {
+                        fail("SCStream 输出类未注册".into());
+                        return;
+                    };
                     let output_obj: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, new];
+                    if output_obj.is_null() {
+                        fail("SCStream 输出对象分配失败".into());
+                        return;
+                    }
+                    resources.output_obj = output_obj;
 
                     let label = CString::new("codex.plus.stream.q").unwrap();
                     let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
+                    if queue.is_null() {
+                        fail("SCStream 回调队列创建失败".into());
+                        return;
+                    }
+                    resources.queue = queue;
 
                     let stream = SCStream::initWithFilter_configuration_delegate(
                         SCStream::alloc(), &filter, &config, None);
 
                     let mut add_err: *mut NSError = std::ptr::null_mut();
-                    let _ok: bool = objc2::msg_send![
+                    let added: bool = objc2::msg_send![
                         &*stream,
                         addStreamOutput: output_obj
                         type: SCStreamOutputType::Screen
                         sampleHandlerQueue: queue
                         error: &mut add_err
                     ];
+                    if !added {
+                        fail(format!(
+                            "SCStream 添加输出失败：{}",
+                            describe_error(add_err as *mut _)
+                        ));
+                        return;
+                    }
 
                     let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
                     stream.startCaptureWithCompletionHandler(Some(&*RcBlock::new(
@@ -566,10 +630,8 @@ mod imp {
                     stream.stopCaptureWithCompletionHandler(Some(&*RcBlock::new(
                         move |_e: *mut NSError| { let _ = stop_tx.send(()); })));
                     let _ = stop_rx.recv_timeout(Duration::from_secs(5));
-
-                    // 清空静态槽
-                    if let Ok(mut g) = slot.lock() { *g = None; }
-                    let _: () = objc2::msg_send![output_obj, release];
+                    drop(stream);
+                    drop(resources);
                 }
             })?;
 

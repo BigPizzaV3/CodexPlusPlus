@@ -1318,6 +1318,9 @@ impl Default for AnthropicSseToChatSse {
     }
 }
 
+/// 单次 SSE 事件缓冲上限（4 MiB），防止上游恶意不发分隔符导致内存无限增长。
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 impl AnthropicSseToChatSse {
     /// 摘要必须满足原始 Anthropic 完成契约，不能只信转换后的 finish_reason。
     pub(crate) fn has_successful_compaction_completion(&self) -> bool {
@@ -1341,6 +1344,9 @@ impl AnthropicSseToChatSse {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.failed {
+            return Vec::new();
+        }
         let mut utf8 = self.utf8_remainder.clone();
         utf8.extend_from_slice(bytes);
         if std::str::from_utf8(&utf8).is_err_and(|error| error.error_len().is_some()) {
@@ -1357,18 +1363,50 @@ impl AnthropicSseToChatSse {
                 break;
             }
         }
+        if !self.failed && self.buffer.len() > MAX_SSE_BUFFER_BYTES {
+            self.buffer.clear();
+            self.utf8_remainder.clear();
+            self.compaction_stream_valid = false;
+            self.failed = true;
+            emit_chat_chunk(
+                &mut output,
+                &json!({
+                    "error": {
+                        "type": "stream_buffer_overflow",
+                        "message": "上游 SSE 事件超过 4 MiB 缓冲上限"
+                    }
+                }),
+            );
+        }
         output.into_bytes()
     }
 
-    /// 上游流结束时调用。未见到 `message_stop` 时不补 `[DONE]`，
-    /// 让上层按「流被掐断」处理，避免把不完整回答伪装成成功。
+    /// 上游流结束时调用。刷新末尾尚未带 `\n\n` 的残余 SSE 块；
+    /// 未见到 `message_stop` 时仍不补 `[DONE]`，让上层按「流被掐断」处理。
     pub fn finish(&mut self) -> Vec<u8> {
         if !self.utf8_remainder.is_empty() {
+            self.compaction_stream_valid = false;
             self.buffer
                 .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
             self.utf8_remainder.clear();
         }
-        Vec::new()
+        let mut output = String::new();
+        if !self.failed && !self.buffer.trim().is_empty() {
+            let remaining = std::mem::take(&mut self.buffer);
+            let has_non_sse_junk = remaining.lines().any(|line| {
+                !line.trim().is_empty()
+                    && !line.starts_with(':')
+                    && strip_sse_field(line, "event").is_none()
+                    && strip_sse_field(line, "data").is_none()
+                    && strip_sse_field(line, "id").is_none()
+                    && strip_sse_field(line, "retry").is_none()
+            });
+            if has_non_sse_junk {
+                self.compaction_stream_valid = false;
+            }
+            self.handle_block(&remaining, &mut output);
+        }
+        output.into_bytes()
     }
 
     fn handle_block(&mut self, block: &str, output: &mut String) {
@@ -1383,6 +1421,9 @@ impl AnthropicSseToChatSse {
             }
         }
         if data_parts.is_empty() {
+            if event_name.is_some() {
+                self.compaction_stream_valid = false;
+            }
             return;
         }
         let data_text = data_parts.join("\n");
@@ -1498,7 +1539,10 @@ impl AnthropicSseToChatSse {
                     "signature_delta" => {
                         if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
                             if let Some(pending) = self.pending_thinking.as_mut() {
-                                pending.signature = Some(signature.to_string());
+                                pending
+                                    .signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(signature);
                             }
                         }
                     }
@@ -1685,11 +1729,14 @@ struct ReasoningItemPatcher {
     utf8_remainder: Vec<u8>,
     groups: Vec<Vec<Value>>,
     used: usize,
+    /// 按 reasoning item 的 `id` 缓存已补上的签名信封，确保 `response.output_item.done`
+    /// 与 `response.completed.response.output` 都能拿到同一份完整 `encrypted_content`。
+    patched_by_id: BTreeMap<String, String>,
 }
 
 impl ReasoningItemPatcher {
     fn is_idle(&self) -> bool {
-        self.groups.is_empty() && self.buffer.is_empty()
+        self.groups.is_empty() && self.patched_by_id.is_empty() && self.buffer.is_empty()
     }
 
     fn add_blocks(&mut self, blocks: Vec<Value>) {
@@ -1783,14 +1830,24 @@ impl ReasoningItemPatcher {
         {
             return false;
         }
+        let item_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+        if let Some(id) = item_id.as_deref()
+            && let Some(cached) = self.patched_by_id.get(id)
+        {
+            item["encrypted_content"] = json!(cached);
+            return true;
+        }
         let Some(group) = self.groups.get(self.used) else {
             return false;
         };
         let Some(encrypted) = encode_thinking_blocks(group) else {
             return false;
         };
-        item["encrypted_content"] = json!(encrypted);
         self.used += 1;
+        if let Some(id) = item_id {
+            self.patched_by_id.insert(id, encrypted.clone());
+        }
+        item["encrypted_content"] = json!(encrypted);
         true
     }
 }
@@ -1866,17 +1923,28 @@ fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) 
         remainder.clear();
     }
     combined.extend_from_slice(bytes);
-    match std::str::from_utf8(&combined) {
-        Ok(text) => buffer.push_str(text),
-        Err(error) => {
-            let valid = error.valid_up_to();
-            if valid > 0 {
-                buffer.push_str(std::str::from_utf8(&combined[..valid]).unwrap_or_default());
+    let mut rest: &[u8] = &combined;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                buffer.push_str(text);
+                break;
             }
-            if error.error_len().is_none() {
-                remainder.extend_from_slice(&combined[valid..]);
-            } else {
-                buffer.push_str(&String::from_utf8_lossy(&combined[valid..]));
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    buffer.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
+                }
+                match error.error_len() {
+                    Some(invalid_len) => {
+                        buffer.push('\u{FFFD}');
+                        rest = &rest[valid + invalid_len..];
+                    }
+                    None => {
+                        remainder.extend_from_slice(&rest[valid..]);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2584,5 +2652,67 @@ mod tests {
         );
         assert!(converter.has_failed());
         assert!(converter.has_terminal_event());
+    }
+
+    #[test]
+    fn stream_signature_chunks_append_and_survive_both_done_and_completed() {
+        // 签名分片（signature_delta）应拼接而非覆盖，且同时出现在 output_item.done 与 response.completed 中；
+        // 末尾缺少 `\n\n` 的 message_stop 也要在 finish() 时正常刷新。
+        let stream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s2\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part1-\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part2\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}"
+        );
+        let output =
+            String::from_utf8(anthropic_sse_to_responses_sse(stream, &json!({}))).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let done_enc = events
+            .iter()
+            .find(|v| v["type"] == "response.output_item.done" && v["item"]["type"] == "reasoning")
+            .and_then(|v| v.pointer("/item/encrypted_content"))
+            .and_then(Value::as_str)
+            .expect("response.output_item.done 必须带 encrypted_content");
+        let completed_event = events
+            .iter()
+            .find(|v| v["type"] == "response.completed")
+            .expect("finish() 应刷新末尾 message_stop 并产出 response.completed");
+        let completed_enc = completed_event
+            .pointer("/response/output/0/encrypted_content")
+            .and_then(Value::as_str)
+            .expect("response.completed.response.output 也必须带 encrypted_content");
+
+        assert_eq!(done_enc, completed_enc);
+        let blocks = decode_thinking_blocks(completed_enc);
+        assert_eq!(blocks[0]["signature"], "sig-part1-part2");
+        assert_eq!(completed_event["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(completed_event["response"]["usage"]["output_tokens"], 20);
+        assert_eq!(
+            completed_event["response"]["usage"]["cache_read_input_tokens"],
+            50
+        );
+        assert_eq!(completed_event["response"]["usage"]["total_tokens"], 170);
+    }
+
+    #[test]
+    fn append_utf8_safe_preserves_trailing_multibyte_after_invalid_byte() {
+        let mut buf = String::new();
+        let mut rem = Vec::new();
+        // 0xFF 非法字节后紧跟中文“中”(E4 B8 AD)的前两字节
+        append_utf8_safe(&mut buf, &mut rem, &[0xFF, 0xE4, 0xB8]);
+        assert_eq!(buf, "\u{FFFD}");
+        assert_eq!(rem, vec![0xE4, 0xB8]);
+        append_utf8_safe(&mut buf, &mut rem, &[0xAD]);
+        assert_eq!(buf, "\u{FFFD}中");
+        assert!(rem.is_empty());
     }
 }

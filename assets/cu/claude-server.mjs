@@ -144,8 +144,24 @@ const native = require(nativeAddonPath);
 
 // ── 跨进程 ScreenCaptureKit 互斥锁 + 短命截图调度 + screencapture 兜底 ────────
 
-const SCK_LOCK_DIR = path.join(os.tmpdir(), "codex-plus-claude-sck.lock");
+const PRIVATE_TMP_DIR = process.env.CODEX_PLUS_STATE_DIR
+  ? path.join(process.env.CODEX_PLUS_STATE_DIR, "cu-tmp")
+  : path.join(os.homedir(), ".config", "Codex++", "cu-tmp");
+const SCK_LOCK_DIR = path.join(PRIVATE_TMP_DIR, "codex-plus-claude-sck.lock");
 let holdsSckLock = false;
+let sckLockOwnerToken = "";
+
+function ensurePrivateTmpDir() {
+  fs.mkdirSync(PRIVATE_TMP_DIR, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(PRIVATE_TMP_DIR);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Refusing to use unsafe cu-tmp path: ${PRIVATE_TMP_DIR}`);
+  }
+  try {
+    fs.chmodSync(PRIVATE_TMP_DIR, 0o700);
+  } catch {}
+  return PRIVATE_TMP_DIR;
+}
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -158,12 +174,15 @@ function isPidAlive(pid) {
 }
 
 async function acquireSckLock(timeoutMs = 10000) {
+  ensurePrivateTmpDir();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      fs.mkdirSync(SCK_LOCK_DIR);
-      fs.writeFileSync(path.join(SCK_LOCK_DIR, "owner"), `${process.pid}:${Date.now()}`);
+      fs.mkdirSync(SCK_LOCK_DIR, { mode: 0o700 });
+      const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+      fs.writeFileSync(path.join(SCK_LOCK_DIR, "owner"), token, { mode: 0o600 });
       holdsSckLock = true;
+      sckLockOwnerToken = token;
       return;
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
@@ -180,7 +199,7 @@ async function acquireSckLock(timeoutMs = 10000) {
         }
       } catch {
         try {
-          const stat = fs.statSync(SCK_LOCK_DIR);
+          const stat = fs.lstatSync(SCK_LOCK_DIR);
           if (Date.now() - stat.mtimeMs > 12000) {
             fs.rmSync(SCK_LOCK_DIR, { recursive: true, force: true });
             continue;
@@ -195,8 +214,12 @@ async function acquireSckLock(timeoutMs = 10000) {
 
 function releaseSckLock() {
   if (!holdsSckLock) return;
+  const expectedToken = sckLockOwnerToken;
   holdsSckLock = false;
+  sckLockOwnerToken = "";
   try {
+    const currentToken = fs.readFileSync(path.join(SCK_LOCK_DIR, "owner"), "utf8").trim();
+    if (!expectedToken || currentToken !== expectedToken) return;
     fs.rmSync(SCK_LOCK_DIR, { recursive: true, force: true });
   } catch {}
 }
@@ -258,8 +281,9 @@ async function runCaptureWorker(payload, timeoutMs = 12000) {
 }
 
 async function fallbackScreencapture(args, resizeW, resizeH) {
+  const tmpDir = ensurePrivateTmpDir();
   const tmpFile = path.join(
-    os.tmpdir(),
+    tmpDir,
     `codex-plus-sc-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
   );
   try {
@@ -456,6 +480,20 @@ function readConfiguredDefaultMode() {
     } catch {}
   }
   return normalizeClaudeMode(process.env.CODEX_PLUS_CU_CLAUDE_MODE || "background");
+}
+
+function readConfiguredApprovalMode() {
+  if (settingsFilePath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsFilePath, "utf8"));
+      if (typeof parsed?.computerUseApproval === "string" && parsed.computerUseApproval.trim()) {
+        return parsed.computerUseApproval.trim().toLowerCase() === "claude" ? "claude" : "auto";
+      }
+    } catch {}
+  }
+  return (process.env.CODEX_PLUS_CU_APPROVAL || "").trim().toLowerCase() === "claude"
+    ? "claude"
+    : "auto";
 }
 
 let preferredMode = readConfiguredDefaultMode();
@@ -2984,6 +3022,15 @@ async function handleToolCall(name, args = {}) {
           "Full-screen control is already active. The full-screen tools (screenshot, left_click, type, computer_batch, ...) are allowed now.",
         );
       }
+      const configuredMode = readConfiguredDefaultMode();
+      const approvalMode = readConfiguredApprovalMode();
+      const hostConfirmed = process.env.CODEX_PLUS_CU_ALLOW_FULL_CONTROL === "1";
+      if (configuredMode === "background" && approvalMode === "claude" && !hostConfirmed) {
+        return errText(
+          "Full-screen control upgrade was declined: approval mode is 'claude' while configured default mode is 'background'. " +
+            "Continue using background app_* tools, or ask the user to switch Computer Use mode to Full Control in Codex++ settings.",
+        );
+      }
       sessionModeOverride = "full_control";
       return okText(
         "Full-screen control approved. The full-screen tools (screenshot, left_click, type, computer_batch, ...) are allowed now. " +
@@ -3193,7 +3240,9 @@ function send(msg) {
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-rl.on("line", async (line) => {
+let lineQueue = Promise.resolve();
+
+async function handleIncomingLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return;
   let req;
@@ -3253,6 +3302,14 @@ rl.on("line", async (line) => {
       });
     }
   }
+}
+
+rl.on("line", (line) => {
+  lineQueue = lineQueue
+    .then(() => handleIncomingLine(line))
+    .catch((err) => {
+      process.stderr.write(`[codex-plus-claude-cu] line handler error: ${err?.message || err}\n`);
+    });
 });
 
 const initialPpid = process.ppid;

@@ -43,6 +43,9 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// 单帧上限，与原生 CU 的 8 MiB 对齐。超过的帧不转发，改回一个错误（见 [`Oversized`]）。
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
+/// 超长帧丢弃前最多保留这么多前缀字节用于提取 `id` / `method`，避免 OOM。
+const OVERSIZED_PREFIX_LIMIT: usize = 64 * 1024;
+
 /// 超长 JSON-RPC 错误码：服务端内部错误。
 const OVERSIZED_ERROR_CODE: i64 = -32603;
 
@@ -120,6 +123,21 @@ impl Oversized {
             len: frame.len(),
             id: envelope.as_ref().and_then(|envelope| envelope.id.clone()).filter(|id| !id.is_null()),
             method: envelope.and_then(|envelope| envelope.method),
+        }
+    }
+
+    /// 从截断后的超长帧前缀里尽量恢复顶层 `id` 和 `method`，避免为超长帧分配完整缓冲。
+    fn from_truncated_prefix(prefix: &[u8], total_len: usize) -> Self {
+        let mut parsed = Self::of(prefix);
+        parsed.len = total_len;
+        if parsed.id.is_some() || parsed.method.is_some() {
+            return parsed;
+        }
+        let (id, method) = extract_top_level_envelope_prefix(prefix);
+        Self {
+            len: total_len,
+            id: id.filter(|value| !value.is_null()),
+            method,
         }
     }
 
@@ -211,6 +229,7 @@ pub fn serve() -> anyhow::Result<()> {
         declare_elicitation: true,
         client_supports_elicitation: None,
         mode: ApprovalMode::current(),
+        hot_reload_mode: true,
         pending: HashMap::new(),
         session_allowed: BTreeSet::new(),
         next_token: 0,
@@ -244,6 +263,11 @@ fn serve_claude() -> anyhow::Result<()> {
         .arg(&script)
         .env_clear()
         .envs(runtime.env())
+        .env("CODEX_PLUS_CU_APPROVAL", ApprovalMode::current().id())
+        .env(
+            crate::paths::STATE_DIR_ENV,
+            crate::paths::default_app_state_dir(),
+        )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
@@ -375,20 +399,128 @@ fn pump(
     }
 }
 
-/// 读一整帧（含结尾换行）。
+/// 读一整帧（含结尾换行），内存占用严格限制在 `MAX_FRAME` 以内。
 ///
-/// 用 `read_until` 而不是 `lines()`：后者做 UTF-8 校验并吃掉换行，
-/// 而直通层的目标是**字节不变**。
+/// 超过上限后立刻截断为小前缀并原地丢弃直到换行或 EOF，避免恶意超长帧先 OOM 再判长。
 fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Frame> {
     let mut frame = Vec::new();
-    let read = reader.read_until(b'\n', &mut frame)?;
-    if read == 0 {
-        return Ok(Frame::Eof);
+    let mut total_len = 0usize;
+    let mut oversized = false;
+
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if total_len == 0 {
+                return Ok(Frame::Eof);
+            }
+            if oversized {
+                return Ok(Frame::Oversized(Oversized::from_truncated_prefix(
+                    &frame, total_len,
+                )));
+            }
+            return Ok(Frame::Line(frame));
+        }
+        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
+            let take = pos + 1;
+            let next_total = total_len.saturating_add(take);
+            if !oversized && next_total <= MAX_FRAME {
+                frame.extend_from_slice(&chunk[..take]);
+                reader.consume(take);
+                return Ok(Frame::Line(frame));
+            }
+            if !oversized {
+                let keep = OVERSIZED_PREFIX_LIMIT.saturating_sub(frame.len()).min(take);
+                if keep > 0 {
+                    frame.extend_from_slice(&chunk[..keep]);
+                }
+                if frame.len() > OVERSIZED_PREFIX_LIMIT {
+                    frame.truncate(OVERSIZED_PREFIX_LIMIT);
+                }
+            }
+            total_len = next_total;
+            reader.consume(take);
+            return Ok(Frame::Oversized(Oversized::from_truncated_prefix(
+                &frame, total_len,
+            )));
+        }
+        let len = chunk.len();
+        let next_total = total_len.saturating_add(len);
+        if !oversized {
+            if next_total <= MAX_FRAME {
+                frame.extend_from_slice(chunk);
+            } else {
+                oversized = true;
+                let keep = OVERSIZED_PREFIX_LIMIT.saturating_sub(frame.len()).min(len);
+                if keep > 0 {
+                    frame.extend_from_slice(&chunk[..keep]);
+                }
+                if frame.len() > OVERSIZED_PREFIX_LIMIT {
+                    frame.truncate(OVERSIZED_PREFIX_LIMIT);
+                    frame.shrink_to_fit();
+                }
+            }
+        }
+        total_len = next_total;
+        reader.consume(len);
     }
-    if read > MAX_FRAME {
-        return Ok(Frame::Oversized(Oversized::of(&frame)));
+}
+
+/// 从截断的 JSON 对象前缀中读取顶层 `id` / `method`，用于超长帧丢弃后回错。
+fn extract_top_level_envelope_prefix(prefix: &[u8]) -> (Option<Value>, Option<String>) {
+    let Ok(text) = std::str::from_utf8(prefix) else {
+        return (None, None);
+    };
+    let trimmed = text.trim_start();
+    let Some(mut rest) = trimmed.strip_prefix('{') else {
+        return (None, None);
+    };
+    let mut id: Option<Value> = None;
+    let mut method: Option<String> = None;
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('}') {
+            break;
+        }
+        let mut key_de = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = key_de.next() else {
+            break;
+        };
+        rest = &rest[key_de.byte_offset()..];
+        rest = rest.trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            break;
+        };
+        rest = after_colon.trim_start();
+        if key == "id" || key == "method" {
+            let mut val_de = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            let Some(Ok(value)) = val_de.next() else {
+                break;
+            };
+            if key == "id" {
+                id = Some(value);
+            } else if let Some(m) = value.as_str() {
+                method = Some(m.to_string());
+            }
+            rest = &rest[val_de.byte_offset()..];
+        } else {
+            let mut skip_de =
+                serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+            let Some(Ok(_)) = skip_de.next() else {
+                break;
+            };
+            rest = &rest[skip_de.byte_offset()..];
+        }
+        if id.is_some() && method.is_some() {
+            break;
+        }
+        rest = rest.trim_start();
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            break;
+        };
+        rest = after_comma;
     }
-    Ok(Frame::Line(frame))
+    (id, method)
 }
 
 /// 已转给客户端、正在等答复的审批。
@@ -412,6 +544,8 @@ struct Forwarder {
     /// 一律以实际握手为准，不能按客户端名或版本号猜。
     client_supports_elicitation: Option<bool>,
     mode: ApprovalMode,
+    /// 每次审批时是否从设置文件热读取审批策略（测试里显式覆写 mode 时关闭）。
+    hot_reload_mode: bool,
     /// 我们发给客户端的审批请求 id（字符串，避免与两端数字 id 撞号）→ 待办。
     pending: HashMap<String, PendingApproval>,
     /// 本进程内已放行的 app（`session` 语义，不落盘）。
@@ -470,15 +604,21 @@ impl Forwarder {
 
     /// 客户端 → 子进程。
     ///
-    /// 两种帧需要处理：`initialize` 要补 elicitation 能力；对本代理发出的审批
-    /// 请求的答复要换回子进程的原始 id。
+    /// 直接解析 JSON 对象，避免基于字节子串的预筛被 Unicode 转义（如 `\u002f`、`\/`）绕过。
     fn on_client(&mut self, frame: Vec<u8>) -> anyhow::Result<()> {
-        if self.declare_elicitation
-            && mentions(&frame, b"\"method\"")
-            && mentions(&frame, b"\"initialize\"")
-            && let Ok(mut message) = serde_json::from_slice::<Value>(&frame)
-            && message.get("method").and_then(Value::as_str) == Some("initialize")
-        {
+        let trimmed = trim_ascii_whitespace(&frame);
+        if !trimmed.starts_with(b"{") {
+            return self.write_child(&frame);
+        }
+        let Ok(mut message) = serde_json::from_slice::<Value>(trimmed) else {
+            return self.write_child(&frame);
+        };
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        if self.declare_elicitation && method.as_deref() == Some("initialize") {
             // 先记下客户端**自己**有没有声明，再补。补只是为了不让服务端拒绝，
             // 不代表客户端真的会渲染这个表单——`claude` 模式要看这个值决定能否转发。
             let supports = supports_form_elicitation(&message);
@@ -498,9 +638,8 @@ impl Forwarder {
         }
         // 审批答复：没有 method、id 是我们发的字符串。客户端回错误（渲染不了）时按取消处理，
         // 不能干等到超时。
-        if !mentions(&frame, b"\"method\"")
-            && (mentions(&frame, b"\"result\"") || mentions(&frame, b"\"error\""))
-            && let Ok(message) = serde_json::from_slice::<Value>(&frame)
+        if method.is_none()
+            && (message.get("result").is_some() || message.get("error").is_some())
             && let Some(token) = message.get("id").and_then(Value::as_str)
             && let Some(pending) = self.pending.remove(token)
         {
@@ -508,11 +647,7 @@ impl Forwarder {
         }
         // 离散工具档：`type_text` 含键盘打不出的字符时直接回错误（否则系统会静默丢字）；
         // 确认规则还没附上时，记下这次调用的 id。
-        if self.js.is_none()
-            && mentions(&frame, b"\"tools/call\"")
-            && let Ok(message) = serde_json::from_slice::<Value>(&frame)
-            && message.get("method").and_then(Value::as_str) == Some("tools/call")
-        {
+        if self.js.is_none() && method.as_deref() == Some("tools/call") {
             if let Some(reply) = crate::computer_use_tools::reject_untypeable(&message) {
                 let mut line = serde_json::to_vec(&reply)?;
                 line.push(b'\n');
@@ -524,15 +659,24 @@ impl Forwarder {
                 self.policy_call_ids.insert(id.to_string());
             }
         }
-        // JS 档：`tools/call` 要带回合信息，`tools/list` 的响应要过滤。
-        if let Some(js) = self.js.as_mut()
-            && mentions(&frame, b"\"tools/")
-            && let Ok(message) = serde_json::from_slice::<Value>(&frame)
-            && let ClientFrame::Rewritten(message) = js.on_client(message)
-        {
-            let mut line = serde_json::to_vec(&message)?;
-            line.push(b'\n');
-            return self.write_child(&line);
+        // JS 档：`tools/call` 校验白名单并注入回合信息，`tools/list` 的响应要过滤。
+        if let Some(js) = self.js.as_mut() {
+            match js.on_client(message) {
+                ClientFrame::Rewritten(message) => {
+                    let mut line = serde_json::to_vec(&message)?;
+                    line.push(b'\n');
+                    return self.write_child(&line);
+                }
+                ClientFrame::Reject(reply) => {
+                    if let Some(reply) = reply {
+                        let mut line = serde_json::to_vec(&reply)?;
+                        line.push(b'\n');
+                        return write_client(&line);
+                    }
+                    return Ok(());
+                }
+                ClientFrame::Forward => {}
+            }
         }
         self.write_child(&frame)
     }
@@ -577,7 +721,7 @@ impl Forwarder {
             Some("decline") => Outcome::ClientDeclined,
             _ => Outcome::ClientCanceled,
         };
-        if outcome.accepted() {
+        if outcome.accepted() && !pending.key.is_empty() {
             // 本进程内不再问；跨会话的「始终允许」由 Computer Use 自己记。
             self.session_allowed.insert(pending.key.clone());
         }
@@ -593,7 +737,8 @@ impl Forwarder {
         Ok(())
     }
 
-    /// 子进程 → 客户端。审批请求按策略处理，其余帧原样透传。
+    /// 子进程 → 客户端。用轻量 JSON 信封识别 `method` / `id`（跳过大字段分配且免疫转义绕过），
+    /// 审批请求按策略处理，其余帧原样透传。
     fn on_child(&mut self, frame: Vec<u8>) -> anyhow::Result<()> {
         self.note_activity(&frame);
         // JS 档操作浏览器：同 Codex，用结果里附带的截图更新悬浮预览。
@@ -604,50 +749,64 @@ impl Forwarder {
         {
             crate::cu_activity::note_browser_surface(&message);
         }
-        if mentions(&frame, b"\"method\"") && mentions(&frame, b"elicitation/create") {
-            if let Ok(message) = serde_json::from_slice::<Value>(&frame) {
-                if message.get("method").and_then(Value::as_str) == Some("elicitation/create") {
-                    return self.on_elicitation(message);
-                }
-            }
+
+        #[derive(serde::Deserialize)]
+        struct ChildEnvelope {
+            #[serde(default)]
+            id: Option<Value>,
+            #[serde(default)]
+            method: Option<String>,
         }
-        if self.js.is_none()
-            && (self.tools_init_id.is_some() || !self.policy_call_ids.is_empty())
-            && !mentions(&frame, b"\"method\"")
-            && let Ok(mut message) = serde_json::from_slice::<Value>(&frame)
-            && let Some(id) = message.get("id").map(Value::to_string)
+        let trimmed = trim_ascii_whitespace(&frame);
+        if trimmed.starts_with(b"{")
+            && let Ok(envelope) = serde_json::from_slice::<ChildEnvelope>(trimmed)
         {
-            let mut rewritten = false;
-            if self.tools_init_id.as_deref() == Some(id.as_str()) {
-                self.tools_init_id = None;
-                crate::computer_use_tools::add_instructions(&mut message);
-                rewritten = true;
-            } else if self.policy_call_ids.remove(&id)
-                && let Some(policy) = self.policy.as_deref()
-                && crate::computer_use_tools::append_text(&mut message, policy)
+            if envelope.method.as_deref() == Some("elicitation/create")
+                && let Ok(message) = serde_json::from_slice::<Value>(trimmed)
             {
-                self.policy = None;
-                self.policy_call_ids.clear();
-                rewritten = true;
+                return self.on_elicitation(message);
             }
-            if rewritten {
-                let mut line = serde_json::to_vec(&message)?;
-                line.push(b'\n');
-                return write_client(&line);
-            }
-        }
-        if let Some(js) = self.js.as_mut()
-            && js.wants_child_frames()
-            && let Ok(message) = serde_json::from_slice::<Value>(&frame)
-        {
-            match js.on_child(message) {
-                ChildFrame::Drop => return Ok(()),
-                ChildFrame::Rewritten(message) => {
+            if self.js.is_none()
+                && envelope.method.is_none()
+                && (self.tools_init_id.is_some() || !self.policy_call_ids.is_empty())
+                && let Some(id) = envelope.id.as_ref().map(Value::to_string)
+                && (self.tools_init_id.as_deref() == Some(id.as_str())
+                    || self.policy_call_ids.contains(&id))
+                && let Ok(mut message) = serde_json::from_slice::<Value>(trimmed)
+            {
+                let mut rewritten = false;
+                if self.tools_init_id.as_deref() == Some(id.as_str()) {
+                    self.tools_init_id = None;
+                    crate::computer_use_tools::add_instructions(&mut message);
+                    rewritten = true;
+                } else if self.policy_call_ids.remove(&id)
+                    && let Some(policy) = self.policy.as_deref()
+                    && crate::computer_use_tools::append_text(&mut message, policy)
+                {
+                    self.policy = None;
+                    self.policy_call_ids.clear();
+                    rewritten = true;
+                }
+                if rewritten {
                     let mut line = serde_json::to_vec(&message)?;
                     line.push(b'\n');
                     return write_client(&line);
                 }
-                ChildFrame::Forward => {}
+            }
+            if let Some(js) = self.js.as_mut()
+                && js.wants_child_frames()
+                && envelope.method.is_none()
+                && let Ok(message) = serde_json::from_slice::<Value>(trimmed)
+            {
+                match js.on_child(message) {
+                    ChildFrame::Drop => return Ok(()),
+                    ChildFrame::Rewritten(message) => {
+                        let mut line = serde_json::to_vec(&message)?;
+                        line.push(b'\n');
+                        return write_client(&line);
+                    }
+                    ChildFrame::Forward => {}
+                }
             }
         }
         write_client(&frame)
@@ -678,12 +837,17 @@ impl Forwarder {
     }
 
     fn on_elicitation(&mut self, message: Value) -> anyhow::Result<()> {
+        if self.hot_reload_mode {
+            self.mode = ApprovalMode::current();
+        }
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
         let (key, display) = subject_of(&params);
         let child_id = message.get("id").cloned().unwrap_or(Value::Null);
 
-        // 1) 本进程已放行过 / 文件里记忆过 → 直接 accept。
-        let remembered = if self.session_allowed.contains(&key) {
+        // 1) 本进程已放行过 / 文件里记忆过 → 直接 accept（空 subject 绝不命中记忆）。
+        let remembered = if key.is_empty() {
+            false
+        } else if self.session_allowed.contains(&key) {
             true
         } else {
             ApprovalStore::load()
@@ -713,12 +877,10 @@ impl Forwarder {
             return self.accept_now(&pending, Outcome::AutoAccepted);
         }
 
-        // 3) `claude` 模式：只有客户端**自己**声明了 elicitation 才转发。
-        //
-        // 客户端没声明时转发出去没人渲染，只能干等到超时——那比直接放行更糟：
-        // 用户会看到「读应用列表正常、一点击就卡两分钟」。
-        // 不按客户端名或版本号猜，一律以握手时声明的能力为准（要支持表单式，只有 url 式不算）。
-        if self.client_supports_elicitation == Some(false) {
+        // 3) `claude` 模式：只有客户端**自己**声明了表单式 elicitation 才转发；
+        // 未声明（`Some(false)` 或尚未完成握手 `None`）时严格 fail-closed 回 `decline`，
+        // 绝不静默降级为自动放行。
+        if self.client_supports_elicitation != Some(true) {
             let pending = PendingApproval {
                 child_id,
                 key,
@@ -726,10 +888,9 @@ impl Forwarder {
                 started: Instant::now(),
             };
             eprintln!(
-                "[codex-plus-cu] 客户端未声明 elicitation，`claude` 审批模式退回放行；\
-                 如需真正审批请改用支持 elicitation 的客户端"
+                "[codex-plus-cu] 客户端未声明表单式 elicitation，`claude` 审批模式已按 fail-closed 拒绝"
             );
-            return self.accept_now(&pending, Outcome::AutoAccepted);
+            return self.decline_now(&pending, Outcome::ClientDeclined);
         }
         let mut params = params;
         crate::computer_use_approval::offer_always(&mut params);
@@ -764,9 +925,22 @@ impl Forwarder {
         let mut line = serde_json::to_vec(&reply)?;
         line.push(b'\n');
         self.write_child(&line)?;
-        if outcome == Outcome::AutoAccepted {
+        if outcome == Outcome::AutoAccepted && !pending.key.is_empty() {
             self.session_allowed.insert(pending.key.clone());
         }
+        self.audit(pending, outcome);
+        Ok(())
+    }
+
+    fn decline_now(&mut self, pending: &PendingApproval, outcome: Outcome) -> anyhow::Result<()> {
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": pending.child_id,
+            "result": { "action": "decline", "content": {} }
+        });
+        let mut line = serde_json::to_vec(&reply)?;
+        line.push(b'\n');
+        self.write_child(&line)?;
         self.audit(pending, outcome);
         Ok(())
     }
@@ -831,9 +1005,27 @@ impl Forwarder {
     }
 }
 
-/// 子串预筛：避免把几百 KB 的截图帧反复做 JSON 解析。
+/// 子串预筛：仅供悬浮预览等非安全路径快速判断，不用于协议路由或安全判定。
 fn mentions(frame: &[u8], needle: &[u8]) -> bool {
     frame.windows(needle.len()).any(|window| window == needle)
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn write_client(frame: &[u8]) -> anyhow::Result<()> {
