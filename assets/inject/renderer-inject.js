@@ -41818,7 +41818,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function extractQuotaFailureTimeMs(turn, threadUpdatedAt, fallbackNowMs) {
     const candidates = [
       quotaAutoContinueToMs(turn?.completedAtMs ?? turn?.completedAt),
-      quotaAutoContinueToMs(turn?.turnStartedAtMs ?? turn?.startedAt),
+      quotaAutoContinueToMs(turn?.startedAtMs ?? turn?.turnStartedAtMs ?? turn?.startedAt),
       quotaAutoContinueToMs(threadUpdatedAt),
     ].filter((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
     if (candidates.length) return Math.max(...candidates);

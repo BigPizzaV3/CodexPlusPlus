@@ -1032,3 +1032,89 @@ test("读取会话：临时出错要抛出，不存在才算不存在，归档�
   const turns = await api.turns("t1");
   assert.deepEqual(turns.map((t: TurnFixture) => [t.id, t.madeProgress]), [["a", false], ["b", true]]);
 });
+
+test("额度恢复自动继续：经 quotaAutoContinueReadThreadTurns 规范化的 startedAtMs 正确判定失败时间", async () => {
+  const source = readFileSync(path.join(fragmentDir, "83-quota-auto-continue.js"), "utf8");
+  const rawTurn = {
+    turnId: "turn-quota-1",
+    status: "failed",
+    error: quotaError,
+    turnStartedAtMs: 1_700_000_500_000,
+    completedAtMs: null,
+    items: [{ type: "userMessage" }],
+  };
+  const win: Record<string, unknown> = { setTimeout: () => 1, clearTimeout() {}, addEventListener() {}, removeEventListener() {} };
+  const scope: Record<string, unknown> = {
+    window: win, globalThis: win, document: { body: null, getElementById: () => null }, navigator: {}, localStorage: createMemoryStorage(),
+    codexPlusSettings: () => ({ quotaAutoContinue: true }), codexPlusL: (zh: string) => zh, codexPlusInjectionStillCurrent: () => true,
+    codexPlusAppServerClient: async () => ({
+      getHostId: async () => "local",
+      sendRequest: async () => ({ data: [rawTurn] }),
+    }),
+    codexPlusRemoteConversation: async () => null,
+    codexPlusRemoteReadThread: async () => ({ id: "t1", historyMode: "paginated" }),
+  };
+  const api = new Function(
+    "scope",
+    `with (scope) {\n${source}\nreturn { readTurns: quotaAutoContinueReadThreadTurns, createController: createQuotaAutoContinueController, extractFailureTime: extractQuotaFailureTimeMs };}`,
+  )(scope);
+
+  const normalizedTurns: TurnFixture[] = await api.readTurns("t1");
+  assert.equal(normalizedTurns.length, 1);
+  assert.equal(normalizedTurns[0].startedAtMs, 1_700_000_500_000);
+  assert.equal(normalizedTurns[0].completedAtMs, null);
+
+  // Case A：thread.updatedAt 落后于失败轮次开始时间，且额度读数是失败前的旧缓存 → 不应提前误发。
+  const sentA: string[] = [];
+  const ctrlA = api.createController({
+    isEnabled: () => true,
+    isCurrent: () => true,
+    now: () => 1_700_000_600_000,
+    storage: createMemoryStorage(),
+    locks: createFakeWebLocks(),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    readThreadMeta: async () => ({
+      exists: true, archived: false, ephemeral: false, local: true, shared: false,
+      canAcceptDirectInput: true, running: false, hasPendingRequests: false,
+      updatedAt: 1_700_000_100, statusType: "idle", model: "gpt-5.4", title: "Case A",
+    }),
+    readThreadTurns: async () => normalizedTurns,
+    checkQuota: async () => ({ source: "gateway", state: "available", observedAtMs: 1_700_000_300_000, resetAtMs: null }),
+    sendContinue: async (id: string) => { sentA.push(id); },
+    continueText: () => "继续",
+    onToast: () => {},
+    onStateChange: () => {},
+  });
+  ctrlA.setSelected("t1", true, "Case A");
+  await ctrlA.tick();
+  assert.equal(sentA.length, 0, "Case A 失败前的旧额度缓存不得触发继续发送");
+  assert.equal(ctrlA.getEntry("t1")?.waiting?.failedAtMs, 1_700_000_500_000, "Case A 应使用规范化后的 startedAtMs 作为失败时间");
+
+  // Case B：thread.updatedAt 缺失，额度在失败之后恢复（observedAtMs=1700000550000 < now=1700000600000）→ 应正常继续。
+  const sentB: string[] = [];
+  const ctrlB = api.createController({
+    isEnabled: () => true,
+    isCurrent: () => true,
+    now: () => 1_700_000_600_000,
+    storage: createMemoryStorage(),
+    locks: createFakeWebLocks(),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    readThreadMeta: async () => ({
+      exists: true, archived: false, ephemeral: false, local: true, shared: false,
+      canAcceptDirectInput: true, running: false, hasPendingRequests: false,
+      updatedAt: null, statusType: "idle", model: "gpt-5.4", title: "Case B",
+    }),
+    readThreadTurns: async () => normalizedTurns,
+    checkQuota: async () => ({ source: "gateway", state: "available", observedAtMs: 1_700_000_550_000, resetAtMs: null }),
+    sendContinue: async (id: string) => { sentB.push(id); },
+    continueText: () => "继续",
+    onToast: () => {},
+    onStateChange: () => {},
+  });
+  ctrlB.setSelected("t1", true, "Case B");
+  await ctrlB.tick();
+  assert.equal(api.extractFailureTime(normalizedTurns[0], null, 1_700_000_600_000), 1_700_000_500_000, "Case B 应使用规范化后的 startedAtMs 而非 fallbackNowMs");
+  assert.equal(sentB.length, 1, "Case B 失败后合法的恢复读数应触发继续发送");
+});
