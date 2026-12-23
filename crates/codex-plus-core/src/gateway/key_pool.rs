@@ -310,15 +310,16 @@ struct ModelHealth {
     rate_limit_until: Option<Instant>,
     rate_limit_source: Option<(Instant, u64)>,
     consecutive_rate_limits: u32,
-    /// (判定时间, 恢复时间)。重置只清理之前的额度耗尽，不误清新的限流。
-    quota: Option<(Instant, Instant)>,
+    /// (判定时间, 恢复时间, 从哪个墙钟毫秒起可由额度刷新提前解除)。
+    /// 上游给了重置时间就等到那时（可能是单个模型的限额，总额度看不出来）；没给才从判定时起算。
+    quota: Option<(Instant, Instant, u64)>,
     consecutive_errors: u32,
     open_until: Option<Instant>,
 }
 
 impl ModelHealth {
     fn cooldown_until(&self) -> Option<Instant> {
-        self.rate_limit_until.max(self.quota.map(|(_, until)| until))
+        self.rate_limit_until.max(self.quota.map(|(_, until, _)| until))
     }
 }
 
@@ -793,7 +794,7 @@ pub(super) fn probe_rate_limit(
     };
     if !target.rate_limit_source.is_some_and(|(since, fp)| since < started && fp == key.fingerprint)
         || !target.rate_limit_until.is_some_and(|until| until > now)
-        || target.quota.is_some_and(|(_, until)| until > now)
+        || target.quota.is_some_and(|(_, until, _)| until > now)
     {
         return false;
     }
@@ -863,7 +864,12 @@ pub fn record_failure_with_policy(
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
             let until = reset_after.and_then(|wait| now.checked_add(wait)).unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
-            model.quota = Some((now, model.quota.map_or(until, |(_, prev)| prev.max(until))));
+            let wait_ms = reset_after.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let clearable_ms = now_unix_ms().saturating_add(wait_ms);
+            model.quota = Some(match model.quota.filter(|(_, prev, _)| *prev > now) {
+                Some((_, prev, prev_clearable)) => (now, prev.max(until), prev_clearable.max(clearable_ms)),
+                None => (now, until, clearable_ms),
+            });
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
@@ -926,13 +932,69 @@ pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
     (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
 }
 
+/// 该凭据在该上游模型上是否存在正在生效的「额度耗尽」冷却（不含普通 429 限流、5xx 熔断或鉴权冷却）。
+pub(super) fn has_active_quota_cooldown(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> bool {
+    active_quota_cooldown_remaining(relay_id, key_id, upstream_model, purpose, now).is_some()
+}
+
+/// 该凭据在该上游模型上正在生效的「额度耗尽」冷却剩余时长（若有多个取最长的）；无冷却返回 None。
+pub(super) fn active_quota_cooldown_remaining(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> Option<Duration> {
+    lock()
+        .keys
+        .get(&(relay_id.to_string(), key_id.to_string()))
+        .and_then(|health| {
+            health
+                .matching(purpose, upstream_model)
+                .filter_map(|model| model.quota.map(|(_, until, _)| until))
+                .filter(|until| *until > now)
+                .max()
+                .map(|until| until - now)
+        })
+}
+
 /// 只解除对应账号在本次重置之前的普通模型额度冷却。
 pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Instant) {
     let mut state = lock();
     if let Some(entry) = state.keys.get_mut(key) {
         for ((purpose, _), health) in &mut entry.models {
             if *purpose == RequestPurpose::General
-                && health.quota.is_some_and(|(since, _)| since <= reset_started_at)
+                && health.quota.is_some_and(|(since, _, _)| since <= reset_started_at)
+            {
+                health.quota = None;
+            }
+        }
+        if entry.last_failure.as_deref() == Some("quota_exhausted")
+            && entry.models.values().all(|m| m.quota.is_none())
+        {
+            entry.last_failure = None;
+            entry.last_failure_at_ms = None;
+        }
+    }
+}
+
+/// 权威额度刷新（`wham/usage`）确认官方账号可用时，解除普通通道的额度冷却：上游没给重置时间、按默认 1 小时
+/// 冷却的，以及重置时间已过、但系统休眠让 `Instant` 停走而还没结束的。重置时间没到的不动。
+/// 不影响普通 429 限流、5xx 熔断、鉴权冷却与自动审批通道。
+pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at_ms: u64) {
+    let mut state = lock();
+    if let Some(entry) = state.keys.get_mut(key) {
+        for ((purpose, _), health) in &mut entry.models {
+            if *purpose == RequestPurpose::General
+                && health
+                    .quota
+                    .is_some_and(|(_, _, clearable_ms)| clearable_ms <= observed_at_ms)
             {
                 health.quota = None;
             }

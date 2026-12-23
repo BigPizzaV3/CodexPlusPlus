@@ -1,3 +1,5 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+
 // 界面主题（#2825）：除了固定深色 / 浅色，还能跟随系统外观。
 // 主窗口和托盘面板共用 localStorage 里的同一个键；老用户存的 "dark" / "light" 原样沿用，
 // 没存过（新装）的默认跟随系统。
@@ -6,7 +8,14 @@ export type ThemePreference = "system" | "dark" | "light";
 export type ResolvedTheme = "dark" | "light";
 
 export const THEME_STORAGE_KEY = "codex-plus-theme";
+/** 与 styles.css `:root.dark` / `:root.light` 的 `--background` 保持一致（#3909）。 */
+export const DARK_WINDOW_BG = "#151516";
+export const LIGHT_WINDOW_BG = "#ffffff";
 const SYSTEM_DARK_QUERY = "(prefers-color-scheme: dark)";
+
+export function themeBackgroundColor(theme: ResolvedTheme): string {
+  return theme === "dark" ? DARK_WINDOW_BG : LIGHT_WINDOW_BG;
+}
 
 export function parseThemePreference(raw: string | null | undefined): ThemePreference {
   return raw === "dark" || raw === "light" ? raw : "system";
@@ -61,6 +70,23 @@ export function watchSystemTheme(onChange: (prefersDark: boolean) => void): () =
 }
 
 export function applyResolvedTheme(theme: ResolvedTheme) {
-  document.documentElement.classList.toggle("dark", theme === "dark");
-  document.documentElement.classList.toggle("light", theme === "light");
+  const root = document.documentElement;
+  root.classList.toggle("dark", theme === "dark");
+  root.classList.toggle("light", theme === "light");
+  root.style.colorScheme = theme;
+  root.style.backgroundColor = themeBackgroundColor(theme);
+}
+
+/** 同步主题偏好与底色到 Rust 宿主（HWND + WebView2 DefaultBackgroundColor，#3909）。 */
+export async function syncMainWindowTheme(
+  preference: ThemePreference,
+  resolved: ResolvedTheme,
+): Promise<ResolvedTheme> {
+  try {
+    if (!isTauri()) return resolved;
+    const effective = await invoke<string>("sync_main_window_theme", { preference, resolved });
+    return effective === "dark" || effective === "light" ? effective : resolved;
+  } catch {
+    return resolved;
+  }
 }

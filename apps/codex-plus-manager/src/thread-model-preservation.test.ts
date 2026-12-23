@@ -430,6 +430,118 @@ describe("nullable restoration through existing upstream wrappers", () => {
       }
     });
   }
+
+  for (const mode of ["instance", "prototype"] as const) {
+    it(`continues sending on default refresh timeout and restores subscription on override timeout via ${mode} sendRequest (#3915)`, async () => {
+      const helpers = catalog.slice(
+        catalog.indexOf("  function codexPerModelContextEnabled("),
+        catalog.indexOf("  function patchAppServerModelRequestClient("),
+      );
+      const reload = source.slice(
+        source.indexOf("  function codexThreadReloadParams("),
+        source.indexOf("  async function reloadCodexManagedSessionConnection("),
+      );
+      let now = 1000;
+      const calls: { method: string; params: any }[] = [];
+      let unsubscribed = false;
+      const storage = new Map<string, string>();
+      const storageApi = {
+        get length() { return storage.size; },
+        key: (index: number) => [...storage.keys()][index],
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      };
+      class Client {
+        hostId = "local";
+        async sendRequest(method: string, params: any) {
+          calls.push({ method, params });
+          if (method === "thread/read") {
+            return { thread: { id: "thread", ephemeral: false, status: { type: "idle" }, modelProvider: "custom" } };
+          }
+          if (method === "thread/turns/list") return { data: [{}] };
+          if (method === "model/list") return { data: [{ model: "gpt-6.2-sol" }], nextCursor: null };
+          if (method === "thread/unsubscribe") { unsubscribed = true; return { status: "unsubscribed" }; }
+          if (method === "thread/loaded/list") return { data: ["thread"] };
+          if (method === "thread/resume") {
+            unsubscribed = false;
+            return { thread: { id: "thread", status: { type: "idle" } }, model: "gpt-6.2-sol", modelProvider: "custom" };
+          }
+          if (method === "turn/start") return { turn: { id: "turn-1" } };
+          return {};
+        }
+      }
+      const client = new Client();
+      const runtimeCatalog = {
+        status: "ok",
+        models: { "gpt-6.2-sol": { model_context_window: 512000, model_auto_compact_token_limit: 460800 } },
+      };
+      const context = vm.createContext({
+        client,
+        window: { __codexPlusAppServerClientClass: Client, __codexSessionDeleteBridge: () => {}, localStorage: storageApi },
+        Map, Set, WeakMap,
+        Date: { now: () => now },
+        setTimeout: (cb: () => void, delay: number) => { now += delay; cb(); return 1; },
+        clearTimeout() {},
+        codexAppServerModelRequestPatchVersion: requestPatchVersion,
+        codexPlusBackendSettingsLoaded: true,
+        codexPlusBackendSettings: {
+          relayProfilesEnabled: true, activeRelayId: "relay", providerSyncEnabled: false,
+          relayProfiles: [{ id: "relay", relayMode: "pureApi", configContents: 'model_provider = "custom"' }],
+        },
+        codexModelCatalog: { runtimeContext: runtimeCatalog },
+        codexPlusModelCollectionSnapshots: new WeakMap(),
+        loadCodexModelCatalog: async () => ({ model: "gpt-6.2-sol", runtimeContext: runtimeCatalog }),
+        codexBridgePreparationReadTimeoutMs: 8000,
+        codexManagedSessionRecoveryOptions: () => ({ timeoutMs: 5000 }),
+        codexPlusSettings: () => ({}),
+        codexPlusModelUnlockEnabled: () => false,
+        codexPluginMarketplacePatchEnabled: () => false,
+        codexRemoteSessionActiveProfile: () => ({ id: "relay", relayMode: "pureApi", configContents: 'model_provider = "custom"' }),
+        codexRemoteSessionProviderPatchEnabled: () => true,
+        codexRemoteSessionProviderRequestMethod: () => false,
+        codexRemoteSessionProviderOverrideEnabled: () => false,
+        loadBackendSettingsState: async () => true,
+        applyCodexRemoteSessionProviderOverride: (_method: string, params: any) => params,
+        applyCodexManagedSessionConnection: (_method: string, params: any) => params,
+        prepareCodexPureApiResume: async (_method: string, params: any) => params,
+        prepareCodexManagedSessionConnection: async (_method: string, params: any) => params,
+        prepareCodexGatewayReconnect: async () => undefined,
+        noteCodexGatewayThreadStart() {},
+        sendCodexManagedSessionTurn: async () => null,
+        verifyCodexPureApiResumeResult() {},
+        noteCodexManagedSessionStart() {},
+        codexManagedSessionConnection: () => null,
+        registerNativeHostClient() {},
+        codexPlusPluginNativeInterceptClient: () => null,
+        appServerModelRequestMethod: (method: string) => method,
+        modelResponseHostId: (params: any, fallback: string) => params?.hostId || fallback,
+        sendCodexPlusDiagnostic() {},
+      });
+      vm.runInContext(reload + helpers + instance + prototype, context);
+      assert.equal(vm.runInContext(
+        mode === "instance" ? "patchAppServerModelRequestClient(client)" : "installCodexAppServerClientPrototypePatch()",
+        context,
+      ), true);
+
+      // 1) 无手动覆盖：卸载超时应恢复订阅并放行原生 turn/start，避免卡在「正在发送」。
+      const sent = await client.sendRequest("turn/start", { threadId: "thread", model: "gpt-6.2-sol" });
+      assert.deepEqual(sent, { turn: { id: "turn-1" } });
+      assert.equal(unsubscribed, false, "subscription must be restored before turn/start");
+      assert.equal(calls.some((call) => call.method === "turn/start"), true);
+
+      // 2) 有手动覆盖：卸载超时应恢复订阅、清 pending 并抛准确错误（不发送 turn/start）。
+      storage.set('codex-plus:thread-context:["thread","gpt-6.2-sol"]', `400000:${now}`);
+      calls.length = 0;
+      await assert.rejects(
+        client.sendRequest("turn/start", { threadId: "thread", model: "gpt-6.2-sol" }),
+        /重启 Codex.*恢复默认/,
+      );
+      assert.equal(unsubscribed, false, "subscription must be restored on override timeout");
+      assert.equal(calls.some((call) => call.method === "turn/start"), false);
+      assert.equal(context.window.__codexPlusContextRefreshPending?.size ?? 0, 0);
+    });
+  }
 });
 
 describe("legacy provider sync cold installation", () => {

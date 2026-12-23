@@ -226,6 +226,18 @@ pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessI
     windows_integration::enumerate_processes()
 }
 
+/// 读取 Windows 当前用户应用外观是否为深色（`AppsUseLightTheme == 0`），用于建窗前对齐底色（#3909）。
+#[cfg(windows)]
+pub fn windows_system_prefers_dark() -> Option<bool> {
+    windows_integration::system_prefers_dark()
+}
+
+/// 为 Windows 主窗口补充 `WS_CLIPCHILDREN`，减少最大化/缩放时的背景擦除闪烁（#3909）。
+#[cfg(windows)]
+pub fn windows_ensure_window_clip_children(raw_hwnd: isize) -> bool {
+    windows_integration::ensure_window_clip_children(raw_hwnd)
+}
+
 /// 单元测试也进家目录沙箱：测试不许碰用户的真实目录（见 [`test_sandbox`]）。
 #[cfg(test)]
 #[ctor::ctor]

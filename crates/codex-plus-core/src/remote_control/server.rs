@@ -600,10 +600,16 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("POST", ["threads"]) => {
             let body = json_body(request)?;
             let cwd = text_field(&body, "cwd")?;
-            let name = body.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()).unwrap_or("远程会话");
-            let thread_id = service.create_thread(&cwd, name).await?;
+            let explicit_name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
             let text = body.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_string();
             let attachments = super::uploads::attachments_from(&body)?;
+            let thread_id = service
+                .create_thread_with_options(&cwd, explicit_name, &text, &attachments)
+                .await?;
             if !text.is_empty() || !attachments.is_empty() {
                 service.send_with(&thread_id, &text, &attachments).await?;
             }

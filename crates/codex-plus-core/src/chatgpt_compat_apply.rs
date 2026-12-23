@@ -286,7 +286,9 @@ fn uses_custom_provider_text(text: Option<&str>) -> anyhow::Result<bool> {
     else {
         return Ok(false);
     };
-    let table = value.pointer(&format!("/model_providers/{provider}"));
+    let table = value
+        .get("model_providers")
+        .and_then(|providers| providers.get(provider));
     let needs_login = table
         .and_then(|table| table.get("requires_openai_auth"))
         .and_then(Value::as_bool)
@@ -1126,5 +1128,23 @@ mod tests {
         let disabled_cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(!disabled_cfg.contains("chatgpt_base_url"), "{disabled_cfg}");
         assert!(disabled_cfg.contains("requires_openai_auth = false"), "{disabled_cfg}");
+    }
+
+    #[test]
+    fn uses_custom_provider_handles_slash_and_tilde_in_provider_id() {
+        for id in ["org/relay", "team~official", "a/b~c"] {
+            let borrowing = format!(
+                "model_provider = \"{id}\"\n[model_providers.\"{id}\"]\nbase_url = \"https://example.com/v1\"\nrequires_openai_auth = true\n"
+            );
+            assert!(
+                !uses_custom_provider_text(Some(&borrowing)).unwrap(),
+                "供应商 ID 含 `/` 或 `~` 且依赖真实登录时不应误判为自带凭据：{id}"
+            );
+            let with_key = format!("{borrowing}experimental_bearer_token = \"sk-own\"\n");
+            assert!(
+                uses_custom_provider_text(Some(&with_key)).unwrap(),
+                "供应商 ID 含 `/` 或 `~` 但自带凭据时应允许：{id}"
+            );
+        }
     }
 }

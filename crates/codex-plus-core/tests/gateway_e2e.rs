@@ -1980,11 +1980,25 @@ async fn gateway_end_to_end() {
 
     // Codex 以 ChatGPT 身份接入（8d 里 Codex 的供应商已是网关托管的那个）：它的生图请求打到本地代理的
     // `/v1/images/generations`，也要按 Codex 的生图模型走网关，不能按直连转回本地代理自己。
-    let (codex_image_base, codex_image_seen) = mock_upstream(vec![(
-        200,
-        "application/json",
-        json!({ "data": [{ "b64_json": "BBBB" }] }).to_string(),
-    )])
+    // 同时回归 #3907：Grok Imagine 等上游成功返回缺少顶层整数 `created` 或 `created: null` 时，
+    // 网关应统一补齐 Unix 秒整数（即使关闭图片链接转图片数据也生效），已有整数则原样保留。
+    let (codex_image_base, codex_image_seen) = mock_upstream(vec![
+        (
+            200,
+            "application/json",
+            json!({ "data": [{ "b64_json": "BBBB" }], "usage": { "total_tokens": 5 } }).to_string(),
+        ),
+        (
+            200,
+            "application/json",
+            json!({ "created": null, "data": [{ "b64_json": "CCCC" }] }).to_string(),
+        ),
+        (
+            200,
+            "application/json",
+            json!({ "created": 1700000123, "data": [{ "b64_json": "DDDD" }] }).to_string(),
+        ),
+    ])
     .await;
     gateway.providers = providers(vec![
         relay(
@@ -2011,7 +2025,12 @@ async fn gateway_end_to_end() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
-    assert!(response.text().await.unwrap().contains("BBBB"));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"][0]["b64_json"], "BBBB");
+    assert!(
+        body["created"].as_u64().is_some_and(|ts| ts > 0),
+        "缺少 created 的成功生图 JSON 响应应补齐 Unix 秒整数：{body}"
+    );
     {
         let seen = codex_image_seen.lock().unwrap();
         let (head, body) = &seen[0];
@@ -2023,6 +2042,37 @@ async fn gateway_end_to_end() {
         );
         assert_eq!(body["model"], "gpt-image-2");
     }
+    // 关闭 inline_image_urls 且上游返回 created: null 时同样补齐整数 created。
+    gateway.image_keep_urls = vec!["codex".into()];
+    save(&gateway);
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/images/generations"))
+        .bearer_auth("chatgpt-access-token")
+        .json(&json!({ "model": "gpt-image-2", "prompt": "a dog" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"][0]["b64_json"], "CCCC");
+    assert!(
+        body["created"].as_u64().is_some_and(|ts| ts > 0),
+        "created 为 null 且关闭 URL 内联时仍应补齐 Unix 秒整数：{body}"
+    );
+    // 已有合法整数 created 时原样保留。
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/images/generations"))
+        .bearer_auth("chatgpt-access-token")
+        .json(&json!({ "model": "gpt-image-2", "prompt": "a bird" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["data"][0]["b64_json"], "DDDD");
+    assert_eq!(body["created"], 1700000123);
+    gateway.image_keep_urls.clear();
+    save(&gateway);
 
     // —— 8f. 通用 Agent（OpenCode）：Chat Completions 与 Gemini 入站都经网关转给 Chat 上游 ——
     let (generic_base, generic_seen) = mock_upstream(vec![

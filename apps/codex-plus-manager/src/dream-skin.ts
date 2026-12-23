@@ -67,6 +67,7 @@ export type DreamSkinRuntimeStatus = {
   enabled: boolean;
   paused: boolean;
   liveApplied: boolean;
+  restartRequired?: boolean;
   checks: DreamSkinCheck[];
 };
 

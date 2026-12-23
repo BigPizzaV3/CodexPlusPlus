@@ -38,6 +38,7 @@ mod session_retention;
 mod skill_backup_usage;
 mod skill_installer;
 mod tray_panel;
+mod window_theme;
 mod shutdown_watchdog;
 #[cfg(any(windows, test))]
 mod windows_crash_summary;
@@ -60,6 +61,9 @@ static APP_EXITING: AtomicBool = AtomicBool::new(false);
 static PENDING_CODEX_WINDOWS: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+/// 防止启动期或轻量模式重建期间多次触发显示请求时并发拉起多个等待任务（#3909）。
+static SHOW_WHEN_READY_PENDING: AtomicBool = AtomicBool::new(false);
+static SHOW_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
@@ -372,18 +376,11 @@ pub fn run() {
                 MAIN_WINDOW_URL
             };
             lightweight::install_ready_listener(app.handle());
-            // 先按隐藏创建主窗口，等前端加载完成（监听已注册）再显示：
-            // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794）。等不到就绪时超时兜底显示。
+            // 先按隐藏创建主窗口，等前端加载完成（监听、主题底色同步与首帧绘制就绪）再显示：
+            // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794、#3909）。等不到就绪时超时兜底显示。
             build_main_window(app.handle(), url, false)?;
             if !start_minimized {
-                let startup_app = app.handle().clone();
-                let ready_app = startup_app.clone();
-                tauri::async_runtime::spawn(async move {
-                    lightweight::main_window_wait_ready().await;
-                    let _ = startup_app.run_on_main_thread(move || {
-                        show_main_window(&ready_app);
-                    });
-                });
+                schedule_show_main_window_when_ready(app.handle(), false);
             }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
@@ -687,6 +684,7 @@ pub fn run() {
             lightweight::set_lightweight_mode_enabled,
             lightweight::main_window_prepare,
             lightweight::main_window_release_when_hidden,
+            window_theme::sync_main_window_theme,
             commands::weixin_connect_qr_start,
             commands::weixin_connect_qr_status,
             commands::weixin_connect_catalog,
@@ -1279,13 +1277,14 @@ mod tray_tests {
     }
 }
 
-/// 按 tauri.conf.json 里 main 窗口的配置创建主窗口（标题、尺寸、最小尺寸、图标），并挂上窗口事件。
+/// 按 tauri.conf.json 里 main 窗口的配置创建主窗口（标题、尺寸、最小尺寸、图标、主题底色），并挂上窗口事件。
 /// 启动时和轻量模式下按需重建（#2677）都走这里，保证重建后的窗口与首次启动一致。
 fn build_main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     url: &str,
     visible: bool,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
+    let (theme_preference, initial_bg_color) = window_theme::initial_builder_theme_and_color();
     let mut main_window_builder = tauri::WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
@@ -1296,6 +1295,17 @@ fn build_main_window<R: tauri::Runtime>(
     .focused(visible)
     .inner_size(1180.0, 820.0)
     .min_inner_size(960.0, 720.0);
+    // 建窗前同步对齐原生窗口（HWND WM_ERASEBKGND）与 WebView（WebView2 DefaultBackgroundColor）底色（#3909）。
+    if let Some(color) = initial_bg_color {
+        main_window_builder = main_window_builder.background_color(color);
+    }
+    // Windows 上同步窗口级主题（DWM 标题栏明暗与 WebView2 PreferredColorScheme）；
+    // macOS 上 `theme` 是应用级外观且使用 Overlay 标题栏，不在这里覆写。
+    #[cfg(windows)]
+    {
+        main_window_builder =
+            main_window_builder.theme(window_theme::tauri_theme_preference(theme_preference));
+    }
     // macOS 去掉系统标题栏：红黄绿按钮浮在侧栏左上角（系统默认位置，中心约在顶部 14px），页面标题占据标题栏那一行。
     // 不用 traffic_light_position：实测首次显示时不生效，缩放后又可能跳回，按钮和标题会对不齐。
     // 前端据此给 <html> 加 mac-titlebar（见 mac-titlebar.ts），留出按钮位置并把标题行做成拖动区域。
@@ -1309,7 +1319,11 @@ fn build_main_window<R: tauri::Runtime>(
         main_window_builder = main_window_builder.icon(icon)?;
     }
     lightweight::mark_main_window_loading();
+    window_theme::reset_applied_color_cache();
     let main_window = main_window_builder.build()?;
+    window_theme::apply_after_build(&main_window, theme_preference, initial_bg_color);
+    #[cfg(windows)]
+    ensure_windows_clip_children(&main_window);
     register_main_window_events(main_window.clone());
     Ok(main_window)
 }
@@ -1346,20 +1360,29 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
     let close_event_window = event_window.clone();
     let close_event_app = event_window.app_handle().clone();
     let focus_event_window = event_window.clone();
+    let theme_event_window = event_window.clone();
 
     event_window.on_window_event(move |event| match event {
         WindowEvent::Focused(true) => {
             // 窗口被唤起（含外部实例直接 ShowWindow）：取消轻量模式尚未执行的销毁。
             lightweight::cancel_pending_release();
             // 外部实例通过 Win32 ShowWindow 唤起时，Tao 的 VISIBLE 标记可能仍为 false。
-            // 同步框架状态，否则后续 hide() 会被当作重复操作而跳过。
+            // 仅在框架仍认为窗口隐藏时补一次 show()，避免每次聚焦都触发冗余的样式同步。
             #[cfg(windows)]
-            let _ = focus_event_window.show();
+            if !focus_event_window.is_visible().unwrap_or(true) {
+                let _ = focus_event_window.show();
+                ensure_windows_clip_children(&focus_event_window);
+            }
             sync_webview_visibility(&focus_event_window, true);
             let _ = focus_event_window.emit(MANAGER_NAVIGATION_EVENT, ());
         }
+        WindowEvent::ThemeChanged(theme) => {
+            // 系统外观变化时，跟随系统模式下同步更新 HWND 与 WebView2 底色（#3909）。
+            window_theme::handle_system_theme_changed(&theme_event_window, *theme);
+        }
         WindowEvent::Destroyed => {
             lightweight::mark_main_window_loading();
+            window_theme::reset_applied_color_cache();
         }
         WindowEvent::CloseRequested { api, .. } => {
             if APP_EXITING.load(Ordering::SeqCst) {
@@ -1446,8 +1469,73 @@ pub(crate) fn request_app_exit<R: tauri::Runtime>(app_handle: &tauri::AppHandle<
     app_handle.exit(0);
 }
 
+#[cfg(windows)]
+fn ensure_windows_clip_children<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    // tao 在每次变更 WindowFlags（如 show / maximize）时会用 SetWindowLongW 覆写 GWL_STYLE，
+    // 这里在显示/最大化完成后补回 WS_CLIPCHILDREN，防止最大化时父窗口 WM_ERASEBKGND 盖住 WebView2（#3909）。
+    if let Ok(hwnd) = window.hwnd() {
+        codex_plus_core::windows_ensure_window_clip_children(hwnd.0 as isize);
+    }
+}
+
+/// 立即把已存在的主窗口展示并聚焦。必须在主线程调用。
+fn reveal_main_window_now<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    restore_maximized: bool,
+) {
+    if APP_EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    set_manager_activation_policy(app_handle, true);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    // 先保证底层 WebView 可见再展示顶层窗口（#3623、#3909）。
+    sync_webview_visibility(&window, true);
+    let _ = window.show();
+    if restore_maximized {
+        let _ = window.maximize();
+    }
+    #[cfg(windows)]
+    ensure_windows_clip_children(&window);
+    let _ = window.set_focus();
+}
+
+/// 等主窗口前端就绪（含 20 秒兜底超时）后回到主线程显示窗口；同一加载周期内去重。
+fn schedule_show_main_window_when_ready<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    restore_maximized: bool,
+) {
+    if restore_maximized {
+        SHOW_RESTORE_MAXIMIZED.store(true, Ordering::SeqCst);
+    }
+    if SHOW_WHEN_READY_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let startup_app = app_handle.clone();
+    let ready_app = startup_app.clone();
+    tauri::async_runtime::spawn(async move {
+        lightweight::main_window_wait_ready().await;
+        let _ = startup_app.run_on_main_thread(move || {
+            SHOW_WHEN_READY_PENDING.store(false, Ordering::SeqCst);
+            let maximize = SHOW_RESTORE_MAXIMIZED.swap(false, Ordering::SeqCst);
+            if APP_EXITING.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(window) = ready_app.get_webview_window(MAIN_WINDOW_LABEL) {
+                reveal_main_window_now(&ready_app, window, maximize);
+            }
+        });
+    });
+}
+
 /// 所有「打开主窗口」的入口（托盘、Dock、二次启动、导航请求、快捷面板）都走这里：
-/// 窗口在就显示并聚焦，轻量模式下已销毁就按原配置重建再显示（#2677）。必须在主线程调用。
+/// 窗口在且前端已就绪就立即显示并聚焦；刚在轻量模式下重建或仍在加载首帧时，先等前端就绪后再显示（#2677、#3909）。
+/// 必须在主线程调用。
 fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     lightweight::cancel_pending_release();
     // 打开主窗口时顺手收起快捷面板（开着才会真的收起）。
@@ -1455,14 +1543,13 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     let Some((window, created)) = ensure_main_window(app_handle) else {
         return;
     };
-    set_manager_activation_policy(app_handle, true);
-    let _ = window.unminimize();
-    sync_webview_visibility(&window, true);
-    let _ = window.show();
-    if created && lightweight::was_maximized() {
-        let _ = window.maximize();
+    let restore_maximized = created && lightweight::was_maximized();
+    if lightweight::should_wait_for_ready_before_show(created, lightweight::is_main_window_ready())
+    {
+        schedule_show_main_window_when_ready(app_handle, restore_maximized);
+        return;
     }
-    let _ = window.set_focus();
+    reveal_main_window_now(app_handle, window, restore_maximized);
 }
 
 #[cfg(target_os = "macos")]

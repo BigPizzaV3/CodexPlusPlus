@@ -4,6 +4,8 @@
   // 26.1212 起 Rspack 将部分 `(0, n.fn)(...)` 优化为直接成员调用 `n.fn(...)`。
   const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const literal = '"[A-Za-z]\\w*"';
+  // 26.1215 起 UI 门控中的缺省 hostId 可能由局部变量内联为精确字面量 "local"（#3908）。
+  const hostFallback = `(?:${id}|"local")`;
   const allow = (host, auth) => `window.__codexPlusNativeFastUnlock?.runtime?.allow?.(${host},${auth})===true`;
   const gates = [
     {
@@ -12,7 +14,7 @@
       // 放行逻辑挂在缓存读取后的局部绑定上，避免 hostId 切换或运行期开关变更被单键缓存污染。
       patterns: [
         [
-          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),`,
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${hostFallback},(?<identity>${id})=${call}\\(\\k<host>\\),`,
           `(?<variable>${id})=(?<gate>\\k<identity>\\?\\.authMethod==="chatgpt"\\|\\|\\k<identity>\\?\\.authMethod==="personalAccessToken"(?:\\|\\|\\k<identity>\\?\\.authMethod===${literal})*),`,
           `(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
           `[^]{0,1500}?serviceTierAccess:`,
@@ -20,7 +22,7 @@
         [
           `function (?<helper>${id})\\((?<param>${id})\\)\\{return(?:"chatgpt"===\\k<param>\\|\\|"personalAccessToken"===\\k<param>(?:\\|\\|${literal}===\\k<param>)*| \\k<param>==="chatgpt"\\|\\|\\k<param>==="personalAccessToken"(?:\\|\\|\\k<param>===${literal})*)\\}`,
           `[^]{0,500}?`,
-          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${hostFallback},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
           // 两个槽位可重排，但各自的读写必须配对，结果不能覆盖身份。
           `(?<cache>${id})\\[(?<authSlot>\\d+)\\]!==\\k<auth>\\?\\((?<cached>${id})=\\k<helper>\\(\\k<auth>\\),`,
           `\\k<cache>\\[\\k<authSlot>\\]=\\k<auth>,\\k<cache>\\[(?!\\k<authSlot>\\])(?<resultSlot>\\d+)\\]=\\k<cached>\\):\\k<cached>=\\k<cache>\\[\\k<resultSlot>\\];`,

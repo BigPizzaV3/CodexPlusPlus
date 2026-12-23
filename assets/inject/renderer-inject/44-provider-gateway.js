@@ -811,7 +811,7 @@
     // 官方登录供应商下模型请求要用真实登录：不让打开并写明原因；已经开着的仍可关。
     const unlockHelp = blocked
       ? escapeHtml(blocked)
-      : `<span>用虚拟账号打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
+      : `<span>开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。</span>${unlocked && login.localLoginLaunchHint ? "<span>直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。</span>" : ""}${unlocked ? `<button type="button" class="codex-plus-provider-link" data-codex-gateway-action="edit-local-profile">编辑资料</button>` : ""}`;
     const unlockDisabled = state.loginBusy || state.loginRestarting || (Boolean(blocked) && !unlocked);
     const unlock = value === "none" ? `<div class="codex-plus-provider-login">
       <div class="codex-plus-provider-sidebar-header"><span>解锁更多入口</span></div>

@@ -272,7 +272,7 @@ describe("renderer-inject i18n", () => {
     // 词典走 s2twp：台湾地区用语一并转换（保存→儲存）；未收录的条目回退原文。
     assert.equal(h.codexPlusT("保存"), "儲存");
     assert.equal(h.codexPlusT("本轮结束后自动保存为普通会话"), "本輪結束後自動儲存為一般對話");
-    assert.equal(h.codexPlusT("虚拟账号偏好"), "虛擬帳號偏好");
+    assert.equal(h.codexPlusT("解锁入口偏好"), "解鎖入口偏好");
     assert.equal(h.codexPlusT("新對話"), "新對話");
 
     h.setHtmlLang("zh-Hant");
@@ -383,5 +383,32 @@ describe("renderer-inject i18n", () => {
     assert.equal(h.codexPlusT("微信附件回传说明"), "WeChat attachment delivery instructions");
     h.setUiLanguage("zh-TW");
     assert.equal(h.codexPlusT("微信附件回传说明"), "微信附件回傳說明");
+  });
+
+  it("登录身份状态与解锁更多入口文案在英文与繁中词典均已覆盖 (#3904)", async () => {
+    const h = await createI18nHarness("zh-CN");
+    const keys = [
+      "纯 API（已解锁更多入口）",
+      "当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能解锁更多入口",
+      "当前 auth 仍有登录凭据",
+      "当前 auth 与显式选择不一致",
+      "当前连接尚未切换到所选登录身份，请重新应用",
+      "Codex 本地服务连接未启用；登录选择已保存，接入后再应用",
+      "Codex 配置已由其他工具接管；请先恢复本地服务连接",
+      "WSL 连接不使用官方登录身份；当前选择无法在此连接生效",
+      "当前直连配置不支持所选登录状态；请先调整连接身份",
+      "开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。",
+      "解锁入口偏好",
+    ];
+    for (const key of keys) {
+      h.setUiLanguage("en");
+      const en = h.codexPlusT(key);
+      assert.notEqual(en, key, `英文词典缺少：${key}`);
+      assert.doesNotMatch(en, /virtual account/i, `英文不应残留 virtual account：${en}`);
+      h.setUiLanguage("zh-TW");
+      const tw = h.codexPlusT(key);
+      assert.notEqual(tw, key, `繁中词典缺少：${key}`);
+      assert.doesNotMatch(tw, /虛擬帳號/, `繁中不应残留虛擬帳號：${tw}`);
+    }
   });
 });

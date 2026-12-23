@@ -2921,6 +2921,23 @@ fn injection_script_exposes_capacity_auto_retry_control() {
 }
 
 #[test]
+fn injection_script_exposes_quota_auto_continue_control() {
+    let script = assets::injection_script(57321);
+
+    assert!(script.contains("quotaAutoContinue: false"));
+    let item = assert_codex_setting_row(&script, "codexAppQuotaAutoContinue", "quotaAutoContinue");
+    assert_eq!(item["title"], "额度恢复后自动继续");
+
+    assert!(script.contains("function createQuotaAutoContinueController"));
+    assert!(script.contains("function classifyQuotaFailureTurn"));
+    assert!(script.contains("function evaluateCodexRateLimits"));
+    assert!(script.contains("function syncCodexPlusQuotaAutoContinue"));
+    assert!(script.contains("function renderQuotaAutoContinueRowAction"));
+    assert!(script.contains(r#"data-codex-plus-ext", "quota-auto-continue""#));
+    assert!(script.contains(r#"codexPlusAlignWith(ctx, syncCodexPlusQuotaAutoContinue, { settings: "heartbeat" });"#));
+}
+
+#[test]
 fn injection_script_uses_an_icon_for_idle_dictation() {
     let script = assets::injection_script(57321);
 

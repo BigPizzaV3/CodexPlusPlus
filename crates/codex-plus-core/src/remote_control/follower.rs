@@ -607,7 +607,10 @@ pub fn build_offline_view(thread: &Value) -> Value {
     json!({
         "threadId": thread.get("id"),
         "live": false,
-        "title": thread.get("name").filter(|name| !name.is_null()).or_else(|| thread.get("preview")),
+        "title": thread
+            .get("name")
+            .filter(|name| name.as_str().is_some_and(|s| !s.trim().is_empty()))
+            .or_else(|| thread.get("preview")),
         "cwd": thread.get("cwd"),
         "model": thread.get("model"),
         "runtime": "notLoaded",

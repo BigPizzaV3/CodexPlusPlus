@@ -738,3 +738,66 @@ fn dream_skin_user_transparency_updates_and_clears_through_settings_store() {
     store.save(&loaded).unwrap();
     assert!(saved().get("codexAppDreamSkinUserTransparency").is_none());
 }
+
+#[test]
+fn sync_base_theme_reports_whether_config_file_actually_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+
+    // 1. 还没有备份时恢复基础主题：不改文件，应返回 false。
+    let restored_empty = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        false,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!restored_empty, "无备份可恢复时 config.toml 未变化，应返回 false");
+
+    // 2. 启用默认原生主题（无 appearance/accent 覆盖）：不改 config.toml，应返回 false。
+    let applied_default = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        true,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!applied_default, "默认主题未改动 config.toml 时应返回 false");
+    let restored_default = sync_dream_skin_base_theme_in_home(
+        &home,
+        &state,
+        false,
+        &DreamSkinThemeConfig::default(),
+    )
+    .unwrap();
+    assert!(!restored_default, "恢复未改动的默认主题时应返回 false");
+
+    // 3. 启用会修改 config.toml 的主题（如 codex-snow）：首次应用返回 true，重复应用返回 false，恢复返回 true。
+    let snow = DreamSkinThemeConfig {
+        id: "codex-snow-skin".to_string(),
+        style_preset: "codex-snow".to_string(),
+        ..Default::default()
+    };
+    let applied_snow = sync_dream_skin_base_theme_in_home(&home, &state, true, &snow).unwrap();
+    assert!(applied_snow, "首次应用雪境主题改写了 config.toml，应返回 true");
+    let reapplied_snow = sync_dream_skin_base_theme_in_home(&home, &state, true, &snow).unwrap();
+    assert!(!reapplied_snow, "重复应用相同雪境主题未改变 config.toml，应返回 false");
+    let restored_snow = sync_dream_skin_base_theme_in_home(&home, &state, false, &snow).unwrap();
+    assert!(restored_snow, "恢复被改写的 config.toml 应返回 true");
+
+    // 4. 非 Windows 平台上的 sync_default_dream_skin_base_theme 是空操作，返回 false。
+    #[cfg(not(windows))]
+    {
+        assert!(
+            !codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(true, &snow).unwrap(),
+            "非 Windows 上同步基础主题是空操作，应返回 false"
+        );
+        assert!(
+            !codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(false, &snow).unwrap(),
+            "非 Windows 上恢复基础主题是空操作，应返回 false"
+        );
+    }
+}

@@ -365,7 +365,7 @@
       "group": "appearance",
       "control": "select",
       "title": "Codex 界面语言",
-      "description": "选择 Codex App 的界面语言：不修改保持现状；跟随系统按系统语言显示；简体中文 / 繁体中文强制使用对应语言包，避免 Statsig/VPN 不通时回退英文。需重启 Codex 才能完整生效。",
+      "description": "Codex 更新后变成英文、在 Codex 设置里也切不回中文时，在这里选简体中文或繁体中文。「不修改」由 Codex 自己决定，「跟随系统」按系统语言显示。改完从 Codex++ 重启 Codex 生效。",
       "surfaces": [
         "codex"
       ],
@@ -393,8 +393,8 @@
         }
       ],
       "titleEn": "Codex UI Language",
-      "descriptionEn": "Choose the Codex app UI language: leave it untouched, follow the system language, or force the Simplified / Traditional Chinese locale pack so the UI does not fall back to English when Statsig or the VPN is unreachable. Fully applies after restarting Codex.",
-      "descriptionTw": "選擇 Codex App 的介面語言：不修改保持現狀；跟隨系統按系統語言顯示；簡體中文 / 繁體中文強制使用對應語言包，避免 Statsig/VPN 不通時回退英文。需重啟 Codex 才能完整生效。"
+      "descriptionEn": "If Codex switched to English after an update and its own settings cannot switch it back, choose Simplified or Traditional Chinese here. \"Don't change\" leaves it to Codex; \"Follow system\" uses your system language. Restart Codex from Codex++ to apply.",
+      "descriptionTw": "Codex 更新後變成英文、在 Codex 設定裡也切不回中文時，在這裡選簡體中文或繁體中文。「不修改」由 Codex 自己決定，「跟隨系統」按系統語言顯示。改完從 Codex++ 重新啟動 Codex 生效。"
     },
     {
       "key": "codexAppCapacityAutoRetry",
@@ -425,6 +425,20 @@
       "titleEn": "Auto-retry on capacity errors",
       "descriptionEn": "Automatically clicks Retry when the selected model is at capacity. Codex only auto-retries four times on its own, spaced by a 10/30/120/300 second countdown, and then leaves a manual button; when enabled, Codex++ takes over immediately without waiting for that countdown.",
       "descriptionTw": "模型容量不足（Selected model is at capacity）時自動點「重試」。Codex 原生只會自動重試 4 次且帶 10/30/120/300 秒倒計時，之後只剩手動按鈕；開啟後由 Codex++ 立刻接管，原生倒計時也不等。"
+    },
+    {
+      "key": "codexAppQuotaAutoContinue",
+      "builtin": "quota-auto-continue",
+      "group": "input",
+      "control": "bool",
+      "title": "额度恢复后自动继续",
+      "description": "默认关闭。只对在会话「…」菜单里选中的会话生效；当该会话最后一轮因额度用完而失败，且确认额度已恢复后，会自动发送一条继续消息并消耗额度。需要 Codex 保持打开。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Auto-continue after quota recovers",
+      "descriptionEn": "Off by default. Applies only to sessions you select from each session's \"...\" menu. When a selected session's last turn fails due to an exhausted quota and quota is confirmed available again, it automatically sends a continue message and consumes quota. Requires Codex to stay open.",
+      "descriptionTw": "預設關閉。只對在會話「…」選單裡選中的會話生效；當該會話最後一輪因額度用完而失敗，且確認額度已恢復後，會自動傳送一條繼續訊息並消耗額度。需要 Codex 保持開啟。"
     },
     {
       "key": "codexAppThreadIdBadge",

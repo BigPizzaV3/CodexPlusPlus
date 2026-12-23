@@ -32,10 +32,11 @@ export function apply(ctx) {
         kind: 'demo',
         label: 'long-job',
         run(job) {
+          // 收到停止后过一会儿才真正停下，保证别的进程能看到中间的 stopping。
           let stop
           const done = new Promise((resolve) => { stop = resolve })
           const timer = setInterval(() => job.append('tick\n'), 30)
-          return { done: done.then(() => { clearInterval(timer); return { status: 'completed' } }), cancel: () => stop() }
+          return { done: done.then(() => { clearInterval(timer); return { status: 'completed' } }), cancel: () => setTimeout(stop, 900) }
         },
       })
       return { kind: 'success', text: id }

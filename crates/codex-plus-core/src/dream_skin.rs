@@ -247,7 +247,7 @@ fn is_managed_image_name(path: &Path) -> bool {
 pub fn sync_default_dream_skin_base_theme(
     enabled: bool,
     theme: &DreamSkinThemeConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     #[cfg(windows)]
     {
         return sync_dream_skin_base_theme_in_home(
@@ -261,7 +261,7 @@ pub fn sync_default_dream_skin_base_theme(
     {
         let _ = enabled;
         let _ = theme;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -270,7 +270,7 @@ pub fn sync_dream_skin_base_theme_in_home(
     state_dir: &Path,
     enabled: bool,
     theme: &DreamSkinThemeConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let config_path = home.join("config.toml");
     let backup_path = state_dir.join(BACKUP_FILE);
     if enabled {
@@ -284,7 +284,7 @@ fn apply_base_theme(
     config_path: &Path,
     backup_path: &Path,
     theme: &DreamSkinThemeConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let existing = read_config_or_empty(config_path)?;
     let mut document = parse_config(&existing, config_path)?;
     let desktop_existed = document.get("desktop").is_some();
@@ -342,19 +342,27 @@ fn apply_base_theme(
         desktop["appearanceLightChromeTheme"] =
             Item::Value(Value::InlineTable(target_chrome_theme(theme, profile)));
     }
-    write_config(config_path, document.to_string().as_bytes())
+    if !backup.desktop_existed && desktop.is_empty() {
+        document.remove("desktop");
+    }
+    let next = document.to_string();
+    let changed = next != existing;
+    if changed {
+        write_config(config_path, next.as_bytes())?;
+    }
+    Ok(changed)
 }
 
-fn restore_base_theme(config_path: &Path, backup_path: &Path) -> anyhow::Result<()> {
+fn restore_base_theme(config_path: &Path, backup_path: &Path) -> anyhow::Result<bool> {
     if !backup_path.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let backup = read_backup(backup_path)?;
     match compare_backup_identity(&backup, config_path) {
         BackupIdentity::Same => {}
         BackupIdentity::Stale => {
             isolate_stale_backup(backup_path)?;
-            return Ok(());
+            return Ok(false);
         }
         BackupIdentity::DifferentExisting => {
             bail!("Dream Skin theme backup belongs to a different config.toml");
@@ -381,14 +389,18 @@ fn restore_base_theme(config_path: &Path, backup_path: &Path) -> anyhow::Result<
     if !backup.desktop_existed && desktop.is_empty() {
         document.remove("desktop");
     }
-    write_config(config_path, document.to_string().as_bytes())?;
+    let next = document.to_string();
+    let changed = next != existing;
+    if changed {
+        write_config(config_path, next.as_bytes())?;
+    }
     std::fs::remove_file(backup_path).with_context(|| {
         format!(
             "failed to remove restored Dream Skin backup {}",
             backup_path.display()
         )
     })?;
-    Ok(())
+    Ok(changed)
 }
 
 fn desktop_table_mut(document: &mut DocumentMut) -> anyhow::Result<&mut Table> {

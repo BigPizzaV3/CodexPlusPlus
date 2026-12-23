@@ -6,6 +6,16 @@ import { CxRow } from "./cx-layout";
 import { t } from "./i18n";
 import { loadDisplayPreferences, storeDisplayPreferences, zoomOptions, type DisplayPreferences } from "./display-preferences";
 
+let initialDisplayReady: Promise<void> = Promise.resolve();
+
+export function setInitialDisplayReady(promise: Promise<void>) {
+  initialDisplayReady = promise;
+}
+
+export function waitInitialDisplayReady(): Promise<void> {
+  return initialDisplayReady;
+}
+
 export async function applyManagerDisplay(value: DisplayPreferences) {
   if (isTauri()) await getCurrentWebview().setZoom(value.zoom / 100);
   else document.documentElement.style.zoom = String(value.zoom / 100);

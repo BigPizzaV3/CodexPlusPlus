@@ -155,6 +155,7 @@ mod provider_page;
 mod provider_switch_isolation;
 mod proxy_auto_retry_settings;
 mod pure_api_provider_auth;
+mod quota_auto_continue;
 mod real_catalog_probe;
 mod relay_config;
 mod relay_config_safety;

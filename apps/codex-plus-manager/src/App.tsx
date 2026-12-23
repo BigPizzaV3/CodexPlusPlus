@@ -61,11 +61,14 @@ import {
   loadThemePreference,
   resolveTheme,
   storeThemePreference,
+  syncMainWindowTheme,
   systemPrefersDark,
   toggledThemePreference,
   watchSystemTheme,
   type ThemePreference,
 } from "./theme-mode";
+import { coordinateMainWindowReady } from "./main-window-ready";
+import { waitInitialDisplayReady } from "./DisplaySettings";
 import {
   multiLaunchInstanceFailure,
   multiLaunchInstanceIsMain,
@@ -3091,10 +3094,26 @@ export function App() {
     return { id: request.id, ok: done };
   };
 
+  const themeSyncStateRef = useRef<{ key: string; promise: Promise<Theme> } | null>(null);
+  const syncWindowTheme = useCallback((preference: ThemePreference, resolved: Theme): Promise<Theme> => {
+    const key = `${preference}:${resolved}`;
+    if (themeSyncStateRef.current?.key === key) {
+      return themeSyncStateRef.current.promise;
+    }
+    const promise = syncMainWindowTheme(preference, resolved).then((effective) => {
+      if (preference === "system") {
+        setSystemDark(effective === "dark");
+      }
+      return effective;
+    });
+    themeSyncStateRef.current = { key, promise };
+    return promise;
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     let stopListening: (() => void) | undefined;
-    void listen<unknown>(TRAY_REQUEST_EVENT, (event) => {
+    const listenReady = listen<unknown>(TRAY_REQUEST_EVENT, (event) => {
       const request = parseTrayRequest(event.payload);
       if (disposed || !request) return;
       trayRequestsInFlight.current += 1;
@@ -3112,14 +3131,28 @@ export function App() {
         unlisten();
       } else {
         stopListening = unlisten;
-        // 告诉后端监听已就绪：轻量模式下快捷面板会等这个信号再把请求发过来（#2677）。
-        void emit(MAIN_WINDOW_READY_EVENT).catch(() => {});
       }
     });
+
+    // 等托盘监听注册、原生窗口底色同步、初始缩放与双 rAF 首帧绘制提交后再发出就绪信号（#2677、#3909）。
+    // 隐藏窗口若 rAF 被系统节流，coordinateMainWindowReady 的短超时兜底会按时放行，不会卡死显示。
+    const cancelReady = coordinateMainWindowReady({
+      waitForPrerequisites: () =>
+        Promise.allSettled([
+          listenReady,
+          syncWindowTheme(themePreference, theme),
+          waitInitialDisplayReady(),
+        ]),
+      onReady: () => emit(MAIN_WINDOW_READY_EVENT).catch(() => {}),
+    });
+
     return () => {
       disposed = true;
+      cancelReady();
       stopListening?.();
     };
+    // 仅在主窗口首次挂载时注册监听并协调首帧就绪；运行期主题切换由下方 effect 同步。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -3207,9 +3240,13 @@ export function App() {
 
   useEffect(() => watchSystemTheme(setSystemDark), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyResolvedTheme(theme);
   }, [theme]);
+
+  useEffect(() => {
+    void syncWindowTheme(themePreference, theme);
+  }, [themePreference, theme, syncWindowTheme]);
 
   useEffect(() => {
     storeThemePreference(themePreference);
@@ -3305,13 +3342,13 @@ export function App() {
     return result;
   };
 
-  /// 皮肤急救入口：关掉皮肤并恢复 Codex 原始外观；命令只记为待应用，重启 Codex 后完整生效（提示文案来自命令结果）。
+  /// 皮肤急救入口：关掉皮肤并恢复 Codex 原始外观；仅在基础主题文件变动或无法实时清理时标记需重启。
   const restoreDreamSkin = async () => {
     const result = await run(() => call<DreamSkinRuntimeResult>("restore_dream_skin", dreamSkinRequest()));
     if (!result) return;
     await refreshSettings(true);
     showResultNotice(t("皮肤管理"), result);
-    if (isSuccessStatus(result.status)) setDreamSkinRestartPending(true);
+    if (isSuccessStatus(result.status)) setDreamSkinRestartPending(result.restartRequired === true);
   };
 
   // 页面拿到的操作：方法引用整个生命周期不变、调用时总读最新 state（以前是依赖列表很长的 useMemo，
