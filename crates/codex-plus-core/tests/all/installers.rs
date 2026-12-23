@@ -406,7 +406,10 @@ fn macos_dmg_includes_one_visible_app_and_hidden_legacy_updater() {
     );
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
-    assert!(script.contains("set visible of item \"Codex++ 管理工具.app\" to false"));
+    assert!(script.contains("-format UDZO"));
+    assert!(!script.contains("dmg-background"));
+    assert!(!script.contains(".background"));
+    assert!(!script.contains("osascript"));
 }
 
 #[test]

@@ -337,7 +337,10 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
     ));
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
-    assert!(script.contains("set visible of item \"Codex++ 管理工具.app\" to false"));
+    assert!(script.contains("-format UDZO"));
+    assert!(!script.contains("dmg-background"));
+    assert!(!script.contains(".background"));
+    assert!(!script.contains("osascript"));
     assert!(script.contains("<key>CodexPlusUnifiedApp</key>"));
 }
 
