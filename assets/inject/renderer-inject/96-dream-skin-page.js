@@ -25,6 +25,7 @@
     pendingRestart: false,
     checks: null,
     root: null,
+    statusTimer: null,
     // 「壁纸透出」提交中 / 提交中又改了的下一个值（{ value }）：松手才提交，连按方向键只发最后一个。
     transparencyBusy: false,
     transparencyQueued: null,
@@ -49,9 +50,36 @@
     return postJson("/dream-skin", { action, ...payload });
   }
 
+  function codexPlusSkinClearStatusTimer() {
+    if (codexPlusSkinState.statusTimer != null) {
+      clearTimeout(codexPlusSkinState.statusTimer);
+      codexPlusSkinState.statusTimer = null;
+    }
+  }
+
+  function codexPlusSkinDismissStatus() {
+    codexPlusSkinClearStatusTimer();
+    codexPlusSkinState.status = "";
+    codexPlusSkinState.tone = "";
+    codexPlusSkinState.pendingRestart = false;
+    codexPlusSkinRender();
+  }
+
   function codexPlusSkinSetStatus(message, tone = "") {
-    codexPlusSkinState.status = String(message || "");
+    codexPlusSkinClearStatusTimer();
+    const text = String(message || "");
+    codexPlusSkinState.status = text;
     codexPlusSkinState.tone = tone;
+    // 非重启的成功提示几秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
+    if (text && tone === "ok") {
+      codexPlusSkinState.statusTimer = setTimeout(() => {
+        codexPlusSkinState.statusTimer = null;
+        if (codexPlusSkinState.pendingRestart || codexPlusSkinState.status !== text) return;
+        codexPlusSkinState.status = "";
+        codexPlusSkinState.tone = "";
+        codexPlusSkinRender();
+      }, 5000);
+    }
   }
 
   function codexPlusSkinTone(result) {
@@ -126,6 +154,7 @@
     const result = await codexPlusSkinRun(`activate:${key}`, "activate", { key });
     if (result?.status === "ok" || result?.status === "pending_restart") {
       codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.savedForNextLaunch === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -134,6 +163,7 @@
     const result = await codexPlusSkinRun("restore", "restore", {});
     if (result?.status === "pending_restart" || result?.status === "ok") {
       codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.restartRequired === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -605,7 +635,10 @@
     const banner = state.status || state.pendingRestart
       ? `<div class="codex-plus-skin-banner" data-tone="${escapeHtml(state.pendingRestart && !state.status ? "warn" : state.tone || "info")}" role="${state.tone === "error" ? "alert" : "status"}">
           <span>${escapeHtml(state.status || "皮肤设置已保存，重启 Codex 后完整生效。")}</span>
-          ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+          <span class="codex-plus-skin-banner-actions">
+            ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+            <button type="button" class="codex-plus-skin-banner-close" data-skin-action="dismiss-status" aria-label="关闭提示" title="关闭提示">×</button>
+          </span>
         </div>`
       : "";
     if (data.moduleInstalled === false) {
@@ -749,6 +782,7 @@
     const theme = (state.data?.themes || []).find((item) => item.key === button.dataset.key);
     switch (button.dataset.skinAction) {
       case "reload": return codexPlusSkinLoad();
+      case "dismiss-status": return codexPlusSkinDismissStatus();
       case "toggle": {
         if (state.data?.enabled === true && state.data?.paused !== true) return codexPlusSkinRestore();
         const active = (state.data?.themes || []).find((item) => item.active) || state.data?.themes?.[0];
@@ -809,6 +843,7 @@
       container.removeEventListener("click", onClick);
       container.removeEventListener("input", codexPlusSkinHandleInput);
       container.removeEventListener("change", onChange);
+      codexPlusSkinClearStatusTimer();
       if (state.root === container) state.root = null;
     };
   }
