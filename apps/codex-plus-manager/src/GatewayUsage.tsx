@@ -118,6 +118,11 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   const rate = totals ? successRate(totals) : null;
   const average = totals ? averageDuration(totals) : null;
   const cost = costText(summary?.costs);
+  const costHint = cost ? t("按供应商价格估算") : t("在供应商里填上价格后估算");
+  const costHintTitle = cost ? t("按供应商里填写的价格") : costHint;
+  const tokenHint = tf("{0} 输入 · {1} 输出", [formatTokens(totals?.inputTokens ?? 0), formatTokens(totals?.outputTokens ?? 0)]);
+  const tokenHintTitle = totals?.reasoningTokens ? `${tokenHint} · ${tf("推理 {0}", [formatTokens(totals.reasoningTokens)])}` : tokenHint;
+  const callHint = `${rate === null ? (loading && !summary ? t("正在读取…") : t("还没有请求")) : totals?.errors ? tf("成功 {0}% · {1} 失败", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}${totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}`;
   const groups: UsageGroup[] = split === "provider" ? summary?.byProvider ?? [] : split === "model" ? summary?.byModel ?? [] : summary?.byAgent ?? [];
   const tokenTotal = Math.max(1, groups.reduce((sum, group) => sum + group.inputTokens + group.outputTokens, 0));
   const usageCost = (group: UsageGroup) => costText(group.costs);
@@ -146,16 +151,14 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
           {
             label: t("估算费用"),
             value: cost ? `≈${cost}` : "—",
-            hint: <span title={cost ? t("按供应商里填写的价格") : undefined}>{cost ? t("按供应商价格估算") : t("在供应商里填上价格后估算")}</span>,
+            hint: costHint,
+            hintTitle: costHintTitle,
           },
           {
             label: t("Tokens"),
             value: formatTokens((totals?.inputTokens ?? 0) + (totals?.outputTokens ?? 0)),
-            hint: (
-              <span title={totals?.reasoningTokens ? tf("推理 {0}", [formatTokens(totals.reasoningTokens)]) : undefined}>
-                {tf("{0} 输入 · {1} 输出", [formatTokens(totals?.inputTokens ?? 0), formatTokens(totals?.outputTokens ?? 0)])}
-              </span>
-            ),
+            hint: tokenHint,
+            hintTitle: tokenHintTitle,
           },
           {
             label: t("缓存命中"),
@@ -165,12 +168,8 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
           {
             label: t("调用"),
             value: totals?.calls ?? 0,
-            hint: (
-              <span data-tone={totals?.errors ? "err" : undefined}>
-                {rate === null ? (loading && !summary ? t("正在读取…") : t("还没有请求")) : totals?.errors ? tf("成功 {0}% · {1} 失败", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}
-                {totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}
-              </span>
-            ),
+            hint: <span data-tone={totals?.errors ? "err" : undefined}>{callHint}</span>,
+            hintTitle: callHint,
           },
           {
             label: t("平均耗时"),

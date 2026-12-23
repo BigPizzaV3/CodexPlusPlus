@@ -278,10 +278,11 @@ function UsageStats({ usage, showAgents }: { usage: UsageSummary | null; showAge
   const cache = totals ? cacheHitRate(totals) : null;
   const cost = (usage?.costs ?? []).filter((item) => item.amount > 0).map((item) => formatMoney(item.amount, item.currency)).join(" + ");
   const empty = !usage ? t("读取中…") : totals?.calls === 0 ? t("今天还没有经过本地服务的请求。") : null;
+  const splitText = showAgents && usage ? agentSplitText(usage) : null;
   return (
     <CxStats
       items={[
-        { label: t("调用"), value: totals ? totals.calls : "—", hint: empty ?? (showAgents && usage ? <AgentSplit usage={usage} /> : null) },
+        { label: t("调用"), value: totals ? totals.calls : "—", hint: empty ?? (splitText ? <span aria-label={t("按 Agent 拆分")} className="hub-split-text">{splitText}</span> : null), hintTitle: empty ?? splitText ?? undefined },
         { label: t("成功率"), value: rate === null ? "—" : `${(rate * 100).toFixed(1)}%`, hint: totals?.errors ? tf("{0} 次出错", [totals.errors]) : null },
         { label: "Tokens", value: totals?.calls ? formatTokens(totals.inputTokens + totals.outputTokens) : "—", hint: cache === null ? null : tf("缓存命中 {0}%", [Math.round(cache * 100)]) },
         { label: t("估算费用"), value: cost || "—", hint: cost ? null : t("在供应商里填上价格后估算") },
@@ -291,15 +292,11 @@ function UsageStats({ usage, showAgents }: { usage: UsageSummary | null; showAge
 }
 
 /** 今日调用按 Agent 拆分，一行文字（「Codex 56% · Claude Code 44%」）。 */
-function AgentSplit({ usage }: { usage: UsageSummary }) {
+function agentSplitText(usage: UsageSummary): string | null {
   const groups = usage.byAgent;
   const agentTotal = groups.reduce((sum, group) => sum + group.calls, 0) || 1;
   if (!groups.length) return null;
-  return (
-    <span aria-label={t("按 Agent 拆分")} className="hub-split-text">
-      {groups.map((group) => `${agentName(group.key)} ${Math.round((group.calls / agentTotal) * 100)}%`).join(" · ")}
-    </span>
-  );
+  return groups.map((group) => `${agentName(group.key)} ${Math.round((group.calls / agentTotal) * 100)}%`).join(" · ");
 }
 
 type Path = { d: string; tone: HubLink["tone"]; weight: number; key: string; x1: number; y1: number; x2: number; y2: number };
