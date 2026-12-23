@@ -12,9 +12,10 @@
 :root .shell .config-doctor-fields { display:flex; flex-direction:column; gap:10px; padding:12px 14px; border-top:1px solid hsl(var(--border)); }
 :root .shell .config-doctor-field { display:flex; flex-direction:column; gap:4px; }
 :root .shell .config-doctor-field > span { font-size:var(--fs-small); color:hsl(var(--muted-foreground)); }
-:root .shell .config-doctor-notice { margin-top:8px; padding:8px 12px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); font-size:var(--fs-small); line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .config-doctor-notice { margin-top:8px; padding:10px 14px; border-radius:var(--radius-lg); font-size:var(--fs-small); line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .config-doctor-notice + .cx-section { margin-top:20px; }
 :root .shell .config-doctor-notice.is-ok { background:hsl(var(--muted)); }
-:root .shell .config-doctor-notice.is-error { color:hsl(var(--status-error)); border-color:hsl(var(--status-error) / .45); }
+:root .shell .config-doctor-notice.is-error { background:hsl(var(--status-error) / .1); color:hsl(var(--status-error)); }
 :root .shell .config-doctor-time { font-size:var(--fs-small); color:hsl(var(--muted-foreground)); font-variant-numeric:tabular-nums; }
 :root .shell .config-doctor-hint { margin-top:8px; font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
 :root .shell .config-doctor-group { display:flex; flex-direction:column; border-top:1px solid hsl(var(--border)); }

@@ -5,12 +5,12 @@
 .cu-content :is(h2,p) { margin:0; }
 .cu-content :is(button,summary,code):focus-visible { outline:2px solid hsl(var(--ring)); outline-offset:3px; }
 .cu-content .cx-secondary { flex-shrink:0; white-space:nowrap; }
-.cu-card { min-width:0; flex-shrink:0; padding:14px 16px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--card)); }
+.cu-card { min-width:0; flex-shrink:0; padding:14px; border-radius:var(--radius-lg); background:hsl(var(--card)); }
 .cu-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:12px; }
 .cu-card-head>div { display:flex; min-width:0; flex-direction:column; gap:3px; }
 .cu-card-head h2 { font-size:var(--fs-body); font-weight:600; line-height:1.4; }
 .cu-card-head p,.cu-hint { color:hsl(var(--muted-foreground)); font-size:var(--fs-small); line-height:1.6; overflow-wrap:anywhere; }
-.cu-runtime-missing { display:flex; align-items:flex-start; gap:10px; margin-top:14px; padding:12px; border:1px solid hsl(var(--status-warning)/.32); border-radius:var(--radius-md); background:hsl(var(--status-warning)/.06); font-size:var(--fs-small); line-height:1.65; }
+.cu-runtime-missing { display:flex; align-items:flex-start; gap:10px; margin-top:14px; padding:12px 14px; border-radius:var(--radius-lg); background:hsl(var(--status-warning)/.1); font-size:var(--fs-small); line-height:1.65; }
 .cu-runtime-missing>svg { flex-shrink:0; margin-top:2px; color:hsl(var(--status-warning)); }
 .cu-runtime-missing>div { display:flex; min-width:0; flex:1; flex-direction:column; gap:4px; }
 .cu-runtime-missing strong { font-size:var(--fs-small); font-weight:600; }
@@ -57,8 +57,8 @@
 .cu-preview-select span { color:hsl(var(--muted-foreground)); font-size:var(--fs-micro); }
 .cu-permission-card {
   display:flex; flex-direction:column; align-items:flex-start; gap:10px;
-  padding:16px; border:1px solid hsl(var(--status-warning)/.35); border-radius:var(--radius-md);
-  background:hsl(var(--status-warning)/.06); margin-bottom:10px;
+  padding:14px; border-radius:var(--radius-md);
+  background:hsl(var(--status-warning)/.1); margin-bottom:10px;
 }
 .cu-permission-card-head { display:flex; align-items:center; gap:8px; font-size:var(--fs-body); font-weight:600; color:hsl(var(--foreground)); }
 .cu-permission-card-head svg { flex:none; color:hsl(var(--status-warning)); }
@@ -67,7 +67,7 @@
 .cu-preview-stage {
   display:flex; align-items:center; justify-content:center;
   min-height:220px; max-height:60vh; padding:6px;
-  border:1px solid hsl(var(--border)); border-radius:var(--radius-md);
+  border:1px solid transparent; border-radius:var(--radius-md);
   background:hsl(var(--muted)/.35); overflow:hidden;
 }
 .cu-preview-stage[data-live="true"] { border-color:hsl(var(--primary)/.5); }
@@ -99,7 +99,7 @@
 /* 客户端类型下拉（AppSelect）：与同一行的输入框同高 */
 .app-select.cu-custom-kind-select { flex: 0 0 160px; width: 160px; }
 .cu-custom-kind-select .app-select-trigger { min-height: 30px; border-radius: var(--radius-sm); font-size: var(--fs-small); font-weight: 500; }
-.cu-preview-select .app-select-trigger { min-height: 34px; font-size: var(--fs-body); font-weight: 500; }
+.cu-preview-select .app-select-trigger { min-height: var(--control-h); font-size: var(--fs-body); font-weight: 500; }
 /* 「未接入」末尾的添加行点开后：和列表行同样的左右内边距 */
 .cu-clients-others .cu-custom-add { margin:0; padding:10px 14px; border-top:1px solid hsl(var(--border)); }
 /* 行内接入 / 移除时开关左边的转圈 */
