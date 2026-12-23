@@ -6,6 +6,7 @@ import ts from "typescript";
 import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionSourceGroupSummary } from "./management-model.ts";
 import { relativeTime } from "./gateway-model.ts";
 import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 type Tree = { type: string; props: Record<string, any>; children: unknown[] };
 const readSource = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
@@ -395,11 +396,11 @@ function deferred<T>() {
 }
 
 function manualDeleteFixture(result: object, confirmation: boolean | Promise<boolean> = true, refreshFails = false) {
-  const app = parseTsx("App.tsx");
+  const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
   const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => handlers.includes(decl.name.getText(app))));
-  const helpers = [app, parseTsx("AgentSessions.tsx")].flatMap((file) => file.statements.filter(
+  const helpers = [parseTsx("app-support.ts"), parseTsx("AgentSessions.tsx")].flatMap((file) => file.statements.filter(
     (node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && ["sessionDeleteSucceeded", "truncateSessionDeletePreview"].includes(node.name?.text ?? ""),
   ).map((node) => node.getText(file).replace(/^export /, "")));
   const calls: { command: string; args: unknown }[] = [];
@@ -848,7 +849,7 @@ test("starting a rule from a recognized source prefills its untouched values and
 });
 
 test("App drops stale list results and syncs narrow rule and retention saves into both settings states", async () => {
-  const app = parseTsx("App.tsx");
+  const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
   const exposure = ["localSessionFilter", "localSessionRequest", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => exposure.includes(decl.name.getText(app))));

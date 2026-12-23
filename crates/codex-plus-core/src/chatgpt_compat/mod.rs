@@ -221,6 +221,16 @@ fn reply_for_with_store(
     }
     // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
+        if !method.eq_ignore_ascii_case("PATCH") && !method.eq_ignore_ascii_case("POST") {
+            return (
+                ReplySource::Synthetic,
+                Reply {
+                    status: 405,
+                    content_type: JSON,
+                    body: r#"{"error":"method_not_allowed"}"#.to_string(),
+                },
+            );
+        }
         let (status, body) = account_settings::account_user_setting_reply(
             path,
             settings_user_baseline_body(),
@@ -317,6 +327,10 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.ends_with("/wham/settings/user") {
+        // Codex 启动及设置页拉取自定义指令偏好（`GET /backend-api/wham/settings/user`）。
+        r#"{"custom_instructions":null,"communication_guide":"","communication_guide_enabled":false}"#
+            .to_string()
     } else if path.contains("/accounts/") && path.ends_with("/settings") {
         // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
         // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。
@@ -598,8 +612,11 @@ pub fn is_local_login_tokens(tokens: &Value) -> bool {
 pub fn fake_auth_json(existing: Option<&str>) -> String {
     let mut value = existing
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let object = value.as_object_mut().unwrap();
+    let Some(object) = value.as_object_mut() else {
+        return "{}\n".to_string();
+    };
     let token = signed_token(PLAN);
     object.insert(
         "tokens".to_string(),
@@ -850,7 +867,18 @@ async fn handle_connection(
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
-        let (status, reply_body) = if req.body_too_large {
+        let (status, reply_body) = if !is_allowed_local_request(&request) {
+            (
+                403,
+                json!({
+                    "detail": {
+                        "code": "forbidden",
+                        "message": "拒绝非本机回环或跨源语音听写请求",
+                    }
+                })
+                .to_string(),
+            )
+        } else if req.body_too_large {
             (
                 413,
                 json!({
@@ -875,6 +903,15 @@ async fn handle_connection(
                 "status": status,
             }),
         );
+        return Ok(());
+    }
+    // 账号级设置写入（PATCH/POST）同样校验回环 Host 与 Origin，防止跨站 CSRF / DNS 重绑定。
+    if path_only.ends_with("/settings/account_user_setting")
+        && (method.eq_ignore_ascii_case("PATCH") || method.eq_ignore_ascii_case("POST"))
+        && !is_allowed_local_request(&request)
+    {
+        write_json(&mut stream, 403, r#"{"error":"forbidden"}"#).await?;
+        stream.shutdown().await?;
         return Ok(());
     }
     // 插件目录和插件包用 Codex++ 的缓存现答（见 [`plugins`]），其余走录制 / 合成应答。
@@ -913,6 +950,75 @@ fn request_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then_some(value.trim())
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.eq_ignore_ascii_case("::1") {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (name, port_ok) = match trimmed.split_once(':') {
+        Some((name, port)) => (
+            name,
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (trimmed, true),
+    };
+    port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("app://-") {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// 敏感写接口 / 语音转写接口的本机来源校验：
+/// - 要求存在唯一且指向回环地址的 `Host` 头（防御 DNS 重绑定）；
+/// - 若携带 `Origin` 头，必须唯一且为 Electron `app://-` 或本机回环源（防御跨站 CSRF）。
+pub(super) fn is_allowed_local_request(headers: &str) -> bool {
+    for name in ["host", "origin"] {
+        if headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .count()
+            > 1
+        {
+            return false;
+        }
+    }
+    let Some(host) = request_header(headers, "host") else {
+        return false;
+    };
+    if !is_loopback_host(host) {
+        return false;
+    }
+    if let Some(origin) = request_header(headers, "origin") {
+        if !is_allowed_origin(origin) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn transcribe_reply(headers: &str, body: &[u8]) -> (u16, String) {
@@ -1051,8 +1157,19 @@ where
     }
 }
 
+/// 单个 HTTP 请求读取超时，避免慢速/挂起连接长期占用任务。
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 读请求头（以空行分隔），再按 `transfer-encoding: chunked` 或 `content-length` 读正文。
 async fn read_request(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> anyhow::Result<Option<IncomingRequest>> {
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request_inner(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("读取兼容服务请求超时（{}s）", REQUEST_READ_TIMEOUT.as_secs()))?
+}
+
+async fn read_request_inner(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
 ) -> anyhow::Result<Option<IncomingRequest>> {
     use tokio::io::AsyncReadExt;
@@ -1784,5 +1901,39 @@ mod tests {
         assert_eq!(normalized_inner["feature_gates"]["1625797156"]["value"], json!(false));
         assert_eq!(normalized_inner["feature_gates"]["1315865107"]["value"], json!(false));
         assert_eq!(normalized_inner["feature_gates"]["999999"]["value"], json!(true));
+    }
+
+    #[test]
+    fn fake_auth_json_handles_non_object_existing_content_without_panicking() {
+        for raw in ["null", "[]", "123", "\"str\""] {
+            let parsed: Value = serde_json::from_str(&fake_auth_json(Some(raw))).unwrap();
+            assert_eq!(parsed["auth_mode"], "chatgpt");
+            assert_eq!(parsed["tokens"]["account_id"], ACCOUNT_ID);
+        }
+    }
+
+    #[test]
+    fn account_user_setting_rejects_get_and_local_request_guard_enforces_host_and_origin() {
+        let (_, get_reply) = reply_for(
+            "GET",
+            "/backend-api/settings/account_user_setting?feature=chat_theme&value=black",
+        );
+        assert_eq!(get_reply.status, 405);
+
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: app://-\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: [::1]:8000\r\nOrigin: https://localhost:8000\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
     }
 }

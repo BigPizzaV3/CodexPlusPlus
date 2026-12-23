@@ -21,7 +21,7 @@
 :root .shell .dr-presets-label {
   flex: none;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 500;
 }
 
@@ -38,11 +38,11 @@
   height: 28px;
   padding: 0 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: hsl(var(--card));
   color: hsl(var(--foreground) / 0.88);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -66,10 +66,10 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.8);
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -81,11 +81,11 @@
   max-width: 260px;
   height: 20px;
   padding: 0 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--muted) / 0.7);
   color: hsl(var(--foreground) / 0.88);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .dr-target-pill > span {
@@ -135,11 +135,11 @@
   height: 26px;
   padding: 0 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -194,7 +194,7 @@
 
 :root .shell .dr-field > span {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .dr-intent-routes {
@@ -212,7 +212,7 @@
 
 :root .shell .dr-intent-routes-head > span {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 500;
 }
 
@@ -220,9 +220,9 @@
   margin: 0;
   padding: 10px 12px;
   border: 1px dashed hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.5;
 }
 
@@ -247,7 +247,7 @@
   gap: 10px;
   padding-top: 10px;
   border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .dr-intent-footer-actions {
@@ -270,11 +270,11 @@
   min-height: 68px;
   padding: 8px 10px;
   border: 1px solid hsl(var(--input) / 0.8);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--surface-sunken, var(--muted) / 0.35));
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   line-height: 1.5;
   resize: vertical;
   transition: border-color 150ms ease, box-shadow 150ms ease;
@@ -306,7 +306,7 @@
   align-items: center;
   gap: 8px;
   color: hsl(var(--foreground) / 0.88);
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .dr-dry-run-btn {
@@ -319,7 +319,7 @@
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.35);
 }
 
@@ -333,12 +333,12 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .dr-dry-warn {
   color: hsl(var(--status-warning));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 /* ── 规则编辑弹窗 ───────────────────────────────────────────────── */
@@ -351,10 +351,10 @@
   margin: 0;
   padding: 8px 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.45);
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.5;
 }
 
@@ -377,12 +377,12 @@
   gap: 12px;
   padding: 4px 0;
   color: hsl(var(--foreground) / 0.9);
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 .gw-portal .dr-form-error {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .dr-footer-spacer {

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+import { EN_PLAIN } from "./i18n-en.ts";
+import { TW_PLAIN } from "./i18n-zh-tw.ts";
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 
@@ -55,7 +57,8 @@ function mount(platform: string, status: string, props: Props = {}, openResult =
     cursor = 0;
     return exports.SkydiveControl({ onComputerUse: () => calls.push(["computerUse"]), ...props });
   };
-  const kids = (): any[] => [render().children].flat();
+  // 整块说明收在折叠里，逐层展开成一个列表。
+  const kids = (node: any = render()): any[] => [node?.children].flat(Infinity).flatMap((child: any) => child && typeof child === "object" ? [child, ...kids(child)] : []);
   const part = (name: string) => kids().find((child) => child?.["data-skydive"] === name) ?? null;
   const row = () => kids().find((child) => child?.title === "Skydive");
   const computerUse = () => kids().find((child) => child?.title === "第三方模型的电脑操作") ?? null;
@@ -96,20 +99,51 @@ test("已确认过的另一版本在同一次检查下再次打开不用重复�
 });
 
 test("Windows 不能自动切换安装，且不展示仅限 Mac 的入口", async () => {
-  for (const status of ["ready", "unverified", "missingDesktop", "updateApp", "unsupportedOs", "elevatedProcess"]) {
+  for (const status of ["ready", "unverified", "missingDesktop", "updateApp", "unsupportedOs", "elevatedProcess", "requestedViaShell"]) {
     const { calls, buttons, part, computerUse } = mount("windows", status);
     buttons()[0].onClick();
     await Promise.resolve();
     assert.equal(computerUse(), null);
     assert.ok(part("status").children);
     if (status === "elevatedProcess") {
-      assert.match(part("status").children, /管理员/);
+      assert.match(part("status").children, /已检测到 Store 版 ChatGPT \/ Skydive.*无需重装/);
+      assert.match(part("status").children, /开始菜单/);
+      assert.match(part("status").children, /属性 → 兼容性.*以管理员身份运行此程序/);
+      assert.match(part("status").className, /native-auth-error/);
+    }
+    if (status === "requestedViaShell") {
+      assert.match(part("status").children, /已检测到 ChatGPT \/ Skydive.*普通权限外壳/);
+      assert.match(part("status").className, /native-auth-pending/);
     }
     buttons()[1].onClick();
     await Promise.resolve();
     assert.deepEqual(calls[1], ["open_chatgpt_skydive", { allowAlternate: false }]);
   }
   assert.equal(mount("linux", "ready").render(), null);
+});
+
+test("Windows 提权态通过普通权限外壳打开后复用 unverified 确认，且英/繁词典覆盖新增提示", async () => {
+  const { calls, buttons, part } = mount("windows", "unverified", {}, "requestedViaShell");
+  buttons()[0].onClick();
+  await Promise.resolve();
+  part("confirm").children[1].onClick();
+  await Promise.resolve();
+  assert.deepEqual(calls[1], ["open_chatgpt_skydive", { allowUnverified: true }]);
+  assert.match(part("status").children, /普通权限外壳/);
+  assert.match(part("status").className, /native-auth-pending/);
+  // 通过普通权限外壳打开成功后，再次点击「打开 Skydive」沿用 unverified 确认。
+  buttons()[1].onClick();
+  await Promise.resolve();
+  assert.deepEqual(calls[2], ["open_chatgpt_skydive", { allowUnverified: true }]);
+
+  const keys = [
+    "已检测到 ChatGPT / Skydive，并已通过普通权限外壳打开 Store 版 ChatGPT；请在打开的窗口内进入 Skydive。若希望一键直达 Skydive，请关闭后取消「以管理员身份运行」再重新启动 Codex++。",
+    "已检测到 Store 版 ChatGPT / Skydive（无需重装），但当前 Codex++ 以管理员身份运行，Windows 阻止从此窗口直接拉起。请先直接从开始菜单打开 ChatGPT 使用 Skydive，或右键 Codex++ 快捷方式/程序「属性 → 兼容性」取消勾选「以管理员身份运行此程序」后重新打开 Codex++。",
+  ];
+  for (const key of keys) {
+    assert.ok(EN_PLAIN[key], `i18n-en.ts 缺少翻译: ${key}`);
+    assert.ok(TW_PLAIN[key], `i18n-zh-tw.ts 缺少翻译: ${key}`);
+  }
 });
 
 test("无法验证组件时仅 Windows 展示明确确认，确认后才带 allowUnverified", async () => {

@@ -1,30 +1,30 @@
 /* 「拓展 → 社区拓展」分栏。规则带 .shell 前缀，保证正式版里不被 styles.css 的通用规则盖掉。 */
 .shell .community-ext-sort { display:inline-flex; gap:2px; }
-.shell .community-ext-notice { padding:8px 12px; border-radius:8px; font-size:12px; line-height:1.5; border:1px solid hsl(var(--border)); background:hsl(var(--muted)); white-space:pre-wrap; overflow-wrap:anywhere; }
+.shell .community-ext-notice { padding:8px 12px; border-radius:var(--radius-md); font-size:var(--fs-small); line-height:1.5; border:1px solid hsl(var(--border)); background:hsl(var(--muted)); white-space:pre-wrap; overflow-wrap:anywhere; }
 .shell .community-ext-notice.is-error { background:transparent; color:hsl(var(--status-error, 0 72% 51%)); border-color:hsl(var(--status-error, 0 72% 51%) / .4); }
 .shell .community-ext-repo { display:inline-flex; align-items:center; gap:4px; padding:0; border:0; background:transparent; font:inherit; font-family:var(--font-mono, monospace); color:hsl(var(--foreground)); cursor:pointer; }
 .shell .community-ext-repo:hover { text-decoration:underline; }
 .shell .community-ext-dialog { max-width:560px; }
 .shell .community-ext-dialog .confirm-modal-body { display:flex; flex-direction:column; gap:10px; }
-.shell .community-ext-dialog-warning { margin:0; padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.5; color:hsl(var(--status-warning)); border:1px solid hsl(var(--status-warning) / .45); }
-.shell .community-ext-dialog-version { display:flex; flex-direction:column; gap:2px; font-size:12px; }
+.shell .community-ext-dialog-warning { margin:0; padding:8px 10px; border-radius:var(--radius-md); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--status-warning)); border:1px solid hsl(var(--status-warning) / .45); }
+.shell .community-ext-dialog-version { display:flex; flex-direction:column; gap:2px; font-size:var(--fs-small); }
 .shell .community-ext-dialog-version span { color:hsl(var(--muted-foreground)); }
-.shell .community-ext-dialog-section { margin:0; font-size:12px; color:hsl(var(--muted-foreground)); }
+.shell .community-ext-dialog-section { margin:0; font-size:var(--fs-small); color:hsl(var(--muted-foreground)); }
 .shell .community-ext-permissions { margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:4px; max-height:220px; overflow:auto; }
-.shell .community-ext-permissions li { position:relative; padding-left:14px; font-size:12px; line-height:1.5; overflow-wrap:anywhere; }
+.shell .community-ext-permissions li { position:relative; padding-left:14px; font-size:var(--fs-small); line-height:1.5; overflow-wrap:anywhere; }
 .shell .community-ext-permissions li::before { content:""; position:absolute; left:2px; top:7px; width:6px; height:6px; border-radius:50%; background:hsl(var(--muted-foreground)); }
 .shell .community-ext-permissions li[data-risk=high]::before { background:hsl(var(--status-error, 0 72% 51%)); }
 .shell .community-ext-permissions li[data-risk=medium]::before { background:hsl(var(--status-warning)); }
-.shell .community-ext-permission-added { display:inline-block; margin-right:6px; padding:0 5px; border-radius:4px; font-size:11px; line-height:16px; font-weight:600; color:hsl(var(--status-warning)); background:hsl(var(--status-warning) / .14); }
-.shell .community-ext-dialog-enable { display:inline-flex; align-items:center; gap:8px; font-size:12px; }
-.shell .community-ext-dialog-trusted { margin:0; padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.5; color:hsl(var(--status-success, 142 60% 36%)); border:1px solid hsl(var(--status-success, 142 60% 36%) / .4); }
+.shell .community-ext-permission-added { display:inline-block; margin-right:6px; padding:0 5px; border-radius:var(--radius-xs); font-size:var(--fs-micro); line-height:16px; font-weight:600; color:hsl(var(--status-warning)); background:hsl(var(--status-warning) / .14); }
+.shell .community-ext-dialog-enable { display:inline-flex; align-items:center; gap:8px; font-size:var(--fs-small); }
+.shell .community-ext-dialog-trusted { margin:0; padding:8px 10px; border-radius:var(--radius-md); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--status-success, 142 60% 36%)); border:1px solid hsl(var(--status-success, 142 60% 36%) / .4); }
 .shell .modal-card.extension-publish-dialog { width:min(560px, calc(100vw - 32px)); }
 .shell .extension-publish-dialog .confirm-modal-body { overflow:auto; overflow-wrap:anywhere; }
 .shell .extension-publish-dialog .community-ext-dialog-version { flex-direction:row; flex-wrap:wrap; justify-content:space-between; }
-.shell .extension-publish-field { display:flex; align-items:center; gap:10px; font-size:12px; }
+.shell .extension-publish-field { display:flex; align-items:center; gap:10px; font-size:var(--fs-small); }
 .shell .extension-publish-field > span { flex:none; min-width:72px; color:hsl(var(--muted-foreground)); }
 .shell .extension-publish-field > input, .shell .extension-publish-field > div { flex:1; min-width:0; }
-.shell .extension-publish-assets { display:flex; flex-wrap:wrap; gap:6px 16px; padding:10px 0; border-block:1px solid hsl(var(--border)); font-size:12px; }
+.shell .extension-publish-assets { display:flex; flex-wrap:wrap; gap:6px 16px; padding:10px 0; border-block:1px solid hsl(var(--border)); font-size:var(--fs-small); }
 .shell .extension-publish-version { display:flex; align-items:center; flex-wrap:wrap; gap:2px; }
 .shell .extension-publish-version input { flex:1 1 100px; min-width:96px; font-variant-numeric:tabular-nums; }
 @media (max-width:520px) {
@@ -33,55 +33,51 @@
   .shell .extension-publish-version input { flex-basis:100%; }
 }
 .shell .extension-publish-steps { margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; max-height:260px; overflow:auto; }
-.shell .extension-publish-steps li { display:flex; gap:8px; font-size:12px; }
+.shell .extension-publish-steps li { display:flex; gap:8px; font-size:var(--fs-small); }
 .shell .extension-publish-steps li[data-ok=true] svg { color:hsl(var(--status-success, 142 60% 36%)); flex:none; }
 .shell .extension-publish-steps li[data-ok=false] svg { color:hsl(var(--status-error, 0 72% 51%)); flex:none; }
 .shell .extension-publish-steps li[data-state=running] { color:hsl(var(--muted-foreground)); }
 .shell .extension-publish-steps li[data-state=running] svg { flex:none; }
-.shell .extension-publish-steps pre { margin:2px 0 0; font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; color:hsl(var(--muted-foreground)); max-height:96px; overflow:auto; }
+.shell .extension-publish-steps pre { margin:2px 0 0; font-size:var(--fs-micro); white-space:pre-wrap; overflow-wrap:anywhere; color:hsl(var(--muted-foreground)); max-height:96px; overflow:auto; }
 /* 精选维护：审核框里的差异与文件列表 */
 .shell .curation-dialog { max-width:720px; }
 .shell .curation-dialog .confirm-modal-body { max-height:min(70vh, 640px); overflow:auto; }
-.shell .curation-diff { display:flex; flex-direction:column; gap:4px; font-size:12px; }
+.shell .curation-diff { display:flex; flex-direction:column; gap:4px; font-size:var(--fs-small); }
 .shell .curation-diff-head { display:flex; align-items:center; justify-content:space-between; gap:8px; color:hsl(var(--muted-foreground)); }
-.shell .curation-diff details, .shell .curation-files { border:1px solid hsl(var(--border)); border-radius:6px; padding:4px 8px; font-size:12px; }
+.shell .curation-diff details, .shell .curation-files { border:1px solid hsl(var(--border)); border-radius:var(--radius-sm); padding:4px 8px; font-size:var(--fs-small); }
 .shell .curation-diff summary, .shell .curation-files summary { display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; padding:2px 0; }
 .shell .curation-diff summary code { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .shell .curation-diff-stat { flex:none; font-family:var(--font-mono, monospace); }
 .shell .curation-diff-stat em { font-style:normal; color:hsl(var(--status-success, 142 60% 36%)); }
 .shell .curation-diff-stat i { font-style:normal; color:hsl(var(--status-error, 0 72% 51%)); }
-.shell .curation-diff pre { margin:4px 0 2px; max-height:280px; overflow:auto; font-size:11px; line-height:1.45; white-space:pre; }
+.shell .curation-diff pre { margin:4px 0 2px; max-height:280px; overflow:auto; font-size:var(--fs-micro); line-height:1.45; white-space:pre; }
 .shell .curation-diff pre span[data-kind=add] { color:hsl(var(--status-success, 142 60% 36%)); background:hsl(var(--status-success, 142 60% 36%) / .08); }
 .shell .curation-diff pre span[data-kind=del] { color:hsl(var(--status-error, 0 72% 51%)); background:hsl(var(--status-error, 0 72% 51%) / .08); }
 .shell .curation-diff pre span[data-kind=hunk] { color:hsl(var(--muted-foreground)); }
 .shell .curation-files ul { margin:4px 0 2px; padding:0; list-style:none; display:flex; flex-direction:column; gap:2px; max-height:200px; overflow:auto; }
 .shell .curation-files li { display:flex; justify-content:space-between; gap:8px; color:hsl(var(--muted-foreground)); }
 /* 「我发布的」：上架状态徽标、删除仓库按钮用错误色 */
-.shell .my-published-repo-copy { display:flex; align-items:center; gap:8px; margin:8px 0; padding:6px 6px 6px 10px; border:1px solid hsl(var(--border)); border-radius:6px; }
-.shell .my-published-repo-copy code { flex:1; min-width:0; overflow-wrap:anywhere; font-family:var(--font-mono, monospace); font-size:12px; }
-/* 拓展生态增强：预览缩略图、灯箱、安全筛选条、AI 二创与发布分享条 */
-.shell .ext-row-preview-btn { flex:none; padding:0; border:1px solid hsl(var(--border)); border-radius:6px; overflow:hidden; background:hsl(var(--muted)); cursor:pointer; width:56px; height:36px; display:inline-flex; align-items:center; justify-content:center; transition:border-color 140ms ease, transform 140ms ease; }
-.shell .ext-row-preview-btn:hover { border-color:hsl(var(--foreground) / .35); transform:scale(1.03); }
-.shell .ext-row-preview-thumb { width:100%; height:100%; object-fit:cover; display:block; }
+.shell .my-published-repo-copy { display:flex; align-items:center; gap:8px; margin:8px 0; padding:6px 6px 6px 10px; border:1px solid hsl(var(--border)); border-radius:var(--radius-sm); }
+.shell .my-published-repo-copy code { flex:1; min-width:0; overflow-wrap:anywhere; font-family:var(--font-mono, monospace); font-size:var(--fs-small); }
 :root .shell .modal-card.app-dialog.ext-preview-modal { width:min(1440px, 94vw); max-width:94vw; max-height:94vh; }
 .shell .ext-preview-head-title { display:flex; align-items:center; gap:8px; min-width:0; }
 .shell .ext-preview-head-title h2 { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
-.shell .ext-preview-counter { font-size:12px; color:hsl(var(--muted-foreground)); }
-.shell .ext-preview-stage { display:flex; align-items:center; justify-content:center; background:hsl(var(--muted) / .55); border:1px solid hsl(var(--border)); border-radius:8px; overflow:hidden; }
+.shell .ext-preview-counter { font-size:var(--fs-small); color:hsl(var(--muted-foreground)); }
+.shell .ext-preview-stage { display:flex; align-items:center; justify-content:center; background:hsl(var(--muted) / .55); border:1px solid hsl(var(--border)); border-radius:var(--radius-md); overflow:hidden; }
 .shell .ext-preview-full { width:100%; height:calc(94vh - 146px); object-fit:contain; display:block; }
-.shell .ext-community-plaza-link { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; font-size:12px; }
+.shell .ext-community-plaza-link { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; font-size:var(--fs-small); }
 .shell .community-ext-filter-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
 .shell .community-ext-filter-pills { display:inline-flex; flex-wrap:wrap; gap:4px; }
-.shell .community-ext-filter-pill { padding:4px 10px; border-radius:999px; border:1px solid hsl(var(--border)); background:transparent; color:hsl(var(--muted-foreground)); font-size:12px; cursor:pointer; }
+.shell .community-ext-filter-pill { padding:4px 10px; border-radius:var(--radius-full); border:1px solid hsl(var(--border)); background:transparent; color:hsl(var(--muted-foreground)); font-size:var(--fs-small); cursor:pointer; }
 .shell .community-ext-filter-pill[data-active=true] { background:hsl(var(--foreground)); color:hsl(var(--background)); border-color:hsl(var(--foreground)); }
-.shell .community-ext-hidden-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; color:hsl(var(--muted-foreground)); padding:4px 2px; }
-.shell .ext-remix-field { display:flex; flex-direction:column; gap:6px; font-size:12px; color:hsl(var(--muted-foreground)); }
-.shell .ext-remix-textarea { width:100%; border-radius:8px; border:1px solid hsl(var(--border)); background:hsl(var(--background)); color:hsl(var(--foreground)); padding:8px 10px; font-size:12.5px; line-height:1.5; resize:vertical; font-family:inherit; }
-.shell .ext-remix-prompt-box { border:1px solid hsl(var(--border)); border-radius:8px; background:hsl(var(--muted) / .65); padding:10px 12px; max-height:220px; overflow:auto; }
-.shell .ext-remix-prompt-box pre { margin:0; font-size:12px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; font-family:var(--font-mono, monospace); }
+.shell .community-ext-hidden-row { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:var(--fs-small); color:hsl(var(--muted-foreground)); padding:4px 2px; }
+.shell .ext-remix-field { display:flex; flex-direction:column; gap:6px; font-size:var(--fs-small); color:hsl(var(--muted-foreground)); }
+.shell .ext-remix-textarea { width:100%; border-radius:var(--radius-md); border:1px solid hsl(var(--border)); background:hsl(var(--background)); color:hsl(var(--foreground)); padding:8px 10px; font-size:var(--fs-body); line-height:1.5; resize:vertical; font-family:inherit; }
+.shell .ext-remix-prompt-box { border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--muted) / .65); padding:10px 12px; max-height:220px; overflow:auto; }
+.shell .ext-remix-prompt-box pre { margin:0; font-size:var(--fs-small); line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; font-family:var(--font-mono, monospace); }
 .shell .ext-publish-share-bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
 
 .extension-publish-dialog .publish-destination {
   flex: 1 1 140px; min-width: 0; text-align: left; overflow-wrap: anywhere;
-  color: hsl(var(--muted-foreground)); font-size: 12px;
+  color: hsl(var(--muted-foreground)); font-size: var(--fs-small);
 }

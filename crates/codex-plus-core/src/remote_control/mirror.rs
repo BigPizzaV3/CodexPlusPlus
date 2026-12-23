@@ -455,16 +455,21 @@ where
                             flow.reset(false);
                             cdp.send(command("Page.stopScreencast", json!({}))).await
                         }
-                        _ => match input_command(&message) {
-                            Ok((method, params)) => {
-                                pace_tx.send_modify(|pace| pace.active_until = Instant::now() + ACTIVE_FOR);
-                                cdp.send(command(method, params)).await
+                        _ => {
+                            if !still_authorized() {
+                                break Some(REVOKED);
                             }
-                            Err(error) => {
-                                let _ = text_tx.send(json!({ "type": "warning", "error": error.to_string() }));
-                                Ok(())
+                            match input_command(&message) {
+                                Ok((method, params)) => {
+                                    pace_tx.send_modify(|pace| pace.active_until = Instant::now() + ACTIVE_FOR);
+                                    cdp.send(command(method, params)).await
+                                }
+                                Err(error) => {
+                                    let _ = text_tx.send(json!({ "type": "warning", "error": error.to_string() }));
+                                    Ok(())
+                                }
                             }
-                        },
+                        }
                     };
                     if sent.is_err() {
                         break Some("Codex 页面关闭或刷新了");

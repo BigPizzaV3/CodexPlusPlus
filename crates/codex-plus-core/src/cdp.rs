@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const CDP_HTTP_MAX_BYTES: usize = 4 * 1024 * 1024;
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const CDP_PROBE_MAX_BYTES: usize = 256 * 1024;
 
@@ -144,7 +145,7 @@ pub(crate) fn is_ready_codex_app_target(target: &CdpTarget, debug_port: u16) -> 
         && target
             .web_socket_debugger_url
             .as_deref()
-            .is_some_and(|url| validate_cdp_websocket_url(url, debug_port).is_ok())
+            .is_some_and(|url| validate_cdp_devtools_websocket_url(url, debug_port).is_ok())
 }
 
 // CDP 的 HTTP/1.1 响应可能使用 chunked，不能把分块长度直接交给 JSON 解析器。
@@ -253,6 +254,29 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
     )
 }
 
+async fn read_bounded_cdp_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    label: &str,
+) -> anyhow::Result<T> {
+    if let Some(len) = response.content_length()
+        && len > CDP_HTTP_MAX_BYTES as u64
+    {
+        bail!("{label} response exceeded {CDP_HTTP_MAX_BYTES} bytes limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("failed to read {label} response body"))?
+    {
+        if body.len().saturating_add(chunk.len()) > CDP_HTTP_MAX_BYTES {
+            bail!("{label} response exceeded {CDP_HTTP_MAX_BYTES} bytes limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).with_context(|| format!("failed to deserialize {label}"))
+}
+
 pub async fn browser_identity(debug_port: u16) -> anyhow::Result<CdpBrowserIdentity> {
     let client = loopback_http_client().await?;
     let urls = [
@@ -262,17 +286,17 @@ pub async fn browser_identity(debug_port: u16) -> anyhow::Result<CdpBrowserIdent
     let mut errors = Vec::new();
     for url in urls {
         let result = async {
-            let identity = client
+            let response = client
                 .get(&url)
                 .send()
                 .await
                 .context("failed to query CDP browser identity")?
                 .error_for_status()
-                .context("CDP browser identity query failed")?
-                .json::<CdpBrowserIdentity>()
-                .await
-                .context("failed to deserialize CDP browser identity")?;
-            validate_cdp_websocket_url(&identity.web_socket_debugger_url, debug_port)?;
+                .context("CDP browser identity query failed")?;
+            let identity =
+                read_bounded_cdp_json::<CdpBrowserIdentity>(response, "CDP browser identity")
+                    .await?;
+            validate_cdp_devtools_websocket_url(&identity.web_socket_debugger_url, debug_port)?;
             identity.browser_id()?;
             anyhow::Ok(identity)
         }
@@ -301,18 +325,24 @@ async fn query_targets_url(
         .error_for_status()
         .context("CDP target query failed")?;
 
-    let targets = response
-        .json::<Vec<CdpTarget>>()
-        .await
-        .context("failed to deserialize CDP targets")?;
+    let targets = read_bounded_cdp_json::<Vec<CdpTarget>>(response, "CDP targets").await?;
     for target in &targets {
         if let Some(websocket_url) = target.web_socket_debugger_url.as_deref() {
-            validate_cdp_websocket_url(websocket_url, debug_port).with_context(|| {
+            validate_cdp_devtools_websocket_url(websocket_url, debug_port).with_context(|| {
                 format!("unsafe CDP target WebSocket URL for target {}", target.id)
             })?;
         }
     }
     Ok(targets)
+}
+
+fn validate_cdp_devtools_websocket_url(url: &str, expected_port: u16) -> anyhow::Result<()> {
+    validate_cdp_websocket_url(url, expected_port)?;
+    let parsed = reqwest::Url::parse(url).context("invalid CDP WebSocket URL")?;
+    if !parsed.path().starts_with("/devtools/") {
+        bail!("CDP WebSocket URL path must start with /devtools/");
+    }
+    Ok(())
 }
 
 pub fn validate_cdp_websocket_url(url: &str, expected_port: u16) -> anyhow::Result<()> {
@@ -336,6 +366,13 @@ pub fn validate_cdp_websocket_url(url: &str, expected_port: u16) -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("CDP WebSocket URL must include an explicit port"))?;
     if port != expected_port {
         bail!("CDP WebSocket port {port} does not match debug port {expected_port}");
+    }
+    // CDP 目标路径均以 /devtools/ 开头；保留裸根路径（无 query/fragment）兼容现有直连 mock 集成测试。
+    let path = parsed.path();
+    let is_devtools_path = path.starts_with("/devtools/");
+    let is_bare_root = path == "/" && parsed.query().is_none() && parsed.fragment().is_none();
+    if !is_devtools_path && !is_bare_root {
+        bail!("CDP WebSocket URL path must start with /devtools/");
     }
     Ok(())
 }
@@ -475,7 +512,8 @@ fn is_chatgpt_desktop_page(title: &str, url: &str) -> bool {
             || url.starts_with("https://chatgpt.com/")
             || url == "https://chat.openai.com"
             || url.starts_with("https://chat.openai.com/")
-            || url.starts_with("data:text/html"))
+            // 仅兼容桌面端固定最小错误页，不再放行任意 data:text/html 负载。
+            || url == "data:text/html;charset=utf-8,%3ctitle%3echatgpt%3c/title%3e")
 }
 
 /// 拓展可注入的 Codex 页面种类。管理页、ChatGPT 网页不在此列。

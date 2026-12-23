@@ -115,7 +115,7 @@ export function GatewayPage({
   // 切换页签时已有数据，不锁按钮：只有命令执行时才占 busy。
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // 三种路由视图放在对应的主标签下，避免与全局操作混在一起。
+  // 三种路由视图的切换和当前视图的操作排在同一行工具条里（见 RoutingBar）。
   const [routingView, setRoutingView] = useState<"settings" | "dynamic" | "requests">("settings");
 
   // 命令的结果当作保存推给所有在用的组件（侧栏状态卡、总览），不等下次轮询。
@@ -170,7 +170,6 @@ export function GatewayPage({
       <TopbarActions>{tab === "usage" ? null : refreshButton}</TopbarActions>
       <GatewayNavContext.Provider value={nav}>
       <div className="mg-content gw-content">
-        {routingModeSwitch}
         {payload && !payload.helperRunning && payload.agents.some((agent) => agent.enabled) ? (
           <div className="gw-alert" role="alert">
             <AlertTriangle className="h-4 w-4" />
@@ -194,7 +193,7 @@ export function GatewayPage({
             {payload ? extraSections : null}
           </>
         ) : null}
-        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
+        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} viewSwitch={routingModeSwitch} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
@@ -216,8 +215,18 @@ const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "sessionPersistent", 
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
+/** 路由页唯一的一行工具条：左边切视图，右边是当前视图的操作（Agent、搜索、新建组）；窗口窄时右边整体换到下一行。 */
+function RoutingBar({ viewSwitch, children }: { viewSwitch: ReactNode; children?: ReactNode }) {
+  return (
+    <div className="gw-routing-bar">
+      {viewSwitch}
+      {children ? <div className="gw-routing-tools">{children}</div> : null}
+    </div>
+  );
+}
+
 /** 路由页：你建的组、动态路由规则和自动组。 */
-function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: () => void }) {
+function RoutingView({ payload, busy, run, view, viewSwitch, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; viewSwitch: ReactNode; notify: Notify; onManageProviders?: () => void }) {
   const dynamicModels = useMemo(() => {
     const items: Array<{ value: string; label: string }> = [];
     const seen = new Set<string>();
@@ -245,18 +254,23 @@ function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { 
   );
   if (view === "dynamic") {
     return (
-      <DynamicRoutingPanel
-        agents={dynamicAgents}
-        availableModels={dynamicModels}
-        notify={(msg) => void notify(t("动态路由"), msg, "ok")}
-        onSaved={() => void refreshGateway()}
-      />
+      <>
+        <RoutingBar viewSwitch={viewSwitch} />
+        <DynamicRoutingPanel
+          agents={dynamicAgents}
+          availableModels={dynamicModels}
+          notify={notify}
+          onSaved={() => void refreshGateway()}
+        />
+      </>
     );
   }
-  return view === "settings" ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} /> : <RecentRouteFeed payload={payload} />;
+  return view === "settings"
+    ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} viewSwitch={viewSwitch} />
+    : <><RoutingBar viewSwitch={viewSwitch} /><RecentRouteFeed payload={payload} /></>;
 }
 
-function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; onManageProviders?: () => void }) {
+function RoutingSettings({ payload, busy, run, viewSwitch, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; viewSwitch: ReactNode; onManageProviders?: () => void }) {
   const [editing, setEditing] = useState<GatewayGroupEntry | "new" | null>(null);
   // 搜索词、选中的 Agent 和自动组的展开状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("routing.query", "");
@@ -327,27 +341,25 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
 
   return (
     <>
-      {agentViews.length ? (
-        <RoutingAgentSwitch current={current} onChange={setAgentPick} views={agentViews} />
-      ) : null}
-      {current && !current.customized && payload?.groups.length ? (
-        <p className="gw-muted gw-routing-shared-hint">
-          {tf("{0} 首次修改时会复制旧版共用组。其他 Agent 共享来的组仍跟随源组更新。", [current.name])}
-        </p>
-      ) : null}
-      {/* 一行紧凑工具条：有组或正在搜索时显示搜索框；自动建组开关归位到「自动组」标题行右侧。 */}
-      <div className="gw-models-toolbar cx-routing-toolbar">
+      <RoutingBar viewSwitch={viewSwitch}>
+        {agentViews.length ? <RoutingAgentSelect current={current} onChange={setAgentPick} views={agentViews} /> : null}
+        {/* 有组或正在搜索时显示搜索框；自动建组开关在「自动组」标题行右侧。 */}
         {hasAnyGroups || query ? (
           <label className="cx-search gw-models-search">
             <Search aria-hidden="true" />
             <input aria-label={t("搜索组或模型")} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索组或模型")} value={query} />
           </label>
         ) : null}
-        <button className="cx-primary gw-routing-new-btn" disabled={busy !== null || !payload} onClick={() => setEditing("new")} type="button">
+        <button className="cx-primary" disabled={busy !== null || !payload} onClick={() => setEditing("new")} type="button">
           <Plus />
           {t("新建组")}
         </button>
-      </div>
+      </RoutingBar>
+      {current && !current.customized && payload?.groups.length ? (
+        <p className="gw-muted gw-routing-shared-hint">
+          {tf("{0} 首次修改时会复制旧版共用组。其他 Agent 共享来的组仍跟随源组更新。", [current.name])}
+        </p>
+      ) : null}
 
       {!payload ? <CxCard><CxLoading /></CxCard> : null}
 
@@ -484,41 +496,22 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
 
 const NO_UNAVAILABLE: Record<string, string> = {};
 
-/**
- * 路由页顶部切换 Agent（#2972）：已接入的 Agent 是一排胶囊页签，其余收进「其它 Agent」下拉，保持界面整洁。
- * 选了没接入的 Agent 时，它也临时出现在页签里。
- */
-function RoutingAgentSwitch({ views, current, onChange }: { views: AgentGroupsView[]; current: AgentGroupsView | null; onChange: (agent: string) => void }) {
-  const tabs = views.filter((view) => view.connected || view.agent === current?.agent);
-  const others = views.filter((view) => !tabs.includes(view));
+/** 模型组按 Agent 各自一份（#2972）：一个下拉选当前编辑哪个 Agent 的，已接入的排在前面，没接入的在选项里注明。 */
+function RoutingAgentSelect({ views, current, onChange }: { views: AgentGroupsView[]; current: AgentGroupsView | null; onChange: (agent: string) => void }) {
+  const ordered = [...views.filter((view) => view.connected), ...views.filter((view) => !view.connected)];
   return (
-    <div className="gw-routing-agents">
-      <div aria-label={t("按 Agent 编辑模型组")} className="tp-tabs" role="group">
-        {tabs.map((view) => (
-          <button
-            aria-pressed={view.agent === current?.agent}
-            data-active={view.agent === current?.agent}
-            key={view.agent}
-            onClick={() => onChange(view.agent)}
-            title={view.connected ? undefined : t("还没接入本地服务")}
-            type="button"
-          >
-            <AgentGlyph agent={view.agent} />
-            {view.name}
-          </button>
-        ))}
-      </div>
-      {others.length ? (
-        <AppSelect
-          label={t("其它 Agent")}
-          onChange={onChange}
-          options={others.map((view) => ({ value: view.agent, label: view.name, hint: view.customized ? t("没接入，单独配置过模型组") : t("没接入") }))}
-          placeholder={t("其它 Agent")}
-          size="sm"
-          value=""
-        />
-      ) : null}
-    </div>
+    <AppSelect
+      className="gw-routing-agent"
+      label={t("按 Agent 编辑模型组")}
+      onChange={onChange}
+      options={ordered.map((view) => ({
+        value: view.agent,
+        label: <span className="gw-routing-agent-label"><AgentGlyph agent={view.agent} />{view.name}</span>,
+        hint: view.connected ? undefined : view.customized ? t("没接入，单独配置过模型组") : t("没接入"),
+      }))}
+      title={t("按 Agent 编辑模型组")}
+      value={current?.agent ?? ""}
+    />
   );
 }
 
@@ -1453,16 +1446,21 @@ function GatewayView({
   const [copied, setCopied] = useState<string | null>(null);
   // 刚换过 token 的 Agent：那一行给个「复制新 token」，方便贴到手动填过 token 的地方。
   const [rotated, setRotated] = useState<string | null>(null);
-  const [redactionText, setRedactionText] = useState(() =>
-    (payload?.gateway.redaction?.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
+  const serializedRedaction = useMemo(
+    () => (payload?.gateway.redaction?.rules ?? [])
+      .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
+      .join("\n"),
+    [payload?.gateway.redaction],
   );
+  const [redactionText, setRedactionText] = useState(() => serializedRedaction);
+  const lastSyncedRedactionRef = useRef(serializedRedaction);
   useEffect(() => {
-    setRedactionText(
-      (payload?.gateway.redaction?.rules ?? [])
-        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
-        .join("\n"),
-    );
-  }, [payload?.gateway.redaction]);
+    // 后台轮询返回的新对象引用若序列化内容没变，不要覆盖用户正在编辑的脱敏规则文本框。
+    if (serializedRedaction !== lastSyncedRedactionRef.current) {
+      lastSyncedRedactionRef.current = serializedRedaction;
+      setRedactionText(serializedRedaction);
+    }
+  }, [serializedRedaction]);
   const [captureBusy, setCaptureBusy] = useState(false);
   if (!payload) return null;
   const mode = payload.gateway.keyPolicy.mode;

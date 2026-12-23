@@ -382,7 +382,7 @@ test("enhancement settings save automatically and show a permanent status at the
 
   // 保存不弹窗；保存期间的改动保留草稿并同步版本号。
   // 语音输入在 Codex 里改，配置不完整也不能挡住管理器里其他设置的保存。
-  const autoSave = appSource.slice(appSource.indexOf("const autoSaveSettings = async"), appSource.indexOf("const beginWeixinQrLogin"));
+  const autoSave = appSource.slice(appSource.indexOf("const autoSaveSettings = async"), appSource.indexOf("const useDesktopCodexCli"));
   assert.doesNotMatch(autoSave, /showNotice\(|dictationSettingsIssue/);
   assert.doesNotMatch(appSource, /dictationSettingsIssue/);
   assert.match(autoSave, /backendSettingsEqual\(current, snapshot\) \? saved : \{ \.\.\.current, revision: saved\.revision \}/);

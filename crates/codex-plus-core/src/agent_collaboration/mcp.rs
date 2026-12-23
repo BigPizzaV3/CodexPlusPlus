@@ -385,7 +385,13 @@ async fn wait_task(store: &Store, arguments: Value) -> anyhow::Result<Value> {
     let arguments = wait_arguments(arguments)?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(arguments.timeout_ms);
     loop {
-        let task = store.task(&arguments.task_id)?;
+        let task = {
+            let store = store.clone();
+            let task_id = arguments.task_id.clone();
+            tokio::task::spawn_blocking(move || store.task(&task_id))
+                .await
+                .context("等待协作任务状态查询中止")??
+        };
         if is_terminal(&task.status) {
             return Ok(wait_snapshot(task, false));
         }

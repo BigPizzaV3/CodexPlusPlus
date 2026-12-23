@@ -526,28 +526,41 @@ pub fn validate_custom_url(raw: &str) -> anyhow::Result<reqwest::Url> {
 
 fn is_local_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || matches!(
+            lower.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "metadata.azure.com"
+        )
+    {
         return true;
     }
+    let is_local_v4 = |ip: std::net::Ipv4Addr| {
+        let [a, b, ..] = ip.octets();
+        ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || a == 0
+            || (a == 100 && (64..=127).contains(&b))
+    };
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-        }
-        Ok(IpAddr::V6(ip)) => {
-            let segments = ip.segments();
-            ip.is_loopback()
-                || ip.is_unspecified()
-                // fc00::/7 唯一本地地址、fe80::/10 链路本地地址
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || ip.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                })
-        }
+        Ok(IpAddr::V4(ip)) => is_local_v4(ip),
+        Ok(IpAddr::V6(ip)) => match ip.to_canonical() {
+            IpAddr::V4(v4) => is_local_v4(v4),
+            IpAddr::V6(v6) => {
+                let segments = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    // fc00::/7 唯一本地地址、fe80::/10 链路本地地址
+                    || (segments[0] & 0xfe00) == 0xfc00
+                    || (segments[0] & 0xffc0) == 0xfe80
+            }
+        },
         Err(_) => false,
     }
 }
@@ -753,14 +766,15 @@ fn write_cache<K: MediaKind>(cache_dir: &Path, url: &str, kind: K, bytes: &[u8])
         .with_context(|| format!("写入桌宠{}缓存失败", K::LABEL))
 }
 
-/// 重定向检查：跳转次数有上限，且目标必须仍是 https。
-fn check_redirect(next: &reqwest::Url, previous_hops: usize) -> Result<(), &'static str> {
+/// 重定向检查：跳转次数有上限，且每一跳目标都必须通过 [`validate_custom_url`] 校验。
+fn check_redirect(next: &reqwest::Url, previous_hops: usize) -> Result<(), String> {
     if previous_hops >= MAX_REDIRECTS {
-        return Err("素材地址重定向次数过多");
+        return Err("素材地址重定向次数过多".to_string());
     }
     if next.scheme() != "https" {
-        return Err("素材地址重定向到了非 https 地址");
+        return Err("素材地址重定向到了非 https 地址".to_string());
     }
+    validate_custom_url(next.as_str()).map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1135,6 +1149,20 @@ mod tests {
         assert!(check_redirect(&https, MAX_REDIRECTS - 1).is_ok());
         assert!(check_redirect(&https, MAX_REDIRECTS).is_err());
         assert!(check_redirect(&http, 0).is_err());
+        for ssrf in [
+            "https://127.0.0.1/a.png",
+            "https://localhost/a.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/a.png",
+            "https://[::ffff:127.0.0.1]/a.png",
+            "https://[fe80::1]/a.png",
+            "https://10.0.0.1/a.png",
+            "https://100.100.100.200/latest",
+            "https://user:pass@example.com/a.png",
+        ] {
+            let url = reqwest::Url::parse(ssrf).unwrap();
+            assert!(check_redirect(&url, 0).is_err(), "{ssrf}");
+        }
     }
 
     #[tokio::test]

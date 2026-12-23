@@ -11,6 +11,7 @@ import { onTabListKeyDown } from "./tablist-keys";
 import { formatTokens } from "./gateway-model";
 import { Switch } from "./gateway-ui";
 import { announceBackendSettingsChanged } from "./settings-events";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { appConfirm } from "./app-dialog";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "@/i18n";
@@ -103,6 +104,7 @@ export function ClaudeLocalizationScreen(
   const [localBusy, setLocalBusy] = useState<string | null>(claudeLocalMemo.autoDetected ? null : "detect");
   const [localError, setLocalError] = useState<string | null>(null);
   const [dictationModelStatus, setDictationModelStatus] = useState<DictationLocalModelStatus | null>(null);
+  const dictationPollTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const localPending = useRef(false);
   const localGeneration = useRef(0);
   /** 制作增强版时宿主推送的阶段进度（0-100）。 */
@@ -130,7 +132,13 @@ export function ClaudeLocalizationScreen(
   }, []);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      if (dictationPollTimer.current) {
+        clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = undefined;
+      }
+    };
   }, []);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -212,7 +220,6 @@ export function ClaudeLocalizationScreen(
     pending.current = true;
     setLocalBusy("dictation");
     setLocalError(null);
-    let pollTimer: ReturnType<typeof setInterval> | undefined;
     const refreshModelStatus = async () => {
       try {
         const model = await invoke<DictationLocalModelStatus>("dictation_local_model_status");
@@ -246,37 +253,64 @@ export function ClaudeLocalizationScreen(
       }
       announceBackendSettingsChanged();
       await refreshModelStatus();
-      pollTimer = setInterval(() => void refreshModelStatus(), 750);
+      if (mounted.current) {
+        if (dictationPollTimer.current) clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = setInterval(() => void refreshModelStatus(), 750);
+      }
       const downloaded = await invoke<CommandResult<DictationLocalModelStatus>>("download_dictation_local_model");
       if (downloaded.status !== "ok") throw new Error(downloaded.message);
-      setDictationModelStatus(downloaded);
+      if (mounted.current) setDictationModelStatus(downloaded);
       acceptLocal(await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status"));
     } catch (cause) {
       if (mounted.current) setLocalError(stringifyError(cause));
     } finally {
-      if (pollTimer) clearInterval(pollTimer);
+      if (dictationPollTimer.current) {
+        clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = undefined;
+      }
       localPending.current = false;
       pending.current = false;
       if (mounted.current) setLocalBusy(null);
     }
   };
   useEffect(() => {
-    if ((!localStatus?.running && !localStatus?.claudeRunning) || localBusy !== null) return;
+    if (!(localStatus?.running || localStatus?.claudeRunning) || localBusy !== null) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const generation = localGeneration.current;
-    const poll = async () => {
-      try {
-        const result = await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status");
-        if (cancelled || !mounted.current || localPending.current || generation !== localGeneration.current) return;
-        if (result.status === "ok") acceptLocal(result);
-      } catch { /* 状态探测失败保留上次结果，手动检测仍可显示具体错误。 */ }
-      if (!cancelled && mounted.current && generation === localGeneration.current) {
-        timer = setTimeout(() => void poll(), 3000);
-      }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const windowVisible = () => (typeof isWindowVisible === "function" ? isWindowVisible() : true);
+    const schedule = () => {
+      if (cancelled || !windowVisible()) return;
+      timer = setTimeout(async () => {
+        if (cancelled || localPending.current || !windowVisible()) return;
+        const generation = localGeneration.current;
+        try {
+          const result = await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status");
+          if (!cancelled && mounted.current && !localPending.current && generation === localGeneration.current && result.status === "ok") {
+            acceptLocal(result);
+          }
+        } catch {
+          // 轮询失败留到下一轮，避免刷屏打断操作。
+        } finally {
+          schedule();
+        }
+      }, 3000);
     };
-    timer = setTimeout(() => void poll(), 3000);
-    return () => { cancelled = true; clearTimeout(timer); };
+    const unsubscribeVisibility = typeof subscribeWindowVisibility === "function"
+      ? subscribeWindowVisibility((visible) => {
+          if (cancelled) return;
+          if (!visible) {
+            if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+          } else if (timer === undefined) {
+            schedule();
+          }
+        })
+      : undefined;
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribeVisibility?.();
+    };
   }, [localStatus?.running, localStatus?.claudeRunning, localBusy]);
   const refresh = async () => {
     if (pending.current) return;

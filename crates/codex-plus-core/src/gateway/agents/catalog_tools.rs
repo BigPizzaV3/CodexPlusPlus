@@ -815,7 +815,14 @@ fn write_reasonix(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
         entry.insert("reasoning_protocol", "none".into());
         if let Some(window) = model.context_window {
             entry.insert("context_window", toml_int(window));
-            entry.insert("max_output_tokens", toml_int(output_limit(window)));
+            entry.insert(
+                "max_output_tokens",
+                toml_int(crate::gateway::agents::catalog_core::model_output_limit(
+                    model, window,
+                )),
+            );
+        } else if let Some(max) = model.max_output_tokens {
+            entry.insert("max_output_tokens", toml_int(max));
         }
         overrides.insert(&model.id, toml_edit::Value::InlineTable(entry));
     }
@@ -1135,7 +1142,10 @@ fn write_minimax(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
     for model in &wiring.models {
         let mut entry = json!({ "name": model.display_name });
         if let Some(window) = model.context_window {
-            entry["limit"] = json!({ "context": window, "output": output_limit(window) });
+            entry["limit"] = json!({
+                "context": window,
+                "output": crate::gateway::agents::catalog_core::model_output_limit(model, window)
+            });
         }
         models.insert(model.id.clone(), entry);
     }
@@ -1233,7 +1243,11 @@ fn write_droid(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
         });
         if let Some(window) = model.context_window {
             entry["maxContextLimit"] = json!(window);
-            entry["maxOutputTokens"] = json!(output_limit(window));
+            entry["maxOutputTokens"] = json!(
+                crate::gateway::agents::catalog_core::model_output_limit(model, window)
+            );
+        } else if let Some(max) = model.max_output_tokens {
+            entry["maxOutputTokens"] = json!(max);
         }
         models.push(entry);
     }
@@ -1310,7 +1324,11 @@ fn write_cline(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
         });
         if let Some(window) = model.context_window {
             entry["contextWindow"] = json!(window);
-            entry["maxTokens"] = json!(output_limit(window));
+            entry["maxTokens"] = json!(crate::gateway::agents::catalog_core::model_output_limit(
+                model, window
+            ));
+        } else if let Some(max) = model.max_output_tokens {
+            entry["maxTokens"] = json!(max);
         }
         models.insert(model.id.clone(), entry);
     }
@@ -1369,7 +1387,11 @@ fn write_qoder_at(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
             });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
-                entry["maxOutputTokens"] = json!(output_limit(window));
+                entry["maxOutputTokens"] = json!(
+                    crate::gateway::agents::catalog_core::model_output_limit(model, window)
+                );
+            } else if let Some(max) = model.max_output_tokens {
+                entry["maxOutputTokens"] = json!(max);
             }
             entry
         })
@@ -1561,7 +1583,13 @@ fn write_zcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
             "modelId": model.id,
             "config": {
                 "properties": { "contextWindow": window, "inputFormat": { "supportsImage": false } },
-                "optionSpecs": { "maxOutputTokens": { "max": output_limit(window) } },
+                "optionSpecs": {
+                    "maxOutputTokens": {
+                        "max": crate::gateway::agents::catalog_core::model_output_limit(
+                            model, window
+                        )
+                    }
+                },
             },
         }));
     }
@@ -1575,7 +1603,12 @@ fn write_zcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
                 model.id.clone(),
                 json!({
                     "name": model.display_name,
-                    "limit": { "context": window, "output": output_limit(window) },
+                    "limit": {
+                        "context": window,
+                        "output": crate::gateway::agents::catalog_core::model_output_limit(
+                            model, window
+                        )
+                    },
                     "modalities": { "input": ["text"], "output": ["text"] },
                 }),
             );
@@ -1610,7 +1643,13 @@ pub const ZCODE: AgentSpec = AgentSpec {
 // ---------------------------------------------------------------- WorkBuddy / WorkBuddy AI / CodeBuddy
 
 /// WorkBuddy 与 CodeBuddy 共用的 `models.json` 条目（OpenAI Chat Completions）。
-fn buddy_entry(wiring: &Wiring, id: &str, name: &str, window: Option<u64>) -> Value {
+fn buddy_entry(
+    wiring: &Wiring,
+    id: &str,
+    name: &str,
+    window: Option<u64>,
+    max_output_tokens: Option<u64>,
+) -> Value {
     let window = window.unwrap_or(200_000);
     json!({
         "id": id,
@@ -1619,7 +1658,7 @@ fn buddy_entry(wiring: &Wiring, id: &str, name: &str, window: Option<u64>) -> Va
         "apiKey": wiring.token,
         "url": format!("{}/chat/completions", wiring.v1()),
         "maxInputTokens": window,
-        "maxOutputTokens": output_limit(window),
+        "maxOutputTokens": max_output_tokens.unwrap_or_else(|| output_limit(window)),
         "supportsToolCall": true,
         "supportsImages": false,
         "supportsReasoning": false,
@@ -1736,7 +1775,15 @@ fn write_buddy_models(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow
     let ours: Vec<Value> = wiring
         .models
         .iter()
-        .map(|model| buddy_entry(wiring, &model.id, &model.display_name, model.context_window))
+        .map(|model| {
+            buddy_entry(
+                wiring,
+                &model.id,
+                &model.display_name,
+                model.context_window,
+                model.max_output_tokens,
+            )
+        })
         .collect();
     let current = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -1865,7 +1912,13 @@ fn write_atomcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
         toml_set(&mut table, "account", &json!(PROVIDER_ID));
         toml_set(&mut table, "model", &json!(model.id));
         toml_set(&mut table, "context_window", &json!(window));
-        toml_set(&mut table, "max_tokens", &json!(output_limit(window)));
+        toml_set(
+            &mut table,
+            "max_tokens",
+            &json!(crate::gateway::agents::catalog_core::model_output_limit(
+                model, window
+            )),
+        );
         toml_set(&mut table, "supports_vision", &json!(false));
         models.insert(&prefixed(&model.id), Item::Table(table));
     }
@@ -1941,6 +1994,12 @@ fn write_snow(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
     let snowcfg = object_entry(&mut profile, "snowcfg");
     snowcfg.remove("oauth");
     let context = window_or_default(wiring.window(&wiring.default_model));
+    let default_output = wiring
+        .models
+        .iter()
+        .find(|entry| entry.id == wiring.default_model)
+        .and_then(|entry| entry.max_output_tokens)
+        .unwrap_or_else(|| output_limit(context));
     let fields = [
         ("baseUrl", json!(wiring.v1())),
         ("baseUrlMode", json!("base")),
@@ -1949,7 +2008,7 @@ fn write_snow(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
         ("advancedModel", json!(wiring.default_model)),
         ("basicModel", json!(wiring.small_model)),
         ("maxContextTokens", json!(context)),
-        ("maxTokens", json!(output_limit(context))),
+        ("maxTokens", json!(default_output)),
         ("supportsVision", json!(false)),
     ];
     for (key, value) in fields {
@@ -1999,7 +2058,11 @@ fn write_ante(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
             let mut entry = json!({ "id": model.id, "display_name": model.display_name });
             if let Some(window) = model.context_window {
                 entry["context_limit"] = json!(window);
-                entry["max_tokens"] = json!(output_limit(window));
+                entry["max_tokens"] = json!(
+                    crate::gateway::agents::catalog_core::model_output_limit(model, window)
+                );
+            } else if let Some(max) = model.max_output_tokens {
+                entry["max_tokens"] = json!(max);
             }
             entry
         })

@@ -179,6 +179,14 @@ pub fn device_exists(id: &str) -> bool {
     lock().devices.iter().any(|device| device.id == id)
 }
 
+/// 设备是否仍在且当前权限不低于 `min_role`（降权或吊销后已建立的长连接要及时断开）。
+pub fn device_has_role(id: &str, min_role: Role) -> bool {
+    lock()
+        .devices
+        .iter()
+        .any(|device| device.id == id && device.role >= min_role)
+}
+
 pub fn list() -> Vec<Device> {
     lock().devices.clone()
 }

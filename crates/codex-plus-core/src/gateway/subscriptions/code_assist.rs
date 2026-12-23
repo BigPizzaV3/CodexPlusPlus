@@ -353,6 +353,22 @@ fn reasoning_effort(chat: &Value) -> Option<String> {
         .filter(|effort| !effort.is_empty())
 }
 
+/// Chat 请求的推理摘要偏好（`reasoning.summary`）。
+fn reasoning_summary(chat: &Value) -> Option<String> {
+    chat.pointer("/reasoning/summary")
+        .and_then(Value::as_str)
+        .map(|summary| summary.trim().to_ascii_lowercase())
+        .filter(|summary| !summary.is_empty())
+}
+
+fn is_thought_part(part: &Value) -> bool {
+    match part.get("thought") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
 /// 模型名里的 Gemini 大版本（`gemini-3.1-pro` → 3）；不是 Gemini 时为 0。
 fn gemini_generation(model: &str) -> u32 {
     let lower = model.to_ascii_lowercase();
@@ -391,9 +407,12 @@ fn level_in_id(model: &str) -> Option<&'static str> {
 }
 
 /// 思考配置：Gemini 3 起用档位（`thinkingLevel`），2.x 和 Claude 用预算（`thinkingBudget`）。
+/// 显式关闭思考（`effort: none/off/disabled`）或摘要（`reasoning.summary: none/off/disabled`）时，
+/// 不再强制 `includeThoughts: true`。
 fn thinking_config(
     model: &str,
     effort: Option<&str>,
+    summary: Option<&str>,
     flavor: Flavor,
     max_tokens: Option<u64>,
 ) -> Option<Value> {
@@ -401,6 +420,9 @@ fn thinking_config(
     if lower.starts_with("gpt-oss") {
         return None;
     }
+    let effort_disabled = effort.is_some_and(|e| matches!(e, "none" | "off" | "disabled"));
+    let summary_disabled = summary.is_some_and(|s| matches!(s, "none" | "off" | "disabled"));
+    let include_thoughts = !effort_disabled && !summary_disabled;
     if is_claude(model) {
         if !lower.contains("thinking") && effort.is_none() {
             return None;
@@ -408,7 +430,7 @@ fn thinking_config(
         let mut budget: u64 = match effort {
             Some("minimal" | "low") => 4096,
             Some("high" | "xhigh") => 32_000,
-            Some("none") => return None,
+            Some("none" | "off" | "disabled") => return None,
             _ => 16_000,
         };
         if let Some(max) = max_tokens
@@ -419,14 +441,14 @@ fn thinking_config(
                 return None;
             }
         }
-        return Some(json!({ "includeThoughts": true, "thinkingBudget": budget }));
+        return Some(json!({ "includeThoughts": include_thoughts, "thinkingBudget": budget }));
     }
     let generation = gemini_generation(model);
     let agent_pro = lower.starts_with("gemini-pro-agent");
     if generation == 0 && !agent_pro {
         return None;
     }
-    let mut config = json!({ "includeThoughts": true });
+    let mut config = json!({ "includeThoughts": include_thoughts });
     if generation >= 3 || agent_pro {
         let pinned = if flavor == Flavor::Antigravity {
             level_in_id(model)
@@ -435,7 +457,14 @@ fn thinking_config(
         };
         let level = pinned.or_else(|| {
             effort.map(|effort| match effort {
-                "none" | "minimal" | "low" => "low",
+                "none" | "off" | "disabled" | "minimal" => {
+                    if lower.contains("flash") {
+                        "minimal"
+                    } else {
+                        "low"
+                    }
+                }
+                "low" => "low",
                 "medium" if lower.contains("flash") || generation > 3 => "medium",
                 _ => "high",
             })
@@ -445,7 +474,14 @@ fn thinking_config(
         }
     } else if let Some(effort) = effort {
         let budget = match effort {
-            "none" | "minimal" => 512,
+            "none" | "off" | "disabled" => {
+                if lower.contains("flash") {
+                    0
+                } else {
+                    512
+                }
+            }
+            "minimal" => 512,
             "low" => 1024,
             "medium" => 8192,
             _ => 24_576,
@@ -832,7 +868,14 @@ pub fn build_request(chat: &Value, flavor: Flavor, model: &str) -> Value {
         _ => {}
     }
     let effort = reasoning_effort(chat);
-    if let Some(config) = thinking_config(model, effort.as_deref(), flavor, max_tokens) {
+    let summary = reasoning_summary(chat);
+    if let Some(config) = thinking_config(
+        model,
+        effort.as_deref(),
+        summary.as_deref(),
+        flavor,
+        max_tokens,
+    ) {
         // Claude 的答复要在思考预算之外还有空间。
         if claude
             && !generation.contains_key("maxOutputTokens")
@@ -1417,11 +1460,7 @@ impl Decoder {
                     continue;
                 }
                 let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
-                if part
-                    .get("thought")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                if is_thought_part(part) {
                     out.extend(self.sse.reasoning(text));
                 } else {
                     out.extend(self.sse.text(text));
@@ -1844,6 +1883,25 @@ mod tests {
         assert_eq!(
             request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "low"
+        );
+        // 显式关闭思考或推理摘要时，includeThoughts 置为 false，Flash 退到 minimal。
+        let disabled_effort = json!({
+            "messages": [{ "role": "user", "content": "x" }],
+            "reasoning_effort": "none",
+        });
+        let request = build_request(&disabled_effort, Flavor::GeminiCli, "gemini-3.8-flash");
+        assert_eq!(
+            request["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": false, "thinkingLevel": "minimal" })
+        );
+        let disabled_summary = json!({
+            "messages": [{ "role": "user", "content": "x" }],
+            "reasoning": { "effort": "high", "summary": "none" },
+        });
+        let request = build_request(&disabled_summary, Flavor::Antigravity, "gemini-3.8-flash-high");
+        assert_eq!(
+            request["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": false, "thinkingLevel": "high" })
         );
         // gpt-oss 不发思考配置。
         let request = build_request(&chat, Flavor::Antigravity, "gpt-oss-120b-medium");

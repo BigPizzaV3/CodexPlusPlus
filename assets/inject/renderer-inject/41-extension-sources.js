@@ -1091,6 +1091,19 @@
     }
   }
 
+  function codexPlusSafeExternalUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+      return parsed.href;
+    } catch {
+      return "";
+    }
+  }
+
   /** 拓展页的点击：命中这些分栏的按钮就处理并返回 true。 */
   function handleCodexPlusExtensionSourcesClick(target, event) {
     if (!target?.closest) return false;
@@ -1100,7 +1113,21 @@
       const repo = target.getAttribute("data-codex-extension-repo");
       const home = target.getAttribute("data-codex-extension-home");
       if (repo || home) {
-        window.open(repo ? `https://github.com/${repo}` : home, "_blank", "noopener,noreferrer");
+        let targetUrl = "";
+        if (repo) {
+          const trimmedRepo = repo.trim();
+          if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmedRepo)) {
+            const [owner, name] = trimmedRepo.split("/");
+            if (owner !== "." && owner !== ".." && name !== "." && name !== "..") {
+              targetUrl = `https://github.com/${trimmedRepo}`;
+            }
+          }
+        } else if (home) {
+          targetUrl = codexPlusSafeExternalUrl(home);
+        }
+        if (targetUrl) {
+          window.open(targetUrl, "_blank", "noopener,noreferrer");
+        }
         return true;
       }
       const local = target.getAttribute("data-codex-remix-local");

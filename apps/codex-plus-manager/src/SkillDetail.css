@@ -8,7 +8,7 @@
   background: transparent;
 }
 :root .shell .mg-drawer:has(.mg-skill-detail) > header h2 {
-  font-size: 18px;
+  font-size: var(--fs-page);
   font-weight: 600;
   letter-spacing: 0;
 }
@@ -20,7 +20,7 @@
   min-width: 0;
   flex: none;
   container-type: inline-size;
-  font-size: 13px;
+  font-size: var(--fs-body);
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -36,14 +36,14 @@
   overflow-wrap: anywhere;
 }
 .mg-skill-detail > code { margin-bottom: -12px; }
-.mg-skill-detail .mg-detail { grid-template-columns: 90px minmax(0, 1fr); font-size: 13px; gap: 8px 12px; }
+.mg-skill-detail .mg-detail { grid-template-columns: 90px minmax(0, 1fr); font-size: var(--fs-body); gap: 8px 12px; }
 .mg-skill-detail .mg-link-button { max-width: 100%; min-width: 0; }
 .mg-skill-detail .mg-link-button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .mg-skill-detail .mg-link-button svg { flex: none; }
 .mg-skill-detail :is(small, time), .sk-backups small, .sk-path, .sk-candidates small {
   display: block;
   color: color-mix(in srgb, hsl(var(--muted-foreground)), hsl(var(--foreground)) 20%);
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-variant-numeric: tabular-nums;
 }
 .mg-skill-detail [role="alert"]:not(.sk-conflict), :root .shell .mg-skills-page .sk-danger, .sk-backups .mg-warning {
@@ -96,16 +96,16 @@
 .sk-tabs > button.mg-icon-button { margin-inline-start: auto; flex: none; }
 .sk-tabs span, .sk-tag, .sk-backup-summary span {
   padding: 1px 6px;
-  font-size: 11px;
-  border-radius: 5px;
+  font-size: var(--fs-micro);
+  border-radius: var(--radius-sm);
   background: hsl(var(--foreground) / .08);
   font-variant-numeric: tabular-nums;
 }
 .sk-actions, .sk-toolbar, .sk-conflict, .sk-backup-summary { flex-wrap: wrap; }
 .sk-toolbar, .sk-conflict, .sk-backup-summary { justify-content: space-between; }
-.sk-toolbar strong, .sk-backup-summary strong { font-size: 14px; font-weight: 600; }
-.sk-mode { gap: 2px; padding: 3px; border: 1px solid var(--mg-divider); border-radius: 8px; background: hsl(var(--foreground) / .045); }
-.sk-mode button { min-height: 29px; padding: 0 12px; border: 0; border-radius: 6px; font-size: 12px; color: hsl(var(--foreground) / .84); }
+.sk-toolbar strong, .sk-backup-summary strong { font-size: var(--fs-title); font-weight: 600; }
+.sk-mode { gap: 2px; padding: 3px; border: 1px solid var(--mg-divider); border-radius: var(--radius-md); background: hsl(var(--foreground) / .045); }
+.sk-mode button { min-height: 29px; padding: 0 12px; border: 0; border-radius: var(--radius-sm); font-size: var(--fs-small); color: hsl(var(--foreground) / .84); }
 .sk-mode button:hover:enabled { background: hsl(var(--foreground) / .08); }
 .sk-mode button:disabled { cursor: default; }
 .sk-mode button[aria-pressed="true"] {
@@ -117,17 +117,17 @@
 }
 .sk-conflict {
   padding: 12px 16px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--status-warning) / .13);
   color: color-mix(in srgb, hsl(var(--status-warning)), hsl(var(--foreground)) 48%);
 }
 :root .shell :is(.mg-skill-detail, .sk-backups) :is(.cx-secondary, .cx-primary, .mg-icon-button) {
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   min-height: 32px;
   white-space: normal;
   height: auto;
   padding-block: 5px;
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   justify-content: center;
 }
 :root .shell :is(.mg-skill-detail, .sk-backups) :is(.cx-secondary, .mg-icon-button) { border: 1px solid var(--mg-divider); }
@@ -139,7 +139,7 @@
   align-items: start;
 }
 .sk-grid > :last-child { justify-self: end; }
-.sk-grid strong { font-weight: 600; font-size: 14px; }
+.sk-grid strong { font-weight: 600; font-size: var(--fs-title); }
 .sk-grid strong :is(.hub-agent-glyph, img, svg) { width: 16px; height: 16px; flex: none; }
 .sk-grid :is(small, time) { margin-top: 4px; }
 .sk-grid small[data-enabled="true"], .sk-grid time[data-latest="true"], .sk-tabs small {
@@ -149,8 +149,8 @@
 .sk-grid .mg-link-button:disabled { cursor: default; opacity: .55; }
 .sk-labels {
   padding: 9px 14px;
-  border-radius: 6px 6px 0 0;
-  font-size: 12px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  font-size: var(--fs-small);
   font-weight: 500;
   background: hsl(var(--foreground) / .07);
 }
@@ -188,7 +188,7 @@
 .sk-backups summary, .mg-skills-page .mg-skill-file-times summary {
   width: fit-content;
   margin-top: 4px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 26px;
   font-weight: 500;
   cursor: pointer;
@@ -208,7 +208,7 @@
   .sk-tabs small, .sk-tabs > button[aria-pressed] svg { display: none; }
 }
 @container (max-width: 395px) {
-  .sk-tabs > button[aria-pressed] { font-size: 12px; min-width: 0; line-height: 1.35; }
+  .sk-tabs > button[aria-pressed] { font-size: var(--fs-small); min-width: 0; line-height: 1.35; }
   .sk-tabs span { display: none; }
   .sk-grid { gap: 8px; }
   .sk-actions { gap: 6px; }

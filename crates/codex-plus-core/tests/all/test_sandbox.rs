@@ -28,14 +28,38 @@ fn this_process_runs_inside_the_home_sandbox() {
     assert!(codex_plus_core::user_dirs::desktop_dir().expect("desktop").starts_with(root));
 }
 
-/// 每个测试程序的根文件：工作区成员的 `tests/*.rs`、`tests/*/main.rs`，以及带单元测试的 `src/lib.rs` / `src/main.rs`。
+/// 每个测试程序的根文件：工作区成员的 `tests/*.rs`、`tests/*/main.rs`，以及带单元测试的 `src/lib.rs` / `src/main.rs` 与 `Cargo.toml` 声明的 `[[bin]]`。
 fn test_roots(workspace: &Path) -> Vec<PathBuf> {
     let members = ["crates/codex-plus-core", "crates/codex-plus-data", "apps/codex-plus-launcher", "apps/codex-plus-manager/src-tauri"];
     let mut roots = Vec::new();
     for member in members {
         let dir = workspace.join(member);
-        for name in ["src/lib.rs", "src/main.rs"] {
-            let path = dir.join(name);
+        let mut candidates = vec![dir.join("src/lib.rs"), dir.join("src/main.rs")];
+        // 发现工作区成员 Cargo.toml 中声明的所有 `[[bin]]` 目标（如 legacy_shim.rs）。
+        if let Ok(manifest_text) = std::fs::read_to_string(dir.join("Cargo.toml"))
+            && let Ok(manifest) = toml::from_str::<toml::Value>(&manifest_text)
+            && let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array)
+        {
+            for bin in bins {
+                if bin.get("test").and_then(toml::Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(rel) = bin.get("path").and_then(toml::Value::as_str) {
+                    let path = dir.join(rel);
+                    if !candidates.contains(&path) {
+                        candidates.push(path);
+                    }
+                } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+                    for rel in [format!("src/bin/{name}.rs"), format!("src/bin/{name}/main.rs")] {
+                        let path = dir.join(rel);
+                        if path.is_file() && !candidates.contains(&path) {
+                            candidates.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        for path in candidates {
             if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("#[cfg(test)]") || text.contains("#[test]")) {
                 roots.push(path);
             }

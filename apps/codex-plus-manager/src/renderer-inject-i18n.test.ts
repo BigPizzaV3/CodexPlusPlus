@@ -399,6 +399,7 @@ describe("renderer-inject i18n", () => {
       "当前直连配置不支持所选登录状态；请先调整连接身份",
       "开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex。",
       "解锁入口偏好",
+      "已恢复原来的登录身份",
     ];
     for (const key of keys) {
       h.setUiLanguage("en");

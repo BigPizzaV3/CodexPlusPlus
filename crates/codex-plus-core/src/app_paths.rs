@@ -945,7 +945,7 @@ fn normalize_codex_app_path_inner(path: &Path, allow_canonicalize: bool) -> Opti
     }
 
     if path.extension() == Some(OsStr::new("app")) {
-        return Some(path.to_path_buf());
+        return path.is_dir().then(|| path.to_path_buf());
     }
 
     if path.is_file() {
@@ -1229,9 +1229,14 @@ pub(crate) fn is_codex_store_package_dir(path: &Path) -> bool {
 pub fn build_codex_executable(app_dir: &Path) -> PathBuf {
     if app_dir.extension() == Some(OsStr::new("app")) {
         let macos_dir = app_dir.join("Contents").join("MacOS");
-        if let Some(executable) = macos_app_plist_value(app_dir, "CFBundleExecutable")
-            .filter(|value| !value.contains('/') && !value.contains('\\'))
-        {
+        if let Some(executable) = macos_app_plist_value(app_dir, "CFBundleExecutable").filter(
+            |value| {
+                !value.is_empty()
+                    && !matches!(value.as_str(), "." | "..")
+                    && !value.contains('/')
+                    && !value.contains('\\')
+            },
+        ) {
             return macos_dir.join(executable);
         }
         return macos_dir.join("Codex");
@@ -1255,10 +1260,15 @@ pub fn build_codex_executable(app_dir: &Path) -> PathBuf {
 pub fn find_bundled_codex_cli(app_dir: &Path) -> Option<PathBuf> {
     let mut candidates = if app_dir.extension() == Some(OsStr::new("app")) {
         let resources = app_dir.join("Contents/Resources");
-        vec![resources.join("codex-cli/bin/codex"), resources.join("codex")]
+        vec![
+            resources.join("codex-cli/bin/codex"),
+            resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            resources.join("codex"),
+        ]
     } else {
         vec![
             app_dir.join("resources").join("codex.exe"),
+            app_dir.join("resources").join("codex-cli").join("bin").join("codex.exe"),
             app_dir.join("Resources").join("codex.exe"),
             app_dir.join("resources").join("codex"),
             app_dir.join("Resources").join("codex"),
@@ -1529,8 +1539,9 @@ fn app_dir_is_registered_package(package_dir: &Path) -> bool {
 fn same_windows_path(left: &Path, right: &Path) -> bool {
     fn normalize(path: &Path) -> String {
         // 先用 canonicalize 归一化 `..`、短名与符号链接；失败（WindowsApps 的 ACL
-        // 常让第三方进程读不到）时退回字符串比较，去掉分隔符差异与尾部分隔符。
+        // 常让第三方进程读不到）时退回字符串比较，统一剥离 `\\?\` verbatim 前缀、分隔符差异与尾部分隔符。
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = crate::paths::strip_verbatim_prefix(&path);
         path.to_string_lossy()
             .replace('/', "\\")
             .trim_end_matches('\\')
@@ -1822,8 +1833,17 @@ fn macos_app_plist_value(app_dir: &Path, key: &str) -> Option<String> {
 }
 
 fn plist_string_value(plist: &str, key: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let (_, after_string_open) = after_key.split_once("<string>")?;
+    let (_, mut rest) = plist.split_once(&format!("<key>{key}</key>"))?;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let (_, after_comment) = comment.split_once("-->")?;
+            rest = after_comment;
+            continue;
+        }
+        break;
+    }
+    let after_string_open = rest.strip_prefix("<string>")?;
     let (value, _) = after_string_open.split_once("</string>")?;
     let trimmed = value.trim();
     if trimmed.is_empty() {

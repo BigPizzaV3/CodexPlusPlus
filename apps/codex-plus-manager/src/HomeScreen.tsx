@@ -1,4 +1,4 @@
-// 首页：双卡启动台（Codex / Claude）+ 薄型概览状态条 + 左图右文精选推荐 + 紧凑赞助商列表。
+// 首页：双卡启动台（Codex / Claude）+ 今日数字 + 左图右文精选推荐 + 紧凑赞助商列表。
 import { useState, type CSSProperties } from "react";
 import {
   ArrowRight,
@@ -11,7 +11,8 @@ import {
 } from "lucide-react";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
-import { costText, formatTokens, providerEnabled } from "./gateway-model";
+import { providerEnabled } from "./gateway-model";
+import { TodayStats } from "./TodayStats";
 import { t, tf } from "@/i18n";
 import { CxSection, CxStatusIcon } from "./cx-layout";
 import type { Actions, AdItem, AdsResult, AutoTakeoverResult, ToolEntry } from "./app-types";
@@ -26,7 +27,7 @@ function featuredAds(ads: AdsResult | null): AdItem[] {
 
 /// 首页：整个程序的落脚页。
 /// - 顶层：Codex / Claude 双卡启动台（各自整合连接方式摘要与自动接管底栏）
-/// - 中层：一行 4 格薄型工作台概览（今日用量 / 本地服务 / 万物皆拓展 / 会话）
+/// - 中层：今日数字一排（调用 / 成功率 / Tokens / 费用），明细去「用量」
 /// - 下层：精选推荐（单条置顶左图右文横排，多条均分列排）与全部更多赞助商（紧凑双列，去重且不折叠）
 export function HomeScreen({
   ads,
@@ -89,7 +90,6 @@ export function HomeScreen({
     : null;
   const claudeDesktopConnected = connected.has("claude-desktop");
 
-  const hasCodex = tools.some((tool) => tool.id === "codex");
   const hasClaudeCode = tools.some((tool) => tool.id === "claude");
   const hasClaudeDesktop = tools.some((tool) => tool.id === "claude-desktop");
   const homeTools = tools.filter((tool) => tool.id !== "claude-desktop" || !hasClaudeCode);
@@ -119,7 +119,6 @@ export function HomeScreen({
                     {codexRunning ? t("运行中") : t("未运行")}
                   </span>
                 </div>
-                <span className="home-agent-sub">{t("桌面端增强 · 万物皆拓展")}</span>
               </div>
             </div>
             <button
@@ -141,11 +140,10 @@ export function HomeScreen({
                 <ChevronRight aria-hidden="true" />
               </span>
             </button>
-            {/* enhance 页现在是「启动急救」：只放让 Codex 恢复启动的开关，内置拓展开关在 Codex 里的 Codex++ 设置页。 */}
-            <button className="home-agent-link" onClick={() => onOpenAgent("codex", "enhance")} type="button">
-              <span className="home-agent-link-k">{t("启动急救")}</span>
+            <button className="home-agent-link" onClick={() => onOpenAgent("codex", "userScripts")} type="button">
+              <span className="home-agent-link-k">{t("万物皆拓展")}</span>
               <span className="home-agent-link-v">
-                <span>{t("打不开或显示异常时")}</span>
+                <span>{t("界面、工具与钩子")}</span>
                 <ChevronRight aria-hidden="true" />
               </span>
             </button>
@@ -205,12 +203,6 @@ export function HomeScreen({
       // Claude Desktop 只能经本地服务，没有直连一说：没接入就直说「未接入」，和侧栏一致。
       const desktopStatus = claudeDesktopConnected ? t("经本地服务") : t("未接入");
       const primaryClaudeTool: ToolId = hasClaudeCode ? "claude" : "claude-desktop";
-      const claudeSubtitle = hasClaudeCode && hasClaudeDesktop
-        ? "Claude Code · Claude Desktop"
-        : hasClaudeCode
-          ? "Claude Code"
-          : "Claude Desktop";
-
       return (
         <div className="home-agent-card" key="claude">
           <div className="home-agent-top">
@@ -226,7 +218,6 @@ export function HomeScreen({
                     {claudeConnected ? t("经本地服务") : hasClaudeCode ? t("直连") : t("未接入")}
                   </span>
                 </div>
-                <span className="home-agent-sub">{claudeSubtitle}</span>
               </div>
             </div>
             <button className="cx-secondary" onClick={() => onOpenAgent(primaryClaudeTool)} type="button">
@@ -295,26 +286,11 @@ export function HomeScreen({
     );
   };
 
-  // 薄型概览条：复用首页已在拉的用量和本地服务状态，不引入额外请求或大模块。
-  const todayCalls = usage?.totals.calls ?? 0;
-  const todayCost = costText(usage?.costs);
-  const totalTodayTokens = usage?.totals ? usage.totals.inputTokens + usage.totals.outputTokens : 0;
-  const todayTokens = usage?.totals
-    ? (totalTodayTokens > 0 ? tf("{0} tokens", [formatTokens(totalTodayTokens)]) : t("0 tokens"))
-    : "";
-  const usageSub = todayCalls > 0
-    ? (todayCost || todayTokens)
-    : (gatewayInUse ? t("今日暂无调用") : t("经本地服务统计"));
-
+  // 本地服务一行小字放在「状态」标题右侧：没接入时说明在直连，点进去就是它的总览。
   const serviceRunning = Boolean(gateway?.helperRunning && gatewayInUse);
-  const servicePrimary = serviceRunning
-    ? tf("端口 {0}", [gateway?.port ?? 0])
-    : t("直连模式");
-  const serviceSub = serviceRunning
-    ? tf("{0} 供应商 · {1} 接入", [pool.length, connected.size])
-    : pool.length
-      ? tf("{0} 家共享供应商", [pool.length])
-      : t("按需启用");
+  const serviceLabel = serviceRunning
+    ? `${t("本地服务")} · ${tf("端口 {0}", [gateway?.port ?? 0])}`
+    : gatewayInUse ? `${t("本地服务")} · ${t("未运行")}` : `${t("本地服务")} · ${t("直连模式")}`;
 
   const handleRefreshAds = async () => {
     if (refreshingAds) return;
@@ -342,58 +318,32 @@ export function HomeScreen({
 
   return (
     <div className="tp-page home-page">
-      <CxSection title={t("状态")}>
+      <CxSection
+        aside={gateway ? (
+          <button className="home-service-link" onClick={() => onNavigate("hub")} type="button">
+            <i aria-hidden="true" className={`home-status-dot${serviceRunning ? " is-ok" : ""}`} />
+            {serviceLabel}
+            <ChevronRight aria-hidden="true" />
+          </button>
+        ) : null}
+        title={t("状态")}
+      >
         <div className="home-agent-grid">
           {homeTools.map(renderAgentCard)}
         </div>
       </CxSection>
 
-      <div className="home-metrics" role="region" aria-label={t("快捷概览")}>
-        <button className="home-metric" onClick={() => onNavigate("gatewayUsage")} type="button">
-          <span className="home-metric-head">
-            <span>{t("今日用量")}</span>
+      <CxSection
+        aside={(
+          <button className="home-service-link" onClick={() => onNavigate("gatewayUsage")} type="button">
+            {t("用量明细")}
             <ChevronRight aria-hidden="true" />
-          </span>
-          <span className="home-metric-val">
-            <strong>{tf("{0} 次", [todayCalls])}</strong>
-            {usageSub ? <small>{usageSub}</small> : null}
-          </span>
-        </button>
-
-        <button className="home-metric" onClick={() => onNavigate("gateway")} type="button">
-          <span className="home-metric-head">
-            <span>{t("本地服务")}</span>
-            <ChevronRight aria-hidden="true" />
-          </span>
-          <span className="home-metric-val">
-            <i aria-hidden="true" className={`home-status-dot${serviceRunning ? " is-ok" : ""}`} />
-            <strong>{servicePrimary}</strong>
-            <small>{serviceSub}</small>
-          </span>
-        </button>
-
-        <button className="home-metric" onClick={() => onNavigate(hasCodex ? "userScripts" : hasClaudeDesktop ? "claudeExtensions" : "userScripts")} type="button">
-          <span className="home-metric-head">
-            <span>{t("万物皆拓展")}</span>
-            <ChevronRight aria-hidden="true" />
-          </span>
-          <span className="home-metric-val">
-            <strong>{t("管理拓展")}</strong>
-            <small>{t("界面、工具与钩子")}</small>
-          </span>
-        </button>
-
-        <button className="home-metric" onClick={() => onNavigate("sessions")} type="button">
-          <span className="home-metric-head">
-            <span>{t("会话")}</span>
-            <ChevronRight aria-hidden="true" />
-          </span>
-          <span className="home-metric-val">
-            <strong>{t("查看会话")}</strong>
-            <small>{t("继续或回退本地会话")}</small>
-          </span>
-        </button>
-      </div>
+          </button>
+        )}
+        title={t("今日")}
+      >
+        <TodayStats usage={usage} />
+      </CxSection>
 
       {heroes.length ? (
         <CxSection

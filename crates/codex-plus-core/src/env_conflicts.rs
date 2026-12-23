@@ -1,8 +1,32 @@
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 const WINDOWS_USER_ENV_KEY: &str = "Environment";
+
+/// 记录本进程内已被逻辑清除的冲突环境变量名，避免在多线程 Tauri 进程中调用
+/// `std::env::remove_var` 触发 Rust 2024 未定义行为。
+static CLEARED_PROCESS_ENV_VARS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn cleared_process_env_vars() -> &'static RwLock<HashSet<String>> {
+    CLEARED_PROCESS_ENV_VARS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn is_process_env_cleared(name: &str) -> bool {
+    cleared_process_env_vars()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(name)
+}
+
+fn mark_process_env_cleared(name: String) {
+    cleared_process_env_vars()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(name);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +128,10 @@ fn detect_env_conflicts_except(active_credentials: &[String]) -> Vec<EnvConflict
         std::env::vars_os(),
         EnvConflictSource::Process,
         active_credentials,
-    );
+    )
+    .into_iter()
+    .filter(|conflict| !is_process_env_cleared(&conflict.name))
+    .collect::<Vec<_>>();
     conflicts.extend(detect_user_env_conflicts(active_credentials));
     conflicts.sort_by(|left, right| {
         left.name
@@ -167,9 +194,9 @@ fn remove_env_conflicts_with_user_env(
 
     let mut removed = Vec::new();
     for name in names {
-        let had_process = std::env::var_os(&name).is_some();
-        unsafe {
-            std::env::remove_var(&name);
+        let had_process = std::env::var_os(&name).is_some() && !is_process_env_cleared(&name);
+        if had_process {
+            mark_process_env_cleared(name.clone());
         }
         let removed_user = remove_user_env && remove_user_env_value(&name)?;
         removed.push(EnvConflictRemoval {
@@ -358,5 +385,21 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].name, "OPENAI_API_KEY");
         assert!(conflicts[0].value_present);
+    }
+
+    #[test]
+    fn cleared_process_vars_are_filtered_from_detection_without_mutating_process_env() {
+        let name = "OPENAI_CODEX_PLUS_CLEARED_FILTER_TEST";
+        mark_process_env_cleared(name.to_string());
+        assert!(is_process_env_cleared(name));
+        assert!(
+            !detect_env_conflicts()
+                .iter()
+                .any(|conflict| conflict.name == name)
+        );
+        cleared_process_env_vars()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
     }
 }

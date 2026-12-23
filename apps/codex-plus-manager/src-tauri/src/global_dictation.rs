@@ -20,6 +20,15 @@ pub fn save_and_apply_config(config: &GlobalDictationConfig) -> anyhow::Result<(
     update_config(config, codex_plus_core::global_dictation::save_config)
 }
 
+/// 进程退出时注销全局听写热键并释放监听线程/句柄。
+pub fn stop() {
+    if let Some(lock) = REGISTRATION.get()
+        && let Ok(mut registration) = lock.lock()
+    {
+        *registration = None;
+    }
+}
+
 fn update_config(
     config: &GlobalDictationConfig,
     persist: impl FnOnce(&GlobalDictationConfig) -> anyhow::Result<()>,

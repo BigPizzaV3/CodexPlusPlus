@@ -35,9 +35,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
-  # 发布后触发官网重新部署（gh workflow run pages.yml）。
-  actions: write
+  contents: read
 
 # 同一个 tag 的两轮不要并发上传附件。
 concurrency:
@@ -48,12 +46,23 @@ jobs:
   prepare:
     name: Prepare draft Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_TAG format: $RELEASE_TAG"
+            exit 1
+          fi
+
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
@@ -101,6 +110,8 @@ jobs:
   windows-installer:
     name: Windows installer (${{ matrix.windows_arch }})
     needs: prepare
+    permissions:
+      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: ${{ matrix.runner }}
     # arm64 不参与发布门槛（同 Linux .deb）：失败只少 arm64 附件，x64 / macOS 照常发布，事后补跑。
@@ -297,6 +308,8 @@ jobs:
 
   macos-dmg:
     needs: [prepare, macos-build]
+    permissions:
+      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     # 单个通用包（universal）同时支持 Intel 与 Apple Silicon，
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
@@ -452,6 +465,8 @@ jobs:
   # Linux .deb（#2820）。不参与发布门槛：失败只少这一个附件，Windows / macOS 照常发布。
   linux-deb:
     needs: prepare
+    permissions:
+      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux DEB (Ubuntu 24.04, ${{ matrix.deb_arch }})
     strategy:
@@ -600,6 +615,8 @@ jobs:
   # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-pacman:
     needs: prepare
+    permissions:
+      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux pacman (Arch Linux, x86_64)
     timeout-minutes: 45
@@ -665,7 +682,7 @@ jobs:
           set -euo pipefail
           version="${RELEASE_VERSION#[vV]}"
           # 与本地相同的一条命令：装依赖 → 构建前端 → cargo build → makepkg → 校验。
-          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh \"$version\""
+          sudo -u builder -H bash -c 'cd "$1" && bash scripts/installer/linux/build-pacman.sh "$2"' _ "$GITHUB_WORKSPACE" "$version"
 
       - name: Stage pacman package
         shell: bash
@@ -703,6 +720,8 @@ jobs:
   # Fedora / RHEL .rpm 包（#3147）。与 .deb / pacman 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-rpm:
     needs: prepare
+    permissions:
+      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux RPM (Fedora, x86_64)
     timeout-minutes: 45
@@ -786,6 +805,10 @@ jobs:
 
   latest-json:
     name: Upload checksums, latest.json and publish
+    permissions:
+      contents: write
+      # 发布后触发官网重新部署（gh workflow run pages.yml）。
+      actions: write
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
     # macos-build 也要单独判：它失败时 macos-dmg 只会显示 skipped，光看 macos-dmg 会被当成「没跑这个平台」放行。
     if: always() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')

@@ -3482,7 +3482,7 @@ impl SettingsStore {
         write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         raw.remove("revision");
         let bytes = serialize_settings_bounded(&raw)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -3587,13 +3587,13 @@ impl SettingsStore {
         let bytes = self.prepare_save_bytes(settings)?;
         let committed = settings_revision(Some(&bytes));
         prepare(&committed)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         if let Err(error) = publish(&committed) {
             if self.revision()? != committed {
                 anyhow::bail!("关联产物发布失败：{error}；设置已被外部修改，未覆盖新数据");
             }
             match before {
-                Some(bytes) => atomic_write(&self.path, &bytes)?,
+                Some(bytes) => atomic_write_secret(&self.path, &bytes)?,
                 None => { fs::remove_file(&self.path)?; },
             }
             return Err(error).context("关联产物发布失败，设置已恢复");
@@ -3679,7 +3679,7 @@ impl SettingsStore {
         match snapshot {
             Some(bytes) => {
                 validate_settings_snapshot(bytes)?;
-                atomic_write(&self.path, bytes)
+                atomic_write_secret(&self.path, bytes)
             }
             None => match fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
@@ -3757,9 +3757,25 @@ impl SettingsStore {
             Value::Bool(candidate.usage_history_enabled),
         );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
-        let mut settings = normalize_settings_config_sections(
-            candidate,
-        );
+        if candidate.relay_profiles.is_empty() && existing_profile_count > 0 {
+            anyhow::bail!(
+                "拒绝写入 settings：本次更新会把供应商列表从 {} 条清空为 0 条，已保持原文件不变",
+                existing_profile_count
+            );
+        }
+        let mut settings = normalize_settings_config_sections(candidate);
+        // 保持 sparse patch 语义（不注入未修改的默认键，也不把派生 configContents 回写进顶层），
+        // 同时清理顶层 relayProfiles 中 noAuth=true 残留的明文凭据，避免与 tools.codex 分叉。
+        if let Some(profiles) = raw.get_mut("relayProfiles").and_then(Value::as_array_mut) {
+            for item in profiles.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if obj.get("noAuth") == Some(&Value::Bool(true)) {
+                        obj.remove("apiKey");
+                        obj.insert("authContents".to_string(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
         raw.insert(
             "relayCommonConfigContents".to_string(),
             Value::String(settings.relay_common_config_contents.clone()),
@@ -3795,7 +3811,7 @@ impl SettingsStore {
         raw.remove("revision");
         update_weixin_outbound_revision(&mut raw, &original_raw);
         let bytes = serialize_settings_bounded(&Value::Object(raw))?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -4864,6 +4880,10 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
     "accounts",
+    "modelProtocols",
+    "directOnly",
+    "gatewayProxy",
+    "accountId",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -5259,6 +5279,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
 
+/// 敏感文件原子写入：在 Unix 上创建临时文件时即强制 `0o600`，且替换前始终收紧为 `0o600`
+/// （绝不继承原文件更宽的 `0o644` 权限）。
+pub fn atomic_write_secret(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, |file| file.write_all(content), false, true)
+}
+
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
 /// 完整字节拼在内存里。大文件（如历史会话的 rollout JSONL）走这条路径。
 pub fn atomic_write_with(
@@ -5271,7 +5297,16 @@ pub fn atomic_write_with(
 pub(crate) fn atomic_write_stream(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    preserve_windows_dacl: bool,
+) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, write_contents, preserve_windows_dacl, false)
+}
+
+fn atomic_write_stream_inner(
+    path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
     _preserve_windows_dacl: bool,
+    secret: bool,
 ) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
@@ -5283,22 +5318,30 @@ pub(crate) fn atomic_write_stream(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(target) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", target.display()));
+    // 保留原文件权限：临时文件默认权限不一定和它一致；敏感文件强制 0o600，绝不放宽。
+    let existing_permissions = if secret {
+        None
+    } else {
+        match fs::metadata(target) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read permissions for {}", target.display()));
+            }
         }
     };
     let temp_path = temp_path_for(target);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(permissions) = &existing_permissions {
+    {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(permissions.mode() & 0o600);
+        if secret {
+            options.mode(0o600);
+        } else if let Some(permissions) = &existing_permissions {
+            options.mode(permissions.mode() & 0o600);
+        }
     }
     // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
     let mut temp_file = options.open(&temp_path)
@@ -5327,8 +5370,21 @@ pub(crate) fn atomic_write_stream(
                 return Err(error);
             }
         }
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        } else if let Some(permissions) = existing_permissions {
+            temp_file.set_permissions(permissions)?;
+        }
+        #[cfg(not(unix))]
         if let Some(permissions) = existing_permissions {
             temp_file.set_permissions(permissions)?;
         }

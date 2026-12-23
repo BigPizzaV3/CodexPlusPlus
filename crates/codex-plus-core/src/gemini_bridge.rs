@@ -189,19 +189,38 @@ pub fn gemini_generation(model: &str) -> u32 {
     digits.parse::<u32>().unwrap_or(0)
 }
 
+fn is_thought_part(part: &Value) -> bool {
+    match part.get("thought") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn summary_disabled(summary: Option<&str>) -> bool {
+    summary.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled"
+        )
+    })
+}
+
 /// 判断 Gemini 请求体里的 `thinkingConfig`：
 /// - Gemini 3+ 使用 `thinkingLevel`；Gemini 4+ 支持 `xhigh`，Gemini 3 最高到 `high`，3 Pro 无 `medium` 升为 `high`；
-/// - Gemini 2.5 等使用 `thinkingBudget`。
-fn build_thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
+/// - Gemini 2.5 等使用 `thinkingBudget`；
+/// - 当 `reasoning.effort` 为 `none`/`off`/`disabled` 或 `reasoning.summary` 显式关闭时，`includeThoughts` 置为 `false`。
+fn build_thinking_config(model: &str, effort: Option<&str>, summary: Option<&str>) -> Option<Value> {
     let effort = effort.map(str::trim).filter(|value| !value.is_empty())?;
     let lower_effort = effort.to_ascii_lowercase();
     let lower_model = model.to_ascii_lowercase();
     let generation = gemini_generation(&lower_model);
+    let effort_disabled = matches!(lower_effort.as_str(), "none" | "off" | "disabled");
+    let include_thoughts = !effort_disabled && !summary_disabled(summary);
 
     if generation >= 3 || lower_model.contains("gemini-pro-agent") {
         let level = match lower_effort.as_str() {
-            "none" | "off" => "low",
-            "minimal" => {
+            "none" | "off" | "disabled" | "minimal" => {
                 if lower_model.contains("flash") {
                     "minimal"
                 } else {
@@ -216,17 +235,17 @@ fn build_thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
                     "high"
                 }
             }
-            "xhigh" | "max" if generation >= 4 => "xhigh",
+            "xhigh" | "max" | "ultra" | "persistent" if generation >= 4 => "xhigh",
             _ => "high",
         };
         return Some(json!({
-            "includeThoughts": true,
+            "includeThoughts": include_thoughts,
             "thinkingLevel": level,
         }));
     }
 
     let budget: i64 = match lower_effort.as_str() {
-        "none" | "off" => {
+        "none" | "off" | "disabled" => {
             if lower_model.contains("flash") {
                 0
             } else {
@@ -236,14 +255,14 @@ fn build_thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
         "minimal" => 1024,
         "low" => 4096,
         "medium" => 8192,
-        "high" | "xhigh" | "max" => 16384,
+        "high" | "xhigh" | "max" | "ultra" | "persistent" => 16384,
         _ => 8192,
     };
     if budget == 0 {
-        return Some(json!({ "thinkingBudget": 0 }));
+        return Some(json!({ "thinkingBudget": 0, "includeThoughts": false }));
     }
     Some(json!({
-        "includeThoughts": true,
+        "includeThoughts": include_thoughts,
         "thinkingBudget": budget,
     }))
 }
@@ -898,7 +917,10 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
     let effort = request_json
         .pointer("/reasoning/effort")
         .and_then(Value::as_str);
-    if let Some(thinking) = build_thinking_config(&model, effort) {
+    let summary = request_json
+        .pointer("/reasoning/summary")
+        .and_then(Value::as_str);
+    if let Some(thinking) = build_thinking_config(&model, effort, summary) {
         gen_config.insert("thinkingConfig".to_string(), thinking);
     }
     if !gen_config.is_empty() {
@@ -1039,7 +1061,7 @@ pub fn gemini_response_to_chat_completion(response: Value) -> anyhow::Result<Val
                         "arguments": args,
                     }
                 }));
-            } else if part.get("thought").and_then(Value::as_bool) == Some(true) {
+            } else if is_thought_part(part) {
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                     reasoning.push_str(text);
                 }
@@ -1266,7 +1288,7 @@ impl GeminiSseToChatSse {
                             }]),
                         );
                         self.emit_delta(output, delta, None);
-                    } else if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    } else if is_thought_part(part) {
                         if let Some(text) = part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                             let mut delta = Map::new();
                             delta.insert("reasoning_content".to_string(), json!(text));
@@ -1487,6 +1509,34 @@ mod tests {
     }
 
     #[test]
+    fn gemini_thinking_config_maps_persistent_and_ultra_to_highest_tier() {
+        for effort in ["persistent", "ultra"] {
+            let gen4 = responses_to_gemini_request(json!({
+                "model": "gemini-4-pro",
+                "reasoning": { "effort": effort },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                gen4["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "xhigh",
+                "Gemini 4 {effort}"
+            );
+            let gen25 = responses_to_gemini_request(json!({
+                "model": "gemini-2.5-pro",
+                "reasoning": { "effort": effort },
+                "input": "hi",
+            }))
+            .unwrap();
+            assert_eq!(
+                gen25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                16384,
+                "Gemini 2.5 {effort}"
+            );
+        }
+    }
+
+    #[test]
     fn unsigned_function_call_gets_skip_signature_and_missing_response_is_paired() {
         let req = json!({
             "model": "gemini-2.5-flash",
@@ -1614,5 +1664,63 @@ mod tests {
             }]
         });
         assert!(responses_to_gemini_request(top_level_encrypted).is_err());
+    }
+
+    #[test]
+    fn gemini_3_8_thinking_config_respects_disabled_effort_and_summary() {
+        let req_none = json!({
+            "model": "gemini-3.8-flash",
+            "reasoning": { "effort": "none" },
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        let out_none = responses_to_gemini_request(req_none).unwrap();
+        assert_eq!(
+            out_none["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": false, "thinkingLevel": "minimal" })
+        );
+
+        let req_summary_none = json!({
+            "model": "gemini-3.8-flash",
+            "reasoning": { "effort": "medium", "summary": "none" },
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        let out_summary_none = responses_to_gemini_request(req_summary_none).unwrap();
+        assert_eq!(
+            out_summary_none["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": false, "thinkingLevel": "medium" })
+        );
+    }
+
+    #[test]
+    fn gemini_3_8_mixed_thought_and_text_parts_stay_separated() {
+        let sse = concat!(
+            "data: {\"responseId\":\"resp_38\",\"modelVersion\":\"gemini-3.8-flash\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"先分析\",\"thought\":true,\"thoughtSignature\":\"sig_t\"},{\"text\":\"正式回答\",\"thoughtSignature\":\"sig_a\"}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_38\",\"modelVersion\":\"gemini-3.8-flash\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"补充思考\",\"thought\":\"true\"},{\"text\":\"继续正文\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let chat_sse = gemini_sse_to_chat_sse(sse);
+        assert!(chat_sse.contains("\"reasoning_content\":\"先分析\""), "{chat_sse}");
+        assert!(chat_sse.contains("\"reasoning_content\":\"补充思考\""), "{chat_sse}");
+        assert!(chat_sse.contains("\"content\":\"正式回答\""), "{chat_sse}");
+        assert!(chat_sse.contains("\"content\":\"继续正文\""), "{chat_sse}");
+        assert!(!chat_sse.contains("\"content\":\"先分析\""), "{chat_sse}");
+        assert!(!chat_sse.contains("\"content\":\"补充思考\""), "{chat_sse}");
+
+        let non_stream = gemini_response_to_chat_completion(json!({
+            "responseId": "r38",
+            "modelVersion": "gemini-3.8-flash",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "内部推理", "thought": "true", "thoughtSignature": "s1" },
+                        { "text": "最终结论", "thoughtSignature": "s2" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(non_stream["choices"][0]["message"]["reasoning_content"], "内部推理");
+        assert_eq!(non_stream["choices"][0]["message"]["content"], "最终结论");
     }
 }

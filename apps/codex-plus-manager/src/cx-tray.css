@@ -14,10 +14,10 @@
   color: hsl(var(--foreground));
 }
 
-/* 页签：和主窗口一样的胶囊（图标在上的四格分段 → 一行胶囊）。 */
+/* 页签：和主窗口一样，没有描边，选中填底色。 */
 .tray-panel .tp-tabs {
   display: flex;
-  gap: 6px;
+  gap: 4px;
   margin: 0 12px 10px;
   padding: 0;
   border: 0;
@@ -32,12 +32,12 @@
   justify-content: center;
   gap: 5px;
   padding: 0 8px;
-  border: 1px solid hsl(var(--border));
-  border-radius: 999px;
+  border: 0;
+  border-radius: var(--radius-md);
   background: transparent;
-  color: hsl(var(--foreground) / 0.8);
-  font-size: 12.5px;
-  font-weight: 450;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-body);
+  font-weight: 500;
   box-shadow: none;
 }
 
@@ -47,15 +47,13 @@
 }
 
 .tray-panel .tp-tabs .tp-tab:hover {
-  border-color: hsl(var(--input));
+  background: hsl(var(--accent) / 0.55);
   color: hsl(var(--foreground));
 }
 
 .tray-panel .tp-tabs .tp-tab[data-active="true"] {
-  border-color: hsl(var(--input));
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
-  font-weight: 500;
   box-shadow: none;
 }
 
@@ -70,7 +68,7 @@
 .tray-panel .tp-body .tp-today,
 .tray-panel .tp-body .hub-topology.tp-flow-topology {
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: hsl(var(--card));
   box-shadow: none;
 }
@@ -93,7 +91,7 @@
 
 .tray-panel .tp-section .tp-section-head {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 500;
 }
 
@@ -110,7 +108,7 @@
 
 .tray-panel .tp-body .tp-button {
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: hsl(var(--foreground) / 0.9);
 }
@@ -122,7 +120,7 @@
 
 .tray-panel .tp-body .tp-button[data-variant="primary"] {
   border-color: transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--primary));
   color: hsl(var(--primary-foreground));
 }
@@ -134,7 +132,7 @@
 /* 快捷入口：一格一块，和行一样的浅底，无描边。 */
 .tray-panel .tp-quick .tp-quick-item {
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--card));
 }
 

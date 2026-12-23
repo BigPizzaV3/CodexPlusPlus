@@ -1,22 +1,17 @@
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
-/** 网关总览：今日数字一排；任意 Agent → Codex++ → 任意供应商的三列拓扑；最近请求列表。 */
+/** 本地服务总览：任意 Agent → Codex++ → 任意供应商的三列拓扑；最近请求列表。 */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, ChevronDown, Plus } from "lucide-react";
 import { t, tf } from "./i18n";
 import {
-  agentName,
-  cacheHitRate,
-  formatMoney,
-  formatTokens,
   pendingImportCount,
   routeNarrative,
   type GatewayPayload,
   type RouteRecordView,
-  type UsageSummary,
   allGroups,
 } from "./gateway-model";
-import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
+import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";
 import { gatewayJump, publishGatewayPayload, useGatewayPayload, useGatewayState } from "./gateway-store";
 // 今日用量与 Agent 图标在 hub-shared.tsx：常驻的页面也要用，不必为它们加载整个网关总览。
@@ -27,7 +22,7 @@ import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
 import { ProviderAdder } from "./GatewayProviders";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
-import { CxCard, CxEmpty, CxLoading, CxSection, CxStats } from "./cx-layout";
+import { CxCard, CxEmpty, CxLoading, CxSection } from "./cx-layout";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -48,7 +43,7 @@ export function HubOverview({
   notify: Notify;
   onOpenAgent: (agent: string) => void;
   /** 跳到网关的某个页签或其它页面。 */
-  onNavigate: (target: "gateway" | "gatewayProviders" | "gatewayUsage" | "requestLog") => void;
+  onNavigate: (target: "gateway" | "gatewayProviders" | "requestLog") => void;
 }) {
   const { payload, error } = useGatewayState(LIVE_REFRESH_MS);
   const usage = useTodayUsage();
@@ -94,17 +89,9 @@ export function HubOverview({
     onNavigate("gatewayProviders");
   };
 
-  // 参照 Cursor 的 Customize：顶部一排今日数字，中间一张拓扑卡（Codex++ 的卖点：任意 Agent → 网关 → 多家供应商），
-  // 下面「最近请求」一个列表。现状说明不再单独写一段，拓扑图自己就说明了。
+  // 一张拓扑卡（任意 Agent → 本地服务 → 多家供应商）加「最近请求」一个列表。今日的汇总数字在首页和「用量」，这里不重复。
   return (
     <div className="hub-page cx-page">
-      <CxSection
-        aside={<button className="hub-link" onClick={() => onNavigate("gatewayUsage")} type="button">{t("用量明细")}<ArrowUpRight className="h-3.5 w-3.5" /></button>}
-        title={t("今日")}
-      >
-        <UsageStats showAgents usage={usage} />
-      </CxSection>
-
       {/* 网关状态一次都没读到：说明原因、给重试，不再一直「读取中…」。 */}
       {!payload && error ? <GatewayLoadError error={error} /> : null}
 
@@ -269,34 +256,6 @@ function FeedRow({ entry, record, payload }: { entry: FlowEntry; record: RouteRe
       ) : null}
     </li>
   );
-}
-
-/** 今日数字一排（CxStats）：调用、成功率、Tokens、估算费用。读取中或还没请求时照样占位，版面不跳。 */
-function UsageStats({ usage, showAgents }: { usage: UsageSummary | null; showAgents: boolean }) {
-  const totals = usage?.totals;
-  const rate = totals ? successRate(totals) : null;
-  const cache = totals ? cacheHitRate(totals) : null;
-  const cost = (usage?.costs ?? []).filter((item) => item.amount > 0).map((item) => formatMoney(item.amount, item.currency)).join(" + ");
-  const empty = !usage ? t("读取中…") : totals?.calls === 0 ? t("今天还没有经过本地服务的请求。") : null;
-  const splitText = showAgents && usage ? agentSplitText(usage) : null;
-  return (
-    <CxStats
-      items={[
-        { label: t("调用"), value: totals ? totals.calls : "—", hint: empty ?? (splitText ? <span aria-label={t("按 Agent 拆分")} className="hub-split-text">{splitText}</span> : null), hintTitle: empty ?? splitText ?? undefined },
-        { label: t("成功率"), value: rate === null ? "—" : `${(rate * 100).toFixed(1)}%`, hint: totals?.errors ? tf("{0} 次出错", [totals.errors]) : null },
-        { label: "Tokens", value: totals?.calls ? formatTokens(totals.inputTokens + totals.outputTokens) : "—", hint: cache === null ? null : tf("缓存命中 {0}%", [Math.round(cache * 100)]) },
-        { label: t("估算费用"), value: cost || "—", hint: cost ? null : t("在供应商里填上价格后估算") },
-      ]}
-    />
-  );
-}
-
-/** 今日调用按 Agent 拆分，一行文字（「Codex 56% · Claude Code 44%」）。 */
-function agentSplitText(usage: UsageSummary): string | null {
-  const groups = usage.byAgent;
-  const agentTotal = groups.reduce((sum, group) => sum + group.calls, 0) || 1;
-  if (!groups.length) return null;
-  return groups.map((group) => `${agentName(group.key)} ${Math.round((group.calls / agentTotal) * 100)}%`).join(" · ");
 }
 
 type Path = { d: string; tone: HubLink["tone"]; weight: number; key: string; x1: number; y1: number; x2: number; y2: number };

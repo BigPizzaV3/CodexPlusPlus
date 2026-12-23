@@ -5,7 +5,7 @@ import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalList
 import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { ArrowDownAZ, ArrowDownUp, ArrowDownZA, BookOpen, ChevronDown, ChevronsDown, ChevronsUp, CloudDownload, FolderPlus, GitBranch, GripVertical, Link, RefreshCw, X } from "lucide-react";
+import { ArrowDownAZ, ArrowDownUp, ArrowDownZA, BookOpen, ChevronDown, ChevronsDown, ChevronsUp, CloudDownload, FolderPlus, GripVertical, Link, RefreshCw, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { appConfirm, appPrompt } from "./app-dialog";
 import { matchesManagementQuery, skillRepoKey } from "./management-model";
@@ -450,7 +450,13 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
   // 每组展开了多少行（默认 SKILL_GROUP_PAGE）。
   const [rowLimits, setRowLimits] = useState<Record<string, number>>({});
-  const [storedGroups] = useState(() => readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY)));
+  const [storedGroups] = useState(() => {
+    try {
+      return readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+    } catch {
+      return readSkillGroupStorage(null);
+    }
+  });
   const [customGroupNames, setCustomGroupNames] = useState<string[]>(storedGroups.names);
   const [customGroupAssignments, setCustomGroupAssignments] = useState<Record<string, string>>(storedGroups.assignments);
   const [assignmentsByIdentity, setAssignmentsByIdentity] = useState<Record<string, string>>(storedGroups.assignmentsByIdentity);
@@ -458,8 +464,12 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [groupSortDirection, setGroupSortDirection] = useState<SkillGroupSortDirection | null>(storedGroups.sortDirection);
   const [groupAliases] = useState<Record<string, string>>(storedGroups.aliases);
   useEffect(() => {
-    const stored = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
-    localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify({ ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection }));
+    try {
+      const stored = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+      localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify({ ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection }));
+    } catch {
+      // 受限 WebView / 存储配额满时忽略持久化失败，保留本次会话分组状态。
+    }
   }, [customGroupNames, customGroupAssignments, assignmentsByIdentity, groupOrder, groupSortDirection]);
   const groupSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
@@ -1024,6 +1034,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const visibleCount = groups.reduce((sum, group) => sum + group.items.length, 0);
   const readFailed = !data ? Boolean(loadError) : !data.inventoryOk && !data.skills.length;
   const refreshCommand = tab === "installed" ? "list_installed_skills" : "refresh_skill_catalog";
+  const refreshLabel = tab === "installed" ? t(pageLoading ? "刷新中…" : "刷新已安装") : t(pageLoading ? "刷新目录中" : "刷新目录");
   const openRepoWorkspace = () => { setRepoOpen(true); void load("list_installed_skills", true); };
   const emptyState = visibleCount ? null
     : !data && pageLoading ? <CxLoading label={t("正在读取 Skills…")} rows={5} />
@@ -1036,25 +1047,23 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   return <div className="mg-page cx-page mg-skills-page">
     <PageHeader icon={<BookOpen size={20}/>} title="Skills" actions={<>
       {data?.overviewOnly && data.inventoryOk && <small role="status">{loadError || t("正在核对本地版本和备份…")}</small>}
-      <Button onClick={() => { if (tab === "installed") installers?.discover(true); void load(refreshCommand); }} disabled={writing || pageLoading}><RefreshCw size={14} className={pageLoading ? "animate-spin" : undefined}/>{tab === "installed" ? t(pageLoading ? "刷新中…" : "刷新已安装") : t(pageLoading ? "刷新目录中" : "刷新目录")}</Button>
+      <button type="button" className="mg-icon-button" aria-label={refreshLabel} title={refreshLabel} onClick={() => { if (tab === "installed") installers?.discover(true); void load(refreshCommand); }} disabled={writing || pageLoading}><RefreshCw size={15} className={pageLoading ? "animate-spin" : undefined}/></button>
+      {agentSettings}
+      <button type="button" className="cx-primary" onClick={openRepoWorkspace}><Link size={14}/>{t("管理仓库")}</button>
       <Menu>
         <MenuItem onClick={() => void importLocalSkills()} disabled={busy}>{t("从本地目录导入")}</MenuItem>
         <MenuItem onClick={() => void run("import_ccs_skills", {})} disabled={busy}>{t("从 cc-switch 导入")}</MenuItem>
         <MenuItem onClick={() => void importSkillBundle()} disabled={busy} title={t("导入另一台电脑导出的迁移包，恢复 Skill、分组和各 Agent 的启用状态")}>{t("导入迁移包")}</MenuItem>
         <MenuItem onClick={() => setBundleExportOpen(true)} disabled={busy || !data} title={t("把分组里的 Skill 连同分组、各 Agent 的启用状态导出成一个 zip，便于换电脑")}>{t("导出迁移包")}</MenuItem>
+        <MenuItem onClick={() => setMatchTarget({})} disabled={busy || !data} title={t("为本地 Skill 找到对应的 GitHub 仓库来源")}>{t("匹配仓库")}</MenuItem>
         <MenuItem onClick={() => setDuplicatesOpen(true)} disabled={busy}>{t("预览重复副本")}</MenuItem>
         <MenuItem onClick={() => setBackupsOpen(true)} disabled={busy}>{t("查看 Skill 备份")}</MenuItem>
       </Menu>
     </>} />
-    <CxToolbar query={query} onQuery={setQuery} placeholder={t("搜索 Skills 或仓库")}>
-      {agentSettings}
-      <button type="button" className="cx-primary" onClick={openRepoWorkspace}><Link size={15}/>{t("管理仓库")}</button>
-    </CxToolbar>
     <CxFilters label="Skills" value={tab} onChange={(next) => { setTab(next); if (next === "installed" && tab !== next) void load("list_installed_skills", true); }}
       items={[{ id: "installed", label: t("已安装"), count: installedCount }, { id: "discover", label: t("发现"), count: discoverCount }]}
+      search={<CxToolbar query={query} onQuery={setQuery} placeholder={t("搜索 Skills 或仓库")} />}
       trailing={<>
-        {tab === "installed" && <button type="button" className="cx-secondary cx-skill-match" title={t("为本地 Skill 找到对应的 GitHub 仓库来源")} aria-label={t("匹配仓库")}
-          disabled={busy || !data} onClick={() => setMatchTarget({})}><GitBranch size={14} aria-hidden="true"/><span>{t("匹配仓库")}</span></button>}
         {tab === "installed" && <button type="button" className="mg-icon-button" title={t("新建分组")} aria-label={t("新建分组")}
           onClick={createCustomGroup}><FolderPlus size={16}/></button>}
         <button type="button" className="mg-icon-button" disabled={busy || !data}

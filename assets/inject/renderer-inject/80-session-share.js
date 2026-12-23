@@ -241,6 +241,7 @@
     text.textContent = typeof codexPlusT === "function" ? codexPlusT(String(message ?? "")) : message;
     toast.appendChild(text);
     if (undoToken) {
+      toast.dataset.toastHasAction = "true";
       const undo = document.createElement("button");
       undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
@@ -257,6 +258,7 @@
       });
       toast.appendChild(undo);
     } else if (settings.actionLabel && typeof settings.onAction === "function") {
+      toast.dataset.toastHasAction = "true";
       const action = document.createElement("button");
       action.textContent = typeof codexPlusT === "function" ? codexPlusT(String(settings.actionLabel)) : settings.actionLabel;
       action.addEventListener("click", async () => {

@@ -18,7 +18,7 @@ const DETACHED_ACCOUNT_STATE_VERSION: u64 = 1;
 /// 合并旧账号项目时不带过来的键：排队中的追问搬到别的身份下可能被重放。
 const ACCOUNT_SCOPE_MERGE_SKIP_KEYS: &[&str] = &["queued-follow-ups"];
 
-const WORKSPACE_PATH_ARRAY_KEYS: &[&str] = &["electron-saved-workspace-roots", "project-order"];
+const WORKSPACE_PATH_ARRAY_KEYS: &[&str] = &["electron-saved-workspace-roots"];
 
 const ACTIVE_WORKSPACE_ROOTS_KEY: &str = "active-workspace-roots";
 
@@ -155,6 +155,11 @@ pub fn sync_app_state_after_provider_switch(home: &Path) -> anyhow::Result<AppSt
     }
     if let Some(snapshot) = load_snapshot(home)? {
         merge_safe_snapshot(&mut state, &snapshot, &mut changed_keys);
+    }
+    // atom 键名迁移放在快照回填之后：若当前仅留旧键 service-tier-default，允许快照先补回
+    // 缺失的 default-service-tier，同时保证已存在的新键不会被旧快照覆盖。
+    if !account_scoped {
+        normalize_current_atom_state(&mut state, &mut changed_keys);
     }
 
     let next = Value::Object(state);
@@ -799,6 +804,9 @@ fn normalize_current_state(state: &mut Map<String, Value>, changed: &mut BTreeSe
             replace_if_changed(state, key, next, changed);
         }
     }
+}
+
+fn normalize_current_atom_state(state: &mut Map<String, Value>, changed: &mut BTreeSet<String>) {
     if let Some(value) = state
         .get("electron-persisted-atom-state")
         .and_then(Value::as_object)
@@ -886,10 +894,12 @@ fn merge_safe_snapshot(
             replace_if_changed(target, key, value.clone(), changed);
         }
     }
-    // 新版 Codex 的项目键：快照里有就带回来。当前 state 缺或比快照旧就用快照那份，
-    // 半截状态被 merge 时这些键不至于凭空消失（#2876 / #2707）。
+    // 新版 Codex 的项目键：仅在当前 state 缺失或为 null 时从快照回填，
+    // 既能防止半截状态把项目键截掉（#2876 / #2707），也不覆盖当前更新的项目数据。
     for key in PASS_THROUGH_STATE_KEYS {
-        if let Some(value) = snapshot.get(*key) {
+        if matches!(target.get(*key), None | Some(Value::Null))
+            && let Some(value) = snapshot.get(*key)
+        {
             replace_if_changed(target, key, value.clone(), changed);
         }
     }
@@ -903,7 +913,9 @@ fn merge_safe_snapshot(
             .cloned()
             .unwrap_or_default();
         for (key, value) in safe_atom_state(snapshot_atom) {
-            atom.insert(key, value);
+            if matches!(atom.get(&key), None | Some(Value::Null)) {
+                atom.insert(key, value);
+            }
         }
         normalize_atom_state(&mut atom);
         replace_if_changed(
@@ -1137,10 +1149,18 @@ fn dedupe_paths(paths: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for path in paths {
-        let comparable = path
-            .replace('/', r"\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
+        let comparable = if is_windows_style_path(&path) {
+            path.replace('/', r"\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        } else {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() && path.starts_with('/') {
+                "/".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         if seen.insert(comparable) {
             result.push(path);
         }
@@ -1180,13 +1200,33 @@ fn dedupe_strings(items: Vec<String>) -> Vec<String> {
     result
 }
 
+fn is_windows_style_path(path: &str) -> bool {
+    if cfg!(windows) && !path.starts_with('/') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2).is_none_or(|b| matches!(b, b'/' | b'\\'));
+    let is_unc = path.starts_with(r"\\");
+    is_drive || is_unc
+}
+
 fn normalize_desktop_path(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut path = trimmed.replace('/', r"\");
-    while path.len() > 3 && path.ends_with('\\') {
+    if is_windows_style_path(trimmed) {
+        let mut path = trimmed.replace('/', r"\");
+        while path.len() > 3 && path.ends_with('\\') {
+            path.pop();
+        }
+        return Some(path);
+    }
+    let mut path = trimmed.to_string();
+    while path.len() > 1 && path.ends_with('/') {
         path.pop();
     }
     Some(path)
@@ -1223,4 +1263,63 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_desktop_path_preserves_posix_and_normalizes_windows_paths() {
+        assert_eq!(
+            normalize_desktop_path("/Users/alice/repo").as_deref(),
+            Some("/Users/alice/repo")
+        );
+        assert_eq!(
+            normalize_desktop_path("/Users/alice/repo///").as_deref(),
+            Some("/Users/alice/repo")
+        );
+        assert_eq!(normalize_desktop_path("/").as_deref(), Some("/"));
+        assert_eq!(
+            normalize_desktop_path("C:/work/app/").as_deref(),
+            Some(r"C:\work\app")
+        );
+        assert_eq!(
+            normalize_desktop_path(r"\\server\share\dir\").as_deref(),
+            Some(r"\\server\share\dir")
+        );
+    }
+
+    #[test]
+    fn merge_safe_snapshot_backfills_missing_without_clobbering_newer_keys() {
+        let mut target: Map<String, Value> = serde_json::from_value(json!({
+            "local-projects": { "new-proj": { "name": "New" } },
+            "project-order": ["new-proj"],
+            "electron-persisted-atom-state": {
+                "sidebar-width": 360,
+                "default-service-tier": "flex"
+            }
+        }))
+        .unwrap();
+        let snapshot: Map<String, Value> = serde_json::from_value(json!({
+            "local-projects": { "old-proj": { "name": "Old" } },
+            "project-order": ["old-proj"],
+            "project-appearances": { "old-proj": { "icon": "📦" } },
+            "electron-persisted-atom-state": {
+                "sidebar-width": 280,
+                "default-service-tier": "priority",
+                "enter-behavior": "cmdAlways"
+            }
+        }))
+        .unwrap();
+        let mut changed = BTreeSet::new();
+        merge_safe_snapshot(&mut target, &snapshot, &mut changed);
+
+        assert_eq!(target["local-projects"], json!({ "new-proj": { "name": "New" } }));
+        assert_eq!(target["project-order"], json!(["new-proj"]));
+        assert_eq!(target["project-appearances"], json!({ "old-proj": { "icon": "📦" } }));
+        assert_eq!(target["electron-persisted-atom-state"]["sidebar-width"], 360);
+        assert_eq!(target["electron-persisted-atom-state"]["default-service-tier"], "flex");
+        assert_eq!(target["electron-persisted-atom-state"]["enter-behavior"], "cmdAlways");
+    }
 }

@@ -238,11 +238,8 @@ fn main() {
             codex_plus_manager_lib::focus_existing_manager_window();
         }
     }
-    if std::env::args().any(|arg| arg == "--show-update") {
-        unsafe {
-            std::env::set_var("CODEX_PLUS_SHOW_UPDATE", "1");
-        }
-    }
+    // `--show-update` 已由 `commands::startup_should_show_update()` 直接从 `std::env::args()`
+    // （并兼容外部 `CODEX_PLUS_SHOW_UPDATE=1`）读取，无需在此处 `set_var`。
     codex_plus_manager_lib::run();
 }
 
@@ -285,7 +282,9 @@ fn claude_extension_options(args: &[std::ffi::OsString]) -> anyhow::Result<Claud
 fn run_claude_extension_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let options = claude_extension_options(args)?;
     if let Some(directory) = options.state_dir {
-        // 独立 stdio 入口尚未启动线程；插件必须使用所属管理器的状态目录。
+        // SAFETY: 独立 stdio 入口在 `main()` 最早阶段同步进入（此前仅执行
+        // `codex_login_proxy::run_if_invoked()` 的路径检查与 `args_os()`，未启动任何线程
+        // 或异步运行时），此时修改进程环境变量不存在并发读写竞态；插件必须使用所属管理器的状态目录。
         unsafe { std::env::set_var(codex_plus_core::paths::STATE_DIR_ENV, directory) };
     }
     codex_plus_core::extension_claude::run_mcp_cli(options.settings_path)

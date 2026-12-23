@@ -646,9 +646,104 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|index| index + from)
 }
 
+/// 单次生图响应最多内联下载的图片张数上限，避免超大 `data[]` 触发放大攻击。
+const MAX_INLINE_IMAGE_URLS: usize = 16;
+/// 单张内联下载图片的最大字节数（32 MiB），防止无界 `response.bytes()` 导致 OOM。
+const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 规范化 IPv4/IPv6（含 IPv4-mapped IPv6）并拦截本机、私网、链路本地、CGNAT、ULA 等非公网地址。
+fn is_blocked_image_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_blocked_image_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+    {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_blocked_image_ip)
+}
+
+fn validate_image_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if is_blocked_image_host(host) {
+        return None;
+    }
+    Some(url)
+}
+
+fn has_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|val| !val.trim().is_empty())
+        })
+}
+
+/// 构造生图 URL 内联下载专用 client：禁用重定向（防 302 跳转至内网/非 HTTPS），沿用该供应商的代理与 CA 设置。
+pub(crate) fn image_download_client_for_relay(
+    relay: &RelayProfile,
+) -> anyhow::Result<reqwest::Client> {
+    let ua = if relay.user_agent.trim().is_empty() {
+        format!("CodexPlusPlus/{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        relay.user_agent.trim().to_string()
+    };
+    let mut builder = reqwest::Client::builder()
+        .user_agent(ua)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = crate::relay_proxy::proxy_for_relay(relay) {
+        if crate::relay_proxy::is_direct_proxy(&proxy) {
+            builder = builder.no_proxy();
+        } else {
+            builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?);
+        }
+    }
+    Ok(crate::http_client::apply_configured_ca_certificate(builder)?.build()?)
+}
+
 /// 生图返回里只给了链接（`url`）、没给图片数据（`b64_json`）的，把图下载下来补成 `b64_json`。
 /// Codex 只认 `b64_json`（缺了会报 missing field `b64_json`），而不少中转站默认返回链接。
-/// `data:` 链接直接取出里面的数据；下载失败的那张原样保留，交给 Agent 自己报错。
+/// `data:` 链接直接取出里面的数据；仅允许 `https://` 非私网目标并限制张数与体积，下载失败的那张原样保留。
 pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return body;
@@ -660,7 +755,11 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
         return body;
     };
     let mut changed = false;
+    let mut inlined = 0usize;
     for item in items.iter_mut() {
+        if inlined >= MAX_INLINE_IMAGE_URLS {
+            break;
+        }
         let has_data = item
             .get("b64_json")
             .and_then(serde_json::Value::as_str)
@@ -671,8 +770,10 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
         if has_data {
             continue;
         }
+        inlined += 1;
         let data = if let Some(rest) = url.strip_prefix("data:") {
             rest.split_once(";base64,")
+                .filter(|(_, data)| data.len() <= MAX_INLINE_IMAGE_BYTES.saturating_mul(4) / 3 + 4)
                 .map(|(_, data)| data.to_string())
         } else {
             download_base64(client, url).await
@@ -716,19 +817,64 @@ fn ensure_openai_image_created_at(body: Vec<u8>, now_secs: u64) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or(body)
 }
 
-async fn download_base64(client: &reqwest::Client, url: &str) -> Option<String> {
+async fn read_capped_base64(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
     use base64::Engine;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+async fn download_base64(client: &reqwest::Client, url: &str) -> Option<String> {
+    let parsed = validate_image_url(url)?;
+    let host = parsed.host_str()?;
+    let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed_host.parse::<std::net::IpAddr>().is_err() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        match tokio::net::lookup_host((trimmed_host, port)).await {
+            Ok(addrs) => {
+                let mut any = false;
+                for addr in addrs {
+                    any = true;
+                    if is_blocked_image_ip(addr.ip()) {
+                        return None;
+                    }
+                }
+                if !any && !has_env_proxy() {
+                    return None;
+                }
+            }
+            Err(_) => {
+                if !has_env_proxy() {
+                    return None;
+                }
+            }
+        }
+    }
     let response = client
-        .get(url)
+        .get(parsed)
         .timeout(std::time::Duration::from_secs(120))
         .send()
         .await
         .ok()?;
-    if !response.status().is_success() {
+    // 纵深防御：即使调用方传入了允许重定向的 client，也拒绝跳转到非 https 或内网目标。
+    if validate_image_url(response.url().as_str()).is_none() {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    read_capped_base64(response, MAX_INLINE_IMAGE_BYTES).await
 }
 
 /// 这个上游答复是否该换下一家再试：鉴权失败、限流、上游出错。
@@ -762,6 +908,8 @@ mod tests {
             auto_compact: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             relay: RelayProfile {
                 id: id.to_string(),
                 name: id.to_string(),
@@ -906,34 +1054,131 @@ mod tests {
         use base64::Engine;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut stream, _) = server.accept().await.unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!")
-                .await;
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = server.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 1024];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..n]);
+                if head.starts_with("GET /small.png ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nPNG!\r\n0\r\n\r\n",
+                        )
+                        .await;
+                } else if head.starts_with("GET /big.png ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+                        )
+                        .await;
+                } else if head.starts_with("GET /redir ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
         });
+
+        // 1. data: 链接与已有 b64_json 正常处理，而 http:// 或内网/回环 URL 必须被拦截不内联。
         let body = serde_json::json!({ "data": [
-            { "url": format!("http://{address}/cat.png") },
+            { "url": format!("http://{address}/small.png") },
+            { "url": "https://127.0.0.1/cat.png" },
+            { "url": "https://[::ffff:169.254.169.254]/latest/meta-data" },
             { "url": "data:image/png;base64,QUJD" },
             { "b64_json": "already", "url": "http://unused" }
         ]});
-        let out =
-            inline_image_urls(serde_json::to_vec(&body).unwrap(), &reqwest::Client::new()).await;
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let out = inline_image_urls(serde_json::to_vec(&body).unwrap(), &no_redir_client).await;
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(
-            value["data"][0]["b64_json"],
-            base64::engine::general_purpose::STANDARD.encode(b"PNG!")
-        );
-        assert_eq!(value["data"][1]["b64_json"], "QUJD");
-        assert_eq!(value["data"][2]["b64_json"], "already");
+        assert!(value["data"][0].get("b64_json").is_none(), "http:// 回环地址必须被拒绝");
+        assert!(value["data"][1].get("b64_json").is_none(), "https://127.0.0.1 必须被拒绝");
+        assert!(value["data"][2].get("b64_json").is_none(), "IPv4-mapped link-local 必须被拒绝");
+        assert_eq!(value["data"][3]["b64_json"], "QUJD");
+        assert_eq!(value["data"][4]["b64_json"], "already");
         // 不是 JSON 的原样返回。
         assert_eq!(
-            inline_image_urls(b"oops".to_vec(), &reqwest::Client::new()).await,
+            inline_image_urls(b"oops".to_vec(), &no_redir_client).await,
             b"oops"
         );
+
+        // 2. 流式限长读取与禁止重定向验证。
+        let resp_ok = no_redir_client
+            .get(format!("http://{address}/small.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_capped_base64(resp_ok, 8).await.as_deref(),
+            Some(base64::engine::general_purpose::STANDARD.encode(b"PNG!").as_str())
+        );
+        let resp_big = no_redir_client
+            .get(format!("http://{address}/big.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_capped_base64(resp_big, 8).await, None, "超过字节上限必须丢弃");
+        let resp_redir = no_redir_client
+            .get(format!("http://{address}/redir"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_capped_base64(resp_redir, 8).await, None, "302 重定向不得视为成功下载");
+
+        // 3. data[] 超过 MAX_INLINE_IMAGE_URLS 张时截断处理。
+        let many: Vec<_> = (0..MAX_INLINE_IMAGE_URLS + 2)
+            .map(|_| serde_json::json!({ "url": "data:image/png;base64,QUJD" }))
+            .collect();
+        let capped_out = inline_image_urls(
+            serde_json::to_vec(&serde_json::json!({ "data": many })).unwrap(),
+            &no_redir_client,
+        )
+        .await;
+        let capped_val: serde_json::Value = serde_json::from_slice(&capped_out).unwrap();
+        let inlined_count = capped_val["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item.get("b64_json").is_some())
+            .count();
+        assert_eq!(inlined_count, MAX_INLINE_IMAGE_URLS);
+
+        accept_task.await.unwrap();
+    }
+
+    #[test]
+    fn validate_image_url_allows_public_https_and_blocks_ssrf_targets() {
+        assert!(validate_image_url("https://cdn.example.com/img.png").is_some());
+        for blocked in [
+            "http://cdn.example.com/img.png",
+            "file:///etc/passwd",
+            "https://user:pass@cdn.example.com/img.png",
+            "https://localhost/img.png",
+            "https://foo.localhost/img.png",
+            "https://127.0.0.1/img.png",
+            "https://10.0.0.1/img.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/img.png",
+            "https://[::1]/img.png",
+            "https://[::ffff:127.0.0.1]/img.png",
+            "https://[::ffff:169.254.169.254]/img.png",
+            "https://[::ffff:10.0.0.1]/img.png",
+            "https://[fe80::1]/img.png",
+            "https://[fc00::1]/img.png",
+        ] {
+            assert!(
+                validate_image_url(blocked).is_none(),
+                "SSRF URL should be rejected: {blocked}"
+            );
+        }
     }
 
     #[test]

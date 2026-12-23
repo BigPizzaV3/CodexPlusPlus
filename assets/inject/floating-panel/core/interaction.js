@@ -90,6 +90,7 @@
     state.position = savedPosition();
     state.root = document.createElement("div");
     state.root.setAttribute(ROOT_ATTR, "true");
+    state.root.setAttribute("data-codex-plus-ext", "floating-panel");
 
     state.fab = document.createElement("button");
     state.fab.className = "csw-fab";
@@ -166,7 +167,7 @@
     state.glass.addEventListener("click", onGlassClick);
     resetGlassPointer();
     state.keyHandler = onKeyDown;
-    document.addEventListener("keydown", state.keyHandler, true);
+    window.addEventListener("keydown", state.keyHandler, true);
     window.addEventListener("resize", onResize);
     installEyeTracking();
     installThemeObserver();

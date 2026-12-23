@@ -61,6 +61,7 @@
     "Codex 插件市场请求失败": "Codex plugin marketplace request failed",
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex is currently aggregated via Local Service. Click Use on any provider to switch directly (Local Service will disconnect automatically).",
+    "Codex 现在为直连模式。可先查看聚合列表，确认后点下方「切换到聚合」接入本地服务。": "Codex is currently in direct mode. Browse aggregate providers below, then click Switch to aggregate to connect to Local Service.",
     "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex UI and built-in Plugin availability is mostly controlled by Statsig remote flags. Overrides here affect only local UI and local Plugin capabilities; server-side features (Cloud tasks, real quotas) are unchanged. Selections are saved in Codex++ settings and ",
     "Codex 界面还没准备好，稍后再试": "Codex UI is not ready yet. Try again shortly",
     "Codex 的实时配置被改过": "Live Codex config was modified",
@@ -1688,7 +1689,7 @@
     "通知里不带媒体": "Omit Media in Notifications",
     "通过原生桌面操控服务操作本机应用窗口，也是 Record & Replay 与 Messages 的前置能力。": "Control local app windows via the native desktop service; also required by Record & Replay and Messages.",
     "通过：退出码 0。": "Passed: exit code 0.",
-    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。": "Some macOS Plugins (Record &amp; Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory.",
+    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record &amp; Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page.",
     "部分操作无法撤销，原对话保留。": "Some actions could not be undone; original conversation kept.",
     "配置不完整": "Incomplete configuration",
     "配置键不合法": "Invalid config key",
@@ -1809,7 +1810,14 @@
     "等待额度恢复，之后自动继续": "Waiting for quota to recover, then auto-continuing",
     "暂时查不到额度，确认恢复后才会自动继续": "Quota can't be read right now; will continue only once recovery is confirmed",
     "连续 3 次继续后额度仍不够，已暂停": "Paused after 3 consecutive quota failures",
-    "重新开启": "Re-enable"
+    "重新开启": "Re-enable",
+    "已恢复原来的登录身份": "Restored original sign-in identity",
+    "当前账号由 Codex++ 管理": "Account Managed by Codex++",
+    "当前已开启「解锁更多入口」（由 Codex++ 托管登录状态），Codex 原生「退出登录」不会生效。请前往 Codex++「连接与供应商 → Codex 登录身份」切换账号或关闭解锁，修改后重启 Codex 生效。": "\"Unlock more entries\" is enabled (sign-in state is managed by Codex++), so native Codex Log Out will not take effect. Go to Codex++ Connection & Providers → Codex sign-in identity to switch accounts or disable unlock, then restart Codex.",
+    "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。": "Your sign-in identity is managed by Codex++ under Codex sign-in identity, so native Log Out may not switch accounts. Go to Codex++ Connection & Providers → Codex sign-in identity to switch or sign out, then restart Codex.",
+    "知道了": "Got it",
+    "前往切换账号": "Switch Account",
+    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record & Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page."
   },
   "patterns": [
     [

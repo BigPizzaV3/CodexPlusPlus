@@ -99,7 +99,7 @@
 :root .shell .gw-agent-row .cx-row-icon.gw-agent-icon-box {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--accent));
 }
 
@@ -139,7 +139,7 @@
   border: 0;
   background: transparent;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-agent-row .gw-agent-badge::before {
@@ -156,7 +156,7 @@
 
 :root .shell .gw-agent-row .gw-drift-reconnect {
   flex: none;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .gw-agent-row .cx-row-controls {
@@ -180,9 +180,9 @@
   height: 30px;
   padding: 0 8px 0 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .gw-agent-row .gw-picker-button > .gw-picker-label {
@@ -227,11 +227,11 @@
 
 :root .shell .gw-agent .gw-detail-label {
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-agent .gw-detail-value {
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 /* 「高级」折叠区：一行小标题，点开是同样的标签 / 控件行。 */
@@ -242,7 +242,7 @@
   align-items: center;
   gap: 6px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   list-style: none;
   cursor: pointer;
 }
@@ -289,7 +289,7 @@
 :root .shell .gw-agent-diagnostic-more > summary {
   width: max-content;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -309,10 +309,6 @@
   width: min(240px, 100%);
 }
 
-:root .shell .gw-agent .gw-detail-value .app-select.gw-image-select {
-  width: min(320px, 100%);
-}
-
 /* ── 用量 · 统计（gatewayUsage） ─────────────────────────────── */
 
 :root .shell .gw-usage.cx-page > *,
@@ -330,17 +326,6 @@
   border: 0;
 }
 
-/* 明细的「按供应商 / 按模型 / 按 Agent」：小号胶囊，放在小标题右侧。 */
-:root .shell .gw-usage .gw-split-pills {
-  gap: 4px;
-}
-
-:root .shell .gw-usage .gw-split-pills > button {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 12px;
-}
-
 :root .shell .gw-usage .gw-usage-table {
   border: 0;
 }
@@ -350,14 +335,14 @@
 }
 
 :root .shell .gw-usage .gw-usage-balance {
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 550;
   font-variant-numeric: tabular-nums;
 }
 
 :root .shell .gw-usage .gw-usage-balance-missing {
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 /* ── 用量 · 请求（requestLog） ───────────────────────────────── */
@@ -390,7 +375,7 @@
   align-items: center;
   gap: 8px;
   color: hsl(var(--foreground) / 0.85);
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .request-log-page .request-log-refresh {
@@ -417,7 +402,7 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .request-log-page .request-log-detail summary {
@@ -458,14 +443,14 @@
   grid-template-columns: 64px 48px 112px minmax(150px, 1.6fr) 72px 54px 54px 92px 60px 104px;
   min-height: 40px;
   padding: 6px 14px;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .request-log-page .request-log-head {
   min-height: 34px;
   border-bottom: 1px solid hsl(var(--cx-row-divider));
   background: hsl(var(--card));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   letter-spacing: 0;
 }
 
@@ -529,7 +514,7 @@
 
 :root .shell .request-log-page .request-log-duration small {
   display: block;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 :root .shell .request-log-page .request-log-detail {
@@ -625,17 +610,17 @@
   align-items: center;
   gap: 6px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-pool-detail .gw-detail-count {
   color: hsl(var(--muted-foreground) / 0.8);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-pool-detail .gw-detail-value {
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .gw-pool-detail .gw-detail-actions {
@@ -652,7 +637,7 @@
 
 :root .shell .gw-pool-detail .gw-detail-hint {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   white-space: nowrap;
 }
 
@@ -671,10 +656,10 @@
   height: 24px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--accent));
   color: hsl(var(--foreground) / 0.85);
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 24px;
 }
 
@@ -682,9 +667,9 @@
 :root .shell .gw-pool-detail .gw-text-button {
   height: 26px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-pool-detail .gw-sync-button:hover:not(:disabled),
@@ -703,43 +688,59 @@
 }
 
 /* ── 路由 ─────────────────────────────────────────────────────────
-   一行工具条（搜索 · 自动建组 · 新建组），组卡片不再有底栏：隐藏成员、编辑、删除在标题行的三点菜单里。 */
-:root .shell .cx-routing-toolbar {
+   整页只有一行工具条：左边切视图，右边选 Agent、搜索、新建组。组卡片没有底栏：隐藏成员、编辑、删除在标题行的三点菜单里。 */
+:root .shell .gw-routing-bar {
   display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-:root .shell .cx-routing-toolbar .cx-search {
-  flex: 1 1 auto;
-  max-width: none;
-}
-
-:root .shell .cx-routing-toolbar .gw-models-auto {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  color: hsl(var(--foreground) / 0.85);
-  font-size: 12.5px;
-}
-
-/* 路由组按 Agent 各自一份（#2972）：顶部一排已接入的 Agent 页签 + 「其它 Agent」下拉。 */
-:root .shell .gw-routing-agents {
-  display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 8px 12px;
 }
 
+:root .shell .gw-routing-tools {
+  display: flex;
+  min-width: 0;
+  max-width: 560px;
+  flex: 1 1 380px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+:root .shell .gw-routing-tools .gw-models-search {
+  max-width: none;
+  min-width: 120px;
+}
+
+:root .shell .gw-routing-agent {
+  width: auto;
+  flex: none;
+}
+
+:root .shell .gw-routing-agent .app-select-trigger {
+  height: var(--control-h);
+  min-height: var(--control-h);
+}
+
+.gw-routing-agent-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.gw-routing-agent-label :is(svg, i) {
+  flex: none;
+}
+
 :root .shell .gw-routing-shared-hint {
-  margin: -4px 0 0;
-  font-size: 12.5px;
+  margin: 0 4px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-editor-agent {
   margin-left: 6px;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   font-weight: 400;
 }
 
@@ -787,20 +788,38 @@
 }
 
 :root .shell .gw-route-group-icon {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--accent));
   color: hsl(var(--foreground) / 0.8);
 }
 
 :root .shell .gw-route-group-title strong {
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
 :root .shell .gw-route-group-title .gw-chip {
   border: 0;
   background: hsl(var(--accent));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
+}
+
+/* 窄窗口：组名和开关一行，路由方式、会话固定换到第二行，和组名左对齐。 */
+@media (max-width: 960px) {
+  :root .shell .gw-route-group-head {
+    flex-wrap: wrap;
+  }
+
+  :root .shell .gw-route-group-title {
+    flex: 1 1 0;
+  }
+
+  :root .shell .gw-route-group-controls {
+    order: 1;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+    padding-left: 40px;
+  }
 }
 
 :root .shell .gw-route-members {
@@ -817,10 +836,10 @@
   flex: 1 1 auto;
   width: auto;
   max-width: none;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
 }
 
-:root .shell .gw-provider-search-row .gw-primary-button {
+:root .shell .gw-provider-search-row .cx-primary {
   flex: none;
 }
 
@@ -859,7 +878,7 @@
 
 :root .shell .gw-agent .gw-set-line-copy > strong {
   color: hsl(var(--foreground));
-  font-size: 13px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
@@ -867,7 +886,7 @@
 :root .shell .gw-agent .gw-agent-diagnostic-summary {
   overflow: hidden;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -920,7 +939,7 @@
 }
 
 :root .shell .gw-agent .gw-avatar-more {
-  font-size: 10px;
+  font-size: var(--fs-nano);
 }
 
 :root .shell .gw-agent .gw-set-line-button {
@@ -930,10 +949,10 @@
   gap: 4px;
   padding: 0 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: hsl(var(--foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   cursor: pointer;
 }
 
@@ -967,9 +986,9 @@
 :root .shell .gw-pool-detail .gw-chip-row > code.gw-chip {
   height: 24px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 24px;
 }
 
@@ -980,7 +999,7 @@
   gap: 6px;
   border-top: 1px solid hsl(var(--cx-row-divider));
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   list-style: none;
   cursor: pointer;
 }
@@ -1004,7 +1023,7 @@
 :root .shell .gw-pool-detail .gw-pool-more-hint {
   overflow: hidden;
   color: hsl(var(--muted-foreground) / 0.75);
-  font-size: 12px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1025,11 +1044,11 @@
   height: 24px;
   padding: 0 10px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -1093,7 +1112,7 @@
 }
 
 :root .shell .gw-pool-lists .cx-row-detail {
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.4;
 }
 
@@ -1102,13 +1121,13 @@
   flex-wrap: nowrap;
   gap: 10px;
   margin-top: 0;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.4;
   white-space: nowrap;
 }
 
 :root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line code {
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   opacity: 0.85;
 }
 
@@ -1119,7 +1138,7 @@
   gap: 8px;
   margin-top: 0;
   margin-left: 6px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.4;
   vertical-align: baseline;
   white-space: nowrap;
@@ -1140,7 +1159,7 @@
   align-self: flex-start;
   margin: 6px 4px 0;
   color: hsl(var(--muted-foreground));
-  font-size: 13px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
@@ -1231,9 +1250,6 @@
   border-bottom-right-radius: 0;
 }
 
-:root .shell .gateway-page .gw-routing-view-switch {
-  align-self: flex-start; display: inline-flex; flex-wrap: wrap; max-width: 100%;
-}
 :root .shell .gateway-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
 :root .shell .gateway-page .cx-set-summary-hint { white-space: normal; }
 :root .shell .gw-ws-row .cx-row-detail { white-space: normal; overflow-wrap: anywhere; }

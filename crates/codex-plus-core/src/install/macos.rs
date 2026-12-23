@@ -51,20 +51,53 @@ pub fn install_app_bundles(options: &InstallOptions) -> anyhow::Result<()> {
             plan.app_path.display()
         );
     }
-    // 完整复制原生包，保留签名、资源和扩展属性；旧双 app 不在这里自动删除。
-    fs::create_dir_all(plan.app_path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let result = std::process::Command::new("/usr/bin/ditto")
+    // 完整复制原生包，先暂存到同级临时 .app，校验通过后再原子重命名；旧双 app 不在这里自动删除。
+    let parent = plan.app_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging_name = format!(
+        ".{}.staging-{}-{}.app",
+        APP_NAME,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let staging_path = parent.join(staging_name);
+    let cleanup_staging = |path: &Path| {
+        if path.exists() {
+            let _ = fs::remove_dir_all(path);
+        }
+    };
+    let result = match std::process::Command::new("/usr/bin/ditto")
         .args(["--rsrc", "--extattr"])
         .arg(&source_bundle)
-        .arg(&plan.app_path)
-        .output()?;
+        .arg(&staging_path)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            cleanup_staging(&staging_path);
+            return Err(error.into());
+        }
+    };
     if !result.status.success() {
+        cleanup_staging(&staging_path);
         anyhow::bail!(
             "复制 Codex++.app 失败：{}",
             String::from_utf8_lossy(&result.stderr).trim()
         );
     }
-    validate_native_bundle(&plan.app_path)?;
+    if let Err(error) = validate_native_bundle(&staging_path) {
+        cleanup_staging(&staging_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&staging_path, &plan.app_path) {
+        cleanup_staging(&staging_path);
+        return Err(error).with_context(|| {
+            format!("安装 Codex++.app 失败：{}", plan.app_path.display())
+        });
+    }
     Ok(())
 }
 
@@ -112,6 +145,10 @@ fn migrate_legacy_manager_bundle_to(
     for attempt in 0..5 {
         match fs::rename(&legacy, &archive) {
             Ok(()) => return Ok(Some(archive)),
+            Err(error) if is_cross_device_error(&error) => {
+                copy_bundle_cross_device(&legacy, &archive)?;
+                return Ok(Some(archive));
+            }
             Err(error) => {
                 last_error = Some(error);
                 if attempt < 4 {
@@ -128,6 +165,57 @@ fn migrate_legacy_manager_bundle_to(
             archive.display()
         )
     })
+}
+
+#[cfg(target_os = "macos")]
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::CrossesDevices || matches!(error.raw_os_error(), Some(18))
+}
+
+#[cfg(target_os = "macos")]
+fn copy_bundle_cross_device(legacy: &Path, archive: &Path) -> anyhow::Result<()> {
+    let staging = archive.with_extension("staging");
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    let output = std::process::Command::new("/usr/bin/ditto")
+        .args(["--rsrc", "--extattr"])
+        .arg(legacy)
+        .arg(&staging)
+        .output()
+        .with_context(|| {
+            format!(
+                "跨卷迁移旧管理工具失败：{} → {}",
+                legacy.display(),
+                archive.display()
+            )
+        })?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        anyhow::bail!(
+            "跨卷复制旧管理工具失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let verified =
+        staging.is_dir() && (!legacy.join("Contents").exists() || staging.join("Contents").is_dir());
+    if !verified {
+        let _ = fs::remove_dir_all(&staging);
+        anyhow::bail!("跨卷复制旧管理工具校验失败：{}", staging.display());
+    }
+    if let Err(error) = fs::rename(&staging, archive) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error).with_context(|| {
+            format!(
+                "跨卷迁移旧管理工具重命名失败：{} → {}",
+                staging.display(),
+                archive.display()
+            )
+        });
+    }
+    fs::remove_dir_all(legacy)
+        .with_context(|| format!("清理已迁移的旧管理工具失败：{}", legacy.display()))?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]

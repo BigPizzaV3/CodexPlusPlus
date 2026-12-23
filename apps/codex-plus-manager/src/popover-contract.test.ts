@@ -368,6 +368,6 @@ test("两种 Portal 都限制在视口内，字号脱离原单元格仍然生效
     assert.equal(value(selector, "max-width"), "calc(100vw - 16px)");
   }
   for (const selector of [".relay-reasoning-menu", ".app-select-menu.text-xs"]) {
-    assert.equal(value(`${selector} .app-select-option`, "font-size"), "12px");
+    assert.equal(value(`${selector} .app-select-option`, "font-size"), "var(--fs-small)");
   }
 });

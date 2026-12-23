@@ -594,6 +594,7 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     localCompactionPromptAtEnd: false,
     multiAgent: "",
     compactionModel: "",
+    maxOutputTokens: 0,
     customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。

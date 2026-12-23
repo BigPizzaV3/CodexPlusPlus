@@ -441,6 +441,31 @@ it("a failed forced refresh never reuses a snapshot from another fingerprint or 
   }
 });
 
+it("turn/start runtimeContext reuses fresh matching catalog or joins in-flight refresh without duplicate IPC", async () => {
+  const r = runtime();
+  const first = r.api.load(true);
+  r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol", "b/terra"]));
+  await first;
+
+  // 10 秒内且指纹与模型一致：允许复用热缓存，不发额外 /codex-model-catalog 请求。
+  const cached = await r.api.runtimeContext({ model: "b/terra" }, true, true);
+  assert.equal(cached.model, "b/terra");
+  assert.equal(cached.config.model_context_window, 1000000);
+  assert.equal(r.pending.length, 0);
+
+  // 选模型触发了同指纹在途刷新时：turn/start 直接合并等待该请求，不再并发发第二份。
+  r.tick(15000);
+  const pickerRefresh = r.api.load(true);
+  assert.equal(r.pending.length, 1);
+  const joined = r.api.runtimeContext({ model: "a/sol" }, true, true);
+  assert.equal(r.pending.length, 1, "must join in-flight same-identity catalog refresh");
+  r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol", "b/terra"]));
+  await pickerRefresh;
+  const result = await joined;
+  assert.equal(result.model, "a/sol");
+  assert.equal(result.config.model_context_window, 1000000);
+});
+
 it("changes source when the active supplier keeps its ID but changes mode or protocol", async () => {
   for (const change of [{ relayMode: "official" }, { protocol: "chat" }]) {
     const r = runtime({}, {

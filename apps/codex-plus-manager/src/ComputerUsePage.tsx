@@ -898,6 +898,12 @@ function ComputerUseMacPage() {
           <CxBanner icon={<AlertTriangle />} title={t("Claude Desktop 正在运行：它退出时会重写自己的配置，接入前建议先完全退出 Claude Desktop，改完再打开。")} tone="warn" />
         ) : null}
 
+        <CxBanner
+          title={t("Codex 纯 API 登录提示 computer use is unavailable？")}
+          detail={t("Codex 内置桌面操控需要登录 ChatGPT 账号，或在「连接与供应商 → Codex 登录身份」保持「纯 API」并开启「解锁更多入口」（重启 Codex 后在「功能实验室 → 内置插件套件」解锁 Computer Use）。本页的 codex-plus-cu 用于将本机 Computer Use 运行时通过 MCP 接入 Claude Code、Antigravity 等其他客户端。")}
+          tone="info"
+        />
+
         {/* 同「本地服务」的 Agent 列表：「已接入」「未接入」两节，每个客户端一行，开关接入 / 移除；接入后重启客户端加载工具。 */}
         {connectedClients.length ? (
           <CxSection aside={<span>{t("接入后重启对应客户端")}</span>} count={connectedClients.length} title={t("已接入")}>

@@ -46,6 +46,8 @@ export function AgentColumnScroll() {
       for (const row of rows) {
         if (row.scrollLeft !== offset) row.scrollLeft = offset;
       }
+      // 样式据此在右边缘淡出，提示还能往右滚；滚到头就不淡了。
+      list.dataset.agentsMore = String(first.scrollLeft + first.clientWidth < first.scrollWidth - 1);
     };
     const sync = (event: Event) => {
       const source = event.target as HTMLElement;

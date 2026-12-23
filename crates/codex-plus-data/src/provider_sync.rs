@@ -19,6 +19,7 @@ const DEFAULT_PROVIDER: &str = "openai";
 const MANAGED_SESSION_PROVIDER_ALIAS: &str = "codex_plus_managed";
 const SESSION_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 const BACKUP_KEEP_COUNT: usize = 5;
+const BACKUP_CREATE_PRUNE_KEEP_COUNT: usize = 10;
 const THREAD_PROVIDER_BACKUP_KEEP_COUNT: usize = 100;
 const REMOTE_CONTROL_CREATION_WINDOW_SECS: i64 = 15 * 60;
 const PROVIDER_SYNC_PROGRESS_INTERVAL: usize = 32;
@@ -674,7 +675,7 @@ pub fn prepare_thread_provider(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = open_sqlite_read_only(&path)?;
         if has_table(&db, "threads")? {
             let count: i64 = db.query_row(
                 "SELECT COUNT(*) FROM threads WHERE id = ?1",
@@ -700,10 +701,7 @@ pub fn prepare_thread_provider(
     }
     let database = canonical_path.ok_or_else(|| anyhow::anyhow!("Local canonical thread was not found"))?;
     // catalog 作为 main，沿用已有 local-host 归属查询；分库只 ATTACH canonical。
-    let mut db = Connection::open_with_flags(
-        catalog_path.as_ref().unwrap_or(&database),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
+    let mut db = open_sqlite_read_write(catalog_path.as_ref().unwrap_or(&database))?;
     let canonical_table = if catalog_path.as_ref().is_some_and(|path| path != &database) {
         db.execute("ATTACH DATABASE ?1 AS provider_canonical", [database.to_string_lossy().as_ref()])?;
         "provider_canonical.threads"
@@ -911,7 +909,7 @@ pub fn remote_control_session_recovery_candidate_exists(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(&path)?;
         let columns = table_columns(&db, "threads")?;
         if !columns.contains("id") || !columns.contains("model_provider") {
             continue;
@@ -1694,7 +1692,7 @@ fn rebuild_missing_canonical_thread_rows(
             if !path.exists() {
                 continue;
             }
-            let Ok(mut db) = Connection::open(path) else {
+            let Ok(mut db) = open_sqlite_read_write(path) else {
                 continue;
             };
             let Ok(columns) = table_columns(&db, "threads") else {
@@ -1717,7 +1715,7 @@ fn rebuild_missing_canonical_thread_rows(
                 placeholders
             );
             let values = canonical_thread_insert_values(&insert_columns, &thread);
-            let Ok(tx) = db.transaction() else {
+            let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
                 continue;
             };
             let before = if journal.is_some() {
@@ -1792,7 +1790,7 @@ fn catalog_only_threads_for_path(
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     let columns = table_columns(&db, "local_thread_catalog")?;
     if !columns.contains("thread_id") {
         return Ok(Vec::new());
@@ -2920,7 +2918,7 @@ fn remote_control_rollout_for_thread(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "threads")?;
         if !columns.contains("id") {
             continue;
@@ -3277,7 +3275,7 @@ fn sqlite_thread_ids(path: &Path) -> anyhow::Result<HashSet<String>> {
     if !path.exists() {
         return Ok(HashSet::new());
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     let mut ids = HashSet::new();
     for (table, column) in [
         ("threads", "id"),
@@ -3311,7 +3309,7 @@ fn sqlite_table_ids(path: &Path, table: &str, column: &str) -> anyhow::Result<Ha
     if !path.exists() {
         return Ok(HashSet::new());
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     if !table_columns(&db, table)?.contains(column) {
         return Ok(HashSet::new());
     }
@@ -3326,7 +3324,7 @@ fn sqlite_user_thread_ids(path: &Path) -> anyhow::Result<HashSet<String>> {
     if !path.exists() {
         return Ok(HashSet::new());
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     let columns = table_columns(&db, "local_thread_catalog")?;
     if !columns.contains("thread_id") {
         return Ok(HashSet::new());
@@ -3900,7 +3898,14 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                 .and_then(Value::as_array)
                 .ok_or_else(|| anyhow::anyhow!("sidebar catalog entry rows must be an array"))?;
             let strict_db = if snapshot["local_only"] == true {
-                Some(Connection::open_with_flags(&canonical, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?)
+                let db = Connection::open_with_flags(
+                    &canonical,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                db.busy_timeout(std::time::Duration::from_millis(500))?;
+                Some(db)
             } else {
                 None
             };
@@ -3996,7 +4001,7 @@ fn snapshot_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyho
         if !path.exists() {
             continue;
         }
-        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = open_sqlite_read_only(&path)?;
         for table in SIDEBAR_CATALOG_TABLES {
             let columns = table_columns(&db, table)?;
             if !columns.contains("thread_id") {
@@ -4124,8 +4129,8 @@ fn restore_thread_to_catalog_dbs(
         }
         let table = entry["table"].as_str().unwrap_or_default();
         let rows = entry["rows"].as_array().cloned().unwrap_or_default();
-        let mut db = Connection::open(&path)?;
-        let tx = db.transaction()?;
+        let mut db = open_sqlite_read_write(&path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !has_table(&tx, table)? {
             tx.commit()?;
             continue;
@@ -4393,9 +4398,8 @@ fn remove_thread_from_catalog_dbs(codex_home: &Path, thread_id: &str) -> anyhow:
         if !path.exists() {
             continue;
         }
-        let mut db = Connection::open(&path)?;
-        db.busy_timeout(std::time::Duration::from_millis(500))?;
-        let tx = db.transaction()?;
+        let mut db = open_sqlite_read_write(&path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
         for table in [
             "local_thread_catalog",
@@ -4828,6 +4832,8 @@ fn create_backup_with_session_meta_lines<'a>(
         }))?
         .as_bytes(),
     )?;
+    // 创建备份时同步做保守清理（保留最近 10 个，绝不删除刚创建的备份或含未完成 recovery-journal.json 的目录）。
+    let _ = prune_backups_keeping(home, BACKUP_CREATE_PRUNE_KEEP_COUNT, Some(&backup_dir));
     Ok(backup_dir)
 }
 
@@ -4893,10 +4899,8 @@ fn backup_sqlite_database(source: &Path, root: &Path, relative: &Path) -> anyhow
     // 已有目标（包括硬链接/符号链接）一律拒绝，绝不截断。新文件仅由本次备份拥有。
     let target_file = crate::backup::new_private_file(&target)?;
     drop(target_file);
-    let source_db =
-        Connection::open_with_flags(&source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut target_db =
-        Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let source_db = open_sqlite_read_only(&source_path)?;
+    let mut target_db = open_sqlite_read_write(&target)?;
     {
         let backup = rusqlite::backup::Backup::new(&source_db, &mut target_db)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -5979,6 +5983,21 @@ fn restore_file_mtime(path: &Path, mtime: Option<SystemTime>) {
     let _ = file.set_times(times);
 }
 
+fn open_sqlite_read_only(path: &Path) -> anyhow::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(std::time::Duration::from_millis(500))?;
+    Ok(db)
+}
+
+fn open_sqlite_read_write(path: &Path) -> anyhow::Result<Connection> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    Ok(db)
+}
+
 fn table_columns(db: &Connection, table: &str) -> anyhow::Result<HashSet<String>> {
     let mut stmt = db.prepare(&format!(
         "PRAGMA table_info(\"{}\")",
@@ -5993,7 +6012,7 @@ fn sqlite_provider_ids(path: &Path) -> anyhow::Result<Vec<String>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     let mut ids = HashSet::new();
     for table in ["threads", "local_thread_catalog"] {
         let columns = table_columns(&db, table)?;
@@ -6026,7 +6045,7 @@ fn sqlite_provider_sync_thread_kinds(paths: &[PathBuf]) -> anyhow::Result<Provid
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         for (table, column) in [
             ("thread_spawn_edges", "child_thread_id"),
             ("agent_job_items", "assigned_thread_id"),
@@ -6121,7 +6140,7 @@ fn remote_control_catalog_recovery_thread_ids(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let thread_columns = table_columns(&db, "threads")?;
         if thread_columns.contains("id") {
             let mut stmt = db.prepare("SELECT id FROM threads WHERE COALESCE(id, '') <> ''")?;
@@ -6246,7 +6265,7 @@ fn count_sqlite_updates(
     if !path.exists() {
         return Ok(0);
     }
-    let db = Connection::open(path)?;
+    let db = open_sqlite_read_only(path)?;
     let columns = table_columns(&db, "threads")?;
     let catalog_columns = table_columns(&db, "local_thread_catalog")?;
     let mut total = 0;
@@ -6323,7 +6342,7 @@ fn apply_sqlite_update(
     if !path.exists() {
         return Ok(SqliteUpdateCounts::default());
     }
-    let mut db = Connection::open(path)?;
+    let mut db = open_sqlite_read_write(path)?;
     let columns = table_columns(&db, "threads")?;
     let catalog_columns = table_columns(&db, "local_thread_catalog")?;
     if !columns.contains("model_provider") && !catalog_columns.contains("model_provider") {
@@ -6422,7 +6441,7 @@ fn apply_remote_control_recovery_sqlite_updates(
         if !path.exists() {
             continue;
         }
-        let mut db = Connection::open(path)?;
+        let mut db = open_sqlite_read_write(path)?;
         let thread_columns = table_columns(&db, "threads")?;
         let catalog_columns = table_columns(&db, "local_thread_catalog")?;
         let local_host_id = if catalog_columns.contains("thread_id") {
@@ -6430,7 +6449,7 @@ fn apply_remote_control_recovery_sqlite_updates(
         } else {
             None
         };
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if thread_columns.contains("id") && thread_columns.contains("model_provider") {
             for thread_id in thread_ids {
                 counts.provider_rows += tx.execute(
@@ -6485,7 +6504,7 @@ fn apply_remote_control_catalog_updates(
         if !path.exists() {
             continue;
         }
-        let mut db = Connection::open(path)?;
+        let mut db = open_sqlite_read_write(path)?;
         let columns = table_columns(&db, "local_thread_catalog")?;
         if !columns.contains("thread_id") || !columns.contains("model_provider") {
             continue;
@@ -6498,7 +6517,7 @@ fn apply_remote_control_catalog_updates(
         } else {
             " AND ?3 = ?3"
         };
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for thread_id in thread_ids {
             let sql = format!(
                 "UPDATE local_thread_catalog SET model_provider = ?1{} WHERE thread_id = ?2{} AND COALESCE(model_provider, '') <> ?1",
@@ -6541,7 +6560,7 @@ fn count_local_thread_catalog_repairs(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "local_thread_catalog")?;
         if !catalog_supports_repair(&columns) {
             continue;
@@ -6612,7 +6631,7 @@ fn repair_missing_local_thread_catalog_rows_filtered(
         if !path.exists() {
             continue;
         }
-        let mut db = Connection::open(path)?;
+        let mut db = open_sqlite_read_write(path)?;
         let columns = table_columns(&db, "local_thread_catalog")?;
         if !catalog_supports_repair(&columns) {
             continue;
@@ -6713,7 +6732,7 @@ fn collect_catalog_repair_plan(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "threads")?;
         if !columns.contains("id") {
             continue;
@@ -6875,7 +6894,7 @@ fn collect_spawned_child_thread_ids(paths: &[PathBuf]) -> anyhow::Result<HashSet
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "thread_spawn_edges")?;
         if !columns.contains("child_thread_id") {
             continue;
@@ -6900,7 +6919,7 @@ fn collect_catalog_marked_non_root_thread_ids(
         if !path.exists() {
             continue;
         }
-        let db = Connection::open(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "local_thread_catalog")?;
         if !columns.contains("host_id") || !columns.contains("thread_id") {
             continue;
@@ -7687,16 +7706,28 @@ fn blocking_recovery_journal(home: &Path, resume_thread_id: Option<&str>) -> Opt
 }
 
 fn prune_backups(home: &Path) -> anyhow::Result<()> {
+    prune_backups_keeping(home, BACKUP_KEEP_COUNT, None)
+}
+
+fn prune_backups_keeping(
+    home: &Path,
+    keep: usize,
+    preserve: Option<&Path>,
+) -> anyhow::Result<()> {
     let root = home.join("backups_state/provider-sync");
     if !root.exists() {
         return Ok(());
     }
     let mut managed = Vec::new();
     for entry in fs::read_dir(&root)? {
-        let path = entry?.path();
-        if !path.is_dir() {
+        let entry = entry?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let Ok(text) = fs::read_to_string(path.join("metadata.json")) else {
             continue;
         };
@@ -7705,26 +7736,34 @@ fn prune_backups(home: &Path) -> anyhow::Result<()> {
         };
         if value.get("managedBy").and_then(Value::as_str) == Some("Codex++ provider sync") {
             let journal = path.join("recovery-journal.json");
-            if journal.exists() {
-                let completed = fs::read(&journal)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|value| {
-                        value
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .map(|state| matches!(state, "complete" | "rolled_back"))
-                    })
-                    .unwrap_or(false);
-                if !completed {
-                    continue;
+            match fs::symlink_metadata(&journal) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    let completed = fs::read(&journal)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|value| {
+                            value.get("version").and_then(Value::as_u64) == Some(1)
+                                && matches!(
+                                    value.get("state").and_then(Value::as_str),
+                                    Some("complete" | "rolled_back")
+                                )
+                        });
+                    if !completed {
+                        continue;
+                    }
                 }
+                // 无法确认状态、非普通文件或符号链接时保守保留，绝不删除可能未完成的恢复日志。
+                _ => continue,
             }
             managed.push(path);
         }
     }
     managed.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    for path in managed.into_iter().skip(BACKUP_KEEP_COUNT) {
+    for path in managed.into_iter().skip(keep) {
+        if preserve.is_some_and(|keep_dir| path == keep_dir) {
+            continue;
+        }
         // `home` 来自调用方（可能是被解析坏的环境变量）。正常情况下 `path` 一定是
         // `home/backups_state/provider-sync` 的子目录，但删除不可逆，所以这里不靠
         // "正常情况"，逐个确认它确实是该 root 的直接子项再删（#2146）。

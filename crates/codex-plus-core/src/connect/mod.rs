@@ -436,7 +436,7 @@ async fn run_weixin_connect_with_jiajia(
             }
             // 白名单外的消息以前完全静默：不回复也没有任何提示，
             // 用户无法区分「消息没到」和「被过滤了」。
-            if !is_allowed_peer(&config.allow_from, &message.from_user_id) {
+            if !is_allowed_peer(&config.allow_from, &config.linked_user_id, &message.from_user_id) {
                 update_status(&status, &config, |current| {
                     current.state = "running".to_string();
                     current.message =
@@ -1030,10 +1030,17 @@ fn weixin_failure_reply(error: &str) -> String {
     }
 }
 
-fn is_allowed_peer(allow_from: &str, peer: &str) -> bool {
+fn is_allowed_peer(allow_from: &str, linked_user_id: &str, peer: &str) -> bool {
+    let peer = peer.trim();
+    if peer.is_empty() {
+        return false;
+    }
     let allow_from = allow_from.trim();
-    allow_from.is_empty()
-        || allow_from == "*"
+    if allow_from.is_empty() {
+        let linked = linked_user_id.trim();
+        return !linked.is_empty() && linked == peer;
+    }
+    allow_from == "*"
         || allow_from
             .split(',')
             .map(str::trim)
@@ -1467,10 +1474,12 @@ mod tests {
 
     #[test]
     fn allow_from_supports_wildcard_and_comma_separated_ids() {
-        assert!(is_allowed_peer("", "a@im.wechat"));
-        assert!(is_allowed_peer("*", "a@im.wechat"));
-        assert!(is_allowed_peer("a@im.wechat, b@im.wechat", "b@im.wechat"));
-        assert!(!is_allowed_peer("a@im.wechat", "b@im.wechat"));
+        assert!(!is_allowed_peer("", "", "a@im.wechat"));
+        assert!(is_allowed_peer("", "a@im.wechat", "a@im.wechat"));
+        assert!(!is_allowed_peer("", "a@im.wechat", "b@im.wechat"));
+        assert!(is_allowed_peer("*", "", "a@im.wechat"));
+        assert!(is_allowed_peer("a@im.wechat, b@im.wechat", "", "b@im.wechat"));
+        assert!(!is_allowed_peer("a@im.wechat", "", "b@im.wechat"));
     }
 
     /// 白名单外的消息不再无声消失：状态栏要能看到「已忽略」，

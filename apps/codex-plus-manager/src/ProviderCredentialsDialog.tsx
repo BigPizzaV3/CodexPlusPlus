@@ -111,6 +111,7 @@ export function ProviderCredentialsDialog({
   entry,
   busy,
   globalRoundRobin,
+  directModeNotice,
   loggingIn = false,
   onAddAccount,
   onRemoveAccount,
@@ -121,6 +122,8 @@ export function ProviderCredentialsDialog({
   busy: boolean;
   /** 全局 Key 策略是「每次轮换」：跟全局时实际是轮换，否则是依次。 */
   globalRoundRobin: boolean;
+  /** Codex 处于直连模式时的提示：告知自动切号 / 轮换仅在聚合模式生效。 */
+  directModeNotice?: string;
   /** 正在登录要加进来的账号。 */
   loggingIn?: boolean;
   /** 再登录一个账号加进这一家；Key 供应商不给。 */
@@ -200,6 +203,9 @@ export function ProviderCredentialsDialog({
         </header>
 
         <div className="gw-modal-body">
+          {directModeNotice ? (
+            <div className="pcd-direct-note" role="note">{directModeNotice}</div>
+          ) : null}
           {several ? (
             <section className="pcd-section">
               <h4>{t("分配方式")}<small>{t("同一个对话固定用一个，它答不了才换下一个")}</small></h4>
@@ -299,7 +305,9 @@ export function ProviderCredentialsDialog({
                   <Plus className="h-4 w-4" />
                   <span>
                     <strong>{loggingIn ? t("登录中…") : t("添加账号")}</strong>
-                    <small>{t("再登录一个账号加进这一家，轮着用各个账号的额度")}</small>
+                    <small>{directModeNotice
+                      ? t("再登录一个账号加进这一家；切换到聚合模式后可自动轮换额度")
+                      : t("再登录一个账号加进这一家，轮着用各个账号的额度")}</small>
                   </span>
                 </button>
               ) : null}
@@ -312,9 +320,9 @@ export function ProviderCredentialsDialog({
             {error || (expanded ? t("模型用逗号分开，留空表示都能用") : "")}
           </span>
           {several ? (
-            <button className="gw-primary-button" disabled={busy || Boolean(error) || !dirty} type="submit">{busy ? t("保存中") : t("保存")}</button>
+            <button className="cx-primary" disabled={busy || Boolean(error) || !dirty} type="submit">{busy ? t("保存中") : t("保存")}</button>
           ) : (
-            <button className="gw-primary-button" onClick={() => void requestClose()} type="button">{t("完成")}</button>
+            <button className="cx-primary" onClick={() => void requestClose()} type="button">{t("完成")}</button>
           )}
         </footer>
       </form>

@@ -18,13 +18,18 @@ pub fn output_limit(window: u64) -> u64 {
     (window / 4).clamp(1, 32_000)
 }
 
+/// 模型的最终输出上限：优先使用模型显式配置/声明的 `max_output_tokens`，否则按窗口推算。
+pub fn model_output_limit(entry: &crate::gateway::agents::ModelEntry, window: u64) -> u64 {
+    entry.max_output_tokens.unwrap_or_else(|| output_limit(window))
+}
+
 /// OpenCode 格式的模型表：`{ "<模型>": { name, limit? } }`。
 pub fn opencode_models(wiring: &Wiring) -> Map<String, Value> {
     let mut models = Map::new();
     for entry in &wiring.models {
         let mut model = json!({ "name": entry.display_name });
         if let Some(window) = entry.context_window {
-            model["limit"] = json!({ "context": window, "output": output_limit(window) });
+            model["limit"] = json!({ "context": window, "output": model_output_limit(entry, window) });
         }
         models.insert(entry.id.clone(), model);
     }

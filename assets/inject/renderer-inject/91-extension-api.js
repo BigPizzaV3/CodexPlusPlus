@@ -247,15 +247,48 @@
   }
 
   /**
+   * 仅本注入闭包内部可持有的内置上下文令牌与公开接口标记。
+   * 第三方脚本无法获取这些 Symbol，因此无法通过 options.scriptKey 伪造 builtin:* 归属。
+   */
+  const codexPlusBuiltinContextToken = Symbol("codexPlusBuiltinContext");
+  const codexPlusPublicApiToken = Symbol("codexPlusPublicApi");
+
+  function codexPlusMarkPublicExtensionOptions(options) {
+    return {
+      ...(options && typeof options === "object" ? options : {}),
+      [codexPlusPublicApiToken]: true,
+    };
+  }
+
+  /**
    * 当前脚本的 key。
    *
    * wrap_script 只在脚本初始化期间把 currentKey 设为脚本 key，异步回调里就是 null。
    * 而拓展完全可能在 await 之后才注册 UI，所以不能只看 currentKey——那样这些项会
    * 丢失归属，出问题时无法定位到是哪个脚本，扫描调度也认不出它的节点。
-   * 这里保留 options.scriptKey 作为显式覆盖，默认回退到 currentKey。
+   * 这里保留 options.scriptKey 作为异步场景下的显式归属，但禁止在同步执行期覆盖
+   * 当前活动脚本，也禁止非内置上下文伪造 builtin:* 命名空间。
    */
   function codexPlusCurrentExtensionScriptKey(options) {
-    return options?.scriptKey || window.__codexPlusUserScripts?.currentKey || "";
+    const activeKey = typeof window.__codexPlusUserScripts?.currentKey === "string"
+      ? window.__codexPlusUserScripts.currentKey
+      : "";
+    const requestedKey = typeof options?.scriptKey === "string" ? options.scriptKey : "";
+    const builtinContext = Boolean(options?.[codexPlusBuiltinContextToken]);
+
+    if (builtinContext && requestedKey.startsWith("builtin:")) {
+      return requestedKey;
+    }
+
+    if (/^\s*builtin:/i.test(requestedKey) && requestedKey !== activeKey) {
+      throw new Error(`不允许使用内置脚本归属：${requestedKey}`);
+    }
+
+    if (activeKey) {
+      return activeKey;
+    }
+
+    return requestedKey || "";
   }
 
   /** 注册一个带 order 的拓展项，统一处理 id 前缀与失败上报。 */

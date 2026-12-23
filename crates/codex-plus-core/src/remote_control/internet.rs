@@ -265,14 +265,14 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
                 .map(|frame| frame.and_then(|bytes| String::from_utf8(bytes.to_vec()).map(|s| Message::Text(s.into())).map_err(std::io::Error::other)));
             let output = tokio_util::codec::FramedWrite::new(write, LengthDelimitedCodec::builder().max_frame_length(RESPONSE_LIMIT).new_codec())
                 .with(|msg: Message| std::future::ready(Ok::<Bytes, std::io::Error>(msg.into_data())));
-            return server::stream_updates(output, input, &req, context, principal, id).await;
+            return server::stream_updates(output, input, &req, context, principal, id, false).await;
         } else if segments == ["jiajia", "stream"] {
             let (read, write) = tokio::io::split(frames.into_inner());
             let input = tokio_util::codec::FramedRead::new(read, LengthDelimitedCodec::builder().max_frame_length(128).new_codec())
                 .map(|frame| frame.and_then(|bytes| String::from_utf8(bytes.to_vec()).map(|s| Message::Text(s.into())).map_err(std::io::Error::other)));
             let output = tokio_util::codec::FramedWrite::new(write, LengthDelimitedCodec::builder().max_frame_length(RESPONSE_LIMIT).new_codec())
                 .with(|msg: Message| std::future::ready(Ok::<Bytes, std::io::Error>(msg.into_data())));
-            return server::stream_jiajia_channel(output, input, context, principal).await;
+            return server::stream_jiajia_channel(output, input, context, principal, false).await;
         } else if segments == ["mirror"] {
             let (read, write) = tokio::io::split(frames.into_inner());
             let input = tokio_util::codec::FramedRead::new(read, LengthDelimitedCodec::builder().max_frame_length(64 * 1024).new_codec())
@@ -280,7 +280,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
             let output = tokio_util::codec::FramedWrite::new(write, LengthDelimitedCodec::builder().max_frame_length(RESPONSE_LIMIT).new_codec())
                 .with(|msg: Message| std::future::ready(Ok::<Bytes, std::io::Error>(msg.into_data())));
             let _ = crate::diagnostic_log::append_diagnostic_log("remote_control.mirror_started", json!({ "by": principal.describe() }));
-            let result = super::mirror::run_channel(output, input, context.service.debug_port(), || server::still_authorized(&principal)).await;
+            let result = super::mirror::run_channel(output, input, context.service.debug_port(), || server::still_authorized(&principal, devices::Role::Full)).await;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_control.mirror_stopped",
                 json!({ "by": principal.describe(), "error": result.as_ref().err().map(|error| error.to_string()) }),

@@ -8,7 +8,14 @@ use codex_plus_core::remote_control as rc;
 use serde_json::Value;
 
 #[tauri::command]
-pub async fn remote_control_request(action: String, args: Option<Value>) -> Result<Value, String> {
+pub async fn remote_control_request(
+    window: tauri::WebviewWindow,
+    action: String,
+    args: Option<Value>,
+) -> Result<Value, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请从管理器主窗口操作。".into());
+    }
     // 只向管理器报告通道名，不返回调试端口、目录或设备身份。
     if action == "sessionBackend" {
         let Some((service, runtime)) = rc::hosted_service() else { return Ok(Value::Null) };

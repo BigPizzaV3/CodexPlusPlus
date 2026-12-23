@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
 pub const WATCHDOG_FLAG: &str = "--codex-plus-skydive-route-watchdog";
@@ -501,16 +501,31 @@ impl MacOsRouteApplier {
     fn write_hosts_atomic(&self, content: &str) -> Result<()> {
         let target = fs::canonicalize(&self.hosts_path).unwrap_or_else(|_| self.hosts_path.clone());
         let parent = target.parent().unwrap_or_else(|| Path::new("/etc"));
-        let tmp = parent.join(format!(".hosts.codexplus.tmp.{}", std::process::id()));
-        {
-            let mut file = fs::File::create(&tmp)?;
+        let tmp = parent.join(format!(
+            ".hosts.codexplus.tmp.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let write_result = (|| -> Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
         fs::rename(&tmp, &target).map_err(|err| {
             let _ = fs::remove_file(&tmp);
@@ -832,6 +847,7 @@ async fn handle_watchdog_conn(
     applier_lock: Arc<Mutex<()>>,
     applier: Arc<dyn RouteApplier>,
 ) {
+    const MAX_WATCHDOG_LINE_BYTES: u64 = 4096;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -839,10 +855,18 @@ async fn handle_watchdog_conn(
 
     loop {
         line.clear();
-        let Ok(n) = reader.read_line(&mut line).await else {
+        let Ok(n) = (&mut reader)
+            .take(MAX_WATCHDOG_LINE_BYTES)
+            .read_line(&mut line)
+            .await
+        else {
             break;
         };
         if n == 0 {
+            break;
+        }
+        if !line.ends_with('\n') && (n as u64) >= MAX_WATCHDOG_LINE_BYTES {
+            let _ = write_half.write_all(b"ERR line_too_long\n").await;
             break;
         }
         let trimmed = line.trim();
@@ -1380,6 +1404,80 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(!applier.is_active(), "客户端断开后必须自动清理系统路由");
+
+        shutdown.notify_waiters();
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn write_hosts_atomic_uses_random_temp_file_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        let applier = MacOsRouteApplier {
+            hosts_path: hosts.clone(),
+            token_path: dir.path().join("pf.token"),
+            pf_lease: Arc::default(),
+        };
+        applier
+            .write_hosts_atomic("127.0.0.1 localhost\n127.0.0.1 chatgpt.com # codex-plus-skydive-route\n")
+            .unwrap();
+        let updated = fs::read_to_string(&hosts).unwrap();
+        assert!(updated.contains("chatgpt.com"));
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hosts.codexplus.tmp.")
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty(), "不应遗留临时文件");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watchdog_rejects_oversized_command_line_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("watchdog-limit.sock");
+        let applier = Arc::new(FakeApplier::new());
+        let shutdown = Arc::new(Notify::new());
+        let server_sock = sock.clone();
+        let server_applier = Arc::clone(&applier);
+        let server_shutdown = Arc::clone(&shutdown);
+        let uid = unsafe { libc::getuid() };
+
+        let handle = tokio::spawn(async move {
+            let _ = serve_watchdog_with_applier(
+                &server_sock,
+                8443,
+                Some(uid),
+                server_applier,
+                Some(server_shutdown),
+            )
+            .await;
+        });
+
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut client = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let oversized = vec![b'A'; 8192];
+        client.write_all(&oversized).await.unwrap();
+        let mut reply = String::new();
+        let mut reader = BufReader::new(client);
+        let n = reader.read_line(&mut reply).await.unwrap();
+        assert!(n > 0);
+        assert!(
+            reply.starts_with("ERR line_too_long"),
+            "超长命令行应返回 ERR line_too_long，实际: {reply}"
+        );
 
         shutdown.notify_waiters();
         let _ = handle.await;

@@ -2197,6 +2197,37 @@ fn parse_skill_frontmatter_brief(text: &str, fallback_id: &str) -> (String, Stri
     (name, description)
 }
 
+const MAX_LLM_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_capped_llm_proxy_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(length) = response.content_length()
+        && length > max_bytes as u64
+    {
+        anyhow::bail!("LLM Bridge 响应体过大");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            anyhow::bail!("LLM Bridge 响应体过大");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn llm_proxy_has_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
 async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
     let url = validate_llm_proxy_url(
         payload
@@ -2228,10 +2259,41 @@ async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
         anyhow::bail!("LLM Bridge 请求体过大");
     }
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Base URL 缺少主机名"))?;
+    let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+    if std::net::IpAddr::from_str(trimmed_host).is_err() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let has_proxy_env = llm_proxy_has_env_proxy();
+        match tokio::net::lookup_host((trimmed_host, port)).await {
+            Ok(addrs) => {
+                let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+                if resolved
+                    .iter()
+                    .any(|addr| is_blocked_llm_proxy_ip(addr.ip()))
+                {
+                    anyhow::bail!("Base URL 不得指向本机或私有网络");
+                }
+                if resolved.is_empty() && !has_proxy_env {
+                    anyhow::bail!("Base URL 域名解析为空");
+                }
+                if !resolved.is_empty() && !has_proxy_env {
+                    client_builder = client_builder.resolve_to_addrs(trimmed_host, &resolved);
+                }
+            }
+            Err(err) => {
+                if !has_proxy_env {
+                    anyhow::bail!("Base URL 域名解析失败：{err}");
+                }
+            }
+        }
+    }
+
+    let client = client_builder.build()?;
     let response = client
         .post(url)
         .headers(llm_proxy_headers(&payload)?)
@@ -2246,15 +2308,7 @@ async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if let Some(length) = response.content_length() {
-        if length > 4 * 1024 * 1024 {
-            anyhow::bail!("LLM Bridge 响应体过大");
-        }
-    }
-    let bytes = response.bytes().await?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        anyhow::bail!("LLM Bridge 响应体过大");
-    }
+    let bytes = read_capped_llm_proxy_body(response, MAX_LLM_PROXY_RESPONSE_BYTES).await?;
     let body_text = String::from_utf8_lossy(&bytes).to_string();
     let body_json = if content_type
         .split(';')
@@ -2293,39 +2347,46 @@ fn validate_llm_proxy_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+fn is_blocked_llm_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || ip.octets()[0] == 0
+                || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn is_blocked_llm_proxy_host(host: &str) -> bool {
     let host = host
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
+        || host.ends_with(".internal")
     {
         return true;
     }
     if let Ok(ip) = std::net::IpAddr::from_str(&host) {
-        return match ip {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_loopback()
-                    || ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_multicast()
-                    || ip.is_broadcast()
-                    || ip.is_documentation()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || (ip.segments()[0] & 0xfe00) == 0xfc00
-                    || (ip.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+        return is_blocked_llm_proxy_ip(ip);
     }
     false
 }
@@ -2760,5 +2821,71 @@ mod chatgpt_compat_visibility_route_tests {
         assert_eq!(res["status"], "failed");
         assert!(res["message"].as_str().unwrap().contains("解锁更多入口"));
         assert!(!res["message"].as_str().unwrap().contains("虚拟账号"));
+    }
+}
+
+#[cfg(test)]
+mod llm_proxy_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn llm_proxy_blocks_ipv4_mapped_cgnat_private_link_local_and_ula() {
+        for blocked in [
+            "https://[::ffff:127.0.0.1]/v1/chat/completions",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[::ffff:10.0.0.1]/v1",
+            "https://[::ffff:100.64.0.1]/v1",
+            "https://100.64.0.1/v1",
+            "https://169.254.169.254/v1",
+            "https://[fe80::1]/v1",
+            "https://[fc00::1]/v1",
+            "https://localhost./v1",
+            "https://metadata.google.internal/v1",
+        ] {
+            assert!(
+                validate_llm_proxy_url(blocked).is_err(),
+                "expected blocked URL: {blocked}"
+            );
+        }
+        assert!(validate_llm_proxy_url("https://api.openai.com/v1/chat/completions").is_ok());
+    }
+
+    #[tokio::test]
+    async fn llm_proxy_streaming_body_read_enforces_byte_cap_on_chunked_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ok ") {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let ok_resp = client.get(format!("http://{addr}/ok")).send().await.unwrap();
+        assert_eq!(read_capped_llm_proxy_body(ok_resp, 8).await.unwrap(), b"test");
+
+        let big_resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_capped_llm_proxy_body(big_resp, 8).await.unwrap_err();
+        assert!(err.to_string().contains("响应体过大"), "{err}");
+
+        server.await.unwrap();
     }
 }

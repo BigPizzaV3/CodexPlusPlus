@@ -31,11 +31,11 @@ const succeeded = (result: Result) => result.status === "ok";
 
 /** 弹窗底部的按钮：`primary` 是主操作，`danger` 是删除这类不可逆操作（红色，不用品牌色）。 */
 export function Action({ children, onClick, disabled, primary = false, danger = false, title }: { children: ReactNode; onClick: () => void; disabled?: boolean; primary?: boolean; danger?: boolean; title?: string }) {
-  return <button type="button" className={`mg-button ${danger ? "mg-danger-button" : primary ? "mg-primary" : ""}`.trim()} onClick={onClick} disabled={disabled} title={title}>{children}</button>;
+  return <button type="button" className={danger ? "cx-secondary mg-danger-button" : primary ? "cx-primary" : "cx-secondary"} onClick={onClick} disabled={disabled} title={title}>{children}</button>;
 }
 /**
  * 管理页（会话、MCP、Skills）共用的按钮：默认 `cx-secondary`，`primary` 是 `cx-primary`；
- * `className` 整体替换样式（抽屉底部用 `mg-button`）；`danger` 加上删除这类操作的红色样式。
+ * `className` 整体替换样式；`danger` 加上删除这类操作的红色样式。
  */
 export function PageButton({ children, primary, danger, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { primary?: boolean; danger?: boolean }) {
   const base = className ?? (primary ? "cx-primary" : "cx-secondary");
@@ -520,13 +520,12 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
     </CxRow>;
   };
   return <div className="mg-page cx-page mg-mcp-page"><PageHeader icon={<Server size={20} strokeWidth={1.5} />} title={kind === "mcp" ? "MCP" : t("插件配置")} actions={<>
-    <button className="cx-secondary" type="button" onClick={() => void refreshAll()} disabled={busy}><RefreshCw size={14} />{t("刷新本机配置")}</button>
+    <button aria-label={t("刷新本机配置")} className="mg-icon-button" type="button" onClick={() => void refreshAll()} disabled={busy} title={t("刷新本机配置")}><RefreshCw size={15} /></button>
+    {agentSettings}
+    <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy || !writable.length || agentsLoading}><Plus size={14} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     {canImport && <Menu><MenuItem onClick={() => setImporting(true)} disabled={busy}>{t("导入 JSON")}</MenuItem></Menu>}
   </>} />
-    <CxToolbar query={query} onQuery={setQuery} placeholder={kind === "mcp" ? t("搜索名称、命令或 URL") : t("搜索插件")}>
-      {agentSettings}
-      <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy || !writable.length || agentsLoading}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
-    </CxToolbar>
+    <CxToolbar query={query} onQuery={setQuery} placeholder={kind === "mcp" ? t("搜索名称、命令或 URL") : t("搜索插件")} />
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
     {visible.length || deepseekVisible || imageVisible ? <div className="cx-mcp-groups">
       <AgentColumnScroll />

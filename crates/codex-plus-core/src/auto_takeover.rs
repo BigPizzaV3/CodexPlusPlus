@@ -550,17 +550,25 @@ fn request_linux_exit(instance: &InstanceKey, graceful: bool) -> bool {
     accepted
 }
 
-#[cfg(target_os = "macos")]
-fn request_macos_exit(app_dir: &Path, _instance: &InstanceKey, _graceful: bool) -> bool {
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_exit_osascript_args(app_dir: &Path) -> Vec<String> {
     let app_name = app_dir
         .file_stem()
         .and_then(|value| value.to_str())
-        .unwrap_or("ChatGPT")
-        .replace('"', "\\\"");
-    let script = format!(r#"tell application "{app_name}" to quit"#);
+        .unwrap_or("ChatGPT");
+    vec![
+        "-e".to_string(),
+        "on run argv\nignoring application responses\ntell application (item 1 of argv) to quit\nend ignoring\nend run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn request_macos_exit(app_dir: &Path, _instance: &InstanceKey, _graceful: bool) -> bool {
+    let args = build_macos_exit_osascript_args(app_dir);
     match std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
+        .args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -772,7 +780,7 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
         return TakeoverDecision::Skip("probe_unknown");
     }
     if let (Some(paused), AppProbe::Running(current)) = (&inputs.paused_instance, &inputs.app)
-        && paused == current
+        && current.matches_pause(paused)
     {
         return TakeoverDecision::Wait("paused_for_instance");
     }
@@ -1194,5 +1202,18 @@ mod tests {
             windows_store_package_family(newer).as_deref(),
             Some("openai.codex__2p2nqsd0c76g0")
         );
+    }
+
+    #[test]
+    fn macos_exit_osascript_passes_app_name_as_argv_without_interpolation() {
+        let payload = r#"/Applications/Evil" & do shell script "id.app"#;
+        let args = build_macos_exit_osascript_args(Path::new(payload));
+        assert_eq!(args[0], "-e");
+        assert!(args[1].contains("on run argv"));
+        assert!(args[1].contains("ignoring application responses"));
+        assert!(!args[1].contains("Evil"));
+        assert!(!args[1].contains("do shell script"));
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], r#"Evil" & do shell script "id"#);
     }
 }

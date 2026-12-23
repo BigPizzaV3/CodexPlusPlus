@@ -110,10 +110,10 @@ mod imp {
     use objc2_core_graphics::CGImage;
     use objc2_screen_capture_kit::{
         SCContentFilter, SCScreenshotManager, SCShareableContent, SCStream,
-        SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
+        SCStreamConfiguration, SCStreamOutputType, SCWindow,
     };
 
-    use super::{CaptureMode, CaptureWindow, PreviewHandle};
+    use super::{CaptureWindow, PreviewHandle};
 
     /// 建立到 WindowServer 的连接。
     ///
@@ -128,12 +128,12 @@ mod imp {
 
     /// 是否已经拿到「屏幕录制」权限。没有权限时枚举会得到空列表。
     pub fn has_permission() -> bool {
-        unsafe { objc2_core_graphics::CGPreflightScreenCaptureAccess() }
+        objc2_core_graphics::CGPreflightScreenCaptureAccess()
     }
 
     /// 触发系统的权限申请弹窗。已经授权时直接返回 true。
     pub fn request_permission() -> bool {
-        unsafe { objc2_core_graphics::CGRequestScreenCaptureAccess() }
+        objc2_core_graphics::CGRequestScreenCaptureAccess()
     }
 
     const ENUM_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,6 +142,9 @@ mod imp {
     /// 枚举当前可抓的窗口。没有屏幕录制权限时返回空列表。
     pub fn list_windows() -> anyhow::Result<Vec<CaptureWindow>> {
         let (tx, rx) = mpsc::channel::<Vec<CaptureWindow>>();
+        // SAFETY: `RcBlock::new` allocates a reference-counted Objective-C block retained by
+        // ScreenCaptureKit until completion; `content` is null-checked before dereferencing and
+        // is guaranteed valid by ScreenCaptureKit for the duration of the callback.
         unsafe {
             SCShareableContent::getShareableContentWithCompletionHandler(&RcBlock::new(
                 move |content: *mut SCShareableContent, _error: *mut _| {
@@ -201,6 +204,9 @@ mod imp {
 
     fn find_window(window_id: u32) -> Option<Retained<SCWindow>> {
         let (tx, rx) = mpsc::channel::<Option<Retained<SCWindow>>>();
+        // SAFETY: `RcBlock::new` produces a heap block retained by ScreenCaptureKit; `content`
+        // is null-checked before dereferencing and remains valid for the duration of the callback,
+        // and `window.clone()` retains the returned `SCWindow` beyond the callback.
         unsafe {
             SCShareableContent::getShareableContentWithCompletionHandler(&RcBlock::new(
                 move |content: *mut SCShareableContent, _error: *mut _| {
@@ -225,6 +231,9 @@ mod imp {
         config: &SCStreamConfiguration,
     ) -> anyhow::Result<Vec<u8>> {
         let (tx, rx) = mpsc::channel::<anyhow::Result<Vec<u8>>>();
+        // SAFETY: `filter` and `config` are valid Objective-C objects; ScreenCaptureKit retains
+        // the completion block and guarantees that non-null `image`/`error` pointers are valid
+        // for the duration of the callback. Both pointers are null-checked before dereferencing.
         unsafe {
             SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
                 filter,
@@ -237,7 +246,7 @@ mod imp {
                             describe_error(error as *mut _)
                         ))
                     } else {
-                        encode_jpeg(unsafe { &*image })
+                        encode_jpeg(&*image)
                     };
                     let _ = tx.send(result);
                 })),
@@ -247,10 +256,15 @@ mod imp {
             .map_err(|_| anyhow::anyhow!("抓帧超时"))?
     }
 
+    /// # Safety
+    /// `error` must be either null or a valid, live Objective-C object pointer for the duration
+    /// of this call.
     unsafe fn describe_error(error: *mut objc2::runtime::AnyObject) -> String {
         if error.is_null() {
             return "未知错误".to_string();
         }
+        // SAFETY: `error` was checked non-null above and the caller guarantees it points to a
+        // valid Objective-C object for this call; `downcast_ref` verifies the dynamic class.
         unsafe {
             let obj = &*error;
             match obj.downcast_ref::<objc2_foundation::NSError>() {
@@ -263,6 +277,9 @@ mod imp {
     fn encode_jpeg(image: &CGImage) -> anyhow::Result<Vec<u8>> {
         use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
         use objc2_foundation::NSDictionary;
+        // SAFETY: `image` is a valid borrowed `CGImage` reference; `NSBitmapImageRep::alloc()`
+        // is initialized immediately with `initWithCGImage`, and `properties` is a valid empty
+        // `NSDictionary`. `data.to_vec()` copies the encoded bytes before ObjC objects drop.
         unsafe {
             let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
             let properties = NSDictionary::new();
@@ -307,13 +324,18 @@ mod imp {
                     fail("目标窗口已关闭或找不到".to_string());
                     return;
                 };
+                // SAFETY: `window` is a valid retained `SCWindow`; `SCContentFilter::alloc()`
+                // is immediately initialized with `initWithDesktopIndependentWindow`.
                 let filter = unsafe {
                     SCContentFilter::initWithDesktopIndependentWindow(
                         SCContentFilter::alloc(),
                         &window,
                     )
                 };
+                // SAFETY: `SCStreamConfiguration::new()` allocates and initializes a default config.
                 let config = unsafe { SCStreamConfiguration::new() };
+                // SAFETY: `window` and `config` are valid owned ScreenCaptureKit objects and
+                // width/height are clamped to `>= 1` pixels with standard BGRA pixel format.
                 unsafe {
                     let frame = window.frame();
                     let width = (frame.size.width * scale).round().max(1.0);
@@ -394,6 +416,7 @@ mod imp {
         }
         #[link(name = "System", kind = "dylib")] unsafe extern "C" {
             fn dispatch_queue_create(label: *const i8, attr: *const c_void) -> *mut c_void;
+            fn dispatch_release(object: *mut c_void);
         }
 
         // 全局静态槽：callback 无法捕获闭包，用静态槽传递 sender
@@ -404,6 +427,9 @@ mod imp {
 
         // 注册 SCStreamOutput 子类（进程生命周期内只注册一次）
         static SUBCLASS_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        // SAFETY: Runs at most once via `OnceLock`, subclasses `NSObject`, registers
+        // `stream:didOutputSampleBuffer:ofType:` with the exact ObjC ABI signature required by
+        // `SCStreamOutput`, and finalizes the class before any instance is allocated.
         SUBCLASS_ONCE.get_or_init(|| unsafe {
             use objc2::runtime::{AnyClass, AnyProtocol, Sel};
             use objc2::sel;
@@ -416,39 +442,57 @@ mod imp {
                 _output_type: i64,
             ) {
                 // 不能 panic：外部 ObjC 调用帧
+                if sample_buf.is_null() {
+                    return;
+                }
+                // SAFETY: `sample_buf` is non-null and guaranteed by ScreenCaptureKit to be a
+                // valid `CMSampleBufferRef` for the duration of this delegate callback.
                 let pixel_buf = unsafe { CMSampleBufferGetImageBuffer(sample_buf) };
-                if pixel_buf.is_null() { return; }
+                if pixel_buf.is_null() {
+                    return;
+                }
 
+                // SAFETY: `pixel_buf` is a valid `CVPixelBufferRef` borrowed from `sample_buf`;
+                // base address is read-locked before access and always unlocked before returning;
+                // `cs` and `ctx` are released on every path; `CGBitmapContextCreateImage` returns
+                // an owned (+1) `CGImageRef` wrapped in `Retained::from_raw` for RAII release.
                 let jpeg = unsafe {
-                    CVPixelBufferLockBaseAddress(pixel_buf, 1);
-                    let w   = CVPixelBufferGetWidth(pixel_buf);
-                    let h   = CVPixelBufferGetHeight(pixel_buf);
-                    let bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
-                    let base = CVPixelBufferGetBaseAddress(pixel_buf);
-                    let cs  = CGColorSpaceCreateDeviceRGB();
-                    let ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs, 0x2002);
-                    let img = CGBitmapContextCreateImage(ctx);
-                    CGContextRelease(ctx);
-                    CGColorSpaceRelease(cs);
+                    if CVPixelBufferLockBaseAddress(pixel_buf, 1) != 0 {
+                        return;
+                    }
+                    let img = (|| -> *mut CGImage {
+                        let w = CVPixelBufferGetWidth(pixel_buf);
+                        let h = CVPixelBufferGetHeight(pixel_buf);
+                        let bpr = CVPixelBufferGetBytesPerRow(pixel_buf);
+                        let base = CVPixelBufferGetBaseAddress(pixel_buf);
+                        if base.is_null() || w == 0 || h == 0 || bpr == 0 {
+                            return std::ptr::null_mut();
+                        }
+                        let cs = CGColorSpaceCreateDeviceRGB();
+                        if cs.is_null() {
+                            return std::ptr::null_mut();
+                        }
+                        let ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs, 0x2002);
+                        if ctx.is_null() {
+                            CGColorSpaceRelease(cs);
+                            return std::ptr::null_mut();
+                        }
+                        let img = CGBitmapContextCreateImage(ctx);
+                        CGContextRelease(ctx);
+                        CGColorSpaceRelease(cs);
+                        img
+                    })();
                     CVPixelBufferUnlockBaseAddress(pixel_buf, 1);
-                    if img.is_null() { return; }
-                    let r = encode_jpeg(&*img);
-                    let _ = Retained::from_raw(img);
-                    match r { Ok(b) => b, Err(_) => return }
+                    let Some(img) = Retained::from_raw(img) else {
+                        return;
+                    };
+                    match encode_jpeg(&img) {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    }
                 };
 
                 // 把帧发到接帧循环
-                if let Ok(guard) = STREAM_SENDER
-                    .get()
-                    .and_then(|s| s.lock().ok())
-                    .into_iter()
-                    .next()
-                    .map(|g| g)
-                    .ok_or(())
-                {
-                    // 无法直接用 guard，重新 lock
-                    drop(guard);
-                }
                 if let Some(slot) = STREAM_SENDER.get() {
                     if let Ok(g) = slot.lock() {
                         if let Some(tx) = g.as_ref() {
@@ -491,11 +535,16 @@ mod imp {
                     fail("目标窗口已关闭或找不到".into()); return;
                 };
 
+                // SAFETY: `window` is a valid retained `SCWindow`; `SCContentFilter::alloc()`
+                // is immediately initialized with `initWithDesktopIndependentWindow`.
                 let filter = unsafe {
                     SCContentFilter::initWithDesktopIndependentWindow(
                         SCContentFilter::alloc(), &window)
                 };
+                // SAFETY: `SCStreamConfiguration::new()` allocates and initializes a default config.
                 let config = unsafe { SCStreamConfiguration::new() };
+                // SAFETY: `window` and `config` are valid owned ScreenCaptureKit objects and
+                // width/height are clamped to `>= 1` pixels with standard BGRA pixel format.
                 unsafe {
                     let f = window.frame();
                     config.setWidth( (f.size.width  * scale).round().max(1.0) as usize);
@@ -512,34 +561,90 @@ mod imp {
                     *g = Some(sync_tx);
                 }
 
+                struct StreamResources {
+                    slot: &'static Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+                    output_obj: *mut objc2::runtime::AnyObject,
+                    queue: *mut c_void,
+                }
+                impl Drop for StreamResources {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.slot.lock() {
+                            *g = None;
+                        }
+                        // SAFETY: `output_obj` (from `+[CodPlusStreamOutput new]`) and `queue`
+                        // (from `dispatch_queue_create`) are owned (+1) handles released at most
+                        // once here; `stream` is always declared after and dropped before
+                        // `StreamResources`, and `SCStream` retains its own references as needed.
+                        unsafe {
+                            if !self.output_obj.is_null() {
+                                let _: () = objc2::msg_send![self.output_obj, release];
+                            }
+                            if !self.queue.is_null() {
+                                dispatch_release(self.queue);
+                            }
+                        }
+                    }
+                }
+
+                // SAFETY: `CodPlusStreamOutput` was registered via `SUBCLASS_ONCE`; `output_obj`
+                // and `queue` are null-checked and stored in `StreamResources` for RAII release;
+                // `addStreamOutput:type:sampleHandlerQueue:error:` matches the ObjC method
+                // signature; completion handler `e` is null-checked before dereferencing; `stream`
+                // is stopped and dropped before `resources`.
                 unsafe {
                     use objc2::runtime::AnyClass;
                     use std::ffi::CString;
 
-                    let cls = AnyClass::get(c"CodPlusStreamOutput").unwrap();
+                    let mut resources = StreamResources {
+                        slot,
+                        output_obj: std::ptr::null_mut(),
+                        queue: std::ptr::null_mut(),
+                    };
+
+                    let Some(cls) = AnyClass::get(c"CodPlusStreamOutput") else {
+                        fail("SCStream 输出类未注册".into());
+                        return;
+                    };
                     let output_obj: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, new];
+                    if output_obj.is_null() {
+                        fail("SCStream 输出对象分配失败".into());
+                        return;
+                    }
+                    resources.output_obj = output_obj;
 
                     let label = CString::new("codex.plus.stream.q").unwrap();
                     let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
+                    if queue.is_null() {
+                        fail("SCStream 回调队列创建失败".into());
+                        return;
+                    }
+                    resources.queue = queue;
 
                     let stream = SCStream::initWithFilter_configuration_delegate(
                         SCStream::alloc(), &filter, &config, None);
 
                     let mut add_err: *mut NSError = std::ptr::null_mut();
-                    let _ok: bool = objc2::msg_send![
+                    let added: bool = objc2::msg_send![
                         &*stream,
-                        addStreamOutput: output_obj
-                        type: SCStreamOutputType::Screen
-                        sampleHandlerQueue: queue
+                        addStreamOutput: output_obj,
+                        type: SCStreamOutputType::Screen,
+                        sampleHandlerQueue: queue,
                         error: &mut add_err
                     ];
+                    if !added {
+                        fail(format!(
+                            "SCStream 添加输出失败：{}",
+                            describe_error(add_err as *mut _)
+                        ));
+                        return;
+                    }
 
                     let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
                     stream.startCaptureWithCompletionHandler(Some(&*RcBlock::new(
                         move |e: *mut NSError| {
                             if e.is_null() { let _ = start_tx.send(Ok(())); }
                             else {
-                                let msg = unsafe { (&*e).localizedDescription().to_string() };
+                                let msg = (&*e).localizedDescription().to_string();
                                 let _ = start_tx.send(Err(msg));
                             }
                         })));
@@ -566,10 +671,8 @@ mod imp {
                     stream.stopCaptureWithCompletionHandler(Some(&*RcBlock::new(
                         move |_e: *mut NSError| { let _ = stop_tx.send(()); })));
                     let _ = stop_rx.recv_timeout(Duration::from_secs(5));
-
-                    // 清空静态槽
-                    if let Ok(mut g) = slot.lock() { *g = None; }
-                    let _: () = objc2::msg_send![output_obj, release];
+                    drop(stream);
+                    drop(resources);
                 }
             })?;
 

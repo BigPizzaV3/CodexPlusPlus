@@ -123,6 +123,13 @@ pub struct GatewayProvider {
     /// 没单独写窗口的模型用的窗口；都不填就交给模型自带的资料。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// 按模型的最大输出 tokens：键是上游模型名（不带供应商前缀）。
+    /// 写进 Agent 模型目录，并在请求转发到上游时生效；不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_max_output_tokens: BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的最大输出 tokens；都不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// 自动压缩阈值（#3100）：窗口的百分比，与窗口并列按模型填。都不填时不写压缩上限，
     /// Codex 按自己的默认压缩，行为与没有这项设置时完全一样；旧文件读进来是空的。
     #[serde(default, skip_serializing_if = "ProviderAutoCompact::is_empty")]
@@ -313,6 +320,24 @@ impl ProviderAutoCompact {
     }
 }
 
+/// 供应商按模型 + 默认值的最大输出 tokens（用于窗口弹窗保存接口，与 `ProviderAutoCompact` 对称）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMaxOutputTokens {
+    /// 按模型的最大输出 tokens：键是上游模型名（不带供应商前缀）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的默认值；不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<u64>,
+}
+
+impl ProviderMaxOutputTokens {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.fallback.is_none()
+    }
+}
+
 /// 从上游同步写入的模型资料记录（#2807），键是小写、去掉 `[1M]` 后缀的模型名。
 /// 只用来区分「同步来的」和「用户手动设的」，不参与路由和 Agent 配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +403,8 @@ impl GatewayProvider {
             model_prices: BTreeMap::new(),
             model_windows: BTreeMap::new(),
             context_window: None,
+            model_max_output_tokens: BTreeMap::new(),
+            max_output_tokens: None,
             auto_compact: ProviderAutoCompact::default(),
             proxy: String::new(),
             key_rpm: None,
@@ -452,6 +479,28 @@ impl GatewayProvider {
             .filter(|window| *window > 0)
     }
 
+    /// 某个上游模型的最大输出 tokens：按模型单独写的优先（忽略大小写和 `[1M]` 后缀），
+    /// 其次是这家的默认值，再其次兼容直连/导入 Anthropic 的 `relay.anthropic_max_tokens`（非 0 时）；
+    /// 都没有返回 None（沿用原有默认行为）。
+    pub fn max_output_tokens_for(&self, model: &str) -> Option<u64> {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        let slug = slug.trim();
+        self.model_max_output_tokens
+            .iter()
+            .find(|(name, _)| {
+                crate::model_suffix::parse_model_suffix(name.trim())
+                    .0
+                    .trim()
+                    .eq_ignore_ascii_case(slug)
+            })
+            .map(|(_, limit)| *limit)
+            .or(self.max_output_tokens)
+            .or_else(|| {
+                (self.relay.anthropic_max_tokens > 0).then_some(self.relay.anthropic_max_tokens)
+            })
+            .filter(|limit| *limit > 0)
+    }
+
     /// 某个上游模型的自动压缩百分比：单独写的优先（忽略大小写和 `[1M]` 后缀），其次是这家的默认值；
     /// 都没有（或值不合法）返回 None，交给 Codex 默认。
     pub fn auto_compact_for(&self, model: &str) -> Option<f64> {
@@ -492,6 +541,9 @@ impl GatewayProvider {
         if self.context_window.is_none() {
             self.context_window =
                 crate::model_suffix::parse_window_token(&self.relay.context_window);
+        }
+        if self.max_output_tokens.is_none() && self.relay.anthropic_max_tokens > 0 {
+            self.max_output_tokens = Some(self.relay.anthropic_max_tokens);
         }
         self.relay.model_windows.clear();
         self.relay.context_window.clear();
@@ -2285,6 +2337,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

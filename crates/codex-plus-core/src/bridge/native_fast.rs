@@ -766,6 +766,7 @@ fn module_preparation_diagnostics(value: &Value) -> Value {
             "request-access",
             "queue-default-access",
             "queue-explicit-access",
+            "model-speed-restore",
         ] {
             if let Some(count) = counts.get(gate).and_then(Value::as_u64) {
                 matches.insert(gate.to_string(), json!(count));
@@ -831,11 +832,15 @@ mod tests {
             "request-access": -1,
             "queue-default-access": 1.5,
             "queue-explicit-access": 2,
+            "model-speed-restore": 1,
             "unknown-gate": 1,
             "source": "private-fixture-source",
         } } });
         let details = module_preparation_diagnostics(&value);
-        assert_eq!(details["matches"], json!({ "queue-explicit-access": 2 }));
+        assert_eq!(
+            details["matches"],
+            json!({ "queue-explicit-access": 2, "model-speed-restore": 1 })
+        );
         assert!(!details.to_string().contains("private-fixture"));
         for invalid in [Value::Null, json!(true), json!([]), json!({})] {
             let value = json!({ "diagnostics": { "matches": { "ui-access": invalid } } });

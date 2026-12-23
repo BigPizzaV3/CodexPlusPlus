@@ -29,7 +29,14 @@ export type SkillInstallers = {
 };
 
 const consentKey = (name: string) => `codex-plus-plus.installer-check.npm.${name}`;
-const automaticCheck = (link: InstallerLink) => link.autoCheck || localStorage.getItem(consentKey(link.package)) === "yes";
+const automaticCheck = (link: InstallerLink) => {
+  if (link.autoCheck) return true;
+  try {
+    return localStorage.getItem(consentKey(link.package)) === "yes";
+  } catch {
+    return false;
+  }
+};
 function needsUpdate(info: InstallerInfo, latest: string) {
   const comparison = latest.localeCompare(info.version, "en", { numeric: true });
   return comparison > 0 || (comparison === 0 && !info.aligned);
@@ -185,9 +192,19 @@ export function InstallerDrawer({ id, state, onClose, onRefresh, onApply }: {
         {!info.autoCheck && <label key={info.package} className="si-consent">
           <input type="checkbox" defaultChecked={automaticCheck(info)} disabled={running} onChange={event => {
             if (event.currentTarget.checked) {
-              localStorage.setItem(consentKey(info.package), "yes");
+              try {
+                localStorage.setItem(consentKey(info.package), "yes");
+              } catch {
+                // 受限存储环境下忽略持久化错误。
+              }
               if (!latest && phase === "idle") onRefresh();
-            } else localStorage.removeItem(consentKey(info.package));
+            } else {
+              try {
+                localStorage.removeItem(consentKey(info.package));
+              } catch {
+                // 受限存储环境下忽略持久化错误。
+              }
+            }
           }}/>
           {t("自动向 npm 公共仓库检查此包的更新")}
         </label>}

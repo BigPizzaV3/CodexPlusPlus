@@ -7,13 +7,14 @@ import ts from "typescript";
 import * as model from "./gateway-model.ts";
 import * as jsxRuntime from "react/jsx-runtime";
 import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 const compile = (code: string) => ts.transpileModule(code, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
 const dialogCode = compile(read("./AgentConfigEditor.tsx"));
-const app = ts.createSourceFile("App.tsx", read("./App.tsx"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const relayEditor = ts.createSourceFile("RelayEditor.tsx", read("./RelayEditor.tsx"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const translate = { t: (value: string) => value, tf: (value: string, args: string[]) => value.replace("{0}", args[0]) };
 

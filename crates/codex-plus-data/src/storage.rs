@@ -2,7 +2,7 @@ use crate::BackupStore;
 use crate::backup::BackupFileSource;
 use codex_plus_core::models::{DeleteResult, DeleteStatus, SessionRef};
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -43,9 +43,18 @@ pub fn local_session_titles(
         if !db_path.exists() {
             continue;
         }
-        let Ok(db) = Connection::open(db_path) else {
+        let Ok(db) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
             continue;
         };
+        if db
+            .busy_timeout(std::time::Duration::from_millis(500))
+            .is_err()
+        {
+            continue;
+        }
         let Ok(query) = session_paging::session_query(&db) else {
             continue;
         };
@@ -361,6 +370,7 @@ impl SQLiteStorageAdapter {
         let result = (|| -> anyhow::Result<DeleteResult> {
             let mut db =
                 Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.busy_timeout(std::time::Duration::from_secs(2))?;
             let kind = schema_kind(&db)?
                 .ok_or_else(|| anyhow::anyhow!("Unsupported local storage schema"))?;
             let thread_id = normalize_codex_thread_id(&session.session_id);
@@ -442,7 +452,11 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let db = Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
         let query = session_paging::session_query(&db)?;
         let mut stmt = db.prepare(&format!(
             "{query} ORDER BY updated_at_ms DESC, id DESC LIMIT ?1"
@@ -457,7 +471,11 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let db = Connection::open(&self.db_path)?;
+        let db = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
         let (table, id_column, filter) = match schema_kind(&db)? {
             Some(SchemaKind::CodexThreads) => ("threads", "id", codex_thread_filter(&db)?),
             Some(SchemaKind::CodexAutomationRuns) => (
@@ -508,7 +526,13 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn find_archived_thread_by_title(&self, title: &str) -> Option<SessionRef> {
-        let db = Connection::open(&self.db_path).ok()?;
+        let db = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        db.busy_timeout(std::time::Duration::from_millis(500))
+            .ok()?;
         if schema_kind(&db).ok().flatten() != Some(SchemaKind::CodexThreads)
             || !has_columns(&db, "threads", &["archived"]).ok()?
         {
@@ -546,7 +570,10 @@ impl SQLiteStorageAdapter {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                let db = Connection::open_with_flags(candidate, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let db = Connection::open_with_flags(
+                    candidate,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
                 db.busy_timeout(std::time::Duration::from_millis(50))?;
                 // has_table 的兼容探测会把错误转为 false；先显式识别坏库/IO，避免误报无目标。
                 db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?;
@@ -729,8 +756,10 @@ impl SQLiteStorageAdapter {
             .then_some(path)
         };
         for db_path in &self.allowed_db_paths {
-            let Ok(db) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            else {
+            let Ok(db) = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
                 continue;
             };
             let _ = db.busy_timeout(std::time::Duration::from_millis(50));
@@ -789,7 +818,7 @@ impl SQLiteStorageAdapter {
         )?;
         let backup_path = self.backup_store.path_for(&token);
         let delete_result = (|| -> anyhow::Result<()> {
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if has_table(&tx, "messages")? {
                 tx.execute(
                     "DELETE FROM messages WHERE session_id = ?1",
@@ -859,7 +888,7 @@ impl SQLiteStorageAdapter {
             for file in &file_backups {
                 self.backup_store.source_file_unchanged(file)?;
             }
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             delete_codex_thread_related_rows(&tx, &thread_id, None)?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [&thread_id])?;
             tx.commit()?;
@@ -979,7 +1008,7 @@ impl SQLiteStorageAdapter {
                 .write_backup(&thread_id, &self.db_path, Value::Object(tables))?;
         let backup_path = self.backup_store.path_for(&token);
         let delete_result = (|| -> anyhow::Result<()> {
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             delete_related_rows(&tx, "automation_runs", "thread_id = ?1", &[&thread_id])?;
             delete_related_rows(&tx, "inbox_items", "thread_id = ?1", &[&thread_id])?;
             tx.commit()?;
@@ -1427,6 +1456,7 @@ fn restore_backups(
     for (backup, tables) in parts.clone() {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
         if missing.is_some() {
             session_retention::verify_partial_restore_rows(&db, backup, tables)?;
         } else {
@@ -1460,7 +1490,8 @@ fn restore_backups(
     for (backup, tables) in parts {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let mut db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let tx = db.transaction()?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if missing.is_some() {
             session_retention::verify_partial_restore_rows(&tx, backup, tables)?;
         }

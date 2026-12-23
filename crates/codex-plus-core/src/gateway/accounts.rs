@@ -257,12 +257,17 @@ pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
     Ok(account)
 }
 
+fn plan_display_suffix(plan: &str) -> String {
+    let mut chars = plan.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => format!(" {}{}", first.to_uppercase(), chars.as_str()),
+    }
+}
+
 /// 登录得到的账号做成网关供应商（官方通道，Responses 协议，没有地址和 Key）。
 pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfile {
-    let plan = match account.plan.as_str() {
-        "" => String::new(),
-        plan => format!(" {}", plan[..1].to_uppercase() + &plan[1..]),
-    };
+    let plan = plan_display_suffix(&account.plan);
     let name = if account.email.is_empty() {
         format!("ChatGPT{plan}")
     } else {
@@ -1927,10 +1932,7 @@ pub fn chatgpt_api_relay(account: &SiwcAccount, models: &[String]) -> RelayProfi
         "expires_at_ms": account.expires_at_ms,
         "api_base": SIWC_API,
     });
-    let plan = match account.plan.as_str() {
-        "" => String::new(),
-        plan => format!(" {}", plan[..1].to_uppercase() + &plan[1..]),
-    };
+    let plan = plan_display_suffix(&account.plan);
     let who = if account.email.is_empty() {
         &account.subject
     } else {
@@ -2521,6 +2523,8 @@ mod tests {
                 model_prices: Default::default(),
                 model_windows: Default::default(),
                 context_window: None,
+                max_output_tokens: None,
+                model_max_output_tokens: Default::default(),
                 proxy: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
@@ -2937,6 +2941,8 @@ mod tests {
                 model_prices: Default::default(),
                 model_windows: Default::default(),
                 context_window: None,
+                max_output_tokens: None,
+                model_max_output_tokens: Default::default(),
                 proxy: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
@@ -3224,5 +3230,14 @@ mod tests {
         })
         .to_string();
         assert!(account_from_auth_json(&fake).is_err());
+    }
+
+    #[test]
+    fn plan_display_suffix_handles_empty_ascii_and_multibyte_utf8() {
+        assert_eq!(plan_display_suffix(""), "");
+        assert_eq!(plan_display_suffix("plus"), " Plus");
+        assert_eq!(plan_display_suffix("pro"), " Pro");
+        assert_eq!(plan_display_suffix("专业版"), " 专业版");
+        assert_eq!(plan_display_suffix("élan"), " Élan");
     }
 }

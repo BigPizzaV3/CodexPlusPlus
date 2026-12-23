@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 const SCAN_TTL: Duration = Duration::from_secs(300);
 /// `codex --version` 最多等这么久。
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+/// `codex --version` stdout 读取上限，防止异常输出占满内存或阻塞管道。
+const VERSION_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// 预发布标识的一段：纯数字按数值比，其余按 ASCII 比，数字段低于字母段（semver 2.0 第 11 条）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +268,7 @@ fn path_cli_candidates(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> V
         &["codex"]
     };
     dirs.into_iter()
+        .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .collect()
 }
@@ -359,6 +362,25 @@ fn run_version(path: &Path) -> Option<String> {
         command.creation_flags(crate::windows_create_no_window());
     }
     let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // 后台线程持续排空 stdout 并做 16 KiB 有界截留，避免子进程写满管道缓冲而死锁。
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let remaining = VERSION_MAX_OUTPUT_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&chunk[..read.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    });
     let deadline = Instant::now() + VERSION_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -367,12 +389,12 @@ fn run_version(path: &Path) -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     }
-    let mut output = String::new();
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
+    let output = reader.join().ok()?;
     version_from_output(&output)
 }
 

@@ -49,5 +49,5 @@ test("窗口弹窗真的接了阈值：列里有输入框、非法值阻止保�
   assert.match(dialog, /onSave\(windows, parseContextWindow\(rows\[FALLBACK\] \?\? ""\) \|\| null, \{/);
   const providers = read("GatewayProviders.tsx");
   assert.match(providers, /autoCompact: withUnlistedAutoCompact\(editingEntry, formWindows, autoCompact\)/);
-  assert.match(providers, /"save_gateway_provider_windows", \{ id: entry\.id, windows: modelWindows, fallback, autoCompact \}/);
+  assert.match(providers, /"save_gateway_provider_windows", \{ id: entry\.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens \}/);
 });

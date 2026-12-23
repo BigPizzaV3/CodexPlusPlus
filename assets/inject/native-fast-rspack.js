@@ -4,8 +4,9 @@
   // 26.1212 起 Rspack 将部分 `(0, n.fn)(...)` 优化为直接成员调用 `n.fn(...)`。
   const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const literal = '"[A-Za-z]\\w*"';
-  // 26.1215 起 UI 门控中的缺省 hostId 可能由局部变量内联为精确字面量 "local"（#3908）。
-  const hostFallback = `(?:${id}|"local")`;
+  // 26.1215 起 UI 门控中的缺省 hostId 可能由局部变量内联为精确字面量 "local"（#3908），
+  // 或保留为模块常量成员访问（如 A.f）。仍拒绝其它字符串字面量。
+  const hostFallback = `(?:${id}(?:\\.${id})?|"local")`;
   const allow = (host, auth) => `window.__codexPlusNativeFastUnlock?.runtime?.allow?.(${host},${auth})===true`;
   const gates = [
     {
@@ -81,6 +82,19 @@
       distinct: ["manager", "host", "runtime", "account"],
       replacement: g => `(${g.gate}||${g.host}==="local"&&${allow(`${g.manager}.getHostId()`, `${g.account}?.type`)}&&typeof ${g.runtime}.isUsingCopilotInference==="function"&&!(await ${g.runtime}.isUsingCopilotInference()))`,
     },
+    {
+      kind: "model-speed-restore",
+      optional: true,
+      // 26.1212+/26.1215 切换模型时按 composer-speed-by-model-v1 恢复每模型速度档位，
+      // 会直接调用 ui-access 导出的纯 authMethod 白名单辅助函数；仅在本机 hostId 且开关开启时放行。
+      pattern: [
+        `"composer-speed-by-model-v1"[^]{0,1600}?`,
+        `if\\(null==${id}\\|\\|(?<gate>!${call}\\((?<auth>${id})\\.authMethod\\))\\)return\\{tier:null,owner:${id}\\};`,
+        `let ${id}=\\{hostId:(?<host>${id}),authMethod:\\k<auth>\\.authMethod\\}`,
+      ].join(""),
+      distinct: ["host", "auth"],
+      replacement: g => `(${g.gate}&&!(${allow(g.host, `${g.auth}.authMethod`)}))`,
+    },
   ];
 
   function isRuntime(source) {
@@ -90,7 +104,8 @@
 
   function relevant(source) {
     return source.includes("readServiceTier") || source.includes("serviceTierAccess:") && source.includes("authMethod")
-      || source.includes("query.setData") && source.includes("personalAccessToken");
+      || source.includes("query.setData") && source.includes("personalAccessToken")
+      || source.includes("composer-speed-by-model-v1");
   }
 
   function planPickerFactory(factories) {
@@ -137,7 +152,8 @@
         return (features.fast && relevant(source) || features.picker && source.includes("onSelectDefault:") && source.includes("?.modelHostId??")) ? [{ key, source }] : [];
       });
       // 冷启动时入口已经执行，界面分块仍可能在加载；短暂等待，不执行工厂或触发额外请求。
-      if (features.picker && !planPickerFactory(factories)) return factories;
+      // 仅在单独准备 picker（未开启 Fast）时才立即放弃缺失的 picker，避免截断 Fast 的冷启动等待。
+      if (features.picker && !features.fast && !planPickerFactory(factories)) return factories;
       const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
       if (attempt + 1 >= attempts
         || !planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
@@ -165,7 +181,7 @@
     for (const gate of gates) {
       const matches = factories.flatMap(factory => (gate.patterns ?? [gate.pattern]).flatMap(pattern =>
         [...factory.source.matchAll(new RegExp(pattern, "g"))].map(match => ({ factory, match }))));
-      diagnostics.matches[gate.kind] = matches.length;
+      if (!gate.optional || matches.length > 0) diagnostics.matches[gate.kind] = matches.length;
       if (matches.length !== 1) continue;
       const { factory, match } = matches[0];
       const g = match.groups;
@@ -179,7 +195,7 @@
       replacements.set(factory.key, edits);
     }
     if (Object.values(diagnostics.matches).some(n => n > 1)) return failed("ambiguous-gates");
-    if (Object.values(diagnostics.matches).some(n => n !== 1)) return failed("incomplete-gates");
+    if (gates.some(gate => !gate.optional && diagnostics.matches[gate.kind] !== 1)) return failed("incomplete-gates");
     const patched = [];
     for (const factory of factories) {
       const edits = replacements.get(factory.key);

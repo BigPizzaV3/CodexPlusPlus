@@ -23,13 +23,78 @@
     return `<span class="csw-status-stage">${faceHtml()}</span>`;
   }
 
+  function isSafeFloatingPanelSvg(raw) {
+    const text = String(raw ?? "").trim();
+    if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
+    if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
+    if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+    const decodeEntities = (value) => String(value ?? "")
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&#([0-9]+);?/g, (_, dec) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&colon;/gi, ":")
+      .replace(/&tab;|&newline;/gi, "");
+    const hasDangerousValue = (value) => {
+      const decoded = decodeEntities(value);
+      const compact = decoded.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+      if (/(?:javascript|vbscript|data|file|http|https):/.test(compact)) return true;
+      for (const match of decoded.matchAll(/url\s*\(\s*([^)]*)\)/gi)) {
+        const inner = match[1].trim().replace(/^['"]|['"]$/g, "");
+        if (!/^#[a-zA-Z0-9_-]+$/.test(inner)) return true;
+      }
+      return false;
+    };
+    if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
+    if (/\bon[a-z]+\s*=/i.test(text)) return false;
+    if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+    const decodedCompact = decodeEntities(text).replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+    if (/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decodedCompact)) return false;
+    if (typeof DOMParser === "function") {
+      try {
+        const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+        const root = doc?.documentElement;
+        if (!root || (root.localName || root.tagName || "").toLowerCase() !== "svg") return false;
+        if (doc.querySelector("parsererror")) return false;
+        const allowedTags = new Set([
+          "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+          "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "title", "desc",
+          "symbol", "pattern", "filter", "fegaussianblur", "feoffset", "feblend", "fecolormatrix",
+          "fecomponenttransfer", "fefunca", "fefuncr", "fefuncg", "fefuncb", "fecomposite", "femerge", "femergenode",
+          "text", "tspan",
+        ]);
+        for (const node of [root, ...root.querySelectorAll("*")]) {
+          const tag = (node.localName || node.tagName || "").toLowerCase();
+          if (!allowedTags.has(tag)) return false;
+          for (const attr of Array.from(node.attributes || [])) {
+            const name = (attr.name || "").toLowerCase();
+            const val = attr.value || "";
+            if (name.startsWith("on") || name === "style" || name === "href" || name === "xlink:href" || name === "src") return false;
+            if (name === "xmlns" || name.startsWith("xmlns:")) {
+              if (!/^https?:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink)$/i.test(val.trim())) return false;
+              continue;
+            }
+            if (hasDangerousValue(val)) return false;
+          }
+        }
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function viewTabHtml(view) {
     const extension = extensionTab(view);
     if (extension) {
       const active = state.activeTab === view;
       const label = escapeAttr(extension.title || extension.id);
-      const icon = typeof extension.icon === "string" && extension.icon.trim().startsWith("<svg")
-        ? extension.icon
+      const icon = typeof extension.icon === "string" && isSafeFloatingPanelSvg(extension.icon)
+        ? extension.icon.trim()
         : `<span class="csw-ext-glyph" aria-hidden="true">${escapeHtml(extension.icon || "◇")}</span>`;
       return `<button class="csw-icon" type="button" data-view="${escapeAttr(view)}" data-reorderable="false" data-active="${active}" role="tab" aria-selected="${active}" title="${label}" aria-label="${label}" data-codex-plus-ext="${escapeAttr(extension.scriptKey || "floating-tab")}">${icon}</button>`;
     }
@@ -247,7 +312,7 @@
           <button class="csw-icon" type="button" data-view="settings" data-active="${state.activeTab === "settings"}" aria-pressed="${state.activeTab === "settings"}" title="设置" aria-label="设置">${iconSvg("settings")}</button>
         </div>
       </div>
-      <div class="csw-body" data-view-body="${state.activeTab}">
+      <div class="csw-body" data-view-body="${escapeAttr(state.activeTab)}">
         <div class="csw-mouth-stage" data-mouth-stage="${escapeAttr(state.activeTab)}">${extension ? `<div class="csw-ext-view" data-codex-plus-ext="${escapeAttr(extension.scriptKey || "floating-tab")}"></div>` : state.activeTab === "settings" ? settingsHtml() : state.activeTab === "outline" ? outlineHtml() : nextHtml()}</div>
       </div>
     `;

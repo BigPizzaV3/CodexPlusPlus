@@ -6,8 +6,8 @@
 use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::model_suffix::lookup_model_map;
@@ -27,6 +27,14 @@ const MAX_GLOBAL_VLM_CONCURRENCY: usize = 5;
 const ANALYZE_ALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// VLM 返回的错误文本截断长度。
 const ERROR_BODY_TRUNCATE: usize = 256;
+/// VLM HTTP 响应体最大字节数（4 MiB），防止异常上游响应撑爆内存。
+const VLM_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// 非 2xx 错误响应最多读取的字节数（足够脱敏并截断出 ERROR_BODY_TRUNCATE 字符）。
+const VLM_MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Phase 2 后台分析最大并发任务数。
+const MAX_PHASE2_CONCURRENT_TASKS: usize = 2;
+/// Phase 2 后台在途去重 URL 上限，防止高频请求堆积大量克隆的 base64 任务。
+const MAX_PHASE2_INFLIGHT_URLS: usize = 100;
 /// 上下文窗口安全余量（0.9 = 留 10% 给上游 tokenizer 差异）。
 const CONTEXT_SAFETY_MARGIN: f64 = 0.9;
 
@@ -50,13 +58,33 @@ static VLM_CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
 static VLM_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(MAX_GLOBAL_VLM_CONCURRENCY));
 
+/// Phase 2 后台分析在途 URL 哈希集合（去重）与并发上限信号量。
+static PHASE2_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static PHASE2_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PHASE2_CONCURRENT_TASKS)));
+
+struct Phase2InflightGuard(Vec<String>);
+
+impl Drop for Phase2InflightGuard {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut inflight = PHASE2_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.0 {
+            inflight.remove(key);
+        }
+    }
+}
+
 fn vlm_semaphore() -> &'static tokio::sync::Semaphore {
     &VLM_SEMAPHORE
 }
 
 /// 查缓存（自动清理过期条目）。
 fn cache_get(key: &str) -> Option<String> {
-    let mut cache = VLM_CACHE.lock().unwrap();
+    let mut cache = VLM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get(key)?;
     if entry.1.elapsed() > CACHE_TTL {
         cache.remove(key);
@@ -67,7 +95,7 @@ fn cache_get(key: &str) -> Option<String> {
 
 /// 写缓存（达到容量上限时清理所有过期条目，若仍满则删除 1/4 旧条目）。
 fn cache_insert(key: String, value: String) {
-    let mut cache = VLM_CACHE.lock().unwrap();
+    let mut cache = VLM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= MAX_CACHE_CAPACITY {
         // 先清理过期条目
         cache.retain(|_, (_, ts)| ts.elapsed() <= CACHE_TTL);
@@ -87,7 +115,7 @@ fn cache_insert(key: String, value: String) {
 /// 判断 key 是否在缓存中且未过期。
 #[allow(dead_code)]
 fn cache_contains(key: &str) -> bool {
-    let cache = VLM_CACHE.lock().unwrap();
+    let cache = VLM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .get(key)
         .map(|(_, ts)| ts.elapsed() <= CACHE_TTL)
@@ -199,6 +227,18 @@ pub fn strip_images_only(messages: &mut [Value]) {
 
 fn url_hash(url: &str) -> String {
     let hash = Sha256::digest(url.as_bytes());
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 多图批次组合缓存键：仅在单批含多张图片时使用，避免把多图联合描述污染写入单图键。
+fn batch_hash(urls: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"batch:");
+    for url in urls {
+        hasher.update((url.len() as u64).to_le_bytes());
+        hasher.update(url.as_bytes());
+    }
+    let hash = hasher.finalize();
     hash[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -726,7 +766,9 @@ pub async fn test_vlm_once(
         }
     };
     let http_code = response.status().as_u16();
-    let body_text = response.text().await.unwrap_or_default();
+    let (body_bytes, body_exceeded) =
+        read_bounded_response_prefix(response, VLM_MAX_RESPONSE_BYTES).await;
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
     // 加固 spec §4.2：脱敏只应用于 raw_response/error 展示字段；description
     // （OCR 结果）从原始 body 解析、逐字可见（spec §3/§5）。脱敏副本在截断前
     // 生成——先截断会把跨界 Key 截成半截，精确替换就匹配不到了。
@@ -746,6 +788,15 @@ pub async fn test_vlm_once(
         return finish(
             "http_error",
             Some(format!("VLM API {http_code}: {snippet}")),
+            None,
+        );
+    }
+    if body_exceeded {
+        return finish(
+            "json_error",
+            Some(format!(
+                "VLM response body exceeded {VLM_MAX_RESPONSE_BYTES} bytes limit"
+            )),
             None,
         );
     }
@@ -769,13 +820,56 @@ pub async fn test_vlm_once(
     }
 }
 
-/// 单 batch VLM 调用（含错误详情截断）。
+/// 流式读取最多 `max_bytes` 字节响应体；返回 `(已读字节, 是否超过上限)`。
+async fn read_bounded_response_prefix(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            exceeded = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    (buf, exceeded)
+}
+
+/// 流式读取完整响应体，超过 `max_bytes` 时立即中止并返回错误。
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("VLM response body exceeded {max_bytes} bytes limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("VLM response body exceeded {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// 单 batch VLM 调用（含流式响应体上限与错误脱敏截断）。
 async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, String> {
     let client = crate::http_client::vlm_http_client_with_timeout(
         std::time::Duration::from_secs(5),
         VLM_REQUEST_TIMEOUT,
     )
-    .map_err(|e| format!("client: {e}"))?;
+    .map_err(|e| redact_secrets(&format!("client: {e}"), &config.api_key))?;
     let url = vlm_endpoint(&config.base_url);
     let body = build_vlm_request_body(urls, &config.model);
     let resp = client
@@ -784,17 +878,20 @@ async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, S
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| redact_secrets(&format!("request failed: {e}"), &config.api_key))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        let truncated: String = body_text.chars().take(ERROR_BODY_TRUNCATE).collect();
+        let (bytes, _) = read_bounded_response_prefix(resp, VLM_MAX_ERROR_BODY_BYTES).await;
+        let body_text = String::from_utf8_lossy(&bytes);
+        let redacted = redact_secrets(&body_text, &config.api_key);
+        let truncated: String = redacted.chars().take(ERROR_BODY_TRUNCATE).collect();
         return Err(format!("VLM API {}: {}", status, truncated));
     }
-    let data: Value = resp
-        .json()
+    let bytes = read_bounded_response_bytes(resp, VLM_MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| format!("parse failed: {e}"))?;
+        .map_err(|e| redact_secrets(&e, &config.api_key))?;
+    let data: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| redact_secrets(&format!("parse failed: {e}"), &config.api_key))?;
     data["choices"][0]["message"]["content"]
         .as_str()
         .map(String::from)
@@ -874,7 +971,7 @@ pub async fn analyze_all(
                     let _l = ls.acquire().await;
                     let _g = gs.acquire().await;
                     let result = call_vlm_batch_with_retry(&batch, &config).await;
-                    outcomes.lock().unwrap()[batch_idx] = Some(result);
+                    outcomes.lock().unwrap_or_else(|e| e.into_inner())[batch_idx] = Some(result);
                 });
             }
             while (set.join_next().await).is_some() {}
@@ -890,7 +987,7 @@ pub async fn analyze_all(
     }
 
     let outcomes: Vec<Option<Result<String, String>>> =
-        std::mem::take(&mut *outcomes.lock().unwrap());
+        std::mem::take(&mut *outcomes.lock().unwrap_or_else(|e| e.into_inner()));
 
     // 按 batch 原始顺序收集结果（None 视为失败），同时保留一条底层错误
     // 供 fail-closed 日志定位（超时 / HTTP 状态 / 上游报错正文）。
@@ -915,7 +1012,7 @@ pub async fn analyze_all(
         let mut detail = "all VLM calls failed (fail-closed: images preserved)".to_string();
         if let Some(e) = last_error {
             detail.push_str(": ");
-            detail.push_str(&e);
+            detail.push_str(&redact_secrets(&e, &config.api_key));
         }
         return Err(detail);
     }
@@ -936,9 +1033,12 @@ async fn background_analyze_and_cache(urls: &[String], config: &VlmConfig) {
             let mut url_offset = 0usize;
             for batch_opt in &batch_results {
                 let batch_end = (url_offset + BATCH_SIZE).min(urls.len());
+                let batch_slice = &urls[url_offset..batch_end];
                 if let Some(text) = batch_opt {
-                    for url in &urls[url_offset..batch_end] {
-                        cache_insert(url_hash(url), text.clone());
+                    if batch_slice.len() == 1 {
+                        cache_insert(url_hash(&batch_slice[0]), text.clone());
+                    } else if batch_slice.len() > 1 {
+                        cache_insert(batch_hash(batch_slice), text.clone());
                     }
                 }
                 url_offset = batch_end;
@@ -1191,30 +1291,46 @@ pub(crate) async fn strip_image_blocks_with_context(
         if round_urls.is_empty() {
             return Ok(());
         }
-        match analyze_all(round_urls, vlm_config).await {
-            Ok(batch_results) => {
-                let mut url_offset = 0usize;
-                for batch_opt in &batch_results {
-                    let batch_end = (url_offset + BATCH_SIZE).min(round_urls.len());
-                    let batch_text = match batch_opt {
-                        Some(t) => t.clone(),
-                        None => "[部分图片无法识别]".to_string(),
-                    };
-                    for url in &round_urls[url_offset..batch_end] {
-                        if batch_opt.is_some() {
-                            cache_insert(url_hash(url), batch_text.clone());
-                        }
-                        descriptions
-                            .entry(msg_idx)
-                            .or_default()
-                            .push_str(&format!("\n[图片描述] {batch_text}"));
-                    }
-                    url_offset = batch_end;
-                }
-                Ok(())
+        let chunks: Vec<&[String]> = round_urls.chunks(BATCH_SIZE).collect();
+        let mut cached_slots: Vec<Option<String>> = Vec::with_capacity(chunks.len());
+        let mut pending_urls: Vec<String> = Vec::new();
+        for chunk in &chunks {
+            if chunk.len() > 1
+                && let Some(cached) = cache_get(&batch_hash(chunk))
+            {
+                cached_slots.push(Some(cached));
+            } else {
+                cached_slots.push(None);
+                pending_urls.extend_from_slice(chunk);
             }
-            Err(e) => Err(e),
         }
+        let mut fetched_iter = if pending_urls.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            analyze_all(&pending_urls, vlm_config).await?.into_iter()
+        };
+        for (chunk, cached_slot) in chunks.iter().zip(cached_slots.into_iter()) {
+            let batch_text = if let Some(cached) = cached_slot {
+                cached
+            } else {
+                match fetched_iter.next().flatten() {
+                    Some(text) => {
+                        if chunk.len() == 1 {
+                            cache_insert(url_hash(&chunk[0]), text.clone());
+                        } else if chunk.len() > 1 {
+                            cache_insert(batch_hash(chunk), text.clone());
+                        }
+                        text
+                    }
+                    None => "[部分图片无法识别]".to_string(),
+                }
+            };
+            descriptions
+                .entry(msg_idx)
+                .or_default()
+                .push_str(&format!("\n[图片描述] {batch_text}"));
+        }
+        Ok(())
     }
 
     // 5a. 当前轮：不限量 VLM 同步分析，不计入 X 预算。
@@ -1326,52 +1442,76 @@ pub(crate) async fn strip_image_blocks_with_context(
         }
     }
 
-    // 6. Phase 2 后台准备：在 strip 之前收集未缓存的 URL 列表。
+    // 6. Phase 2 后台准备：在 strip 之前收集未缓存的 URL 列表（带并发上限与在途去重）。
     // Phase 2 仅当 X > 10 时触发，分析 50 轮深度内未缓存的图片，写入缓存供后续请求使用。
     let bg_config_opt = if x_budget > 10 {
-        let bg_target = x_budget.saturating_sub(golden_injected);
-        if bg_target > 0 {
-            let mut bg_urls: Vec<String> = Vec::new();
+        let bg_target = x_budget
+            .saturating_sub(golden_injected)
+            .min(MAX_PHASE2_INFLIGHT_URLS);
+        if bg_target > 0
+            && let Ok(permit) = PHASE2_SEMAPHORE.clone().try_acquire_owned()
+        {
+            let mut candidates: Vec<(String, &str)> = Vec::new();
+            let mut seen_local: HashSet<String> = HashSet::new();
             // 6a. 黄金窗口中未被 Phase 1 覆盖的未缓存 URL（N > cap 场景）。
             for (_, (msg_idx, urls)) in all_image_msgs.iter().enumerate() {
                 if Some(*msg_idx) == current_round_msg_idx || *msg_idx < golden_user_cutoff {
                     continue;
                 }
-                if bg_urls.len() >= bg_target {
+                if candidates.len() >= bg_target {
                     break;
                 }
                 for url in urls {
-                    if bg_urls.len() >= bg_target {
+                    if candidates.len() >= bg_target {
                         break;
                     }
                     let key = url_hash(url);
-                    if !cache_contains(&key) {
-                        bg_urls.push(url.clone());
+                    if !cache_contains(&key) && seen_local.insert(key.clone()) {
+                        candidates.push((key, url.as_str()));
                     }
                 }
             }
             // 6b. 深层历史中未缓存的 URL（N ≤ X 场景，推进到 50 轮边界）。
-            if bg_urls.len() < bg_target {
+            if candidates.len() < bg_target {
                 for (msg_idx, urls) in all_image_msgs.iter() {
                     if Some(*msg_idx) == current_round_msg_idx || *msg_idx >= golden_user_cutoff {
                         continue;
                     }
-                    if bg_urls.len() >= bg_target {
+                    if candidates.len() >= bg_target {
                         break;
                     }
                     for url in urls {
-                        if bg_urls.len() >= bg_target {
+                        if candidates.len() >= bg_target {
                             break;
                         }
                         let key = url_hash(url);
-                        if !cache_contains(&key) {
-                            bg_urls.push(url.clone());
+                        if !cache_contains(&key) && seen_local.insert(key.clone()) {
+                            candidates.push((key, url.as_str()));
                         }
                     }
                 }
             }
+            let mut claimed_keys = Vec::new();
+            let mut bg_urls: Vec<String> = Vec::new();
+            {
+                let mut inflight = PHASE2_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, url) in candidates {
+                    if inflight.len() >= MAX_PHASE2_INFLIGHT_URLS {
+                        break;
+                    }
+                    if inflight.insert(key.clone()) {
+                        claimed_keys.push(key);
+                        bg_urls.push(url.to_string());
+                    }
+                }
+            }
             if !bg_urls.is_empty() {
-                Some((vlm_config.clone(), bg_urls))
+                Some((
+                    vlm_config.clone(),
+                    bg_urls,
+                    permit,
+                    Phase2InflightGuard(claimed_keys),
+                ))
             } else {
                 None
             }
@@ -1429,8 +1569,10 @@ pub(crate) async fn strip_image_blocks_with_context(
     }
 
     // 10. Phase 2 后台：异步分析未缓存图片写入缓存（X > 10 时触发）。
-    if let Some((bg_config, bg_urls)) = bg_config_opt {
+    if let Some((bg_config, bg_urls, permit, inflight_guard)) = bg_config_opt {
         tokio::spawn(async move {
+            let _permit = permit;
+            let _inflight_guard = inflight_guard;
             let _ = background_analyze_and_cache(&bg_urls, &bg_config).await;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "vlm_phase2_done",

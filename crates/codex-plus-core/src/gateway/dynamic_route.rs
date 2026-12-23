@@ -436,6 +436,8 @@ pub async fn classify_intent(
         prepared.protocol = prepared.protocol_for_model(&candidate.upstream_model);
         let prepared_candidate = GatewayCandidate {
             relay: prepared,
+            // 意图分类器请求固定使用极小的 max_output_tokens（32），不套供应商的对话输出上限。
+            max_output_tokens: None,
             ..candidate
         };
         let mut body = build_intent_classifier_body(&routing.intent, &signals.last_user_text);

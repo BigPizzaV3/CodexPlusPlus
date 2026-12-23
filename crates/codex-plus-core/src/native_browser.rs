@@ -492,6 +492,8 @@ fn atomic_write_with_modified(
             use windows::core::PCWSTR;
             let source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
             let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: `source` and `target` are NUL-terminated UTF-16 slices that remain alive
+            // for the entire `MoveFileExW` call.
             unsafe {
                 MoveFileExW(
                     PCWSTR(source.as_ptr()),
@@ -1481,6 +1483,8 @@ fn observation(paths: &BrowserPaths) -> Result<String> {
                 BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
             };
             let mut identity = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: `file` is a live open `std::fs::File` handle for the duration of this call
+            // and `&mut identity` is a valid, properly aligned writable struct.
             unsafe {
                 GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut identity)?;
             }

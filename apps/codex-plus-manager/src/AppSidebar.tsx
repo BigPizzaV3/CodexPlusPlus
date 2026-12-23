@@ -7,7 +7,6 @@ import {
   ScrollText,
   GitBranch,
   Layers3,
-  LayoutDashboard,
   Languages,
   House,
   List,
@@ -124,7 +123,7 @@ export function CustomizeTabs({ route, activeTool, onNavigate }: { route: Route;
  * 唯一的侧栏（参照 Cursor 的布局）。
  *
  * 主模式：
- * - 顶部是 ⌘K 搜索；其后几个常用入口：总览、供应商、Agent 接入、用量、自定义（拓展 / MCP / Skills）、会话；
+ * - 顶部是 ⌘K 搜索；其后两组：首页 / 会话 / 用量，和所有 Agent 共用的本地服务 / 工具与提示词 / Computer Use；
  * - 「Agent」：每个 Agent 一行（状态点表示接入方式），它自己的页面在内容区顶部的胶囊里；
  * - 底部是网关状态卡和「Codex++ 版本 · 齿轮」。
  *
@@ -284,22 +283,24 @@ export function AppSidebar({
     );
   }
 
-  // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、工具与提示词 的两个胶囊）。
-  // 第一组是首页（赞助商推荐）、总览（实时拓扑与最近请求）、工具与提示词、Computer Use（仅 macOS）、会话、用量、本地服务。万物皆拓展按 Agent 拆开，在 Codex / Claude Desktop 各自的页签里。
+  // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、工具与提示词的三个页签）。
+  // 第一组是每天看的（首页、会话、用量），第二组是所有 Agent 共用的配置（本地服务、工具与提示词、Computer Use）。
+  // 万物皆拓展按 Agent 拆开，在 Codex / Claude Desktop 各自的页面里。
   type SideEntry = { key: string; route: Route; label: string; icon: LucideIcon; match: Route[]; tour?: string };
-  // 用量也记直连代理的请求，不算网关专属。
-  const general: SideEntry[] = [
+  const daily: SideEntry[] = [
     { key: "home", route: "home", label: t("首页"), icon: House, match: ["home"] },
-    { key: "hub", route: "hub", label: t("总览"), icon: LayoutDashboard, match: ["hub"] },
-    { key: "customize", route: "context", label: t("工具与提示词"), icon: Network, match: customizeRoutes, tour: "management" },
-    // 给任意 Agent 接入 Computer Use：和 MCP 一样跨 Agent，放在主侧栏；它依赖 macOS 版 ChatGPT.app，其他平台不占侧栏位置（⌘K 仍能搜到说明）。
-    ...(computerUseSupported ? [{ key: "computerUse", route: "computerUse" as Route, label: "Computer Use", icon: MousePointerClick, match: ["computerUse" as Route] }] : []),
     { key: "sessions", route: "sessions", label: t("会话"), icon: MessagesSquare, match: ["sessions"] },
+    // 用量也记直连代理的请求，不算本地服务专属。
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
-    // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
-    { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
   ];
-  // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
+  const shared: SideEntry[] = [
+    // 本地服务只占一个入口，页内三个页签（总览、服务与接入、路由）。
+    { key: "localService", route: "hub", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
+    { key: "customize", route: "context", label: t("工具与提示词"), icon: Network, match: customizeRoutes, tour: "management" },
+    // 给任意 Agent 接入 Computer Use：和 MCP 一样跨 Agent；它依赖 macOS 版 ChatGPT.app，其他平台不占侧栏位置（⌘K 仍能搜到说明）。
+    ...(computerUseSupported ? [{ key: "computerUse", route: "computerUse" as Route, label: "Computer Use", icon: MousePointerClick, match: ["computerUse" as Route] }] : []),
+  ];
+  // 声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。
   const extensionItems = (["gateway", "management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group));
   const renderEntry = (item: SideEntry) => {
@@ -351,7 +352,8 @@ export function AppSidebar({
 
       <nav aria-label={t("主导航")} className="cx-side-nav" ref={navRef}>
         <i aria-hidden="true" className="cx-side-indicator" />
-        <div className="cx-side-group">{general.map(renderEntry)}</div>
+        <div className="cx-side-group">{daily.map(renderEntry)}</div>
+        <div className="cx-side-group">{shared.map(renderEntry)}</div>
 
         <div className="cx-side-group" data-tour="agents">
           <div className="cx-side-heading">

@@ -81,6 +81,66 @@
     return files.length ? { ...item, attachments: [...(item.attachments || []), ...files] } : item;
   }
 
+  const CODEX_PLUS_REMOTE_DIFF_MAX = 65536;
+  const CODEX_PLUS_REMOTE_TOOL_FIELD_MAX = 65536;
+  const CODEX_PLUS_REMOTE_INLINE_DATA_IMAGE_MAX = 16384;
+  const CODEX_PLUS_REMOTE_VIEW_BYTE_BUDGET = 12 * 1024 * 1024;
+  const CODEX_PLUS_REMOTE_DATA_IMAGE_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16384,}/gi;
+  const codexPlusRemoteByteEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function codexPlusSliceHeadSafe(text, maxChars) {
+    if (typeof text !== "string" || text.length <= maxChars) return text;
+    let cut = maxChars;
+    const prev = text.charCodeAt(cut - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
+    return `${text.slice(0, cut)}\n...[truncated]`;
+  }
+
+  function codexPlusStripInlineDataImages(value, depth = 0) {
+    if (depth > 6 || value == null) return value;
+    if (typeof value === "string") {
+      if (value.length <= CODEX_PLUS_REMOTE_INLINE_DATA_IMAGE_MAX || !value.includes("data:image/")) return value;
+      return value.replace(CODEX_PLUS_REMOTE_DATA_IMAGE_RE, "[inline image omitted]");
+    }
+    if (Array.isArray(value)) {
+      let changed = false;
+      const next = value.map((entry) => {
+        const cleaned = codexPlusStripInlineDataImages(entry, depth + 1);
+        if (cleaned !== entry) changed = true;
+        return cleaned;
+      });
+      return changed ? next : value;
+    }
+    if (typeof value === "object") {
+      let changed = false;
+      const next = {};
+      for (const [key, entry] of Object.entries(value)) {
+        const cleaned = codexPlusStripInlineDataImages(entry, depth + 1);
+        if (cleaned !== entry) changed = true;
+        next[key] = cleaned;
+      }
+      return changed ? next : value;
+    }
+    return value;
+  }
+
+  function codexPlusTrimToolField(value, maxChars = CODEX_PLUS_REMOTE_TOOL_FIELD_MAX) {
+    if (value == null) return value;
+    const stripped = codexPlusStripInlineDataImages(value);
+    if (typeof stripped === "string") return codexPlusSliceHeadSafe(stripped, maxChars);
+    if (typeof stripped === "object") {
+      try {
+        const serialized = JSON.stringify(stripped);
+        if (typeof serialized === "string" && serialized.length > maxChars) {
+          return codexPlusSliceHeadSafe(serialized, maxChars);
+        }
+      } catch {
+        return "[unserializable tool payload omitted]";
+      }
+    }
+    return stripped;
+  }
+
   // 超大命令输出在经 CDP 传给 Rust 前先保留尾部 32 KiB 字符，避免撞上 40 MiB 单帧上限；
   // Rust 侧 view_item 会继续按精确 8 KiB UTF-8 字节截断，最终响应与此前完全一致。
   function codexPlusTrimCommandOutput(item) {
@@ -92,7 +152,114 @@
   }
 
   function codexPlusNormalizeViewItem(threadId, item) {
-    return codexPlusTrimCommandOutput(codexPlusRestoreSubmittedFiles(threadId, item));
+    let next = codexPlusTrimCommandOutput(codexPlusRestoreSubmittedFiles(threadId, item));
+    if (!next || typeof next !== "object") return next;
+    let patched = null;
+    const setField = (key, val) => {
+      if (!patched) patched = { ...next };
+      patched[key] = val;
+    };
+    if (Array.isArray(next.changes)) {
+      let diffChanged = false;
+      const changes = next.changes.map((change) => {
+        if (!change || typeof change !== "object") return change;
+        let updated = change;
+        if (typeof change.diff === "string" && change.diff.length > CODEX_PLUS_REMOTE_DIFF_MAX) {
+          updated = { ...updated, diff: codexPlusSliceHeadSafe(change.diff, CODEX_PLUS_REMOTE_DIFF_MAX) };
+          diffChanged = true;
+        }
+        if (typeof change.unifiedDiff === "string" && change.unifiedDiff.length > CODEX_PLUS_REMOTE_DIFF_MAX) {
+          updated = { ...updated, unifiedDiff: codexPlusSliceHeadSafe(change.unifiedDiff, CODEX_PLUS_REMOTE_DIFF_MAX) };
+          diffChanged = true;
+        }
+        return updated;
+      });
+      if (diffChanged) setField("changes", changes);
+    }
+    for (const key of ["arguments", "result", "output", "stdout", "stderr"]) {
+      if (next[key] !== undefined) {
+        const trimmed = codexPlusTrimToolField(next[key], CODEX_PLUS_REMOTE_TOOL_FIELD_MAX);
+        if (trimmed !== next[key]) setField(key, trimmed);
+      }
+    }
+    for (const key of ["content", "input", "text", "attachments"]) {
+      if (next[key] !== undefined) {
+        const cleaned = codexPlusStripInlineDataImages(next[key]);
+        if (cleaned !== next[key]) setField(key, cleaned);
+      }
+    }
+    return patched || next;
+  }
+
+  function codexPlusNormalizeViewTurns(threadId, turns) {
+    return (Array.isArray(turns) ? turns : []).map((t) => ({
+      ...(t?.id !== undefined ? { id: t.id } : {}),
+      turnId: t?.turnId ?? t?.id,
+      status: t?.status,
+      error: t?.error,
+      turnStartedAtMs: t?.turnStartedAtMs ?? (t?.startedAt == null ? null : t.startedAt * 1000),
+      items: (t?.items || []).map((item) => codexPlusNormalizeViewItem(threadId, item)),
+    }));
+  }
+
+  function codexPlusJsonByteLength(value) {
+    try {
+      const json = JSON.stringify(value);
+      if (typeof json !== "string") return 0;
+      return codexPlusRemoteByteEncoder ? codexPlusRemoteByteEncoder.encode(json).length : json.length * 2;
+    } catch {
+      return 0;
+    }
+  }
+
+  function codexPlusShrinkSingleTurn(turn, maxItemChars) {
+    const shrinkValue = (val) => {
+      if (typeof val === "string") return codexPlusSliceHeadSafe(val, maxItemChars);
+      if (Array.isArray(val)) return val.map(shrinkValue);
+      if (val && typeof val === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) out[k] = shrinkValue(v);
+        return out;
+      }
+      return val;
+    };
+    return {
+      ...turn,
+      items: (turn.items || []).map((item) => shrinkValue(item)),
+    };
+  }
+
+  // 对返回给 Rust 的轮次列表强制执行总字节预算（默认 12 MiB），优先保留最新轮次，避免撑爆 40 MiB CDP / 32 MiB QUIC 帧上限（#3898）。
+  function codexPlusApplyTurnsByteBudget(turns, baseTruncatedTurns = 0, earlierCursor = undefined, budgetBytes = CODEX_PLUS_REMOTE_VIEW_BYTE_BUDGET) {
+    if (!Array.isArray(turns) || !turns.length) {
+      return { turns: [], truncatedTurns: baseTruncatedTurns, earlierCursor };
+    }
+    if (codexPlusJsonByteLength(turns) <= budgetBytes) {
+      return { turns, truncatedTurns: baseTruncatedTurns, earlierCursor };
+    }
+    const keptReversed = [];
+    let used = 2;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i];
+      const size = codexPlusJsonByteLength(turn) + (keptReversed.length ? 1 : 0);
+      if (keptReversed.length > 0 && used + size > budgetBytes) break;
+      keptReversed.push(turn);
+      used += size;
+    }
+    const kept = keptReversed.reverse();
+    // 即使只剩最新一轮仍超预算，进一步压缩该轮内的长字段，确保单帧绝不超限。
+    if (kept.length === 1 && codexPlusJsonByteLength(kept) > budgetBytes) {
+      for (const cap of [16384, 4096, 1024]) {
+        kept[0] = codexPlusShrinkSingleTurn(kept[0], cap);
+        if (codexPlusJsonByteLength(kept) <= budgetBytes) break;
+      }
+    }
+    const dropped = turns.length - kept.length;
+    return {
+      turns: kept,
+      truncatedTurns: baseTruncatedTurns + dropped,
+      earlierCursor: dropped > 0 ? null : earlierCursor,
+    };
   }
 
   // thread/read 能补齐不在窗口缓存里的历史，但尚未完成的助手增量只在管理器中。
@@ -108,7 +275,11 @@
     const cached = live ? await client.getLoadedConversationHistory(threadId) : null;
     // 流式期间只取尾部；历史不完整时，由 Rust 沿用上一次快照中不重叠的前缀。
     const tailOnly = !!(wait && live && active && cached?.turns?.at(-1)?.status === "inProgress");
-    if (before && cursor) return codexPlusRemoteTurns(client, threadId, before, cursor, limit);
+    if (before && cursor) {
+      const page = await codexPlusRemoteTurns(client, threadId, before, cursor, limit);
+      const normalized = codexPlusNormalizeViewTurns(threadId, page.turns);
+      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor ?? null);
+    }
     const header = tailOnly ? null : await client.sendRequest("thread/read", { threadId, includeTurns: false });
     const thread = header?.thread;
     if (!tailOnly && (thread?.id !== threadId || thread?.ephemeral)) throw Error("找不到这个会话");
@@ -135,10 +306,18 @@
       const end = turns.findIndex(t => (t.turnId ?? t.id) === before);
       if (end < 0) throw Error("会话历史已变化，请重新打开会话");
       const start = Math.max(0, end - limit);
-      return { truncatedTurns: start, turns: turns.slice(start, end) };
+      const normalized = codexPlusNormalizeViewTurns(threadId, turns.slice(start, end));
+      const budgeted = codexPlusApplyTurnsByteBudget(normalized, start);
+      return { truncatedTurns: budgeted.truncatedTurns, turns: budgeted.turns };
     }
     const settings = state?.latestThreadSettings;
     const status = thread?.status?.type === "active" ? thread.status : state?.threadRuntimeStatus ?? thread?.status;
+    const normalized = codexPlusNormalizeViewTurns(threadId, turns.slice(-limit));
+    const budgeted = codexPlusApplyTurnsByteBudget(
+      normalized,
+      (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
+      page?.earlierCursor,
+    );
     return {
       threadId, title: thread?.name || state?.title || thread?.preview || "", cwd: state?.cwd ?? thread?.cwd,
       latestModel: settings?.model ?? state?.latestModel ?? thread?.model,
@@ -147,11 +326,9 @@
       latestCollaborationMode: settings?.collaborationMode ?? state?.latestCollaborationMode,
       latestThreadSettings: settings, latestTokenUsageInfo: state?.latestTokenUsageInfo,
       threadRuntimeStatus: status, requests: state?.requests || [],
-      readState: header?.readState, earlierCursor: page?.earlierCursor,
-      tailOnly, idleStamp: stamp, truncatedTurns: (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
-      turns: turns.slice(-limit).map(t => ({ turnId: t.turnId ?? t.id, status: t.status, error: t.error,
-        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000),
-        items: (t.items || []).map(item => codexPlusNormalizeViewItem(threadId, item)) })),
+      readState: header?.readState, earlierCursor: budgeted.earlierCursor,
+      tailOnly, idleStamp: stamp, truncatedTurns: budgeted.truncatedTurns,
+      turns: budgeted.turns,
     };
   }
 

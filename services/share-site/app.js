@@ -12,9 +12,14 @@ const shareUrl = document.querySelector("[data-share-url]");
 const notice = document.querySelector("[data-notice]");
 let sharedSession = null;
 
-const shareId =
+const SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{20,32}$/;
+const rawShareId =
   new URLSearchParams(location.search).get("s") ||
   location.pathname.match(/^\/s\/([A-Za-z0-9_-]{20,32})\/?$/)?.[1];
+const shareId =
+  typeof rawShareId === "string" && SHARE_ID_PATTERN.test(rawShareId)
+    ? rawShareId
+    : null;
 if (shareId) {
   showShare(shareId);
 } else {
@@ -96,6 +101,9 @@ async function showShare(id) {
   const viewNotice = document.querySelector("[data-view-notice]");
 
   try {
+    if (typeof id !== "string" || !SHARE_ID_PATTERN.test(id)) {
+      throw new Error("无效的分享链接。");
+    }
     const keyValue = new URLSearchParams(location.hash.slice(1)).get("k");
     if (!keyValue) throw new Error("链接缺少解密密钥。请使用完整的分享链接。");
 

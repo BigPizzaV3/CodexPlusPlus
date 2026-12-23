@@ -79,6 +79,46 @@ pub(crate) fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
     a == 198 && (b == 18 || b == 19)
 }
 
+/// 统一规范化 IPv4/IPv6（含 IPv4-mapped IPv6 如 `::ffff:127.0.0.1`）并拦截本机、链路本地、
+/// RFC1918 私网、ULA 及多播/广播地址；保留 `198.18.0.0/15`（Clash/Surge TUN Fake-IP）。
+pub(crate) fn is_blocked_upstream_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn is_blocked_upstream_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .is_ok_and(is_blocked_upstream_ip)
+}
+
 pub fn evict_cached_host(host: &str, port: u16) {
     let key = host.trim_end_matches('.').to_ascii_lowercase();
     cache().remove(&key, port);
@@ -334,15 +374,11 @@ async fn handle_local_connect_to_socks5(
         bail!("本地 SOCKS5 桥接仅允许 CONNECT");
     }
     let (host, port) = parse_connect_host_port(authority)?;
-    if host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
-    {
+    if is_blocked_upstream_host(&host) {
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
-        bail!("禁止通过本地 SOCKS5 桥接访问回环地址");
+        bail!("禁止通过本地 SOCKS5 桥接访问回环、链路本地或私网地址");
     }
     match connect_via_socks5_proxy(socks_addr, &host, port).await {
         Ok(mut upstream) => {
@@ -582,21 +618,26 @@ pub async fn connect_upstream_bypassing_hosts(
     exclude_proxy_ports: &[u16],
     skip_external_proxy: bool,
 ) -> Result<TcpStream> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip.is_loopback() || ip.is_unspecified() {
-            bail!("拒绝回环或未指定上游地址 {ip}");
+    let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        let canonical = ip.to_canonical();
+        if is_blocked_upstream_ip(canonical) {
+            bail!("拒绝回环、链路本地或私网目标上游地址 {canonical}");
         }
         let stream = tokio::time::timeout(
             Duration::from_millis(2500),
-            TcpStream::connect(SocketAddr::new(ip, port)),
+            TcpStream::connect(SocketAddr::new(canonical, port)),
         )
         .await
-        .map_err(|_| anyhow!("直连上游 {ip}:{port} 超时"))??;
+        .map_err(|_| anyhow!("直连上游 {canonical}:{port} 超时"))??;
         let _ = stream.set_nodelay(true);
         return Ok(stream);
     }
 
-    let key = host.trim_end_matches('.').to_ascii_lowercase();
+    let key = trimmed_host.trim_end_matches('.').to_ascii_lowercase();
+    if is_blocked_upstream_host(&key) {
+        bail!("拒绝回环或未指定上游主机 {key}");
+    }
 
     // 1. 若存在外部系统代理且调用方不是代理进程自身（防 Clash/Surge `use-hosts` 自环！），
     //    优先尝试经外部代理隧道连接真实目标。
@@ -649,7 +690,7 @@ pub async fn connect_upstream_bypassing_hosts(
         match query_single_dns(ns, &query, tx_id).await {
             Ok(ips) => {
                 for ip in ips {
-                    if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+                    if is_blocked_upstream_ip(IpAddr::V4(ip)) || !tried.insert(ip) {
                         continue;
                     }
                     let target = SocketAddr::new(IpAddr::V4(ip), port);
@@ -676,7 +717,7 @@ pub async fn connect_upstream_bypassing_hosts(
     // 4. DoH 兜底。
     if let Ok(doh_ips) = query_doh_ipv4(&key).await {
         for ip in doh_ips {
-            if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+            if is_blocked_upstream_ip(IpAddr::V4(ip)) || !tried.insert(ip) {
                 continue;
             }
             let target = SocketAddr::new(IpAddr::V4(ip), port);
@@ -712,8 +753,8 @@ pub async fn resolve_ipv4_bypassing_hosts(
 ) -> Result<Ipv4Addr> {
     let key = host.trim_end_matches('.').to_ascii_lowercase();
     if let Ok(ip) = key.parse::<Ipv4Addr>() {
-        if ip.is_loopback() || ip.is_unspecified() {
-            bail!("拒绝回环或未指定 IPv4 地址 {ip}");
+        if is_blocked_upstream_ip(IpAddr::V4(ip)) {
+            bail!("拒绝回环、链路本地或私网 IPv4 地址 {ip}");
         }
         return Ok(ip);
     }
@@ -739,7 +780,7 @@ pub async fn resolve_ipv4_bypassing_hosts(
         match query_single_dns(ns, &query, tx_id).await {
             Ok(ips) => {
                 for ip in ips {
-                    if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+                    if is_blocked_upstream_ip(IpAddr::V4(ip)) || !tried.insert(ip) {
                         continue;
                     }
                     if is_fake_ip_v4(ip) {
@@ -767,7 +808,7 @@ pub async fn resolve_ipv4_bypassing_hosts(
 
     if let Ok(doh_ips) = query_doh_ipv4(&key).await {
         for ip in doh_ips {
-            if ip.is_loopback() || ip.is_unspecified() || !tried.insert(ip) {
+            if is_blocked_upstream_ip(IpAddr::V4(ip)) || !tried.insert(ip) {
                 continue;
             }
             if is_fake_ip_v4(ip) {
@@ -813,8 +854,7 @@ async fn query_doh_ipv4(host: &str) -> Result<Vec<Ipv4Addr>> {
                     .get("data")
                     .and_then(|d| d.as_str())
                     .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
-                && !ip.is_loopback()
-                && !ip.is_unspecified()
+                && !is_blocked_upstream_ip(IpAddr::V4(ip))
                 && !ips.contains(&ip)
             {
                 ips.push(ip);
@@ -1079,5 +1119,57 @@ mod tests {
         assert_eq!(ips, vec![Ipv4Addr::new(198, 18, 0, 42)]);
         assert!(is_fake_ip_v4(ips[0]));
         mock_dns.await.unwrap();
+    }
+
+    #[test]
+    fn blocked_upstream_ip_rejects_private_link_local_ula_and_ipv4_mapped_v6() {
+        for blocked in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.10",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_upstream_ip(ip), "{blocked} should be blocked");
+            assert!(is_blocked_upstream_host(blocked), "{blocked} host should be blocked");
+        }
+        assert!(is_blocked_upstream_host("localhost"));
+        assert!(is_blocked_upstream_host("sub.localhost"));
+        assert!(is_blocked_upstream_host("[::ffff:127.0.0.1]"));
+        for allowed in ["104.18.32.47", "198.18.0.42", "2606:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_upstream_ip(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_upstream_rejects_ipv4_mapped_and_private_targets() {
+        for host in [
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "fe80::1",
+            "localhost",
+        ] {
+            assert!(
+                connect_upstream_bypassing_hosts(host, 443, &[], &[], true)
+                    .await
+                    .is_err(),
+                "{host} should be rejected"
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@
 
     const style = document.createElement("style");
     style.id = STYLE_ID;
+    style.setAttribute("data-codex-plus-ext", "floating-panel");
     style.dataset.codexStepwiseStyleVersion = SCRIPT_VERSION;
     style.textContent = `
       [${ROOT_ATTR}="true"] {

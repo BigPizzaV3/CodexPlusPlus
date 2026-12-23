@@ -317,6 +317,7 @@ async fn run(
         relay: prepared,
         upstream_model: model.to_string(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     let request = GatewayRequest {
@@ -680,6 +681,7 @@ pub async fn probe_reasoning_levels(
         relay: prepared,
         upstream_model: model.clone(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     for (index, level) in levels.iter().enumerate() {

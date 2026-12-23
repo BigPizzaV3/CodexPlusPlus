@@ -93,6 +93,18 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference
+        // into `bytes`; writing 0 via `write_volatile` followed by a compiler fence
+        // prevents LLVM dead-store elimination from eliding secret key erasure.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn build_aad(
     version: u32,
     kdf: &str,
@@ -152,7 +164,7 @@ pub fn encrypt_bytes_with_iterations(
     );
 
     let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256-GCM 密钥长度固定为 32 字节");
-    key.fill(0);
+    zeroize_bytes(&mut key);
 
     let nonce = Nonce::<Aes256Gcm>::from(nonce_bytes);
     let ciphertext = cipher
@@ -237,7 +249,7 @@ pub fn decrypt_bytes(envelope: &EncryptedEnvelope, passphrase: &str) -> anyhow::
     );
 
     let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256-GCM 密钥长度固定为 32 字节");
-    key.fill(0);
+    zeroize_bytes(&mut key);
 
     let nonce = Nonce::<Aes256Gcm>::from(nonce_bytes);
     let compressed = cipher

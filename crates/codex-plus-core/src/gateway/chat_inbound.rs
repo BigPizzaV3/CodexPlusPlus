@@ -353,7 +353,7 @@ fn reasoning_effort(object: &Map<String, Value>) -> Option<String> {
         .trim()
         .to_ascii_lowercase();
     Some(match effort.as_str() {
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" => effort,
         _ => "medium".to_string(),
     })
 }
@@ -848,7 +848,7 @@ mod tests {
     /// `xhigh` 就按默认档（通常 high）跑，用户选了 max 实际跑 high。
     #[test]
     fn reasoning_effort_keeps_max_distinct_from_xhigh() {
-        for effort in ["max", "xhigh", "high", "low", "medium", "minimal", "none"] {
+        for effort in ["persistent", "max", "xhigh", "high", "low", "medium", "minimal", "none"] {
             let body = chat_to_responses(&json!({
                 "model": "m",
                 "messages": [],

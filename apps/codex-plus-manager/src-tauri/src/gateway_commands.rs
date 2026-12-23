@@ -56,6 +56,10 @@ pub struct GatewayPoolEntry {
     pub model_windows: std::collections::BTreeMap<String, u64>,
     /// 没单独写窗口的模型用的窗口。
     pub context_window: Option<u64>,
+    /// 按模型的最大输出 tokens（上游模型名 → token）。
+    pub model_max_output_tokens: std::collections::BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的最大输出 tokens。
+    pub max_output_tokens: Option<u64>,
     /// 自动压缩阈值（窗口的百分比，按模型 + 默认值，#3100）；没设时为空。
     pub auto_compact: codex_plus_core::gateway::store::ProviderAutoCompact,
     /// 登录得到的账号：`chatgpt` / `copilot` / `grok`；普通供应商为空。
@@ -324,7 +328,7 @@ fn port() -> u16 {
         .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port)
 }
 
-fn context() -> ApplyContext {
+pub(crate) fn context() -> ApplyContext {
     ApplyContext::default_paths(port())
 }
 
@@ -362,6 +366,8 @@ fn pool_entry(
         model_prices,
         model_windows: Default::default(),
         context_window: None,
+        model_max_output_tokens: Default::default(),
+        max_output_tokens: (relay.anthropic_max_tokens > 0).then_some(relay.anthropic_max_tokens),
         auto_compact: Default::default(),
         model_metadata: relay.model_metadata.clone(),
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
@@ -543,6 +549,11 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             subscription_block_reason: codex_plus_core::gateway::quota::dispatch_decision(&gateway, &provider.relay).err().map(|blocked| blocked.message),
             model_windows: provider.model_windows.clone(),
             context_window: provider.context_window,
+            model_max_output_tokens: provider.model_max_output_tokens.clone(),
+            max_output_tokens: provider.max_output_tokens.or_else(|| {
+                (provider.relay.anthropic_max_tokens > 0)
+                    .then_some(provider.relay.anthropic_max_tokens)
+            }),
             auto_compact: provider.auto_compact.clone(),
             key_rpm: provider.key_rpm,
             key_concurrency: provider.key_concurrency,
@@ -1390,7 +1401,9 @@ fn notify_codex_model_catalog_changed() {
                         if !matches!(codex_plus_core::cdp::extension_cdp_kind(&target), Some("main" | "quick-chat")) {
                             continue;
                         }
-                        let url = target.web_socket_debugger_url.as_deref().expect("injectable target");
+                        let Some(url) = target.web_socket_debugger_url.as_deref() else {
+                            continue;
+                        };
                         codex_plus_core::cdp::validate_cdp_websocket_url(url, port)?;
                         codex_plus_core::bridge::evaluate_script(
                             url,
@@ -2665,17 +2678,24 @@ pub fn save_gateway_provider_newapi_access(
     )
 }
 
-/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）与自动压缩阈值（#3100，可不传）；
-/// 都写在 Agent 的模型资料里，存完重写 Agent 配置。
+/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）、最大输出 tokens（可不传）
+/// 与自动压缩阈值（#3100，可不传）；都写在 Agent 的模型资料里，存完重写 Agent 配置。
 #[tauri::command]
 pub async fn save_gateway_provider_windows(
     id: String,
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
-        save_gateway_provider_windows_blocking(id, windows, fallback, auto_compact)
+        save_gateway_provider_windows_blocking(
+            id,
+            windows,
+            fallback,
+            auto_compact,
+            max_output_tokens,
+        )
     })
     .await
 }
@@ -2685,12 +2705,23 @@ fn save_gateway_provider_windows_blocking(
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let store = GatewayStore::default();
     let result = apply::set_provider_windows(&store, &id, windows, fallback)
         .and_then(|saved| match auto_compact {
             // 旧界面不传压缩阈值：原样保留（#3100）。
             Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
+            None => Ok(saved),
+        })
+        .and_then(|saved| match max_output_tokens {
+            // 旧界面不传最大输出 tokens：原样保留。
+            Some(max_output) => apply::set_provider_max_output_tokens(
+                &store,
+                &id,
+                max_output.models,
+                max_output.fallback,
+            ),
             None => Ok(saved),
         })
         .and_then(|saved| {
@@ -2951,19 +2982,38 @@ pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPa
     }
 }
 
+static GATEWAY_WATCH_TASKS: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>> =
+    Mutex::new(Vec::new());
+
 /// 后台任务：启动时补一次价格，之后每小时看一眼，超过一天没检查的供应商重新拉上游模型；
 /// 上游声明的思考档位变了就重写开着的 Agent 的模型目录。另外每 10 分钟查一遍订阅账号的额度。
 pub fn start_model_watch() {
-    tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
+    stop_model_watch();
+    let model_task = tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
         std::thread::spawn(|| {
             if GatewayStore::default().load().is_ok_and(|gateway| gateway.any_enabled()) {
                 let _ = refresh_agents(Ok(()));
             }
         });
     }));
-    tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
+    let quota_task = tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
         GatewayStore::default(),
     ));
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    tasks.push(model_task);
+    tasks.push(quota_task);
+}
+
+/// 进程退出时中止模型与额度后台轮询任务。
+pub fn stop_model_watch() {
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    for handle in tasks.drain(..) {
+        handle.abort();
+    }
 }
 
 /// 按 id 取共享供应商里的中转配置。
@@ -3250,6 +3300,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     };
     apply::create_provider_owned(
@@ -3667,6 +3718,7 @@ fn probe_cli_version(binary: &str) -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
         }
@@ -5082,7 +5134,11 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
             "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
-                arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
+                arg(&args, "id")?,
+                arg(&args, "windows")?,
+                arg(&args, "fallback")?,
+                arg(&args, "autoCompact")?,
+                arg(&args, "maxOutputTokens")?,
             )),
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {

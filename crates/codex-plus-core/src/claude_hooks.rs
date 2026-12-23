@@ -60,17 +60,96 @@ pub fn spool_path() -> PathBuf {
 fn hook_command() -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("无法确定自身可执行文件路径")?;
     let state_dir = crate::paths::default_app_state_dir();
-    Ok(format!(
-        "\"{}\" {TURN_END_FLAG} \"{}\"",
-        exe.display(),
-        state_dir.display()
-    ))
+    hook_command_for(&exe, &state_dir)
+}
+
+fn hook_command_for(exe: &Path, state_dir: &Path) -> anyhow::Result<String> {
+    let exe = quote_shell_arg(exe)?;
+    let state_dir = quote_shell_arg(state_dir)?;
+    Ok(format!("{exe} {TURN_END_FLAG} {state_dir}"))
+}
+
+fn quote_shell_arg(path: &Path) -> anyhow::Result<String> {
+    let raw = path.to_string_lossy();
+    #[cfg(unix)]
+    {
+        quote_unix_shell_arg(&raw)
+    }
+    #[cfg(windows)]
+    {
+        quote_windows_shell_arg(&raw)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        quote_unix_shell_arg(&raw)
+    }
+}
+
+#[cfg(any(unix, not(windows), test))]
+fn quote_unix_shell_arg(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() {
+        anyhow::bail!("钩子路径不能为空");
+    }
+    if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        anyhow::bail!("钩子路径包含非法控制字符，拒绝拼进命令");
+    }
+    Ok(format!("'{}'", raw.replace('\'', "'\\''")))
+}
+
+#[cfg(any(windows, test))]
+fn quote_windows_shell_arg(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() {
+        anyhow::bail!("钩子路径不能为空");
+    }
+    if raw.chars().any(|ch| {
+        matches!(
+            ch,
+            '\0' | '\r'
+                | '\n'
+                | '"'
+                | '%'
+                | '!'
+                | '^'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | ';'
+                | '`'
+                | '$'
+                | '('
+                | ')'
+        )
+    }) {
+        anyhow::bail!("钩子路径包含不安全的 shell 元字符，拒绝拼进命令");
+    }
+    Ok(format!("\"{raw}\""))
 }
 
 /// 命令里状态目录那段前缀。卸载时按前缀匹配，换过路径的旧条目也能认出来。
 fn hook_command_prefix() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\" {TURN_END_FLAG}", exe.display()))
+    let exe = quote_shell_arg(&exe).ok()?;
+    Some(format!("{exe} {TURN_END_FLAG}"))
+}
+
+fn is_our_hook_command(existing: &str, command: &str, prefix: Option<&str>) -> bool {
+    if existing == command {
+        return true;
+    }
+    if let Some(prefix) = prefix {
+        if existing == prefix
+            || existing
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    // 兼容二进制或 state 目录搬移、以及旧版双引号格式残留的 Codex++ 回合钩子。
+    existing
+        .split_whitespace()
+        .any(|token| token == TURN_END_FLAG)
 }
 
 /// `~/.claude/settings.json`。允许用 `CLAUDE_CONFIG_DIR` 覆盖（Claude Code 自己认这个变量）。
@@ -304,12 +383,18 @@ fn remove_hook(document: &mut Value, event: &str, command: &str) -> bool {
     let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return false;
     };
+    let prefix = hook_command_prefix();
     let before = list.len();
     list.retain_mut(|entry| {
         let Some(child) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
             return true;
         };
-        child.retain(|hook| hook.get("command").and_then(Value::as_str) != Some(command));
+        child.retain(|hook| {
+            !hook
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| is_our_hook_command(existing, command, prefix.as_deref()))
+        });
         // 整条被我们清空的记录一并删掉，别留空壳。
         !child.is_empty()
     });
@@ -504,6 +589,51 @@ mod tests {
     fn hook_command_points_at_this_binary() {
         let command = hook_command().unwrap();
         assert!(command.contains(TURN_END_FLAG));
+        #[cfg(unix)]
+        assert!(command.starts_with('\''));
+        #[cfg(windows)]
         assert!(command.starts_with('"'));
+    }
+
+    #[test]
+    fn shell_arg_quoting_blocks_command_injection() {
+        assert_eq!(
+            quote_unix_shell_arg("/tmp/a'b/$(id)/`uname`").unwrap(),
+            "'/tmp/a'\\''b/$(id)/`uname`'"
+        );
+        assert!(quote_unix_shell_arg("/tmp/bad\nid").is_err());
+        assert!(quote_unix_shell_arg("/tmp/bad\rid").is_err());
+        assert!(quote_unix_shell_arg("/tmp/bad\0id").is_err());
+
+        assert_eq!(
+            quote_windows_shell_arg(r"C:\Users\Alice\Codex++.exe").unwrap(),
+            r#""C:\Users\Alice\Codex++.exe""#
+        );
+        for bad in [
+            r#"C:\a" & calc.exe"#,
+            r"C:\a%TEMP%",
+            r"C:\a|calc",
+            r"C:\a$(id)",
+            "C:\\a\ncalc",
+        ] {
+            assert!(quote_windows_shell_arg(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn remove_hook_cleans_moved_binary_and_legacy_entries_without_touching_others() {
+        let mut document = json!({
+            "hooks": {
+                "Stop": [
+                    { "hooks": [ { "type": "command", "command": "\"/old/CodexPlusPlus\" --codex-plus-browser-turn-end \"/old/state\"" } ] },
+                    { "hooks": [ { "type": "command", "command": "'/moved/CodexPlusPlus' --codex-plus-browser-turn-end '/other/state'" } ] },
+                    { "hooks": [ { "type": "command", "command": "echo keep-me" } ] }
+                ]
+            }
+        });
+        assert!(remove_hook(&mut document, "Stop", "'/new/CodexPlusPlus' --codex-plus-browser-turn-end '/new/state'"));
+        let entries = document["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["hooks"][0]["command"], "echo keep-me");
     }
 }

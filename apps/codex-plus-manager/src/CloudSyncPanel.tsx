@@ -460,7 +460,7 @@ export function CloudSyncPanel({ notify }: { notify?: (message: string) => void 
       });
       applyServerState(pullRes);
       setIncoming(pullRes.result.resources ?? []);
-      announceBackendSettingsChanged();
+      announceBackendSettingsChanged({ replace: true });
       void invoke("refresh_tray_mode").catch(() => undefined);
       void refreshGateway().catch(() => undefined);
 

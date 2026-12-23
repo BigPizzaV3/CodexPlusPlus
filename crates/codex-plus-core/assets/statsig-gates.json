@@ -105,7 +105,7 @@
       "description": "允许主进程物化并启用内置 computer-use 插件，也是 Record & Replay 与 Messages 插件的前置开关。",
       "defaultOverride": null,
       "risk": "medium",
-      "note": "需要配合实验开关 computer_use 开启，并在系统设置里授予屏幕录制与辅助功能权限。"
+      "note": "需要配合实验开关 computer_use 开启，并在系统设置里授予屏幕录制与辅助功能权限。纯 API 登录未开启「解锁更多入口」时 Codex 会提示 computer use is unavailable，请先开启「解锁更多入口」或登录 ChatGPT 账号。"
     },
     {
       "id": "2791276931",

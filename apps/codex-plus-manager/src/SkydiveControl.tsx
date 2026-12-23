@@ -2,11 +2,11 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CircleHelp, Monitor, MousePointer2 } from "lucide-react";
 import { enhancementPlatform } from "./app-shared";
-import { CxCard, CxRow } from "./cx-layout";
+import { CxBadge, CxCard, CxRow } from "./cx-layout";
 import { t } from "./i18n";
 import "./NativeAuthControls.css";
 
-type SkydiveStatus = "ready" | "alternateAvailable" | "unverified" | "missingDesktop" | "requested" | "updateApp" | "unsupportedOs" | "elevatedProcess" | "openFailed";
+type SkydiveStatus = "ready" | "alternateAvailable" | "unverified" | "missingDesktop" | "requested" | "requestedViaShell" | "updateApp" | "unsupportedOs" | "elevatedProcess" | "openFailed";
 const guide = "https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows";
 
 /** 只接收不含敏感信息的登录状态标记，用来提前提示「为什么 ChatGPT 里看不到 Skydive」。 */
@@ -38,16 +38,16 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
       } else if (action === "help") {
         const result = await invoke<{ status: string }>("open_external_url", { url: guide });
         if (result.status !== "ok") setStatus("helpFailed");
-      } else if (action === "openUnverified" || (status === null || status === "requested" || status === "openFailed") && confirmed === "unverified") {
+      } else if (action === "openUnverified" || (status === null || status === "requested" || status === "requestedViaShell" || status === "openFailed" || status === "elevatedProcess") && confirmed === "unverified") {
         // 无法验证组件时必须由用户明确确认，后端才会尝试打开。
         const next = await invoke<SkydiveStatus>("open_chatgpt_skydive", { allowUnverified: true });
-        if (next === "requested") setConfirmed("unverified");
+        if (next === "requested" || next === "requestedViaShell") setConfirmed("unverified");
         setStatus(next);
       } else {
         const allowAlternate = status === "alternateAvailable"
-          || ((status === null || status === "requested" || status === "openFailed") && confirmed === "alternate");
+          || ((status === null || status === "requested" || status === "requestedViaShell" || status === "openFailed" || status === "elevatedProcess") && confirmed === "alternate");
         const next = await invoke<SkydiveStatus>("open_chatgpt_skydive", { allowAlternate });
-        if (next === "requested" && allowAlternate) setConfirmed("alternate");
+        if ((next === "requested" || next === "requestedViaShell") && allowAlternate) setConfirmed("alternate");
         setStatus(next);
       }
     } catch {
@@ -62,16 +62,26 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
     unverified: t("系统限制了安装目录的读取，无法确认 Skydive 组件。可尝试从 ChatGPT 内打开。"),
     missingDesktop: t("未找到 ChatGPT 桌面端。请安装新版 ChatGPT 或在设置中检查应用路径。"),
     requested: t("已向 ChatGPT 发送打开请求。若没有窗口，请检查账号资格和工作区设置。"),
+    requestedViaShell: t("已检测到 ChatGPT / Skydive，并已通过普通权限外壳打开 Store 版 ChatGPT；请在打开的窗口内进入 Skydive。若希望一键直达 Skydive，请关闭后取消「以管理员身份运行」再重新启动 Codex++。"),
     updateApp: t("未找到含 Skydive 的 ChatGPT 桌面端。请安装或更新 ChatGPT，并检查应用路径。"),
     unsupportedOs: t("Skydive 需要 macOS 26 或更高版本，或受支持的 Windows 系统。"),
-    elevatedProcess: t("当前以管理员权限运行，Windows 阻止激活 Store 版 ChatGPT。请关闭后以普通权限重新启动 Codex++ 再试。"),
+    elevatedProcess: t("已检测到 Store 版 ChatGPT / Skydive（无需重装），但当前 Codex++ 以管理员身份运行，Windows 阻止从此窗口直接拉起。请先直接从开始菜单打开 ChatGPT 使用 Skydive，或右键 Codex++ 快捷方式/程序「属性 → 兼容性」取消勾选「以管理员身份运行此程序」后重新打开 Codex++。"),
     openFailed: t("无法打开 Skydive。请先启动 ChatGPT 桌面端再试。"),
     helpFailed: t("无法打开帮助页面。"),
   };
   const mac = enhancementPlatform === "macos";
   const keepRelay = t("第三方中转仍可继续用于模型对话。");
+  // 不常用、说明又长：默认只占一行，用不了的时候在这一行直接说。
+  const blocked = chatgptCompatEnabled === true || nativeAuthMode === "none" || codexAppSkipCloudSession === true;
   return (
     <CxCard className="native-auth-control">
+      <details className="cx-set-disclosure cx-set-disclosure-first">
+      <summary>
+        Skydive
+        {blocked
+          ? <CxBadge tone="warn">{t("当前设置下不可用")}</CxBadge>
+          : <span className="cx-set-summary-hint">{mac ? t("由 ChatGPT 桌面端提供 · 第三方模型操作电脑") : t("由 ChatGPT 桌面端提供")}</span>}
+      </summary>
       {chatgptCompatEnabled === true ? (
         <p className="native-auth-error native-auth-notice" data-skydive="compat" role="status">
           {t("当前「Codex 登录身份」是「纯 API」并解锁了更多入口，ChatGPT / Codex 仍不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
@@ -99,7 +109,7 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
           <CircleHelp />
         </button>
       </CxRow>
-      {status ? <p className={["requested", "ready", "alternateAvailable"].includes(status) ? "native-auth-pending native-auth-notice" : "native-auth-error native-auth-notice"} data-skydive="status" role="status">{notices[status]}</p> : null}
+      {status ? <p className={["requested", "requestedViaShell", "ready", "alternateAvailable"].includes(status) ? "native-auth-pending native-auth-notice" : "native-auth-error native-auth-notice"} data-skydive="status" role="status">{notices[status]}</p> : null}
       {!mac && status === "unverified" ? (
         <div className="native-auth-notice" data-skydive="confirm">
           <p className="native-auth-pending">{t("仅在确认此版本 ChatGPT 含 Skydive 时使用；打开后是否可用仍由 ChatGPT 决定。")}</p>
@@ -123,6 +133,7 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
           </button>
         </CxRow>
       ) : null}
+      </details>
     </CxCard>
   );
 }

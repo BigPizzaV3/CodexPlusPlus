@@ -4,6 +4,15 @@
  */
 export const BACKEND_SETTINGS_CHANGED_EVENT = "codex-plus:backend-settings-changed";
 
-export function announceBackendSettingsChanged() {
-  window.dispatchEvent(new Event(BACKEND_SETTINGS_CHANGED_EVENT));
+export type BackendSettingsChangedDetail = {
+  /** 为 true 时主界面整份替换 settingsForm，用于云同步拉取等全量写回场景。 */
+  replace?: boolean;
+};
+
+export function announceBackendSettingsChanged(detail?: BackendSettingsChangedDetail) {
+  if (detail) {
+    window.dispatchEvent(new CustomEvent<BackendSettingsChangedDetail>(BACKEND_SETTINGS_CHANGED_EVENT, { detail }));
+  } else {
+    window.dispatchEvent(new Event(BACKEND_SETTINGS_CHANGED_EVENT));
+  }
 }

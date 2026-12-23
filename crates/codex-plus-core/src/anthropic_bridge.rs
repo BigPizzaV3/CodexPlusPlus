@@ -22,6 +22,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use crate::protocol_proxy::ChatSseToResponsesConverter;
+use crate::protocol_proxy::sse_framing::{
+    append_utf8_safe, replace_sse_data_line, strip_sse_field, take_sse_block,
+};
 
 /// Anthropic Messages API 版本头，与官方 SDK 一致。
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -129,47 +132,77 @@ pub fn anthropic_messages_url(base_url: &str) -> String {
     format!("{base}/v1/messages")
 }
 
-/// Responses 请求体 → Anthropic Messages 请求体。
+/// `responses_to_anthropic_messages_with_meta` 的转换结果：
+/// 剥掉模型名末尾的 `[1m]` 后，通过 `requested_context_1m` 显式告知协议层补发 beta 头。
+#[derive(Debug, Clone)]
+pub struct AnthropicConvertedRequest {
+    pub body: Value,
+    pub requested_context_1m: bool,
+}
+
+/// Responses 请求体 → Anthropic Messages 请求体（含 1M 上下文标记元数据）。
 ///
 /// 除结构转换外还负责三件协议专有的事：
 /// 1. `reasoning.effort` → `thinking.budget_tokens`（并按 `max_tokens` 夹取）；
-/// 2. 把历史里带签名的思考块（存在 `reasoning.encrypted_content`）原样放回助手消息；
+/// 2. 把历史里带签名的思考块（存在 `reasoning.encrypted_content`）按原助手轮次放回；
 /// 3. 提示缓存断点与 Claude Code 身份伪装（按选项）。
-pub fn responses_to_anthropic_messages(
+pub fn responses_to_anthropic_messages_with_meta(
     body: Value,
     options: &AnthropicRequestOptions,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<AnthropicConvertedRequest> {
     let effort = body
         .pointer("/reasoning/effort")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let thinking_groups = signed_thinking_groups_from_responses_input(body.get("input"));
+    let thinking_turns = assistant_turn_thinking_from_responses_input(body.get("input"));
     let chat = crate::protocol_proxy::responses_to_chat_completions(body)?;
     let mut result = chat_completions_to_anthropic_messages(chat, options)?;
 
-    // 1M 标记：模型名里的 `[1m]` 上游不认，剥掉交给协议层补 beta 头。
+    // 1M 标记：模型名里的 `[1m]` 上游不认，剥掉并保留标志交给协议层补 beta 头。
+    let mut requested_context_1m = false;
     if let Some(model) = result.get("model").and_then(Value::as_str) {
         let stripped = strip_context_marker(model);
         if stripped != model {
+            requested_context_1m = true;
             result["model"] = json!(stripped);
         }
     }
 
-    apply_thinking(&mut result, effort.as_deref(), &thinking_groups, options.thinking_mode);
+    apply_thinking(
+        &mut result,
+        effort.as_deref(),
+        &thinking_turns,
+        options.thinking_mode,
+    );
     if options.prompt_cache {
         inject_prompt_cache(&mut result);
     }
     if options.impersonate_claude_code {
         prepend_claude_code_identity(&mut result);
     }
-    Ok(result)
+    Ok(AnthropicConvertedRequest {
+        body: result,
+        requested_context_1m,
+    })
+}
+
+/// Responses 请求体 → Anthropic Messages 请求体。
+pub fn responses_to_anthropic_messages(
+    body: Value,
+    options: &AnthropicRequestOptions,
+) -> anyhow::Result<Value> {
+    responses_to_anthropic_messages_with_meta(body, options).map(|converted| converted.body)
+}
+
+/// 模型名末尾是否带有 `[1m]`（大小写不敏感）1M 上下文标记。
+pub fn model_has_context_1m_marker(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().ends_with("[1m]")
 }
 
 /// 剥掉模型名末尾的 `[1m]` 标记（大小写不敏感），返回新的模型名。
 pub fn strip_context_marker(model: &str) -> String {
     let trimmed = model.trim();
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered.ends_with("[1m]") {
+    if model_has_context_1m_marker(trimmed) {
         return trimmed[..trimmed.len() - 4].trim().to_string();
     }
     trimmed.to_string()
@@ -279,28 +312,170 @@ fn is_signed_thinking(block: &Value) -> bool {
     }
 }
 
-/// 从 Responses 历史的 reasoning item 里按序取出签名思考块组。
-fn signed_thinking_groups_from_responses_input(input: Option<&Value>) -> Vec<Vec<Value>> {
+/// 单轮助手消息及其前置签名思考块的绑定关系。
+#[derive(Debug, Default)]
+struct AssistantTurnThinking {
+    thinking_blocks: Vec<Value>,
+    call_ids: Vec<String>,
+}
+
+fn responses_item_has_visible_content(item: &Value) -> bool {
+    match item.get("content") {
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(parts)) => parts.iter().any(|part| {
+            if let Some(text) = part.as_str() {
+                return !text.is_empty();
+            }
+            if part
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+            {
+                return true;
+            }
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("image_url" | "input_image")
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn responses_tool_call_id(item: &Value) -> Option<&str> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call") => {
+            let has_name = item
+                .get("name")
+                .or_else(|| item.pointer("/function/name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            if !has_name {
+                return None;
+            }
+            item.get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        }
+        Some("custom_tool_call" | "tool_search_call") => item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+        Some("tool_call") => {
+            let tool_use = item.get("tool_use")?;
+            tool_use
+                .get("id")
+                .or_else(|| item.get("call_id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        }
+        _ => None,
+    }
+}
+
+fn responses_tool_output_closes_turn(item: &Value) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty()),
+        Some("tool_result") => {
+            let content = item.get("content").unwrap_or(&Value::Null);
+            content
+                .get("tool_use_id")
+                .or_else(|| item.get("tool_call_id"))
+                .or_else(|| item.get("call_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// 按助手轮次追踪 Responses 历史里的签名思考块，避免把上一轮纯文本的思考签名
+/// 错挂到下一轮带 `tool_use` 的助手消息上。
+fn assistant_turn_thinking_from_responses_input(input: Option<&Value>) -> Vec<AssistantTurnThinking> {
     let Some(items) = input.and_then(Value::as_array) else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-        .filter_map(|item| item.get("encrypted_content").and_then(Value::as_str))
-        .map(decode_thinking_blocks)
-        .filter(|blocks| !blocks.is_empty())
-        .collect()
+    let mut turns: Vec<AssistantTurnThinking> = Vec::new();
+    let mut pending_thinking: Vec<Value> = Vec::new();
+    let mut in_assistant_turn = false;
+
+    for item in items {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if item_type == "reasoning" {
+            if let Some(encrypted) = item.get("encrypted_content").and_then(Value::as_str) {
+                pending_thinking.extend(decode_thinking_blocks(encrypted));
+            }
+            continue;
+        }
+        if item_type == "compaction_trigger" {
+            continue;
+        }
+        if let Some(call_id) = responses_tool_call_id(item) {
+            if !in_assistant_turn {
+                turns.push(AssistantTurnThinking::default());
+                in_assistant_turn = true;
+            }
+            if let Some(turn) = turns.last_mut() {
+                turn.thinking_blocks
+                    .extend(std::mem::take(&mut pending_thinking));
+                turn.call_ids.push(call_id.to_string());
+            }
+            continue;
+        }
+        if responses_tool_output_closes_turn(item)
+            || matches!(item_type, "compaction" | "compaction_summary")
+        {
+            in_assistant_turn = false;
+            pending_thinking.clear();
+            continue;
+        }
+
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(role.as_str(), "system" | "developer") {
+            continue;
+        }
+        if role == "assistant" && item_type != "agent_message" {
+            if responses_item_has_visible_content(item) {
+                if !in_assistant_turn {
+                    turns.push(AssistantTurnThinking::default());
+                    in_assistant_turn = true;
+                }
+                if let Some(turn) = turns.last_mut() {
+                    turn.thinking_blocks
+                        .extend(std::mem::take(&mut pending_thinking));
+                }
+            }
+            continue;
+        }
+        // 其余有可见内容的 user / agent_message 都会落成 Anthropic user 消息并结束当前助手轮次。
+        if responses_item_has_visible_content(item) {
+            in_assistant_turn = false;
+            pending_thinking.clear();
+        }
+    }
+
+    turns
 }
 
-/// 决定这一轮是否开启 extended thinking，并把签名块放回助手消息。
+/// 决定这一轮是否开启 extended thinking，并把签名块按原助手轮次放回助手消息。
 ///
-/// 安全约束：历史里已经有工具调用、却拿不到签名块时**不开启思考**——Anthropic 要求
-/// 工具循环里最后一条助手消息带完整签名的思考块，缺签名整轮 400，宁可不思考。
+/// 安全约束：历史里存在 `tool_use` 助手消息却拿不到该轮对应的签名块时**不开启思考**——
+/// Anthropic 要求工具循环里的助手消息带本轮完整签名的思考块，缺签名或串轮签名整轮 400。
 fn apply_thinking(
     result: &mut Value,
     effort: Option<&str>,
-    groups: &[Vec<Value>],
+    turns: &[AssistantTurnThinking],
     mode: AnthropicThinkingMode,
 ) {
     if mode == AnthropicThinkingMode::Off || effort_disables_thinking(effort) {
@@ -337,8 +512,7 @@ fn apply_thinking(
     let Some(plan) = plan else {
         return;
     };
-    let attached = attach_thinking_groups(result, groups);
-    if !attached && has_tool_use_history(result) {
+    if !attach_thinking_turns(result, turns) {
         return;
     }
     match plan {
@@ -366,63 +540,97 @@ enum ThinkingPlan {
     Budget(u64),
 }
 
-fn has_tool_use_history(result: &Value) -> bool {
-    result
-        .get("messages")
+fn assistant_message_tool_use_ids(message: &Value) -> Vec<String> {
+    message
+        .get("content")
         .and_then(Value::as_array)
-        .is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        blocks
-                            .iter()
-                            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
-                    })
-            })
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|block| block.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
         })
+        .unwrap_or_default()
 }
 
-/// 按序把签名思考块插到「带 tool_use 的助手消息」最前面。返回是否放回了至少一组。
-fn attach_thinking_groups(result: &mut Value, groups: &[Vec<Value>]) -> bool {
-    if groups.is_empty() {
-        return false;
-    }
+fn turn_matches_tool_ids(turn: &AssistantTurnThinking, tool_ids: &[String]) -> bool {
+    !turn.call_ids.is_empty()
+        && tool_ids
+            .iter()
+            .any(|id| turn.call_ids.iter().any(|candidate| candidate == id))
+}
+
+/// 把每轮签名思考块精准挂回对应助手消息最前面。
+/// 若任意带 `tool_use` 的助手消息缺少本轮签名，返回 `false` 且不修改消息，由调用方跳过开启思考。
+fn attach_thinking_turns(result: &mut Value, turns: &[AssistantTurnThinking]) -> bool {
     let Some(messages) = result.get_mut("messages").and_then(Value::as_array_mut) else {
-        return false;
+        return true;
     };
-    let mut next_group = 0usize;
-    let mut attached = false;
-    for message in messages.iter_mut() {
-        if next_group >= groups.len() {
-            break;
-        }
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let has_tool_use = message
-            .get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks
+    let assistant_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, message)| {
+            (message.get("role").and_then(Value::as_str) == Some("assistant")).then_some(idx)
+        })
+        .collect();
+    if assistant_indices.is_empty() {
+        return true;
+    }
+
+    let mut used_turns = vec![false; turns.len()];
+    let mut bindings: Vec<Option<usize>> = vec![None; assistant_indices.len()];
+
+    for (assistant_pos, &message_idx) in assistant_indices.iter().enumerate() {
+        let tool_ids = assistant_message_tool_use_ids(&messages[message_idx]);
+        if !tool_ids.is_empty() {
+            let matched = if assistant_pos < turns.len()
+                && !used_turns[assistant_pos]
+                && turn_matches_tool_ids(&turns[assistant_pos], &tool_ids)
+            {
+                Some(assistant_pos)
+            } else {
+                turns
                     .iter()
-                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
-            });
-        if !has_tool_use {
-            continue;
+                    .enumerate()
+                    .find(|(turn_idx, turn)| {
+                        !used_turns[*turn_idx] && turn_matches_tool_ids(turn, &tool_ids)
+                    })
+                    .map(|(turn_idx, _)| turn_idx)
+            };
+            let Some(turn_idx) = matched else {
+                return false;
+            };
+            used_turns[turn_idx] = true;
+            if turns[turn_idx].thinking_blocks.is_empty() {
+                return false;
+            }
+            bindings[assistant_pos] = Some(turn_idx);
+        } else if turns.len() == assistant_indices.len()
+            && !used_turns[assistant_pos]
+            && turns[assistant_pos].call_ids.is_empty()
+        {
+            used_turns[assistant_pos] = true;
+            if !turns[assistant_pos].thinking_blocks.is_empty() {
+                bindings[assistant_pos] = Some(assistant_pos);
+            }
         }
-        let group = &groups[next_group];
+    }
+
+    for (assistant_pos, turn_idx) in bindings.into_iter().enumerate() {
+        let Some(turn_idx) = turn_idx else {
+            continue;
+        };
+        let message = &mut messages[assistant_indices[assistant_pos]];
         if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
             // 思考块必须在助手消息最前面（Anthropic 的校验要求）。
-            let mut merged = group.clone();
+            let mut merged = turns[turn_idx].thinking_blocks.clone();
             merged.append(content);
             *content = merged;
-            next_group += 1;
-            attached = true;
         }
     }
-    attached
+    true
 }
 
 /// Anthropic 响应里的签名思考块（供 Responses 侧回放）。
@@ -643,6 +851,9 @@ pub fn model_declares_context_1m(
     let model = model.trim();
     if model.is_empty() {
         return false;
+    }
+    if model_has_context_1m_marker(model) {
+        return true;
     }
     let declared = serde_json::from_str::<Value>(profile.model_windows.trim())
         .ok()
@@ -1318,6 +1529,9 @@ impl Default for AnthropicSseToChatSse {
     }
 }
 
+/// 单次 SSE 事件缓冲上限（4 MiB），防止上游恶意不发分隔符导致内存无限增长。
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 impl AnthropicSseToChatSse {
     /// 摘要必须满足原始 Anthropic 完成契约，不能只信转换后的 finish_reason。
     pub(crate) fn has_successful_compaction_completion(&self) -> bool {
@@ -1341,6 +1555,9 @@ impl AnthropicSseToChatSse {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.failed {
+            return Vec::new();
+        }
         let mut utf8 = self.utf8_remainder.clone();
         utf8.extend_from_slice(bytes);
         if std::str::from_utf8(&utf8).is_err_and(|error| error.error_len().is_some()) {
@@ -1357,18 +1574,50 @@ impl AnthropicSseToChatSse {
                 break;
             }
         }
+        if !self.failed && self.buffer.len() > MAX_SSE_BUFFER_BYTES {
+            self.buffer.clear();
+            self.utf8_remainder.clear();
+            self.compaction_stream_valid = false;
+            self.failed = true;
+            emit_chat_chunk(
+                &mut output,
+                &json!({
+                    "error": {
+                        "type": "stream_buffer_overflow",
+                        "message": "上游 SSE 事件超过 4 MiB 缓冲上限"
+                    }
+                }),
+            );
+        }
         output.into_bytes()
     }
 
-    /// 上游流结束时调用。未见到 `message_stop` 时不补 `[DONE]`，
-    /// 让上层按「流被掐断」处理，避免把不完整回答伪装成成功。
+    /// 上游流结束时调用。刷新末尾尚未带 `\n\n` 的残余 SSE 块；
+    /// 未见到 `message_stop` 时仍不补 `[DONE]`，让上层按「流被掐断」处理。
     pub fn finish(&mut self) -> Vec<u8> {
         if !self.utf8_remainder.is_empty() {
+            self.compaction_stream_valid = false;
             self.buffer
                 .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
             self.utf8_remainder.clear();
         }
-        Vec::new()
+        let mut output = String::new();
+        if !self.failed && !self.buffer.trim().is_empty() {
+            let remaining = std::mem::take(&mut self.buffer);
+            let has_non_sse_junk = remaining.lines().any(|line| {
+                !line.trim().is_empty()
+                    && !line.starts_with(':')
+                    && strip_sse_field(line, "event").is_none()
+                    && strip_sse_field(line, "data").is_none()
+                    && strip_sse_field(line, "id").is_none()
+                    && strip_sse_field(line, "retry").is_none()
+            });
+            if has_non_sse_junk {
+                self.compaction_stream_valid = false;
+            }
+            self.handle_block(&remaining, &mut output);
+        }
+        output.into_bytes()
     }
 
     fn handle_block(&mut self, block: &str, output: &mut String) {
@@ -1383,6 +1632,9 @@ impl AnthropicSseToChatSse {
             }
         }
         if data_parts.is_empty() {
+            if event_name.is_some() {
+                self.compaction_stream_valid = false;
+            }
             return;
         }
         let data_text = data_parts.join("\n");
@@ -1498,7 +1750,10 @@ impl AnthropicSseToChatSse {
                     "signature_delta" => {
                         if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
                             if let Some(pending) = self.pending_thinking.as_mut() {
-                                pending.signature = Some(signature.to_string());
+                                pending
+                                    .signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(signature);
                             }
                         }
                     }
@@ -1613,6 +1868,11 @@ impl AnthropicSseToResponsesConverter {
         }
     }
 
+    pub fn with_message_phase_fill(mut self, enabled: bool) -> Self {
+        self.chat = self.chat.with_message_phase_fill(enabled);
+        self
+    }
+
     pub fn has_failed(&self) -> bool {
         self.chat.has_failed()
     }
@@ -1685,11 +1945,14 @@ struct ReasoningItemPatcher {
     utf8_remainder: Vec<u8>,
     groups: Vec<Vec<Value>>,
     used: usize,
+    /// 按 reasoning item 的 `id` 缓存已补上的签名信封，确保 `response.output_item.done`
+    /// 与 `response.completed.response.output` 都能拿到同一份完整 `encrypted_content`。
+    patched_by_id: BTreeMap<String, String>,
 }
 
 impl ReasoningItemPatcher {
     fn is_idle(&self) -> bool {
-        self.groups.is_empty() && self.buffer.is_empty()
+        self.groups.is_empty() && self.patched_by_id.is_empty() && self.buffer.is_empty()
     }
 
     fn add_blocks(&mut self, blocks: Vec<Value>) {
@@ -1741,18 +2004,7 @@ impl ReasoningItemPatcher {
         if !self.patch_event(&mut value) {
             return format!("{block}\n\n");
         }
-        // 只替换 data 行，保留 event 行等其余内容。
-        let mut replaced = false;
-        let mut lines: Vec<String> = Vec::new();
-        for line in block.lines() {
-            if !replaced && strip_sse_field(line, "data").is_some() {
-                lines.push(format!("data: {value}"));
-                replaced = true;
-            } else {
-                lines.push(line.to_string());
-            }
-        }
-        format!("{}\n\n", lines.join("\n"))
+        replace_sse_data_line(block, &value.to_string())
     }
 
     fn patch_event(&mut self, value: &mut Value) -> bool {
@@ -1783,14 +2035,24 @@ impl ReasoningItemPatcher {
         {
             return false;
         }
+        let item_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+        if let Some(id) = item_id.as_deref()
+            && let Some(cached) = self.patched_by_id.get(id)
+        {
+            item["encrypted_content"] = json!(cached);
+            return true;
+        }
         let Some(group) = self.groups.get(self.used) else {
             return false;
         };
         let Some(encrypted) = encode_thinking_blocks(group) else {
             return false;
         };
-        item["encrypted_content"] = json!(encrypted);
         self.used += 1;
+        if let Some(id) = item_id {
+            self.patched_by_id.insert(id, encrypted.clone());
+        }
+        item["encrypted_content"] = json!(encrypted);
         true
     }
 }
@@ -1835,56 +2097,6 @@ fn emit_chat_chunk(output: &mut String, chunk: &Value) {
     output.push_str("data: ");
     output.push_str(&chunk.to_string());
     output.push_str("\n\n");
-}
-
-fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let lf = buffer.find("\n\n").map(|index| (index, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, delimiter_len) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    let block = buffer[..index].to_string();
-    buffer.drain(..index + delimiter_len);
-    Some(block)
-}
-
-fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let mut combined = Vec::new();
-    if !remainder.is_empty() {
-        combined.extend_from_slice(remainder);
-        remainder.clear();
-    }
-    combined.extend_from_slice(bytes);
-    match std::str::from_utf8(&combined) {
-        Ok(text) => buffer.push_str(text),
-        Err(error) => {
-            let valid = error.valid_up_to();
-            if valid > 0 {
-                buffer.push_str(std::str::from_utf8(&combined[..valid]).unwrap_or_default());
-            }
-            if error.error_len().is_none() {
-                remainder.extend_from_slice(&combined[valid..]);
-            } else {
-                buffer.push_str(&String::from_utf8_lossy(&combined[valid..]));
-            }
-        }
-    }
-}
-
-fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(field)?.strip_prefix(':')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 #[cfg(test)]
@@ -2584,5 +2796,234 @@ mod tests {
         );
         assert!(converter.has_failed());
         assert!(converter.has_terminal_event());
+    }
+
+    #[test]
+    fn stream_signature_chunks_append_and_survive_both_done_and_completed() {
+        // 签名分片（signature_delta）应拼接而非覆盖，且同时出现在 output_item.done 与 response.completed 中；
+        // 末尾缺少 `\n\n` 的 message_stop 也要在 finish() 时正常刷新。
+        let stream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s2\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part1-\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part2\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}"
+        );
+        let output =
+            String::from_utf8(anthropic_sse_to_responses_sse(stream, &json!({}))).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let done_enc = events
+            .iter()
+            .find(|v| v["type"] == "response.output_item.done" && v["item"]["type"] == "reasoning")
+            .and_then(|v| v.pointer("/item/encrypted_content"))
+            .and_then(Value::as_str)
+            .expect("response.output_item.done 必须带 encrypted_content");
+        let completed_event = events
+            .iter()
+            .find(|v| v["type"] == "response.completed")
+            .expect("finish() 应刷新末尾 message_stop 并产出 response.completed");
+        let completed_enc = completed_event
+            .pointer("/response/output/0/encrypted_content")
+            .and_then(Value::as_str)
+            .expect("response.completed.response.output 也必须带 encrypted_content");
+
+        assert_eq!(done_enc, completed_enc);
+        let blocks = decode_thinking_blocks(completed_enc);
+        assert_eq!(blocks[0]["signature"], "sig-part1-part2");
+        assert_eq!(completed_event["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(completed_event["response"]["usage"]["output_tokens"], 20);
+        assert_eq!(
+            completed_event["response"]["usage"]["cache_read_input_tokens"],
+            50
+        );
+        assert_eq!(completed_event["response"]["usage"]["total_tokens"], 170);
+    }
+
+    #[test]
+    fn append_utf8_safe_preserves_trailing_multibyte_after_invalid_byte() {
+        let mut buf = String::new();
+        let mut rem = Vec::new();
+        // 0xFF 非法字节后紧跟中文“中”(E4 B8 AD)的前两字节
+        append_utf8_safe(&mut buf, &mut rem, &[0xFF, 0xE4, 0xB8]);
+        assert_eq!(buf, "\u{FFFD}");
+        assert_eq!(rem, vec![0xE4, 0xB8]);
+        append_utf8_safe(&mut buf, &mut rem, &[0xAD]);
+        assert_eq!(buf, "\u{FFFD}中");
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn multi_turn_text_then_tool_use_binds_each_signature_to_its_own_turn() {
+        let sig_turn_1 = encode_thinking_blocks(&[json!({
+            "type": "thinking",
+            "thinking": "第一轮纯文本思考",
+            "signature": "sig-turn-1"
+        })])
+        .unwrap();
+        let sig_turn_2 = encode_thinking_blocks(&[json!({
+            "type": "thinking",
+            "thinking": "第二轮工具思考",
+            "signature": "sig-turn-2"
+        })])
+        .unwrap();
+
+        // 场景 A：Turn 1 纯文本（带 sig-turn-1）+ Turn 2 tool_use（带 sig-turn-2）
+        // 必须各自绑定本轮签名，绝不能把 Turn 1 签名错挂到 Turn 2 的 tool_use。
+        let both_signed = json!({
+            "model": "claude-sonnet-5",
+            "reasoning": { "effort": "medium" },
+            "input": [
+                { "type": "message", "role": "user", "content": "你好" },
+                { "type": "reasoning", "encrypted_content": &sig_turn_1 },
+                { "type": "message", "role": "assistant", "content": "你好！有什么可以帮你？" },
+                { "type": "message", "role": "user", "content": "查一下天气" },
+                { "type": "reasoning", "encrypted_content": &sig_turn_2 },
+                { "type": "function_call", "call_id": "call_weather", "name": "weather", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_weather", "output": "晴" }
+            ]
+        });
+        let converted =
+            responses_to_anthropic_messages(both_signed, &options_with_max_tokens(16384)).unwrap();
+        assert!(converted.get("thinking").is_some(), "两轮签名完整时应开启思考");
+        let assistants: Vec<&Value> = converted["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[0]["content"][0]["type"], "thinking");
+        assert_eq!(assistants[0]["content"][0]["signature"], "sig-turn-1");
+        assert_eq!(assistants[0]["content"][1]["type"], "text");
+        assert_eq!(assistants[1]["content"][0]["type"], "thinking");
+        assert_eq!(assistants[1]["content"][0]["signature"], "sig-turn-2");
+        assert_eq!(assistants[1]["content"][1]["type"], "tool_use");
+
+        // 场景 B：Turn 1 纯文本（带 sig-turn-1）+ Turn 2 tool_use（无签名）
+        // 绝不能把 Turn 1 签名借给 Turn 2，且应跳过开启思考避免 400。
+        let turn2_unsigned = json!({
+            "model": "claude-sonnet-5",
+            "reasoning": { "effort": "medium" },
+            "input": [
+                { "type": "message", "role": "user", "content": "你好" },
+                { "type": "reasoning", "encrypted_content": &sig_turn_1 },
+                { "type": "message", "role": "assistant", "content": "你好！" },
+                { "type": "message", "role": "user", "content": "查一下天气" },
+                { "type": "function_call", "call_id": "call_weather", "name": "weather", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_weather", "output": "晴" }
+            ]
+        });
+        let converted =
+            responses_to_anthropic_messages(turn2_unsigned, &options_with_max_tokens(16384))
+                .unwrap();
+        assert!(
+            converted.get("thinking").is_none(),
+            "Turn 2 tool_use 缺少本轮签名时不得开启思考：{converted}"
+        );
+        let assistants: Vec<&Value> = converted["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert_eq!(assistants[1]["content"][0]["type"], "tool_use");
+
+        // 场景 C：同一轮内「旁白文本 + tool_use」合并为单条助手消息，签名应保留在最前。
+        let commentary_and_tool = json!({
+            "model": "claude-sonnet-5",
+            "reasoning": { "effort": "medium" },
+            "input": [
+                { "type": "message", "role": "user", "content": "查天气" },
+                { "type": "reasoning", "encrypted_content": &sig_turn_2 },
+                { "type": "message", "role": "assistant", "content": "先帮你查一下" },
+                { "type": "function_call", "call_id": "call_weather", "name": "weather", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_weather", "output": "晴" }
+            ]
+        });
+        let converted =
+            responses_to_anthropic_messages(commentary_and_tool, &options_with_max_tokens(16384))
+                .unwrap();
+        assert!(converted.get("thinking").is_some());
+        let assistant = converted["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["content"][0]["type"], "thinking");
+        assert_eq!(assistant["content"][0]["signature"], "sig-turn-2");
+        assert_eq!(assistant["content"][1]["type"], "text");
+        assert_eq!(assistant["content"][2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn context_1m_marker_is_preserved_in_meta_after_model_stripping() {
+        let request = json!({
+            "model": "claude-sonnet-5[1m]",
+            "input": "hello"
+        });
+        let converted =
+            responses_to_anthropic_messages_with_meta(request, &options_with_max_tokens(8192))
+                .unwrap();
+        assert_eq!(converted.body["model"], "claude-sonnet-5");
+        assert!(converted.requested_context_1m);
+
+        let plain = json!({
+            "model": "claude-sonnet-5",
+            "input": "hello"
+        });
+        let plain_converted =
+            responses_to_anthropic_messages_with_meta(plain, &options_with_max_tokens(8192))
+                .unwrap();
+        assert_eq!(plain_converted.body["model"], "claude-sonnet-5");
+        assert!(!plain_converted.requested_context_1m);
+
+        // 即使 profile 没有填 modelWindows / contextWindow，带 [1m] 后缀也应声明 1M 上下文。
+        let empty_profile = crate::settings::RelayProfile::default();
+        assert!(model_declares_context_1m(&empty_profile, "claude-sonnet-5[1m]"));
+        assert!(model_declares_context_1m(&empty_profile, "claude-sonnet-5[1M]"));
+        assert!(!model_declares_context_1m(&empty_profile, "claude-sonnet-5"));
+    }
+
+    #[test]
+    fn reasoning_item_patcher_collapses_multiline_data_block_into_valid_json() {
+        let mut patcher = ReasoningItemPatcher::default();
+        patcher.add_blocks(vec![json!({
+            "type": "thinking",
+            "thinking": "思路",
+            "signature": "sig-multiline"
+        })]);
+        let multiline_event = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\n",
+            "data: \"item\":{\"id\":\"rs_multi\",\"type\":\"reasoning\",\"summary\":[]}}\n\n"
+        );
+        let patched = String::from_utf8(patcher.push_bytes(multiline_event.as_bytes())).unwrap();
+        let data_lines: Vec<&str> = patched
+            .lines()
+            .filter_map(|line| strip_sse_field(line, "data"))
+            .collect();
+        assert_eq!(
+            data_lines.len(),
+            1,
+            "多行 data: 替换后不得残留多余 data: 行：{patched}"
+        );
+        let parsed: Value = serde_json::from_str(data_lines[0])
+            .expect("替换后的 data 行必须是合法 JSON");
+        let encrypted = parsed
+            .pointer("/item/encrypted_content")
+            .and_then(Value::as_str)
+            .expect("必须写入 encrypted_content");
+        let blocks = decode_thinking_blocks(encrypted);
+        assert_eq!(blocks[0]["signature"], "sig-multiline");
     }
 }

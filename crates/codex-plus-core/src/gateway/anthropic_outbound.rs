@@ -816,7 +816,8 @@ fn reasoning_text(item: &Value) -> String {
     if !summary.is_empty() {
         return summary;
     }
-    item.get("content")
+    let content = item
+        .get("content")
         .and_then(Value::as_array)
         .map(|parts| {
             parts
@@ -825,7 +826,14 @@ fn reasoning_text(item: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         })
+        .unwrap_or_default();
+    if !content.is_empty() {
+        return content;
+    }
+    item.get("reasoning_content")
+        .and_then(Value::as_str)
         .unwrap_or_default()
+        .to_string()
 }
 
 fn message_text(item: &Value) -> String {

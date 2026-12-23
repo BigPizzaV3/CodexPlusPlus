@@ -283,6 +283,7 @@ test("滚动某行或共用滚动条时只同步 Agent 列，容器本身不移�
   let scroll: (event: { target: object }) => void;
   const list = {
     scrollLeft: 0,
+    dataset: {} as Record<string, string>,
     querySelectorAll: (selector: string) => { assert.equal(selector, ".cx-agent-toggles"); return rows; },
     addEventListener: (type: string, handler: typeof scroll) => { assert.equal(type, "scroll"); scroll = handler; },
   };
@@ -299,6 +300,10 @@ test("滚动某行或共用滚动条时只同步 Agent 列，容器本身不移�
   scroll!({ target: bar });
   assert.deepEqual(rows.map(item => item.scrollLeft), [19, 19]);
   assert.equal(list.scrollLeft, 0);
+  assert.equal(list.dataset.agentsMore, "true");
+  bar.scrollLeft = 95;
+  scroll!({ target: bar });
+  assert.equal(list.dataset.agentsMore, "false");
 });
 
 test("MCP 重开沿用隐藏偏好，行开关、编辑、删除与 JSON 导入均不触及隐藏的 Codex", async () => {

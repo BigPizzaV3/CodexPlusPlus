@@ -150,9 +150,9 @@ describe("多开页主 Codex 的停止和重启接到真实入口", () => {
 
     const restartStart = app.indexOf("const restartMultiLaunchInstance = async");
     const stopStart = app.indexOf("const stopMultiLaunchInstance = async");
-    const launchStart = app.indexOf("const launch = async");
+    const stopEnd = app.indexOf("usePolling(() => refreshMultiLaunchInstances(true)");
     const restartFn = app.slice(restartStart, stopStart);
-    const stopFn = app.slice(stopStart, launchStart);
+    const stopFn = app.slice(stopStart, stopEnd);
     assert.ok(restartFn.includes("multiLaunchInstanceIsMain(instance)"));
     assert.ok(restartFn.indexOf("multiLaunchInstanceIsMain(instance)") < restartFn.indexOf("restart_codex_multi_instance"));
     assert.ok(stopFn.includes("multiLaunchInstanceIsMain(instance)"));

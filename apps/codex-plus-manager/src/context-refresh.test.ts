@@ -882,4 +882,31 @@ describe("runtime context refresh", () => {
     await env.send("turn/start", env.turn, {});
     assert.deepEqual(env.state.sentWindows, [131072]);
   });
+
+  it("avoids repeating unload waits when switching to other models on an unload-blocked session", async () => {
+    const env = runtime();
+    env.state.unloadPolls = Infinity;
+
+    // 首次切换/发送遇到卸载超时：短等待（<=1500ms）后放行并记下线程级卸载占用标记。
+    assert.equal(await env.refresh(), false);
+    const firstElapsed = env.elapsed();
+    assert.ok(firstElapsed <= 1500, `default unload timeout should stay bounded <=1500ms, got ${firstElapsed}ms`);
+
+    // 同一已加载会话继续切换到另一个不同窗口的模型：直接跳过卸载等待，0ms 放行。
+    env.calls.length = 0;
+    const otherTurn = { threadId: "thread", collaborationMode: { settings: { model: "other", reasoning_effort: "high" } } };
+    const beforeSwitch = env.elapsed();
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", otherTurn, {}), false);
+    assert.equal(env.elapsed(), beforeSwitch, "switching to another model on an unload-blocked session must not wait again");
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    assert.equal(env.calls.some((call) => call.method === "thread/loaded/list"), false);
+
+    // 会话自然卸载后，立即冷恢复并用上目标模型窗口。
+    env.state.unloaded = true;
+    env.calls.length = 0;
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", otherTurn, {}), true);
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    await env.send("turn/start", otherTurn, {});
+    assert.deepEqual(env.state.sentWindows, [65536]);
+  });
 });

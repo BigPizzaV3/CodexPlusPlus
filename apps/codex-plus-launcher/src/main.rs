@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -634,6 +634,7 @@ struct LauncherHooks {
     bridge_context: Arc<Mutex<Option<BridgeContext>>>,
     browser_monitor: Arc<Mutex<Option<codex_plus_core::native_browser::BrowserMonitor>>>,
     index_repair_due: Arc<AtomicBool>,
+    bound_helper_port: Arc<AtomicU16>,
     session_state: Option<Arc<Mutex<SessionState>>>,
 }
 
@@ -650,12 +651,31 @@ impl Default for LauncherHooks {
             bridge_context: Arc::new(Mutex::new(None)),
             browser_monitor: Arc::new(Mutex::new(None)),
             index_repair_due: Arc::new(AtomicBool::new(false)),
+            bound_helper_port: Arc::new(AtomicU16::new(0)),
             session_state: None,
         }
     }
 }
 
 impl LauncherHooks {
+    fn actual_helper_port(&self, fallback: u16) -> u16 {
+        let bound = self.bound_helper_port.load(Ordering::SeqCst);
+        if bound != 0 {
+            return bound;
+        }
+        self.session_state
+            .as_ref()
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .options
+                    .helper_port
+            })
+            .filter(|port| *port != 0)
+            .unwrap_or(fallback)
+    }
+
     fn index_repair_checks_setting(&self) -> bool {
         // A sync attempted during startup still gets its first repair if settings
         // change before injection completes. Later checks use the live setting.
@@ -771,7 +791,8 @@ async fn run_embedded_session(
     };
     // 启动中取消也要显式清理。不能依赖进程退出，否则 GUI 仍在时端口和系统浏览器会残留。
     mark_session_closing(hooks.session_state.as_ref().unwrap());
-    hooks.shutdown_helper(options.helper_port).await;
+    let actual_helper_port = hooks.actual_helper_port(options.helper_port);
+    hooks.shutdown_helper(actual_helper_port).await;
     hooks.stop_native_browser_compatibility().await;
     if stopped_by_host {
         let started_at_ms = hooks
@@ -819,7 +840,7 @@ fn save_stopped_service_status_if_current(
 }
 
 async fn launcher_session(
-    options: LaunchOptions,
+    mut options: LaunchOptions,
     hooks: &LauncherHooks,
     ready: &mut Option<StartupReply>,
     owns_guard: bool,
@@ -841,22 +862,53 @@ async fn launcher_session(
                 codex_plus_core::ports::launcher_guard_port()
             );
         }
+        // 读取已有运行态记录，沿用持有者的实际端口、启动时间戳与 AUMID，
+        // 避免端口发生偏移时探错端口，或覆盖 started_at_ms 破坏原宿主退出时的终态写入。
+        let existing_running = options
+            .status_store
+            .load_latest()
+            .ok()
+            .flatten()
+            .filter(|status| matches!(status.status.as_str(), "running" | "running_degraded"));
+        if let Some(existing) = &existing_running {
+            if let Some(port) = existing.debug_port.filter(|port| *port > 0) {
+                options.debug_port = port;
+            }
+            if let Some(port) = existing.helper_port.filter(|port| *port > 0) {
+                options.helper_port = port;
+            }
+            if options.app_dir.is_none()
+                && let Some(app_dir) = existing
+                    .codex_app
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            {
+                options.app_dir = Some(PathBuf::from(app_dir));
+            }
+        }
         if codex_plus_core::watcher::find_codex_processes().is_empty()
             && !codex_plus_core::watcher::cdp_listening(options.debug_port)
         {
             anyhow::bail!("已有 Codex++ 启动服务正在运行，请退出旧版本后再启动 Codex");
         }
-        let started_at_ms = ready
+        let started_at_ms = existing_running
             .as_ref()
-            .map(|reply| {
-                reply
-                    .state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .requested_at_ms
+            .map(|existing| existing.started_at_ms)
+            .filter(|ts| *ts > 0)
+            .or_else(|| {
+                ready.as_ref().map(|reply| {
+                    reply
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .requested_at_ms
+                })
             })
             .unwrap_or_else(current_timestamp_ms);
-        activate_and_write_running_status(&options, started_at_ms).await?;
+        let preserved_aumid = existing_running
+            .as_ref()
+            .and_then(|existing| existing.aumid.clone());
+        activate_and_write_running_status(&options, started_at_ms, preserved_aumid).await?;
         if let Some(ready) = ready.take() {
             let _ = ready.send(Ok(()));
         }
@@ -896,14 +948,30 @@ async fn launcher_session(
 async fn activate_and_write_running_status(
     options: &LaunchOptions,
     started_at_ms: u64,
+    preserved_aumid: Option<String>,
 ) -> Result<()> {
     activate_existing_codex_app(options).await?;
-    write_activated_running_status(options, started_at_ms)
+    write_activated_running_status(options, started_at_ms, preserved_aumid)
 }
 
-fn write_activated_running_status(options: &LaunchOptions, started_at_ms: u64) -> Result<()> {
+fn write_activated_running_status(
+    options: &LaunchOptions,
+    started_at_ms: u64,
+    preserved_aumid: Option<String>,
+) -> Result<()> {
+    let existing = options
+        .status_store
+        .load_latest()
+        .ok()
+        .flatten()
+        .filter(|status| matches!(status.status.as_str(), "running" | "running_degraded"));
+    let aumid = preserved_aumid.or_else(|| existing.as_ref().and_then(|s| s.aumid.clone()));
+    let status = existing
+        .as_ref()
+        .map(|s| s.status.clone())
+        .unwrap_or_else(|| "running".to_string());
     options.status_store.save_latest(&LaunchStatus {
-        status: "running".to_string(),
+        status,
         message: "Existing Codex instance activated".to_string(),
         started_at_ms,
         debug_port: Some(options.debug_port),
@@ -912,7 +980,7 @@ fn write_activated_running_status(options: &LaunchOptions, started_at_ms: u64) -
             .app_dir
             .as_ref()
             .map(|path| path.to_string_lossy().to_string()),
-        aumid: None,
+        aumid,
         ..LaunchStatus::default()
     })
 }
@@ -924,7 +992,7 @@ fn publish_activated_session(
 ) -> Result<()> {
     let state = state.lock().unwrap_or_else(|error| error.into_inner());
     anyhow::ensure!(state.ready && !state.closing, "原 Codex 会话已退出，正在重新准备后台服务");
-    write_activated_running_status(options, started_at_ms)
+    write_activated_running_status(options, started_at_ms, None)
 }
 
 async fn wait_for_session_exit_or_stop(
@@ -1534,6 +1602,7 @@ impl LaunchHooks for LauncherHooks {
     }
 
     async fn start_helper(&self, helper_port: u16) -> anyhow::Result<()> {
+        self.bound_helper_port.store(helper_port, Ordering::SeqCst);
         self.core.start_helper(helper_port).await
     }
 
@@ -2052,7 +2121,7 @@ impl LauncherRuntimeService {
     }
 
     fn set_debug_port(&self, debug_port: u16) {
-        *self.debug_port.lock().unwrap() = debug_port;
+        *self.debug_port.lock().unwrap_or_else(|e| e.into_inner()) = debug_port;
     }
 }
 
@@ -2085,12 +2154,12 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     }
 
     async fn cdp_targets(&self) -> anyhow::Result<Value> {
-        let debug_port = *self.debug_port.lock().unwrap();
+        let debug_port = *self.debug_port.lock().unwrap_or_else(|e| e.into_inner());
         codex_plus_core::cdp::list_extension_cdp_targets(debug_port).await
     }
 
     async fn cdp_evaluate(&self, payload: Value) -> anyhow::Result<Value> {
-        let debug_port = *self.debug_port.lock().unwrap();
+        let debug_port = *self.debug_port.lock().unwrap_or_else(|e| e.into_inner());
         codex_plus_core::routes::evaluate_extension_cdp(debug_port, &payload).await
     }
 
@@ -2101,7 +2170,7 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     }
 
     async fn set_thread_goal_in_owner(&self, payload: Value) -> anyhow::Result<Value> {
-        let debug_port = *self.debug_port.lock().unwrap();
+        let debug_port = *self.debug_port.lock().unwrap_or_else(|e| e.into_inner());
         codex_plus_core::native_thread_goal::set_in_owner(debug_port, payload).await
     }
 
@@ -2126,7 +2195,7 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     }
 
     async fn open_devtools(&self) -> anyhow::Result<Value> {
-        let debug_port = *self.debug_port.lock().unwrap();
+        let debug_port = *self.debug_port.lock().unwrap_or_else(|e| e.into_inner());
         let targets = codex_plus_core::cdp::list_targets(debug_port).await?;
         let target = codex_plus_core::cdp::pick_page_target(&targets)?;
         let url = codex_plus_core::routes::devtools_url(debug_port, &target.id);
@@ -2240,20 +2309,30 @@ fn open_url(url: &str) -> anyhow::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let mut child = std::process::Command::new("open")
             .arg(url)
             .spawn()
-            .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("failed to open DevTools URL: {error}"))
+            .map_err(|error| anyhow::anyhow!("failed to open DevTools URL: {error}"))?;
+        let _ = std::thread::Builder::new()
+            .name("codex-plus-open-url-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
+        let mut child = std::process::Command::new("xdg-open")
             .arg(url)
             .spawn()
-            .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("failed to open DevTools URL: {error}"))
+            .map_err(|error| anyhow::anyhow!("failed to open DevTools URL: {error}"))?;
+        let _ = std::thread::Builder::new()
+            .name("codex-plus-open-url-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 
     #[cfg(not(any(windows, target_os = "macos", unix)))]
@@ -2424,7 +2503,7 @@ mod tests {
             .find("handle.stop_isolated_api_quota_gate().await")
             .unwrap();
         let helper_stop = body
-            .find("hooks.shutdown_helper(options.helper_port).await")
+            .find("hooks.shutdown_helper(actual_helper_port).await")
             .unwrap();
         assert!(quota_stop < helper_stop);
         let launch_start = source.find("async fn launcher_session(").unwrap();
@@ -3583,6 +3662,7 @@ mod tests {
             bridge_context: Arc::new(Mutex::new(None)),
             browser_monitor: Arc::new(Mutex::new(None)),
             index_repair_due: Arc::new(AtomicBool::new(false)),
+            bound_helper_port: Arc::new(AtomicU16::new(0)),
             session_state: None,
         };
 

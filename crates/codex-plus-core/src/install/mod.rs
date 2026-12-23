@@ -313,6 +313,21 @@ pub fn companion_binary_path(binary: &str) -> PathBuf {
     companion_binary_path_from_exe(&exe, binary)
 }
 
+fn reap_child_in_background(mut child: std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("codex-plus-companion-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &mut child;
+    }
+}
+
 pub fn spawn_companion<I, S>(binary: &str, args: I) -> anyhow::Result<String>
 where
     I: IntoIterator<Item = S>,
@@ -344,9 +359,10 @@ where
             }
             let mut command = Command::new(&executable);
             command.args(&args);
-            command
+            let child = command
                 .spawn()
                 .map_err(|error| anyhow::anyhow!("无法启动 {}：{error}", executable.display()))?;
+            reap_child_in_background(child);
             return Ok(executable.to_string_lossy().to_string());
         }
     }
@@ -359,9 +375,10 @@ where
         use std::os::windows::process::CommandExt;
         command.creation_flags(crate::windows_create_no_window());
     }
-    command
+    let child = command
         .spawn()
         .map_err(|error| anyhow::anyhow!("无法启动 {}：{error}", path.to_string_lossy()))?;
+    reap_child_in_background(child);
     Ok(path.to_string_lossy().to_string())
 }
 

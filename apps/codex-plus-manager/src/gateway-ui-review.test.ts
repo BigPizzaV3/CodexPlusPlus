@@ -15,6 +15,7 @@ import {
 } from "./gateway-model.ts";
 import { hubAgents, hubFeed, hubPoolState } from "./hub-overview-model.ts";
 import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -371,6 +372,7 @@ test("共享供应商按公开资料填写窗口，只更新命中模型，保�
   find(dialog(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
   assert.deepEqual(calls, [["save_gateway_provider_windows", {
     id: "a", windows: { m: 128000, other: 64000 }, fallback: 32000, autoCompact: provider.autoCompact,
+    maxOutputTokens: { models: {}, fallback: null },
   }]]);
 });
 
@@ -453,7 +455,7 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
 });
 
 test("启动默认落在首页，统计与请求日志共用用量入口和页签", () => {
-  const app = read("App.tsx");
+  const app = `${readAppComponentSource()}\n${read("app-support.ts")}`;
   const start = app.indexOf("function loadInitialRoute()");
   assert.notEqual(start, -1);
   assert.match(app.slice(start, app.indexOf("\n}", start)).trimEnd(), /return "home";$/);

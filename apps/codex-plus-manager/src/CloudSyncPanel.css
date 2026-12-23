@@ -8,8 +8,8 @@
 :root .shell .cloud-sync-fields { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px 12px; padding:12px 14px; border-top:1px solid hsl(var(--border)); }
 :root .shell .cloud-sync-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
 :root .shell .cloud-sync-field.is-full { grid-column:1 / -1; }
-:root .shell .cloud-sync-field > span { font-size:12px; color:hsl(var(--muted-foreground)); }
-:root .shell .cloud-sync-subhead { padding:10px 14px 6px; border-top:1px solid hsl(var(--border)); font-size:11.5px; font-weight:500; color:hsl(var(--muted-foreground)); background:hsl(var(--muted) / .28); }
+:root .shell .cloud-sync-field > span { font-size:var(--fs-small); color:hsl(var(--muted-foreground)); }
+:root .shell .cloud-sync-subhead { padding:10px 14px 6px; border-top:1px solid hsl(var(--border)); font-size:var(--fs-small); font-weight:500; color:hsl(var(--muted-foreground)); background:hsl(var(--muted) / .28); }
 :root .shell .cloud-sync-passphrase-box { display:flex; flex-direction:column; gap:8px; padding:12px 14px; border-top:1px solid hsl(var(--border)); }
 :root .shell .cloud-sync-password-wrap { display:flex; align-items:center; gap:6px; }
 :root .shell .cloud-sync-password-wrap > input { flex:1; min-width:0; }
@@ -17,16 +17,16 @@
 :root .shell .cloud-sync-eye:hover:not(:disabled) { background:hsl(var(--accent)); color:hsl(var(--accent-foreground)); }
 :root .shell .cloud-sync-eye:disabled { opacity:.5; cursor:not-allowed; }
 :root .shell .cloud-sync-eye svg { width:14px; height:14px; }
-:root .shell .cloud-sync-security-note { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--muted) / .45); font-size:12px; line-height:1.5; color:hsl(var(--muted-foreground)); }
+:root .shell .cloud-sync-security-note { display:flex; align-items:center; gap:8px; padding:8px 10px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--muted) / .45); font-size:var(--fs-small); line-height:1.5; color:hsl(var(--muted-foreground)); }
 :root .shell .cloud-sync-security-note > svg { width:14px; height:14px; flex:none; color:hsl(var(--status-success)); }
 :root .shell .cloud-sync-security-note > span { flex:1; min-width:0; }
 :root .shell .cloud-sync-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:12px 14px; border-top:1px solid hsl(var(--border)); }
 :root .shell .cloud-sync-actions-group { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 :root .shell .cloud-sync-status { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:8px 12px; padding:10px 14px; border-top:1px solid hsl(var(--border)); background:hsl(var(--muted) / .24); }
 :root .shell .cloud-sync-status-item { display:flex; flex-direction:column; gap:2px; min-width:0; }
-:root .shell .cloud-sync-status-item > span { font-size:11px; color:hsl(var(--muted-foreground)); }
-:root .shell .cloud-sync-status-item > strong { font-size:12px; font-weight:500; color:hsl(var(--foreground)); font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-:root .shell .cloud-sync-notice { margin-top:8px; padding:8px 12px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .cloud-sync-status-item > span { font-size:var(--fs-micro); color:hsl(var(--muted-foreground)); }
+:root .shell .cloud-sync-status-item > strong { font-size:var(--fs-small); font-weight:500; color:hsl(var(--foreground)); font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:root .shell .cloud-sync-notice { margin-top:8px; padding:8px 12px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); font-size:var(--fs-small); line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
 :root .shell .cloud-sync-notice.is-ok { background:hsl(var(--muted)); color:hsl(var(--foreground)); }
 :root .shell .cloud-sync-notice.is-warn { color:hsl(var(--status-warning)); border-color:hsl(var(--status-warning) / .45); background:hsl(var(--muted) / .35); }
 :root .shell .cloud-sync-notice.is-error { color:hsl(var(--status-error)); border-color:hsl(var(--status-error) / .45); }
@@ -36,7 +36,7 @@
   :root .shell .cloud-sync-status { grid-template-columns:repeat(2, minmax(0, 1fr)); }
 }
 
-:root .shell .cloud-sync-caption { padding: 12px 14px; margin: 0; font-size: 13px; }
+:root .shell .cloud-sync-caption { padding: 12px 14px; margin: 0; font-size: var(--fs-body); }
 :root .shell .cloud-sync-panel .cx-set-summary-hint { white-space: normal; }
 :root .shell .cloud-sync-panel .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
 :root .shell .cloud-sync-panel .cloud-sync-status { border-bottom: 0; }

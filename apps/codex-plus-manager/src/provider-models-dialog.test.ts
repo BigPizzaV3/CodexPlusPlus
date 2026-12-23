@@ -39,7 +39,7 @@ test("模型列表可以手动编辑、从上游同步，后台发现的差异�
 });
 
 test("共享供应商顶栏的搜索框和按钮同高、不带按钮自己的上边距", () => {
-  assert.match(read("GatewayPage.css"), /\.shell \.gw-provider-search-row \.gw-primary-button \{\s*margin-top: 0;/);
+  assert.match(read("GatewayPage.css"), /\.shell \.gw-provider-search-row \.cx-primary \{\s*margin-top: 0;/);
 });
 
 test("Agent 接入的开关在模型下拉之后", () => {

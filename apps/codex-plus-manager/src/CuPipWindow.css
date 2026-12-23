@@ -13,7 +13,7 @@ html.cu-pip-root #app {
   height: 100%;
   flex-direction: column;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: hsl(var(--card));
   color: hsl(var(--foreground));
@@ -28,7 +28,7 @@ html.cu-pip-root #app {
   height: 32px;
   padding: 0 6px 0 10px;
   border-bottom: 1px solid hsl(var(--border));
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: grab;
 }
 
@@ -48,10 +48,10 @@ html.cu-pip-root #app {
   overflow: hidden;
   padding: 1px 7px;
   border: 1px solid hsl(var(--brand-accent) / 0.35);
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: hsl(var(--brand-accent) / 0.1);
   color: hsl(var(--brand-accent));
-  font-size: 11px;
+  font-size: var(--fs-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -77,7 +77,7 @@ html.cu-pip-root #app {
   width: 26px;
   height: 26px;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
@@ -112,7 +112,7 @@ html.cu-pip-root #app {
   justify-content: center;
   background: hsl(var(--surface-sunken) / 0.6);
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .cu-pip-body img {

@@ -144,11 +144,8 @@ pub fn load_settings(path: &Path) -> DoctorSettings {
 }
 
 pub fn save_settings(path: &Path, settings: &DoctorSettings) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, format!("{text}\n"))?;
+    crate::settings::atomic_write_secret(path, format!("{text}\n").as_bytes())?;
     Ok(())
 }
 
@@ -457,8 +454,32 @@ fn parse_percent(value: &Value) -> Option<u32> {
 }
 
 fn is_loopback(host: &str) -> bool {
-    let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost")
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed)
+    } else {
+        reqwest::Url::parse(&format!("http://{trimmed}"))
+    };
+    let Ok(url) = parsed else {
+        return false;
+    };
+    let Some(extracted) = url.host_str() else {
+        return false;
+    };
+    let bare = extracted.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
 }
 
 /// 只从 URL 里取 `scheme://host:port/path` 的形状信息，不解析查询串。
@@ -1023,22 +1044,41 @@ fn check_generated_config(settings: &BackendSettings, home: &Path, findings: &mu
 
 // ───────────────────────── 脱敏与摘要 ─────────────────────────
 
+fn is_redact_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ',' | ':' | ';' | ')' | '(' | '=' | '`' | '?' | '&' | '/' | '[' | ']' | '{' | '}'
+        )
+}
+
 /// 兜底脱敏：即使调用方不小心把字段塞满，也不会把长 token 发给外部模型。
 pub fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    // 见过 `Bearer` 之后紧跟的那一段一律当凭据处理：它本身可能不够长，不合通用启发式。
+    // 见过 `Bearer` / `api_key` 等之后紧跟的那一段一律当凭据处理：它本身可能不够长，不合通用启发式。
     let mut expect_secret = false;
-    for token in text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | ')' | '(')) {
-        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | ')' | '('));
+    for token in text.split_inclusive(is_redact_delimiter) {
+        let trimmed = token.trim_end_matches(is_redact_delimiter);
         let suffix = &token[trimmed.len()..];
-        let lower = trimmed.to_ascii_lowercase();
-        let is_scheme = matches!(lower.as_str(), "bearer" | "basic" | "token" | "apikey" | "api_key" | "authorization");
-        if (expect_secret && trimmed.len() >= 8) || looks_secret(trimmed) {
-            out.push_str("«已脱敏»");
-        } else {
-            out.push_str(trimmed);
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            let is_scheme = matches!(
+                lower.as_str(),
+                "bearer" | "basic" | "token" | "apikey" | "api_key" | "authorization"
+            );
+            if (expect_secret && !is_scheme && trimmed.len() >= 8) || looks_secret(trimmed) {
+                out.push_str("«已脱敏»");
+            } else {
+                out.push_str(trimmed);
+            }
+            expect_secret = is_scheme;
         }
-        expect_secret = is_scheme;
+        if suffix
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | ',' | ';' | '&' | '}' | ']'))
+        {
+            expect_secret = false;
+        }
         out.push_str(suffix);
     }
     out
@@ -1103,7 +1143,8 @@ pub fn build_snapshot(settings: &BackendSettings, home: &Path, findings: &[Findi
         "catalogPointer": std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-            .and_then(|document| document.get("model_catalog_json").and_then(|item| item.as_str()).map(str::to_string)),
+            .and_then(|document| document.get("model_catalog_json").and_then(|item| item.as_str()).map(str::to_string))
+            .map(|pointer| redact_catalog_pointer_home(&pointer, home)),
         "homeLabel": "~/.codex",
     });
 
@@ -1125,6 +1166,32 @@ pub fn build_snapshot(settings: &BackendSettings, home: &Path, findings: &[Findi
 fn sanitize_host(authority: &str) -> String {
     let host = authority.rsplit('@').next().unwrap_or(authority);
     host.chars().take(64).collect()
+}
+
+/// 隐藏 `model_catalog_json` 中的本机家目录 / CODEX_HOME 前缀，避免把用户名发给外部模型。
+fn redact_catalog_pointer_home(pointer: &str, codex_home: &Path) -> String {
+    let pointer_path = crate::paths::strip_verbatim_prefix(Path::new(pointer));
+    let normalized_codex_home = crate::paths::strip_verbatim_prefix(codex_home);
+    if let Ok(rel) = pointer_path.strip_prefix(&normalized_codex_home) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        return if rel_str.is_empty() {
+            "~/.codex".to_string()
+        } else {
+            format!("~/.codex/{rel_str}")
+        };
+    }
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+        let user_home = crate::paths::strip_verbatim_prefix(dirs.home_dir());
+        if let Ok(rel) = pointer_path.strip_prefix(&user_home) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            return if rel_str.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_str}")
+            };
+        }
+    }
+    pointer.to_string()
 }
 
 pub fn ai_system_prompt() -> String {

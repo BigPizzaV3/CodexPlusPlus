@@ -31,10 +31,14 @@ function renderCodexPlusMarkdown(source, options = {}) {
     if (value.includes("\0")) return "";
     if (/^https:\/\//i.test(value) || /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i.test(value)) return value;
     const relative = value.replace(/^\.?\//, "");
-    if (typeof assets[relative] === "string") return assets[relative];
-    if (options.baseUrl && !/^(?:[a-z][\w+.-]*:|[/\\])/i.test(value)) {
-      const resolved = new URL(relative, options.baseUrl);
-      if (resolved.href.startsWith(options.baseUrl)) return resolved.href;
+    if (Object.hasOwn(assets, relative) && typeof assets[relative] === "string") return assets[relative];
+    if (options.baseUrl && !/^(?:[a-z][\w+.-]*:|[/\\])/i.test(value) && !/^(?:[a-z][\w+.-]*:|[/\\])/i.test(relative)) {
+      try {
+        const resolved = new URL(relative, options.baseUrl);
+        if (resolved.href.startsWith(options.baseUrl)) return resolved.href;
+      } catch {
+        return "";
+      }
     }
     return "";
   };

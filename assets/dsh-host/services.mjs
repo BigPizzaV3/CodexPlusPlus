@@ -1168,7 +1168,22 @@ export function createShell() {
       let status = 'running'
       let stdout = ''
       let stderr = ''
-      const child = spawn(argv[0], argv.slice(1), { cwd: spec.workdir || process.cwd(), env: { ...process.env, ...(spec.env ?? {}) }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      const child = spawn(argv[0], argv.slice(1), { cwd: spec.workdir || process.cwd(), env: { ...process.env, ...(spec.env ?? {}) }, stdio: ['pipe', 'pipe', 'pipe'], detached: !isWindows, windowsHide: true })
+      const terminateChild = (sig = 'SIGTERM') => {
+        if (!isWindows && typeof child.pid === 'number' && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig)
+            return true
+          } catch {
+            // 进程组已退出时回退到直接终止子进程
+          }
+        }
+        try {
+          return child.kill(sig)
+        } catch {
+          return false
+        }
+      }
       if (spec.stdin !== undefined) child.stdin.end(String(spec.stdin))
       else child.stdin.end()
       child.stdout.setEncoding('utf8').on('data', (chunk) => {
@@ -1179,10 +1194,18 @@ export function createShell() {
       })
       const timer = spec.onExpiry === 'none' ? undefined : setTimeout(() => {
         timedOut = true
-        child.kill()
+        terminateChild()
       }, spec.timeoutMs)
-      const abort = () => child.kill()
-      spec.signal?.addEventListener?.('abort', abort, { once: true })
+      const abort = () => terminateChild()
+      if (spec.signal?.aborted) {
+        terminateChild()
+      } else {
+        spec.signal?.addEventListener?.('abort', abort, { once: true })
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        spec.signal?.removeEventListener?.('abort', abort)
+      }
       const execution = {
         get status() {
           return status
@@ -1192,7 +1215,7 @@ export function createShell() {
         done: undefined,
         observed: { stdout: '', stderr: '' },
         readOutput: () => ({ delta: stdout, lossy: stdout.length >= spec.stdoutMaxBytes }),
-        kill: () => child.kill(),
+        kill: (sig) => terminateChild(sig),
         async result() {
           await execution.done
           return {
@@ -1209,12 +1232,13 @@ export function createShell() {
       }
       execution.done = new Promise((resolve) => {
         child.on('error', (error) => {
+          cleanup()
           stderr += String(error?.message ?? error)
           status = 'completed'
           resolve()
         })
         child.on('close', (code, signal) => {
-          clearTimeout(timer)
+          cleanup()
           execution.exitCode = code
           execution.signal = signal
           status = signal ? 'killed' : 'completed'
@@ -1233,9 +1257,41 @@ export function createWeb() {
         throw new WebError(`抓取 ${url} 失败：${error?.message ?? error}`, 'WEB_FETCH_FAILED')
       })
       const type = response.headers.get('content-type') ?? ''
-      const content = await response.text()
       const limit = 512 * 1024
-      return { url: response.url, statusCode: response.status, body: { kind: type.includes('html') ? 'html' : 'text', content: content.slice(0, limit) }, truncated: content.length > limit }
+      let content = ''
+      let truncated = false
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder('utf-8', { fatal: false })
+        let received = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            const remaining = limit - received
+            if (value.byteLength > remaining) {
+              if (remaining > 0) {
+                content += decoder.decode(value.subarray(0, remaining), { stream: true })
+                received += remaining
+              }
+              truncated = true
+              await reader.cancel().catch(() => {})
+              break
+            }
+            content += decoder.decode(value, { stream: true })
+            received += value.byteLength
+          }
+        } finally {
+          reader.releaseLock?.()
+        }
+        content += decoder.decode()
+      } else {
+        const full = await response.text()
+        truncated = full.length > limit
+        content = truncated ? full.slice(0, limit) : full
+      }
+      return { url: response.url, statusCode: response.status, body: { kind: type.includes('html') ? 'html' : 'text', content }, truncated }
     },
     async search() {
       throw new WebError('Codex++ 里没有联网搜索服务', 'WEB_PROVIDER_UNAVAILABLE')

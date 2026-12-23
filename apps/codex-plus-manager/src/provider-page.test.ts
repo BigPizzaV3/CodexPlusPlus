@@ -126,7 +126,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       modelEditor: codexPlusProviderModelEditor, windowLabel: codexPlusProviderWindowLabel,
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
-      unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
+      unifiedList: renderCodexPlusProviderUnifiedList, listView: renderCodexPlusProviderListView, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
       login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, menuChanged: codexPlusProviderMenuChanged, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
@@ -531,23 +531,32 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "disable_gateway_binding" || call.path === "/providers/commit"), false);
   });
 
-  it("连接方式和管理器一样：点「直连」只换视图，不断开；已经聚合时点「聚合」也只换视图", async () => {
+  it("连接方式和管理器一样：点「直连」或「聚合」都只换视图，不自动切换实际连接方式", async () => {
     const page = loadPage({ postJson: (path, payload) => (payload?.command ? gatewayResult() : { ...listResult(), gatewayMode: true }) });
     page.applyList({ ...listResult(), gatewayMode: true });
     const aggregate = page.modeSwitch(true);
     assert.match(aggregate, /role="radiogroup" aria-label="Codex 的连接方式"/);
     assert.match(aggregate, /aria-checked="true" aria-selected="true" data-codex-gateway-action="mode-aggregate"/);
     assert.match(page.modeSwitch(false, true), /查看直连供应商列表，点任一家「使用」即可直接切换过去/);
+    assert.match(page.modeSwitch(false, false), /查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务/);
     const action = (name: string) => ({ closest: (selector: string) => (selector === "[data-codex-gateway-action]" ? { dataset: { codexGatewayAction: name }, disabled: false } : null) });
     await page.gwClick(action("mode-direct"));
     assert.equal(page.state.viewMode, "direct");
     await page.gwClick(action("mode-aggregate"));
     assert.equal(page.state.viewMode, "aggregate");
     assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command), false, "只换视图，不调本地服务命令");
-    // Codex 实际的连接方式变了：列表回到跟着实际走。
+    // Codex 实际的连接方式变了：列表回到跟着实际走；直连态下点「聚合」也只换视图，点「切换到聚合」才真正接入。
     page.state.viewMode = "direct";
     page.applyList({ ...listResult(), gatewayMode: false });
     assert.equal(page.state.viewMode, "");
+    page.gwApply(gatewayResult());
+    await page.gwClick(action("mode-aggregate"));
+    assert.equal(page.state.viewMode, "aggregate");
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "save_gateway_binding"), false, "直连态点「聚合」只换视图，不接入本地服务");
+    assert.match(page.listView(false), /当前仍处于直连模式，点击右侧按钮即可切换到聚合模式/);
+    assert.match(page.listView(false), /data-codex-gateway-action="connect"[^>]*>切换到聚合</);
+    await page.gwClick(action("connect"));
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "save_gateway_binding"), true, "点「切换到聚合」才调用 save_gateway_binding");
   });
 
   it("聚合时左栏顶部可以选完整的默认模型，候选与管理器一致", async () => {
@@ -922,7 +931,7 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
   });
 
-  it("「Codex 登录身份」保存成功提示内附「重启 Codex」按钮，受阻/多开/切回原身份时不附 (#3904)", async (t) => {
+  it("「Codex 登录身份」保存成功提示内附「重启 Codex」按钮，切回原身份提示已恢复，受阻/多开时不附 (#3904)", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
     let current = { ...base };
@@ -955,19 +964,43 @@ describe("供应商页的网关页签（44 分片）", () => {
     await savedToast.options.onAction();
     assert.equal(page.calls.filter((call: { path: string; payload: any }) => call.path === "/dream-skin" && call.payload?.action === "restart").length, 1);
 
-    // 切回最初身份（无需重启）时，提示条不附带重启按钮。
+    // 切回最初身份（无需重启）时，提示「已恢复原来的登录身份」且不附带重启按钮。
     page.gw.loginRestarting = false;
     await page.loginChoose("none");
     const revertedToast = page.toastCalls.at(-1);
+    assert.equal(revertedToast?.message, "已恢复原来的登录身份", "未重启切回最初身份时不应提示重启，应提示已恢复原来的登录身份");
+    assert.equal(revertedToast?.options?.type, "success");
     assert.equal(revertedToast?.options?.actionLabel, undefined, "切回原身份无需重启时不应附带重启按钮");
 
-    // 存在 restartBlockedReason 时，提示条不附带重启按钮。
+    // 官方账号 -> 纯 API -> 切回官方账号：同样提示「已恢复原来的登录身份」且不附带重启按钮。
+    let officialCurrent = { ...base, selection: { mode: "account", accountRef: "chatgpt-1" } as { mode: string; accountRef?: string }, localLogin: false };
+    const officialPage = loadPage({
+      postJson: (_path, payload) => {
+        if (payload?.command === "get_native_auth_state") return { ...officialCurrent };
+        if (payload?.command === "set_codex_login_identity") {
+          if (payload.args.kind === "account") officialCurrent = { ...base, selection: { mode: "account", accountRef: payload.args.accountRef }, localLogin: false };
+          else officialCurrent = { ...base, selection: { mode: "none" }, localLogin: false };
+          return { ...officialCurrent };
+        }
+        return listResult();
+      },
+    });
+    await officialPage.loginLoad();
+    await officialPage.loginChoose("api");
+    assert.equal(officialPage.toastCalls.at(-1)?.message, "登录身份已保存，重启 Codex 后生效");
+    assert.equal(officialPage.toastCalls.at(-1)?.options?.actionLabel, "重启 Codex");
+    await officialPage.loginChoose("account:chatgpt-1");
+    assert.equal(officialPage.toastCalls.at(-1)?.message, "已恢复原来的登录身份");
+    assert.equal(officialPage.toastCalls.at(-1)?.options?.actionLabel, undefined);
+
+    // 存在 restartBlockedReason 时，仍提示重启生效但不附带重启按钮。
     blockedReason = "Codex 本地服务连接未启用";
     await page.loginChoose("account:chatgpt-1");
     const blockedToast = page.toastCalls.at(-1);
+    assert.equal(blockedToast?.message, "登录身份已保存，重启 Codex 后生效");
     assert.equal(blockedToast?.options?.actionLabel, undefined, "重启受阻时提示条不应附带重启按钮");
 
-    // 多开实例下提示条不附带重启按钮。
+    // 多开实例下提示重启生效但不附带重启按钮。
     const multiPage = loadPage({
       window: { __CODEX_PLUS_INSTANCE_LABEL__: "工作实例" },
       postJson: (_path, payload) => {
@@ -979,7 +1012,66 @@ describe("供应商页的网关页签（44 分片）", () => {
     await multiPage.loginLoad();
     await multiPage.loginChoose("local");
     const multiToast = multiPage.toastCalls.at(-1);
+    assert.equal(multiToast?.message, "登录身份已保存，重启 Codex 后生效");
     assert.equal(multiToast?.options?.actionLabel, undefined, "多开实例下提示条不应附带重启按钮");
+  });
+
+  it("带操作按钮的 toast 标记 data-toast-has-action 并放宽宽度与禁按钮折行 (#3904)", async () => {
+    const [styleSource, shareSource] = await Promise.all([
+      readFile(new URL("10-style.js", fragments), "utf8"),
+      readFile(new URL("80-session-share.js", fragments), "utf8"),
+    ]);
+    assert.match(
+      styleSource,
+      /\.codex-delete-toast\[data-toast-has-action="true"\]\s*\{\s*max-width:\s*min\(520px,\s*calc\(100vw - 32px\)\);\s*\}/,
+      "带操作按钮的提示条应放宽最大宽度以保持单行排版",
+    );
+    assert.match(
+      styleSource,
+      /\.codex-delete-toast button\s*\{[^}]*white-space:\s*nowrap;/,
+      "提示条操作按钮应禁止文字折行",
+    );
+
+    const createdToasts: Array<{ dataset: Record<string, string>; className: string }> = [];
+    const makeNode = (tag: string) => {
+      const children: any[] = [];
+      const attrs: Record<string, string> = {};
+      const node: any = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {} as Record<string, string>,
+        style: {} as Record<string, string>,
+        textContent: "",
+        innerHTML: "",
+        offsetHeight: 38,
+        children,
+        setAttribute(name: string, value: string) { attrs[name] = value; },
+        addEventListener() {},
+        appendChild(child: any) { children.push(child); return child; },
+        remove() {
+          const idx = createdToasts.indexOf(node);
+          if (idx >= 0) createdToasts.splice(idx, 1);
+        },
+      };
+      return node;
+    };
+    const fakeDocument = {
+      createElement: makeNode,
+      querySelectorAll: (selector: string) => (selector === ".codex-delete-toast" ? [...createdToasts] : []),
+      body: {
+        appendChild(node: any) { createdToasts.push(node); return node; },
+      },
+    };
+    const showToast = new Function("document", "window", "setTimeout", `${shareSource}\nreturn showToast;`)(fakeDocument, {}, () => 0);
+
+    showToast("已恢复原来的登录身份", { type: "success" });
+    assert.equal(createdToasts.at(-1)?.dataset.toastHasAction, undefined, "普通提示不应标记 data-toast-has-action");
+
+    showToast("登录身份已保存，重启 Codex 后生效", { type: "success", actionLabel: "重启 Codex", onAction: () => {} });
+    assert.equal(createdToasts.at(-1)?.dataset.toastHasAction, "true", "带操作按钮的提示应标记 data-toast-has-action");
+
+    showToast("已删除会话", { undoToken: "tok-1" });
+    assert.equal(createdToasts.at(-1)?.dataset.toastHasAction, "true", "带撤销按钮的提示也应标记 data-toast-has-action");
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

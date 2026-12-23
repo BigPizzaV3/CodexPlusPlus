@@ -4,7 +4,9 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use super::defaults::{default_remote_name, refs_from_output, worktree_branches_from_output};
-use super::git::{qualified_remote_ref, source_ref, string_field};
+use super::git::{
+    COMMAND_TIMEOUT, qualified_remote_ref, run_command_with_timeout, source_ref, string_field,
+};
 use super::types::{
     GitOutput, RemoteGitCommand, UpstreamRemoteProject, UpstreamWorktreeCode,
     UpstreamWorktreeError, UpstreamWorktreeRequest, UpstreamWorktreeResult,
@@ -62,6 +64,45 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn validate_ssh_token(value: &str, label: &str) -> Result<(), std::io::Error> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid SSH {label}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ssh_target(target: &SshTarget) -> Result<(), std::io::Error> {
+    let user = target.user.trim();
+    if !user.is_empty() {
+        validate_ssh_token(user, "user")?;
+    }
+    validate_ssh_token(target.host.trim(), "host")
+}
+
+fn validate_ssh_destination(destination: &str) -> Result<(), std::io::Error> {
+    if destination.is_empty() || destination.trim() != destination {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid SSH destination",
+        ));
+    }
+    if let Some((user, host)) = destination.rsplit_once('@') {
+        validate_ssh_token(user, "user")?;
+        validate_ssh_token(host, "host")?;
+    } else {
+        validate_ssh_token(destination, "host")?;
+    }
+    Ok(())
+}
+
 fn ssh_destination(target: &SshTarget) -> String {
     if target.user.trim().is_empty() {
         target.host.trim().to_string()
@@ -90,6 +131,7 @@ fn remote_git_command(
 }
 
 fn spawn_remote_git(command_spec: &RemoteGitCommand) -> Result<GitOutput, std::io::Error> {
+    validate_ssh_destination(&command_spec.destination)?;
     let mut command = Command::new("ssh");
     command.arg("-o").arg("BatchMode=yes");
     command.arg("-o").arg("ConnectTimeout=8");
@@ -97,23 +139,22 @@ fn spawn_remote_git(command_spec: &RemoteGitCommand) -> Result<GitOutput, std::i
         command.arg("-p").arg(port.to_string());
     }
     command
+        .arg("--")
         .arg(&command_spec.destination)
         .arg(&command_spec.command);
-    let output = command.output().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("Cannot run remote git over SSH: {error}"),
-        )
-    })?;
-    Ok(GitOutput {
-        status_success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    })
+    run_command_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        "Cannot run remote git over SSH",
+        "Remote git over SSH timed out",
+    )
 }
 
 fn remote_git(project: &UpstreamRemoteProject, args: &[&str]) -> UpstreamWorktreeResult<GitOutput> {
     let target = resolve_ssh_target_for_host_id(&project.host_id, None).map_err(|error| {
+        UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
+    })?;
+    validate_ssh_target(&target).map_err(|error| {
         UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
     })?;
     let command_spec = remote_git_command(project, &target, args);
@@ -128,6 +169,9 @@ fn remote_shell(
     script: &str,
 ) -> UpstreamWorktreeResult<GitOutput> {
     let target = resolve_ssh_target_for_host_id(&project.host_id, None).map_err(|error| {
+        UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
+    })?;
+    validate_ssh_target(&target).map_err(|error| {
         UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
     })?;
     let command_spec = RemoteGitCommand {
@@ -448,6 +492,32 @@ fn add_remote_worktree(
     }
 }
 
+fn ensure_remote_worktree_path_available(
+    project: &UpstreamRemoteProject,
+    worktree_path: &str,
+) -> UpstreamWorktreeResult<()> {
+    let quoted = shell_quote(worktree_path);
+    let script = format!("if [ -e {quoted} ] || [ -L {quoted} ]; then printf '__EXISTS__\\n'; fi");
+    let output = remote_shell(project, &script)?;
+    if !output.status_success {
+        return Err(UpstreamWorktreeError::new(
+            UpstreamWorktreeCode::WorktreeCreateFailed,
+            if output.stderr.is_empty() {
+                "Failed to check remote worktree path".to_string()
+            } else {
+                output.stderr
+            },
+        ));
+    }
+    if output.stdout.lines().any(|line| line.trim() == "__EXISTS__") {
+        return Err(UpstreamWorktreeError::new(
+            UpstreamWorktreeCode::PathExists,
+            format!("Worktree path already exists: {worktree_path}"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn create_for_remote_project(
     project: &UpstreamRemoteProject,
     request: &UpstreamWorktreeRequest,
@@ -457,6 +527,7 @@ pub fn create_for_remote_project(
     ensure_remote_exists(&remotes, &request.remote)?;
     ensure_remote_branch_is_available(project, &request.branch_name)?;
     let worktree_path = remote_path_join(&root, &request.worktree_path);
+    ensure_remote_worktree_path_available(project, &worktree_path)?;
     if request.fetch {
         fetch_remote_branch(project, &request.remote, &request.base_branch)?;
     }

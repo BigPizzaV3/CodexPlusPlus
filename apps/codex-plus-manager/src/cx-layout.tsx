@@ -42,12 +42,13 @@ export function CxToolbar({ query, onQuery, placeholder, searchActions, children
   );
 }
 
-/** 一排筛选胶囊；`value` 为当前选中项。 */
-export function CxFilters<T extends string>({ items, value, onChange, label, trailing }: {
+/** 列表页的一行筛选：左边分段、中间搜索（可选）、右边小工具；`value` 为当前选中项。 */
+export function CxFilters<T extends string>({ items, value, onChange, label, search, trailing }: {
   items: Array<{ id: T; label: ReactNode; count?: number; icon?: ReactNode }>;
   value: T;
   onChange: (value: T) => void;
   label: string;
+  search?: ReactNode;
   trailing?: ReactNode;
 }) {
   return (
@@ -61,6 +62,7 @@ export function CxFilters<T extends string>({ items, value, onChange, label, tra
           </button>
         ))}
       </nav>
+      {search ? <div className="cx-filters-search">{search}</div> : null}
       {trailing ? <div className="cx-filters-trailing">{trailing}</div> : null}
     </div>
   );

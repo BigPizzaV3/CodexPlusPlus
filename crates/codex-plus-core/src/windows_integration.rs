@@ -233,6 +233,219 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
     }
 }
 
+/// 校验 MSIX AUMID 形状（`<PackageFamilyName>!<AppId>`）并限制字符集，
+/// 防止拼装 `shell:AppsFolder\<AUMID>` 时出现路径穿越、空白或外壳元字符注入。
+pub fn validate_msix_aumid_for_shell_activation(aumid: &str) -> anyhow::Result<&str> {
+    let trimmed = aumid.trim();
+    anyhow::ensure!(
+        trimmed == aumid && !aumid.is_empty(),
+        "MSIX AUMID 不能为空或包含首尾空白"
+    );
+    let Some((family, app_id)) = aumid.split_once('!') else {
+        anyhow::bail!("MSIX AUMID 缺少 `!` 分隔符");
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    anyhow::ensure!(
+        valid_part(family) && valid_part(app_id),
+        "MSIX AUMID 包含非法字符"
+    );
+    Ok(aumid)
+}
+
+/// 构造 `shell:AppsFolder\<AUMID>` 激活目标（仅接受通过严格白名单校验的 AUMID）。
+pub fn build_shell_apps_folder_target(aumid: &str) -> anyhow::Result<String> {
+    let validated = validate_msix_aumid_for_shell_activation(aumid)?;
+    Ok(format!("shell:AppsFolder\\{validated}"))
+}
+
+/// 检查指定 PID 的进程令牌是否处于提权状态（`TokenElevation`）。
+#[cfg(windows)]
+fn process_token_is_elevated(process_id: u32) -> anyhow::Result<bool> {
+    use std::os::windows::io::FromRawHandle;
+    anyhow::ensure!(process_id != 0, "无效的进程 PID");
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }
+        .context("无法打开桌面外壳进程句柄")?;
+    anyhow::ensure!(!handle.is_invalid(), "桌面外壳进程句柄无效");
+    let _process_guard = HandleGuard(handle);
+    let mut token = HANDLE::default();
+    anyhow::ensure!(
+        unsafe { OpenProcessToken(handle, 0x0008, &mut token) } != 0,
+        "无法打开桌面外壳进程令牌：{}",
+        std::io::Error::last_os_error()
+    );
+    let _token_guard = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(token.0) };
+    // TokenElevation = 20，结构为单个 DWORD（TokenIsElevated）。
+    let mut is_elevated = 0_u32;
+    let mut returned = 0_u32;
+    anyhow::ensure!(
+        unsafe {
+            GetTokenInformation(
+                token,
+                20,
+                (&mut is_elevated as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        } != 0
+            && returned as usize == std::mem::size_of::<u32>(),
+        "无法读取桌面外壳进程提权状态：{}",
+        std::io::Error::last_os_error()
+    );
+    Ok(is_elevated != 0)
+}
+
+/// 确认当前会话的桌面外壳（`explorer.exe`）存在且处于普通（非提权）权限。
+///
+/// 在内置 Administrator 或关闭 UAC 的系统上，桌面 `explorer.exe` 自身也处于提权态，
+/// 委托给它同样无法激活 Store / MSIX 应用；此时必须明确返回错误以保留准确诊断。
+#[cfg(windows)]
+fn ensure_non_elevated_desktop_shell() -> anyhow::Result<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+    let hwnd = unsafe { GetShellWindow() };
+    anyhow::ensure!(
+        !hwnd.is_invalid(),
+        "当前会话没有可用的桌面外壳窗口（explorer.exe 未运行）"
+    );
+    let mut pid = 0_u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    anyhow::ensure!(pid != 0, "无法确定桌面外壳进程 PID");
+    if let Some(image_path) = query_process_image_path(pid) {
+        let is_explorer = image_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+        anyhow::ensure!(is_explorer, "桌面外壳进程不是 explorer.exe，已拒绝委托激活");
+    }
+    let desktop_elevated = process_token_is_elevated(pid)?;
+    anyhow::ensure!(
+        !desktop_elevated,
+        "桌面外壳（explorer.exe）同样处于管理员权限，无法以普通权限委托激活 Store 应用"
+    );
+    Ok(pid)
+}
+
+#[cfg(windows)]
+fn resolve_system_explorer_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .map(|root| root.join("explorer.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"))
+}
+
+/// 通过标准 Windows 桌面外壳自动化接口（`IShellWindows` → `SWC_DESKTOP` →
+/// `IShellDispatch2::ShellExecute`）向已运行的普通权限 `explorer.exe` 委托打开目标。
+#[cfg(windows)]
+fn shell_execute_via_desktop_com(target: &str) -> anyhow::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, IDispatch, IServiceProvider};
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
+        SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{BSTR, VARIANT};
+
+    struct CoUninitGuard(bool);
+    impl Drop for CoUninitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninitialize = coinit.is_ok();
+        coinit
+            .ok()
+            .or_else(|error| {
+                const RPC_E_CHANGED_MODE: i32 = -2147417850;
+                if error.code().0 == RPC_E_CHANGED_MODE {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .context("初始化桌面外壳委托 COM 套件失败")?;
+        let _co_guard = CoUninitGuard(should_uninitialize);
+
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+                .context("创建 ShellWindows COM 实例失败")?;
+        let empty = VARIANT::default();
+        // CSIDL_DESKTOP = 0（与 Raymond Chen 公开示例一致）。
+        let desktop_location = VARIANT::from(0_i32);
+        let mut hwnd = 0_i32;
+        let desktop_dispatch: IDispatch = shell_windows
+            .FindWindowSW(&desktop_location, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+            .context("查询桌面外壳窗口（SWC_DESKTOP）失败")?;
+        let service_provider: IServiceProvider = desktop_dispatch
+            .cast()
+            .context("获取桌面外壳 IServiceProvider 失败")?;
+        let shell_browser: IShellBrowser = service_provider
+            .QueryService(&SID_STopLevelBrowser)
+            .context("获取桌面外壳 IShellBrowser 失败")?;
+        let shell_view: IShellView = shell_browser
+            .QueryActiveShellView()
+            .context("获取桌面活动视图失败")?;
+        let background: IDispatch = shell_view
+            .GetItemObject(SVGIO_BACKGROUND)
+            .context("获取桌面背景对象失败")?;
+        let folder_view: IShellFolderViewDual = background
+            .cast()
+            .context("获取桌面 IShellFolderViewDual 失败")?;
+        let app_dispatch: IDispatch = folder_view
+            .Application()
+            .context("获取桌面 Shell Application 失败")?;
+        let shell_dispatch: IShellDispatch2 = app_dispatch
+            .cast()
+            .context("获取桌面 IShellDispatch2 失败")?;
+
+        let file = BSTR::from(target);
+        let operation = VARIANT::from("open");
+        let show = VARIANT::from(SW_SHOWNORMAL.0);
+        shell_dispatch
+            .ShellExecute(&file, &empty, &empty, &operation, &show)
+            .context("桌面外壳 IShellDispatch2::ShellExecute 执行失败")?;
+    }
+    Ok(())
+}
+
+/// 在当前进程处于管理员提权态时，向普通权限桌面外壳（`explorer.exe`）委托激活
+/// 指定已注册 MSIX / Store 应用（`shell:AppsFolder\<AUMID>`）。
+///
+/// 不绕过 Windows 权限边界、不经 `cmd.exe` 解析参数；若桌面外壳本身亦为提权态或委托失败，
+/// 如实返回错误以便上层输出准确诊断。
+#[cfg(windows)]
+pub fn activate_packaged_app_via_desktop_shell(app_user_model_id: &str) -> anyhow::Result<()> {
+    let target = build_shell_apps_folder_target(app_user_model_id)?;
+    let _desktop_pid = ensure_non_elevated_desktop_shell()?;
+    match shell_execute_via_desktop_com(&target) {
+        Ok(()) => Ok(()),
+        Err(com_error) => {
+            // 已核验桌面 explorer.exe 处于普通权限；若 COM 自动化偶发不可用，
+            // 退回直接以单参数启动 %SystemRoot%\explorer.exe，由单实例桌面外壳接管激活。
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new(resolve_system_explorer_path())
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg(&target)
+                .spawn()
+                .with_context(|| {
+                    format!("桌面外壳 COM 委托失败（{com_error}），且回退 explorer.exe 失败")
+                })?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn set_current_user_string_value(subkey: &str, name: &str, value: &str) -> anyhow::Result<()> {
     with_created_current_user_key(subkey, |key| {
@@ -2152,6 +2365,58 @@ struct RegistryKeyGuard(HKEY);
 impl Drop for RegistryKeyGuard {
     fn drop(&mut self) {
         let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod shell_activation_tests {
+    use super::{build_shell_apps_folder_target, validate_msix_aumid_for_shell_activation};
+
+    #[test]
+    fn accepts_valid_msix_aumids_and_builds_apps_folder_target() {
+        for aumid in [
+            "OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App.Main-1",
+        ] {
+            assert_eq!(validate_msix_aumid_for_shell_activation(aumid).unwrap(), aumid);
+            assert_eq!(
+                build_shell_apps_folder_target(aumid).unwrap(),
+                format!("shell:AppsFolder\\{aumid}")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_injected_msix_aumids() {
+        for bad in [
+            "",
+            "   ",
+            " OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App ",
+            "OpenAI.Codex_2p2nqsd0c76g0",
+            "!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!",
+            "OpenAI.Codex_2p2nqsd0c76g0!App!Extra",
+            "OpenAI.Codex_2p2nqsd0c76g0!App & calc.exe",
+            "OpenAI.Codex_2p2nqsd0c76g0!App;calc",
+            "OpenAI.Codex_2p2nqsd0c76g0!App|calc",
+            "OpenAI.Codex_2p2nqsd0c76g0!App\"quote",
+            "..\\OpenAI.Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!..\\App",
+            "OpenAI/Codex_2p2nqsd0c76g0!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App\n",
+            "OpenAI.Codex_2p2nqsd0c76g0!App%TEMP%",
+        ] {
+            assert!(
+                validate_msix_aumid_for_shell_activation(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+            assert!(
+                build_shell_apps_folder_target(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }
 

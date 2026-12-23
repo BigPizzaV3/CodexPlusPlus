@@ -160,6 +160,7 @@ Requires:       openssl-libs
 Requires:       sqlite-libs
 Requires:       dbus-libs
 Requires:       alsa-lib
+Requires:       libayatana-appindicator-gtk3
 
 %description
 Codex++ configures and launches OpenAI Codex / ChatGPT desktop apps.

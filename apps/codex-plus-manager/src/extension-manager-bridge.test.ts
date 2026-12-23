@@ -135,3 +135,34 @@ test("引导脚本在页面里提供 codexPlusManager：请求经 postMessage �
   listeners.load({});
   assert.deepEqual(plain(posted.at(-1)), { __codexPlusManager: 1, id: 3, method: "resize", params: { height: 321 } }, "加载完报一次高度");
 });
+
+test("带 bridgeToken 的引导脚本把令牌封进闭包而不暴露在 window，且宿主校验令牌一致", async () => {
+  const token = "tok-secret-123";
+  const page = managerPanelSrcdoc("<p>panel</p>", "dark", token);
+  assert.ok(page.includes(JSON.stringify(token)));
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get", token }, token), true);
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get", token: "wrong" }, token), false);
+  assert.equal(isManagerRequest({ __codexPlusManager: 1, id: 1, method: "config.get" }, token), false);
+
+  const posted: any[] = [];
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const listeners: Record<string, (event: any) => void> = {};
+  const parent = { postMessage: (message: unknown) => posted.push(message) };
+  const context: Record<string, any> = {
+    parent,
+    document: { documentElement: { dataset: {}, scrollHeight: 120 }, body: null },
+    addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; },
+    setTimeout: () => 0,
+    console,
+    Promise, Map, Set, Object, Error,
+  };
+  context.window = context;
+  const scriptMatch = page.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch?.[1]);
+  vm.runInNewContext(scriptMatch[1], context);
+  assert.equal("bridgeToken" in context, false, "bridgeToken 不能挂在 window 上");
+  const req = context.codexPlusManager.theme();
+  assert.deepEqual(plain(posted[0]), { __codexPlusManager: 1, token, id: 1, method: "theme" });
+  listeners.message({ source: parent, data: { __codexPlusManager: 1, id: 1, ok: true, value: "dark" } });
+  assert.equal(await req, "dark");
+});

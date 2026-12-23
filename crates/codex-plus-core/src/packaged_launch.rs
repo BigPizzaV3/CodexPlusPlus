@@ -374,6 +374,35 @@ fn build_wrapper_script_for_port_with_env(
     port: u16,
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<String> {
+    build_wrapper_script_for_port_with_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        port,
+        &[],
+        extra_env,
+    )
+}
+
+fn is_wrapper_managed_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    trimmed.starts_with("--remote-debugging-port")
+        || trimmed.starts_with("--remote-allow-origins")
+        || trimmed.starts_with("--user-data-dir")
+}
+
+fn build_wrapper_script_for_port_with_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let state_dir_literal = batch_path_literal(state_dir)?;
     let executable_literal = batch_path_literal(executable)?;
     let codex_home_literal = batch_path_literal(codex_home)?;
@@ -384,6 +413,28 @@ fn build_wrapper_script_for_port_with_env(
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(batch_path_literal)
         .transpose()?;
+    // 透传附加参数（例如虚拟账号自签证书白名单 `--ignore-certificate-errors-spki-list=...`），
+    // 跳过 wrapper 自己负责的调试端口与隔离目录参数，避免重复传入冲突值。
+    let mut forwarded_args = Vec::new();
+    let mut skip_next = false;
+    for arg in extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed == "--user-data-dir"
+            || trimmed == "--remote-debugging-port"
+            || trimmed == "--remote-allow-origins"
+        {
+            skip_next = true;
+            continue;
+        }
+        if is_wrapper_managed_flag(trimmed) {
+            continue;
+        }
+        forwarded_args.push(batch_argument_literal(trimmed)?);
+    }
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
@@ -413,10 +464,16 @@ fn build_wrapper_script_for_port_with_env(
     }
     // `start` 的第一个参数是窗口标题，必须是空标题，否则含空格的 exe 路径会被当成标题。
     // `/b` 不新建控制台窗口；`start` 立即返回，cmd 退出后应用继续跑。
-    script.push_str(&format!(
+    let mut start_line = format!(
         "start \"\" /b \"{executable_literal}\" --remote-debugging-port={port} \
-         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\"\r\n"
-    ));
+         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\""
+    );
+    for arg in &forwarded_args {
+        start_line.push(' ');
+        start_line.push_str(arg);
+    }
+    start_line.push_str("\r\n");
+    script.push_str(&start_line);
     script.push_str("endlocal\r\n");
     Ok(script)
 }
@@ -491,6 +548,30 @@ pub fn prepare_wrapper_script_with_port_and_env(
     known_ports: &[u16],
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<PreparedWrapper> {
+    prepare_wrapper_script_with_port_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        debug_port,
+        known_ports,
+        &[],
+        extra_env,
+    )
+}
+
+pub fn prepare_wrapper_script_with_port_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    debug_port: u16,
+    known_ports: &[u16],
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
         debug_port,
@@ -500,13 +581,14 @@ pub fn prepare_wrapper_script_with_port_and_env(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port_with_env(
+    let script = build_wrapper_script_for_port_with_args_and_env(
         state_dir,
         executable,
         codex_home,
         sqlite_home,
         user_data_dir,
         debug_port,
+        extra_args,
         extra_env,
     )?;
     Ok(PreparedWrapper {
@@ -1013,8 +1095,8 @@ pub fn may_clean_up_after_blocking_main_instance(
 /// 等待期过后仍需强制结束的进程（纯函数，读创建时间通过参数注入）。
 ///
 /// `recorded` 是动手前记下的 `(pid, 创建时间)`，调用方只传仍在运行的那些。等待期间
-/// 原进程可能已退出、PID 被别的进程复用：记录过创建时间的，必须与现在读到的一致才算
-/// 同一个进程；当时就读不到创建时间的（只有主进程本身可能出现）保持原判断。
+/// 原进程可能已退出、PID 被别的进程复用：只有记录过创建时间且与现在读到的一致时才算
+/// 同一个进程；当时就读不到创建时间的不能盲目强杀，避免 PID 复用误杀无关进程。
 #[cfg(any(windows, test))]
 pub fn processes_still_to_force_stop(
     recorded: &[(u32, Option<u64>)],
@@ -1024,7 +1106,7 @@ pub fn processes_still_to_force_stop(
         .iter()
         .filter(|(process_id, recorded_birth)| match recorded_birth {
             Some(recorded_birth) => birth(*process_id) == Some(*recorded_birth),
-            None => true,
+            None => false,
         })
         .map(|(process_id, _)| *process_id)
         .collect()
@@ -1602,7 +1684,12 @@ fn direct_launch_command_with_env(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // 与 wrapper / PowerShell 激活保持一致：清掉会干扰 Codex 正常启动的环境变量。
+    for name in SCRUBBED_CODEX_ENV_VARS {
+        command.env_remove(name);
+    }
+    command
         .env(STATE_DIR_ENV, state_dir)
         .env("CODEX_PLUS_MULTI_INSTANCE", "1")
         // 与 wrapper 一致：回环地址不走系统代理（issue #3131）。
@@ -1648,12 +1735,21 @@ fn path_text(path: &Path) -> anyhow::Result<String> {
 }
 
 /// PowerShell 单引号字符串字面量：内部的 `'` 用 `''` 转义。
+///
+/// PowerShell 词法分析器会把 Unicode 弯单引号（U+2018..=U+201B）当作单引号边界解析，
+/// 可能导致字符串提前闭合引发命令注入，因此直接拒绝。
 fn powershell_literal(value: &str) -> anyhow::Result<String> {
     if value.is_empty() {
         bail!("PowerShell 参数不能为空");
     }
     if value.contains('\r') || value.contains('\n') || value.contains('\0') {
         bail!("PowerShell 参数包含不可见控制字符，拒绝拼进命令：{value}");
+    }
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'))
+    {
+        bail!("PowerShell 参数包含 Unicode 单引号字符，拒绝拼进命令：{value}");
     }
     Ok(value.replace('\'', "''"))
 }
@@ -2006,6 +2102,28 @@ mod tests {
         let script = activation_script(AUMID, Path::new(r"C:\Users\O'Brien\w.cmd"), None).unwrap();
 
         assert!(script.contains(r#"-Args '/d /c "C:\Users\O''Brien\w.cmd"'"#));
+    }
+
+    #[test]
+    fn activation_script_rejects_unicode_smart_single_quotes() {
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let wrapper = format!(r"C:\Users\bad{quote};calc\w.cmd");
+            assert!(
+                activation_script(AUMID, Path::new(&wrapper), None).is_err(),
+                "Unicode smart quote {quote:?} must be rejected in wrapper path"
+            );
+            let watch = format!("ChatGPT{quote};calc");
+            assert!(
+                activation_script_watching(
+                    AUMID,
+                    Path::new(r"C:\s\w.cmd"),
+                    Some(9229),
+                    Some(&watch),
+                )
+                .is_err(),
+                "Unicode smart quote {quote:?} must be rejected in watch_process"
+            );
+        }
     }
 
     #[test]
@@ -2505,6 +2623,12 @@ mod tests {
             std::ffi::OsStr::new("CODEX_ELECTRON_USER_DATA_PATH"),
             None
         )));
+        for name in SCRUBBED_CODEX_ENV_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "direct_launch_command 必须清除 {name}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3049,7 +3173,7 @@ mod tests {
     #[test]
     fn force_stop_skips_processes_whose_pid_was_reused_while_waiting() {
         let recorded = [(100, Some(10)), (200, Some(20)), (300, None)];
-        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时就读不到创建时间。
+        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时读不到创建时间，同样不强杀以防 PID 复用误伤。
         let birth = |pid: u32| match pid {
             100 => Some(10),
             200 => Some(99),
@@ -3057,7 +3181,7 @@ mod tests {
         };
         assert_eq!(
             processes_still_to_force_stop(&recorded, birth),
-            vec![100, 300]
+            vec![100]
         );
         // 现在读不到创建时间（进程刚退出）：记录过的就不再强杀。
         assert_eq!(

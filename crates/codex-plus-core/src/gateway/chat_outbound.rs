@@ -828,7 +828,14 @@ pub(crate) fn reasoning_text(item: &Value) -> String {
     if !summary.is_empty() {
         return summary;
     }
-    join("content", "")
+    let content = join("content", "");
+    if !content.is_empty() {
+        return content;
+    }
+    item.get("reasoning_content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// message 项的全部文字（拒答也算进去）。

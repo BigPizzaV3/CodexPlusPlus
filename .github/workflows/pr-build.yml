@@ -217,7 +217,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v", "V")
+          $version = "$env:GITHUB_REF_NAME".TrimStart("v", "V")
           $version = $version -replace '[\\/]', '-'
           if (-not $version -or $version -eq "main") {
             $version = "0.0.0-${{ github.run_number }}"
@@ -452,6 +452,17 @@ jobs:
 
       - name: Check native browser inspector bundle
         run: node scripts/assemble-native-browser-inspector.mjs --check
+
+      - name: Check i18n dictionary coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(node tools/i18n-verify.mjs 2>&1 || true)"
+          echo "$out" | grep -E '^(plain|template|  MISSING|Dictionary)' || true
+          if echo "$out" | grep -q 'MISSING from dictionary'; then
+            echo "$out"
+            exit 1
+          fi
 
       - name: TypeScript check
         working-directory: apps/codex-plus-manager

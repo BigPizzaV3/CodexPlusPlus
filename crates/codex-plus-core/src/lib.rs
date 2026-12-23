@@ -189,6 +189,11 @@ pub fn windows_current_process_is_elevated() -> bool {
     windows_integration::current_process_is_elevated()
 }
 
+/// 构造经严格白名单校验的 `shell:AppsFolder\<AUMID>` 激活目标（跨平台纯函数）。
+pub fn windows_build_shell_apps_folder_target(aumid: &str) -> anyhow::Result<String> {
+    windows_integration::build_shell_apps_folder_target(aumid)
+}
+
 #[cfg(windows)]
 pub fn windows_open_url(url: &str) -> anyhow::Result<()> {
     windows_integration::open_url(url)

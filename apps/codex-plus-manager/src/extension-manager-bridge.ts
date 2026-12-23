@@ -27,15 +27,21 @@ export type ManagerBridgeDeps = {
   call?(route: string, payload: Record<string, unknown>): Promise<unknown>;
 };
 
-export type ManagerRequest = { __codexPlusManager: 1; id: number; method: string; params?: unknown };
+export type ManagerRequest = { __codexPlusManager: 1; id: number; method: string; params?: unknown; token?: string };
 export type ManagerReply = { __codexPlusManager: 1; id: number; ok: boolean; value?: unknown; error?: string };
 
 export const MANAGER_PANEL_MIN_HEIGHT = 80;
 export const MANAGER_PANEL_MAX_HEIGHT = 2000;
 
-export function isManagerRequest(data: unknown): data is ManagerRequest {
+export function isManagerRequest(data: unknown, expectedToken?: string): data is ManagerRequest {
   const message = data as Partial<ManagerRequest> | null;
-  return !!message && message.__codexPlusManager === 1 && typeof message.id === "number" && typeof message.method === "string";
+  if (!message || message.__codexPlusManager !== 1 || typeof message.id !== "number" || typeof message.method !== "string") {
+    return false;
+  }
+  if (expectedToken !== undefined) {
+    return typeof message.token === "string" && message.token.length > 0 && message.token === expectedToken;
+  }
+  return true;
 }
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -116,15 +122,20 @@ export const MANAGER_PANEL_CSP = [
   "media-src data: blob:",
 ].join("; ");
 
-/** 注入到面板页最前面的引导脚本：定义 window.codexPlusManager，并在内容高度变化时通知宿主。 */
-export const MANAGER_PANEL_BOOTSTRAP = `(() => {
-  let seq = 0;
+/** 生成注入到面板页最前面的引导脚本：把每份 srcdoc 的桥接令牌封进闭包（不暴露在 window），避免自导航后被外部页面复用桥接能力。 */
+export function managerPanelBootstrap(bridgeToken?: string): string {
+  const tokenDecl = bridgeToken ? `  const bridgeToken = ${JSON.stringify(bridgeToken)};\n` : "";
+  const postPayload = bridgeToken
+    ? "{ __codexPlusManager: 1, token: bridgeToken, id, method, params }"
+    : "{ __codexPlusManager: 1, id, method, params }";
+  return `(() => {
+${tokenDecl}  let seq = 0;
   const pending = new Map();
   const listeners = { theme: new Set(), config: new Set() };
   const request = (method, params) => new Promise((resolve, reject) => {
     const id = ++seq;
     pending.set(id, { resolve, reject });
-    parent.postMessage({ __codexPlusManager: 1, id, method, params }, "*");
+    parent.postMessage(${postPayload}, "*");
   });
   addEventListener("message", (event) => {
     const data = event.data;
@@ -159,11 +170,15 @@ export const MANAGER_PANEL_BOOTSTRAP = `(() => {
     watch();
   }
 })();`;
+}
+
+/** 注入到面板页最前面的引导脚本（无令牌基础版，供单元测试与兼容导出）。 */
+export const MANAGER_PANEL_BOOTSTRAP = managerPanelBootstrap();
 
 /** 把拓展的 HTML 包成 iframe 的 srcdoc：CSP 与引导脚本放在 head 最前面，页面自己的 CSP 只能更严。 */
-export function managerPanelSrcdoc(html: string, theme: ManagerTheme): string {
+export function managerPanelSrcdoc(html: string, theme: ManagerTheme, bridgeToken?: string): string {
   const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${MANAGER_PANEL_CSP}">`
-    + `<script>${MANAGER_PANEL_BOOTSTRAP}</script><script>document.documentElement.dataset.theme=${JSON.stringify(theme)}</script>`;
+    + `<script>${managerPanelBootstrap(bridgeToken)}</script><script>document.documentElement.dataset.theme=${JSON.stringify(theme)}</script>`;
   // 可信前缀先于任何拓展字节；重复的 html/head 标签和 HTML 片段交给浏览器解析，不能让注释吞掉 CSP。
   return `<!doctype html><html><head>${head}${html}</head></html>`;
 }

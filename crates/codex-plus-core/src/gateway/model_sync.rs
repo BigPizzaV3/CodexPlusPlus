@@ -439,6 +439,7 @@ fn apply_model_changes(
     let gone = |name: &str| has_model(&removed, name) && !has_model(&list, name);
     provider.model_prices.retain(|name, _| !gone(name));
     provider.model_windows.retain(|name, _| !gone(name));
+    provider.model_max_output_tokens.retain(|name, _| !gone(name));
     provider.auto_compact.models.retain(|name, _| !gone(name));
     provider.upstream_meta.retain_models(|name| !gone(name));
     provider.relay.model_metadata = prune_model_metadata(&provider.relay.model_metadata, &gone);
@@ -814,6 +815,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -869,6 +872,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

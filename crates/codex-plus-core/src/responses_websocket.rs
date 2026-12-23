@@ -233,6 +233,15 @@ struct Registry {
     responses: HashMap<String, Affinity>,
 }
 
+impl Registry {
+    /// 清理已关闭且无任何进行中握手引用的指纹锁，防止长连接切换上游后锁表泄漏至 8 上限。
+    fn prune_idle_locks(&mut self) {
+        let connections = &self.connections;
+        self.locks
+            .retain(|fp, lock| connections.contains_key(fp) || Arc::strong_count(lock) > 1);
+    }
+}
+
 pub(crate) struct RequestContext {
     registry: Arc<Mutex<Registry>>,
     previous: Option<Affinity>,
@@ -372,6 +381,7 @@ pub(crate) async fn prepare(
     let registry = REQUEST.with(|ctx| ctx.registry.clone());
     let lock = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.prune_idle_locks();
         if registry.locks.len() >= 8 && !registry.locks.contains_key(&fingerprint) {
             return Err(Unsupported("一个本地 WS 会话最多连接 8 个上游，请新建连接").into());
         }
@@ -1330,7 +1340,7 @@ fn start_connection_with_stall_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, mut commands) = tokio::sync::mpsc::channel::<Message>(16);
+    let (sender, mut commands) = tokio::sync::mpsc::channel::<Message>(64);
     let task = tokio::spawn(async move {
         let progress = socket.get_ref().progress().clone();
         let (mut sink, mut stream) = socket.split();
@@ -2018,6 +2028,22 @@ async fn handle_upstream_terminal_failure<S: tokio::io::AsyncRead + tokio::io::A
     Ok(())
 }
 
+fn prune_idle_lane(
+    lanes: &mut HashSet<String>,
+    lane: &str,
+    active: &HashMap<String, ActiveResponse>,
+    preparing: &HashMap<String, tokio::task::JoinHandle<()>>,
+    queue: &std::collections::VecDeque<(String, Value, usize)>,
+) {
+    if !lane.is_empty()
+        && !active.contains_key(lane)
+        && !preparing.contains_key(lane)
+        && !queue.iter().any(|(queued_lane, _, _)| queued_lane == lane)
+    {
+        lanes.remove(lane);
+    }
+}
+
 /// 下游握手完成后仍通过既有准备链为每个 response.create 选模型、认证和 Key。
 pub(crate) async fn handle(
     stream: &mut tokio::net::TcpStream,
@@ -2239,12 +2265,14 @@ async fn handle_with_limit(
                             draining = true;
                             queue.clear();
                             queued_bytes = 0;
+                            lanes.retain(|l| active.contains_key(l) || preparing.0.contains_key(l));
                             // 没有其它进行中的响应时不发错误事件，直接关连接：客户端把断线当作可重试，
                             // 重连拿到 426 就改走 HTTP。还有别的响应时先回错误，等它们收尾再关。
                             if !active.is_empty() || !preparing.0.is_empty() {
                                 send_message(&mut ws, error_event(&lane, status, &message)).await?;
                             }
                         } else {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                             send_message(&mut ws, error_event_with_code(&lane, status, code, &message)).await?;
                         }
                     }
@@ -2256,6 +2284,7 @@ async fn handle_with_limit(
                             && let Some(retry) = response.retry.as_mut()
                             && retry.tried_keys.contains(&gateway.candidate.key)
                         {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                             if let Some(raw) = retry.fallback_error.take() {
                                 send_message(&mut ws, with_stream_id(raw, &lane)).await?;
                             } else {
@@ -2278,14 +2307,26 @@ async fn handle_with_limit(
                         object.insert("type".into(), json!("response.create"));
                         if !lane.is_empty() { object.insert("stream_id".into(), json!(lane)); }
                         let Some(connection) = connections.get(&id) else {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                             response.log.record_error("502", "WS 上游连接已关闭".into());
                             send_message(&mut ws, error_event(&lane, 502, "WS 上游连接已关闭")).await?;
                             continue;
                         };
-                        if connection.sender.send(Message::Text(body.to_string().into())).await.is_err() {
-                            response.log.record_error("502", "WS 上游连接已关闭".into());
-                            send_message(&mut ws, error_event(&lane, 502, "WS 上游连接已关闭")).await?;
-                            continue;
+                        // 使用非阻塞 try_send，避免主循环与上游连接任务在双向有界通道满时互相阻塞死锁。
+                        match connection.sender.try_send(Message::Text(body.to_string().into())) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                                response.log.record_error("429", "WS 上游发送队列已满".into());
+                                send_message(&mut ws, error_event(&lane, 429, "WS 上游发送队列已满，请稍后重试")).await?;
+                                continue;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                                response.log.record_error("502", "WS 上游连接已关闭".into());
+                                send_message(&mut ws, error_event(&lane, 502, "WS 上游连接已关闭")).await?;
+                                continue;
+                            }
                         }
                         // 入上游写队列后可能已生成；取消不再退 RPM，更不能自动重发。
                         response.reservation.submitted = true;
@@ -2296,7 +2337,11 @@ async fn handle_with_limit(
             event = events.recv() => match event.context("WS 上游事件通道退出")? {
                 UpstreamEvent::Closed(id, reason) => {
                     connections.remove(&id);
-                    registry.lock().unwrap_or_else(|p| p.into_inner()).connections.retain(|_, current| current != &id);
+                    {
+                        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+                        reg.connections.retain(|_, current| current != &id);
+                        reg.prune_idle_locks();
+                    }
                     let failed: Vec<_> = active.iter().filter(|(_, r)| r.ready.connection == id).map(|(lane, _)| lane.clone()).collect();
                     let detail = reason.request_log_detail();
                     let client_message = reason.client_message();
@@ -2314,6 +2359,7 @@ async fn handle_with_limit(
                                 WsFailureAction::PassThrough(Some("upstream_closed")),
                             );
                         }
+                        prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                         send_message(&mut ws, error_event(&lane, 502, client_message)).await?;
                     }
                 }
@@ -2347,7 +2393,7 @@ async fn handle_with_limit(
                             if let Some(response) = active.remove(&lane) {
                                 handle_upstream_terminal_failure(
                                     &mut ws,
-                                    lane,
+                                    lane.clone(),
                                     response,
                                     status,
                                     &payload,
@@ -2357,6 +2403,7 @@ async fn handle_with_limit(
                                     &mut ctx,
                                 )
                                 .await?;
+                                prune_idle_lane(&mut lanes, &lane, &active, ctx.preparing, &queue);
                             }
                         }
                         continue;
@@ -2390,7 +2437,7 @@ async fn handle_with_limit(
                             };
                             handle_upstream_terminal_failure(
                                 &mut ws,
-                                lane,
+                                lane.clone(),
                                 response,
                                 status,
                                 &payload,
@@ -2400,6 +2447,7 @@ async fn handle_with_limit(
                                 &mut ctx,
                             )
                             .await?;
+                            prune_idle_lane(&mut lanes, &lane, &active, ctx.preparing, &queue);
                         }
                         continue;
                     }
@@ -2442,6 +2490,7 @@ async fn handle_with_limit(
                             response.log.record_stream(Some("incomplete"), None, None);
                         }
                         active.remove(&lane);
+                        prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                     }
                 }
                 UpstreamEvent::Frame(_, _) => bail!("WS 上游返回非 JSON 文本事件"),
@@ -2529,6 +2578,50 @@ mod retry_state_tests {
         response.mark_event_forwarded();
         assert!(response.forwarded_any_event);
         assert!(response.retry.is_none());
+    }
+
+    #[test]
+    fn registry_prune_idle_locks_removes_unreferenced_closed_fingerprints() {
+        let mut reg = Registry::default();
+        let active_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let inflight_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let held_ref = Arc::clone(&inflight_lock);
+        let closed_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        reg.connections.insert("fp-active".into(), "conn-1".into());
+        reg.locks.insert("fp-active".into(), active_lock);
+        reg.locks.insert("fp-inflight".into(), inflight_lock);
+        reg.locks.insert("fp-closed".into(), closed_lock);
+
+        reg.prune_idle_locks();
+        assert!(reg.locks.contains_key("fp-active"));
+        assert!(reg.locks.contains_key("fp-inflight"));
+        assert!(!reg.locks.contains_key("fp-closed"));
+
+        drop(held_ref);
+        reg.connections.remove("fp-active");
+        reg.prune_idle_locks();
+        assert!(reg.locks.is_empty());
+    }
+
+    #[test]
+    fn prune_idle_lane_releases_completed_lane_only_when_no_work_remains() {
+        let mut lanes: HashSet<String> = ["lane-a".to_string(), "lane-b".to_string()]
+            .into_iter()
+            .collect();
+        let active: HashMap<String, ActiveResponse> = HashMap::new();
+        let preparing: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(("lane-b".to_string(), Value::Null, 0));
+
+        prune_idle_lane(&mut lanes, "lane-a", &active, &preparing, &queue);
+        prune_idle_lane(&mut lanes, "lane-b", &active, &preparing, &queue);
+        assert!(!lanes.contains("lane-a"));
+        assert!(lanes.contains("lane-b"));
+
+        queue.clear();
+        prune_idle_lane(&mut lanes, "lane-b", &active, &preparing, &queue);
+        assert!(lanes.is_empty());
     }
 }
 

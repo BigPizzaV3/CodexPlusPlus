@@ -143,7 +143,7 @@ fn parse_hotkey(value: &str) -> anyhow::Result<(u32, u32)> {
 
 #[cfg(windows)]
 pub fn start<F>(hotkey: &str, callback: F) -> anyhow::Result<GlobalHotkeyHandle>
-where F: Fn() + Send + 'static {
+where F: Fn() + Send + Sync + 'static {
     use std::ffi::c_void;
     #[repr(C)] struct Msg { hwnd: *mut c_void, message: u32, w_param: usize, l_param: isize, time: u32, point: [i32; 2], private: u32 }
     unsafe extern "system" {
@@ -160,6 +160,8 @@ where F: Fn() + Send + 'static {
     // UnregisterHotKey 也必须由注册线程调用：注册、收消息、注销都放在同一个线程里。
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
     let thread = std::thread::Builder::new().name("codex-plus-global-dictation".into()).spawn(move || {
+        // SAFETY: Null `hwnd` registers a thread-scoped hotkey on this thread's message queue
+        // using a valid application hotkey ID (`0x0000..=0xBFFF`).
         let registered = unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, key) } != 0;
         let _ = ready_tx.send(registered);
         if !registered {
@@ -167,11 +169,14 @@ where F: Fn() + Send + 'static {
         }
         while !thread_stop.load(Ordering::SeqCst) {
             let mut msg = Msg { hwnd: std::ptr::null_mut(), message: 0, w_param: 0, l_param: 0, time: 0, point: [0, 0], private: 0 };
+            // SAFETY: `&mut msg` is a valid, aligned `MSG`-layout buffer; null `hwnd` peeks
+            // messages for the current thread with `PM_REMOVE` (1).
             while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1) } != 0 {
                 if msg.message == 0x0312 && msg.w_param == HOTKEY_ID as usize { callback(); }
             }
             std::thread::sleep(Duration::from_millis(30));
         }
+        // SAFETY: Called on the same thread that succeeded in `RegisterHotKey` for `HOTKEY_ID`.
         unsafe { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID); }
     })?;
     if !ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
@@ -184,7 +189,7 @@ where F: Fn() + Send + 'static {
 
 #[cfg(not(windows))]
 pub fn start<F>(_hotkey: &str, _callback: F) -> anyhow::Result<GlobalHotkeyHandle>
-where F: Fn() + Send + 'static {
+where F: Fn() + Send + Sync + 'static {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::c_void;
@@ -199,44 +204,67 @@ where F: Fn() + Send + 'static {
         #[derive(Clone, Copy)]
         struct EventTypeSpec { event_class: u32, event_kind: u32 }
 
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventHotKeyID { signature: u32, id: u32 }
+
         type EventHandlerCallRef = *mut c_void;
         type EventHandlerProc = unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> Status;
 
         #[link(name = "Carbon", kind = "framework")]
         unsafe extern "C" {
             fn GetApplicationEventTarget() -> EventTargetRef;
-            fn RegisterEventHotKey(key_code: u32, modifiers: u32, id: u32, target: EventTargetRef, options: u32, out_ref: *mut EventHotKeyRef) -> Status;
+            fn RegisterEventHotKey(key_code: u32, modifiers: u32, id: EventHotKeyID, target: EventTargetRef, options: u32, out_ref: *mut EventHotKeyRef) -> Status;
             fn UnregisterEventHotKey(hot_key: EventHotKeyRef) -> Status;
-            fn InstallEventHandler(target: EventTargetRef, handler: Option<EventHandlerProc>, count: u32, types: *const EventTypeSpec, user_data: *mut c_void, out_ref: *mut EventHandlerRef) -> Status;
+            fn InstallEventHandler(target: EventTargetRef, handler: Option<EventHandlerProc>, count: usize, types: *const EventTypeSpec, user_data: *mut c_void, out_ref: *mut EventHandlerRef) -> Status;
             fn RemoveEventHandler(handler: EventHandlerRef) -> Status;
-            fn ReceiveNextEvent(count: u32, types: *const EventTypeSpec, timeout: f64, pull: u8, out_event: *mut EventRef) -> Status;
+            fn ReceiveNextEvent(count: usize, types: *const EventTypeSpec, timeout: f64, pull: u8, out_event: *mut EventRef) -> Status;
             fn SendEventToEventTarget(event: EventRef, target: EventTargetRef) -> Status;
             fn ReleaseEvent(event: EventRef);
         }
 
         let (modifiers, key_code) = parse_hotkey(_hotkey)?;
+        // SAFETY: `GetApplicationEventTarget` takes no parameters and returns the process's
+        // Carbon application event target (checked for null immediately below).
         let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            anyhow::bail!("macOS 应用事件目标不可用");
+        }
         let event_type = EventTypeSpec { event_class: u32::from_be_bytes(*b"keyb"), event_kind: 5 };
+        let hot_key_id = EventHotKeyID { signature: u32::from_be_bytes(*b"CDXP"), id: 1 };
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let callback: Box<dyn Fn() + Send> = Box::new(_callback);
+        let callback: Box<dyn Fn() + Send + Sync> = Box::new(_callback);
         let callback_ptr = Box::into_raw(Box::new(callback));
         unsafe extern "C" fn carbon_handler(_call: EventHandlerCallRef, _event: EventRef, user_data: *mut c_void) -> Status {
+            if user_data.is_null() {
+                return 0;
+            }
             // SAFETY: user_data is the boxed callback allocated for this handler and is
             // freed only after the event loop and handler are removed.
-            unsafe { (&*user_data.cast::<Box<dyn Fn() + Send>>())(); }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (&*user_data.cast::<Box<dyn Fn() + Send + Sync>>())();
+            }));
             0
         }
         let handler_proc: EventHandlerProc = carbon_handler;
         let mut handler: EventHandlerRef = std::ptr::null_mut();
+        // SAFETY: `target` is non-null, `&event_type` points to 1 valid `EventTypeSpec`,
+        // `callback_ptr` stays alive until after `RemoveEventHandler`, and `&mut handler` is writable.
         let install_status = unsafe { InstallEventHandler(target, Some(handler_proc), 1, &event_type, callback_ptr.cast(), &mut handler) };
         if install_status != 0 {
+            // SAFETY: `InstallEventHandler` failed so Carbon never retained `callback_ptr`;
+            // reclaim the unique allocation created by `Box::into_raw` above.
             unsafe { drop(Box::from_raw(callback_ptr)); }
             anyhow::bail!("macOS 全局热键事件处理器初始化失败：{install_status}");
         }
         let mut hot_key: EventHotKeyRef = std::ptr::null_mut();
-        let register_status = unsafe { RegisterEventHotKey(key_code, modifiers, 0xC0D30001, target, 0, &mut hot_key) };
+        // SAFETY: `target` is non-null, `hot_key_id` matches `EventHotKeyID` ABI, and
+        // `&mut hot_key` is a valid writable output slot.
+        let register_status = unsafe { RegisterEventHotKey(key_code, modifiers, hot_key_id, target, 0, &mut hot_key) };
         if register_status != 0 {
+            // SAFETY: `handler` was installed above; remove it before freeing `callback_ptr`
+            // so `carbon_handler` can no longer be invoked with this `user_data`.
             unsafe { RemoveEventHandler(handler); drop(Box::from_raw(callback_ptr)); }
             anyhow::bail!("macOS 全局热键注册失败，可能已被其他程序占用：{_hotkey}");
         }
@@ -244,24 +272,42 @@ where F: Fn() + Send + 'static {
         let hot_key_addr = hot_key as usize;
         let handler_addr = handler as usize;
         let callback_addr = callback_ptr as usize;
-        let thread = std::thread::Builder::new().name("codex-plus-global-dictation".into()).spawn(move || {
+        let thread = match std::thread::Builder::new().name("codex-plus-global-dictation".into()).spawn(move || {
             let target = target_addr as EventTargetRef;
             let hot_key = hot_key_addr as EventHotKeyRef;
             let handler = handler_addr as EventHandlerRef;
-            let callback_ptr = callback_addr as *mut Box<dyn Fn() + Send>;
+            let callback_ptr = callback_addr as *mut Box<dyn Fn() + Send + Sync>;
             while !thread_stop.load(Ordering::SeqCst) {
                 let mut event: EventRef = std::ptr::null_mut();
+                // SAFETY: `&event_type` points to 1 valid `EventTypeSpec` and `&mut event` is
+                // writable; `ReceiveNextEvent` is documented thread-safe by Carbon.
                 let status = unsafe { ReceiveNextEvent(1, &event_type, 0.1, 1, &mut event) };
                 if status == 0 && !event.is_null() {
+                    // SAFETY: `ReceiveNextEvent` succeeded with `inPullEvent = 1`, transferring
+                    // ownership of the non-null `event` which is dispatched then released once.
                     unsafe { SendEventToEventTarget(event, target); ReleaseEvent(event); }
                 }
             }
+            // SAFETY: Unregister hotkey and remove the handler before reclaiming `callback_ptr`,
+            // ensuring no further callback can dereference `callback_ptr`; each handle is freed once.
             unsafe {
                 UnregisterEventHotKey(hot_key);
                 RemoveEventHandler(handler);
                 drop(Box::from_raw(callback_ptr));
             }
-        })?;
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                // SAFETY: Thread spawn failed, so this error path uniquely owns `hot_key`,
+                // `handler`, and `callback_ptr`; tear down in reverse order before freeing.
+                unsafe {
+                    UnregisterEventHotKey(hot_key);
+                    RemoveEventHandler(handler);
+                    drop(Box::from_raw(callback_ptr));
+                }
+                return Err(error.into());
+            }
+        };
         return Ok(GlobalHotkeyHandle { stop, thread: Some(thread) });
     }
     #[cfg(not(target_os = "macos"))]
@@ -272,7 +318,7 @@ static HANDLE: OnceLock<Mutex<Option<GlobalHotkeyHandle>>> = OnceLock::new();
 
 pub fn replace_handle(handle: Option<GlobalHotkeyHandle>) {
     let slot = HANDLE.get_or_init(|| Mutex::new(None));
-    *slot.lock().unwrap() = handle;
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = handle;
 }
 
 pub fn validate_hotkey(value: &str) -> anyhow::Result<()> {

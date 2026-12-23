@@ -253,6 +253,27 @@ fn effective_protocol(candidate: &GatewayCandidate) -> Option<RelayProtocol> {
     Some(relay.protocol)
 }
 
+/// 这些错误属于本机内存压力、协议切换/续接失效、订阅硬拦截或客户端主动取消/断开，
+/// 回退主模型既无意义又会放大压力或违背策略，必须直接向上透传。
+fn should_not_fallback(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if cause.is::<crate::protocol_proxy::LocalMemoryPressure>()
+            || cause.is::<crate::launcher::proxy_memory::MemoryPressure>()
+            || cause.is::<crate::responses_websocket::RequiresHttp>()
+            || cause.is::<crate::responses_websocket::ContinuationLost>()
+        {
+            return true;
+        }
+        if let Some(blocked) = cause.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>()
+            && blocked.action == crate::gateway::store::SubscriptionLimitAction::Stop
+        {
+            return true;
+        }
+    }
+    let text = crate::protocol_proxy::error_chain(error);
+    text.contains("客户端已断开") || text.contains("请求已在请求日志中手动取消")
+}
+
 /// 按原模型的路由发请求；是压缩请求且配了压缩模型时先改发压缩模型，失败回退原模型重发一次。
 ///
 /// 第二项是要追加到请求日志「重试原因」里的说明（用了压缩模型 / 回退原因），没介入时为空。
@@ -312,6 +333,7 @@ pub async fn open(
                         format!("上游返回 {}", response.status_code)
                     }
                 },
+                Err(error) if should_not_fallback(&error) => return Err(error),
                 Err(error) => crate::protocol_proxy::error_chain(&error),
             };
             log(agent, &route.model, Some(Fallback::Failed), Some(&detail));

@@ -862,7 +862,6 @@ pub fn macos_desktop_main_processes_from_snapshot<'a>(
             .find(|process| process.pid == own_process_id)
             .map(|process| process.uid)
     });
-    let debug_flag = debug_port.map(|port| format!("remote-debugging-port={port}"));
     let mut processes = Vec::new();
     for process in parsed {
         let Some(uid) = uid else {
@@ -874,8 +873,8 @@ pub fn macos_desktop_main_processes_from_snapshot<'a>(
         if !is_macos_codex_desktop_main_with(&process.args, &bundle_identifier) {
             continue;
         }
-        if let Some(flag) = &debug_flag
-            && !process.args.contains(flag)
+        if let Some(expected_port) = debug_port
+            && debug_port_from_command_line(&process.args) != Some(expected_port)
         {
             continue;
         }
@@ -1120,6 +1119,8 @@ fn current_uid() -> u32 {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
+    // SAFETY: POSIX `getuid(2)` takes no parameters, cannot fail, and has no memory-safety
+    // preconditions; Linux `uid_t` is `u32`.
     unsafe { getuid() }
 }
 
@@ -2060,7 +2061,6 @@ fn codex_process_ids_for_debug_port(
 /// 解析命令行里的 `--remote-debugging-port`，`=` 与空格两种写法都认。
 ///
 /// 按整词解析而不是子串匹配：`--remote-debugging-port=9229` 不能被端口 922 命中。
-#[cfg(any(windows, test))]
 pub(crate) fn debug_port_from_command_line(command_line: &str) -> Option<u16> {
     let mut tokens = command_line
         .split_whitespace()
@@ -2469,7 +2469,6 @@ fn macos_codex_process_ids_for_debug_port<'a>(
     process_lines: impl IntoIterator<Item = &'a str>,
     debug_port: u16,
 ) -> Vec<u32> {
-    let debug_flag = format!("remote-debugging-port={debug_port}");
     let mut ids = process_lines
         .into_iter()
         .filter_map(|line| {
@@ -2477,7 +2476,8 @@ fn macos_codex_process_ids_for_debug_port<'a>(
             let (pid, args) = trimmed.split_once(char::is_whitespace)?;
             let process_id = pid.parse::<u32>().ok()?;
             let is_desktop_main = is_macos_codex_desktop_main(args);
-            (is_desktop_main && args.contains(&debug_flag)).then_some(process_id)
+            (is_desktop_main && debug_port_from_command_line(args) == Some(debug_port))
+                .then_some(process_id)
         })
         .collect::<Vec<_>>();
     ids.sort_unstable();

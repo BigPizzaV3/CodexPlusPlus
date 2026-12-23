@@ -36,6 +36,7 @@ fn input(name: &str, base_url: &str, protocol: RelayProtocol, key: &str, models:
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     }
 }

@@ -31,13 +31,21 @@ enum ArchiveError {
 }
 
 impl From<rusqlite::Error> for ArchiveError {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(error: rusqlite::Error) -> Self {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "usage_archive.sqlite_error",
+            json!({ "error": error.to_string() }),
+        );
         Self::Failed("storage-error")
     }
 }
 
 impl From<std::io::Error> for ArchiveError {
-    fn from(_: std::io::Error) -> Self {
+    fn from(error: std::io::Error) -> Self {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "usage_archive.io_error",
+            json!({ "kind": format!("{:?}", error.kind()), "error": error.to_string() }),
+        );
         Self::Failed("storage-error")
     }
 }

@@ -844,7 +844,8 @@ fn ensure_asset(relative: &str, source: &str) -> anyhow::Result<PathBuf> {
         .map(|existing| existing == source)
         .unwrap_or(false);
     if !unchanged {
-        fs::write(&path, source).with_context(|| format!("无法写入 {}", path.display()))?;
+        crate::settings::atomic_write(&path, source.as_bytes())
+            .with_context(|| format!("无法写入 {}", path.display()))?;
     }
     Ok(path)
 }
@@ -857,6 +858,7 @@ pub fn locate_claude_runtime() -> anyhow::Result<Option<ClaudeRuntimeLocation>> 
 
 /// 按给定自定义路径（为空则自动探测本机 Claude.app）定位 Claude Computer Use 运行时。
 pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<ClaudeRuntimeLocation>> {
+    let auto_discovered = custom_path.trim().is_empty();
     let Some((source_path, swift_dir, native_dir, app_version)) =
         locate_claude_addons(custom_path)
     else {
@@ -865,7 +867,7 @@ pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<Cl
     let Some((node, electron_run_as_node)) = locate_claude_node() else {
         return Ok(None);
     };
-    let helper_path = locate_claude_helper(&source_path, &swift_dir)
+    let helper_path = locate_claude_helper(&source_path, &swift_dir, auto_discovered)
         .map(|path| path.to_string_lossy().into_owned());
     Ok(Some(ClaudeRuntimeLocation {
         source_path: source_path.to_string_lossy().into_owned(),
@@ -878,15 +880,105 @@ pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<Cl
     }))
 }
 
-fn locate_claude_helper(source_path: &Path, swift_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
+#[cfg(target_os = "macos")]
+const ANTHROPIC_TEAM_ID: &str = "Q6L2SF6YDW";
+
+/// 路径存在且自身不是符号链接（防止把 `.app` / `.node` / helper 劫持到不可信位置）。
+fn is_non_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+}
+
+/// 路径是普通文件且不是符号链接。
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// 自动发现（Spotlight `mdfind`）得到的 `.app` 路径必须落在可信安装目录（`/Applications` 或 `~/Applications`），
+/// 排除 `Downloads` / `Desktop` / `tmp` 等不可信位置，且不接受符号链接或 `..` 遍历。
+fn is_trusted_auto_discovered_app_path(path: &Path, home: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return false;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let user_apps = home.join("Applications");
+    let in_trusted_root =
+        path.starts_with(Path::new("/Applications")) || path.starts_with(&user_apps);
+    if !in_trusted_root {
+        return false;
+    }
+    is_non_symlink_path(path)
+}
+
+/// 在 macOS 上严格校验自动发现的 Claude.app / `.node` / `app-cu-helper` 代码签名与 Anthropic TeamIdentifier。
+#[cfg(target_os = "macos")]
+fn verify_anthropic_code_signature(path: &Path) -> bool {
+    if !is_non_symlink_path(path) {
+        return false;
+    }
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !verified {
+        return false;
+    }
+    let Ok(output) = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let expected = format!("TeamIdentifier={ANTHROPIC_TEAM_ID}");
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .any(|line| line.trim() == expected)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_anthropic_code_signature(path: &Path) -> bool {
+    is_non_symlink_path(path)
+}
+
+fn locate_claude_helper(
+    source_path: &Path,
+    swift_dir: &Path,
+    require_signature: bool,
+) -> Option<PathBuf> {
+    let local_candidates = [
         source_path.join("Contents/Helpers/app-cu-helper"),
         source_path.join("Helpers/app-cu-helper"),
         source_path.join("app-cu-helper"),
         swift_dir.join("app-cu-helper"),
-        PathBuf::from("/Applications/Claude.app/Contents/Helpers/app-cu-helper"),
     ];
-    candidates.into_iter().find(|path| path.is_file())
+    for path in local_candidates {
+        if is_non_symlink_file(&path)
+            && (!require_signature || verify_anthropic_code_signature(&path))
+        {
+            return Some(path);
+        }
+    }
+    let system_fallback = PathBuf::from("/Applications/Claude.app/Contents/Helpers/app-cu-helper");
+    if is_non_symlink_file(&system_fallback) && verify_anthropic_code_signature(&system_fallback) {
+        return Some(system_fallback);
+    }
+    None
 }
 
 fn claude_runtime_hint(custom_path: &str) -> String {
@@ -914,6 +1006,9 @@ fn claude_runtime_hint(custom_path: &str) -> String {
 /// 2. `app.asar.unpacked` 或 `node_modules` 目录
 /// 3. 扁平提取目录（直接包含 `computer_use.node` 和 `claude-native-binding.node`）
 fn resolve_claude_addons(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf, Option<String>)> {
+    if !is_non_symlink_path(root) {
+        return None;
+    }
     let pairs = [
         (
             root.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-swift/build/Release"),
@@ -930,8 +1025,8 @@ fn resolve_claude_addons(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf, Opti
         (root.to_path_buf(), root.to_path_buf()),
     ];
     for (swift_dir, native_dir) in pairs {
-        if swift_dir.join("computer_use.node").is_file()
-            && native_dir.join("claude-native-binding.node").is_file()
+        if is_non_symlink_file(&swift_dir.join("computer_use.node"))
+            && is_non_symlink_file(&native_dir.join("claude-native-binding.node"))
         {
             let version = read_bundle_version(root);
             return Some((root.to_path_buf(), swift_dir, native_dir, version));
@@ -947,17 +1042,22 @@ fn locate_claude_addons(custom_path: &str) -> Option<(PathBuf, PathBuf, PathBuf,
         return resolve_claude_addons(&expanded);
     }
     for candidate in candidate_claude_app_paths() {
-        if let Some(found) = resolve_claude_addons(&candidate) {
-            return Some(found);
+        if let Some((src, swift_dir, native_dir, version)) = resolve_claude_addons(&candidate)
+            && verify_anthropic_code_signature(&src)
+            && verify_anthropic_code_signature(&swift_dir.join("computer_use.node"))
+            && verify_anthropic_code_signature(&native_dir.join("claude-native-binding.node"))
+        {
+            return Some((src, swift_dir, native_dir, version));
         }
     }
     None
 }
 
 fn candidate_claude_app_paths() -> Vec<PathBuf> {
+    let home = home_dir();
     let mut paths = vec![
         PathBuf::from("/Applications/Claude.app"),
-        home_dir().join("Applications/Claude.app"),
+        home.join("Applications/Claude.app"),
     ];
     if let Ok(output) = Command::new("mdfind")
         .arg("kMDItemCFBundleIdentifier == \"com.anthropic.claudefordesktop\"")
@@ -967,8 +1067,10 @@ fn candidate_claude_app_paths() -> Vec<PathBuf> {
     {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
-            if line.ends_with(".app") {
-                paths.push(PathBuf::from(line));
+            let candidate = PathBuf::from(line);
+            if is_trusted_auto_discovered_app_path(&candidate, &home) && !paths.contains(&candidate)
+            {
+                paths.push(candidate);
             }
         }
     }
@@ -1051,21 +1153,25 @@ fn candidate_app_paths() -> Vec<PathBuf> {
         PathBuf::from("/Applications/ChatGPT.app"),
         PathBuf::from("/Applications/Codex.app"),
     ];
-    if let Some(home) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+    let home = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    if let Some(home) = &home {
         paths.push(home.join("Applications/ChatGPT.app"));
         paths.push(home.join("Applications/Codex.app"));
     }
-    // Spotlight 兜底：应用可能被改过名字或装在非标准位置。
-    if let Ok(output) = Command::new("mdfind")
-        .arg("kMDItemCFBundleIdentifier == \"com.openai.chat\"")
-        .stderr(Stdio::null())
-        .output()
+    // Spotlight 兜底：仅接受可信安装目录（/Applications、~/Applications），忽略 Downloads/Desktop/tmp 等。
+    if let Some(home) = &home
+        && let Ok(output) = Command::new("mdfind")
+            .arg("kMDItemCFBundleIdentifier == \"com.openai.chat\"")
+            .stderr(Stdio::null())
+            .output()
         && output.status.success()
     {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
-            if line.ends_with(".app") {
-                paths.push(PathBuf::from(line));
+            let candidate = PathBuf::from(line);
+            if is_trusted_auto_discovered_app_path(&candidate, home) && !paths.contains(&candidate)
+            {
+                paths.push(candidate);
             }
         }
     }

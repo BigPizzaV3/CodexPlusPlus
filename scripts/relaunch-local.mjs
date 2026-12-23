@@ -138,7 +138,11 @@ if (signingId === "-") {
   const devKeychain = path.join(process.env.HOME ?? "", "Library", "Keychains", "codex-local-dev.keychain-db");
   if (existsSync(devKeychain)) {
     try {
-      execFileSync("security", ["unlock-keychain", "-p", "codexdev", devKeychain], { stdio: "ignore" });
+      execFileSync(
+        "security",
+        ["unlock-keychain", "-p", process.env.CODEX_DEV_KEYCHAIN_PASSWORD || "codexdev", devKeychain],
+        { stdio: "ignore" },
+      );
       const devIds = execFileSync("security", ["find-identity", "-p", "codesigning", devKeychain], { encoding: "utf8" });
       if (devIds.includes('"Codex++ Local Dev"')) {
         signingId = "Codex++ Local Dev";

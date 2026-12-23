@@ -92,14 +92,14 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "会话", "用量", "本地服务", "工具与提示词"]);
   nav.forEach(({ props }) => props.onClick());
-  assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
-  assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
+  assert.deepEqual(calls, ["home", "sessions", "gatewayUsage", "hub", "context"]);
+  assert.deepEqual(routes.localServiceRoutes, ["hub", "gateway", "gatewayRouting"]);
   assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
-  for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
-    usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"] })) {
+  for (const [key, pages] of Object.entries({ home: ["home"], customize: ["context", "skills", "prompts"],
+    usage: ["gatewayUsage", "requestLog"], localService: ["hub", "gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"] })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
       assert.deepEqual(selected.map(({ props }) => props["data-nav"]), [key], route);
@@ -338,6 +338,32 @@ test("接管时统一列表不露出托管档案，按归属过滤供应商、�
   assert.deepEqual(calls, []);
   list().onSwitchProfile("mine");
   assert.deepEqual(calls, ["mine"]);
+});
+
+test("直连态点顶部「聚合」只切换查看视图，不立即接入本地服务；点横幅「切换到聚合」才触发接入", () => {
+  const ui = gatewayUI();
+  const payload = gatewayData(poolEntry("mine", { owner: "codex", linkedCodexRelay: "mine" }));
+  payload.gateway.bindings.codex = { ...gateway.blankBinding(), enabled: false };
+  ui.publishGatewayPayload(payload);
+  const relayProfiles = [{ id: "mine", name: "mine", protocol: "responses", relayMode: "pureApi", baseUrl: "https://example.test", configContents: "", authContents: "", model: "m" }];
+  const calls: unknown[] = [];
+  const view = ui.mount(ui.RelayScreen, {
+    form: { relayProfiles, relayProfilesEnabled: true, activeRelayId: "mine" },
+    actions: {},
+    onConnectGateway: () => calls.push("connect"),
+  });
+  const section = () => find(view(), (props) => props.title === "供应商").props;
+  const controls = () => find(section().aside, (props) => props.onAggregate);
+  const listNode = () => find(view(), (props) => props.onSwitchProfile);
+  assert.equal(listNode().props.mode, "direct");
+  controls().props.onAggregate();
+  assert.equal(listNode().props.mode, "aggregate");
+  assert.deepEqual(calls, [], "只切换到聚合视图浏览，不得触发接入");
+  assert.ok(!views(ui.mount(controls())()).some(({ props }) => props.agentId === "codex"), "未实际接入聚合时不展示默认模型下拉");
+  const renderedList = ui.mount(listNode())();
+  assert.ok(views(renderedList).some(({ props }) => props.title === "当前仍处于直连模式，点击右侧按钮即可切换到聚合模式"));
+  action(renderedList, "切换到聚合").onClick();
+  assert.deepEqual(calls, ["connect"]);
 });
 
 test("网关接管时保留导入、添加；总开关关闭后只恢复写入，不改当前供应商", () => {
@@ -611,7 +637,7 @@ test("首页先状态与概览、后赞助；置顶去重、排除过期、其�
   const render = (topAds: Props[]) => ui.mount(ui.HomeScreen, { tools, ads: { topAds, ads }, onOpenAgent: (...args: any[]) => nav.push(args),
     actions: { openExternalUrl: (url: string) => opened.push(url) } })();
   const tree = render([ad("top"), expired]);
-  assert.deepEqual(views(tree.props.children).filter(({ props }) => ["状态", "精选推荐", "更多赞助商"].includes(props.title) || props.className === "home-metrics").map(({ props }) => props.title ?? props.className), ["状态", "home-metrics", "精选推荐", "更多赞助商"]);
+  assert.deepEqual(views(tree.props.children).filter(({ props }) => ["状态", "今日", "精选推荐", "更多赞助商"].includes(props.title)).map(({ props }) => props.title), ["状态", "今日", "精选推荐", "更多赞助商"]);
   assert.match(words(find(tree, (p) => p.title === "精选推荐").props.aside), /赞助商推荐/);
   assert.equal(byClass(tree, "home-agent-card").length, 2);
   assert.equal(byClass(tree, "home-heroes")[0].props["data-single"], true);
@@ -624,8 +650,8 @@ test("首页先状态与概览、后赞助；置顶去重、排除过期、其�
   }
   assert.deepEqual(opened, ["top", "a", "b", "c", "d"].map((name) => ad(name).url));
   const links = byClass(tree, "home-agent-link");
-  for (const label of ["连接与供应商", "启动急救"]) links.find((node) => words(node).startsWith(label))!.props.onClick();
-  assert.deepEqual(nav, [["codex", "relay"], ["codex", "enhance"]]);
+  for (const label of ["连接与供应商", "万物皆拓展"]) links.find((node) => words(node).startsWith(label))!.props.onClick();
+  assert.deepEqual(nav, [["codex", "relay"], ["codex", "userScripts"]]);
   assert.ok(links.some((node) => words(node).includes("未接入")));
   assert.equal(prop("HomeScreen", "ads"), "ads");
   assert.equal(mounts.filter((tag) => tag.attributes.properties.some((attr) => ts.isJsxAttribute(attr) && attr.name.getText() === "ads")).length, 1);
@@ -636,7 +662,7 @@ test("齿轮打开通用；深链到日志或诊断只选中对应分类，其�
   const { render, calls, api } = sidebar();
   action(render("home"), "设置").onClick();
   assert.deepEqual(calls, [["settings", ["app-settings-general"]]]);
-  const sectionsFor = evaluate(functionSource("settingsSectionsFor"), { settingsNavEntries: api.settingsNavEntries });
+  const sectionsFor = evaluate(functionSource("settingsSectionsFor").replace(/^export /, ""), { settingsNavEntries: api.settingsNavEntries });
   const ids = ["general", "config", "doctor", "update", "logs", "diagnostics", "about"].map((id) => `app-settings-${id}`);
   const sections = api.settingsNavEntries(true).flatMap((item: Props) => item.sections ?? []);
   assert.deepEqual(sections.sort(), ids.sort());
@@ -877,7 +903,7 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     results[`useGroup:${agent}`] = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
   }
 
-  // (2) ClaudeProviders.connectCodeAggregate 应保留原保存的 Agent 专属模型组
+  // (2) ClaudeProviders.connectCodeAggregate：点「聚合」只换视图不连接，点「切换到聚合」才接入并保留 Agent 专属模型组
   {
     const calls: Array<[string, Record<string, unknown>]> = [];
     const notices: unknown[][] = [];
@@ -901,6 +927,10 @@ test("Claude 与 Codex 供应商页校验与切回聚合按当前 Agent 路由�
     const screen = ui.mount(ui.ClaudeProviders, { agent: "claude", notify: async (...args: unknown[]) => { notices.push(args); } });
     const switchNode = find(screen(), (p) => typeof p.onAggregate === "function");
     switchNode.props.onAggregate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [], "点顶部「聚合」只切换视图，不立即接入本地服务");
+    assert.ok(!views(screen()).some(({ props }) => props.agentId === "claude"), "未真正切到聚合时不展示默认模型下拉");
+    action(screen(), "切换到聚合").onClick();
     await new Promise<void>((resolve) => setImmediate(resolve));
     results.connectCodeAggregate = { warnings: notices.filter(([, , tone]) => tone === "warning"), savedModels: summarize(calls) };
   }
@@ -1034,9 +1064,9 @@ test("⌘K 的「全局管理」连成一组：首页、管理页、请求日志
     navigate: (route: string) => destinations.push(route),
   });
   for (const command of palette) command.run();
-  const management = ["home", "hub", ...routes.managementNavigationRoutes, "requestLog"];
+  const management = ["home", ...routes.managementNavigationRoutes, "requestLog"];
   assert.deepEqual(destinations, [...management, ...routes.gatewayNavigationRoutes]);
-  assert.deepEqual(palette.map((item: Props) => item.group), [...management.map(() => "全局管理"), "本地服务", "本地服务"]);
+  assert.deepEqual(palette.map((item: Props) => item.group), [...management.map(() => "全局管理"), ...routes.gatewayNavigationRoutes.map(() => "本地服务")]);
 });
 
 test("空池引导打开目录弹窗，关闭后回到原列表", () => {
@@ -1146,7 +1176,7 @@ test("换页仅正文淡入，不创建会截断 fixed 弹层的变换容器", (
     rule.walkRules((stage) => { stage.walkDecls((decl) => { frames.push([stage.selector, decl.prop, decl.value]); }); });
   });
   assert.deepEqual(frames, [["from", "opacity", "0"]]);
-  styles.check(".shell :is(.topbar, .screen)", { animation: "none", transition: "none" });
+  styles.check(".shell .screen", { animation: "none", transition: "none" });
 });
 
 test("折叠侧栏过渡结束后隐藏；选中色块不挡点击，未接管时仍有选中底色", () => {
@@ -1168,25 +1198,25 @@ test("折叠侧栏过渡结束后隐藏；选中色块不挡点击，未接管�
 
 test("标题按钮统一外形保留主次配色，弹窗保留统一遮罩、标题和底栏", () => {
   const actions = ":root .shell .cx-page-head .topbar-actions";
-  cursor.check(`${actions} :is(.cx-primary, .cx-secondary, button.bg-primary)`, { height: "30px", padding: "0 12px", "border-radius": "8px", "box-shadow": "none", "font-size": "12.5px", background: undefined, border: undefined, "border-color": undefined, color: undefined });
-  cursor.check(`${actions} :is(.mg-icon-button, .gw-icon-button)`, { width: "30px", height: "30px", "border-radius": "8px" });
+  cursor.check(`${actions} :is(.cx-primary, .cx-secondary, button.bg-primary)`, { height: "var(--control-h)", padding: "0 12px", "border-radius": "var(--radius-md)", "box-shadow": "none", "font-size": "var(--fs-body)", background: undefined, border: undefined, "border-color": undefined, color: undefined });
+  cursor.check(`${actions} :is(.mg-icon-button, .gw-icon-button)`, { width: "var(--control-h)", height: "var(--control-h)", "border-radius": "var(--radius-md)" });
   const backdrop = { "backdrop-filter": "blur(4px) saturate(130%)" };
   for (const selector of [".gw-modal-backdrop", ".modal-backdrop", ".palette-backdrop", ".update-dialog::backdrop", ".shell .plugin-market-detail-dialog::backdrop"]) {
     cursor.check(`:root ${selector}`, { ...backdrop, background: "hsl(var(--shadow-color) / 0.55)" });
   }
   for (const selector of [".gw-modal-backdrop", ".modal-backdrop"]) cursor.check(`:root ${selector}`, { padding: "40px 32px 32px" });
-  const frame = { "border-radius": "14px", background: "hsl(var(--surface-raised))" };
+  const frame = { "border-radius": "var(--radius-xl)", background: "hsl(var(--surface-raised))" };
   for (const selector of [".gw-modal", ".pf-modal"]) cursor.check(`:root ${selector}`, { ...frame, border: "1px solid hsl(var(--input))", animation: "modal-rise 180ms var(--motion-ease)" });
   gw.check(".gw-modal-backdrop", backdrop);
-  gw.check(".gw-portal .gw-disconnect-modal", { "border-radius": "14px" });
+  gw.check(".gw-portal .gw-disconnect-modal", { "border-radius": "var(--radius-xl)" });
   stylesheet("./ProviderFormDialog.css").check(".pf-modal", frame);
   market.check(".shell .plugin-market-detail-dialog::backdrop", backdrop);
-  styles.check(".palette", { "border-radius": "14px" });
-  for (const selector of [".pf-modal > .pf-head strong", ".gw-modal > header strong", ".gw-modal > header h2"]) cursor.check(`:root ${selector}`, { "font-size": "16px" });
+  styles.check(".palette", { "border-radius": "var(--radius-xl)" });
+  for (const selector of [".pf-modal > .pf-head strong", ".gw-modal > header strong", ".gw-modal > header h2"]) cursor.check(`:root ${selector}`, { "font-size": "var(--fs-heading)" });
   for (const selector of [".pf-modal > .pf-head > .pf-icon svg", ".gw-modal > header > .gw-icon-button svg"]) cursor.check(`:root ${selector}`, { width: "18px", height: "18px" });
   for (const selector of [".pf-modal > .pf-foot", ".gw-modal > footer"]) cursor.check(`:root ${selector}`, { "justify-content": "flex-end", padding: "12px 18px" });
   const input = [...cursor.rules.keys()].find((selector) => selector.startsWith(":root :is(.pf-modal, .gw-modal, .modal-card) :is(") && selector.includes('input[type="password"]') && selector.endsWith(")"));
   assert.ok(input);
-  cursor.check(input, { "border-radius": "6px", "background-color": "hsl(var(--background) / 0.6)" });
+  cursor.check(input, { "border-radius": "var(--radius-sm)", "background-color": "hsl(var(--background) / 0.6)" });
   assert.match(readSource("./AgentConfigEditor.tsx"), /<button aria-label=\{t\("关闭"\)\} className="gw-icon-button"/);
 });

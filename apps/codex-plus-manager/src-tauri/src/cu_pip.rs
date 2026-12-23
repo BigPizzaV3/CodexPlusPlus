@@ -22,6 +22,7 @@
 //! 都显示；标签页都关了、回合结束或空闲 20 秒时收起。
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -63,6 +64,7 @@ struct PipState {
 }
 
 static STATE: Mutex<Option<PipState>> = Mutex::new(None);
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 fn with_state<T>(run: impl FnOnce(&mut PipState) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
@@ -92,16 +94,26 @@ pub fn start(app: AppHandle) {
     if !cfg!(target_os = "macos") {
         return;
     }
+    STOPPED.store(false, Ordering::SeqCst);
     std::thread::spawn(move || {
         // 启动前就有的记录不算：管理器重启时不该把很久以前的操作弹出来。
         let mut last_at = now_millis();
         let spool = codex_plus_core::claude_hooks::spool_path();
         let mut spool_seen = codex_plus_core::claude_hooks::spool_len(&spool);
-        loop {
+        while !STOPPED.load(Ordering::SeqCst) {
             std::thread::sleep(POLL);
+            if STOPPED.load(Ordering::SeqCst) {
+                break;
+            }
             tick(&app, &mut last_at, &spool, &mut spool_seen);
         }
     });
+}
+
+/// 进程退出时停止画中画轮询与窗口取流句柄。
+pub fn stop() {
+    STOPPED.store(true, Ordering::SeqCst);
+    stop_preview();
 }
 
 fn tick(app: &AppHandle, last_at: &mut u64, spool: &std::path::Path, spool_seen: &mut u64) {
@@ -389,14 +401,18 @@ fn ensure_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 fn order_front(app: &AppHandle, window: &tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
-        let Ok(pointer) = window.ns_window() else {
-            return;
-        };
-        let address = pointer as usize;
+        let _ = window;
+        let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            // SAFETY: 指针来自 Tauri 的 `ns_window()`，窗口在本进程内一直存在（只隐藏不销毁）。
+            let Some(window) = app_handle.get_webview_window(LABEL) else {
+                return;
+            };
+            let Ok(pointer) = window.ns_window() else {
+                return;
+            };
+            // SAFETY: 指针在主线程实时取自仍存活的 WebviewWindow 的 `ns_window()`。
             unsafe {
-                cu_activity::show_floating_without_activation(address as *mut std::ffi::c_void)
+                cu_activity::show_floating_without_activation(pointer as *mut std::ffi::c_void)
             };
         });
     }

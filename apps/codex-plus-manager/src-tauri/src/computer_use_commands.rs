@@ -263,18 +263,23 @@ pub async fn computer_use_open_app() -> CommandResult<Value> {
     .await;
     match result {
         Ok((app_path, label)) => {
-            let status = std::process::Command::new("open").arg(&app_path).status();
+            let app_path_for_response = app_path.clone();
+            let status = tauri::async_runtime::spawn_blocking(move || {
+                std::process::Command::new("open").arg(&app_path).status()
+            })
+            .await;
             match status {
-                Ok(status) if status.success() => ok(
+                Ok(Ok(status)) if status.success() => ok(
                     &format!(
                         "已打开 {label}；请确认 Computer Use 的辅助功能与屏幕录制权限已授予。"
                     ),
-                    json!({ "appPath": app_path }),
+                    json!({ "appPath": app_path_for_response }),
                 ),
-                Ok(status) => failed(
+                Ok(Ok(status)) => failed(
                     &format!("打开 {label} 失败（退出码 {:?}）", status.code()),
-                    json!({ "appPath": app_path }),
+                    json!({ "appPath": app_path_for_response }),
                 ),
+                Ok(Err(error)) => failed(&format!("打开 {label} 失败：{error}"), json!({})),
                 Err(error) => failed(&format!("打开 {label} 失败：{error}"), json!({})),
             }
         }
@@ -534,9 +539,10 @@ pub const PREVIEW_FRAME_EVENT: &str = "cu-preview-frame";
 /// 预览结束事件名（窗口关闭、取流失败、主动停止）。
 pub const PREVIEW_END_EVENT: &str = "cu-preview-end";
 
-/// 当前预览会话。同一时刻只允许一个。
-static PREVIEW: std::sync::Mutex<Option<codex_plus_core::window_capture::PreviewHandle>> =
+/// 当前预览会话与代数编号。同一时刻只允许一个；代数用于识别已被取代的监视线程。
+static PREVIEW: std::sync::Mutex<Option<(u64, codex_plus_core::window_capture::PreviewHandle)>> =
     std::sync::Mutex::new(None);
+static PREVIEW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 申请「屏幕录制」权限（没授权时弹系统对话框）。
 #[tauri::command]
@@ -593,9 +599,22 @@ pub async fn computer_use_preview_start(
     use base64::Engine as _;
     use tauri::Emitter as _;
 
+    let scale = match scale {
+        Some(value) if !value.is_finite() => {
+            return failed("缩放比例必须是有限数字。", json!({}));
+        }
+        Some(value) => value.clamp(0.1, 2.0),
+        None => 0.5,
+    };
+    let max_fps = match max_fps {
+        Some(value) if !value.is_finite() => {
+            return failed("帧率上限必须是有限数字。", json!({}));
+        }
+        Some(value) => value.clamp(1.0, 30.0),
+        None => 12.0,
+    };
+
     stop_preview();
-    let scale = scale.unwrap_or(0.5);
-    let max_fps = max_fps.unwrap_or(12.0);
     let capture_mode = match mode.as_deref() {
         Some("stream") => codex_plus_core::window_capture::CaptureMode::Stream,
         _ => codex_plus_core::window_capture::CaptureMode::Screenshot,
@@ -621,26 +640,43 @@ pub async fn computer_use_preview_start(
         Err(error) => return failed(&error.to_string(), json!({})),
     };
 
-    // 抓取线程因窗口关闭等原因自行退出时，把原因转达给前端
-    let watch_app = app.clone();
+    let my_gen = PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let watch_error = handle.error_slot();
+    // 先登记新会话再拉起监视线程，避免监视线程首轮就误判会话不存在或覆盖新会话。
+    let previous = {
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        slot.replace((my_gen, handle))
+    };
+    if let Some((_, old_handle)) = previous {
+        old_handle.stop();
+    }
+
+    // 抓取线程因窗口关闭等原因自行退出时，把原因转达给前端；若已被新会话取代则直接退出。
+    let watch_app = app.clone();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let reason = watch_error.lock().ok().and_then(|e| e.clone());
-            if let Some(reason) = reason {
-                let _ = watch_app.emit(PREVIEW_END_EVENT, json!({ "reason": reason }));
+            let is_current = PREVIEW
+                .lock()
+                .map(|slot| slot.as_ref().is_some_and(|(current_gen, _)| *current_gen == my_gen))
+                .unwrap_or(false);
+            if !is_current {
                 return;
             }
-            // 预览已被换掉或主动停掉时，错误槽不会再有变化，别常驻
-            if PREVIEW.lock().map(|slot| slot.is_none()).unwrap_or(true) {
+            let reason = watch_error.lock().ok().and_then(|e| e.clone());
+            if let Some(reason) = reason {
+                let still_current = PREVIEW
+                    .lock()
+                    .map(|slot| slot.as_ref().is_some_and(|(current_gen, _)| *current_gen == my_gen))
+                    .unwrap_or(false);
+                if still_current {
+                    let _ = watch_app.emit(PREVIEW_END_EVENT, json!({ "reason": reason }));
+                }
                 return;
             }
         }
     });
 
-    let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(handle);
     ok(
         "预览已开始。",
         json!({ "event": PREVIEW_FRAME_EVENT, "scale": scale, "maxFps": max_fps, "mode": format!("{:?}", capture_mode).to_lowercase() }),
@@ -654,9 +690,9 @@ pub async fn computer_use_preview_stop() -> CommandResult<Value> {
     ok("预览已停止。", json!({}))
 }
 
-fn stop_preview() {
+pub fn stop_preview() {
     let handle = PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(handle) = handle {
+    if let Some((_, handle)) = handle {
         handle.stop();
     }
 }

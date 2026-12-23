@@ -25,8 +25,12 @@ use crate::settings::RelayProfile;
 /// 而 Codex 自己的重试几秒内就用完了，比直连还糟。偶发的 429 多半几秒就恢复，先短冷却、连续再翻倍。
 const RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(5);
 const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// 上游 `Retry-After` / `retry-after-ms` 对普通限流冷却的硬上限（1 小时），防止异常大值永久锁死 Key。
+const RATE_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 /// 额度耗尽且上游没说何时恢复时的冷却时长。
 pub(crate) const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// 额度耗尽恢复时间的硬上限（31 天），防止恶意或异常超大 `resets_in_seconds` / `Retry-After` 永久锁死 Key。
+const QUOTA_MAX_COOLDOWN: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
@@ -140,13 +144,19 @@ pub fn classify_failure(
     let quota_hint = has_quota_hint(&text);
     match status {
         402 => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
         429 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
         429 => FailureClass::RateLimited {
-            retry_after: retry_after(headers).or_else(|| rate_limit_reset(headers)),
+            retry_after: retry_after(headers)
+                .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+                .or_else(|| rate_limit_reset(headers)),
         },
         401 => FailureClass::AuthInvalid,
         403 if text.contains("invalid_api_key")
@@ -156,7 +166,7 @@ pub fn classify_failure(
             FailureClass::AuthInvalid
         }
         403 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text),
+            reset_after: reset_after_from_body(&text).map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
         400 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
@@ -177,9 +187,11 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durati
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
     {
-        return Some(Duration::from_millis(ms as u64));
+        let max_ms = QUOTA_MAX_COOLDOWN.as_millis() as f64;
+        return Some(Duration::from_millis(ms.min(max_ms) as u64));
     }
     crate::protocol_proxy::exec_retry_after_duration(headers, SystemTime::now())
+        .map(|wait| wait.min(QUOTA_MAX_COOLDOWN))
 }
 
 /// OpenAI 风格的限流重置头（#2802）：`x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`
@@ -386,14 +398,16 @@ impl KeyHealth {
     }
 }
 
-/// 429 冷却多久：上游明确给了 Retry-After 就照办；没给时按连续次数指数退避，上限 10 分钟。
+/// 429 冷却多久：上游明确给了 Retry-After 就照办（按硬上限封顶）；没给时按连续次数指数退避，上限 10 分钟。
 fn rate_limit_backoff(retry_after: Option<Duration>, consecutive: u32) -> Duration {
-    retry_after.unwrap_or_else(|| {
-        let exponent = consecutive.saturating_sub(1).min(10);
-        RATE_LIMIT_BASE_COOLDOWN
-            .saturating_mul(1 << exponent)
-            .min(RATE_LIMIT_MAX_COOLDOWN)
-    })
+    retry_after
+        .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+        .unwrap_or_else(|| {
+            let exponent = consecutive.saturating_sub(1).min(10);
+            RATE_LIMIT_BASE_COOLDOWN
+                .saturating_mul(1 << exponent)
+                .min(RATE_LIMIT_MAX_COOLDOWN)
+        })
 }
 
 #[derive(Default)]
@@ -874,8 +888,12 @@ pub fn record_failure_with_policy(
         }
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
-            let until = reset_after.and_then(|wait| now.checked_add(wait)).unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
-            let wait_ms = reset_after.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let capped = reset_after.map(|wait| wait.min(QUOTA_MAX_COOLDOWN));
+            let until = capped
+                .and_then(|wait| now.checked_add(wait))
+                .unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
+            let wait_ms =
+                capped.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
             let clearable_ms = now_unix_ms().saturating_add(wait_ms);
             model.quota = Some(match model.quota.filter(|(_, prev, _)| *prev > now) {
                 Some((_, prev, prev_clearable)) => (now, prev.max(until), prev_clearable.max(clearable_ms)),
@@ -2177,5 +2195,54 @@ mod tests {
                 reset_after: Some(Duration::from_secs(45))
             }
         );
+    }
+
+    #[test]
+    fn excessive_retry_after_and_quota_reset_are_capped() {
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "999999999")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after-ms", "1e30")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        let huge_quota = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":9999999999}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), huge_quota),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(QUOTA_MAX_COOLDOWN)
+            }
+        );
+
+        let relay = relay("kp-cap-direct", &[("a", "sk-a")]);
+        let key = expand_keys(&relay)[0].key.clone();
+        let now = Instant::now();
+        record_failure(
+            &key,
+            "m",
+            &FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(
+            cooling_remaining(&key, "m", now),
+            Some(RATE_LIMIT_RETRY_AFTER_MAX)
+        );
+        record_failure(
+            &key,
+            "m2",
+            &FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(cooling_remaining(&key, "m2", now), Some(QUOTA_MAX_COOLDOWN));
+        reset(&relay.id);
     }
 }

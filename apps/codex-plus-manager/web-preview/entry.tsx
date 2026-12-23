@@ -33,6 +33,7 @@ async function start() {
   const { App } = await import("../src/App");
   // 和正式版 main.tsx 一样，先补齐按需页面共用的组件样式，再加载 Cursor 风格层，避免首屏缺少 .gw-switch 等规则。
   await Promise.all([
+    import("../src/HubOverview.css"),
     import("../src/GatewayPage.css"),
     import("../src/ProviderQuotaPanel.css"),
     import("../src/ProviderFormDialog.css"),

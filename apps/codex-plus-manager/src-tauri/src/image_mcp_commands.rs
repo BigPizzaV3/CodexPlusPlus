@@ -41,6 +41,11 @@ fn save(
     inline_urls: Option<bool>,
 ) -> anyhow::Result<Value> {
     let store = GatewayStore::default();
+    let codex_image_changed = codex_enabled.is_some()
+        || agent_models
+            .as_ref()
+            .is_some_and(|models| models.contains_key(ToolId::Codex.as_str()));
+    let mut codex_bound = false;
     store.update(|gateway| {
         if let Some(enabled) = codex_enabled {
             gateway.codex_image_disabled = !enabled;
@@ -70,8 +75,19 @@ fn save(
                 }
             }
         }
+        codex_bound = gateway
+            .binding(&ToolId::Codex)
+            .is_some_and(|binding| binding.enabled);
         Ok(())
     })?;
+    if codex_image_changed && codex_bound {
+        // 与旧版 `save_gateway_image_model` 对齐：修改 Codex 生图启停或模型后立即同步
+        // `~/.codex/config.toml` 的 `x-openai-actor-authorization` 占位头，避免会话内 `image_gen` 工具消失。
+        codex_plus_core::gateway::apply::refresh_enabled_coalesced_wait(
+            &crate::gateway_commands::context(),
+        )
+        .context("生图设置已保存，但应用 Codex 配置失败")?;
+    }
     status(bodies)
 }
 

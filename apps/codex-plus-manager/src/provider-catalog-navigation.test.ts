@@ -20,6 +20,9 @@ function codex(aggregate: boolean) {
   if (aggregate) {
     const controls = ui.mount(find(view(), p => p.onAggregate))();
     action(ui.mount(find(controls, p => p.onAggregate))(), "聚合").onClick();
+    assert.equal(connects, 0);
+    const list = ui.mount(find(view(), p => p.mode && p.onAdd))();
+    action(list, "切换到聚合").onClick();
     assert.equal(connects, 1);
   }
   action(view(), "添加供应商").onClick();

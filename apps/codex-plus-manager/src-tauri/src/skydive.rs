@@ -9,6 +9,8 @@ pub enum SkydiveStatus {
     AlternateAvailable,
     Unverified,
     Requested,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    RequestedViaShell,
     MissingDesktop,
     UpdateApp,
     UnsupportedOs,
@@ -21,7 +23,7 @@ pub enum SkydiveStatus {
 const SKYDIVE_LINK: &str = "codex://skydive";
 
 #[cfg(any(windows, test))]
-const ELEVATED_MSIX_ACTIVATION_HINT: &str = "Codex++ 当前以管理员（提权）身份运行，Windows 不允许提权进程激活 Microsoft Store / MSIX 打包应用（ChatGPT Desktop）。请取消「以管理员身份运行」并以普通权限重启 Codex++ 后重试。";
+const ELEVATED_MSIX_ACTIVATION_HINT: &str = "已检测到 Store 版 ChatGPT / Skydive，但 Codex++ 当前以管理员（提权）身份运行，Windows 不允许提权进程直接激活 Microsoft Store / MSIX 打包应用，且未能通过普通权限桌面外壳委托拉起。请先直接从开始菜单打开 ChatGPT 使用 Skydive，或右键 Codex++「属性 → 兼容性」取消勾选「以管理员身份运行此程序」后重新启动 Codex++。";
 
 #[cfg(any(target_os = "macos", windows, test))]
 #[derive(Debug, PartialEq, Eq)]
@@ -37,6 +39,10 @@ struct Installation {
 #[derive(Debug, PartialEq, Eq)]
 enum WindowsOpenTarget {
     PackagedAumid(String),
+    /// 提权状态下不可直接调用 `IApplicationActivationManager`（Windows 会阻止），
+    /// 改向普通权限桌面外壳（`explorer.exe`）委托激活 `shell:AppsFolder\<AUMID>`；
+    /// 若桌面外壳自身亦处于提权态或委托失败，仍保留准确的 `ElevatedProcess` 诊断。
+    ElevatedPackagedAumid(String),
     StandaloneExecutable(PathBuf),
 }
 
@@ -186,23 +192,96 @@ fn resolve_windows_open_target(
             // Unverified 仅允许激活已验证注册的 ChatGPT 桌面端 AUMID，绝不回退到路径或全局协议。
             return Err(SkydiveStatus::OpenFailed);
         };
-        if is_elevated {
-            return Err(SkydiveStatus::ElevatedProcess);
-        }
-        return Ok(WindowsOpenTarget::PackagedAumid(aumid.to_string()));
+        return Ok(if is_elevated {
+            WindowsOpenTarget::ElevatedPackagedAumid(aumid.to_string())
+        } else {
+            WindowsOpenTarget::PackagedAumid(aumid.to_string())
+        });
     }
     // 选择已验证的安装，不让全局 codex:// 关联把请求送回旧版。
     if let Some(id) = packaged_aumid(&installation.root) {
-        if is_elevated {
-            return Err(SkydiveStatus::ElevatedProcess);
-        }
-        return Ok(WindowsOpenTarget::PackagedAumid(id));
+        return Ok(if is_elevated {
+            WindowsOpenTarget::ElevatedPackagedAumid(id)
+        } else {
+            WindowsOpenTarget::PackagedAumid(id)
+        });
     }
     let exe = standalone_executable(&installation.root);
     if !exe.is_absolute() || !exe.is_file() {
         return Err(SkydiveStatus::OpenFailed);
     }
     Ok(WindowsOpenTarget::StandaloneExecutable(exe))
+}
+
+/// 执行已选定的 Windows 打开目标（注入激活器便于跨平台单测提权委托与降级诊断）。
+#[cfg(any(windows, test))]
+async fn open_windows_target_with<FD, DD, FS, DS, FE>(
+    target: WindowsOpenTarget,
+    is_elevated_now: impl Fn() -> bool,
+    activate_direct: FD,
+    activate_via_desktop_shell: FS,
+    spawn_standalone: FE,
+) -> Result<SkydiveStatus, SkydiveStatus>
+where
+    FD: FnOnce(String) -> DD,
+    DD: std::future::Future<Output = Result<(), String>>,
+    FS: FnOnce(String) -> DS,
+    DS: std::future::Future<Output = Result<(), String>>,
+    FE: FnOnce(PathBuf) -> Result<(), SkydiveStatus>,
+{
+    match target {
+        WindowsOpenTarget::PackagedAumid(id) => {
+            // 激活超时不重发，也绝不回退到全局 codex:// 关联或按路径直接启动。
+            activate_direct(id)
+                .await
+                .map(|()| SkydiveStatus::Requested)
+                .map_err(|message| {
+                    let status = classify_activation_error(&message, is_elevated_now());
+                    if status == SkydiveStatus::ElevatedProcess {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "skydive_elevated_blocked",
+                            serde_json::json!({
+                                "hint": ELEVATED_MSIX_ACTIVATION_HINT,
+                                "error": message,
+                            }),
+                        );
+                    } else {
+                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                            "skydive_open_failed",
+                            serde_json::json!({ "error": message }),
+                        );
+                    }
+                    status
+                })
+        }
+        WindowsOpenTarget::ElevatedPackagedAumid(id) => {
+            // 提权状态下绝不回退到全局 codex:// 关联或按路径直接启动；
+            // 仅向已核验为普通权限的桌面外壳委托打开精确的 `shell:AppsFolder\<AUMID>`。
+            match activate_via_desktop_shell(id.clone()).await {
+                Ok(()) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "skydive_elevated_shell_delegated",
+                        serde_json::json!({ "aumid": id }),
+                    );
+                    Ok(SkydiveStatus::RequestedViaShell)
+                }
+                Err(message) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "skydive_elevated_blocked",
+                        serde_json::json!({
+                            "hint": ELEVATED_MSIX_ACTIVATION_HINT,
+                            "error": message,
+                        }),
+                    );
+                    Err(SkydiveStatus::ElevatedProcess)
+                }
+            }
+        }
+        WindowsOpenTarget::StandaloneExecutable(exe) => {
+            spawn_standalone(exe)?;
+            Ok(SkydiveStatus::Requested)
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -265,31 +344,18 @@ fn inspect_desktop() -> Result<Installation, SkydiveStatus> {
         others.extend(app_paths::windows_standalone_chatgpt_app_dirs());
         None
     };
-    let selected = choose_installation(
+    choose_installation(
         preferred,
         others,
         cfg!(target_os = "macos"),
         major,
         companion_present,
         resolve_unverified_chatgpt_aumid,
-    );
-    #[cfg(windows)]
-    if let Ok(ref installation) = selected {
-        let needs_msix = installation.unverified_aumid.is_some()
-            || app_paths::packaged_app_user_model_id(&installation.root).is_some();
-        if needs_msix && codex_plus_core::windows_current_process_is_elevated() {
-            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                "skydive_elevated_blocked",
-                serde_json::json!({ "hint": ELEVATED_MSIX_ACTIVATION_HINT }),
-            );
-            return Err(SkydiveStatus::ElevatedProcess);
-        }
-    }
-    selected
+    )
 }
 
 #[cfg(target_os = "macos")]
-async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
+async fn open_native(installation: Installation) -> Result<SkydiveStatus, SkydiveStatus> {
     if installation.status == SkydiveStatus::Unverified {
         return Err(SkydiveStatus::OpenFailed);
     }
@@ -301,64 +367,39 @@ async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
             .status()
             .ok()
             .filter(|status| status.success())
-            .map(|_| ())
+            .map(|_| SkydiveStatus::Requested)
             .ok_or(SkydiveStatus::OpenFailed)
     }).await.unwrap_or(Err(SkydiveStatus::OpenFailed))
 }
 
 #[cfg(windows)]
-async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
+async fn open_native(installation: Installation) -> Result<SkydiveStatus, SkydiveStatus> {
     use codex_plus_core::app_paths;
     use std::os::windows::process::CommandExt;
 
     let is_elevated = codex_plus_core::windows_current_process_is_elevated();
-    let target = match resolve_windows_open_target(
+    let target = resolve_windows_open_target(
         &installation,
         app_paths::packaged_app_user_model_id,
         app_paths::build_codex_executable,
         is_elevated,
-    ) {
-        Ok(target) => target,
-        Err(SkydiveStatus::ElevatedProcess) => {
-            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                "skydive_elevated_blocked",
-                serde_json::json!({ "hint": ELEVATED_MSIX_ACTIVATION_HINT }),
-            );
-            return Err(SkydiveStatus::ElevatedProcess);
-        }
-        Err(status) => return Err(status),
-    };
+    )?;
 
-    match target {
-        WindowsOpenTarget::PackagedAumid(id) => {
-            // 激活超时不重发，也绝不回退到全局 codex:// 关联或按路径直接启动。
+    open_windows_target_with(
+        target,
+        codex_plus_core::windows_current_process_is_elevated,
+        |id| async move {
             codex_plus_core::launcher::activate_packaged_app(&id, SKYDIVE_LINK)
                 .await
                 .map(|_| ())
-                .map_err(|error| {
-                    let message = error.to_string();
-                    let status = classify_activation_error(
-                        &message,
-                        codex_plus_core::windows_current_process_is_elevated(),
-                    );
-                    if status == SkydiveStatus::ElevatedProcess {
-                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                            "skydive_elevated_blocked",
-                            serde_json::json!({
-                                "hint": ELEVATED_MSIX_ACTIVATION_HINT,
-                                "error": message,
-                            }),
-                        );
-                    } else {
-                        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
-                            "skydive_open_failed",
-                            serde_json::json!({ "error": message }),
-                        );
-                    }
-                    status
-                })
-        }
-        WindowsOpenTarget::StandaloneExecutable(exe) => {
+                .map_err(|error| error.to_string())
+        },
+        |id| async move {
+            codex_plus_core::launcher::activate_packaged_app_via_desktop_shell(&id)
+                .await
+                .map_err(|error| error.to_string())
+        },
+        |exe| {
             let mut child = std::process::Command::new(exe)
                 .creation_flags(codex_plus_core::windows_create_no_window())
                 .arg(SKYDIVE_LINK)
@@ -368,8 +409,9 @@ async fn open_native(installation: Installation) -> Result<(), SkydiveStatus> {
                 let _ = child.wait();
             });
             Ok(())
-        }
-    }
+        },
+    )
+    .await
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -427,7 +469,7 @@ pub async fn open_chatgpt_skydive(
             return installation.status;
         }
         match open_native(installation).await {
-            Ok(()) => SkydiveStatus::Requested,
+            Ok(status) => status,
             Err(reason) => map_unverified_open_error(reason, allow_unverified),
         }
     }
@@ -600,15 +642,38 @@ mod tests {
             WindowsOpenTarget::PackagedAumid(expected_aumid.to_string())
         );
 
-        // 提权（管理员）状态下禁止激活 MSIX 并明确返回 ElevatedProcess。
+        // 提权（管理员）状态下走普通权限桌面外壳委托激活（ElevatedPackagedAumid），
+        // 绝不直接调用提权 ActivateApplication 或回退到可执行文件路径。
         let elevated = resolve_windows_open_target(
             &selected,
-            |_| None,
-            |_| PathBuf::new(),
+            |_| panic!("unverified path must use verified unverified_aumid directly"),
+            |_| panic!("unverified path must never fall back to executable launch"),
             true,
+        )
+        .unwrap();
+        assert_eq!(
+            elevated,
+            WindowsOpenTarget::ElevatedPackagedAumid(expected_aumid.to_string())
         );
-        assert_eq!(elevated, Err(SkydiveStatus::ElevatedProcess));
+
+        let ready_store = Installation {
+            root: store_pkg.clone(),
+            status: SkydiveStatus::Ready,
+            unverified_aumid: None,
+        };
+        assert_eq!(
+            resolve_windows_open_target(
+                &ready_store,
+                |_| Some(expected_aumid.to_string()),
+                |_| panic!("packaged install must never fall back to standalone executable"),
+                true,
+            )
+            .unwrap(),
+            WindowsOpenTarget::ElevatedPackagedAumid(expected_aumid.to_string())
+        );
+
         assert!(ELEVATED_MSIX_ACTIVATION_HINT.contains("管理员"));
+        assert!(ELEVATED_MSIX_ACTIVATION_HINT.contains("已检测到 Store 版 ChatGPT / Skydive"));
         // 仅在提权状态下才将 0x80070005 / Access is denied / 拒绝访问归类为 ElevatedProcess；
         // 非提权进程的 0x80070005 应返回 OpenFailed，避免误报需要降权。
         assert_eq!(
@@ -685,6 +750,84 @@ mod tests {
             ),
             Err(SkydiveStatus::OpenFailed)
         );
+        assert_eq!(
+            resolve_windows_open_target(
+                &unverified_without_aumid,
+                |_| None,
+                |_| PathBuf::new(),
+                true,
+            ),
+            Err(SkydiveStatus::OpenFailed)
+        );
+    }
+
+    #[tokio::test]
+    async fn elevated_packaged_activation_delegates_to_desktop_shell_and_preserves_failure_diagnosis() {
+        let aumid = "OpenAI.Codex_2p2nqsd0c76g0!App".to_string();
+        assert_eq!(
+            codex_plus_core::windows_build_shell_apps_folder_target(&aumid).unwrap(),
+            "shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"
+        );
+
+        // 1. 提权状态 + 桌面外壳处于普通权限且委托成功 → 返回 RequestedViaShell，且不触发直接激活。
+        let delegated_ok = open_windows_target_with(
+            WindowsOpenTarget::ElevatedPackagedAumid(aumid.clone()),
+            || true,
+            |_| async { panic!("elevated packaged target must not call direct ActivateApplication") },
+            |id| async move {
+                assert_eq!(id, "OpenAI.Codex_2p2nqsd0c76g0!App");
+                Ok(())
+            },
+            |_| panic!("elevated packaged target must not spawn standalone executable"),
+        )
+        .await;
+        assert_eq!(delegated_ok, Ok(SkydiveStatus::RequestedViaShell));
+
+        // 2. 提权状态 + 桌面外壳同样提权或委托失败 → 保留准确诊断，返回 ElevatedProcess。
+        let delegated_err = open_windows_target_with(
+            WindowsOpenTarget::ElevatedPackagedAumid(aumid.clone()),
+            || true,
+            |_| async { panic!("elevated packaged target must not call direct ActivateApplication") },
+            |_| async { Err("桌面外壳（explorer.exe）同样处于管理员权限".to_string()) },
+            |_| panic!("elevated packaged target must not spawn standalone executable"),
+        )
+        .await;
+        assert_eq!(delegated_err, Err(SkydiveStatus::ElevatedProcess));
+
+        // 3. 普通权限直接激活成功 → 返回 Requested。
+        let direct_ok = open_windows_target_with(
+            WindowsOpenTarget::PackagedAumid(aumid.clone()),
+            || false,
+            |id| async move {
+                assert_eq!(id, "OpenAI.Codex_2p2nqsd0c76g0!App");
+                Ok(())
+            },
+            |_| async { panic!("non-elevated target must not use desktop shell delegation") },
+            |_| panic!("packaged target must not spawn standalone executable"),
+        )
+        .await;
+        assert_eq!(direct_ok, Ok(SkydiveStatus::Requested));
+
+        // 4. 普通权限直接激活收到普通拒绝访问 → OpenFailed；收到提权错误码 → ElevatedProcess。
+        let direct_acl_err = open_windows_target_with(
+            WindowsOpenTarget::PackagedAumid(aumid.clone()),
+            || false,
+            |_| async { Err("0x80070005 Access is denied".to_string()) },
+            |_| async { Ok(()) },
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(direct_acl_err, Err(SkydiveStatus::OpenFailed));
+
+        let direct_elev_err = open_windows_target_with(
+            WindowsOpenTarget::PackagedAumid(aumid),
+            || false,
+            |_| async { Err("0x800702E4 ERROR_ELEVATION_REQUIRED".to_string()) },
+            |_| async { Ok(()) },
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(direct_elev_err, Err(SkydiveStatus::ElevatedProcess));
     }
 
     #[test]

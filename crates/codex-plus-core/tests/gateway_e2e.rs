@@ -144,6 +144,8 @@ fn providers(relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -661,13 +663,14 @@ async fn concurrent_large_codex_requests(port: u16, gateway: &GatewaySettings) {
     .expect("两份大请求未能同时到达上游并完成响应");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_end_to_end() {
+#[test]
+fn gateway_end_to_end() {
     let state_dir = tempfile::tempdir().unwrap();
     let codex_home = state_dir.path().join("codex-home");
     let sqlite_home = state_dir.path().join("codex-sqlite");
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::create_dir_all(&sqlite_home).unwrap();
+    // 在启动 tokio 多线程运行时之前设置进程环境变量，避免与其他工作线程并发改写环境。
     unsafe {
         std::env::set_var(
             codex_plus_core::paths::STATE_DIR_ENV,
@@ -678,6 +681,12 @@ async fn gateway_end_to_end() {
         std::env::set_var("APPDATA", state_dir.path());
         std::env::set_var("XDG_CONFIG_HOME", state_dir.path());
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
     assert_eq!(
         codex_plus_core::user_scripts::default_user_scripts_config_dir(),
         state_dir.path().join("Codex++"),
@@ -2413,6 +2422,7 @@ async fn gateway_end_to_end() {
 
     skydive_local_connector(port).await;
     stop_during_helper_replacement(port);
+    });
 }
 
 fn stop_during_helper_replacement(old_port: u16) {

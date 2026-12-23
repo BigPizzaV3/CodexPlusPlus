@@ -30,23 +30,35 @@
   box-shadow: none;
 }
 
+:root .shell .cx-feature-card .feature-toggle + .feature-toggle {
+  border-top: 1px solid hsl(var(--cx-row-divider));
+}
+
+/* 顶部说明和下面的卡片同一种外形，不再描边。 */
+:root .shell .cx-enhance-body .cx-enhance-moved {
+  margin: 0;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+}
+
 :root .shell .cx-feature-card .feature-toggle strong {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .cx-feature-card .feature-toggle small {
   max-width: 720px;
   margin-top: 2px;
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .cx-feature-card .feature-toggle .cx-badge {
   height: 18px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 /* 打开后的子选项：同一张卡里缩进一级，细线隔开，不再套边框。 */
@@ -58,7 +70,7 @@
   align-items: center;
   gap: 6px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .cx-enhance-save > span {
@@ -73,7 +85,7 @@
   margin: 8px 0 0;
   padding: 0 4px;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 /* ── 微信连接（WeixinConnectScreen） ───────────────────────── */
@@ -122,7 +134,7 @@
 }
 
 :root .shell .weixin-status-detail code {
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .weixin-status-detail b {
@@ -133,7 +145,7 @@
 :root .shell .weixin-autosave .settings-autosave {
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 /* 设置卡：SettingRow 行，左标题 + 说明，右控件。 */
@@ -216,7 +228,7 @@
 :root .shell .weixin-qr-side > p {
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .weixin-qr-actions {
@@ -231,7 +243,7 @@
   gap: 10px;
   padding: 2px 4px 8px;
   color: hsl(var(--foreground) / 0.92);
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
   cursor: pointer;
   list-style: none;
@@ -255,7 +267,7 @@
 :root .shell .weixin-advanced > summary small {
   overflow: hidden;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -308,15 +320,11 @@
   height: 30px;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--accent));
   color: hsl(var(--foreground) / 0.85);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-weight: 600;
-}
-
-:root .shell .multi-launch-page .cx-row-icon {
-  background: transparent;
 }
 
 :root .shell .multi-launch-page [data-failed="true"] {
@@ -377,7 +385,7 @@
 :root .shell .claude-local-tab-dot {
   width: 6px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: hsl(var(--status-warning));
 }
 
@@ -392,7 +400,7 @@
   padding: 14px 4px;
   cursor: pointer;
   list-style: none;
-  font-size: 13px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
@@ -474,7 +482,7 @@
 
 :root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row strong,
 :root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-local-feature-item > .switch-row strong {
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
@@ -487,7 +495,7 @@
   -webkit-line-clamp: 3;
   margin-top: 2px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   line-height: 1.5;
 }
 
@@ -497,7 +505,7 @@
   margin: -6px 0 0;
   padding: 0 0 12px;
   border: 0;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.55;
 }
 
@@ -521,20 +529,12 @@
   width: 22px;
   height: 22px;
   margin: 4px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 /* 微信页顶部的「已自动保存 / 改动会自动保存」平时不显示，只有保存出错（role=alert）时露面，和其它页一致。 */
 :root .shell .weixin-autosave [role="status"] {
   display: none;
-}
-
-
-/* Claude「供应商」：有的行带「账号与分配」菜单，其余行留出同宽的位置，开关对齐。 */
-:root .shell .claude-provider-menu-slot {
-  display: inline-block;
-  flex-shrink: 0;
-  width: 28px;
 }
 
 :root .shell .remote-control-page :is(.remote-local-only, .remote-role-hint) { display: block; white-space: normal; }
@@ -543,7 +543,7 @@
 :root .shell .remote-control-page .remote-pair-button { flex: none; width: auto; min-width: max-content; white-space: nowrap; }
 :root .shell .remote-control-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
 :root .shell .remote-control-page .cx-set-summary-hint { white-space: normal; }
-:root .shell .remote-control-page .mg-button { white-space: nowrap; flex-shrink: 0; }
+:root .shell .remote-control-page .cx-secondary { white-space: nowrap; flex-shrink: 0; }
 @media (max-width: 1080px) {
   :root .shell .remote-control-page .remote-pair-row { flex-wrap: wrap; padding-block: 12px; gap: 8px; }
   :root .shell .remote-control-page .remote-pair-row .cx-row-main { flex-basis: 100%; }

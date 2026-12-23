@@ -552,7 +552,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <RefreshCw size={14} className={refreshing ? "agent-collaboration-spin" : ""} />{refreshing ? t("刷新中…") : t("刷新")}
       </button>
     </TopbarActions>
-    <div className="mg-segmented collaboration-mode" role="group" aria-label={t("协作方式")}>
+    <div className="tp-tabs collaboration-mode" role="group" aria-label={t("协作方式")}>
       <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
         {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
       </button>

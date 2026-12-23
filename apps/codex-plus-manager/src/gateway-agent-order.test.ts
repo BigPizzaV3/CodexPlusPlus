@@ -66,11 +66,11 @@ test("模型组及动态路由跟随已接入顺序，新接入的排在后面�
   sortable().props.onReorder(["claude", "opencode", "codex"]);
   const page = ui.mount(ui.GatewayPage, { tab: "routing" });
   const settings = ui.mount(ui.mount(find(page(), p => p.view === "settings"))())();
-  const tabs = ui.mount(find(settings, p => p.views && p.current))();
-  assert.deepEqual(nodes(tabs).filter(n => n.type === "button").map(n => text(n)), ["claude", "opencode", "codex"]);
+  const select = find(ui.mount(find(settings, p => p.views && p.current))(), p => p.options);
+  assert.deepEqual(select.props.options.map((option: { value: string }) => option.value), ["claude", "opencode", "codex", "grok"]);
   action(page(), "动态路由").onClick();
   const dynamic = ui.mount(find(page(), p => p.view === "dynamic"))();
-  assert.deepEqual(dynamic.props.agents.map((a: { id: string }) => a.id), ["claude", "opencode", "codex", "grok"]);
+  assert.deepEqual(find(dynamic, p => p.agents).props.agents.map((a: { id: string }) => a.id), ["claude", "opencode", "codex", "grok"]);
   const single = { ...payload, agents: payload.agents.map(a => ({ ...a, enabled: a.agent === "opencode" })) };
   ui.publishGatewayPayload(single);
   assert.ok(!nodes(agents()).some(n => n.props.onReorder));

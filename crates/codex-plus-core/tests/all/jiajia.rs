@@ -437,8 +437,11 @@ fn jiajia_routes_require_roles() {
     assert_eq!(required_role("GET", &["jiajia", "stream"]), Role::View);
     assert_eq!(required_role("POST", &["jiajia", "read"]), Role::View);
     assert_eq!(required_role("GET", &["jiajia", "avatar"]), Role::View);
-    for action in ["messages", "interrupt", "settings", "clear", "memory", "avatar"] {
+    for action in ["messages", "interrupt"] {
         assert_eq!(required_role("POST", &["jiajia", action]), Role::Message, "{action}");
+    }
+    for action in ["settings", "clear", "memory", "avatar"] {
+        assert_eq!(required_role("POST", &["jiajia", action]), Role::Full, "{action}");
     }
 }
 

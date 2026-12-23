@@ -15,9 +15,7 @@ use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table};
 
-use crate::gateway::agents::catalog_core::{
-    json_or_jsonc, opencode_provider, output_limit, write_opencode_style,
-};
+use crate::gateway::agents::catalog_core::{json_or_jsonc, opencode_provider, write_opencode_style};
 use crate::gateway::agents::files::{parse_jsonc, yaml_block};
 use crate::gateway::agents::{
     AgentEnv, AgentSpec, AgentWire, FileSet, ModelEntry, Os, PROVIDER_ID, PROVIDER_NAME,
@@ -575,7 +573,11 @@ fn pi_model(entry: &ModelEntry) -> Value {
     });
     if let Some(window) = entry.context_window {
         model["contextWindow"] = json!(window);
-        model["maxTokens"] = json!(output_limit(window));
+        model["maxTokens"] = json!(crate::gateway::agents::catalog_core::model_output_limit(
+            entry, window
+        ));
+    } else if let Some(max) = entry.max_output_tokens {
+        model["maxTokens"] = json!(max);
     }
     model
 }
@@ -773,7 +775,11 @@ fn omp_provider(wiring: &Wiring) -> Value {
                 json!({ "id": entry.id, "name": entry.display_name, "reasoning": false });
             if let Some(window) = entry.context_window {
                 model["contextWindow"] = json!(window);
-                model["maxTokens"] = json!(output_limit(window));
+                model["maxTokens"] = json!(crate::gateway::agents::catalog_core::model_output_limit(
+                    entry, window
+                ));
+            } else if let Some(max) = entry.max_output_tokens {
+                model["maxTokens"] = json!(max);
             }
             model
         })
@@ -908,7 +914,13 @@ fn write_penguin(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
         ];
         if let Some(window) = entry.context_window {
             fields.push(("context_window", (window as i64).into()));
-            fields.push(("max_tokens", (output_limit(window) as i64).into()));
+            fields.push((
+                "max_tokens",
+                (crate::gateway::agents::catalog_core::model_output_limit(entry, window) as i64)
+                    .into(),
+            ));
+        } else if let Some(max) = entry.max_output_tokens {
+            fields.push(("max_tokens", (max as i64).into()));
         }
         fields.push(("vision", false.into()));
         models.push(toml_table_of(&fields));
@@ -962,9 +974,11 @@ fn write_copilot(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
     for entry in &wiring.models {
         let mut model = json!({ "id": entry.id, "provider": PROVIDER_ID });
         if let Some(window) = entry.context_window {
-            let output = output_limit(window);
+            let output = crate::gateway::agents::catalog_core::model_output_limit(entry, window);
             model["maxPromptTokens"] = json!(window.saturating_sub(output).max(1));
             model["maxOutputTokens"] = json!(output);
+        } else if let Some(max) = entry.max_output_tokens {
+            model["maxOutputTokens"] = json!(max);
         }
         models.push(model);
     }
@@ -1022,7 +1036,9 @@ fn write_crush(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
                 "id": entry.id,
                 "name": entry.display_name,
                 "context_window": window,
-                "default_max_tokens": output_limit(window),
+                "default_max_tokens": crate::gateway::agents::catalog_core::model_output_limit(
+                    entry, window
+                ),
             })
         })
         .collect();
@@ -1410,7 +1426,7 @@ mod tests {
                 "reasoning": true,
                 "input": ["text", "image"],
                 "contextWindow": 500_000,
-                "maxTokens": output_limit(500_000),
+                "maxTokens": crate::gateway::agents::catalog_core::output_limit(500_000),
             })
         );
         assert_eq!(
@@ -1421,7 +1437,7 @@ mod tests {
                 "reasoning": false,
                 "input": ["text"],
                 "contextWindow": 1_000_000,
-                "maxTokens": output_limit(1_000_000),
+                "maxTokens": crate::gateway::agents::catalog_core::output_limit(1_000_000),
             })
         );
         assert_eq!(pi_model(&missing)["input"], json!(["text"]));
