@@ -1231,6 +1231,7 @@
     "一键解锁内置插件套件": "Unlock Bundled Plugin Suite",
     "万物皆拓展": "Everything is an extension",
     "上一张": "Previous",
+    "上一页": "Previous page",
     "上下文与子代理": "Context & subagents",
     "上下文微调": "Context Tuning",
     "上下文感知建议（Context-aware suggestions）": "Context-aware suggestions",
@@ -1250,6 +1251,7 @@
     "下一步建议": "Next-step suggestions",
     "下一步建议 API Key": "Next-step suggestions API Key",
     "下一步建议服务": "Reply Suggestions Service",
+    "下一页": "Next page",
     "下发技能清单时不带描述，省 token。": "Exclude descriptions from the Skill list to save tokens.",
     "下架": "Unlist",
     "下架只是去掉标签，仓库保留；删除仓库不可恢复。": "Unlisting only removes the topic tag and keeps the repository; deleting the repository cannot be undone.",
@@ -1280,6 +1282,7 @@
     "两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。": "Join the same Tailscale network on both devices, or choose remote access for the mobile app or browser under Remote Control in the Codex++ manager.",
     "个": "",
     "个人微信连接": "Personal WeChat connection",
+    "个会话": " session(s)",
     "中": "Medium",
     "中断": "Interrupt",
     "中断指令不排队，立刻打断正在进行的回合。": "Interrupt the active turn immediately without queuing.",
@@ -2774,6 +2777,7 @@
     "没有匹配的 Statsig 开关。": "No matching Statsig flags.",
     "没有匹配的 feature": "No matching features",
     "没有匹配的任务": "No matching tasks",
+    "没有匹配的会话": "No matching sessions",
     "没有匹配的已安装拓展。": "No matching installed extensions.",
     "没有匹配的拓展。": "No matching extensions.",
     "没有匹配的插件。": "No matching plugins.",
@@ -4625,6 +4629,7 @@
     "一键解锁内置插件套件": "一鍵解鎖內建外掛套件",
     "万物皆拓展": "萬物皆擴充套件",
     "上一张": "上一張",
+    "上一页": "上一頁",
     "上下文与子代理": "上下文與子代理",
     "上下文微调": "上下文微調",
     "上下文感知建议保存失败：{0}": "上下文感知建議儲存失敗：{0}",
@@ -4646,6 +4651,7 @@
     "下一步建议": "下一步建議",
     "下一步建议 API Key": "下一步建議 API Key",
     "下一步建议服务": "下一步建議服務",
+    "下一页": "下一頁",
     "下发技能清单时不带描述，省 token。": "下發技能清單時不帶描述，省 token。",
     "下架": "下架",
     "下架只是去掉标签，仓库保留；删除仓库不可恢复。": "下架只是去掉標籤，倉庫保留；刪除倉庫不可恢復。",
@@ -4685,6 +4691,7 @@
     "严格推理兼容": "嚴格推理相容",
     "个": "個",
     "个人微信连接": "個人微信連線",
+    "个会话": "個會話",
     "中": "中",
     "中断": "中斷",
     "中断指令不排队，立刻打断正在进行的回合。": "中斷指令不排隊，立刻打斷正在進行的回合。",
@@ -6392,6 +6399,7 @@
     "没有匹配的 Statsig 开关。": "沒有匹配的 Statsig 開關。",
     "没有匹配的 feature": "沒有匹配的 feature",
     "没有匹配的任务": "沒有匹配的任務",
+    "没有匹配的会话": "沒有匹配的會話",
     "没有匹配的已安装拓展。": "沒有匹配的已安裝擴充套件。",
     "没有匹配的拓展。": "沒有匹配的擴充套件。",
     "没有匹配的插件。": "沒有匹配的外掛。",
@@ -10893,6 +10901,42 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-task-primary:disabled { opacity: .5; cursor: default; }
       .codex-plus-task-primary svg { width: 11px; height: 11px; fill: currentColor; }
       .codex-plus-task-start { display: flex; flex-direction: column; gap: 6px; }
+      .codex-plus-task-start:has(.codex-plus-task-link-add) { flex-flow:row wrap; flex:none }
+      .codex-plus-task-start:has(.codex-plus-task-link-add) > button { flex:1 0 auto }
+      .codex-plus-task-start:has(.codex-plus-task-link-add) > span { flex-basis:100% }
+      .codex-plus-task-link-add.codex-plus-task-primary, .codex-plus-task-link-dialog .codex-plus-task-link-cancel {
+        color:var(--codex-plus-text); background:transparent; border:1px solid var(--codex-plus-task-line-strong)
+      }
+      .codex-plus-task-link-add.codex-plus-task-primary:hover, .codex-plus-task-link-dialog .codex-plus-task-link-cancel:hover, .codex-plus-task-link-remove:hover {
+        background:var(--codex-plus-bg-hover)
+      }
+      .codex-plus-task-link-row { display:flex; align-items:center; border-bottom:1px solid var(--codex-plus-task-line) }
+      .codex-plus-task-link-row:last-child { border:none }
+      .codex-plus-task-link-row .codex-plus-task-run { flex:1; min-width:0; border:none }
+      .codex-plus-task-link-remove { flex:none; padding:5px 8px; margin-right:4px; background:none; border:0; border-radius:6px; color:var(--codex-plus-text-secondary); cursor:pointer; font:inherit; font-size:12px }
+      .codex-plus-task-link-dialog {
+        box-sizing:border-box; margin:auto; width:min(488px,94vw); max-height:85vh; padding:16px; border:0;
+        color:var(--codex-plus-text); background:var(--codex-plus-bg-elevated,var(--codex-plus-bg-primary));
+        font:inherit; font-size:13px; border-radius:14px; box-shadow:var(--shadow-dropdown-overlay,0 12px 48px #0003)
+      }
+      .codex-plus-task-link-dialog[open] { display:flex; flex-direction:column; gap:12px }
+      .codex-plus-task-link-dialog::backdrop { background:rgba(0,0,0,.25) }
+      .codex-plus-task-link-dialog .codex-plus-task-search { width:100%; flex:none; height:32px }
+      .codex-plus-task-link-dialog .codex-plus-task-link-head { font-size:15px; font-weight:600 }
+      .codex-plus-task-link-title,.codex-plus-task-link-meta,.codex-plus-task-link-head { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; flex:none }
+      .codex-plus-task-link-meta { color:var(--codex-plus-text-tertiary); font-size:11.5px; line-height:17px }
+      .codex-plus-task-link-results { height:min(360px,48vh); min-height:60px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin }
+      .codex-plus-task-link-choice { width:100%; border:none; border-radius:7px; grid-template-columns:18px minmax(0,1fr) auto }
+      .codex-plus-task-link-choice[aria-pressed=true] { background:var(--codex-plus-task-selected) }
+      .codex-plus-task-link-choice:disabled { cursor:default; color:var(--codex-plus-text-tertiary) }
+      .codex-plus-task-link-choice:focus-visible { outline:2px solid var(--codex-plus-task-accent); outline-offset:-2px }
+      .codex-plus-task-link-pager { display:flex; align-items:center; gap:8px; flex:none; font-variant-numeric:tabular-nums }
+      .codex-plus-task-link-pager > .codex-plus-task-link-meta { margin-right:auto; min-width:0 }
+      .codex-plus-task-link-pager button { margin:0; white-space:nowrap }
+      .codex-plus-task-link-pager button:disabled { opacity:.42; background:none; cursor:default }
+      .codex-plus-task-link-foot { display:flex; gap:8px; align-items:center; border-top:1px solid var(--codex-plus-task-line); padding-top:12px }
+      .codex-plus-task-link-foot .codex-plus-task-link-meta { margin-right:auto }
+      .codex-plus-task-link-info { text-align:center; padding:14px 0; color:var(--codex-plus-text-secondary) }
       .codex-plus-task-start-hint { color: var(--codex-plus-text-tertiary); font-size: 11.5px; line-height: 16px; }
       .codex-plus-task-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: -10px; padding-top: 14px; border-top: 1px solid var(--codex-plus-task-line); color: var(--codex-plus-text-secondary); font-size: 12px; font-weight: 550; }
       .codex-plus-task-section-head > :nth-child(2) { color: var(--codex-plus-text-tertiary); font-weight: 400; font-variant-numeric: tabular-nums; }
@@ -30987,11 +31031,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    *
    * 分工：
    *   - 存储在 core `task_board`：每个任务一个 Markdown 文件（<状态目录>/tasks/N.md），编号对外写作 T-N。
-   *     本页经 bridge 路由 `/task-board` `{ action, ...args }` 调用，每个动作都返回整个面板。
+   *     本页经 bridge 路由 `/task-board` `{ action, ...args }` 调用，写操作返回整个面板。
    *   - 路由不在拓展白名单里（能新建、改、删任务文件）。
    *   - 任务文件可能被编辑器或 Agent 直接改：页面开着时定时重读，有变化才重画。
-   *   - 「在 Codex 中开始」由 core 打开 `codex://threads/new` 链接：新对话预填 `[T-N] 标题`，用户自己发送。
-   *     core 按首条消息里的 `[T-N]` 把对话认回任务（返回里的 runs），并按对话进展推状态：
+   *   - 「在 Codex 中开始」由 core 准备草稿，在发起操作的窗口打开：新对话预填 `[T-N] 标题`，用户自己发送。
+   *     core 按手动关联和首条消息里的 `[T-N]` 把对话认回任务（返回里的 runs），并按对话进展推状态：
    *     开始跑 → 进行中，跑完 → 待验收。点对话行跳到那条对话。
    *
    * 页面 DOM 每次打开重建，状态只放在 codexPlusTaskBoardState 里（见 01-registry 的生命周期约定）。
@@ -31028,6 +31072,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     renderPending: false,
     lastWrite: null,
     revealId: null,
+    picker: null,
+    navigation: 0,
+    starting: false,
+    polling: false,
     pollTimer: null,
     onFocus: null,
     onRelease: null,
@@ -31140,11 +31188,273 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return list.sort((a, b) => at(b) - at(a));
   }
 
-  /** 打开一条 Codex 对话：先关掉本页，再让 Codex 自己的路由跳过去。 */
-  function codexPlusTaskOpenThread(threadId) {
-    if (!threadId) return;
-    closeCodexPlusPage();
-    window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${threadId}` } }));
+  /** 用当前窗口的原生入口打开；收起侧栏或目标不可见时，发同窗口路由消息。 */
+  async function codexPlusTaskOpenThread(threadId, page) {
+    if (!threadId || !/^[a-zA-Z0-9_-]+$/.test(threadId)) return;
+    const state = codexPlusTaskBoardState;
+    const taskId = state.selectedId;
+    const request = ++state.navigation;
+    // 不按标题猜测：同名会话、不同主机以及侧栏里的菜单按钮都可能同时存在。
+    function sidebarTarget(id) {
+      const rows = document.querySelectorAll(`[data-app-action-sidebar-thread-id="local:${id}"], [data-app-action-sidebar-thread-id="${id}"]`);
+      for (const row of rows) {
+        const host = row.dataset.appActionSidebarThreadHostId;
+        if (host && host !== "local") continue;
+        const selector = `button[data-interactive-row-button], a[data-interactive-row-link][href="/local/${id}"]`;
+        const target = row.matches(selector) ? row : row.querySelector(selector);
+        if (target?.getClientRects().length && !target.matches(':disabled,[aria-disabled=true]') &&
+            !target.closest('[inert],[aria-hidden=true],[data-app-shell-active-page=false]')) return target;
+      }
+    }
+
+    function activeThread() {
+      // 同一窗口会保留后台标签页，优先核对当前页已挂载的会话。
+      for (const marker of document.querySelectorAll("[data-above-composer-conversation-id]")) {
+        if (marker.closest('[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],[hidden],[inert],[aria-hidden=true]')) continue;
+        const pane = marker.closest('[data-codex-composer-root],[data-app-shell-active-page=true]');
+        if (pane?.getClientRects().length && marker.dataset.aboveComposerConversationId) {
+          return marker.dataset.aboveComposerConversationId;
+        }
+      }
+      return codexPlusCurrentSessionId();
+    }
+    const before = activeThread();
+    const route = () => window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "navigate-to-route", path: `/local/${threadId}` },
+      source: window, origin: window.location.origin,
+    }));
+    const target = sidebarTarget(threadId);
+    if (before !== threadId) {
+      if (target) target.click();
+      else route();
+    }
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if (state.navigation !== request || !page.isConnected || taskId !== state.selectedId) return;
+      const current = activeThread();
+      if (current === threadId) {
+        closeCodexPlusPage();
+        return;
+      }
+      if (current && current !== before) return;
+      if (target && attempt === 10) route();
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    if (page.isConnected) showToast("未能打开关联会话，请从当前窗口的侧栏搜索该会话后重试。", { type: "warn" });
+  }
+
+  async function codexPlusTaskStartHere(task, page) {
+    function newChatButton() {
+      const area = ":is(aside.app-shell-left-panel, nav[data-app-navigation-rail], [data-sidebar-navigation-root])";
+      const candidates = [...document.querySelectorAll(area + " :is(button,a,[role=button])")].filter(node => {
+        if (node.disabled || node.closest("[data-codex-plus-ext], [data-thread-id], [data-sidebar-thread-id], [data-app-action-sidebar-thread-id]")) return false;
+        return [node.getAttribute("aria-label"), node.title, node.textContent].some(s =>
+          /^(新聊天|新对话|新建聊天|新建对话|新会话|New chat|New thread|New conversation)(?:\s*(?:⌘|Ctrl|[（(]).*)?$/i.test(s?.trim()));
+      });
+      return candidates.find(n => n.getClientRects().length) || candidates[0];
+    }
+
+    function homeEditor() {
+      const editors = document.querySelectorAll('[data-composer-placement="home"] :is([data-codex-composer][contenteditable=true], .ProseMirror[contenteditable=true], textarea:not([disabled]))');
+      return [...editors].find(n => n.getClientRects().length &&
+        !n.closest('[inert],[aria-hidden=true],[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],.codex-plus-task-page'));
+    }
+    const state = codexPlusTaskBoardState;
+    const draft = await codexPlusTaskRequest("prepareDraft", { id: task.id });
+    if (!page.isConnected || state.selectedId !== task.id) return;
+    const before = codexPlusTaskRunsFor(task.id).map(run => run.threadId);
+    const navigation = { codexAppMode: "codex", prefillComposerMode: "local", focusComposerNonce: Date.now() };
+    if (draft.project) {
+      navigation.project = draft.projectId ? { type: "local", projectId: draft.projectId } : null;
+      if (!draft.projectId) showToast("当前窗口未找到唯一匹配的项目，发送前请选择：" + draft.project, { type: "info" });
+    }
+    const reviewFilter = state.filter === "in_review";
+    const route = () => window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "navigate-to-route", path: "/", state: navigation },
+      source: window, origin: window.location.origin,
+    }));
+    const native = newChatButton();
+    if (native) native.click();
+    else route();
+    const normalize = text => text.replace(/\s+/g, " ").trim();
+    let inserted = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 70));
+      if (document.querySelector(".codex-plus-task-page") && !page.isConnected) return;
+      if (native && draft.project && attempt === 1) route();
+      if (attempt < (draft.project ? 4 : 2)) continue;
+      const editor = homeEditor();
+      if (!editor) continue;
+      if (page.isConnected) {
+        if (state.selectedId !== task.id) return;
+        closeCodexPlusPage();
+        continue;
+      }
+      if (getComputedStyle(editor).visibility !== "visible") continue;
+      const value = editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText;
+      if (normalize(value) === normalize(draft.prompt)) {
+        editor.focus();
+        if (["in_progress", "in_review"].includes(draft.statusFrom)) {
+          const data = await codexPlusTaskRequest("draftReady", { id: task.id, statusAt: draft.statusAt, before });
+          if (reviewFilter && data.tasks.some(t => t.id === task.id && t.status === "in_progress")) {
+            try { localStorage.setItem("codex-plus-task-board-filter", "in_progress"); } catch {}
+          }
+        }
+        return;
+      }
+      if (normalize(value)) {
+        showToast("新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。", { type: "warn" });
+        return;
+      }
+      if (!inserted) {
+        codexPlusInsertComposerText(editor, draft.prompt);
+        inserted = true;
+      }
+    }
+    showToast("未能确认新聊天草稿，任务状态未改动。请展开侧栏后重试。", { type: "warn" });
+  }
+
+  function codexPlusTaskChooseThreads(task, page) {
+    const state = codexPlusTaskBoardState;
+    if (state.picker || !page.isConnected || task.id !== state.selectedId) return;
+    const el = (tag, cls, text) => {
+      const node = document.createElement(tag);
+      markCodexPlusExtensionNode(node, "builtin-task-board");
+      node.className = cls;
+      if (text != null) node.textContent = text;
+      return node;
+    };
+    function button(cls, label, click) {
+      const node = el("button", cls, label);
+      node.type = "button";
+      if (click) node.addEventListener("click", click);
+      return node;
+    }
+    const valid = id => typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id);
+    const title = s => s.title?.trim() || s.preview?.trim() || s.id;
+    function describe(row, s) {
+      const text = title(s);
+      const time = Number(s.updatedAt);
+      const date = time ? new Date(time < 1e11 ? time * 1000 : time).toLocaleDateString() : "";
+      const project = s.cwd?.split(/[\\/]/).filter(Boolean).pop();
+      const meta = [project, date, s.id.slice(-7)].filter(Boolean).join("  ·  ");
+      row.title = [text, s.cwd, s.id].filter(Boolean).join("\n");
+      row.replaceChildren(el("span", "codex-plus-task-link-title", text), el("span", "codex-plus-task-link-meta", meta));
+    }
+    const dialog = el("dialog", "codex-plus-task-link-dialog");
+    const heading = el("div", "codex-plus-task-link-head", "关联已有会话 · T-" + task.id + "  " + task.title);
+    dialog.setAttribute("aria-label", heading.textContent);
+    const search = el("label", "codex-plus-task-search");
+    const input = el("input", "");
+    input.placeholder = "模糊搜索名称、首条消息或路径，空格分词";
+    input.setAttribute("aria-label", input.placeholder);
+    input.autofocus = true;
+    input.maxLength = 256;
+    search.append(input);
+    const list = el("div", "codex-plus-task-link-results");
+    const pager = el("nav", "codex-plus-task-link-pager");
+    pager.setAttribute("aria-label", "会话翻页");
+    const summary = el("span", "codex-plus-task-link-meta");
+    summary.setAttribute("aria-live", "polite");
+    let current = 1, snapshot;
+    const prev = button("codex-plus-task-select codex-plus-task-link-prev", "上一页", () => load(current - 1));
+    const next = button("codex-plus-task-select codex-plus-task-link-next", "下一页", () => load(current + 1));
+    pager.append(summary, prev, next);
+    const footer = el("div", "codex-plus-task-link-foot");
+    const status = el("span", "codex-plus-task-link-meta");
+    status.setAttribute("aria-live", "polite");
+    const pending = new Set();
+    const existing = new Set(codexPlusTaskRunsFor(task.id).map(run => run.threadId));
+    let serial = 0, timer;
+    function close() {
+      clearTimeout(timer);
+      serial++;
+      dialog.close();
+      dialog.remove();
+      state.picker = null;
+      page.querySelector('[data-codex-task-action="link"]')?.focus({ preventScroll: true });
+    }
+    state.picker = { dialog, close };
+    const commit = button("codex-plus-task-primary", "关联", async () => {
+      if (state.selectedId !== task.id || !page.isConnected) return close();
+      commit.disabled = true;
+      await state.lastWrite;
+      if (!dialog.isConnected || state.selectedId !== task.id) return;
+      const result = await codexPlusTaskRun("linkThreads", { id: task.id, threadIds: [...pending] });
+      if (!dialog.isConnected) return;
+      if (result) close();
+      else {
+        status.textContent = state.error;
+        commit.disabled = false;
+      }
+    });
+    function count() {
+      status.textContent = pending.size ? "已选 " + pending.size + " 个会话" : "本地未归档会话 · 可多选";
+      commit.disabled = !pending.size;
+    }
+    footer.append(status, button("codex-plus-task-primary codex-plus-task-link-cancel", "取消", close), commit);
+    dialog.append(heading, search, list, pager, footer);
+    dialog.oncancel = event => { event.preventDefault(); close(); };
+    page.querySelector("[data-codex-task-shell]").append(dialog);
+    dialog.showModal();
+    count();
+    async function load(number = 1) {
+      const token = ++serial;
+      prev.disabled = next.disabled = true;
+      summary.textContent = "正在查找会话…";
+      list.replaceChildren();
+      list.scrollTop = 0;
+      try {
+        const query = input.value.trim();
+        const page = await codexPlusTaskRequest("searchThreads", { query, page: number, token: snapshot });
+        if (token !== serial || !dialog.isConnected) return;
+        snapshot = page.token;
+        current = page.page;
+        prev.disabled = current <= 1;
+        next.disabled = current >= page.pages;
+        summary.textContent = page.total ? "共 " + page.total + " 条 · 第 " + current + " / " + page.pages + " 页" : "共 0 条";
+        for (const s of page.items) {
+          if (!valid(s.id)) continue;
+          const row = button("codex-plus-task-run codex-plus-task-link-choice", "");
+          const mark = el("span", "");
+          const info = el("span", "codex-plus-task-link-title");
+          const note = el("span", "codex-plus-task-link-meta");
+          row.disabled = existing.has(s.id);
+          if (row.disabled) note.textContent = "已关联";
+          describe(info, s);
+          row.append(mark, info, note);
+          const sync = () => {
+            const checked = row.disabled || pending.has(s.id);
+            mark.textContent = checked ? "✓" : "○";
+            row.setAttribute("aria-pressed", String(checked && !row.disabled));
+          };
+          row.onclick = () => {
+            if (pending.has(s.id)) pending.delete(s.id);
+            else pending.add(s.id);
+            sync();
+            count();
+          };
+          sync();
+          list.append(row);
+        }
+        if (!page.total) list.append(el("div", "codex-plus-task-link-info", "没有匹配的会话"));
+      } catch {
+        if (token !== serial || !dialog.isConnected) return;
+        summary.textContent = "读取失败";
+        list.replaceChildren(button("codex-plus-task-select", "点击重试", () => load(number)));
+      }
+    }
+    // 部分中文输入法确认候选后只发 compositionend，没有额外的 input。
+    input.oninput = event => {
+      serial++;
+      snapshot = undefined;
+      clearTimeout(timer);
+      prev.disabled = next.disabled = true;
+      summary.textContent = "正在查找会话…";
+      list.replaceChildren();
+      if (!event.isComposing) timer = setTimeout(() => load(), 180);
+    };
+    input.addEventListener("compositionend", input.oninput);
+    void load();
   }
 
   async function codexPlusTaskRequest(action, args = {}) {
@@ -31308,9 +31618,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           </div>
         </div>
         ${codexPlusTaskStartSection(task, runs)}
+        ${codexPlusTaskRunList(runs, task)}
         <div class="codex-plus-task-section-head"><label for="codex-plus-task-body">描述</label>${checklist.total ? `<span title="正文里的 - [ ] 清单">清单 ${checklist.done}/${checklist.total}</span>` : ""}</div>
         <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。">${escapeHtml(task.body)}</textarea>
-        ${codexPlusTaskRunList(runs)}
       </div>`;
   }
 
@@ -31370,22 +31680,26 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const label = runs.length ? "再开一个 Codex 对话" : "在 Codex 中开始";
     return `<div class="codex-plus-task-start">
         <button type="button" class="codex-plus-task-primary" data-codex-task-action="start">${codexPlusTaskIcons.play}${label}</button>
-        <span class="codex-plus-task-start-hint" title="新对话的输入框里会填好任务内容，你确认后发送。对话开始跑，任务进「进行中」；跑完进「待验收」。">${where}，发送后自动跟进状态</span>
+        <button type="button" class="codex-plus-task-primary codex-plus-task-link-add" data-codex-task-action="link">关联已有会话</button>
+        ${task.pendingDraft ? '<span class="codex-plus-task-start-hint">等待新会话发送 <button type="button" class="codex-plus-task-select" data-codex-task-action="cancelDraft">取消等待</button></span>' : ""}
+        <span class="codex-plus-task-start-hint" title="新对话的输入框里会填好任务内容，你确认后发送。对话开始跑，任务进「进行中」；全部正常跑完后进「待验收」。">${where}，发送后自动跟进状态</span>
       </div>`;
   }
 
   /** 认回这个任务的 Codex 对话：点一行跳过去。 */
-  function codexPlusTaskRunList(runs) {
+  function codexPlusTaskRunList(runs, task) {
     if (!runs.length) return "";
     const rows = runs.map((run) => {
       const state = codexPlusTaskRunStates[run.state] || codexPlusTaskRunStates.idle;
       const at = run.state === "running" ? run.startedAt : (run.finishedAt || run.updatedAt);
       const when = at ? `<span class="codex-plus-task-run-time" title="${escapeHtml(codexPlusTaskFullTime(at))}">${codexPlusTaskAgo(at)}</span>` : "";
       const last = run.lastMessage ? `<span class="codex-plus-task-run-last">${escapeHtml(run.lastMessage)}</span>` : "";
-      return `<button type="button" class="codex-plus-task-run" data-codex-task-thread="${escapeHtml(run.threadId)}" title="打开这个对话${run.cwd ? `（${escapeHtml(run.cwd)}）` : ""}">
+      const linked = Object.hasOwn(task.linkedThreads || {}, run.threadId);
+      const unlink = linked ? `<button type="button" class="codex-plus-task-link-remove" data-codex-task-action="unlink" data-thread="${escapeHtml(run.threadId)}" aria-label="解除关联：${escapeHtml(run.title || run.threadId)}">解除</button>` : "";
+      return `<div class="codex-plus-task-link-row"><button type="button" class="codex-plus-task-run" data-codex-task-thread="${escapeHtml(run.threadId)}" title="打开这个对话${run.cwd ? `（${escapeHtml(run.cwd)}）` : ""}">
           <span class="codex-plus-task-run-badge" data-tone="${state.tone}">${state.label}</span>
           <span class="codex-plus-task-run-title">${escapeHtml(run.title || run.threadId)}</span>${when}${last}
-        </button>`;
+        </button>${unlink}</div>`;
     }).join("");
     return `<div class="codex-plus-task-section-head"><span>Codex 对话</span><span>${runs.length}</span></div><div class="codex-plus-task-runs">${rows}</div>`;
   }
@@ -31531,7 +31845,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     const thread = target?.closest("[data-codex-task-thread]");
     if (thread) {
-      codexPlusTaskOpenThread(thread.getAttribute("data-codex-task-thread"));
+      await codexPlusTaskOpenThread(thread.getAttribute("data-codex-task-thread"), event.currentTarget);
       return;
     }
     const statusButton = target?.closest("[data-codex-task-status]");
@@ -31594,6 +31908,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         await codexPlusTaskRun("pickProject", { id: task.id });
         return;
       }
+      case "link":
+      case "unlink":
+      case "cancelDraft": {
+        const task = codexPlusTasks().find(item => item.id === state.selectedId);
+        if (!task || button.disabled) return;
+        const page = event.currentTarget;
+        await state.lastWrite;
+        if (!page.isConnected || state.selectedId !== task.id) return;
+        if (button.dataset.codexTaskAction === "link") codexPlusTaskChooseThreads(task, page);
+        else if (button.dataset.codexTaskAction === "unlink") {
+          await codexPlusTaskRun("unlinkThreads", { id: task.id, threadIds: [button.dataset.thread] });
+        } else await codexPlusTaskRun("cancelDraft", { id: task.id, statusAt: task.statusAt });
+        return;
+      }
       case "start": {
         const task = codexPlusTasks().find((item) => item.id === state.selectedId);
         if (!task || button.disabled) return;
@@ -31601,10 +31929,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         // 点按钮时编辑框已失焦保存（或用键盘触发时还在编辑）：等写完，新对话里填的才是最新的标题和正文。
         const editing = document.activeElement;
         if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
+        if (state.starting) return;
+        state.starting = true;
         button.disabled = true;
-        await state.lastWrite;
-        // Codex 收到链接后会跳到新对话；这里关掉本页，免得盖在输入框上面。
-        if (await codexPlusTaskRun("start", { id: task.id }) && page.isConnected) returnFromCodexPlusPage();
+        try {
+          await state.lastWrite;
+          if (page.isConnected && task.id === state.selectedId) await codexPlusTaskStartHere(task, page);
+        } catch (error) {
+          showToast(error.message || "创建任务草稿失败", { type: "warn" });
+        } finally {
+          state.starting = false;
+          button.disabled = false;
+        }
         return;
       }
       case "delete": {
@@ -31695,6 +32031,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const overlay = document.querySelector(".codex-plus-task-page");
     if (!overlay) return;
     const target = event.target instanceof Element ? event.target : null;
+    if (codexPlusTaskBoardState.picker) {
+      event.stopPropagation();
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        codexPlusTaskBoardState.picker.close();
+      }
+      return;
+    }
     const inside = Boolean(target && overlay.contains(target));
     const idle = event.target === document.body || event.target === document.documentElement;
     if (!inside && !idle) return;
@@ -31747,15 +32091,28 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /** 编辑器或 Agent 改过任务文件：静默重读，内容变了才重画。 */
-  function codexPlusTaskPoll() {
+  async function codexPlusTaskPoll() {
     const state = codexPlusTaskBoardState;
-    if (!document.querySelector("[data-codex-task-main]") || document.hidden) return;
-    void codexPlusTaskRequest("list").then((data) => {
-      if (JSON.stringify([data.tasks, data.runs]) === JSON.stringify([state.data?.tasks, state.data?.runs])) return;
+    if (state.polling || !document.querySelector("[data-codex-task-main]") || document.hidden) return;
+    const previous = state.data;
+    const timer = state.pollTimer;
+    const stale = () => state.data !== previous || state.pollTimer !== timer;
+    state.polling = true;
+    try {
+      if (previous?.tasks?.every(task => ["done", "cancelled", "blocked"].includes(task.status))) {
+        const files = await codexPlusTaskRequest("taskFiles");
+        if (stale() || JSON.stringify(files.tasks) === JSON.stringify(previous.tasks)) return;
+      }
+      const data = await codexPlusTaskRequest("list");
+      if (stale() || JSON.stringify([data.tasks, data.runs]) === JSON.stringify([previous?.tasks, previous?.runs])) return;
       state.data = data;
       state.error = "";
       renderCodexPlusTaskBoard();
-    }).catch(() => {});
+    } catch {
+      // 定时读取失败时保留当前面板，下次刷新再试。
+    } finally {
+      state.polling = false;
+    }
   }
 
   function openCodexPlusTaskBoardPage() {
@@ -31832,6 +32189,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     window.__codexPlusExtensionPageCleanup = () => {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
+      state.picker?.close();
       window.removeEventListener("focus", state.onFocus);
       state.onFocus = null;
       window.removeEventListener("keydown", codexPlusTaskCaptureKeydown, true);

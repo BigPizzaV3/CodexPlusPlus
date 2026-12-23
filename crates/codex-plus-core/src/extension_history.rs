@@ -32,7 +32,7 @@ pub(crate) const INJECTED_PREFIXES: &[&str] = &[
     "# AGENTS.md instructions",
 ];
 
-fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
+pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(connection) = Connection::open_with_flags(path, flags) {
         match connection.query_row("SELECT 1 FROM threads LIMIT 1", [], |_| Ok(())) {
@@ -45,7 +45,7 @@ fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     Connection::open_with_flags(uri, flags).with_context(|| format!("无法只读打开 {}", path.display()))
 }
 
-fn table_columns(connection: &Connection) -> anyhow::Result<Vec<String>> {
+pub(crate) fn table_columns(connection: &Connection) -> anyhow::Result<Vec<String>> {
     let mut statement = connection.prepare("PRAGMA table_info(threads)")?;
     let columns = statement.query_map([], |row| row.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
     Ok(columns)
