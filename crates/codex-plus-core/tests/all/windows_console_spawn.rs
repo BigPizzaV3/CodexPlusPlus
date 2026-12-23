@@ -77,11 +77,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "macOS 退出清理命令，非 macOS 时命令为空直接返回",
     ),
     (
-        "crates/codex-plus-core/src/launcher.rs",
-        "Command::new(\"osascript\")",
-        "函数开头已 `if !cfg!(target_os = \"macos\")` 返回",
-    ),
-    (
         "apps/codex-plus-manager/src-tauri/src/computer_use_commands.rs",
         "Command::new(\"open\").arg(&app_path)",
         "Computer Use 只支持 macOS，打开 ChatGPT.app",

@@ -2535,11 +2535,59 @@ pub(crate) enum HelperListener {
     Wsl,
 }
 
+/// `/diagnostics/log` 单次上报正文上限（256 KiB），避免日志被异常大包撑爆。
+const MAX_DIAGNOSTIC_LOG_BODY_BYTES: usize = 256 * 1024;
+/// 读取单个 HTTP 请求（头 + 正文）的超时上限，防止慢速连接占满 helper。
+const HTTP_REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn is_allowed_local_origin_value(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("app://-")
+        || trimmed.eq_ignore_ascii_case("tauri://localhost")
+        || trimmed.eq_ignore_ascii_case("http://tauri.localhost")
+        || trimmed.eq_ignore_ascii_case("https://tauri.localhost")
+    {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    )
+}
+
+fn has_disallowed_origin_header(request_headers: &str) -> bool {
+    request_headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("origin") && !is_allowed_local_origin_value(value)
+        })
+    })
+}
+
 async fn handle_helper_connection(
     stream: tokio::net::TcpStream,
     remote_addr: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
-    handle_helper_connection_on(stream, remote_addr, HelperListener::Loopback).await
+    let listener = if stream
+        .local_addr()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+    {
+        HelperListener::Loopback
+    } else {
+        HelperListener::Wsl
+    };
+    handle_helper_connection_on(stream, remote_addr, listener).await
 }
 
 pub(crate) async fn handle_helper_connection_on(
@@ -2557,6 +2605,17 @@ async fn dispatch_helper_connection(
     remote_addr: Option<SocketAddr>,
     listener: HelperListener,
 ) -> anyhow::Result<()> {
+    // 即使上层传入 Loopback，若实际监听绑定到了非回环地址（如 CODEX_PLUS_HELPER_BIND=0.0.0.0
+    // 上的局域网网卡），也降级为受限的非回环通道。
+    let listener = if listener == HelperListener::Loopback
+        && stream
+            .local_addr()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+    {
+        HelperListener::Loopback
+    } else {
+        HelperListener::Wsl
+    };
     let request = match read_http_request(&mut stream).await {
         Ok(request) => request,
         // 读到请求头后发现提交余量不足，或接收缓冲分配失败：统一回 503 local_memory_pressure，
@@ -2675,6 +2734,17 @@ async fn dispatch_helper_connection(
     }
     // 拓展挂的 HTTP 路由（webhook）：/ext/<拓展 id>/…，交给声明了 backend.http 的拓展后台处理。
     if path.starts_with("/ext/") {
+        // 拒绝来自第三方网页的跨源请求（非本地非空 Origin），防止网页 CSRF 访问本地拓展后台。
+        if has_disallowed_origin_header(&request_headers) {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "status": "forbidden",
+                "message": "拓展路由不接受来自跨源网页的请求。"
+            }))?;
+            write_http_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", &body)
+                .await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
         // WebSocket 升级（dsh 的 webServer.registerUpgrade）：交给拓展后台给出的本机 socket，之后字节对拷到连接结束。
         if crate::extension_backend::is_websocket_upgrade(&request_headers) {
             return crate::extension_backend::route_upgrade(&mut stream, raw_path, &request_headers, &request.headers).await;
@@ -2908,31 +2978,58 @@ async fn dispatch_helper_connection(
             "",
         )
     } else if path == "/diagnostics/log" && matches!(method, "POST" | "OPTIONS") {
-        if method == "POST" {
-            let detail =
-                serde_json::from_str::<serde_json::Value>(&request_body).unwrap_or_else(|error| {
-                    serde_json::json!({
-                        "parse_error": error.to_string(),
-                        "raw": request_body
-                    })
-                });
-            let event = detail
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                .map(sanitize_diagnostic_event)
-                .unwrap_or_else(|| "event".to_string());
-            let _ =
-                crate::diagnostic_log::append_diagnostic_log(&format!("renderer.{event}"), detail);
+        if has_disallowed_origin_header(&request_headers) {
+            (
+                "403 Forbidden".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "status": "forbidden",
+                    "message": "诊断日志接口不接受来自跨源网页的请求"
+                }))?,
+                "application/json; charset=utf-8".to_string(),
+                "helper.diagnostics_log_forbidden",
+            )
+        } else if method == "POST" && request.body.len() > MAX_DIAGNOSTIC_LOG_BODY_BYTES {
+            (
+                "413 Payload Too Large".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "status": "failed",
+                    "message": format!(
+                        "诊断日志请求体超过 {} KiB 上限",
+                        MAX_DIAGNOSTIC_LOG_BODY_BYTES / 1024
+                    )
+                }))?,
+                "application/json; charset=utf-8".to_string(),
+                "helper.diagnostics_log_too_large",
+            )
+        } else {
+            if method == "POST" {
+                let detail =
+                    serde_json::from_str::<serde_json::Value>(&request_body).unwrap_or_else(|error| {
+                        serde_json::json!({
+                            "parse_error": error.to_string(),
+                            "raw": request_body
+                        })
+                    });
+                let event = detail
+                    .get("event")
+                    .and_then(serde_json::Value::as_str)
+                    .map(sanitize_diagnostic_event)
+                    .unwrap_or_else(|| "event".to_string());
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    &format!("renderer.{event}"),
+                    detail,
+                );
+            }
+            (
+                "200 OK".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "status": "ok",
+                    "message": "日志已记录"
+                }))?,
+                "application/json; charset=utf-8".to_string(),
+                "helper.diagnostics_log_ok",
+            )
         }
-        (
-            "200 OK".to_string(),
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "message": "日志已记录"
-            }))?,
-            "application/json; charset=utf-8".to_string(),
-            "helper.diagnostics_log_ok",
-        )
     } else if path == "/dream-skin/image" && matches!(method, "GET" | "OPTIONS") {
         if method == "OPTIONS" {
             (
@@ -6939,6 +7036,13 @@ impl HttpRequestReadError {
         }
     }
 
+    fn request_timeout() -> Self {
+        Self {
+            status: "408 Request Timeout",
+            message: "读取 HTTP 请求超时".to_string(),
+        }
+    }
+
     fn payload_too_large_with_limit(limit: usize) -> Self {
         let limit_mib = limit / (1024 * 1024);
         Self {
@@ -7087,6 +7191,18 @@ async fn read_http_request(
 }
 
 async fn read_http_request_with_limits(
+    stream: &mut tokio::net::TcpStream,
+    limits: HttpBodyLimits,
+) -> Result<HttpRequest, HttpRequestReadError> {
+    tokio::time::timeout(
+        HTTP_REQUEST_READ_TIMEOUT,
+        read_http_request_with_limits_inner(stream, limits),
+    )
+    .await
+    .map_err(|_| HttpRequestReadError::request_timeout())?
+}
+
+async fn read_http_request_with_limits_inner(
     stream: &mut tokio::net::TcpStream,
     limits: HttpBodyLimits,
 ) -> Result<HttpRequest, HttpRequestReadError> {
@@ -9034,10 +9150,9 @@ pub fn build_macos_cleanup_command(
     Some(vec![
         "osascript".to_string(),
         "-e".to_string(),
-        format!(
-            r#"tell application "{}" to quit"#,
-            app_name.replace('"', "\\\"")
-        ),
+        "on run argv\nignoring application responses\ntell application (item 1 of argv) to quit\nend ignoring\nend run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
     ])
 }
 
@@ -9162,21 +9277,25 @@ fn macos_app_dir_from_open_command(command: &[String]) -> Option<PathBuf> {
     command.get(app_index + 1).map(PathBuf::from)
 }
 
-async fn is_macos_app_running(app_dir: &Path) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
+fn build_macos_is_running_command(app_dir: &Path) -> Vec<String> {
     let app_name = app_dir
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("Codex");
-    let script = format!(
-        r#"application "{}" is running"#,
-        app_name.replace('"', "\\\"")
-    );
-    let Ok(output) = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
+    vec![
+        "osascript".to_string(),
+        "-e".to_string(),
+        "on run argv\nreturn application (item 1 of argv) is running\nend run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+async fn is_macos_app_running(app_dir: &Path) -> bool {
+    let command = build_macos_is_running_command(app_dir);
+    let Ok(output) = Command::new(&command[0])
+        .args(&command[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -9188,6 +9307,11 @@ async fn is_macos_app_running(app_dir: &Path) -> bool {
         && String::from_utf8_lossy(&output.stdout)
             .trim()
             .eq_ignore_ascii_case("true")
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn is_macos_app_running(_app_dir: &Path) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -12781,5 +12905,103 @@ mod injection_budget_tests {
 
         assert_eq!(memory_mode.as_deref(), Some("\"work\""), "Ok(false) 路径应补调 prefer_work_home");
         assert_eq!(files_mode.as_deref(), Some("\"work\""), "Ok(true) 路径应补调 prefer_work_home");
+    }
+
+    #[test]
+    fn macos_osascript_commands_never_interpolate_app_name_into_script() {
+        let evil = std::path::Path::new(r#"/Applications/Bad" & do shell script "id.app"#);
+        let cleanup = super::build_macos_cleanup_command(
+            evil,
+            super::MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
+        )
+        .unwrap();
+        assert_eq!(cleanup[0], "osascript");
+        assert_eq!(cleanup[1], "-e");
+        assert!(cleanup[2].contains("on run argv"));
+        assert!(cleanup[2].contains("ignoring application responses"));
+        assert!(!cleanup[2].contains("do shell script"));
+        assert_eq!(cleanup[3], "--");
+        assert_eq!(cleanup[4], r#"Bad" & do shell script "id"#);
+
+        let running = super::build_macos_is_running_command(evil);
+        assert_eq!(running[0], "osascript");
+        assert_eq!(running[1], "-e");
+        assert!(running[2].contains("on run argv"));
+        assert!(!running[2].contains("do shell script"));
+        assert_eq!(running[3], "--");
+        assert_eq!(running[4], r#"Bad" & do shell script "id"#);
+    }
+
+    #[test]
+    fn local_origin_validator_allows_only_empty_and_local_origins() {
+        for allowed in [
+            "",
+            "app://-",
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "http://127.0.0.1:57321",
+            "http://localhost:1420",
+            "http://[::1]:57321",
+        ] {
+            assert!(super::is_allowed_local_origin_value(allowed), "{allowed}");
+        }
+        for rejected in [
+            "https://evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.attacker.example",
+            "null",
+            "file:///tmp/x.html",
+        ] {
+            assert!(!super::is_allowed_local_origin_value(rejected), "{rejected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ext_and_diagnostics_routes_reject_cross_origin_and_oversized_log_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let send = |request: Vec<u8>| async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, remote) = listener.accept().await.unwrap();
+                let _ = super::handle_helper_connection(stream, Some(remote)).await;
+            });
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(&request).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            server.await.unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        };
+
+        let ext_csrf = send(
+            b"POST /ext/demo/hook HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec(),
+        )
+        .await;
+        assert!(ext_csrf.starts_with("HTTP/1.1 403 Forbidden"), "{ext_csrf}");
+
+        let diag_csrf = send(
+            b"POST /diagnostics/log HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+                .to_vec(),
+        )
+        .await;
+        assert!(diag_csrf.starts_with("HTTP/1.1 403 Forbidden"), "{diag_csrf}");
+
+        let huge_body = vec![b'a'; super::MAX_DIAGNOSTIC_LOG_BODY_BYTES + 1];
+        let mut huge_req = format!(
+            "POST /diagnostics/log HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            huge_body.len()
+        )
+        .into_bytes();
+        huge_req.extend_from_slice(&huge_body);
+        let diag_huge = send(huge_req).await;
+        assert!(
+            diag_huge.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{diag_huge}"
+        );
     }
 }

@@ -4342,7 +4342,8 @@ impl SkillsManager {
         let staging = self.staging_dir(&skill_id);
         std::fs::create_dir(&staging)
             .with_context(|| format!("创建 Skill 暂存目录失败：{}", staging.display()))?;
-        if let Err(error) = copy_dir_all_inner(&backup, &staging, true, true) {
+        let mut total_bytes = 0_u64;
+        if let Err(error) = copy_dir_all_inner(&backup, &staging, true, true, true, 0, &mut total_bytes) {
             return Err(retain_staging_context(error, &staging));
         }
         let (name, description) =
@@ -4491,7 +4492,13 @@ pub fn normalize_repo(repo: SkillRepo) -> anyhow::Result<SkillRepo> {
         anyhow::bail!("仓库 owner 和 name 不能为空");
     }
     if !is_safe_repo_segment(&owner) || !is_safe_repo_segment(&name) {
-        anyhow::bail!("仓库 owner/name 只能包含字母、数字、`.`、`_`、`-`");
+        anyhow::bail!("仓库 owner/name 只能包含字母、数字、`.`、`_`、`-`，且不能为 `.` 或 `..`");
+    }
+    if !is_safe_repo_branch(&branch) {
+        anyhow::bail!("仓库 branch 包含非法字符：{branch}");
+    }
+    if !is_safe_repo_subdir(&subdir) {
+        anyhow::bail!("仓库 subdir 包含非法路径段或控制字符：{subdir}");
     }
     Ok(SkillRepo {
         owner,
@@ -4504,9 +4511,36 @@ pub fn normalize_repo(repo: SkillRepo) -> anyhow::Result<SkillRepo> {
 
 fn is_safe_repo_segment(value: &str) -> bool {
     !value.is_empty()
+        && value != "."
+        && value != ".."
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_safe_repo_branch(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && !value.contains("//")
+        && !value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@' | '\\')
+        })
+        && value
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn is_safe_repo_subdir(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && value
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// skill id 直接参与拼路径，必须挡住 `..` 和分隔符。
@@ -6109,11 +6143,29 @@ fn metadata_is_link(metadata: &std::fs::Metadata) -> bool {
     { metadata.file_type().is_symlink() }
 }
 
+const MAX_SKILL_COPY_DEPTH: usize = 32;
+const MAX_SKILL_COPY_BYTES: u64 = 256 * 1024 * 1024;
+
 fn copy_dir_all(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    copy_dir_all_inner(source, destination, false, true)
+    let mut total_bytes = 0_u64;
+    copy_dir_all_inner(source, destination, true, true, false, 0, &mut total_bytes)
 }
 
-fn copy_dir_all_inner(source: &Path, destination: &Path, reject_links: bool, root: bool) -> anyhow::Result<()> {
+fn copy_dir_all_inner(
+    source: &Path,
+    destination: &Path,
+    reject_links: bool,
+    root: bool,
+    preserve_mtime: bool,
+    depth: usize,
+    total_bytes: &mut u64,
+) -> anyhow::Result<()> {
+    if depth > MAX_SKILL_COPY_DEPTH {
+        anyhow::bail!(
+            "Skill 目录嵌套层级超过上限（{MAX_SKILL_COPY_DEPTH}）：{}",
+            source.display()
+        );
+    }
     std::fs::create_dir_all(destination)
         .with_context(|| format!("创建目录失败：{}", destination.display()))?;
     for entry in
@@ -6126,15 +6178,52 @@ fn copy_dir_all_inner(source: &Path, destination: &Path, reject_links: bool, roo
         }
         let from = entry.path();
         let to = destination.join(entry.file_name());
-        if reject_links && metadata_is_link(&std::fs::symlink_metadata(&from)?) {
+        let meta = std::fs::symlink_metadata(&from)
+            .with_context(|| format!("读取 {} 状态失败", from.display()))?;
+        if reject_links && metadata_is_link(&meta) {
             anyhow::bail!("备份包含无法自动恢复的链接：{}", from.display());
         }
-        if from.is_dir() {
-            copy_dir_all_inner(&from, &to, reject_links, false)?;
+        if meta.file_type().is_dir() || (!reject_links && from.is_dir()) {
+            copy_dir_all_inner(
+                &from,
+                &to,
+                reject_links,
+                false,
+                preserve_mtime,
+                depth + 1,
+                total_bytes,
+            )?;
         } else {
-            std::fs::copy(&from, &to).with_context(|| format!("复制 {} 失败", from.display()))?;
+            let file_len = if reject_links {
+                meta.len()
+            } else {
+                std::fs::metadata(&from)
+                    .with_context(|| format!("读取 {} 大小失败", from.display()))?
+                    .len()
+            };
+            *total_bytes = total_bytes.saturating_add(file_len);
+            if *total_bytes > MAX_SKILL_COPY_BYTES {
+                anyhow::bail!(
+                    "Skill 目录总大小超过上限（{} MiB）：{}",
+                    MAX_SKILL_COPY_BYTES / (1024 * 1024),
+                    source.display()
+                );
+            }
+            let copied = std::fs::copy(&from, &to)
+                .with_context(|| format!("复制 {} 失败", from.display()))?;
+            if copied > file_len {
+                *total_bytes = total_bytes.saturating_add(copied - file_len);
+                if *total_bytes > MAX_SKILL_COPY_BYTES {
+                    let _ = std::fs::remove_file(&to);
+                    anyhow::bail!(
+                        "Skill 目录总大小超过上限（{} MiB）：{}",
+                        MAX_SKILL_COPY_BYTES / (1024 * 1024),
+                        source.display()
+                    );
+                }
+            }
             // 快照与本地版本复制都保留原文件时间，避免把复制时间误当成一次编辑。
-            if reject_links {
+            if preserve_mtime {
                 let mut options = std::fs::File::options();
                 #[cfg(windows)]
                 {
@@ -6143,7 +6232,7 @@ fn copy_dir_all_inner(source: &Path, destination: &Path, reject_links: bool, roo
                 }
                 #[cfg(not(windows))]
                 options.read(true);
-                options.open(&to)?.set_modified(std::fs::metadata(&from)?.modified()?)?;
+                options.open(&to)?.set_modified(meta.modified()?)?;
             }
         }
     }
@@ -12111,5 +12200,56 @@ mod tests {
 
         assert!(repos.iter().any(|repo| repo.owner == "openai"));
         assert!(repos.iter().any(|repo| repo.owner == "anthropics"));
+    }
+
+    #[test]
+    fn normalize_repo_rejects_dot_segments_and_unsafe_branch_or_subdir() {
+        let base = |owner: &str, name: &str, branch: &str, subdir: &str| SkillRepo {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            branch: branch.to_string(),
+            subdir: subdir.to_string(),
+            enabled: true,
+        };
+        assert!(normalize_repo(base("openai", "skills", "release/1.0", "skills/.curated")).is_ok());
+        for bad in [
+            base(".", "kit", "main", ""),
+            base("..", "kit", "main", ""),
+            base("owner", ".", "main", ""),
+            base("owner", "..", "main", ""),
+            base("owner", "kit", "main..evil", ""),
+            base("owner", "kit", "main?foo=1", ""),
+            base("owner", "kit", "main#frag", ""),
+            base("owner", "kit", "main@evil", ""),
+            base("owner", "kit", "main\\evil", ""),
+            base("owner", "kit", "main branch", ""),
+            base("owner", "kit", "main\nfoo", ""),
+            base("owner", "kit", "main", "../escape"),
+            base("owner", "kit", "main", "a/../b"),
+            base("owner", "kit", "main", "a/b\x00c"),
+        ] {
+            assert!(normalize_repo(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_all_rejects_symlinks_and_excessive_depth_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let outside = temp.path().join("secret.txt");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("link.txt")).unwrap();
+        assert!(copy_dir_all(&src, &dst).is_err());
+
+        let deep = temp.path().join("deep");
+        let mut cursor = deep.clone();
+        for index in 0..=(MAX_SKILL_COPY_DEPTH + 1) {
+            cursor = cursor.join(format!("d{index}"));
+        }
+        std::fs::create_dir_all(&cursor).unwrap();
+        assert!(copy_dir_all(&deep, &temp.path().join("deep-dst")).is_err());
     }
 }

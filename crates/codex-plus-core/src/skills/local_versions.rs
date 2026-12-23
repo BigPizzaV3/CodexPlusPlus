@@ -431,7 +431,8 @@ impl SkillsManager {
         let staging = self.staging_dir(id);
         std::fs::create_dir(&staging)?;
         let result = (|| -> anyhow::Result<()> {
-            copy_dir_all_inner(&selected.path, &staging, true, true)?;
+            let mut total_bytes = 0_u64;
+            copy_dir_all_inner(&selected.path, &staging, true, true, true, 0, &mut total_bytes)?;
             anyhow::ensure!(skill_directory_digest(&staging)? == skill_directory_digest(&selected.path.canonicalize()?)?, "所选内容已改变");
             let scope = self.coordination_scope();
             let snapshot = AgentCopiesSnapshot { generation: coordination.mutation_generation(&scope, id), scope,
@@ -655,7 +656,8 @@ fn publish_local_version(source: &Path, directory: &Path, id: &str) -> anyhow::R
     let staging = directory.join(format!(".staging-{id}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&staging)?;
     let result = (|| -> anyhow::Result<()> {
-        copy_dir_all_inner(&source, &staging, true, true)?;
+        let mut total_bytes = 0_u64;
+        copy_dir_all_inner(&source, &staging, true, true, true, 0, &mut total_bytes)?;
         anyhow::ensure!(skill_directory_digest(&staging)? == skill_directory_digest(&source)?, "复制期间原版本发生变化");
         move_path_no_replace(&staging, &target)?;
         Ok(())

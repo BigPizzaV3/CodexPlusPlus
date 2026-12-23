@@ -82,6 +82,17 @@ struct UpdatePlan {
 trait BundleOps {
     fn inspect(&self, bundle: &Path) -> anyhow::Result<BundleInfo>;
     fn verify_signature(&self, bundle: &Path) -> anyhow::Result<()>;
+    fn is_apple_signed(&self, _bundle: &Path) -> bool {
+        false
+    }
+    fn verify_signature_for_team(
+        &self,
+        bundle: &Path,
+        _expected_team: Option<&str>,
+        _require_apple_anchor: bool,
+    ) -> anyhow::Result<()> {
+        self.verify_signature(bundle)
+    }
     fn copy_bundle(&self, source: &Path, target: &Path) -> anyhow::Result<()>;
     fn rename(&self, source: &Path, target: &Path) -> anyhow::Result<()> {
         fs::rename(source, target)
@@ -163,19 +174,22 @@ fn prepare_bundles(ops: &impl BundleOps, plan: &UpdatePlan, mounted: &Path) -> a
         {
             bail!("安装包版本不符合更新计划：{}", source.display());
         }
-        if let Some(team) = &plan.old_bundles[index].team {
-            if info.team.as_ref() != Some(team) {
+        let expected_team = plan.old_bundles[index].team.as_deref();
+        if let Some(team) = expected_team {
+            if info.team.as_deref() != Some(team) {
                 bail!("安装包签名 TeamIdentifier 不匹配：{}", source.display());
             }
         }
-        ops.verify_signature(&source)?;
+        let require_apple_anchor =
+            expected_team.is_some() && ops.is_apple_signed(&plan.install_root.join(spec.name));
+        ops.verify_signature_for_team(&source, expected_team, require_apple_anchor)?;
         let target = staged.join(spec.name);
         ops.copy_bundle(&source, &target)?;
         let copied = validate_bundle(ops, &target, spec)?;
         if copied.id != info.id || copied.version != info.version || copied.team != info.team {
             bail!("复制后 app 元数据变化：{}", target.display());
         }
-        ops.verify_signature(&target)?;
+        ops.verify_signature_for_team(&target, expected_team, require_apple_anchor)?;
     }
     Ok(())
 }
@@ -573,7 +587,7 @@ mod runtime {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::process::{Command, Stdio};
     use std::thread::sleep;
     use std::time::{Duration, Instant};
@@ -710,6 +724,22 @@ mod runtime {
                 "/usr/bin/codesign",
                 &["-d".as_ref(), "--verbose=4".as_ref(), bundle.as_os_str()],
             )?;
+            if !signature.status.success() {
+                let detail = String::from_utf8_lossy(&signature.stderr);
+                let detail = detail.trim();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "update.macos.inspect_signature_failed",
+                    serde_json::json!({
+                        "bundle": bundle,
+                        "message": detail,
+                    }),
+                );
+                bail!(
+                    "读取 app 签名信息失败（未签名或签名损坏）：{}：{}",
+                    bundle.display(),
+                    detail
+                );
+            }
             let text = String::from_utf8_lossy(&signature.stderr);
             let team = text
                 .lines()
@@ -725,6 +755,51 @@ mod runtime {
                 version: plist(bundle, "CFBundleShortVersionString")?,
                 team,
             })
+        }
+        fn is_apple_signed(&self, bundle: &Path) -> bool {
+            output(
+                "/usr/bin/codesign",
+                &[
+                    "--verify".as_ref(),
+                    "-R".as_ref(),
+                    "=anchor apple generic".as_ref(),
+                    bundle.as_os_str(),
+                ],
+            )
+            .is_ok_and(|result| result.status.success())
+        }
+        fn verify_signature_for_team(
+            &self,
+            bundle: &Path,
+            expected_team: Option<&str>,
+            require_apple_anchor: bool,
+        ) -> anyhow::Result<()> {
+            self.verify_signature(bundle)?;
+            if let Some(team) = expected_team {
+                if team.is_empty() || !team.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+                    bail!("无效的签名 TeamIdentifier：{team}");
+                }
+                let requirement = if require_apple_anchor {
+                    format!(
+                        r#"=anchor apple generic and certificate leaf[subject.OU] = "{team}""#
+                    )
+                } else {
+                    format!(r#"=certificate leaf[subject.OU] = "{team}""#)
+                };
+                checked(
+                    "/usr/bin/codesign",
+                    &[
+                        "--verify".as_ref(),
+                        "--deep".as_ref(),
+                        "--strict".as_ref(),
+                        "-R".as_ref(),
+                        requirement.as_ref(),
+                        bundle.as_os_str(),
+                    ],
+                )
+                .with_context(|| format!("安装包签名未通过 TeamIdentifier/信任锚校验：{}", bundle.display()))?;
+            }
+            Ok(())
         }
         fn verify_signature(&self, bundle: &Path) -> anyhow::Result<()> {
             let executable = bundle
@@ -964,14 +1039,20 @@ mod runtime {
         if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return None;
         }
-        match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+        {
             Ok(file) => {
                 if fs2::FileExt::try_lock_exclusive(&file).is_err() {
                     return None;
                 }
                 Some(Some(file))
             }
-            Err(_) => Some(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
         }
     }
 
@@ -1105,8 +1186,19 @@ mod runtime {
             bail!("更新版本未高于当前 Codex++ 版本。");
         }
         // 先清掉以前失败 / 中断留下的事务目录，再建本次的。先置标记：等后台清理这一轮
-        // 结束（放开更新锁）后，它不会再补跑，helper 拿锁不会撞上。
+        // 结束（放开更新锁）后，它不会再补跑，helper 拿锁不会撞上；若启动失败则重置标记。
+        struct UpdateStartedGuard {
+            committed: bool,
+        }
+        impl Drop for UpdateStartedGuard {
+            fn drop(&mut self) {
+                if !self.committed {
+                    UPDATE_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         UPDATE_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut started_guard = UpdateStartedGuard { committed: false };
         cleanup_stale(&root);
         let transaction = root.join(transaction_dir_name(uuid::Uuid::new_v4()));
         // 先记下再建目录，之后启动 / 下次更新只按记录清理，不必列出 app 所在目录。
@@ -1117,7 +1209,9 @@ mod runtime {
                 serde_json::json!({"transaction":transaction,"message":format!("{error:#}")}),
             );
         }
-        fs::create_dir(&transaction)
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&transaction)
             .context("安装目录不可写；未请求提升权限，请在可写位置手动安装完整 app")?;
         fs::set_permissions(&transaction, fs::Permissions::from_mode(0o700))?;
         let plan = UpdatePlan {
@@ -1162,6 +1256,7 @@ mod runtime {
                 let state: serde_json::Value = serde_json::from_slice(&bytes)?;
                 if state["status"] == "ready" {
                     write_decision(&plan, "approve")?;
+                    started_guard.committed = true;
                     return Ok(());
                 }
                 if state["status"] == "failed" {
@@ -1197,6 +1292,7 @@ mod runtime {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(lock_path)?;
         fs2::FileExt::try_lock_exclusive(&lock).context("本安装目录已有另一个更新在进行")?;
         let mut approved = false;

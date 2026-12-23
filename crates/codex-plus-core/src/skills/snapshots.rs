@@ -8,7 +8,8 @@ pub(super) fn stage_snapshot(source: &Path, directory: &Path, digest: [u8; 32]) 
     let staging = directory.join(format!(".codex-plus-snapshot-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&staging)?;
     let result = (|| -> anyhow::Result<()> {
-        copy_dir_all_inner(&source, &staging, true, true)?;
+        let mut total_bytes = 0_u64;
+        copy_dir_all_inner(&source, &staging, true, true, true, 0, &mut total_bytes)?;
         anyhow::ensure!(skill_directory_digest(&staging)? == Some(digest), "复制期间 Skill 内容发生变化");
         Ok(())
     })();

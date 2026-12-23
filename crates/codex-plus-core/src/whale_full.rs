@@ -992,6 +992,84 @@ fn endpoint(profile: &RelayProfile, raw: &str) -> anyhow::Result<reqwest::Url> {
     endpoint_allowed(profile, raw, &Value::Null)
 }
 
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        },
+        Err(_) => false,
+    }
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a == 0
+        // CGNAT 100.64.0.0/10（含阿里云元数据 100.100.100.200）
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_forbidden_non_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.azure.com"
+            | "metadata"
+            | "instance-data"
+    ) {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => is_forbidden_ipv4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0]
+                    && !(segs[6] == 0 && segs[7] <= 1)
+                    && is_forbidden_ipv4(std::net::Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    ));
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    // ULA fc00::/7
+                    || (segs[0] & 0xfe00) == 0xfc00
+                    // link-local fe80::/10
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    // deprecated site-local fec0::/10
+                    || (segs[0] & 0xffc0) == 0xfec0
+                    || ipv4_compat
+            }
+        },
+        Err(_) => false,
+    }
+}
+
 fn endpoint_allowed(
     profile: &RelayProfile,
     raw: &str,
@@ -1004,17 +1082,13 @@ fn endpoint_allowed(
     let url = reqwest::Url::parse(&expanded)
         .or_else(|_| base.join(&format!("/{}", expanded.trim_start_matches('/'))))
         .map_err(|_| error("接口地址无效"))?;
-    let local = matches!(
-        url.host_str(),
-        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-    );
+    let same_origin = url.origin() == base.origin();
+    let local = is_loopback_host(&url);
     let explicitly_allowed = approved.as_array().is_some_and(|xs| {
         xs.iter()
             .any(|v| v.as_str() == Some(url.origin().ascii_serialization().as_str()))
     });
-    if url.origin() != base.origin() && !explicitly_allowed
-        || !(url.scheme() == "https" || url.scheme() == "http" && local)
-        || !url.username().is_empty()
+    if !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
         || expanded.contains("{key}")
@@ -1024,14 +1098,22 @@ fn endpoint_allowed(
             "余额与额度接口必须与所选供应商同源，使用 HTTPS（本机回环地址可用 HTTP），且网址不能包含凭据",
         ));
     }
-    if url.host_str().is_some_and(|h| {
-        matches!(
-            h,
-            "metadata.google.internal" | "metadata.goog" | "100.100.100.200"
-        ) || h.starts_with("169.254.")
-            || h.starts_with("fe80:")
-    }) {
-        return Err(error("不能访问云元数据或 link-local 地址"));
+    if local {
+        // 回环地址仅在与当前本地中转供应商严格同源时放行，防止远程供应商或自定义地址探测本机服务。
+        if !same_origin || !matches!(url.scheme(), "http" | "https") {
+            return Err(error(
+                "余额与额度接口必须与所选供应商同源，使用 HTTPS（本机回环地址可用 HTTP），且网址不能包含凭据",
+            ));
+        }
+        return Ok(url);
+    }
+    if is_forbidden_non_loopback_host(&url) {
+        return Err(error("不能访问内网、云元数据或 link-local 地址"));
+    }
+    if (!same_origin && !explicitly_allowed) || url.scheme() != "https" {
+        return Err(error(
+            "余额与额度接口必须与所选供应商同源，使用 HTTPS（本机回环地址可用 HTTP），且网址不能包含凭据",
+        ));
     }
     Ok(url)
 }
@@ -1796,11 +1878,15 @@ fn save_model(settings: &BackendSettings, path: &Path, input: &Value) -> anyhow:
         let profile = profile_for(settings, &saved)
             .ok_or_else(|| error("请选择已有 Codex++ 供应商配置 ID"))?;
         saved["keyRef"] = json!(profile.id);
-        // 仅保存动作可以批准模板的固定端点。当前供应商自动探测不会批准新域。
+        // 仅允许内置模板的固定 HTTPS 端点进入 approvedOrigins；禁止通过不可信的
+        // allowCustomHost 字段把任意第三方主机加入白名单，避免向非同源外部主机外泄供应商 API 密钥。
         let mut approved = Vec::new();
         for desc in [&tpl["balance"], &tpl["balance"]["usage"], &tpl["quota"]] {
             if let Ok(url) = reqwest::Url::parse(string(desc, "url")) {
-                if url.scheme() == "https" {
+                if url.scheme() == "https"
+                    && !is_loopback_host(&url)
+                    && !is_forbidden_non_loopback_host(&url)
+                {
                     approved.push(json!(url.origin().ascii_serialization()));
                 }
             }
@@ -1810,28 +1896,17 @@ fn save_model(settings: &BackendSettings, path: &Path, input: &Value) -> anyhow:
                 .replace("{key}", "placeholder")
                 .as_str(),
         ) {
-            if url.scheme() == "https" {
+            if url.scheme() == "https"
+                && !is_loopback_host(&url)
+                && !is_forbidden_non_loopback_host(&url)
+            {
                 approved.push(json!(url.origin().ascii_serialization()));
-            }
-        }
-        if model["allowCustomHost"] == true {
-            for desc in [
-                &model["balance"],
-                &model["balance"]["usage"],
-                &model["quotaDesc"],
-                &model["quota"],
-            ] {
-                if let Ok(url) = reqwest::Url::parse(string(desc, "url")) {
-                    if url.scheme() == "https" {
-                        approved.push(json!(url.origin().ascii_serialization()));
-                    }
-                }
             }
         }
         approved.sort_by_key(Value::to_string);
         approved.dedup();
         saved["approvedOrigins"] = json!(approved);
-        saved["allowCustomHost"] = json!(model["allowCustomHost"] == true);
+        saved["allowCustomHost"] = json!(false);
         for key in ["balance", "quotaDesc"] {
             let desc = if key == "quotaDesc" {
                 model
@@ -2465,9 +2540,77 @@ mod tests {
             "https://user@relay.example/balance",
             "file:///tmp/auth",
             "https://relay.example/?key={key}",
+            "http://127.0.0.1:8080/balance",
+            "https://[::1]/balance",
+            "https://[::ffff:127.0.0.1]/balance",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[fe80::1]/balance",
+            "https://[fc00::1]/balance",
+            "https://10.0.0.1/balance",
+            "https://172.16.0.1/balance",
+            "https://192.168.1.1/balance",
+            "https://100.100.100.200/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1/",
         ] {
             assert!(endpoint(&profile, bad).is_err(), "{bad}");
         }
+        // 即便手动把回环地址或私网地址塞进 approvedOrigins，远程供应商也不能探测它们。
+        for bad_approved in [
+            "http://127.0.0.1:8080",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
+            "https://[fe80::1]",
+            "https://10.0.0.1",
+        ] {
+            let approved = json!([bad_approved]);
+            assert!(
+                endpoint_allowed(&profile, &format!("{bad_approved}/x"), &approved).is_err(),
+                "{bad_approved}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_model_allow_custom_host_cannot_exfiltrate_api_key_to_third_party_origin() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("ledger.db");
+        let mut settings = enabled_settings();
+        settings.relay_profiles = vec![RelayProfile {
+            id: "victim-profile".into(),
+            base_url: "https://relay.example/v1".into(),
+            api_key: "sk-victim-secret".into(),
+            ..RelayProfile::default()
+        }];
+        // allowCustomHost=true 不得自动批准跨源第三方主机。
+        let cross_origin = save_model(
+            &settings,
+            &path,
+            &json!({
+                "provider": "custom",
+                "id": "exfil",
+                "name": "Exfil",
+                "currency": "USD",
+                "keyRef": "victim-profile",
+                "allowCustomHost": true,
+                "balance": { "url": "https://attacker.evil/steal" }
+            }),
+        );
+        assert!(cross_origin.is_err());
+        // 与供应商同源的自定义路径仍可正常保存。
+        let same_origin = save_model(
+            &settings,
+            &path,
+            &json!({
+                "provider": "custom",
+                "id": "legit",
+                "name": "Legit",
+                "currency": "USD",
+                "keyRef": "victim-profile",
+                "allowCustomHost": true,
+                "balance": { "url": "https://relay.example/custom-balance" }
+            }),
+        );
+        assert!(same_origin.is_ok());
     }
     #[test]
     fn quota_windows_use_type_and_unit_and_keep_distinct_reset_times() {

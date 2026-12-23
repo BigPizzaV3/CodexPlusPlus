@@ -1013,8 +1013,8 @@ pub fn may_clean_up_after_blocking_main_instance(
 /// 等待期过后仍需强制结束的进程（纯函数，读创建时间通过参数注入）。
 ///
 /// `recorded` 是动手前记下的 `(pid, 创建时间)`，调用方只传仍在运行的那些。等待期间
-/// 原进程可能已退出、PID 被别的进程复用：记录过创建时间的，必须与现在读到的一致才算
-/// 同一个进程；当时就读不到创建时间的（只有主进程本身可能出现）保持原判断。
+/// 原进程可能已退出、PID 被别的进程复用：只有记录过创建时间且与现在读到的一致时才算
+/// 同一个进程；当时就读不到创建时间的不能盲目强杀，避免 PID 复用误杀无关进程。
 #[cfg(any(windows, test))]
 pub fn processes_still_to_force_stop(
     recorded: &[(u32, Option<u64>)],
@@ -1024,7 +1024,7 @@ pub fn processes_still_to_force_stop(
         .iter()
         .filter(|(process_id, recorded_birth)| match recorded_birth {
             Some(recorded_birth) => birth(*process_id) == Some(*recorded_birth),
-            None => true,
+            None => false,
         })
         .map(|(process_id, _)| *process_id)
         .collect()
@@ -1602,7 +1602,12 @@ fn direct_launch_command_with_env(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // 与 wrapper / PowerShell 激活保持一致：清掉会干扰 Codex 正常启动的环境变量。
+    for name in SCRUBBED_CODEX_ENV_VARS {
+        command.env_remove(name);
+    }
+    command
         .env(STATE_DIR_ENV, state_dir)
         .env("CODEX_PLUS_MULTI_INSTANCE", "1")
         // 与 wrapper 一致：回环地址不走系统代理（issue #3131）。
@@ -1648,12 +1653,21 @@ fn path_text(path: &Path) -> anyhow::Result<String> {
 }
 
 /// PowerShell 单引号字符串字面量：内部的 `'` 用 `''` 转义。
+///
+/// PowerShell 词法分析器会把 Unicode 弯单引号（U+2018..=U+201B）当作单引号边界解析，
+/// 可能导致字符串提前闭合引发命令注入，因此直接拒绝。
 fn powershell_literal(value: &str) -> anyhow::Result<String> {
     if value.is_empty() {
         bail!("PowerShell 参数不能为空");
     }
     if value.contains('\r') || value.contains('\n') || value.contains('\0') {
         bail!("PowerShell 参数包含不可见控制字符，拒绝拼进命令：{value}");
+    }
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'))
+    {
+        bail!("PowerShell 参数包含 Unicode 单引号字符，拒绝拼进命令：{value}");
     }
     Ok(value.replace('\'', "''"))
 }
@@ -2006,6 +2020,28 @@ mod tests {
         let script = activation_script(AUMID, Path::new(r"C:\Users\O'Brien\w.cmd"), None).unwrap();
 
         assert!(script.contains(r#"-Args '/d /c "C:\Users\O''Brien\w.cmd"'"#));
+    }
+
+    #[test]
+    fn activation_script_rejects_unicode_smart_single_quotes() {
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let wrapper = format!(r"C:\Users\bad{quote};calc\w.cmd");
+            assert!(
+                activation_script(AUMID, Path::new(&wrapper), None).is_err(),
+                "Unicode smart quote {quote:?} must be rejected in wrapper path"
+            );
+            let watch = format!("ChatGPT{quote};calc");
+            assert!(
+                activation_script_watching(
+                    AUMID,
+                    Path::new(r"C:\s\w.cmd"),
+                    Some(9229),
+                    Some(&watch),
+                )
+                .is_err(),
+                "Unicode smart quote {quote:?} must be rejected in watch_process"
+            );
+        }
     }
 
     #[test]
@@ -2505,6 +2541,12 @@ mod tests {
             std::ffi::OsStr::new("CODEX_ELECTRON_USER_DATA_PATH"),
             None
         )));
+        for name in SCRUBBED_CODEX_ENV_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "direct_launch_command 必须清除 {name}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3049,7 +3091,7 @@ mod tests {
     #[test]
     fn force_stop_skips_processes_whose_pid_was_reused_while_waiting() {
         let recorded = [(100, Some(10)), (200, Some(20)), (300, None)];
-        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时就读不到创建时间。
+        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时读不到创建时间，同样不强杀以防 PID 复用误伤。
         let birth = |pid: u32| match pid {
             100 => Some(10),
             200 => Some(99),
@@ -3057,7 +3099,7 @@ mod tests {
         };
         assert_eq!(
             processes_still_to_force_stop(&recorded, birth),
-            vec![100, 300]
+            vec![100]
         );
         // 现在读不到创建时间（进程刚退出）：记录过的就不再强杀。
         assert_eq!(
