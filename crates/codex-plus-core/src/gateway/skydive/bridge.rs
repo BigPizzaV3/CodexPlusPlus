@@ -56,9 +56,12 @@ mod darwin_libproc {
 
     const PROC_ALL_PIDS: u32 = 1;
     const PROC_PIDLISTFDS: i32 = 1;
+    const PROC_PIDTBSDINFO: i32 = 3;
     const PROX_FDTYPE_SOCKET: u32 = 2;
     const PROC_PIDFDSOCKETINFO: i32 = 3;
     const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
+    const PROC_BSDINFO_BUFFER_SIZE: usize = 256;
+    const OFFSET_PBI_UID: usize = 20;
 
     // 经本机 macOS SDK `<sys/proc_info.h>` (arm64 / x86_64) 实测核验的字节偏移。
     const SOCKET_FDINFO_SIZE: usize = 792;
@@ -237,6 +240,28 @@ mod darwin_libproc {
         }
     }
 
+    pub fn lookup_pid_uid(pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        let mut buf = [0u8; PROC_BSDINFO_BUFFER_SIZE];
+        let bytes = unsafe {
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as i32,
+            )
+        };
+        if (bytes as usize) < OFFSET_PBI_UID + 4 {
+            return None;
+        }
+        Some(u32::from_ne_bytes(
+            buf[OFFSET_PBI_UID..OFFSET_PBI_UID + 4].try_into().unwrap(),
+        ))
+    }
+
     pub fn lookup_local_tcp_owner(
         peer_addr: SocketAddr,
         listener_port: u16,
@@ -296,6 +321,19 @@ pub fn lookup_local_tcp_owner(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (peer_addr, listener_port);
+        None
+    }
+}
+
+#[cfg(unix)]
+fn lookup_pid_uid(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_libproc::lookup_pid_uid(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
         None
     }
 }
@@ -726,8 +764,12 @@ fn spawn_local_proxy_loop(
     exclude_ports: Arc<Vec<u16>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let listener_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(DEFAULT_PROXY_PORT);
         loop {
-            let Ok((stream, _peer_addr)) = listener.accept().await else {
+            let Ok((stream, peer_addr)) = listener.accept().await else {
                 break;
             };
             let _ = stream.set_nodelay(true);
@@ -739,10 +781,34 @@ fn spawn_local_proxy_loop(
             let exclude_c = Arc::clone(&exclude_ports);
 
             tokio::spawn(async move {
+                let owner = tokio::task::spawn_blocking(move || {
+                    lookup_local_tcp_owner(peer_addr, listener_port)
+                })
+                .await
+                .ok()
+                .flatten();
+                #[cfg(unix)]
+                if let Some(ref proc_id) = owner {
+                    let current_uid = unsafe { libc::getuid() };
+                    let peer_pid = proc_id.pid;
+                    let peer_uid =
+                        tokio::task::spawn_blocking(move || lookup_pid_uid(peer_pid))
+                            .await
+                            .ok()
+                            .flatten();
+                    if peer_uid.is_some_and(|uid| uid != current_uid) {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "skydive.bridge.proxy_client_rejected",
+                            json!({ "reason": "uid_mismatch" }),
+                        );
+                        return;
+                    }
+                }
                 let enabled = intercept_c.load(Ordering::Acquire);
                 if let Err(_) = handle_unified_proxy_client(
                     stream,
                     enabled,
+                    owner,
                     cfg_c,
                     tls_c,
                     binding_c,
@@ -765,9 +831,11 @@ fn spawn_local_proxy_loop(
 /// 该端口专供用户在 Clash / Surge / Proxifier 等代理工具中按 `PROCESS-NAME,Skydive` 规则分流，
 /// 因此仅在 `enabled` 为真且目标精确匹配 `chatgpt.com:443` 时进入本地 TLS 桥接，
 /// 其余一切域名（包括 `ab.chatgpt.com`）均 L4 透明透传。
+#[allow(clippy::too_many_arguments)]
 async fn handle_unified_proxy_client(
     stream: TcpStream,
     intercept_enabled: bool,
+    owner: Option<ProcessIdentity>,
     cfg: Arc<BridgeProxyConfig>,
     tls_acceptor: TlsAcceptor,
     binding: Arc<Binding>,
@@ -785,6 +853,7 @@ async fn handle_unified_proxy_client(
         handle_socks5_client(
             stream,
             intercept_enabled,
+            owner,
             cfg,
             tls_acceptor,
             binding,
@@ -796,6 +865,7 @@ async fn handle_unified_proxy_client(
         handle_http_connect_client(
             stream,
             intercept_enabled,
+            owner,
             cfg,
             tls_acceptor,
             binding,
@@ -813,9 +883,48 @@ pub(crate) fn is_chatgpt_host(host: &str) -> bool {
     host.trim_end_matches('.').eq_ignore_ascii_case("chatgpt.com")
 }
 
+async fn should_intercept_local_proxy(
+    intercept_enabled: bool,
+    target_host: &str,
+    target_port: u16,
+    cfg: &Arc<BridgeProxyConfig>,
+    owner: Option<&ProcessIdentity>,
+) -> bool {
+    if !intercept_enabled || !is_chatgpt_host(target_host) || target_port != 443 {
+        return false;
+    }
+    if !cfg.require_official_signature {
+        return true;
+    }
+    let cfg_check = Arc::clone(cfg);
+    let owner_check = owner.cloned();
+    let decision = tokio::task::spawn_blocking(move || {
+        cfg_check.classify_intercept(owner_check.as_ref())
+    })
+    .await
+    .unwrap_or(InterceptDecision::UnknownOwner);
+    if decision != InterceptDecision::Intercept {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "skydive.bridge.proxy_intercept_rejected",
+            json!({
+                "reason": match decision {
+                    InterceptDecision::UnknownOwner => "unknown_owner",
+                    InterceptDecision::SignatureRejected => "signature_rejected",
+                    _ => "other_process",
+                },
+                "process_name": owner.map(|o| o.process_name.as_str()),
+            }),
+        );
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_socks5_client(
     mut stream: TcpStream,
     intercept_enabled: bool,
+    owner: Option<ProcessIdentity>,
     cfg: Arc<BridgeProxyConfig>,
     tls_acceptor: TlsAcceptor,
     binding: Arc<Binding>,
@@ -872,7 +981,9 @@ async fn handle_socks5_client(
     .await
     .map_err(|_| anyhow!("SOCKS5 握手超时"))??;
 
-    let intercept = intercept_enabled && is_chatgpt_host(&target_host) && target_port == 443;
+    let intercept =
+        should_intercept_local_proxy(intercept_enabled, &target_host, target_port, &cfg, owner.as_ref())
+            .await;
     if intercept {
         stats.intercepted_connections.fetch_add(1, Ordering::Relaxed);
         stream
@@ -901,9 +1012,11 @@ async fn handle_socks5_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_connect_client(
     mut stream: TcpStream,
     intercept_enabled: bool,
+    owner: Option<ProcessIdentity>,
     cfg: Arc<BridgeProxyConfig>,
     tls_acceptor: TlsAcceptor,
     binding: Arc<Binding>,
@@ -943,7 +1056,9 @@ async fn handle_http_connect_client(
         bail!("非 CONNECT 方法");
     }
     let (target_host, target_port) = parse_connect_authority(authority)?;
-    let intercept = intercept_enabled && is_chatgpt_host(&target_host) && target_port == 443;
+    let intercept =
+        should_intercept_local_proxy(intercept_enabled, &target_host, target_port, &cfg, owner.as_ref())
+            .await;
     if intercept {
         stats.intercepted_connections.fetch_add(1, Ordering::Relaxed);
         stream
@@ -1295,20 +1410,36 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-/// 将可能的 absolute-form URI（如 `https://chatgpt.com/realtime/sd?dcid=0`）归一化为 origin-form。
-fn normalize_request_target(raw: &str) -> String {
+/// 将合法的 origin-form 或指向 `chatgpt.com` 的 absolute-form URI 归一化为 origin-form；
+/// 拒绝空串、含空白/控制字符、`//` 开头、非 `chatgpt.com` 域及 `@attacker` / `.attacker` 等权威部注入目标。
+fn normalize_request_target(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     if raw.starts_with('/') {
-        return raw.to_string();
-    }
-    if let Ok(url) = reqwest::Url::parse(raw) {
-        let mut out = url.path().to_string();
-        if let Some(q) = url.query() {
-            out.push('?');
-            out.push_str(q);
+        if raw.starts_with("//") {
+            return None;
         }
-        return out;
+        return Some(raw.to_string());
     }
-    raw.to_string()
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str() != Some("chatgpt.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path();
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    let mut out = path.to_string();
+    if let Some(q) = url.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    Some(out)
 }
 
 async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1350,7 +1481,8 @@ async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         .ok_or(ReadRequestError::Status(400, "invalid_request"))?;
     let version = parts.next().unwrap_or("HTTP/1.1");
     let http_1_0 = version.eq_ignore_ascii_case("HTTP/1.0");
-    let target = normalize_request_target(raw_target);
+    let target = normalize_request_target(raw_target)
+        .ok_or(ReadRequestError::Status(400, "invalid_request_target"))?;
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -1759,44 +1891,108 @@ async fn forward_to_real_chatgpt(
 
     let mut used_direct_dns = false;
     let mut used_proxy = false;
-    let (client, target_url) = if let Some(origin) = cfg.fallback_http_origin_override.as_deref() {
-        let client = match cached_fallback_client(FallbackClientTarget::DirectOverride) {
-            Ok(c) => c,
-            Err(code) => {
-                return record_fallback_error(stats, &req.method, path_only, code, started, false);
-            }
+    let (client, target_url, expected_host) =
+        if let Some(origin) = cfg.fallback_http_origin_override.as_deref() {
+            let Ok(origin_url) = reqwest::Url::parse(origin) else {
+                return BridgeResponse::error(
+                    400,
+                    "invalid_request_target",
+                    "Invalid fallback origin configuration.",
+                );
+            };
+            let client = match cached_fallback_client(FallbackClientTarget::DirectOverride) {
+                Ok(c) => c,
+                Err(code) => {
+                    return record_fallback_error(
+                        stats,
+                        &req.method,
+                        path_only,
+                        code,
+                        started,
+                        false,
+                    );
+                }
+            };
+            (
+                client,
+                format!("{}{}", origin.trim_end_matches('/'), req.target),
+                origin_url.host_str().map(str::to_string),
+            )
+        } else if let Some(proxy_url) = dns::resolve_reqwest_proxy_url(exclude_ports).await {
+            used_proxy = true;
+            let client = match cached_fallback_client(FallbackClientTarget::Proxy(proxy_url)) {
+                Ok(c) => c,
+                Err(code) => {
+                    return record_fallback_error(
+                        stats,
+                        &req.method,
+                        path_only,
+                        code,
+                        started,
+                        true,
+                    );
+                }
+            };
+            (
+                client,
+                format!("https://chatgpt.com{}", req.target),
+                Some("chatgpt.com".to_string()),
+            )
+        } else {
+            used_direct_dns = true;
+            let Ok(ip) = dns::resolve_ipv4_bypassing_hosts("chatgpt.com", &cfg.dns_servers).await
+            else {
+                return record_fallback_error(
+                    stats,
+                    &req.method,
+                    path_only,
+                    "upstream_dns_failed",
+                    started,
+                    false,
+                );
+            };
+            let client = match cached_fallback_client(FallbackClientTarget::ResolvedIpv4(ip)) {
+                Ok(c) => c,
+                Err(code) => {
+                    return record_fallback_error(
+                        stats,
+                        &req.method,
+                        path_only,
+                        code,
+                        started,
+                        false,
+                    );
+                }
+            };
+            (
+                client,
+                format!("https://chatgpt.com{}", req.target),
+                Some("chatgpt.com".to_string()),
+            )
         };
-        (client, format!("{}{}", origin.trim_end_matches('/'), req.target))
-    } else if let Some(proxy_url) = dns::resolve_reqwest_proxy_url(exclude_ports).await {
-        used_proxy = true;
-        let client = match cached_fallback_client(FallbackClientTarget::Proxy(proxy_url)) {
-            Ok(c) => c,
-            Err(code) => {
-                return record_fallback_error(stats, &req.method, path_only, code, started, true);
-            }
-        };
-        (client, format!("https://chatgpt.com{}", req.target))
-    } else {
-        used_direct_dns = true;
-        let Ok(ip) = dns::resolve_ipv4_bypassing_hosts("chatgpt.com", &cfg.dns_servers).await
-        else {
-            return record_fallback_error(
-                stats,
-                &req.method,
-                path_only,
-                "upstream_dns_failed",
-                started,
-                false,
-            );
-        };
-        let client = match cached_fallback_client(FallbackClientTarget::ResolvedIpv4(ip)) {
-            Ok(c) => c,
-            Err(code) => {
-                return record_fallback_error(stats, &req.method, path_only, code, started, false);
-            }
-        };
-        (client, format!("https://chatgpt.com{}", req.target))
+
+    let Ok(parsed_target_url) = reqwest::Url::parse(&target_url) else {
+        return BridgeResponse::error(
+            400,
+            "invalid_request_target",
+            "Malformed request target URL.",
+        );
     };
+    if !req.target.starts_with('/')
+        || req.target.starts_with("//")
+        || !parsed_target_url.username().is_empty()
+        || parsed_target_url.password().is_some()
+        || parsed_target_url.host_str() != expected_host.as_deref()
+        || (cfg.fallback_http_origin_override.is_none()
+            && (parsed_target_url.scheme() != "https"
+                || parsed_target_url.host_str() != Some("chatgpt.com")))
+    {
+        return BridgeResponse::error(
+            400,
+            "invalid_request_target",
+            "Request target must remain on chatgpt.com.",
+        );
+    }
 
     // 基于 hop-by-hop 黑名单完整透传官方请求头（保留 X-OpenAI-Product-Sku、x-openai-codex-pricing-chooser、
     // originator、OAI-App-Brand、openai-sentinel-*、Authorization、Cookie 等，并支持多值头）。
@@ -1818,7 +2014,7 @@ async fn forward_to_real_chatgpt(
         }
     }
 
-    let mut builder = client.request(method, &target_url).headers(header_map);
+    let mut builder = client.request(method, parsed_target_url).headers(header_map);
     if !req.body.is_empty() {
         builder = builder.body(req.body.clone());
     } else if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -1974,5 +2170,40 @@ async fn forward_to_real_chatgpt(
         headers: out_headers,
         body: BridgeBody::Buffered(body),
         hangup_session_id: None,
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_request_target_accepts_origin_and_chatgpt_absolute_only() {
+        assert_eq!(
+            normalize_request_target("/backend-api/wham/usage?source=skydive").as_deref(),
+            Some("/backend-api/wham/usage?source=skydive")
+        );
+        assert_eq!(
+            normalize_request_target("https://chatgpt.com/realtime/sd?dcid=0").as_deref(),
+            Some("/realtime/sd?dcid=0")
+        );
+        for bad in [
+            "",
+            "@attacker.example/steal",
+            ".attacker.example/steal",
+            "//attacker.example/steal",
+            "https://attacker.example/steal",
+            "https://chatgpt.com@attacker.example/steal",
+            "https://ab.chatgpt.com/api",
+            "/path with space",
+            "/path\r\nX-Injected: 1",
+            "https://chatgpt.com//attacker.example/steal",
+        ] {
+            assert_eq!(
+                normalize_request_target(bad),
+                None,
+                "invalid target should be rejected: {bad:?}"
+            );
+        }
     }
 }

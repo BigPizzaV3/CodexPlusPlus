@@ -661,9 +661,9 @@ async fn handle_images(
         if upstream.is_success() {
             if gateway.inline_image_urls_for(agent)
                 && let Ok(client) =
-                    crate::http_client::proxied_client_for_relay(&relay.user_agent, &relay)
+                    crate::gateway::images::image_download_client_for_relay(&relay)
             {
-                // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
+                // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理且禁用重定向。
                 answer = crate::gateway::images::inline_image_urls(answer, &client).await;
             }
             // OpenAI Images 兼容：Grok Imagine 等上游成功 JSON 响应缺少 created 时补齐 Unix 秒整数（#3907）。
@@ -1619,6 +1619,7 @@ async fn handle_claude_messages(
                 &trace,
                 response,
                 wants_stream,
+                redaction_session.as_ref(),
                 remote_addr_text.as_deref(),
             )
             .await
@@ -1868,20 +1869,22 @@ fn is_client_rejection(error: &anyhow::Error) -> bool {
             .is_some()
 }
 
-/// Anthropic 上游原样转发：失败响应体本来就是 Anthropic 格式，原样回给客户端。
+/// Anthropic 上游原样转发：失败响应体本来就是 Anthropic 格式，原样回给客户端；
+/// 成功响应按本次请求的脱敏会话还原 `{{redact-XXXX}}` 占位符。
 async fn write_native(
     stream: &mut tokio::net::TcpStream,
     request_log: &mut ProxyRequestLog,
     trace: &crate::request_log::RequestTrace,
     mut response: NativeAnthropicResponse,
     wants_stream: bool,
+    redaction_session: Option<&crate::gateway::redaction::RedactionSession>,
     remote_addr_text: Option<&str>,
 ) -> anyhow::Result<()> {
+    let active_redaction = redaction_session.filter(|s| s.has_replacements());
     request_log.record_trace(trace, response.status_code, response.is_stream);
-    if let Some(body) = response.buffered_body.take() {
+    if let Some(mut body) = response.buffered_body.take() {
         if super::capture::is_enabled() {
             super::capture::set_upstream_response(&request_log.entry.id, response.status_code, &body);
-            super::capture::set_downstream_response(&request_log.entry.id, response.status_code, &body);
         }
         if !(200..300).contains(&response.status_code) {
             let (message, _, _, _) = crate::protocol_proxy::upstream_error_parts(
@@ -1893,6 +1896,13 @@ async fn write_native(
                 &crate::protocol_proxy::http_status_line(response.status_code),
                 message,
             );
+        } else if let Some(session) = active_redaction
+            && let Ok(text) = std::str::from_utf8(&body)
+        {
+            body = session.restore_json_encoded_bytes(text).into_bytes();
+        }
+        if super::capture::is_enabled() {
+            super::capture::set_downstream_response(&request_log.entry.id, response.status_code, &body);
         }
         write_with_retry_after(
             stream,
@@ -1926,7 +1936,12 @@ async fn write_native(
         {
             request_log.entry.stream = true;
             write_stream_headers(stream).await?;
-            let sse = anthropic_message_to_sse(&message);
+            let mut sse = anthropic_message_to_sse(&message);
+            if let Some(session) = active_redaction
+                && let Ok(text) = std::str::from_utf8(&sse)
+            {
+                sse = session.restore_json_encoded_bytes(text).into_bytes();
+            }
             if super::capture::is_enabled() {
                 super::capture::set_downstream_response(&request_log.entry.id, 200, &sse);
             }
@@ -1935,16 +1950,24 @@ async fn write_native(
             request_log.record_stream(None, None, None);
             return Ok(());
         }
-        if super::capture::is_enabled() {
-            super::capture::set_downstream_response(&request_log.entry.id, 200, &body);
+        let mut out_body = body;
+        if let Some(session) = active_redaction
+            && let Ok(text) = std::str::from_utf8(&out_body)
+        {
+            out_body = session.restore_json_encoded_bytes(text).into_bytes();
         }
-        write_http_response(stream, "200 OK", &response.content_type, &body).await?;
+        if super::capture::is_enabled() {
+            super::capture::set_downstream_response(&request_log.entry.id, 200, &out_body);
+        }
+        write_http_response(stream, "200 OK", &response.content_type, &out_body).await?;
         stream.shutdown().await?;
         request_log.record_stream(None, None, None);
         return Ok(());
     }
     write_stream_headers(stream).await?;
     let mut observer = AnthropicSseObserver::default();
+    let mut restorer = active_redaction.map(|s| s.stream_restorer(true));
+    let mut utf8_pending: Vec<u8> = Vec::new();
     let mut chunks = upstream.bytes_stream();
     let mut failure = None;
     let idle_timeout = crate::launcher::upstream_stream_idle_timeout();
@@ -1978,15 +2001,40 @@ async fn write_native(
                     request_log.entry.usage = observer.usage();
                     if super::capture::is_enabled() {
                         super::capture::append_upstream_response(&request_log.entry.id, Some(200), &bytes);
-                        super::capture::append_downstream_response(&request_log.entry.id, Some(200), &bytes);
                     }
-                    stream.write_all(&bytes).await?;
+                    if let Some(restorer) = restorer.as_mut() {
+                        let out = restore_stream_chunk(restorer, &mut utf8_pending, &bytes);
+                        if !out.is_empty() {
+                            if super::capture::is_enabled() {
+                                super::capture::append_downstream_response(&request_log.entry.id, Some(200), &out);
+                            }
+                            stream.write_all(&out).await?;
+                        }
+                    } else {
+                        if super::capture::is_enabled() {
+                            super::capture::append_downstream_response(&request_log.entry.id, Some(200), &bytes);
+                        }
+                        stream.write_all(&bytes).await?;
+                    }
                 }
             }
             Err(reason) => {
                 failure = Some(reason);
                 break;
             }
+        }
+    }
+    if let Some(restorer) = restorer.as_mut() {
+        let mut flushed = restorer.finish().into_bytes();
+        if !utf8_pending.is_empty() {
+            flushed.extend_from_slice(&utf8_pending);
+            utf8_pending.clear();
+        }
+        if !flushed.is_empty() {
+            if super::capture::is_enabled() {
+                super::capture::append_downstream_response(&request_log.entry.id, Some(200), &flushed);
+            }
+            stream.write_all(&flushed).await?;
         }
     }
     if failure.is_none() && !observer.stopped {
@@ -2068,7 +2116,52 @@ fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
     })
 }
 
+/// 处理原生 SSE 流分片还原，兼容跨 TCP 包切分的多字节 UTF-8 序列。
+fn restore_stream_chunk(
+    restorer: &mut crate::gateway::redaction::StreamRestorer<'_>,
+    utf8_pending: &mut Vec<u8>,
+    bytes: &[u8],
+) -> Vec<u8> {
+    if utf8_pending.is_empty()
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return restorer.push(text).into_bytes();
+    }
+    utf8_pending.extend_from_slice(bytes);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < utf8_pending.len() {
+        match std::str::from_utf8(&utf8_pending[offset..]) {
+            Ok(valid) => {
+                out.extend_from_slice(restorer.push(valid).as_bytes());
+                offset = utf8_pending.len();
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&utf8_pending[offset..offset + valid_len])
+                    {
+                        out.extend_from_slice(restorer.push(valid).as_bytes());
+                    }
+                    offset += valid_len;
+                }
+                if let Some(invalid_len) = err.error_len() {
+                    out.extend_from_slice(restorer.finish().as_bytes());
+                    out.extend_from_slice(&utf8_pending[offset..offset + invalid_len]);
+                    offset += invalid_len;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    utf8_pending.drain(..offset);
+    out
+}
+
 /// 旁路观察原样转发的 Anthropic 事件流：只取 usage 和是否收到 message_stop。
+const MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES: usize = 512 * 1024;
+
 #[derive(Default)]
 struct AnthropicSseObserver {
     buffer: String,
@@ -2081,7 +2174,80 @@ struct AnthropicSseObserver {
 }
 
 impl AnthropicSseObserver {
+    fn process_event_block(&mut self, block: &str) {
+        let Some(data) = block.lines().find_map(|line| line.strip_prefix("data:")) else {
+            return;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let usage = match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => event.pointer("/message/usage"),
+            Some("message_delta") => event.get("usage"),
+            Some("message_stop") => {
+                self.stopped = true;
+                None
+            }
+            _ => None,
+        };
+        if let Some(usage) = usage {
+            let number = |key: &str| usage.get(key).and_then(Value::as_u64);
+            if let Some(input) = number("input_tokens") {
+                self.input_tokens = input
+                    + number("cache_read_input_tokens").unwrap_or(0)
+                    + number("cache_creation_input_tokens").unwrap_or(0);
+            }
+            if let Some(cached) = number("cache_read_input_tokens") {
+                self.cached_tokens = cached;
+                self.cached_tokens_known = true;
+            }
+            if let Some(output) = number("output_tokens") {
+                self.output_tokens = output;
+            }
+        }
+    }
+
+    fn trim_oversized_buffer(&mut self) {
+        if self.buffer.len() > MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES {
+            let keep_nl = self.buffer.ends_with('\n');
+            self.buffer.clear();
+            if keep_nl {
+                self.buffer.push('\n');
+            }
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() > MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES {
+            self.buffer.clear();
+            let text = String::from_utf8_lossy(bytes);
+            let normalized = if text.contains('\r') {
+                std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+            } else {
+                text
+            };
+            let mut rest = normalized.as_ref();
+            while let Some(index) = rest.find("\n\n") {
+                let block = &rest[..index];
+                if block.len() <= MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES {
+                    self.process_event_block(block);
+                }
+                rest = &rest[index + 2..];
+            }
+            if rest.len() <= MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES {
+                self.buffer.push_str(rest);
+            } else if rest.ends_with('\n') {
+                self.buffer.push('\n');
+            }
+            return;
+        }
+        if self.buffer.len().saturating_add(bytes.len()) > MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES {
+            let keep_nl = self.buffer.ends_with('\n');
+            self.buffer.clear();
+            if keep_nl {
+                self.buffer.push('\n');
+            }
+        }
         self.buffer.push_str(&String::from_utf8_lossy(bytes));
         // 有的上游用 CRLF 分隔事件；缓冲里只留着没切完的尾巴，统一换成 LF 再切。
         if self.buffer.contains('\r') {
@@ -2090,37 +2256,9 @@ impl AnthropicSseObserver {
         while let Some(index) = self.buffer.find("\n\n") {
             let block = self.buffer[..index].to_string();
             self.buffer.drain(..index + 2);
-            let Some(data) = block.lines().find_map(|line| line.strip_prefix("data:")) else {
-                continue;
-            };
-            let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            let usage = match event.get("type").and_then(Value::as_str) {
-                Some("message_start") => event.pointer("/message/usage"),
-                Some("message_delta") => event.get("usage"),
-                Some("message_stop") => {
-                    self.stopped = true;
-                    None
-                }
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                let number = |key: &str| usage.get(key).and_then(Value::as_u64);
-                if let Some(input) = number("input_tokens") {
-                    self.input_tokens = input
-                        + number("cache_read_input_tokens").unwrap_or(0)
-                        + number("cache_creation_input_tokens").unwrap_or(0);
-                }
-                if let Some(cached) = number("cache_read_input_tokens") {
-                    self.cached_tokens = cached;
-                    self.cached_tokens_known = true;
-                }
-                if let Some(output) = number("output_tokens") {
-                    self.output_tokens = output;
-                }
-            }
+            self.process_event_block(&block);
         }
+        self.trim_oversized_buffer();
     }
 
     fn usage(&self) -> Option<crate::request_log::RequestUsage> {
@@ -3040,5 +3178,150 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(json_body).unwrap();
         assert_eq!(parsed["error"]["code"], proxy_memory::PRESSURE_CODE);
+    }
+
+    #[test]
+    fn native_observer_caps_buffer_on_malformed_stream_and_still_tracks_subsequent_stop() {
+        let mut observer = AnthropicSseObserver::default();
+        let junk = vec![b'x'; MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES + 128 * 1024];
+        observer.push(&junk);
+        assert!(
+            observer.buffer.len() <= MAX_ANTHROPIC_OBSERVER_BUFFER_BYTES,
+            "observer buffer must stay bounded: {}",
+            observer.buffer.len()
+        );
+        observer.push(b"\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert!(observer.stopped);
+    }
+
+    #[tokio::test]
+    async fn handle_claude_messages_restores_redaction_on_native_anthropic_stream_and_json() {
+        use crate::gateway::redaction::{RedactionRule, RedactionSettings};
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Echo {{redact-0001}}"}],
+                "usage": {"input_tokens": 5, "output_tokens": 3}
+            })))
+            .up_to_n_times(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Key {{redact-0001}} ok\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+
+        let mut gateway = GatewaySettings::default();
+        gateway.redaction = RedactionSettings {
+            enabled: true,
+            builtin_patterns: false,
+            rules: vec![RedactionRule {
+                id: "r1".into(),
+                name: "secret".into(),
+                pattern: "TOPSECRET_VALUE_999".into(),
+                is_regex: false,
+                enabled: true,
+            }],
+        };
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "native-anthropic-redact".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::AnthropicMessages,
+                base_url: format!("{}/v1", upstream.uri()),
+                api_key: "sk-ant-mock".into(),
+                model_list: "claude-sonnet".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.bindings.insert(
+            "claude".into(),
+            AgentBinding {
+                enabled: true,
+                model: "claude-sonnet".into(),
+                ..Default::default()
+            },
+        );
+
+        // 1. 非流式响应还原
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let body = serde_json::to_vec(&json!({
+            "model": "claude-sonnet",
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{"role": "user", "content": "Use TOPSECRET_VALUE_999"}]
+        }))
+        .unwrap();
+        handle_claude_messages(
+            &mut server,
+            &gateway,
+            ToolId::Claude,
+            Dialect::Anthropic,
+            "POST",
+            "/gw/claude/v1/messages",
+            "POST /gw/claude/v1/messages HTTP/1.1\r\n",
+            body,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.contains("Echo TOPSECRET_VALUE_999"),
+            "非流式 Anthropic 原生响应应还原脱敏占位符: {response}"
+        );
+        assert!(!response.contains("{{redact-0001}}"), "{response}");
+
+        // 2. 流式 SSE 响应还原
+        let mut client2 = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server2, _) = listener.accept().await.unwrap();
+        let body2 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet",
+            "max_tokens": 16,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Use TOPSECRET_VALUE_999"}]
+        }))
+        .unwrap();
+        handle_claude_messages(
+            &mut server2,
+            &gateway,
+            ToolId::Claude,
+            Dialect::Anthropic,
+            "POST",
+            "/gw/claude/v1/messages",
+            "POST /gw/claude/v1/messages HTTP/1.1\r\n",
+            body2,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut sse_response = String::new();
+        client2.read_to_string(&mut sse_response).await.unwrap();
+        assert!(
+            sse_response.contains("TOPSECRET_VALUE_999"),
+            "流式 Anthropic 原生响应应跨事件还原脱敏占位符: {sse_response}"
+        );
+        assert!(!sse_response.contains("{{redact-0001}}"), "{sse_response}");
     }
 }
