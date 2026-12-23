@@ -1086,6 +1086,7 @@
     "已归档": "Archived",
     "已恢复 Codex 原始外观。": "Restored Codex to its original appearance.",
     "已恢复 Codex 原始外观，下次启动 Codex 生效。": "Original Codex appearance restored. Takes effect the next time you launch Codex.",
+    "已恢复原来的登录身份": "Restored original sign-in identity",
     "已打开": "Open",
     "已打开：下面的覆盖在页面重新加载后生效。": "Enabled: overrides below take effect after reloading the page.",
     "已扫码，请在手机上确认": "Scanned. Confirm on your phone",

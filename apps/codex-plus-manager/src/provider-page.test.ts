@@ -10,6 +10,8 @@ const fragments = new URL("assets/inject/renderer-inject/", root);
 const editingSource = await readFile(new URL("42-provider-editing.generated.js", fragments), "utf8");
 const pageSource = await readFile(new URL("43-provider-page.js", fragments), "utf8");
 const gatewaySource = await readFile(new URL("44-provider-gateway.js", fragments), "utf8");
+const styleSource = await readFile(new URL("10-style.js", fragments), "utf8");
+const toastSource = await readFile(new URL("80-session-share.js", fragments), "utf8");
 const renderer = await readFile(new URL("assets/inject/renderer-inject.js", root), "utf8");
 
 function loadEditing(): any {
@@ -955,19 +957,22 @@ describe("供应商页的网关页签（44 分片）", () => {
     await savedToast.options.onAction();
     assert.equal(page.calls.filter((call: { path: string; payload: any }) => call.path === "/dream-skin" && call.payload?.action === "restart").length, 1);
 
-    // 切回最初身份（无需重启）时，提示条不附带重启按钮。
+    // 切回最初身份（无需重启）时，提示文案改为「已恢复原来的登录身份」且不附带重启按钮。
     page.gw.loginRestarting = false;
     await page.loginChoose("none");
     const revertedToast = page.toastCalls.at(-1);
+    assert.equal(revertedToast?.message, "已恢复原来的登录身份", "切回原身份无需重启时应提示已恢复原来的登录身份");
+    assert.equal(revertedToast?.options?.type, "success");
     assert.equal(revertedToast?.options?.actionLabel, undefined, "切回原身份无需重启时不应附带重启按钮");
 
-    // 存在 restartBlockedReason 时，提示条不附带重启按钮。
+    // 存在 restartBlockedReason 时，提示条不附带重启按钮，仍提示重启生效。
     blockedReason = "Codex 本地服务连接未启用";
     await page.loginChoose("account:chatgpt-1");
     const blockedToast = page.toastCalls.at(-1);
+    assert.equal(blockedToast?.message, "登录身份已保存，重启 Codex 后生效");
     assert.equal(blockedToast?.options?.actionLabel, undefined, "重启受阻时提示条不应附带重启按钮");
 
-    // 多开实例下提示条不附带重启按钮。
+    // 多开实例下提示条不附带重启按钮，仍提示重启生效。
     const multiPage = loadPage({
       window: { __CODEX_PLUS_INSTANCE_LABEL__: "工作实例" },
       postJson: (_path, payload) => {
@@ -979,7 +984,89 @@ describe("供应商页的网关页签（44 分片）", () => {
     await multiPage.loginLoad();
     await multiPage.loginChoose("local");
     const multiToast = multiPage.toastCalls.at(-1);
+    assert.equal(multiToast?.message, "登录身份已保存，重启 Codex 后生效");
     assert.equal(multiToast?.options?.actionLabel, undefined, "多开实例下提示条不应附带重启按钮");
+  });
+
+  it("「Codex 登录身份」从官方账号切纯 API 未重启再切回原账号提示已恢复，带操作按钮提示放宽宽度保持单行 (#3904)", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const official = { status: "ok", managed: true, selection: { mode: "account", accountRef: "chatgpt-1" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
+    let current = { ...official };
+    const page = loadPage({
+      postJson: (_path, payload) => {
+        if (payload?.command === "get_native_auth_state") return { ...current };
+        if (payload?.command === "set_codex_login_identity") {
+          if (payload.args.kind === "api" || payload.args.kind === "none") {
+            current = { ...official, selection: { mode: "none" }, localLogin: false };
+          } else if (payload.args.kind === "account") {
+            current = { ...official, selection: { mode: "account", accountRef: payload.args.accountRef }, localLogin: false };
+          }
+          return { ...current };
+        }
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    await page.loginChoose("api");
+    const switchedToast = page.toastCalls.at(-1);
+    assert.equal(switchedToast?.message, "登录身份已保存，重启 Codex 后生效");
+    assert.equal(switchedToast?.options?.actionLabel, "重启 Codex");
+
+    await page.loginChoose("account:chatgpt-1");
+    const restoredToast = page.toastCalls.at(-1);
+    assert.equal(restoredToast?.message, "已恢复原来的登录身份");
+    assert.equal(restoredToast?.options?.type, "success");
+    assert.equal(restoredToast?.options?.actionLabel, undefined);
+
+    // 验证 80 分片 showToast 为带操作按钮的提示设置 data-toast-has-action="true"，且 10 分片为其放宽宽度避免折行。
+    const sliceStart = toastSource.indexOf("const codexPlusToastLimit");
+    const sliceEnd = toastSource.indexOf("function visibleElement(");
+    assert.ok(sliceStart >= 0 && sliceEnd > sliceStart, "未定位到 80-session-share.js 的 showToast 区块");
+    const createdToasts: Array<{
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      children: unknown[];
+      setAttribute: (name: string, value: string) => void;
+      appendChild: (child: unknown) => void;
+      addEventListener: () => void;
+      remove: () => void;
+    }> = [];
+    const makeNode = () => ({
+      className: "",
+      dataset: {} as Record<string, string>,
+      style: {} as Record<string, string>,
+      children: [] as unknown[],
+      textContent: "",
+      innerHTML: "",
+      type: "",
+      disabled: false,
+      offsetHeight: 40,
+      setAttribute(_name: string, _value: string) {},
+      appendChild(child: unknown) { this.children.push(child); },
+      addEventListener() {},
+      remove() {
+        const idx = createdToasts.indexOf(this);
+        if (idx >= 0) createdToasts.splice(idx, 1);
+      },
+    });
+    const fakeDoc = {
+      createElement: () => makeNode(),
+      querySelectorAll: (selector: string) => (selector === ".codex-delete-toast" ? [...createdToasts] : []),
+      body: { appendChild: (node: ReturnType<typeof makeNode>) => { createdToasts.push(node); } },
+    };
+    const showToastReal = new Function("document", "setTimeout", "postJson", "refreshRecentConversationsForHost", "window", `
+      ${toastSource.slice(sliceStart, sliceEnd)}
+      return showToast;
+    `)(fakeDoc, setTimeout, async () => ({}), async () => true, { location: { reload() {} } });
+
+    showToastReal("登录身份已保存，重启 Codex 后生效", { type: "success", actionLabel: "重启 Codex", onAction: () => {}, durationMs: 10000 });
+    assert.equal(createdToasts.at(-1)?.dataset?.toastHasAction, "true", "带操作按钮的提示应标记 data-toast-has-action=\"true\"");
+    showToastReal("已恢复原来的登录身份", { type: "success" });
+    assert.equal(createdToasts.at(-1)?.dataset?.toastHasAction, undefined, "不带操作按钮的普通提示不应标记 data-toast-has-action");
+
+    assert.match(styleSource, /\.codex-delete-toast\[data-toast-has-action="true"\]\s*\{[^}]*max-width:\s*min\(520px,\s*calc\(100vw - 32px\)\)/);
+    assert.match(styleSource, /\.codex-delete-toast button\s*\{[^}]*white-space:\s*nowrap/);
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

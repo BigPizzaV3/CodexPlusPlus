@@ -2050,6 +2050,7 @@
     "已归档": "Archived",
     "已恢复 Codex 原始外观。": "Restored Codex to its original appearance.",
     "已恢复 Codex 原始外观，下次启动 Codex 生效。": "Original Codex appearance restored. Takes effect the next time you launch Codex.",
+    "已恢复原来的登录身份": "Restored original sign-in identity",
     "已打开": "Open",
     "已打开：下面的覆盖在页面重新加载后生效。": "Enabled: overrides below take effect after reloading the page.",
     "已扫码，请在手机上确认": "Scanned. Confirm on your phone",
@@ -5549,6 +5550,7 @@
     "已归档": "已歸檔",
     "已恢复 Codex 原始外观。": "已恢復 Codex 原始外觀。",
     "已恢复 Codex 原始外观，下次启动 Codex 生效。": "已恢復 Codex 原始外觀，下次啟動 Codex 生效。",
+    "已恢复原来的登录身份": "已恢復原來的登入身分",
     "已打开": "已開啟",
     "已打开：下面的覆盖在页面重新加载后生效。": "已開啟：下面的覆蓋在頁面重新載入後生效。",
     "已扫码，请在手机上确认": "已掃碼，請在手機上確認",
@@ -8562,10 +8564,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         animation: codex-plus-toast-in .2s ease;
       }
       @keyframes codex-plus-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+      .codex-delete-toast[data-toast-has-action="true"] { max-width: min(520px, calc(100vw - 32px)); }
       .codex-delete-toast-icon { display: flex; flex: none; width: 16px; height: 16px; }
       .codex-delete-toast-icon svg { width: 16px; height: 16px; }
       .codex-delete-toast-text { min-width: 0; }
-      .codex-delete-toast button { flex: none; margin-left: 4px; padding: 2px 8px; border: 0; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: inherit; font: inherit; font-size: 12px; cursor: pointer; pointer-events: auto; }
+      .codex-delete-toast button { flex: none; margin-left: 4px; padding: 2px 8px; border: 0; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: inherit; font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; pointer-events: auto; }
       .codex-delete-toast .codex-delete-toast-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; margin-left: 2px; border-radius: 6px; background: transparent; color: var(--color-text-tertiary, var(--codex-plus-text-secondary)); font-size: 15px; line-height: 1; }
       .codex-delete-toast .codex-delete-toast-close:hover,
       .codex-delete-toast .codex-delete-toast-close:focus-visible { background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: var(--color-text-foreground, var(--codex-plus-text)); }
@@ -28724,8 +28727,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         && !codexPlusIsMultiInstance()
         && !result.drift
         && !result.restartBlockedReason;
+      const message = state.loginPendingRestart
+        ? "登录身份已保存，重启 Codex 后生效"
+        : "已恢复原来的登录身份";
       showToast(
-        "登录身份已保存，重启 Codex 后生效",
+        message,
         canRestart
           ? { type: "success", actionLabel: "重启 Codex", onAction: () => codexPlusLoginIdentityRestart(), durationMs: 10000 }
           : { type: "success" },
@@ -41025,6 +41031,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     text.textContent = typeof codexPlusT === "function" ? codexPlusT(String(message ?? "")) : message;
     toast.appendChild(text);
     if (undoToken) {
+      toast.dataset.toastHasAction = "true";
       const undo = document.createElement("button");
       undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
@@ -41032,6 +41039,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const undoneMessage = result.message || "撤销完成";
         text.textContent = typeof codexPlusT === "function" ? codexPlusT(undoneMessage) : undoneMessage;
         undo.remove();
+        delete toast.dataset.toastHasAction;
         if (result.status === "undone") {
           settings.onUndone?.();
           const refreshed = await refreshRecentConversationsForHost();
@@ -41041,6 +41049,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       });
       toast.appendChild(undo);
     } else if (settings.actionLabel && typeof settings.onAction === "function") {
+      toast.dataset.toastHasAction = "true";
       const action = document.createElement("button");
       action.textContent = typeof codexPlusT === "function" ? codexPlusT(String(settings.actionLabel)) : settings.actionLabel;
       action.addEventListener("click", async () => {
@@ -60395,7 +60404,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const text = String(message || "");
     codexPlusSkinState.status = text;
     codexPlusSkinState.tone = tone;
-    // 非重启的成功提示几秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
+    // 非重启的成功提示短暂展示后自动收起，避免长时间留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
     if (text && tone === "ok") {
       codexPlusSkinState.statusTimer = setTimeout(() => {
         codexPlusSkinState.statusTimer = null;
@@ -60403,7 +60412,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         codexPlusSkinState.status = "";
         codexPlusSkinState.tone = "";
         codexPlusSkinRender();
-      }, 5000);
+      }, 2500);
     }
   }
 

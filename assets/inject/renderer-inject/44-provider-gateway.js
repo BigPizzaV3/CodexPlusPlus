@@ -754,8 +754,11 @@
         && !codexPlusIsMultiInstance()
         && !result.drift
         && !result.restartBlockedReason;
+      const message = state.loginPendingRestart
+        ? "登录身份已保存，重启 Codex 后生效"
+        : "已恢复原来的登录身份";
       showToast(
-        "登录身份已保存，重启 Codex 后生效",
+        message,
         canRestart
           ? { type: "success", actionLabel: "重启 Codex", onAction: () => codexPlusLoginIdentityRestart(), durationMs: 10000 }
           : { type: "success" },
