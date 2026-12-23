@@ -5,7 +5,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-[12.5px] font-medium tracking-[-0.005em] transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45 [&_svg]:size-[15px] [&_svg]:shrink-0",
+  "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-[length:var(--fs-body)] font-medium tracking-[-0.005em] transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45 [&_svg]:size-[15px] [&_svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -18,9 +18,9 @@ const buttonVariants = cva(
         ghost: "text-muted-foreground hover:bg-accent/70 hover:text-accent-foreground",
       },
       size: {
-        default: "h-8 px-3",
-        sm: "h-7 rounded-md px-2.5 text-[12px]",
-        icon: "h-8 w-8",
+        default: "h-[var(--control-h)] px-3",
+        sm: "h-[var(--control-h-sm)] px-2.5 text-[length:var(--fs-small)]",
+        icon: "h-[var(--control-h)] w-[var(--control-h)]",
       },
     },
     defaultVariants: {

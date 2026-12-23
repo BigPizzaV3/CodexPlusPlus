@@ -2,7 +2,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CircleHelp, Monitor, MousePointer2 } from "lucide-react";
 import { enhancementPlatform } from "./app-shared";
-import { CxCard, CxRow } from "./cx-layout";
+import { CxBadge, CxCard, CxRow } from "./cx-layout";
 import { t } from "./i18n";
 import "./NativeAuthControls.css";
 
@@ -70,8 +70,17 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
   };
   const mac = enhancementPlatform === "macos";
   const keepRelay = t("第三方中转仍可继续用于模型对话。");
+  // 不常用、说明又长：默认只占一行，用不了的时候在这一行直接说。
+  const blocked = chatgptCompatEnabled === true || nativeAuthMode === "none" || codexAppSkipCloudSession === true;
   return (
     <CxCard className="native-auth-control">
+      <details className="cx-set-disclosure cx-set-disclosure-first">
+      <summary>
+        Skydive
+        {blocked
+          ? <CxBadge tone="warn">{t("当前设置下不可用")}</CxBadge>
+          : <span className="cx-set-summary-hint">{mac ? t("由 ChatGPT 桌面端提供 · 第三方模型操作电脑") : t("由 ChatGPT 桌面端提供")}</span>}
+      </summary>
       {chatgptCompatEnabled === true ? (
         <p className="native-auth-error native-auth-notice" data-skydive="compat" role="status">
           {t("当前「Codex 登录身份」是「纯 API」并解锁了更多入口，ChatGPT / Codex 仍不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
@@ -123,6 +132,7 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
           </button>
         </CxRow>
       ) : null}
+      </details>
     </CxCard>
   );
 }

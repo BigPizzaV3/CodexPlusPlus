@@ -241,7 +241,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
                   placeholder={t("默认 ~/.cc-switch/cc-switch.db")}
                   value={ccsDbPathDraft}
                 />
-                <button className="gw-text-button" disabled={ccsPathSaving} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
+                <button className="cx-secondary" disabled={ccsPathSaving} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
                   <FolderOpen className="h-3.5 w-3.5" />
                   {t("选择")}
                 </button>
@@ -288,7 +288,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
           <button aria-label={t("刷新列表")} className="gw-icon-button" disabled={busy} onClick={() => void reload()} title={t("刷新列表")} type="button">
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           </button>
-          <button className="gw-primary-button" disabled={busy || total === 0} onClick={() => void submit()} type="button">
+          <button className="cx-primary" disabled={busy || total === 0} onClick={() => void submit()} type="button">
             {importing ? t("导入中…") : tf("导入 {0} 个", [total])}
           </button>
         </footer>

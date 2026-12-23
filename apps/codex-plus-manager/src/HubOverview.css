@@ -12,11 +12,11 @@
   height: 26px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -29,7 +29,7 @@
   margin: 0;
   padding: 10px 16px 18px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 /* ── 拓扑 ── */
@@ -124,7 +124,7 @@
   justify-content: space-between;
   padding: 0 2px 2px;
   color: hsl(var(--muted-foreground) / 0.75);
-  font-size: 11px;
+  font-size: var(--fs-micro);
   font-weight: 600;
 }
 
@@ -136,7 +136,7 @@
   min-width: 0;
   padding: 8px 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--surface-raised));
   color: hsl(var(--foreground));
   font: inherit;
@@ -158,7 +158,7 @@
   width: 30px;
   height: 30px;
   flex: none;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted));
 }
 
@@ -195,7 +195,7 @@
   min-width: 0;
   margin-top: 2px;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   line-height: 1.35;
 }
 
@@ -211,7 +211,7 @@
   gap: 6px;
   margin-top: 2px;
   overflow: hidden;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   line-height: 1.35;
   white-space: nowrap;
 }
@@ -225,7 +225,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-body);
   font-weight: 600;
 }
 
@@ -234,7 +234,7 @@
   overflow: hidden;
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -250,7 +250,7 @@
 
 .hub-node-num {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 600;
 }
 
@@ -293,7 +293,7 @@
   max-width: 340px;
   padding: 18px;
   border: 1px solid hsl(var(--brand-accent) / 0.35);
-  border-radius: 16px;
+  border-radius: var(--radius-lg);
   background:
     radial-gradient(120% 100% at 50% 0%, hsl(var(--brand-accent) / 0.16), transparent 60%),
     hsl(var(--surface-raised));
@@ -311,13 +311,13 @@
   margin: 0 auto;
   width: 44px;
   height: 44px;
-  border-radius: 11px;
+  border-radius: var(--radius-lg);
 }
 
 .hub-core > strong {
   display: block;
   margin-top: 8px;
-  font-size: 15px;
+  font-size: var(--fs-title);
 }
 
 .hub-addr {
@@ -326,7 +326,7 @@
   gap: 6px;
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 .hub-caps {
@@ -340,9 +340,9 @@
 .hub-caps span {
   padding: 0 7px;
   border: 1px solid hsl(var(--border));
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
   white-space: nowrap;
 }
 
@@ -357,25 +357,25 @@
 
 .hub-core dt {
   color: hsl(var(--muted-foreground) / 0.8);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 .hub-core dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 15px;
+  font-size: var(--fs-title);
   font-weight: 600;
 }
 
-:is(.hub-core, .hub-stats) dd[data-tone="warn"] {
+.hub-core dd[data-tone="warn"] {
   color: hsl(var(--status-warning));
 }
 
-:is(.hub-core, .hub-stats) dd[data-tone="err"] {
+.hub-core dd[data-tone="err"] {
   color: hsl(var(--status-error));
 }
 
-:is(.hub-core, .hub-stats) dd[data-tone="ok"] {
+.hub-core dd[data-tone="ok"] {
   color: hsl(var(--status-success));
 }
 
@@ -448,7 +448,7 @@
   position: relative;
   padding-left: 16px;
   color: hsl(var(--foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   line-height: 1.55;
 }
 
@@ -545,20 +545,20 @@
 
 .hub-topology-compact .hub-col-head {
   padding: 0 4px 2px;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 .hub-topology-compact .hub-node {
   gap: 8px;
   min-height: 32px;
   padding: 4px 10px 4px 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 .hub-topology-compact .hub-node-icon {
   width: 22px;
   height: 22px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .hub-topology-compact .hub-node-icon .hub-agent-glyph {
@@ -577,7 +577,7 @@
   flex: 0 1 auto;
   min-width: 0;
   gap: 5px;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 .hub-topology-compact .hub-node-name {
@@ -589,7 +589,7 @@
 .hub-topology-compact .hub-node-text small {
   flex: 1 1 0;
   min-width: 24px;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 /* 供应商行的副信息是状态（正在回答… / 冷却中 / Key 数），和名字同排时两边都被挤成几个字（#3300）：
@@ -606,14 +606,14 @@
 
 .hub-topology-compact .hub-node-num {
   flex: none;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .hub-topology-compact .hub-node-ghost {
   min-height: 28px;
   padding: 2px 8px;
   gap: 4px;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .hub-topology-compact .hub-node-ghost svg {
@@ -628,7 +628,7 @@
 .hub-topology-compact .hub-core {
   max-width: 230px;
   padding: 12px 12px 10px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: 0 0 0 4px hsl(var(--brand-accent) / 0.05), var(--shadow-sm);
 }
 
@@ -644,24 +644,24 @@
   margin: 0;
   width: 28px;
   height: 28px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
 }
 
 .hub-topology-compact .hub-core-head strong {
   display: block;
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   line-height: 1.25;
 }
 
 .hub-topology-compact .hub-addr {
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 .hub-topology-compact .hub-caps {
   display: block;
   margin: 8px 0 0;
   color: hsl(var(--muted-foreground) / 0.85);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   line-height: 1.45;
 }
 
@@ -671,11 +671,11 @@
 }
 
 .hub-topology-compact .hub-core dt {
-  font-size: 10px;
+  font-size: var(--fs-nano);
 }
 
 .hub-topology-compact .hub-core dd {
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 @media (max-width: 1080px) {

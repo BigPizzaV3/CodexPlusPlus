@@ -7,11 +7,11 @@
   max-height: 100%;
   overflow: hidden;
   border: 1px solid hsl(var(--input));
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   background: hsl(var(--surface-raised));
   box-shadow: var(--shadow-xl);
   color: hsl(var(--foreground));
-  font-size: 13px;
+  font-size: var(--fs-body);
   animation: modal-rise 180ms var(--motion-ease);
 }
 
@@ -30,13 +30,13 @@
 
 .pf-head strong {
   display: block;
-  font-size: 14px;
+  font-size: var(--fs-title);
   font-weight: 600;
 }
 
 .pf-head small {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .pf-head-link {
@@ -49,7 +49,7 @@
   background: none;
   color: hsl(var(--brand-accent));
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -71,7 +71,7 @@
   flex: none;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
@@ -111,17 +111,17 @@
   gap: 8px;
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-weight: 600;
   letter-spacing: 0.02em;
 }
 
 .pf-section h4 em {
   padding: 0 6px;
-  border-radius: 99px;
+  border-radius: var(--radius-full);
   background: hsl(var(--muted));
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   font-style: normal;
 }
 
@@ -138,11 +138,11 @@
   margin-left: auto;
   padding: 0 8px;
   border: 1px solid hsl(var(--input));
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-weight: 500;
   letter-spacing: 0;
   cursor: pointer;
@@ -179,7 +179,7 @@
 }
 
 .pf-field > span {
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 500;
 }
 
@@ -199,7 +199,7 @@
   height: 34px;
   padding: 3px;
   border: 1px solid hsl(var(--input) / 0.85);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--background) / 0.6);
 }
 
@@ -207,11 +207,11 @@
   height: 100%;
   padding: 0 11px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
@@ -235,7 +235,7 @@
 }
 
 .gw-portal .pf-field-head > span {
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 600;
   color: hsl(var(--foreground));
 }
@@ -255,7 +255,7 @@
 
 .gw-portal .pf-field-head .pf-link {
   flex: none;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-weight: 500;
 }
 
@@ -275,7 +275,7 @@
   background: none;
   color: hsl(var(--brand-accent));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -290,7 +290,7 @@
   gap: 5px;
   margin: -2px 0 0;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .pf-note svg {
@@ -310,7 +310,7 @@
 .pf-hint {
   margin: 0;
   color: hsl(var(--muted-foreground) / 0.8);
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 /* 模型标签：外框对齐普通输入框，内嵌 input 压过 cursor-ui.css 的通用 input 规则避免双层框 */
@@ -325,7 +325,7 @@
   overflow-y: auto;
   padding: 5px 6px;
   border: 1px solid hsl(var(--input) / 0.85);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--background) / 0.6);
   transition: border-color 120ms ease;
 }
@@ -347,10 +347,10 @@
   height: 22px;
   padding: 0 2px 0 3px;
   border: 1px solid hsl(var(--border));
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: hsl(var(--card));
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .pf-chip[data-default="true"] {
@@ -375,7 +375,7 @@
   height: 16px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: hsl(var(--muted-foreground) / 0.6);
   cursor: pointer;
@@ -413,7 +413,7 @@
   box-shadow: none;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   line-height: 24px;
 }
 
@@ -427,7 +427,7 @@
 .pf-picker {
   overflow: hidden;
   border: 1px solid hsl(var(--input));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 .pf-picker-head,
@@ -460,7 +460,7 @@
   box-shadow: none;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 .pf-picker-list {
@@ -475,9 +475,9 @@
   align-items: center;
   gap: 8px;
   padding: 3px 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -501,20 +501,20 @@
 .pf-error {
   flex: 1;
   color: hsl(var(--status-error));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-foot-hint {
   flex: 1;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 /* 按模型的价格表：模型名 + 输入 / 缓存命中 / 输出，最后一行是「其它模型」的默认价。 */
 .gw-portal .pf-price-table {
   overflow: hidden;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 .gw-portal .pf-price-rows {
@@ -541,20 +541,20 @@
 .gw-portal .pf-price-head {
   background: hsl(var(--surface-sunken));
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 .gw-portal .pf-price-row code {
   overflow: hidden;
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .gw-portal .pf-price-row input {
   height: 28px;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 /* 上下文窗口：模型一列、窗口一列 */
@@ -569,7 +569,7 @@
 
 .gw-portal .pf-price-fallback {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-section h4 {
@@ -602,7 +602,7 @@
   overflow-y: auto;
   max-height: 420px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
 }
 
 .gw-portal .pf-reasoning-row {
@@ -635,21 +635,21 @@
 .gw-portal .pf-reasoning-head code {
   overflow: hidden;
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .gw-portal .pf-reasoning-tag {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-reasoning-reset {
   border: 0;
   background: none;
   color: hsl(var(--primary));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -657,7 +657,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-reasoning-levels {
@@ -670,11 +670,11 @@
   height: 24px;
   padding: 0 9px;
   border: 1px solid hsl(var(--border));
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -703,10 +703,10 @@
   height: 22px;
   padding: 0 8px;
   border: 1px dashed hsl(var(--border));
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -720,7 +720,7 @@
   gap: 8px;
   padding: 10px;
   border: 1px solid hsl(var(--border) / 0.7);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.25);
 }
 
@@ -732,13 +732,13 @@
 
 .gw-portal .pf-reasoning-verify-meta {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-reasoning-verify-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-reasoning-verify-table th {
@@ -763,8 +763,8 @@
   display: inline-block;
   padding: 1px 8px;
   border: 1px solid hsl(var(--border));
-  border-radius: 999px;
-  font-size: 11.5px;
+  border-radius: var(--radius-full);
+  font-size: var(--fs-small);
   white-space: nowrap;
 }
 
@@ -794,7 +794,7 @@
 .gw-portal .pf-fold {
   overflow: hidden;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--surface-sunken) / 0.28);
 }
 
@@ -833,18 +833,18 @@
 .gw-portal .pf-fold > summary strong {
   flex: none;
   color: hsl(var(--foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
 .gw-portal .pf-fold > summary em {
   flex: none;
   padding: 0 6px;
-  border-radius: 99px;
+  border-radius: var(--radius-full);
   background: hsl(var(--muted));
   color: hsl(var(--foreground));
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   font-style: normal;
   line-height: 16px;
 }
@@ -853,7 +853,7 @@
   margin-left: auto;
   overflow: hidden;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -905,14 +905,14 @@
 
 .gw-portal .pf-switch strong {
   color: hsl(var(--foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
   line-height: 1.4;
 }
 
 .gw-portal .pf-switch small {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
   line-height: 1.5;
 }
 
@@ -925,7 +925,7 @@
   height: 20px;
   margin-top: 1px;
   padding: 2px;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: hsl(var(--switch-track, var(--muted)));
   cursor: pointer;
   transition: background-color 140ms ease;
@@ -934,7 +934,7 @@
 .gw-portal .pf-switch .toggle-switch-thumb {
   width: 16px;
   height: 16px;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: #fff;
   box-shadow: 0 1px 2px hsl(0 0% 0% / 0.25);
   transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -961,7 +961,7 @@
   gap: 10px;
   padding: 12px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.35);
 }
 
@@ -999,11 +999,11 @@
 
 .gw-portal .pt-chip {
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: hsl(var(--background));
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 .gw-portal .pt-metrics {
@@ -1021,7 +1021,7 @@
 
 .gw-portal .pt-metrics dt {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 .gw-portal .pt-metrics dd {
@@ -1034,7 +1034,7 @@
 
 .gw-portal .pt-mono {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pt-block {
@@ -1044,7 +1044,7 @@
 
 .gw-portal .pt-block > span {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
 }
 
 .gw-portal .pt-text {
@@ -1052,10 +1052,10 @@
   overflow: auto;
   margin: 0;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--background));
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1070,7 +1070,7 @@
   gap: 4px;
   margin: 0;
   padding-left: 18px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.5;
   list-style: disc;
 }
@@ -1088,11 +1088,11 @@
 .gw-portal .pf-picker-tag {
   flex: none;
   padding: 0 6px;
-  border-radius: 99px;
+  border-radius: var(--radius-full);
   background: hsl(var(--muted));
   color: hsl(var(--muted-foreground));
   font-family: var(--font-sans, inherit);
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   line-height: 16px;
 }
 
@@ -1114,12 +1114,12 @@
 .gw-portal .pf-picker-empty {
   padding: 6px;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-picker-head .pf-link {
   flex: none;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-link:disabled {
@@ -1131,7 +1131,7 @@
 .gw-portal .pf-sync-summary {
   margin-right: auto;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 /* 同步预览弹窗：列表区稍高一些，几百个新增模型也好挑。 */
@@ -1153,7 +1153,7 @@
 
 .gw-portal .pf-meta-sync-ignored-fold summary {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -1161,7 +1161,7 @@
 .gw-portal .pf-table-search {
   height: 30px;
   margin-bottom: 8px;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-meta-sync-list label {
@@ -1197,12 +1197,12 @@
 .gw-portal .pf-meta-sync-count {
   flex: none;
   color: hsl(var(--muted-foreground));
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 .gw-portal .pf-meta-sync-count {
   margin-right: auto;
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-meta-sync-ignored {
@@ -1213,7 +1213,7 @@
   padding-left: 18px;
   overflow-y: auto;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   list-style: disc;
 }
 
@@ -1224,8 +1224,8 @@
   gap: 8px;
   padding: 7px 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--fs-small);
 }
 
 .gw-portal .pf-windows-entry > span:first-child {
@@ -1279,7 +1279,7 @@
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;

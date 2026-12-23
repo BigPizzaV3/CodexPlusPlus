@@ -100,8 +100,8 @@ export function gatewayUI(
 export function nodes(tree: any): ReactElement<any>[] {
   if (Array.isArray(tree)) return tree.flatMap(nodes);
   if (!isValidElement<any>(tree)) return [];
-  const { children, actions, aside, badges } = tree.props;
-  return [tree, ...nodes([children, actions, aside, badges])];
+  const { children, actions, aside, badges, viewSwitch } = tree.props;
+  return [tree, ...nodes([children, actions, aside, badges, viewSwitch])];
 }
 
 export function find(tree: any, match: (props: any) => boolean) {

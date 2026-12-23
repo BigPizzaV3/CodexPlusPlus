@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { action, find, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 const ui = gatewayUI();
 const overview = {
@@ -91,7 +92,7 @@ test("维护页检查与修复操作独立，开关把当前状态取反后传�
 // 这部分不能由浅渲染验证：命令名跨越 Tauri 边界，尤其配置导入必须走预览，不能直接覆盖。
 test("设置和开机启动的前端命令均注册到管理器", () => {
   const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
-  const app = read("./App.tsx");
+  const app = readAppComponentSource();
   const handlers = read("../src-tauri/src/lib.rs");
   for (const command of ["export_settings", "preview_import_settings", "set_settings_path", "reset_settings_path",
     "set_watcher_enabled", "set_watcher_start_codex", "set_watcher_start_codex_on_open"]) {

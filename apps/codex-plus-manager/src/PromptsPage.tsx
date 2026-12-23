@@ -755,24 +755,22 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       <PageHeader
         icon={<FileText size={20} strokeWidth={1.5} />}
         title={t("提示词")}
-        actions={
-          <PageButton disabled={loading || busy} onClick={() => void loadData()}>
-            <RefreshCw size={14} />
-            {t("刷新")}
+        actions={<>
+          <button aria-label={t("刷新")} className="mg-icon-button" disabled={loading || busy} onClick={() => void loadData()} title={t("刷新")} type="button">
+            <RefreshCw size={15} />
+          </button>
+          <PageButton disabled={busy} onClick={() => openEditor()} primary>
+            <Plus size={14} />
+            {t("新建提示词预设")}
           </PageButton>
-        }
+        </>}
       />
 
       <CxToolbar
         onQuery={setQuery}
         placeholder={t("搜索预设名称、简介或标签")}
         query={query}
-      >
-        <PageButton disabled={busy} onClick={() => openEditor()} primary>
-          <Plus size={15} />
-          {t("新建提示词预设")}
-        </PageButton>
-      </CxToolbar>
+      />
 
       {loadError ? (
         <CxBanner

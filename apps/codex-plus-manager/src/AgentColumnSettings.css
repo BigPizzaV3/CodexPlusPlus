@@ -5,7 +5,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .mg-agent-columns p { margin: 0; }
@@ -24,7 +24,7 @@
 :root .shell .mg-agent-columns-summary {
   margin-top: 6px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-variant-numeric: tabular-nums;
 }
 
@@ -33,7 +33,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--card));
 }
 
@@ -85,7 +85,7 @@
 :root .shell .mg-agent-columns .mg-search { width: 100%; min-width: 0; }
 :root .shell .mg-agent-column .mg-agent-identity .mg-error { color: hsl(var(--destructive)); }
 :root .shell .mg-agent-column input { margin: 0; accent-color: hsl(var(--primary)); }
-:root .shell .mg-agent-column small { color: hsl(var(--muted-foreground)); font-size: 12px; }
+:root .shell .mg-agent-column small { color: hsl(var(--muted-foreground)); font-size: var(--fs-small); }
 :root .shell .mg-agent-column small[data-source="connected"] { color: hsl(var(--status-success)); }
 :root .shell .mg-agent-column small[data-source="manual"] { color: hsl(var(--primary)); }
 :root .shell .mg-agent-column small[data-source="installed"] { color: hsl(var(--foreground)); }

@@ -10,7 +10,7 @@ test("pending provider import is confirmed and dismissed with the fingerprint sh
   assert.ok(confirm.includes('call<SettingsResult>("confirm_pending_provider_import", { fingerprint })'), "confirm should send the fingerprint");
   // 被新链接覆盖而拒绝时，重新读取 pending 让用户看到新的那条。
   assert.ok(confirm.includes("refreshPendingProviderImport(true)"), "a rejected confirm should reload the pending import");
-  const dismiss = app.slice(app.indexOf("const dismissPendingProviderImport = async"), app.indexOf("const refreshLocalSessions = async"));
+  const dismiss = app.slice(app.indexOf("const dismissPendingProviderImport = async"), app.indexOf("const refreshPendingResourceImport = async"));
   assert.ok(dismiss.includes('"dismiss_pending_provider_import", { fingerprint }'), "dismiss should send the fingerprint");
 });
 

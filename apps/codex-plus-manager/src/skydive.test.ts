@@ -55,7 +55,8 @@ function mount(platform: string, status: string, props: Props = {}, openResult =
     cursor = 0;
     return exports.SkydiveControl({ onComputerUse: () => calls.push(["computerUse"]), ...props });
   };
-  const kids = (): any[] => [render().children].flat();
+  // 整块说明收在折叠里，逐层展开成一个列表。
+  const kids = (node: any = render()): any[] => [node?.children].flat(Infinity).flatMap((child: any) => child && typeof child === "object" ? [child, ...kids(child)] : []);
   const part = (name: string) => kids().find((child) => child?.["data-skydive"] === name) ?? null;
   const row = () => kids().find((child) => child?.title === "Skydive");
   const computerUse = () => kids().find((child) => child?.title === "第三方模型的电脑操作") ?? null;

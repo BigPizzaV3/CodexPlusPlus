@@ -7,7 +7,7 @@
   align-items: stretch;
   margin: 8px 0 4px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--card));
 }
 
@@ -24,7 +24,7 @@
   gap: 9px;
   padding: 9px 2px 9px 11px;
   border: 0;
-  border-radius: 10px 0 0 10px;
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
   background: transparent;
   color: hsl(var(--foreground) / 0.9);
   font: inherit;
@@ -49,14 +49,14 @@
 }
 
 :root .shell .cx-side .onboarding-card-text strong {
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
 :root .shell .cx-side .onboarding-card-text small {
   overflow: hidden;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -64,7 +64,7 @@
 :root .shell .cx-side .onboarding-card-count {
   flex: none;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   font-variant-numeric: tabular-nums;
 }
 
@@ -74,7 +74,7 @@
   place-items: center;
   width: 26px;
   border: 0;
-  border-radius: 0 10px 10px 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
@@ -101,7 +101,7 @@
   max-height: calc(100dvh - 32px);
   overflow: hidden;
   border: 1px solid hsl(var(--border));
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   background: hsl(var(--card));
   color: hsl(var(--foreground));
   box-shadow: 0 24px 70px rgb(0 0 0 / 0.4);
@@ -121,7 +121,7 @@
   flex: none;
   width: 22px;
   height: 22px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 /* 顶部的步骤：当前步高亮，做完的打勾，可以点着来回跳。 */
@@ -158,11 +158,11 @@
   height: 26px;
   padding: 0 9px 0 4px;
   border: 0;
-  border-radius: 13px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -178,7 +178,7 @@
   height: 18px;
   border: 1px solid hsl(var(--input));
   border-radius: 50%;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
   font-style: normal;
   font-variant-numeric: tabular-nums;
 }
@@ -217,12 +217,12 @@
 .ob-kicker {
   margin-bottom: -6px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .ob-body h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--fs-page);
   font-weight: 650;
   letter-spacing: -0.01em;
 }
@@ -230,14 +230,14 @@
 .ob-lead {
   margin: -6px 0 4px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   line-height: 1.65;
 }
 
 .ob-hint {
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.6;
 }
 
@@ -248,7 +248,7 @@
   gap: 11px;
   padding: 12px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 .ob-status-icon {
@@ -275,12 +275,12 @@
   gap: 2px;
 }
 
-.ob-status-text strong { font-size: 12.5px; font-weight: 600; }
+.ob-status-text strong { font-size: var(--fs-body); font-weight: 600; }
 
 .ob-status-text p {
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -306,11 +306,11 @@
   height: 30px;
   padding: 0 12px;
   border: 1px solid hsl(var(--input));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -339,7 +339,7 @@
   gap: 6px;
   margin-top: 2px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .ob-next > span { margin-right: 2px; }
@@ -351,11 +351,11 @@
   height: 26px;
   padding: 0 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 13px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--foreground) / 0.88);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 

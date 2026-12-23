@@ -7,7 +7,7 @@ import {
   defaultDreamSkinTheme,
   normalizeDreamSkinTheme,
 } from "./dream-skin.ts";
-import { readAppSource } from "./app-source.test-helper.ts";
+import { readAppComponentSource, readAppSource } from "./app-source.test-helper.ts";
 
 const inject = new URL("../../../assets/inject/", import.meta.url);
 const style = await readFile(new URL("dream-skin-runtime.js", inject), "utf8");
@@ -345,7 +345,7 @@ describe("dream skin theme helpers", () => {
   });
 
   it("restores with the current launch ports and marks restart pending only on success", async () => {
-    const source = ts.createSourceFile("App.tsx", await readFile(new URL("App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const source = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true);
     const handlers: string[] = [];
     function visit(node: ts.Node) {
       if (ts.isVariableDeclaration(node) && ["dreamSkinRequest", "restoreDreamSkin"].includes(node.name.getText())) handlers.push(`const ${node.getText()};`);
@@ -378,7 +378,7 @@ describe("dream skin theme helpers", () => {
   });
 
   it("only sets restart pending on restore when backend reports restartRequired", async () => {
-    const source = ts.createSourceFile("App.tsx", await readFile(new URL("App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const source = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true);
     const handlers: string[] = [];
     function visit(node: ts.Node) {
       if (ts.isVariableDeclaration(node) && ["dreamSkinRequest", "restoreDreamSkin"].includes(node.name.getText())) handlers.push(`const ${node.getText()};`);

@@ -45,7 +45,7 @@
   min-width: 0;
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   line-height: 1.5;
   cursor: default;
 }
@@ -59,7 +59,7 @@
   height: 28px;
   gap: 6px;
   padding: 0 11px;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .ext-host-switch svg,
@@ -106,7 +106,7 @@
   gap: 8px;
   margin: 0;
   color: hsl(var(--foreground));
-  font-size: 16px;
+  font-size: var(--fs-heading);
   font-weight: 500;
   line-height: 24px;
   letter-spacing: 0;
@@ -116,7 +116,7 @@
 :root .shell .ext-market-shelf-count,
 :root .shell .ext-market-shelf > .cx-section-head .cx-section-count {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 400;
 }
 
@@ -125,7 +125,7 @@
   align-items: center;
   gap: 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .ext-market-row-wrap {
@@ -162,7 +162,7 @@
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   border: 1px solid hsl(var(--border) / 0.7);
   background: hsl(var(--secondary));
   color: hsl(var(--muted-foreground));
@@ -234,7 +234,7 @@
   overflow: auto;
   overscroll-behavior: contain;
   padding: 18px 6px 0 0;
-  font-size: 13px;
+  font-size: var(--fs-body);
   line-height: 1.55;
 }
 
@@ -242,7 +242,7 @@
 :root .shell .ext-detail-dialog .plugin-market-detail-metadata {
   padding: 0;
   border-top: none;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 :root .shell .ext-detail-dialog .plugin-market-detail-metadata > div {
   grid-template-columns: minmax(120px, 23%) minmax(0, 1fr);
@@ -288,7 +288,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   aspect-ratio: 16 / 9;
   padding: 0;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: hsl(var(--card));
   cursor: zoom-in;
@@ -320,7 +320,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 :root .shell .ext-market-icon .cx-status-icon {
   width: 28px;
   height: 28px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
 }
 
 :root .shell .ext-market-icon svg {
@@ -346,7 +346,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .ext-row-letter {
   color: hsl(var(--foreground) / 0.8);
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 600;
 }
 
@@ -362,7 +362,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 :root .shell .ext-market-row-badges .cx-badge {
   height: 17px;
   padding: 0 5px;
-  font-size: 10.5px;
+  font-size: var(--fs-micro);
 }
 
 :root .shell .ext-market-row-badges .cx-badge svg,
@@ -403,19 +403,19 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   align-items: center;
   gap: 10px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .ext-community-note {
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .ext-market-empty {
   margin: 4px 0;
   padding: 20px 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 
 /* 拓展行（兼容旧 .ext-row 使用方） */
@@ -429,8 +429,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   object-fit: cover;
 }
 
-:root .shell .ext-row-menu-item,
-:root .shell .user-script-menu-item {
+:root .shell .ext-row-menu-item {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -443,7 +442,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 /* 本地拓展行：状态文字只在开关之外有话说时出现。 */
 :root .shell .ext-local-row .user-script-state-label {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   white-space: nowrap;
   cursor: default;
 }
@@ -464,11 +463,6 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .ext-local-row .mg-icon-button {
   color: hsl(var(--muted-foreground));
-}
-
-:root .shell .user-script-menu-spacer {
-  width: 28px;
-  flex: none;
 }
 
 /* 行内展开（拓展设置、管理面板、dsh 插件明细）：跟在行下面，缩进到文字列。 */
@@ -502,7 +496,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .dsh-index summary {
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   cursor: pointer;
 }
 
@@ -634,7 +628,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .cx-skill-group-toggle strong {
   overflow: hidden;
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -691,7 +685,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   overflow: hidden;
   max-width: 220px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -719,25 +713,8 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   color: hsl(var(--muted-foreground));
 }
 
-/* 「匹配仓库」带文字，和旁边的图标按钮同高。 */
-:root .shell .mg-skills-page .cx-filters-trailing .cx-skill-match {
-  height: 30px;
-  padding: 0 10px;
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
 :root .shell .mg-skills-page .cx-filters {
   flex-wrap: wrap;
-}
-
-@media (max-width: 760px) {
-  :root .shell .mg-skills-page .cx-filters-trailing .cx-skill-match {
-    width: 30px;
-    padding: 0;
-    justify-content: center;
-  }
-  :root .shell .mg-skills-page .cx-skill-match span { display: none; }
 }
 
 /* ── 会话 ────────────────────────────────────────────────────── */
@@ -802,7 +779,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   min-width: 72px;
   margin-right: 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   text-align: right;
   white-space: nowrap;
 }
@@ -819,7 +796,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   overflow: hidden;
   max-width: 420px;
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -835,7 +812,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   text-align: left;
   cursor: pointer;
 }
@@ -849,40 +826,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 :root .shell .cx-session-limit {
   margin: 0 0 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
-}
-
-/* 「按项目 / 按时间」：工具条里的两段小切换。 */
-:root .shell .cx-session-mode {
-  display: inline-flex;
-  height: 34px;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid hsl(var(--border));
-  border-radius: 999px;
-}
-
-:root .shell .cx-session-mode button {
-  height: 26px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: hsl(var(--muted-foreground));
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-
-:root .shell .cx-session-mode button[data-active="true"] {
-  background: hsl(var(--accent));
-  color: hsl(var(--foreground));
-}
-
-:root .shell .mg-session-page .cx-toolbar-actions .cx-secondary {
-  height: 34px;
-  border-radius: 999px;
+  font-size: var(--fs-small);
 }
 
 /* 批量选择时的一条操作栏。 */
@@ -899,7 +843,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .cx-session-selection .mg-session-selected-count {
   color: hsl(var(--foreground));
-  font-size: 13px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
@@ -953,7 +897,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .cx-session-group-toggle strong {
   overflow: hidden;
-  font-size: 13.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -966,7 +910,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   padding-left: 12px;
   color: hsl(var(--muted-foreground));
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -989,7 +933,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   justify-content: flex-end;
   gap: 8px;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .cx-session-pagination > span {
@@ -1055,7 +999,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .ext-community-toggle-label {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   white-space: nowrap;
 }
 

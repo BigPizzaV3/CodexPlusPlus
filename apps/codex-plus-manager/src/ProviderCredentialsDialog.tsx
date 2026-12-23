@@ -312,9 +312,9 @@ export function ProviderCredentialsDialog({
             {error || (expanded ? t("模型用逗号分开，留空表示都能用") : "")}
           </span>
           {several ? (
-            <button className="gw-primary-button" disabled={busy || Boolean(error) || !dirty} type="submit">{busy ? t("保存中") : t("保存")}</button>
+            <button className="cx-primary" disabled={busy || Boolean(error) || !dirty} type="submit">{busy ? t("保存中") : t("保存")}</button>
           ) : (
-            <button className="gw-primary-button" onClick={() => void requestClose()} type="button">{t("完成")}</button>
+            <button className="cx-primary" onClick={() => void requestClose()} type="button">{t("完成")}</button>
           )}
         </footer>
       </form>

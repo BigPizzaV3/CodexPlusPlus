@@ -38,12 +38,12 @@
 
 :root .shell .gw-extras-field > span {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-extras-hint {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   line-height: 1.45;
   word-break: break-word;
 }
@@ -64,10 +64,10 @@
   min-width: 0;
   padding: 7px 10px;
   border: 1px solid hsl(var(--border) / 0.75);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--card));
   color: hsl(var(--foreground) / 0.9);
-  font-size: 12.5px;
+  font-size: var(--fs-body);
 }
 
 :root .shell .gw-extras-switch-item-caution[data-warn="true"] {
@@ -84,7 +84,7 @@
 
 :root .shell .gw-extras-switch-copy small {
   color: hsl(var(--muted-foreground));
-  font-size: 11px;
+  font-size: var(--fs-micro);
   line-height: 1.35;
 }
 
@@ -115,7 +115,7 @@
   gap: 10px;
   padding: 12px;
   border: 1px solid hsl(var(--border));
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: hsl(var(--card));
 }
 
@@ -140,11 +140,11 @@
   min-height: 92px;
   padding: 8px 10px;
   border: 1px solid hsl(var(--input) / 0.8);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--surface-sunken, var(--muted) / 0.35));
   color: hsl(var(--foreground));
   font-family: var(--font-mono, monospace);
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.45;
   resize: vertical;
   transition: border-color 150ms ease, box-shadow 150ms ease;
@@ -175,11 +175,11 @@
   overflow: auto;
   padding: 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--surface-sunken, var(--muted) / 0.35));
   color: hsl(var(--foreground) / 0.92);
   font-family: var(--font-mono, monospace);
-  font-size: 11.5px;
+  font-size: var(--fs-small);
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
@@ -210,13 +210,13 @@
 
 :root .shell .gw-extras-headers-title > span {
   color: hsl(var(--foreground) / 0.9);
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   font-weight: 500;
 }
 
 :root .shell .gw-extras-headers-title > small {
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: var(--fs-small);
 }
 
 :root .shell .gw-extras-headers-list {
@@ -239,7 +239,7 @@
   align-items: center;
   justify-content: center;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
@@ -266,9 +266,9 @@
   margin: 0;
   padding: 8px 10px;
   border: 1px dashed hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.45;
 }
 
@@ -281,17 +281,17 @@
   justify-content: space-between;
   gap: 6px 12px;
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-variant-numeric: tabular-nums;
 }
 
 :root .shell .gw-extras-notice {
   padding: 8px 10px;
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: hsl(var(--muted) / 0.35);
   color: hsl(var(--foreground) / 0.9);
-  font-size: 12px;
+  font-size: var(--fs-small);
   line-height: 1.45;
   word-break: break-word;
 }

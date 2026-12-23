@@ -8,7 +8,7 @@
 /* 目标高亮：一圈超大阴影压暗其余区域，目标本身保持原样，外加一道强调色描边。 */
 .tour-spotlight {
   position: fixed;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   box-shadow:
     0 0 0 2px hsl(var(--brand-accent)),
     0 0 0 9999px rgb(0 0 0 / 0.58);
@@ -32,7 +32,7 @@
   overscroll-behavior: contain;
   padding: 16px 16px 14px;
   border: 1px solid hsl(var(--border));
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: hsl(var(--card));
   color: hsl(var(--foreground));
   box-shadow: 0 18px 50px rgb(0 0 0 / 0.35);
@@ -53,7 +53,7 @@
   height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;
@@ -67,21 +67,21 @@
 .tour-step {
   color: hsl(var(--brand-accent));
   font-family: var(--font-mono, monospace);
-  font-size: 11px;
+  font-size: var(--fs-micro);
   font-weight: 600;
 }
 
 .tour-card h3 {
   margin: 4px 0 6px;
   padding-right: 24px;
-  font-size: 15px;
+  font-size: var(--fs-heading);
   font-weight: 650;
 }
 
 .tour-card p {
   margin: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 12.5px;
+  font-size: var(--fs-small);
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
@@ -119,9 +119,9 @@
   gap: 5px;
   height: 30px;
   padding: 0 12px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-body);
   cursor: pointer;
 }
 

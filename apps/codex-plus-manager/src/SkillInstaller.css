@@ -16,12 +16,12 @@
   border-color: var(--si-line);
 }
 :root .shell .mg-drawer:has(.sk-installer) > header { background: transparent; }
-:root .shell .mg-drawer:has(.sk-installer) h2 { letter-spacing: 0; font-size: 17px; }
+:root .shell .mg-drawer:has(.sk-installer) h2 { letter-spacing: 0; font-size: var(--fs-heading); }
 :root .shell .mg-drawer:has(.sk-installer) :is(.cx-primary, .cx-secondary) {
   min-height: 32px;
   height: auto;
   padding-block: 5px;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   white-space: normal;
 }
 .sk-installer {
@@ -30,11 +30,11 @@
   flex: none;
   flex-direction: column;
   gap: 16px;
-  font-size: 13px;
+  font-size: var(--fs-body);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.sk-installer small, .sk-installer [role="status"], .sk-installer dt { display: block; color: var(--si-muted); font-size: 12px; }
+.sk-installer small, .sk-installer [role="status"], .sk-installer dt { display: block; color: var(--si-muted); font-size: var(--fs-small); }
 .sk-installer code {
   display: block;
   margin-top: 4px;
@@ -51,9 +51,9 @@
 .si-actions { flex-wrap: wrap; justify-content: flex-end; }
 .si-heading { gap: 12px; }
 .si-heading > div { flex: 1; min-width: 0; }
-.si-heading strong { font-weight: 600; font-size: 16px; user-select: text; }
+.si-heading strong { font-weight: 600; font-size: var(--fs-heading); user-select: text; }
 .si-heading > :is(button, svg) { flex: none; }
-.si-consent { cursor: pointer; font-size: 12px; }
+.si-consent { cursor: pointer; font-size: var(--fs-small); }
 .si-consent input { margin: 0; accent-color: hsl(var(--primary)); }
 .si-versions {
   display: grid;
@@ -61,27 +61,27 @@
   align-items: center;
   gap: 16px;
   background: hsl(var(--foreground) / .045);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 14px 16px;
   font-variant-numeric: tabular-nums;
 }
-.si-versions strong { font-size: 18px; font-weight: 600; user-select: text; }
+.si-versions strong { font-size: var(--fs-page); font-weight: 600; user-select: text; }
 .si-versions svg { color: var(--si-muted); }
-.si-versions span { font-weight: 500; font-size: 12px; }
+.si-versions span { font-weight: 500; font-size: var(--fs-small); }
 .si-versions[data-available="true"] :is(span, div:last-of-type strong) {
   color: color-mix(in srgb, hsl(var(--status-success)), hsl(var(--foreground)) 30%);
 }
 .sk-installer section { border-top: 1px solid var(--si-line); padding-top: 16px; }
-.sk-installer h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; letter-spacing: 0; }
+.sk-installer h3 { margin: 0 0 10px; font-size: var(--fs-title); font-weight: 600; letter-spacing: 0; }
 .sk-installer dl { margin: 0; display: grid; grid-template-columns: 98px minmax(0, 1fr); gap: 10px; }
 .sk-installer dd { margin: 0; user-select: text; }
 .si-location + .si-location { margin-top: 12px; }
 .si-location strong { font-weight: 500; }
 .sk-installer [role="alert"], .si-warning {
   padding: 10px 12px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   background: hsl(var(--status-warning) / .1);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 .sk-installer [role="alert"] { background: hsl(var(--destructive) / .1); }
 :root .shell .cx-row-controls .si-mcp-update {
@@ -90,7 +90,7 @@
   align-items: center;
   justify-content: center;
   padding: 4px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-weight: 500;
   cursor: pointer;
   border: 1px solid transparent;

@@ -1,9 +1,9 @@
 .native-auth-control {
-  font-size: 12px;
+  font-size: var(--fs-small);
   min-width: 0;
 }
 /* 卡片里的一条提示（未应用的选择、错误、需要重启），与上方标题文字左缘对齐（14px 内边距 + 30px 图标 + 12px 间距）。 */
-.native-auth-control > .native-auth-notice {
+:is(.native-auth-control, .native-auth-control > details) > .native-auth-notice {
   margin: 0;
   padding: 0 14px 12px 56px;
 }
@@ -31,7 +31,7 @@
   min-width: 0;
   max-width: 100%;
   border: 1px solid hsl(var(--input));
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 6px 8px;
   background: hsl(var(--background));
   color: hsl(var(--foreground));
@@ -83,9 +83,9 @@
   min-height: 30px;
   padding: 0 8px 0 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: transparent;
-  font-size: 13px;
+  font-size: var(--fs-body);
 }
 :root .shell .native-auth-current .app-select-trigger:hover,
 :root .shell .native-auth-current .app-select-trigger[aria-expanded="true"] {
@@ -101,7 +101,7 @@
   height: 32px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: hsl(var(--muted-foreground));
   cursor: pointer;

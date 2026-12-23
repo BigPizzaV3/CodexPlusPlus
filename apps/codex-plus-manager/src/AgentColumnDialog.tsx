@@ -79,7 +79,7 @@ export default function AgentColumnDialog({ page, available, connected, settings
           {(["mcp", "skills"] as const).map(id => <button type="button" key={id} role="tab" data-active={id === tab}
             aria-selected={id === tab} tabIndex={id === tab ? 0 : -1} onClick={() => setTab(id)}>{id === "mcp" ? "MCP" : "Skills"}</button>)}
         </div>
-        <button type="button" className="mg-button" onClick={() => setDraft({ ...draft, [tab]: defaultColumns })}>
+        <button type="button" className="cx-secondary" onClick={() => setDraft({ ...draft, [tab]: defaultColumns })}>
           <RotateCcw size={14} />{t("恢复默认")}
         </button>
       </div>

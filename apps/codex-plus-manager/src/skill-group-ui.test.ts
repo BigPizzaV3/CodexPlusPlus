@@ -38,9 +38,11 @@ const { sourceLabel } = drawerFixture().components;
 const skill = (id: string, repoKey: string, bundled = false): FixtureSkill => ({ id, name: id, description: "", repoKey,
   installed: true, enabled: false, bundled, updateAvailable: false, agents: [], managed: true });
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
-// 顶栏刷新按钮：已安装页签是「刷新已安装」，发现页签是「刷新目录」。
-const isRefresh = (node: Element) => node.type === "Button" && node.children.some((child) => child === "刷新目录" || child === "刷新已安装");
-const isRefreshing = (node: Element) => node.type === "Button" && node.children.some((child) => child === "刷新目录中" || child === "刷新中…");
+// 顶栏刷新图标按钮：已安装页签是「刷新已安装」，发现页签是「刷新目录」。
+const isRefresh = (node: Element) => node.type === "button" && ["刷新目录", "刷新已安装"].includes(node.props["aria-label"]);
+const isRefreshing = (node: Element) => node.type === "button" && ["刷新目录中", "刷新中…"].includes(node.props["aria-label"]);
+// 「匹配仓库」在页头的 ⋯ 菜单里。
+const isMatchRepo = (node: Element) => node.type === "MenuItem" && node.children.includes("匹配仓库");
 
 test("legacy cc-switch markers do not claim a verified upstream source", () => {
   const label = sourceLabel;
@@ -271,8 +273,8 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
     if (typeof node.type === "function") { collect(node.type({ ...node.props, children: node.children }), result); return; }
     if (node.type === "SortableSkillGroup") collect(node.children[0]("handle"), result);
     else node.children?.forEach((item: any) => collect(item, result));
-    // 骨架组件把一部分内容放在属性里：页面操作、筛选条尾部按钮、行标题旁的小标签与说明。
-    for (const key of ["actions", "trailing", "badges", "detail"]) if (node.props?.[key]) collect(node.props[key], result);
+    // 骨架组件把一部分内容放在属性里：页面操作、筛选条的搜索框与尾部按钮、行标题旁的小标签与说明。
+    for (const key of ["actions", "search", "trailing", "badges", "detail"]) if (node.props?.[key]) collect(node.props[key], result);
   };
   const flushEffects = () => { autoCommit = true; effects.splice(0).forEach((run) => run()); };
   function render(flush = true) {
@@ -794,7 +796,7 @@ test("a background repository refresh does not block actions on cached skills", 
   reopened.hooks.list = (command) => command === "refresh_skill_catalog"
     ? new Promise((resolve) => { finishRefresh = resolve; }) : Promise.resolve(structuredClone(first.server));
   reopened.render(); await tick(); reopened.render();
-  assert.equal(reopened.find((node) => node.type === "button" && node.props["aria-label"] === "匹配仓库").props.disabled, false);
+  assert.equal(reopened.find(isMatchRepo).props.disabled, false);
   assert.equal(reopened.sort().props.disabled, false);
   assert.equal(reopened.group("repo:a/repo").props.disabled, false);
   reopened.drag("repo:z/repo", "repo:a/repo");
@@ -1012,7 +1014,7 @@ test("group toolbar icons retain accessible labels and fold or expand groups", a
   for (const key of ui.order()) assert.equal(ui.groupHead(key).props["aria-expanded"], true);
 });
 
-test("repository matching is immediately before new group and migrates only successful associations", async () => {
+test("repository matching lives in the page menu and migrates only successful associations", async () => {
   const original = skill("first", "local");
   const failed = skill("second", "local");
   const ui = createHarness(JSON.stringify({ names: ["Manual"], assignmentsByIdentity: {
@@ -1021,10 +1023,8 @@ test("repository matching is immediately before new group and migrates only succ
   ui.server.skills = [original, failed];
   ui.render(); await tick(); ui.render();
   const trailing = ui.find((node) => node.type === "CxFilters").props.trailing;
-  const controls = trailing.children.filter((node: Element) => node?.type === "button");
-  assert.equal(controls.findIndex((node: Element) => node.props["aria-label"] === "匹配仓库") + 1,
-    controls.findIndex((node: Element) => node.props["aria-label"] === "新建分组"));
-  ui.find((node) => node.type === "button" && node.props["aria-label"] === "匹配仓库").props.onClick(); ui.render();
+  assert.ok(trailing.children.some((node: Element) => node?.props?.["aria-label"] === "新建分组"));
+  ui.find(isMatchRepo).props.onClick(); ui.render();
   const drawer = ui.find((node) => node.type === "SkillSourceMatchDrawer");
   assert.deepEqual(Array.from(drawer.props.localSkillIds), ["first", "second"]);
   ui.hooks.mutation = async (command) => {
@@ -1058,7 +1058,7 @@ test("a split physical installation retains the previously assigned group after 
   } }));
   ui.server.skills = [previous];
   ui.render(); await tick(); ui.render();
-  ui.find((node) => node.type === "button" && node.props["aria-label"] === "匹配仓库").props.onClick(); ui.render();
+  ui.find(isMatchRepo).props.onClick(); ui.render();
   const drawer = ui.find((node) => node.type === "SkillSourceMatchDrawer");
   ui.hooks.mutation = async (command) => {
     assert.equal(command, "apply_skill_repository_matches");
@@ -1092,7 +1092,7 @@ test("legacy grouping of an equal aggregate follows only the explicitly associat
   ui.render(); await tick(); ui.render(); ui.render();
   assert.equal(ui.savedState().assignmentsByIdentity[skillGroupIdentityKey(previous)], "custom:Manual");
   assert.equal(ui.group("custom:Manual").props.group.items.length, 1);
-  ui.find((node) => node.type === "button" && node.props["aria-label"] === "匹配仓库").props.onClick(); ui.render();
+  ui.find(isMatchRepo).props.onClick(); ui.render();
   const drawer = ui.find((node) => node.type === "SkillSourceMatchDrawer");
   ui.hooks.mutation = async () => {
     ui.server.skills = [retained, selected];
@@ -2134,7 +2134,7 @@ test("discovery lists the saved enabled catalog independently of local installs 
   assert.deepEqual(items.map((item: FixtureSkill) => [item.name, item.installed]), [["Upstream title", true], ["new", false]]);
   const filters = ui.find(node => node.type === "CxFilters");
   assert.equal(filters.props.items.find((tab: { id: string }) => tab.id === "discover").count, 2);
-  assert.equal(filters.props.trailing.children.some((node: Element) => ["新建分组", "匹配仓库"].includes(node?.props?.["aria-label"])), false);
+  assert.equal(filters.props.trailing.children.some((node: Element) => node?.props?.["aria-label"] === "新建分组"), false);
   ui.search("Local edits"); assert.deepEqual(ui.order(), []);
   ui.search("tools/second"); assert.equal(ui.group("repo:owner/tools").props.group.items[0].id, "new");
   ui.search(""); ui.selectTab("已安装");
@@ -2204,7 +2204,7 @@ test("an empty inventory hides configured repositories only in installed view", 
   assert.deepEqual(ui.order(), []);
 });
 
-test("repository matching is next to new group and preserves successful custom assignments", async () => {
+test("repository matching in the page menu preserves successful custom assignments", async () => {
   const original = skill("first", "local");
   const failed = skill("second", "local");
   const ui = createHarness(JSON.stringify({ names: ["Manual"], assignmentsByIdentity: {
@@ -2213,10 +2213,8 @@ test("repository matching is next to new group and preserves successful custom a
   ui.server.skills = [original, failed];
   ui.render(); await tick(); ui.render();
   const trailing = ui.find((node) => node.type === "CxFilters").props.trailing;
-  const controls = trailing.children.filter((node: Element) => node?.type === "button");
-  assert.equal(controls.findIndex((node: Element) => node.props["aria-label"] === "匹配仓库") + 1,
-    controls.findIndex((node: Element) => node.props["aria-label"] === "新建分组"));
-  ui.find((node) => node.type === "button" && node.props["aria-label"] === "匹配仓库").props.onClick(); ui.render();
+  assert.ok(trailing.children.some((node: Element) => node?.props?.["aria-label"] === "新建分组"));
+  ui.find(isMatchRepo).props.onClick(); ui.render();
   const drawer = ui.find((node) => node.type === "SkillSourceMatchDrawer");
   assert.deepEqual(Array.from(drawer.props.localSkillIds), ["first", "second"]);
   ui.hooks.mutation = async (command) => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -20,7 +21,7 @@ test("拓展详情里的面板和整页打开的一样：能读清单声明的�
   const inline = panelTag(read("./ExtensionsPage.tsx"), "actions.showExtensionNotice(managerPage.title || displayName, message)");
   assert.match(inline, /dataSources=\{managerPage\.data \?\? \[\]\}/);
   assert.match(inline, /onNavigate=\{actions\.navigateFromExtension\}/);
-  const app = read("./App.tsx");
+  const app = readAppComponentSource();
   const fullPage = panelTag(app, "actions.showExtensionNotice(page.title, message)");
   assert.match(fullPage, /dataSources=\{page\.data\}/);
   assert.match(fullPage, /onNavigate=\{navigateFromExtension\}/);
@@ -31,7 +32,7 @@ test("拓展详情里的面板和整页打开的一样：能读清单声明的�
 
 test("拓展面板和设置表单都只覆盖改动的项", () => {
   const page = read("./ExtensionsPage.tsx");
-  const app = read("./App.tsx");
+  const app = readAppComponentSource();
   // 三个面板入口（详情面板、拓展自己的设置页、整页）都带 merge。
   assert.match(panelTag(page, "actions.showExtensionNotice(managerPage.title || displayName, message)"), /setExtensionConfig\(script\.key, values, \{ merge: true \}\)/);
   assert.match(panelTag(page, 'kind="settings"\n        scriptKey={script.key}'), /setExtensionConfig\(script\.key, values, \{ silent: true, merge: true \}\)/);

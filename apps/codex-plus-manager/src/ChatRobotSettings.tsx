@@ -65,7 +65,7 @@ function RobotForm({ provider, status, busy, run }: {
       <CxRow title={t("机器人签名密钥")} detail={t("使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。") }>
         <Input aria-label={tf("{0} 机器人签名密钥", [name])} type="password" autoComplete="off" spellCheck={false} disabled={busy || clearSecret}
           placeholder={status.hasSecret ? t("已保存，留空保留") : t("可选")} value={secret} onChange={event => setSecret(event.target.value)} />
-        {status.hasSecret && <label><input type="checkbox" checked={clearSecret} disabled={busy} onChange={event => { setClearSecret(event.target.checked); setSecret(""); }} /> {t("清除签名")}</label>}
+        {status.hasSecret && <label className="cx-check-inline"><input type="checkbox" checked={clearSecret} disabled={busy} onChange={event => { setClearSecret(event.target.checked); setSecret(""); }} /> {t("清除签名")}</label>}
       </CxRow>
       <CxRow title={t("消息中的会话链接")} detail={t("手机需能访问所选网络，审批使用已配对设备的完全控制权限。") }>
         <AppSelect<Network> size="sm" ariaLabel={t("消息中的会话链接")} value={network} disabled={busy} onChange={setNetwork}

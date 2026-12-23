@@ -458,7 +458,7 @@ export function ProvidersView({
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
         {pool.length ? (
-          <button className="gw-primary-button" onClick={openCatalog} type="button">
+          <button className="cx-primary" onClick={openCatalog} type="button">
             <Plus className="h-4 w-4" />
             {t("添加供应商")}
           </button>
@@ -493,11 +493,11 @@ export function ProvidersView({
           )}
           <div className="gw-pool-empty-actions">
             {pendingImports ? (
-              <button className="gw-primary-button" onClick={() => setAdding("import")} type="button">
+              <button className="cx-primary" onClick={() => setAdding("import")} type="button">
                 {tf("从直连模式导入 {0} 个", [pendingImports])}
               </button>
             ) : null}
-            <button className={pendingImports ? "gw-soft-button" : "gw-primary-button"} onClick={openCatalog} type="button">
+            <button className={pendingImports ? "cx-secondary" : "cx-primary"} onClick={openCatalog} type="button">
               <Plus className="h-4 w-4" />
               {t("添加供应商")}
             </button>
@@ -1793,7 +1793,7 @@ function ImportDialog({
         </div>
         <footer className="gw-import-foot">
           {agentPicks}
-          <button className="gw-primary-button" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
+          <button className="cx-primary" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
             {busy === "import:batch" ? t("导入中…") : tf("导入 {0} 个", [chosen.length])}
           </button>
         </footer>
@@ -1833,7 +1833,7 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={onCancel} type="button">{t("取消登录")}</button>
+          <button className="cx-secondary" onClick={onCancel} type="button">{t("取消登录")}</button>
         </footer>
       </div>
     </div>,
@@ -1882,8 +1882,8 @@ function PasteAuthJsonDialog({
           />
         </div>
         <footer className="pf-foot">
-          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>
@@ -1934,8 +1934,8 @@ function SubscriptionLoginDialog({
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={() => void requestClose()} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
+          <button className="cx-secondary" onClick={() => void requestClose()} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
         </footer>
       </div>
     </div>,

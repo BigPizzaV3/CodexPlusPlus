@@ -4,12 +4,13 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { keepUserScriptRuntime } from "./extension-manager-pages.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 // 本地拓展列表的运行状态（已加载 / 加载失败）只有两个命令的返回值里有：refresh_user_script_inventory 与 reload_user_scripts。
 // 其余命令返回的清单只扫了磁盘。这里把 App 里真实的那几段代码取出来执行，守住「不带状态的返回值不冲掉运行状态、
 // 带状态的刷新结果不被合并挡住」。
 
-const text = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const text = readAppComponentSource();
 const app = ts.createSourceFile("App.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
 /** App 组件里某个 `const name = …` 的源码。 */
