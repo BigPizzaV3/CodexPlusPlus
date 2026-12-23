@@ -213,11 +213,20 @@ fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, for
         let sse = is_sse(&form.extra_toml)? || entry.contains_key("url") && !entry.contains_key("httpUrl");
         let typed = entry.contains_key("type");
         apply_claude_form(entry, form)?;
-        if entry.contains_key("disabled") {
-            entry.insert("disabled".into(), Value::Bool(!form.enabled));
-        }
-        if entry.contains_key("enabled") || agent.id() == "opencode" {
+        let has_disabled = entry.contains_key("disabled");
+        let has_enabled = entry.contains_key("enabled");
+        if has_enabled || agent.id() == "opencode" {
             entry.insert("enabled".into(), Value::Bool(form.enabled));
+        }
+        if has_disabled {
+            if form.enabled {
+                entry.remove("disabled");
+            } else {
+                entry.insert("disabled".into(), Value::Bool(true));
+            }
+        } else if !form.enabled && !has_enabled && agent.id() != "opencode" {
+            // Cursor / VSCode / Gemini / Windsurf / Zed 等默认没有启停键：停用时写入 disabled = true。
+            entry.insert("disabled".into(), Value::Bool(true));
         }
         match agent.id() {
             "opencode" => {
@@ -687,5 +696,47 @@ mod tests {
         let config = load_at(McpAgent::Grok, &dir.path().join("none.toml")).unwrap();
         assert!(!config.exists && config.entries.is_empty());
         assert!(save_at(McpAgent::Claude, &dir.path().join("x.json"), "bad\"name", Some(STDIO)).is_err());
+    }
+
+    #[test]
+    fn json_agents_persist_disable_and_reenable_toggles() {
+        let temp = tempfile::tempdir().unwrap();
+        let disabled_stdio = format!("enabled = false\n{STDIO}");
+        for (id, pointer) in [
+            ("cursor", "/mcpServers/tools"),
+            ("vscode", "/servers/tools"),
+            ("gemini-cli", "/mcpServers/tools"),
+            ("windsurf", "/mcpServers/tools"),
+            ("zed", "/context_servers/tools"),
+            ("opencode", "/mcp/servers/tools"),
+        ] {
+            let agent = McpAgent::Json { id, custom: false, local_only: false };
+            let file = temp.path().join(format!("{id}-toggle.json"));
+            save_at(agent, &file, "tools", Some(STDIO)).unwrap();
+            assert!(load_at(agent, &file).unwrap().entries[0].enabled);
+
+            // 停用：opencode 写 enabled = false，其余默认写 disabled = true。
+            assert!(save_at(agent, &file, "tools", Some(&disabled_stdio)).unwrap().is_some());
+            let value = parse_jsonc(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let entry = value.pointer(pointer).unwrap();
+            if id == "opencode" {
+                assert_eq!(entry["enabled"], false);
+                assert!(entry.get("disabled").is_none());
+            } else {
+                assert_eq!(entry["disabled"], true);
+            }
+            assert!(!load_at(agent, &file).unwrap().entries[0].enabled);
+
+            // 重新启用：opencode 恢复 enabled = true，其余移除 disabled。
+            assert!(save_at(agent, &file, "tools", Some(STDIO)).unwrap().is_some());
+            let value = parse_jsonc(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let entry = value.pointer(pointer).unwrap();
+            if id == "opencode" {
+                assert_eq!(entry["enabled"], true);
+            } else {
+                assert!(entry.get("disabled").is_none());
+            }
+            assert!(load_at(agent, &file).unwrap().entries[0].enabled);
+        }
     }
 }

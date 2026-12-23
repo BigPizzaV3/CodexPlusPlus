@@ -832,16 +832,16 @@ async fn supervise(
     runtime_limit: Duration,
 ) -> anyhow::Result<Outcome> {
     let mut process_group = ProcessGroup::new(&child);
+    // Windows 上为所有协作 CLI 绑定 Job Object，确保终止时清理完整子进程树；
+    // 若宿主已处于不可嵌套的 Job 中导致绑定失败，则优雅降级回普通进程终止。
     #[cfg(windows)]
-    if matches!(provider, Provider::Antigravity | Provider::WorkBuddy | Provider::Trae) {
-        match antigravity_windows::OwnedJob::attach(&child) {
-            Ok(job) => process_group.antigravity_job = Some(job),
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(error).context("无法建立 CLI 任务专属进程组，未发送提示词");
-            }
-        }
+    if let Ok(job) = antigravity_windows::OwnedJob::attach(&child) {
+        process_group.antigravity_job = Some(job);
+    }
+    {
+        let store = store.clone();
+        let task_id = task.id.clone();
+        let _ = tokio::task::spawn_blocking(move || store.register_running_owner(&task_id)).await;
     }
     let mut stdout = child.stdout.take().context("无法读取 CLI stdout")?;
     let mut stderr = child.stderr.take().context("无法读取 CLI stderr")?;
@@ -870,6 +870,7 @@ async fn supervise(
     let mut last_touch = Instant::now();
     let mut last_progress = Instant::now() - Duration::from_secs(1);
     let mut published_progress = String::new();
+    let mut control_read_failures: u32 = 0;
 
     let timeout_message = format!(
         "任务超过 {} 分钟上限，已终止 CLI；可在协作设置中调整运行上限，并检查工作区中可能已完成的操作",
@@ -901,13 +902,31 @@ async fn supervise(
                 break Some((reason, "failed"));
             }
             _ = tick.tick() => {
-                match store.worker_should_stop(&task.id) {
-                    Ok(true) => break Some(("任务已取消、Agent 已停用或协作功能已关闭；CLI 已终止", "interrupted")),
-                    Ok(false) => {}
-                    Err(_) => break Some(("无法读取协作任务控制状态，已停止 CLI", "failed")),
+                let should_stop = {
+                    let store = store.clone();
+                    let task_id = task.id.clone();
+                    tokio::task::spawn_blocking(move || store.worker_should_stop(&task_id)).await
+                };
+                match should_stop {
+                    Ok(Ok(true)) => break Some(("任务已取消、Agent 已停用或协作功能已关闭；CLI 已终止", "interrupted")),
+                    Ok(Ok(false)) => {
+                        control_read_failures = 0;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // 容忍最多 3 次连续瞬时 SQLite 读取失败，避免偶发 BUSY 误杀正在运行的 CLI。
+                        control_read_failures += 1;
+                        if control_read_failures > 3 {
+                            break Some(("无法读取协作任务控制状态，已停止 CLI", "failed"));
+                        }
+                    }
                 }
                 if last_touch.elapsed() >= Duration::from_secs(10) {
-                    if store.touch(&task.id).is_err() {
+                    let touch_result = {
+                        let store = store.clone();
+                        let task_id = task.id.clone();
+                        tokio::task::spawn_blocking(move || store.touch(&task_id)).await
+                    };
+                    if !matches!(touch_result, Ok(Ok(()))) {
                         break Some(("无法保存任务心跳，已停止 CLI", "failed"));
                     }
                     last_touch = Instant::now();
@@ -922,7 +941,13 @@ async fn supervise(
                     && state.progress != published_progress
                     && last_progress.elapsed() >= Duration::from_millis(500)
                 {
-                    if store.update_progress(&task.id, &state.progress).is_err() {
+                    let progress_result = {
+                        let store = store.clone();
+                        let task_id = task.id.clone();
+                        let progress = state.progress.clone();
+                        tokio::task::spawn_blocking(move || store.update_progress(&task_id, &progress)).await
+                    };
+                    if !matches!(progress_result, Ok(Ok(()))) {
                         break Some(("无法保存任务进度，已停止 CLI", "failed"));
                     }
                     published_progress.clone_from(&state.progress);

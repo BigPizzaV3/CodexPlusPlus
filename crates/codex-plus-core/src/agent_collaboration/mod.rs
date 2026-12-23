@@ -240,6 +240,15 @@ struct State {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     queue_owners: BTreeMap<String, String>,
+    /// 运行中任务的监督进程：任务 id → 持有者 id（见 [`queue_owner`]），仅在实际启动 CLI 监督后登记。
+    /// 电脑睡眠导致心跳暂停超过租约时，只要监督进程仍存活就不把运行中的任务误判为失联。
+    /// 旧版本读取时忽略此字段，回退不受影响。
+    #[serde(
+        default,
+        rename = "runningOwners",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    running_owners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +335,13 @@ impl Store {
         drop(options.open(&self.path).context("无法打开协作记录")?);
         let connection = Connection::open(&self.path).context("无法连接协作数据库")?;
         connection.busy_timeout(Duration::from_secs(10))?;
+        // 启用 WAL 模式允许并发读写；已在 WAL 模式时跳过 pragma 写入，避免只读路径争用写锁。
+        let journal_mode: String = connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        }
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS collaboration_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -378,6 +394,15 @@ impl Store {
         let mut state = parse_state(payload.as_deref())?;
         expire_abandoned_tasks(&self.owners_dir(), &mut state);
         Ok(state)
+    }
+
+    /// 只读查询：不开启 IMMEDIATE 写事务、不竞争全局写锁，适用于纯读路径。
+    fn with_state_readonly<T>(
+        &self,
+        read: impl FnOnce(&State) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let state = self.read_state()?;
+        read(&state)
     }
 
     /// 拓展可见的本地只读快照：仅输出白名单字段，不检查 CLI、不刷新租约或过期状态。
@@ -467,7 +492,7 @@ impl Store {
     }
 
     pub fn config(&self) -> anyhow::Result<CollaborationConfig> {
-        self.with_state(|state| Ok(state.config.clone()))
+        self.with_state_readonly(|state| Ok(state.config.clone()))
     }
 
     pub fn save_config(&self, config: CollaborationConfig) -> anyhow::Result<CollaborationConfig> {
@@ -495,7 +520,7 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> anyhow::Result<Value> {
-        self.with_state(|state| {
+        self.with_state_readonly(|state| {
             let availability: Vec<Value> = state
                 .config
                 .agents
@@ -712,7 +737,14 @@ impl Store {
     }
 
     pub fn task(&self, id: &str) -> anyhow::Result<TaskRecord> {
-        self.with_state(|state| Ok(find_task(state, id)?.clone()))
+        self.with_state_readonly(|state| {
+            Ok(state
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .context("找不到协作任务")?
+                .clone())
+        })
     }
 
     pub fn approve(&self, id: &str) -> anyhow::Result<TaskRecord> {
@@ -895,7 +927,26 @@ impl Store {
             task.error = bounded_text(reason, 8192);
             task.progress = QUEUE_ABANDONED_PROGRESS.to_string();
             task.updated_at_ms = now_ms();
+            state.running_owners.remove(id);
             Ok(true)
+        })
+    }
+
+    /// 仅在真实启动 CLI 子进程并进入监督循环后登记运行持有者，避免睡眠期间把存活任务误判为失联。
+    pub(super) fn register_running_owner(&self, id: &str) -> anyhow::Result<()> {
+        let owners_dir = self.owners_dir();
+        let Some(owner) = queue_owner::acquire(&owners_dir) else {
+            return Ok(());
+        };
+        self.with_state(|state| {
+            if state
+                .tasks
+                .iter()
+                .any(|task| task.id == id && task.status == "running")
+            {
+                state.running_owners.insert(id.to_string(), owner);
+            }
+            Ok(())
         })
     }
 
@@ -958,7 +1009,9 @@ impl Store {
                 }
                 .to_string();
             }
-            Ok(task.clone())
+            let record = task.clone();
+            state.running_owners.remove(id);
+            Ok(record)
         })
     }
 
@@ -1012,7 +1065,7 @@ impl Store {
     }
 
     pub fn worker_should_stop(&self, id: &str) -> anyhow::Result<bool> {
-        self.with_state(|state| {
+        self.with_state_readonly(|state| {
             let task = state
                 .tasks
                 .iter()
@@ -1323,13 +1376,19 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
     let State {
         tasks,
         queue_owners,
+        running_owners,
         ..
     } = state;
-    // 持有者记录只对仍在排队的任务有意义。
+    // 持有者记录只对仍在排队或运行中的任务有意义。
     queue_owners.retain(|id, _| {
         tasks
             .iter()
             .any(|task| task.id == *id && task.status == "queued")
+    });
+    running_owners.retain(|id, _| {
+        tasks
+            .iter()
+            .any(|task| task.id == *id && task.status == "running")
     });
     for task in tasks.iter_mut() {
         let lease = match task.status.as_str() {
@@ -1367,6 +1426,15 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
                 task.updated_at_ms = timestamp;
                 continue;
             }
+            if task.status == "running"
+                && running_owners
+                    .get(&task.id)
+                    .is_some_and(|owner| queue_owner::is_alive(owners_dir, owner))
+            {
+                // 电脑睡眠会导致心跳暂停超过租约；监督进程持有锁仍存活时保留运行态，待唤醒后继续续租。
+                continue;
+            }
+            running_owners.remove(&task.id);
             task.status = if task.cancel_requested {
                 "cancelled"
             } else {

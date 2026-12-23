@@ -94,12 +94,24 @@ async fn get(urls: &[String]) -> Result<Vec<u8>> {
                 CONNECT_TIMEOUT,
                 TOTAL_TIMEOUT,
             )?;
-            let response = client.get(url).send().await?;
+            let mut response = client.get(url).send().await?;
             let status = response.status();
             ensure!(status.is_success(), "{status}");
-            let body = response.bytes().await?;
-            ensure!(body.len() <= MAX_BYTES, "文件太大");
-            anyhow::Ok(body.to_vec())
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_BYTES as u64)
+            {
+                bail!("文件太大");
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    body.len().saturating_add(chunk.len()) <= MAX_BYTES,
+                    "文件太大"
+                );
+                body.extend_from_slice(&chunk);
+            }
+            anyhow::Ok(body)
         };
         match attempt.await {
             Ok(body) => return Ok(body),

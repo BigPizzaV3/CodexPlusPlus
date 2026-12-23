@@ -1,6 +1,8 @@
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -8,6 +10,64 @@ use super::types::{
     GitOutput, UpstreamWorktreeCode, UpstreamWorktreeError, UpstreamWorktreeRequest,
     UpstreamWorktreeResult, UpstreamWorktreeSourceRequest,
 };
+
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 执行外部命令并施加时间上限；子进程管道在后台线程中并行排空，超时则强制终止并回收。
+pub(crate) fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    spawn_error_prefix: &str,
+    timeout_message: &str,
+) -> Result<GitOutput, std::io::Error> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        std::io::Error::new(error.kind(), format!("{spawn_error_prefix}: {error}"))
+    })?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        timeout_message,
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    Ok(GitOutput {
+        status_success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).trim().to_string(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+    })
+}
 
 pub fn validate_branch_name(branch: &str) -> UpstreamWorktreeResult<()> {
     let branch = branch.trim();
@@ -18,14 +78,21 @@ pub fn validate_branch_name(branch: &str) -> UpstreamWorktreeResult<()> {
         ));
     }
 
-    let output = Command::new("git")
-        .args(["check-ref-format", "--branch", branch])
-        .output()
-        .map_err(|_| {
-            UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, "Git is not available")
-        })?;
+    let mut command = Command::new("git");
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["check-ref-format", "--branch", branch]);
+    let output = run_command_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        "Git is not available",
+        "Git command timed out",
+    )
+    .map_err(|_| {
+        UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, "Git is not available")
+    })?;
 
-    if output.status.success() {
+    if output.status_success {
         Ok(())
     } else {
         Err(UpstreamWorktreeError::new(
@@ -90,6 +157,12 @@ pub(crate) fn request_from_payload(
             "Worktree path is required",
         ));
     }
+    if worktree_path.starts_with('-') || worktree_path.chars().any(char::is_control) {
+        return Err(UpstreamWorktreeError::new(
+            UpstreamWorktreeCode::PathExists,
+            "Invalid worktree path",
+        ));
+    }
 
     validate_branch_name(&branch_name)?;
     validate_base_branch(&base_branch)?;
@@ -152,12 +225,14 @@ pub(crate) fn source_request_from_payload(
 }
 
 pub(crate) fn git_output(args: Vec<OsString>) -> Result<GitOutput, std::io::Error> {
-    let output = Command::new("git").args(args).output()?;
-    Ok(GitOutput {
-        status_success: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-    })
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0").args(args);
+    run_command_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        "Cannot run git",
+        "Git command timed out",
+    )
 }
 
 pub(crate) fn git_in_repo(repo: &Path, args: &[&str]) -> Result<GitOutput, std::io::Error> {
@@ -171,11 +246,16 @@ pub(crate) fn failed_response(error: UpstreamWorktreeError) -> Value {
 }
 
 fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0").arg("--version");
+    run_command_with_timeout(
+        &mut command,
+        COMMAND_TIMEOUT,
+        "Cannot run git",
+        "Git command timed out",
+    )
+    .map(|output| output.status_success)
+    .unwrap_or(false)
 }
 
 pub fn status_response() -> Value {

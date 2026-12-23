@@ -1025,13 +1025,8 @@ fn write_page_injection(root: &Path, plan: &claude_local::extensions::PagePlan) 
     if fs::read(&path).is_ok_and(|existing| existing == body) {
         return Ok(());
     }
-    crate::settings::atomic_write(&path, &body)?;
-    // 计划里有给后台的配置（可能含密钥）：只有本人可读。
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
+    // 计划里有给后台的配置（可能含密钥）：原子写入且创建即 0600，避免 0644 -> 0600 权限窗口。
+    crate::settings::atomic_write_secret(&path, &body)?;
     Ok(())
 }
 
@@ -1335,6 +1330,39 @@ fn set_locale_at(config: &Path, backup: &Path, locale: Option<&str>, restore: bo
     Ok(())
 }
 
+/// 清理多余的 `Claude-backup-*` 目录，最多保留最新 1 份，防止 500MB-1GB 副本持续堆积。
+fn prune_old_backups(root: &Path, latest_backup: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut backups: Vec<(bool, std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if !name.starts_with("Claude-backup-") {
+                return None;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((path == latest_backup, modified, name, path))
+        })
+        .collect();
+    backups.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
+    });
+    for (_, _, _, path) in backups.into_iter().skip(1) {
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
 pub fn perform(action: &str) -> Result<ClaudeLocalizationResult> {
     perform_with_progress(action, &|_, _| {})
 }
@@ -1379,20 +1407,35 @@ pub fn perform_with_progress(
             let msix = windows_msix_source(&source);
             windows_prepare_preflight(&source)?;
             let staged = staged_copy_path(&format!("Claude-staging-{}", uuid::Uuid::new_v4()));
+            let staged_root = AppLayout::current().root(&staged)?.to_path_buf();
+            let old = staged_copy_path(&format!("Claude-backup-{}", uuid::Uuid::new_v4()));
+            let old_root = AppLayout::current().root(&old)?.to_path_buf();
             let script = if cfg!(target_os = "windows") { "build-copy.ps1" } else { "build-copy.py" };
             progress(2, "准备补丁版目录");
-            run_script(&script_runtime, script, &source, &staged, &[], progress)?;
-            // Windows 的 fuse 由这里改写（PowerShell 逐字节扫描 exe 太慢），改完立即复核。
-            windows_copy_inspect_fuse(&staged, true)?;
-            // 新版 Claude 的本地界面打包成 ion-dist.asar：Windows 由这里改写（#2884）。
-            windows_packed_ion(&staged, true)?;
-            progress(92, "校验补丁版");
-            run_script(&script_runtime, script, &source, &staged, &["--check"], progress)?;
-            windows_copy_inspect_fuse(&staged, false)?;
-            windows_packed_ion(&staged, false)?;
-            // 校验通过后才替换；旧副本保留，构建失败时不会影响它。
-            let old = staged_copy_path(&format!("Claude-backup-{}", uuid::Uuid::new_v4()));
-            replace_copy(AppLayout::current(), &staged, &copy, &old)?;
+            let prepare_result: Result<()> = (|| {
+                run_script(&script_runtime, script, &source, &staged, &[], progress)?;
+                // Windows 的 fuse 由这里改写（PowerShell 逐字节扫描 exe 太慢），改完立即复核。
+                windows_copy_inspect_fuse(&staged, true)?;
+                // 新版 Claude 的本地界面打包成 ion-dist.asar：Windows 由这里改写（#2884）。
+                windows_packed_ion(&staged, true)?;
+                progress(92, "校验补丁版");
+                run_script(&script_runtime, script, &source, &staged, &["--check"], progress)?;
+                windows_copy_inspect_fuse(&staged, false)?;
+                windows_packed_ion(&staged, false)?;
+                // 校验通过后才替换；旧副本保留，构建失败时不会影响它。
+                replace_copy(AppLayout::current(), &staged, &copy, &old)?;
+                Ok(())
+            })();
+            if let Err(error) = prepare_result {
+                if fs::symlink_metadata(&staged_root)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                {
+                    let _ = fs::remove_dir_all(&staged_root);
+                }
+                return Err(error);
+            }
+            // 替换成功后只保留最新一份 Claude-backup-*，避免每次重建堆积 500MB-1GB 副本。
+            prune_old_backups(&root, &old_root);
             let mut receipt = json!({
                 "sourceBuild": app_version(&source, "CFBundleVersion", Instant::now() + STATUS_TIMEOUT)?,
                 "computerUse": computer_use_enabled()

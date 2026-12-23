@@ -462,6 +462,37 @@ fn macos_bundle_path(command_line: &str) -> Option<&str> {
     bundle.ends_with(".app").then_some(bundle)
 }
 
+/// 发送终止信号前再次核对 PID 仍指向预期的非副本 Claude 进程，防止 PID 复用误杀无关进程。
+fn pid_matches_claude_process(scan: &ClaudeScan, pid: u32, expected_command_line: &str) -> bool {
+    if !scan.ok || expected_command_line.trim().is_empty() {
+        return false;
+    }
+    let expected_exe = arguments(expected_command_line).into_iter().next();
+    let matches_line = |actual: &str| {
+        if actual == expected_command_line {
+            return true;
+        }
+        let actual_exe = arguments(actual).into_iter().next();
+        match (expected_exe.as_deref(), actual_exe.as_deref()) {
+            (Some(expected), Some(actual)) => {
+                !expected.is_empty() && normalized(expected) == normalized(actual)
+            }
+            _ => false,
+        }
+    };
+    if is_child_process(expected_command_line) {
+        scan.children
+            .iter()
+            .any(|process| process.pid == pid && matches_line(&process.command_line))
+    } else {
+        scan.mains.iter().any(|(process, kind)| {
+            process.pid == pid
+                && *kind != InstanceKind::EnhancedCopy
+                && matches_line(&process.command_line)
+        })
+    }
+}
+
 /// 请某个官方 Claude 主进程退出。只发请求、不等待；返回请求是否发出去了。
 #[allow(unused_variables)]
 pub fn request_exit(pid: u32, command_line: &str, stage: ExitStage) -> bool {
@@ -491,19 +522,30 @@ pub fn request_exit(pid: u32, command_line: &str, stage: ExitStage) -> bool {
                     .is_ok_and(|status| status.success()),
                 None => false,
             },
-            ExitStage::Terminate | ExitStage::Kill => std::process::Command::new("/bin/kill")
-                .args([
-                    if stage == ExitStage::Kill { "-KILL" } else { "-TERM" },
-                    &pid.to_string(),
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success()),
+            ExitStage::Terminate | ExitStage::Kill => {
+                // 发信号前重新核对 PID 仍属于同一个 Claude 进程，防止 PID 复用误杀无关进程。
+                let live = scan_now();
+                if !pid_matches_claude_process(&live, pid, command_line) {
+                    return false;
+                }
+                std::process::Command::new("/bin/kill")
+                    .args([
+                        if stage == ExitStage::Kill { "-KILL" } else { "-TERM" },
+                        &pid.to_string(),
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }
         };
     }
     #[cfg(windows)]
     {
+        let live = scan_now();
+        if !pid_matches_claude_process(&live, pid, command_line) {
+            return false;
+        }
         // Windows 上关掉窗口 Claude 可能只是缩到托盘；优雅请求无效时由调用方升级成强制结束。
         return crate::windows_integration::close_process_tree(pid, stage != ExitStage::Graceful);
     }
@@ -516,8 +558,19 @@ pub fn request_exit(pid: u32, command_line: &str, stage: ExitStage) -> bool {
 /// 主进程退了以后还剩下的子进程（Windows 的 crashpad 等）一并强制结束。
 /// 调用前已确认没有别的 Claude 主进程（只剩被退出实例的遗留），补丁副本的进程不在 `children` 里。
 pub fn reap_children(scan: &ClaudeScan) -> usize {
+    if scan.children.is_empty() {
+        return 0;
+    }
+    // 清理前重新扫描当前进程清单，只对仍然存活且匹配的 Claude 子进程发送终止信号。
+    let live = scan_now();
+    if !live.ok {
+        return 0;
+    }
     let mut reaped = 0;
     for child in &scan.children {
+        if !pid_matches_claude_process(&live, child.pid, &child.command_line) {
+            continue;
+        }
         if request_exit(child.pid, &child.command_line, ExitStage::Kill) {
             reaped += 1;
         }
@@ -776,5 +829,18 @@ mod tests {
             Some("/Users/me/Applications/Claude.app")
         );
         assert_eq!(macos_bundle_path("/usr/local/bin/claude"), None);
+    }
+
+    #[test]
+    fn pid_reverification_rejects_recycled_and_copy_processes() {
+        let live = scan(&[(10, OFFICIAL_MAC), (11, HELPER_MAC), (30, COPY_MAC)]);
+        assert!(pid_matches_claude_process(&live, 10, OFFICIAL_MAC));
+        assert!(pid_matches_claude_process(&live, 11, HELPER_MAC));
+        // PID 不再属于 Claude（或被复用为其他程序）时拒绝发信号。
+        assert!(!pid_matches_claude_process(&live, 99, OFFICIAL_MAC));
+        assert!(!pid_matches_claude_process(&live, 10, HELPER_MAC));
+        assert!(!pid_matches_claude_process(&live, 11, OFFICIAL_MAC));
+        assert!(!pid_matches_claude_process(&live, 30, COPY_MAC));
+        assert!(!pid_matches_claude_process(&ClaudeScan::default(), 10, OFFICIAL_MAC));
     }
 }

@@ -29,20 +29,24 @@ impl Asar {
         ensure!(bytes.len() >= 16, "ion-dist.asar 文件过短，格式无法识别");
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         let (header_size, json_len) = (word(4), word(12));
+        let json_end = 16usize.checked_add(json_len).context("ion-dist.asar 头部损坏")?;
+        let data_start = 8usize.checked_add(header_size).context("ion-dist.asar 头部损坏")?;
         ensure!(
-            16 + json_len <= bytes.len() && 8 + header_size <= bytes.len() && 16 + json_len <= 8 + header_size,
+            json_end <= bytes.len() && data_start <= bytes.len() && json_end <= data_start,
             "ion-dist.asar 头部损坏"
         );
-        let header = serde_json::from_slice(&bytes[16..16 + json_len]).context("ion-dist.asar 头部不是合法 JSON")?;
-        Ok(Self { header, bytes, data_start: 8 + header_size })
+        let header = serde_json::from_slice(&bytes[16..json_end]).context("ion-dist.asar 头部不是合法 JSON")?;
+        Ok(Self { header, bytes, data_start })
     }
 
     fn blob(&self, meta: &Value) -> Result<&[u8]> {
         ensure!(meta.get("unpacked").and_then(Value::as_bool) != Some(true), "暂不支持带 unpacked 文件的 ion-dist.asar");
         let offset: usize = meta["offset"].as_str().context("ion-dist.asar 条目缺少 offset")?.parse()?;
-        let size = meta["size"].as_u64().context("ion-dist.asar 条目缺少 size")? as usize;
-        let start = self.data_start + offset;
-        self.bytes.get(start..start + size).context("ion-dist.asar 条目越界")
+        let size = usize::try_from(meta["size"].as_u64().context("ion-dist.asar 条目缺少 size")?)
+            .context("ion-dist.asar 条目越界")?;
+        let start = self.data_start.checked_add(offset).context("ion-dist.asar 条目越界")?;
+        let end = start.checked_add(size).context("ion-dist.asar 条目越界")?;
+        self.bytes.get(start..end).context("ion-dist.asar 条目越界")
     }
 }
 

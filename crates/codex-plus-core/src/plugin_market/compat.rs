@@ -144,9 +144,9 @@ pub(crate) async fn bundle(home: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
         tar_gz(&installed)?
     } else {
         let downloaded = download_package(&home, full, &index, &plugin).await?;
-        let result = validate_payload(&downloaded, &plugin).and_then(|()| tar_gz(&downloaded));
-        // 下载目录是这次新建的一次性目录（downloads/<uuid>/<插件路径>），用完就删。
-        if let Some(work) = download_work_dir(&home, &downloaded) {
+        let result = validate_payload(downloaded.package_path(), &plugin).and_then(|()| tar_gz(downloaded.package_path()));
+        // DownloadedPackage 的 Drop 会自动清理 downloads/<uuid>；这里额外兜底旧路径清理。
+        if let Some(work) = download_work_dir(&home, downloaded.package_path()) {
             let _ = remove_owned_directory(&home, &market_root(&home).join("downloads"), &work);
         }
         result?
