@@ -370,7 +370,7 @@ pub struct CatalogEntry {
     pub id: String,
     pub route: Option<Route>,
     pub deprecated: bool,
-    /// 免费模型只对 OpenCode 自己的客户端开放。
+    /// models.dev 将输入、输出成本均标为零，或模型 ID 以 `-free` 结尾。
     pub free: bool,
 }
 
@@ -464,11 +464,11 @@ pub fn guess_route(plan: Plan, model: &str) -> Option<Route> {
 
 /* —————————————— 目录缓存 —————————————— */
 
-type Routes = HashMap<String, Option<Route>>;
+type Routes = HashMap<String, CatalogEntry>;
 
 #[derive(Default)]
 struct Cache {
-    /// 按网关的模型 → 去处；从磁盘上的 models.dev 缓存读出。
+    /// 按网关缓存 models.dev 的模型目录条目。
     go: Option<Routes>,
     zen: Option<Routes>,
     /// 磁盘缓存的修改时间，变了就重读。
@@ -484,13 +484,12 @@ fn route_cache() -> &'static Mutex<Cache> {
 fn routes_of(entries: Vec<CatalogEntry>) -> Routes {
     entries
         .into_iter()
-        .map(|entry| (entry.id, entry.route))
+        .map(|entry| (entry.id.clone(), entry))
         .collect()
 }
 
-/// 从磁盘上的 models.dev 缓存（价格表共用的那份）里查某个模型的去处。
-/// `Some(None)` 表示目录里有这个模型但协议不支持；`None` 表示目录里没有（或还没有缓存）。
-fn cached_route(plan: Plan, model: &str) -> Option<Option<Route>> {
+/// 从磁盘上的 models.dev 缓存（价格表共用的那份）里查某个模型条目。
+fn cached_entry(plan: Plan, model: &str) -> Option<CatalogEntry> {
     let path = crate::model_pricing::cache_path();
     let stamp = std::fs::metadata(&path)
         .and_then(|meta| meta.modified())
@@ -531,27 +530,101 @@ fn cached_route(plan: Plan, model: &str) -> Option<Option<Route>> {
 
 /// 某个模型的去处：先查目录，目录里没有就推断。Err 表示这个模型在网关里走不了。
 pub fn route_for(plan: Plan, model: &str) -> Result<Route, String> {
-    let route = match cached_route(plan, model) {
+    let primary = cached_entry(plan, model);
+    let zen = (plan == Plan::Go)
+        .then(|| cached_entry(Plan::Zen, model))
+        .flatten();
+    let route = match preferred_catalog_route(plan, primary, zen) {
         Some(route) => route,
         None => guess_route(plan, model),
     };
     route.ok_or_else(|| format!("OpenCode 的 {model} 只走 Google Gemini 接口，本地服务暂不支持"))
 }
 
-/// 「从上游获取模型」：网关能用的模型（排除已下线、免费、Gemini）。读不到目录时返回 Err。
+fn preferred_catalog_route(
+    plan: Plan,
+    primary: Option<CatalogEntry>,
+    zen: Option<CatalogEntry>,
+) -> Option<Option<Route>> {
+    let entry = match plan {
+        Plan::Go => {
+            let zen = zen.filter(|entry| entry.free && !entry.deprecated);
+            match primary {
+                Some(entry) if !entry.deprecated && entry.route.is_some() => Some(entry),
+                Some(entry) => zen.or(Some(entry)),
+                None => zen,
+            }
+        }
+        Plan::Zen => primary,
+    }?;
+    Some(entry.route)
+}
+
+fn zen_free_route(entry: Option<CatalogEntry>) -> Option<Route> {
+    let entry = entry?;
+    (entry.free && !entry.deprecated)
+        .then_some(entry.route)
+        .flatten()
+}
+
+/// Zen 可用的免费模型，供 OpenCode Go 路由与认证回退使用。
+pub(crate) fn zen_free_fallback_route(model: &str) -> Option<Route> {
+    zen_free_route(cached_entry(Plan::Zen, model))
+}
+
+pub(crate) fn is_model_unavailable_error(status: u16, body: &[u8]) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .unwrap_or_default()
+        .replace('’', "'");
+    let message = message.to_ascii_lowercase();
+    message.contains("model is unavailable")
+        || message.contains("isn't included in opencode")
+        || message.contains("is not included in opencode")
+}
+
+pub(crate) fn is_zen_public_key_refusal(status: u16) -> bool {
+    matches!(status, 401 | 402 | 403)
+}
+
+/// 「从上游获取模型」：网关能用的模型（排除已下线与 Gemini）。读不到目录时返回 Err。
 pub async fn catalog_models(plan: Plan) -> anyhow::Result<Vec<String>> {
     crate::model_pricing::load_catalog(false).await?;
     let text = std::fs::read_to_string(crate::model_pricing::cache_path())?;
     let root: Value = serde_json::from_str(&text)?;
-    Ok(usable_models(&parse_catalog(&root, plan)))
+    Ok(models_for_plan(&root, plan))
 }
 
 pub fn usable_models(entries: &[CatalogEntry]) -> Vec<String> {
     entries
         .iter()
-        .filter(|entry| !entry.deprecated && !entry.free && entry.route.is_some())
+        .filter(|entry| !entry.deprecated && entry.route.is_some())
         .map(|entry| entry.id.clone())
         .collect()
+}
+
+fn models_for_plan(root: &Value, plan: Plan) -> Vec<String> {
+    let mut models = usable_models(&parse_catalog(root, plan));
+    if plan == Plan::Go {
+        models.extend(
+            parse_catalog(root, Plan::Zen)
+                .into_iter()
+                .filter(|entry| entry.free && !entry.deprecated && entry.route.is_some())
+                .map(|entry| entry.id),
+        );
+    }
+    models.sort();
+    models.dedup();
+    models
 }
 
 /* —————————————— 会话 id —————————————— */
@@ -772,7 +845,7 @@ mod tests {
         assert_eq!(route("gemini-4-argon"), None);
         assert_eq!(
             usable_models(&entries),
-            vec!["glm-5.3", "gpt-6-luna", "minimax-m3"]
+            vec!["beam-free", "glm-5.3", "gpt-6-luna", "minimax-m3"]
         );
 
         assert_eq!(
@@ -788,6 +861,136 @@ mod tests {
             RelayProtocol::ChatCompletions
         );
         assert!(guess_route(Plan::Go, "gemini-4-argon").is_none());
+    }
+
+    #[test]
+    fn free_models_are_listed_for_the_plan_that_serves_them() {
+        let root = json!({
+            "opencode-go": {
+                "npm": "@ai-sdk/openai",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "models": {
+                    "go-free": {"id": "go-free", "cost": {"input": 0, "output": 0}},
+                    "shared-free": {"id": "shared-free", "cost": {"input": 0, "output": 0}},
+                    "old-free": {"id": "old-free", "status": "deprecated", "cost": {"input": 0, "output": 0}},
+                    "go-paid": {"id": "go-paid", "cost": {"input": 1, "output": 2}},
+                    "go-gemini": {"id": "go-gemini", "provider": {"npm": "@ai-sdk/google"}}
+                }
+            },
+            "opencode": {
+                "npm": "@ai-sdk/openai",
+                "api": "https://opencode.ai/inference/openai/v1",
+                "models": {
+                    "big-pickle": {"id": "big-pickle", "cost": {"input": 0, "output": 0}},
+                    "zen-free": {"id": "zen-free", "cost": {"input": 0, "output": 0}},
+                    "shared-free": {"id": "shared-free", "cost": {"input": 0, "output": 0}},
+                    "zen-paid": {"id": "zen-paid", "cost": {"input": 1, "output": 2}},
+                    "zen-old-free": {"id": "zen-old-free", "status": "deprecated", "cost": {"input": 0, "output": 0}}
+                }
+            }
+        });
+
+        assert_eq!(
+            models_for_plan(&root, Plan::Go),
+            vec![
+                "big-pickle",
+                "go-free",
+                "go-paid",
+                "shared-free",
+                "zen-free"
+            ]
+        );
+        assert_eq!(
+            models_for_plan(&root, Plan::Zen),
+            vec!["big-pickle", "shared-free", "zen-free", "zen-paid"]
+        );
+    }
+
+    #[test]
+    fn go_prefers_its_route_and_uses_zen_for_unavailable_free_models() {
+        let go = |id: &str, base_url: &str, deprecated| CatalogEntry {
+            id: id.into(),
+            route: Some(Route {
+                protocol: RelayProtocol::Responses,
+                base_url: base_url.into(),
+            }),
+            deprecated,
+            free: true,
+        };
+        let zen = go("zen-free", "https://opencode.ai/inference/openai/v1", false);
+
+        assert_eq!(
+            preferred_catalog_route(Plan::Go, None, Some(zen.clone())),
+            Some(Some(zen.route.clone().unwrap()))
+        );
+        let shared_go = go(
+            "shared-free",
+            "https://opencode.ai/inference/go/openai/v1",
+            false,
+        );
+        assert_eq!(
+            preferred_catalog_route(Plan::Go, Some(shared_go.clone()), Some(zen.clone())),
+            Some(shared_go.route)
+        );
+        let unsupported_go = CatalogEntry {
+            id: "shared-free".into(),
+            route: None,
+            deprecated: false,
+            free: true,
+        };
+        assert_eq!(
+            preferred_catalog_route(Plan::Go, Some(unsupported_go), Some(zen.clone())),
+            Some(zen.route.clone())
+        );
+        let retired_go = go(
+            "shared-free",
+            "https://opencode.ai/inference/go/openai/v1",
+            true,
+        );
+        assert_eq!(
+            preferred_catalog_route(Plan::Go, Some(retired_go), Some(zen)),
+            Some(Some(Route {
+                protocol: RelayProtocol::Responses,
+                base_url: "https://opencode.ai/inference/openai/v1".into(),
+            }))
+        );
+        assert!(zen_free_route(Some(go("paid", "https://example.test", false))).is_none());
+        assert!(zen_free_route(Some(go("old", "https://example.test", true))).is_none());
+    }
+
+    #[test]
+    fn only_open_code_model_unavailable_errors_enable_zen_fallback() {
+        assert!(is_model_unavailable_error(
+            400,
+            br#"{"error":{"message":"Upstream request failed: Model is unavailable."}}"#
+        ));
+        assert!(is_model_unavailable_error(
+            400,
+            r#"{"error":"Model muse-ember-free isn’t included in OpenCode Go."}"#.as_bytes()
+        ));
+        assert!(is_model_unavailable_error(
+            400,
+            br#"{"message":"Model muse-ember-free isn't included in OpenCode Go."}"#
+        ));
+        assert!(!is_model_unavailable_error(
+            402,
+            br#"{"error":{"message":"Model is unavailable."}}"#
+        ));
+        assert!(!is_model_unavailable_error(
+            400,
+            br#"{"error":{"message":"Not enough balance."}}"#
+        ));
+        assert!(!is_model_unavailable_error(400, b"not json"));
+    }
+
+    #[test]
+    fn only_zen_credential_refusals_enable_public_retry() {
+        for status in [401, 402, 403] {
+            assert!(is_zen_public_key_refusal(status));
+        }
+        for status in [200, 400, 429, 500] {
+            assert!(!is_zen_public_key_refusal(status));
+        }
     }
 
     #[test]

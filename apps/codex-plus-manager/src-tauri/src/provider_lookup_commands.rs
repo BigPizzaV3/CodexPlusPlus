@@ -28,7 +28,7 @@ pub async fn fetch_provider_models(
     key_id: Option<String>,
     custom_headers: Option<Vec<ProviderHeaderInput>>,
 ) -> CommandResult<ProviderModels> {
-    // OpenCode Go / Zen 的 /models 会列出 Gemini 和只给 OpenCode 自己用的免费模型：改用目录里网关能用的。
+    // OpenCode Go / Zen 用 models.dev 的准确目录，保留其免费模型并排除 Gemini 与已下线模型。
     if let Some(plan) = codex_plus_core::gateway::opencode::plan_of(&base_url) {
         if let Ok(models) = codex_plus_core::gateway::opencode::catalog_models(plan).await
             && !models.is_empty()
