@@ -889,6 +889,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "list_installed_skills": return demoSkills as T;
     case "refresh_skill_catalog": return { ...demoSkills, catalog: demoSkills.skills.filter(skill => !skill.installed) } as T;
     case "refresh_plugin_market": return demoPluginMarket as T;
+    case "list_native_installed_plugins": return [] as T;
     case "list_management_agents": return [
       { id: "codex", name: "Codex", installed: true, skills: "~/.codex/skills", mcp: "~/.codex/config.toml" },
       { id: "claude", name: "Claude Code", installed: true, skills: "~/.claude/skills", mcp: "~/.claude.json" },

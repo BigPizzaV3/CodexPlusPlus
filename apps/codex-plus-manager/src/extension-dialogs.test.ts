@@ -87,3 +87,12 @@ test("Agent 协作的示例提示不会被压成零高度", () => {
   const css = read("./cx-pages-settings.css");
   assert.match(css, /\.cx-collab-examples \{\s*flex: none;/);
 });
+
+test("整页滚动的页面按内容撑高，滚到最底仍有留白", () => {
+  const css = read("./cursor-ui.css");
+  assert.match(css, /:root \.shell \.screen:not\(\.management-screen, \.request-log-screen\) > \.cx-page \{\s*min-height: auto;/);
+});
+
+test("在线演示里「Codex 插件」页拿得到已安装列表，不会整页报错", () => {
+  assert.match(read("../web-preview/tauri-web-shim.ts"), /case "list_native_installed_plugins": return \[\] as T;/);
+});

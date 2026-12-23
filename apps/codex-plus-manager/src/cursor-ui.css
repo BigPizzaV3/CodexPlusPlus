@@ -1504,6 +1504,13 @@
   white-space: nowrap;
 }
 
+/* 整页滚动的页面按内容撑高。.screen 是 grid：正文留着 min-height:0 时，这一行只分到剩下的一屏高，
+   内容从正文里溢出去，滚到最底会盖掉 .screen 的底部留白，最后一张卡片贴着窗口下沿。
+   会话、请求日志的列表自己滚动，不在此列。 */
+:root .shell .screen:not(.management-screen, .request-log-screen) > .cx-page {
+  min-height: auto;
+}
+
 /* 标题、胶囊与正文同宽：管理类页面（会话 / MCP / Skills）也收到内容列宽度。 */
 :root .shell .screen.management-screen > :is(.cx-page-head, .tp-tabs, .cx-page) {
   width: min(100%, var(--cx-content));
