@@ -9456,6 +9456,14 @@ pub async fn activate_packaged_app(
     anyhow::bail!("Packaged app activation is only supported on Windows")
 }
 
+#[cfg(not(windows))]
+pub async fn activate_packaged_app_via_desktop_shell(
+    app_user_model_id: &str,
+) -> anyhow::Result<()> {
+    let _ = crate::windows_integration::build_shell_apps_folder_target(app_user_model_id)?;
+    anyhow::bail!("Packaged app desktop shell activation is only supported on Windows")
+}
+
 /// 提权运行时禁止「AUMID 激活失败 → 按路径直接启动」回退的原因；
 /// 非提权返回 None 以保留回退（兜底清单 Application Id 变化等场景）。
 ///
@@ -9494,6 +9502,25 @@ pub async fn activate_packaged_app(
     let timeout = crate::packaged_launch::AUMID_ACTIVATION_CALL_TIMEOUT;
     match tokio::time::timeout(timeout, activation).await {
         Ok(result) => result.context("packaged app activation task failed")?,
+        Err(_) => Err(anyhow::Error::new(
+            crate::packaged_launch::AumidActivationTimedOut {
+                seconds: timeout.as_secs(),
+            },
+        )),
+    }
+}
+
+#[cfg(windows)]
+pub async fn activate_packaged_app_via_desktop_shell(
+    app_user_model_id: &str,
+) -> anyhow::Result<()> {
+    let app_user_model_id = app_user_model_id.to_string();
+    let activation = tokio::task::spawn_blocking(move || {
+        crate::windows_integration::activate_packaged_app_via_desktop_shell(&app_user_model_id)
+    });
+    let timeout = crate::packaged_launch::AUMID_ACTIVATION_CALL_TIMEOUT;
+    match tokio::time::timeout(timeout, activation).await {
+        Ok(result) => result.context("desktop shell packaged app activation task failed")?,
         Err(_) => Err(anyhow::Error::new(
             crate::packaged_launch::AumidActivationTimedOut {
                 seconds: timeout.as_secs(),
