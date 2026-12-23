@@ -608,7 +608,14 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                     <div className="remote-control-qrs">
                       {pairing.links.map((link) => (
                         <figure key={link.url}>
-                          {link.qrSvg ? <div aria-label={tf("{0} 配对二维码", [link.address])} className="remote-control-qr" dangerouslySetInnerHTML={{ __html: link.qrSvg }} role="img" /> : null}
+                          {link.qrSvg ? (
+                            <div className="remote-control-qr">
+                              <img
+                                alt={tf("{0} 配对二维码", [link.address])}
+                                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(link.qrSvg)}`}
+                              />
+                            </div>
+                          ) : null}
                           <figcaption>
                             {link.kind === "opentunnel" ? "OpenTunnel" : link.kind === "cloudflare" ? "Cloudflare" : link.kind === "tailscale" ? "Tailscale" : t("局域网")} · <code>{link.address}</code>
                           </figcaption>

@@ -292,13 +292,22 @@
           try {
             const result = await ctx.backend.call("rpc", { channel, endpoint, payload }, { timeout: 120000 });
             if (result?.ok && Array.isArray(result.attachments)) {
-              // 附件按 path 放回 value 里（字节经 JSON 往返时是 base64）。
+              // 附件按 path 放回 value 里（字节经 JSON 往返时是 base64）；拒绝原型链关键属性，防止原型污染。
               const value = structuredClone(result.value);
+              const forbiddenPathKeys = new Set(["__proto__", "constructor", "prototype"]);
               for (const { path, base64 } of result.attachments) {
+                if (!Array.isArray(path) || !path.length) continue;
+                if (path.some((step) => (typeof step !== "string" && typeof step !== "number") || forbiddenPathKeys.has(String(step)))) continue;
                 const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
                 let cursor = value;
-                for (const step of path.slice(0, -1)) cursor = cursor?.[step];
-                if (cursor && path.length) cursor[path[path.length - 1]] = bytes;
+                for (const step of path.slice(0, -1)) {
+                  if (!cursor || typeof cursor !== "object" || !Object.hasOwn(cursor, step)) {
+                    cursor = null;
+                    break;
+                  }
+                  cursor = cursor[step];
+                }
+                if (cursor && typeof cursor === "object") cursor[path[path.length - 1]] = bytes;
               }
               return { ok: true, value };
             }

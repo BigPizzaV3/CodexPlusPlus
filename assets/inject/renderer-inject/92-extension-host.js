@@ -26,17 +26,30 @@
   function codexPlusExtensionIconMarkup(definition) {
     const icon = definition?.icon;
     if (typeof icon !== "string" || !icon.trim()) return `<span aria-hidden="true">◇</span>`;
-    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、事件属性、危险协议及尾部杂物。
+    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、样式、外链、动画、事件属性、实体编码协议及尾部杂物。
     const safeSvg = typeof isSafeCodexPlusSvgMarkup === "function"
       ? isSafeCodexPlusSvgMarkup(icon)
       : (() => {
         const text = icon.trim();
-        return /^<svg[\s>]/i.test(text)
-          && /<\/svg>$/i.test(text)
-          && text.toLowerCase().indexOf("</svg>") === text.length - 6
-          && !/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)
-          && !/\bon[a-z]+\s*=/i.test(text)
-          && !/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text);
+        if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
+        if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
+        if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+        if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
+        if (/\bon[a-z]+\s*=/i.test(text)) return false;
+        if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+        const decoded = text
+          .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&#([0-9]+);?/g, (_, dec) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&colon;/gi, ":")
+          .replace(/[\u0000-\u0020]+/g, "")
+          .toLowerCase();
+        return !/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decoded);
       })();
     if (safeSvg) return `<span class="codex-plus-ext-icon" aria-hidden="true">${icon.trim()}</span>`;
     return `<span class="codex-plus-ext-icon" aria-hidden="true">${escapeHtml(icon)}</span>`;

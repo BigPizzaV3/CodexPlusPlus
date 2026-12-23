@@ -253,7 +253,7 @@
       }
     };
 
-    ctx.listen(document, "keydown", (event) => {
+    ctx.listen(window, "keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       const editor = codexPlusComposerEditorFrom(event.target);
       if (!editor) return;

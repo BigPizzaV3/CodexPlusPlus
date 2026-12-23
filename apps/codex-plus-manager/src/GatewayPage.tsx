@@ -248,7 +248,7 @@ function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { 
       <DynamicRoutingPanel
         agents={dynamicAgents}
         availableModels={dynamicModels}
-        notify={(msg) => void notify(t("动态路由"), msg, "ok")}
+        notify={notify}
         onSaved={() => void refreshGateway()}
       />
     );
@@ -1453,16 +1453,21 @@ function GatewayView({
   const [copied, setCopied] = useState<string | null>(null);
   // 刚换过 token 的 Agent：那一行给个「复制新 token」，方便贴到手动填过 token 的地方。
   const [rotated, setRotated] = useState<string | null>(null);
-  const [redactionText, setRedactionText] = useState(() =>
-    (payload?.gateway.redaction?.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
+  const serializedRedaction = useMemo(
+    () => (payload?.gateway.redaction?.rules ?? [])
+      .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
+      .join("\n"),
+    [payload?.gateway.redaction],
   );
+  const [redactionText, setRedactionText] = useState(() => serializedRedaction);
+  const lastSyncedRedactionRef = useRef(serializedRedaction);
   useEffect(() => {
-    setRedactionText(
-      (payload?.gateway.redaction?.rules ?? [])
-        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
-        .join("\n"),
-    );
-  }, [payload?.gateway.redaction]);
+    // 后台轮询返回的新对象引用若序列化内容没变，不要覆盖用户正在编辑的脱敏规则文本框。
+    if (serializedRedaction !== lastSyncedRedactionRef.current) {
+      lastSyncedRedactionRef.current = serializedRedaction;
+      setRedactionText(serializedRedaction);
+    }
+  }, [serializedRedaction]);
   const [captureBusy, setCaptureBusy] = useState(false);
   if (!payload) return null;
   const mode = payload.gateway.keyPolicy.mode;

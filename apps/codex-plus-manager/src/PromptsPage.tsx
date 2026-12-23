@@ -486,13 +486,12 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const [previewTab, setPreviewTab] = useState<"full" | "managed">("full");
 
   const lockRef = useRef(false);
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
 
-  const emitNotice = useCallback(
-    (message: string) => {
-      notify?.(message);
-    },
-    [notify],
-  );
+  const emitNotice = useCallback((message: string) => {
+    notifyRef.current?.(message);
+  }, []);
 
   const syncPayload = useCallback((result: PromptPresetsResponse) => {
     if (Array.isArray(result.presets)) setPresets(result.presets);

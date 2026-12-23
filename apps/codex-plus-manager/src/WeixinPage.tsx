@@ -612,12 +612,14 @@ export function WeixinConnectScreen({
               {qr.qrSvg ? (
                 <div style={{ position: "relative", display: "inline-block" }}>
                   <div
-                    aria-label={t("微信登录二维码")}
                     className="weixin-qr-image"
-                    dangerouslySetInnerHTML={{ __html: qr.qrSvg }}
-                    role="img"
                     style={qrState === "expired" || qrState === "error" ? { opacity: 0.25 } : undefined}
-                  />
+                  >
+                    <img
+                      alt={t("微信登录二维码")}
+                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.qrSvg)}`}
+                    />
+                  </div>
                   {qrState === "expired" || qrState === "error" ? (
                     <div
                       style={{

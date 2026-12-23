@@ -33,8 +33,12 @@ pub async fn list_management_agents() -> Result<Vec<ManagementAgent>, String> {
 
 #[tauri::command]
 pub async fn save_management_agent_paths(
+    window: tauri::WebviewWindow,
     paths: Vec<AgentPaths>,
 ) -> Result<Vec<ManagementAgent>, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请从管理器主窗口操作。".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         management_agents::save(paths).map(detected_agents)
     })
@@ -71,11 +75,15 @@ pub async fn load_agent_mcp(agent: String) -> Result<CommandResult<AgentMcpPaylo
 /// 写入（`toml_body` 有值）或移除（为空）一条 MCP 服务器；写前自动备份。
 #[tauri::command]
 pub async fn save_agent_mcp(
+    window: tauri::WebviewWindow,
     agent: String,
     id: String,
     toml_body: Option<String>,
     config_path: String,
 ) -> Result<CommandResult<AgentMcpPayload>, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请从管理器主窗口操作。".into());
+    }
     let writing = toml_body.is_some();
     let server = id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {

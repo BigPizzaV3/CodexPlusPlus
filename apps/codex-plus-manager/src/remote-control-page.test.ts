@@ -34,7 +34,7 @@ test("前端调用的命令名与 Tauri 注册一致，动作与后端分发一�
   const core = await read("../../../crates/codex-plus-core/src/remote_control/mod.rs");
   const lib = await read("../src-tauri/src/lib.rs");
   assert.match(page, /invoke<RemoteControlStatus>\("remote_control_request", \{ action, args \}\)/);
-  assert.match(commands, /pub async fn remote_control_request\(action: String, args: Option<Value>\)/, "带参数的动作从 args 取");
+  assert.match(commands, /pub async fn remote_control_request\(\s*window: tauri::WebviewWindow,\s*action: String,\s*args: Option<Value>,?\s*\)/, "带参数的动作从 args 取并校验主窗口");
   assert.match(commands, /rc::dispatch\(&action, &args\.unwrap_or\(Value::Null\)\)/, "与 Codex 页面共用 core 的分发");
   assert.match(lib, /remote_control_commands::remote_control_request,/);
   assert.match(lib, /remote_control_commands::start_from_saved_state_in_background\(\);/, "管理器启动时按保存的开关拉起");

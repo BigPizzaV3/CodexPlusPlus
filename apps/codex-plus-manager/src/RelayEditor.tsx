@@ -576,8 +576,15 @@ export function RelayProfileDetail({
   // 行编辑守卫：编辑器里还有未保存的模型行改动时，外部变化（元数据、live 文件、别处保存设置
   // 触发的重渲染）不许把用户的增删覆盖回已保存列表。
   const unsavedRowEditsRef = useRef(false);
+  const hasUnsavedChangesRef = useRef(false);
   const lastDetailProfileIdRef = useRef(profile.id);
   useEffect(() => {
+    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
+    lastDetailProfileIdRef.current = profile.id;
+    // 编辑器里还有未保存改动时，后台 relayFiles 刷新不能把当前草稿无声覆盖掉。
+    if (!switchedProfile && hasUnsavedChangesRef.current) {
+      return;
+    }
     const useLiveFiles = isActive && profileUsesLiveFiles && relayFiles;
     const liveDraft = isAggregateRelayProfile(profile)
       ? normalizeAggregateRelayProfile(profile, form)
@@ -595,8 +602,6 @@ export function RelayProfileDetail({
       ? applyRelayProfilePatchToFiles(liveDraft, { apiKey: storedApiKey })
       : liveDraft;
     setDraft(nextDraft);
-    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
-    lastDetailProfileIdRef.current = profile.id;
     const nextRows = modelWindowRowsFromProfile(nextDraft.modelList, nextDraft.modelWindows || "", nextDraft.modelVlm, nextDraft.modelAutoCompact)
       .map((row) => withModelRowSortId(row));
     // 未保存判断的基线：用载入后的草稿按同样方式序列化，刚打开时不会误报「有未保存修改」。
@@ -684,7 +689,8 @@ export function RelayProfileDetail({
     modelMetadata: profile.modelMetadata || "",
     modelVlm: profile.modelVlm || "",
   }), [currentDraft, profile.modelList, profile.modelWindows, profile.modelAutoCompact, profile.modelMetadata, profile.modelVlm]);
-  // 交给上面的行编辑守卫：有未保存行改动时，外部变化不覆盖模型行。
+  // 交给上面的编辑守卫：有未保存改动时，外部刷新不覆盖草稿与模型行。
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
   unsavedRowEditsRef.current = hasUnsavedModelChanges;
   const saveDraft = async () => {
     if (savingDraft) return;
@@ -787,6 +793,8 @@ export function RelayProfileDetail({
       }
       const savedSettings = await onFormChange(next);
       if (!savedSettings) return;
+      baselineDraftRef.current = JSON.stringify(normalizedDraft);
+      hasUnsavedChangesRef.current = false;
       if (requiresRestart) {
         const restarted = await actions.restart(true);
         if (!restarted) return;

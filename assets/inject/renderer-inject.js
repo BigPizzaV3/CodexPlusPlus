@@ -29988,8 +29988,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         codexPlusWeixinCancelQr();
         return;
       case "openQr":
-        // Electron 里 <a target=_blank> 不会交给系统浏览器，统一走 window.open（同远程控制页）。
-        if (state.qr?.qrContent) window.open(state.qr.qrContent, "_blank", "noopener,noreferrer");
+        // Electron 里 <a target=_blank> 不会交给系统浏览器，统一走 window.open（同远程控制页），且只放行 http(s) 协议。
+        if (state.qr?.qrContent) {
+          try {
+            const parsed = new URL(state.qr.qrContent);
+            if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+              window.open(parsed.href, "_blank", "noopener,noreferrer");
+            }
+          } catch {}
+        }
         return;
       case "copyQr":
         if (!state.qr?.qrContent) return;
@@ -45853,14 +45860,69 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       .filter((item) => (Array.isArray(item.surfaces) && item.surfaces.length ? item.surfaces : ["sidebar"]).includes(surface));
   }
 
-  /** 校验拓展传入的 SVG 图标：只允许完整单一 <svg>…</svg>，拒绝脚本、事件属性、危险协议及尾部拼接杂物。 */
+  /** 校验拓展传入的 SVG 图标：只允许完整单一 <svg>…</svg>，优先用 DOMParser 做 XML 白名单校验，拒绝脚本、外链、样式、动画、事件属性、实体编码协议及尾部拼接杂物。 */
   function isSafeCodexPlusSvgMarkup(raw) {
     const text = String(raw ?? "").trim();
     if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
     if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
-    if (/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)) return false;
+    if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+    const decodeEntities = (value) => String(value ?? "")
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&#([0-9]+);?/g, (_, dec) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&colon;/gi, ":")
+      .replace(/&tab;|&newline;/gi, "");
+    const hasDangerousValue = (value) => {
+      const decoded = decodeEntities(value);
+      const compact = decoded.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+      if (/(?:javascript|vbscript|data|file|http|https):/.test(compact)) return true;
+      for (const match of decoded.matchAll(/url\s*\(\s*([^)]*)\)/gi)) {
+        const inner = match[1].trim().replace(/^['"]|['"]$/g, "");
+        if (!/^#[a-zA-Z0-9_-]+$/.test(inner)) return true;
+      }
+      return false;
+    };
+    if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
     if (/\bon[a-z]+\s*=/i.test(text)) return false;
-    if (/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text)) return false;
+    if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+    const decodedCompact = decodeEntities(text).replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+    if (/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decodedCompact)) return false;
+    if (typeof DOMParser === "function") {
+      try {
+        const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+        const root = doc?.documentElement;
+        if (!root || (root.localName || root.tagName || "").toLowerCase() !== "svg") return false;
+        if (doc.querySelector("parsererror")) return false;
+        const allowedTags = new Set([
+          "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+          "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "title", "desc",
+          "symbol", "pattern", "filter", "fegaussianblur", "feoffset", "feblend", "fecolormatrix",
+          "fecomponenttransfer", "fefunca", "fefuncr", "fefuncg", "fefuncb", "fecomposite", "femerge", "femergenode",
+          "text", "tspan",
+        ]);
+        for (const node of [root, ...root.querySelectorAll("*")]) {
+          const tag = (node.localName || node.tagName || "").toLowerCase();
+          if (!allowedTags.has(tag)) return false;
+          for (const attr of Array.from(node.attributes || [])) {
+            const name = (attr.name || "").toLowerCase();
+            const val = attr.value || "";
+            if (name.startsWith("on") || name === "style" || name === "href" || name === "xlink:href" || name === "src") return false;
+            if (name === "xmlns" || name.startsWith("xmlns:")) {
+              if (!/^https?:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink)$/i.test(val.trim())) return false;
+              continue;
+            }
+            if (hasDangerousValue(val)) return false;
+          }
+        }
+      } catch {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -49398,6 +49460,66 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return files.length ? { ...item, attachments: [...(item.attachments || []), ...files] } : item;
   }
 
+  const CODEX_PLUS_REMOTE_DIFF_MAX = 65536;
+  const CODEX_PLUS_REMOTE_TOOL_FIELD_MAX = 65536;
+  const CODEX_PLUS_REMOTE_INLINE_DATA_IMAGE_MAX = 16384;
+  const CODEX_PLUS_REMOTE_VIEW_BYTE_BUDGET = 12 * 1024 * 1024;
+  const CODEX_PLUS_REMOTE_DATA_IMAGE_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16384,}/gi;
+  const codexPlusRemoteByteEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function codexPlusSliceHeadSafe(text, maxChars) {
+    if (typeof text !== "string" || text.length <= maxChars) return text;
+    let cut = maxChars;
+    const prev = text.charCodeAt(cut - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
+    return `${text.slice(0, cut)}\n...[truncated]`;
+  }
+
+  function codexPlusStripInlineDataImages(value, depth = 0) {
+    if (depth > 6 || value == null) return value;
+    if (typeof value === "string") {
+      if (value.length <= CODEX_PLUS_REMOTE_INLINE_DATA_IMAGE_MAX || !value.includes("data:image/")) return value;
+      return value.replace(CODEX_PLUS_REMOTE_DATA_IMAGE_RE, "[inline image omitted]");
+    }
+    if (Array.isArray(value)) {
+      let changed = false;
+      const next = value.map((entry) => {
+        const cleaned = codexPlusStripInlineDataImages(entry, depth + 1);
+        if (cleaned !== entry) changed = true;
+        return cleaned;
+      });
+      return changed ? next : value;
+    }
+    if (typeof value === "object") {
+      let changed = false;
+      const next = {};
+      for (const [key, entry] of Object.entries(value)) {
+        const cleaned = codexPlusStripInlineDataImages(entry, depth + 1);
+        if (cleaned !== entry) changed = true;
+        next[key] = cleaned;
+      }
+      return changed ? next : value;
+    }
+    return value;
+  }
+
+  function codexPlusTrimToolField(value, maxChars = CODEX_PLUS_REMOTE_TOOL_FIELD_MAX) {
+    if (value == null) return value;
+    const stripped = codexPlusStripInlineDataImages(value);
+    if (typeof stripped === "string") return codexPlusSliceHeadSafe(stripped, maxChars);
+    if (typeof stripped === "object") {
+      try {
+        const serialized = JSON.stringify(stripped);
+        if (typeof serialized === "string" && serialized.length > maxChars) {
+          return codexPlusSliceHeadSafe(serialized, maxChars);
+        }
+      } catch {
+        return "[unserializable tool payload omitted]";
+      }
+    }
+    return stripped;
+  }
+
   // 超大命令输出在经 CDP 传给 Rust 前先保留尾部 32 KiB 字符，避免撞上 40 MiB 单帧上限；
   // Rust 侧 view_item 会继续按精确 8 KiB UTF-8 字节截断，最终响应与此前完全一致。
   function codexPlusTrimCommandOutput(item) {
@@ -49409,7 +49531,114 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexPlusNormalizeViewItem(threadId, item) {
-    return codexPlusTrimCommandOutput(codexPlusRestoreSubmittedFiles(threadId, item));
+    let next = codexPlusTrimCommandOutput(codexPlusRestoreSubmittedFiles(threadId, item));
+    if (!next || typeof next !== "object") return next;
+    let patched = null;
+    const setField = (key, val) => {
+      if (!patched) patched = { ...next };
+      patched[key] = val;
+    };
+    if (Array.isArray(next.changes)) {
+      let diffChanged = false;
+      const changes = next.changes.map((change) => {
+        if (!change || typeof change !== "object") return change;
+        let updated = change;
+        if (typeof change.diff === "string" && change.diff.length > CODEX_PLUS_REMOTE_DIFF_MAX) {
+          updated = { ...updated, diff: codexPlusSliceHeadSafe(change.diff, CODEX_PLUS_REMOTE_DIFF_MAX) };
+          diffChanged = true;
+        }
+        if (typeof change.unifiedDiff === "string" && change.unifiedDiff.length > CODEX_PLUS_REMOTE_DIFF_MAX) {
+          updated = { ...updated, unifiedDiff: codexPlusSliceHeadSafe(change.unifiedDiff, CODEX_PLUS_REMOTE_DIFF_MAX) };
+          diffChanged = true;
+        }
+        return updated;
+      });
+      if (diffChanged) setField("changes", changes);
+    }
+    for (const key of ["arguments", "result", "output", "stdout", "stderr"]) {
+      if (next[key] !== undefined) {
+        const trimmed = codexPlusTrimToolField(next[key], CODEX_PLUS_REMOTE_TOOL_FIELD_MAX);
+        if (trimmed !== next[key]) setField(key, trimmed);
+      }
+    }
+    for (const key of ["content", "input", "text", "attachments"]) {
+      if (next[key] !== undefined) {
+        const cleaned = codexPlusStripInlineDataImages(next[key]);
+        if (cleaned !== next[key]) setField(key, cleaned);
+      }
+    }
+    return patched || next;
+  }
+
+  function codexPlusNormalizeViewTurns(threadId, turns) {
+    return (Array.isArray(turns) ? turns : []).map((t) => ({
+      ...(t?.id !== undefined ? { id: t.id } : {}),
+      turnId: t?.turnId ?? t?.id,
+      status: t?.status,
+      error: t?.error,
+      turnStartedAtMs: t?.turnStartedAtMs ?? (t?.startedAt == null ? null : t.startedAt * 1000),
+      items: (t?.items || []).map((item) => codexPlusNormalizeViewItem(threadId, item)),
+    }));
+  }
+
+  function codexPlusJsonByteLength(value) {
+    try {
+      const json = JSON.stringify(value);
+      if (typeof json !== "string") return 0;
+      return codexPlusRemoteByteEncoder ? codexPlusRemoteByteEncoder.encode(json).length : json.length * 2;
+    } catch {
+      return 0;
+    }
+  }
+
+  function codexPlusShrinkSingleTurn(turn, maxItemChars) {
+    const shrinkValue = (val) => {
+      if (typeof val === "string") return codexPlusSliceHeadSafe(val, maxItemChars);
+      if (Array.isArray(val)) return val.map(shrinkValue);
+      if (val && typeof val === "object") {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) out[k] = shrinkValue(v);
+        return out;
+      }
+      return val;
+    };
+    return {
+      ...turn,
+      items: (turn.items || []).map((item) => shrinkValue(item)),
+    };
+  }
+
+  // 对返回给 Rust 的轮次列表强制执行总字节预算（默认 12 MiB），优先保留最新轮次，避免撑爆 40 MiB CDP / 32 MiB QUIC 帧上限（#3898）。
+  function codexPlusApplyTurnsByteBudget(turns, baseTruncatedTurns = 0, earlierCursor = undefined, budgetBytes = CODEX_PLUS_REMOTE_VIEW_BYTE_BUDGET) {
+    if (!Array.isArray(turns) || !turns.length) {
+      return { turns: [], truncatedTurns: baseTruncatedTurns, earlierCursor };
+    }
+    if (codexPlusJsonByteLength(turns) <= budgetBytes) {
+      return { turns, truncatedTurns: baseTruncatedTurns, earlierCursor };
+    }
+    const keptReversed = [];
+    let used = 2;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i];
+      const size = codexPlusJsonByteLength(turn) + (keptReversed.length ? 1 : 0);
+      if (keptReversed.length > 0 && used + size > budgetBytes) break;
+      keptReversed.push(turn);
+      used += size;
+    }
+    const kept = keptReversed.reverse();
+    // 即使只剩最新一轮仍超预算，进一步压缩该轮内的长字段，确保单帧绝不超限。
+    if (kept.length === 1 && codexPlusJsonByteLength(kept) > budgetBytes) {
+      for (const cap of [16384, 4096, 1024]) {
+        kept[0] = codexPlusShrinkSingleTurn(kept[0], cap);
+        if (codexPlusJsonByteLength(kept) <= budgetBytes) break;
+      }
+    }
+    const dropped = turns.length - kept.length;
+    return {
+      turns: kept,
+      truncatedTurns: baseTruncatedTurns + dropped,
+      earlierCursor: dropped > 0 ? null : earlierCursor,
+    };
   }
 
   // thread/read 能补齐不在窗口缓存里的历史，但尚未完成的助手增量只在管理器中。
@@ -49425,7 +49654,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const cached = live ? await client.getLoadedConversationHistory(threadId) : null;
     // 流式期间只取尾部；历史不完整时，由 Rust 沿用上一次快照中不重叠的前缀。
     const tailOnly = !!(wait && live && active && cached?.turns?.at(-1)?.status === "inProgress");
-    if (before && cursor) return codexPlusRemoteTurns(client, threadId, before, cursor, limit);
+    if (before && cursor) {
+      const page = await codexPlusRemoteTurns(client, threadId, before, cursor, limit);
+      const normalized = codexPlusNormalizeViewTurns(threadId, page.turns);
+      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor ?? null);
+    }
     const header = tailOnly ? null : await client.sendRequest("thread/read", { threadId, includeTurns: false });
     const thread = header?.thread;
     if (!tailOnly && (thread?.id !== threadId || thread?.ephemeral)) throw Error("找不到这个会话");
@@ -49452,10 +49685,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const end = turns.findIndex(t => (t.turnId ?? t.id) === before);
       if (end < 0) throw Error("会话历史已变化，请重新打开会话");
       const start = Math.max(0, end - limit);
-      return { truncatedTurns: start, turns: turns.slice(start, end) };
+      const normalized = codexPlusNormalizeViewTurns(threadId, turns.slice(start, end));
+      const budgeted = codexPlusApplyTurnsByteBudget(normalized, start);
+      return { truncatedTurns: budgeted.truncatedTurns, turns: budgeted.turns };
     }
     const settings = state?.latestThreadSettings;
     const status = thread?.status?.type === "active" ? thread.status : state?.threadRuntimeStatus ?? thread?.status;
+    const normalized = codexPlusNormalizeViewTurns(threadId, turns.slice(-limit));
+    const budgeted = codexPlusApplyTurnsByteBudget(
+      normalized,
+      (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
+      page?.earlierCursor,
+    );
     return {
       threadId, title: thread?.name || state?.title || thread?.preview || "", cwd: state?.cwd ?? thread?.cwd,
       latestModel: settings?.model ?? state?.latestModel ?? thread?.model,
@@ -49464,11 +49705,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       latestCollaborationMode: settings?.collaborationMode ?? state?.latestCollaborationMode,
       latestThreadSettings: settings, latestTokenUsageInfo: state?.latestTokenUsageInfo,
       threadRuntimeStatus: status, requests: state?.requests || [],
-      readState: header?.readState, earlierCursor: page?.earlierCursor,
-      tailOnly, idleStamp: stamp, truncatedTurns: (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
-      turns: turns.slice(-limit).map(t => ({ turnId: t.turnId ?? t.id, status: t.status, error: t.error,
-        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000),
-        items: (t.items || []).map(item => codexPlusNormalizeViewItem(threadId, item)) })),
+      readState: header?.readState, earlierCursor: budgeted.earlierCursor,
+      tailOnly, idleStamp: stamp, truncatedTurns: budgeted.truncatedTurns,
+      turns: budgeted.turns,
     };
   }
 
@@ -51307,17 +51546,30 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function codexPlusExtensionIconMarkup(definition) {
     const icon = definition?.icon;
     if (typeof icon !== "string" || !icon.trim()) return `<span aria-hidden="true">◇</span>`;
-    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、事件属性、危险协议及尾部杂物。
+    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、样式、外链、动画、事件属性、实体编码协议及尾部杂物。
     const safeSvg = typeof isSafeCodexPlusSvgMarkup === "function"
       ? isSafeCodexPlusSvgMarkup(icon)
       : (() => {
         const text = icon.trim();
-        return /^<svg[\s>]/i.test(text)
-          && /<\/svg>$/i.test(text)
-          && text.toLowerCase().indexOf("</svg>") === text.length - 6
-          && !/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)
-          && !/\bon[a-z]+\s*=/i.test(text)
-          && !/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text);
+        if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
+        if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
+        if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+        if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
+        if (/\bon[a-z]+\s*=/i.test(text)) return false;
+        if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+        const decoded = text
+          .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&#([0-9]+);?/g, (_, dec) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&colon;/gi, ":")
+          .replace(/[\u0000-\u0020]+/g, "")
+          .toLowerCase();
+        return !/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decoded);
       })();
     if (safeSvg) return `<span class="codex-plus-ext-icon" aria-hidden="true">${icon.trim()}</span>`;
     return `<span class="codex-plus-ext-icon" aria-hidden="true">${escapeHtml(icon)}</span>`;
@@ -58941,7 +59193,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     };
 
-    ctx.listen(document, "keydown", (event) => {
+    ctx.listen(window, "keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       const editor = codexPlusComposerEditorFrom(event.target);
       if (!editor) return;
@@ -62738,13 +62990,22 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           try {
             const result = await ctx.backend.call("rpc", { channel, endpoint, payload }, { timeout: 120000 });
             if (result?.ok && Array.isArray(result.attachments)) {
-              // 附件按 path 放回 value 里（字节经 JSON 往返时是 base64）。
+              // 附件按 path 放回 value 里（字节经 JSON 往返时是 base64）；拒绝原型链关键属性，防止原型污染。
               const value = structuredClone(result.value);
+              const forbiddenPathKeys = new Set(["__proto__", "constructor", "prototype"]);
               for (const { path, base64 } of result.attachments) {
+                if (!Array.isArray(path) || !path.length) continue;
+                if (path.some((step) => (typeof step !== "string" && typeof step !== "number") || forbiddenPathKeys.has(String(step)))) continue;
                 const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
                 let cursor = value;
-                for (const step of path.slice(0, -1)) cursor = cursor?.[step];
-                if (cursor && path.length) cursor[path[path.length - 1]] = bytes;
+                for (const step of path.slice(0, -1)) {
+                  if (!cursor || typeof cursor !== "object" || !Object.hasOwn(cursor, step)) {
+                    cursor = null;
+                    break;
+                  }
+                  cursor = cursor[step];
+                }
+                if (cursor && typeof cursor === "object") cursor[path[path.length - 1]] = bytes;
               }
               return { ok: true, value };
             }

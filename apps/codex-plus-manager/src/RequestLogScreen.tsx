@@ -564,11 +564,17 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         setError(result.message ? t(result.message) : t("读取请求日志失败。"));
       }
     } catch (cause) {
+      if (id !== latestLoad.current) return;
       setError(t(errorText(cause)));
     } finally {
-      setLoading(false);
+      if (id === latestLoad.current) setLoading(false);
     }
   };
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const handleReplayed = useCallback(() => {
+    void loadRef.current(false);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -863,7 +869,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                     key={entry.id}
                     model={names?.model ?? entry.model}
                     nowMs={entry.state === "running" ? nowMs : 0}
-                    onReplayed={() => void load(false)}
+                    onReplayed={handleReplayed}
                     onToggle={toggleExpanded}
                     pool={inspectorPool}
                     provider={names?.provider ?? maskAccountName(maskRequestText(entry.relayName || entry.relayId || ""))}

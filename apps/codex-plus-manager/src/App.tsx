@@ -628,6 +628,7 @@ export function App() {
   const prevLaunchStatusRef = useRef<string | null>(null);
   const handledTerminalLaunchRef = useRef<string | null>(null);
   const overviewRequestSequence = useRef(0);
+  const settingsRequestSeqRef = useRef(0);
   const launchPendingRef = useRef(false);
   const [launchPending, setLaunchPending] = useState(false);
   /** 侧栏 Claude 行的启动键：本地模式状态读一次、动作完成后再读一次（读状态要查进程和钥匙串，不轮询）。 */
@@ -705,6 +706,10 @@ export function App() {
 
   const call = <T,>(command: string, args?: Record<string, unknown>) => {
     const snapshot = args?.settings as BackendSettings | undefined;
+    if (command === "save_settings" && typeof settingsRequestSeqRef !== "undefined") {
+      // 新一次保存发起后递增序号，避免先发出的旧 load_settings 响应回来把新保存的状态覆盖掉。
+      settingsRequestSeqRef.current += 1;
+    }
     // 导入时保留预览版本，禁止冲突后用最新版本自动重试旧规则。
     if (command === "save_settings" && snapshot?.importPreviewRevision) {
       return invoke<T>("save_imported_settings", { settings: snapshot, expectedRevision: snapshot.importPreviewRevision });
@@ -837,12 +842,20 @@ export function App() {
 
   // Computer Use 和 Claude 增强页的开关、「启动引导出现过」的记号由后端单独写进 settings.json：只合并这些键和版本号，
   // 别处没保存的草稿保持不动；否则表单里的旧版本号会让之后的保存全部报冲突（#2937）。
+  // 云同步拉取等全量覆盖场景通过 detail.replace = true 通知主界面整份重置表单，避免 500ms 后自动保存把云端配置回滚。
   useEffect(() => {
-    const sync = async () => {
+    const sync = async (replace = false) => {
+      const seqRef = typeof settingsRequestSeqRef !== "undefined" ? settingsRequestSeqRef : null;
+      const requestSeq = seqRef ? ++seqRef.current : 0;
       const result = await run(() => call<SettingsResult>("load_settings"));
-      if (!result) return;
+      if (!result || (seqRef && requestSeq !== seqRef.current)) return;
       const fresh = normalizeSettings(result.settings) as BackendSettings & Record<string, unknown>;
       setSettings(result);
+      if (replace) {
+        setSettingsForm(fresh);
+        setActiveTool(visibleActiveTool(fresh.activeTool));
+        return;
+      }
       setSettingsForm((current) => {
         const merged: Record<string, unknown> = { ...current, revision: fresh.revision };
         for (const key of [
@@ -857,7 +870,10 @@ export function App() {
         return merged as BackendSettings;
       });
     };
-    const handler = () => void sync();
+    const handler = (event?: Event) => {
+      const detail = (event as CustomEvent<{ replace?: boolean }> | undefined)?.detail;
+      void sync(detail?.replace === true);
+    };
     window.addEventListener(BACKEND_SETTINGS_CHANGED_EVENT, handler);
     return () => window.removeEventListener(BACKEND_SETTINGS_CHANGED_EVENT, handler);
     // 只在挂载时注册；run / call 只依赖稳定的 setter。
@@ -865,8 +881,9 @@ export function App() {
   }, []);
 
   const refreshSettings = async (silent = false) => {
+    const requestSeq = ++settingsRequestSeqRef.current;
     const result = await run(() => call<SettingsResult>("load_settings"));
-    if (result) {
+    if (result && requestSeq === settingsRequestSeqRef.current) {
       setSettings(result);
       const normalized = normalizeSettings(result.settings);
       setSettingsForm(normalized);
@@ -1329,7 +1346,7 @@ export function App() {
       }>("takePendingLink");
       const link = response?.pending;
       if (!link || (!link.repo && !link.id)) return;
-      void navigate("userScripts");
+      void navigateRef.current("userScripts");
       showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
       const prepared = (link.channel === "curated" || link.channel === "official") && link.id
         ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
@@ -2644,16 +2661,13 @@ export function App() {
 
   const applyRelayInjection = async (silent = false) => {
     const settingsResult = await run(() => call<SettingsResult>("save_settings", { settings: settingsForm }));
-    if (settingsResult) {
-      setSettings(settingsResult);
-      setSettingsForm(normalizeSettings(settingsResult.settings));
-      if (!isSuccessStatus(settingsResult.status)) {
-        showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
-        return false;
-      }
-    } else {
+    if (!settingsResult) return false;
+    if (!isSuccessStatus(settingsResult.status)) {
+      showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
       return false;
     }
+    setSettings(settingsResult);
+    setSettingsForm(normalizeSettings(settingsResult.settings));
     const result = await run(() => call<RelayResult>("apply_relay_injection"));
     if (result) {
       await refreshRelayFiles(true);
@@ -2664,16 +2678,13 @@ export function App() {
 
   const applyPureApiInjection = async (silent = false) => {
     const settingsResult = await run(() => call<SettingsResult>("save_settings", { settings: settingsForm }));
-    if (settingsResult) {
-      setSettings(settingsResult);
-      setSettingsForm(normalizeSettings(settingsResult.settings));
-      if (!isSuccessStatus(settingsResult.status)) {
-        showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
-        return false;
-      }
-    } else {
+    if (!settingsResult) return false;
+    if (!isSuccessStatus(settingsResult.status)) {
+      showNotice(t("设置保存"), settingsResult.message, settingsResult.status);
       return false;
     }
+    setSettings(settingsResult);
+    setSettingsForm(normalizeSettings(settingsResult.settings));
     const result = await run(() => call<RelayResult>("apply_pure_api_injection"));
     if (result) {
       await refreshRelayFiles(true);

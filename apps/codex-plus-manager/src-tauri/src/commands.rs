@@ -427,7 +427,13 @@ fn enable_new_install(imported: &codex_plus_core::claude_local_backend::PageExte
 }
 
 #[tauri::command]
-pub async fn claude_page_extension_import(path: String) -> CommandResult<Value> {
+pub async fn claude_page_extension_import(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> CommandResult<Value> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", page_extensions_payload());
+    }
     match tauri::async_runtime::spawn_blocking(move || {
         let imported = codex_plus_core::claude_local_backend::import_page_extension(std::path::Path::new(&path))?;
         enable_new_install(&imported)
@@ -5361,6 +5367,16 @@ pub async fn weixin_connect_stop() -> CommandResult<codex_plus_core::connect::We
     )
 }
 
+/// 进程退出时仅通知微信连接后台线程停止，不改动持久化的 `weixinConnectEnabled` 偏好。
+pub fn stop_weixin_connect_for_exit() {
+    if let Ok(runtime) = weixin_runtime().lock()
+        && let Some(runtime) = runtime.as_ref()
+    {
+        runtime.stop.store(true, Ordering::SeqCst);
+        runtime.outbound.set(false, "", "");
+    }
+}
+
 #[tauri::command]
 pub fn query_builtin_model_metadata(slug: String) -> CommandResult<Value> {
     match codex_plus_core::model_suffix::builtin_model_metadata(slug.as_str()) {
@@ -7190,8 +7206,16 @@ pub(super) fn undo_session_retention_with_store(
 /// 删除一个 Codex 会话（先备份，结果里带撤销用的 token）。在后台线程执行，不卡界面。
 #[tauri::command]
 pub async fn delete_local_session(
+    window: tauri::WebviewWindow,
     request: DeleteLocalSessionRequest,
 ) -> CommandResult<DeleteResult> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed_delete_result(
+            "请从管理器主窗口操作。".to_string(),
+            request.session_id,
+            None,
+        );
+    }
     let session_id = request.session_id.clone();
     match tauri::async_runtime::spawn_blocking(move || delete_local_session_blocking(request)).await
     {
@@ -7414,14 +7438,33 @@ fn delete_local_session_under_guard(
         host_id: Some("local".into()),
     };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let allowed_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
     let mut candidate_paths = Vec::new();
-    if let Some(path) = request.db_path.as_deref() {
-        let path = PathBuf::from(path);
-        if !candidate_paths.iter().any(|candidate| candidate == &path) {
-            candidate_paths.push(path);
-        }
+    if let Some(path) = request
+        .db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let requested = PathBuf::from(path);
+        let requested_canon = fs::canonicalize(&requested).ok();
+        let matched = allowed_paths.iter().find(|allowed| {
+            *allowed == &requested
+                || requested_canon
+                    .as_ref()
+                    .zip(fs::canonicalize(allowed).ok().as_ref())
+                    .is_some_and(|(a, b)| a == b)
+        });
+        let Some(allowed_path) = matched else {
+            return failed_delete_result(
+                "指定的会话数据库路径不在 Codex 会话目录范围内，已拒绝操作。".to_string(),
+                session_id.to_string(),
+                None,
+            );
+        };
+        candidate_paths.push(allowed_path.clone());
     }
-    for path in codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home) {
+    for path in allowed_paths {
         if !candidate_paths.iter().any(|candidate| candidate == &path) {
             candidate_paths.push(path);
         }
@@ -10560,9 +10603,13 @@ fn update_already_downloaded(update: &codex_plus_core::update::UpdateCheck) -> b
 /// 和安装时的 `update-progress` 分开，后台下载不会弹出安装进度。已经下好的直接返回。
 #[tauri::command]
 pub async fn download_update(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     release: Option<codex_plus_core::update::Release>,
 ) -> CommandResult<Value> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", json!({ "downloaded": false }));
+    }
     let Some(release) = release else {
         return failed(
             "请先检查更新并选择可下载的 Release asset。",
@@ -10599,9 +10646,19 @@ pub async fn download_update(
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 #[tauri::command]
 pub async fn perform_update(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     release: Option<codex_plus_core::update::Release>,
 ) -> CommandResult<Value> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            json!({
+                "currentVersion": codex_plus_core::version::VERSION,
+                "progress": 0
+            }),
+        );
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let emitter = app.clone();
@@ -10636,8 +10693,18 @@ pub async fn perform_update(
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[tauri::command]
 pub async fn perform_update(
+    window: tauri::WebviewWindow,
     release: Option<codex_plus_core::update::Release>,
 ) -> CommandResult<Value> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed(
+            "请从管理器主窗口操作。",
+            json!({
+                "currentVersion": codex_plus_core::version::VERSION,
+                "progress": 0
+            }),
+        );
+    }
     perform_update_inner(release, |_| {}).await
 }
 
@@ -10702,7 +10769,13 @@ pub fn load_watcher_state() -> CommandResult<WatcherPayload> {
 
 /// 界面上的「开机打开 Codex++」开关：开启 = 注册并启用，关闭 = 注销并禁用。
 #[tauri::command]
-pub fn set_watcher_enabled(enabled: bool) -> CommandResult<WatcherPayload> {
+pub fn set_watcher_enabled(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> CommandResult<WatcherPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", watcher_payload());
+    }
     let launcher_path =
         codex_plus_core::install::companion_binary_path(codex_plus_core::install::SILENT_BINARY);
     match codex_plus_core::watcher::set_watcher_enabled(
@@ -11231,7 +11304,14 @@ pub async fn copy_diagnostics(
 }
 
 #[tauri::command]
-pub fn export_settings(path: String, settings: BackendSettings) -> CommandResult<Value> {
+pub fn export_settings(
+    window: tauri::WebviewWindow,
+    path: String,
+    settings: BackendSettings,
+) -> CommandResult<Value> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", json!({}));
+    }
     let path = PathBuf::from(path.trim());
     if path.as_os_str().is_empty() {
         return failed("导出路径为空。", json!({}));
@@ -11245,12 +11325,7 @@ pub fn export_settings(path: String, settings: BackendSettings) -> CommandResult
         Ok(contents) => contents,
         Err(error) => return failed(&format!("序列化配置失败：{error}"), json!({})),
     };
-    if let Some(parent) = path.parent()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        return failed(&format!("创建导出目录失败：{error}"), json!({}));
-    }
-    match fs::write(&path, contents) {
+    match codex_plus_core::settings::atomic_write_secret(&path, &contents) {
         Ok(()) => ok(
             "配置已导出。导出文件包含供应商密钥等敏感信息，请妥善保管。",
             json!({ "path": path.to_string_lossy() }),
@@ -11260,7 +11335,17 @@ pub fn export_settings(path: String, settings: BackendSettings) -> CommandResult
 }
 
 #[tauri::command]
-pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
+pub fn preview_import_settings(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> CommandResult<SettingsPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", fallback_settings_payload());
+    }
+    preview_import_settings_inner(path)
+}
+
+fn preview_import_settings_inner(path: String) -> CommandResult<SettingsPayload> {
     let path = PathBuf::from(path.trim());
     let bytes = match fs::read(&path) {
         Ok(bytes) if bytes.len() <= 8 * 1024 * 1024 => bytes,
@@ -11333,7 +11418,13 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
 }
 
 #[tauri::command]
-pub fn set_settings_path(path: String) -> CommandResult<SettingsPayload> {
+pub fn set_settings_path(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> CommandResult<SettingsPayload> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return failed("请从管理器主窗口操作。", fallback_settings_payload());
+    }
     if codex_plus_core::paths::state_dir_override().is_some() {
         return failed(
             "多开实例使用独立的状态目录，不支持修改配置文件路径；请在主实例中修改。",
@@ -11381,15 +11472,7 @@ pub fn set_settings_path(path: String) -> CommandResult<SettingsPayload> {
                 );
             }
         };
-        if let Some(parent) = target.parent()
-            && let Err(error) = fs::create_dir_all(parent)
-        {
-            return failed(
-                &format!("创建配置目录失败：{error}"),
-                fallback_settings_payload(),
-            );
-        }
-        if let Err(error) = fs::write(&target, contents) {
+        if let Err(error) = codex_plus_core::settings::atomic_write_secret(&target, &contents) {
             return failed(
                 &format!("复制配置文件失败：{error}"),
                 fallback_settings_payload(),
@@ -13992,10 +14075,19 @@ pub fn get_full_access_lock_status() -> CommandResult<codex_plus_core::requireme
 /// 开启或关闭主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml，#3448）。
 #[tauri::command]
 pub fn set_full_access_lock(
+    window: tauri::WebviewWindow,
     enabled: bool,
 ) -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
     let path = codex_plus_core::requirements_lock::default_requirements_path();
     let state_dir = codex_plus_core::paths::default_app_state_dir();
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+        return CommandResult {
+            status: "failed".to_string(),
+            message: "请从管理器主窗口操作。".to_string(),
+            payload: status,
+        };
+    }
     let result = if enabled {
         codex_plus_core::requirements_lock::enable_at(&path, &state_dir)
     } else {
@@ -14923,7 +15015,7 @@ cwd = \"/tmp\"
         fs::write(&input, json!({"settings": {"sessionSourceRules": rules,
             "sessionRetentionPolicies": [foreign],
             "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
-        let preview = || preview_import_settings(input.to_string_lossy().into_owned()).payload;
+        let preview = || preview_import_settings_inner(input.to_string_lossy().into_owned()).payload;
         let initial = preview();
         let saved = save_imported_settings(initial.settings, initial.revision);
         let loaded = store.load().unwrap();
@@ -16191,7 +16283,15 @@ base_url = "https://example.invalid/v1"
             codex_plus_core::paths::default_app_state_dir().join("test-backups"),
         )
         .unwrap();
-        assert!(std::env::var_os(test_openai_name).is_none());
+        let after = check_env_conflicts();
+        assert_eq!(after.status, "ok");
+        assert!(
+            !after
+                .payload
+                .conflicts
+                .iter()
+                .any(|item| item.name == test_openai_name)
+        );
         assert_eq!(
             std::env::var_os("CODEX_HOME"),
             Some(temp.path().as_os_str().to_os_string())

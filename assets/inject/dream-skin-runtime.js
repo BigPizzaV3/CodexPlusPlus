@@ -318,6 +318,7 @@
     if (!companion) {
       companion = document.createElement("img");
       companion.id = dreamSkinCompanionId;
+      companion.setAttribute("data-codex-plus-ext", "dream-skin");
       companion.alt = "";
       companion.setAttribute("aria-hidden", "true");
       Object.assign(companion.style, {
@@ -564,6 +565,7 @@
       if (!style) {
         style = document.createElement("style");
         style.id = codexPlusDreamSkinStyleId;
+        style.setAttribute("data-codex-plus-ext", "dream-skin");
         (document.head || root).appendChild(style);
       }
       if (style.dataset.independentThemeVersion !== version) {
@@ -633,6 +635,7 @@
         chrome?.remove();
         chrome = document.createElement("div");
         chrome.id = descriptor.chromeId;
+        chrome.setAttribute("data-codex-plus-ext", "dream-skin");
         chrome.setAttribute("aria-hidden", "true");
         chrome.innerHTML = descriptor.chromeMarkup;
         document.body.appendChild(chrome);

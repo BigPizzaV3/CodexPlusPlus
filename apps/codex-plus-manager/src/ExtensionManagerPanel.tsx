@@ -37,6 +37,8 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
 
   useEffect(() => {
     let cancelled = false;
+    // 切换拓展或面板类型时先清空旧页面，避免旧 iframe 在新页面加载前继续发送请求。
+    setPage(null);
     setError("");
     invoke<{ title: string; html: string }>("extension_manager_page", { key: scriptKey, kind })
       .then((result) => { if (!cancelled) setPage(result); })
@@ -64,11 +66,30 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
     frame.current?.contentWindow?.postMessage({ __codexPlusManager: 1, event: "config", value: config }, "*");
   }, [config]);
 
+  // srcdoc 只随页面内容变（主题变化经消息推送），否则每次换主题都会重载面板。
+  // 每次生成 srcdoc 时配一枚仅存在于引导闭包里的随机 bridgeToken；若 iframe 再次触发 onLoad（自导航），立刻吊销。
+  const panelDoc = useMemo(() => {
+    if (!page) return null;
+    const token = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return { token, srcdoc: managerPanelSrcdoc(page.html, latest.current.theme, token) };
+  }, [page]);
+  const activeTokenRef = useRef<string | null>(null);
+  const loadCountRef = useRef(0);
+  const lastDocTokenRef = useRef<string | null>(null);
+  if (lastDocTokenRef.current !== (panelDoc?.token ?? null)) {
+    lastDocTokenRef.current = panelDoc?.token ?? null;
+    activeTokenRef.current = panelDoc?.token ?? null;
+    loadCountRef.current = 0;
+  }
+
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const target = frame.current?.contentWindow;
-      // 只认本面板 iframe 发来的请求；沙箱页的 origin 是 "null"，靠 source 判断归属。
-      if (!target || event.source !== target || !isManagerRequest(event.data)) return;
+      const expectedToken = activeTokenRef.current;
+      // 只认本面板 iframe 携带当前 srcdoc 随机令牌发来的请求；沙箱页的 origin 是 "null"，靠 source + token 判断归属。
+      if (!target || !expectedToken || event.source !== target || !isManagerRequest(event.data, expectedToken)) return;
       void handleManagerRequest(event.data, {
         config: () => latest.current.config,
         saveConfig: (values) => latest.current.onSaveConfig(values),
@@ -89,19 +110,26 @@ export function ExtensionManagerPanel({ scriptKey, config, onSaveConfig, onToast
     return () => window.removeEventListener("message", onMessage);
   }, [scriptKey, kind]);
 
-  // srcdoc 只随页面内容变（主题变化经消息推送），否则每次换主题都会重载面板。
-  const srcdoc = useMemo(() => (page ? managerPanelSrcdoc(page.html, latest.current.theme) : ""), [page]);
+  const handleFrameLoad = () => {
+    loadCountRef.current += 1;
+    if (loadCountRef.current > 1) {
+      // 首次 srcDoc 之后再次触发 load 说明 iframe 发生了自导航，吊销桥接令牌拒绝后续请求。
+      activeTokenRef.current = null;
+    }
+  };
 
   if (error) return <div className="extension-manager-panel is-error" role="alert">{t("面板加载失败：")}{error}</div>;
-  if (!page) return <div className="extension-manager-panel is-loading">{t("正在加载面板…")}</div>;
+  if (!page || !panelDoc) return <div className="extension-manager-panel is-loading">{t("正在加载面板…")}</div>;
   return (
     <div className={`extension-manager-panel${fullPage ? " is-full-page" : ""}`}>
       <iframe
+        key={panelDoc.token}
         ref={frame}
         title={page.title}
-        // 允许脚本和表单交互，外发由 CSP 限制；没有同源、弹窗、顶层跳转权限。iframe 自导航仍须信任作者。
+        // 允许脚本和表单交互，外发由 CSP 限制；没有同源、弹窗、顶层跳转权限。自导航后 onLoad 吊销桥接令牌。
         sandbox="allow-scripts allow-forms"
-        srcDoc={srcdoc}
+        onLoad={handleFrameLoad}
+        srcDoc={panelDoc.srcdoc}
         style={{ width: "100%", height: Math.max(fullPage ? 480 : MANAGER_PANEL_MIN_HEIGHT, height), border: 0, display: "block" }}
       />
     </div>

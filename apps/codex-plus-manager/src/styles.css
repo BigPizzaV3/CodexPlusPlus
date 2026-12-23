@@ -2672,7 +2672,8 @@ input:disabled ~ .toggle-switch-visual,
   padding: 10px;
 }
 
-.weixin-qr-image svg {
+.weixin-qr-image svg,
+.weixin-qr-image img {
   display: block;
   width: 100%;
   height: auto;
@@ -2739,7 +2740,8 @@ input:disabled ~ .toggle-switch-visual,
   padding: 8px;
 }
 
-.remote-control-qr svg {
+.remote-control-qr svg,
+.remote-control-qr img {
   display: block;
   width: 100%;
   height: auto;

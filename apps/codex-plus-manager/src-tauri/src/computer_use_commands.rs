@@ -654,7 +654,7 @@ pub async fn computer_use_preview_stop() -> CommandResult<Value> {
     ok("预览已停止。", json!({}))
 }
 
-fn stop_preview() {
+pub fn stop_preview() {
     let handle = PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(handle) = handle {
         handle.stop();

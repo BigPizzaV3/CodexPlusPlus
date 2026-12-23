@@ -1390,7 +1390,9 @@ fn notify_codex_model_catalog_changed() {
                         if !matches!(codex_plus_core::cdp::extension_cdp_kind(&target), Some("main" | "quick-chat")) {
                             continue;
                         }
-                        let url = target.web_socket_debugger_url.as_deref().expect("injectable target");
+                        let Some(url) = target.web_socket_debugger_url.as_deref() else {
+                            continue;
+                        };
                         codex_plus_core::cdp::validate_cdp_websocket_url(url, port)?;
                         codex_plus_core::bridge::evaluate_script(
                             url,
@@ -2951,19 +2953,38 @@ pub async fn refresh_gateway_quota(id: String) -> CommandResult<Option<GatewayPa
     }
 }
 
+static GATEWAY_WATCH_TASKS: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>> =
+    Mutex::new(Vec::new());
+
 /// 后台任务：启动时补一次价格，之后每小时看一眼，超过一天没检查的供应商重新拉上游模型；
 /// 上游声明的思考档位变了就重写开着的 Agent 的模型目录。另外每 10 分钟查一遍订阅账号的额度。
 pub fn start_model_watch() {
-    tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
+    stop_model_watch();
+    let model_task = tauri::async_runtime::spawn(model_sync::watch(GatewayStore::default(), || {
         std::thread::spawn(|| {
             if GatewayStore::default().load().is_ok_and(|gateway| gateway.any_enabled()) {
                 let _ = refresh_agents(Ok(()));
             }
         });
     }));
-    tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
+    let quota_task = tauri::async_runtime::spawn(codex_plus_core::gateway::quota::watch(
         GatewayStore::default(),
     ));
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    tasks.push(model_task);
+    tasks.push(quota_task);
+}
+
+/// 进程退出时中止模型与额度后台轮询任务。
+pub fn stop_model_watch() {
+    let mut tasks = GATEWAY_WATCH_TASKS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    for handle in tasks.drain(..) {
+        handle.abort();
+    }
 }
 
 /// 按 id 取共享供应商里的中转配置。
@@ -3667,6 +3688,7 @@ fn probe_cli_version(binary: &str) -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
         }
