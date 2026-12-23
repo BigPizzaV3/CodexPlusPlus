@@ -2696,7 +2696,10 @@ pub fn delete_context_entry_from_common_config(
     let table_name = context_table_name(kind)?;
     let normalized = normalize_duplicate_toml_text(common_config);
     let mut doc = parse_toml_document(&normalized)?;
-    if let Some(table) = doc[table_name].as_table_mut() {
+    if let Some(table) = doc
+        .get_mut(table_name)
+        .and_then(Item::as_table_like_mut)
+    {
         table.remove(id.trim());
         if table.is_empty() {
             doc.as_table_mut().remove(table_name);

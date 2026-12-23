@@ -436,7 +436,8 @@ fn relay_context_management_is_global_not_supplier_scoped() {
     // 保存 / 启停 / 删除都走 apply_context_entry：后端在同一次调用里改公共配置、保存设置、同步 live 配置。
     assert!(app_tsx.contains("\"apply_context_entry\""));
     assert!(commands_rs.contains("fn apply_context_entry_blocking("));
-    assert!(commands_rs.contains("let synced = sync_live_context_entries_blocking(ContextSettingsRequest {"));
+    assert!(commands_rs.contains("sync_live_context_entries_blocking(ContextSettingsRequest {"));
+    assert!(commands_rs.contains("sync_live_context_entries_with_deleted_blocking("));
     // JSON 导入仍是导入后再同步 live 配置。
     assert!(app_tsx.contains("syncLiveContextEntries(next, true)"));
     assert!(app_tsx.contains("function contextEntriesWithLiveEntries"));

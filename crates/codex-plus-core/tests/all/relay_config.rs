@@ -2794,6 +2794,17 @@ args = ["-y", "@upstash/context7-mcp"]
 }
 
 #[test]
+fn deletes_context_entry_from_inline_table_in_common_config() {
+    let inline = "mcp_servers = { context7 = { command = \"npx\" }, keep = { command = \"uvx\" } }\n";
+    let removed_one = delete_context_entry_from_common_config(inline, "mcp", "context7").unwrap();
+    assert!(!removed_one.contains("context7"), "{removed_one}");
+    assert!(removed_one.contains("keep"), "{removed_one}");
+
+    let removed_all = delete_context_entry_from_common_config(&removed_one, "mcp", "keep").unwrap();
+    assert!(!removed_all.contains("mcp_servers"), "{removed_all}");
+}
+
+#[test]
 fn upserts_context_entry_tolerates_duplicate_existing_context_tables() {
     let common = r#"[plugins."browser@openai-bundled"]
 enabled = true
