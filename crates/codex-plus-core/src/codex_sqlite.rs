@@ -1048,7 +1048,9 @@ mod tests {
         }
         drop(conn);
 
-        super::sanitize_logs_model_suffixes(temp.path()).expect("sanitize logs");
+        // 日志库路径受 CODEX_SQLITE_HOME 影响，和改这个变量的用例共用一把锁。
+        with_sqlite_home_env(None, || super::sanitize_logs_model_suffixes(temp.path()))
+            .expect("sanitize logs");
 
         let conn = rusqlite::Connection::open(&logs_path).expect("reopen logs db");
         let mut stmt = conn
