@@ -2696,13 +2696,39 @@ pub fn delete_context_entry_from_common_config(
     let table_name = context_table_name(kind)?;
     let normalized = normalize_duplicate_toml_text(common_config);
     let mut doc = parse_toml_document(&normalized)?;
-    if let Some(table) = doc[table_name].as_table_mut() {
+    if let Some(table) = doc.get_mut(table_name).and_then(Item::as_table_like_mut) {
         table.remove(id.trim());
         if table.is_empty() {
             doc.as_table_mut().remove(table_name);
         }
     }
     Ok(normalize_optional_toml(doc))
+}
+
+/// 用户点了删除：从设置里彻底去掉这一条——公共配置，以及各供应商自己存的配置。
+/// 切走供应商时会把 live config.toml 存进供应商配置，只删公共配置的话，切回来又会带回这一条。
+pub fn delete_context_entry_from_settings(
+    settings: &mut BackendSettings,
+    kind: &str,
+    id: &str,
+) -> anyhow::Result<()> {
+    let table_name = context_table_name(kind)?;
+    settings.relay_context_config_contents =
+        delete_context_entry_from_common_config(&settings.relay_context_config_contents, kind, id)?;
+    for profile in &mut settings.relay_profiles {
+        // 没有这一条的配置（包括解析不了的）原样保留，不顺手改写格式。
+        let has_entry = parse_toml_document(&normalize_duplicate_toml_text(&profile.config_contents))
+            .is_ok_and(|doc| {
+                doc.get(table_name)
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|table| table.contains_key(id.trim()))
+            });
+        if has_entry {
+            profile.config_contents =
+                delete_context_entry_from_common_config(&profile.config_contents, kind, id)?;
+        }
+    }
+    Ok(())
 }
 
 /// `[[skills.config]]` 是 codex 现在的技能启停写法：一个数组，每项按 `path`（或 `name`）

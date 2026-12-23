@@ -12254,7 +12254,7 @@ pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<Conte
 pub async fn sync_live_context_entries(
     request: ContextSettingsRequest,
 ) -> CommandResult<LiveContextEntriesPayload> {
-    tauri::async_runtime::spawn_blocking(move || sync_live_context_entries_blocking(request))
+    tauri::async_runtime::spawn_blocking(move || sync_live_context_entries_blocking(request, None))
         .await
         .unwrap_or_else(|error| {
             failed(
@@ -12273,8 +12273,11 @@ fn check_codex_mcp_path() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `removed` 是用户刚删除的条目（kind, id）。公共配置里已经没有它，合并时会被当成用户自己写在
+/// live config.toml 里的条目保留下来，所以要在这里明确删掉（#3923）。
 fn sync_live_context_entries_blocking(
     request: ContextSettingsRequest,
+    removed: Option<(&str, &str)>,
 ) -> CommandResult<LiveContextEntriesPayload> {
     if let Err(error) = check_codex_mcp_path() {
         return failed(&format!("{error:#}"), LiveContextEntriesPayload { entries: empty_context_entries() });
@@ -12295,7 +12298,13 @@ fn sync_live_context_entries_blocking(
     let updated_config = match codex_plus_core::relay_config::sync_live_config_context_entries(
         &current_config,
         &request.settings.relay_context_config_contents,
-    ) {
+    )
+    .and_then(|config| match removed {
+        Some((kind, id)) => {
+            codex_plus_core::relay_config::delete_context_entry_from_common_config(&config, kind, id)
+        }
+        None => Ok(config),
+    }) {
         Ok(config) => config,
         Err(error) => {
             return failed(
@@ -12311,6 +12320,15 @@ fn sync_live_context_entries_blocking(
     if let Err(error) = updated_config.parse::<toml_edit::DocumentMut>() {
         return failed(
             &format!("同步结果不是合法 TOML，已拒绝写入 live config.toml：{error}"),
+            LiveContextEntriesPayload {
+                entries: empty_context_entries(),
+            },
+        );
+    }
+    // 没装 Codex（live config.toml 不存在）且没有要写的内容时，不凭空建一个空文件。
+    if updated_config.trim().is_empty() && !config_path.exists() {
+        return ok(
+            "live MCP&插件已同步。",
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
@@ -12413,6 +12431,10 @@ fn apply_context_entry_blocking(
     if let Err(error) = check_codex_mcp_path() {
         return failed(&format!("{error:#}"), AppliedContextEntryPayload { saved: None, live_entries: None });
     }
+    let removed = request
+        .toml_body
+        .is_none()
+        .then(|| (request.kind.clone(), request.id.clone()));
     let changed = match request.toml_body {
         Some(toml_body) => upsert_context_entry_blocking(ContextEntryRequest {
             settings: request.settings,
@@ -12447,7 +12469,7 @@ fn apply_context_entry_blocking(
     }
     let synced = sync_live_context_entries_blocking(ContextSettingsRequest {
         settings: saved.payload.settings.clone(),
-    });
+    }, removed.as_ref().map(|(kind, id)| (kind.as_str(), id.as_str())));
     let synced_ok = synced.status == "ok";
     CommandResult {
         status: synced.status,
@@ -12466,13 +12488,12 @@ fn apply_context_entry_blocking(
 #[tauri::command]
 pub fn delete_context_entry(request: ContextDeleteRequest) -> CommandResult<ContextEntriesPayload> {
     let mut settings = request.settings;
-    match codex_plus_core::relay_config::delete_context_entry_from_common_config(
-        &settings.relay_context_config_contents,
+    match codex_plus_core::relay_config::delete_context_entry_from_settings(
+        &mut settings,
         &request.kind,
         &request.id,
     ) {
-        Ok(common) => {
-            settings.relay_context_config_contents = common;
+        Ok(()) => {
             list_context_entries(ContextSettingsRequest { settings })
         }
         Err(error) => failed(
@@ -14941,6 +14962,85 @@ cwd = \"/tmp\"
         assert!(result.message.contains("revision_conflict"));
         assert!(result.payload.settings.provider_sync_enabled);
         assert_eq!(result.payload.revision, current_revision);
+    }
+
+    /// #3923：删掉的 MCP 要从 live config.toml 和各供应商配置里一起消失，用户自己写的其它条目不动。
+    #[test]
+    fn deleting_an_mcp_server_removes_it_from_the_live_codex_config() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let live = codex_home.join("config.toml");
+        fs::write(
+            &live,
+            "model = \"gpt-5\"\n\n[mcp_servers.gone]\ncommand = \"npx\"\n\n[mcp_servers.gone.env]\nA = \"1\"\n\n[mcp_servers.mine]\ncommand = \"uvx\"\n",
+        )
+        .unwrap();
+        let previous_home = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(
+            temp.path().join("settings.json"),
+        ));
+        let store = SettingsStore::default();
+        store
+            .save(&BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        let result = apply_context_entry_blocking(ApplyContextEntryRequest {
+            settings: store.load().unwrap(),
+            kind: "mcp".into(),
+            id: "gone".into(),
+            toml_body: None,
+        });
+        let stored = store.load().unwrap();
+        let config = fs::read_to_string(&live).unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        match previous_home {
+            Some(value) => unsafe { std::env::set_var("CODEX_HOME", value) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        assert_eq!(result.status, "ok", "{}", result.message);
+        assert!(!stored.relay_context_config_contents.contains("gone"));
+        assert!(!config.contains("gone"), "{config}");
+        assert!(config.contains("[mcp_servers.mine]"), "{config}");
+        assert!(config.contains("model = \"gpt-5\""), "{config}");
+    }
+
+    #[test]
+    fn deleting_an_mcp_server_without_codex_installed_does_not_create_its_config() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("missing-codex-home");
+        let previous_home = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(
+            temp.path().join("settings.json"),
+        ));
+        let result = apply_context_entry_blocking(ApplyContextEntryRequest {
+            settings: BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+                ..BackendSettings::default()
+            },
+            kind: "mcp".into(),
+            id: "gone".into(),
+            toml_body: None,
+        });
+        let stored = SettingsStore::default().load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        match previous_home {
+            Some(value) => unsafe { std::env::set_var("CODEX_HOME", value) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        assert_eq!(result.status, "ok", "{}", result.message);
+        assert!(!stored.relay_context_config_contents.contains("gone"));
+        assert!(!codex_home.join("config.toml").exists());
     }
 
     #[test]

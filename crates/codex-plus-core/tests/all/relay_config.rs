@@ -8,7 +8,7 @@ use codex_plus_core::relay_config::{
     chatgpt_auth_status_from_home, cleanup_unsupported_approval_policies_in_home,
     clear_managed_proxy_config_for_uninstall, clear_relay_config_to_home,
     clear_relay_config_to_home_with_auth,
-    delete_context_entry_from_common_config, ensure_active_protocol_proxy_config_in_home,
+    delete_context_entry_from_common_config, delete_context_entry_from_settings, ensure_active_protocol_proxy_config_in_home,
     extract_common_config_from_config, list_context_entries_from_common_config,
     merge_common_config_into_config, normalize_relay_profile_for_storage,
     prepare_common_config_for_apply, relay_config_status_from_home, relay_profile_api_key,
@@ -5156,6 +5156,32 @@ enabled = false
     assert!(!config.contains("old-managed"));
     // 只有显式关掉的条目才不写入
     assert!(!config.contains("[mcp_servers.turned_off]"));
+}
+
+/// #3923：删除要连供应商自己存的配置一起清，否则切回那家供应商又会带回来；没有这一条的配置一个字节都不动。
+#[test]
+fn delete_context_entry_from_settings_also_cleans_provider_configs() {
+    let untouched = "model = \"gpt-5\"   # 注释\n\n[mcp_servers.keep]\ncommand = \"keep\"\n";
+    let mut settings = BackendSettings {
+        relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+        relay_profiles: [
+            "model = \"gpt-5\"\n\n[mcp_servers.gone]\ncommand = \"npx\"\n\n[mcp_servers.gone.env]\nA = \"1\"\n\n[mcp_servers.keep]\ncommand = \"keep\"\n",
+            "mcp_servers = { gone = { command = \"npx\" }, keep = { command = \"keep\" } }\n",
+            untouched,
+            "not = = toml",
+        ]
+        .map(|config| RelayProfile { config_contents: config.into(), ..Default::default() })
+        .to_vec(),
+        ..Default::default()
+    };
+    delete_context_entry_from_settings(&mut settings, "mcp", "gone").unwrap();
+    assert!(!settings.relay_context_config_contents.contains("gone"));
+    for profile in &settings.relay_profiles[..2] {
+        assert!(!profile.config_contents.contains("gone"), "{}", profile.config_contents);
+        assert!(profile.config_contents.contains("keep"));
+    }
+    assert_eq!(settings.relay_profiles[2].config_contents, untouched);
+    assert_eq!(settings.relay_profiles[3].config_contents, "not = = toml");
 }
 
 #[test]
