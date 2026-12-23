@@ -5,7 +5,13 @@
  */
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
-import { providerInput, type GatewayPayload, type ProviderDraft, type ProviderPrice } from "./gateway-model";
+import {
+  providerInput,
+  withUnlistedMaxOutputTokens,
+  type GatewayPayload,
+  type ProviderDraft,
+  type ProviderPrice,
+} from "./gateway-model";
 import type { Run } from "./gateway-ui";
 import { ResetCreditsRow } from "./GatewayProviders";
 import { ManagementDrawer } from "./ManagementPages";
@@ -127,6 +133,7 @@ export function PoolProviderEditHost({
     modelWindows: Record<string, number>,
     fallback: number | null,
     autoCompact: { models: Record<string, number>; fallback: number | null },
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
   ) => {
     if (!formWindows) return;
     const windows = withUnlistedWindows(entry, formWindows, modelWindows);
@@ -134,7 +141,13 @@ export function PoolProviderEditHost({
       await run(
         `windows:${entry.id}`,
         "save_gateway_provider_windows",
-        { id: entry.id, windows, fallback, autoCompact: withUnlistedAutoCompact(entry, formWindows, autoCompact) },
+        {
+          id: entry.id,
+          windows,
+          fallback,
+          autoCompact: withUnlistedAutoCompact(entry, formWindows, autoCompact),
+          maxOutputTokens: withUnlistedMaxOutputTokens(entry, formWindows, maxOutputTokens),
+        },
         t("保存上下文窗口"),
       )
     ) {
@@ -154,8 +167,9 @@ export function PoolProviderEditHost({
     fallback: number | null,
     autoCompact: { models: Record<string, number>; fallback: number | null },
     synced: WindowSyncPick[],
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
   ) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口")))) return;
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
     if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
     closeAll();
   };
@@ -229,7 +243,7 @@ export function PoolProviderEditHost({
           busy={busy !== null}
           entry={{ ...entry, models: formWindows }}
           onCancel={() => setFormWindows(null)}
-          onSave={(windows, fallback, autoCompact) => void saveFormWindows(windows, fallback, autoCompact)}
+          onSave={(windows, fallback, autoCompact, _synced, maxOutputTokens) => void saveFormWindows(windows, fallback, autoCompact, maxOutputTokens)}
         />
       ) : null}
       {dialog.kind === "edit" && inlineTestKey ? (
@@ -256,7 +270,7 @@ export function PoolProviderEditHost({
           entry={entry}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
-          onSave={(windows, fallback, autoCompact, synced) => void saveWindows(windows, fallback, autoCompact, synced)}
+          onSave={(windows, fallback, autoCompact, synced, maxOutputTokens) => void saveWindows(windows, fallback, autoCompact, synced, maxOutputTokens)}
           renderTabs={renderTabs}
           syncOnOpen={dialog.syncOnOpen}
           upstreamSync={metaSyncable}

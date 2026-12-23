@@ -50,6 +50,7 @@ import {
   providerEnabled,
   providerInput,
   skippedAgents,
+  withUnlistedMaxOutputTokens,
   quotaSupported,
   subscriptionBlockReason,
   maskAccountText,
@@ -443,10 +444,28 @@ export function ProvidersView({
     if (form?.mode !== "edit") return;
     if (await run(`edit:${form.entry.id}`, "update_gateway_provider", { id: form.entry.id, input: providerInput(draft) }, t("保存供应商"))) closeForm();
   };
-  const saveFormWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }) => {
+  const saveFormWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
     if (!editingEntry || !formWindows) return;
     const windows = withUnlistedWindows(editingEntry, formWindows, modelWindows);
-    if (await run(`windows:${editingEntry.id}`, "save_gateway_provider_windows", { id: editingEntry.id, windows, fallback, autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact) }, t("保存上下文窗口"))) setFormWindows(null);
+    if (
+      await run(
+        `windows:${editingEntry.id}`,
+        "save_gateway_provider_windows",
+        {
+          id: editingEntry.id,
+          windows,
+          fallback,
+          autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact),
+          maxOutputTokens: withUnlistedMaxOutputTokens(editingEntry, formWindows, maxOutputTokens),
+        },
+        t("保存上下文窗口"),
+      )
+    ) setFormWindows(null);
   };
 
   return (
@@ -523,7 +542,7 @@ export function ProvidersView({
           busy={busy !== null}
           entry={{ ...editingEntry, models: formWindows }}
           onCancel={() => setFormWindows(null)}
-          onSave={(modelWindows, fallback, autoCompact) => void saveFormWindows(modelWindows, fallback, autoCompact)}
+          onSave={(modelWindows, fallback, autoCompact, _synced, maxOutputTokens) => void saveFormWindows(modelWindows, fallback, autoCompact, maxOutputTokens)}
         />
       ) : null}
     </>
@@ -949,8 +968,14 @@ function PoolRow({
     setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
-  const saveWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }, synced: WindowSyncPick[]) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口")))) return;
+  const saveWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    synced: WindowSyncPick[],
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
     if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
     setWindowsOpen(null);
   };
@@ -1325,7 +1350,7 @@ function PoolRow({
           busy={busy !== null}
           entry={entry}
           onCancel={() => setWindowsOpen(null)}
-          onSave={(modelWindows, fallback, autoCompact, synced) => void saveWindows(modelWindows, fallback, autoCompact, synced)}
+          onSave={(modelWindows, fallback, autoCompact, synced, maxOutputTokens) => void saveWindows(modelWindows, fallback, autoCompact, synced, maxOutputTokens)}
           syncOnOpen={windowsOpen === "sync"}
           upstreamSync={metaSyncable}
         />

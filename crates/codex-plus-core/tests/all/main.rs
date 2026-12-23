@@ -76,6 +76,7 @@ mod gateway_agent_groups;
 mod gateway_agents;
 mod gateway_apply;
 mod gateway_auto_compact;
+mod gateway_max_output_tokens;
 mod gateway_breaker;
 mod gateway_capture;
 mod gateway_claude_direct;

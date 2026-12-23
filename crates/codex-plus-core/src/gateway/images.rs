@@ -908,6 +908,8 @@ mod tests {
             auto_compact: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             relay: RelayProfile {
                 id: id.to_string(),
                 name: id.to_string(),

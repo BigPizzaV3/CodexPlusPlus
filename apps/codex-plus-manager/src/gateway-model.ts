@@ -137,6 +137,10 @@ export type GatewayPoolEntry = {
   modelWindows?: Record<string, number>;
   /** 没单独写窗口的模型用的窗口；都没有就用模型自带资料。 */
   contextWindow?: number | null;
+  /** 按模型的最大输出 tokens（上游模型名 → token）；没写的模型用 `maxOutputTokens`。旧版后端没有。 */
+  modelMaxOutputTokens?: Record<string, number>;
+  /** 没单独写最大输出的模型用的最大输出 tokens；都没填时沿用原有默认行为。旧版后端没有。 */
+  maxOutputTokens?: number | null;
   /** 自动压缩阈值（#3100）：窗口的百分比，按模型 + 默认值；没设时为空，用 Codex 默认。旧版后端没有。 */
   autoCompact?: { models?: Record<string, number>; fallback?: number | null } | null;
   /** 网关供应商单独走的 HTTP 代理，空串表示不单独走代理。 */
@@ -853,6 +857,30 @@ export function parseContextWindow(value: string): number | null {
   const base = Number(match[1]);
   const scale = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1;
   return Math.round(base * scale);
+}
+
+/** 最大输出 tokens：空串表示未设置（沿用默认）；支持正整数与 `8k` / `64k` / `1M` 写法（上限 2,000,000），无效返回 NaN。 */
+export function parseMaxOutputTokens(value: string): number | null {
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/.exec(text);
+  if (!match) return Number.NaN;
+  const base = Number(match[1]);
+  const scale = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1;
+  const tokens = Math.round(base * scale);
+  return Number.isFinite(tokens) && tokens >= 1 && tokens <= 2_000_000 ? tokens : Number.NaN;
+}
+
+/** 弹窗只列了部分模型（编辑弹窗里按编辑中的列表打开）时，没列出的模型原来单独设的最大输出 tokens 照旧带上。 */
+export function withUnlistedMaxOutputTokens(
+  entry: GatewayPoolEntry,
+  shown: string[],
+  maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+): { models: Record<string, number>; fallback: number | null } {
+  const kept = Object.entries(entry.modelMaxOutputTokens ?? {}).filter(
+    ([model]) => !shown.some((item) => item.toLowerCase() === model.toLowerCase()),
+  );
+  return { ...maxOutputTokens, models: { ...Object.fromEntries(kept), ...maxOutputTokens.models } };
 }
 
 /** 主动限速的上限：留空是不限（null），正整数是上限；0、小数、负数或别的写法无效（NaN）。 */
@@ -1958,11 +1986,13 @@ export type ProviderDraft = {
   localCompactionPromptAtEnd?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
   multiAgent?: string;
+  /** 供应商默认最大输出 tokens（空串表示未设置，沿用默认行为）。 */
+  maxOutputTokens?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "", maxOutputTokens: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -2001,12 +2031,14 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     compactionModel: entry.compactionModel?.trim() ?? "",
+    maxOutputTokens: entry.maxOutputTokens ? String(entry.maxOutputTokens) : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
 
 /** 提交给后端的 `ProviderInput`。 */
 export function providerInput(draft: ProviderDraft) {
+  const parsedMaxOutput = draft.maxOutputTokens === undefined ? undefined : parseMaxOutputTokens(draft.maxOutputTokens);
   return {
     name: draft.name.trim(),
     baseUrl: draft.baseUrl.trim(),
@@ -2027,6 +2059,9 @@ export function providerInput(draft: ProviderDraft) {
     localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     compactionModel: draft.compactionModel?.trim() ?? "",
+    ...(draft.maxOutputTokens !== undefined
+      ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 }
+      : {}),
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }
@@ -2062,6 +2097,9 @@ export function validateProviderDraft(draft: ProviderDraft, editing = false): st
   if (!/^https?:\/\/\S+$/i.test(draft.baseUrl.trim())) return "地址要以 http:// 或 https:// 开头";
   if (!editing && !draft.keys.trim()) return "请填写 API Key";
   if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
+  if (draft.maxOutputTokens !== undefined && Number.isNaN(parseMaxOutputTokens(draft.maxOutputTokens))) {
+    return "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法";
+  }
   return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
 }
 

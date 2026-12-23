@@ -987,6 +987,13 @@ async fn send_pipeline(
     // 由拓展在 upstream 段自己整理（上下文里 official 为 true）；会话头与官方凭据仍由 Codex++ 处理。
     let shaping = !crate::extension_gateway::builtin_replaced("builtin:official-shaping");
     let mut relay = candidate.relay.clone();
+    // 共享供应商显式配置了最大输出 tokens（按模型或默认值）：
+    // - Anthropic 上游：同步到 `relay.anthropic_max_tokens`，与直连模式 `anthropic_bridge::request_options` 保持完全一致；
+    // - 其它非 ChatGPT 官方后端协议：在下方请求体写入 `max_output_tokens`（再由协议桥转为 `max_tokens` / `maxOutputTokens`）。
+    let configured_max_output = candidate.max_output_tokens.filter(|limit| *limit > 0);
+    if let Some(limit) = configured_max_output {
+        relay.anthropic_max_tokens = limit;
+    }
     let chatgpt_prompt = if chatgpt && shaping {
         let home = crate::codex_home::default_codex_home_dir();
         let prompt = crate::gateway::chatgpt_backend::codex_prompt_from_cache(
@@ -1033,6 +1040,17 @@ async fn send_pipeline(
         let mut body = owned_body.unwrap_or_else(|| request.responses_body.clone());
         if auto.is_some() {
             body["model"] = Value::String(candidate.upstream_model.clone());
+        }
+        if let Some(limit) = configured_max_output
+            && !chatgpt
+            && relay.protocol != RelayProtocol::AnthropicMessages
+        {
+            let value = if relay.protocol == RelayProtocol::Responses {
+                super::responses_max_output_tokens(limit)
+            } else {
+                limit
+            };
+            body["max_output_tokens"] = serde_json::json!(value);
         }
         if candidate.relay.protocol == RelayProtocol::Responses {
             anthropic_inbound::strip_unreplayable_reasoning(&mut body);
@@ -1350,6 +1368,21 @@ async fn attempt_native(
     let (builder, compressed, mut body_for_fallback) = {
         let mut body = passthrough.body.clone();
         body["model"] = Value::String(candidate.upstream_model.clone());
+        if let Some(limit) = candidate.max_output_tokens.filter(|limit| *limit > 0) {
+            body["max_tokens"] = serde_json::json!(limit);
+            // Anthropic 要求 classic thinking 的 budget_tokens < max_tokens（且至少 1024），
+            // 否则直接 400；按新上限夹取或在放不下时移除 thinking。
+            if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled")
+                && let Some(budget) = body.pointer("/thinking/budget_tokens").and_then(Value::as_u64)
+                && budget >= limit
+            {
+                if limit > 1024 {
+                    body["thinking"]["budget_tokens"] = serde_json::json!(limit - 1);
+                } else if let Some(object) = body.as_object_mut() {
+                    object.remove("thinking");
+                }
+            }
+        }
         anthropic_inbound::sanitize_for_native_anthropic(&mut body);
         let (builder, compressed) =
             build_native_request(&body, relay.compresses_zstd_request_body());
@@ -1515,6 +1548,7 @@ mod window_tests {
             },
             upstream_model: "m".to_string(),
             window,
+            max_output_tokens: None,
             limits: Default::default(),
         }
     }
@@ -1594,6 +1628,7 @@ mod limit_tests {
             },
             upstream_model: "m".to_string(),
             window: None,
+            max_output_tokens: None,
             limits: KeyLimits {
                 rpm: Some(5),
                 concurrency: Some(1),

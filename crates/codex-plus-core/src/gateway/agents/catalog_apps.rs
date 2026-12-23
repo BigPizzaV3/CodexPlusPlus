@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use crate::gateway::agents::catalog_core::{opencode_provider, output_limit};
+use crate::gateway::agents::catalog_core::{model_output_limit, opencode_provider, output_limit};
 use crate::gateway::agents::files::{parse_jsonc, strip_jsonc, yaml_block};
 use crate::gateway::agents::{
     AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
@@ -474,7 +474,7 @@ fn zed_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         .iter()
         .map(|entry| {
             let window = window_of(wiring, &entry.id);
-            let output = output_limit(window);
+            let output = model_output_limit(entry, window);
             json!({
                 "name": entry.id,
                 "display_name": entry.display_name,
@@ -686,8 +686,10 @@ fn vscode_group(wiring: &Wiring, vendor: &str) -> Value {
         .iter()
         .map(|entry| {
             let window = window_of(wiring, &entry.id);
-            // VS Code 把输出预算从窗口里扣掉，留足提示词的空间。
-            let output = (window / 4).clamp(1, 8_192);
+            // VS Code 把输出预算从窗口里扣掉，留足提示词的空间；显式配置了最大输出则优先用配置值。
+            let output = entry
+                .max_output_tokens
+                .unwrap_or_else(|| (window / 4).clamp(1, 8_192));
             let mut model = json!({
                 "id": entry.id,
                 "name": entry.display_name,
@@ -884,6 +886,12 @@ fn zoo_installed(env: &AgentEnv) -> bool {
 fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
     let model = &wiring.default_model;
     let window = window_of(wiring, model);
+    let max_output = wiring
+        .models
+        .iter()
+        .find(|entry| entry.id == *model)
+        .and_then(|entry| entry.max_output_tokens)
+        .unwrap_or_else(|| output_limit(window));
     let import = zoo_import_path(env);
     set.json(&import)?.insert(
         "providerProfiles".to_string(),
@@ -899,7 +907,7 @@ fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
                     "openAiStreamingEnabled": true,
                     "openAiCustomModelInfo": {
                         "contextWindow": window,
-                        "maxTokens": output_limit(window),
+                        "maxTokens": max_output,
                         "supportsImages": false,
                         "supportsPromptCache": false,
                     },
@@ -1054,7 +1062,9 @@ fn copilot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
                 "modelCapabilities": {
                     "name": entry.display_name,
                     "maxInputTokens": window,
-                    "maxOutputTokens": (window / 4).clamp(1, 16_000),
+                    "maxOutputTokens": entry
+                        .max_output_tokens
+                        .unwrap_or_else(|| (window / 4).clamp(1, 16_000)),
                     "toolCalling": true,
                     "vision": false,
                 },
@@ -1101,7 +1111,9 @@ fn pencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
                 "input": ["text"],
                 "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
                 "contextWindow": window,
-                "maxTokens": (window / 4).clamp(1, 16_384),
+                "maxTokens": entry
+                    .max_output_tokens
+                    .unwrap_or_else(|| (window / 4).clamp(1, 16_384)),
                 "compat": {},
             })
         })

@@ -557,10 +557,9 @@
   font-size: var(--fs-body);
 }
 
-/* 上下文窗口：模型一列、窗口一列 */
+/* 上下文窗口：模型 / 上下文窗口 / 最大输出 tokens / 自动压缩阈值 */
 .gw-portal .pf-price-row.pf-window-row {
-  /* 模型 / 上下文窗口 / 自动压缩阈值（#3100） */
-  grid-template-columns: minmax(0, 1fr) 140px 96px;
+  grid-template-columns: minmax(0, 1fr) 124px 116px 92px;
 }
 
 .gw-portal .pf-window-row[data-invalid="true"] input {

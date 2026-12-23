@@ -56,6 +56,10 @@ pub struct GatewayPoolEntry {
     pub model_windows: std::collections::BTreeMap<String, u64>,
     /// 没单独写窗口的模型用的窗口。
     pub context_window: Option<u64>,
+    /// 按模型的最大输出 tokens（上游模型名 → token）。
+    pub model_max_output_tokens: std::collections::BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的最大输出 tokens。
+    pub max_output_tokens: Option<u64>,
     /// 自动压缩阈值（窗口的百分比，按模型 + 默认值，#3100）；没设时为空。
     pub auto_compact: codex_plus_core::gateway::store::ProviderAutoCompact,
     /// 登录得到的账号：`chatgpt` / `copilot` / `grok`；普通供应商为空。
@@ -362,6 +366,8 @@ fn pool_entry(
         model_prices,
         model_windows: Default::default(),
         context_window: None,
+        model_max_output_tokens: Default::default(),
+        max_output_tokens: (relay.anthropic_max_tokens > 0).then_some(relay.anthropic_max_tokens),
         auto_compact: Default::default(),
         model_metadata: relay.model_metadata.clone(),
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
@@ -543,6 +549,11 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             subscription_block_reason: codex_plus_core::gateway::quota::dispatch_decision(&gateway, &provider.relay).err().map(|blocked| blocked.message),
             model_windows: provider.model_windows.clone(),
             context_window: provider.context_window,
+            model_max_output_tokens: provider.model_max_output_tokens.clone(),
+            max_output_tokens: provider.max_output_tokens.or_else(|| {
+                (provider.relay.anthropic_max_tokens > 0)
+                    .then_some(provider.relay.anthropic_max_tokens)
+            }),
             auto_compact: provider.auto_compact.clone(),
             key_rpm: provider.key_rpm,
             key_concurrency: provider.key_concurrency,
@@ -2667,17 +2678,24 @@ pub fn save_gateway_provider_newapi_access(
     )
 }
 
-/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）与自动压缩阈值（#3100，可不传）；
-/// 都写在 Agent 的模型资料里，存完重写 Agent 配置。
+/// 改供应商的上下文窗口（按模型的和其余模型用的默认值）、最大输出 tokens（可不传）
+/// 与自动压缩阈值（#3100，可不传）；都写在 Agent 的模型资料里，存完重写 Agent 配置。
 #[tauri::command]
 pub async fn save_gateway_provider_windows(
     id: String,
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     run_provider_save(move || {
-        save_gateway_provider_windows_blocking(id, windows, fallback, auto_compact)
+        save_gateway_provider_windows_blocking(
+            id,
+            windows,
+            fallback,
+            auto_compact,
+            max_output_tokens,
+        )
     })
     .await
 }
@@ -2687,12 +2705,23 @@ fn save_gateway_provider_windows_blocking(
     windows: std::collections::BTreeMap<String, u64>,
     fallback: Option<u64>,
     auto_compact: Option<codex_plus_core::gateway::store::ProviderAutoCompact>,
+    max_output_tokens: Option<codex_plus_core::gateway::store::ProviderMaxOutputTokens>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let store = GatewayStore::default();
     let result = apply::set_provider_windows(&store, &id, windows, fallback)
         .and_then(|saved| match auto_compact {
             // 旧界面不传压缩阈值：原样保留（#3100）。
             Some(auto_compact) => apply::set_provider_auto_compact(&store, &id, auto_compact),
+            None => Ok(saved),
+        })
+        .and_then(|saved| match max_output_tokens {
+            // 旧界面不传最大输出 tokens：原样保留。
+            Some(max_output) => apply::set_provider_max_output_tokens(
+                &store,
+                &id,
+                max_output.models,
+                max_output.fallback,
+            ),
             None => Ok(saved),
         })
         .and_then(|saved| {
@@ -3271,6 +3300,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     };
     apply::create_provider_owned(
@@ -5104,7 +5134,11 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             )),
             "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
             "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
-                arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
+                arg(&args, "id")?,
+                arg(&args, "windows")?,
+                arg(&args, "fallback")?,
+                arg(&args, "autoCompact")?,
+                arg(&args, "maxOutputTokens")?,
             )),
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {

@@ -372,6 +372,7 @@ test("共享供应商按公开资料填写窗口，只更新命中模型，保�
   find(dialog(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
   assert.deepEqual(calls, [["save_gateway_provider_windows", {
     id: "a", windows: { m: 128000, other: 64000 }, fallback: 32000, autoCompact: provider.autoCompact,
+    maxOutputTokens: { models: {}, fallback: null },
   }]]);
 });
 

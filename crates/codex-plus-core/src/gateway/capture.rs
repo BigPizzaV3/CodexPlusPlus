@@ -527,6 +527,7 @@ pub async fn replay_direct_to_provider(
         relay: prepared,
         upstream_model: model.clone(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     let request = GatewayRequest {

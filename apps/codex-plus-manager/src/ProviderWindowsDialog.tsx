@@ -6,7 +6,7 @@ import { Check, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t, tf } from "./i18n";
-import { formatTokens, maskAccountName, parseContextWindow, type GatewayPoolEntry } from "./gateway-model";
+import { formatTokens, maskAccountName, parseContextWindow, parseMaxOutputTokens, type GatewayPoolEntry } from "./gateway-model";
 import { parseCompactPercent } from "./gateway-auto-compact-model";
 import { lookupPublicPrices } from "./ProviderExtrasDialog";
 import { Avatar } from "./gateway-ui";
@@ -41,16 +41,40 @@ function ownWindow(entry: GatewayPoolEntry, model: string): number | undefined {
   return key === undefined ? undefined : windows[key];
 }
 
+/** 某个模型单独写的最大输出 tokens（忽略大小写）。 */
+function ownMaxOutput(entry: GatewayPoolEntry, model: string): number | undefined {
+  const limits = entry.modelMaxOutputTokens ?? {};
+  const key = Object.keys(limits).find((name) => name.toLowerCase() === model.toLowerCase());
+  return key === undefined ? undefined : limits[key];
+}
+
 /** 详情里一行的展示文字：没填时为空。 */
 export function windowSummary(entry: GatewayPoolEntry): string {
   const own = entry.models.filter((model) => ownWindow(entry, model)).length;
   const fallback = entry.contextWindow ?? null;
+  const parts: string[] = [];
   if (own) {
     const values = [...new Set(entry.models.map((model) => ownWindow(entry, model) ?? fallback).filter((value): value is number => Boolean(value)))].sort((a, b) => a - b);
     const range = values.length > 1 ? `${formatTokens(values[0])}–${formatTokens(values[values.length - 1])}` : formatTokens(values[0]);
-    return tf("{0} / {1} 个模型 · {2}", [entry.models.filter((model) => ownWindow(entry, model) ?? fallback).length, entry.models.length, range]);
+    parts.push(tf("{0} / {1} 个模型 · {2}", [entry.models.filter((model) => ownWindow(entry, model) ?? fallback).length, entry.models.length, range]));
+  } else if (fallback) {
+    parts.push(tf("所有模型 · {0}", [formatTokens(fallback)]));
   }
-  return fallback ? tf("所有模型 · {0}", [formatTokens(fallback)]) : "";
+  const outputSummary = maxOutputSummary(entry);
+  if (outputSummary) parts.push(outputSummary);
+  return parts.join(" · ");
+}
+
+/** 最大输出 tokens 的摘要文案：都没填时为空。 */
+export function maxOutputSummary(entry: GatewayPoolEntry): string {
+  const own = entry.models.filter((model) => ownMaxOutput(entry, model)).length;
+  const fallback = entry.maxOutputTokens ?? null;
+  if (own) {
+    const values = [...new Set(entry.models.map((model) => ownMaxOutput(entry, model) ?? fallback).filter((value): value is number => Boolean(value)))].sort((a, b) => a - b);
+    const range = values.length > 1 ? `${formatTokens(values[0])}–${formatTokens(values[values.length - 1])}` : formatTokens(values[0]);
+    return tf("最大输出 {0}", [range]);
+  }
+  return fallback ? tf("最大输出 {0}", [formatTokens(fallback)]) : "";
 }
 
 /** 弹窗只列了部分模型（编辑弹窗里按编辑中的列表打开）时，没列出的模型原来单独写的窗口照旧带上，
@@ -81,7 +105,13 @@ export function ProviderWindowsDialog({
   upstreamSync?: boolean;
   /** 从详情行的「从上游同步」进来：打开就展开同步面板。 */
   syncOnOpen?: boolean;
-  onSave: (windows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }, synced: WindowSyncPick[]) => void;
+  onSave: (
+    windows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    synced: WindowSyncPick[],
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => void;
   onCancel: () => void;
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   noEnterAnimation?: boolean;
@@ -93,6 +123,13 @@ export function ProviderWindowsDialog({
     return initial;
   });
   const [rows, setRows] = useState<Record<string, string>>(initialRows);
+  // 最大输出 tokens：按模型 + 默认值，空表示沿用默认行为。
+  const [initialMaxOutputs] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = { [FALLBACK]: entry.maxOutputTokens ? String(entry.maxOutputTokens) : "" };
+    for (const model of entry.models) initial[model] = ownMaxOutput(entry, model) ? String(ownMaxOutput(entry, model)) : "";
+    return initial;
+  });
+  const [maxOutputs, setMaxOutputs] = useState<Record<string, string>>(initialMaxOutputs);
   // 自动压缩阈值（#3100）：窗口的百分比，空表示用 Codex 默认。只在设了窗口的模型上有意义。
   const [initialPercents] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = { [FALLBACK]: entry.autoCompact?.fallback ? String(entry.autoCompact.fallback) : "" };
@@ -106,7 +143,10 @@ export function ProviderWindowsDialog({
   const [filled, setFilled] = useState<Record<string, number>>({});
   const [query, setQuery] = useState("");
   const shownModels = useMemo(() => filterModels(entry.models, query, (model) => model), [entry.models, query]);
-  const dirty = JSON.stringify(rows) !== JSON.stringify(initialRows) || JSON.stringify(percents) !== JSON.stringify(initialPercents);
+  const dirty =
+    JSON.stringify(rows) !== JSON.stringify(initialRows)
+    || JSON.stringify(maxOutputs) !== JSON.stringify(initialMaxOutputs)
+    || JSON.stringify(percents) !== JSON.stringify(initialPercents);
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
 
   // 写错的（不是 128k / 1M / 纯数字，或小于 1000）在保存前标出来。
@@ -114,6 +154,9 @@ export function ProviderWindowsDialog({
     const value = parseContextWindow(text);
     return value !== null && (!Number.isFinite(value) || value < 1000);
   }).map(([model]) => model);
+
+  // 最大输出 tokens 写错的标出来：不是正整数或 8k / 64k 写法。
+  const invalidMaxOutput = Object.entries(maxOutputs).filter(([, text]) => Number.isNaN(parseMaxOutputTokens(text))).map(([model]) => model);
 
   // 阈值写错的同样标出来：不是 1~100 的数字。
   const invalidPercent = Object.entries(percents).filter(([, text]) => Number.isNaN(parseCompactPercent(text))).map(([model]) => model);
@@ -136,7 +179,7 @@ export function ProviderWindowsDialog({
   const row = (model: string, label: ReactNode) => (
     <div
       className="pf-price-row pf-window-row"
-      data-invalid={invalid.includes(model) || invalidPercent.includes(model)}
+      data-invalid={invalid.includes(model) || invalidMaxOutput.includes(model) || invalidPercent.includes(model)}
       data-upstream={fromUpstream(model) || undefined}
       key={model || "*"}
       title={fromUpstream(model) ? t("从上游同步填入，保存后生效") : undefined}
@@ -151,6 +194,18 @@ export function ProviderWindowsDialog({
         placeholder={model === FALLBACK ? t("用模型自带资料") : "—"}
         spellCheck={false}
         value={rows[model] ?? ""}
+      />
+      <Input
+        aria-label={t("最大输出 tokens")}
+        inputMode="numeric"
+        onChange={(event) => {
+          const text = event.currentTarget.value;
+          setMaxOutputs((previous) => ({ ...previous, [model]: text }));
+        }}
+        placeholder={model === FALLBACK ? (entry.protocol === "anthropicMessages" ? "8192" : t("默认")) : "—"}
+        spellCheck={false}
+        title={t("单次回复最大输出 tokens，如 8192、64k；留空沿用默认")}
+        value={maxOutputs[model] ?? ""}
       />
       <Input
         aria-label={t("自动压缩阈值")}
@@ -175,11 +230,16 @@ export function ProviderWindowsDialog({
         data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          if (invalid.length || invalidPercent.length) return;
+          if (invalid.length || invalidMaxOutput.length || invalidPercent.length) return;
           const windows: Record<string, number> = {};
           for (const model of entry.models) {
             const value = parseContextWindow(rows[model] ?? "");
             if (value) windows[model] = value;
+          }
+          const maxOutputModels: Record<string, number> = {};
+          for (const model of entry.models) {
+            const value = parseMaxOutputTokens(maxOutputs[model] ?? "");
+            if (value !== null) maxOutputModels[model] = value;
           }
           const models: Record<string, number> = {};
           for (const model of entry.models) {
@@ -192,7 +252,10 @@ export function ProviderWindowsDialog({
           onSave(windows, parseContextWindow(rows[FALLBACK] ?? "") || null, {
             models,
             fallback: parseCompactPercent(percents[FALLBACK] ?? ""),
-          }, synced);
+          }, synced, {
+            models: maxOutputModels,
+            fallback: parseMaxOutputTokens(maxOutputs[FALLBACK] ?? ""),
+          });
         }}
       >
         <header className="pf-head">
@@ -226,7 +289,7 @@ export function ProviderWindowsDialog({
             ) : lookup.state === "loading" ? (
               <p className="pf-note">{t("正在查公开资料…")}</p>
             ) : (
-              <p className="pf-note">{t("留空的模型用「其它模型」那一行；都不填就用模型自带的资料。自动压缩阈值是窗口的百分比，留空用 Codex 默认。")}</p>
+              <p className="pf-note">{t("留空的模型用「其它模型」那一行；都不填就用模型自带的资料。最大输出 tokens 和自动压缩阈值均可按模型填写，留空沿用默认。")}</p>
             )}
             {entry.models.length >= SEARCH_THRESHOLD ? (
               <Input aria-label={t("搜索模型")} className="pf-table-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索模型")} value={query} />
@@ -235,6 +298,7 @@ export function ProviderWindowsDialog({
               <div className="pf-price-row pf-window-row pf-price-head">
                 <span>{t("模型")}</span>
                 <span>{t("上下文窗口")}</span>
+                <span>{t("最大输出 tokens")}</span>
                 <span>{t("自动压缩阈值")}</span>
               </div>
               <div className="pf-price-rows">
@@ -258,9 +322,17 @@ export function ProviderWindowsDialog({
         </div>
 
         <footer className="pf-foot">
-          <span className="pf-error">{invalid.length ? t("窗口要写成 128k、1M 或至少 1000 的数字") : invalidPercent.length ? t("自动压缩阈值要写成 1 到 100 之间的数字") : ""}</span>
+          <span className="pf-error">
+            {invalid.length
+              ? t("窗口要写成 128k、1M 或至少 1000 的数字")
+              : invalidMaxOutput.length
+                ? t("最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法")
+                : invalidPercent.length
+                  ? t("自动压缩阈值要写成 1 到 100 之间的数字")
+                  : ""}
+          </span>
           <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
-          <Button disabled={busy || invalid.length > 0 || invalidPercent.length > 0} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
+          <Button disabled={busy || invalid.length > 0 || invalidMaxOutput.length > 0 || invalidPercent.length > 0} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>
     </div>,

@@ -2998,6 +2998,11 @@ export const EN_PLAIN: Record<string, string> = {
   "自动压缩阈值要写成 1 到 100 之间的数字": "The auto-compact threshold must be a number between 1 and 100.",
   "窗口的百分比，如 85；留空用 Codex 默认压缩": "Percentage of the window, e.g. 85; leave blank for Codex's default compaction.",
   "窗口要写成 128k、1M 或至少 1000 的数字": "Write windows like 128k, 1M, or a number of at least 1000",
+  "可选，留空沿用默认": "Optional, leave blank for default",
+  "留空按默认": "Leave blank for default",
+  "单次回复最大输出 tokens，如 8192、64k；留空沿用默认": "Max output tokens per response, e.g. 8192 or 64k; leave blank for default",
+  "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法": "Write max output tokens as a positive integer or like 8k / 64k",
+  "留空的模型用「其它模型」那一行；都不填就用模型自带的资料。最大输出 tokens 和自动压缩阈值均可按模型填写，留空沿用默认。": "Blank models use the \"Other models\" row; leave all blank to use each model's own data. Max output tokens and auto-compact threshold can both be set per model; leave blank for default.",
   "共享供应商里没写窗口的模型用这个；按模型的窗口在共享供应商的详情里填": "Used for models with no window in the shared providers; set per-model windows in the provider's details",
   "用哪些供应商": "Providers used",
   "模型名后带供应商": "Show provider after model names",
@@ -6421,6 +6426,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "最大输出 {0}": "Max output {0}",
   "图片 {0} 张 / {1}": "{0} images / {1}",
   "图片 {0} 张": "{0} images",
   "将问题发送给 {0} 的 {1}。使用该 CLI 的本机登录，可能消耗积分或产生费用。仅发送已核对的内容。": "Send the question to {1} in {0}. This uses the CLI’s local sign-in and may consume credits or incur charges. Only send content you have reviewed.",

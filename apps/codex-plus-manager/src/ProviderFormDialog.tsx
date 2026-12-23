@@ -10,6 +10,7 @@ import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
   maskAccountName,
+  parseMaxOutputTokens,
   presetHost,
   providerDraftFromEntry,
   providerDraftFromPreset,
@@ -171,9 +172,23 @@ export function ProviderFormDialog({
   // 弹窗外壳：Esc 走全局栈（「从上游获取」的勾选列表开着时 Esc 先收起列表）；改过再关先确认，
   // 不丢粘贴好的 Key 和挑好的模型。自动查到的价格不算改动。
   const titleId = useId();
-  const [initialDraft] = useState(() => JSON.stringify({ ...draft, modelPrices: undefined }));
+  const initialDraftRef = useRef(JSON.stringify({ ...draft, modelPrices: undefined }));
+  const syncedEntryMaxOutputRef = useRef(windowsEntry?.maxOutputTokens ?? null);
+  useEffect(() => {
+    const nextMaxOutput = windowsEntry?.maxOutputTokens ?? null;
+    if (nextMaxOutput === syncedEntryMaxOutputRef.current) return;
+    syncedEntryMaxOutputRef.current = nextMaxOutput;
+    const text = nextMaxOutput ? String(nextMaxOutput) : "";
+    setDraft((previous) => {
+      const updated = { ...previous, maxOutputTokens: text };
+      if (JSON.stringify({ ...previous, modelPrices: undefined }) === initialDraftRef.current) {
+        initialDraftRef.current = JSON.stringify({ ...updated, modelPrices: undefined });
+      }
+      return updated;
+    });
+  }, [windowsEntry?.maxOutputTokens]);
   const [initialFirstKey] = useState(() => firstKey);
-  const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraft || picker !== null || modelInput.trim() !== "";
+  const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraftRef.current || picker !== null || modelInput.trim() !== "";
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
   const onEditWindows = onEditWindowsProp
     ? (list: string[]) => {
@@ -314,6 +329,7 @@ export function ProviderFormDialog({
   const keysInvalid = showFieldErrors && !subscriptionEditing && !editing && !draft.keys.trim();
   const proxyInvalid = showFieldErrors && subscriptionEditing && Boolean(proxyAddressError(draft.proxy));
   const modelsInvalid = showFieldErrors && !subscriptionEditing && !draft.model.trim() && models.length === 0;
+  const maxOutputInvalid = showFieldErrors && !subscriptionEditing && Number.isNaN(parseMaxOutputTokens(draft.maxOutputTokens ?? ""));
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -554,6 +570,20 @@ export function ProviderFormDialog({
               />
             </div>
             <p className="pf-hint">{t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
+            {!subscriptionEditing ? (
+              <label className="pf-field">
+                <span>{t("最大输出 tokens")} <small>{t("可选，留空沿用默认")}</small></span>
+                <Input
+                  aria-invalid={maxOutputInvalid || undefined}
+                  inputMode="numeric"
+                  onChange={(event) => update({ maxOutputTokens: event.currentTarget.value })}
+                  placeholder={draft.protocol === "anthropicMessages" ? "8192" : t("留空按默认")}
+                  spellCheck={false}
+                  title={t("单次回复最大输出 tokens，如 8192、64k；留空沿用默认")}
+                  value={draft.maxOutputTokens ?? ""}
+                />
+              </label>
+            ) : null}
             {/* 编辑时：加完模型顺手设上下文窗口（#2785），复用详情里的窗口弹窗，按这里正在编辑的模型列表列出。 */}
             {windowsEntry && onEditWindows ? (
               <div className="pf-windows-entry">

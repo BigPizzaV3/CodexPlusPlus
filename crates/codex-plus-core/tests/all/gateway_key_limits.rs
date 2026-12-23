@@ -91,6 +91,8 @@ fn provider(id: &str, base_url: &str, keys: &[&str], limits: KeyLimits) -> Gatew
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: limits.rpm,
         key_concurrency: limits.concurrency,

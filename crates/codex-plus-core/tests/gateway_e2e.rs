@@ -144,6 +144,8 @@ fn providers(relays: Vec<RelayProfile>) -> Vec<GatewayProvider> {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

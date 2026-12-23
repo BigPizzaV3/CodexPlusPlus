@@ -53,6 +53,8 @@ pub struct GatewayCandidate {
     pub upstream_model: String,
     /// 这家这个模型的上下文窗口（共享供应商里写了才有）：请求比它还长时排到最后再试。
     pub window: Option<u64>,
+    /// 这家这个模型的最大输出 tokens（共享供应商里写了才有）：转发给上游时生效。
+    pub max_output_tokens: Option<u64>,
     /// 这家每个 Key 的主动限速上限（没填就是不限）；候选循环发请求前按它占名额。
     pub limits: KeyLimits,
 }
@@ -789,6 +791,23 @@ pub fn official_native_window(
         })
         .collect::<Option<Vec<_>>>()?
         .into_iter()
+        .min()
+}
+
+/// Agent 模型列表里一项的最大输出 tokens：它会发给的各家里写了最大输出的取最小值
+/// （与窗口取最小一致，保证每家都装得下）；都没写返回 None。
+pub fn model_entry_max_output_tokens(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<u64> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .filter_map(|(relay, upstream)| {
+            gateway
+                .provider(&relay.id)
+                .and_then(|provider| provider.max_output_tokens_for(&upstream))
+        })
         .min()
 }
 
@@ -3490,6 +3509,8 @@ fn resolve_plan_with(
     for (relay, upstream_model) in permitted {
         let provider = gateway.provider(&relay.id);
         let window = provider.and_then(|provider| provider.window_for(&upstream_model));
+        let max_output_tokens =
+            provider.and_then(|provider| provider.max_output_tokens_for(&upstream_model));
         // 限速满了的 Key 照样进候选：是否跳过、排队由候选循环在发请求时按实时名额决定。
         let limits = provider
             .filter(|_| !rate_limit_off)
@@ -3517,6 +3538,7 @@ fn resolve_plan_with(
                 key: key.key,
                 upstream_model: upstream_model.clone(),
                 window,
+                max_output_tokens,
                 limits,
             }
         };
@@ -3672,6 +3694,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

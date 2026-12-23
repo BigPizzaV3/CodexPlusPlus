@@ -226,6 +226,8 @@ fn hydrate(provider: &mut GatewayProvider, relay: &RelayProfile) {
     provider.relay.id = id;
     provider.model_windows.clear();
     provider.context_window = None;
+    provider.model_max_output_tokens.clear();
+    provider.max_output_tokens = None;
     provider.adopt_relay_windows();
     provider.auto_compact = auto_compact_of(relay);
 }
@@ -260,7 +262,13 @@ pub(crate) fn strip_for_storage(provider: &mut Value) {
         }
     }
     object.insert("relay".to_string(), Value::Object(kept));
-    for key in ["modelWindows", "contextWindow", "autoCompact"] {
+    for key in [
+        "modelWindows",
+        "contextWindow",
+        "modelMaxOutputTokens",
+        "maxOutputTokens",
+        "autoCompact",
+    ] {
         object.remove(key);
     }
 }
@@ -319,7 +327,12 @@ pub(crate) fn stale_snapshots(gateway: &GatewaySettings, snapshots: &BTreeMap<St
                 _ => false,
             };
             !same_relay
-                || ["modelWindows", "contextWindow"]
+                || [
+                    "modelWindows",
+                    "contextWindow",
+                    "modelMaxOutputTokens",
+                    "maxOutputTokens",
+                ]
                     .iter()
                     .any(|key| current.get(key) != stored.get(key))
         })

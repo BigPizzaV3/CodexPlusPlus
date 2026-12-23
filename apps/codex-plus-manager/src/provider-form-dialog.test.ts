@@ -345,3 +345,35 @@ test("新建供应商填完 Key 自动触发上游模型拉取的判定规则", 
   assert.equal(forms.autoFetchModelsKey({ ...base, baseUrl: "not-a-url" }), null);
   assert.equal(forms.autoFetchModelsKey({ ...base, firstKey: "ollama-default", initialFirstKey: "ollama-default" }), null);
 });
+
+test("普通API供应商表单支持编辑、校验和清空最大输出 tokens，官方订阅账号不展示该项", () => {
+  const official = harness(true, false);
+  assert.doesNotMatch(text(official.render()), /最大输出 tokens/);
+
+  const api = harness(false, false);
+  let tree = api.render();
+  const maxOutputInput = field(tree, "最大输出 tokens");
+  assert.equal(maxOutputInput.props.value, "");
+
+  // 填非法值时禁用保存并拦截提交。
+  maxOutputInput.props.onChange({ currentTarget: { value: "0" } });
+  tree = api.render();
+  assert.equal(find(tree, element => element.type === "Button" && element.props.type === "submit").props.disabled, true);
+  submit(tree);
+  assert.equal(api.saved.length, 0);
+
+  // 填合法数字后保存提交对应数值。
+  field(tree, "最大输出 tokens").props.onChange({ currentTarget: { value: "32768" } });
+  tree = api.render();
+  assert.equal(find(tree, element => element.type === "Button" && element.props.type === "submit").props.disabled, false);
+  submit(tree);
+  assert.equal(api.saved.length, 1);
+  assert.equal(gateway.providerInput(api.saved[0]).maxOutputTokens, 32768);
+
+  // 清空输入框保存提交 0（告知后端清除）。
+  field(tree, "最大输出 tokens").props.onChange({ currentTarget: { value: "" } });
+  tree = api.render();
+  submit(tree);
+  assert.equal(api.saved.length, 2);
+  assert.equal(gateway.providerInput(api.saved[1]).maxOutputTokens, 0);
+});
