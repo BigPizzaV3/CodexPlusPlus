@@ -4733,8 +4733,7 @@ impl ChatSseToResponsesConverter {
     /// 按 output_index 顺序发出。
     pub(crate) fn complete_client_tool_calls(&mut self) -> Vec<u8> {
         let mut output = String::new();
-        self.state
-            .complete_streamed_tool_calls_into(&mut output, "completed");
+        self.state.finalize_tools_into(&mut output);
         output.into_bytes()
     }
 
@@ -4862,6 +4861,11 @@ impl ChatSseToResponsesConverter {
         }
         let data = data_parts.join("\n");
         if data.trim() == "[DONE]" {
+            if self.state.has_invalid_pending_tool_calls() {
+                self.failed = true;
+                self.state.fail_invalid_tool_calls(output);
+                return;
+            }
             self.saw_done = true;
             if self.defer_completion {
                 return;
@@ -5714,17 +5718,37 @@ async fn open_responses_proxy_request_once(
         if let Some(candidate) = local_candidate {
             logical_body = candidate.body;
         }
-        // #3106：Responses 原生上游签发的加密压缩项（Fernet 密文），Chat / Anthropic 桥接读不了。
-        // 还能切到下一个候选时保持原来的做法（交给后面也许能读它的 Responses 上游）；
-        // 已经没得切（最后一个候选、聚合 / 强制上游不切换）时换成占位说明继续发，
-        // 否则这段历史每轮都要重放，每条后续消息都 400，会话永久锁死。
-        let native_compaction_degraded = if relay.requires_protocol_proxy_conversion()
-            && !(has_more_candidates && !strict_aggregate_model)
-        {
-            degrade_native_compaction_history(&mut logical_body)
-        } else {
-            0
-        };
+        // Resolve provider-specific checkpoints on the actual bridge hop.
+        // The original request remains available to native Responses candidates.
+        let mut native_compaction_degraded = 0;
+        if relay.requires_protocol_proxy_conversion() && !via_gateway {
+            if crate::foreign_compaction_handoff::has_foreign_compaction(&logical_body)
+                && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                    session_headers.thread_id,
+                    session_headers.session_id,
+                    &logical_body,
+                )
+            {
+                let codex_home = crate::codex_sqlite::default_codex_home_dir();
+                let mut body = logical_body;
+                let (restored, body) = tokio::task::spawn_blocking(move || {
+                    let restored = crate::foreign_compaction_handoff::restore_bridge_context(
+                        &codex_home, &thread_id, &mut body,
+                    ).unwrap_or(0);
+                    (restored, body)
+                }).await?;
+                logical_body = body;
+                if restored > 0 {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.foreign_compaction_context_restored",
+                        json!({"relayId": relay.id, "checkpoints": restored}),
+                    );
+                }
+            }
+            if !(has_more_candidates && !strict_aggregate_model) {
+                native_compaction_degraded = degrade_native_compaction_history(&mut logical_body);
+            }
+        }
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
         }
@@ -5986,6 +6010,14 @@ async fn open_responses_proxy_request_once(
         }
         request_trace.bind_upstream_model(&upstream_body);
         record_request_payload_stats(&mut request_trace, &upstream_body, live_request_id);
+        let nano_tool_stream = wire_api == UpstreamWireApi::ChatCompletions
+            && is_stream
+            && !compaction
+            && !web_search_execution
+            && nano_deepseek_tool_request(&endpoint, &upstream_body);
+        if nano_tool_stream {
+            normalize_nano_tool_history(&mut upstream_body);
+        }
         if let Some(id) = live_request_id {
             crate::request_log::update_running_route(id, &request_trace, is_stream);
         }
@@ -6761,6 +6793,56 @@ async fn open_responses_proxy_request_once(
                 .to_string();
             upstream_reasoning_included = wire_api == UpstreamWireApi::Responses
                 && response_includes_upstream_reasoning(&upstream);
+        }
+
+        if nano_tool_stream && matches!(status_code, 200..=299 | 502) {
+            let checked = tokio::select! {
+                biased;
+                _ = crate::request_log::wait_cancelled(live_request_id) => {
+                    anyhow::bail!("NanoGPT request cancelled");
+                }
+                result = Box::pin(checked_nano_tool_stream(
+                    upstream, &mut upstream_body, &request_json, |body| {
+                        // The fallback changes delivery format only. Tool execution
+                        // stays with Codex, and no first-attempt events have escaped.
+                        build_responses_upstream_request(
+                            &relay, &endpoint, body, wire_api, false,
+                            original_user_agent, beta_features, session_headers,
+                            official_credential.as_ref(),
+                        )
+                    },
+                )) => result,
+            };
+            if let Some(reason) = checked.retry_reason {
+                request_attempt += 1;
+                retry_reasons.push(format!("nanogpt_nonstream_retry:{reason}"));
+            }
+            request_trace.attempts = request_attempt as u32;
+            fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
+            let (status_code, content_type, bytes, response) = match checked.result {
+                Ok(bytes) => (200, "text/event-stream".into(), Some(bytes), None),
+                Err(CheckedNanoError::Http(response)) => (
+                    response.status().as_u16(),
+                    response.headers().get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()).unwrap_or("application/json").to_string(),
+                    None,
+                    Some(response),
+                ),
+                Err(CheckedNanoError::Invalid(reason)) => (400, "application/json".into(), Some(serde_json::to_vec(&json!({
+                    "error": {
+                        "code": "invalid_prompt",
+                        "type": "invalid_request_error",
+                        "message": format!("NanoGPT DeepSeek did not produce a complete, valid response ({reason}). No tool call from this attempt was released. Retry the turn or select another model if the provider keeps failing.")
+                    }
+                }))?), None),
+            };
+            return Ok(UpstreamProxyResponse {
+                status_code, content_type, is_stream: status_code == 200,
+                wire_api: UpstreamWireApi::Responses, compaction: false, native_compaction_passthrough: false,
+                upstream_reasoning_included: false, buffered_body: bytes,
+                stream_prefix: Vec::new(), request_trace: Some(request_trace), response,
+                exec_adapted: false, exec_outcome: None, websocket: None, web_search_context: None,
+            });
         }
 
         // 内置兼容回退也可能重建请求体；最终返回的 trace 绑定最后一次发送。
@@ -11538,11 +11620,280 @@ pub(crate) fn has_version_suffix(base_url: &str) -> bool {
     rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
 }
 
+fn nano_deepseek_tool_request(endpoint: &str, body: &Value) -> bool {
+    reqwest::Url::parse(endpoint).ok().is_some_and(|url| {
+        matches!(url.host_str(), Some("api.nano-gpt.com" | "nano-gpt.com"))
+    }) && body["model"].as_str().is_some_and(|model| {
+        let model = model.to_ascii_lowercase();
+        model.contains("deepseek") && model.ends_with(":thinking")
+    }) && body["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+}
+
+fn normalize_nano_tool_history(body: &mut Value) {
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for message in messages {
+            if message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty())
+                && message["reasoning_content"].as_str().is_none_or(|text| text.trim().is_empty())
+            {
+                // Imported tool turns can contain assistant text but lack this
+                // field. DeepSeek requires it when replaying a thinking tool turn.
+                message["reasoning_content"] = json!("Calling the requested tool.");
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CheckedNanoError {
+    Invalid(&'static str),
+    Http(reqwest::Response),
+}
+
+impl From<&'static str> for CheckedNanoError {
+    fn from(reason: &'static str) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+struct CheckedNanoStream {
+    retry_reason: Option<&'static str>,
+    result: Result<Vec<u8>, CheckedNanoError>,
+}
+
+async fn checked_nano_tool_stream(
+    first: reqwest::Response,
+    request: &mut Value,
+    original: &Value,
+    build_retry: impl FnOnce(&Value) -> anyhow::Result<reqwest::RequestBuilder>,
+) -> CheckedNanoStream {
+    let reason = match validate_nano_response(first, request, original, false).await {
+        Ok(bytes) => return CheckedNanoStream { retry_reason: None, result: Ok(bytes) },
+        Err(reason) => reason,
+    };
+    if !matches!(reason, "empty_response" | "malformed_tool_call" | "stream_incomplete") {
+        return CheckedNanoStream { retry_reason: None, result: Err(reason.into()) };
+    }
+    request["stream"] = json!(false);
+    request["parallel_tool_calls"] = json!(false);
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("stream_options");
+    }
+    let result = async {
+        let retry = build_retry(request).map_err(|_| "fallback request could not be built")?;
+        let response = tokio::time::timeout(Duration::from_secs(60), retry.send())
+            .await.map_err(|_| "fallback request timed out")?
+            .map_err(|_| "fallback connection failed")?;
+        if !response.status().is_success() {
+            return Err(CheckedNanoError::Http(response));
+        }
+        validate_nano_response(response, request, original, true).await.map_err(Into::into)
+    }.await;
+    CheckedNanoStream { retry_reason: Some(reason), result }
+}
+
+async fn validate_nano_response(
+    mut response: reqwest::Response,
+    request: &Value,
+    original: &Value,
+    nonstream: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let status = response.status();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(120),
+        read_limited_upstream_body(&mut response, 16 * 1024 * 1024),
+    ).await.map_err(|_| "stream_incomplete")?
+        .map_err(|_| "stream_incomplete")?;
+    if !status.is_success() {
+        return Err(if status.as_u16() == 502
+            && serde_json::from_slice::<Value>(&bytes).ok()
+                .is_some_and(|value| value["error"]["code"] == "empty_response")
+        {
+            "empty_response"
+        } else {
+            "upstream HTTP error"
+        });
+    }
+    let bytes = if nonstream || bytes.first() == Some(&b'{') {
+        nano_chat_json_as_sse(&bytes)?
+    } else {
+        bytes
+    };
+    validate_nano_chat_sse(&bytes, request, original)
+}
+
+fn nano_chat_json_as_sse(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut body: Value = serde_json::from_slice(bytes).map_err(|_| "stream_incomplete")?;
+    let choice = body.pointer_mut("/choices/0").and_then(Value::as_object_mut)
+        .ok_or("empty_response")?;
+    let mut message = choice.remove("message").ok_or("empty_response")?;
+    if let Some(calls) = message["tool_calls"].as_array_mut() {
+        for (index, call) in calls.iter_mut().enumerate() {
+            if !call.is_object() {
+                return Err("malformed_tool_call");
+            }
+            call["index"] = json!(index);
+        }
+    }
+    choice.insert("delta".into(), message);
+    Ok(format!("data: {body}\n\ndata: [DONE]\n\n").into_bytes())
+}
+
+fn validate_nano_chat_sse(bytes: &[u8], request: &Value, original: &Value) -> Result<Vec<u8>, &'static str> {
+    let mut converter = ChatSseToResponsesConverter::with_request(original);
+    let mut output = converter.push_bytes(bytes);
+    output.extend(converter.finish());
+    let mut seen_ids = BTreeSet::new();
+    if let Some(messages) = request["messages"].as_array() {
+        for message in messages {
+            if let Some(calls) = message["tool_calls"].as_array() {
+                seen_ids.extend(calls.iter().filter_map(|call| call["id"].as_str()));
+            }
+        }
+    }
+    let mut seen_calls = BTreeSet::new();
+    for call in converter.state.tools.values() {
+        let declared = request["tools"].as_array().and_then(|tools| tools.iter().find(|tool| {
+            tool["function"]["name"].as_str() == Some(call.name.as_str())
+        }));
+        let Some(declared) = declared else { return Err("malformed_tool_call") };
+        let args: Value = serde_json::from_str(&call.arguments).map_err(|_| "malformed_tool_call")?;
+        let required = declared.pointer("/function/parameters/required").and_then(Value::as_array);
+        if !args.is_object() || required.is_some_and(|keys| keys.iter().any(|key| {
+            key.as_str().is_some_and(|key| args.get(key).is_none())
+        })) || (converter.state.tool_context.is_custom_tool_proxy(&call.name)
+            && !converter.state.tool_context.is_tool_search_proxy(&call.name)
+            && args["input"].as_str().is_none())
+            || !seen_ids.insert(&call.call_id)
+            || !seen_calls.insert((&call.name, args.to_string()))
+        {
+            return Err("malformed_tool_call");
+        }
+    }
+    let output_text = std::str::from_utf8(&output).map_err(|_| "stream_incomplete")?;
+    for event in output_text.split("\n\n").filter_map(sse_block_json) {
+        if event["type"] == "response.failed" {
+            let error = &event["response"]["error"];
+            let message = error["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+            return Err(if message.contains("tool call") && message.contains("malformed") {
+                "malformed_tool_call"
+            } else if error["code"] == "empty_response" {
+                "empty_response"
+            } else if error["code"] == "stream_incomplete" || error["code"] == "stream_error" {
+                "stream_incomplete"
+            } else {
+                "upstream stream error"
+            });
+        }
+        if event["type"] == "response.completed" {
+            if event["response"]["output"].as_array().is_some_and(|items| {
+                items.iter().any(|item| item["type"] != "reasoning")
+            }) {
+                return Ok(output);
+            }
+            return Err("empty_response");
+        }
+    }
+    Err("stream_incomplete")
+}
+
 pub fn chat_sse_to_responses_sse(input: &str) -> String {
     let mut converter = ChatSseToResponsesConverter::default();
     let mut output = converter.push_bytes(input.as_bytes());
     output.extend(converter.finish());
     String::from_utf8(output).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod nano_tool_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nano_malformed_stream_retries_once_and_releases_only_valid_fallback() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let first = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"partial\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"error\":{\"message\":\"Partial response received, but the final tool call was malformed and was not executed.\"}}\n\n",
+        );
+        Mock::given(method("POST")).and(path("/first"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(first, "text/event-stream"))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST")).and(path("/retry"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"chatcmpl-retry",
+                "choices":[{"finish_reason":"tool_calls","message":{
+                    "reasoning_content":"Check fixture",
+                    "tool_calls":[{"id":"call_valid","type":"function","function":{
+                        "name":"lookup","arguments":"{\"key\":\"fixture\"}"
+                    }}]
+                }}]
+            }))).expect(1).mount(&server).await;
+
+        let tool = json!({"name":"lookup","parameters":{"type":"object","required":["key"]}});
+        let original = json!({"tools":[{"type":"function","name":"lookup","parameters":tool["parameters"]}]});
+        let mut request = json!({"stream":true,"stream_options":{"include_usage":true},
+            "tools":[{"type":"function","function":tool}]});
+        let client = reqwest::Client::new();
+        let initial = client.post(format!("{}/first", server.uri())).send().await.unwrap();
+        let result = checked_nano_tool_stream(initial, &mut request, &original, |retry| {
+            assert_eq!(retry["stream"], false);
+            assert_eq!(retry["parallel_tool_calls"], false);
+            assert!(retry.get("stream_options").is_none());
+            Ok(client.post(format!("{}/retry", server.uri())).json(retry))
+        }).await;
+        assert_eq!(result.retry_reason, Some("malformed_tool_call"));
+        let body = String::from_utf8(result.result.unwrap()).unwrap();
+        assert_eq!(body.matches("event: response.function_call_arguments.done").count(), 1);
+        assert!(body.contains("call_valid"));
+        assert!(!body.contains("partial"));
+    }
+
+    #[test]
+    fn nano_rejects_replayed_ids_and_same_call_with_new_ids() {
+        let request = json!({"tools":[{"type":"function","function":{"name":"lookup"}}],
+            "messages":[{"role":"assistant","tool_calls":[{"id":"old"}]}]});
+        for ids in [vec!["old"], vec!["fresh", "second"]] {
+            let calls = ids.iter().map(|id| json!({"id":id,"type":"function",
+                "function":{"name":"lookup","arguments":"{}"}})).collect::<Vec<_>>();
+            let bytes = nano_chat_json_as_sse(json!({
+                "choices":[{"finish_reason":"tool_calls","message":{"tool_calls":calls}}]
+            }).to_string().as_bytes()).unwrap();
+            assert_eq!(validate_nano_chat_sse(&bytes, &request, &json!({})), Err("malformed_tool_call"));
+        }
+    }
+
+    #[tokio::test]
+    async fn nano_format_retry_preserves_payment_and_rate_limit_responses() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let path_for = |status| format!("/retry/{status}");
+        Mock::given(path("/first")).respond_with(ResponseTemplate::new(502).set_body_json(json!({
+            "error": {"code":"empty_response"}
+        }))).expect(2).mount(&server).await;
+        for (status, code) in [(402, "insufficient_balance"), (429, "rate_limit_exceeded")] {
+            Mock::given(method("POST")).and(path(path_for(status)))
+                .respond_with(ResponseTemplate::new(status).insert_header("Retry-After", "23")
+                    .set_body_json(json!({"error":{"code":code}})))
+                .expect(1).mount(&server).await;
+            let client = reqwest::Client::new();
+            let first = client.post(format!("{}/first", server.uri())).send().await.unwrap();
+            let checked = checked_nano_tool_stream(first, &mut json!({}), &json!({}), |_| {
+                Ok(client.post(format!("{}{}", server.uri(), path_for(status))))
+            }).await;
+            assert_eq!(checked.retry_reason, Some("empty_response"));
+            let Err(CheckedNanoError::Http(response)) = checked.result else {
+                panic!("expected the original HTTP rejection");
+            };
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers()["retry-after"], "23");
+            assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], code);
+        }
+    }
 }
 
 pub fn chat_sse_to_responses_sse_with_request(input: &str, original_request: &Value) -> String {
@@ -11989,12 +12340,7 @@ impl ChatSseState {
             // name, so wait for the name when the request includes custom tools
             // instead of emitting a provisional `function_call` with an `fc_`
             // ID that cannot later be replayed as a `custom_tool_call`.
-            let waiting_for_custom_tool_name =
-                self.tool_context.has_custom_tools && state.name.is_empty();
-            if !state.added
-                && (!state.call_id.is_empty() || !state.name.is_empty())
-                && !waiting_for_custom_tool_name
-            {
+            if !state.added && !state.call_id.is_empty() && !state.name.trim().is_empty() {
                 should_add = true;
                 pending_arguments = state.arguments.clone();
             } else if state.added {
@@ -12007,12 +12353,6 @@ impl ChatSseState {
             let assigned = self.next_output_index();
             let state = self.tools.get_mut(&chat_index).expect("tool state exists");
             state.added = true;
-            if state.call_id.is_empty() {
-                state.call_id = format!("call_{chat_index}");
-            }
-            if state.name.is_empty() {
-                state.name = "unknown_tool".to_string();
-            }
             state.output_index = Some(assigned);
             state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
             let added_item = tool_call_added_item(state, assigned, &self.tool_context);
@@ -12062,6 +12402,10 @@ impl ChatSseState {
         self.flush_inline_think_at_boundary_into(output);
         self.finalize_reasoning_into(output);
         self.finalize_text_into(output);
+        if self.has_invalid_pending_tool_calls() {
+            self.fail_invalid_tool_calls(output);
+            return;
+        }
         self.finalize_tools_into(output);
 
         if self
@@ -12155,8 +12499,7 @@ impl ChatSseState {
             }
             // 混合调用场景下 self.tools 同时持有 web_search 与客户端工具
             // （apply_patch 等）。这里只收敛服务端 web_search_call；客户端工具
-            // 保持未完成状态，由 finish()/fail() 里的 finalize_tools_into /
-            // complete_streamed_tool_calls_into 按原类型（custom_tool_call /
+            // 保持未完成状态，由 finalize_tools_into 按原类型（custom_tool_call /
             // function_call）收敛，避免被错误序列化成 web_search_call 后客户端
             // 丢失可执行的工具项。判定必须与 tool_call_added_item /
             // response_tool_call_item 使用同一谓词，保证 added 与 done 的 item
@@ -12445,57 +12788,24 @@ impl ChatSseState {
         }
     }
 
-    fn complete_streamed_tool_calls_into(&mut self, output: &mut String, status: &str) {
-        self.ensure_response_started_into(output);
-        let keys: Vec<usize> = self.tools.keys().copied().collect();
-        for key in keys {
-            if self.tools.get(&key).map(|state| state.done).unwrap_or(true) {
-                continue;
-            }
-            if self
-                .tools
-                .get(&key)
-                .map(|state| !state.added && !state.done)
-                .unwrap_or(false)
-            {
-                let assigned = self.next_output_index();
-                let state = self.tools.get_mut(&key).expect("tool state exists");
-                state.added = true;
-                if state.call_id.is_empty() {
-                    state.call_id = format!("call_{key}");
-                }
-                if state.name.is_empty() {
-                    state.name = "unknown_tool".to_string();
-                }
-                state.output_index = Some(assigned);
-                state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
-                let added_item = tool_call_added_item(state, assigned, &self.tool_context);
-                push_sse(output, "response.output_item.added", added_item);
-            }
+    fn has_invalid_pending_tool_calls(&self) -> bool {
+        let mut call_ids = BTreeSet::new();
+        (self.finish_reason.as_deref() == Some("tool_calls") && self.tools.is_empty())
+            || self.tools.values().filter(|state| !state.done).any(|state| {
+                state.call_id.trim().is_empty()
+                    || state.name.trim().is_empty()
+                    || !call_ids.insert(&state.call_id)
+                    || !serde_json::from_str::<Value>(&state.arguments)
+                        .is_ok_and(|args| args.is_object())
+            })
+    }
 
-            let state = self.tools.get_mut(&key).expect("tool state exists");
-            let output_index = state.output_index.unwrap_or(0);
-            if !state.final_input_event_sent {
-                push_tool_call_done_sse(output, state, output_index, &self.tool_context);
-                state.final_input_event_sent = true;
-            }
-            let item = if status == "failed" {
-                tool_call_failed_item(state, &self.tool_context)
-            } else {
-                tool_call_done_item(state, &self.tool_context)
-            };
-            state.done = true;
-            self.output_items.push((output_index, item.clone()));
-            push_sse(
-                output,
-                "response.output_item.done",
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": output_index,
-                    "item": item
-                }),
-            );
-        }
+    fn fail_invalid_tool_calls(&mut self, output: &mut String) {
+        self.failed_into(
+            output,
+            "Chat upstream returned a tool call without a valid identity or JSON arguments.".into(),
+            Some(STREAM_INCOMPLETE_CODE.into()),
+        );
     }
 
     fn failed_into(&mut self, output: &mut String, message: String, error_type: Option<String>) {
@@ -12503,9 +12813,8 @@ impl ChatSseState {
     }
 
     fn failed_with_code(&mut self, output: &mut String, message: String, error_type: Option<String>, code: Option<&str>) {
-        if !self.completed {
-            self.complete_streamed_tool_calls_into(output, "failed");
-        }
+        // Codex can dispatch on output_item.done. A failed upstream stream has
+        // no committed tool calls, even when it already sent argument deltas.
         self.completed = true;
         let mut error = json!({ "message": message });
         if let Some(error_type) = error_type.filter(|value| !value.is_empty()) {
@@ -12694,6 +13003,7 @@ pub(crate) fn http_status_line(status: u16) -> String {
         200 => "200 OK".to_string(),
         400 => "400 Bad Request".to_string(),
         401 => "401 Unauthorized".to_string(),
+        402 => "402 Payment Required".to_string(),
         403 => "403 Forbidden".to_string(),
         404 => "404 Not Found".to_string(),
         429 => "429 Too Many Requests".to_string(),
@@ -12801,7 +13111,7 @@ pub(crate) fn upstream_error_parts(
                 other => other,
             };
             let wrapped = value.get("error").is_some_and(Value::is_object);
-            let error = value.get("error").unwrap_or(&value);
+            let error = value.get("error").filter(|error| error.is_object()).unwrap_or(&value);
             let message = error
                 .get("message")
                 .or_else(|| error.get("detail"))
@@ -15724,12 +16034,6 @@ fn push_tool_call_done_sse(
 
 fn tool_call_done_item(state: &ToolCallState, tool_context: &CodexToolContext) -> Value {
     response_tool_call_item(&state.call_id, &state.name, &state.arguments, tool_context)
-}
-
-fn tool_call_failed_item(state: &ToolCallState, tool_context: &CodexToolContext) -> Value {
-    let mut item = tool_call_done_item(state, tool_context);
-    item["status"] = json!("failed");
-    item
 }
 
 fn response_tool_call_item(

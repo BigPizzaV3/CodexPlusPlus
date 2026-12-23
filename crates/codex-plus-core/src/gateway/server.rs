@@ -957,7 +957,8 @@ fn cooling_response(
         upstream_reasoning_included: false,
         buffered_body: Some(
             serde_json::to_vec(&json!({
-                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait, &trace) }
+                "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait, &trace) },
+                "retry_after_seconds": wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() != 0)).max(1)
             }))
             .unwrap_or_default(),
         ),
@@ -967,6 +968,15 @@ fn cooling_response(
         exec_outcome: None,
         websocket: None,
         response: None,
+    }
+}
+
+pub(crate) fn local_cooling_retry_seconds(body: &[u8]) -> Option<u64> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    if value["error"]["code"] == "gateway_keys_cooling" {
+        value["retry_after_seconds"].as_u64()
+    } else {
+        None
     }
 }
 
@@ -2429,6 +2439,8 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(response.buffered_body.as_deref().unwrap()).unwrap();
             let message = value["error"]["message"].as_str().unwrap();
             assert_eq!(value["error"]["code"], "gateway_keys_cooling");
+            assert_eq!(value["retry_after_seconds"], 4694);
+            assert_eq!(local_cooling_retry_seconds(response.buffered_body.as_deref().unwrap()), Some(4694));
             assert!(message.contains(expected) && message.contains("target") && message.contains("4694"));
             assert!(!message.contains("private-account") && !message.contains("所有上游"));
         }
