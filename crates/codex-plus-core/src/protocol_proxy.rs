@@ -18,7 +18,13 @@ use crate::settings::{RelayProtocol, SettingsStore};
 pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
+pub(crate) mod sse_framing;
 mod sse_repair;
+
+use sse_framing::{
+    append_utf8_safe, next_sse_boundary_bytes as next_sse_boundary, replace_sse_data_line,
+    strip_sse_field,
+};
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -1445,23 +1451,6 @@ fn normalized_permanent_failure_event(data_json: &Value) -> Option<String> {
     ))
 }
 
-/// 找到 `from` 之后第一个完整 SSE 事件边界（返回边界之后的字节下标）。
-fn next_sse_boundary(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut index = from;
-    while index < bytes.len() {
-        if bytes[index] == b'\n' {
-            if bytes.get(index + 1) == Some(&b'\n') {
-                return Some(index + 2);
-            }
-            if bytes.get(index + 1) == Some(&b'\r') && bytes.get(index + 2) == Some(&b'\n') {
-                return Some(index + 3);
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
 /// 从 response.failed / error 事件里提取 (code, message)，兼容几种常见包裹层级。
 fn stream_failure_payload(block: &str) -> (Option<String>, Option<String>) {
     let mut data_parts = Vec::new();
@@ -2780,7 +2769,12 @@ fn stabilize_chat_prompt_prefix(body: &mut Value) {
 }
 
 pub fn chat_completion_to_response(body: Value) -> anyhow::Result<Value> {
-    chat_completion_to_response_with_context(body, &CodexToolContext::default(), None)
+    chat_completion_to_response_with_context(
+        body,
+        &CodexToolContext::default(),
+        None,
+        message_phase_fill_enabled(),
+    )
 }
 
 pub fn chat_completion_to_response_with_request(
@@ -2788,7 +2782,12 @@ pub fn chat_completion_to_response_with_request(
     original_request: &Value,
 ) -> anyhow::Result<Value> {
     let context = chat_tool_projection(original_request, false).context;
-    chat_completion_to_response_with_context(body, &context, Some(original_request))
+    chat_completion_to_response_with_context(
+        body,
+        &context,
+        Some(original_request),
+        message_phase_fill_enabled(),
+    )
 }
 
 /// 服务端 Web Search 编排已经执行搜索调用，反向转换时必须把原生工具
@@ -2798,13 +2797,19 @@ pub(crate) fn chat_completion_to_response_with_web_search_request(
     original_request: &Value,
 ) -> anyhow::Result<Value> {
     let context = chat_tool_projection(original_request, true).context;
-    chat_completion_to_response_with_context(body, &context, Some(original_request))
+    chat_completion_to_response_with_context(
+        body,
+        &context,
+        Some(original_request),
+        message_phase_fill_enabled(),
+    )
 }
 
 fn chat_completion_to_response_with_context(
     body: Value,
     tool_context: &CodexToolContext,
     original_request: Option<&Value>,
+    fill_message_phase: bool,
 ) -> anyhow::Result<Value> {
     let choices = body
         .get("choices")
@@ -2828,7 +2833,7 @@ fn chat_completion_to_response_with_context(
             .unwrap_or_else(|| vec![message]);
         for mut item in items {
             // 与流式转换一致：只给拆分后的可见消息补阶段标记（#2659）。
-            if item["type"] == "message" && message_phase_fill_enabled() {
+            if item["type"] == "message" && fill_message_phase {
                 let text = response_message_item_text(&item);
                 item["phase"] = json!(filled_message_phase(&text, !tool_items.is_empty()));
             }
@@ -3050,8 +3055,9 @@ impl UpstreamProxyResponse {
     }
 
     /// 读出完整响应体。已缓冲的正文直接移交（#3362：不再整份 clone，读过即清空；
-    /// 需要再用的调用方自己放回 `buffered_body`）。上游错误响应最多读 4 MiB，超出部分截断丢弃，
-    /// 防止异常的超大错误页把内存撑爆。
+    /// 需要再用的调用方自己放回 `buffered_body`）。2xx 响应体按 64 MiB 流式限流读取
+    /// （`prefix` 为空时直接返回，避免二次拷贝）；上游错误响应最多读 4 MiB，超出部分截断丢弃，
+    /// 防止异常的超大响应把内存撑爆。
     pub async fn read_body(&mut self) -> anyhow::Result<Vec<u8>> {
         let prefix = std::mem::take(&mut self.stream_prefix);
         if let Some(body) = self.buffered_body.take() {
@@ -3063,13 +3069,27 @@ impl UpstreamProxyResponse {
             return Ok(bytes);
         }
         let mut response = self.response.take().context("缺少上游响应")?;
-        let mut bytes = prefix;
         if self.is_success() {
-            bytes.extend_from_slice(&response.bytes().await?);
-        } else {
-            let body = read_truncated_upstream_body(&mut response, UPSTREAM_ERROR_BODY_READ_LIMIT).await?;
+            if prefix.len() > UPSTREAM_SUCCESS_BODY_READ_LIMIT {
+                anyhow::bail!("上游响应体超过 {UPSTREAM_SUCCESS_BODY_READ_LIMIT} 字节限制");
+            }
+            if prefix.is_empty() {
+                return read_limited_upstream_body(&mut response, UPSTREAM_SUCCESS_BODY_READ_LIMIT)
+                    .await;
+            }
+            let remaining = UPSTREAM_SUCCESS_BODY_READ_LIMIT - prefix.len();
+            let body = read_limited_upstream_body(&mut response, remaining).await?;
+            let mut bytes = prefix;
             bytes.extend_from_slice(&body);
+            return Ok(bytes);
         }
+        let remaining = UPSTREAM_ERROR_BODY_READ_LIMIT.saturating_sub(prefix.len());
+        let body = read_truncated_upstream_body(&mut response, remaining).await?;
+        if prefix.is_empty() {
+            return Ok(body);
+        }
+        let mut bytes = prefix;
+        bytes.extend_from_slice(&body);
         Ok(bytes)
     }
 
@@ -3549,6 +3569,11 @@ pub struct CompactionSseOutcome {
     pub succeeded: bool,
 }
 
+/// 压缩 SSE 未结束事件缓冲上限（4 MiB），防止上游不发分隔符导致缓冲无限增长。
+const COMPACTION_SSE_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// 压缩摘要正文累计上限（8 MiB），防止异常上游输出撑爆内存。
+const COMPACTION_SUMMARY_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 impl CompactionSseConverter {
     pub fn new(model: &str) -> Self {
         Self {
@@ -3574,6 +3599,18 @@ impl CompactionSseConverter {
 
     /// 追加上游输出的一块文本内容（非流式路径直接喂完整摘要）。
     pub fn push_summary_text(&mut self, text: &str) {
+        if self.failed.is_some() {
+            return;
+        }
+        if self.summary.len().saturating_add(text.len()) > COMPACTION_SUMMARY_MAX_BYTES {
+            self.summary.clear();
+            self.final_summary = None;
+            self.fail(
+                "压缩摘要超过 8 MiB 上限".to_string(),
+                Some("compaction_summary_too_large".to_string()),
+            );
+            return;
+        }
         self.summary.push_str(text);
     }
 
@@ -3585,9 +3622,14 @@ impl CompactionSseConverter {
     /// 喂入上游流式响应的一个网络 chunk。SSE 事件可能被 TCP 拆开，
     /// 内部按 `\n\n` 边界缓冲；残缺块留在缓冲区等下一个 chunk。
     pub fn push_upstream_bytes(&mut self, bytes: &[u8]) {
+        if self.failed.is_some() {
+            return;
+        }
         let mut utf8 = self.sse_utf8_remainder.clone();
         utf8.extend_from_slice(bytes);
         if std::str::from_utf8(&utf8).is_err_and(|error| error.error_len().is_some()) {
+            self.sse_buffer.clear();
+            self.sse_utf8_remainder.clear();
             self.fail("压缩响应包含无效 UTF-8".to_string(), Some("compaction_invalid_stream".to_string()));
             return;
         }
@@ -3596,8 +3638,20 @@ impl CompactionSseConverter {
         append_utf8_safe(&mut buffer, &mut self.sse_utf8_remainder, bytes);
         consume_sse_blocks(&mut buffer, previous, |block| {
             self.handle_upstream_sse_block(block);
-            true
+            self.failed.is_none()
         });
+        if self.failed.is_some() {
+            self.sse_utf8_remainder.clear();
+            return;
+        }
+        if buffer.len() > COMPACTION_SSE_MAX_BUFFER_BYTES {
+            self.sse_utf8_remainder.clear();
+            self.fail(
+                "压缩响应单个 SSE 事件超过 4 MiB 上限".to_string(),
+                Some("compaction_buffer_overflow".to_string()),
+            );
+            return;
+        }
         self.sse_buffer = buffer;
     }
 
@@ -3663,7 +3717,7 @@ impl CompactionSseConverter {
                 // Responses 流优先读取正文增量，排除携带同名 delta 字段的推理事件。
                 "response.output_text.delta" => {
                     if let Some(delta) = chunk.get("delta").and_then(Value::as_str) {
-                        self.summary.push_str(delta);
+                        self.push_summary_text(delta);
                     }
                 }
                 // 部分兼容实现不发送 delta，只在完成事件里携带完整正文。
@@ -3711,7 +3765,7 @@ impl CompactionSseConverter {
                 .and_then(|delta| delta.get("content"))
                 .and_then(Value::as_str)
             {
-                self.summary.push_str(content);
+                self.push_summary_text(content);
             }
             self.capture_final_summary(
                 choice
@@ -3722,12 +3776,24 @@ impl CompactionSseConverter {
     }
 
     fn capture_final_summary(&mut self, text: Option<&Value>) {
+        if self.failed.is_some() {
+            return;
+        }
         let Some(text) = text
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
         else {
             return;
         };
+        if text.len() > COMPACTION_SUMMARY_MAX_BYTES {
+            self.summary.clear();
+            self.final_summary = None;
+            self.fail(
+                "压缩摘要超过 8 MiB 上限".to_string(),
+                Some("compaction_summary_too_large".to_string()),
+            );
+            return;
+        }
         self.final_summary = Some(text.to_string());
     }
 
@@ -4005,6 +4071,9 @@ pub(crate) async fn read_limited_upstream_body(
 ) -> anyhow::Result<Vec<u8>> {
     read_limited_body_with_wait(response, limit, None).await?
 }
+
+/// 上游 2xx 响应体的读取上限（64 MiB）：防止异常或恶意超大响应把内存撑爆。
+pub(crate) const UPSTREAM_SUCCESS_BODY_READ_LIMIT: usize = 64 * 1024 * 1024;
 
 /// 上游错误响应体的读取上限（#3362）：错误页 / 错误 JSON 正常只有几 KB。
 pub(crate) const UPSTREAM_ERROR_BODY_READ_LIMIT: usize = 4 * 1024 * 1024;
@@ -4583,6 +4652,13 @@ impl ChatSseToResponsesConverter {
             state: ChatSseState::with_request(original_request),
             ..Self::default()
         }
+    }
+
+    /// 显式控制是否为缺 `phase` 的助手消息补阶段标记（#2659），
+    /// 避免并发请求或非 Codex 网关客户端受全局状态污染。
+    pub fn with_message_phase_fill(mut self, enabled: bool) -> Self {
+        self.state.fill_message_phase = enabled;
+        self
     }
 
     /// 服务端 Web Search 需要在 [DONE] 后继续二段模型输出，
@@ -5385,12 +5461,6 @@ async fn open_responses_proxy_request_once(
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    // 拓展可以用 gateway.replaces 关掉内置的推理折叠、本地压缩、exec 适配，自己在 upstream 段里做。
-    set_message_phase_fill(
-        settings.codex_app_third_party_reasoning_collapse
-            && !crate::extension_gateway::builtin_replaced("builtin:reasoning-collapse")
-            && !crate::builtin_takeover::replaced("reasoning-collapse"),
-    );
     expand_local_compaction_history(&mut request_json);
     let local_compaction_request = !is_responses_compact_proxy_path(request_path)
         && !request_has_compaction_trigger(&request_json)
@@ -5754,8 +5824,8 @@ async fn open_responses_proxy_request_once(
                 }),
             );
         }
-        let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
-            match Box::pin(upstream_request_parts(
+        let (mut endpoint, mut upstream_body, mut wire_api, compaction, mut requested_context_1m) =
+            match Box::pin(upstream_request_parts_with_meta(
                 &relay,
                 logical_body,
                 request_path,
@@ -6078,10 +6148,10 @@ async fn open_responses_proxy_request_once(
                 upstream_body = adapted;
                 exec_adapted = true;
             }
-            send_responses_upstream_request(
+            send_responses_upstream_request_with_context_1m(
                 &relay, &endpoint, &upstream_body, wire_api, is_stream,
                 original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                header_timeout,
+                header_timeout, requested_context_1m,
             ).await
         };
         // 网关在候选循环中监听取消。直连搜索首轮尚未进入流转发，取消时直接退出，
@@ -6170,7 +6240,7 @@ async fn open_responses_proxy_request_once(
                                 &relay.id, &builder.build()?, &request_json, &user_agent,
                             ));
                         }
-                        send_responses_upstream_request(
+                        send_responses_upstream_request_with_context_1m(
                         &relay,
                         &endpoint,
                         &upstream_body,
@@ -6181,6 +6251,7 @@ async fn open_responses_proxy_request_once(
                         session_headers,
                         official_credential.as_ref(),
                         header_timeout,
+                        requested_context_1m,
                     )
                         .await
                     };
@@ -6235,7 +6306,7 @@ async fn open_responses_proxy_request_once(
             && payload_shrink_eligible(&relay, &endpoint, official_member)
         {
             payload_shrink_attempted_for = Some(attempt);
-            let recovery = Box::pin(recover_payload_too_large(
+            let recovery = Box::pin(recover_payload_too_large_with_context_1m(
                 &relay,
                 &endpoint,
                 &upstream_body,
@@ -6246,6 +6317,7 @@ async fn open_responses_proxy_request_once(
                 session_headers,
                 header_timeout,
                 upstream,
+                requested_context_1m,
             ))
             .await;
             upstream = recovery.response;
@@ -6456,10 +6528,10 @@ async fn open_responses_proxy_request_once(
                         "protocol_proxy.exec_compatibility_retry",
                         json!({"relayId": relay.id, "stream": is_stream}),
                     );
-                    upstream = send_responses_upstream_request(
+                    upstream = send_responses_upstream_request_with_context_1m(
                         &relay, &endpoint, &adapted, wire_api, is_stream,
                         original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                        header_timeout,
+                        header_timeout, requested_context_1m,
                     ).await?;
                 }
                 Ok::<_, anyhow::Error>(upstream)
@@ -6693,7 +6765,7 @@ async fn open_responses_proxy_request_once(
                     "statusCode": status_code,
                 }),
             );
-            let fallback = Box::pin(upstream_request_parts(
+            let fallback = Box::pin(upstream_request_parts_with_meta(
                 &relay,
                 request_json.clone(),
                 request_path,
@@ -6704,7 +6776,7 @@ async fn open_responses_proxy_request_once(
                 false,
             ))
             .await;
-            let (fallback_endpoint, fallback_body, fallback_wire, _) = match fallback {
+            let (fallback_endpoint, fallback_body, fallback_wire, _, fallback_context_1m) = match fallback {
                 Ok(parts) => parts,
                 Err(error) => {
                     if has_more_candidates
@@ -6720,7 +6792,8 @@ async fn open_responses_proxy_request_once(
             endpoint = fallback_endpoint;
             upstream_body = fallback_body;
             wire_api = fallback_wire;
-            upstream = match send_responses_upstream_request(
+            requested_context_1m = fallback_context_1m;
+            upstream = match send_responses_upstream_request_with_context_1m(
                 &relay,
                 &endpoint,
                 &upstream_body,
@@ -6731,6 +6804,7 @@ async fn open_responses_proxy_request_once(
                 session_headers,
                 official_credential.as_ref(),
                 header_timeout,
+                requested_context_1m,
             )
             .await
             {
@@ -8751,7 +8825,33 @@ fn auto_review_model_rewrite<'a>(
         .then_some(auto_review_model)
 }
 
+#[cfg(test)]
 async fn upstream_request_parts(
+    relay: &crate::settings::RelayProfile,
+    request_json: Value,
+    request_path: &str,
+    model_override: Option<&str>,
+    preserve_compaction_trigger: bool,
+    official_base: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    web_search_execution: bool,
+) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
+    let (endpoint, body, wire_api, synthetic_compaction, _) = upstream_request_parts_with_meta(
+        relay,
+        request_json,
+        request_path,
+        model_override,
+        preserve_compaction_trigger,
+        official_base,
+        session_headers,
+        web_search_execution,
+    )
+    .await?;
+    Ok((endpoint, body, wire_api, synthetic_compaction))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upstream_request_parts_with_meta(
     relay: &crate::settings::RelayProfile,
     mut request_json: Value,
     request_path: &str,
@@ -8760,7 +8860,7 @@ async fn upstream_request_parts(
     official_base: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
     web_search_execution: bool,
-) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
+) -> anyhow::Result<(String, Value, UpstreamWireApi, bool, bool)> {
     let compact = is_responses_compact_proxy_path(request_path)
         || request_has_compaction_trigger(&request_json);
     let is_v2_compaction = compact && request_has_compaction_trigger(&request_json);
@@ -8841,6 +8941,8 @@ async fn upstream_request_parts(
     // 由拓展转成上游协议（端点仍按供应商协议选；响应仍由 Codex++ 按上游协议转回 Responses）。
     let request_conversion =
         !crate::extension_gateway::builtin_replaced("builtin:request-conversion");
+    let mut requested_context_1m = relay.protocol == RelayProtocol::AnthropicMessages
+        && crate::anthropic_bridge::model_has_context_1m_marker(model);
     let mut body = match relay.protocol {
         _ if !request_conversion => request_json,
         RelayProtocol::Responses => request_json,
@@ -8850,11 +8952,14 @@ async fn upstream_request_parts(
             web_search_execution,
         )?,
         // Responses → Chat → Anthropic：第一跳复用上面同一份实现，第二跳在桥接模块里。
+        // 剥掉模型名里的 `[1m]` 后通过 `requested_context_1m` 保留 1M 上下文信号，供协议层补 beta 头。
         RelayProtocol::AnthropicMessages => {
-            crate::anthropic_bridge::responses_to_anthropic_messages(
+            let converted = crate::anthropic_bridge::responses_to_anthropic_messages_with_meta(
                 request_json,
                 &crate::anthropic_bridge::request_options(relay),
-            )?
+            )?;
+            requested_context_1m |= converted.requested_context_1m;
+            converted.body
         }
         // Responses → Gemini generateContent：模型与流式标志体现在 URL 中。
         RelayProtocol::Gemini => crate::gemini_bridge::responses_to_gemini_request(request_json)?,
@@ -9049,6 +9154,7 @@ async fn upstream_request_parts(
         body,
         wire_api,
         synthetic_compaction,
+        requested_context_1m,
     ))
 }
 
@@ -10527,11 +10633,12 @@ async fn send_payload_attempt(
     session_headers: ProxySessionHeaders<'_>,
     header_timeout: Option<Duration>,
     allow_zstd: bool,
+    requested_context_1m: bool,
 ) -> anyhow::Result<(reqwest::Response, bool, Option<u64>)> {
-    let (builder, compressed) = build_responses_upstream_request_with_zstd(
+    let (builder, compressed) = build_responses_upstream_request_with_zstd_and_context_1m(
         relay, endpoint, body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, None,
-        allow_zstd,
+        allow_zstd, requested_context_1m,
     )?;
     let sent = request_builder_body_len(&builder);
     let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
@@ -10559,6 +10666,36 @@ pub(crate) async fn recover_payload_too_large(
     session_headers: ProxySessionHeaders<'_>,
     header_timeout: Option<Duration>,
     original: reqwest::Response,
+) -> PayloadTooLargeRecovery {
+    recover_payload_too_large_with_context_1m(
+        relay,
+        endpoint,
+        upstream_body,
+        wire_api,
+        is_stream,
+        original_user_agent,
+        beta_features,
+        session_headers,
+        header_timeout,
+        original,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_payload_too_large_with_context_1m(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    header_timeout: Option<Duration>,
+    original: reqwest::Response,
+    requested_context_1m: bool,
 ) -> PayloadTooLargeRecovery {
     // 先把原 413 读进内存：可能要原样交回，期间连接被对端关掉也不丢正文。
     let (_, original) = buffer_upstream_error_response(original, PAYLOAD_TOO_LARGE_BODY_LIMIT).await;
@@ -10598,6 +10735,7 @@ pub(crate) async fn recover_payload_too_large(
         let attempt = send_payload_attempt(
             relay, endpoint, body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, header_timeout, true,
+            requested_context_1m,
         )
         .await;
         let Ok((mut response, compressed, sent)) = attempt else {
@@ -10643,6 +10781,7 @@ pub(crate) async fn recover_payload_too_large(
         match send_payload_attempt(
             relay, endpoint, &shrunk_body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, header_timeout, false,
+            requested_context_1m,
         )
         .await
         {
@@ -10668,6 +10807,7 @@ pub(crate) async fn recover_payload_too_large(
     match send_payload_attempt(
         relay, endpoint, &shrunk_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, header_timeout, use_zstd,
+        requested_context_1m,
     )
     .await
     {
@@ -10712,6 +10852,7 @@ pub(crate) async fn recover_payload_too_large(
             match send_payload_attempt(
                 relay, endpoint, &shrunk_body, wire_api, is_stream,
                 original_user_agent, beta_features, session_headers, header_timeout, false,
+                requested_context_1m,
             )
             .await
             {
@@ -10746,14 +10887,44 @@ async fn send_responses_upstream_request(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
+    send_responses_upstream_request_with_context_1m(
+        relay,
+        endpoint,
+        upstream_body,
+        wire_api,
+        is_stream,
+        original_user_agent,
+        beta_features,
+        session_headers,
+        official_credential,
+        header_timeout,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_responses_upstream_request_with_context_1m(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    header_timeout: impl Into<Option<Duration>>,
+    requested_context_1m: bool,
+) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
     let want_zstd = relay.compresses_zstd_request_body()
         && (official_credential.is_none() || official_responses_endpoint(endpoint))
         && !zstd_recently_unsupported(&relay.id);
-    let (builder, compressed) = build_responses_upstream_request_with_zstd(
+    let (builder, compressed) = build_responses_upstream_request_with_zstd_and_context_1m(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
-        want_zstd,
+        want_zstd, requested_context_1m,
     )?;
     let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
@@ -10787,10 +10958,10 @@ async fn send_responses_upstream_request(
                 "status": if reason == "415" { 415 } else { 400 },
             }),
         );
-        let (fallback_builder, _) = build_responses_upstream_request_with_zstd(
+        let (fallback_builder, _) = build_responses_upstream_request_with_zstd_and_context_1m(
             relay, endpoint, upstream_body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, official_credential,
-            false,
+            false, requested_context_1m,
         )?;
         return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
     }
@@ -10808,14 +10979,16 @@ fn build_responses_upstream_request(
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
-    build_responses_upstream_request_with_zstd(
+    build_responses_upstream_request_with_zstd_and_context_1m(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
-        false,
+        false, false,
     )
     .map(|(builder, _)| builder)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn build_responses_upstream_request_with_zstd(
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
@@ -10828,10 +11001,39 @@ fn build_responses_upstream_request_with_zstd(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     allow_zstd: bool,
 ) -> anyhow::Result<(reqwest::RequestBuilder, bool)> {
+    build_responses_upstream_request_with_zstd_and_context_1m(
+        relay,
+        endpoint,
+        upstream_body,
+        wire_api,
+        is_stream,
+        original_user_agent,
+        beta_features,
+        session_headers,
+        official_credential,
+        allow_zstd,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_responses_upstream_request_with_zstd_and_context_1m(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    allow_zstd: bool,
+    requested_context_1m: bool,
+) -> anyhow::Result<(reqwest::RequestBuilder, bool)> {
+    let is_anthropic = wire_api == UpstreamWireApi::AnthropicMessages
+        || relay.protocol == crate::settings::RelayProtocol::AnthropicMessages;
     // 伪装 Claude Code 时 UA 必须换成官方 CLI 的值，否则网关按 UA 判定客户端。
-    let user_agent = if relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
-        && relay.anthropic_impersonate_claude_code
-    {
+    let user_agent = if is_anthropic && relay.anthropic_impersonate_claude_code {
         crate::anthropic_bridge::CLAUDE_CODE_USER_AGENT.to_string()
     } else {
         effective_user_agent(&relay.user_agent, original_user_agent)
@@ -10860,7 +11062,7 @@ fn build_responses_upstream_request_with_zstd(
     {
         builder = builder.header("Copilot-Vision-Request", "true");
     }
-    if relay.protocol == crate::settings::RelayProtocol::AnthropicMessages {
+    if is_anthropic {
         // 1M 上下文 / Claude Code 身份都靠 anthropic-beta 表达；用户显式配了该头就不插手。
         let has_custom_beta = relay
             .custom_headers
@@ -10871,7 +11073,8 @@ fn build_responses_upstream_request_with_zstd(
                 .get("model")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let context_1m = crate::anthropic_bridge::model_declares_context_1m(relay, model);
+            let context_1m = requested_context_1m
+                || crate::anthropic_bridge::model_declares_context_1m(relay, model);
             if let Some(beta) = crate::anthropic_bridge::anthropic_beta_header(
                 relay.anthropic_impersonate_claude_code,
                 context_1m,
@@ -11645,6 +11848,8 @@ struct ChatSseState {
     original_request: Option<Value>,
     /// 上游响应正常结束后附加到 completed response 对象的机器可读元数据。
     response_metadata: Option<Value>,
+    /// 是否为缺 `phase` 的助手消息补阶段标记（#2659），构造时固定，避免并发请求互相污染。
+    fill_message_phase: bool,
 }
 
 impl Default for ChatSseState {
@@ -11672,6 +11877,7 @@ impl Default for ChatSseState {
             tool_context: CodexToolContext::default(),
             original_request: None,
             response_metadata: None,
+            fill_message_phase: message_phase_fill_enabled(),
         }
     }
 }
@@ -12378,7 +12584,7 @@ impl ChatSseState {
             "role": "assistant",
             "content": [{ "type": "output_text", "text": self.text.text, "annotations": [] }]
         });
-        if message_phase_fill_enabled() {
+        if self.fill_message_phase {
             item["phase"] = json!(filled_message_phase(&self.text.text, !self.tools.is_empty()));
         }
         self.output_items.push((output_index, item.clone()));
@@ -12650,49 +12856,6 @@ fn consume_sse_blocks(buffer: &mut String, previous: usize, mut visit: impl FnMu
         if !block.trim().is_empty() && !visit(block) { break; }
     }
     if start > 0 { buffer.drain(..start); }
-}
-
-fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let mut combined = Vec::new();
-    if !remainder.is_empty() {
-        combined.extend_from_slice(remainder);
-        remainder.clear();
-    }
-    combined.extend_from_slice(bytes);
-
-    let mut rest: &[u8] = &combined;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                buffer.push_str(text);
-                break;
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if valid > 0 {
-                    buffer.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
-                }
-                match error.error_len() {
-                    Some(invalid_len) => {
-                        buffer.push('\u{FFFD}');
-                        rest = &rest[valid + invalid_len..];
-                    }
-                    None => {
-                        remainder.extend_from_slice(&rest[valid..]);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(field)?.strip_prefix(':')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 fn chat_delta_reasoning_text(delta: &Value) -> Option<String> {
@@ -21137,19 +21300,13 @@ const CHAT_SSE_MAX_BUFFER_BYTES: usize = RESPONSES_SSE_MAX_EVENT_BYTES;
 /// 超过上限时 response.failed 里的错误 code。
 const CHAT_SSE_EVENT_TOO_LARGE_CODE: &str = "upstream_sse_event_too_large";
 
-/// 「第三方模型回答完自动折叠过程」（#2659）：每个代理请求开始时按设置更新。
-/// Chat 转换在很深的调用链里，逐层传参改动面太大，所以用进程级开关；
-/// 并发请求读到的都是同一份设置，先后覆盖没有影响。
-static MESSAGE_PHASE_FILL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_message_phase_fill(enabled: bool) {
-    MESSAGE_PHASE_FILL.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
+/// 保留兼容的空操作入口：阶段标记开关已改为无进程全局可变状态的只读设置查询
+/// 与每转换器显式字段（`ChatSseToResponsesConverter::with_message_phase_fill`），
+/// 消除并发请求互相覆盖全局原子变量的问题。
+pub fn set_message_phase_fill(_enabled: bool) {}
 
 thread_local! {
-    /// 测试用的线程级覆盖：任何代理请求都会按设置重写进程级开关，
-    /// 并发跑的转换用例只认自己线程上的值，才不会被别的用例改掉。
+    /// 测试用的线程级覆盖：并发跑的转换用例只认自己线程上的值，不受磁盘设置或其他用例影响。
     static MESSAGE_PHASE_FILL_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
@@ -21167,10 +21324,24 @@ pub fn with_message_phase_fill_for_tests<T>(enabled: bool, run: impl FnOnce() ->
     run()
 }
 
+/// 按给定设置判断「第三方模型回答完自动折叠过程」（#2659）是否生效。
+pub(crate) fn message_phase_fill_enabled_for_settings(
+    settings: &crate::settings::BackendSettings,
+) -> bool {
+    settings.codex_app_third_party_reasoning_collapse
+        && !crate::extension_gateway::builtin_replaced("builtin:reasoning-collapse")
+        && !crate::builtin_takeover::replaced("reasoning-collapse")
+}
+
 pub fn message_phase_fill_enabled() -> bool {
     MESSAGE_PHASE_FILL_OVERRIDE
         .with(|cell| cell.get())
-        .unwrap_or_else(|| MESSAGE_PHASE_FILL.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or_else(|| {
+            SettingsStore::default()
+                .load()
+                .ok()
+                .is_some_and(|settings| message_phase_fill_enabled_for_settings(&settings))
+        })
 }
 
 impl ResponsesSseTransformer {
@@ -21606,46 +21777,6 @@ fn extract_sse_data(event_str: &str) -> Option<String> {
     } else {
         Some(parts.join("\n"))
     }
-}
-
-fn replace_sse_data_line(event_str: &str, new_data_json: &str) -> String {
-    let mut result = String::with_capacity(event_str.len() + new_data_json.len());
-    let mut data_replaced = false;
-    let mut prev_was_data = false;
-    for line in event_str.lines() {
-        if line.starts_with("data:") {
-            if !data_replaced {
-                result.push_str("data:");
-                result.push_str(new_data_json);
-                result.push('\n');
-                data_replaced = true;
-                prev_was_data = true;
-            }
-            // skip additional data: lines (already merged)
-        } else {
-            result.push_str(line);
-            result.push('\n');
-            prev_was_data = false;
-        }
-    }
-    // Preserve original line ending style
-    let ends_crlf = event_str.ends_with("\r\n\r\n");
-    // lines() strips trailing \r\n, so we need to reconstruct the terminator.
-    // After lines(), result ends with \n from the last line.
-    if ends_crlf {
-        // Convert trailing \n to \r\n and add extra \r\n
-        if result.ends_with('\n') {
-            result.pop();
-            result.push_str("\r\n\r\n");
-        }
-    } else {
-        // LF style: result already ends with \n, add one more
-        if !result.ends_with("\n\n") {
-            result.push('\n');
-        }
-    }
-    let _ = prev_was_data;
-    result
 }
 
 fn transform_apply_patch_item(json: &mut Value, declared_as_function: bool) -> bool {
@@ -24213,5 +24344,105 @@ mod payload_too_large_tests {
         assert!(same_chunk_dirty.buffer.is_empty());
         assert_eq!(same_chunk_dirty.buffer.capacity(), 0);
         assert!(same_chunk_dirty.final_response_usage().is_none());
+    }
+
+    #[test]
+    fn chat_sse_converter_message_phase_fill_is_per_instance() {
+        let stream = b"data: {\"id\":\"chatcmpl-phase\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        // 显式关闭时，即便线程覆盖打开也不补 phase（对应非 Codex 客户端）。
+        with_message_phase_fill_for_tests(true, || {
+            let mut converter = ChatSseToResponsesConverter::default().with_message_phase_fill(false);
+            let mut out = converter.push_bytes(stream);
+            out.extend(converter.finish());
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains("\"phase\""), "{text}");
+        });
+
+        // 构造时已显式开启后，流中途切换覆盖不会影响该实例。
+        let mut converter = with_message_phase_fill_for_tests(false, || {
+            ChatSseToResponsesConverter::default().with_message_phase_fill(true)
+        });
+        let text = with_message_phase_fill_for_tests(false, || {
+            let mut out = converter.push_bytes(stream);
+            out.extend(converter.finish());
+            String::from_utf8(out).unwrap()
+        });
+        assert!(text.contains("\"phase\":\"final_answer\""), "{text}");
+    }
+
+    #[test]
+    fn compaction_sse_converter_caps_sse_and_summary_buffers() {
+        // 未结束的单条 SSE 超过 4 MiB 时转为错误状态。
+        let mut sse_overflow = CompactionSseConverter::new("gpt-5");
+        let mut oversized_event = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"".to_vec();
+        oversized_event.extend(std::iter::repeat_n(b'a', COMPACTION_SSE_MAX_BUFFER_BYTES + 16));
+        sse_overflow.push_upstream_bytes(&oversized_event);
+        let outcome = sse_overflow.finish_with_outcome();
+        assert!(!outcome.succeeded);
+        let payload = String::from_utf8(outcome.payload).unwrap();
+        assert!(payload.contains("compaction_buffer_overflow"), "{payload}");
+
+        // 累计摘要正文超过 8 MiB 时转为错误状态。
+        let mut summary_overflow = CompactionSseConverter::new("gpt-5");
+        let chunk = "x".repeat(COMPACTION_SUMMARY_MAX_BYTES / 2 + 16);
+        summary_overflow.push_summary_text(&chunk);
+        summary_overflow.push_summary_text(&chunk);
+        let outcome = summary_overflow.finish_with_outcome();
+        assert!(!outcome.succeeded);
+        let payload = String::from_utf8(outcome.payload).unwrap();
+        assert!(payload.contains("compaction_summary_too_large"), "{payload}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_1m_suffix_preserves_context_1m_beta_header_after_stripping_model() {
+        let relay = crate::settings::RelayProfile {
+            protocol: RelayProtocol::AnthropicMessages,
+            base_url: "https://api.anthropic.com".to_string(),
+            api_key: "sk-ant-test".to_string(),
+            ..crate::settings::RelayProfile::default()
+        };
+        let request = json!({
+            "model": "claude-sonnet-5[1m]",
+            "input": "hello",
+            "stream": true
+        });
+        let (endpoint, upstream_body, wire_api, _, requested_context_1m) =
+            upstream_request_parts_with_meta(
+                &relay,
+                request,
+                "/v1/responses",
+                None,
+                false,
+                None,
+                ProxySessionHeaders::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upstream_body["model"], "claude-sonnet-5");
+        assert!(requested_context_1m);
+
+        let (builder, _) = build_responses_upstream_request_with_zstd_and_context_1m(
+            &relay,
+            &endpoint,
+            &upstream_body,
+            wire_api,
+            true,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            false,
+            requested_context_1m,
+        )
+        .unwrap();
+        let built = builder.build().unwrap();
+        assert_eq!(
+            built
+                .headers()
+                .get("anthropic-beta")
+                .and_then(|value| value.to_str().ok()),
+            Some(crate::anthropic_bridge::ANTHROPIC_BETA_CONTEXT_1M),
+        );
     }
 }
