@@ -217,7 +217,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v", "V")
+          $version = "$env:GITHUB_REF_NAME".TrimStart("v", "V")
           $version = $version -replace '[\\/]', '-'
           if (-not $version -or $version -eq "main") {
             $version = "0.0.0-${{ github.run_number }}"

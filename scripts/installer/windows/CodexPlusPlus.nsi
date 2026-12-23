@@ -323,4 +323,8 @@ Section "Uninstall"
   ; 仅删除本产品自有键，不影响用户其他协议注册。
   DeleteRegKey HKCU "Software\Classes\codexplusplus"
   DeleteRegKey HKCU "Software\Classes\dreamskin"
+
+  ; 清理开机自启动项（注册表 Run 与启动文件夹快捷方式）。
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CodexPlusPlusWatcher"
+  Delete "$SMSTARTUP\CodexPlusPlusWatcher.lnk"
 SectionEnd
