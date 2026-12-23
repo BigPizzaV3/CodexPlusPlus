@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::subscriptions::editor_kit::percent_decode;
 use crate::official_login::{GATEWAY_OWNED_MARKER, OFFICIAL_OAUTH_CLIENT_ID};
 use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
 
@@ -129,7 +130,7 @@ fn callback_query(request_line: &str, callback_path: &str) -> Option<BTreeMap<St
     let mut params = BTreeMap::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.entry(decode(key)).or_insert_with(|| decode(value));
+        params.entry(percent_decode(key)).or_insert_with(|| percent_decode(value));
     }
     Some(params)
 }
@@ -147,28 +148,6 @@ fn callback_result(params: BTreeMap<String, String>) -> Result<BTreeMap<String, 
         return Err("回调里没有授权码".to_string());
     }
     Ok(params)
-}
-
-fn decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => out.push(b' '),
-            b'%' if index + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                    out.push(byte);
-                    index += 2;
-                } else {
-                    out.push(b'%');
-                }
-            }
-            byte => out.push(byte),
-        }
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 pub(crate) fn jwt_claims(token: &str) -> Value {
@@ -2415,6 +2394,15 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本机回调端口谁都能连：百分号后跟多字节字符时按原文保留，不能崩掉登录任务。
+    #[test]
+    fn callback_query_survives_percent_before_multibyte_text() {
+        let params = callback_query("GET /auth/callback?code=a%2Fb+c&state=100%中文&x=%E4%B8%AD HTTP/1.1", "/auth/callback").unwrap();
+        assert_eq!(params["code"], "a/b c");
+        assert_eq!(params["state"], "100%中文");
+        assert_eq!(params["x"], "中");
+    }
 
     #[test]
     fn masks_account_names_like_the_manager() {

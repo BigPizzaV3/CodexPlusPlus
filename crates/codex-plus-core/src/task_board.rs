@@ -12,7 +12,7 @@
 //! 手改文件写坏了也不报错：状态不认识时归到「收集」，没有 frontmatter 时第一行当标题。
 //!
 //! 对话通过首条消息里的 `[T-12]` 或手动关联的 `linkedThreads` 认回任务。
-//! 只响应新事件，全部正常结束后才进入「待验收」。
+//! 只响应新事件；没有对话在跑、手动关联的也都正常结束后才进入「待验收」。
 
 mod sessions;
 
@@ -528,7 +528,8 @@ pub fn rollout_run_state(path: &Path) -> Turn {
         return IDLE;
     }
     let cache = || CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((time, len, turn)) = cache().get(path)
+    let known = cache().get(path).cloned();
+    if let Some((time, len, turn)) = &known
         && meta.modified().ok() == Some(*time)
         && *len == meta.len()
     {
@@ -543,9 +544,13 @@ pub fn rollout_run_state(path: &Path) -> Turn {
             return IDLE;
         }
         let tail = scan_turn(BufReader::new(&file), start > 0);
-        // 长工具输出可能把最近一次开始事件挤出尾部。
+        // 长工具输出可能把最近一次开始事件挤出尾部。日志只追加：尾部已盖住上次读过之后的全部内容时
+        // 沿用上次的结果，免得对话跑着的时候每次刷新都重扫整个文件。
         if start > 0 && matches!(tail, Ok((RunState::Idle, ..))) {
-            file.rewind().and_then(|_| scan_turn(BufReader::new(file), false))
+            match known.filter(|(_, len, turn)| (start..=meta.len()).contains(len) && turn.0 != RunState::Idle) {
+                Some((_, _, turn)) => Ok(turn),
+                None => file.rewind().and_then(|_| scan_turn(BufReader::new(file), false)),
+            }
         } else {
             tail
         }
@@ -619,7 +624,7 @@ pub fn linked_runs(home: &Path) -> Vec<TaskRun> {
 
 /// 按对话的进展推任务状态。只看「进入当前状态之后」发生的事，手动挪过的状态不会被旧事件拽回去：
 /// - 有回合在跑，且开始于进入当前状态之后：收集 / 待办 / 待验收 → 进行中。
-/// - 所有对话均正常结束，且有新的完成事件在进入当前状态之后：收集 / 待办 / 进行中 → 待验收。
+/// - 没有对话在跑、手动关联的都正常结束，且有新的完成事件在进入当前状态之后：收集 / 待办 / 进行中 → 待验收。
 ///
 /// 卡住、完成、已取消不自动动。
 pub fn auto_status(task: &Task, runs: &[TaskRun]) -> Option<TaskStatus> {
@@ -630,7 +635,16 @@ pub fn auto_status(task: &Task, runs: &[TaskRun]) -> Option<TaskStatus> {
         return (fresh && matches!(task.status, TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::InReview))
             .then_some(TaskStatus::InProgress);
     }
-    if runs.iter().any(|run| run.state != RunState::Finished || run.finished_at.is_none())
+    // 手动关联的会话必须正常结束。按编号认回的会话里，中断后又有别的会话做完的不再卡住任务，
+    // 读不到回合事件的也和以前一样不参与判断。
+    let last_finished = runs.iter().filter(|run| run.state == RunState::Finished).filter_map(|run| run.finished_at).max();
+    let blocks = |run: &TaskRun| match run.state {
+        RunState::Finished => run.finished_at.is_none(),
+        _ if task.linked_threads.contains_key(&run.thread_id) => true,
+        RunState::Aborted => run.finished_at > last_finished,
+        _ => false,
+    };
+    if runs.iter().any(|run| blocks(run))
         || task.linked_threads.keys().any(|id| !runs.iter().any(|run| run.thread_id == *id))
         || waiting_for_draft(task, &runs)
     {

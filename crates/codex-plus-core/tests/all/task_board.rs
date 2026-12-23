@@ -623,3 +623,38 @@ fn confirmed_draft_waits_for_new_marker_and_can_be_cancelled() {
     set_tasks_dir_for_tests(None);
     set_codex_home_for_tests(None);
 }
+
+/// 按编号认回的会话中断后重开一个做完，任务照样送验；手动关联的会话中断则要先处理。
+#[test]
+fn aborted_marker_run_does_not_hold_back_a_later_completion() {
+    let mut task = sample_task(1, TaskStatus::InProgress, 100);
+    let with_id = |id: &str, mut run: TaskRun| {
+        run.thread_id = id.into();
+        run
+    };
+    let aborted = |at| with_id("first", run(1, RunState::Aborted, None, Some(at)));
+    let done = with_id("second", run(1, RunState::Finished, None, Some(300)));
+    let unknown = with_id("lost", run(1, RunState::Idle, None, None));
+    assert_eq!(auto_status(&task, &[aborted(200), done.clone(), unknown]), Some(TaskStatus::InReview));
+    assert_eq!(auto_status(&task, &[aborted(400), done.clone()]), None, "最后一次是中断，不算做完");
+    task.linked_threads.insert("first".into(), 100);
+    assert_eq!(auto_status(&task, &[aborted(200), done]), None, "手动关联的会话要正常结束");
+}
+
+/// 对话跑着时输出很长，开始事件被挤出尾部，也要一直显示进行中；做完后要能看到。
+#[test]
+fn long_running_rollout_keeps_its_state_between_reads() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("long.jsonl");
+    std::fs::write(&path, event("2026-01-01T00:00:00Z", json!({"type":"task_started"})) + "\n").unwrap();
+    let append = |text: String| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(text.as_bytes()).unwrap();
+    let filler = |count: usize| "{\"type\":\"response_item\",\"payload\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n".repeat(count);
+    for count in [10_000, 500, 10_000] {
+        append(filler(count));
+        assert_eq!(rollout_run_state(&path).0, RunState::Running, "追加 {count} 行后");
+    }
+    append(event("2026-01-01T01:00:00Z", json!({"type":"task_complete"})) + "\n");
+    append(filler(10_000));
+    assert_eq!(rollout_run_state(&path).0, RunState::Finished);
+}

@@ -28,7 +28,7 @@ const ELEVATED_MSIX_ACTIVATION_HINT: &str = "Codex++ 当前以管理员（提权
 struct Installation {
     root: PathBuf,
     status: SkydiveStatus,
-    /// 仅当状态为 Unverified 且确认属于已注册的 OpenAI.ChatGPT-Desktop MSIX 包时填充，
+    /// 仅当状态为 Unverified 且确认属于已注册的 ChatGPT 桌面端 MSIX 包时填充，
     /// 供用户明确确认 `allow_unverified: true` 后按精确 AUMID 激活。
     unverified_aumid: Option<String>,
 }
@@ -61,15 +61,16 @@ fn companion_present(app: &Path, mac: bool) -> Option<bool> {
 
 #[cfg(any(target_os = "macos", windows, test))]
 fn is_chatgpt_desktop_aumid(aumid: &str) -> bool {
-    const PREFIX: &str = "OpenAI.ChatGPT-Desktop_";
+    // Windows 商店里现在带 Skydive 的宿主是 OpenAI.Codex；OpenAI.ChatGPT-Desktop 多为 Classic，保留旧包兼容。
+    const PREFIXES: [&str; 2] = ["OpenAI.Codex_", "OpenAI.ChatGPT-Desktop_"];
     let Some((family, app_id)) = aumid.split_once('!') else {
         return false;
     };
     !app_id.is_empty()
-        && family
-            .get(..PREFIX.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
-        && family.len() > PREFIX.len()
+        && PREFIXES.iter().any(|prefix| {
+            family.len() > prefix.len()
+                && family.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
 #[cfg(any(windows, test))]
@@ -147,7 +148,7 @@ fn choose_installation(
         }
     }
     if !unreadable_roots.is_empty() {
-        // WindowsApps ACL 导致目录不可读时，若存在已验证注册的 OpenAI.ChatGPT-Desktop MSIX 包，
+        // WindowsApps ACL 导致目录不可读时，若存在已验证注册的 ChatGPT 桌面端 MSIX 包，
         // 仍返回 Unverified（不自动打开），仅保留该精确 AUMID 供用户显式确认 allow_unverified 后激活。
         for root in unreadable_roots {
             if let Some(aumid) =
@@ -182,7 +183,7 @@ fn resolve_windows_open_target(
             .as_deref()
             .filter(|id| is_chatgpt_desktop_aumid(id))
         else {
-            // Unverified 仅允许激活已验证注册的 OpenAI.ChatGPT-Desktop AUMID，绝不回退到路径或全局协议。
+            // Unverified 仅允许激活已验证注册的 ChatGPT 桌面端 AUMID，绝不回退到路径或全局协议。
             return Err(SkydiveStatus::OpenFailed);
         };
         if is_elevated {
@@ -548,16 +549,16 @@ mod tests {
     #[test]
     fn unverified_registered_chatgpt_msix_requires_consent_and_activates_exact_aumid() {
         let store_pkg = PathBuf::from(
-            r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2.3.0_x64__2p2nqsd0c76g0\app",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.1.0_x64__2p2nqsd0c76g0\app",
         );
-        let classic_pkg = PathBuf::from(
-            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0\app",
+        let beta_pkg = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.CodexBeta_1.0.0.0_x64__2p2nqsd0c76g0\app",
         );
-        let expected_aumid = "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!App";
+        let expected_aumid = "OpenAI.Codex_2p2nqsd0c76g0!App";
 
         let selected = choose_installation(
             Some(store_pkg.clone()),
-            [classic_pkg.clone()],
+            [beta_pkg.clone()],
             false,
             None,
             |_, _| None,
@@ -565,7 +566,7 @@ mod tests {
                 if root == store_pkg {
                     Some(expected_aumid.to_string())
                 } else {
-                    Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string())
+                    Some("OpenAI.CodexBeta_2p2nqsd0c76g0!App".to_string())
                 }
             },
         )
@@ -574,6 +575,11 @@ mod tests {
         assert_eq!(selected.status, SkydiveStatus::Unverified);
         assert_eq!(selected.root, store_pkg);
         assert_eq!(selected.unverified_aumid.as_deref(), Some(expected_aumid));
+
+        assert!(is_chatgpt_desktop_aumid("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!App"), "旧包名仍兼容");
+        for bad in ["OpenAI.Codex_!App", "OpenAI.Codex_abc!", "OpenAI.Codex_abc", "Other.Codex_abc!App"] {
+            assert!(!is_chatgpt_desktop_aumid(bad), "{bad}");
+        }
 
         // 未传 allow_unverified: true 时绝不自动打开。
         assert!(requires_confirmation(&selected.status, false, false));
@@ -642,17 +648,17 @@ mod tests {
             SkydiveStatus::OpenFailed
         );
 
-        // 非 OpenAI.ChatGPT-Desktop 的未核实包（如旧版 OpenAI.Codex）不能借 allow_unverified 打开；
+        // 不是正式版 ChatGPT 桌面端的未核实包（如 OpenAI.CodexBeta）不能借 allow_unverified 打开；
         // 显式 allow_unverified = true 且没有可用 unverified_aumid 时应返回 OpenFailed 而非静默循环 Unverified。
-        let codex_only = choose_installation(
-            Some(classic_pkg.clone()),
+        let beta_only = choose_installation(
+            Some(beta_pkg.clone()),
             [],
             false,
             None,
             |_, _| None,
-            |_| Some("OpenAI.Codex_2p2nqsd0c76g0!App".to_string()),
+            |_| Some("OpenAI.CodexBeta_2p2nqsd0c76g0!App".to_string()),
         );
-        assert_eq!(codex_only, Err(SkydiveStatus::Unverified));
+        assert_eq!(beta_only, Err(SkydiveStatus::Unverified));
         assert_eq!(
             map_unverified_open_error(SkydiveStatus::Unverified, false),
             SkydiveStatus::Unverified
@@ -666,7 +672,7 @@ mod tests {
             SkydiveStatus::MissingDesktop
         );
         let unverified_without_aumid = Installation {
-            root: classic_pkg,
+            root: beta_pkg,
             status: SkydiveStatus::Unverified,
             unverified_aumid: None,
         };

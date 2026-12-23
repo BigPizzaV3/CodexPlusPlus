@@ -11,11 +11,11 @@ Select a task in the built-in task board and click **关联已有会话**. Searc
 ## 状态规则 / Status rules
 
 - 保留新草稿开头的 `[T-编号]` 并手动发送，面板会自动识别。待验收任务在确认填入草稿后回到进行中；放弃草稿时点 **取消等待**。没有匹配的项目时，请在发送前手动选择。
-- 面板打开时刷新；关闭后停止，下次打开时补读进展。手动和自动关联按 ID 去重。只响应进入当前状态后的新事件。关联已经结束的旧会话不会直接送验；全部正常结束且有新完成事件才待验收。中断、未开始或状态未知都不算完成。卡住、完成和已取消不会被自动移动。
+- 面板打开时刷新；关闭后停止，下次打开时补读进展。手动和自动关联按 ID 去重。只响应进入当前状态后的新事件。关联已经结束的旧会话不会直接送验；没有会话在跑、手动关联的都正常结束，并且有新完成事件才待验收。手动关联的会话中断、未开始或状态未知都不算完成；带编号自动认回的会话中断后，另一个会话做完即可送验。卡住、完成和已取消不会被自动移动。
 - 关联 ID 和时间保存在任务文件的 `linkedThreads` 字段。无需安装拓展。试用过早期独立拓展的用户，请先停用旧拓展再使用此版本，并重新关联原有会话。不会自动导入旧拓展的本地存储。
 
 Keep the `[T-number]` prefix when sending a new draft. A confirmed draft moves a task in review back to in progress. Click **取消等待** if you discard it. Choose the project manually if no unique match is available.
 
-The board refreshes while open and catches up when reopened. Manual links and marker-based chats count once per ID. Only new events can advance a task. Linking a past completion does not trigger review. All chats must finish successfully, with a fresh completion, before review. Interrupted, idle and unavailable chats do not count as finished. Blocked, done and cancelled tasks stay put.
+The board refreshes while open and catches up when reopened. Manual links and marker-based chats count once per ID. Only new events can advance a task. Linking a past completion does not trigger review. A task moves to review when nothing is running, every manually linked chat has finished successfully and there is a fresh completion. An interrupted, idle or unavailable linked chat holds the task back. An interrupted marker-based chat does not, once another chat finishes after it. Blocked, done and cancelled tasks stay put.
 
 The task file stores IDs and link timestamps in `linkedThreads`. No extension is needed. If you tested the standalone prototype, disable it before using this build and re-link its chats. Prototype storage is not imported automatically.

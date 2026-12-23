@@ -275,14 +275,20 @@ fn parse_reset_value(value: &str) -> Option<Duration> {
 }
 
 /// 只取完整 JSON 键名冒号后紧邻的数字（兼容值带引号写法），不跨字段向后搜数字。
+/// 中转常把上游错误整段塞进字符串，引号会带一层或多层反斜杠，这里一并认；
+/// 同名键出现多次时取第一个有数字的。
 fn field_number_digits<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let quoted_key = format!("\"{key}\"");
-    let index = text.find(&quoted_key)?;
-    let rest = text[index + quoted_key.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    (len > 0).then(|| &rest[..len])
+    let unquote = |rest: &'a str| rest.trim_start_matches('\\').strip_prefix('"');
+    text.match_indices(key).find_map(|(index, _)| {
+        if !text[..index].ends_with('"') {
+            return None;
+        }
+        let rest = unquote(&text[index + key.len()..])?.trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start();
+        let rest = unquote(rest).unwrap_or(rest);
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (len > 0).then(|| &rest[..len])
+    })
 }
 
 /// ChatGPT 订阅额度耗尽时错误体里带 `resets_in_seconds`（或 Unix 秒时间戳 `resets_at`）。
@@ -2151,6 +2157,18 @@ mod tests {
             },
             "null 的 resets_in_seconds 不应吞掉后面的 7200"
         );
+        // 中转把上游错误转义后塞进 message 字符串，仍要读出来（一层、两层转义，值带不带引号都行）。
+        for nested in [
+            r#"{"error":{"message":"{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":3600}}"}}"#,
+            r#"{"error":{"message":"{\\\"type\\\":\\\"usage_limit_reached\\\",\\\"resets_in_seconds\\\": \\\"3600\\\"}"}}"#,
+            r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":null},"upstream":{"resets_in_seconds":3600}}"#,
+        ] {
+            assert_eq!(
+                classify_failure(429, &headers(&[]), nested.as_bytes()),
+                FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(3600)) },
+                "{nested}"
+            );
+        }
         // 引号包裹的数字秒数仍兼容解析。
         let quoted = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds": "45"}}"#;
         assert_eq!(
