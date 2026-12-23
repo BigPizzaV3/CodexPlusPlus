@@ -38,8 +38,12 @@ pub struct ResponsesSseToGeminiSse {
     pending_calls: HashMap<String, PendingCall>,
     /// 出现顺序，终止时按这个顺序补发没收到完成事件的调用。
     call_order: Vec<String>,
+    /// 是否在响应里输出思考部件（对应客户端 `thinkingConfig.includeThoughts`）。
+    include_thoughts: bool,
     /// 已经流式输出过文字 / 推理的 item，完成时不再整段补发。
     streamed_items: HashSet<String>,
+    /// 各已流式输出 item 的累计文本；key 对不上时按内容识别已发过，同样不补发。
+    streamed_texts: HashMap<String, String>,
     /// 已经处理过完成事件的 item，防止重复。
     completed_items: HashSet<String>,
     /// 各推理 item 当前所在的摘要段（换段时补两个换行）。
@@ -59,12 +63,20 @@ impl ResponsesSseToGeminiSse {
             failed: false,
             pending_calls: HashMap::new(),
             call_order: Vec::new(),
+            include_thoughts: true,
             streamed_items: HashSet::new(),
+            streamed_texts: HashMap::new(),
             completed_items: HashSet::new(),
             summary_index: HashMap::new(),
             usage: None,
             failure: None,
         }
+    }
+
+    /// 设置是否向客户端输出思考部件（`thought: true`）；客户端未开 `includeThoughts` 时置为 `false`。
+    pub fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = include_thoughts;
+        self
     }
 
     pub fn is_finished(&self) -> bool {
@@ -126,10 +138,14 @@ impl ResponsesSseToGeminiSse {
                 if delta.is_empty() || self.completed_items.contains(&key) {
                     return;
                 }
-                self.streamed_items.insert(key);
+                self.streamed_items.insert(key.clone());
+                self.streamed_texts.entry(key).or_default().push_str(delta);
                 self.push_parts(output, vec![json!({ "text": delta })]);
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if !self.include_thoughts {
+                    return;
+                }
                 let delta = event
                     .get("delta")
                     .and_then(Value::as_str)
@@ -145,7 +161,11 @@ impl ResponsesSseToGeminiSse {
                 {
                     text = format!("\n\n{text}");
                 }
-                self.streamed_items.insert(key);
+                self.streamed_items.insert(key.clone());
+                self.streamed_texts
+                    .entry(key)
+                    .or_default()
+                    .push_str(&text);
                 self.push_parts(output, vec![json!({ "text": text, "thought": true })]);
             }
             "response.output_item.added" => {
@@ -229,17 +249,21 @@ impl ResponsesSseToGeminiSse {
         }
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
-                if !self.streamed_items.contains(key) {
-                    let text = message_text(item);
-                    if !text.is_empty() {
-                        self.push_parts(output, vec![json!({ "text": text })]);
-                    }
+                let text = message_text(item);
+                if !self.streamed_items.contains(key)
+                    && !self.streamed_texts.values().any(|sent| *sent == text)
+                    && !text.is_empty()
+                {
+                    self.push_parts(output, vec![json!({ "text": text })]);
                 }
             }
             Some("reasoning") => {
-                if !self.streamed_items.contains(key) {
+                if self.include_thoughts {
                     let text = reasoning_text(item);
-                    if !text.is_empty() {
+                    if !self.streamed_items.contains(key)
+                        && !self.streamed_texts.values().any(|sent| *sent == text)
+                        && !text.is_empty()
+                    {
                         self.push_parts(output, vec![json!({ "text": text, "thought": true })]);
                     }
                 }
@@ -341,6 +365,15 @@ fn usage_metadata(usage: &ResponsesUsage) -> Value {
 
 /// 非流式：Responses JSON → Gemini GenerateContentResponse。
 pub fn responses_json_to_gemini(response: &Value, model: &str) -> Value {
+    responses_json_to_gemini_with_options(response, model, true)
+}
+
+/// 非流式：Responses JSON → Gemini GenerateContentResponse，可按请求 `includeThoughts` 控制是否输出思考部件。
+pub fn responses_json_to_gemini_with_options(
+    response: &Value,
+    model: &str,
+    include_thoughts: bool,
+) -> Value {
     let mut parts = Vec::new();
     for item in response
         .get("output")
@@ -350,9 +383,11 @@ pub fn responses_json_to_gemini(response: &Value, model: &str) -> Value {
     {
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
-                let text = reasoning_text(item);
-                if !text.is_empty() {
-                    parts.push(json!({ "text": text, "thought": true }));
+                if include_thoughts {
+                    let text = reasoning_text(item);
+                    if !text.is_empty() {
+                        parts.push(json!({ "text": text, "thought": true }));
+                    }
                 }
             }
             Some("message") => {
@@ -773,5 +808,57 @@ mod tests {
             gemini_error_body(418, "x")["error"]["status"],
             "FAILED_PRECONDITION"
         );
+    }
+
+    #[test]
+    fn suppresses_thought_parts_when_include_thoughts_is_false() {
+        let mut converter = ResponsesSseToGeminiSse::new("gemini-3.8-flash")
+            .with_include_thoughts(false);
+        let mut output = converter.push_bytes(sample_stream().as_bytes());
+        output.extend(converter.finish());
+        let chunks = parse(&output);
+        assert_eq!(joined_text(&chunks, true), "");
+        assert_eq!(joined_text(&chunks, false), "好的，我来看看");
+        assert_eq!(
+            function_calls(&chunks),
+            vec![json!({"id":"call_1","name":"run_shell_command","args":{"command":"ls"}})]
+        );
+        // 用量统计仍如实保留 thoughtsTokenCount。
+        assert_eq!(chunks.last().unwrap()["usageMetadata"]["thoughtsTokenCount"], 20);
+
+        let non_stream = responses_json_to_gemini_with_options(
+            &json!({
+                "id": "resp_8",
+                "status": "completed",
+                "output": [
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":"不该返回"}]},
+                    {"type":"message","content":[{"type":"output_text","text":"可见正文"}]}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 15, "output_tokens_details": {"reasoning_tokens": 9}}
+            }),
+            "gemini-3.8-flash",
+            false,
+        );
+        assert_eq!(
+            non_stream["candidates"][0]["content"]["parts"],
+            json!([{ "text": "可见正文" }])
+        );
+        assert_eq!(non_stream["usageMetadata"]["thoughtsTokenCount"], 9);
+    }
+
+    #[test]
+    fn completed_output_with_different_id_does_not_duplicate_streamed_text() {
+        let stream = sse(&[
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"不重复"}),
+            json!({"type":"response.completed","response":{
+                "status":"completed",
+                "output":[
+                    {"id":"msg_real_id","type":"message","content":[{"type":"output_text","text":"不重复"}]}
+                ]
+            }}),
+        ]);
+        let mut converter = ResponsesSseToGeminiSse::new("gemini-3.8-flash");
+        let chunks = parse(&converter.push_bytes(stream.as_bytes()));
+        assert_eq!(joined_text(&chunks, false), "不重复");
     }
 }

@@ -3831,7 +3831,7 @@ impl CompactionSseConverter {
         }
         if let Some((_reasoning, answer)) = split_leading_think_block(&self.summary) {
             self.summary = answer;
-        } else if self.summary.trim_start().starts_with(THINK_OPEN_TAG) {
+        } else if inline_reasoning::starts_with_open_tag(&self.summary) {
             self.summary = String::new();
         }
         self.summary = self.summary.trim().to_string();
@@ -11398,7 +11398,7 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
         } else {
             upstream_body.to_vec()
         };
-        let body = if is_stream && inline_reasoning::is_deepseek(request_json.get("model")) {
+        let body = if is_stream && inline_reasoning::should_normalize_model(request_json.get("model")) {
             let mut transformer = ResponsesSseTransformer::for_request(Some(&request_json));
             let mut bytes = transformer.push_bytes(&body);
             bytes.extend(transformer.flush_eof());
@@ -11957,9 +11957,21 @@ impl ChatSseState {
                 self.push_reasoning_delta_into(&reasoning, output);
             }
 
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                if !content.is_empty() {
-                    self.push_content_delta_into(content, output);
+            if let Some(content) = delta.get("content") {
+                if let Some(text) = content.as_str() {
+                    if !text.is_empty() {
+                        self.push_content_delta_into(text, output);
+                    }
+                } else if let Some(parts) = content.as_array() {
+                    for part in parts {
+                        if let Some(thought) = chat_content_part_thought_text(part) {
+                            self.push_reasoning_delta_into(&thought, output);
+                        } else if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.push_content_delta_into(text, output);
+                        }
+                    }
                 }
             }
 
@@ -12019,7 +12031,7 @@ impl ChatSseState {
         if text.is_empty() { return; }
         // 沿用 Chat 对截断思考的处理，不能把未完成的推理误报成答案。
         if prefix.unclosed() {
-            let reasoning = text.trim_start().strip_prefix(THINK_OPEN_TAG).unwrap_or(text).trim();
+            let reasoning = inline_reasoning::strip_open_tag(text).trim();
             if !reasoning.is_empty() {
                 self.push_reasoning_delta_into(reasoning, output);
                 self.finalize_reasoning_into(output);
@@ -12055,6 +12067,9 @@ impl ChatSseState {
 
     fn push_reasoning_delta_into(&mut self, delta: &str, output: &mut String) {
         if !self.reasoning.added || self.reasoning.done {
+            // 流式响应里正文后再次穿插思考（Gemini 3.8 等混合分片）时，先收尾当前文本项，
+            // 避免后续思考项与未闭合文本项交错输出。
+            self.finalize_text_into(output);
             let output_index = self.next_output_index();
             let item_id = if self.reasoning.done {
                 self.reasoning = ReasoningItemState::default();
@@ -15628,8 +15643,50 @@ fn responses_tool_choice_to_chat(
     }
 }
 
+fn chat_content_part_is_thought(part: &Value) -> bool {
+    let flagged = match part.get("thought") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    if flagged {
+        return true;
+    }
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("thinking" | "thought" | "reasoning")
+    )
+}
+
+fn chat_content_part_thought_text(part: &Value) -> Option<String> {
+    if !chat_content_part_is_thought(part) {
+        return None;
+    }
+    for key in ["text", "thinking", "reasoning", "content"] {
+        if let Some(text) = part.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
 fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
-    let reasoning = extract_reasoning_field_text(message)?;
+    let mut chunks = Vec::new();
+    if let Some(reasoning) = extract_reasoning_field_text(message)
+        && !reasoning.is_empty()
+    {
+        chunks.push(reasoning);
+    }
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if let Some(thought) = chat_content_part_thought_text(part) {
+                chunks.push(thought);
+            }
+        }
+    }
+    let reasoning = chunks.join("\n\n");
     if reasoning.is_empty() {
         return None;
     }
@@ -15649,6 +15706,9 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
         }
     } else if let Some(parts) = message.get("content").and_then(Value::as_array) {
         for part in parts {
+            if chat_content_part_is_thought(part) {
+                continue;
+            }
             match part.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" | "output_text" => {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -21361,8 +21421,10 @@ impl ResponsesSseTransformer {
             });
         Self {
             apply_patch_declared_as_function,
-            inline_reasoning: inline_reasoning::is_deepseek(request.and_then(|body| body.get("model")))
-                .then(Box::default),
+            inline_reasoning: inline_reasoning::should_normalize_model(
+                request.and_then(|body| body.get("model")),
+            )
+            .then(Box::default),
             ..Self::default()
         }
     }

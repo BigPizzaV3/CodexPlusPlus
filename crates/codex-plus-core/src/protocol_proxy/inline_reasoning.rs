@@ -1,7 +1,13 @@
-//! 将 DeepSeek 等上游在助手文本起始处返回的成对思考段拆为独立输出项（#3870）。
+//! 将 DeepSeek / Gemini 等上游在助手文本起始处返回的成对思考段（`<think>` / `<thought>` / `<thinking>`）拆为独立输出项（#3870）。
 
 use super::{THINK_CLOSE_TAG, THINK_OPEN_TAG};
 use serde_json::{Value, json};
+
+const TAG_PAIRS: &[(&str, &str)] = &[
+    (THINK_OPEN_TAG, THINK_CLOSE_TAG),
+    ("<thought>", "</thought>"),
+    ("<thinking>", "</thinking>"),
+];
 
 // 只识别一条助手消息最前面的连续标签。普通正文、行内代码和围栏一经开始就不再探测。
 // 有界保留一个尚未闭合的前缀；不对每个 token 从头搜索结束标签。
@@ -16,6 +22,7 @@ pub(super) struct Prefix {
     // 空标签可能是示例。在读到非空的真实思考之前不消费它。
     deferred_empty: usize,
     body_start: Option<usize>,
+    active_tag: Option<usize>,
     pub(super) plain: bool,
     count: usize,
 }
@@ -45,34 +52,42 @@ impl Prefix {
                     self.plain = true;
                     break;
                 }
-                if !trimmed.starts_with(THINK_OPEN_TAG) {
-                    self.plain = !THINK_OPEN_TAG.starts_with(trimmed);
+                if let Some((tag_index, (open, _))) = TAG_PAIRS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (open, _))| trimmed.starts_with(open))
+                {
+                    let from = start + ws.len() + open.len();
+                    self.body_start = Some(from);
+                    self.active_tag = Some(tag_index);
+                    self.scan_from = from;
+                } else {
+                    self.plain = !TAG_PAIRS.iter().any(|(open, _)| open.starts_with(trimmed));
                     break;
                 }
-                let from = start + ws.len() + THINK_OPEN_TAG.len();
-                self.body_start = Some(from);
-                self.scan_from = from;
             }
             let from = self.body_start.unwrap();
-            let Some(relative) = self.buffer[self.scan_from..].find(THINK_CLOSE_TAG) else {
+            let (open, close) = TAG_PAIRS[self.active_tag.unwrap_or(0)];
+            let Some(relative) = self.buffer[self.scan_from..].find(close) else {
                 // 结束标签可能跨 chunk，保留匹配所需的最短尾巴并对齐 UTF-8。
-                self.scan_from = self.buffer.len().saturating_sub(THINK_CLOSE_TAG.len() - 1).max(from);
+                self.scan_from = self.buffer.len().saturating_sub(close.len() - 1).max(from);
                 while !self.buffer.is_char_boundary(self.scan_from) { self.scan_from -= 1; }
                 break;
             };
             let end = self.scan_from + relative;
             let text = self.buffer[from..end].trim();
-            if text.contains(THINK_OPEN_TAG) {
+            if text.contains(open) {
                 self.plain = true;
                 break;
             }
-            start = end + THINK_CLOSE_TAG.len();
+            start = end + close.len();
             if !text.is_empty() {
                 self.blocks.push(text.to_string());
                 self.count += 1;
                 consumed = start;
             }
             self.body_start = None;
+            self.active_tag = None;
             self.scan_from = 0;
         }
         self.deferred_empty = start - consumed;
@@ -96,8 +111,23 @@ impl Prefix {
     }
 }
 
+pub(super) fn starts_with_open_tag(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    TAG_PAIRS.iter().any(|(open, _)| trimmed.starts_with(open))
+}
+
+pub(super) fn strip_open_tag(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    for (open, _) in TAG_PAIRS {
+        if let Some(rest) = trimmed.strip_prefix(open) {
+            return rest;
+        }
+    }
+    text
+}
+
 pub(super) fn split(text: &str) -> Option<(Vec<String>, String)> {
-    if !text.trim_start().starts_with(THINK_OPEN_TAG) { return None; }
+    if !starts_with_open_tag(text) { return None; }
     let mut prefix = Prefix::default();
     prefix.push(text);
     if prefix.blocks.is_empty() { return None; }
@@ -105,8 +135,11 @@ pub(super) fn split(text: &str) -> Option<(Vec<String>, String)> {
     Some((prefix.blocks, answer))
 }
 
-pub(crate) fn is_deepseek(model: Option<&Value>) -> bool {
-    model.and_then(Value::as_str).is_some_and(|name| name.to_ascii_lowercase().contains("deepseek"))
+pub(crate) fn should_normalize_model(model: Option<&Value>) -> bool {
+    model.and_then(Value::as_str).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("deepseek") || lower.contains("gemini")
+    })
 }
 
 fn is_text_part(part: &Value) -> bool {
@@ -927,5 +960,74 @@ mod tests {
         let message_done = out.iter().find(|e| e["type"]=="response.output_item.done" && e["item"]["type"]=="message").unwrap();
         assert_eq!(message_done["item"],out.last().unwrap()["response"]["output"][1]);
         assert_eq!(message_done["item"]["content"][0]["refusal"], "拒答");
+    }
+
+    #[test]
+    fn gemini_thought_and_thinking_tags_are_split_into_reasoning() {
+        assert!(super::should_normalize_model(Some(&json!("gemini-3.8-flash"))));
+        assert!(super::should_normalize_model(Some(&json!("google/gemini-3.8-flash-high"))));
+
+        // `<thought>...</thought>` 跨 chunk 拆分，与正文彻底隔离。
+        let mut t = ResponsesSseTransformer::for_request(Some(&json!({"model":"gemini-3.8-flash"})));
+        let pieces = ["<tho", "ught>先梳理", "步骤</tho", "ught>\n最终答案"];
+        let mut frames = native_message(0, "msg_g38", &pieces);
+        frames.push(json!({"type":"response.completed","response":{
+            "output":[message("msg_g38", &pieces.concat())]
+        }}));
+        let out = stream(&mut t, frames);
+        let items = out.last().unwrap()["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "reasoning");
+        assert_eq!(items[0]["reasoning_content"], "先梳理步骤");
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[1]["content"][0]["text"], "最终答案");
+
+        // `<thinking>...</thinking>` 与不匹配闭合标签保护。
+        assert_eq!(
+            super::split("<thinking>深度分析</thinking>\n结论"),
+            Some((vec!["深度分析".to_string()], "结论".to_string()))
+        );
+        assert_eq!(super::split("<thought>不会误用</think>闭合"), None);
+
+        // Chat JSON / SSE 含数组 content 混排 thought: true 部件时分离到 reasoning。
+        let chat_json = json!({
+            "model": "gemini-3.8-flash",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "隐藏推理", "thought": true },
+                        { "type": "text", "text": "可见回答" }
+                    ]
+                }
+            }]
+        });
+        let resp = chat_completion_to_response(chat_json).unwrap();
+        let output = resp["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["reasoning_content"], "隐藏推理");
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "可见回答");
+
+        // Chat SSE 流式数组 content 混排与交错思考/正文。
+        let sse = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gemini-3.8-flash\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"思考1\",\"thought\":true},{\"type\":\"text\",\"text\":\"正文1\"}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gemini-3.8-flash\",\"choices\":[{\"delta\":{\"reasoning_content\":\"思考2\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gemini-3.8-flash\",\"choices\":[{\"delta\":{\"content\":\"正文2\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let converted = chat_sse_to_responses_sse(sse);
+        let out = events(converted.as_bytes());
+        let final_output = out.last().unwrap()["response"]["output"].as_array().unwrap();
+        assert_eq!(
+            final_output.iter().map(|i| i["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["reasoning", "message", "reasoning", "message"]
+        );
+        assert_eq!(final_output[0]["reasoning_content"], "思考1");
+        assert_eq!(final_output[1]["content"][0]["text"], "正文1");
+        assert_eq!(final_output[2]["reasoning_content"], "思考2");
+        assert_eq!(final_output[3]["content"][0]["text"], "正文2");
     }
 }

@@ -976,7 +976,11 @@ fn cooling_response(
 enum Dialect {
     Anthropic,
     Chat { include_usage: bool },
-    Gemini { model: String, stream: bool },
+    Gemini {
+        model: String,
+        stream: bool,
+        include_thoughts: bool,
+    },
 }
 
 impl Dialect {
@@ -994,7 +998,7 @@ impl Dialect {
         match self {
             Dialect::Anthropic => anthropic_inbound::anthropic_to_responses(request),
             Dialect::Chat { .. } => crate::gateway::chat_inbound::chat_to_responses(request),
-            Dialect::Gemini { model, stream } => {
+            Dialect::Gemini { model, stream, .. } => {
                 crate::gateway::gemini_inbound::gemini_to_responses(model, request, *stream)
             }
         }
@@ -1017,9 +1021,13 @@ impl Dialect {
             Dialect::Chat { .. } => {
                 crate::gateway::chat_outbound::responses_json_to_chat(responses_json, model)
             }
-            Dialect::Gemini { .. } => {
-                crate::gateway::gemini_outbound::responses_json_to_gemini(responses_json, model)
-            }
+            Dialect::Gemini {
+                include_thoughts, ..
+            } => crate::gateway::gemini_outbound::responses_json_to_gemini_with_options(
+                responses_json,
+                model,
+                *include_thoughts,
+            ),
         }
     }
 
@@ -1040,8 +1048,11 @@ impl Dialect {
             Dialect::Chat { include_usage } => StreamConverter::Chat(
                 crate::gateway::chat_outbound::ResponsesSseToChatSse::new(model, *include_usage),
             ),
-            Dialect::Gemini { .. } => StreamConverter::Gemini(
-                crate::gateway::gemini_outbound::ResponsesSseToGeminiSse::new(model),
+            Dialect::Gemini {
+                include_thoughts, ..
+            } => StreamConverter::Gemini(
+                crate::gateway::gemini_outbound::ResponsesSseToGeminiSse::new(model)
+                    .with_include_thoughts(*include_thoughts),
             ),
         }
     }
@@ -1200,6 +1211,7 @@ async fn handle_gemini(
     let dialect = Dialect::Gemini {
         model: model.clone(),
         stream: matches!(action, GeminiAction::StreamGenerate),
+        include_thoughts: false,
     };
     if method != "POST" {
         return write_dialect_error(stream, &dialect, 405, "只支持 POST").await;
@@ -1355,7 +1367,7 @@ async fn handle_claude_messages(
     }
     // Gemini 的模型名和是否流式在路径里，不在请求体里。
     let (client_model, wants_stream) = match &dialect {
-        Dialect::Gemini { model, stream } => (model.clone(), *stream),
+        Dialect::Gemini { model, stream, .. } => (model.clone(), *stream),
         _ => (
             request
                 .get("model")
@@ -1374,6 +1386,11 @@ async fn handle_claude_messages(
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    } else if let Dialect::Gemini {
+        include_thoughts, ..
+    } = &mut dialect
+    {
+        *include_thoughts = crate::gateway::gemini_inbound::wants_thoughts(&request);
     }
     // DSH 会将会话头补进已脱敏的正文，所有来源都要先检查。单独匹配，避免把
     // 只存在于请求头的原值加入模型回复的占位符还原表。

@@ -4070,10 +4070,10 @@ async fn handle_protocol_proxy_connection_inner(
                 crate::responses_exec_sse::ExecSseAdapter::for_adaptation(upstream.tool_adaptation());
             // exec 兼容链路不经过 ResponsesSseTransformer，阶段标记要在它的输出上单独补（#2761）。
             let fill = crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client;
-            let deepseek = crate::protocol_proxy::inline_reasoning::is_deepseek(
+            let normalize_inline = crate::protocol_proxy::inline_reasoning::should_normalize_model(
                 request_json.as_ref().and_then(|v| v.get("model")),
             );
-            let mut phase = (fill || deepseek).then(|| {
+            let mut phase = (fill || normalize_inline).then(|| {
                 crate::protocol_proxy::ResponsesSseTransformer::for_adapted_stream(request_json.as_ref(), fill)
             });
             let mut bytes_stream = upstream.take_response()?.bytes_stream();

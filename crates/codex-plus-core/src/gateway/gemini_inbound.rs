@@ -54,6 +54,27 @@ fn field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
     value.get(camel).or_else(|| value.get(snake))
 }
 
+fn is_thought_part(part: &Value) -> bool {
+    match part.get("thought") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// 客户端是否显式请求返回思考过程（Gemini API 的 `includeThoughts` 默认为 `false`）。
+pub fn wants_thoughts(request: &Value) -> bool {
+    let Some(config) = field(request, "generationConfig", "generation_config") else {
+        return false;
+    };
+    let Some(thinking) = field(config, "thinkingConfig", "thinking_config") else {
+        return false;
+    };
+    field(thinking, "includeThoughts", "include_thoughts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn parts_of(content: &Value) -> &[Value] {
     content
         .get("parts")
@@ -263,7 +284,7 @@ fn convert_content(
             continue;
         }
         if let Some(text) = part.get("text").and_then(Value::as_str) {
-            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+            if is_thought_part(part) {
                 if is_model && !text.trim().is_empty() {
                     flush_message(role, &mut parts, input);
                     input.push(json!({
@@ -529,11 +550,16 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
         && let Some(effort) = reasoning_effort(thinking)
     {
         let mut reasoning = json!({ "effort": effort });
-        // 客户端要看思考过程时才让上游回摘要（Gemini CLI 会开 includeThoughts）。
-        if field(thinking, "includeThoughts", "include_thoughts").and_then(Value::as_bool)
-            == Some(true)
-        {
-            reasoning["summary"] = json!("auto");
+        // 客户端要看思考过程时才让上游回摘要（Gemini CLI 会开 includeThoughts）；
+        // 显式关闭（includeThoughts: false）时标记 summary: "none" 让下游桥接尊重关闭。
+        match field(thinking, "includeThoughts", "include_thoughts").and_then(Value::as_bool) {
+            Some(true) => {
+                reasoning["summary"] = json!("auto");
+            }
+            Some(false) => {
+                reasoning["summary"] = json!("none");
+            }
+            None => {}
         }
         body.insert("reasoning".to_string(), reasoning);
     }
@@ -837,6 +863,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["reasoning"], json!({ "effort": "low" }));
+        assert!(!wants_thoughts(&json!({ "contents": [], "generationConfig": { "thinkingConfig": { "thinkingLevel": "low" } } })));
+        assert!(wants_thoughts(&json!({ "generationConfig": { "thinkingConfig": { "includeThoughts": true } } })));
+        assert!(wants_thoughts(&json!({ "generation_config": { "thinking_config": { "include_thoughts": true } } })));
+        assert!(!wants_thoughts(&json!({ "generationConfig": { "thinkingConfig": { "includeThoughts": false } } })));
+        let disabled = gemini_to_responses(
+            "m",
+            &json!({ "contents": [], "generationConfig": { "thinkingConfig": { "thinkingLevel": "low", "includeThoughts": false } } }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(disabled["reasoning"], json!({ "effort": "low", "summary": "none" }));
     }
 
     #[test]

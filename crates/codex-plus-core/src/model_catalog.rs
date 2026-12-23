@@ -1067,11 +1067,41 @@ enum ConfigSection {
 
 impl ConfigSection {
     fn from_header(header: &str) -> Self {
-        if let Some(name) = header.strip_prefix("profiles.") {
-            return Self::Profile(name.trim_matches('"').to_string());
+        fn single_segment_name(rest: &str) -> Option<String> {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(inner) = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .filter(|s| !s.contains('"'))
+            {
+                return (!inner.is_empty()).then(|| inner.to_string());
+            }
+            if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .filter(|s| !s.contains('\''))
+            {
+                return (!inner.is_empty()).then(|| inner.to_string());
+            }
+            // 带子表路径（如 `[model_providers.deepseek.http_headers]`）的不再误判为新的 provider。
+            if trimmed.contains('.') {
+                return None;
+            }
+            Some(trimmed.to_string())
         }
-        if let Some(name) = header.strip_prefix("model_providers.") {
-            return Self::ModelProvider(name.trim_matches('"').to_string());
+
+        if let Some(rest) = header.strip_prefix("profiles.") {
+            return single_segment_name(rest)
+                .map(Self::Profile)
+                .unwrap_or(Self::Other);
+        }
+        if let Some(rest) = header.strip_prefix("model_providers.") {
+            return single_segment_name(rest)
+                .map(Self::ModelProvider)
+                .unwrap_or(Self::Other);
         }
         Self::Other
     }
@@ -2798,6 +2828,40 @@ mod price_overlay_tests {
         assert_eq!(
             entry_upstream_model(&transport, "catalog(本地分组)"),
             "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
+    fn parse_codex_config_ignores_provider_subtables_and_handles_quoted_ids() {
+        let config = parse_codex_config(
+            r#"
+model_provider = "deepseek"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+wire_api = "responses"
+
+[model_providers.deepseek.http_headers]
+x-custom = "1"
+base_url = "https://wrong.example/v1"
+
+[model_providers.'local-gateway']
+name = "Local Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+"#,
+        );
+        assert_eq!(config.model_providers.len(), 2);
+        assert!(config.model_providers.contains_key("deepseek"));
+        assert!(config.model_providers.contains_key("local-gateway"));
+        assert!(!config.model_providers.contains_key("deepseek.http_headers"));
+        assert_eq!(
+            config.model_providers["deepseek"].get("base_url").map(String::as_str),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            config.model_providers["local-gateway"].get("base_url").map(String::as_str),
+            Some("http://127.0.0.1:8787/v1")
         );
     }
 }
