@@ -557,6 +557,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_imported_settings,
             commands::set_manager_agent_focus,
+            commands::set_active_tool,
             commands::list_tools,
             commands::test_vlm,
             provider_lookup_commands::fetch_provider_models,
