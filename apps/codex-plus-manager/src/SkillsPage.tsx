@@ -450,7 +450,13 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
   // 每组展开了多少行（默认 SKILL_GROUP_PAGE）。
   const [rowLimits, setRowLimits] = useState<Record<string, number>>({});
-  const [storedGroups] = useState(() => readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY)));
+  const [storedGroups] = useState(() => {
+    try {
+      return readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+    } catch {
+      return readSkillGroupStorage(null);
+    }
+  });
   const [customGroupNames, setCustomGroupNames] = useState<string[]>(storedGroups.names);
   const [customGroupAssignments, setCustomGroupAssignments] = useState<Record<string, string>>(storedGroups.assignments);
   const [assignmentsByIdentity, setAssignmentsByIdentity] = useState<Record<string, string>>(storedGroups.assignmentsByIdentity);
@@ -458,8 +464,12 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [groupSortDirection, setGroupSortDirection] = useState<SkillGroupSortDirection | null>(storedGroups.sortDirection);
   const [groupAliases] = useState<Record<string, string>>(storedGroups.aliases);
   useEffect(() => {
-    const stored = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
-    localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify({ ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection }));
+    try {
+      const stored = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+      localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify({ ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection }));
+    } catch {
+      // 受限 WebView / 存储配额满时忽略持久化失败，保留本次会话分组状态。
+    }
   }, [customGroupNames, customGroupAssignments, assignmentsByIdentity, groupOrder, groupSortDirection]);
   const groupSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),

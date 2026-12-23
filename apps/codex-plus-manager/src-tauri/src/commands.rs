@@ -534,7 +534,9 @@ pub async fn clean_agent_cache(
             .ok_or_else(|| anyhow::anyhow!("请先扫描缓存。"))?;
         plan.validate_selection(&scan_id, &group_ids, SystemTime::now())?;
         // 持锁消费快照，阻止并行扫描/清理和重复执行。
-        let plan = slot.take().unwrap();
+        let plan = slot
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("请先扫描缓存。"))?;
         let result = plan.clean(&scan_id, &group_ids, confirmed)?;
         Ok(json!({ "result": result }))
     })
@@ -2590,10 +2592,12 @@ fn load_multi_instance_manifest_with_probes(
             "实例回执在状态核验期间改变，未覆盖记录"
         );
         if receipt_changed {
-            write_multi_launch_result(
-                &root.join(MULTI_LAUNCH_RESULT_FILE),
-                instance.launch_result.as_ref().unwrap(),
-            )?;
+            if let Some(launch_result) = instance.launch_result.as_ref() {
+                write_multi_launch_result(
+                    &root.join(MULTI_LAUNCH_RESULT_FILE),
+                    launch_result,
+                )?;
+            }
         }
         save_multi_instance_manifest(root, &instance)?;
         if orphaned {
@@ -9163,7 +9167,7 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillCatalogPayload
     };
     tauri::async_runtime::spawn_blocking(move || {
         let repos = manager.list_repos();
-        let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
+        let cache = repo_skill_cache().lock().unwrap_or_else(|e| e.into_inner());
         let mut catalog = Vec::new();
         let mut repo_counts = std::collections::BTreeMap::new();
         for repo in &repos {
@@ -10102,7 +10106,7 @@ fn collect_skills_payload(
     };
     let repo_counts = catalog.filter(|_| scoped_id.is_none())
         .map(|_| {
-            let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
+            let cache = repo_skill_cache().lock().unwrap_or_else(|e| e.into_inner());
             repos
                 .iter()
                 .filter_map(|repo| {
@@ -10293,7 +10297,7 @@ fn skills_repo_coordination() -> std::sync::MutexGuard<'static, ()> {
     COORDINATION
         .get_or_init(std::sync::Mutex::default)
         .lock()
-        .expect("Skill 仓库协调锁中毒")
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 type RepoSkillEntries = std::collections::HashMap<
@@ -11905,9 +11909,26 @@ pub fn provider_page_host() -> codex_plus_core::provider_page::ProviderPageHost 
     }
 }
 
+const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 32 * 1024;
+
 #[tauri::command]
 pub fn write_diagnostic_event(event: String, detail: Value) -> CommandResult<Value> {
     let event = sanitize_manager_event(&event);
+    let detail = match serde_json::to_string(&detail) {
+        Ok(serialized) if serialized.len() > MAX_DIAGNOSTIC_DETAIL_BYTES => {
+            let mut preview_limit = 1024.min(serialized.len());
+            while preview_limit > 0 && !serialized.is_char_boundary(preview_limit) {
+                preview_limit -= 1;
+            }
+            json!({
+                "truncated": true,
+                "originalBytes": serialized.len(),
+                "maxBytes": MAX_DIAGNOSTIC_DETAIL_BYTES,
+                "preview": &serialized[..preview_limit],
+            })
+        }
+        _ => detail,
+    };
     match codex_plus_core::diagnostic_log::append_diagnostic_log(&event, detail) {
         Ok(()) => ok("诊断日志已写入。", json!({})),
         Err(error) => failed(&format!("写入诊断日志失败：{error}"), json!({})),
@@ -13980,17 +14001,16 @@ pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
     let client = match codex_plus_core::http_client::vlm_http_client() {
         Ok(c) => c,
         Err(e) => {
+            // 加固 spec §4.2：client_error 路径的顶层 message 和 error 字段均过脱敏，全仓库一条规则
+            let redacted =
+                codex_plus_core::vision::redact_secrets(&e.to_string(), &config.api_key);
             return failed(
-                &format!("VLM HTTP 客户端构建失败：{e}"),
+                &format!("VLM HTTP 客户端构建失败：{redacted}"),
                 TestVlmResult {
                     vlm_status: "client_error".to_string(),
                     http_code: None,
                     duration_ms: 0,
-                    // 加固 spec §4.2：client_error 路径同样过脱敏，全仓库一条规则
-                    error: Some(codex_plus_core::vision::redact_secrets(
-                        &e.to_string(),
-                        &config.api_key,
-                    )),
+                    error: Some(redacted),
                     description: None,
                     model: request.model,
                     raw_request: None,

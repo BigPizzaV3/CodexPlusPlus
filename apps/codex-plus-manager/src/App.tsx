@@ -662,9 +662,13 @@ export function App() {
   const [selectedProviderSyncTarget, setSelectedProviderSyncTarget] = useState("");
   const [autoTakeover, setAutoTakeoverState] = useState<AutoTakeoverResult | null>(null);
   const [relaySwitching, setRelaySwitching] = useState(false);
+  const savedSettingsSerialized = useMemo(
+    () => (settings ? serializedBackendSettings(settings.settings) : null),
+    [settings],
+  );
   const settingsDirty = useMemo(
-    () => Boolean(settings && !backendSettingsEqual(settingsForm, settings.settings)),
-    [settings, settingsForm],
+    () => savedSettingsSerialized !== null && serializedBackendSettings(settingsForm) !== savedSettingsSerialized,
+    [savedSettingsSerialized, settingsForm],
   );
 
   /// 保存撞上 settings_revision_conflict（后台 token 刷新等抢先写盘）时自动恢复：
@@ -3213,10 +3217,19 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!weixinQr || !["", "wait", "scaned"].includes(weixinQr.qrStatus)) return;
+    if (route !== "weixin" || !weixinQr || !["", "wait", "scaned"].includes(weixinQr.qrStatus)) return;
     let cancelled = false;
+    let running = false;
     let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const poll = async () => {
+      if (cancelled || running || !isWindowVisible()) return;
+      running = true;
       try {
         const result = await call<WeixinQrResult>("weixin_connect_qr_status");
         if (cancelled) return;
@@ -3231,17 +3244,34 @@ export function App() {
           showResultNotice(t("微信扫码登录"), result);
           return;
         }
-        timer = window.setTimeout(poll, 1_000);
+        if (isWindowVisible()) {
+          clearTimer();
+          timer = window.setTimeout(() => {
+            timer = undefined;
+            void poll();
+          }, 1_000);
+        }
       } catch (error) {
         if (!cancelled) showNotice(t("微信扫码登录"), stringifyError(error), "failed");
+      } finally {
+        running = false;
       }
     };
-    void poll();
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        clearTimer();
+        void poll();
+      } else {
+        clearTimer();
+      }
+    });
+    if (isWindowVisible()) void poll();
     return () => {
       cancelled = true;
-      if (timer) window.clearTimeout(timer);
+      clearTimer();
+      unsubscribe();
     };
-  }, [weixinQr?.qrStatus, weixinQr?.qrContent]);
+  }, [route, weixinQr?.qrStatus, weixinQr?.qrContent]);
 
   // 微信页轮询连接状态：静默读，失败不弹提示（等下一轮），状态没变不重渲染。
   usePolling(async () => {
@@ -4150,12 +4180,14 @@ export function App() {
           />
         ) : null;
 
+  const gatewayNavValue = useMemo(
+    () => ({ openModelGroups: () => void navigateRef.current("gatewayRouting") }),
+    [],
+  );
+
   return (
-    <GatewayNavContext.Provider value={{ openModelGroups: () => void navigate("gatewayRouting") }}>
-    <OpenAgentConfig.Provider value={target => {
-      if (target.agent === "codex") setRelayCommonOpen(true);
-      else setConfigTarget(target);
-    }}>
+    <GatewayNavContext.Provider value={gatewayNavValue}>
+    <OpenAgentConfig.Provider value={(target) => { if (target.agent === "codex") setRelayCommonOpen(true); else setConfigTarget(target); }}>
     <div className={`shell ${theme}`}>
       <AppSidebar
         setupSlotRef={setSetupSlot}
@@ -4792,10 +4824,13 @@ function truncateSessionDeletePreview(value: string) {
   return normalized.length > 20 ? `${normalized.slice(0, 20)}...` : normalized;
 }
 
+function serializedBackendSettings(value: BackendSettings): string {
+  const { revision: _revision, ...values } = normalizeSettings(value);
+  return JSON.stringify(values);
+}
+
 function backendSettingsEqual(left: BackendSettings, right: BackendSettings): boolean {
-  const { revision: _leftRevision, ...leftValues } = normalizeSettings(left);
-  const { revision: _rightRevision, ...rightValues } = normalizeSettings(right);
-  return JSON.stringify(leftValues) === JSON.stringify(rightValues);
+  return serializedBackendSettings(left) === serializedBackendSettings(right);
 }
 
 function parsePort(value: string, fallback: number): number {
