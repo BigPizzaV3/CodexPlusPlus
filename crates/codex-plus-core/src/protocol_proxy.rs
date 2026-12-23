@@ -4732,6 +4732,9 @@ impl ChatSseToResponsesConverter {
     /// done item。必须在 push_web_search_results 之前调用，保证 done 事件
     /// 按 output_index 顺序发出。
     pub(crate) fn complete_client_tool_calls(&mut self) -> Vec<u8> {
+        if self.failed || !self.saw_done || self.state.completed {
+            return Vec::new();
+        }
         let mut output = String::new();
         self.state.finalize_tools_into(&mut output);
         output.into_bytes()
@@ -4748,20 +4751,6 @@ impl ChatSseToResponsesConverter {
         self.state
             .push_web_search_results_into(&mut output, outputs);
         output.into_bytes()
-    }
-
-    /// 搜索失败时也必须把 web_search_call 显式落盘为失败 item，不能静默丢弃。
-    pub(crate) fn fail_web_search_calls(
-        &mut self,
-        message: String,
-        error_type: Option<String>,
-    ) -> Vec<u8> {
-        let mut output = String::new();
-        self.state
-            .complete_web_search_calls_into(&mut output, "failed");
-        let mut bytes = output.into_bytes();
-        bytes.extend(self.fail(message, error_type));
-        bytes
     }
 
     /// Web 搜索降级：只把当前未完成的 web_search_call 收敛成带错误信息的
@@ -11958,7 +11947,6 @@ struct ToolCallState {
     arguments: String,
     added: bool,
     done: bool,
-    final_input_event_sent: bool,
 }
 
 #[derive(Debug)]
@@ -12772,10 +12760,7 @@ impl ChatSseState {
             let item = tool_call_done_item(state, &self.tool_context);
             state.done = true;
             self.output_items.push((output_index, item.clone()));
-            if !state.final_input_event_sent {
-                push_tool_call_done_sse(output, state, output_index, &self.tool_context);
-                state.final_input_event_sent = true;
-            }
+            push_tool_call_done_sse(output, state, output_index, &self.tool_context);
             push_sse(
                 output,
                 "response.output_item.done",
@@ -12791,6 +12776,8 @@ impl ChatSseState {
     fn has_invalid_pending_tool_calls(&self) -> bool {
         let mut call_ids = BTreeSet::new();
         (self.finish_reason.as_deref() == Some("tool_calls") && self.tools.is_empty())
+            || (!self.tools.is_empty()
+                && matches!(self.finish_reason.as_deref(), Some("length" | "content_filter")))
             || self.tools.values().filter(|state| !state.done).any(|state| {
                 state.call_id.trim().is_empty()
                     || state.name.trim().is_empty()
@@ -12803,7 +12790,7 @@ impl ChatSseState {
     fn fail_invalid_tool_calls(&mut self, output: &mut String) {
         self.failed_into(
             output,
-            "Chat upstream returned a tool call without a valid identity or JSON arguments.".into(),
+            "Chat upstream did not complete a valid set of tool calls.".into(),
             Some(STREAM_INCOMPLETE_CODE.into()),
         );
     }
@@ -12813,8 +12800,28 @@ impl ChatSseState {
     }
 
     fn failed_with_code(&mut self, output: &mut String, message: String, error_type: Option<String>, code: Option<&str>) {
-        // Codex can dispatch on output_item.done. A failed upstream stream has
-        // no committed tool calls, even when it already sent argument deltas.
+        if self.completed {
+            return;
+        }
+        // 在失败响应中保留已宣告工具项的状态，避免发送可触发 Codex 执行的 done 事件。
+        for state in self.tools.values().filter(|state| !state.done) {
+            let Some(output_index) = state.output_index else {
+                continue;
+            };
+            let arguments = if self.tool_context.is_builtin_web_search_proxy(&state.name) {
+                state.arguments.as_str()
+            } else {
+                ""
+            };
+            let mut item = response_tool_call_item(
+                &state.call_id,
+                &state.name,
+                arguments,
+                &self.tool_context,
+            );
+            item["status"] = json!("failed");
+            self.output_items.push((output_index, item));
+        }
         self.completed = true;
         let mut error = json!({ "message": message });
         if let Some(error_type) = error_type.filter(|value| !value.is_empty()) {
@@ -12878,16 +12885,6 @@ impl ChatSseState {
         self.flush_inline_think_at_boundary_into(output);
         self.finalize_reasoning_into(output);
         self.finalize_text_into(output);
-        let keys: Vec<usize> = self.tools.keys().copied().collect();
-        for key in keys {
-            if let Some(state) = self.tools.get_mut(&key) {
-                if state.added && !state.done {
-                    let output_index = state.output_index.unwrap_or(0);
-                    push_tool_call_done_sse(output, state, output_index, &self.tool_context);
-                    state.final_input_event_sent = true;
-                }
-            }
-        }
     }
 
     fn resume_after_web_search(&mut self, first_response_id: &str) {
@@ -17984,7 +17981,7 @@ pub(crate) mod response_compatibility_tests {
             .as_bytes(),
         );
         let _ = converter.pause_for_web_search();
-        let failed = String::from_utf8(converter.fail_web_search_calls(
+        let failed = String::from_utf8(converter.fail(
             "provider failed".to_string(),
             Some("web_search_provider_failed".to_string()),
         ))
@@ -17997,7 +17994,7 @@ pub(crate) mod response_compatibility_tests {
     }
 
     #[test]
-    fn web_search_parse_failure_closes_streamed_tool_items() {
+    fn web_search_parse_failure_reports_pending_tools_without_dispatch() {
         let request = json!({
             "model": "fixture-model",
             "input": "hi",
@@ -18033,7 +18030,10 @@ pub(crate) mod response_compatibility_tests {
         assert!(all.contains("\"type\":\"web_search_call\""));
         assert!(all.contains("\"type\":\"custom_tool_call\""));
         assert!(all.contains("\"status\":\"failed\""));
-        assert_eq!(all.matches("event: response.output_item.done").count(), 3);
+        assert_eq!(all.matches("event: response.output_item.done").count(), 1);
+        assert!(!all.contains("event: response.custom_tool_call_input.delta"));
+        assert!(!all.contains("event: response.function_call_arguments.done"));
+        assert!(converter.complete_client_tool_calls().is_empty());
         assert!(all.contains("event: response.failed"));
         assert!(!all.contains("event: response.completed"));
 
@@ -18050,10 +18050,15 @@ pub(crate) mod response_compatibility_tests {
         );
         assert_eq!(failed_response["response"]["output"][1]["status"], "failed");
         assert_eq!(failed_response["response"]["output"][2]["status"], "failed");
+        assert_eq!(failed_response["response"]["output"][2]["input"], "");
+        assert_eq!(
+            failed_response["response"]["error"]["type"],
+            "web_search_call_invalid"
+        );
     }
 
     #[test]
-    fn stream_error_closes_tool_items_that_never_reached_pause() {
+    fn stream_error_reports_tool_items_that_never_reached_pause_without_dispatch() {
         let request = json!({
             "model": "fixture-model",
             "input": "hi",
@@ -18078,13 +18083,47 @@ pub(crate) mod response_compatibility_tests {
         all.push_str(&failed);
         assert!(all.contains("\"type\":\"web_search_call\""));
         assert!(all.contains("\"status\":\"failed\""));
-        assert_eq!(all.matches("event: response.output_item.done").count(), 1);
+        assert!(!all.contains("event: response.output_item.done"));
+        assert!(!all.contains("event: response.function_call_arguments.done"));
         assert!(all.contains("event: response.failed"));
         assert!(!all.contains("event: response.completed"));
+        assert!(converter.finish().is_empty());
 
         let failed_response = failed_response_from_sse(&all);
         assert_eq!(failed_response["response"]["output"][0]["type"], "web_search_call");
         assert_eq!(failed_response["response"]["output"][0]["status"], "failed");
+        assert_eq!(failed_response["response"]["error"]["code"], "stream_error");
+    }
+
+    #[test]
+    fn bad_tool_batches_do_not_dispatch_even_when_the_provider_sends_done() {
+        let request = json!({
+            "model": "fixture-model",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+        });
+        for (finish_reason, second_id, second_arguments) in [
+            ("tool_calls", "call_2", "{"),
+            ("tool_calls", "call_1", "{}"),
+            ("length", "call_2", "{}"),
+        ] {
+            let chat = json!({"choices": [{
+                "delta": {"tool_calls": [
+                    {"index": 0, "id": "call_1", "function": {"name": "lookup", "arguments": "{}"}},
+                    {"index": 1, "id": second_id, "function": {"name": "lookup", "arguments": second_arguments}}
+                ]},
+                "finish_reason": finish_reason
+            }]});
+            let mut converter = ChatSseToResponsesConverter::with_request(&request);
+            let raw = format!("data: {chat}\n\ndata: [DONE]\n\n");
+            let output = String::from_utf8(converter.push_bytes(raw.as_bytes())).unwrap();
+            assert!(!output.contains("event: response.output_item.done"), "{output}");
+            assert!(!output.contains("event: response.function_call_arguments.done"), "{output}");
+            let failed = failed_response_from_sse(&output);
+            let items = failed["response"]["output"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert!(items.iter().all(|item| item["status"] == "failed" && item["arguments"] == ""));
+            assert!(converter.finish().is_empty());
+        }
     }
 
     #[test]
@@ -18114,7 +18153,7 @@ pub(crate) mod response_compatibility_tests {
         assert!(converter.saw_done());
 
         let pause = String::from_utf8(converter.pause_for_web_search()).unwrap();
-        // pause 已把两个工具的最终输入事件落盘，但都保持未 done。
+        // pause 只收敛文本和推理，工具输入保留到调用确定完成时。
         // complete_web_search_calls 只能收敛 web_search，客户端工具必须原样保留。
         let completed_calls = String::from_utf8(converter.complete_web_search_calls()).unwrap();
         assert!(

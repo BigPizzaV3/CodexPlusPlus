@@ -81,7 +81,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
                 return Err(error);
             }
             if !converter.has_failed() {
-                let failed = converter.fail_web_search_calls(reason.clone(), Some("stream_error".into()));
+                let failed = converter.fail(reason.clone(), Some("stream_error".into()));
                 stream.send(&failed).await?;
             }
             return Ok((Some(reason), None, stream.first_output_at_ms));
@@ -508,6 +508,9 @@ async fn forward_web_search_after_headers(
             };
             let output = converter.push_parsed_chat_response(&parsed);
             stream.send(&output).await?;
+            if converter.has_failed() {
+                return Ok(Some("二段响应包含未完成或无效的工具调用".to_string()));
+            }
         }
 
         current_parsed = converter.parsed_chat_response();
@@ -532,7 +535,7 @@ async fn forward_web_search_after_headers(
             match current_parsed.web_search_calls_with_client_tools() {
                 Ok(calls) => calls,
                 Err(error) => {
-                    let failed = converter.fail_web_search_calls(
+                    let failed = converter.fail(
                         error.to_string(),
                         Some("web_search_call_invalid".to_string()),
                     );
