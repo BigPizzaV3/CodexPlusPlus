@@ -234,18 +234,52 @@
       }
       return { ids: Object.keys(byId), byId, phase: "ready", projectionsBySession: {} };
     };
+    const stillActive = () => !ctx.disposed && (typeof codexPlusInjectionStillCurrent !== "function" || codexPlusInjectionStillCurrent());
+    const startManagedInterval = (callback, delayMs) => {
+      if (!stillActive()) return () => {};
+      let stopped = false;
+      let cancelInterval = null;
+      let cancelDispose = null;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        cancelInterval?.();
+        cancelInterval = null;
+        cancelDispose?.();
+        cancelDispose = null;
+      };
+      const tick = () => {
+        if (stopped || !stillActive()) {
+          stop();
+          return;
+        }
+        callback();
+      };
+      if (typeof ctx.setInterval === "function") {
+        cancelInterval = ctx.setInterval(tick, delayMs);
+      } else {
+        const timer = setInterval(tick, delayMs);
+        cancelInterval = () => clearInterval(timer);
+      }
+      if (typeof ctx.on === "function") {
+        cancelDispose = ctx.on("dispose", stop);
+      }
+      return stop;
+    };
     const refreshList = async () => {
-      if (!sessionQuery) return;
+      if (!sessionQuery || !stillActive()) return;
       try {
-        sessionList.set(toList(await sessionQuery.listSessions({ limit: 100 })));
+        const records = await sessionQuery.listSessions({ limit: 100 });
+        if (!stillActive()) return;
+        sessionList.set(toList(records));
       } catch (error) {
-        fail(`读取会话列表失败：${error?.message || error}`);
+        if (stillActive()) fail(`读取会话列表失败：${error?.message || error}`);
       }
     };
     const sessionList = codexPlusDshSnapshotStore(emptyList, () => {
+      if (!stillActive()) return () => {};
       void refreshList();
-      const timer = setInterval(() => void refreshList(), 15000);
-      return () => clearInterval(timer);
+      return startManagedInterval(() => void refreshList(), 15000);
     });
     const workspaceList = codexPlusDshSnapshotStore({ items: [], archivedSessionIds: [], pinnedSessionIds: [] });
     const clientSessions = {
@@ -262,15 +296,15 @@
     };
     // 当前会话：轮询 Codex 当前打开的会话 id（切会话没有事件可听），变了才通知订阅者。
     const selection = codexPlusDshSnapshotStore({ sessionId: codexPlusCurrentSessionId() || undefined }, (set) => {
+      if (!stillActive()) return () => {};
       let last = codexPlusCurrentSessionId() || undefined;
-      const timer = setInterval(() => {
+      return startManagedInterval(() => {
         const next = codexPlusCurrentSessionId() || undefined;
         if (next !== last) {
           last = next;
           set({ sessionId: next });
         }
       }, 800);
-      return () => clearInterval(timer);
     });
     const uiWorkspace = { selection, clearMain() {} };
     // 会话运行状态：拓展内核的 agent/status（running / idle / aborted）按会话记下来，给 useSessionStatus。

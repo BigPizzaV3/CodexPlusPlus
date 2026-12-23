@@ -8,17 +8,17 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3270
+      "lines": 3274
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3415
+      "lines": 3419
     },
     {
       "name": "01-registry.js",
       "description": "拓展注册中心、扩展选择器登记与失败上报",
-      "lines": 235
+      "lines": 238
     },
     {
       "name": "02-read-scheduler.js",
@@ -28,12 +28,12 @@
     {
       "name": "09-extension-presentation.generated.js",
       "description": "与管理器共用的拓展卡片样式和 README 渲染器",
-      "lines": 283
+      "lines": 287
     },
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3617
+      "lines": 3619
     },
     {
       "name": "20-menu.js",
@@ -73,7 +73,7 @@
     {
       "name": "35-virtual-account-work.js",
       "description": "虚拟账号下收起「聊天 / 工作」切换，固定用「工作」（#3904）",
-      "lines": 65
+      "lines": 108
     },
     {
       "name": "40-backend-settings.js",
@@ -88,7 +88,7 @@
     {
       "name": "41-extension-sources.js",
       "description": "拓展页的「社区 / 我发布的 / dsh 插件」分栏与精选 / 社区排序，经宿主路由交给管理器",
-      "lines": 1295
+      "lines": 1322
     },
     {
       "name": "41-extension-publish.js",
@@ -103,12 +103,12 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1949
+      "lines": 1954
     },
     {
       "name": "44-provider-gateway.js",
       "description": "「供应商」页的网关页签：在 Codex 里管理网关供应商池、接入 / 断开网关（经 /providers/gateway 走管理器的网关命令）",
-      "lines": 879
+      "lines": 886
     },
     {
       "name": "45-remote-control-page.js",
@@ -208,12 +208,12 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 605
+      "lines": 638
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1947
+      "lines": 1965
     },
     {
       "name": "91-remote-events.js",
@@ -248,7 +248,7 @@
     {
       "name": "92-extension-views.js",
       "description": "悬浮球页签、工具调用视图、Codex 设置页分区",
-      "lines": 181
+      "lines": 229
     },
     {
       "name": "93-dictation.js",
@@ -288,7 +288,7 @@
     {
       "name": "96-dream-skin-page.js",
       "description": "Codex++ 设置页的「皮肤」分区：主题库、社区、市场、编辑与恢复",
-      "lines": 849
+      "lines": 864
     },
     {
       "name": "96-builtin-extensions.js",
@@ -313,12 +313,12 @@
     {
       "name": "96-composer-helpers.js",
       "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
-      "lines": 322
+      "lines": 392
     },
     {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
-      "lines": 1086
+      "lines": 1120
     },
     {
       "name": "98-scan-schedule.js",

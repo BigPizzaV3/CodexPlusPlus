@@ -91,7 +91,7 @@
       }
     } catch (error) {
       if (typeof showToast === "function") {
-        showToast(String(error?.message || error || _composerHelperL("提示词增强失败", "Failed to enhance prompt")), true);
+        showToast(String(error?.message || error || _composerHelperL("提示词增强失败", "Failed to enhance prompt")), { type: "error" });
       }
     } finally {
       codexPlusEnhancePending = false;
@@ -229,20 +229,27 @@
   }
 
   function codexPlusSubscribeComposerEvent(event, handler) {
-    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return;
+    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return () => {};
     let bucket = codexPlusExtensionListeners.get(event);
     if (!bucket) {
       bucket = new Set();
       codexPlusExtensionListeners.set(event, bucket);
     }
-    bucket.add({ scriptKey: "builtin:composer-helpers", handler });
+    const entry = { scriptKey: "builtin:composer-helpers", handler };
+    bucket.add(entry);
+    return () => {
+      bucket.delete(entry);
+      if (!bucket.size) codexPlusExtensionListeners.delete(event);
+    };
   }
 
   function installCodexPlusComposerHelpers() {
-    if (window.__codexPlusComposerHelpersInstalled) return;
-    window.__codexPlusComposerHelpersInstalled = true;
+    try {
+      window.__codexPlusComposerHelpersCleanup?.();
+    } catch {}
+    let focusOutTimer = null;
     // 在 window 捕获阶段拦截 Mod+Shift+E，避免 Codex 在 document 捕获阶段截走按键。
-    window.addEventListener("keydown", (event) => {
+    const onKeyDown = (event) => {
       if (event.key === "Escape" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey)) {
         codexPlusHideSlashSkillsBar();
         if (event.key === "Escape") return;
@@ -257,8 +264,8 @@
         event.stopPropagation();
         void codexPlusEnhanceCurrentComposerPrompt(editor);
       }
-    }, true);
-    document.addEventListener("input", (event) => {
+    };
+    const onInput = (event) => {
       if (!codexPlusSlashSkillsBarEnabled()) {
         codexPlusHideSlashSkillsBar();
         return;
@@ -269,15 +276,25 @@
         return;
       }
       void codexPlusSyncSlashSkillsBar(editor);
-    }, true);
-    document.addEventListener("focusin", (event) => {
+    };
+    const onFocusIn = (event) => {
       if (!codexPlusSlashBarEditor) return;
       if (codexPlusFindComposerEditor(event.target) !== codexPlusSlashBarEditor) {
         codexPlusHideSlashSkillsBar();
       }
-    }, true);
-    document.addEventListener("focusout", () => {
-      window.setTimeout(() => {
+    };
+    const onFocusOut = () => {
+      if (focusOutTimer !== null) {
+        window.clearTimeout(focusOutTimer);
+        focusOutTimer = null;
+      }
+      if (!codexPlusSlashBarEditor) return;
+      if (!codexPlusSlashBarEditor.isConnected) {
+        codexPlusHideSlashSkillsBar();
+        return;
+      }
+      focusOutTimer = window.setTimeout(() => {
+        focusOutTimer = null;
         const stillSameEditor = !!codexPlusSlashBarEditor
           && codexPlusSlashBarEditor.isConnected
           && String(window.location?.href || "") === codexPlusSlashBarHref
@@ -287,8 +304,8 @@
           codexPlusHideSlashSkillsBar();
         }
       }, 150);
-    }, true);
-    window.addEventListener("pointerdown", (event) => {
+    };
+    const onPointerDown = (event) => {
       const bar = document.getElementById(codexPlusComposerSlashPanelId);
       if (!bar && !codexPlusSlashBarEditor) return;
       const target = event.target;
@@ -297,26 +314,79 @@
       if (!inBar && !inEditor) {
         codexPlusHideSlashSkillsBar();
       }
-    }, true);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("input", onInput, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("popstate", codexPlusHideSlashSkillsBar);
     window.addEventListener("hashchange", codexPlusHideSlashSkillsBar);
+
+    const historyPatches = [];
+    window.__codexPlusComposerHistoryCallback = codexPlusHideSlashSkillsBar;
     if (window.history && !window.__codexPlusComposerHistoryPatched) {
       window.__codexPlusComposerHistoryPatched = true;
       for (const method of ["pushState", "replaceState"]) {
         const original = window.history[method];
         if (typeof original !== "function") continue;
-        window.history[method] = function (...args) {
+        const wrapper = function (...args) {
           const result = original.apply(this, args);
-          codexPlusHideSlashSkillsBar();
+          try {
+            window.__codexPlusComposerHistoryCallback?.();
+          } catch {}
           return result;
         };
+        window.history[method] = wrapper;
+        historyPatches.push({ method, original, wrapper });
       }
     }
-    codexPlusSubscribeComposerEvent("sessionContext/changed", () => codexPlusHideSlashSkillsBar());
+
     const syncSettings = () => {
       if (!codexPlusSlashSkillsBarEnabled()) codexPlusHideSlashSkillsBar();
     };
-    codexPlusSubscribeComposerEvent("settings/changed", syncSettings);
-    codexPlusSubscribeComposerEvent("settings/loaded", syncSettings);
+    const unsubscribers = [
+      codexPlusSubscribeComposerEvent("sessionContext/changed", () => codexPlusHideSlashSkillsBar()),
+      codexPlusSubscribeComposerEvent("settings/changed", syncSettings),
+      codexPlusSubscribeComposerEvent("settings/loaded", syncSettings),
+    ];
+
+    const cleanup = () => {
+      if (focusOutTimer !== null) {
+        window.clearTimeout(focusOutTimer);
+        focusOutTimer = null;
+      }
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("input", onInput, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("popstate", codexPlusHideSlashSkillsBar);
+      window.removeEventListener("hashchange", codexPlusHideSlashSkillsBar);
+      for (const unsubscribe of unsubscribers.splice(0)) {
+        try { unsubscribe(); } catch {}
+      }
+      if (window.__codexPlusComposerHistoryCallback === codexPlusHideSlashSkillsBar) {
+        window.__codexPlusComposerHistoryCallback = null;
+      }
+      if (historyPatches.length) {
+        let allRestored = true;
+        for (const { method, original, wrapper } of historyPatches) {
+          if (window.history && window.history[method] === wrapper) {
+            window.history[method] = original;
+          } else {
+            allRestored = false;
+          }
+        }
+        if (allRestored) {
+          window.__codexPlusComposerHistoryPatched = false;
+        }
+      }
+      codexPlusHideSlashSkillsBar();
+      if (window.__codexPlusComposerHelpersCleanup === cleanup) {
+        window.__codexPlusComposerHelpersCleanup = null;
+      }
+    };
+    window.__codexPlusComposerHelpersCleanup = cleanup;
   }
   installCodexPlusComposerHelpers();

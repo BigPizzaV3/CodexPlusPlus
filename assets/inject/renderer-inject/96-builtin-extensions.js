@@ -119,7 +119,7 @@
                 ctx.effect(() => () => inactive.add(definition.id));
               }
             },
-          }, { scriptKey: `builtin:${definition.id}` });
+          }, { scriptKey: `builtin:${definition.id}`, [codexPlusBuiltinContextToken]: true });
           codexPlusBuiltinExtensionHandles.set(definition.id, ctx);
         } catch (error) {
           inactive.add(definition.id);

@@ -853,8 +853,15 @@
   function installCodexPlusLocaleWatcher() {
     if (codexPlusLocaleWatcherInstalled || typeof MutationObserver !== "function" || !document?.documentElement) return;
     codexPlusLocaleWatcherInstalled = true;
+    try {
+      window.__codexPlusLocaleWatcherCleanup?.();
+    } catch {}
     let last = codexPlusCurrentLocale();
-    new MutationObserver(() => {
+    const observer = new MutationObserver(() => {
+      if (!codexPlusInjectionStillCurrent()) {
+        observer.disconnect();
+        return;
+      }
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
@@ -869,7 +876,16 @@
         });
       }
       codexPlusEmitExtensionEvent("locale/change", [{ locale: next }]);
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+    const cleanup = () => {
+      observer.disconnect();
+      codexPlusLocaleWatcherInstalled = false;
+      if (window.__codexPlusLocaleWatcherCleanup === cleanup) {
+        window.__codexPlusLocaleWatcherCleanup = null;
+      }
+    };
+    window.__codexPlusLocaleWatcherCleanup = cleanup;
   }
 
   /** 拓展包的清单（Rust 侧写进脚本状态记录）；单文件脚本没有清单。 */
@@ -1428,11 +1444,13 @@
     // 几类（命令 cmd-<名字>、主题 theme-<id>、带 definition.id 的设置分区）靠 instanceId 在那边补同样的后缀；
     // 「每个拓展一个」的设置面板靠它认出多实例。单实例时不带 instanceId，id 与以前完全一样。
     const instanceId = manifest?.instance?.id;
+    const isBuiltinOwner = typeof scriptKey === "string" && scriptKey.startsWith("builtin:");
     const registerOptions = (itemOptions) => ({
       ...(itemOptions || {}),
       ...(instanceId && itemOptions?.id ? { id: `${itemOptions.id}@${instanceId}` } : {}),
       ...(instanceId ? { instanceId } : {}),
       scriptKey,
+      ...(isBuiltinOwner && typeof codexPlusBuiltinContextToken !== "undefined" ? { [codexPlusBuiltinContextToken]: true } : {}),
     });
     // 按拓展隔离的本地存储：键名自动带拓展 id 前缀，值按 JSON 存取。
     const storagePrefix = `codexpp:ext:${extensionId}:`;

@@ -575,6 +575,21 @@
       + sliderRow("offsetY", "垂直偏移", "调整壁纸在窗口内的垂直焦点位置（0% 顶部，50% 居中，100% 底部）。", 0, 100, adjust.offsetY, "%");
   }
 
+  /** 仅允许合法 CSS 颜色（hex / rgb(a) / hsl(a) / var(--*) / ASCII 颜色关键字），防止内联样式注入。 */
+  function safeCssColor(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text || text.length > 128 || /[;"'\\{}<>\r\n]/.test(text) || /url\s*\(/i.test(text)) {
+      return "transparent";
+    }
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(text)) return text;
+    if (/^var\(\s*--[a-zA-Z0-9_-]{1,64}\s*\)$/.test(text)) return text;
+    if (/^[a-zA-Z]{1,32}$/.test(text)) return text;
+    if (/^(?:rgba?|hsla?)\(\s*(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)(?:(?:\s*[,/]\s*|\s+)(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)){2,3}\s*\)$/i.test(text)) {
+      return text;
+    }
+    return "transparent";
+  }
+
   function codexPlusSkinEditor() {
     const editing = codexPlusSkinState.editing;
     if (!editing) return "";
@@ -586,9 +601,9 @@
     const textRows = codexPlusSkinTextFields.map(([field, label]) => codexPlusSkinRow(label, "", input(field, config[field]))).join("");
     const colorRows = windows
       ? codexPlusSkinRow("外观模式", "亮暗模式直接控制 Codex 外观。", codexPlusSkinSegmented("appearance", ["light", "dark"].includes(config.appearance) ? config.appearance : "auto", [["auto", "自动"], ["light", "亮色"], ["dark", "暗色"]], "外观模式"))
-        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(config.palette?.accent || "transparent")}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
+        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(config.palette?.accent))}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
       : codexPlusSkinColorFields.map(([key, label]) => codexPlusSkinRow(label, "",
-        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(colors[key] || "transparent")}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
+        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(colors[key]))}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
     const mediaName = editing.media ? editing.media.name : "沿用主题现在的图片或视频";
     const companionRows = [
       codexPlusSkinRow("输入框旁照片", editing.companionError ? `<span class="codex-plus-skin-error">${escapeHtml(editing.companionError)}</span>` : "显示在 Codex 输入框的左侧或右侧；180 KB 以内的 PNG、JPEG、WebP 或 GIF。",
@@ -733,7 +748,7 @@
     }
     editing.dirty = true;
     const swatch = target.closest(".codex-plus-skin-color")?.querySelector(".codex-plus-skin-swatch");
-    if (swatch) swatch.style.background = value || "transparent";
+    if (swatch) swatch.style.background = safeCssColor(value);
   }
 
   async function codexPlusSkinHandleChange(event) {

@@ -97,6 +97,9 @@
     if (typeof id !== "string" || !id.trim()) {
       throw new Error("拓展项 id 不能为空");
     }
+    if (id.length > 128 || /[<>"'\r\n]/.test(id)) {
+      throw new Error("拓展项 id 包含非法字符或长度超过 128");
+    }
     if (registry.has(id)) {
       throw new Error(`拓展项 id 已被占用：${id}`);
     }

@@ -14,6 +14,27 @@
   const codexPlusHomeModeToggleSelector = '[role="group"]:has(> .bg-background-mode-toggle-track):has(> button[aria-pressed] + button[aria-pressed])';
   const codexPlusPageActionsSelector = "[data-app-shell-floating-page-actions]";
   const codexPlusChatEntryWatched = new WeakSet();
+  const codexPlusVirtualAccountWorkHost = typeof window !== "undefined" ? window : globalThis;
+  const codexPlusVirtualAccountWorkObservers = new Set();
+  const codexPlusVirtualAccountWorkGeneration = typeof codexPlusRuntimeGeneration === "undefined"
+    ? (codexPlusVirtualAccountWorkHost.__codexPlusRuntimeGeneration || 0)
+    : codexPlusRuntimeGeneration;
+
+  try {
+    codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup?.();
+  } catch {}
+  const codexPlusVirtualAccountWorkCleanup = () => {
+    for (const entry of codexPlusVirtualAccountWorkObservers) {
+      try {
+        entry.observer.disconnect();
+      } catch {}
+    }
+    codexPlusVirtualAccountWorkObservers.clear();
+    if (codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup === codexPlusVirtualAccountWorkCleanup) {
+      codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup = null;
+    }
+  };
+  codexPlusVirtualAccountWorkHost.__codexPlusVirtualAccountWorkCleanup = codexPlusVirtualAccountWorkCleanup;
 
   /** 沿 React 组件往上找第一个满足条件的，返回它的属性；不靠按钮文字（界面语言会变）。认不出来返回 null。 */
   function codexPlusReactOwnerProps(element, maxDepth, matches) {
@@ -42,8 +63,30 @@
   function codexPlusWatchChatEntry(element, attribute) {
     if (codexPlusChatEntryWatched.has(element) || typeof MutationObserver !== "function") return;
     codexPlusChatEntryWatched.add(element);
-    new MutationObserver(() => runScanStep(codexPlusKeepVirtualAccountInWork))
-      .observe(element, { subtree: true, attributes: true, attributeFilter: [attribute] });
+    for (const existing of [...codexPlusVirtualAccountWorkObservers]) {
+      if (existing.ref && !existing.ref.deref()) {
+        try { existing.observer.disconnect(); } catch {}
+        codexPlusVirtualAccountWorkObservers.delete(existing);
+      }
+    }
+    const entry = {
+      observer: null,
+      ref: typeof WeakRef === "function" ? new WeakRef(element) : null,
+    };
+    const observer = new MutationObserver(() => {
+      const stillCurrent = typeof codexPlusInjectionStillCurrent === "function"
+        ? codexPlusInjectionStillCurrent()
+        : (codexPlusVirtualAccountWorkHost.__codexPlusRuntimeGeneration || 0) === codexPlusVirtualAccountWorkGeneration;
+      if (!stillCurrent) {
+        observer.disconnect();
+        codexPlusVirtualAccountWorkObservers.delete(entry);
+        return;
+      }
+      runScanStep(codexPlusKeepVirtualAccountInWork);
+    });
+    entry.observer = observer;
+    codexPlusVirtualAccountWorkObservers.add(entry);
+    observer.observe(element, { subtree: true, attributes: true, attributeFilter: [attribute] });
   }
 
   function codexPlusKeepVirtualAccountInWork() {

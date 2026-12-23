@@ -108,12 +108,12 @@ ${apiSource}
 ${commandSource}
 ${extrasSource}
 ${viewsSource}
-return { create: codexPlusCreateExtension, services: codexPlusServices, registry: codexPlusRegistry,
+return { create: codexPlusCreateExtension, builtinToken: codexPlusBuiltinContextToken, services: codexPlusServices, registry: codexPlusRegistry,
   listeners: codexPlusExtensionListeners, emit: codexPlusEmitExtensionEvent, waterfall: codexPlusRunWaterfall,
   installBuiltins: installCodexPlusBuiltinServices, call: codexPlusExtensionCall, callCache: codexPlusExtensionCallCache,
   rehome: () => codexPlusRehomeUserScriptsAfterReinjection(0) };`);
   const install = () => factory(...Object.values(scope)) as {
-    create: (...args: any[]) => any; services: Map<string, { value: any; owner: string }>;
+    create: (...args: any[]) => any; builtinToken: symbol; services: Map<string, { value: any; owner: string }>;
     registry: Record<string, Map<string, any>>; listeners: Map<string, Set<unknown>>;
     emit: (event: string, args?: unknown[]) => void; waterfall: (name: string, value: unknown) => any;
     installBuiltins: () => void; call: (route: string, payload?: unknown, options?: { timeout?: number }) => Promise<any>;
@@ -221,7 +221,7 @@ describe("中间件调了 next() 没 return 时沿用 next 的结果", () => {
     k.create((ctx: any) => ctx.intercept("codex/exchange", (exchange: any, next: any) => next({
       ...exchange,
       send: async () => { order.push("builtin:before"); const result = await exchange.send(); order.push("builtin:after"); return result; },
-    })), { scriptKey: "builtin:side-chat-save" });
+    })), { scriptKey: "builtin:side-chat-save", [k.builtinToken]: true });
     k.runScript(k, (ctx: any) => ctx.intercept("codex/exchange", (exchange: any, next: any) => { next(exchange); }, { order: 10 }));
     const exchange = await k.waterfall("codex/exchange", { method: "turn/start", send: async () => { order.push("send"); return "ok"; } });
     assert.equal(typeof exchange?.send, "function", "链的结果不能是 undefined");

@@ -81,16 +81,62 @@
     return null;
   }
 
-  function codexPlusToolViewMatches(definition, call) {
+  const codexPlusToolPatternMaxLength = 256;
+  const codexPlusNestedQuantifierPattern = /\([^)]*[+*][^)]*\)[+*{]/;
+
+  function codexPlusCompileToolPattern(pattern) {
+    if (pattern instanceof RegExp) {
+      if (pattern.source.length > codexPlusToolPatternMaxLength || codexPlusNestedQuantifierPattern.test(pattern.source)) {
+        return () => false;
+      }
+      return (name) => {
+        try {
+          pattern.lastIndex = 0;
+          return pattern.test(name);
+        } catch {
+          return false;
+        }
+      };
+    }
+    const exact = String(pattern);
+    if (exact.length > codexPlusToolPatternMaxLength || codexPlusNestedQuantifierPattern.test(exact)) {
+      return (name) => name === exact;
+    }
+    let regex = null;
+    try {
+      regex = new RegExp(`^(?:${exact})$`);
+    } catch {
+      regex = null;
+    }
+    return (name) => {
+      if (name === exact) return true;
+      if (!regex) return false;
+      try {
+        return regex.test(name);
+      } catch {
+        return false;
+      }
+    };
+  }
+
+  function codexPlusCompileToolPatterns(tools) {
+    if (!tools) return null;
+    return [].concat(tools).map(codexPlusCompileToolPattern);
+  }
+
+  function codexPlusToolViewMatches(definition, call, compiledTools = null) {
     const kinds = definition.kinds ? [].concat(definition.kinds) : null;
     if (kinds && !kinds.includes(call.kind)) return false;
-    const tools = definition.tools ? [].concat(definition.tools) : null;
-    if (!tools) return true;
-    return tools.some((pattern) => pattern instanceof RegExp ? pattern.test(call.name) : String(pattern) === call.name || new RegExp(`^(?:${pattern})$`).test(call.name));
+    const matchers = compiledTools ?? codexPlusCompileToolPatterns(definition.tools);
+    if (!matchers) return true;
+    const name = String(call?.name ?? "");
+    return matchers.some((match) => match(name));
   }
 
   function codexPlusRegisterToolView(definition, options = {}) {
     if (typeof definition?.render !== "function") throw new Error("工具调用视图需要 render({ container, call })");
+    const scriptKey = codexPlusCurrentExtensionScriptKey(options);
+    const compiledTools = codexPlusCompileToolPatterns(definition.tools);
     return codexPlusRegisterExtensionSlot({
       slot: "activity.after",
       order: definition.order,
@@ -100,16 +146,18 @@
         const sessionId = codexPlusCurrentSessionId();
         const base = { kind, itemIds, text, sessionId, callId: null, name: "", input: null, output: null };
         const draw = (call) => {
-          if (cancelled || !codexPlusToolViewMatches(definition, call)) return;
-          const result = runCodexPlusExtensionCallback(options.scriptKey || codexPlusCurrentExtensionScriptKey(options), "toolView.render", () => definition.render({ container, call }));
+          if (cancelled || !codexPlusToolViewMatches(definition, call, compiledTools)) return;
+          const result = runCodexPlusExtensionCallback(scriptKey, "toolView.render", () => definition.render({ container, call }));
           if (result.ok && typeof result.value === "function") cleanup = result.value;
         };
         if (!definition.tools && !definition.resolve) draw(base);
         else {
-          codexPlusToolCalls(sessionId).then((calls) => {
-            const found = codexPlusFindToolCall(calls, itemIds);
-            draw(found ? { ...base, ...found, kind } : base);
-          }).catch(() => draw(base));
+          codexPlusToolCalls(sessionId)
+            .then((calls) => {
+              const found = codexPlusFindToolCall(calls, itemIds);
+              return found ? { ...base, ...found, kind } : base;
+            }, () => base)
+            .then(draw);
         }
         return () => {
           cancelled = true;
