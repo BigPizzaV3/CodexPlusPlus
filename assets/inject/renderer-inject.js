@@ -2408,6 +2408,7 @@
     "故障转移": "Failover",
     "整个会话固定": "Whole conversation",
     "整个会话固定（重启保留）": "Keep across restarts",
+    "整个会话固定（长期保留）": "Whole session (long-term, persists across restarts)",
     "整理文件": "Prepare files",
     "文件不存在": "File not found",
     "文件内容无需修改": "No file content changes needed",
@@ -3359,6 +3360,7 @@
     "重启 Codex 失败": "Failed to restart Codex",
     "重启 Codex 应用登录选择": "Restart Codex to apply sign-in selection",
     "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "Prefer the same member after a restart. Expires 24 hours after the last answer. Temporary failover lasts up to 10 minutes. The local record contains a hashed session ID, group and member details, and no keys.",
+    "重启后仍优先使用同一成员。上次回答后 30 天过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "Prefer the same member after a restart. Expires 30 days after the last answer. Temporary failover lasts up to 10 minutes. The local record contains a hashed session ID, group and member details, and no keys.",
     "重命名": "Rename",
     "重命名主题": "Rename theme",
     "重录": "Record again",
@@ -5976,6 +5978,7 @@
     "故障转移": "故障轉移",
     "整个会话固定": "整個會話固定",
     "整个会话固定（重启保留）": "整個工作階段固定（重啟保留）",
+    "整个会话固定（长期保留）": "整個工作階段固定（長期保留）",
     "整理文件": "整理檔案",
     "文件不存在": "檔案不存在",
     "文件内容无需修改": "檔案內容無需修改",
@@ -7100,6 +7103,7 @@
     "重启 Codex 失败": "重啟 Codex 失敗",
     "重启 Codex 应用登录选择": "重啟 Codex 應用登入選擇",
     "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "重啟後仍優先使用同一成員。上次回答後 24 小時過期，臨時替代最多 10 分鐘。僅在本機儲存工作階段摘要識別碼、群組和成員資訊，不儲存金鑰。",
+    "重启后仍优先使用同一成员。上次回答后 30 天过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "重啟後仍優先使用同一成員。上次回答後 30 天過期，臨時替代最多 10 分鐘。僅在本機儲存工作階段摘要識別碼、群組和成員資訊，不儲存金鑰。",
     "重命名": "重新命名",
     "重命名主题": "重新命名主題",
     "重复注入后没有重载用户脚本：{0} 没有登记清理函数（或登记的是异步清理函数），重载会刷新整个页面；用户脚本留在上一代内核上，重启 Codex 后恢复": "重複注入後沒有過載使用者指令碼：{0} 沒有登記清理函式（或登記的是非同步清理函式），過載會重新整理整個頁面；使用者指令碼留在上一代核心上，重啟 Codex 後恢復",
@@ -25234,6 +25238,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistentLong":
+        return "整个会话固定（长期保留）";
       case "sessionPersistent":
         return "整个会话固定（重启保留）";
       case "session":
@@ -25246,6 +25252,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistentLong":
+        return "重启后仍优先使用同一成员。上次回答后 30 天过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "sessionPersistent":
         return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":

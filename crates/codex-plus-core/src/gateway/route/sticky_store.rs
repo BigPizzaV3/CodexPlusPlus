@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FALLBACK_STICKY_TTL, FallbackKind, GatewayCandidate, GatewaySettings, GroupMode, GroupSticky,
+    FALLBACK_STICKY_TTL, FallbackKind, GatewayCandidate, GatewaySettings, GroupMode,
     RecalledAnswer, RoutePlan, SESSION_STICKY_TTL, STICKY_LIMIT, ToolId,
 };
 use crate::gateway::store::GatewayStore;
@@ -53,6 +53,7 @@ struct Entry {
     model: String,
     fallback: FallbackKind,
     expires: u64,
+    updated: u64,
 }
 
 fn get(
@@ -63,7 +64,7 @@ fn get(
     now: u64,
 ) -> rusqlite::Result<Option<Entry>> {
     db.query_row(
-        "SELECT relay,model,fallback,expires FROM bindings
+        "SELECT relay,model,fallback,expires,updated FROM bindings
          WHERE agent=? AND group_id=? AND session=? AND updated<=? AND expires>?",
         params![agent.as_str(), group, digest(conversation), now, now],
         |row| {
@@ -72,6 +73,7 @@ fn get(
                 model: row.get(1)?,
                 fallback: FallbackKind::from_db_int(row.get::<_, i64>(2)?),
                 expires: row.get(3)?,
+                updated: row.get(4)?,
             })
         },
     )
@@ -82,9 +84,14 @@ pub(in crate::gateway) fn recall(
     agent: &ToolId,
     group: &str,
     conversation: &str,
+    max_idle: Duration,
 ) -> Option<RecalledAnswer> {
     let db = open(&path(), false).ok()?;
-    let entry = get(&db, agent, group, conversation, current_time_ms()).ok()??;
+    let now = current_time_ms();
+    let entry = get(&db, agent, group, conversation, now).ok()??;
+    if !entry.fallback.is_fallback() && now.saturating_sub(entry.updated) >= max_idle.as_millis() as u64 {
+        return None;
+    }
     Some(RecalledAnswer {
         relay: entry.relay,
         model: entry.model,
@@ -121,7 +128,7 @@ fn save(
         held.map(|entry| entry.expires)
             .unwrap_or_else(|| now.saturating_add(FALLBACK_STICKY_TTL.as_millis() as u64))
     } else {
-        now.saturating_add(SESSION_STICKY_TTL.as_millis() as u64)
+        now.saturating_add(plan.sticky_ttl.unwrap_or(SESSION_STICKY_TTL).as_millis() as u64)
     };
     tx.execute("DELETE FROM bindings WHERE expires<=?", [now])?;
     tx.execute("INSERT OR REPLACE INTO bindings(agent,group_id,session,relay,model,fallback,updated,expires)
@@ -206,7 +213,7 @@ fn live_members(gateway: &GatewaySettings, agent: &ToolId, id: &str) -> HashSet<
         scoped.groups.iter().find(|group| group.id == id).cloned()
     };
     let Some(group) = group.filter(|g| {
-        !g.disabled && g.sticky == GroupSticky::SessionPersistent && g.mode != GroupMode::Manual
+        !g.disabled && super::is_persistent_sticky(g.sticky) && g.mode != GroupMode::Manual
     }) else {
         return HashSet::new();
     };
