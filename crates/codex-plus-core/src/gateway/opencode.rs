@@ -918,6 +918,7 @@ mod tests {
             free: true,
         };
         let zen = go("zen-free", "https://opencode.ai/inference/openai/v1", false);
+        assert_eq!(zen_free_route(Some(zen.clone())), zen.route);
 
         assert_eq!(
             preferred_catalog_route(Plan::Go, None, Some(zen.clone())),
@@ -954,7 +955,11 @@ mod tests {
                 base_url: "https://opencode.ai/inference/openai/v1".into(),
             }))
         );
-        assert!(zen_free_route(Some(go("paid", "https://example.test", false))).is_none());
+        let paid = CatalogEntry {
+            free: false,
+            ..go("paid", "https://example.test", false)
+        };
+        assert!(zen_free_route(Some(paid)).is_none());
         assert!(zen_free_route(Some(go("old", "https://example.test", true))).is_none());
     }
 
