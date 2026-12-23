@@ -50,6 +50,7 @@ fn base_provider_input(name: &str, model: &str) -> ProviderInput {
         keys: vec!["sk-relay".into()],
         model: model.into(),
         model_list: model.into(),
+        max_output_tokens: None,
         price: None,
         model_prices: None,
         proxy: None,
