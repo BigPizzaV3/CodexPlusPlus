@@ -1,6 +1,6 @@
 //! 缓存最小请求证据与已核验的供应商归属，不保存会话用量历史。
 use super::*;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 pub(super) fn storage_dir(home: &Path, settings_path: &Path) -> PathBuf {
     super::super::storage_dir(home, settings_path)
@@ -153,13 +153,14 @@ impl ProviderCache {
         // 参数由调用方指定缓存根目录，不在此处查询全局路径。
         fs::create_dir_all(home)?;
         let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_millis(100))?;
+        db.busy_timeout(Duration::from_secs(2))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > 2 {
             anyhow::bail!("unsupported provider cache version");
         }
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA journal_size_limit=16777216;
              CREATE TABLE IF NOT EXISTS verified_requests(
                  id BLOB PRIMARY KEY NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL
              ) WITHOUT ROWID;
@@ -211,25 +212,38 @@ impl ProviderCache {
              );
              "
         )?;
-        db.execute(
-            "INSERT OR IGNORE INTO capture_retention VALUES('proxy_legacy_until',?1)",
-            [if version == 0 {
-                0
-            } else {
-                Local::now().timestamp_millis()
-            }],
-        )?;
         if version < 2 {
-            let tx = db.transaction()?;
-            tx.execute_batch(
-                "ALTER TABLE aliases ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;",
-            )?;
-            tx.execute(
-                "UPDATE aliases SET last_seen=?1",
+            // 在写锁内重新核对 user_version，避免多连接并发迁移重复执行 ALTER TABLE。
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current_version: i64 =
+                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if current_version > 2 {
+                anyhow::bail!("unsupported provider cache version");
+            }
+            if current_version < 2 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO capture_retention VALUES('proxy_legacy_until',?1)",
+                    [if current_version == 0 {
+                        0
+                    } else {
+                        Local::now().timestamp_millis()
+                    }],
+                )?;
+                tx.execute_batch(
+                    "ALTER TABLE aliases ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                tx.execute(
+                    "UPDATE aliases SET last_seen=?1",
+                    [Local::now().timestamp_millis()],
+                )?;
+                tx.execute_batch("PRAGMA user_version=2;")?;
+            }
+            tx.commit()?;
+        } else {
+            db.execute(
+                "INSERT OR IGNORE INTO capture_retention VALUES('proxy_legacy_until',?1)",
                 [Local::now().timestamp_millis()],
             )?;
-            tx.execute_batch("PRAGMA user_version=2;")?;
-            tx.commit()?;
         }
         {
             let mut statement = db.prepare("SELECT id,target,last_seen FROM aliases WHERE last_seen>=?1")?;
@@ -257,7 +271,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expired: Vec<Vec<u8>> = {
             let mut statement = tx.prepare("SELECT id FROM verified_requests WHERE at<?1")?;
             statement
@@ -324,7 +338,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM event_identity_collisions WHERE at<?1",
             [Self::since(cutoff)],
@@ -388,7 +402,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut statement = tx.prepare_cached(
                 "INSERT INTO verified_requests(id,at,data) VALUES(?1,?2,?3)
@@ -456,7 +470,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<(String, i64)> = tx
             .query_row(
                 "SELECT fingerprint,since FROM native_endpoint_binding WHERE singleton=1",
@@ -496,7 +510,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut statement = tx.prepare_cached(
                 "INSERT INTO native_attributions(id,at,data) VALUES(?1,?2,?3)
@@ -524,7 +538,17 @@ impl ProviderCache {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
         let identities = serde_json::to_string(identities)?;
-        let tx = db.transaction()?;
+        // 无待封存的孤儿游标时直接返回，避免空闲轮询无谓获取写事务锁。
+        let has_pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_capture_cursors
+             WHERE complete=0 AND source NOT IN (SELECT value FROM json_each(?1)))",
+            [&identities],
+            |row| row.get(0),
+        )?;
+        if !has_pending {
+            return Ok(false);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE native_capture_cursors SET complete=1,floor=max(floor,?2),at=?2
              WHERE source IN (
@@ -541,14 +565,14 @@ impl ProviderCache {
     pub(super) fn capture_cursor(
         &self,
         source: &str,
-    ) -> anyhow::Result<Option<(i64, String, i64, Option<i64>)>> {
+    ) -> anyhow::Result<Option<(i64, String, i64, Option<i64>, bool)>> {
         use rusqlite::OptionalExtension;
         Ok(self
             .db
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?
             .query_row(
-                "SELECT position,anchor,floor,at FROM native_capture_cursors WHERE source=?1",
+                "SELECT position,anchor,floor,at,complete FROM native_capture_cursors WHERE source=?1",
                 [source],
                 |row| {
                     let anchor: String = row.get(1)?;
@@ -556,7 +580,7 @@ impl ProviderCache {
                         Some(full) => (full.to_owned(), None),
                         None => (anchor, Some(row.get(3)?)),
                     };
-                    Ok((row.get(0)?, anchor, row.get(2)?, legacy_at))
+                    Ok((row.get(0)?, anchor, row.get(2)?, legacy_at, row.get(4)?))
                 },
             )
             .optional()?)
@@ -575,7 +599,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (id, row) in rows {
             if !row.valid() {
                 continue;
@@ -686,7 +710,7 @@ impl ProviderCache {
             .db
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut writes = 0;
         let mut ids = HashSet::new();
         let mut duplicates = HashSet::new();
@@ -1012,7 +1036,7 @@ impl ProviderCache {
         }
         // 拒绝证据只会累加。先释放读快照，再在单独的短事务中登记或续期。
         if persist && rejected.len() > fresh.len() {
-            let tx = db.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
             let mut statement = tx.prepare_cached(
                 "INSERT INTO rejected_proxy_ids VALUES(?1,?2)
                 ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE at<?3",

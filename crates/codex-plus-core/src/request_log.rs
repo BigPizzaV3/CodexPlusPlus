@@ -39,7 +39,18 @@ impl CapturePositions {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut state: Self = serde_json::from_slice(&data)?;
+        let mut state: Self = match serde_json::from_slice(&data) {
+            Ok(state) => state,
+            Err(_) => {
+                // 损坏的 .captures 文件不能永久阻塞日志裁剪或清空；推进 generation 令旧快照失效并自愈。
+                let reset = Self {
+                    generation: 1,
+                    ..Self::default()
+                };
+                let _ = reset.save(path);
+                return Ok(reset);
+            }
+        };
         // 每个槽位由采集器持锁到退出。进程异常退出后可重新取得锁，旧进度即失效。
         for id in state.committed.keys().copied().collect::<Vec<_>>() {
             let lease = open_log_lock(path, &format!("capture-{id}"))?;
@@ -1601,6 +1612,9 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let cache_creation = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64);
+    let total_input_tokens = input_tokens
+        .checked_add(cache_read.unwrap_or(0))?
+        .checked_add(cache_creation.unwrap_or(0))?;
     let cached_tokens = cache_read.or_else(|| {
         usage
             .pointer("/input_tokens_details/cached_tokens")
@@ -1611,7 +1625,7 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Some(RequestUsage {
-        input_tokens: input_tokens + cache_read.unwrap_or(0) + cache_creation.unwrap_or(0),
+        input_tokens: total_input_tokens,
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
@@ -1641,8 +1655,10 @@ pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
 /// 从单个 usage 对象里提取用量：Responses / Anthropic 的 input/output 字段与
 /// chat completions 的 prompt/completion 字段都认。流式转换器收尾时用它记账（#2803）。
 pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
-    if let Some(parsed) = usage_from_responses_usage(usage) {
-        return Some(parsed);
+    if usage.get("input_tokens").and_then(Value::as_u64).is_some()
+        && usage.get("output_tokens").and_then(Value::as_u64).is_some()
+    {
+        return usage_from_responses_usage(usage);
     }
     let input_tokens = usage
         .get("prompt_tokens")
@@ -3060,5 +3076,72 @@ mod tests {
         assert!(!cancel_live_request("missing-id"));
         finish_request(&entry);
         assert!(!cancel_live_request("live-cancel-test-1"));
+    }
+
+    #[test]
+    fn corrupt_captures_file_recovers_for_trim_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let captures_path = path.with_added_extension("captures");
+        std::fs::write(&captures_path, b"{corrupt-json").unwrap();
+
+        let loaded = CapturePositions::load(&path).unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert!(loaded.committed.is_empty());
+
+        // 损坏的 .captures 不应阻塞超限日志裁剪。
+        std::fs::write(&captures_path, b"not valid json").unwrap();
+        let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
+        std::fs::write(
+            &path,
+            filler.repeat(MAX_LOG_BYTES as usize / filler.len() + 1),
+        )
+        .unwrap();
+        append_request_log_at(&path, &entry("after-corrupt")).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+
+        // 损坏的 .captures 也不应阻塞清空日志。
+        std::fs::write(&captures_path, b"\x00\xff{").unwrap();
+        clear_request_logs_at(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn usage_from_responses_usage_handles_addition_overflow_safely() {
+        let overflow_read = json!({
+            "input_tokens": u64::MAX,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 1
+        });
+        assert!(usage_from_responses_usage(&overflow_read).is_none());
+        assert!(usage_from_usage_value(&overflow_read).is_none());
+
+        let overflow_creation = json!({
+            "input_tokens": u64::MAX,
+            "output_tokens": 10,
+            "cache_creation_input_tokens": 1
+        });
+        assert!(usage_from_responses_usage(&overflow_creation).is_none());
+        assert!(usage_from_response_json(&json!({ "usage": overflow_creation })).is_none());
+        assert!(
+            usage_from_body_bytes(
+                serde_json::to_vec(&json!({ "usage": overflow_read }))
+                    .unwrap()
+                    .as_slice()
+            )
+            .is_none()
+        );
+
+        let normal = json!({
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 10
+        });
+        let parsed = usage_from_responses_usage(&normal).unwrap();
+        assert_eq!(parsed.input_tokens, 140);
+        assert_eq!(parsed.output_tokens, 20);
+        assert_eq!(parsed.cached_tokens, 30);
+        assert!(parsed.cached_tokens_known);
     }
 }

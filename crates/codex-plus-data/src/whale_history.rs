@@ -397,7 +397,7 @@ struct HistoryIndex {
     discovery: Vec<DirectoryCursor>,
     discovering: bool,
     roots: Vec<PathBuf>,
-    last_scan: Instant,
+    last_scan: Option<Instant>,
     next_file: usize,
     touched: Instant,
     truncated: bool,
@@ -410,7 +410,8 @@ impl HistoryIndex {
             discovery: Vec::new(),
             discovering: false,
             roots: Vec::new(),
-            last_scan: Instant::now() - Duration::from_secs(60),
+            // 用 None 表示尚未扫描，避免系统启动 60 秒内 Instant 减法下溢 panic。
+            last_scan: None,
             next_file: 0,
             touched: Instant::now(),
             truncated: false,
@@ -418,7 +419,11 @@ impl HistoryIndex {
         }
     }
     fn update(&mut self, home: &Path) {
-        if !self.discovering && self.last_scan.elapsed() >= Duration::from_secs(10) {
+        if !self.discovering
+            && self
+                .last_scan
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(10))
+        {
             self.roots = ["sessions", "archived_sessions"]
                 .into_iter()
                 .filter_map(|p| fs::canonicalize(home.join(p)).ok())
@@ -435,7 +440,7 @@ impl HistoryIndex {
                 .collect();
             self.discovering = true;
             self.discovery_errors = false;
-            self.last_scan = Instant::now();
+            self.last_scan = Some(Instant::now());
         }
         for _ in 0..DISCOVERY_BUDGET {
             let Some(cursor) = self.discovery.last_mut() else {

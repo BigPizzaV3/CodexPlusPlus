@@ -2,11 +2,15 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::session_retention_guard::{metadata_is_link, validate_local_directory};
+
+/// 常规读写/探测连接的默认锁等待上限，避免 Codex 活跃写 WAL 时瞬间报 SQLITE_BUSY。
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 读取已打开 SQLite 文件的稳定身份。
 /// 采集期间源文件可能被替换或轮转，路径和创建时间不足以区分，优先使用系统文件身份。
@@ -214,11 +218,12 @@ pub fn codex_logs_db_path_from_home(home: &Path) -> PathBuf {
 }
 
 pub fn codex_sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 3] {
-    [
-        db_path.to_path_buf(),
-        PathBuf::from(format!("{}-wal", db_path.to_string_lossy())),
-        PathBuf::from(format!("{}-shm", db_path.to_string_lossy())),
-    ]
+    let sidecar = |suffix: &str| {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    };
+    [db_path.to_path_buf(), sidecar("-wal"), sidecar("-shm")]
 }
 
 pub fn relative_to_codex_home(home: &Path, path: &Path) -> PathBuf {
@@ -259,6 +264,7 @@ pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )
                 .and_then(|db| {
+                    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
                     db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
                          AND name IN ('threads', 'automation_runs', 'inbox_items'))",
@@ -346,6 +352,7 @@ fn sqlite_has_table(path: &Path, table: &str) -> bool {
     else {
         return false;
     };
+    let _ = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
     db.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         [table],
@@ -405,7 +412,7 @@ pub fn thread_resume_model_metadata(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        db.busy_timeout(std::time::Duration::from_millis(50))?;
+        db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         if !connection_has_table(&db, "threads") {
             continue;
         }
@@ -460,6 +467,7 @@ pub fn latest_unarchived_goal_thread_model(home: &Path) -> Option<String> {
         else {
             continue;
         };
+        let _ = db.busy_timeout(SQLITE_BUSY_TIMEOUT);
         if !connection_has_table(&db, "automation_runs") || !connection_has_table(&db, "threads") {
             continue;
         }
@@ -613,6 +621,7 @@ fn backfill_thread_models_in_db(
     new_model: &str,
 ) -> anyhow::Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     // schema 不匹配时安静跳过，与 sanitize_thread_model_suffixes_in_db 一致。
     if !connection_has_table(&conn, "threads") || !connection_has_column(&conn, "threads", "model")
     {
@@ -647,6 +656,7 @@ pub fn sanitize_historical_model_suffixes(
 
 fn sanitize_thread_model_suffixes_in_db(db_path: &Path) -> anyhow::Result<(usize, usize)> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let tx = conn.transaction()?;
     let has_model = tx
         .query_row(
@@ -705,6 +715,7 @@ fn sanitize_logs_model_suffixes(home: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut conn = Connection::open(&db_path)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let has_table = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'logs' LIMIT 1",
@@ -725,9 +736,9 @@ fn sanitize_logs_model_suffixes(home: &Path) -> anyhow::Result<()> {
     if !has_body {
         return Ok(());
     }
-    // 短路预检：likes 命中为 0 时不做任何读取，这是绝大多数机器的常态。
+    // 短路预检：收窄到数字+K/M+] 模式，跳过日志中大量的普通 JSON 数组，命中为 0 时直接返回。
     let candidates: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM logs WHERE feedback_log_body LIKE '%[%'",
+        "SELECT COUNT(*) FROM logs WHERE feedback_log_body GLOB '*[0-9][KkMm]]*'",
         [],
         |row| row.get(0),
     )?;
@@ -740,15 +751,14 @@ fn sanitize_logs_model_suffixes(home: &Path) -> anyhow::Result<()> {
         // 分批：每轮只把这一批的 rowid 与 body 读进内存，避免整表驻留。
         let mut stmt = conn.prepare(
             "SELECT rowid, feedback_log_body FROM logs \
-             WHERE rowid > ?1 AND feedback_log_body LIKE '%[%' \
+             WHERE rowid > ?1 AND feedback_log_body GLOB '*[0-9][KkMm]]*' \
              ORDER BY rowid LIMIT ?2",
         )?;
         let rows: Vec<(i64, String)> = stmt
             .query_map(rusqlite::params![cursor, LOG_SANITIZE_BATCH_SIZE], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
-            .filter_map(Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         if rows.is_empty() {
             break;
@@ -1002,5 +1012,61 @@ mod tests {
     fn leaves_text_without_brackets_unchanged() {
         let text = "no suffix here";
         assert_eq!(sanitize_model_suffixes_in_text(text), text);
+    }
+
+    #[test]
+    fn sidecar_paths_append_wal_and_shm_suffixes() {
+        let db = std::path::PathBuf::from("/tmp/logs_2.sqlite");
+        assert_eq!(
+            super::codex_sqlite_sidecar_paths(&db),
+            [
+                std::path::PathBuf::from("/tmp/logs_2.sqlite"),
+                std::path::PathBuf::from("/tmp/logs_2.sqlite-wal"),
+                std::path::PathBuf::from("/tmp/logs_2.sqlite-shm"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_logs_glob_matches_case_insensitive_suffixes_and_skips_plain_arrays() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let logs_path = temp.path().join("logs_2.sqlite");
+        let conn = rusqlite::Connection::open(&logs_path).expect("open logs db");
+        conn.execute(
+            "CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, feedback_log_body TEXT)",
+            [],
+        )
+        .expect("create logs table");
+        for body in [
+            r#"model=claude-sonnet[200k]"#,
+            r#"model=glm-5[1m]"#,
+            r#"model=gpt-5[128K]"#,
+            r#"{"items":[1,2,3],"note":"[placeholder]"}"#,
+        ] {
+            conn.execute("INSERT INTO logs (feedback_log_body) VALUES (?1)", [body])
+                .expect("insert log");
+        }
+        drop(conn);
+
+        super::sanitize_logs_model_suffixes(temp.path()).expect("sanitize logs");
+
+        let conn = rusqlite::Connection::open(&logs_path).expect("reopen logs db");
+        let mut stmt = conn
+            .prepare("SELECT feedback_log_body FROM logs ORDER BY id")
+            .unwrap();
+        let bodies: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            bodies,
+            vec![
+                r#"model=claude-sonnet"#,
+                r#"model=glm-5"#,
+                r#"model=gpt-5"#,
+                r#"{"items":[1,2,3],"note":"[placeholder]"}"#,
+            ]
+        );
     }
 }

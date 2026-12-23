@@ -353,10 +353,10 @@ impl Collector {
 
     fn read_source(&mut self, path: &Path) -> anyhow::Result<bool> {
         let observed_at = Local::now().timestamp_millis();
-        let current: Vec<_> = codex_plus_core::codex_sqlite::codex_sqlite_sidecar_paths(path)
-            .iter()
-            .map(|p| stamp(p))
-            .collect();
+        let sidecars = codex_plus_core::codex_sqlite::codex_sqlite_sidecar_paths(path);
+        // 仅比对主库与 -wal：WAL 模式下无活跃写者时只读打开 SQLite 会刷新 -shm 的 mtime，
+        // 若把 -shm 纳入变化签名会导致无新日志时每轮误触发重开（#3925）。
+        let current: Vec<_> = sidecars[..2].iter().map(|p| stamp(p)).collect();
         if current[0].is_none() {
             return Ok(false);
         }
@@ -364,6 +364,10 @@ impl Collector {
         let opened = File::open(path)?;
         let source_id = native_endpoints::source_identity(path)?;
         let source = self.sources.entry(path.to_owned()).or_default();
+        // 主库与 -wal 签名未变且无积压时直接跳过，避免无谓打开 logs_2.sqlite 触发 -shm 变更。
+        if source.identity == source_id && source.stamp == current && !source.pending {
+            return Ok(false);
+        }
         let db = native_endpoints::open_log(path)?;
         // high、旧锚点和本批数据必须来自同一个 SQLite 读快照。
         let snapshot = db.unchecked_transaction()?;
@@ -372,16 +376,20 @@ impl Collector {
         verify_source(path, &opened, &source_id)?;
         let mut discontinuity = false;
         let mut legacy_at = None;
+        let mut had_persisted_cursor = true;
+        let mut persisted_complete = !source.pending;
+        let mut cursor_mutated = false;
         if source.identity != source_id {
             // 完整来源轮转不构成已知缺口；未读尾部丢失才抬高覆盖边界。
             discontinuity = !source.identity.is_empty() && source.pending;
             source.seal(&mut self.cache, observed_at)?;
             source.identity = source_id;
-            let (position, anchor, floor, legacy) = self
-                .cache
-                .capture_cursor(&source.identity)?
-                .unwrap_or((0, "start".into(), 0, None));
+            let persisted = self.cache.capture_cursor(&source.identity)?;
+            had_persisted_cursor = persisted.is_some();
+            let (position, anchor, floor, legacy, complete) =
+                persisted.unwrap_or((0, "start".into(), 0, None, false));
             legacy_at = legacy;
+            persisted_complete = complete;
             source.position = position;
             source.anchor = anchor;
             source.floor = floor;
@@ -400,10 +408,12 @@ impl Collector {
             source.floor = source.floor.max(legacy_at.unwrap_or(0));
             source.stamp.clear();
             discontinuity = true;
+            cursor_mutated = true;
         } else if legacy_at.is_some() {
             // 旧锚点仍对应同一来源；从实际第一行重读旧版可能截断的完成正文。
             source.position = 0;
             source.anchor = "start".into();
+            cursor_mutated = true;
         }
         if source.stamp == current && !source.pending && source.position == high {
             return Ok(false);
@@ -491,21 +501,39 @@ impl Collector {
         // 重建后仍为空时还没有后区首条日志，先用观测时间保守界定真实缺口。
         if discontinuity {
             floor = floor.max(observed_at);
+            cursor_mutated = true;
         }
         verify_source(path, &opened, &source.identity)?;
+        // 先释放读快照与只读连接，再刷新主库与 -wal 的文件签名，
+        // 避免首次只读打开 WAL 库时新建 0 字节 -wal 导致下一轮误判文件变化（#3925）。
+        drop(snapshot);
+        drop(db);
         let pending = position < high;
-        self.cache.capture_native(
-            &source.identity,
-            position,
-            &requests,
-            !pending,
-            floor,
-            &anchor,
-        )?;
+        // 游标位置、锚点、覆盖边界与完成态均未前进且无新记录时，跳过缓存写入避免反复刷盘。
+        let unchanged = had_persisted_cursor
+            && persisted_complete
+            && legacy_at.is_none()
+            && !cursor_mutated
+            && requests.is_empty()
+            && position == source.position
+            && anchor == source.anchor
+            && floor == source.floor
+            && !pending
+            && !source.pending;
+        if !unchanged {
+            self.cache.capture_native(
+                &source.identity,
+                position,
+                &requests,
+                !pending,
+                floor,
+                &anchor,
+            )?;
+        }
         source.position = position;
         source.anchor = anchor;
         source.floor = floor;
-        source.stamp = current;
+        source.stamp = sidecars[..2].iter().map(|p| stamp(p)).collect();
         source.pending = pending;
         Ok(source.pending)
     }
@@ -934,6 +962,102 @@ mod backend_recovery_tests {
             .unwrap();
         assert!(collector.endpoints.is_empty());
         assert!(collector.settings_stamp.is_some());
+    }
+
+    #[test]
+    fn unchanged_wal_log_skips_reopen_and_cache_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sqlite = root.path().join("sqlite");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sqlite).unwrap();
+        let settings = root.path().join("settings.json");
+        let request_log = root.path().join("requests.jsonl");
+        fs::write(
+            &settings,
+            json!({"relayProfiles":[{
+                "id":"supplier-a","name":"Supplier A","baseUrl":"https://a.example/v1"
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let log_path = sqlite.join("logs_2.sqlite");
+        let at = Local::now().timestamp_millis();
+        let session = "wal-idle-session";
+        let body = format!(
+            "{{thread.id={session} turn.id=turn-1 model=model}}: Request completed method=POST url=https://a.example/v1/responses status=200 headers={{}}"
+        );
+        let db = Connection::open(&log_path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO logs VALUES(1,?1,?2,?3,?4,'codex_http_client::client')",
+            params![at / 1000, at % 1000 * 1_000_000, body, session],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut collector = Collector::default();
+        assert!(!collector.tick(&home, &sqlite, &settings, &request_log).unwrap());
+
+        let storage = provider_cache::storage_dir(&home, &settings);
+        let cache_path = provider_cache::database_path(&storage).unwrap();
+        let observer = Connection::open_with_flags(
+            &cache_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version_after_first: i64 = observer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+
+        // 变更 -shm 不应触发重开 logs_2.sqlite 或写入 usage-provider-cache.sqlite。
+        let shm_path = codex_plus_core::codex_sqlite::codex_sqlite_sidecar_paths(&log_path)[2].clone();
+        let sentinel = b"sentinel-shm-untouched";
+        fs::write(&shm_path, sentinel).unwrap();
+        assert!(!collector.tick(&home, &sqlite, &settings, &request_log).unwrap());
+        assert_eq!(fs::read(&shm_path).unwrap(), sentinel);
+        let version_after_second: i64 = observer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after_second, version_after_first);
+
+        // 即使主库本身大小与 mtime 发生变化（无新日志行），也不应重复写入缓存数据库。
+        let _ = fs::remove_file(&shm_path);
+        let db = Connection::open(&log_path).unwrap();
+        db.execute_batch("CREATE TABLE noop(x BLOB); INSERT INTO noop VALUES(zeroblob(16384));")
+            .unwrap();
+        drop(db);
+        assert!(!collector.tick(&home, &sqlite, &settings, &request_log).unwrap());
+        let version_after_noop: i64 = observer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after_noop, version_after_first);
+
+        // 真正写入新完成日志（保持 WAL 连接打开使 -wal 增长）后应正常采集并更新缓存。
+        let db = Connection::open(&log_path).unwrap();
+        let body2 = format!(
+            "{{thread.id={session} turn.id=turn-2 model=model}}: Request completed method=POST url=https://a.example/v1/responses status=200 headers={{}}"
+        );
+        db.execute(
+            "INSERT INTO logs VALUES(2,?1,?2,?3,?4,'codex_http_client::client')",
+            params![(at + 1000) / 1000, (at + 1000) % 1000 * 1_000_000, body2, session],
+        )
+        .unwrap();
+        assert!(!collector.tick(&home, &sqlite, &settings, &request_log).unwrap());
+        drop(db);
+        let version_after_new: i64 = observer
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        assert_ne!(version_after_new, version_after_first);
+        let captured = collector
+            .cache
+            .captured_native(session, at - 1, at + 2000)
+            .unwrap();
+        assert_eq!(captured.rows.len(), 2);
     }
 }
 
