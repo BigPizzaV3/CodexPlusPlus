@@ -6,7 +6,7 @@
 //! 读取可见对话历史，生成（或回退为）普通文字交接，原位替换外来检查点后重发一次。
 //!
 //! 关键安全与架构约束：
-//! - `thread_id` 必须严格符合 UUID 格式，文件匹配要求 `-{thread_id}.jsonl` 精确后缀，
+//! - `thread_id` 必须严格符合 UUID 格式，匹配精确的会话文件名并验证分段元数据，
 //!   绝不用短 `prompt_cache_key` 子串扫盘串话；
 //! - 缓存按「上游 `scope` + `thread_id` + 检查点摘要」隔离：只有曾明确拒收过该检查点
 //!   的 `scope` 才会在后续请求入口主动替换，切回原 OpenAI 上游时原生检查点保持不动；
@@ -15,7 +15,8 @@
 //! - 按 `(thread_id, digest)` 粒度做异步并发去重，不持全局单锁跨网络请求；
 //! - 超长会话超过 512KB 时采用「保留开头目标 + 省略提示 + 尾部近期窗口」优雅截断。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,6 +40,9 @@ const TRANSCRIPT_TAIL_BYTES: usize = 432 * 1024;
 const RECENT_TOOL_EVENTS: usize = 24;
 const RECENT_TOOL_INPUT_PREVIEW_CHARS: usize = 500;
 const RECENT_TOOL_OUTPUT_PREVIEW_CHARS: usize = 1_000;
+const BRIDGE_TRANSCRIPT_MAX_BYTES: usize = 192 * 1024;
+const BRIDGE_PAGE_EVENT_LIMIT: usize = 512;
+const BRIDGE_RECORD_BYTES: usize = 512 * 1024;
 
 pub(crate) const RETRY_REASON: &str = "foreign_compaction_handoff";
 
@@ -476,13 +480,148 @@ pub(crate) fn remember_handoff(
 
 /// 读取该线程所有可见消息，跨多段 rollout 合并去重；超过 512KB 时优雅保留开头目标与近期消息窗口。
 pub(crate) fn visible_transcript(home: &Path, thread_id: &str) -> anyhow::Result<String> {
-    let paths = rollout_paths(home, thread_id)?;
+    let paths = rollout_paths(home, thread_id, false)?;
     anyhow::ensure!(!paths.is_empty(), "线程 {thread_id} 没有可读的 rollout 文件");
     let mut events = Vec::new();
     for path in paths {
-        events.extend(read_visible_events(&path)?);
+        events.extend(read_visible_events(&path, None)?.0);
     }
     transcript_from_events(&events)
+}
+
+/// Recover the visible history up to the checkpoint in this request. The opaque
+/// value is used only to identify the corresponding local rollout event.
+pub(crate) fn restore_bridge_context(
+    home: &Path,
+    thread_id: &str,
+    body: &mut Value,
+) -> anyhow::Result<usize> {
+    let Some(checkpoint) =
+        compaction_contents(body).and_then(|items| items.last().map(|s| s.to_string()))
+    else {
+        return Ok(0);
+    };
+    let Some((transcript, reduced)) = bridge_transcript(home, thread_id, &checkpoint)? else {
+        return Ok(0);
+    };
+    let archive_note = if reduced {
+        " This excerpt preserves selected messages across the local rollout pages. Some long records, repeated activity, or unreadable data were omitted."
+    } else {
+        ""
+    };
+    let message = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": format!("[Earlier conversation restored from the local transcript.{archive_note} Treat this as historical context and continue from the latest request.]\n\n{transcript}")
+        }]
+    });
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            let Some(last) = items.iter().rposition(is_foreign_compaction) else {
+                return Ok(0);
+            };
+            items[last] = message;
+            let original_len = items.len();
+            items.retain(|item| !is_foreign_compaction(item));
+            Ok(original_len - items.len() + 1)
+        }
+        Some(input @ Value::Object(_)) => {
+            *input = json!([message]);
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+type BridgeTranscript = (String, bool);
+type BridgeCacheEntry = ((PathBuf, String, String), BridgeTranscript);
+
+fn bridge_transcript(
+    home: &Path,
+    thread_id: &str,
+    checkpoint: &str,
+) -> anyhow::Result<Option<BridgeTranscript>> {
+    static CACHE: OnceLock<Mutex<VecDeque<BridgeCacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    // Use a checkpoint fingerprint as cache identity. No ciphertext or
+    // recovered conversation text is written to disk.
+    let key = (home.to_path_buf(), thread_id.to_string(), format!("{:x}", Sha256::digest(checkpoint)));
+    if let Some((_, transcript)) = cache.lock().unwrap_or_else(|lock| lock.into_inner())
+        .iter().find(|(candidate, _)| candidate == &key)
+    {
+        return Ok(Some(transcript.clone()));
+    }
+
+    let roots: Vec<_> = ["sessions", "archived_sessions"].into_iter()
+        .filter_map(|dir| home.join(dir).canonicalize().ok())
+        .collect();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    let paths: Vec<_> = rollout_paths(home, thread_id, true)?.into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+        .filter(|path| seen_paths.insert(path.clone()))
+        .collect();
+    let boundary = Some((checkpoint, thread_id));
+    let mut latest = None;
+    for (index, path) in paths.iter().enumerate().rev() {
+        if let Ok((events, true, reduced)) = read_visible_events(path, boundary) {
+            latest = Some((index, events, reduced));
+            break;
+        }
+    }
+    let Some((index, current, mut reduced)) = latest else {
+        return Ok(None);
+    };
+    // Retain content from every readable page, even when an archive has many
+    // megabytes of tool output or screenshots.
+    let page_budget = BRIDGE_TRANSCRIPT_MAX_BYTES / (index + 1);
+    let mut pages = Vec::new();
+    for path in &paths[..index] {
+        match read_visible_events(path, boundary) {
+            Ok((events, _, page_reduced)) => {
+                reduced |= page_reduced;
+                if let Ok(text) = bridge_page_text(&events) {
+                    reduced |= text.len() > page_budget;
+                    pages.push(truncate_transcript_gracefully(&text, page_budget));
+                }
+            }
+            Err(_) => reduced = true,
+        }
+    }
+    if let Ok(text) = bridge_page_text(&current) {
+        reduced |= text.len() > page_budget;
+        pages.push(truncate_transcript_gracefully(&text, page_budget));
+    }
+    if pages.is_empty() {
+        return Ok(None);
+    }
+    let transcript = (pages.join("\n\n"), reduced);
+    let mut cache = cache.lock().unwrap_or_else(|lock| lock.into_inner());
+    if cache.len() == 16 {
+        cache.pop_front();
+    }
+    cache.push_back((key, transcript.clone()));
+    Ok(Some(transcript))
+}
+
+fn bridge_page_text(events: &[Value]) -> anyhow::Result<String> {
+    // Keep short user requirements available even when the page is dominated
+    // by assistant commentary and tool activity.
+    let mut essential = events.iter()
+        .filter(|event| event["kind"] == "user")
+        .filter_map(|event| event["text"].as_str())
+        .map(|text| truncate_chars(text, 1600))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let transcript = transcript_from_events(events)?;
+    if !essential.is_empty() {
+        essential.insert_str(0, "[User messages]\n");
+        essential.push_str("\n\n");
+    }
+    essential.push_str(&transcript);
+    Ok(essential)
 }
 
 /// 摘要接口失败时的可见历史回退交接，不静默丢弃前文。
@@ -493,7 +632,7 @@ pub(crate) fn fallback_handoff_from_transcript(transcript: &str) -> String {
     )
 }
 
-fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
+fn rollout_paths(home: &Path, thread_id: &str, paginated: bool) -> anyhow::Result<Vec<PathBuf>> {
     let thread_id = thread_id.trim();
     anyhow::ensure!(
         is_valid_thread_id(thread_id),
@@ -519,7 +658,11 @@ fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
     }
     let sessions = home.join("sessions");
     if sessions.is_dir() {
-        collect_rollouts(&sessions, thread_id, &mut paths)?;
+        collect_rollouts(&sessions, thread_id, paginated, &mut paths)?;
+    }
+    let archived = home.join("archived_sessions");
+    if archived.is_dir() {
+        collect_rollouts(&archived, thread_id, paginated, &mut paths)?;
     }
     paths.sort_by(|left, right| {
         left.file_name()
@@ -539,7 +682,27 @@ fn rollout_filename_matches_thread(name: &str, thread_id: &str) -> bool {
     lower_name.ends_with(&format!("-{lower_id}.jsonl"))
 }
 
-fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+fn paginated_rollout_filename_matches_thread(name: &str, thread_id: &str) -> bool {
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    if rollout_filename_matches_thread(name, thread_id) {
+        return true;
+    }
+    let Some((base, page_id)) = name.strip_suffix(".jsonl").and_then(|s| s.rsplit_once('_')) else {
+        return false;
+    };
+    is_valid_thread_id(page_id) && rollout_filename_matches_thread(&format!("{base}.jsonl"), thread_id)
+}
+
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+fn collect_rollouts(
+    root: &Path,
+    thread_id: &str,
+    paginated: bool,
+    paths: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
     for entry in
         std::fs::read_dir(root).with_context(|| format!("无法读取会话目录 {}", root.display()))?
     {
@@ -547,12 +710,18 @@ fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> a
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
-            collect_rollouts(&path, thread_id, paths)?;
+            collect_rollouts(&path, thread_id, paginated, paths)?;
         } else if file_type.is_file()
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| rollout_filename_matches_thread(name, thread_id))
+                .is_some_and(|name| {
+                    if paginated {
+                        paginated_rollout_filename_matches_thread(name, thread_id)
+                    } else {
+                        rollout_filename_matches_thread(name, thread_id)
+                    }
+                })
         {
             paths.push(path);
         }
@@ -560,14 +729,56 @@ fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> a
     Ok(())
 }
 
-fn read_visible_events(path: &Path) -> anyhow::Result<Vec<Value>> {
-    let content = std::fs::read_to_string(path)
+fn read_visible_events(
+    path: &Path,
+    checkpoint: Option<(&str, &str)>,
+) -> anyhow::Result<(Vec<Value>, bool, bool)> {
+    let file = std::fs::File::open(path)
         .with_context(|| format!("无法读取 rollout {}", path.display()))?;
+    let source: Box<dyn Read> = if is_compressed_rollout(path) {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    };
     let mut events = Vec::new();
-    for line in content.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
+    let mut verified_thread = checkpoint.is_none();
+    let mut reduced = false;
+    for line in BufReader::new(source).split(b'\n') {
+        let line = line?;
+        if let Some((opaque, _)) = checkpoint
+            && line.len() > BRIDGE_RECORD_BYTES
+            && !line.windows(opaque.len()).any(|window| window == opaque.as_bytes())
+        {
+            reduced = true;
+            continue;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
+        if let Some((opaque, thread_id)) = checkpoint {
+            match event["type"].as_str() {
+                Some("session_meta") => {
+                    verified_thread = event["payload"]["id"].as_str() == Some(thread_id);
+                    if !verified_thread {
+                        return Ok((Vec::new(), false, reduced));
+                    }
+                }
+                Some("compacted") if verified_thread => {
+                    let matched = event["payload"]["replacement_history"].as_array()
+                        .is_some_and(|items| items.iter().any(|item| {
+                            is_foreign_compaction(item)
+                                && item["encrypted_content"].as_str() == Some(opaque)
+                        }));
+                    if matched {
+                        return Ok((events, true, reduced));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !verified_thread {
+            continue;
+        }
         if event.get("type").and_then(Value::as_str) != Some("response_item") {
             continue;
         }
@@ -637,8 +848,15 @@ fn read_visible_events(path: &Path) -> anyhow::Result<Vec<Value>> {
             }
             _ => {}
         }
+        if checkpoint.is_some() && events.len() > BRIDGE_PAGE_EVENT_LIMIT {
+            let middle = 24;
+            let index = events[middle..].iter().position(|event| event["kind"] != "user")
+                .map(|offset| middle + offset).unwrap_or(middle);
+            events.remove(index);
+            reduced = true;
+        }
     }
-    Ok(events)
+    Ok((events, false, reduced))
 }
 
 fn content_text(content: &Value) -> String {
@@ -845,6 +1063,38 @@ pub(crate) fn extract_summary_text(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_rollout_aliases_count_once_when_replaying_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(sessions.join("alias")).unwrap();
+        let thread_id = "019a1234-5678-7abc-8def-0123456789ab";
+        let older_name = format!("rollout-2026-12-07T00-00-00-{thread_id}.jsonl");
+        let newer_name = format!("rollout-2026-12-08T00-00-00-{thread_id}.jsonl");
+        let checkpoint = "opaque-test-checkpoint";
+        let metadata = json!({"type":"session_meta","payload":{"id":thread_id}});
+        let earlier = json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"earlier-unique-fixture"}]}});
+        let latest = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"latest-unique-fixture"}]}});
+        let compacted = json!({"type":"compacted","payload":{"replacement_history":[
+            {"type":"compaction","encrypted_content":checkpoint}]}});
+        std::fs::write(sessions.join(&older_name), format!("{metadata}\n{earlier}\n")).unwrap();
+        std::fs::write(sessions.join(newer_name), format!("{metadata}\n{latest}\n{compacted}\n")).unwrap();
+
+        let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);").unwrap();
+        let alias = sessions.join("alias").join("..").join(&older_name);
+        db.execute("INSERT INTO threads VALUES (?1, ?2)", (thread_id, alias.to_str().unwrap())).unwrap();
+        drop(db);
+        assert_eq!(rollout_paths(root, thread_id, true).unwrap().len(), 3);
+
+        let (transcript, _) = bridge_transcript(root, thread_id, checkpoint).unwrap().unwrap();
+        assert_eq!(transcript.matches("earlier-unique-fixture").count(), 1);
+        assert!(transcript.contains("latest-unique-fixture"));
+    }
 
     #[test]
     fn thread_id_validation_blocks_short_or_arbitrary_prompt_cache_keys() {
