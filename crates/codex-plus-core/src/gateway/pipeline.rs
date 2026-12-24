@@ -687,6 +687,10 @@ pub(crate) fn stream_cut_off(outcome: &str) -> bool {
         || lower.contains("connection reset")
         || lower.contains("connection closed")
         || lower.contains("unexpected eof")
+        || lower.contains("forcibly closed")
+        || lower.contains("close_notify")
+        || lower.contains("broken pipe")
+        || lower.contains("connection error")
 }
 
 /// 请求日志收尾时调用：流正常结束什么都不做，半途断流补记 Key 失败并撤掉粘性。
@@ -1690,6 +1694,10 @@ mod stream_watch_tests {
             "上游在 message_stop 之前结束了响应流",
             "上游响应流空闲超时（300 秒没有任何数据），放弃这次转发",
             "error decoding response body",
+            "An existing connection was forcibly closed by the remote host (os error 10054)",
+            "peer closed connection without sending TLS close_notify",
+            "broken pipe",
+            "hyper::Error(Body, connection error)",
         ] {
             assert!(stream_cut_off(cut), "{cut}");
         }
@@ -1700,6 +1708,7 @@ mod stream_watch_tests {
             "上游返回了流式错误事件",
             "请求已在请求日志中手动取消",
             "客户端已断开",
+            "客户端提前断开",
         ] {
             assert!(!stream_cut_off(not_cut), "{not_cut}");
         }
@@ -1917,5 +1926,149 @@ mod stream_watch_tests {
             0,
             "本地内存压力不应记入候选熔断/失败"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_chat_completions_pre_output_http_200_cutoff_fails_over_to_backup() {
+        use crate::gateway::route;
+        use crate::gateway::store::{
+            AgentBinding, GatewayGroup, GatewayProvider, GatewaySettings, GroupMember,
+        };
+        use crate::settings::{RelayMode, RelayProfile};
+        use crate::tools::ToolId;
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let (mut socket, _) = primary_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+: keepalive\n\n",
+                )
+                .await
+                .unwrap();
+            drop(socket);
+        });
+
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let backup_task = tokio::spawn(async move {
+            let (mut socket, _) = backup_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-gw-ok\",\"choices\":[{\"delta\":{\"content\":\"gw backup ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let primary_id = "gw-chat-drop-primary";
+        let backup_id = "gw-chat-drop-backup";
+        crate::gateway::key_pool::reset(primary_id);
+        crate::gateway::key_pool::reset(backup_id);
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: primary_id.into(),
+                name: "chat-primary".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::ChatCompletions,
+                base_url: format!("http://{primary_addr}/v1"),
+                api_key: "sk-primary".into(),
+                model_list: "deepseek-v4.1-flash".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: backup_id.into(),
+                name: "chat-backup".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::ChatCompletions,
+                base_url: format!("http://{backup_addr}/v1"),
+                api_key: "sk-backup".into(),
+                model_list: "deepseek-v4.1-flash".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.groups.push(GatewayGroup {
+            id: "chat-drop-group".into(),
+            name: "chat-drop-group".into(),
+            members: vec![
+                GroupMember {
+                    model: format!("{primary_id}/deepseek-v4.1-flash"),
+                    weight: 1,
+                },
+                GroupMember {
+                    model: format!("{backup_id}/deepseek-v4.1-flash"),
+                    weight: 1,
+                },
+            ],
+            ..Default::default()
+        });
+        gateway.bindings.insert(
+            "codex".into(),
+            AgentBinding {
+                enabled: true,
+                model: "group/chat-drop-group".into(),
+                ..Default::default()
+            },
+        );
+
+        let plan =
+            route::resolve_plan(&gateway, &ToolId::Codex, "group/chat-drop-group", None).unwrap();
+        let outcome = open(
+            &BackendSettings::default(),
+            &plan,
+            GatewayRequest {
+                responses_body: json!({
+                    "model": "group/chat-drop-group",
+                    "stream": true,
+                    "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+                }),
+                anthropic: None,
+                user_agent: None,
+                session_headers: Default::default(),
+                live_request_id: None,
+                auto_retry: false,
+                is_stream: true,
+                upstream_path: "/responses",
+                client: None,
+                queue_timeout: Duration::ZERO,
+            },
+        )
+        .await
+        .expect("主候选 Chat 流首字前断流应由网关切到备用候选");
+
+        primary_task.await.unwrap();
+        backup_task.await.unwrap();
+
+        assert_eq!(outcome.trace.relay_id, backup_id);
+        match outcome.upstream {
+            GatewayUpstream::Pipeline(mut resp) => {
+                let mut combined = std::mem::take(&mut resp.stream_prefix);
+                combined.extend_from_slice(&resp.read_body().await.unwrap());
+                let body = String::from_utf8_lossy(&combined);
+                assert!(body.contains("gw backup ok"), "{body}");
+            }
+            GatewayUpstream::Native(_) | GatewayUpstream::Cooling(_) => {
+                panic!("expected Pipeline upstream")
+            }
+        }
+        crate::gateway::key_pool::reset(primary_id);
+        crate::gateway::key_pool::reset(backup_id);
     }
 }

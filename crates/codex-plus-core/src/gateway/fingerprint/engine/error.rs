@@ -10,6 +10,7 @@ impl Error {
         Self(message.into())
     }
 
+    #[allow(dead_code)]
     pub fn message(&self) -> &str {
         &self.0
     }

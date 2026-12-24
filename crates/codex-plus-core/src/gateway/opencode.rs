@@ -686,14 +686,51 @@ fn is_explicit_custom_session(value: &str) -> bool {
     !(trimmed.starts_with('{') && trimmed.ends_with('}'))
 }
 
+fn responses_compatible_base_url(source: &str, plan: Plan, route_base_url: &str) -> String {
+    let trimmed = source.trim().trim_end_matches('#').trim_end_matches('/');
+    let rest = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let is_non_openai_endpoint = segments
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("anthropic") || s.eq_ignore_ascii_case("google"));
+    if !is_non_openai_endpoint
+        && segments
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case("v1") || last.eq_ignore_ascii_case("responses"))
+    {
+        return trimmed.to_string();
+    }
+    if !is_non_openai_endpoint
+        && segments.first().is_some_and(|s| s.eq_ignore_ascii_case("zen"))
+        && let Some(default_base) = base_url_of(plan.catalog_id())
+    {
+        return default_base.to_string();
+    }
+    route_base_url.to_string()
+}
+
 /// 发往 OpenCode 网关前：按模型换成它所在的协议和地址，并带上会话头。不是 OpenCode 的地址原样返回。
 pub fn prepare(relay: &mut RelayProfile, model: &str, seed: Option<&str>) -> Result<(), String> {
-    let Some(plan) = plan_of(source_base_url(relay)) else {
+    let source = source_base_url(relay).to_string();
+    let Some(plan) = plan_of(&source) else {
         return Ok(());
     };
+    let configured_protocol = relay.protocol_for_model(model);
     let route = route_for(plan, model)?;
-    relay.protocol = route.protocol;
-    relay.base_url = route.base_url;
+    // 用户为 OpenCode Go / Zen 的 OpenAI 兼容模型配置了 Responses 协议时，
+    // 保留 Responses 与 Responses 兼容入口地址，避免在聚合模式下被强制降级成
+    // Chat Completions 导致上游提示词缓存命中率骤降（#3933）；
+    // Anthropic 专属模型（Claude / MiniMax / 部分 Qwen）仍须切到 AnthropicMessages。
+    if configured_protocol == RelayProtocol::Responses
+        && route.protocol == RelayProtocol::ChatCompletions
+    {
+        relay.protocol = RelayProtocol::Responses;
+        relay.base_url = responses_compatible_base_url(&source, plan, &route.base_url);
+    } else {
+        relay.protocol = route.protocol;
+        relay.base_url = route.base_url;
+    }
     relay.upstream_base_url.clear();
     // 清理旧的逐模型协议覆盖，避免 protocol_proxy 按陈旧 model_protocols 改回与新 base_url 冲突的协议（#3933）。
     relay.model_protocols.clear();
@@ -1030,6 +1067,86 @@ mod tests {
         assert_eq!(
             base_url_of("opencode-go"),
             Some("https://opencode.ai/zen/go/v1")
+        );
+    }
+
+    #[test]
+    fn prepare_preserves_responses_for_openai_compatible_models_and_keeps_anthropic_required() {
+        // #3933：用户为 OpenCode Go 配置 Responses 协议时，OpenAI 兼容模型保留 Responses 与兼容地址，
+        // 避免聚合模式强行降级为 ChatCompletions 导致前缀缓存命中率骤降。
+        let mut go_responses = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_responses, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_responses.protocol, RelayProtocol::Responses);
+        assert_eq!(go_responses.base_url, "https://opencode.ai/zen/go/v1");
+        assert!(go_responses.model_protocols.is_empty());
+
+        // 不带 /v1 的 /zen/go 地址归一为 /zen/go/v1。
+        let mut go_short = RelayProfile {
+            base_url: "https://opencode.ai/zen/go".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_short, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_short.protocol, RelayProtocol::Responses);
+        assert_eq!(go_short.base_url, "https://opencode.ai/zen/go/v1");
+
+        // 已是 /inference/go/anthropic/v1 的旧地址不能直接拼 /responses，回退到 OpenAI 兼容入口。
+        let mut go_from_anthropic = RelayProfile {
+            base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_from_anthropic, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_from_anthropic.protocol, RelayProtocol::Responses);
+        assert_eq!(
+            go_from_anthropic.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
+        // 逐模型 model_protocols 指定 Responses 时同样保留 Responses。
+        let mut per_model_responses = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            model_protocols: [("deepseek-v4.1-flash".into(), RelayProtocol::Responses)]
+                .into_iter()
+                .collect(),
+            ..RelayProfile::default()
+        };
+        prepare(&mut per_model_responses, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(per_model_responses.protocol, RelayProtocol::Responses);
+        assert_eq!(per_model_responses.base_url, "https://opencode.ai/zen/go/v1");
+
+        // 逐模型显式指定 ChatCompletions 或供应商默认就是 ChatCompletions 时，照常走 ChatCompletions。
+        let mut per_model_chat = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model_protocols: [("deepseek-v4.1-flash".into(), RelayProtocol::ChatCompletions)]
+                .into_iter()
+                .collect(),
+            ..RelayProfile::default()
+        };
+        prepare(&mut per_model_chat, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(per_model_chat.protocol, RelayProtocol::ChatCompletions);
+        assert_eq!(
+            per_model_chat.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
+        // Anthropic 专属模型（如 Claude）即便供应商配了 Responses，仍必须切到 AnthropicMessages。
+        let mut anthropic_only = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut anthropic_only, "claude-haiku-5-5", Some("conv-go")).unwrap();
+        assert_eq!(anthropic_only.protocol, RelayProtocol::AnthropicMessages);
+        assert_eq!(
+            anthropic_only.base_url,
+            "https://opencode.ai/inference/go/anthropic/v1"
         );
     }
 }

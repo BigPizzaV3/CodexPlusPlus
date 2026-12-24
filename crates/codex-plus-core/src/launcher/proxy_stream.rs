@@ -5,7 +5,19 @@ use super::{ExtensionResponseSink, ProxyRequestLog, SseSink, observe_protocol_pr
 use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse};
 use crate::request_log::FinalResponseUsage;
 
-/// HTTP 头已写出。只有中间件、末尾事件和连接都正常收尾后，才确认交付。
+pub(crate) fn is_benign_shutdown_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+/// HTTP 头已写出。只有中间件和末尾事件都正常写出后，才确认交付；
+/// 客户端收到完成事件后立即关闭 TCP（Windows 上 `shutdown()` 可能报 WSAECONNRESET）
+/// 不应把已完成的 200 流误记为「响应流未完成」（#3952）。
 pub(super) async fn deliver_http_stream(
     stream: &mut tokio::net::TcpStream,
     upstream: &mut UpstreamProxyResponse,
@@ -23,13 +35,22 @@ pub(super) async fn deliver_http_stream(
         &mut sink, upstream, request, session_headers, session_headers.thread_id,
         foreign_client, &mut terminal, log,
     ).await?;
-    sink.finish().await?;
-    sink.inner.inner.shutdown().await?;
+    if let Err(error) = sink.finish().await {
+        if log.entry.stream_outcome.is_none() {
+            log.record_stream(Some("客户端提前断开"), None, Some(error.to_string()));
+        }
+        return Err(error.into());
+    }
     if result.0.is_none() {
         log.record_stream(None, None, None);
         if sink.is_unmodified() {
             log.record_final_response(terminal);
         }
+    }
+    if let Err(error) = sink.inner.inner.shutdown().await
+        && !(result.0.is_none() && is_benign_shutdown_error(&error))
+    {
+        return Err(error.into());
     }
     Ok(result)
 }
@@ -62,7 +83,7 @@ pub(crate) async fn forward_upstream_stream<S: SseSink>(
         if let Some(reason) = failure.as_deref() {
             log.record_stream(Some(reason), None, detail.clone());
         }
-        sink.send(&output).await?;
+        super::send_downstream_chunk(sink, &output, log).await?;
         (failure, detail, first_output)
     } else if let Some(context) = upstream.web_search_context.take() {
         let wait = super::UpstreamWait::new(Some(&id), &context.settings);

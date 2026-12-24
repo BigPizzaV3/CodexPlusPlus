@@ -3704,7 +3704,7 @@ pub(crate) mod proxy_memory;
 mod proxy_stream;
 pub(crate) mod ssh_relay;
 mod web_search_stream;
-pub(crate) use proxy_stream::forward_upstream_stream;
+pub(crate) use proxy_stream::{forward_upstream_stream, is_benign_shutdown_error};
 
 fn protocol_proxy_memory_route(
     opener: &ProxyOpener,
@@ -4168,9 +4168,13 @@ async fn handle_protocol_proxy_connection_inner(
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(exec_succeeded);
             }
-            stream.shutdown().await?;
             if exec_succeeded {
                 request_log.record_stream(None, None, None);
+            }
+            if let Err(error) = stream.shutdown().await
+                && !(exec_succeeded && proxy_stream::is_benign_shutdown_error(&error))
+            {
+                return Err(error.into());
             }
             return Ok(());
         }
@@ -6317,6 +6321,23 @@ pub(crate) trait SseSink {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()>;
 }
 
+/// 向下游写出流式数据块；如果下游提前断开且尚未记录上游失败，
+/// 标记为「客户端提前断开」而不是在 Drop 时落入模糊的「响应流未完成」（#3952）。
+pub(crate) async fn send_downstream_chunk<S: SseSink>(
+    sink: &mut S,
+    bytes: &[u8],
+    request_log: &mut ProxyRequestLog,
+) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    sink.send(bytes).await.inspect_err(|error| {
+        if request_log.entry.stream_outcome.is_none() {
+            request_log.record_stream(Some("客户端提前断开"), None, Some(error.to_string()));
+        }
+    })
+}
+
 impl SseSink for tokio::net::TcpStream {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write_all(bytes).await
@@ -6570,10 +6591,10 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 let detail = transformer.take_failure_detail();
                 let failure = transformer.finish().expect("failed stream has a reason");
                 request_log.record_stream(Some(&failure), None, detail.clone());
-                stream.send(&out).await?;
+                send_downstream_chunk(stream, &out, request_log).await?;
                 return Ok((Some(failure), detail, first_output_at_ms));
             }
-            stream.send(&out).await?;
+            send_downstream_chunk(stream, &out, request_log).await?;
         }
         // 预读前缀也可能已经包含完成帧。部分中转在 response.completed 后仍发心跳或不关流，
         // 不应一直占住会话。短暂接收尾部的失败和 HTTP 结束信号，心跳不能重置这个截止点。
@@ -6610,10 +6631,10 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         let detail = transformer.take_failure_detail();
                         let failure = transformer.finish().expect("failed stream has a reason");
                         request_log.record_stream(Some(&failure), None, detail.clone());
-                        stream.send(&out).await?;
+                        send_downstream_chunk(stream, &out, request_log).await?;
                         return Ok((Some(failure), detail, first_output_at_ms));
                     }
-                    stream.send(&out).await?;
+                    send_downstream_chunk(stream, &out, request_log).await?;
                 }
                 Err(reason) => {
                     // 断流（含空闲超时）时仍在暂存的消息原样补写，不丢事件。
@@ -6621,7 +6642,16 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                     let detail = transformer.take_failure_detail();
                     request_log.record_stream(Some(&reason), None, detail.clone());
                     if !pending.is_empty() {
-                        stream.send(&pending).await?;
+                        send_downstream_chunk(stream, &pending, request_log).await?;
+                    }
+                    // 尚未送出终态事件时补发合成 response.failed（stream_error），
+                    // 与 Chat / Anthropic / Gemini 保持一致，避免客户端误把断流当成正常截断（#3952）。
+                    if !transformer.has_completed() && !transformer.has_failed() {
+                        let failed = crate::protocol_proxy::synthetic_responses_stream_error_event(
+                            "上游响应流读取失败",
+                            "stream_error",
+                        );
+                        send_downstream_chunk(stream, &failed, request_log).await?;
                     }
                     return Ok((
                         Some(reason),
@@ -6642,7 +6672,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             request_log.record_stream(Some(reason), None, detail.clone());
         }
         if !pending.is_empty() {
-            stream.send(&pending).await?;
+            send_downstream_chunk(stream, &pending, request_log).await?;
         }
         *final_response_usage = terminal;
         return Ok((failure, detail, first_output_at_ms));
@@ -6664,7 +6694,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
                     }
                     if !converted.is_empty() {
-                        stream.send(&converted).await?;
+                        send_downstream_chunk(stream, &converted, request_log).await?;
                     }
                     if converter.has_failed() {
                         return Ok((
@@ -6680,7 +6710,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         Some("stream_error".to_string()),
                     );
                     request_log.record_stream(Some(&reason), converter.request_usage(), None);
-                    stream.send(&failed).await?;
+                    send_downstream_chunk(stream, &failed, request_log).await?;
                     return Ok((
                         Some(reason),
                         None,
@@ -6697,7 +6727,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 Some("stream_incomplete".to_string()),
             );
             request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
-            stream.send(&failed).await?;
+            send_downstream_chunk(stream, &failed, request_log).await?;
             return Ok((
                 Some("上游缺少完成事件".to_string()),
                 None,
@@ -6706,7 +6736,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         }
         let tail = converter.finish();
         request_log.entry.usage = converter.request_usage();
-        stream.send(&tail).await?;
+        send_downstream_chunk(stream, &tail, request_log).await?;
         return Ok((None, None, first_output_at_ms));
     }
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Gemini {
@@ -6732,7 +6762,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
                     }
                     if !converted.is_empty() {
-                        stream.send(&converted).await?;
+                        send_downstream_chunk(stream, &converted, request_log).await?;
                     }
                     if converter.has_failed() {
                         return Ok((
@@ -6748,7 +6778,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         Some("stream_error".to_string()),
                     );
                     request_log.record_stream(Some(&reason), converter.request_usage(), None);
-                    stream.send(&failed).await?;
+                    send_downstream_chunk(stream, &failed, request_log).await?;
                     return Ok((
                         Some(reason),
                         None,
@@ -6763,7 +6793,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 Some("stream_incomplete".to_string()),
             );
             request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
-            stream.send(&failed).await?;
+            send_downstream_chunk(stream, &failed, request_log).await?;
             return Ok((
                 Some("上游缺少完成事件".to_string()),
                 None,
@@ -6772,51 +6802,75 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         }
         let tail = converter.finish();
         request_log.entry.usage = converter.request_usage();
-        stream.send(&tail).await?;
+        send_downstream_chunk(stream, &tail, request_log).await?;
         return Ok((None, None, first_output_at_ms));
     }
     let mut converter = request
         .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
         .unwrap_or_default();
-    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
-        match next {
-            Ok(bytes) => {
-                observe_protocol_proxy_output(
-                    &bytes, &mut first_output_at_ms, live_request_id,
-                );
-                let converted = converter.push_bytes(&bytes);
-                request_log.entry.usage = converter.request_usage();
-                if converter.has_failed() {
-                    request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+    // 代理预读过的 Chat SSE 开头必须先送入转换器，再继续读后续 chunk（#3952）。
+    if !prefix.is_empty() {
+        observe_protocol_proxy_output(prefix, &mut first_output_at_ms, live_request_id);
+        let converted = converter.push_bytes(prefix);
+        request_log.entry.usage = converter.request_usage();
+        if converter.has_failed() {
+            request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+        }
+        send_downstream_chunk(stream, &converted, request_log).await?;
+        if converter.has_failed() {
+            return Ok((
+                Some("上游返回了流式错误事件".to_string()),
+                None,
+                first_output_at_ms,
+            ));
+        }
+    }
+    if converter.saw_done() {
+        if check_body_end && !chat_body_end_verified(&mut chunks).await {
+            record_chat_converter_usage(thread_id, &converter);
+            return Ok((None, None, first_output_at_ms));
+        }
+    } else {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+            match next {
+                Ok(bytes) => {
+                    observe_protocol_proxy_output(
+                        &bytes, &mut first_output_at_ms, live_request_id,
+                    );
+                    let converted = converter.push_bytes(&bytes);
+                    request_log.entry.usage = converter.request_usage();
+                    if converter.has_failed() {
+                        request_log.record_stream(Some("上游返回了流式错误事件"), None, None);
+                    }
+                    send_downstream_chunk(stream, &converted, request_log).await?;
+                    if converter.has_failed() {
+                        return Ok((
+                            Some("上游返回了流式错误事件".to_string()),
+                            None,
+                            first_output_at_ms,
+                        ));
+                    }
+                    if converter.saw_done() {
+                        if check_body_end && !chat_body_end_verified(&mut chunks).await {
+                            record_chat_converter_usage(thread_id, &converter);
+                            return Ok((None, None, first_output_at_ms));
+                        }
+                        break;
+                    }
                 }
-                stream.send(&converted).await?;
-                if converter.has_failed() {
+                Err(reason) => {
+                    let failed = converter.fail(
+                        "上游响应流读取失败".to_string(),
+                        Some("stream_error".to_string()),
+                    );
+                    request_log.record_stream(Some(&reason), converter.request_usage(), None);
+                    send_downstream_chunk(stream, &failed, request_log).await?;
                     return Ok((
-                        Some("上游返回了流式错误事件".to_string()),
+                        Some(reason),
                         None,
                         first_output_at_ms,
                     ));
                 }
-                if converter.saw_done() {
-                    if check_body_end && !chat_body_end_verified(&mut chunks).await {
-                        record_chat_converter_usage(thread_id, &converter);
-                        return Ok((None, None, first_output_at_ms));
-                    }
-                    break;
-                }
-            }
-            Err(reason) => {
-                let failed = converter.fail(
-                    "上游响应流读取失败".to_string(),
-                    Some("stream_error".to_string()),
-                );
-                request_log.record_stream(Some(&reason), converter.request_usage(), None);
-                stream.send(&failed).await?;
-                return Ok((
-                    Some(reason),
-                    None,
-                    first_output_at_ms,
-                ));
             }
         }
     }
@@ -6826,11 +6880,11 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     if converter.has_failed() {
         let reason = "上游返回了流式错误事件";
         request_log.record_stream(Some(reason), None, None);
-        stream.send(&last).await?;
+        send_downstream_chunk(stream, &last, request_log).await?;
         return Ok((Some(reason.to_string()), None, first_output_at_ms));
     }
     if !last.is_empty() {
-        stream.send(&last).await?;
+        send_downstream_chunk(stream, &last, request_log).await?;
     }
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
@@ -6839,7 +6893,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             Some("stream_incomplete".to_string()),
         );
         request_log.record_stream(Some("上游缺少完成事件"), converter.request_usage(), None);
-        stream.send(&failed).await?;
+        send_downstream_chunk(stream, &failed, request_log).await?;
         return Ok((
             Some("上游缺少完成事件".to_string()),
             None,
@@ -6848,7 +6902,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     }
     let tail = converter.finish();
     request_log.entry.usage = converter.request_usage();
-    stream.send(&tail).await?;
+    send_downstream_chunk(stream, &tail, request_log).await?;
     record_chat_converter_usage(thread_id, &converter);
     *final_response_usage = converter.final_response_usage();
     // 流式 Chat 上游的用量也要进请求日志和网关用量统计（#2803）。

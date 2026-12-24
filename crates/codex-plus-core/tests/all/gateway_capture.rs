@@ -545,3 +545,96 @@ async fn replay_direct_to_provider_converts_chat_inbound_and_calls_upstream() {
     assert!(result.target_label.contains("Direct Mock"));
     assert!(result.target_label.contains("gpt-5-mini"));
 }
+
+#[tokio::test]
+async fn protocol_proxy_records_outbound_capture_for_responses_and_chat_upstreams() {
+    let _guard = CaptureStateGuard::new(true);
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-cap",
+            "object": "chat.completion",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "captured ok" },
+                "finish_reason": "stop"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let req_id = "cap-protocol-proxy-chat";
+    let inbound_body = serde_json::to_string(&json!({
+        "model": "deepseek-v4.1-flash",
+        "stream": false,
+        "instructions": "sys prompt",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "hello capture" }]
+        }]
+    }))
+    .unwrap();
+    capture::begin_capture(
+        req_id,
+        "codex",
+        "POST",
+        "/gw/codex/v1/responses",
+        "deepseek-v4.1-flash",
+        false,
+        &[("content-type".into(), "application/json".into())],
+        inbound_body.as_bytes(),
+    );
+
+    let relay = RelayProfile {
+        id: "cap-relay-chat".to_string(),
+        name: "Capture Chat Relay".to_string(),
+        base_url: format!("{}/v1", server.uri()),
+        api_key: "sk-secret-must-not-leak".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        ..RelayProfile::default()
+    };
+
+    let response = codex_plus_core::protocol_proxy::open_responses_proxy_request_for_relay(
+        &inbound_body,
+        BackendSettings::default(),
+        codex_plus_core::protocol_proxy::ForcedRelay {
+            relay,
+            upstream_model: Some("deepseek-v4.1-flash".to_string()),
+            auto_retry: false,
+            gateway_retry: None,
+        },
+        None,
+        "/responses",
+        codex_plus_core::protocol_proxy::ProxySessionHeaders::default(),
+        Some(req_id),
+    )
+    .await
+    .expect("protocol_proxy request succeeds");
+    assert_eq!(response.status_code, 200);
+
+    let captured = capture::get_capture(req_id).expect("capture entry exists");
+    assert_eq!(captured.wire_api, "chatCompletions");
+    assert_eq!(captured.relay_id, "cap-relay-chat");
+    assert_eq!(captured.relay_name, "Capture Chat Relay");
+    assert_eq!(captured.upstream_model, "deepseek-v4.1-flash");
+    assert_eq!(
+        captured.outbound_url.as_deref(),
+        Some(format!("{}/v1/chat/completions", server.uri()).as_str())
+    );
+    let outbound = captured
+        .outbound_request
+        .expect("protocol_proxy 必须记录出站请求体");
+    assert!(!outbound.content.contains("sk-secret-must-not-leak"));
+    let parsed: serde_json::Value = serde_json::from_str(&outbound.content).unwrap();
+    assert_eq!(parsed["model"], "deepseek-v4.1-flash");
+    assert_eq!(parsed["messages"][0]["role"], "system");
+    assert_eq!(parsed["messages"][0]["content"], "sys prompt");
+    assert_eq!(parsed["messages"][1]["role"], "user");
+    assert_eq!(parsed["messages"][1]["content"], "hello capture");
+}

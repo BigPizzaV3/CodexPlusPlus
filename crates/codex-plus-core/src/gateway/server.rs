@@ -1719,15 +1719,15 @@ async fn handle_claude_messages(
                     if super::capture::is_enabled() {
                         super::capture::set_downstream_response(&live_request_id, 200, restored.as_bytes());
                     }
-                    stream.write_all(restored.as_bytes()).await?;
+                    write_downstream_stream_bytes(stream, restored.as_bytes(), &mut request_log).await?;
                 } else {
                     if super::capture::is_enabled() {
                         super::capture::set_downstream_response(&live_request_id, 200, &sse);
                     }
-                    stream.write_all(&sse).await?;
+                    write_downstream_stream_bytes(stream, &sse, &mut request_log).await?;
                 }
-                stream.shutdown().await?;
                 request_log.record_stream(None, None, None);
+                shutdown_downstream_after_delivery(stream, true).await?;
                 return Ok(());
             }
             if wants_stream {
@@ -1774,7 +1774,12 @@ async fn handle_claude_messages(
                         remote_addr_text.as_deref(),
                     );
                 }
-                delivery?;
+                if let Err(error) = delivery {
+                    if request_log.entry.stream_outcome.is_none() {
+                        request_log.record_stream(Some("客户端提前断开"), None, Some(error.to_string()));
+                    }
+                    return Err(error.into());
+                }
                 if !tail.is_empty() {
                     if let Some(restorer) = sink.restorer.as_mut()
                         && let Ok(text) = std::str::from_utf8(&tail)
@@ -1784,13 +1789,13 @@ async fn handle_claude_messages(
                             if super::capture::is_enabled() {
                                 super::capture::append_downstream_response(&live_request_id, Some(200), restored.as_bytes());
                             }
-                            sink.inner.write_all(restored.as_bytes()).await?;
+                            write_downstream_stream_bytes(sink.inner, restored.as_bytes(), &mut request_log).await?;
                         }
                     } else {
                         if super::capture::is_enabled() {
                             super::capture::append_downstream_response(&live_request_id, Some(200), &tail);
                         }
-                        sink.inner.write_all(&tail).await?;
+                        write_downstream_stream_bytes(sink.inner, &tail, &mut request_log).await?;
                     }
                 }
                 if let Some(restorer) = sink.restorer.as_mut() {
@@ -1799,13 +1804,13 @@ async fn handle_claude_messages(
                         if super::capture::is_enabled() {
                             super::capture::append_downstream_response(&live_request_id, Some(200), flushed.as_bytes());
                         }
-                        sink.inner.write_all(flushed.as_bytes()).await?;
+                        write_downstream_stream_bytes(sink.inner, flushed.as_bytes(), &mut request_log).await?;
                     }
                 }
-                stream.shutdown().await?;
                 if failure.is_none() {
                     request_log.record_stream(None, None, None);
                 }
+                shutdown_downstream_after_delivery(stream, failure.is_none()).await?;
                 return Ok(());
             }
             let (responses_json, usage) = match read_pipeline_json(&mut response, &response_context, Some(live_request_id.as_str())).await {
@@ -1833,7 +1838,7 @@ async fn handle_claude_messages(
                 super::capture::set_downstream_response(&live_request_id, 200, &body_bytes);
             }
             write_http_response(stream, "200 OK", JSON, &body_bytes).await?;
-            stream.shutdown().await?;
+            shutdown_downstream_after_delivery(stream, true).await?;
             Ok(())
         }
     }
@@ -1967,9 +1972,9 @@ async fn write_native(
             if super::capture::is_enabled() {
                 super::capture::set_downstream_response(&request_log.entry.id, 200, &sse);
             }
-            stream.write_all(&sse).await?;
-            stream.shutdown().await?;
+            write_downstream_stream_bytes(stream, &sse, request_log).await?;
             request_log.record_stream(None, None, None);
+            shutdown_downstream_after_delivery(stream, true).await?;
             return Ok(());
         }
         let mut out_body = body;
@@ -1982,8 +1987,8 @@ async fn write_native(
             super::capture::set_downstream_response(&request_log.entry.id, 200, &out_body);
         }
         write_http_response(stream, "200 OK", &response.content_type, &out_body).await?;
-        stream.shutdown().await?;
         request_log.record_stream(None, None, None);
+        shutdown_downstream_after_delivery(stream, true).await?;
         return Ok(());
     }
     write_stream_headers(stream).await?;
@@ -2030,13 +2035,13 @@ async fn write_native(
                             if super::capture::is_enabled() {
                                 super::capture::append_downstream_response(&request_log.entry.id, Some(200), &out);
                             }
-                            stream.write_all(&out).await?;
+                            write_downstream_stream_bytes(stream, &out, request_log).await?;
                         }
                     } else {
                         if super::capture::is_enabled() {
                             super::capture::append_downstream_response(&request_log.entry.id, Some(200), &bytes);
                         }
-                        stream.write_all(&bytes).await?;
+                        write_downstream_stream_bytes(stream, &bytes, request_log).await?;
                     }
                 }
             }
@@ -2056,7 +2061,7 @@ async fn write_native(
             if super::capture::is_enabled() {
                 super::capture::append_downstream_response(&request_log.entry.id, Some(200), &flushed);
             }
-            stream.write_all(&flushed).await?;
+            write_downstream_stream_bytes(stream, &flushed, request_log).await?;
         }
     }
     if failure.is_none() && !observer.stopped {
@@ -2072,10 +2077,36 @@ async fn write_native(
             None,
             remote_addr_text,
         );
-    }
-    stream.shutdown().await?;
-    if failure.is_none() {
+    } else {
         request_log.record_stream(None, observer.usage(), None);
+    }
+    shutdown_downstream_after_delivery(stream, failure.is_none()).await?;
+    Ok(())
+}
+
+async fn write_downstream_stream_bytes(
+    stream: &mut tokio::net::TcpStream,
+    bytes: &[u8],
+    request_log: &mut ProxyRequestLog,
+) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    stream.write_all(bytes).await.inspect_err(|error| {
+        if request_log.entry.stream_outcome.is_none() {
+            request_log.record_stream(Some("客户端提前断开"), None, Some(error.to_string()));
+        }
+    })
+}
+
+async fn shutdown_downstream_after_delivery(
+    stream: &mut tokio::net::TcpStream,
+    succeeded: bool,
+) -> std::io::Result<()> {
+    if let Err(error) = stream.shutdown().await
+        && !(succeeded && crate::launcher::is_benign_shutdown_error(&error))
+    {
+        return Err(error);
     }
     Ok(())
 }

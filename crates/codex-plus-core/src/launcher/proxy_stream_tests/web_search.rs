@@ -2759,3 +2759,231 @@ async fn web_search_live_stream_passes_client_tool_calls_through() {
     // 客户端工具必须交还 Codex 执行，不能在这里发起二段模型请求。
     assert!(model_server.received_requests().await.unwrap().len() == 1);
 }
+
+#[tokio::test]
+async fn deliver_http_stream_keeps_success_when_client_closes_after_completed() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        let (response, mut upstream_socket) = open_sse(ANSWER).await;
+        upstream_socket.shutdown().await.unwrap();
+        let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+        upstream.web_search_context = None;
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+
+        // 客户端收到 response.completed 后立刻关连接（Windows 上常导致服务端 shutdown() 报 WSAECONNRESET）。
+        let reader_task = tokio::spawn(async move {
+            let mut client = client;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = client.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&buf).contains("event: response.completed") {
+                    drop(client);
+                    break;
+                }
+            }
+        });
+
+        let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, true);
+        log.record_upstream(&upstream);
+        let (failure, _) = deliver_http_stream(
+            &mut writer,
+            &mut upstream,
+            "/responses",
+            None,
+            ProxySessionHeaders::default(),
+            false,
+            &mut log,
+        )
+        .await
+        .expect("完成事件已写出后关闭连接不应报错");
+        reader_task.await.unwrap();
+        assert_eq!(failure, None);
+        assert!(log.entry.success);
+        assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mid_stream_downstream_write_error_marks_client_disconnect() {
+    struct FailingSink;
+    impl crate::launcher::SseSink for FailingSink {
+        async fn send(&mut self, _bytes: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+    }
+
+    let (response, mut upstream_socket) = open_sse(ANSWER).await;
+    upstream_socket.shutdown().await.unwrap();
+    let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+    upstream.web_search_context = None;
+
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, true);
+    log.record_upstream(&upstream);
+    let mut sink = FailingSink;
+    let err = crate::launcher::forward_upstream_stream(
+        &mut sink,
+        &mut upstream,
+        None,
+        ProxySessionHeaders::default(),
+        None,
+        false,
+        &mut None,
+        &mut log,
+    )
+    .await
+    .expect_err("下游写失败应返回 Err");
+    assert!(err.to_string().contains("broken pipe"), "{err}");
+    assert!(!log.entry.success);
+    assert_eq!(log.entry.stream_outcome.as_deref(), Some("客户端提前断开"));
+}
+
+#[tokio::test]
+async fn responses_passthrough_mid_stream_read_error_emits_synthetic_failed_event() {
+    struct CollectSink(Vec<u8>);
+    impl crate::launcher::SseSink for CollectSink {
+        async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    // 构造 chunked 传输并在未发完当前 chunk 时强行断开，让 reqwest bytes_stream 产出读取 Err。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut socket).await.unwrap();
+        let first_event = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n";
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n50\r\npartial",
+            first_event.len(),
+            first_event
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        drop(socket);
+    });
+
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+    let mut upstream = crate::launcher::final_response_gateway_tests::final_upstream();
+    upstream.wire_api = UpstreamWireApi::Responses;
+    upstream.response = Some(response);
+
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, true);
+    log.record_upstream(&upstream);
+    let mut sink = CollectSink(Vec::new());
+    let (failure, _) = crate::launcher::forward_upstream_stream(
+        &mut sink,
+        &mut upstream,
+        None,
+        ProxySessionHeaders::default(),
+        None,
+        false,
+        &mut None,
+        &mut log,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert!(failure.is_some(), "中途断流必须记录失败原因");
+    assert!(!log.entry.success);
+    let body = String::from_utf8(sink.0).unwrap();
+    assert!(body.contains("event: response.created"), "{body}");
+    assert!(body.contains("event: response.failed"), "{body}");
+    assert!(body.contains("\"code\":\"stream_error\""), "{body}");
+}
+
+#[tokio::test]
+async fn chat_completions_stream_prefix_is_forwarded_to_converter() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        // 场景 1：prefix 含首段正文，其余由上游流补齐。
+        let first_chunk = "data: {\"id\":\"chatcmpl-p1\",\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n";
+        let rest = concat!(
+            "data: {\"id\":\"chatcmpl-p1\",\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (response, mut socket) = open_sse(rest).await;
+        socket.shutdown().await.unwrap();
+        let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+        upstream.web_search_context = None;
+        upstream.stream_prefix = first_chunk.as_bytes().to_vec();
+        let (body, log) = delivered(upstream).await;
+        assert!(body.contains("\"delta\":\"hel\""), "{body}");
+        assert!(body.contains("\"delta\":\"lo\""), "{body}");
+        assert_eq!(body.matches("event: response.completed").count(), 1);
+        assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+
+        // 场景 2：短响应（如 codex-auto-review）整个回答和 [DONE] 都已在 prefix 中，不挂等上游 EOF。
+        let (response2, _keep_open_socket) = open_sse("").await;
+        let mut upstream2 = live_fixture(response2, "http://127.0.0.1:1");
+        upstream2.web_search_context = None;
+        upstream2.stream_prefix = ANSWER.as_bytes().to_vec();
+        let (body2, log2) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            delivered(upstream2),
+        )
+        .await
+        .expect("prefix 已含 [DONE] 时不应挂等上游 EOF");
+        assert!(body2.contains("\"delta\":\"answer\""), "{body2}");
+        assert_eq!(body2.matches("event: response.completed").count(), 1);
+        assert_eq!(log2.entry.stream_outcome.as_deref(), Some("ok"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn web_search_stream_preserves_chat_completions_stream_prefix() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        // 场景 1：启用 web_search_context 时，首段 delta 已在 stream_prefix 中、其余由响应流补齐。
+        let first_chunk = "data: {\"id\":\"chatcmpl-ws-p1\",\"choices\":[{\"delta\":{\"content\":\"search \"}}]}\n\n";
+        let rest = concat!(
+            "data: {\"id\":\"chatcmpl-ws-p1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (response, mut socket) = open_sse(rest).await;
+        socket.shutdown().await.unwrap();
+        let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+        assert!(upstream.web_search_context.is_some());
+        upstream.stream_prefix = first_chunk.as_bytes().to_vec();
+        let (body, log) = delivered(upstream).await;
+        assert!(body.contains("\"delta\":\"search \""), "{body}");
+        assert!(body.contains("\"delta\":\"ok\""), "{body}");
+        assert_eq!(body.matches("event: response.completed").count(), 1);
+        assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+
+        // 场景 2：整段短响应 + [DONE] 已全部落在 stream_prefix 中，同样不能丢弃或挂等上游 EOF。
+        let (response2, _keep_open_socket) = open_sse("").await;
+        let mut upstream2 = live_fixture(response2, "http://127.0.0.1:1");
+        assert!(upstream2.web_search_context.is_some());
+        upstream2.stream_prefix = ANSWER.as_bytes().to_vec();
+        let (body2, log2) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            delivered(upstream2),
+        )
+        .await
+        .expect("web_search 路径下 prefix 已含 [DONE] 时不应挂等上游 EOF");
+        assert!(body2.contains("\"delta\":\"answer\""), "{body2}");
+        assert_eq!(body2.matches("event: response.completed").count(), 1);
+        assert_eq!(log2.entry.stream_outcome.as_deref(), Some("ok"));
+    })
+    .await;
+}

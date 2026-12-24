@@ -31,7 +31,7 @@ struct SearchStream<'a, S> {
 
 impl<S: SseSink> SearchStream<'_, S> {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.sink.send(bytes).await
+        super::send_downstream_chunk(self.sink, bytes, self.log).await
     }
 
     async fn wait<T>(&mut self, future: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
@@ -66,8 +66,9 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
     let mut converter = crate::protocol_proxy::ChatSseToResponsesConverter::with_web_search_orchestration(
         &context.original_request,
     );
+    let first_prefix = std::mem::take(&mut upstream.stream_prefix);
     let result = Box::pin(forward_web_search_after_headers(
-        &mut stream, &mut converter, context, session_headers, upstream.take_response()?,
+        &mut stream, &mut converter, context, session_headers, &first_prefix, upstream.take_response()?,
     )).await;
     if let Some(usage) = converter.request_usage() {
         stream.log.entry.usage = Some(usage);
@@ -76,10 +77,13 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
         Ok(reason) => reason,
         Err(error) => {
             let reason = error.to_string();
-            stream.log.record_stream(Some(&reason), None, None);
             if error.is::<std::io::Error>() {
+                if stream.log.entry.stream_outcome.is_none() {
+                    stream.log.record_stream(Some("客户端提前断开"), None, Some(reason));
+                }
                 return Err(error);
             }
+            stream.log.record_stream(Some(&reason), None, None);
             if !converter.has_failed() {
                 let failed = converter.fail_web_search_calls(reason.clone(), Some("stream_error".into()));
                 stream.send(&failed).await?;
@@ -100,9 +104,10 @@ async fn forward_web_search_after_headers(
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
     context: Box<crate::protocol_proxy::WebSearchExecutionContext>,
     session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+    first_prefix: &[u8],
     first_response: reqwest::Response,
 ) -> anyhow::Result<Option<String>> {
-    let first_stream = forward_web_search_chat_stream(stream, converter, first_response);
+    let first_stream = forward_web_search_chat_stream(stream, converter, first_prefix, first_response);
     let first_failure = Box::pin(first_stream).await?;
     if let Some(reason) = first_failure {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -452,10 +457,12 @@ async fn forward_web_search_after_headers(
 
         converter.resume_after_web_search(&current_parsed.id);
         if followup.is_stream {
+            let followup_prefix = std::mem::take(&mut followup.stream_prefix);
             let response = followup.take_response()?;
             let followup_stream = forward_web_search_chat_stream(
                 stream,
                 converter,
+                &followup_prefix,
                 response,
             );
             if let Some(reason) = Box::pin(followup_stream).await? {
@@ -485,8 +492,9 @@ async fn forward_web_search_after_headers(
                 return Ok(Some("二段响应缺少完成事件".to_string()));
             }
         } else {
+            let mut body = std::mem::take(&mut followup.stream_prefix);
             let mut response = followup.take_response()?;
-            let body = stream.read_body(&mut response).await??;
+            body.extend_from_slice(&stream.read_body(&mut response).await??);
             let parsed = match crate::web_search::parse_chat_response(&body, &followup.content_type)
             {
                 Ok(parsed) => parsed,
@@ -624,10 +632,29 @@ async fn forward_web_search_after_headers(
 async fn forward_web_search_chat_stream(
     stream: &mut SearchStream<'_, impl SseSink>,
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    prefix: &[u8],
     response: reqwest::Response,
 ) -> anyhow::Result<Option<String>> {
     let check_body_end = super::needs_chat_body_end(&response);
     let mut chunks = response.bytes_stream();
+    // 代理预读过的 Chat SSE 开头必须先送入转换器，再继续读后续 chunk（#3952）。
+    if !prefix.is_empty() {
+        observe_protocol_proxy_output(prefix, &mut stream.first_output_at_ms, stream.wait.live_request_id);
+        let output = converter.push_bytes(prefix);
+        if let Some(usage) = converter.request_usage() {
+            stream.log.entry.usage = Some(usage);
+        }
+        stream.send(&output).await?;
+        if converter.has_failed() {
+            return Ok(Some("上游返回错误事件".to_string()));
+        }
+        if converter.saw_done() {
+            if check_body_end && !super::chat_body_end_verified(&mut chunks).await {
+                stream.delivery_verified = false;
+            }
+            return Ok(None);
+        }
+    }
     while let Some(chunk) = stream.wait(chunks.next()).await? {
         let bytes = chunk.map_err(|error| error.without_url())?;
         observe_protocol_proxy_output(bytes.as_ref(), &mut stream.first_output_at_ms, stream.wait.live_request_id);
@@ -1101,10 +1128,10 @@ async fn finish_web_search_with_model_summary(
     }
 
     // 总结响应先完整解析再下发，避免转发部分内容后才发现总结无效。
+    let mut body = std::mem::take(&mut summary.stream_prefix);
     let mut response = summary.take_response()?;
-    let body = match stream.read_body(&mut response).await?
-    {
-        Ok(body) => body,
+    match stream.read_body(&mut response).await? {
+        Ok(rest) => body.extend_from_slice(&rest),
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "web_search.summary_fallback",
