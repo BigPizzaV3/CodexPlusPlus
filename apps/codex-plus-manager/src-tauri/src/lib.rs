@@ -19,6 +19,7 @@ mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
+mod fingerprint_commands;
 mod gateway_commands;
 mod gateway_extras_commands;
 mod global_dictation;
@@ -624,6 +625,10 @@ pub fn run() {
             gateway_commands::cancel_gateway_provider_test,
             gateway_commands::probe_gateway_model_reasoning_levels,
             gateway_commands::cancel_gateway_model_reasoning_probe,
+            fingerprint_commands::get_fingerprint_bank_status,
+            fingerprint_commands::refresh_fingerprint_bank,
+            fingerprint_commands::run_gateway_model_fingerprint,
+            fingerprint_commands::cancel_gateway_model_fingerprint,
             gateway_commands::refresh_gateway_reset_credits,
             gateway_commands::consume_gateway_reset_card,
             gateway_commands::abandon_gateway_reset_operation,

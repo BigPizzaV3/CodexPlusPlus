@@ -91,7 +91,7 @@ pub struct ReportedModel {
     pub model: String,
 }
 
-fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &str) {
+pub(super) fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &str) {
     let model = model.trim();
     if model.is_empty() || model.len() > 512 || model.chars().any(char::is_control)
         || models.len() >= 12 || models.iter().any(|item| item.source == source && item.model == model)
@@ -101,7 +101,7 @@ fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &
     models.push(ReportedModel { source, model: model.to_owned() });
 }
 
-fn observe_payload(models: &mut Vec<ReportedModel>, value: &Value) {
+pub(super) fn observe_payload(models: &mut Vec<ReportedModel>, value: &Value) {
     for (source, pointer) in [("response.headers", "/response/headers"), ("headers", "/headers")] {
         if let Some(headers) = value.pointer(pointer).and_then(Value::as_object) {
             for (name, header) in headers {
@@ -232,7 +232,7 @@ pub async fn probe_with_options(
 }
 
 /// 测哪个模型：没指定时用默认模型（模型列表的第一个能聊天的）。
-fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
+pub(super) fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
     let model = model.trim();
     if !model.is_empty() {
         return Ok(model.to_string());
@@ -426,19 +426,21 @@ fn probe_body(model: &str) -> Value {
     })
 }
 
-/// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹。
+/// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹与用量。
 #[derive(Default)]
-struct ReplyRead {
-    reported_models: Vec<ReportedModel>,
-    completed: bool,
-    reply: String,
-    reply_truncated: bool,
-    first_token_ms: Option<u64>,
+pub(super) struct ReplyRead {
+    pub(super) reported_models: Vec<ReportedModel>,
+    pub(super) completed: bool,
+    pub(super) reply: String,
+    pub(super) reply_truncated: bool,
+    pub(super) first_token_ms: Option<u64>,
     /// 读流时出错（错误原文）；有值时这条请求算失败。
-    error: Option<String>,
-    saw_reasoning: bool,
-    reasoning_tokens: Option<u64>,
-    reasoning_chars: usize,
+    pub(super) error: Option<String>,
+    pub(super) saw_reasoning: bool,
+    pub(super) reasoning_tokens: Option<u64>,
+    pub(super) reasoning_chars: usize,
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
 }
 
 fn successful_stop(value: &Value) -> bool {
@@ -449,6 +451,15 @@ fn successful_stop(value: &Value) -> bool {
 
 /// 读完成功的回复：记首字时间、拼出回复文字；流里报错也算失败。
 async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> ReplyRead {
+    read_reply_with_limit(response, started, REPLY_LIMIT).await
+}
+
+/// 同 [`read_reply`]，允许调用方自定义回复字符截断上限（例如指纹测试需保留完整数字序列）。
+pub(super) async fn read_reply_with_limit(
+    response: &mut UpstreamProxyResponse,
+    started: Instant,
+    reply_limit: usize,
+) -> ReplyRead {
     let mut text = StreamText::default();
     let mut first: Option<u64> = None;
     let prefix = std::mem::take(&mut response.stream_prefix);
@@ -481,6 +492,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
                         saw_reasoning: text.saw_reasoning,
                         reasoning_tokens: text.reasoning_tokens,
                         reasoning_chars: text.reasoning_chars,
+                        input_tokens: text.input_tokens,
+                        output_tokens: text.output_tokens,
                         ..ReplyRead::default()
                     };
                 }
@@ -508,11 +521,16 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
                     if response_has_reasoning(&value) {
                         text.saw_reasoning = true;
                     }
-                    if let Some(tokens) = value
-                        .pointer("/usage")
-                        .and_then(usage_reasoning_tokens)
-                    {
-                        text.reasoning_tokens = Some(tokens);
+                    if let Some(usage) = value.pointer("/usage") {
+                        if let Some(tokens) = usage_reasoning_tokens(usage) {
+                            text.reasoning_tokens = Some(tokens);
+                        }
+                        if let Some(tokens) = usage_input_tokens(usage) {
+                            text.input_tokens = Some(tokens);
+                        }
+                        if let Some(tokens) = usage_output_tokens(usage) {
+                            text.output_tokens = Some(tokens);
+                        }
                     }
                 }
             }
@@ -529,7 +547,7 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
             first = Some(elapsed_ms(started));
         }
     }
-    let (reply, truncated) = truncate(text.reply.trim(), REPLY_LIMIT);
+    let (reply, truncated) = truncate(text.reply.trim(), reply_limit);
     ReplyRead {
         reported_models: text.reported_models,
         completed: text.completed,
@@ -540,6 +558,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
         saw_reasoning: text.saw_reasoning,
         reasoning_tokens: text.reasoning_tokens,
         reasoning_chars: text.reasoning_chars,
+        input_tokens: text.input_tokens,
+        output_tokens: text.output_tokens,
     }
 }
 
@@ -915,6 +935,22 @@ fn reasoning_signal_verdict(levels: &[ReasoningLevelProbe]) -> String {
     }
 }
 
+/// 上游报的输入 token 数（Responses `input_tokens` / Chat `prompt_tokens`）。
+fn usage_input_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+}
+
+/// 上游报的输出 token 数（Responses `output_tokens` / Chat `completion_tokens`）。
+fn usage_output_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+}
+
 /// 上游真的报了的思考 token 数：缺失返回 `None`，显式 0 返回 `Some(0)`。
 /// Chat 与 Responses 两套字段都认（Responses 用 `output_tokens_details`）。
 fn usage_reasoning_tokens(usage: &Value) -> Option<u64> {
@@ -946,18 +982,18 @@ fn fail(result: &mut ProbeResult, category: &str, error: &str) {
     result.error = truncate(error.trim(), ERROR_LIMIT).0;
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(super) fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
 
-fn truncate(text: &str, limit: usize) -> (String, bool) {
+pub(super) fn truncate(text: &str, limit: usize) -> (String, bool) {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(limit).collect();
     let truncated = chars.next().is_some();
     (head, truncated)
 }
 
-fn protocol_label(relay: &RelayProfile) -> &'static str {
+pub(super) fn protocol_label(relay: &RelayProfile) -> &'static str {
     if crate::official_login::member_uses_official_login_transport(relay) {
         return "responses";
     }
@@ -969,7 +1005,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
     }
 }
 
-fn wire_label(wire: UpstreamWireApi) -> &'static str {
+pub(super) fn wire_label(wire: UpstreamWireApi) -> &'static str {
     match wire {
         UpstreamWireApi::ChatCompletions => "chat",
         UpstreamWireApi::AnthropicMessages => "anthropic",
@@ -1001,7 +1037,7 @@ fn mentions_missing_model(text: &str) -> bool {
 }
 
 /// 上游报错（HTTP 非 2xx）怎么归类：按网关的失败分类，再细分出「模型不对」。
-fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &'static str {
+pub(super) fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]);
     let class = class
         .cloned()
@@ -1018,7 +1054,7 @@ fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &
 }
 
 /// HTTP 200 但流里报错时的归类。
-fn stream_error_category(text: &str) -> &'static str {
+pub(super) fn stream_error_category(text: &str) -> &'static str {
     let lower = text.to_ascii_lowercase();
     if mentions_missing_model(text) {
         "not_found"
@@ -1041,7 +1077,7 @@ fn stream_error_category(text: &str) -> &'static str {
 }
 
 /// 没收到上游响应的错误：超时、连不上（含代理），其余归「其它」。
-fn transport_category(error: &anyhow::Error) -> &'static str {
+pub(super) fn transport_category(error: &anyhow::Error) -> &'static str {
     for cause in error.chain() {
         if cause.is::<super::quota::SubscriptionBlocked>() {
             return "subscription_policy";
@@ -1081,6 +1117,8 @@ struct StreamText {
     reasoning_chars: usize,
     /// 上游报的思考 token 数：只有协议里真有这个字段才是 `Some`（缺失 ≠ 显式 0）。
     reasoning_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 impl StreamText {
@@ -1221,13 +1259,33 @@ impl StreamText {
             }
         }
         // 用量：Chat 在最后一块的 `usage`，Responses 在 `response.completed` 的
-        // `response.usage`，Gemini 原生在 `usageMetadata.thoughtsTokenCount`。
-        if let Some(tokens) = value
+        // `response.usage`，Anthropic 在 `message_start`/`message_delta`，Gemini 在 `usageMetadata`。
+        if let Some(usage) = value
             .get("usage")
             .or_else(|| value.pointer("/response/usage"))
-            .and_then(usage_reasoning_tokens)
+            .or_else(|| value.pointer("/message/usage"))
         {
-            self.reasoning_tokens = Some(tokens);
+            if let Some(tokens) = usage_reasoning_tokens(usage) {
+                self.reasoning_tokens = Some(tokens);
+            }
+            if let Some(tokens) = usage_input_tokens(usage) {
+                self.input_tokens = Some(tokens);
+            }
+            if let Some(tokens) = usage_output_tokens(usage) {
+                self.output_tokens = Some(tokens);
+            }
+        }
+        if let Some(tokens) = value
+            .pointer("/usageMetadata/promptTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.input_tokens = Some(tokens);
+        }
+        if let Some(tokens) = value
+            .pointer("/usageMetadata/candidatesTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.output_tokens = Some(tokens);
         }
         if let Some(tokens) = value
             .pointer("/usageMetadata/thoughtsTokenCount")

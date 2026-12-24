@@ -4222,6 +4222,8 @@
     [/^替换 Key 失败：(.+)$/, "Failed to replace key: $1"],
     [/^删除 Key 失败：(.+)$/, "Failed to delete key: $1"],
     [/^测试失败：(.+)$/, "Test failed: $1"],
+    [/^指纹测试失败：(.+)$/, "Fingerprint test failed: $1"],
+    [/^更新指纹参考库失败：(.+)$/, "Failed to update fingerprint reference bank: $1"],
     [/^服务端拒绝了这次重置（HTTP (\d+)），没有扣卡，可以重新发起。$/, "The server rejected this reset (HTTP $1); no voucher was used. You can start a new one."],
     [/^使用重置卡失败：(.+)$/, "Failed to use reset voucher: $1"],
     [/^放弃重置操作失败：(.+)$/, "Failed to abandon reset operation: $1"],

@@ -93,7 +93,7 @@ function harness(options: { initialModel?: string; lockModel?: boolean; models?:
       requests.push({ args, result });
       return result.promise;
     } },
-    "lucide-react": Object.fromEntries(["CheckCircle2", "Loader2", "X", "XCircle", "Zap"].map((name) => [name, name])),
+    "lucide-react": Object.fromEntries(["CheckCircle2", "Fingerprint", "Loader2", "X", "XCircle", "Zap"].map((name) => [name, name])),
     "@/components/ui/button": { Button: "Button" },
     "./i18n": { t: (value: string) => value, tf: (value: string, args: string[]) => value.replace(/\{(\d+)\}/g, (_, index) => args[Number(index)]) },
     "./AppSelect": { AppSelect: "AppSelect" },
@@ -105,6 +105,7 @@ function harness(options: { initialModel?: string; lockModel?: boolean; models?:
       return { backdropProps: {}, dialogProps: {}, requestClose: async () => onClose() };
     } },
     "./provider-test": probeModel,
+    "./ProviderFingerprintDialog": { ProviderFingerprintDialog: "ProviderFingerprintDialog" },
     "./ProviderFormDialog.css": {},
   };
   vm.runInNewContext(source, {

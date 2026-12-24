@@ -6,7 +6,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { CheckCircle2, Loader2, X, XCircle, Zap } from "lucide-react";
+import { CheckCircle2, Fingerprint, Loader2, X, XCircle, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { AppSelect } from "./AppSelect";
@@ -14,6 +14,7 @@ import { maskAccountName, maskAccountText, subscriptionBlockReason, type Gateway
 import { Avatar } from "./gateway-ui";
 import { useModalShell } from "./use-modal-shell";
 import { formatProbeMs, probeHints, probeWireLabel, type ProviderProbeResult } from "./provider-test";
+import { ProviderFingerprintDialog } from "./ProviderFingerprintDialog";
 import "./ProviderFormDialog.css";
 
 type ProbeResponse = Partial<ProviderProbeResult> & { status: string; message: string };
@@ -56,6 +57,7 @@ export function ProviderTestDialog({
   const canTestAudio = entry.account === "chatgpt" && model.toLowerCase() === "gpt-6.3-astra";
   const [audio, setAudio] = useState(false);
   const [running, setRunning] = useState(false);
+  const [fingerprintOpen, setFingerprintOpen] = useState(false);
   const [result, setResult] = useState<ProviderProbeResult | null>(null);
   const [error, setError] = useState("");
   // 每次开始测试加一：取消或关掉之后回来的旧结果不再显示。
@@ -122,6 +124,20 @@ export function ProviderTestDialog({
   ];
   const usedKey = result?.keyId ? keys.find((item) => item.id === result.keyId)?.masked ?? "" : "";
   const hints = result ? probeHints(result, Boolean(entry.account)) : [];
+
+  if (fingerprintOpen) {
+    return (
+      <ProviderFingerprintDialog
+        entry={entry}
+        initialAccountId={accountId || undefined}
+        initialModel={model || undefined}
+        keyId={key || null}
+        lockModel={lockModel}
+        onClose={() => setFingerprintOpen(false)}
+        onEditSubscription={onEditSubscription}
+      />
+    );
+  }
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -257,6 +273,19 @@ export function ProviderTestDialog({
           ) : (
             <Button onClick={close} size="sm" type="button" variant="secondary">{t("关闭")}</Button>
           )}
+          <Button
+            disabled={running || !model}
+            onClick={() => {
+              cancel();
+              setFingerprintOpen(true);
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            <Fingerprint className="h-3.5 w-3.5" />
+            {t("数字指纹")}
+          </Button>
           <Button disabled={running || !model || Boolean(subscriptionBlocked)} size="sm" type="submit">
             <Zap className="h-3.5 w-3.5" />
             {result || error ? t("再测一次") : t("开始测试")}

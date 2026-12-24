@@ -46,6 +46,7 @@ pub mod diagnostics;
 pub mod disconnect_preview;
 pub mod drift;
 pub mod dynamic_route;
+pub mod fingerprint;
 pub mod gemini_inbound;
 pub mod gemini_outbound;
 pub mod images;

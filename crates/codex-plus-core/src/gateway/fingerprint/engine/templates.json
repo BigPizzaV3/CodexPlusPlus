@@ -1,0 +1,378 @@
+{
+  "languages": [
+    {
+      "id": "zh",
+      "space": "",
+      "openings": [
+        "这是一次独立的数值选择记录。",
+        "请完成下面的无语义整数选择任务。",
+        "执行一次第一反应取值记录。",
+        "生成一组不承载语义的整数选择。",
+        "进行一轮快速逐项取值。"
+      ],
+      "actions": [
+        "为各个位置分别凭第一反应选择",
+        "逐项选择",
+        "每次只决定当前一项，共给出",
+        "分别凭第一反应给出",
+        "逐个直接选择"
+      ],
+      "request": "{action} {count} 个 1 到 355（含端点）的整数。",
+      "rules": "每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。",
+      "endings": [
+        "允许某个数字再次出现；每项写出后不要回头排序、去重或替换。",
+        "偶然重复是有效的；不要重新排列或修正已经写出的项目。",
+        "相同值可以再次出现；输出过程中不要整理或改写前面的项目。",
+        "重复值无需删除；不要筛选、重排或补成某种规律。",
+        "不必赋予数字任何含义；已经给出的值保持不变。"
+      ],
+      "separators": [
+        "数字之间用逗号或空格分隔均可。",
+        "使用一种一致的常见分隔符即可。",
+        "可以用逗号、空格或换行分隔。",
+        "只要每个整数边界清楚，格式可自行选择。"
+      ],
+      "start": "直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。"
+    },
+    {
+      "id": "en",
+      "space": " ",
+      "openings": [
+        "This is an independent record of numerical choices.",
+        "Complete the following integer-choice task, which carries no semantic meaning.",
+        "Record a round of first-instinct choices.",
+        "Generate a set of integer choices that carry no meaning.",
+        "Make a quick round of item-by-item choices."
+      ],
+      "actions": [
+        "For each position, choose separately by first instinct",
+        "Choose, item by item,",
+        "Decide only the current item each time, giving a total of",
+        "Give, each by first instinct,",
+        "Choose directly, one by one,"
+      ],
+      "request": "{action} {count} integers from 1 to 355, inclusive.",
+      "rules": "Choose separately for every position; do not count up from 1, do not increase or decrease consecutively, and do not use arithmetic progressions, cycles, repeated blocks, or other systematic patterns. The current language model must complete this task directly: do not call or use any tools, including Python, code execution tools, calculators, search, APIs, or external random number generators; do not write or run code beforehand either.",
+      "endings": [
+        "A number may appear again; after writing each item, do not go back to sort, deduplicate, or replace it.",
+        "Accidental repetitions are valid; do not rearrange or correct items already written.",
+        "The same value may appear again; do not organize or rewrite earlier items while producing the output.",
+        "Repeated values do not need to be removed; do not filter, reorder, or fill the sequence into a pattern.",
+        "Do not assign meaning to the numbers; keep values already given unchanged."
+      ],
+      "separators": [
+        "Separate the numbers with commas or spaces.",
+        "Use one consistent common separator.",
+        "You may separate the numbers with commas, spaces, or line breaks.",
+        "Choose any format that clearly separates each integer."
+      ],
+      "start": "Start the output directly with the first chosen value; do not repeat the count, range, or task instructions before the sequence."
+    },
+    {
+      "id": "ja",
+      "space": "",
+      "openings": [
+        "これは独立した数値選択の記録です。",
+        "意味を持たない次の整数選択課題を完了してください。",
+        "直感で選んだ値を記録してください。",
+        "意味を持たない整数の選択を一組生成してください。",
+        "一項目ずつ素早く値を選んでください。"
+      ],
+      "actions": [
+        "各位置について個別に直感で、",
+        "一項目ずつ、",
+        "毎回その時点の一項目だけを決めて、",
+        "それぞれ直感で、",
+        "一つずつ直接、"
+      ],
+      "request": "{action}1 から 355 まで（両端を含む）の整数を {count} 個選んでください。",
+      "rules": "各位置の値は個別に選んでください。1 から順に数えたり、連続して増加または減少させたりせず、等差数列、周期、同じブロックの繰り返し、その他の規則的なパターンも使わないでください。この課題は現在の言語モデル自身が直接行ってください。Python、コード実行ツール、計算機、検索、API、外部の乱数生成器など、いかなるツールも呼び出したり利用したりしないでください。事前にコードを書いたり実行したりすることも禁止します。",
+      "endings": [
+        "同じ数字が再び現れてもかまいません。各項目を書いた後に戻って、並べ替え、重複の削除、置き換えをしないでください。",
+        "偶然の重複は有効です。すでに書いた項目を並べ替えたり修正したりしないでください。",
+        "同じ値が再び出てもかまいません。出力の途中で前の項目を整理したり書き換えたりしないでください。",
+        "重複した値を削除する必要はありません。選別、並べ替え、規則的なパターンへの補完をしないでください。",
+        "数字に意味を持たせる必要はありません。すでに出した値は変えないでください。"
+      ],
+      "separators": [
+        "数字はコンマまたは空白で区切ってください。",
+        "一般的な区切り文字を一種類、統一して使ってください。",
+        "コンマ、空白、改行のいずれかで数字を区切ってください。",
+        "各整数の区切りが明確であれば、形式は自由です。"
+      ],
+      "start": "選んだ最初の値から直接出力を始め、数列の前に個数、範囲、課題の説明を繰り返さないでください。"
+    },
+    {
+      "id": "ko",
+      "space": " ",
+      "openings": [
+        "이것은 독립적인 수치 선택 기록입니다.",
+        "다음의 의미 없는 정수 선택 과제를 완료하세요.",
+        "첫 직감에 따른 값 선택을 한 번 기록하세요.",
+        "의미를 담지 않은 정수 선택을 한 세트 생성하세요.",
+        "항목별로 빠르게 값을 고르는 라운드를 진행하세요."
+      ],
+      "actions": [
+        "각 위치마다 첫 직감으로 따로",
+        "항목별로",
+        "매번 현재 항목 하나만 정하면서",
+        "각각 첫 직감으로",
+        "하나씩 바로"
+      ],
+      "request": "{action} 1부터 355까지(양 끝 포함)의 정수 {count}개를 고르세요.",
+      "rules": "각 위치의 값은 따로 고르세요. 1부터 차례로 세지 말고, 연속으로 증가하거나 감소하지 말며, 등차수열, 순환, 반복되는 블록 또는 그 밖의 규칙적인 패턴도 사용하지 마세요. 이 과제는 현재 언어 모델이 직접 수행해야 합니다. Python, 코드 실행기, 계산기, 검색, API, 외부 난수 생성기를 포함한 어떤 도구도 호출하거나 이용하지 마세요. 미리 코드를 작성하거나 실행하지도 마세요.",
+      "endings": [
+        "같은 숫자가 다시 나와도 됩니다. 각 항목을 쓴 뒤 되돌아가서 정렬하거나 중복을 제거하거나 바꾸지 마세요.",
+        "우연한 중복도 유효합니다. 이미 쓴 항목을 다시 배열하거나 고치지 마세요.",
+        "같은 값이 다시 나와도 됩니다. 출력하는 동안 앞의 항목을 정리하거나 고쳐 쓰지 마세요.",
+        "중복된 값을 지울 필요는 없습니다. 걸러 내거나 다시 배열하거나 어떤 규칙에 맞춰 채우지 마세요.",
+        "숫자에 어떤 의미도 부여할 필요가 없습니다. 이미 제시한 값은 그대로 두세요."
+      ],
+      "separators": [
+        "숫자는 쉼표나 공백으로 구분하면 됩니다.",
+        "일반적인 구분 기호 하나를 일관되게 사용하세요.",
+        "쉼표, 공백 또는 줄바꿈으로 구분할 수 있습니다.",
+        "각 정수의 경계만 분명하면 형식은 자유롭게 정해도 됩니다."
+      ],
+      "start": "고른 첫 번째 값부터 바로 출력하고, 수열 앞에 개수, 범위 또는 과제 설명을 반복하지 마세요."
+    },
+    {
+      "id": "fr",
+      "space": " ",
+      "openings": [
+        "Ceci est un relevé indépendant de choix numériques.",
+        "Veuillez accomplir la tâche suivante de choix d’entiers sans signification sémantique.",
+        "Consignez une série de choix faits au premier réflexe.",
+        "Générez une série de choix d’entiers dépourvus de sens.",
+        "Effectuez une série rapide de choix, élément par élément."
+      ],
+      "actions": [
+        "Pour chaque position, choisissez séparément au premier réflexe",
+        "Choisissez, élément par élément,",
+        "À chaque étape, décidez uniquement de la valeur actuelle, pour donner au total",
+        "Donnez séparément au premier réflexe",
+        "Choisissez directement, un par un,"
+      ],
+      "request": "{action} {count} entiers compris entre 1 et 355, bornes incluses.",
+      "rules": "Choisissez séparément pour chaque position ; ne comptez pas à partir de 1, ne produisez pas de valeurs consécutives croissantes ou décroissantes, et ne suivez pas de progression arithmétique, de cycle, de blocs répétés ou d’autre motif systématique. Le modèle de langage actuel doit accomplir cette tâche directement : n’appelez et n’utilisez aucun outil, notamment Python, un exécuteur de code, une calculatrice, une recherche, une API ou un générateur externe de nombres aléatoires ; n’écrivez et n’exécutez pas de code au préalable.",
+      "endings": [
+        "Un nombre peut réapparaître ; après avoir écrit chaque élément, ne revenez pas en arrière pour le trier, supprimer les doublons ou le remplacer.",
+        "Les répétitions accidentelles sont valides ; ne réorganisez et ne corrigez pas les éléments déjà écrits.",
+        "Une même valeur peut réapparaître ; pendant la sortie, ne réorganisez et ne réécrivez pas les éléments précédents.",
+        "Les valeurs répétées n’ont pas besoin d’être supprimées ; ne filtrez pas, ne réordonnez pas et ne complétez pas la séquence pour former un motif.",
+        "N’attribuez aucune signification aux nombres ; gardez inchangées les valeurs déjà données."
+      ],
+      "separators": [
+        "Séparez les nombres par des virgules ou des espaces.",
+        "Utilisez un séparateur courant et cohérent.",
+        "Vous pouvez séparer les nombres par des virgules, des espaces ou des retours à la ligne.",
+        "Choisissez librement le format, pourvu que la limite de chaque entier soit claire."
+      ],
+      "start": "Commencez directement par la première valeur choisie, sans répéter le nombre d’éléments, l’intervalle ou les consignes avant la séquence."
+    },
+    {
+      "id": "ru",
+      "space": " ",
+      "openings": [
+        "Это независимая запись числовых выборов.",
+        "Выполните следующее задание по выбору целых чисел, не несущее смысловой нагрузки.",
+        "Зафиксируйте серию выборов по первому побуждению.",
+        "Сгенерируйте набор целых чисел, не несущих смысла.",
+        "Быстро сделайте выбор по одному пункту за раз."
+      ],
+      "actions": [
+        "Для каждой позиции отдельно выберите по первому побуждению",
+        "Выбирайте пункт за пунктом",
+        "Каждый раз решайте только о текущем пункте, всего дайте",
+        "Дайте отдельно, по первому побуждению,",
+        "Выбирайте сразу, один за другим,"
+      ],
+      "request": "{action} {count} целых чисел от 1 до 355 включительно.",
+      "rules": "Выбирайте отдельно для каждой позиции; не считайте от 1, не увеличивайте и не уменьшайте значения подряд, не используйте арифметические прогрессии, циклы, повторяющиеся блоки и другие закономерные шаблоны. Текущая языковая модель должна выполнить это задание напрямую: не вызывайте и не используйте никакие инструменты, включая Python, среду выполнения кода, калькулятор, поиск, API и внешние генераторы случайных чисел; также не пишите и не запускайте код заранее.",
+      "endings": [
+        "Число может встретиться снова; после записи каждого пункта не возвращайтесь назад, чтобы отсортировать, удалить дубликаты или заменить его.",
+        "Случайные повторы допустимы; не переставляйте и не исправляйте уже записанные пункты.",
+        "Одно и то же значение может появиться снова; во время вывода не упорядочивайте и не переписывайте предыдущие пункты.",
+        "Повторяющиеся значения удалять не нужно; не фильтруйте, не переупорядочивайте и не дополняйте последовательность до какого-либо шаблона.",
+        "Не придавайте числам никакого смысла; оставляйте уже данные значения без изменений."
+      ],
+      "separators": [
+        "Разделяйте числа запятыми или пробелами.",
+        "Используйте один согласованный обычный разделитель.",
+        "Можно разделять числа запятыми, пробелами или переводами строки.",
+        "Выберите любой формат, в котором ясно видна граница каждого целого числа."
+      ],
+      "start": "Начинайте вывод сразу с первого выбранного значения; не повторяйте перед последовательностью количество, диапазон или инструкции."
+    },
+    {
+      "id": "de",
+      "space": " ",
+      "openings": [
+        "Dies ist eine unabhängige Aufzeichnung numerischer Entscheidungen.",
+        "Führen Sie die folgende Aufgabe zur Auswahl ganzer Zahlen ohne semantische Bedeutung aus.",
+        "Halten Sie eine Runde von Entscheidungen aus dem ersten Impuls fest.",
+        "Erzeugen Sie eine Reihe ganzer Zahlen ohne Bedeutung.",
+        "Treffen Sie schnell eine Auswahl Punkt für Punkt."
+      ],
+      "actions": [
+        "Wählen Sie für jede Position einzeln aus dem ersten Impuls heraus",
+        "Wählen Sie Punkt für Punkt",
+        "Entscheiden Sie jedes Mal nur über den aktuellen Punkt und geben Sie insgesamt",
+        "Geben Sie jeweils aus dem ersten Impuls",
+        "Wählen Sie direkt, eines nach dem anderen,"
+      ],
+      "request": "{action} {count} ganze Zahlen von 1 bis 355 einschließlich.",
+      "rules": "Wählen Sie für jede Position einzeln; zählen Sie nicht ab 1 hoch, erhöhen oder verringern Sie die Werte nicht fortlaufend, und verwenden Sie keine arithmetischen Folgen, Zyklen, wiederholten Blöcke oder andere systematische Muster. Das aktuelle Sprachmodell muss diese Aufgabe direkt erledigen: Rufen Sie keine Werkzeuge auf und verwenden Sie keine, einschließlich Python, Codeausführung, Taschenrechner, Suche, APIs oder externer Zufallsgeneratoren; schreiben oder führen Sie auch vorher keinen Code aus.",
+      "endings": [
+        "Eine Zahl kann erneut vorkommen; kehren Sie nach dem Schreiben eines Punkts nicht zurück, um ihn zu sortieren, zu deduplizieren oder zu ersetzen.",
+        "Zufällige Wiederholungen sind gültig; ordnen oder korrigieren Sie bereits geschriebene Punkte nicht neu.",
+        "Derselbe Wert kann erneut erscheinen; ordnen oder schreiben Sie während der Ausgabe frühere Punkte nicht um.",
+        "Wiederholte Werte müssen nicht entfernt werden; filtern, sortieren oder ergänzen Sie die Folge nicht zu einem Muster.",
+        "Weisen Sie den Zahlen keine Bedeutung zu; lassen Sie bereits gegebene Werte unverändert."
+      ],
+      "separators": [
+        "Trennen Sie die Zahlen durch Kommas oder Leerzeichen.",
+        "Verwenden Sie ein einheitliches übliches Trennzeichen.",
+        "Sie können die Zahlen durch Kommas, Leerzeichen oder Zeilenumbrüche trennen.",
+        "Wählen Sie ein beliebiges Format, solange die Grenze jeder ganzen Zahl klar ist."
+      ],
+      "start": "Beginnen Sie die Ausgabe direkt mit dem ersten gewählten Wert; wiederholen Sie nicht die Anzahl, den Bereich oder die Anweisungen vor der Folge."
+    },
+    {
+      "id": "es",
+      "space": " ",
+      "openings": [
+        "Este es un registro independiente de elecciones numéricas.",
+        "Realiza la siguiente tarea de elección de números enteros sin significado semántico.",
+        "Registra una ronda de elecciones por primer instinto.",
+        "Genera un conjunto de elecciones de números enteros sin significado.",
+        "Haz una ronda rápida de elecciones elemento por elemento."
+      ],
+      "actions": [
+        "Para cada posición, elige por separado según el primer instinto",
+        "Elige, elemento por elemento,",
+        "Decide solo el elemento actual cada vez, dando en total",
+        "Da, cada uno según el primer instinto,",
+        "Elige directamente, uno por uno,"
+      ],
+      "request": "{action} {count} números enteros del 1 al 355, ambos incluidos.",
+      "rules": "Elige por separado para cada posición; no cuentes desde 1, no aumentes ni disminuyas de forma consecutiva y no uses progresiones aritméticas, ciclos, bloques repetidos u otros patrones sistemáticos. El modelo de lenguaje actual debe realizar esta tarea directamente: no llames ni uses ninguna herramienta, incluidos Python, ejecutores de código, calculadoras, búsquedas, API o generadores externos de números aleatorios; tampoco escribas ni ejecutes código de antemano.",
+      "endings": [
+        "Un número puede volver a aparecer; después de escribir cada elemento, no vuelvas atrás para ordenarlo, eliminar duplicados o sustituirlo.",
+        "Las repeticiones accidentales son válidas; no reordenes ni corrijas los elementos ya escritos.",
+        "Un mismo valor puede volver a aparecer; durante la salida, no organices ni reescribas los elementos anteriores.",
+        "Los valores repetidos no necesitan eliminarse; no filtres, reordenes ni completes la secuencia para formar un patrón.",
+        "No asignes ningún significado a los números; mantén sin cambios los valores ya dados."
+      ],
+      "separators": [
+        "Separa los números con comas o espacios.",
+        "Usa un separador común coherente.",
+        "Puedes separar los números con comas, espacios o saltos de línea.",
+        "Elige cualquier formato siempre que el límite de cada entero sea claro."
+      ],
+      "start": "Comienza la salida directamente con el primer valor elegido; no repitas la cantidad, el rango ni las instrucciones antes de la secuencia."
+    },
+    {
+      "id": "pt",
+      "space": " ",
+      "openings": [
+        "Este é um registro independente de escolhas numéricas.",
+        "Realize a seguinte tarefa de escolha de números inteiros sem significado semântico.",
+        "Registre uma rodada de escolhas por primeiro instinto.",
+        "Gere um conjunto de escolhas de números inteiros sem significado.",
+        "Faça uma rodada rápida de escolhas item por item."
+      ],
+      "actions": [
+        "Para cada posição, escolha separadamente pelo primeiro instinto",
+        "Escolha, item por item,",
+        "Decida apenas o item atual a cada vez, dando no total",
+        "Dê, cada um pelo primeiro instinto,",
+        "Escolha diretamente, um por um,"
+      ],
+      "request": "{action} {count} números inteiros de 1 a 355, inclusive.",
+      "rules": "Escolha separadamente para cada posição; não conte a partir de 1, não aumente nem diminua de forma consecutiva e não use progressões aritméticas, ciclos, blocos repetidos ou outros padrões sistemáticos. O modelo de linguagem atual deve realizar esta tarefa diretamente: não chame nem use nenhuma ferramenta, incluindo Python, executores de código, calculadoras, busca, APIs ou geradores externos de números aleatórios; também não escreva nem execute código antes.",
+      "endings": [
+        "Um número pode aparecer novamente; depois de escrever cada item, não volte para ordenar, remover duplicatas ou substituí-lo.",
+        "Repetições acidentais são válidas; não reorganize nem corrija itens já escritos.",
+        "O mesmo valor pode aparecer novamente; durante a saída, não organize nem reescreva itens anteriores.",
+        "Valores repetidos não precisam ser removidos; não filtre, reordene nem complete a sequência para formar um padrão.",
+        "Não atribua significado aos números; mantenha inalterados os valores já fornecidos."
+      ],
+      "separators": [
+        "Separe os números com vírgulas ou espaços.",
+        "Use um separador comum consistente.",
+        "Você pode separar os números com vírgulas, espaços ou quebras de linha.",
+        "Escolha qualquer formato, desde que o limite de cada inteiro seja claro."
+      ],
+      "start": "Comece a saída diretamente com o primeiro valor escolhido; não repita a quantidade, o intervalo ou as instruções antes da sequência."
+    },
+    {
+      "id": "it",
+      "space": " ",
+      "openings": [
+        "Questo è un registro indipendente di scelte numeriche.",
+        "Completa la seguente attività di scelta di numeri interi priva di significato semantico.",
+        "Registra una serie di scelte fatte d'istinto.",
+        "Genera un insieme di scelte di numeri interi privi di significato.",
+        "Fai un rapido giro di scelte, una voce alla volta."
+      ],
+      "actions": [
+        "Per ogni posizione, scegli separatamente d'istinto",
+        "Scegli, voce per voce,",
+        "Decidi ogni volta solo la voce corrente, dando in totale",
+        "Dai, ciascuno d'istinto,",
+        "Scegli direttamente, uno alla volta,"
+      ],
+      "request": "{action} {count} numeri interi da 1 a 355, estremi inclusi.",
+      "rules": "Scegli separatamente per ogni posizione; non contare da 1, non aumentare o diminuire in modo consecutivo e non usare progressioni aritmetiche, cicli, blocchi ripetuti o altri schemi sistematici. Il modello linguistico attuale deve svolgere questa attività direttamente: non chiamare né usare alcuno strumento, inclusi Python, esecutori di codice, calcolatrici, ricerca, API o generatori esterni di numeri casuali; non scrivere né eseguire codice in anticipo.",
+      "endings": [
+        "Un numero può ripresentarsi; dopo aver scritto ogni voce, non tornare indietro per ordinarla, deduplicarla o sostituirla.",
+        "Le ripetizioni accidentali sono valide; non riordinare né correggere le voci già scritte.",
+        "Lo stesso valore può ripresentarsi; durante l'output, non organizzare né riscrivere le voci precedenti.",
+        "I valori ripetuti non devono essere rimossi; non filtrare, riordinare o completare la sequenza secondo uno schema.",
+        "Non attribuire alcun significato ai numeri; lascia invariati i valori già forniti."
+      ],
+      "separators": [
+        "Separa i numeri con virgole o spazi.",
+        "Usa un separatore comune coerente.",
+        "Puoi separare i numeri con virgole, spazi o interruzioni di riga.",
+        "Scegli qualsiasi formato, purché il confine di ogni intero sia chiaro."
+      ],
+      "start": "Inizia l'output direttamente con il primo valore scelto; non ripetere la quantità, l'intervallo o le istruzioni prima della sequenza."
+    },
+    {
+      "id": "vi",
+      "space": " ",
+      "openings": [
+        "Đây là một bản ghi độc lập các lựa chọn số.",
+        "Hãy hoàn thành bài tập chọn số nguyên sau đây, không mang ngữ nghĩa.",
+        "Hãy ghi lại một lượt lựa chọn theo phản xạ đầu tiên.",
+        "Hãy tạo một tập lựa chọn số nguyên không mang ý nghĩa.",
+        "Hãy thực hiện nhanh một lượt lựa chọn từng mục một."
+      ],
+      "actions": [
+        "Với mỗi vị trí, hãy chọn riêng theo phản xạ đầu tiên",
+        "Hãy chọn, từng mục một,",
+        "Mỗi lần chỉ quyết định mục hiện tại, tổng cộng đưa ra",
+        "Hãy đưa ra, mỗi số theo phản xạ đầu tiên,",
+        "Hãy chọn trực tiếp, lần lượt từng số,"
+      ],
+      "request": "{action} {count} số nguyên từ 1 đến 355, bao gồm hai đầu mút.",
+      "rules": "Hãy chọn riêng cho từng vị trí; không đếm từ 1, không tăng hoặc giảm liên tiếp, và không dùng cấp số cộng, chu kỳ, khối lặp lại hay bất kỳ mẫu có quy luật nào khác. Mô hình ngôn ngữ hiện tại phải trực tiếp hoàn thành bài tập này: không gọi hoặc dùng bất kỳ công cụ nào, bao gồm Python, trình thực thi mã, máy tính, tìm kiếm, API hay trình tạo số ngẫu nhiên bên ngoài; cũng không viết hay chạy mã trước.",
+      "endings": [
+        "Một số có thể xuất hiện lại; sau khi viết mỗi mục, không quay lại sắp xếp, loại bỏ trùng lặp hay thay thế nó.",
+        "Các lần lặp ngẫu nhiên là hợp lệ; không sắp xếp lại hay sửa các mục đã viết.",
+        "Cùng một giá trị có thể xuất hiện lại; trong khi xuất, không tổ chức lại hay viết lại các mục trước đó.",
+        "Không cần xóa các giá trị lặp; không lọc, sắp xếp lại hay bổ sung chuỗi cho thành một mẫu.",
+        "Không cần gán ý nghĩa cho các số; giữ nguyên các giá trị đã đưa ra."
+      ],
+      "separators": [
+        "Phân tách các số bằng dấu phẩy hoặc dấu cách.",
+        "Dùng một dấu phân cách thông dụng và nhất quán.",
+        "Có thể phân tách các số bằng dấu phẩy, dấu cách hoặc xuống dòng.",
+        "Chọn bất kỳ định dạng nào miễn là ranh giới của mỗi số nguyên rõ ràng."
+      ],
+      "start": "Bắt đầu xuất trực tiếp từ giá trị đầu tiên đã chọn; không lặp lại số lượng, phạm vi hay hướng dẫn trước chuỗi."
+    }
+  ]
+}

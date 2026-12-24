@@ -1080,6 +1080,122 @@
   list-style: disc;
 }
 
+/* 模型数字指纹测试弹窗（带 .gw-portal 前缀，防止正式版样式顺序覆盖） */
+.gw-portal .pfp-modal {
+  width: min(580px, calc(100vw - 32px));
+}
+
+.gw-portal .pfp-bank-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-md);
+  background: hsl(var(--surface-sunken) / 0.45);
+  font-size: var(--fs-small);
+}
+
+.gw-portal .pfp-bank-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: hsl(var(--muted-foreground));
+}
+
+.gw-portal .pfp-result[data-state="warn"] .pt-status > svg,
+.gw-portal .pfp-result[data-state="warn"] .pt-status > strong {
+  color: hsl(var(--status-warning, 38 92% 50%));
+}
+
+.gw-portal .pfp-verdict {
+  margin: 0;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.gw-portal .pfp-candidates {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gw-portal .pfp-candidate {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: hsl(var(--background));
+  font-size: var(--fs-small);
+}
+
+.gw-portal .pfp-rank {
+  min-width: 22px;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-micro);
+}
+
+.gw-portal .pfp-candidate-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.gw-portal .pfp-candidate-name {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-portal .pfp-candidate-family {
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-micro);
+}
+
+.gw-portal .pfp-prob {
+  min-width: 46px;
+  text-align: right;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.gw-portal .pfp-rounds {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-small);
+}
+
+.gw-portal .pfp-round {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: hsl(var(--background));
+}
+
+.gw-portal .pfp-round[data-accepted="false"] {
+  color: hsl(var(--muted-foreground));
+}
+
+.gw-portal .pfp-round-idx {
+  flex: none;
+  font-weight: 500;
+}
+
 /* 从上游同步 / 获取的勾选列表（#2785）：模型名占满一行，右侧小标签标出「将移除」「将加入」「上游没有」。
  * 弹窗挂在 body 上（portal），规则带 .gw-portal 前缀，正式版里不会被 styles.css 的通用规则盖掉。 */
 .gw-portal .pf-picker-list label > span:first-of-type {

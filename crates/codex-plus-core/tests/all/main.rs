@@ -88,6 +88,7 @@ mod gateway_credentials;
 mod gateway_custom_headers;
 mod gateway_diagnostics;
 mod gateway_dynamic_route;
+mod gateway_fingerprint;
 mod gateway_forced_relay;
 mod gateway_key_limits;
 mod gateway_jsonc;
