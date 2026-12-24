@@ -1960,6 +1960,173 @@ rl.on("line", line => {
     server_task.abort();
 }
 
+/// 桌面端用户附加的非工作区本地图片（如桌面/下载截图）在登记进会话白名单后可经
+/// `GET /api/threads/:id/image` 正常读取；同时助手 Markdown 越界图片、`fromText: true`
+/// 文本伪造路径、未登记同目录图片以及敏感目录（如 `.ssh`）仍被严格拒绝（#3898）。
+#[test]
+fn thread_user_attachment_image_outside_cwd_and_security_boundaries() {
+    use codex_plus_core::remote_control::server::MAX_UPLOAD_BYTES;
+    use codex_plus_core::remote_control::uploads::{
+        MAX_IMAGE_BYTES, collect_view_image_paths, resolve_local_image_path,
+        resolve_user_attachment_image_path, save,
+    };
+
+    assert_eq!(MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES as u64, "图片读取上限应与上传上限一致（30 MiB）");
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let desktop_dir = tempfile::tempdir().unwrap();
+    let ssh_dir = desktop_dir.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+
+    let cwd_img = project_dir.path().join("in-cwd.png");
+    let desktop_img = desktop_dir.path().join("big-screenshot.png");
+    let text_forged_img = desktop_dir.path().join("forged.png");
+    let md_outside_img = desktop_dir.path().join("md-outside.jpg");
+    let ssh_img = ssh_dir.join("leak.png");
+    let non_image = desktop_dir.path().join("notes.txt");
+    for file in [&cwd_img, &desktop_img, &text_forged_img, &md_outside_img, &ssh_img] {
+        std::fs::write(file, b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+    std::fs::write(&non_image, b"plain text").unwrap();
+
+    // Markdown 图片仍严格限制在 cwd 内；用户结构化附件允许项目外非敏感图片，但拒绝敏感目录与非图片。
+    assert_eq!(resolve_local_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(
+        resolve_user_attachment_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())),
+        Some(desktop_img.canonicalize().unwrap())
+    );
+    assert_eq!(resolve_user_attachment_image_path(&ssh_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(resolve_user_attachment_image_path(&non_image.to_string_lossy(), Some(project_dir.path())), None);
+
+    let view = json!({
+        "cwd": project_dir.path().to_string_lossy(),
+        "turns": [{
+            "items": [
+                {
+                    "type": "userMessage",
+                    "attachments": [
+                        { "kind": "image", "path": desktop_img.to_string_lossy() },
+                        { "kind": "image", "path": text_forged_img.to_string_lossy(), "fromText": true },
+                        { "kind": "image", "path": ssh_img.to_string_lossy() }
+                    ]
+                },
+                {
+                    "type": "agentMessage",
+                    "text": format!("![ok]({})\n![outside]({})", cwd_img.display(), md_outside_img.display())
+                }
+            ]
+        }]
+    });
+    let (_, paths) = collect_view_image_paths(&view, None);
+    assert_eq!(
+        paths,
+        vec![desktop_img.canonicalize().unwrap(), cwd_img.canonicalize().unwrap()],
+        "仅放行结构化用户图片附件与 cwd 内 Markdown 图片"
+    );
+
+    // 上传无扩展名图片时按归一化后的 MIME 自动补齐扩展名。
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    let saved_webp = save("photo", "IMAGE/WEBP; charset=binary", b"RIFF1234WEBP").unwrap();
+    assert_eq!(saved_webp["kind"], "image");
+    assert!(saved_webp["name"].as_str().unwrap().ends_with(".webp"));
+    let saved_avif = save("shot", "image/avif", b"avifbytes").unwrap();
+    assert_eq!(saved_avif["kind"], "image");
+    assert!(saved_avif["name"].as_str().unwrap().ends_with(".avif"));
+}
+
+/// 离线视图与历史分页在 Rust 侧统一裁剪超大 diff、工具字段与内联图片，避免侧车/旧路径长会话打开失败（#3898）。
+#[test]
+fn offline_view_trims_large_diffs_tool_fields_and_inline_images() {
+    use codex_plus_core::remote_control::follower::build_offline_view;
+
+    let huge_diff = "d".repeat(120_000);
+    let huge_tool = "t".repeat(120_000);
+    let huge_img = format!("data:image/jpeg;base64,{}", "B".repeat(30_000));
+    let thread = json!({
+        "id": "11111111-1111-4111-8111-111111111111",
+        "cwd": "/tmp/demo",
+        "name": "长会话测试",
+        "turns": [{
+            "id": "turn-1",
+            "status": "completed",
+            "items": [
+                { "type": "fileChange", "changes": [{ "path": "big.patch", "diff": huge_diff }] },
+                { "type": "mcpToolCall", "arguments": huge_tool, "result": { "data": huge_tool } },
+                { "type": "userMessage", "content": [{ "type": "image", "url": huge_img }] }
+            ]
+        }]
+    });
+    let view = build_offline_view(&thread);
+    let items = view["turns"][0]["items"].as_array().unwrap();
+    assert!(items[0]["changes"][0]["diff"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["arguments"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["result"].as_str().unwrap().ends_with("...[truncated]"));
+    assert_eq!(items[2]["attachments"][0]["url"], "[inline image omitted]");
+}
+
+/// 在桌面端修改设备权限角色后，正在等待的 `GET /api/changes` 长轮询应立即唤醒，
+/// 客户端随即调用 `GET /api/me` 可拿到最新角色（#3898）。
+#[test]
+fn device_role_change_wakes_changes_long_poll() {
+    use codex_plus_core::remote_control as remote;
+    use codex_plus_core::remote_control::devices::{self, Role};
+    use std::time::{Duration, Instant};
+
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    remote::start(0, "master-token-role-wake").unwrap();
+    let port = remote::running_port().unwrap();
+
+    let pairing = devices::start_pairing(Role::Message);
+    let (device, device_token) = devices::redeem(&pairing.code, "Phone").unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn get_json(port: u16, token: &str, path: &str) -> (u16, Value) {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            (status, serde_json::from_str(body).unwrap())
+        }
+
+        let (st, initial) = get_json(port, &device_token, "/api/changes").await;
+        assert_eq!(st, 200);
+        let cursor = initial["data"]["cursor"].as_str().unwrap().to_string();
+
+        let started = Instant::now();
+        let poll_task = tokio::spawn({
+            let token = device_token.clone();
+            let path = format!("/api/changes?since={cursor}");
+            async move { get_json(port, &token, &path).await }
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        remote::set_device_role(&device.id, "full").unwrap();
+
+        let (st, woke) = tokio::time::timeout(Duration::from_secs(3), poll_task)
+            .await
+            .expect("set_device_role 应立即唤醒 /api/changes 长轮询")
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(woke["data"]["changed"], true);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let (st, me) = get_json(port, &device_token, "/api/me").await;
+        assert_eq!(st, 200);
+        assert_eq!(me["data"]["role"], "full");
+    });
+
+    remote::stop();
+}
+
 #[cfg(unix)]
 fn dirs_or_home_node() -> std::path::PathBuf {
     std::env::var_os("HOME")

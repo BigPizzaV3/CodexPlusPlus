@@ -79,6 +79,7 @@ pub(crate) async fn serve_with_connections(listener: TcpListener, context: Arc<S
             result = listener.accept() => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
+        let _ = stream.set_nodelay(true);
         let context = context.clone();
         connections.spawn(async move {
             let _ = handle_connection(stream, peer, context).await;
@@ -102,6 +103,7 @@ pub(crate) async fn serve_tls_with_connections(
             result = listener.accept() => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
+        let _ = stream.set_nodelay(true);
         let context = context.clone();
         let acceptor = acceptor.clone();
         connections.spawn(async move {

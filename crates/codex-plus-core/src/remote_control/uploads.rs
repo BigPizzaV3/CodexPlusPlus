@@ -16,8 +16,8 @@ const UPLOADS_DIR: &str = "remote-uploads";
 const NAME_MAX_CHARS: usize = 80;
 const MAX_ATTACHMENTS: usize = 9;
 const MAX_DIR_ENTRIES: usize = 400;
-/// 远程网页展示单张本地图片的体积上限（20 MiB）。
-pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// 远程网页/手机展示单张本地图片的体积上限（30 MiB，与上传上限一致）。
+pub const MAX_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
 
 /// 上传文件放在这里（与状态文件同一个目录下）。
 pub fn uploads_dir() -> PathBuf {
@@ -281,10 +281,7 @@ fn safe_image_cwd_root(cwd: &Path) -> Option<PathBuf> {
     Some(root)
 }
 
-/// 将 Markdown 图片路径解析为本机已存在的规范化图片文件路径。
-/// 只放行常见位图图片格式，且严格限制在当前会话工作目录（非根目录、非家目录、非敏感目录、
-/// 不允许符号链接逃逸）或远程控制上传目录内；拒绝越界绝对路径、`file://`、`~/`。
-pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+fn parse_local_image_candidate(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
     if trimmed.is_empty() {
         return None;
@@ -299,7 +296,7 @@ pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf
     {
         return None;
     }
-    let candidate = if lower.starts_with("file://") {
+    if lower.starts_with("file://") {
         let rest = &trimmed[7..];
         let path_part = if rest.to_ascii_lowercase().starts_with("localhost/") {
             &rest["localhost".len()..]
@@ -316,17 +313,24 @@ pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf
         } else {
             decoded
         };
-        PathBuf::from(normalized)
+        Some(PathBuf::from(normalized))
     } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        home_dir().join(rest)
+        Some(home_dir().join(rest))
     } else {
         let path = PathBuf::from(trimmed);
         if path.is_absolute() {
-            path
+            Some(path)
         } else {
-            cwd?.join(path)
+            Some(cwd?.join(path))
         }
-    };
+    }
+}
+
+/// 将 Markdown 图片路径解析为本机已存在的规范化图片文件路径。
+/// 只放行常见位图图片格式，且严格限制在当前会话工作目录（非根目录、非家目录、非敏感目录、
+/// 不允许符号链接逃逸）或远程控制上传目录内；拒绝越界绝对路径、`file://`、`~/`。
+pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let candidate = parse_local_image_candidate(raw, cwd)?;
     let resolved = candidate.canonicalize().ok()?;
     if !resolved.is_file() || !is_image_name(&resolved.to_string_lossy()) {
         return None;
@@ -343,6 +347,22 @@ pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf
         return Some(resolved);
     }
     None
+}
+
+/// 解析用户消息中结构化图片附件（`localImage`）的本机路径。
+/// 桌面端用户常从桌面/下载/临时目录拖入或粘贴图片，这些文件位于项目 `cwd` 之外；
+/// 此函数仅用于登记已出现在会话结构化附件里的图片并复核会话白名单，绝不用于助手 Markdown 文本，
+/// 同时仍校验规范化后为常见位图文件且不含敏感目录段。
+pub fn resolve_user_attachment_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let candidate = parse_local_image_candidate(raw, cwd)?;
+    let resolved = candidate.canonicalize().ok()?;
+    if !resolved.is_file() || !is_image_name(&resolved.to_string_lossy()) {
+        return None;
+    }
+    if has_sensitive_path_component(&resolved) {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// 从会话视图或历史分页 JSON 中收集所有被引用的本地图片路径（助手 Markdown 图片 + 用户图片附件）。
@@ -376,9 +396,19 @@ pub fn collect_view_image_paths(view: &Value, fallback_cwd: Option<&Path>) -> (O
                 Some("userMessage" | "steeringUserMessage") => {
                     if let Some(attachments) = item.get("attachments").and_then(Value::as_array) {
                         for att in attachments {
+                            // 从正文拆出的路径不能当作结构化附件授权。
+                            if att.get("fromText").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
                             if att.get("kind").and_then(Value::as_str) == Some("image") {
-                                if let Some(path) = att.get("path").and_then(Value::as_str) {
-                                    if let Some(resolved) = resolve_local_image_path(path, cwd.as_deref()) {
+                                if let Some(path) = att
+                                    .get("path")
+                                    .or_else(|| att.get("fsPath"))
+                                    .and_then(Value::as_str)
+                                {
+                                    if let Some(resolved) =
+                                        resolve_user_attachment_image_path(path, cwd.as_deref())
+                                    {
                                         paths.push(resolved);
                                     }
                                 }
@@ -399,14 +429,18 @@ pub fn save(name: &str, content_type: &str, bytes: &[u8]) -> anyhow::Result<Valu
         bail!("文件是空的");
     }
     let mut name = sanitize_name(name);
+    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     // 手机拍照、截图常常没有扩展名：按类型补上，Codex 才认得是图片。
     if !name.contains('.') {
-        let ext = match content_type {
+        let ext = match mime.as_str() {
             "image/png" => Some("png"),
             "image/jpeg" => Some("jpg"),
             "image/gif" => Some("gif"),
             "image/webp" => Some("webp"),
+            "image/bmp" => Some("bmp"),
             "image/heic" => Some("heic"),
+            "image/heif" => Some("heif"),
+            "image/avif" => Some("avif"),
             _ => None,
         };
         if let Some(ext) = ext {

@@ -127,8 +127,16 @@ pub(super) fn view(id: &str, state: &Value) -> anyhow::Result<Value> {
     let mut result = build_view(id, state, None);
     result["desktopManaged"] = json!(true);
     result["readState"] = super::operations::receipt(&state["readState"]);
-    result["earlierCursor"] = state["earlierCursor"].clone();
-    result["truncatedTurns"] = state["truncatedTurns"].clone();
+    let extra_dropped = result["truncatedTurns"].as_u64().unwrap_or(0);
+    if extra_dropped > 0 {
+        let base = state["truncatedTurns"].as_u64().unwrap_or(0);
+        result["truncatedTurns"] = json!(base + extra_dropped);
+        // Rust 字节预算裁掉了较早轮次，原来的 earlierCursor 已与新首轮错位，清掉以回退锚点翻页。
+        result["earlierCursor"] = Value::Null;
+    } else {
+        result["truncatedTurns"] = state["truncatedTurns"].clone();
+        result["earlierCursor"] = state["earlierCursor"].clone();
+    }
     Ok(result)
 }
 
@@ -145,10 +153,124 @@ fn merge_tail(previous: &Value, next: &mut Value) -> bool {
     true
 }
 
+/// CDP 轮询允许连续容忍的瞬态错误次数（显式 `unavailable: true` 仍立即退出）。
+const MAX_TRANSIENT_POLL_ERRORS: u32 = 3;
+const POLL_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+    Duration::from_millis(1000),
+];
+
 /// 持有者只有正在观看的设备；最后一个接收端离开，取消本机等待，不持有会话写锁。
 pub struct NativeStream {
     current: Arc<Mutex<Option<Value>>>,
     updates: watch::Receiver<u64>,
+}
+
+async fn run_native_poll_loop<F, Fut>(
+    id: String,
+    target: Arc<Mutex<Option<Value>>>,
+    changed: watch::Sender<u64>,
+    poll_interval: Duration,
+    retry_backoffs: &'static [Duration],
+    mut poll_view: F,
+) where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<Value>>>,
+{
+    let mut stamp = Value::Null;
+    let mut idle_checks = 0u32;
+    let mut transient_errors = 0u32;
+    let max_transient = retry_backoffs.len() as u32;
+    loop {
+        let active = target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|v| v["runtime"] == "active");
+        let params = json!({"threadId":id,"limit":VIEW_TURN_LIMIT,"wait":true,"active":active,"idleStamp":stamp});
+        let result = tokio::select! {
+            _ = changed.closed() => return,
+            result = poll_view(params) => result,
+        };
+        let state = match result {
+            Ok(Some(state)) => {
+                transient_errors = 0;
+                state
+            }
+            // 页面明确返回 unavailable: true（重注入/切换目标）时立即关闭，让客户端重连。
+            Ok(None) => break,
+            // 瞬态 CDP 抖动/单次超时做有限次退避重试，避免局域网长连接偶发断流（#3898）。
+            Err(_) => {
+                transient_errors += 1;
+                if transient_errors > max_transient {
+                    break;
+                }
+                stamp = Value::Null;
+                let delay = retry_backoffs[(transient_errors - 1) as usize];
+                tokio::select! {
+                    _ = changed.closed() => return,
+                    _ = tokio::time::sleep(delay) => continue,
+                }
+            }
+        };
+        if state["unchanged"] == true {
+            idle_checks += 1;
+            if idle_checks >= 5 {
+                stamp = Value::Null;
+            }
+            continue;
+        }
+        idle_checks = 0;
+        stamp = state["idleStamp"].clone();
+        let Ok(mut next) = view(&id, &state) else { break };
+        if state["tailOnly"] == true {
+            let merged = target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|v| merge_tail(v, &mut next));
+            if !merged {
+                let full_params = json!({"threadId":id,"limit":VIEW_TURN_LIMIT});
+                let full_result = tokio::select! {
+                    _ = changed.closed() => return,
+                    result = poll_view(full_params) => result,
+                };
+                match full_result {
+                    Ok(Some(full)) => {
+                        let Ok(full) = view(&id, &full) else { break };
+                        next = full;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        transient_errors += 1;
+                        if transient_errors > max_transient {
+                            break;
+                        }
+                        stamp = Value::Null;
+                        let delay = retry_backoffs[(transient_errors - 1) as usize];
+                        tokio::select! {
+                            _ = changed.closed() => return,
+                            _ = tokio::time::sleep(delay) => continue,
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut last = target.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref() != Some(&next) {
+                *last = Some(next);
+                changed.send_modify(|rev| *rev += 1);
+            }
+        }
+        tokio::select! {
+            _ = changed.closed() => return,
+            _ = tokio::time::sleep(poll_interval) => {}
+        }
+    }
+    *target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    changed.send_modify(|rev| *rev += 1);
 }
 
 impl NativeStream {
@@ -156,44 +278,21 @@ impl NativeStream {
         let current = Arc::new(Mutex::new(Some(first)));
         let (changed, updates) = watch::channel(0);
         let target = current.clone();
+        let desktop = Arc::new(desktop);
+        debug_assert_eq!(POLL_RETRY_BACKOFFS.len(), MAX_TRANSIENT_POLL_ERRORS as usize);
         tokio::spawn(async move {
-            let mut stamp = Value::Null;
-            let mut idle_checks = 0;
-            loop {
-                let active = target.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|v| v["runtime"] == "active");
-                let params = json!({"threadId":id,"limit":VIEW_TURN_LIMIT,"wait":true,"active":active,"idleStamp":stamp});
-                let result = tokio::select! {
-                    _ = changed.closed() => return,
-                    result = desktop.call("view", params) => result,
-                };
-                let Ok(Some(state)) = result else { break };
-                if state["unchanged"] == true {
-                    idle_checks += 1;
-                    if idle_checks >= 5 { stamp = Value::Null; }
-                    continue;
-                }
-                idle_checks = 0;
-                stamp = state["idleStamp"].clone();
-                let Ok(mut next) = view(&id, &state) else { break };
-                if state["tailOnly"] == true {
-                    let merged = target.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|v| merge_tail(v, &mut next));
-                    if !merged {
-                        let Ok(Some(full)) = desktop.state(&id).await else { break };
-                        let Ok(full) = view(&id, &full) else { break };
-                        next = full;
-                    }
-                }
-                {
-                    let mut last = target.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.as_ref() != Some(&next) {
-                        *last = Some(next);
-                        changed.send_modify(|rev| *rev += 1);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(75)).await;
-            }
-            *target.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            changed.send_modify(|rev| *rev += 1);
+            run_native_poll_loop(
+                id,
+                target,
+                changed,
+                Duration::from_millis(75),
+                &POLL_RETRY_BACKOFFS,
+                move |params| {
+                    let desktop = desktop.clone();
+                    async move { desktop.call("view", params).await }
+                },
+            )
+            .await;
         });
         Self { current, updates }
     }
@@ -250,5 +349,82 @@ mod tests {
         assert_eq!(next["truncatedTurns"], 7);
         assert!(!merge_tail(&first, &mut json!({"turns":[{"turnId":"c"}]})));
         assert!(!merge_tail(&first, &mut json!({"turns":[]})));
+    }
+
+    #[tokio::test]
+    async fn native_poll_loop_survives_transient_errors_and_exits_immediately_on_unavailable() {
+        use std::collections::VecDeque;
+        let initial = view("t", &json!({
+            "threadId": "t",
+            "threadRuntimeStatus": { "type": "idle" },
+            "turns": [{ "turnId": "1", "status": "completed", "items": [{ "type": "agentMessage", "text": "v0" }] }]
+        }))
+        .unwrap();
+        let target = Arc::new(Mutex::new(Some(initial)));
+        let (changed, mut rx) = watch::channel(0);
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            Err(anyhow::anyhow!("transient cdp reset 1")),
+            Err(anyhow::anyhow!("transient cdp reset 2")),
+            Ok(Some(json!({
+                "threadId": "t",
+                "threadRuntimeStatus": { "type": "idle" },
+                "idleStamp": "s2",
+                "turns": [{ "turnId": "1", "status": "completed", "items": [{ "type": "agentMessage", "text": "v1" }] }]
+            }))),
+            Ok(None),
+        ])));
+        let seen_stamps = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_stamps.clone();
+        let resp_clone = responses.clone();
+        const BACKOFFS: &[Duration] = &[Duration::from_millis(5), Duration::from_millis(5), Duration::from_millis(5)];
+        let task = tokio::spawn(run_native_poll_loop(
+            "t".to_string(),
+            target.clone(),
+            changed,
+            Duration::from_millis(5),
+            BACKOFFS,
+            move |params| {
+                seen_clone.lock().unwrap().push(params["idleStamp"].clone());
+                let next = resp_clone.lock().unwrap().pop_front().unwrap_or(Ok(None));
+                async move { next }
+            },
+        ));
+        rx.changed().await.unwrap();
+        let snap = target.lock().unwrap().clone().expect("transient errors must not close stream");
+        assert_eq!(snap["turns"][0]["items"][0]["text"], "v1");
+        rx.changed().await.unwrap();
+        assert!(target.lock().unwrap().is_none(), "Ok(None) must close stream immediately");
+        task.await.unwrap();
+        assert_eq!(seen_stamps.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn native_poll_loop_closes_after_exceeding_max_transient_errors() {
+        let initial = view("t", &json!({
+            "threadId": "t",
+            "threadRuntimeStatus": { "type": "idle" },
+            "turns": []
+        }))
+        .unwrap();
+        let target = Arc::new(Mutex::new(Some(initial)));
+        let (changed, mut rx) = watch::channel(0);
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls_clone = calls.clone();
+        const BACKOFFS: &[Duration] = &[Duration::from_millis(5), Duration::from_millis(5)];
+        let task = tokio::spawn(run_native_poll_loop(
+            "t".to_string(),
+            target.clone(),
+            changed,
+            Duration::from_millis(5),
+            BACKOFFS,
+            move |_| {
+                calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(anyhow::anyhow!("persistent cdp failure")) }
+            },
+        ));
+        rx.changed().await.unwrap();
+        assert!(target.lock().unwrap().is_none());
+        task.await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

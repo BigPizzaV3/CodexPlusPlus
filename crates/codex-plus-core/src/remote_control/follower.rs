@@ -22,6 +22,13 @@ const FOLLOWER_TIMEOUT: Duration = Duration::from_secs(20);
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(8);
 /// 视图里最多带多少轮，避免长会话每次推送都很大。
 pub(super) const VIEW_TURN_LIMIT: usize = 40;
+/// 单个文件 diff / 工具字段的字符上限（与桌面端 91-remote-sessions.js 保持一致）。
+const VIEW_DIFF_MAX_CHARS: usize = 65_536;
+const VIEW_TOOL_FIELD_MAX_CHARS: usize = 65_536;
+/// 内联 data:image base64 超过该长度时省略，避免把几 MB 碱基图塞进会话 JSON。
+const VIEW_INLINE_DATA_IMAGE_MIN_B64: usize = 16_384;
+/// 视图与历史分页的轮次总字节预算（12 MiB），避免侧车/旧路径/QUIC 响应超限（#3898）。
+pub(super) const VIEW_TURNS_BYTE_BUDGET: usize = 12 * 1024 * 1024;
 
 #[derive(Default)]
 struct FollowState {
@@ -554,9 +561,11 @@ pub(super) fn earlier_page(turns: &[&Value], before: &str) -> anyhow::Result<Val
     let end = turns.iter().position(|t| t.get("turnId").or_else(|| t.get("id")).and_then(Value::as_str) == Some(before))
         .context("会话历史已变化，请重新打开会话")?;
     let start = end.saturating_sub(VIEW_TURN_LIMIT);
+    let page_turns: Vec<Value> = turns[start..end].iter().map(|turn| history_turn(turn)).collect();
+    let (turns, truncated_turns, _) = apply_turns_byte_budget(page_turns, start, VIEW_TURNS_BYTE_BUDGET);
     Ok(json!({
-        "truncatedTurns": start,
-        "turns": turns[start..end].iter().map(|turn| history_turn(turn)).collect::<Vec<_>>()
+        "truncatedTurns": truncated_turns,
+        "turns": turns,
     }))
 }
 
@@ -575,6 +584,7 @@ pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Valu
     let turns = turns_of(state);
     let skip = turns.len().saturating_sub(VIEW_TURN_LIMIT);
     let turns: Vec<Value> = turns.into_iter().skip(skip).map(history_turn).collect();
+    let (turns, truncated_turns, _) = apply_turns_byte_budget(turns, skip, VIEW_TURNS_BYTE_BUDGET);
     json!({
         "threadId": thread_id,
         "live": true,
@@ -584,7 +594,7 @@ pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Valu
         "model": state.get("latestModel"),
         "runtime": state.pointer("/threadRuntimeStatus/type"),
         "controls": current_controls(state),
-        "truncatedTurns": skip,
+        "truncatedTurns": truncated_turns,
         "turns": turns,
         "tokenUsage": token_usage(state.get("latestTokenUsageInfo")),
         "requests": state.get("requests").cloned().unwrap_or_else(|| json!([])),
@@ -595,6 +605,8 @@ pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Valu
 pub fn build_offline_view(thread: &Value) -> Value {
     let turns = turns_of(thread);
     let skip = turns.len().saturating_sub(VIEW_TURN_LIMIT);
+    let turns: Vec<Value> = turns.into_iter().skip(skip).map(history_turn).collect();
+    let (turns, truncated_turns, _) = apply_turns_byte_budget(turns, skip, VIEW_TURNS_BYTE_BUDGET);
     let model = thread
         .get("model")
         .and_then(Value::as_str)
@@ -618,8 +630,8 @@ pub fn build_offline_view(thread: &Value) -> Value {
             "model": model,
             "effort": effort,
         },
-        "truncatedTurns": skip,
-        "turns": turns.into_iter().skip(skip).map(history_turn).collect::<Vec<_>>(),
+        "truncatedTurns": truncated_turns,
+        "turns": turns,
         "requests": [],
     })
 }
@@ -915,7 +927,268 @@ pub(super) fn view_item(item: &Value) -> Value {
             item["aggregatedOutput"] = json!(format!("…{}", &output[cut..]));
         }
     }
+    if let Some(changes) = item.get_mut("changes").and_then(Value::as_array_mut) {
+        for change in changes {
+            if let Some(obj) = change.as_object_mut() {
+                for key in ["diff", "unifiedDiff"] {
+                    if let Some(text) = obj.get(key).and_then(Value::as_str)
+                        && let Some(trimmed) = slice_head_safe(text, VIEW_DIFF_MAX_CHARS)
+                    {
+                        obj.insert(key.to_string(), Value::String(trimmed));
+                    }
+                }
+            }
+        }
+    }
+    for key in ["arguments", "result", "output", "stdout", "stderr"] {
+        if let Some(field) = item.get_mut(key) {
+            trim_tool_field(field, VIEW_TOOL_FIELD_MAX_CHARS);
+        }
+    }
+    for key in ["content", "input", "text", "attachments"] {
+        if let Some(field) = item.get_mut(key) {
+            strip_inline_data_images(field, 0);
+        }
+    }
     item
+}
+
+fn slice_head_safe(text: &str, max_chars: usize) -> Option<String> {
+    if text.len() <= max_chars {
+        return None;
+    }
+    let mut iter = text.char_indices();
+    let (cut, _) = iter.nth(max_chars)?;
+    Some(format!("{}\n...[truncated]", &text[..cut]))
+}
+
+/// 替换字符串中过大的 `data:image/<mime>;base64,...` 片段，保留小图与其它正文内容。
+fn strip_large_inline_data_images_str(text: &str) -> Option<String> {
+    if text.len() <= VIEW_INLINE_DATA_IMAGE_MIN_B64 {
+        return None;
+    }
+    // ASCII 小写不改变 UTF-8 字节偏移，可直接用来定位 `data:image/` 和 `;base64,`。
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("data:image/") {
+        return None;
+    }
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut cursor = 0;
+    let mut replaced = false;
+    while let Some(rel) = lower[cursor..].find("data:image/") {
+        let start = cursor + rel;
+        let subtype_start = start + "data:image/".len();
+        let mut pos = subtype_start;
+        while pos < bytes.len()
+            && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'.' | b'+' | b'-'))
+        {
+            pos += 1;
+        }
+        if pos > subtype_start && lower[pos..].starts_with(";base64,") {
+            let b64_start = pos + ";base64,".len();
+            let mut b64_end = b64_start;
+            while b64_end < bytes.len()
+                && (bytes[b64_end].is_ascii_alphanumeric() || matches!(bytes[b64_end], b'+' | b'/' | b'='))
+            {
+                b64_end += 1;
+            }
+            if b64_end - b64_start >= VIEW_INLINE_DATA_IMAGE_MIN_B64 {
+                out.push_str(&text[cursor..start]);
+                out.push_str("[inline image omitted]");
+                cursor = b64_end;
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(&text[cursor..subtype_start]);
+        cursor = subtype_start;
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn strip_inline_data_images(value: &mut Value, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            if let Some(cleaned) = strip_large_inline_data_images_str(text) {
+                *text = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_inline_data_images(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for entry in map.values_mut() {
+                strip_inline_data_images(entry, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn trim_tool_field(value: &mut Value, max_chars: usize) {
+    strip_inline_data_images(value, 0);
+    match value {
+        Value::String(text) => {
+            if let Some(trimmed) = slice_head_safe(text, max_chars) {
+                *text = trimmed;
+            }
+        }
+        Value::Array(_) | Value::Object(_) => {
+            if let Ok(serialized) = serde_json::to_string(value)
+                && let Some(trimmed) = slice_head_safe(&serialized, max_chars)
+            {
+                *value = Value::String(trimmed);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
+fn shrink_item_strings(value: &mut Value, max_chars: usize) {
+    match value {
+        Value::String(text) => {
+            if let Some(trimmed) = slice_head_safe(text, max_chars) {
+                *text = trimmed;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                shrink_item_strings(item, max_chars);
+            }
+        }
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                // 保留协议关键字段，只裁剪正文/输出类大字符串。
+                if matches!(key.as_str(), "type" | "id" | "turnId" | "status" | "kind" | "path" | "fsPath") {
+                    continue;
+                }
+                shrink_item_strings(entry, max_chars);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 对轮次列表强制执行总字节预算：优先保留最新轮次；即使只剩一轮仍超限，则逐级压缩该轮内长字段。
+/// 返回 `(保留后的轮次, 累计 truncatedTurns, 是否因预算丢弃了较早轮次)`。
+pub(super) fn apply_turns_byte_budget(
+    turns: Vec<Value>,
+    base_truncated: usize,
+    budget_bytes: usize,
+) -> (Vec<Value>, usize, bool) {
+    if turns.is_empty() {
+        return (turns, base_truncated, false);
+    }
+    let total = 2 + turns.iter().map(json_byte_len).sum::<usize>() + turns.len().saturating_sub(1);
+    if total <= budget_bytes {
+        return (turns, base_truncated, false);
+    }
+    let original_len = turns.len();
+    let mut kept_rev = Vec::new();
+    let mut used = 2usize;
+    for turn in turns.into_iter().rev() {
+        let size = json_byte_len(&turn) + usize::from(!kept_rev.is_empty());
+        if !kept_rev.is_empty() && used + size > budget_bytes {
+            break;
+        }
+        kept_rev.push(turn);
+        used += size;
+    }
+    kept_rev.reverse();
+    if kept_rev.len() == 1 && json_byte_len(&kept_rev[0]) + 2 > budget_bytes {
+        for cap in [16_384usize, 4_096, 1_024] {
+            if let Some(items) = kept_rev[0].get_mut("items") {
+                shrink_item_strings(items, cap);
+            }
+            if json_byte_len(&kept_rev[0]) + 2 <= budget_bytes {
+                break;
+            }
+        }
+    }
+    let dropped = original_len - kept_rev.len();
+    (kept_rev, base_truncated + dropped, dropped > 0)
+}
+
+#[test]
+fn view_item_trims_huge_diffs_tool_fields_and_inline_images_idempotently() {
+    let huge_diff = "d".repeat(VIEW_DIFF_MAX_CHARS + 5000);
+    let huge_output = "o".repeat(VIEW_TOOL_FIELD_MAX_CHARS + 5000);
+    let huge_img = format!("data:image/png;base64,{}", "A".repeat(VIEW_INLINE_DATA_IMAGE_MIN_B64 + 100));
+    let small_img = "data:image/png;base64,iVBORw0KGgo=";
+
+    let fc = view_item(&json!({
+        "type": "fileChange",
+        "changes": [{ "path": "a.rs", "diff": huge_diff, "unifiedDiff": huge_diff }]
+    }));
+    assert!(fc["changes"][0]["diff"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(fc["changes"][0]["diff"].as_str().unwrap().len() < VIEW_DIFF_MAX_CHARS + 64);
+    assert!(fc["changes"][0]["unifiedDiff"].as_str().unwrap().ends_with("...[truncated]"));
+    assert_eq!(view_item(&fc), fc);
+
+    let tool = view_item(&json!({
+        "type": "mcpToolCall",
+        "arguments": { "blob": huge_output },
+        "result": huge_output,
+        "stdout": format!("prefix {huge_img} suffix"),
+    }));
+    assert!(tool["arguments"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(tool["result"].as_str().unwrap().ends_with("...[truncated]"));
+    assert_eq!(tool["stdout"], "prefix [inline image omitted] suffix");
+    assert_eq!(view_item(&tool), tool);
+
+    let msg = view_item(&json!({
+        "type": "userMessage",
+        "content": [
+            { "type": "image", "url": huge_img },
+            { "type": "image", "url": small_img }
+        ]
+    }));
+    assert_eq!(msg["content"][0]["url"], "[inline image omitted]");
+    assert_eq!(msg["content"][1]["url"], small_img);
+    assert_eq!(msg["attachments"][0]["url"], "[inline image omitted]");
+    assert_eq!(msg["attachments"][1]["url"], small_img);
+    assert_eq!(view_item(&msg), msg);
+}
+
+#[test]
+fn turns_byte_budget_keeps_newest_turns_and_shrinks_oversized_single_turn() {
+    let turns = vec![
+        json!({"turnId":"t1","status":"completed","items":[{"type":"agentMessage","id":"i1","text":"a".repeat(2000)}]}),
+        json!({"turnId":"t2","status":"completed","items":[{"type":"agentMessage","id":"i2","text":"b".repeat(2000)}]}),
+        json!({"turnId":"t3","status":"completed","items":[{"type":"agentMessage","id":"i3","text":"c".repeat(2000)}]}),
+    ];
+    let (kept, truncated, dropped) = apply_turns_byte_budget(turns, 5, 4500);
+    assert!(dropped);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0]["turnId"], "t2");
+    assert_eq!(kept[1]["turnId"], "t3");
+    assert_eq!(truncated, 6);
+
+    let giant = vec![
+        json!({"turnId":"t-huge","status":"completed","items":[{"type":"agentMessage","id":"i-huge","text":"x".repeat(40_000)}]}),
+    ];
+    let (kept_single, truncated_single, dropped_single) = apply_turns_byte_budget(giant, 0, 5_000);
+    assert!(!dropped_single);
+    assert_eq!(truncated_single, 0);
+    assert_eq!(kept_single.len(), 1);
+    assert_eq!(kept_single[0]["turnId"], "t-huge");
+    assert_eq!(kept_single[0]["items"][0]["id"], "i-huge");
+    assert!(kept_single[0]["items"][0]["text"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(serde_json::to_vec(&kept_single).unwrap().len() <= 5_000);
 }
 
 async fn event_loop(follower: std::sync::Weak<Follower>, mut events: broadcast::Receiver<Value>) {

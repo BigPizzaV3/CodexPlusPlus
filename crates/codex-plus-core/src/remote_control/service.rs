@@ -153,6 +153,10 @@ impl RemoteService {
         );
     }
 
+    pub(super) fn notify_changes(&self, ids: impl IntoIterator<Item = String>) {
+        self.changes.notify(ids);
+    }
+
     pub(super) fn cancel_auto_title(&self, thread_id: &str) {
         self.auto_title_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(thread_id);
     }
@@ -192,7 +196,8 @@ impl RemoteService {
     fn lookup_registered_image(&self, thread_id: &str, raw_path: &str) -> Option<PathBuf> {
         let map = self.thread_images.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(thread_id)?;
-        let resolved = super::uploads::resolve_local_image_path(raw_path, entry.cwd.as_deref())?;
+        let resolved = super::uploads::resolve_local_image_path(raw_path, entry.cwd.as_deref())
+            .or_else(|| super::uploads::resolve_user_attachment_image_path(raw_path, entry.cwd.as_deref()))?;
         entry.allowed.contains(&resolved).then_some(resolved)
     }
 
@@ -963,6 +968,61 @@ mod tests {
         assert_eq!(summarize_first_message_title("", &[img.clone()]).as_deref(), Some("图片 · shot.png"));
         assert_eq!(summarize_first_message_title("", &[img, img2]).as_deref(), Some("图片 · shot.png 等 2 张"));
         assert_eq!(summarize_first_message_title("   ", &[]), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_thread_image_allows_registered_user_attachment_outside_cwd_and_blocks_siblings() {
+        let project = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let cwd_img = project.path().join("diagram.png");
+        let attached_img = desktop.path().join("user-shot.png");
+        let sibling_img = desktop.path().join("other-private.png");
+        let md_outside_img = desktop.path().join("md-escape.png");
+        for path in [&cwd_img, &attached_img, &sibling_img, &md_outside_img] {
+            std::fs::write(path, b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+
+        let service = RemoteService::new(ServiceConfig {
+            codex_home: project.path().join("codex-home"),
+            app_dir: None,
+            debug_port: Some(0),
+        });
+        let thread_id = "22222222-2222-4222-8222-222222222222";
+        service.register_thread_images(
+            thread_id,
+            &json!({
+                "cwd": project.path().to_string_lossy(),
+                "turns": [{
+                    "items": [
+                        {
+                            "type": "userMessage",
+                            "attachments": [{ "kind": "image", "path": attached_img.to_string_lossy() }]
+                        },
+                        {
+                            "type": "agentMessage",
+                            "text": format!("![in]({})\n![out]({})", cwd_img.display(), md_outside_img.display())
+                        }
+                    ]
+                }]
+            }),
+        );
+
+        assert_eq!(
+            service.resolve_thread_image(thread_id, &attached_img.to_string_lossy()).await.unwrap(),
+            attached_img.canonicalize().unwrap()
+        );
+        assert_eq!(
+            service.resolve_thread_image(thread_id, &cwd_img.to_string_lossy()).await.unwrap(),
+            cwd_img.canonicalize().unwrap()
+        );
+        assert!(
+            service.resolve_thread_image(thread_id, &sibling_img.to_string_lossy()).await.is_err(),
+            "未登记的同目录外部图片必须拒绝"
+        );
+        assert!(
+            service.resolve_thread_image(thread_id, &md_outside_img.to_string_lossy()).await.is_err(),
+            "助手 Markdown 引用的工作区外图片必须拒绝"
+        );
     }
 }
 

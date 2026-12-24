@@ -912,11 +912,17 @@ pub fn cancel_pairing() -> Value {
 
 pub fn set_device_role(id: &str, role: &str) -> anyhow::Result<Value> {
     devices::set_role(id, devices::Role::parse(role)?)?;
+    if let Some((service, _)) = hosted_service() {
+        service.notify_changes([]);
+    }
     Ok(status())
 }
 
 pub fn revoke_device(id: &str) -> anyhow::Result<Value> {
     devices::revoke(id)?;
+    if let Some((service, _)) = hosted_service() {
+        service.notify_changes([]);
+    }
     let _ = crate::diagnostic_log::append_diagnostic_log("remote_control.device_revoked", json!({ "id": id }));
     Ok(status())
 }

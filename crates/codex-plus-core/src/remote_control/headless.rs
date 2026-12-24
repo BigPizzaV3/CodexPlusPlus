@@ -119,6 +119,12 @@ impl HeadlessSession {
     pub async fn view(&self) -> Value {
         let state = self.state.lock().await;
         let skip = state.turns.len().saturating_sub(VIEW_TURN_LIMIT);
+        let turns: Vec<Value> = state.turns.iter().skip(skip).map(history_turn).collect();
+        let (turns, truncated_turns, _) = super::follower::apply_turns_byte_budget(
+            turns,
+            skip,
+            super::follower::VIEW_TURNS_BYTE_BUDGET,
+        );
         json!({
             "threadId": self.thread_id,
             "live": true,
@@ -136,9 +142,9 @@ impl HeadlessSession {
                 "sandbox": match &state.pending.permission_mode { Some(mode) => preset_sandbox(mode), None => state.sandbox },
                 "collaborationMode": "default",
             },
-            "truncatedTurns": skip,
+            "truncatedTurns": truncated_turns,
             "tokenUsage": state.token_usage,
-            "turns": state.turns.iter().skip(skip).map(history_turn).collect::<Vec<_>>(),
+            "turns": turns,
             "requests": state.requests,
         })
     }

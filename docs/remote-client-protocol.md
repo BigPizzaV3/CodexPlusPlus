@@ -126,7 +126,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 - `message`（可发消息）：包含 `view` 全部能力，加上新建会话、发消息/插话、停止运行、在桌面打开会话、上传附件、浏览工作目录（`/api/fs/dirs`）、更新已读回执、队列新增（`queue` `action="add"`）、分叉会话（`actions` `action="fork"`）。
 - `full`（完全控制）：包含 `message` 全部能力，加上审批/提问/权限回复、修改会话设置（模型/推理强度/权限模式/协作模式/Fast 模式）、会话管理（`rename`/`archive`/`unarchive`/`compact`/`revert`）、队列编辑/删除/重排/立即开始、Git 项目只读文件浏览（`/api/threads/:id/files|file`）、定时任务增删改启停、桌面镜像（`/api/mirror`）。
 
-桌面端可随时动态修改某台设备的角色，**无需重新配对**；客户端应在启动、重连或收到 `403` 时调用 `GET /api/me` 刷新 `role`。
+桌面端可随时动态修改某台设备的角色，**无需重新配对**；修改设备角色后会立即唤醒 `GET /api/changes` 长轮询，客户端可在收到变化、启动、重连或收到 `403` 时调用 `GET /api/me`（或读取 `GET /api/threads?index=1` 的 `viewer.role`）刷新 `role`。
 
 ### 撤销行为（`devices.rs::revoke`、`server.rs::still_authorized`）
 
@@ -532,7 +532,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
   - 返回：`{ "ok": true, "data": { "name": "shot.png", "path": "/.../remote-uploads/2026-12-22/abcd1234-shot.png", "kind": "image", "size": 12345 } }`。
   - 随后在 `POST /api/threads/:id/messages` 的 `attachments` 中原样带回 `{ path, name, kind }`（单条消息最多 9 个附件，仅接受上传目录内的绝对路径）。
 - **`GET /api/uploads/raw?path=<path>`**（`view`）：读取已上传文件原字节。
-- **`GET /api/threads/:id/image?path=<path>`**（`view`）：读取该会话消息中实际引用过的本地位图图片（上限 `20 MiB`）。
+- **`GET /api/threads/:id/image?path=<path>`**（`view`）：读取该会话消息中实际引用过的本地位图图片（上限 `30 MiB`，与上传上限一致；助手 Markdown 图片严格限定在会话工作目录或上传目录内，桌面用户结构化图片附件放行其实际附带的非敏感路径）。
 
 ### 5.9 队列、会话操作、已读与目录
 
