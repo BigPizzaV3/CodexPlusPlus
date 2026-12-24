@@ -615,6 +615,8 @@ pub struct TakeoverInputs {
     pub multi_instance_running: bool,
     /// 管理器进程内有启动/重启在途（`LAUNCH_IN_PROGRESS`）。
     pub takeover_in_progress: bool,
+    /// 启动器以 updated_handover 结束：旧会话句柄已失效，应允许重新接管新进程。
+    pub updated_handover: bool,
     /// 距我们上次发起启动的毫秒数（必须在调用 `start()` **之前**打点）。
     pub ms_since_our_launch: Option<u64>,
     /// 距上次接管尝试的毫秒数。
@@ -792,7 +794,7 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
         return TakeoverDecision::Wait("already_attached");
     }
     // #3788：内存里仍有 launcher 会话时，CDP 失联不能作为重启依据。
-    if !inputs.cdp_ready && inputs.session.owned {
+    if !inputs.cdp_ready && inputs.session.owned && !inputs.updated_handover {
         return TakeoverDecision::Wait("session_owned");
     }
     // 唤醒后的 CDP 恢复宽限：睡眠/唤醒后端口常短暂不可连，等它自己恢复。
@@ -875,6 +877,7 @@ mod tests {
             actual_port: 9229,
             multi_instance_running: false,
             takeover_in_progress: false,
+            updated_handover: false,
             ms_since_our_launch: None,
             ms_since_last_attempt: Some(600_000),
             ms_since_wake: Some(600_000),
@@ -960,6 +963,14 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn updated_handover_allows_recovery_of_a_stale_owned_session() {
+        let mut inputs = base_inputs();
+        inputs.session.owned = true;
+        inputs.updated_handover = true;
+        assert!(decide(&inputs).is_takeover());
+    }
+
     fn repeated_cdp_misses_never_restart_an_owned_session() {
         let mut inputs = base_inputs();
         inputs.session.owned = true;

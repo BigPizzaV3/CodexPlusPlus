@@ -536,6 +536,9 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         actual_port,
         multi_instance_running,
         takeover_in_progress: crate::commands::launch_in_progress(),
+        updated_handover: latest.as_ref().is_some_and(|status| {
+            status.phase.as_deref() == Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+        }),
         ms_since_our_launch: state
             .1
             .map(|instant| now.duration_since(instant).as_millis() as u64),
@@ -654,8 +657,13 @@ fn user_seems_active() -> bool {
 
 // ---------------------------------------------------------------- 执行动作
 
-fn check_connection(restarting: bool, owned: bool, cdp_ready: bool) -> Result<(), &'static str> {
-    match (restarting, owned, cdp_ready) {
+fn check_connection(
+    restarting: bool,
+    owned: bool,
+    cdp_ready: bool,
+    updated_handover: bool,
+) -> Result<(), &'static str> {
+    match (restarting, owned && !updated_handover, cdp_ready) {
         (_, true, _) => Err("session_owned"),
         (true, _, true) => Err("cdp_recovered"),
         (false, _, false) => Err("cdp_lost"),
@@ -663,7 +671,12 @@ fn check_connection(restarting: bool, owned: bool, cdp_ready: bool) -> Result<()
     }
 }
 
-fn check_live_connection(port: u16, restarting: bool, manual: bool) -> Result<(), &'static str> {
+fn check_live_connection(
+    port: u16,
+    restarting: bool,
+    manual: bool,
+    updated_handover: bool,
+) -> Result<(), &'static str> {
     if crate::app_is_exiting() || (!manual && STOP.load(Ordering::Acquire)) {
         return Err("disabled");
     }
@@ -671,6 +684,7 @@ fn check_live_connection(port: u16, restarting: bool, manual: bool) -> Result<()
         restarting,
         codex_plus_launcher::session_snapshot().owned,
         codex_plus_core::cdp::endpoint_available(port),
+        updated_handover,
     )
 }
 
@@ -685,7 +699,12 @@ fn recheck_takeover(
     if !manual && !inputs.enabled {
         return Err("disabled");
     }
-    check_connection(restarting, inputs.session.owned, inputs.cdp_ready)?;
+    check_connection(
+        restarting,
+        inputs.session.owned,
+        inputs.cdp_ready,
+        inputs.updated_handover,
+    )?;
     if inputs.actual_port != port {
         return Err("port_changed");
     }
@@ -743,7 +762,7 @@ fn quiesce_desktop_app(
         return Err("exit_request_failed");
     }
     let result = wait_for_instance_exit(instance, EXIT_GRACE, || {
-        check_live_connection(port, true, manual)?;
+        check_live_connection(port, true, manual, updated_handover)?;
         Ok(probe_desktop_app(app_dir))
     });
     log_event(
@@ -785,7 +804,12 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
             let fresh = collect_inputs().map_err(|_| "probe_unknown")?;
             recheck_takeover(&fresh, expected, actual_port, restarting, manual)?;
             // 活动检测可能遍历大量文件，在动作前最后确认端口与内存会话。
-            check_live_connection(actual_port, restarting, manual)?;
+            check_live_connection(
+                actual_port,
+                restarting,
+                manual,
+                fresh.updated_handover,
+            )?;
             #[cfg(windows)]
             if !codex_plus_core::auto_takeover::windows_takeover_port_matches(
                 &app_dir,
@@ -824,7 +848,13 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
                 json!({ "debugPort": actual_port, "restarting": restarting }),
             );
             if restarting {
-                quiesce_desktop_app(&app_dir, &instance, actual_port, manual)?;
+                quiesce_desktop_app(
+                    &app_dir,
+                    &instance,
+                    actual_port,
+                    manual,
+                    inputs.updated_handover,
+                )?;
                 check(&AppProbe::NotRunning)?;
             }
             Ok(())
@@ -982,7 +1012,7 @@ mod tests {
         let instance = InstanceKey::new(42, "100");
         let wait = |probe: AppProbe, owned, ready| {
             wait_for_instance_exit(&instance, Duration::ZERO, || {
-                check_connection(true, owned, ready)?;
+                check_connection(true, owned, ready, false)?;
                 Ok(probe.clone())
             })
         };
