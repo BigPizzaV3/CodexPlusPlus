@@ -416,9 +416,12 @@ pub(crate) async fn handle(
             };
             let user_agent = header_value_from_headers(headers, "user-agent");
             let session_id = header_value_from_headers(headers, "session-id")
-                .or_else(|| header_value_from_headers(headers, "x-grok-conv-id"));
+                .or_else(|| header_value_from_headers(headers, "x-grok-conv-id"))
+                .or_else(|| header_value_from_headers(headers, "x-conversation-id"));
             // Codex 带自己的会话头和实验特性头，照旧传给上游。
             let thread_id = header_value_from_headers(headers, "thread-id");
+            let opencode_session = header_value_from_headers(headers, "x-opencode-session")
+                .or_else(|| header_value_from_headers(headers, "x-opencode-session-id"));
             let beta_features = header_value_from_headers(headers, "x-codex-beta-features");
             // Codex 的客户端身份头（originator、x-codex-* 等）照原样带给上游（#2783）。
             let client_identity = client_identity_headers(&agent, headers);
@@ -430,7 +433,7 @@ pub(crate) async fn handle(
                 ProxySessionHeaders {
                     session_id: session_id.as_deref(),
                     thread_id: thread_id.as_deref(),
-                    opencode_session: None,
+                    opencode_session: opencode_session.as_deref(),
                     client_identity: &client_identity,
                 },
                 method,
@@ -1533,10 +1536,12 @@ async fn handle_claude_messages(
     let response_context = stream_context(&responses_body, raw_body_len);
     // 非 Anthropic 入站（Chat / Gemini）不需要原样透传，立刻释放入站 JSON（#3362）。
     let passthrough_request = matches!(dialect, Dialect::Anthropic).then_some(request);
+    let opencode_session = header_value_from_headers(headers, "x-opencode-session")
+        .or_else(|| header_value_from_headers(headers, "x-opencode-session-id"));
     let session_headers = ProxySessionHeaders {
         session_id: session.as_deref(),
         thread_id: None,
-        opencode_session: None,
+        opencode_session: opencode_session.as_deref(),
         client_identity: &[],
     };
     let outcome = pipeline::open_with_cache_session(

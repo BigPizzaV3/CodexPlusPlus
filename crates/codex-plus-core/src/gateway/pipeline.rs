@@ -298,7 +298,6 @@ async fn open_candidates(
             };
             // OpenCode Go / Zen：按模型换成它所在的协议和地址，带上会话头。
             let mut prepared = prepared;
-            let is_opencode_go = crate::gateway::opencode::is_go_relay(&prepared.relay);
             if let Err(reason) = crate::gateway::opencode::prepare(
                 &mut prepared.relay,
                 &prepared.upstream_model,
@@ -356,7 +355,6 @@ async fn open_candidates(
                                 owned_responses_body,
                                 has_more,
                                 cache_session,
-                                is_opencode_go,
                             ))
                             .await
                         }
@@ -944,17 +942,7 @@ async fn attempt_pipeline(
     owned_body: Option<Value>,
     has_more: bool,
     cache_session: Option<&str>,
-    is_opencode_go: bool,
 ) -> Result<Attempt, AttemptError> {
-    // Zen 免费模型可能已由 OpenCode Go 目录路由到 Zen，也可能先经过 Go 再回退。
-    // 仅对原始 Go 供应商启用 Zen 路由与公开 Key 回退。
-    let zen_route = is_opencode_go
-        .then(|| crate::gateway::opencode::zen_free_fallback_route(&candidate.upstream_model))
-        .flatten();
-    let starts_on_zen = zen_route.is_some()
-        && crate::gateway::opencode::plan_of(&candidate.relay.base_url)
-            == Some(crate::gateway::opencode::Plan::Zen);
-    let fallback_body = zen_route.as_ref().and(owned_body.clone());
     let mut response = send_pipeline(
         settings,
         candidate,
@@ -968,56 +956,15 @@ async fn attempt_pipeline(
         return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
     }
     let class = buffer_failure(&mut response).await;
-    let mut public_retry = None;
-    if let Some(route) = zen_route {
-        if starts_on_zen {
-            if crate::gateway::opencode::is_zen_public_key_refusal(response.status_code) {
-                public_retry = Some((candidate.clone(), fallback_body.clone()));
-            }
-        } else if crate::gateway::opencode::is_model_unavailable_error(
-            response.status_code,
-            response.buffered_body.as_deref().unwrap_or_default(),
-        ) {
-            let mut fallback_candidate = candidate.clone();
-            fallback_candidate.relay.protocol = route.protocol;
-            fallback_candidate.relay.base_url = route.base_url;
-            fallback_candidate.relay.upstream_base_url.clear();
-            fallback_candidate.relay.model_protocols.clear();
-            if let Ok(fallback) = send_pipeline(
-                settings,
-                &fallback_candidate,
-                request,
-                fallback_body.clone(),
-                has_more,
-                cache_session,
-            )
-            .await
-            {
-                if fallback.is_success() {
-                    return Ok(Attempt::Success(GatewayUpstream::Pipeline(fallback)));
-                }
-                if crate::gateway::opencode::is_zen_public_key_refusal(fallback.status_code) {
-                    public_retry = Some((fallback_candidate, fallback_body));
-                }
-            }
-        }
-    }
-    if let Some((candidate, body)) = public_retry {
-        let mut public_candidate = candidate.clone();
-        public_candidate.relay = relay_with_opencode_public_key(&candidate.relay);
-        if let Ok(public) = send_pipeline(
-            settings,
-            &public_candidate,
-            request,
-            body,
-            has_more,
-            cache_session,
-        )
-        .await
-            && public.is_success()
-        {
-            return Ok(Attempt::Success(GatewayUpstream::Pipeline(public)));
-        }
+    if let Some(body) = response.buffered_body.as_deref()
+        && crate::gateway::opencode::is_zen_free_client_restriction(response.status_code, body)
+    {
+        response.buffered_body = Some(
+            crate::gateway::opencode::format_zen_free_restriction_body(
+                &candidate.upstream_model,
+                body,
+            ),
+        );
     }
     response.response = None;
     // 本机内存压力拒绝（序列化失败或本机提交余量不足）：立刻短路，不记候选/测速失败，也不故障转移。
@@ -1034,19 +981,6 @@ async fn attempt_pipeline(
         upstream: GatewayUpstream::Pipeline(response),
         class,
     })
-}
-
-fn relay_with_opencode_public_key(
-    relay: &crate::settings::RelayProfile,
-) -> crate::settings::RelayProfile {
-    let mut public = relay.clone();
-    public.api_key = "public".into();
-    public.custom_headers.retain(|header| {
-        !["authorization", "x-api-key", "api-key"]
-            .iter()
-            .any(|name| header.key.trim().eq_ignore_ascii_case(name))
-    });
-    public
 }
 
 async fn send_pipeline(
@@ -1342,12 +1276,15 @@ fn conversation_seed(request: &GatewayRequest<'_>) -> Option<String> {
         return Some(seed.to_string());
     }
     let body = &request.responses_body;
-    if let Some(key) = body
-        .get("prompt_cache_key")
-        .and_then(Value::as_str)
-        .filter(|key| !key.is_empty())
-    {
-        return Some(key.to_string());
+    for key in ["prompt_cache_key", "conversation", "conversation_id"] {
+        if let Some(value) = body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value.to_string());
+        }
     }
     let input = body
         .get("input")
@@ -1744,47 +1681,6 @@ mod limit_tests {
 mod stream_watch_tests {
     use super::*;
     use crate::gateway::key_pool::KeyRef;
-
-    #[test]
-    fn opencode_public_retry_replaces_auth_without_dropping_session_headers() {
-        use crate::settings::{RelayHeaderKeyValue, RelayProfile};
-
-        let relay = RelayProfile {
-            api_key: "secret".into(),
-            custom_headers: vec![
-                RelayHeaderKeyValue {
-                    key: "Authorization".into(),
-                    value: "Bearer secret".into(),
-                },
-                RelayHeaderKeyValue {
-                    key: "x-api-key".into(),
-                    value: "secret".into(),
-                },
-                RelayHeaderKeyValue {
-                    key: "x-opencode-session".into(),
-                    value: "ses-1".into(),
-                },
-                RelayHeaderKeyValue {
-                    key: "x-client-tag".into(),
-                    value: "desktop".into(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        let public = relay_with_opencode_public_key(&relay);
-
-        assert_eq!(public.api_key, "public");
-        assert_eq!(
-            public
-                .custom_headers
-                .iter()
-                .map(|header| header.key.as_str())
-                .collect::<Vec<_>>(),
-            ["x-opencode-session", "x-client-tag"]
-        );
-        assert_eq!(relay.api_key, "secret", "原 Go Key 不应被改写");
-    }
 
     #[test]
     fn only_upstream_cut_offs_count_as_stream_failures() {

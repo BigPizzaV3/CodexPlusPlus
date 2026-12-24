@@ -148,6 +148,9 @@ pub fn classify_failure(
                 .or_else(|| retry_after(headers))
                 .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
+        429 if crate::gateway::opencode::is_zen_free_client_restriction(status, body) => {
+            FailureClass::ClientError
+        }
         429 if quota_hint => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text)
                 .or_else(|| retry_after(headers))
@@ -168,7 +171,7 @@ pub fn classify_failure(
         403 if quota_hint => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text).map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
-        400 | 413 | 422 => FailureClass::ClientError,
+        400 | 410 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
             || text.contains("encrypted agent items have conflicting compatible owners") =>
         {
@@ -1428,6 +1431,13 @@ mod tests {
                     retry_after: Some(Duration::from_secs(12)),
                 },
             ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"type":"FreeUsageLimitError","message":"Free models work in OpenCode"}}"#,
+                FailureClass::ClientError,
+            ),
+            (410, none.clone(), r#"{"error":"Model retired"}"#, FailureClass::ClientError),
             (
                 429,
                 headers(&[("retry-after-ms", "1500")]),

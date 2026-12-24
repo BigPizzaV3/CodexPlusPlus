@@ -694,7 +694,8 @@ impl ProxyAutoRetry {
     }
 
     fn retries_status(&self, status_code: u16) -> bool {
-        self.status_codes.contains(&status_code)
+        // 410 Gone 表示模型/资源已永久下线，永不自动重试（#3939）。
+        status_code != 410 && self.status_codes.contains(&status_code)
     }
 
     /// 网关模式下这个 Key / 模型现在是否不该再发（冷却、停用、熔断），返回原因。
@@ -6973,6 +6974,11 @@ async fn open_responses_proxy_request_once(
                         && status_code == 503 && code == "local_memory_pressure" => Some("local_memory_pressure"),
                     crate::gateway::key_pool::FailureClass::QuotaExhausted { .. } => Some("quota_exhausted"),
                     crate::gateway::key_pool::FailureClass::AuthInvalid => Some("auth_invalid"),
+                    crate::gateway::key_pool::FailureClass::ClientError
+                        if crate::gateway::opencode::is_zen_free_client_restriction(status_code, &body) =>
+                    {
+                        Some("opencode_zen_free_client_only")
+                    }
                     _ if failure_is_quota_or_auth(Some(&code), Some(&message)) => Some("quota_or_auth"),
                     _ => retry.blocked(),
                 };
