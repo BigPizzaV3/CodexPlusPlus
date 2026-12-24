@@ -139,9 +139,8 @@ pub fn classify_failure(
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     let quota_hint = has_quota_hint(&text);
     match status {
-        // Estimated output and pending holds are request-specific. A smaller
-        // request can fit the balance immediately, so leave the key available.
-        402 if is_balance_reservation_rejection(body) => FailureClass::ClientError,
+        // 余额预留取决于本次请求：尝试下一个候选，原 Key 仍可接收较小的请求。
+        402 if is_balance_reservation_rejection(body) => FailureClass::Failover,
         402 => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
         },
@@ -1411,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_reservation_rejection_keeps_key_available_for_a_smaller_request() {
+    fn balance_reservation_rejection_fails_over_without_cooling_the_key() {
         let key = KeyRef {
             relay_id: "request-balance-reservation-test".into(),
             key_id: "fixture".into(),
@@ -1423,7 +1422,7 @@ mod tests {
             402, &HeaderMap::new(),
             br#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
         );
-        assert!(!record_failure(&key, "thinking-model", &class, now));
+        assert!(record_failure(&key, "thinking-model", &class, now));
         assert_eq!(cooling_remaining(&key, "thinking-model", now), None);
         reset(&key.relay_id);
     }
@@ -1490,7 +1489,7 @@ mod tests {
                 402,
                 none.clone(),
                 r#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
-                FailureClass::ClientError,
+                FailureClass::Failover,
             ),
             (401, none.clone(), "{}", FailureClass::AuthInvalid),
             (

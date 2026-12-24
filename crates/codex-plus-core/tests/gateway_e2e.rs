@@ -1090,6 +1090,86 @@ async fn gateway_end_to_end() {
         assert_eq!(error_seen.lock().unwrap().len(), 1);
     }
 
+    // 余额预留失败后切换 Key，新会话的小请求仍可使用原 Key。
+    let reservation_model = "balance-reservation-model";
+    let (reservation_base, reservation_seen) = mock_upstream(vec![
+        (
+            402,
+            "application/json",
+            json!({
+                "code": "insufficient_balance",
+                "estimatedOutputTokens": 131072,
+                "error": "Insufficient balance"
+            })
+            .to_string(),
+        ),
+        (200, "text/event-stream", chat_sse("backup fixture")),
+        (200, "text/event-stream", chat_sse("smaller fixture")),
+    ])
+    .await;
+    let mut reservation = relay(
+        "balance-reservation",
+        &reservation_base,
+        "fixture-primary",
+        RelayProtocol::ChatCompletions,
+        reservation_model,
+    );
+    reservation.api_keys = vec![
+        RelayApiKey {
+            id: "primary".into(),
+            name: "primary".into(),
+            api_key: "fixture-primary".into(),
+        },
+        RelayApiKey {
+            id: "backup".into(),
+            name: "backup".into(),
+            api_key: "fixture-backup".into(),
+        },
+    ];
+    reservation.active_api_key_id = "primary".into();
+    gateway.providers = providers(vec![reservation]);
+    let codex_token = "cpx-gw-codex-e2e";
+    gateway
+        .bindings
+        .insert("codex".into(), binding(reservation_model, codex_token));
+    save(&gateway);
+    let client = reqwest::Client::new();
+    for (session, budget, expected) in [
+        ("reservation-large", 131072, "backup fixture"),
+        ("reservation-small", 256, "smaller fixture"),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+            .bearer_auth(codex_token)
+            .header("session_id", session)
+            .json(&json!({
+                "model": reservation_model,
+                "input": "fixture",
+                "max_output_tokens": budget,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(expected), "{body}");
+    }
+    {
+        let seen = reservation_seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for ((head, _), key) in seen
+            .iter()
+            .zip(["fixture-primary", "fixture-backup", "fixture-primary"])
+        {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {key}\r\n"))
+            );
+        }
+    }
+
     // —— 6. 路由组：400 不切换；5xx 切到下一个成员 ——
     let (bad_base, _) = mock_upstream(vec![
         (
