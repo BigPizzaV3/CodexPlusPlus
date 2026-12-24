@@ -877,6 +877,14 @@ fn failure_is_quota_or_auth(code: Option<&str>, message: Option<&str>) -> bool {
     .any(|hint| text.contains(hint))
 }
 
+/// #3952：`invalid_encrypted_content` 这类加密内容校验失败是不可恢复的请求错误
+/// （同一对话的加密历史换了签发方，重发同样的请求不会变好）。识别出来时跳过
+/// 「请求避震」退避，立即把错误交回客户端，避免把 Codex 90 秒审批 deadline 拖满。
+fn auto_retry_skip_for_invalid_encrypted_content(status_code: u16, body: &[u8]) -> Option<&'static str> {
+    crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status_code, body)
+        .then_some("invalid_encrypted_content")
+}
+
 /// 把上游错误响应体先读进内存（最多 `limit` 字节），再按原状态码、响应头重建一个响应：
 /// 决定不重试时原样交回，调用方看到的和没预读一样。
 async fn buffer_upstream_error_response(
@@ -6951,8 +6959,12 @@ async fn open_responses_proxy_request_once(
                     crate::gateway::key_pool::FailureClass::RateLimited { retry_after } => *retry_after,
                     _ => crate::gateway::key_pool::retry_after(&headers),
                 };
+                let invalid_encrypted_content_skip =
+                    auto_retry_skip_for_invalid_encrypted_content(status_code, &body);
                 let skipped_because = match &class {
                     _ if payload_shrink_exhausted => Some("payload_shrink_exhausted"),
+                    // 上游明确报加密内容校验不过：不可恢复，退避重发只会白耗预算（#3952）。
+                    _ if invalid_encrypted_content_skip.is_some() => invalid_encrypted_content_skip,
                     // 本机第二跳已做完 413 缩小自救，第一跳不再对 413 触发通用退避重发（#3879）。
                     _ if relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
                         && status_code == 413 => Some("gateway_payload_too_large"),
@@ -20192,6 +20204,33 @@ mod proxy_auto_retry_tests {
         }
         assert!(!failure_is_quota_or_auth(Some("server_is_overloaded"), Some("Our servers are currently overloaded")));
         assert!(stream_failure_is_retryable(Some("server_is_overloaded"), None));
+    }
+
+    #[test]
+    fn invalid_encrypted_content_skips_auto_retry_backoff() {
+        // #3952：OpenAI 官方的加密内容校验失败是不可恢复的 400，不再退避重发。
+        let body = br#"{"error":{"message":"The encrypted content for item amsg_1 could not be verified. Reason: encrypted content hydration failed.","type":"invalid_request_error","code":"invalid_encrypted_content"}}"#;
+        assert_eq!(
+            auto_retry_skip_for_invalid_encrypted_content(400, body),
+            Some("invalid_encrypted_content")
+        );
+        // 措辞型拒收（xAI / Grok 的说法）也认。
+        assert_eq!(
+            auto_retry_skip_for_invalid_encrypted_content(
+                422,
+                b"could not decrypt the provided encrypted content"
+            ),
+            Some("invalid_encrypted_content")
+        );
+        // 5xx 一律不算，普通 400 也不算，照常走原有退避。
+        assert_eq!(
+            auto_retry_skip_for_invalid_encrypted_content(500, body),
+            None
+        );
+        assert_eq!(
+            auto_retry_skip_for_invalid_encrypted_content(400, b"invalid request: missing field"),
+            None
+        );
     }
 
     #[test]
