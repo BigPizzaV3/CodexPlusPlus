@@ -5,6 +5,10 @@ fn main() {
     if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
         std::process::exit(code);
     }
+    // Windows MSIX 包上下文无控制台启动 helper（issue #3948）：必须在 GUI 与单实例锁之前处理。
+    if let Some(code) = codex_plus_core::packaged_launch::run_packaged_exec_if_invoked() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     // Skydive 按需透明路由守护进程（LaunchDaemon），必须在 GUI、单实例锁和日志之前处理。
     #[cfg(unix)]
