@@ -241,7 +241,10 @@ pub fn list_dream_skin_themes(
     let default_theme = DreamSkinThemeConfig::default();
     let active_config = settings.codex_app_dream_skin_theme_config.clone();
     let active_image_path = settings.codex_app_dream_skin_image_path.trim().to_string();
-    let is_default_active = active_config == default_theme && active_image_path.is_empty();
+    // 设置里残留的图片路径可能已失效（issue #3949）：配置仍是内置主题但图片文件不存在时，
+    // 视为正在使用内置主题，避免主题列表多出一个不可删除的 active-unsaved 重复项。
+    let is_default_active = active_config == default_theme
+        && (active_image_path.is_empty() || !Path::new(&active_image_path).exists());
     let skin_enabled = is_dream_skin_enabled(settings);
     // 内置主题被隐藏后，仅当皮肤已启用且确实正在使用内置主题时照常显示；
     // 皮肤未启用/已暂停时不再展示，也不冒出 active-unsaved（#3888）。
@@ -807,14 +810,32 @@ pub fn prepare_dream_skin_activation(
     validate_theme_draft(draft)?;
     let managed_dir = state_dir.join("dream-skin/theme");
     let source = Path::new(draft.image_path.trim());
-    let active_image = if let Some(extension) = stored_theme_image_extension(state_dir, source) {
+    // 设置里残留的图片路径可能已失效（例如异常回滚后 managed 图片被清掉，issue #3949）：
+    // 主题库还有同 ID 主题就改用存档图片；配置仍是内置主题则按内置激活；否则明确报错。
+    let source = if source.exists() {
+        source.to_path_buf()
+    } else if let Ok(stored) = load_stored_dream_skin_theme(state_dir, &draft.config.id) {
+        PathBuf::from(stored.image_path)
+    } else if draft.config == DreamSkinThemeConfig::default() {
+        crate::dream_skin::clear_managed_dream_skin_image(state_dir)?;
+        return Ok(DreamSkinActivation {
+            config: draft.config.clone(),
+            active_image_path: String::new(),
+        });
+    } else {
+        bail!(
+            "Dream Skin theme image is missing: {}",
+            source.display()
+        );
+    };
+    let active_image = if let Some(extension) = stored_theme_image_extension(state_dir, &source) {
         std::fs::create_dir_all(&managed_dir)
             .with_context(|| format!("failed to create {}", managed_dir.display()))?;
         let destination = managed_dir.join(format!("current.{extension}"));
         let bytes = if crate::dream_skin::video_mime(&extension).is_some() {
-            crate::dream_skin::read_skin_video(source, &extension)?
+            crate::dream_skin::read_skin_video(&source, &extension)?
         } else {
-            std::fs::read(source)
+            std::fs::read(&source)
                 .with_context(|| format!("failed to read Dream Skin image {}", source.display()))?
         };
         crate::settings::atomic_write(&destination, &bytes).with_context(|| {
@@ -822,11 +843,11 @@ pub fn prepare_dream_skin_activation(
         })?;
         destination
     } else {
-        crate::dream_skin::prepare_dream_skin_image_for_directory(source, &managed_dir, "current")?
+        crate::dream_skin::prepare_dream_skin_image_for_directory(&source, &managed_dir, "current")?
     };
     let active_css = managed_dir.join("current.css");
     // 当前草稿引用的是 current 图片；重复应用不能因此丢掉已激活的 CSS。
-    let source_css = if crate::dream_skin::is_managed_dream_skin_image(source, state_dir) {
+    let source_css = if crate::dream_skin::is_managed_dream_skin_image(&source, state_dir) {
         if active_css.exists() {
             Some(active_css.clone())
         } else {

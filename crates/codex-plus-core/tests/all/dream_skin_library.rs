@@ -624,3 +624,66 @@ fn legacy_settings_without_builtin_hidden_deserialize_false_and_reserved_ids_rej
     reserved.config.id = "builtin".into();
     assert!(save_dream_skin_theme(temp.path(), &reserved).is_err());
 }
+
+#[test]
+fn stale_default_active_image_does_not_spawn_unsaved_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = BackendSettings::default();
+    settings.codex_app_dream_skin_enabled = true;
+    settings.codex_app_dream_skin_image_path = temp.path().join("gone.png").to_string_lossy().into();
+
+    let library = list_dream_skin_themes(temp.path(), &settings).unwrap();
+
+    let builtin = library.themes.iter().find(|item| item.builtin).unwrap();
+    assert!(builtin.active);
+    assert!(!library.themes.iter().any(|item| item.kind == DreamSkinThemeKind::ActiveUnsaved));
+}
+
+#[test]
+fn activation_recovers_missing_image_from_stored_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let stored = stored_test_draft(temp.path(), "night-desk", "Night Desk");
+    save_dream_skin_theme(temp.path(), &stored).unwrap();
+    let stale = DreamSkinThemeDraft {
+        config: stored.config.clone(),
+        image_path: temp.path().join("dream-skin/theme/current.missing").to_string_lossy().into(),
+        builtin: false,
+    };
+
+    let activation = prepare_dream_skin_activation(temp.path(), &stale).unwrap();
+
+    assert!(Path::new(&activation.active_image_path).is_file());
+    assert!(activation.active_image_path.contains("current."));
+}
+
+#[test]
+fn activation_with_missing_image_falls_back_to_builtin_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let stale = DreamSkinThemeDraft {
+        config: DreamSkinThemeConfig::default(),
+        image_path: temp.path().join("dream-skin/theme/current.missing").to_string_lossy().into(),
+        builtin: false,
+    };
+
+    let activation = prepare_dream_skin_activation(temp.path(), &stale).unwrap();
+
+    assert!(activation.active_image_path.is_empty());
+    assert!(!temp.path().join("dream-skin/theme").exists());
+}
+
+#[test]
+fn activation_with_missing_custom_image_reports_clear_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = DreamSkinThemeConfig::default();
+    config.id = "orphan-theme".into();
+    config.name = "Orphan".into();
+    let stale = DreamSkinThemeDraft {
+        config,
+        image_path: temp.path().join("no-such-image.png").to_string_lossy().into(),
+        builtin: false,
+    };
+
+    let error = prepare_dream_skin_activation(temp.path(), &stale).unwrap_err();
+
+    assert!(error.to_string().contains("image is missing"));
+}
