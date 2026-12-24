@@ -1148,6 +1148,7 @@ async fn send_pipeline(
 }
 
 async fn buffer_failure(response: &mut UpstreamProxyResponse) -> FailureClass {
+    response.retry_after = response.retry_after_seconds();
     let headers = response
         .response
         .as_ref()

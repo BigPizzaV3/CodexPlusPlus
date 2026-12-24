@@ -410,6 +410,7 @@ fn proxy_response(status_code: u16) -> UpstreamProxyResponse {
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         web_search_context: None,

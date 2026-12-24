@@ -39,6 +39,7 @@ pub(super) fn final_upstream() -> crate::protocol_proxy::UpstreamProxyResponse {
         stream_prefix: Vec::new(),
         request_trace: Some(trace),
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         web_search_context: None,

@@ -874,16 +874,36 @@ fn failure_is_quota_or_auth(code: Option<&str>, message: Option<&str>) -> bool {
 /// 把上游错误响应体先读进内存（最多 `limit` 字节），再按原状态码、响应头重建一个响应：
 /// 决定不重试时原样交回，调用方看到的和没预读一样。
 async fn buffer_upstream_error_response(
+    response: reqwest::Response,
+    limit: usize,
+) -> (Vec<u8>, reqwest::Response) {
+    buffer_upstream_error_response_with_wait(response, limit, None).await
+}
+
+async fn buffer_upstream_error_response_with_wait(
     mut response: reqwest::Response,
     limit: usize,
+    wait: Option<crate::launcher::UpstreamWait<'_>>,
 ) -> (Vec<u8>, reqwest::Response) {
     let status = response.status();
     let version = response.version();
     let headers = response.headers().clone();
     let mut body: Vec<u8> = Vec::new();
     let mut chunks = Vec::new();
+    let mut interrupted = false;
     while body.len() < limit {
-        match response.chunk().await {
+        let next = if let Some(wait) = wait {
+            match wait.run(response.chunk()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
+            }
+        } else {
+            response.chunk().await
+        };
+        match next {
             Ok(Some(chunk)) => {
                 body.extend_from_slice(&chunk);
                 chunks.push(Ok(chunk));
@@ -898,7 +918,10 @@ async fn buffer_upstream_error_response(
     // 读到上限还没完的部分接着流式交回；已到 EOF 时后面的流是空的。
     let stream = futures_util::StreamExt::chain(
         futures_util::stream::iter(chunks),
-        response.bytes_stream(),
+        futures_util::StreamExt::take(
+            response.bytes_stream(),
+            if interrupted { 0 } else { usize::MAX },
+        ),
     );
     let mut rebuilt = http::Response::new(reqwest::Body::wrap_stream(stream));
     *rebuilt.status_mut() = status;
@@ -2884,6 +2907,8 @@ pub struct ProxyHttpResponse {
 
 pub struct UpstreamProxyResponse {
     pub status_code: u16,
+    /// 上游错误在缓冲并释放连接后仍需保留 Retry-After。
+    pub retry_after: Option<u64>,
     pub content_type: String,
     pub is_stream: bool,
     pub wire_api: UpstreamWireApi,
@@ -3035,6 +3060,13 @@ struct ModelRouteSelection {
 impl UpstreamProxyResponse {
     pub fn status(&self) -> String {
         http_status_line(self.status_code)
+    }
+
+    pub(crate) fn retry_after_seconds(&self) -> Option<u64> {
+        self.retry_after.or_else(|| {
+            let delay = crate::gateway::key_pool::retry_after(self.response.as_ref()?.headers())?;
+            Some(delay.as_secs().saturating_add(u64::from(delay.subsec_nanos() != 0)))
+        })
     }
 
     /// 适配过的响应要按哪些工具改写还原；没有记录时按 exec 兼容重试处理。
@@ -4360,6 +4392,7 @@ fn native_compaction_unsupported_result(
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,
@@ -4850,7 +4883,7 @@ impl ChatSseToResponsesConverter {
         }
         let data = data_parts.join("\n");
         if data.trim() == "[DONE]" {
-            if self.state.has_invalid_pending_tool_calls() {
+            if !self.state.prepare_pending_tool_calls() {
                 self.failed = true;
                 self.state.fail_invalid_tool_calls(output);
                 return;
@@ -5354,6 +5387,7 @@ fn extension_rejected_response(reason: &str) -> anyhow::Result<UpstreamProxyResp
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: None,
@@ -5435,6 +5469,7 @@ async fn open_responses_proxy_request_once(
                 stream_prefix: Vec::new(),
                 request_trace: None,
                 exec_adapted: false,
+                retry_after: None,
                 exec_outcome: None,
                 websocket: None,
                 response: None,
@@ -6070,7 +6105,7 @@ async fn open_responses_proxy_request_once(
                 status_code, content_type: "application/json".into(), is_stream: true, wire_api,
                 upstream_reasoning_included: false, compaction: false, native_compaction_passthrough: false,
                 buffered_body: None, stream_prefix: Vec::new(), request_trace: Some(request_trace),
-                exec_adapted: false, exec_outcome: None, websocket, response,
+                exec_adapted: false, exec_outcome: None, websocket, response, retry_after: None,
             });
         }
         let mut key = None;
@@ -6525,7 +6560,7 @@ async fn open_responses_proxy_request_once(
                 status_code: code, content_type: response_type, is_stream: valid && stream_response,
                 wire_api, compaction: false, native_compaction_passthrough: valid && success,
                 upstream_reasoning_included,
-                buffered_body: Some(body), exec_adapted: false, exec_outcome: None, websocket: None, response: None,
+                buffered_body: Some(body), exec_adapted: false, exec_outcome: None, websocket: None, response: None, retry_after: None,
                 stream_prefix: Vec::new(),
                 request_trace: None,
             });
@@ -6570,6 +6605,7 @@ async fn open_responses_proxy_request_once(
                     stream_prefix: Vec::new(),
                     request_trace: None,
                     exec_adapted: false,
+                    retry_after: None,
                     exec_outcome: None,
                     websocket: None,
                     response: None,
@@ -6597,6 +6633,7 @@ async fn open_responses_proxy_request_once(
                             stream_prefix: Vec::new(),
                             request_trace: None,
                             exec_adapted: false,
+                            retry_after: None,
                             exec_outcome: None,
                             websocket: None,
                             response: None,
@@ -6619,6 +6656,7 @@ async fn open_responses_proxy_request_once(
                             stream_prefix: Vec::new(),
                             request_trace: None,
                             exec_adapted: false,
+                            retry_after: None,
                             exec_outcome: None,
                             websocket: None,
                             response: None,
@@ -6649,6 +6687,7 @@ async fn open_responses_proxy_request_once(
                         stream_prefix: Vec::new(),
                         request_trace: None,
                         exec_adapted: false,
+                        retry_after: None,
                         exec_outcome: None,
                         websocket: None,
                         response: None,
@@ -6668,6 +6707,7 @@ async fn open_responses_proxy_request_once(
                         stream_prefix: Vec::new(),
                         request_trace: None,
                         exec_adapted: false,
+                        retry_after: None,
                         exec_outcome: None,
                         websocket: None,
                         response: None,
@@ -6694,6 +6734,7 @@ async fn open_responses_proxy_request_once(
                     stream_prefix: Vec::new(),
                     request_trace: None,
                     exec_adapted: false,
+                    retry_after: None,
                     exec_outcome: None,
                     websocket: None,
                     response: None,
@@ -6784,14 +6825,23 @@ async fn open_responses_proxy_request_once(
                 && response_includes_upstream_reasoning(&upstream);
         }
 
+        let mut checked_nano_body = None;
         if nano_tool_stream && matches!(status_code, 200..=299 | 502) {
+            let retry_header_timeout = responses_request_header_timeout(
+                settings.upstream_stream_header_timeout_secs,
+                false,
+                false,
+                via_gateway,
+                &request_json,
+            );
+            let wait = crate::launcher::UpstreamWait::new(live_request_id, &settings);
             let checked = tokio::select! {
                 biased;
                 _ = crate::request_log::wait_cancelled(live_request_id) => {
                     anyhow::bail!("NanoGPT request cancelled");
                 }
                 result = Box::pin(checked_nano_tool_stream(
-                    upstream, &mut upstream_body, &request_json, |body| {
+                    upstream, &mut upstream_body, &request_json, retry_header_timeout, wait, |body| {
                         // The fallback changes delivery format only. Tool execution
                         // stays with Codex, and no first-attempt events have escaped.
                         build_responses_upstream_request(
@@ -6806,32 +6856,25 @@ async fn open_responses_proxy_request_once(
                 request_attempt += 1;
                 retry_reasons.push(format!("nanogpt_nonstream_retry:{reason}"));
             }
-            request_trace.attempts = request_attempt as u32;
-            fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
-            let (status_code, content_type, bytes, response) = match checked.result {
-                Ok(bytes) => (200, "text/event-stream".into(), Some(bytes), None),
-                Err(CheckedNanoError::Http(response)) => (
-                    response.status().as_u16(),
-                    response.headers().get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok()).unwrap_or("application/json").to_string(),
-                    None,
-                    Some(response),
-                ),
-                Err(CheckedNanoError::Invalid(reason)) => (400, "application/json".into(), Some(serde_json::to_vec(&json!({
-                    "error": {
-                        "code": "invalid_prompt",
-                        "type": "invalid_request_error",
-                        "message": format!("NanoGPT DeepSeek did not produce a complete, valid response ({reason}). No tool call from this attempt was released. Retry the turn or select another model if the provider keeps failing.")
-                    }
-                }))?), None),
+            match checked.result {
+                Ok((bytes, response)) => {
+                    checked_nano_body = Some(bytes);
+                    upstream = response;
+                }
+                Err(CheckedNanoError::Http(response)) => upstream = response,
+                Err(CheckedNanoError::Invalid(reason)) => {
+                    upstream = nano_invalid_response(reason)?;
+                }
+            }
+            status_code = upstream.status().as_u16();
+            content_type = if checked_nano_body.is_some() {
+                "text/event-stream".to_string()
+            } else {
+                upstream.headers().get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string()
             };
-            return Ok(UpstreamProxyResponse {
-                status_code, content_type, is_stream: status_code == 200,
-                wire_api: UpstreamWireApi::Responses, compaction: false, native_compaction_passthrough: false,
-                upstream_reasoning_included: false, buffered_body: bytes,
-                stream_prefix: Vec::new(), request_trace: Some(request_trace), response,
-                exec_adapted: false, exec_outcome: None, websocket: None, web_search_context: None,
-            });
         }
 
         // 内置兼容回退也可能重建请求体；最终返回的 trace 绑定最后一次发送。
@@ -6986,6 +7029,28 @@ async fn open_responses_proxy_request_once(
         {
             // buffered 模式会提前返回，也必须记录普通请求的逻辑上下文字段。
             local_compaction::remember(key, cache_context, exec_adapted);
+        }
+        if let Some(bytes) = checked_nano_body {
+            request_trace.attempts = request_attempt as u32;
+            fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
+            return Ok(UpstreamProxyResponse {
+                status_code,
+                content_type,
+                is_stream: true,
+                wire_api: UpstreamWireApi::Responses,
+                compaction: false,
+                native_compaction_passthrough: false,
+                upstream_reasoning_included: false,
+                buffered_body: Some(bytes),
+                stream_prefix: Vec::new(),
+                request_trace: Some(request_trace),
+                response: None,
+                retry_after: None,
+                exec_adapted: false,
+                exec_outcome: None,
+                websocket: None,
+                web_search_context: None,
+            });
         }
         // 200 的流式响应也可能带着 response.failed（官方 server_overloaded
         // 就是先回 200 再在流里失败）。开了「请求避震」时在向 Codex 写出任何字节前先预读；
@@ -7161,6 +7226,7 @@ async fn open_responses_proxy_request_once(
                         stream_prefix: Vec::new(),
                         request_trace: Some(request_trace),
                         exec_adapted: false,
+                        retry_after: None,
                         exec_outcome: None,
                         websocket: None,
                         response: None,
@@ -7419,6 +7485,7 @@ async fn open_responses_proxy_request_once(
                 request_trace: Some(request_trace),
                 upstream_reasoning_included,
                 exec_adapted,
+                retry_after: None,
                 exec_outcome: None,
                 websocket: None,
                 response: Some(upstream),
@@ -7439,6 +7506,7 @@ async fn open_responses_proxy_request_once(
                 stream_prefix,
                 request_trace: Some(request_trace),
                 exec_adapted,
+                retry_after: None,
                 exec_outcome: (exec_adapted && (200..300).contains(&status_code)).then(|| {
                     crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, &settings)
                 }),
@@ -7474,6 +7542,7 @@ async fn open_responses_proxy_request_once(
             stream_prefix,
             request_trace: Some(request_trace),
             exec_adapted,
+            retry_after: None,
             exec_outcome: (exec_adapted && (200..300).contains(&status_code)).then(|| {
                 crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, &settings)
             }),
@@ -8075,6 +8144,7 @@ pub async fn open_models_proxy_request(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
@@ -8137,6 +8207,7 @@ pub async fn open_audio_transcriptions_proxy_request(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
@@ -8319,6 +8390,7 @@ async fn open_image_request_with_relay(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
@@ -8405,6 +8477,7 @@ async fn open_official_image_proxy_request(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
@@ -8505,6 +8578,7 @@ pub(crate) async fn send_web_search_followup_request(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         upstream_reasoning_included,
@@ -8581,6 +8655,7 @@ pub async fn open_chat_completions_proxy_request(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: Some(upstream),
@@ -9260,6 +9335,7 @@ fn local_memory_pressure_response(error: &LocalMemoryPressure) -> anyhow::Result
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: None,
@@ -10141,6 +10217,7 @@ fn non_stream_web_search_response(
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             status_code: 200,
             is_stream: true,
@@ -10159,6 +10236,7 @@ fn non_stream_web_search_response(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         status_code: 200,
         is_stream: false,
@@ -10197,6 +10275,7 @@ fn converted_chat_response(
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,
@@ -10222,6 +10301,7 @@ fn converted_chat_response(
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,
@@ -10240,6 +10320,7 @@ fn converted_chat_response(
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,
@@ -10357,6 +10438,7 @@ fn web_search_failure_response(
         stream_prefix: Vec::new(),
         request_trace: None,
         exec_adapted: false,
+        retry_after: None,
         exec_outcome: None,
         websocket: None,
         response: None,
@@ -11647,68 +11729,89 @@ impl From<&'static str> for CheckedNanoError {
 
 struct CheckedNanoStream {
     retry_reason: Option<&'static str>,
-    result: Result<Vec<u8>, CheckedNanoError>,
+    result: Result<(Vec<u8>, reqwest::Response), CheckedNanoError>,
 }
 
 async fn checked_nano_tool_stream(
-    first: reqwest::Response,
+    mut first: reqwest::Response,
     request: &mut Value,
     original: &Value,
+    retry_header_timeout: Option<Duration>,
+    wait: crate::launcher::UpstreamWait<'_>,
     build_retry: impl FnOnce(&Value) -> anyhow::Result<reqwest::RequestBuilder>,
 ) -> CheckedNanoStream {
-    let reason = match validate_nano_response(first, request, original, false).await {
-        Ok(bytes) => return CheckedNanoStream { retry_reason: None, result: Ok(bytes) },
-        Err(reason) => reason,
+    let reason = if first.status().is_success() {
+        match validate_nano_response(&mut first, request, original, false, wait).await {
+            Ok(bytes) => return CheckedNanoStream { retry_reason: None, result: Ok((bytes, first)) },
+            Err(reason) => reason,
+        }
+    } else {
+        let (body, response) =
+            buffer_upstream_error_response_with_wait(first, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT, Some(wait)).await;
+        if response.status() != reqwest::StatusCode::BAD_GATEWAY
+            || !serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|value| value["error"]["code"] == "empty_response")
+        {
+            return CheckedNanoStream { retry_reason: None, result: Err(CheckedNanoError::Http(response)) };
+        }
+        "empty_response"
     };
     if !matches!(reason, "empty_response" | "malformed_tool_call" | "stream_incomplete") {
         return CheckedNanoStream { retry_reason: None, result: Err(reason.into()) };
     }
-    request["stream"] = json!(false);
-    request["parallel_tool_calls"] = json!(false);
-    if let Some(fields) = request.as_object_mut() {
+    let mut retry_body = request.clone();
+    retry_body["stream"] = json!(false);
+    retry_body["parallel_tool_calls"] = json!(false);
+    if let Some(fields) = retry_body.as_object_mut() {
         fields.remove("stream_options");
     }
     let result = async {
-        let retry = build_retry(request).map_err(|_| "fallback request could not be built")?;
-        let response = tokio::time::timeout(Duration::from_secs(60), retry.send())
-            .await.map_err(|_| "fallback request timed out")?
-            .map_err(|_| "fallback connection failed")?;
+        let retry = build_retry(&retry_body).map_err(|_| "fallback request could not be built")?;
+        let mut response = send_upstream_request_with_header_timeout(retry, retry_header_timeout)
+            .await
+            .map_err(|_| "fallback headers unavailable")?;
+        *request = retry_body;
         if !response.status().is_success() {
             return Err(CheckedNanoError::Http(response));
         }
-        validate_nano_response(response, request, original, true).await.map_err(Into::into)
+        let bytes = validate_nano_response(&mut response, request, original, true, wait).await?;
+        Ok((bytes, response))
     }.await;
     CheckedNanoStream { retry_reason: Some(reason), result }
 }
 
 async fn validate_nano_response(
-    mut response: reqwest::Response,
+    response: &mut reqwest::Response,
     request: &Value,
     original: &Value,
     nonstream: bool,
+    wait: crate::launcher::UpstreamWait<'_>,
 ) -> Result<Vec<u8>, &'static str> {
-    let status = response.status();
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(120),
-        read_limited_upstream_body(&mut response, 16 * 1024 * 1024),
-    ).await.map_err(|_| "stream_incomplete")?
+    let bytes = read_limited_body_with_wait(response, 16 * 1024 * 1024, Some(wait))
+        .await
+        .and_then(|result| result)
         .map_err(|_| "stream_incomplete")?;
-    if !status.is_success() {
-        return Err(if status.as_u16() == 502
-            && serde_json::from_slice::<Value>(&bytes).ok()
-                .is_some_and(|value| value["error"]["code"] == "empty_response")
-        {
-            "empty_response"
-        } else {
-            "upstream HTTP error"
-        });
-    }
     let bytes = if nonstream || bytes.first() == Some(&b'{') {
         nano_chat_json_as_sse(&bytes)?
     } else {
         bytes
     };
     validate_nano_chat_sse(&bytes, request, original)
+}
+
+fn nano_invalid_response(reason: &str) -> anyhow::Result<reqwest::Response> {
+    let body = serde_json::to_vec(&json!({
+        "error": {
+            "code": "invalid_upstream_response",
+            "type": "server_error",
+            "message": format!("NanoGPT DeepSeek did not produce a complete, valid response ({reason}). No tool call from this attempt was released. Retry the turn or select another model if the provider keeps failing.")
+        }
+    }))?;
+    let response = http::Response::builder()
+        .status(http::StatusCode::BAD_GATEWAY)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(reqwest::Body::from(body))?;
+    Ok(reqwest::Response::from(response))
 }
 
 fn nano_chat_json_as_sse(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -11796,6 +11899,7 @@ pub fn chat_sse_to_responses_sse(input: &str) -> String {
 #[cfg(test)]
 mod nano_tool_stream_tests {
     use super::*;
+    use crate::settings::BackendSettings;
 
     #[tokio::test]
     async fn nano_malformed_stream_retries_once_and_releases_only_valid_fallback() {
@@ -11827,14 +11931,16 @@ mod nano_tool_stream_tests {
             "tools":[{"type":"function","function":tool}]});
         let client = reqwest::Client::new();
         let initial = client.post(format!("{}/first", server.uri())).send().await.unwrap();
-        let result = checked_nano_tool_stream(initial, &mut request, &original, |retry| {
+        let wait = crate::launcher::UpstreamWait::new(None, &BackendSettings::default());
+        let result = checked_nano_tool_stream(initial, &mut request, &original, None, wait, |retry| {
             assert_eq!(retry["stream"], false);
             assert_eq!(retry["parallel_tool_calls"], false);
             assert!(retry.get("stream_options").is_none());
             Ok(client.post(format!("{}/retry", server.uri())).json(retry))
         }).await;
         assert_eq!(result.retry_reason, Some("malformed_tool_call"));
-        let body = String::from_utf8(result.result.unwrap()).unwrap();
+        let (body, _) = result.result.unwrap();
+        let body = String::from_utf8(body).unwrap();
         assert_eq!(body.matches("event: response.function_call_arguments.done").count(), 1);
         assert!(body.contains("call_valid"));
         assert!(!body.contains("partial"));
@@ -11855,6 +11961,42 @@ mod nano_tool_stream_tests {
     }
 
     #[tokio::test]
+    async fn nano_preserves_ordinary_bad_gateway_and_classifies_invalid_output_as_upstream_failure() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/first"))
+            .respond_with(ResponseTemplate::new(502)
+                .insert_header("Retry-After", "23")
+                .set_body_json(json!({"error":{"code":"upstream_unavailable"}})))
+            .expect(1).mount(&server).await;
+        let initial = reqwest::get(format!("{}/first", server.uri())).await.unwrap();
+        let wait = crate::launcher::UpstreamWait::new(None, &BackendSettings::default());
+        let checked = checked_nano_tool_stream(initial, &mut json!({}), &json!({}), None, wait, |_| {
+            panic!("ordinary HTTP 502 must reach the existing retry and failover policy")
+        }).await;
+        assert!(checked.retry_reason.is_none());
+        let Err(CheckedNanoError::Http(response)) = checked.result else {
+            panic!("expected original HTTP response");
+        };
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(response.headers()["retry-after"], "23");
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "upstream_unavailable");
+
+        let response = nano_invalid_response("stream_incomplete").unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.unwrap();
+        assert_eq!(status, 502);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"], "invalid_upstream_response");
+        assert!(matches!(
+            crate::gateway::key_pool::classify_failure(status, &headers, &body),
+            crate::gateway::key_pool::FailureClass::ServerError
+        ));
+    }
+
+    #[tokio::test]
     async fn nano_format_retry_preserves_payment_and_rate_limit_responses() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -11871,7 +12013,8 @@ mod nano_tool_stream_tests {
                 .expect(1).mount(&server).await;
             let client = reqwest::Client::new();
             let first = client.post(format!("{}/first", server.uri())).send().await.unwrap();
-            let checked = checked_nano_tool_stream(first, &mut json!({}), &json!({}), |_| {
+            let wait = crate::launcher::UpstreamWait::new(None, &BackendSettings::default());
+            let checked = checked_nano_tool_stream(first, &mut json!({}), &json!({}), None, wait, |_| {
                 Ok(client.post(format!("{}{}", server.uri(), path_for(status))))
             }).await;
             assert_eq!(checked.retry_reason, Some("empty_response"));
@@ -12390,7 +12533,7 @@ impl ChatSseState {
         self.flush_inline_think_at_boundary_into(output);
         self.finalize_reasoning_into(output);
         self.finalize_text_into(output);
-        if self.has_invalid_pending_tool_calls() {
+        if !self.prepare_pending_tool_calls() {
             self.fail_invalid_tool_calls(output);
             return;
         }
@@ -12495,7 +12638,10 @@ impl ChatSseState {
             let is_web_search = self
                 .tools
                 .get(&key)
-                .map(|state| self.tool_context.is_builtin_web_search_proxy(&state.name))
+                .map(|state| {
+                    !state.call_id.is_empty()
+                        && self.tool_context.is_builtin_web_search_proxy(&state.name)
+                })
                 .unwrap_or(false);
             if !is_web_search {
                 continue;
@@ -12505,8 +12651,15 @@ impl ChatSseState {
                 None => self.next_output_index(),
             };
             let state = self.tools.get_mut(&key).expect("tool state exists");
-            if state.output_index.is_none() {
+            if !state.added {
+                state.added = true;
                 state.output_index = Some(output_index);
+                state.item_id = web_search_item_id(&state.call_id);
+                push_sse(
+                    output,
+                    "response.output_item.added",
+                    tool_call_added_item(state, output_index, &self.tool_context),
+                );
             }
             let mut item = json!({
                 "id": web_search_item_id(&state.call_id),
@@ -12743,12 +12896,6 @@ impl ChatSseState {
                 let assigned = self.next_output_index();
                 let state = self.tools.get_mut(&key).expect("tool state exists");
                 state.added = true;
-                if state.call_id.is_empty() {
-                    state.call_id = format!("call_{key}");
-                }
-                if state.name.is_empty() {
-                    state.name = "unknown_tool".to_string();
-                }
                 state.output_index = Some(assigned);
                 state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
                 let added_item = tool_call_added_item(state, assigned, &self.tool_context);
@@ -12773,18 +12920,39 @@ impl ChatSseState {
         }
     }
 
-    fn has_invalid_pending_tool_calls(&self) -> bool {
+    fn prepare_pending_tool_calls(&mut self) -> bool {
+        if self.tools.is_empty() {
+            return self.finish_reason.as_deref() != Some("tool_calls");
+        }
+        if matches!(self.finish_reason.as_deref(), Some("length" | "content_filter")) {
+            return false;
+        }
+
         let mut call_ids = BTreeSet::new();
-        (self.finish_reason.as_deref() == Some("tool_calls") && self.tools.is_empty())
-            || (!self.tools.is_empty()
-                && matches!(self.finish_reason.as_deref(), Some("length" | "content_filter")))
-            || self.tools.values().filter(|state| !state.done).any(|state| {
-                state.call_id.trim().is_empty()
-                    || state.name.trim().is_empty()
-                    || !call_ids.insert(&state.call_id)
-                    || !serde_json::from_str::<Value>(&state.arguments)
-                        .is_ok_and(|args| args.is_object())
-            })
+        for (&index, state) in &self.tools {
+            let call_id = if state.call_id.is_empty() {
+                std::borrow::Cow::Owned(format!("call_{index}"))
+            } else {
+                std::borrow::Cow::Borrowed(state.call_id.as_str())
+            };
+            if state.name.trim().is_empty()
+                || !call_ids.insert(call_id)
+                || (!state.arguments.trim().is_empty()
+                    && !serde_json::from_str::<Value>(&state.arguments)
+                        .is_ok_and(|args| args.is_object()))
+            {
+                return false;
+            }
+        }
+        for (&index, state) in &mut self.tools {
+            if state.call_id.is_empty() {
+                state.call_id = format!("call_{index}");
+            }
+            if state.arguments.trim().is_empty() {
+                state.arguments = "{}".to_string();
+            }
+        }
+        true
     }
 
     fn fail_invalid_tool_calls(&mut self, output: &mut String) {
@@ -12803,20 +12971,20 @@ impl ChatSseState {
         if self.completed {
             return;
         }
+        self.ensure_response_started_into(output);
+        self.flush_inline_think_at_boundary_into(output);
+        self.finalize_reasoning_into(output);
+        self.finalize_text_into(output);
+        self.complete_web_search_calls_into(output, "failed");
         // 在失败响应中保留已宣告工具项的状态，避免发送可触发 Codex 执行的 done 事件。
         for state in self.tools.values().filter(|state| !state.done) {
             let Some(output_index) = state.output_index else {
                 continue;
             };
-            let arguments = if self.tool_context.is_builtin_web_search_proxy(&state.name) {
-                state.arguments.as_str()
-            } else {
-                ""
-            };
             let mut item = response_tool_call_item(
                 &state.call_id,
                 &state.name,
-                arguments,
+                "",
                 &self.tool_context,
             );
             item["status"] = json!("failed");
@@ -17300,6 +17468,7 @@ pub(crate) mod response_compatibility_tests {
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             status_code: 200,
             is_stream: false,
@@ -18030,7 +18199,11 @@ pub(crate) mod response_compatibility_tests {
         assert!(all.contains("\"type\":\"web_search_call\""));
         assert!(all.contains("\"type\":\"custom_tool_call\""));
         assert!(all.contains("\"status\":\"failed\""));
-        assert_eq!(all.matches("event: response.output_item.done").count(), 1);
+        let done_types: Vec<_> = all.split("\n\n").filter_map(sse_block_json)
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"]["type"].clone())
+            .collect();
+        assert_eq!(done_types, [json!("reasoning"), json!("web_search_call")]);
         assert!(!all.contains("event: response.custom_tool_call_input.delta"));
         assert!(!all.contains("event: response.function_call_arguments.done"));
         assert!(converter.complete_client_tool_calls().is_empty());
@@ -18083,7 +18256,12 @@ pub(crate) mod response_compatibility_tests {
         all.push_str(&failed);
         assert!(all.contains("\"type\":\"web_search_call\""));
         assert!(all.contains("\"status\":\"failed\""));
-        assert!(!all.contains("event: response.output_item.done"));
+        let done: Vec<_> = all.split("\n\n").filter_map(sse_block_json)
+            .filter(|event| event["type"] == "response.output_item.done")
+            .collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["item"]["type"], "web_search_call");
+        assert_eq!(done[0]["item"]["status"], "failed");
         assert!(!all.contains("event: response.function_call_arguments.done"));
         assert!(all.contains("event: response.failed"));
         assert!(!all.contains("event: response.completed"));
@@ -18104,6 +18282,7 @@ pub(crate) mod response_compatibility_tests {
         for (finish_reason, second_id, second_arguments) in [
             ("tool_calls", "call_2", "{"),
             ("tool_calls", "call_1", "{}"),
+            ("tool_calls", "", "{"),
             ("length", "call_2", "{}"),
         ] {
             let chat = json!({"choices": [{
@@ -18120,9 +18299,49 @@ pub(crate) mod response_compatibility_tests {
             assert!(!output.contains("event: response.function_call_arguments.done"), "{output}");
             let failed = failed_response_from_sse(&output);
             let items = failed["response"]["output"].as_array().unwrap();
-            assert_eq!(items.len(), 2);
+            assert_eq!(items.len(), if second_id.is_empty() { 1 } else { 2 });
             assert!(items.iter().all(|item| item["status"] == "failed" && item["arguments"] == ""));
             assert!(converter.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn chat_tool_batches_accept_missing_ids_and_blank_arguments() {
+        for tail in ["data: [DONE]\n\n", ""] {
+            let chat = json!({"choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0, "function": {"name": "lookup", "arguments": "  "}
+                }]},
+                "finish_reason": "tool_calls"
+            }]});
+            let output = chat_sse_to_responses_sse(&format!("data: {chat}\n\n{tail}"));
+            let done: Vec<_> = output.split("\n\n").filter_map(sse_block_json)
+                .filter(|event| event["type"] == "response.output_item.done")
+                .collect();
+            assert_eq!(done.len(), 1, "{output}");
+            assert_eq!(done[0]["item"]["call_id"], "call_0");
+            assert_eq!(done[0]["item"]["arguments"], "{}");
+            assert!(output.contains("event: response.completed"));
+        }
+    }
+
+    #[test]
+    fn invalid_chat_tool_batch_closes_the_response_and_any_existing_message() {
+        for delta in [json!({}), json!({"reasoning_content": "reason", "content": "text"})] {
+            let chat = json!({"choices": [{"delta": delta, "finish_reason": "tool_calls"}]});
+            let output = chat_sse_to_responses_sse(&format!("data: {chat}\n\ndata: [DONE]\n\n"));
+            let events: Vec<_> = output.split("\n\n").filter_map(sse_block_json).collect();
+            assert_eq!(events.first().unwrap()["type"], "response.created");
+            let failed = events.last().unwrap();
+            assert_eq!(failed["type"], "response.failed");
+            assert_eq!(failed["response"]["error"]["code"], "stream_incomplete");
+            if delta.get("content").is_some() {
+                let types: Vec<_> = events.iter()
+                    .filter(|event| event["type"] == "response.output_item.done")
+                    .map(|event| event["item"]["type"].as_str().unwrap())
+                    .collect();
+                assert_eq!(types, ["reasoning", "message"]);
+            }
         }
     }
 
@@ -18863,6 +19082,7 @@ pub(crate) mod response_compatibility_tests {
         let upstream = UpstreamProxyResponse {
             web_search_context: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             status_code: 200,
             is_stream: false,
@@ -24472,6 +24692,7 @@ mod payload_too_large_tests {
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,

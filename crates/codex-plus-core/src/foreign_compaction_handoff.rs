@@ -557,9 +557,11 @@ fn bridge_transcript(
     let roots: Vec<_> = ["sessions", "archived_sessions"].into_iter()
         .filter_map(|dir| home.join(dir).canonicalize().ok())
         .collect();
+    let mut seen_paths = std::collections::BTreeSet::new();
     let paths: Vec<_> = rollout_paths(home, thread_id, true)?.into_iter()
         .filter_map(|path| path.canonicalize().ok())
         .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+        .filter(|path| seen_paths.insert(path.clone()))
         .collect();
     let boundary = Some((checkpoint, thread_id));
     let mut latest = None;
@@ -1061,6 +1063,38 @@ pub(crate) fn extract_summary_text(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_rollout_aliases_count_once_when_replaying_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(sessions.join("alias")).unwrap();
+        let thread_id = "019a1234-5678-7abc-8def-0123456789ab";
+        let older_name = format!("rollout-2026-12-07T00-00-00-{thread_id}.jsonl");
+        let newer_name = format!("rollout-2026-12-08T00-00-00-{thread_id}.jsonl");
+        let checkpoint = "opaque-test-checkpoint";
+        let metadata = json!({"type":"session_meta","payload":{"id":thread_id}});
+        let earlier = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"earlier-unique-fixture"}]}});
+        let latest = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"latest-unique-fixture"}]}});
+        let compacted = json!({"type":"compacted","payload":{"replacement_history":[
+            {"type":"compaction","encrypted_content":checkpoint}]}});
+        std::fs::write(sessions.join(&older_name), format!("{metadata}\n{earlier}\n")).unwrap();
+        std::fs::write(sessions.join(newer_name), format!("{metadata}\n{latest}\n{compacted}\n")).unwrap();
+
+        let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);").unwrap();
+        let alias = sessions.join("alias").join("..").join(&older_name);
+        db.execute("INSERT INTO threads VALUES (?1, ?2)", (thread_id, alias.to_str().unwrap())).unwrap();
+        drop(db);
+        assert_eq!(rollout_paths(root, thread_id, true).unwrap().len(), 3);
+
+        let (transcript, _) = bridge_transcript(root, thread_id, checkpoint).unwrap().unwrap();
+        assert_eq!(transcript.matches("earlier-unique-fixture").count(), 1);
+        assert!(transcript.contains("latest-unique-fixture"));
+    }
 
     #[test]
     fn thread_id_validation_blocks_short_or_arbitrary_prompt_cache_keys() {

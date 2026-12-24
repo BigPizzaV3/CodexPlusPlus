@@ -946,6 +946,7 @@ fn cooling_response(
     wait: std::time::Duration,
     trace: crate::request_log::RequestTrace,
 ) -> UpstreamProxyResponse {
+    let retry_after = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() != 0)).max(1);
     UpstreamProxyResponse {
         web_search_context: None,
         status_code: 429,
@@ -958,25 +959,17 @@ fn cooling_response(
         buffered_body: Some(
             serde_json::to_vec(&json!({
                 "error": { "type": "rate_limit_error", "code": "gateway_keys_cooling", "message": cooling_message(wait, &trace) },
-                "retry_after_seconds": wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() != 0)).max(1)
+                "retry_after_seconds": retry_after
             }))
             .unwrap_or_default(),
         ),
         stream_prefix: Vec::new(),
         request_trace: Some(trace),
         exec_adapted: false,
+        retry_after: Some(retry_after),
         exec_outcome: None,
         websocket: None,
         response: None,
-    }
-}
-
-pub(crate) fn local_cooling_retry_seconds(body: &[u8]) -> Option<u64> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    if value["error"]["code"] == "gateway_keys_cooling" {
-        value["retry_after_seconds"].as_u64()
-    } else {
-        None
     }
 }
 
@@ -1636,6 +1629,7 @@ async fn handle_claude_messages(
         GatewayUpstream::Pipeline(mut response) => {
             request_log.record_trace(&trace, response.status_code, wants_stream);
             if !response.is_success() {
+                let retry_after = response.retry_after_seconds().map(|seconds| seconds.to_string());
                 let content_type = response.content_type.clone();
                 let raw_body = if response.buffered_body.is_none()
                     && let Some(inner) = response.response.take()
@@ -1674,7 +1668,7 @@ async fn handle_claude_messages(
                         &body,
                     );
                 }
-                write_http_response(stream, &response.status(), JSON, &body).await?;
+                write_with_retry_after(stream, response.status_code, JSON, retry_after.as_deref(), &body).await?;
                 stream.shutdown().await?;
                 return Ok(());
             }
@@ -2440,7 +2434,7 @@ mod tests {
             let message = value["error"]["message"].as_str().unwrap();
             assert_eq!(value["error"]["code"], "gateway_keys_cooling");
             assert_eq!(value["retry_after_seconds"], 4694);
-            assert_eq!(local_cooling_retry_seconds(response.buffered_body.as_deref().unwrap()), Some(4694));
+            assert_eq!(response.retry_after_seconds(), Some(4694));
             assert!(message.contains(expected) && message.contains("target") && message.contains("4694"));
             assert!(!message.contains("private-account") && !message.contains("所有上游"));
         }

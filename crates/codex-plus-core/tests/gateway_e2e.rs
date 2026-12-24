@@ -32,8 +32,13 @@ async fn mock_upstream(responses: Vec<(u16, &'static str, String)>) -> (String, 
             sink.lock().unwrap().push((head, body));
             let (status, content_type, body) = responses[index.min(responses.len() - 1)].clone();
             index += 1;
+            let retry_after = if matches!(status, 402 | 429) {
+                "Retry-After: 23\r\n"
+            } else {
+                ""
+            };
             let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n{retry_after}connection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
@@ -1051,6 +1056,34 @@ async fn gateway_end_to_end() {
             })
             .collect::<Vec<_>>();
         assert_eq!(keys, vec!["sk-one", "sk-two", "sk-two"]);
+    }
+
+    // 缓存错误正文并释放上游连接后，仍应向 Codex 透传重试时间。
+    for (status, error) in [
+        (402, json!({"code":"insufficient_balance","estimatedOutputTokens":42,
+            "message":"Balance reservation failed"})),
+        (429, json!({"code":"rate_limit_exceeded","message":"Slow down"})),
+    ] {
+        let model = format!("error-{status}");
+        let (error_base, error_seen) = mock_upstream(vec![(
+            status,
+            "application/json",
+            json!({"error":error}).to_string(),
+        )]).await;
+        gateway.providers = providers(vec![relay(
+            &model, &error_base, "fixture-key", RelayProtocol::ChatCompletions, &model,
+        )]);
+        let codex_token = "cpx-gw-codex-e2e";
+        gateway.bindings.insert("codex".into(), binding(&model, codex_token));
+        save(&gateway);
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+            .bearer_auth(codex_token)
+            .json(&json!({"model":model,"input":"fixture","stream":false}))
+            .send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["retry-after"], "23");
+        assert_eq!(error_seen.lock().unwrap().len(), 1);
     }
 
     // —— 6. 路由组：400 不切换；5xx 切到下一个成员 ——

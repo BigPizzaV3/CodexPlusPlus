@@ -3786,15 +3786,8 @@ async fn handle_protocol_proxy_connection_inner(
     if !upstream.is_success() {
         let status = upstream.status();
         let upstream_content_type = upstream.content_type.clone();
-        let retry_after = upstream.response.as_ref().and_then(|response| {
-            crate::gateway::key_pool::retry_after(response.headers())
-        }).map(|delay| delay.as_secs().saturating_add(u64::from(delay.subsec_nanos() != 0)));
+        let retry_after = upstream.retry_after_seconds();
         let upstream_body = upstream.read_body().await?;
-        let retry_after = retry_after.or_else(|| {
-            (upstream.status_code == 429 && upstream.response.is_none())
-                .then(|| crate::gateway::server::local_cooling_retry_seconds(&upstream_body))
-                .flatten()
-        });
         // 与成功分支一致：请求检查器也要能看到上游的错误原文（413 等）。
         if crate::gateway::capture::is_enabled() {
             crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
@@ -9544,6 +9537,7 @@ mod tests {
             stream_prefix: Vec::new(),
             request_trace: Some(trace),
             exec_adapted: false,
+            retry_after: None,
             exec_outcome: None,
             websocket: None,
             response: None,
