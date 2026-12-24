@@ -227,6 +227,10 @@ const GPT61_SOL_METADATA_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/gpt61-sol-model-metadata-compat.json"
 ));
+const GPT62_SOL_METADATA_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../assets/gpt62-sol-model-metadata-compat.json"
+));
 
 /// 精调/供应商 metadata 来源。数组顺序就是覆盖优先级，条目和来源名始终成对维护。
 const COMPATIBILITY_METADATA_SOURCES: &[(&'static str, &'static str)] = &[
@@ -340,6 +344,7 @@ const COMPATIBILITY_METADATA_SOURCES: &[(&'static str, &'static str)] = &[
     ),
     (GPT6_SOL_LUNA_METADATA_JSON, "gpt-6 Sol/Luna 兼容"),
     (GPT61_SOL_METADATA_JSON, "gpt-6.1 Sol 兼容"),
+    (GPT62_SOL_METADATA_JSON, "gpt-6.2 Sol 兼容"),
 ];
 
 /// 该 slug 是否需要落一份内置元数据 catalog（无用户窗口/元数据时也要生成）。
@@ -1263,6 +1268,21 @@ pub fn fallback_template_info() -> Option<(String, u64)> {
         .and_then(Value::as_u64)
         .unwrap_or(272_000);
     Some((slug, context_window))
+}
+
+/// 未命中内置元数据时指定模型实际使用的回退模板（优先同家族，否则 bundled 首条），供管理器显示。
+pub fn fallback_template_info_for(slug: &str) -> Option<(String, u64)> {
+    let normalized = normalized_model_slug(slug);
+    let entry = (!normalized.is_empty())
+        .then(|| family_template_entry(&normalized))
+        .flatten()
+        .or_else(first_bundled_template_entry)?;
+    let fallback_slug = entry.get("slug")?.as_str()?.to_string();
+    let context_window = entry
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .unwrap_or(272_000);
+    Some((fallback_slug, context_window))
 }
 
 /// 缓存每份静态 catalog 的解析结果，但只在锁内完成查找并返回 owned Value。

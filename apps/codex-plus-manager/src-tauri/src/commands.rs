@@ -5397,10 +5397,9 @@ pub fn query_builtin_model_metadata(slug: String) -> CommandResult<Value> {
             }),
         ),
         None => {
-            // 回退值从 bundled 静态资产首条实时取，不写死——
-            // sync_official_models.py 调整首条后这里自动跟随。
+            // 回退值与生成链保持一致：优先同家族模板，否则取 bundled 静态资产首条。
             let (fallback_slug, fallback_window) =
-                codex_plus_core::model_suffix::fallback_template_info()
+                codex_plus_core::model_suffix::fallback_template_info_for(slug.as_str())
                     .unwrap_or_else(|| ("gpt-5.5".to_string(), 272_000));
             ok(
                 "未命中内置元数据，生成时回退官方模板。",
