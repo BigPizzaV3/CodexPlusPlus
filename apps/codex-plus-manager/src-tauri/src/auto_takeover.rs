@@ -536,9 +536,7 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         actual_port,
         multi_instance_running,
         takeover_in_progress: crate::commands::launch_in_progress(),
-        updated_handover: latest.as_ref().is_some_and(|status| {
-            status.phase.as_deref() == Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
-        }),
+        updated_handover: latest_updated_handover(session_snapshot.started_at_ms),
         ms_since_our_launch: state
             .1
             .map(|instant| now.duration_since(instant).as_millis() as u64),
@@ -657,6 +655,17 @@ fn user_seems_active() -> bool {
 
 // ---------------------------------------------------------------- 执行动作
 
+// 实时读状态文件判定 updated_handover：只认 `stopped` 终态，且（当会话起点已知时）
+// 必须是同一次启动，避免历史残留的 updated_handover 终态误解除新会话的保护。
+fn latest_updated_handover(started_at_ms: Option<u64>) -> bool {
+    StatusStore::default().load_latest().ok().flatten().is_some_and(|status| {
+        status.phase.as_deref()
+            == Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+            && status.status == "stopped"
+            && started_at_ms.is_none_or(|ms| status.started_at_ms == ms)
+    })
+}
+
 fn check_connection(
     restarting: bool,
     owned: bool,
@@ -671,20 +680,16 @@ fn check_connection(
     }
 }
 
-fn check_live_connection(
-    port: u16,
-    restarting: bool,
-    manual: bool,
-    updated_handover: bool,
-) -> Result<(), &'static str> {
+fn check_live_connection(port: u16, restarting: bool, manual: bool) -> Result<(), &'static str> {
     if crate::app_is_exiting() || (!manual && STOP.load(Ordering::Acquire)) {
         return Err("disabled");
     }
+    let snapshot = codex_plus_launcher::session_snapshot();
     check_connection(
         restarting,
-        codex_plus_launcher::session_snapshot().owned,
+        snapshot.owned,
         codex_plus_core::cdp::endpoint_available(port),
-        updated_handover,
+        latest_updated_handover(snapshot.started_at_ms),
     )
 }
 
@@ -762,7 +767,7 @@ fn quiesce_desktop_app(
         return Err("exit_request_failed");
     }
     let result = wait_for_instance_exit(instance, EXIT_GRACE, || {
-        check_live_connection(port, true, manual, updated_handover)?;
+        check_live_connection(port, true, manual)?;
         Ok(probe_desktop_app(app_dir))
     });
     log_event(
@@ -804,12 +809,7 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
             let fresh = collect_inputs().map_err(|_| "probe_unknown")?;
             recheck_takeover(&fresh, expected, actual_port, restarting, manual)?;
             // 活动检测可能遍历大量文件，在动作前最后确认端口与内存会话。
-            check_live_connection(
-                actual_port,
-                restarting,
-                manual,
-                fresh.updated_handover,
-            )?;
+            check_live_connection(actual_port, restarting, manual)?;
             #[cfg(windows)]
             if !codex_plus_core::auto_takeover::windows_takeover_port_matches(
                 &app_dir,
@@ -848,13 +848,7 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
                 json!({ "debugPort": actual_port, "restarting": restarting }),
             );
             if restarting {
-                quiesce_desktop_app(
-                    &app_dir,
-                    &instance,
-                    actual_port,
-                    manual,
-                    inputs.updated_handover,
-                )?;
+                quiesce_desktop_app(&app_dir, &instance, actual_port, manual)?;
                 check(&AppProbe::NotRunning)?;
             }
             Ok(())
@@ -1005,6 +999,34 @@ mod tests {
         inputs.actual_port = 9231;
         inputs.app = AppProbe::Running(InstanceKey::new(42, "101"));
         assert_eq!(check(&inputs), Err("instance_changed"));
+    }
+
+    #[test]
+    fn updated_handover_lifts_session_owned_guard_only_when_expected() {
+        let expected = AppProbe::Running(InstanceKey::new(42, "100"));
+        let mut inputs = TakeoverInputs {
+            enabled: true,
+            app: expected.clone(),
+            actual_port: 9231,
+            session: SessionSnapshot {
+                owned: true,
+                ..Default::default()
+            },
+            cdp_ready: false,
+            ..Default::default()
+        };
+        // updated_handover=false：内存里仍有 launcher 会话时，CDP 失联要等，不能接管。
+        inputs.updated_handover = false;
+        assert_eq!(
+            recheck_takeover(&inputs, &expected, 9231, true, false),
+            Err("session_owned")
+        );
+        // updated_handover=true：旧会话句柄已失效，允许重新接管。
+        inputs.updated_handover = true;
+        assert_eq!(recheck_takeover(&inputs, &expected, 9231, true, false), Ok(()));
+        inputs.session.owned = false;
+        inputs.updated_handover = false;
+        assert_eq!(recheck_takeover(&inputs, &expected, 9231, true, false), Ok(()));
     }
 
     #[test]

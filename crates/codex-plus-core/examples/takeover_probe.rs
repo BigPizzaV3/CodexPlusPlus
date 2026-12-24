@@ -68,6 +68,7 @@ fn main() {
             actual_port: probe.actual_port,
             multi_instance_running: probe.other_instance,
             takeover_in_progress: false,
+            updated_handover: false,
             ms_since_our_launch: None,
             ms_since_last_attempt: Some(600_000),
             ms_since_wake: Some(600_000),

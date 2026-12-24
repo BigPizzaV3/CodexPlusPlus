@@ -963,7 +963,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn updated_handover_allows_recovery_of_a_stale_owned_session() {
         let mut inputs = base_inputs();
         inputs.session.owned = true;
@@ -971,6 +970,7 @@ mod tests {
         assert!(decide(&inputs).is_takeover());
     }
 
+    #[test]
     fn repeated_cdp_misses_never_restart_an_owned_session() {
         let mut inputs = base_inputs();
         inputs.session.owned = true;

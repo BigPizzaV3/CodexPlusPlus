@@ -744,6 +744,7 @@ mod tests {
             actual_port: 0,
             multi_instance_running: probe.other_instance,
             takeover_in_progress: false,
+            updated_handover: false,
             ms_since_our_launch: None,
             ms_since_last_attempt: None,
             ms_since_wake: None,

@@ -463,6 +463,7 @@ fn collect_inputs(manual: bool) -> ClaudeTakeoverInputs {
             actual_port: 0,
             multi_instance_running: probe.other_instance,
             takeover_in_progress: IN_PROGRESS.load(Ordering::Acquire),
+            updated_handover: false,
             ms_since_our_launch: ms_since(snapshot.1, now),
             ms_since_last_attempt: ms_since(snapshot.0, now),
             ms_since_wake: ms_since(snapshot.2, now),
