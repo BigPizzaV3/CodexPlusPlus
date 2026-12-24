@@ -509,18 +509,18 @@ export function RelayScreen({
   const [showOtherAgents, setShowOtherAgents] = useShowOtherAgents("codex");
   const [detailProfileId, setDetailProfileId] = useState<string | null>(null);
   const [newProfileDraft, setNewProfileDraft] = useState<RelayProfile | null>(null);
-  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、预设与自定义）。
-  const [poolAdding, setPoolAdding] = useState(false);
+  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、粘贴 auth.json、预设与自定义）。
+  const [poolAdderStart, setPoolAdderStart] = useState<"catalog" | "paste-auth" | null>(null);
   useEffect(() => {
     if (!addDirectProviderRequested) return;
     setNewProfileDraft(null);
     setDetailProfileId(null);
-    setPoolAdding(true);
+    setPoolAdderStart("catalog");
     onRequestedProviderOpened();
   }, [addDirectProviderRequested, onRequestedProviderOpened]);
   useEffect(() => {
     if (!initialEditRelayId) return;
-    setPoolAdding(false);
+    setPoolAdderStart(null);
     setNewProfileDraft(null);
     setDetailProfileId(initialEditRelayId);
     onConsumedEditRelay?.();
@@ -654,7 +654,8 @@ export function RelayScreen({
       void actions.refreshRelayFiles();
     }
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
-  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdding(true); };
+  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("catalog"); };
+  const openPasteAuthJson = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("paste-auth"); };
   const mode: CodexConnectionMode = viewMode;
   /** Codex 原生支持的协议（Responses / Chat）在直连模式下写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
    *  聚合模式下则回退到共享池创建（#3409）：落点由当前「聚合 / 直连」模式决定，聚合模式里添加不再悄悄变成直连供应商。
@@ -784,19 +785,19 @@ export function RelayScreen({
           />
         </Suspense>
       ) : null}
-      {poolAdding ? (
+      {poolAdderStart ? (
         <Suspense fallback={null}>
           <PoolProviderAdder
             busy={poolBusy}
             directOnly={mode === "direct"}
             includeAgents={["codex"]}
             notify={actions.showMessage}
-            onClose={() => setPoolAdding(false)}
+            onClose={() => setPoolAdderStart(null)}
             onSubmitDraft={submitCodexFromAdder}
             payload={gatewayPayload}
             run={runGateway}
             scope="codex"
-            startWith="catalog"
+            startWith={poolAdderStart}
           />
         </Suspense>
       ) : null}
@@ -935,7 +936,7 @@ export function RelayScreen({
         activeOfficialDirect,
         localLoginEnabled: normalized.chatgptCompatEnabled === true,
       }) ? (
-        <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={(next) => void saveRelaySettings(next)} />
       ) : null}
       <SkydiveControl
         chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}

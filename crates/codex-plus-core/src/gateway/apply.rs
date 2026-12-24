@@ -4738,11 +4738,15 @@ fn add_provider_with(
 ) -> anyhow::Result<(GatewaySettings, String)> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     store.update(|gateway| {
-        // 登录得到的账号名里带邮箱，短名用来源（如 `login:chatgpt` → `chatgpt`）更干净。
-        let slug_base = source
-            .strip_prefix("login:")
-            .unwrap_or(&relay.name)
-            .to_string();
+        // 登录或导入 auth.json 得到的账号名里带邮箱，短名统一用来源（如 `login:chatgpt` / `import:auth_json` → `chatgpt`）更干净且不暴露邮箱。
+        let slug_base = if source == "import:auth_json" {
+            "chatgpt".to_string()
+        } else {
+            source
+                .strip_prefix("login:")
+                .unwrap_or(&relay.name)
+                .to_string()
+        };
         relay.id = gateway.unique_slug(&slug_base, false);
         let id = relay.id.clone();
         let mut provider = GatewayProvider::new(relay, source);

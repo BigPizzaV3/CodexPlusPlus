@@ -8053,3 +8053,50 @@ supports_websockets = true
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
     }
 }
+
+#[test]
+fn import_auth_json_flat_format_uses_clean_chatgpt_slug_and_official_transport() {
+    use base64::Engine;
+    let _state = crate::common::IsolatedTestState::new();
+    let dir = std::env::temp_dir().join(format!("codex-import-auth-json-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = GatewayStore::at(dir.join("gateway.json"));
+
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "sub": "user-flat-e2e",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-flat-e2e",
+                "chatgpt_plan_type": "plus"
+            }
+        })
+        .to_string(),
+    );
+    let raw = serde_json::json!({
+        "id_token": format!("{header}.{payload}.sig"),
+        "access_token": "at-flat-e2e",
+        "refresh_token": "rt-flat-e2e",
+        "account_id": "acct-flat-e2e",
+        "last_refresh": "2026-12-23T00:00:00Z",
+        "email": "private-user@example.test",
+        "type": "codex",
+        "expired": "2027-01-01T00:00:00Z"
+    })
+    .to_string();
+
+    let account = codex_plus_core::gateway::accounts::account_from_auth_json(&raw).unwrap();
+    let relay = codex_plus_core::gateway::accounts::chatgpt_relay(&account, &["gpt-5.4".to_string()]);
+    let (gateway, id) = codex_plus_core::gateway::apply::add_provider(&store, relay, "import:auth_json", None).unwrap();
+    assert_eq!(id, "chatgpt", "import:auth_json 应生成干净的 chatgpt slug，不把邮箱带入 id");
+    let provider = gateway.provider(&id).unwrap();
+    assert!(
+        codex_plus_core::official_login::member_uses_official_login_transport(&provider.relay),
+        "导入的平铺 auth.json 应作为官方 ChatGPT 订阅传输通道被识别"
+    );
+    assert!(
+        codex_plus_core::official_login::official_login_from_auth_contents(&provider.relay.auth_contents).is_some(),
+        "导入的凭据应能被原生登录/直连流程识别"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

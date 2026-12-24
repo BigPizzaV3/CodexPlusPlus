@@ -170,6 +170,7 @@ import {
   relaySessionProvider,
   normalizeAnthropicMaxTokens,
 } from "./relay-profile-editing";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import { vlmTestTranslation } from "./vlm-test-translation";
 import type {
   Actions,
@@ -4022,11 +4023,18 @@ function RelayFileEditors({
           <p className="pf-note">
             {isActive
               ? profile.relayMode === "pureApi"
-                ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
+                ? t("当前使用中：仅保留此纯 API 供应商的 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
-              : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+              : profile.relayMode === "pureApi"
+                ? t("切换到此纯 API 供应商时会写入其 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
+                : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
             {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
+          {profile.relayMode === "pureApi" && authJsonLooksLikeChatGptSubscription(profile.authContents) ? (
+            <p className="pf-note pf-note-warn" role="status">
+              {t("检测到 ChatGPT 订阅 OAuth 凭据。纯 API 供应商的 auth.json 不会作为订阅登录生效，请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入并切换。")}
+            </p>
+          ) : null}
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
             displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}

@@ -79,3 +79,24 @@ export function metadataRepairAccount(state: NativeAuthState | null, pending: bo
   const ref = state.selection.accountRef;
   return ref && ref === state.actualAccountRef && state.accounts.some((account) => account.id === ref) ? ref : null;
 }
+
+/** 识别 auth.json 内容是否包含真实的 ChatGPT 订阅 OAuth 凭据（标准嵌套或顶层平铺格式），排除本地虚拟账号占位凭据。 */
+export function authJsonLooksLikeChatGptSubscription(contents: string): boolean {
+  const trimmed = contents.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const tokens = parsed.tokens && typeof parsed.tokens === "object" && !Array.isArray(parsed.tokens)
+      ? parsed.tokens
+      : parsed;
+    const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
+    const refreshToken = typeof tokens.refresh_token === "string" ? tokens.refresh_token.trim() : "";
+    const accountId = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
+    if (!accessToken && !refreshToken) return false;
+    if (refreshToken === "local-refresh" || accountId === "acc-local") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}

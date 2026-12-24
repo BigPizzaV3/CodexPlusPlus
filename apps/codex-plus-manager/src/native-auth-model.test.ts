@@ -76,3 +76,32 @@ test("检测到当前桌面登录时仍需明确应用，提交时只带进程�
     kind: "current", accountRef: detected.currentLoginRevision,
   });
 });
+
+test("纯 API 供应商 auth.json 编辑区准确区分订阅凭据并引导至导入入口 (#3936)", async () => {
+  const { authJsonLooksLikeChatGptSubscription } = await import("./native-auth-model.ts");
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { access_token: "at-1", refresh_token: "rt-1", account_id: "acct-1" },
+  })), true);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    id_token: "id-1",
+    access_token: "at-1",
+    refresh_token: "rt-1",
+    account_id: "acct-1",
+    email: "user@example.test",
+    type: "codex",
+  })), true);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({ OPENAI_API_KEY: "sk-test" })), false);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    tokens: { access_token: "at-local", refresh_token: "local-refresh", account_id: "acc-local" },
+  })), false);
+  assert.equal(authJsonLooksLikeChatGptSubscription("not-json"), false);
+
+  const editor = readFileSync(new URL("./RelayEditor.tsx", import.meta.url), "utf8");
+  assert.match(editor, /authJsonLooksLikeChatGptSubscription\(profile\.authContents\)/);
+  assert.match(editor, /不用于导入或恢复 ChatGPT 订阅登录/);
+
+  const nativeAuth = readFileSync(new URL("./NativeAuthControls.tsx", import.meta.url), "utf8");
+  assert.match(nativeAuth, /onImportAuthJson\?: \(\) => void/);
+  assert.match(nativeAuth, /t\("导入 auth\.json"\)/);
+});

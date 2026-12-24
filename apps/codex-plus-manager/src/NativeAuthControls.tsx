@@ -55,8 +55,10 @@ function useSavedAuthAccounts() {
  * 「Codex 登录身份」：ChatGPT 账号或纯 API；纯 API 下可以打开「解锁更多入口」（后端的本地账号，默认关）。
  * 后端 `set_codex_login_identity` 一起改原生登录选择和解锁开关，两边写 auth.json 不互相覆盖。
  */
-export function NativeAuthControl({ onRestart, form, onSave }: {
+export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }: {
   onRestart?: () => Promise<boolean>;
+  /** 可选：直接打开 ChatGPT auth.json 导入弹窗，便于恢复已有订阅凭据（#3936）。 */
+  onImportAuthJson?: () => void;
   /** 有这两项才显示「解锁更多入口」的「编辑资料」。 */
   form?: BackendSettings;
   onSave?: (next: BackendSettings) => void;
@@ -190,6 +192,11 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
             {t("重启 Codex")}
           </button>
         ) : null}
+        {onImportAuthJson ? (
+          <button className="cx-secondary native-auth-restart" disabled={busy} onClick={onImportAuthJson} title={t("粘贴或读取已有 ChatGPT 订阅 auth.json 凭据")} type="button">
+            {t("导入 auth.json")}
+          </button>
+        ) : null}
         <button aria-label={t("刷新登录账号")} className="native-auth-action" disabled={busy} onClick={() => { setChosen(null); void reload(); }} title={t("刷新登录账号")} type="button">
           <RefreshCw className={loading ? "animate-spin" : ""} />
         </button>
@@ -223,7 +230,9 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
       ) : null}
       {noSavedAccounts ? (
         <p className="native-auth-pending native-auth-notice">
-          {t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
+          {onImportAuthJson
+            ? t("尚未保存 ChatGPT 订阅账号；可点击「导入 auth.json」恢复已有凭据，或点页面右上角「添加供应商」登录 ChatGPT 账号。")
+            : t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
         </p>
       ) : null}
     </CxCard>
