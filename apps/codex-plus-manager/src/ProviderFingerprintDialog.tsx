@@ -34,6 +34,14 @@ const ROUND_OPTIONS = [
   { value: "3", label: "3 轮完整（约 2,500 tokens，含置信度）" },
   { value: "1", label: "1 轮快速（约 800 tokens，仅排名）" },
 ];
+const REASONING_EFFORT_OPTIONS = [
+  { value: "", label: "默认（不指定）" },
+  { value: "none", label: "关闭（none）" },
+  { value: "minimal", label: "极低（minimal）" },
+  { value: "low", label: "低（low）" },
+  { value: "medium", label: "中（medium）" },
+  { value: "high", label: "高（high）" },
+];
 
 export function ProviderFingerprintDialog({
   entry,
@@ -63,6 +71,7 @@ export function ProviderFingerprintDialog({
     initialAccountId ?? accounts.find((item) => item.id === "official")?.id ?? accounts[0]?.id ?? "",
   );
   const [rounds, setRounds] = useState("3");
+  const [reasoningEffort, setReasoningEffort] = useState("");
   const [bank, setBank] = useState<FingerprintBankStatus | null>(null);
   const [refreshingBank, setRefreshingBank] = useState(false);
   const [bankError, setBankError] = useState("");
@@ -162,7 +171,7 @@ export function ProviderFingerprintDialog({
         keyId: key || null,
         accountId: accountId || null,
         rounds: Number(rounds) || 3,
-        reasoningEffort: null,
+        reasoningEffort: reasoningEffort || null,
         autoDownload: true,
       });
       if (current !== seq.current) return;
@@ -268,6 +277,16 @@ export function ProviderFingerprintDialog({
                 onChange={(value) => { clearResult(); setRounds(value); }}
                 options={ROUND_OPTIONS.map((item) => ({ value: item.value, label: t(item.label) }))}
                 value={rounds}
+              />
+            </div>
+            <div className="pf-field">
+              <span>{t("思考档位")}</span>
+              <AppSelect
+                ariaLabel={t("思考档位")}
+                disabled={running}
+                onChange={(value) => { clearResult(); setReasoningEffort(value); }}
+                options={REASONING_EFFORT_OPTIONS.map((item) => ({ value: item.value, label: t(item.label) }))}
+                value={reasoningEffort}
               />
             </div>
 

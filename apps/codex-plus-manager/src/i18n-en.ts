@@ -72,7 +72,7 @@ export const EN_PLAIN: Record<string, string> = {
   "解锁更多入口": "Unlock more entries",
   "纯 API（已解锁更多入口）": "Pure API (extra entries unlocked)",
   "当前身份：": "Current identity: ",
-  "不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留": "No ChatGPT sign-in; uses your provider's API key. Saved accounts are kept",
+  "已保存的账号会保留": "Saved accounts are kept",
   "开启后可打开代码审查、图像、资料库等入口，模型仍走所选供应商。需要从 Codex++ 启动 Codex，重启后生效。": "Opens Code review, Images, Library, and more while models still use the selected provider. Launch Codex from Codex++; restart to apply.",
   "当前 auth 仍有登录凭据": "auth.json still contains sign-in credentials",
   "当前 auth 与显式选择不一致": "auth.json does not match the selected login identity",
@@ -4194,7 +4194,7 @@ export const EN_PLAIN: Record<string, string> = {
   "未命名": "Unnamed",
   "默认": "Default",
   "官方 GPT 上下文": "Official GPT context",
-  "含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。": "Includes automatic routing. Restart Codex to apply. The upstream provider determines the actual limit.",
+  "一键批量覆盖各官方账号「编辑 → 窗口」设置（默认保留各自设置），含自动聚合，重启 Codex 生效；实际窗口上限取决于上游。": "One-click batch override for per-account Edit → Window settings (Default keeps each account's setting); includes automatic routing. Restart Codex to apply; actual limit depends on upstream.",
   "恢复各模型原设置": "Restore per-model settings",
   "272K 窗口，240K 压缩": "272K context, compact at 240K",
   "500K 窗口，450K 压缩": "500K context, compact at 450K",
@@ -6432,6 +6432,13 @@ export const EN_PLAIN: Record<string, string> = {
   "再登录一个账号加进这一家；切换到聚合模式后可自动轮换额度": "Sign in to another account under this provider; switch to Aggregate mode to rotate quotas automatically",
   "Codex 纯 API 登录提示 computer use is unavailable？": "Seeing \"computer use is unavailable\" under Codex API-only login?",
   "Codex 内置桌面操控需要登录 ChatGPT 账号，或在「连接与供应商 → Codex 登录身份」保持「纯 API」并开启「解锁更多入口」（重启 Codex 后在「功能实验室 → 内置插件套件」解锁 Computer Use）。本页的 codex-plus-cu 用于将本机 Computer Use 运行时通过 MCP 接入 Claude Code、Antigravity 等其他客户端。": "Codex built-in Computer Use requires signing in to a ChatGPT account, or keeping \"API only\" with \"Unlock more entries\" enabled under Connection & Providers → Codex sign-in identity (restart Codex, then unlock Computer Use in Feature Lab → Built-in Plugins). codex-plus-cu on this page bridges the local Computer Use runtime via MCP to other clients such as Claude Code and Antigravity.",
+  "思考档位": "Reasoning effort",
+  "默认（不指定）": "Default (auto)",
+  "关闭（none）": "Off (none)",
+  "极低（minimal）": "Minimal (minimal)",
+  "低（low）": "Low (low)",
+  "中（medium）": "Medium (medium)",
+  "高（high）": "High (high)",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -7505,6 +7512,9 @@ export const EN_TEMPLATE: Record<string, string> = {
   "100% 约 {0} · 剩余约 {1}": "100% ≈ {0} · Remaining ≈ {1}",
   "填写在 Cloudflare 隧道中绑定的 HTTPS 域名；Service URL 指向 {0}。": "Enter the HTTPS domain bound in your Cloudflare Tunnel; point the Service URL to {0}.",
   "检测到来自外部链接的 MCP 导入请求（共 {0} 项），请核对命令或地址并选择要写入的 Agent。": "Detected an MCP import request from an external link ({0} item(s)). Review the command or URL and select the agents to write to.",
+  "已包含 {0}：400/403/404/422 通常属于请求参数、权限或路由错误，重试一般无法恢复，反而会消耗重试预算并导致客户端（如 Codex 自动审批）超时。": "Includes {0}: 400/403/404/422 usually indicate client, permission, or route errors that retries cannot fix, and may waste retry budget or cause client deadlines (such as Codex auto-review) to time out.",
+  "时间已过 {0}%（白线） · {1} 后重置": "Elapsed cycle time: {0}% (white line) · resets in {1}",
+  "时间已过 {0}%（白线）": "Elapsed cycle time: {0}% (white line)",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated

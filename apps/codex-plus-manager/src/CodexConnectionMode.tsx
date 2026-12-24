@@ -632,7 +632,7 @@ export function CodexProviderList({
       ) : null}
       {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
         <CxCard>
-          <CxRow title={t("官方 GPT 上下文")} detail={t("含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。")}>
+          <CxRow title={t("官方 GPT 上下文")} detail={t("一键批量覆盖各官方账号「编辑 → 窗口」设置（默认保留各自设置），含自动聚合，重启 Codex 生效；实际窗口上限取决于上游。")}>
             <div className="mg-segmented" role="group" aria-label={t("官方 GPT 上下文")}>
               {([
                 [0, t("默认"), t("恢复各模型原设置")],

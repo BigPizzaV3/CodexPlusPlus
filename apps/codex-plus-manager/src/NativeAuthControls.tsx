@@ -166,7 +166,7 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
               label: t("保存并使用当前 ChatGPT 登录"),
               hint: t("保存在本机，不启用账号轮换"),
             }] : []),
-            { value: "none", label: t("纯 API"), hint: t("不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留") },
+            { value: "none", label: t("纯 API"), hint: t("已保存的账号会保留") },
             ...(state?.accounts.map((account) => ({ value: `account:${account.id}`, label: maskAccountName(savedAuthLabel(account)) })) ?? []),
             ...(current.startsWith("account:") && !state?.accounts.some((account) => `account:${account.id}` === current) ? [{ value: current, label: t("已选账号不可用") }] : []),
           ]}

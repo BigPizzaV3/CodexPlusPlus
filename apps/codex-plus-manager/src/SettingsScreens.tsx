@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Label } from "@/components/ui/label";
 import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
@@ -281,6 +281,7 @@ export function RequestRetrySettings({
     setRetryStatusInput("");
   };
   const retry = form.protocolProxyAutoRetry;
+  const nonTransientRetryCodes = nonTransientRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes);
   const retryModeLabel = form.protocolProxyAutoRetryMode === "buffered" ? t("整段缓冲") : form.protocolProxyAutoRetryMode === "streaming-legacy" ? t("流式（旧行为）") : t("流式（推荐）");
   return (
     <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("失败自动重试（请求避震）")}</span>}>
@@ -429,6 +430,17 @@ export function RequestRetrySettings({
                   </button>
                 ) : null}
               </div>
+              {nonTransientRetryCodes.length > 0 ? (
+                <div className="hint-line enhance-service-note" data-retry-caution="non-transient-4xx" role="note">
+                  <AlertTriangle aria-hidden="true" size={14} />
+                  <span>
+                    {tf(
+                      "已包含 {0}：400/403/404/422 通常属于请求参数、权限或路由错误，重试一般无法恢复，反而会消耗重试预算并导致客户端（如 Codex 自动审批）超时。",
+                      [nonTransientRetryCodes.join(", ")],
+                    )}
+                  </span>
+                </div>
+              ) : null}
             </div>
           </details>
         ) : null}
@@ -1232,6 +1244,14 @@ function formatBytes(bytes: number) {
 
 /** 「填入常用」：限流与常见的服务端/网关瞬时错误。 */
 const COMMON_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
+
+/** 非瞬时 4xx 状态码：重试通常无法恢复，容易消耗预算并导致客户端超时（#3952）。 */
+export const NON_TRANSIENT_RETRY_STATUS_CODES = [400, 403, 404, 422] as const;
+
+export function nonTransientRetryStatusCodes(codes: readonly number[]): number[] {
+  const caution = new Set<number>(NON_TRANSIENT_RETRY_STATUS_CODES);
+  return [...new Set(codes.filter((code) => caution.has(code)))].sort((a, b) => a - b);
+}
 
 function codexExtraArgsToInput(args: string[] | undefined) {
   return (args ?? []).join("\n");

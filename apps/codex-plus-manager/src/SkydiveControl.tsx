@@ -83,17 +83,17 @@ export function SkydiveControl({ onComputerUse, chatgptCompatEnabled, codexAppSk
           : <span className="cx-set-summary-hint">{mac ? t("由 ChatGPT 桌面端提供 · 第三方模型操作电脑") : t("由 ChatGPT 桌面端提供")}</span>}
       </summary>
       {chatgptCompatEnabled === true ? (
-        <p className="native-auth-error native-auth-notice" data-skydive="compat" role="status">
+        <p className="native-auth-pending native-auth-notice" data-skydive="compat" role="status">
           {t("当前「Codex 登录身份」是「纯 API」并解锁了更多入口，ChatGPT / Codex 仍不会显示或启用 Skydive。请改选真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
         </p>
       ) : null}
       {nativeAuthMode === "none" ? (
-        <p className="native-auth-error native-auth-notice" data-skydive="noLogin" role="status">
+        <p className="native-auth-pending native-auth-notice" data-skydive="noLogin" role="status">
           {t("当前「Codex 登录身份」是「纯 API」，Skydive 无法使用。请选择已保存的真实 ChatGPT 账号，应用后重启 Codex。")}{keepRelay}
         </p>
       ) : null}
       {codexAppSkipCloudSession === true ? (
-        <p className="native-auth-error native-auth-notice" data-skydive="skipCloud" role="status">
+        <p className="native-auth-pending native-auth-notice" data-skydive="skipCloud" role="status">
           {t("已开启「跳过云会话连接」，会阻止 Skydive 连接云端。请在设置中关闭该选项，选择真实 ChatGPT 账号并重启 Codex。")}{keepRelay}
         </p>
       ) : null}

@@ -116,6 +116,12 @@ test("模型指纹：Tauri 命令已注册、样式带 .gw-portal 前缀、全�
   for (const literal of [
     "3 轮完整（约 2,500 tokens，含置信度）",
     "1 轮快速（约 800 tokens，仅排名）",
+    "默认（不指定）",
+    "关闭（none）",
+    "极低（minimal）",
+    "低（low）",
+    "中（medium）",
+    "高（high）",
     "已完成打分",
     "部分有效（未校准置信度）",
     "数字样本不足",

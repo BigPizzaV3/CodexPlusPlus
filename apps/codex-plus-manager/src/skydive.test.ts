@@ -194,13 +194,19 @@ test("解锁更多入口、纯 API、跳过云会话会提前提示，并保留�
 
   const compat = mount("windows", "ready", { chatgptCompatEnabled: true, nativeAuthMode: "local" });
   assert.match(compat.text(compat.part("compat")), /纯 API.*解锁了更多入口.*不会显示或启用 Skydive.*真实 ChatGPT 账号并重启 Codex.*第三方中转仍可继续用于模型对话/);
+  assert.match(compat.part("compat").className, /native-auth-pending/);
+  assert.doesNotMatch(compat.part("compat").className, /native-auth-error/);
   assert.equal(compat.part("noLogin"), null);
 
   const none = mount("macos", "ready", { nativeAuthMode: "none" });
   assert.match(none.text(none.part("noLogin")), /纯 API.*已保存的真实 ChatGPT 账号.*第三方中转仍可继续用于模型对话/);
+  assert.match(none.part("noLogin").className, /native-auth-pending/);
+  assert.doesNotMatch(none.part("noLogin").className, /native-auth-error/);
 
   const skip = mount("windows", "ready", { codexAppSkipCloudSession: true });
   assert.match(skip.text(skip.part("skipCloud")), /跳过云会话连接.*关闭该选项.*真实 ChatGPT 账号.*第三方中转仍可继续用于模型对话/);
+  assert.match(skip.part("skipCloud").className, /native-auth-pending/);
+  assert.doesNotMatch(skip.part("skipCloud").className, /native-auth-error/);
 });
 
 test("macOS 与 Windows 都说明 Skydive 不能直连第三方 API，并给出并存和电脑操作两种做法", () => {

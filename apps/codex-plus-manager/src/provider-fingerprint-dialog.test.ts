@@ -229,3 +229,71 @@ test("模型指纹弹窗：仅显式提交时触发，支持取消与卸载中�
   ui.unmount();
   assert.equal(ui.cancellations(), 2);
 });
+
+test("模型指纹弹窗：支持选择思考档位并在切换时清空旧结果 (#3935)", async () => {
+  const ui = harness();
+  let tree = ui.render();
+  await flush();
+
+  const effortSelect = findNode(tree, (el) => el.type === "AppSelect" && el.props.ariaLabel === "思考档位");
+  assert.ok(effortSelect, "应渲染思考档位选择器");
+  assert.equal(effortSelect.props.value, "");
+  assert.deepEqual(
+    Array.from(effortSelect.props.options, (item: { value: string }) => item.value),
+    ["", "none", "minimal", "low", "medium", "high"],
+  );
+
+  // 选低档位后提交，应把 reasoningEffort: "low" 传给后端。
+  effortSelect.props.onChange("low");
+  tree = ui.render();
+  const form = findNode(tree, (el) => el.type === "form");
+  assert.ok(form);
+  form.props.onSubmit({ preventDefault: () => {} });
+  assert.equal(ui.runRequests.length, 1);
+  assert.equal(ui.runRequests[0].args.reasoningEffort, "low");
+
+  ui.runRequests[0].result.resolve({
+    status: "ok",
+    ok: true,
+    decision: "scored",
+    model: "gpt-5.4",
+    wireApi: "responses",
+    prediction: "gpt-5.4",
+    predictionName: "GPT-5.4",
+    familyPrediction: "gpt",
+    familyPredictionName: "GPT",
+    candidates: [],
+    reportedModels: [],
+    rounds: [],
+    usedOutputs: 3,
+    totalInputTokens: 300,
+    totalOutputTokens: 1800,
+    totalMs: 1000,
+    bankBuiltAt: "2026-12-01T00:00:00Z",
+    bankModelCount: 42,
+    stopped: "",
+    error: "",
+    category: "",
+    keyId: "k1",
+    keyName: "Main",
+    keyTail: "9876",
+  });
+  await flush();
+  tree = ui.render();
+  assert.ok(findNode(tree, (el) => el.props?.className === "pt-result pfp-result"));
+
+  // 切换回默认（不指定）后：清空旧结果，且再次提交传 reasoningEffort: null。
+  const effortSelectAfter = findNode(tree, (el) => el.type === "AppSelect" && el.props.ariaLabel === "思考档位");
+  assert.ok(effortSelectAfter);
+  effortSelectAfter.props.onChange("");
+  tree = ui.render();
+  assert.equal(findNode(tree, (el) => el.props?.className === "pt-result pfp-result"), null);
+
+  const form2 = findNode(tree, (el) => el.type === "form");
+  assert.ok(form2);
+  form2.props.onSubmit({ preventDefault: () => {} });
+  assert.equal(ui.runRequests.length, 2);
+  assert.equal(ui.runRequests[1].args.reasoningEffort, null);
+
+  ui.unmount();
+});

@@ -250,6 +250,17 @@ export function QuotaBadge({ quota }: { quota: ProviderQuota }) {
   );
 }
 
+/** 额度条的悬停提示：有时间进度时说明白线表示当前周期已过时间比例（#3954）。 */
+export function quotaWindowTitle(progress: number | null, reset: string): string | undefined {
+  if (progress !== null) {
+    const elapsed = Math.max(0, Math.min(100, Math.round(progress)));
+    return reset
+      ? tf("时间已过 {0}%（白线） · {1} 后重置", [elapsed, reset])
+      : tf("时间已过 {0}%（白线）", [elapsed]);
+  }
+  return reset ? tf("{0} 后重置", [reset]) : undefined;
+}
+
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
 export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
   const [, tick] = useState(0);
@@ -273,7 +284,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trai
         const progress = resetProgress(window, now);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
         const reading = (
-          <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={reset ? tf("{0} 后重置", [reset]) : undefined}>
+          <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={quotaWindowTitle(progress, reset)}>
             <b>{name}</b>
             <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties}>
               {progress !== null && <span className="quota-time-marker" style={{ left: `${progress}%` }} />}
