@@ -1081,8 +1081,12 @@ async fn gateway_end_to_end() {
             .bearer_auth(codex_token)
             .json(&json!({"model":model,"input":"fixture","stream":false}))
             .send().await.unwrap();
-        assert_eq!(response.status().as_u16(), status);
-        assert_eq!(response.headers()["retry-after"], "23");
+        let actual_status = response.status().as_u16();
+        let retry_after = response.headers().get("retry-after").cloned();
+        let body = response.text().await.unwrap();
+        assert_eq!(actual_status, status, "{body}");
+        assert_eq!(retry_after.as_ref().and_then(|header| header.to_str().ok()), Some("23"),
+            "HTTP {status}: {body}");
         assert_eq!(error_seen.lock().unwrap().len(), 1);
     }
 

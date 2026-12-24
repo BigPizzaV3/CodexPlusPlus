@@ -3094,6 +3094,9 @@ impl UpstreamProxyResponse {
             bytes.extend_from_slice(&body);
             return Ok(bytes);
         }
+        if !self.is_success() {
+            self.retry_after = self.retry_after_seconds();
+        }
         let mut response = self.response.take().context("缺少上游响应")?;
         let mut bytes = prefix;
         if self.is_success() {
