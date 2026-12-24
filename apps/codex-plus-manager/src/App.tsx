@@ -347,7 +347,7 @@ export function App() {
 
   const call = <T,>(command: string, args?: Record<string, unknown>) => {
     const snapshot = args?.settings as BackendSettings | undefined;
-    if (command === "save_settings" && typeof settingsRequestSeqRef !== "undefined") {
+    if ((command === "save_settings" || command === "set_active_tool") && typeof settingsRequestSeqRef !== "undefined") {
       // 新一次保存发起后递增序号，避免先发出的旧 load_settings 响应回来把新保存的状态覆盖掉。
       settingsRequestSeqRef.current += 1;
     }
@@ -383,7 +383,7 @@ export function App() {
     void call<SettingsResult>("save_settings", {
       settings: { ...settings.settings, uiLanguage: language },
     }).then((result) => {
-      if (!result?.settings) return;
+      if (!result?.settings || !isSuccessStatus(result.status)) return;
       setSettings(result);
       setSettingsForm((prev) => ({
         ...prev,
@@ -427,6 +427,9 @@ export function App() {
       showNotice(t("该工具暂不可切换"), tf("{0} 的供应商配置还没接入，切过去只会显示空列表。", [target.name]), "failed");
       return;
     }
+    const previousTool = activeTool;
+    const previousRoute = route;
+    const previousSettingsForm = settingsForm;
     setActiveTool(toolId);
     const next = { ...settingsForm, activeTool: toolId };
     setSettingsForm(next);
@@ -436,16 +439,19 @@ export function App() {
     if (!pageVisibleForTool(currentRoute, toolId)) {
       setRoute(agentHomeRoute[toolId] ?? "relay");
     }
-    const result = await run(() => call<SettingsResult>("save_settings", { settings: next }));
-    if (result) {
+    const result = await run(() => call<SettingsResult>("set_active_tool", { toolId }));
+    if (result && isSuccessStatus(result.status)) {
       setSettings(result);
       setSettingsForm(normalizeSettings(result.settings));
       // 先保存 Agent 选择，再离开通用页；失败时保留原页面与布局。
       if (destination) await navigate(destination, { fromSwitch: true });
       else if (globalNavigationRoutes.includes(route)) await navigate(agentEntryRoute(toolId), { fromSwitch: true });
     } else {
-      // 写盘失败就回滚 UI，别让侧栏显示一个没保存的状态。
-      setActiveTool(activeTool);
+      // 写盘失败就同时回滚侧栏与右侧路由，并提示失败原因，避免左右状态不一致（#3930）。
+      setActiveTool(previousTool);
+      setRoute(previousRoute);
+      setSettingsForm(previousSettingsForm);
+      if (result) showResultNotice(t("工具列表"), result, { silentSuccess: true });
       void refreshSettings(true);
     }
   };

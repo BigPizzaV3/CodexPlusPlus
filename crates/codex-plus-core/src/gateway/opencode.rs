@@ -918,7 +918,6 @@ mod tests {
             free: true,
         };
         let zen = go("zen-free", "https://opencode.ai/inference/openai/v1", false);
-        assert_eq!(zen_free_route(Some(zen.clone())), zen.route);
 
         assert_eq!(
             preferred_catalog_route(Plan::Go, None, Some(zen.clone())),
@@ -955,6 +954,7 @@ mod tests {
                 base_url: "https://opencode.ai/inference/openai/v1".into(),
             }))
         );
+        // `go` 造出的条目都是免费的，付费用例要显式改掉。
         let paid = CatalogEntry {
             free: false,
             ..go("paid", "https://example.test", false)

@@ -726,12 +726,13 @@ pub fn is_wake_gap(
     mono_jumped || wall_jumped
 }
 
-/// CDP 探测失败要连续够次数才算数。
+/// 只有重启才需要连续探测失败。补挂已有窗口时 CDP 正常，失败计数始终为零。
 ///
 /// 探针单次只等 300ms，App 刚启动或正忙时端口明明在却会偶发超时（#3188 的日志里
 /// `cdpReady` 两秒内真假交替）。只凭一次失败就接管，会把刚拉起来的 App 再杀一遍。
-pub fn confirm_cdp_miss(decision: TakeoverDecision, consecutive_cdp_misses: u32) -> TakeoverDecision {
-    if decision.is_takeover() && consecutive_cdp_misses < CDP_MISS_CONFIRMATIONS {
+pub fn decide_after_probe(inputs: &TakeoverInputs, consecutive_cdp_misses: u32) -> TakeoverDecision {
+    let decision = decide(inputs);
+    if decision.is_takeover() && !inputs.cdp_ready && consecutive_cdp_misses < CDP_MISS_CONFIRMATIONS {
         TakeoverDecision::Wait("cdp_unconfirmed")
     } else {
         decision
@@ -791,8 +792,8 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
     if inputs.cdp_ready && inputs.session.is_running() {
         return TakeoverDecision::Wait("already_attached");
     }
-    // #3788：内存里仍有 launcher 会话时，CDP 失联不能作为重启依据。
-    if !inputs.cdp_ready && inputs.session.owned {
+    // #3788：仍由 launcher 管理的会话既不能重启，也不能重复补挂。
+    if inputs.session.owned {
         return TakeoverDecision::Wait("session_owned");
     }
     // 唤醒后的 CDP 恢复宽限：睡眠/唤醒后端口常短暂不可连，等它自己恢复。
@@ -894,19 +895,31 @@ mod tests {
 
     #[test]
     fn single_cdp_probe_miss_does_not_trigger_takeover() {
-        let takeover = decide(&base_inputs());
+        let mut inputs = base_inputs();
         for misses in 0..CDP_MISS_CONFIRMATIONS {
             assert_eq!(
-                confirm_cdp_miss(takeover, misses),
+                decide_after_probe(&inputs, misses),
                 TakeoverDecision::Wait("cdp_unconfirmed")
             );
         }
-        assert!(confirm_cdp_miss(takeover, CDP_MISS_CONFIRMATIONS).is_takeover());
-        // 其它决策不受影响。
+        assert!(decide_after_probe(&inputs, CDP_MISS_CONFIRMATIONS).is_takeover());
+        inputs.ms_since_our_launch = Some(0);
         assert_eq!(
-            confirm_cdp_miss(TakeoverDecision::Wait("grace"), 0),
+            decide_after_probe(&inputs, 0),
             TakeoverDecision::Wait("grace")
         );
+    }
+
+    #[test]
+    fn live_cdp_after_handover_can_reattach_without_missing_probes() {
+        let mut inputs = base_inputs();
+        inputs.cdp_ready = true;
+        assert!(decide_after_probe(&inputs, 0).is_takeover());
+        inputs.user_active = true;
+        assert_eq!(decide_after_probe(&inputs, 0), TakeoverDecision::Wait("user_active"));
+        inputs.user_active = false;
+        inputs.session.owned = true;
+        assert_eq!(decide_after_probe(&inputs, 0), TakeoverDecision::Wait("session_owned"));
     }
 
     #[test]
@@ -967,7 +980,7 @@ mod tests {
         for status in [Some("running"), None] {
             inputs.session.status = status.map(str::to_owned);
             assert_eq!(
-                confirm_cdp_miss(decide(&inputs), 100),
+                decide_after_probe(&inputs, 100),
                 TakeoverDecision::Wait("session_owned")
             );
         }

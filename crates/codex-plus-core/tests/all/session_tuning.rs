@@ -203,3 +203,152 @@ fn subagent_limit_keeps_a_handwritten_v2_total_in_step() {
         assert!(write(&store, &edits(json!([{ "key": LIMIT, "value": bad }]))).is_err());
     }
 }
+
+#[test]
+fn subagent_limit_clear_forgets_matching_v2_and_legacy_snapshot_copies() {
+    let common = concat!(
+        "[agents]\n",
+        "max_concurrent_threads_per_session = 5\n",
+        "max_threads = 5\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 6\n",
+    );
+    let matching_extra = concat!(
+        "[agents]\n",
+        "max_concurrent_threads_per_session = 5\n",
+        "max_threads = 5\n",
+        "max_depth = 2\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 6\n",
+    );
+    let override_extra = concat!(
+        "[agents]\n",
+        "max_threads = 9\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 10\n",
+    );
+    let mut own = profile("own", "glm-5.2", matching_extra);
+    own.use_common_config = false;
+    let (_temp, store) = store_with(
+        common,
+        vec![
+            profile("a", "glm-5.2", ""),
+            profile("b", "kimi-k3", matching_extra),
+            profile("c", "qwen-4", override_extra),
+            own,
+        ],
+    );
+
+    let state = write(&store, &edits(json!([{ "key": LIMIT, "value": null }]))).unwrap();
+    assert_eq!(state["values"][LIMIT], Value::Null);
+
+    let settings = store.load().unwrap();
+    let snapshot = |id: &str| {
+        settings
+            .relay_profiles
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .config_contents
+            .clone()
+    };
+
+    let snap_b = snapshot("b");
+    assert!(!snap_b.contains("max_concurrent_threads_per_session"), "应清掉同值新键与 v2 副本：{snap_b}");
+    assert!(!snap_b.contains("max_threads"), "应清掉同值旧版 max_threads 副本：{snap_b}");
+    assert!(snap_b.contains("max_depth = 2"), "应保留用户自定义 agents 键：{snap_b}");
+    assert!(snap_b.contains("enabled = true"), "应保留 v2 的其他键：{snap_b}");
+
+    let snap_c = snapshot("c");
+    assert!(snap_c.contains("max_threads = 9"), "应保留 c 的独立 max_threads 覆写：{snap_c}");
+    assert!(
+        snap_c.contains("max_concurrent_threads_per_session = 10"),
+        "应保留 c 的独立 v2 覆写：{snap_c}"
+    );
+
+    let snap_own = snapshot("own");
+    assert!(snap_own.contains("max_threads = 5"), "未套用通用配置的供应商不动：{snap_own}");
+    assert!(
+        snap_own.contains("max_concurrent_threads_per_session = 6"),
+        "未套用通用配置的供应商 v2 不动：{snap_own}"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let b = settings.relay_profiles.iter().find(|item| item.id == "b").unwrap();
+    apply_relay_profile_to_home_with_switch_rules(home.path(), b, &settings.relay_common_config_contents)
+        .unwrap();
+    let live = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(!live.contains("max_concurrent_threads_per_session"), "切回 b 后不应复活子代理并发数：{live}");
+    assert!(!live.contains("max_threads"), "切回 b 后不应复活旧版 max_threads：{live}");
+    assert!(live.contains("max_depth = 2"), "{live}");
+    assert!(live.contains("enabled = true"), "{live}");
+}
+
+#[test]
+fn full_template_edits_clear_matching_v2_and_legacy_subagent_copies() {
+    let common = concat!(
+        "[agents]\n",
+        "max_concurrent_threads_per_session = 5\n",
+        "max_threads = 5\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 6\n",
+    );
+    let copy_extra = concat!(
+        "[agents]\n",
+        "max_concurrent_threads_per_session = 5\n",
+        "max_threads = 5\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 6\n",
+    );
+    let override_extra = concat!(
+        "[agents]\n",
+        "max_threads = 9\n\n",
+        "[features.multi_agent_v2]\n",
+        "enabled = true\n",
+        "max_concurrent_threads_per_session = 10\n",
+    );
+    let mut own = profile("own", "glm-5.2", copy_extra);
+    own.use_common_config = false;
+    let (_temp, store) = store_with(
+        common,
+        vec![
+            profile("copy", "kimi-k3", copy_extra),
+            profile("override", "qwen-4", override_extra),
+            own,
+        ],
+    );
+
+    let mut settings = store.load().unwrap();
+    let draft = "[features.multi_agent_v2]\nenabled = true\n";
+    forget_changed_template_copies(&mut settings, &draft.parse().unwrap());
+
+    let snapshot = |id: &str| {
+        &settings
+            .relay_profiles
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .config_contents
+    };
+    assert!(!snapshot("copy").contains("max_concurrent_threads_per_session"), "{}", snapshot("copy"));
+    assert!(!snapshot("copy").contains("max_threads"), "{}", snapshot("copy"));
+    assert!(!snapshot("copy").contains("[agents]"), "{}", snapshot("copy"));
+    assert!(snapshot("copy").contains("enabled = true"), "{}", snapshot("copy"));
+    assert!(snapshot("override").contains("max_threads = 9"), "{}", snapshot("override"));
+    assert!(
+        snapshot("override").contains("max_concurrent_threads_per_session = 10"),
+        "{}",
+        snapshot("override")
+    );
+    assert!(snapshot("own").contains("max_threads = 5"), "{}", snapshot("own"));
+    assert!(
+        snapshot("own").contains("max_concurrent_threads_per_session = 6"),
+        "{}",
+        snapshot("own")
+    );
+}

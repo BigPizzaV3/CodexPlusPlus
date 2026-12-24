@@ -385,10 +385,7 @@ fn tick() -> Duration {
         }
         state.cdp_miss_streak
     });
-    let decision = codex_plus_core::auto_takeover::confirm_cdp_miss(
-        codex_plus_core::auto_takeover::decide(&inputs),
-        cdp_misses,
-    );
+    let decision = codex_plus_core::auto_takeover::decide_after_probe(&inputs, cdp_misses);
     publish(&inputs, decision);
 
     if decision.is_takeover() {
@@ -572,12 +569,44 @@ fn current_instance() -> Option<InstanceKey> {
 
 fn resolve_app_dir(latest: Option<&codex_plus_core::status::LaunchStatus>) -> Option<PathBuf> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(
-        latest
-            .and_then(|status| status.codex_app.as_deref())
-            .map(Path::new),
-        Some(settings.codex_app_path.as_str()),
+    resolve_app_dir_for_saved(latest, Some(settings.codex_app_path.as_str()))
+}
+
+fn resolve_app_dir_for_saved(
+    latest: Option<&codex_plus_core::status::LaunchStatus>,
+    saved_app_path: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_app_dir_with_fallback(
+        latest.and_then(|status| status.codex_app.as_deref()),
+        latest.and_then(|status| status.phase.as_deref()),
+        saved_app_path,
+        |saved| codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(None, saved),
     )
+}
+
+fn resolve_app_dir_with_fallback(
+    latest_app: Option<&str>,
+    latest_phase: Option<&str>,
+    saved_app_path: Option<&str>,
+    resolve_fallback: impl FnOnce(Option<&str>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let latest_path = latest_app
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
+    // Microsoft Store 自动更新后会更换 WindowsApps 版本目录，旧目录被删除或已交接给新版时，
+    // 不能把 latest-status.json 里的旧路径当成强制覆盖而不回退，否则自动接管会一直停在 probe_unknown（#3940）。
+    let handover = latest_phase == Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE);
+    if !handover
+        && let Some(path) = latest_path
+        && let Some(resolved) = codex_plus_core::app_paths::normalize_codex_app_path(path)
+    {
+        return Some(resolved);
+    }
+    if let Some(resolved) = resolve_fallback(saved_app_path) {
+        return Some(resolved);
+    }
+    latest_path.and_then(codex_plus_core::app_paths::normalize_codex_app_path)
 }
 
 fn default_debug_port() -> u16 {
@@ -842,12 +871,16 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
         }
         let request = crate::commands::LaunchRequest {
             app_path: app_dir.to_string_lossy().to_string(),
-            debug_port: codex_plus_core::ports::select_packaged_codex_debug_port(actual_port),
+            debug_port: if restarting {
+                codex_plus_core::ports::select_packaged_codex_debug_port(actual_port)
+            } else {
+                actual_port
+            },
             helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
             sync_active_relay: true,
         };
         let debug_port = request.debug_port;
-        let result = crate::commands::run_auto_takeover_launch(request);
+        let result = crate::commands::run_auto_takeover_launch(request, restarting);
         drop(guard);
         match result {
             Ok(()) => {
@@ -956,6 +989,7 @@ mod tests {
         assert_eq!(check(&inputs), Ok(()));
         inputs.cdp_ready = true;
         assert_eq!(check(&inputs), Err("cdp_recovered"));
+        assert_eq!(recheck_takeover(&inputs, &expected, 9231, false, false), Ok(()));
         inputs.cdp_ready = false;
         assert_eq!(
             recheck_takeover(&inputs, &expected, 9231, false, false),
@@ -1026,5 +1060,86 @@ mod tests {
         // 没有可探测的实例时不应静默成功。
         let result = pause_until_next_instance();
         assert!(result.is_err() || current_instance().is_some());
+    }
+
+    fn make_fake_store_app_dir(root: &Path, version: &str) -> PathBuf {
+        let app_dir = root
+            .join(format!("OpenAI.Codex_{version}_x64__2p2nqsd0c76g0"))
+            .join("app");
+        std::fs::create_dir_all(app_dir.join("resources")).unwrap();
+        std::fs::write(app_dir.join("Codex.exe"), b"fake").unwrap();
+        std::fs::write(app_dir.join("resources").join("app.asar"), b"fake").unwrap();
+        app_dir
+    }
+
+    #[test]
+    fn resolve_app_dir_falls_back_after_store_update_and_handover() {
+        let temp = tempfile::tempdir().unwrap();
+        let new_dir = make_fake_store_app_dir(temp.path(), "26.1218.6710.0");
+        let missing_old_dir = temp
+            .path()
+            .join("OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0")
+            .join("app");
+        let saved = new_dir.to_string_lossy().to_string();
+
+        // 1a. 更新切换瞬间旧目录已删、尚未写入 updated_handover 时，也必须回退到有效路径。
+        let stale_running = codex_plus_core::status::LaunchStatus {
+            status: "running".to_string(),
+            phase: None,
+            codex_app: Some(missing_old_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_app_dir_for_saved(Some(&stale_running), Some(&saved)),
+            Some(new_dir.clone())
+        );
+
+        // 1b. Store 自动更新完成并写入 updated_handover、旧目录已删时，回退到最新有效路径。
+        let stale_handover = codex_plus_core::status::LaunchStatus {
+            status: "stopped".to_string(),
+            phase: Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE.to_string()),
+            codex_app: Some(missing_old_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_app_dir_for_saved(Some(&stale_handover), Some(&saved)),
+            Some(new_dir.clone())
+        );
+
+        // 2. 即便旧 Store 目录在 updated_handover 后尚未被回收，也应优先重新解析最新有效目录。
+        let existing_old_dir = make_fake_store_app_dir(temp.path(), "26.1218.5643.0");
+        let handover_latest = codex_plus_core::status::LaunchStatus {
+            status: "stopped".to_string(),
+            phase: Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE.to_string()),
+            codex_app: Some(existing_old_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_app_dir_for_saved(Some(&handover_latest), Some(&saved)),
+            Some(new_dir.clone())
+        );
+
+        // 3. 常规运行期（非 updated_handover）且上次启动目录仍存在时，继续沿用上次启动目录。
+        let normal_latest = codex_plus_core::status::LaunchStatus {
+            status: "running".to_string(),
+            phase: None,
+            codex_app: Some(existing_old_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_app_dir_for_saved(Some(&normal_latest), Some(&saved)),
+            Some(existing_old_dir.clone())
+        );
+
+        // 4. updated_handover 且默认/保存目录均无结果时，仍允许兜底回退到依然存在的原目录（原地更新的独立版）。
+        assert_eq!(
+            resolve_app_dir_with_fallback(
+                Some(&existing_old_dir.to_string_lossy()),
+                Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE),
+                None,
+                |_| None,
+            ),
+            Some(existing_old_dir)
+        );
     }
 }

@@ -640,7 +640,7 @@ pub struct DefaultLaunchHooks {
 #[derive(Default)]
 struct PackagedLaunchIdentity {
     browser_id: Option<String>,
-    process: Option<crate::windows_integration::TrackedWindowsProcess>,
+    process: Arc<std::sync::OnceLock<crate::windows_integration::TrackedWindowsProcess>>,
 }
 
 struct HelperRuntime {
@@ -1480,6 +1480,19 @@ impl IntoLaunchHooks for DefaultLaunchHooks {
 }
 
 impl DefaultLaunchHooks {
+    /// 激活和退出监控共用同一份进程句柄，包括进入等待后才确认的监听进程。
+    #[cfg(windows)]
+    pub async fn packaged_listener_exit_probe(
+        &self,
+    ) -> Option<Box<dyn Fn() -> anyhow::Result<bool> + Send>> {
+        let identity = self.packaged_launch_identity.lock().await;
+        let process = identity.as_ref()?.process.clone();
+        Some(Box::new(move || match process.get() {
+            Some(listener) => Ok(!listener.is_alive()?),
+            None => Ok(false),
+        }))
+    }
+
     pub fn shared() -> Arc<dyn LaunchHooks> {
         Arc::new(Self::default())
     }
@@ -2195,7 +2208,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                     );
                     *identity = Some(PackagedLaunchIdentity {
                         browser_id,
-                        process,
+                        process: Arc::new(process.map(std::sync::OnceLock::from).unwrap_or_default()),
                     });
                     return;
                 }
@@ -8422,7 +8435,7 @@ async fn wait_for_windows_packaged_exit(
     debug_port: u16,
 ) -> anyhow::Result<CodexExitKind> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
-    let mut tracked = identity.process;
+    let listener = identity.process;
     let mut exit_logged = false;
     let mut tracked_exit_code: Option<u32> = None;
     let mut browser = PackagedBrowserBinding {
@@ -8434,7 +8447,7 @@ async fn wait_for_windows_packaged_exit(
     let started_waiting = std::time::Instant::now();
     loop {
         let mut owned_browser = false;
-        if tracked.is_none() {
+        if listener.get().is_none() {
             let current_browser_id = if browser.initial_id.is_some() && !browser.replaced {
                 crate::cdp::browser_identity(debug_port)
                     .await
@@ -8481,7 +8494,7 @@ async fn wait_for_windows_packaged_exit(
                         "launcher.packaged_process_tracked",
                         serde_json::json!({ "debug_port": debug_port, "process_id": process.process_id, "birth_id": process.birth_id, "activation_pid": activation_pid }),
                     );
-                    tracked = Some(process);
+                    listener.get_or_init(|| process);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -8496,7 +8509,8 @@ async fn wait_for_windows_packaged_exit(
                 }
             }
         }
-        let process_alive = if let Some(process) = &tracked {
+        let tracked = listener.get();
+        let process_alive = if let Some(process) = tracked {
             let alive = process.is_alive()?;
             // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
             if !alive && !exit_logged {
@@ -8523,7 +8537,7 @@ async fn wait_for_windows_packaged_exit(
                 })
         };
         if !grace.keep_waiting(process_alive, owned_browser, std::time::Instant::now()) {
-            let exited_pid = tracked.as_ref().map(|process| process.process_id);
+            let exited_pid = tracked.map(|process| process.process_id);
             let executable_for_probe = executable.to_path_buf();
             let replacement_pids = tokio::task::spawn_blocking(move || {
                 let candidates = same_package_codex_process_candidates(
@@ -9628,6 +9642,37 @@ mod tests {
 
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn packaged_listener_probe_tracks_exit_during_handover_grace() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let hooks = DefaultLaunchHooks::default();
+        *hooks.packaged_launch_identity.lock().await = Some(PackagedLaunchIdentity::default());
+        let exited = hooks.packaged_listener_exit_probe().await.unwrap();
+        let identity = hooks.packaged_launch_identity.lock().await.take().unwrap();
+        assert!(!exited().unwrap());
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args(["--exact", "windows_integration::tests::stop_identity_child_process", "--ignored"])
+            .env("CODEX_PLUS_STOP_IDENTITY_TEST_CHILD", "owned-helper")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(crate::windows_create_no_window())
+            .spawn()
+            .unwrap();
+        let process = crate::windows_integration::TrackedWindowsProcess::capture(child.id(), &exe)
+            .unwrap()
+            .unwrap();
+        assert!(identity.process.set(process).is_ok());
+        assert!(!exited().unwrap());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(exited().unwrap());
+    }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
