@@ -190,8 +190,10 @@ fn align_subagent_limit(
     common: &mut DocumentMut,
     value: Option<&toml_edit::Value>,
 ) {
+    forget_snapshot_copies(settings, common, SUBAGENT_LIMIT_LEGACY_KEY);
     remove_path(common, SUBAGENT_LIMIT_LEGACY_KEY);
     if get_path(common, SUBAGENT_LIMIT_V2_KEY).is_some() {
+        forget_snapshot_copies(settings, common, SUBAGENT_LIMIT_V2_KEY);
         match value.and_then(toml_edit::Value::as_integer) {
             // 路径已存在，写入不会失败。
             Some(count) => drop(set_path(common, SUBAGENT_LIMIT_V2_KEY, (count + 1).into())),
@@ -212,6 +214,9 @@ fn align_subagent_limit(
     }
 }
 
+/// 整份通用配置模板编辑时随主白名单一并清理同值副本的伴随键。
+const TEMPLATE_SYNC_EXTRA_KEYS: &[&str] = &[SUBAGENT_LIMIT_LEGACY_KEY, SUBAGENT_LIMIT_V2_KEY];
+
 /// Prepare a full-template save by removing stored copies of changed or deleted tuning values.
 pub fn forget_changed_template_copies(
     settings: &mut crate::settings::BackendSettings,
@@ -220,7 +225,11 @@ pub fn forget_changed_template_copies(
     let Ok(common) = settings.relay_common_config_contents.parse::<DocumentMut>() else {
         return;
     };
-    for &(key, _) in SESSION_TUNING_KEYS {
+    for key in SESSION_TUNING_KEYS
+        .iter()
+        .map(|(key, _)| *key)
+        .chain(TEMPLATE_SYNC_EXTRA_KEYS.iter().copied())
+    {
         if get_path(&common, key).map(item_to_json) != get_path(draft, key).map(item_to_json) {
             forget_snapshot_copies(settings, &common, key);
         }
