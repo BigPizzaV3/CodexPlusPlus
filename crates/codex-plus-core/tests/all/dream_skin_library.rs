@@ -687,3 +687,81 @@ fn activation_with_missing_custom_image_reports_clear_error() {
 
     assert!(error.to_string().contains("image is missing"));
 }
+
+#[test]
+fn external_missing_image_errors_even_when_stored_theme_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let stored = stored_test_draft(temp.path(), "night-desk", "Night Desk");
+    save_dream_skin_theme(temp.path(), &stored).unwrap();
+    let stale = DreamSkinThemeDraft {
+        config: stored.config.clone(),
+        image_path: temp.path().join("chosen-but-gone.png").to_string_lossy().into(),
+        builtin: false,
+    };
+
+    let error = prepare_dream_skin_activation(temp.path(), &stale).unwrap_err();
+
+    assert!(error.to_string().contains("chosen-but-gone.png"));
+    // 外部路径失效不得静默改用存档图片，托管 current.* 槽位保持不变。
+    let slots: Vec<_> = std::fs::read_dir(temp.path().join("dream-skin/theme"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(slots.iter().all(|name| name == "themes"));
+}
+
+#[test]
+fn empty_image_path_error_message_has_no_trailing_space() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = DreamSkinThemeConfig::default();
+    config.id = "empty-path-theme".into();
+    config.name = "Empty Path".into();
+    let stale = DreamSkinThemeDraft {
+        config,
+        image_path: String::new(),
+        builtin: false,
+    };
+
+    let error = prepare_dream_skin_activation(temp.path(), &stale).unwrap_err();
+
+    assert!(error.to_string().ends_with("is missing"));
+}
+
+#[test]
+fn stale_builtin_image_path_blocks_delete_and_handover_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    store
+        .update(serde_json::json!({
+            "codexAppDreamSkinEnabled": true,
+            "codexAppDreamSkinThemeConfig": DreamSkinThemeConfig::default(),
+            "codexAppDreamSkinImagePath": temp.path().join("gone.png").to_string_lossy(),
+        }))
+        .unwrap();
+
+    // 失效路径下仍视为正在使用内置主题：删除必须被拒绝。
+    let error = delete_dream_skin_theme_with_settings(temp.path(), &store, "builtin").unwrap_err();
+    assert!(error.to_string().contains("cannot be deleted"));
+    let reloaded = store.load().unwrap();
+    assert!(!reloaded.codex_app_dream_skin_builtin_hidden);
+
+    // 就地重命名内置主题：新主题接替当前主题身份。
+    let renamed = rename_dream_skin_theme_with_settings(temp.path(), &store, "builtin", "Renamed").unwrap();
+    let active = renamed
+        .library
+        .themes
+        .iter()
+        .find(|item| item.active)
+        .unwrap();
+    assert_eq!(active.name, "Renamed");
+    let after = store.load().unwrap();
+    assert_eq!(after.codex_app_dream_skin_theme_config.id, active.id);
+    assert_ne!(
+        after.codex_app_dream_skin_theme_config.id,
+        DreamSkinThemeConfig::default().id
+    );
+}

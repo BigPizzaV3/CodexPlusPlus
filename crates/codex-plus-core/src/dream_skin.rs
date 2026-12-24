@@ -238,7 +238,7 @@ fn remove_other_managed_images(managed_dir: &Path, current: &Path) -> anyhow::Re
     Ok(())
 }
 
-fn is_managed_image_name(path: &Path) -> bool {
+pub(crate) fn is_managed_image_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
         .is_some_and(|name| name.starts_with(MANAGED_IMAGE_PREFIX))
