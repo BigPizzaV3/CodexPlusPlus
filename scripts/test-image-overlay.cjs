@@ -545,6 +545,27 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
+check("Dot toolbar removes the room fade with and without a fallback", async page => {
+  const fade = "pointer-events-none text-surface bg-[image:var(--app-shell-content-fade)]";
+  await html(page, currentShellCss + `
+    .text-surface{color:#181818;--app-shell-content-fade:linear-gradient(currentColor 24%,transparent);
+      background-image:var(--app-shell-content-fade);height:90px}
+  `, currentFrame(currentMain(`<div class="messaging-root messaging-embedded">
+    <div id="room" aria-hidden="true" class="${fade}"></div>
+    <div class="text-surface bg-[image:var(--app-shell-content-fade,linear-gradient(to_bottom,currentColor,transparent))]"></div>
+    <div data-codex-plus-ext="other"><div aria-hidden="true" class="${fade}"></div></div>
+  </div>`)));
+  await configure(page);
+  near(pixel(await shot(page), 360, 8), pixel(await shot(page), 360, 320), "Dot header reveals wallpaper");
+  const paints = () => page.locator(".text-surface").evaluateAll(nodes =>
+    nodes.map(node => getComputedStyle(node).backgroundImage !== "none"));
+  assert.deepEqual(await paints(), [false, false, true]);
+  await page.$eval("#room", el => document.body.append(el));
+  assert.deepEqual(await paints(), [false, true, false]);
+  await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
+  assert.deepEqual(await paints(), [true, true, true]);
+});
+
 check("current shell removes the semantic titlebar fade", async page => {
   await html(page, currentShellCss + `[data-app-shell-fade]{background-image:linear-gradient(#181818,transparent)}`,
     currentFrame(currentMain(`<div id="shell-fade" data-app-shell-fade aria-hidden="true"></div>`)));
@@ -646,7 +667,7 @@ check("current settings remove native decoration bands across routed views", asy
   await page.locator("#usage-row summary").click();
   assert.equal(await page.locator("#usage-row").evaluate(node => node.open), true);
 
-  for (const oldVersion of [49, 50, 51]) {
+  for (const oldVersion of [49, 50, 51, 52]) {
     const replaced = await page.evaluate(async version => {
       const oldStyle = document.querySelector('style[data-codex-plus-ext="image-overlay"]');
       window.__codexPlusImageOverlayResource.version = version;

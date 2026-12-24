@@ -12,7 +12,7 @@
       ? Math.min(1, Math.max(0.01, configuredOpacity)) : 0.35;
     const fitMode = ["fill", "fit", "stretch", "tile", "center"].includes(config.fitMode)
       ? config.fitMode : "fit";
-    const engineVersion = 52;
+    const engineVersion = 53;
     const reuse = !!(config.enabled && source && cached?.version === engineVersion && cached.ready && cached.source === source);
     if (reuse && cached.opacity === opacity && cached.fitMode === fitMode &&
       document.getElementById(codexPlusImageOverlayId)?.getAttribute("data-codex-plus-ext") === "image-overlay") return;
@@ -157,7 +157,8 @@
             content-visibility:visible!important;
             contain:content;
           }
-          ${frameSelector} :is([data-app-shell-fade][aria-hidden="true"], .text-surface[class*="bg-[image:var(--app-shell-content-fade,"])${nativeOnly} { background-image:none!important; }
+          ${frameSelector} :is([data-app-shell-fade][aria-hidden="true"], .text-surface[class*="bg-[image:var(--app-shell-content-fade,"])${nativeOnly},
+          .pointer-events-none.text-surface[aria-hidden="true"][class~="bg-[image:var(--app-shell-content-fade)]"]${nativeOnly} { background-image:none!important; }
           [role="dialog"].settings-dialog${nativeOnly} { background-color:${translucent("var(--color-surface)", floating)}!important; }
           .settings-dialog :is([data-settings-panel].bg-surface, .settings-dialog-content, .settings-dialog-sidebar)${nativeOnly} { background-color:transparent!important; }
           ${frameSelector} [data-settings-panel] > [class~="electron:bg-surface"]${nativeOnly},
