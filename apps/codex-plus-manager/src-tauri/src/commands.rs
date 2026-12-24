@@ -3889,11 +3889,8 @@ pub fn launch_in_progress() -> bool {
     LAUNCH_IN_PROGRESS.load(Ordering::Acquire)
 }
 
-/// 自动接管发起的启动：走与「点启动」完全相同的 launcher 链路。
-///
-/// 与 `start_embedded_launcher` 的唯一区别是入参由守护线程解析，不接受前端传来的
-/// 临时状态。
-pub fn run_auto_takeover_launch(request: LaunchRequest) -> Result<(), String> {
+/// 补挂时即使目标在复核后退出，也不能退回到启动新窗口。
+pub fn run_auto_takeover_launch(request: LaunchRequest, restarting: bool) -> Result<(), String> {
     if crate::app_is_exiting() {
         return Err("Codex++ 正在退出，未启动 Codex".to_string());
     }
@@ -3907,7 +3904,14 @@ pub fn run_auto_takeover_launch(request: LaunchRequest) -> Result<(), String> {
     };
     // 自动接管也走常驻 helper：Codex 之后退出时本地代理仍可被外部客户端使用。
     sync_resident_helper();
-    codex_plus_launcher::start(launch_options).map_err(|error| error.to_string())
+    if restarting {
+        return codex_plus_launcher::start(launch_options).map_err(|error| error.to_string());
+    }
+    match codex_plus_launcher::resume_if_running(launch_options) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("恢复后台服务时 Codex 调试连接已断开".to_string()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command(async)]
