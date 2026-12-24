@@ -385,10 +385,7 @@ fn tick() -> Duration {
         }
         state.cdp_miss_streak
     });
-    let decision = codex_plus_core::auto_takeover::confirm_cdp_miss(
-        codex_plus_core::auto_takeover::decide(&inputs),
-        cdp_misses,
-    );
+    let decision = codex_plus_core::auto_takeover::decide_after_probe(&inputs, cdp_misses);
     publish(&inputs, decision);
 
     if decision.is_takeover() {
@@ -874,12 +871,16 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
         }
         let request = crate::commands::LaunchRequest {
             app_path: app_dir.to_string_lossy().to_string(),
-            debug_port: codex_plus_core::ports::select_packaged_codex_debug_port(actual_port),
+            debug_port: if restarting {
+                codex_plus_core::ports::select_packaged_codex_debug_port(actual_port)
+            } else {
+                actual_port
+            },
             helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
             sync_active_relay: true,
         };
         let debug_port = request.debug_port;
-        let result = crate::commands::run_auto_takeover_launch(request);
+        let result = crate::commands::run_auto_takeover_launch(request, restarting);
         drop(guard);
         match result {
             Ok(()) => {
@@ -988,6 +989,7 @@ mod tests {
         assert_eq!(check(&inputs), Ok(()));
         inputs.cdp_ready = true;
         assert_eq!(check(&inputs), Err("cdp_recovered"));
+        assert_eq!(recheck_takeover(&inputs, &expected, 9231, false, false), Ok(()));
         inputs.cdp_ready = false;
         assert_eq!(
             recheck_takeover(&inputs, &expected, 9231, false, false),

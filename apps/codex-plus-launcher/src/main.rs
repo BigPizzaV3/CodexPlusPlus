@@ -85,11 +85,25 @@ impl StartupReply {
 struct SessionState {
     ready: bool,
     closing: bool,
+    listener_exited: Option<Box<dyn Fn() -> Result<bool> + Send>>,
     attach_only: bool,
     options: LaunchOptions,
     requested_at_ms: u64,
     status_started_at_ms: u64,
     launch_extra_args: Option<Vec<String>>,
+}
+
+impl SessionState {
+    fn reusable(&self) -> Result<bool> {
+        if !self.ready || self.closing {
+            return Ok(false);
+        }
+        // 实际进程已退出时，旧会话可能仍在等待 10 秒的更新交接宽限期。
+        match &self.listener_exited {
+            Some(exited) => Ok(!exited()?),
+            None => Ok(true),
+        }
+    }
 }
 
 /// 本进程 launcher 会话的只读快照，供自动接管的判据使用。
@@ -228,6 +242,7 @@ impl EmbeddedSession {
         let state = Arc::new(Mutex::new(SessionState {
             ready: false,
             closing: false,
+            listener_exited: None,
             attach_only,
             options: options.clone(),
             requested_at_ms,
@@ -571,16 +586,30 @@ async fn runtime_commands(
                                     let _ = ready.send(Err(StartupBusy.into()));
                                     continue;
                                 }
-                                (state.ready && !state.closing).then(|| (state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone()))
+                                match state.reusable() {
+                                    Ok(true) => Some((state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone())),
+                                    Ok(false) => None,
+                                    Err(error) => {
+                                        let _ = ready.send(Err(error));
+                                        continue;
+                                    }
+                                }
                             };
                             if let Some((current_options, started_at_ms, launch_extra_args)) = current_options {
                                 let result = if attach_only { Ok(()) } else { activate(current_options.clone(), started_at_ms, current.state.clone()).await };
                                 let state = current.state.lock().unwrap_or_else(|error| error.into_inner());
                                 // 激活跨 await 时旧目标可能已退出，不能把新打开的 App 交给旧 helper。
-                                if state.ready && !state.closing && !current.thread.is_finished() {
-                                    record_session_probe(&current_options, started_at_ms, launch_extra_args);
-                                    let _ = ready.send(result);
-                                    continue;
+                                match state.reusable() {
+                                    Ok(true) if !current.thread.is_finished() => {
+                                        record_session_probe(&current_options, started_at_ms, launch_extra_args);
+                                        let _ = ready.send(result);
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        let _ = ready.send(Err(error));
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -921,11 +950,17 @@ async fn launcher_session(
         json!({"phase": "launch_and_inject", "elapsed_ms": started.elapsed().as_millis()}),
     );
     if let Some(ready) = ready.take() {
+        #[cfg(windows)]
+        let listener_exited = hooks.core.packaged_listener_exit_probe().await;
         {
             let mut state = ready
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            #[cfg(windows)]
+            {
+                state.listener_exited = listener_exited;
+            }
             state.options.app_dir = Some(handle.app_dir.clone());
             state.options.debug_port = handle.debug_port;
             state.options.helper_port = handle.helper_port;
@@ -991,7 +1026,7 @@ fn publish_activated_session(
     state: &Mutex<SessionState>,
 ) -> Result<()> {
     let state = state.lock().unwrap_or_else(|error| error.into_inner());
-    anyhow::ensure!(state.ready && !state.closing, "原 Codex 会话已退出，正在重新准备后台服务");
+    anyhow::ensure!(state.reusable()?, "原 Codex 会话已退出，正在重新准备后台服务");
     write_activated_running_status(options, started_at_ms, None)
 }
 
@@ -2857,6 +2892,46 @@ mod tests {
         assert!(state.begin_shutdown().is_none());
         let rejected = state.commands_or_start(|| panic!("shutdown must not initialize a runtime"));
         assert!(rejected.unwrap_err().to_string().contains("正在退出"));
+    }
+
+    #[test]
+    fn embedded_runtime_does_not_reuse_a_dead_listener_during_exit_grace() {
+        use std::sync::atomic::AtomicUsize;
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let worker = RuntimeWorker::spawn(
+            Arc::new(move |_, stop, ready| {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let cleaned = cleaned.clone();
+                Box::pin(async move {
+                    if first {
+                        // 保持 ready，直到第二次启动在宽限期内检查原进程。
+                        let checked = Arc::new(tokio::sync::Notify::new());
+                        let notify = checked.clone();
+                        ready.state.lock().unwrap().listener_exited = Some(Box::new(move || {
+                            notify.notify_one();
+                            Ok(true)
+                        }));
+                        ready.send(Ok(())).unwrap();
+                        checked.notified().await;
+                        cleaned.store(true, Ordering::SeqCst);
+                    } else {
+                        assert!(cleaned.load(Ordering::SeqCst));
+                        ready.send(Ok(())).unwrap();
+                        let _ = stop.await;
+                    }
+                })
+            }),
+            Arc::new(|_, _, _| panic!("must not activate a replacement on the old helper")),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            send_test_command(&worker, |reply| test_start_command(LaunchOptions::default(), reply)).unwrap();
+        }
+        send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
+        worker.thread.join().unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
     }
 
     #[test]
