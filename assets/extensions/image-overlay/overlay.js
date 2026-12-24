@@ -12,7 +12,7 @@
       ? Math.min(1, Math.max(0.01, configuredOpacity)) : 0.35;
     const fitMode = ["fill", "fit", "stretch", "tile", "center"].includes(config.fitMode)
       ? config.fitMode : "fit";
-    const engineVersion = 51;
+    const engineVersion = 53;
     const reuse = !!(config.enabled && source && cached?.version === engineVersion && cached.ready && cached.source === source);
     if (reuse && cached.opacity === opacity && cached.fitMode === fitMode &&
       document.getElementById(codexPlusImageOverlayId)?.getAttribute("data-codex-plus-ext") === "image-overlay") return;
@@ -74,6 +74,8 @@
       report?.("image_overlay_installed", { opacity, fitMode, sourceKind: source.startsWith("data:") ? "data-uri" : "unknown" });
     };
     const frameSelector = "[data-app-shell-frame][data-app-shell-page-surface]";
+    // 26.1218 将绝对定位移到 CSS 模块。仍要求直接子节点是原生线程底栏。
+    const footerHost = ".inset-x-0:is(.absolute,.pointer-events-none.z-20)";
     const currentShell = `${frameSelector} :is(main[data-app-shell-main-surface], [data-settings-panel], .messaging-root.messaging-embedded, section[aria-labelledby="orbit-introduction-title"])`;
     const promoteCurrentShell = () => {
       if (disposed || !document.querySelector(currentShell)) return;
@@ -92,11 +94,11 @@
         `color-mix(in srgb, ${color} ${strength}, transparent)`;
       const nativeOnly = ':not(:where([data-codex-plus-ext], [data-codex-plus-ext] *))';
       const footerBody = '> [data-thread-scroll-footer] [data-thread-composer-backdrop] [data-composer-body]';
-      const footer = `${frameSelector} .absolute.inset-x-0:has(${footerBody})${nativeOnly}`;
+      const footer = `${frameSelector} ${footerHost}:has(${footerBody})${nativeOnly}`;
       const threadSpacer = '[aria-hidden="true"][class~="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]"]';
       const transcript = '> :first-child > [data-thread-user-message-navigation-content]';
       const threadScroll = `${frameSelector} [data-request-input-activity-root].relative > .thread-scroll-container.h-full` +
-        `:has(> .absolute.inset-x-0.bottom-0 ${footerBody}):has(${transcript} ~ ${threadSpacer})${nativeOnly}`;
+        `:has(> ${footerHost}.bottom-0 ${footerBody}):has(${transcript} ~ ${threadSpacer})${nativeOnly}`;
       const dot = `${frameSelector} .messaging-root.messaging-embedded:not([data-floating])`;
       const dotFooter = `${dot} .conversation-footer`;
       const composer = `${frameSelector} [data-composer-surface-variant="default"]:not([data-composer-drag-active])${nativeOnly}`;
@@ -107,7 +109,7 @@
       const changes = '[class~="bg-surface-elevated-secondary/50"][class*="[--turn-diff-row-padding-y:"]';
       const codeSurface = '[data-code-block][data-markdown-copy="code-block"][class*="CodeSurface-"]';
       const fileTab = '[role="tabpanel"][data-app-shell-tab-panel-controller="right"][data-tab-id^="file:"]';
-      const settings = `${frameSelector} [data-settings-panel] [class~="group/settings"]`;
+      const settings = `:is(${frameSelector}, .settings-dialog) [data-settings-panel] [class~="group/settings"]`;
       const settingsControls = `${settings} .sticky.bg-surface[class~="after:bg-linear-to-b"][class~="after:from-surface"]${nativeOnly}`;
       const fileTree = 'file-tree-container[data-file-tree-virtualized="true"]';
       window.__codexPlusImageOverlayCleanup = keep => {
@@ -139,9 +141,11 @@
             background-repeat:no-repeat,${fitStyles.repeat};
           }
           ${frameSelector} { background:none!important; }
-          ${frameSelector} [data-app-shell-focus-area="right-panel"]${nativeOnly} {
+          ${frameSelector} [data-app-shell-focus-area="right-panel"]${nativeOnly},
+          ${frameSelector} [data-app-shell-focus-area="right-panel"] [data-dot-sidebar]${nativeOnly} {
             --app-shell-panel-background:transparent!important;
           }
+          ${frameSelector} [data-app-shell-surface-backing]${nativeOnly}::before,
           ${frameSelector} :is(main[data-app-shell-main-surface], .app-shell-left-panel, [data-app-shell-surface-backing], [data-app-shell-page-header].bg-surface)${nativeOnly} {
             background-color:transparent!important;
           }
@@ -153,13 +157,16 @@
             content-visibility:visible!important;
             contain:content;
           }
-          ${frameSelector} :is([data-app-shell-fade][aria-hidden="true"], .text-surface[class*="bg-[image:var(--app-shell-content-fade,"])${nativeOnly} { background-image:none!important; }
+          ${frameSelector} :is([data-app-shell-fade][aria-hidden="true"], .text-surface[class*="bg-[image:var(--app-shell-content-fade,"])${nativeOnly},
+          .pointer-events-none.text-surface[aria-hidden="true"][class~="bg-[image:var(--app-shell-content-fade)]"]${nativeOnly} { background-image:none!important; }
           [role="dialog"].settings-dialog${nativeOnly} { background-color:${translucent("var(--color-surface)", floating)}!important; }
           .settings-dialog :is([data-settings-panel].bg-surface, .settings-dialog-content, .settings-dialog-sidebar)${nativeOnly} { background-color:transparent!important; }
           ${frameSelector} [data-settings-panel] > [class~="electron:bg-surface"]${nativeOnly},
           ${fileTab} > .flex.h-full.min-h-0.flex-col.bg-surface${nativeOnly},
           ${fileTab} ${fileTree}${nativeOnly},
           ${frameSelector} .min-h-12.border-b.bg-surface:has([data-browser-sidebar-toolbar])${nativeOnly},
+          ${frameSelector} .border-b.bg-surface[class~="empty:hidden"]:has([role="toolbar"][class*="--bookmark-row-height"])${nativeOnly},
+          ${dot} .reply-chain-focus-panel[data-toolbar-title] > .reply-chain-backdrop${nativeOnly}::before,
           ${dot}${nativeOnly},
           ${dot} .thread-pane${nativeOnly},
           ${frameSelector} section[aria-labelledby="orbit-introduction-title"].bg-surface${nativeOnly},
@@ -169,12 +176,13 @@
           ${fileTab} ${fileTree}${nativeOnly} { --trees-bg-override:transparent!important; }
           ${settingsControls}::after { background-image:none!important; }
           ${settingsControls} { background-color:transparent!important; }
-          ${settings} :is(.bg-page-search:has(> [role="searchbox"]), .ring-inset.ring-border-subtle[style*="var(--color-background-panel,"], thead[class~="bg-surface-secondary/92"])${nativeOnly} {
+          ${settings} :is(.bg-page-search:has(> [role="searchbox"]), .ring-inset.ring-border-subtle[style*="var(--color-background-panel,"], thead[class~="bg-surface-secondary/92"], [class~="group/settings-surface"].bg-surface-card)${nativeOnly} {
             background-color:${surface}!important;
           }
           ${dot} .composer-wrap:not([data-has-composer-surface])${nativeOnly} {
             border-bottom-color:transparent!important;
           }
+          ${dot} .reply-chain-focus-panel[data-toolbar-title] > .reply-chain-header${nativeOnly},
           ${dotFooter} :is([data-codex-composer-root] > [class*="transcriptBackdrop-"], .reply-chain-host-open) > [aria-hidden="true"].from-surface.via-surface${nativeOnly} {
             background-image:none!important;
           }
@@ -191,12 +199,21 @@
           ${viewer} ${viewerComposer}${nativeOnly} { backdrop-filter:none!important; }
           ${footer}::before { background-image:none!important; }
           ${footer}::after { background-color:transparent!important; }
+          /* 工作区智能体预览将底色和渐变分别挂在底栏和占位区。 */
+          ${frameSelector} .thread-scroll-container [data-thread-scroll-footer] > [aria-hidden="true"].pointer-events-none.absolute.bg-surface${nativeOnly},
+          ${frameSelector} .thread-scroll-container [aria-hidden="true"][class*="clearance-"] > [aria-hidden="true"].pointer-events-none.absolute.from-surface${nativeOnly} {
+            background:none!important;
+          }
+          ${frameSelector} [class~="group/composer-attachment"] > .composer-attachment-surface.bg-surface-secondary${nativeOnly},
+          ${frameSelector} .composer-attachment-surface.bg-surface-secondary > .pointer-events-none.bg-surface${nativeOnly} {
+            background-color:${surface}!important;
+          }
           /* 将原生末尾占位换成滚动视口边界。底栏仍绝对定位在外层，不受视口裁剪。 */
           ${threadScroll} {
             --codex-plus-thread-footer-space:max(0px, calc(var(--thread-scroll-padding-bottom, 0px) - var(--spacing, 4px) * 4));
             border-block-end:var(--codex-plus-thread-footer-space) solid transparent;
           }
-          ${threadScroll}:not(:has(> .absolute.inset-x-0 > [data-thread-scroll-footer]:focus-within)) {
+          ${threadScroll}:not(:has(> ${footerHost} > [data-thread-scroll-footer]:focus-within)) {
             scroll-padding-bottom:calc(var(--thread-scroll-padding-bottom, 0px) - var(--codex-plus-thread-footer-space));
           }
           ${threadScroll} ${transcript} ~ ${threadSpacer} {
@@ -244,6 +261,7 @@
           }
           ${viewerControls} { background-image:none!important;backdrop-filter:none!important; }
           [data-browser-sidebar-toolbar] { background:none!important;box-shadow:none!important;backdrop-filter:none!important;filter:none!important; }
+          [data-browser-sidebar-toolbar] [data-control-group][data-menu-overlay-surface]${nativeOnly}::before { background-image:none!important; }
           [data-browser-sidebar-toolbar] :is([data-menu-overlay-surface], [class*="controlSurface"]) {
             background-image:none!important;
             background-color:${surface}!important;
@@ -310,7 +328,7 @@
     const topControlAttribute = "data-codex-plus-image-top-control";
     const footerAttribute = "data-codex-plus-image-footer-gutter";
     const footerBodySelector = "[data-thread-scroll-footer]";
-    const footerFrameSelector = `.absolute.inset-x-0:has(> ${footerBodySelector})`;
+    const footerFrameSelector = `${footerHost}:has(> ${footerBodySelector})`;
     const footerSelector = `${footerFrameSelector}, ${footerBodySelector}:not(${footerFrameSelector} > *)`;
     const modernFooterBackdropSelector = "[data-thread-composer-backdrop] [data-composer-body]";
     const toastAreaSelector = ".codex-toast-area";

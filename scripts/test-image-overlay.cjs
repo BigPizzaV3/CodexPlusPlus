@@ -172,6 +172,82 @@ const currentShellCss = `
   #current-backing{position:absolute;inset:40px 0 0 180px;background:#303030;border-top-left-radius:16px}
 `;
 
+check("26.1218 shell shares one wallpaper across mode changes and preserves its outline", async page => {
+  await html(page, currentShellCss + `
+    #current-frame {isolation:isolate}
+    [data-app-shell-surface-backing] {position:absolute;inset:40px 0 0 180px;border-radius:12px 0 0 12px}
+    [data-app-shell-surface-backing]::before,[data-app-shell-surface-backing]::after {
+      content:"";border-radius:inherit;position:absolute;inset:0;pointer-events:none
+    }
+    [data-app-shell-surface-backing]::before {background:var(--color-surface);z-index:-1}
+    [data-app-shell-surface-backing]::after {outline:1px solid red;z-index:45}
+    aside {position:absolute;inset:40px 0 0 auto;width:200px;background:var(--app-shell-panel-background,#303030)}
+  `, currentFrame(currentMain("")));
+  await configure(page, { dataUrl: assets.pattern, opacity: .35 });
+  for (const content of [
+    '<div data-codex-composer-root data-composer-placement="home"></div>',
+    '<div class="thread-scroll-container"></div><aside data-app-shell-focus-area="right-panel"></aside>',
+    '<div data-chatgpt-composer data-composer-placement="thread"></div>',
+    '<div data-composer-utility-bar-variant="home"><div data-composer-utility-rail></div></div>',
+  ]) {
+    await page.$eval("#current-frame", (frame, markup) => { frame.innerHTML = markup; },
+      '<div data-app-shell-surface-backing></div>' + currentMain(content));
+    const frame = await shot(page);
+    near(pixel(frame, 380, 250), [101, 63, 45], "main");
+    near(pixel(frame, 700, 250), [45, 59, 101], "right");
+    assert.equal(await page.$eval("[data-app-shell-surface-backing]", el => getComputedStyle(el, "::after").outlineWidth), "1px");
+    assert.equal(await page.locator("#codex-plus-image-overlay").count(), 1);
+  }
+  await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
+  assert.equal(await page.$eval("[data-app-shell-surface-backing]", el => getComputedStyle(el, "::before").backgroundColor), "rgb(48, 48, 48)");
+});
+
+check("26.1218 secondary surfaces appear after mount without recoloring media or extension UI", async page => {
+  await html(page, currentShellCss + `
+    .bg-surface,.bg-surface-secondary,.bg-surface-card,.reply-chain-backdrop::before {background:#181818}
+    .from-surface,.reply-chain-header,[data-control-group]::before {background-image:linear-gradient(black,transparent)}
+    .reply-chain-backdrop::before,[data-control-group]::before {content:""}
+    [data-dot-sidebar]{--app-shell-panel-background:#181818;background:var(--app-shell-panel-background)}
+    img{width:24px;height:24px}
+  `, currentFrame(currentMain("")));
+  await configure(page, { opacity: .5 });
+  await page.$eval("#current-main", (main, markup) => { main.innerHTML = markup; }, `
+    <div class="messaging-root messaging-embedded"><div class="reply-chain-focus-panel" data-toolbar-title>
+      <div class="reply-chain-backdrop"></div><div class="reply-chain-header"></div>
+    </div></div>
+    <aside data-app-shell-focus-area="right-panel"><div data-dot-sidebar></div>
+      <div id="bookmarks" class="border-b bg-surface empty:hidden"><div role="toolbar" class="h-(--bookmark-row-height)"></div></div>
+      <div data-browser-sidebar-toolbar><button data-control-group data-menu-overlay-surface>Back</button></div>
+    </aside>
+    <div class="thread-scroll-container">
+      <div class="clearance-test" aria-hidden="true"><div aria-hidden="true" class="pointer-events-none absolute from-surface"></div></div>
+      <div data-thread-scroll-footer><div id="preview-base" aria-hidden="true" class="pointer-events-none absolute bg-surface"></div></div>
+    </div>
+    <span class="group/composer-attachment"><span class="composer-attachment-surface bg-surface-secondary">
+      ${image("thumbnail")}<span class="pointer-events-none bg-surface">File</span></span><button id="remove">Remove</button>
+    </span>
+    <div data-codex-plus-ext="other"><div class="composer-attachment-surface bg-surface-secondary"></div></div>`);
+  await page.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+    '<div class="settings-dialog"><div data-settings-panel><div class="group/settings"><details class="group/settings-surface bg-surface-card"><summary>Usage</summary>Expanded</details></div></div></div>'));
+  await page.locator("summary").click();
+  assert.ok(await page.locator("details").evaluate(el => el.open));
+  for (const selector of ["[data-dot-sidebar]", "#bookmarks", "#preview-base"]) {
+    assert.deepEqual(await css(page, selector, ["backgroundColor"]), ["rgba(0, 0, 0, 0)"]);
+  }
+  for (const selector of [".reply-chain-header", ".from-surface"]) {
+    assert.deepEqual(await css(page, selector, ["backgroundImage"]), ["none"]);
+  }
+  assert.equal(await page.$eval(".reply-chain-backdrop", el => getComputedStyle(el, "::before").backgroundColor), "rgba(0, 0, 0, 0)");
+  assert.equal(await page.$eval("[data-control-group]", el => getComputedStyle(el, "::before").backgroundImage), "none");
+  for (const selector of ["details", ".composer-attachment-surface", ".composer-attachment-surface > span"]) {
+    assert.ok((await css(page, selector, ["backgroundColor"]))[0].endsWith("/ 0.5)"));
+  }
+  assert.deepEqual(await css(page, '[data-codex-plus-ext="other"] span, [data-codex-plus-ext="other"] div', ["backgroundColor"]), ["rgb(24, 24, 24)"]);
+  const [x,y] = await rect(page, "#thumbnail");
+  near(pixel(await shot(page), x + 12, y + 12), [220, 40, 50]);
+  await click(page, "#remove");
+});
+
 check("current app opens a shell card at its final height and leaves other disclosures alone", async page => {
   const disclosure = "overflow-hidden motion-reduce:h-auto!";
   await html(page, currentShellCss, currentFrame(currentMain(`
@@ -469,6 +545,27 @@ for (const theme of ["dark", "light"]) {
   });
 }
 
+check("Dot toolbar removes the room fade with and without a fallback", async page => {
+  const fade = "pointer-events-none text-surface bg-[image:var(--app-shell-content-fade)]";
+  await html(page, currentShellCss + `
+    .text-surface{color:#181818;--app-shell-content-fade:linear-gradient(currentColor 24%,transparent);
+      background-image:var(--app-shell-content-fade);height:90px}
+  `, currentFrame(currentMain(`<div class="messaging-root messaging-embedded">
+    <div id="room" aria-hidden="true" class="${fade}"></div>
+    <div class="text-surface bg-[image:var(--app-shell-content-fade,linear-gradient(to_bottom,currentColor,transparent))]"></div>
+    <div data-codex-plus-ext="other"><div aria-hidden="true" class="${fade}"></div></div>
+  </div>`)));
+  await configure(page);
+  near(pixel(await shot(page), 360, 8), pixel(await shot(page), 360, 320), "Dot header reveals wallpaper");
+  const paints = () => page.locator(".text-surface").evaluateAll(nodes =>
+    nodes.map(node => getComputedStyle(node).backgroundImage !== "none"));
+  assert.deepEqual(await paints(), [false, false, true]);
+  await page.$eval("#room", el => document.body.append(el));
+  assert.deepEqual(await paints(), [false, true, false]);
+  await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
+  assert.deepEqual(await paints(), [true, true, true]);
+});
+
 check("current shell removes the semantic titlebar fade", async page => {
   await html(page, currentShellCss + `[data-app-shell-fade]{background-image:linear-gradient(#181818,transparent)}`,
     currentFrame(currentMain(`<div id="shell-fade" data-app-shell-fade aria-hidden="true"></div>`)));
@@ -570,7 +667,7 @@ check("current settings remove native decoration bands across routed views", asy
   await page.locator("#usage-row summary").click();
   assert.equal(await page.locator("#usage-row").evaluate(node => node.open), true);
 
-  for (const oldVersion of [49, 50]) {
+  for (const oldVersion of [49, 50, 51, 52]) {
     const replaced = await page.evaluate(async version => {
       const oldStyle = document.querySelector('style[data-codex-plus-ext="image-overlay"]');
       window.__codexPlusImageOverlayResource.version = version;
@@ -635,7 +732,7 @@ for (const wrapped of [false, true]) check(`current thread clips file rows and b
         <div id="diff"><div>File one</div><div>File two</div><div>File three</div></div>
         <div id="user-bubble" data-user-message-bubble>User message</div>
       </div><div class="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]" data-fixture-spacer aria-hidden="true"></div></div>
-      <div id="footer" class="absolute inset-x-0 bottom-0"><div data-thread-scroll-footer>${wrapped ? '<div class="thread-composer-column">' : ''}<div data-thread-composer-backdrop>
+      <div id="footer" class="${wrapped ? 'footer-test pointer-events-none z-20' : 'absolute'} inset-x-0 bottom-0"><div data-thread-scroll-footer>${wrapped ? '<div class="thread-composer-column">' : ''}<div data-thread-composer-backdrop>
         <button id="request-state" data-codex-plus-ext="proxy-request-status">Generating</button>
         <div id="composer" data-composer-surface-variant="default"><div data-composer-body><button id="attach">Attach</button></div></div>
       </div>${wrapped ? '</div>' : ''}</div></div>
