@@ -3471,6 +3471,16 @@ select {
   margin-bottom: 12px;
   align-items: flex-start;
 }
+.vlm-test-url-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  align-items: center;
+}
+.vlm-test-url-row input {
+  flex: 1;
+  min-width: 0;
+}
 .vlm-test-preview {
   max-width: 100%;
   max-height: 240px;

@@ -324,10 +324,15 @@ async fn open_candidates(
             let started = Instant::now();
             // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
             trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
-            // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers 时
-            // 改走协议代理链路，鉴权头才由拓展给。
+            // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers，
+            // 或该目标模型配置了图片剥离 / VLM 预处理（#3973）时，改走协议代理链路以确保预处理生效。
+            let needs_image_preprocessing = crate::vision::image_handling_mode(
+                &candidate.upstream_model,
+                &candidate.relay.model_vlm,
+            ) != crate::vision::ImageHandling::SendAsIs;
             let is_native = request.anthropic.is_some()
                 && candidate.relay.protocol == RelayProtocol::AnthropicMessages
+                && !needs_image_preprocessing
                 && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             // 最后一个候选（!has_more）：走 Responses 管道时直接接管 responses_body，走原生 Anthropic 时释放它，
             // 不再为单候选额外克隆整棵几十 MiB 的 JSON 树（#3362）。
@@ -1322,7 +1327,11 @@ fn is_request_rejection(error: &anyhow::Error) -> bool {
             .is_some()
         || matches!(
             error.downcast_ref::<crate::vision::VlmPreprocessError>(),
-            Some(crate::vision::VlmPreprocessError::MissingConfiguration)
+            Some(
+                crate::vision::VlmPreprocessError::MissingConfiguration(_)
+                    | crate::vision::VlmPreprocessError::ImageFormatRejected(_)
+                    | crate::vision::VlmPreprocessError::VisionUnsupported(_)
+            )
         )
 }
 

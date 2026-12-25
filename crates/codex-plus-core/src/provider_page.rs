@@ -69,6 +69,7 @@ pub const GATEWAY_PAGE_COMMANDS: &[&str] = &[
     "delete_gateway_provider",
     "set_gateway_provider_enabled",
     "reset_gateway_key_health",
+    "set_gateway_key_temporarily_disabled",
     "reorder_gateway_providers",
     "add_gateway_provider_key",
     "replace_gateway_provider_key",

@@ -386,7 +386,18 @@ const gateway = ok({
     { agent: "claude", name: "Claude Code", version: "2.9.20", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
     { agent: "grok", name: "Grok", enabled: false, baseUrl: "http://127.0.0.1:63130/grok", defaultModel: "", models: [] },
   ],
-  health: { keys: [{ relayId: "zhipu", keyId: "k1", state: "cooling", remainingMs: 42000 }], providers: [] },
+  health: {
+    keys: [{ relayId: "zhipu", keyId: "k1", state: "cooling", remainingMs: 42000 }] as Array<{
+      relayId: string;
+      keyId: string;
+      state: string;
+      remainingMs: number | null;
+      lastFailure?: string | null;
+      lastFailureAtMs?: number | null;
+      manuallyDisabled?: boolean;
+    }>,
+    providers: [] as Array<{ relayId: string; state: string; remainingMs: number | null }>,
+  },
   speeds: [
     { relayId: "chatgpt-pro", model: "gpt-5.5", ms: 820, samples: 40 },
     { relayId: "sub2api-pool", model: "gpt-5.5", ms: 1240, samples: 12 },
@@ -796,6 +807,33 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       const relayId = String(args.relayId ?? "");
       gateway.health.keys = gateway.health.keys.filter((k) => k.relayId !== relayId);
       gateway.health.providers = gateway.health.providers.filter((p: { relayId?: string }) => p.relayId !== relayId);
+      return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
+    }
+    case "reset_all_gateway_key_health": {
+      gateway.health.keys = [];
+      gateway.health.providers = [];
+      return { ...gateway, health: { keys: [], providers: [] } } as T;
+    }
+    case "set_gateway_key_temporarily_disabled": {
+      const relayId = String(args.relayId ?? "");
+      const keyId = String(args.keyId ?? "");
+      const disabled = Boolean(args.disabled);
+      const entry = gateway.pool.find((item) => item.id === relayId);
+      const runtimeKeyId = (entry?.keys?.length ?? 0) === 1 ? "primary" : keyId;
+      gateway.health.keys = gateway.health.keys.filter(
+        (k) => !(k.relayId === relayId && (k.keyId === keyId || k.keyId === runtimeKeyId)),
+      );
+      if (disabled) {
+        gateway.health.keys.push({
+          relayId,
+          keyId: runtimeKeyId,
+          state: "disabled",
+          remainingMs: null,
+          lastFailure: "manually_disabled",
+          lastFailureAtMs: null,
+          manuallyDisabled: true,
+        });
+      }
       return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
     }
     case "reorder_gateway_providers": {

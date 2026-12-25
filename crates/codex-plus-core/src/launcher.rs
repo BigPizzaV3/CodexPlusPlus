@@ -3869,7 +3869,14 @@ async fn handle_protocol_proxy_connection_inner(
                 }
                 let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
                     || retired_model.is_some()
-                    || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
+                    || matches!(
+                        vlm_failure,
+                        Some(
+                            crate::vision::VlmPreprocessError::MissingConfiguration(_)
+                                | crate::vision::VlmPreprocessError::ImageFormatRejected(_)
+                                | crate::vision::VlmPreprocessError::VisionUnsupported(_)
+                        )
+                    ) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
                     request_log.entry.locally_rejected = true;

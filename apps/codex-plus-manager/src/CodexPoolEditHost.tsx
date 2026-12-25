@@ -217,7 +217,7 @@ export function PoolProviderEditHost({
             : undefined}
           form={{ mode: "edit", entry }}
           keyList={entry.keys?.length ? (
-            <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
+            <ProviderKeyList busy={busy} entry={entry} healthKeys={payload?.health.keys} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
           ) : undefined}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}

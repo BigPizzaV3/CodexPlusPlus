@@ -6461,6 +6461,34 @@ export const EN_PLAIN: Record<string, string> = {
   "低（low）": "Low (low)",
   "中（medium）": "Medium (medium)",
   "高（high）": "High (high)",
+  // #3972 临时停用单个 API Key & 恢复全部 Key
+  "全部 Key 状态正常；手动临时停用、冷却或异常停用仅保存在内存中，重启后自动恢复。": "All keys are healthy. Manual temporary disable, cooldown, or error disable state is stored in memory only and resets on restart.",
+  "Key 运行状态": "Key runtime status",
+  "恢复全部 Key": "Restore all keys",
+  "已临时停用（重启后自动恢复）": "Temporarily disabled (auto-restores on restart)",
+  "临时停用 Key": "Temporarily disable key",
+  "重新启用 Key": "Re-enable key",
+  "仅保存在内存中，重启后自动恢复": "Stored in memory only; auto-restores on restart",
+  "临时停用": "Temp disabled",
+  "重新启用这个 Key，恢复参与选择": "Re-enable this key so it participates in selection again",
+  "临时停用这个 Key（仅存内存，重启后自动恢复）": "Temporarily disable this key (in-memory only; auto-restores on restart)",
+  // #3973 VLM 协议感知、图片编码与供应商复用
+  "自定义连接（手动填写地址与 Key）": "Custom connection (enter URL & key manually)",
+  "VLM 复用供应商": "Reuse provider for VLM",
+  "VLM 协议": "VLM protocol",
+  "自动（跟随供应商 / 默认 Chat）": "Auto (follow provider / default Chat)",
+  "VLM 图片编码": "VLM image encoding",
+  "Data URL（base64）": "Data URL (base64)",
+  "Anthropic base64 图片块": "Anthropic base64 image block",
+  "仅 HTTP(S) 图片 URL": "HTTP(S) image URL only",
+  "留空沿用所选供应商 Key": "Leave blank to reuse selected provider key",
+  "留空沿用所选供应商默认模型": "Leave blank to reuse selected provider default model",
+  "留空沿用所选供应商地址": "Leave blank to reuse selected provider base URL",
+  "支持直接复用已配置供应商（继承协议、地址、请求头、Key 与代理），或显式指定 VLM 协议与图片编码（例如 OpenCode Go / OpenGateway 使用 Anthropic Messages + base64）。": "Reuse an existing provider (inheriting protocol, base URL, headers, key, and proxy), or explicitly specify VLM protocol and image encoding (e.g. Anthropic Messages + base64 for OpenCode Go / OpenGateway).",
+  "VLM 配置不完整：请选择要复用的供应商，或填写完整的 API Key、Model 和 Base URL，否则 VLM 不会生效。": "Incomplete VLM configuration: choose a provider to reuse, or fill in API Key, Model, and Base URL, otherwise VLM will not take effect.",
+  "请输入以 http:// 或 https:// 开头的图片 URL。": "Enter an image URL starting with http:// or https://.",
+  "选一张图片或输入 HTTP(S) 图片 URL 立即验证当前 VLM 配置（使用表单当前值，无需保存）。": "Choose an image or enter an HTTP(S) image URL to verify the current VLM config immediately (uses current form values without saving).",
+  "测试图片 URL": "Test image URL",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -7544,12 +7572,26 @@ export const EN_TEMPLATE: Record<string, string> = {
   "已包含 {0}：400/403/404/422 通常属于请求参数、权限或路由错误，重试一般无法恢复，反而会消耗重试预算并导致客户端（如 Codex 自动审批）超时。": "Includes {0}: 400/403/404/422 usually indicate client, permission, or route errors that retries cannot fix, and may waste retry budget or cause client deadlines (such as Codex auto-review) to time out.",
   "时间已过 {0}%（白线） · {1} 后重置": "Elapsed cycle time: {0}% (white line) · resets in {1}",
   "时间已过 {0}%（白线）": "Elapsed cycle time: {0}% (white line)",
+  // #3972 临时停用单个 API Key & 恢复全部 Key
+  "{0} 个临时停用": "{0} temp disabled",
+  "{0} 个认证停用": "{0} auth disabled",
+  "{0} 家熔断中": "{0} circuit open",
+  "当前有 {0}；临时停用仅保存在内存中，重启后自动恢复，也可在此一键恢复全部 Key。": "Currently {0}; temporary disable is stored in memory only and resets on restart, or click to restore all keys now.",
+  "重新启用 Key {0}": "Re-enable key {0}",
+  "临时停用 Key {0}": "Temporarily disable key {0}",
+  // #3973 VLM 协议感知、图片编码与错误分类
+  "已选供应商（{0}）": "Selected provider ({0})",
+  "❌ 上游拒绝了当前图片编码/格式（HTTP {0}）：建议切换 VLM 协议（如 Anthropic Messages）或调整图片编码方式": "❌ Upstream rejected the image encoding/format (HTTP {0}): try switching VLM protocol (e.g. Anthropic Messages) or image encoding",
+  "❌ 模型不支持图片输入（HTTP {0}）：请更换支持视觉能力的 VLM 模型": "❌ Model does not support image input (HTTP {0}): switch to a vision-capable VLM model",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
 // at the display layer (showNotice wraps message with t()). Exact-match first,
 // then pattern-based for messages that embed dynamic values.
 export const EN_BACKEND: Record<string, string> = {
+  "已重置全部供应商的 Key 运行状态（含临时停用、冷却、异常停用与熔断）。": "Restored key runtime state for all providers (including temporarily disabled, cooling, auth-disabled, and circuit-broken keys).",
+  "已临时停用该 Key（仅存内存，重启后自动恢复）": "Temporarily disabled this key (in-memory only; auto-restores on restart)",
+  "已重新启用该 Key": "Re-enabled this key",
   "这个 Key 已停用，请换一个 Key 获取模型": "This key is disabled. Choose another key to fetch models.",
   "地址已跨站变更，请重新填写 API Key 后再获取模型": "The site has changed. Enter the API key again before fetching models.",
   "复测已通过，本次凭据和模型的本地限流已解除。上游仍可能按实际请求的用量限流。": "The retest passed and the local rate limit for this credential and model was cleared. The upstream may still rate-limit larger requests.",

@@ -46,8 +46,11 @@ fn user_part(part: &Value) -> anyhow::Result<Option<Value>> {
             let (url, detail) = match image {
                 Value::String(url) => (Some(url.as_str()), part.get("detail")),
                 _ => (
-                    image.get("url").and_then(Value::as_str),
-                    image.get("detail"),
+                    image
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("url").and_then(Value::as_str)),
+                    image.get("detail").or_else(|| part.get("detail")),
                 ),
             };
             let Some(url) = url.filter(|url| !url.trim().is_empty()) else {
@@ -58,6 +61,38 @@ fn user_part(part: &Value) -> anyhow::Result<Option<Value>> {
                 converted["detail"] = json!(detail);
             }
             Some(converted)
+        }
+        "image" => {
+            let source = part.get("source").unwrap_or(&Value::Null);
+            let url = match source.get("type").and_then(Value::as_str) {
+                Some("base64") => {
+                    let media = source
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("image/png");
+                    let Some(data) = source
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                    else {
+                        bail!("image 部件缺少 base64 data");
+                    };
+                    format!("data:{media};base64,{data}")
+                }
+                Some("url") => {
+                    let Some(url) = source
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                    else {
+                        bail!("image 部件缺少 url");
+                    };
+                    url.to_string()
+                }
+                _ => bail!("image 部件的 source 必须为 base64 或 url"),
+            };
+            Some(json!({ "type": "input_image", "image_url": url }))
         }
         "file" | "input_file" => {
             let file = part.get("file").unwrap_or(part);
@@ -910,5 +945,25 @@ mod tests {
         }));
         assert!(small > 0);
         assert!(large > small + 150);
+    }
+
+    #[test]
+    fn user_part_accepts_anthropic_image_blocks() {
+        let body = chat_to_responses(&json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "QUJD" } },
+                    { "type": "image", "source": { "type": "url", "url": "https://example.test/b.png" } }
+                ]
+            }]
+        }))
+        .unwrap();
+        let parts = body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "input_image");
+        assert_eq!(parts[0]["image_url"], "data:image/png;base64,QUJD");
+        assert_eq!(parts[1]["type"], "input_image");
+        assert_eq!(parts[1]["image_url"], "https://example.test/b.png");
     }
 }

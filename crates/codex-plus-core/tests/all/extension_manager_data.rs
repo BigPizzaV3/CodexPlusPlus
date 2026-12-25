@@ -155,6 +155,7 @@ fn health_snapshot_excludes_keys_and_unknown_providers() {
             remaining_ms: None,
             last_failure: Some("SECRET_ERROR".into()),
             last_failure_at_ms: None,
+            manually_disabled: false,
         }],
         providers: vec![
             ProviderHealthView {

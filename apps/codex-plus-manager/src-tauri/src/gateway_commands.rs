@@ -5044,6 +5044,39 @@ pub fn reset_gateway_key_health(relay_id: String) -> CommandResult<Option<Gatewa
     ok("已重置该供应商的 Key 状态。", current_payload())
 }
 
+/// 清掉全部供应商的内存态 Key 状态（含手动临时停用、冷却、异常停用与熔断）。
+#[tauri::command]
+pub fn reset_all_gateway_key_health() -> CommandResult<Option<GatewayPayload>> {
+    key_pool::reset_all();
+    ok("已恢复全部 Key 状态。", current_payload())
+}
+
+/// 手动临时停用或重新启用供应商下的单个 API Key（仅存内存，重启后自动恢复）。
+#[tauri::command]
+pub fn set_gateway_key_temporarily_disabled(
+    relay_id: String,
+    key_id: String,
+    disabled: bool,
+) -> CommandResult<Option<GatewayPayload>> {
+    let gateway = match GatewayStore::default().load() {
+        Ok(gateway) => gateway,
+        Err(error) => return failed(&format!("读取本地服务配置失败：{error}"), current_payload()),
+    };
+    let Some(provider) = gateway.provider(&relay_id) else {
+        return failed(&format!("供应商不存在：{relay_id}"), current_payload());
+    };
+    let Some(runtime_key_id) = key_pool::resolve_runtime_key_id(&provider.relay, &key_id) else {
+        return failed("这个 Key 已经不在了，刷新后再试", current_payload());
+    };
+    key_pool::set_key_manually_disabled(&relay_id, &runtime_key_id, disabled);
+    let message = if disabled {
+        "已临时停用该 Key（重启后自动恢复）。"
+    } else {
+        "已重新启用该 Key。"
+    };
+    ok(message, current_payload())
+}
+
 /// 管理器启动（Tauri setup）时调用：[`start_from_saved_state`] 放到后台线程跑，不阻塞窗口出现。
 ///
 /// Codex 在 WSL 里运行时，重写配置要先查 WSL 虚拟网卡（PowerShell，最多 8 秒）再等监听绑定
@@ -5283,6 +5316,12 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "reset_gateway_key_health" => {
                 to_value(reset_gateway_key_health(arg(&args, "relayId")?))
             }
+            "reset_all_gateway_key_health" => to_value(reset_all_gateway_key_health()),
+            "set_gateway_key_temporarily_disabled" => to_value(set_gateway_key_temporarily_disabled(
+                arg(&args, "relayId")?,
+                arg(&args, "keyId")?,
+                arg(&args, "disabled")?,
+            )),
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
             "replace_gateway_provider_key" => to_value(replace_gateway_provider_key(

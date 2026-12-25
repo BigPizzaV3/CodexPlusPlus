@@ -509,9 +509,17 @@
     }
     const draft = state.draft;
     const keys = entry?.keys || [];
-    const keyRows = keys.map((key) => `<div class="codex-plus-provider-key"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>
+    const healthKeys = state.payload?.health?.keys || [];
+    const keyRows = keys.map((key) => {
+      const keyHealth = healthKeys.find(
+        (item) => item.relayId === entry.id && (item.keyId === key.id || (keys.length === 1 && item.keyId === "primary")),
+      );
+      const tempDisabled = Boolean(keyHealth?.manuallyDisabled);
+      return `<div class="codex-plus-provider-key" data-temp-disabled="${tempDisabled ? "true" : "false"}"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>${tempDisabled ? '<span class="codex-plus-provider-key-badge">临时停用</span>' : ""}
+        <button type="button" data-codex-gateway-key-temp-toggle="${escapeHtml(key.id)}" data-temp-disabled="${tempDisabled ? "true" : "false"}" title="${tempDisabled ? "重新启用这个 Key" : "临时停用这个 Key（仅存内存，重启后自动恢复）"}" ${busy ? "disabled" : ""}>${tempDisabled ? "重新启用" : "临时停用"}</button>
         <button type="button" data-codex-gateway-key-replace="${escapeHtml(key.id)}">替换</button>
-        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`).join("");
+        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`;
+    }).join("");
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="fill-models">全部填入</button>`
       : "";
@@ -602,6 +610,17 @@
       const label = removeAccount.dataset.label || "";
       const answer = await codexPlusAsk({ title: "移除账号？", message: `从「${entry.name}」移除账号「${label}」。`, options: [{ value: "remove", label: "移除" }] });
       if (answer) await codexPlusGatewayMutate("remove_gateway_provider_account", { id: entry.id, credentialId: removeAccount.dataset.codexGatewayAccountRemove }, { success: `已移除「${label}」。` });
+      return true;
+    }
+    const tempToggleKey = target.closest("[data-codex-gateway-key-temp-toggle]");
+    if (tempToggleKey && entry) {
+      if (tempToggleKey.disabled) return true;
+      const keyId = tempToggleKey.dataset.codexGatewayKeyTempToggle;
+      const disabled = tempToggleKey.dataset.tempDisabled !== "true";
+      await codexPlusGatewayMutate("set_gateway_key_temporarily_disabled", { relayId: entry.id, keyId, disabled }, {
+        busy: `key-temp:${keyId}`,
+        success: disabled ? "已临时停用该 Key（重启后自动恢复）。" : "已重新启用该 Key。",
+      });
       return true;
     }
     const replaceKey = target.closest("[data-codex-gateway-key-replace]");

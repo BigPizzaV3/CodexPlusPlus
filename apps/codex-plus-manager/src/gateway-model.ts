@@ -507,7 +507,21 @@ export type KeyHealthView = {
   remainingMs?: number | null;
   lastFailure?: string | null;
   lastFailureAtMs?: number | null;
+  manuallyDisabled?: boolean;
 };
+
+/** 查找某个供应商下指定 Key 的运行时健康状态（单 Key 供应商兼容 `primary` 标识）。 */
+export function findKeyHealth(
+  healthKeys: KeyHealthView[] | undefined,
+  relayId: string,
+  keyId: string,
+  totalKeys: number,
+): KeyHealthView | undefined {
+  if (!healthKeys?.length) return undefined;
+  return healthKeys.find(
+    (item) => item.relayId === relayId && (item.keyId === keyId || (totalKeys === 1 && item.keyId === "primary")),
+  );
+}
 
 export type ProviderHealthView = {
   relayId: string;
@@ -1178,6 +1192,8 @@ export function protocolLabel(protocol: GatewayPoolEntry["protocol"]): string {
 /** Key 健康状态里的失败分类 → 中文说明。 */
 export function failureLabel(value: string | null | undefined): string {
   switch (value) {
+    case "manually_disabled":
+      return "临时停用";
     case "rate_limited":
       return "被限流";
     case "quota_exhausted":
@@ -1671,7 +1687,10 @@ export function memberStatus(payload: GatewayPayload | null, relayId: string, no
   const unhealthy = (payload?.health.keys ?? []).filter((key) => key.relayId === relayId && key.state !== "ok");
   if (unhealthy.length >= keyCount && unhealthy.length > 0) {
     const cooling = unhealthy.filter((key) => key.state === "cooling");
-    if (!cooling.length) return { state: "cooling", text: "Key 都已停用", args: [] };
+    if (!cooling.length) {
+      const allManual = unhealthy.every((key) => key.manuallyDisabled);
+      return { state: "cooling", text: allManual ? "Key 已全部临时停用" : "Key 都已停用", args: [] };
+    }
     // 只看还有剩余时间的 Key：剩余时间为 null / 0 的不该把「最快恢复」拉成 0。
     const waits = cooling.map((key) => key.remainingMs ?? 0).filter((ms) => ms > 0);
     const left = waits.length ? formatRemaining(Math.min(...waits)) : "";
@@ -1704,10 +1723,24 @@ export function memberStatus(payload: GatewayPayload | null, relayId: string, no
     .sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
   if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
   if (unhealthy.length) {
-    const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+    const disabledKeys = unhealthy.filter((key) => key.state === "disabled");
+    const disabled = disabledKeys.length;
     const cooling = unhealthy.length - disabled;
-    if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
-    if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+    const allManualDisabled = disabled > 0 && disabledKeys.every((key) => key.manuallyDisabled);
+    if (disabled && !cooling) {
+      return {
+        state: "idle",
+        text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用" : "{0} 个 Key · {1} 个已停用",
+        args: [keyCount, disabled],
+      };
+    }
+    if (disabled && cooling) {
+      return {
+        state: "idle",
+        text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用 · {2} 个冷却中" : "{0} 个 Key · {1} 个已停用 · {2} 个冷却中",
+        args: [keyCount, disabled, cooling],
+      };
+    }
     return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
   }
   return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };

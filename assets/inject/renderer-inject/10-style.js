@@ -603,6 +603,8 @@
       .codex-plus-provider-key:hover { background: var(--codex-plus-bg-hover); }
       .codex-plus-provider-key label { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; cursor: pointer; }
       .codex-plus-provider-key code { color: var(--codex-plus-text-secondary); font-size: 12px; }
+      .codex-plus-provider-key[data-temp-disabled="true"] code { opacity: .55; text-decoration: line-through; }
+      .codex-plus-provider-key-badge { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; color: var(--codex-plus-warning, #d97706); background: color-mix(in srgb, var(--codex-plus-warning, #d97706) 14%, transparent); white-space: nowrap; }
       /* 原生单选框替换为与 Codex 主题一致的圆形指示器；不再使用 appearance: auto 原生控件。 */
       .codex-plus-provider-key input[type="radio"] {
         appearance: none !important;

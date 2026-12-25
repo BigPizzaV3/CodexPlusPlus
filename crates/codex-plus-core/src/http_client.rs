@@ -478,11 +478,29 @@ pub(crate) fn vlm_http_client_with_timeout(
     connect: std::time::Duration,
     total: std::time::Duration,
 ) -> anyhow::Result<reqwest::Client> {
-    Ok(apply_configured_ca_certificate(reqwest::Client::builder()
-        .user_agent(format!("CodexPlusPlus-VLM/{}", env!("CARGO_PKG_VERSION")))
+    vlm_http_client_for(connect, total, "", None)
+}
+
+/// 支持独立代理与自定义 User-Agent 的 VLM HTTP client（复用已配置供应商时沿用其网络配置）。
+pub fn vlm_http_client_for(
+    connect: std::time::Duration,
+    total: std::time::Duration,
+    user_agent: &str,
+    proxy: Option<&str>,
+) -> anyhow::Result<reqwest::Client> {
+    let effective_ua = if user_agent.trim().is_empty() {
+        format!("CodexPlusPlus-VLM/{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        user_agent.trim().to_string()
+    };
+    let builder = reqwest::Client::builder()
+        .user_agent(effective_ua)
         .connect_timeout(connect)
-        .timeout(total))?
-        .build()?)
+        .timeout(total);
+    match proxy.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(proxy_url) => build_with_relay_proxy(builder, Some(proxy_url)),
+        None => Ok(apply_configured_ca_certificate(builder)?.build()?),
+    }
 }
 
 #[cfg(test)]

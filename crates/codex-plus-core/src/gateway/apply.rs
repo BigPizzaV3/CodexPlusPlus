@@ -4966,9 +4966,16 @@ fn update_provider_in(
             relay.anthropic_max_tokens = provider.relay.anthropic_max_tokens;
         }
     }
-    // 按模型的思考等级等模型资料与每模型协议覆盖也保留（#3712）。
+    // 按模型的思考等级等模型资料、每模型协议覆盖与 VLM 配置也保留（#3712 / #3973）。
     relay.model_metadata = provider.relay.model_metadata.clone();
     relay.model_protocols = provider.relay.model_protocols.clone();
+    relay.model_vlm = provider.relay.model_vlm.clone();
+    relay.vlm_provider_id = provider.relay.vlm_provider_id.clone();
+    relay.vlm_protocol = provider.relay.vlm_protocol.clone();
+    relay.vlm_image_encoding = provider.relay.vlm_image_encoding.clone();
+    relay.vlm_model = provider.relay.vlm_model.clone();
+    relay.vlm_base_url = provider.relay.vlm_base_url.clone();
+    relay.vlm_api_key = provider.relay.vlm_api_key.clone();
     // 没传「移除托管生图工具」时沿用原来的选择。
     if input.strip_image_generation_tool.is_none() {
         relay.strip_image_generation_tool = provider.relay.strip_image_generation_tool;

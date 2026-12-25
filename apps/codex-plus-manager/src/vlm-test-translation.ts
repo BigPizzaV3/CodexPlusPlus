@@ -12,6 +12,10 @@ export function vlmTestTranslation(
   switch (status) {
     case "ok":
       return tr("✅ 识别成功（耗时 {0}s）", [secs]);
+    case "image_format_error":
+      return tr("❌ 上游拒绝了当前图片编码/格式（HTTP {0}）：建议切换 VLM 协议（如 Anthropic Messages）或调整图片编码方式", [String(httpCode ?? "?")]);
+    case "vision_unsupported":
+      return tr("❌ 模型不支持图片输入（HTTP {0}）：请更换支持视觉能力的 VLM 模型", [String(httpCode ?? "?")]);
     case "http_error":
       if (httpCode === 401 || httpCode === 403)
         return tr("❌ 认证失败（HTTP {0}）：API Key 或模型名可能不正确", [String(httpCode)]);

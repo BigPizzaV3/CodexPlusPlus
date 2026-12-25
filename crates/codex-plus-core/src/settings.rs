@@ -159,6 +159,27 @@ pub struct RelayProfile {
     pub vlm_model: String,
     #[serde(rename = "vlmBaseUrl", default)]
     pub vlm_base_url: String,
+    /// 复用已配置供应商 ID 作为 VLM 上游（支持共享供应商与直连供应商，留空表示自定义连接）。
+    #[serde(
+        rename = "vlmProviderId",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub vlm_provider_id: String,
+    /// VLM 辅助请求协议：`""` / `"auto"` / `"chatCompletions"` / `"anthropicMessages"` / `"responses"`。
+    #[serde(
+        rename = "vlmProtocol",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub vlm_protocol: String,
+    /// VLM 图片编码方式：`""` / `"auto"` / `"dataUrl"` / `"base64"` / `"httpUrl"`。
+    #[serde(
+        rename = "vlmImageEncoding",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub vlm_image_encoding: String,
     /// 图片压缩策略，默认关闭。
     #[serde(rename = "imageCompress", default)]
     pub image_compress: ImageCompression,
@@ -523,6 +544,9 @@ impl Default for RelayProfile {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            vlm_provider_id: String::new(),
+            vlm_protocol: String::new(),
+            vlm_image_encoding: String::new(),
             image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
@@ -2314,6 +2338,9 @@ impl BackendSettings {
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
+                vlm_provider_id: String::new(),
+                vlm_protocol: String::new(),
+                vlm_image_encoding: String::new(),
                 image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
@@ -2399,6 +2426,9 @@ impl BackendSettings {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            vlm_provider_id: String::new(),
+            vlm_protocol: String::new(),
+            vlm_image_encoding: String::new(),
             image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
@@ -4878,6 +4908,9 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "vlmApiKey",
     "vlmModel",
     "vlmBaseUrl",
+    "vlmProviderId",
+    "vlmProtocol",
+    "vlmImageEncoding",
     "userAgent",
     "sub2apiEnabled",
     "sub2apiMultiplier",

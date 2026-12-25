@@ -59,5 +59,9 @@ describe("vlmTestTranslation", () => {
   it("invalid_image 提示图片无效与大小上限", () => {
     assert.ok(vlmTestTranslation("invalid_image", undefined, 0, tr).includes("测试图片无效"));
     assert.ok(vlmTestTranslation("invalid_image", undefined, 0, tr).includes("10MB"));
+    assert.ok(vlmTestTranslation("image_format_error", 400, 0, tr).includes("图片编码/格式"));
+    assert.ok(vlmTestTranslation("image_format_error", 400, 0, tr).includes("HTTP 400"));
+    assert.ok(vlmTestTranslation("vision_unsupported", 400, 0, tr).includes("模型不支持图片输入"));
+    assert.ok(vlmTestTranslation("vision_unsupported", 400, 0, tr).includes("HTTP 400"));
   });
 });

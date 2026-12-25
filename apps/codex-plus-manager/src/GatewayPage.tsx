@@ -1541,6 +1541,20 @@ function GatewayView({
   const disableAuthHint = disableOnAuthError
     ? t("上游返回 401/403 认证错误时自动停用该 Key，直到更换 Key 或手动重置；适合多 Key 池快速避开失效密钥。")
     : t("401/403 认证错误不再停用 Key，仅短冷却 10 秒后自动恢复；适合自建中转偶发鉴权报错。");
+  const tempDisabledCount = payload.health.keys.filter((item) => item.manuallyDisabled).length;
+  const authDisabledCount = payload.health.keys.filter((item) => item.state === "disabled" && !item.manuallyDisabled).length;
+  const coolingCount = payload.health.keys.filter((item) => item.state === "cooling").length;
+  const breakerCount = payload.health.providers.filter((item) => item.breakerOpen).length;
+  const hasKeyHealthIssues = tempDisabledCount + authDisabledCount + coolingCount + breakerCount > 0;
+  const keyHealthSummaryParts = [
+    tempDisabledCount ? tf("{0} 个临时停用", [tempDisabledCount]) : "",
+    authDisabledCount ? tf("{0} 个认证停用", [authDisabledCount]) : "",
+    coolingCount ? tf("{0} 个冷却中", [coolingCount]) : "",
+    breakerCount ? tf("{0} 家熔断中", [breakerCount]) : "",
+  ].filter(Boolean);
+  const keyHealthHint = hasKeyHealthIssues
+    ? tf("当前有 {0}；临时停用仅保存在内存中，重启后自动恢复，也可在此一键恢复全部 Key。", [keyHealthSummaryParts.join(" · ")])
+    : t("全部 Key 状态正常；手动临时停用、冷却或异常停用仅保存在内存中，重启后自动恢复。");
   const restoreHint = restoreOnExit
     ? t("本地服务只在 Codex++ 运行时可用。退出时把 Agent 切回直连，下次启动再自动指回本地服务。")
     : t("Agent 一直指着本地服务：退出 Codex++ 后连不上，再打开就恢复。安装更新前照样会切回直连。");
@@ -1585,6 +1599,16 @@ function GatewayView({
             on={disableOnAuthError}
             onToggle={() => saveOptions(mode, restoreOnExit, !disableOnAuthError)}
           />
+        </CxRow>
+        <CxRow detail={keyHealthHint} title={t("Key 运行状态")}>
+          <button
+            className="cx-secondary"
+            disabled={busy !== null || !hasKeyHealthIssues}
+            onClick={() => void run("reset-all-keys", "reset_all_gateway_key_health", undefined, t("恢复全部 Key"))}
+            type="button"
+          >
+            {t("恢复全部 Key")}
+          </button>
         </CxRow>
         <CxRow detail={restoreHint} title={t("退出 Codex++ 时恢复直连")}>
           <Switch pending={busy !== null} label={t("退出 Codex++ 时恢复直连")} on={restoreOnExit} onToggle={() => saveOptions(mode, !restoreOnExit)} />

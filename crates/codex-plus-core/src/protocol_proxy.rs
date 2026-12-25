@@ -6248,6 +6248,7 @@ async fn open_responses_proxy_request_once(
         let (mut endpoint, mut upstream_body, mut wire_api, compaction, mut requested_context_1m) =
             match Box::pin(upstream_request_parts_with_meta(
                 &relay,
+                Some(&settings),
                 logical_body,
                 request_path,
                 model_override.as_deref(),
@@ -7198,6 +7199,7 @@ async fn open_responses_proxy_request_once(
             );
             let fallback = Box::pin(upstream_request_parts_with_meta(
                 &relay,
+                Some(&settings),
                 request_json.clone(),
                 request_path,
                 model_override.as_deref(),
@@ -9438,6 +9440,7 @@ async fn upstream_request_parts(
 ) -> anyhow::Result<(String, Value, UpstreamWireApi, bool)> {
     let (endpoint, body, wire_api, synthetic_compaction, _) = upstream_request_parts_with_meta(
         relay,
+        None,
         request_json,
         request_path,
         model_override,
@@ -9453,6 +9456,7 @@ async fn upstream_request_parts(
 #[allow(clippy::too_many_arguments)]
 async fn upstream_request_parts_with_meta(
     relay: &crate::settings::RelayProfile,
+    settings: Option<&crate::settings::BackendSettings>,
     mut request_json: Value,
     request_path: &str,
     model_override: Option<&str>,
@@ -9698,26 +9702,22 @@ async fn upstream_request_parts_with_meta(
                 }
             }
             ImageHandling::Vlm => {
-                    let vlm_config = crate::vision::VlmConfig {
-                        api_key: relay.vlm_api_key.clone(),
-                        model: relay.vlm_model.clone(),
-                        base_url: relay.vlm_base_url.clone(),
-                    };
+                let vlm_config = crate::vision::resolve_vlm_config_for_relay(relay, settings);
 
-                    for key in &["messages", "input"] {
-                        if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
-                            crate::vision::strip_image_blocks_with_context(
-                                arr,
-                                &vlm_config,
-                                &relay.model_windows,
-                                &relay.context_window,
-                                &model,
-                                session_headers.thread_id,
-                                relay.protocol == crate::settings::RelayProtocol::Responses,
-                            )
-                            .await?;
-                        }
+                for key in &["messages", "input"] {
+                    if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
+                        crate::vision::strip_image_blocks_with_context(
+                            arr,
+                            &vlm_config,
+                            &relay.model_windows,
+                            &relay.context_window,
+                            &model,
+                            session_headers.thread_id,
+                            relay.protocol == crate::settings::RelayProtocol::Responses,
+                        )
+                        .await?;
                     }
+                }
             }
         }
     }
@@ -14335,6 +14335,17 @@ fn append_responses_item(
         Some(COMPACTION_TRIGGER_TYPE) => {
             // 控制项不进上游历史；正常请求不该出现，出现即忽略。
         }
+        // 顶层裸图片项（如 `input: [{"type": "input_image", "image_url": ...}]`）保留为 user 图片消息，不静默丢弃（#3973）。
+        Some("input_image" | "image_url" | "image") => {
+            flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
+            flush_reasoning(messages, pending_reasoning);
+            if let Some(image) = image_part_to_chat(item) {
+                messages.push(json!({
+                    "role": "user",
+                    "content": [image]
+                }));
+            }
+        }
         _ => {
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
             let is_agent = item.get("type").and_then(Value::as_str) == Some("agent_message");
@@ -14926,23 +14937,48 @@ fn responses_reasoning_text(item: &Value) -> Option<String> {
 fn is_image_part(part: &Value) -> bool {
     matches!(
         part.get("type").and_then(Value::as_str),
-        Some("input_image") | Some("image_url")
+        Some("input_image") | Some("image_url") | Some("image")
     )
 }
 
-/// 把 Responses 的 `input_image`（`image_url` 可能是裸字符串）与已经是 Chat 形态的
-/// `image_url` 统一成 Chat Completions 的 `{"type":"image_url","image_url":{"url":…}}`。
+/// 把 Responses 的 `input_image`（`image_url` 可能是裸字符串）、Anthropic 的 `image` 块
+/// 与已经是 Chat 形态的 `image_url` 统一成 Chat Completions 的 `{"type":"image_url","image_url":{"url":…}}`。
 ///
 /// 返回 `None` 表示这不是图片块、或 url 为空不值得转发。
 fn image_part_to_chat(part: &Value) -> Option<Value> {
     if !is_image_part(part) {
         return None;
     }
-    let raw = part.get("image_url")?;
-    let mut image_url = if raw.is_object() {
-        raw.clone()
-    } else {
-        json!({ "url": raw.as_str().unwrap_or_default() })
+    if part.get("type").and_then(Value::as_str) == Some("image") {
+        let source = part.get("source")?;
+        let url = match source.get("type").and_then(Value::as_str) {
+            Some("base64") => {
+                let media = source
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("image/png");
+                let data = source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())?;
+                format!("data:{media};base64,{data}")
+            }
+            Some("url") => source
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?
+                .to_string(),
+            _ => return None,
+        };
+        return Some(json!({ "type": "image_url", "image_url": { "url": url } }));
+    }
+    let mut image_url = match part.get("image_url") {
+        Some(raw) if raw.is_object() => raw.clone(),
+        Some(raw) => json!({ "url": raw.as_str().unwrap_or_default() }),
+        None => json!({ "url": part.get("url").and_then(Value::as_str).unwrap_or_default() }),
     };
     // Chat Completions 只接受 auto / low / high；遇到 Responses 独有的 original 时规范化为 high（#3878）。
     if image_url
@@ -15061,7 +15097,7 @@ fn responses_content_to_chat_content(
                     }
                 }
             }
-            "input_image" | "image_url" => {
+            "input_image" | "image_url" | "image" => {
                 if let Some(image) = image_part_to_chat(part) {
                     chat_parts.push(image);
                     has_non_text_part = true;
@@ -17357,10 +17393,12 @@ fn redact_image_data_urls(text: &str) -> Option<String> {
 fn guard_inline_image_data_urls(value: &mut Value) -> bool {
     match value {
         Value::Object(map) => {
+            let is_anthropic_image =
+                map.get("type").and_then(Value::as_str) == Some("image");
             let mut hit = false;
             for (key, child) in map.iter_mut() {
-                // image_url 子树是图片的合法归宿，跳过。
-                if key == "image_url" {
+                // image_url 子树与 Anthropic image.source 是图片的合法归宿，跳过。
+                if key == "image_url" || (is_anthropic_image && key == "source") {
                     continue;
                 }
                 hit |= guard_inline_image_data_urls(child);
@@ -25275,6 +25313,7 @@ mod payload_too_large_tests {
         let (endpoint, upstream_body, wire_api, _, requested_context_1m) =
             upstream_request_parts_with_meta(
                 &relay,
+                None,
                 request,
                 "/v1/responses",
                 None,

@@ -2334,6 +2334,25 @@ body.gw-sorting * {
   box-shadow: 0 0 0 1px var(--gw-line);
 }
 
+.shell .gw-key-item[data-temp-disabled="true"] .gw-chip {
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+
+.shell .gw-key-temp-badge {
+  font-size: var(--fs-caption, 11px);
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: var(--gw-warn, #b45309);
+  background: color-mix(in srgb, var(--gw-warn, #b45309) 12%, transparent);
+  white-space: nowrap;
+}
+
+.shell .gw-pool-detail .gw-inline-resume:not(:disabled) {
+  color: var(--gw-ok, #15803d);
+}
+
 /* 详情底栏左侧：「测试」与订阅账号的「重新登录」并排，「删除」仍靠右。 */
 .shell .gw-detail-foot .gw-detail-foot-actions {
   display: inline-flex;

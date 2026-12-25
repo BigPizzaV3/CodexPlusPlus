@@ -371,6 +371,8 @@ struct KeyHealth {
     /// 身份失效影响整个凭据，不能换个模型绕开。
     auth_cooldown_until: Option<Instant>,
     disabled_fingerprint: Option<u64>,
+    /// 用户手动临时停用该 Key（仅内存有效，重启自动恢复，不影响持久化配置）。
+    manually_disabled: bool,
     models: HashMap<(RequestPurpose, String), ModelHealth>,
     last_failure: Option<String>,
     last_failure_at_ms: Option<u64>,
@@ -464,6 +466,14 @@ struct PoolState {
     /// (relay_id, 会话) → key_id
     sticky: HashMap<(String, String), String>,
     round_robin: HashMap<String, usize>,
+}
+
+impl PoolState {
+    fn clear_all(&mut self) {
+        self.keys.clear();
+        self.sticky.clear();
+        self.round_robin.clear();
+    }
 }
 
 fn state() -> &'static Mutex<PoolState> {
@@ -732,7 +742,9 @@ pub(super) fn order_credentials_for(
             .keys
             .get(&(candidate.key.relay_id.clone(), candidate.key.key_id.clone()));
         if let Some(health) = health {
-            if health.disabled_fingerprint == Some(candidate.key.fingerprint) {
+            if health.manually_disabled
+                || health.disabled_fingerprint == Some(candidate.key.fingerprint)
+            {
                 continue;
             }
             let cooling = health.cooling_for(purpose, upstream_model, now);
@@ -856,6 +868,7 @@ pub(super) fn probe_rate_limit(
         return false;
     };
     if key.purpose != RequestPurpose::General || model.trim().is_empty()
+        || entry.manually_disabled
         || entry.disabled_fingerprint.is_some()
         || entry.cooling_for(key.purpose, "", now).is_some()
         || entry.breaker_for(key.purpose, model, now).is_some()
@@ -886,7 +899,7 @@ pub(super) fn probe_rate_limit(
 pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<&'static str> {
     let state = lock();
     if let Some(health) = state.keys.get(&(key.relay_id.clone(), key.key_id.clone())) {
-        if health.disabled_fingerprint == Some(key.fingerprint) {
+        if health.manually_disabled || health.disabled_fingerprint == Some(key.fingerprint) {
             return Some("key_disabled");
         }
         if health.cooling_for(key.purpose, upstream_model, now).is_some() {
@@ -1093,6 +1106,66 @@ pub fn reset(relay_id: &str) {
     state.round_robin.remove(relay_id);
 }
 
+/// 清掉全部供应商的内存态 Key 状态（含手动临时停用、冷却、异常停用、熔断与会话粘性）。
+pub fn reset_all() {
+    lock().clear_all();
+}
+
+/// 把界面或配置里的 Key 标识解析成 Key 池运行时的 `key_id`：
+/// 多 Key 供应商直接使用原 `id`，单 Key 供应商映射到 `primary`。
+pub fn resolve_runtime_key_id(relay: &RelayProfile, key_id: &str) -> Option<String> {
+    let key_id = key_id.trim();
+    if key_id.is_empty() {
+        return None;
+    }
+    let candidates = expand_keys(relay);
+    if candidates
+        .iter()
+        .any(|candidate| candidate.key.key_id == key_id)
+    {
+        return Some(key_id.to_string());
+    }
+    if candidates.len() == 1 && candidates[0].key.key_id == PRIMARY_KEY_ID {
+        let keys = crate::gateway::apply::provider_keys(relay);
+        if keys.len() == 1 && keys[0].id == key_id {
+            return Some(PRIMARY_KEY_ID.to_string());
+        }
+    }
+    None
+}
+
+/// 手动临时停用或重新启用单个 Key（仅保存在内存中，重启后自动恢复）。
+///
+/// 停用后该 Key 立即退出 Key 选择与重试，同时解除固定到它的会话粘性，让请求直接走同供应商其他可用 Key。
+pub fn set_key_manually_disabled(relay_id: &str, key_id: &str, disabled: bool) {
+    let mut state = lock();
+    let slot = (relay_id.to_string(), key_id.to_string());
+    if disabled {
+        let entry = state.keys.entry(slot).or_default();
+        entry.manually_disabled = true;
+        state
+            .sticky
+            .retain(|(relay, _), pinned| !(relay == relay_id && pinned == key_id));
+    } else if let Some(entry) = state.keys.get_mut(&slot) {
+        entry.manually_disabled = false;
+        let clean = entry.auth_cooldown_until.is_none()
+            && entry.disabled_fingerprint.is_none()
+            && entry.models.is_empty()
+            && entry.last_failure.is_none();
+        if clean {
+            state.keys.remove(&slot);
+        }
+    }
+}
+
+/// 该 Key 当前是否被用户手动临时停用。
+pub fn is_key_manually_disabled(relay_id: &str, key_id: &str) -> bool {
+    lock()
+        .keys
+        .get(&(relay_id.to_string(), key_id.to_string()))
+        .is_some_and(|health| health.manually_disabled)
+}
+
 /// 关闭「认证失败时自动停用 Key」时，立刻解除当前内存中已被 401/403 停用的所有 Key（#3386），
 /// 保留其他仍在进行的限流冷却与熔断状态。
 pub fn clear_auth_disabled() {
@@ -1126,6 +1199,9 @@ pub struct KeyHealthView {
     pub remaining_ms: Option<u64>,
     pub last_failure: Option<String>,
     pub last_failure_at_ms: Option<u64>,
+    /// 是否由用户在界面手动临时停用（仅存内存，重启自动恢复）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manually_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1158,7 +1234,7 @@ pub fn snapshot(now: Instant) -> PoolSnapshot {
             KeyHealthView {
                 relay_id: relay_id.clone(),
                 key_id: key_id.clone(),
-                state: if health.disabled_fingerprint.is_some() {
+                state: if health.manually_disabled || health.disabled_fingerprint.is_some() {
                     "disabled"
                 } else if remaining.is_some() {
                     "cooling"
@@ -1167,8 +1243,13 @@ pub fn snapshot(now: Instant) -> PoolSnapshot {
                 }
                 .to_string(),
                 remaining_ms: remaining,
-                last_failure: health.last_failure.clone(),
+                last_failure: if health.manually_disabled && health.disabled_fingerprint.is_none() {
+                    Some("manually_disabled".to_string())
+                } else {
+                    health.last_failure.clone()
+                },
                 last_failure_at_ms: health.last_failure_at_ms,
+                manually_disabled: health.manually_disabled,
             }
         })
         .collect::<Vec<_>>();
@@ -2352,5 +2433,100 @@ mod tests {
         );
         assert_eq!(cooling_remaining(&key, "m2", now), Some(QUOTA_MAX_COOLDOWN));
         reset(&relay.id);
+    }
+
+    #[test]
+    fn manually_disabled_key_skips_selection_and_restores_cleanly() {
+        let relay = relay("kp-manual-disable", &[("k1", "sk-1"), ("k2", "sk-2")]);
+        let candidates = expand_keys(&relay);
+        let now = Instant::now();
+
+        // 先把会话粘在 k1 上。
+        record_success(&candidates[0].key, "m", Some("conv-manual"));
+        let before = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, Some("conv-manual"), now, true);
+        assert_eq!(before.available.len(), 2);
+        assert_eq!(before.available[0].key.key_id, "k1");
+
+        // 临时停用 k1：立即跳过 k1 且不进入 waiting，请求直接交由 k2；避震重试也拦截 k1。
+        set_key_manually_disabled(&relay.id, "k1", true);
+        assert!(is_key_manually_disabled(&relay.id, "k1"));
+        assert_eq!(retry_blocked(&candidates[0].key, "m", now), Some("key_disabled"));
+
+        let after_disable = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, Some("conv-manual"), now, true);
+        assert_eq!(after_disable.available.len(), 1);
+        assert_eq!(after_disable.available[0].key.key_id, "k2");
+        assert!(after_disable.waiting.is_empty());
+
+        let snap = snapshot(now);
+        let view = snap
+            .keys
+            .iter()
+            .find(|item| item.relay_id == relay.id && item.key_id == "k1")
+            .expect("snapshot should include manually disabled key");
+        assert_eq!(view.state, "disabled");
+        assert!(view.manually_disabled);
+        assert_eq!(view.last_failure.as_deref(), Some("manually_disabled"));
+
+        // 关闭「认证失败自动停用」与在途旧请求成功均不能误解手动临时停用。
+        {
+            let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+            clear_auth_disabled();
+        }
+        record_success(&candidates[0].key, "m", None);
+        assert!(is_key_manually_disabled(&relay.id, "k1"));
+
+        // 重新启用 k1：立刻恢复参与选择并清理健康快照里的临时停用记录。
+        set_key_manually_disabled(&relay.id, "k1", false);
+        assert!(!is_key_manually_disabled(&relay.id, "k1"));
+        assert_eq!(retry_blocked(&candidates[0].key, "m", now), None);
+        let restored = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, None, now, true);
+        assert_eq!(restored.available.len(), 2);
+        assert_eq!(restored.available[0].key.key_id, "k1");
+        assert!(
+            !snapshot(now)
+                .keys
+                .iter()
+                .any(|item| item.relay_id == relay.id && item.key_id == "k1")
+        );
+
+        // 重置整家能清理手动临时停用。
+        set_key_manually_disabled(&relay.id, "k2", true);
+        reset(&relay.id);
+        assert!(!is_key_manually_disabled(&relay.id, "k2"));
+
+        // 隔离状态验证 reset_all 底层 clear_all 逻辑，避免并发单测互相清掉全局池状态。
+        let mut isolated = PoolState::default();
+        isolated
+            .keys
+            .entry((relay.id.clone(), "k1".to_string()))
+            .or_default()
+            .manually_disabled = true;
+        isolated
+            .sticky
+            .insert((relay.id.clone(), "conv-isolated".to_string()), "k1".to_string());
+        isolated.round_robin.insert(relay.id.clone(), 1);
+        isolated.clear_all();
+        assert!(isolated.keys.is_empty());
+        assert!(isolated.sticky.is_empty());
+        assert!(isolated.round_robin.is_empty());
+    }
+
+    #[test]
+    fn resolve_runtime_key_id_handles_single_and_multi_key_relays() {
+        let single = relay("kp-resolve-single", &[("default", "sk-only")]);
+        assert_eq!(
+            resolve_runtime_key_id(&single, "default").as_deref(),
+            Some(PRIMARY_KEY_ID)
+        );
+        assert_eq!(
+            resolve_runtime_key_id(&single, PRIMARY_KEY_ID).as_deref(),
+            Some(PRIMARY_KEY_ID)
+        );
+        assert_eq!(resolve_runtime_key_id(&single, "missing"), None);
+
+        let multi = relay("kp-resolve-multi", &[("k1", "sk-1"), ("k2", "sk-2")]);
+        assert_eq!(resolve_runtime_key_id(&multi, "k1").as_deref(), Some("k1"));
+        assert_eq!(resolve_runtime_key_id(&multi, "k2").as_deref(), Some("k2"));
+        assert_eq!(resolve_runtime_key_id(&multi, "missing"), None);
     }
 }

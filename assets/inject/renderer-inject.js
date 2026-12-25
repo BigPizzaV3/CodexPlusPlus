@@ -1293,6 +1293,8 @@
     "中风险": "Medium risk",
     "临时会话不能修改上下文窗口": "Cannot change context window for temporary chats",
     "临时会话不能应用自定义上下文窗口，请先恢复默认": "Cannot apply a custom context window to a temporary session; reset to default first",
+    "临时停用": "Temp disabled",
+    "临时停用这个 Key（仅存内存，重启后自动恢复）": "Temporarily disable this key (in-memory only; auto-restores on restart)",
     "为代理分配独立身份上下文以便追踪权限与来源。": "Assign each agent a distinct identity context for permission and origin tracking.",
     "为会话创建独立 git worktree。": "Create an isolated Git Worktree for a session.",
     "为助手长回复提供逐段聚焦的阅读引导。": "Highlight paragraphs step by step to guide reading in long assistant replies.",
@@ -4730,6 +4732,8 @@
     "中风险": "中風險",
     "临时会话不能修改上下文窗口": "臨時會話不能修改上下文視窗",
     "临时会话不能应用自定义上下文窗口，请先恢复默认": "臨時會話不能應用程式自訂上下文視窗，請先恢復預設",
+    "临时停用": "暫時停用",
+    "临时停用这个 Key（仅存内存，重启后自动恢复）": "暫時停用這個 Key（僅存記憶體，重啟後自動恢復）",
     "为「{0}」填入新的 Key，替换掉打码显示的这一把。": "為「{0}」填入新的 Key，替換掉打碼顯示的這一把。",
     "为代理分配独立身份上下文以便追踪权限与来源。": "為代理分配獨立身份上下文以便追蹤權限與來源。",
     "为会话创建独立 git worktree。": "為會話建立獨立 git worktree。",
@@ -8958,6 +8962,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-provider-key:hover { background: var(--codex-plus-bg-hover); }
       .codex-plus-provider-key label { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; cursor: pointer; }
       .codex-plus-provider-key code { color: var(--codex-plus-text-secondary); font-size: 12px; }
+      .codex-plus-provider-key[data-temp-disabled="true"] code { opacity: .55; text-decoration: line-through; }
+      .codex-plus-provider-key-badge { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; color: var(--codex-plus-warning, #d97706); background: color-mix(in srgb, var(--codex-plus-warning, #d97706) 14%, transparent); white-space: nowrap; }
       /* 原生单选框替换为与 Codex 主题一致的圆形指示器；不再使用 appearance: auto 原生控件。 */
       .codex-plus-provider-key input[type="radio"] {
         appearance: none !important;
@@ -23646,6 +23652,9 @@ ${key} = ${value}`]);
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      vlmProviderId: "",
+      vlmProtocol: "",
+      vlmImageEncoding: "",
       imageCompress: false,
       zstdRequestCompression: false,
       compactionModel: "",
@@ -23693,6 +23702,9 @@ ${key} = ${value}`]);
         vlmApiKey: "",
         vlmModel: "",
         vlmBaseUrl: "",
+        vlmProviderId: "",
+        vlmProtocol: "",
+        vlmImageEncoding: "",
         imageCompress: false,
         zstdRequestCompression: false,
         compactionModel: "",
@@ -24225,6 +24237,7 @@ ${key} = ${value}`]);
     draftFromBinding: () => draftFromBinding,
     failureLabel: () => failureLabel,
     filterSessions: () => filterSessions,
+    findKeyHealth: () => findKeyHealth,
     foreignCompactionDropped: () => foreignCompactionDropped,
     formatElapsed: () => formatElapsed,
     formatMoney: () => formatMoney,
@@ -24699,6 +24712,12 @@ ${count + 1}`;
     const query = normalize(text);
     return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
   }
+  function findKeyHealth(healthKeys, relayId, keyId, totalKeys) {
+    if (!healthKeys?.length) return void 0;
+    return healthKeys.find(
+      (item) => item.relayId === relayId && (item.keyId === keyId || totalKeys === 1 && item.keyId === "primary")
+    );
+  }
   function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
     const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
     switch (state) {
@@ -25093,6 +25112,8 @@ ${count + 1}`;
   }
   function failureLabel(value) {
     switch (value) {
+      case "manually_disabled":
+        return "临时停用";
       case "rate_limited":
         return "被限流";
       case "quota_exhausted":
@@ -25453,7 +25474,10 @@ ${count + 1}`;
     const unhealthy = (payload?.health.keys ?? []).filter((key) => key.relayId === relayId && key.state !== "ok");
     if (unhealthy.length >= keyCount && unhealthy.length > 0) {
       const cooling = unhealthy.filter((key) => key.state === "cooling");
-      if (!cooling.length) return { state: "cooling", text: "Key 都已停用", args: [] };
+      if (!cooling.length) {
+        const allManual = unhealthy.every((key) => key.manuallyDisabled);
+        return { state: "cooling", text: allManual ? "Key 已全部临时停用" : "Key 都已停用", args: [] };
+      }
       const waits = cooling.map((key) => key.remainingMs ?? 0).filter((ms) => ms > 0);
       const left = waits.length ? formatRemaining(Math.min(...waits)) : "";
       const quota = cooling.some((key) => key.lastFailure === "quota_exhausted");
@@ -25477,10 +25501,24 @@ ${count + 1}`;
     const answered = activity.filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS).sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
     if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
     if (unhealthy.length) {
-      const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+      const disabledKeys = unhealthy.filter((key) => key.state === "disabled");
+      const disabled = disabledKeys.length;
       const cooling = unhealthy.length - disabled;
-      if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
-      if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+      const allManualDisabled = disabled > 0 && disabledKeys.every((key) => key.manuallyDisabled);
+      if (disabled && !cooling) {
+        return {
+          state: "idle",
+          text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用" : "{0} 个 Key · {1} 个已停用",
+          args: [keyCount, disabled]
+        };
+      }
+      if (disabled && cooling) {
+        return {
+          state: "idle",
+          text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用 · {2} 个冷却中" : "{0} 个 Key · {1} 个已停用 · {2} 个冷却中",
+          args: [keyCount, disabled, cooling]
+        };
+      }
       return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
     }
     return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
@@ -28945,9 +28983,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     const draft = state.draft;
     const keys = entry?.keys || [];
-    const keyRows = keys.map((key) => `<div class="codex-plus-provider-key"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>
+    const healthKeys = state.payload?.health?.keys || [];
+    const keyRows = keys.map((key) => {
+      const keyHealth = healthKeys.find(
+        (item) => item.relayId === entry.id && (item.keyId === key.id || (keys.length === 1 && item.keyId === "primary")),
+      );
+      const tempDisabled = Boolean(keyHealth?.manuallyDisabled);
+      return `<div class="codex-plus-provider-key" data-temp-disabled="${tempDisabled ? "true" : "false"}"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>${tempDisabled ? '<span class="codex-plus-provider-key-badge">临时停用</span>' : ""}
+        <button type="button" data-codex-gateway-key-temp-toggle="${escapeHtml(key.id)}" data-temp-disabled="${tempDisabled ? "true" : "false"}" title="${tempDisabled ? "重新启用这个 Key" : "临时停用这个 Key（仅存内存，重启后自动恢复）"}" ${busy ? "disabled" : ""}>${tempDisabled ? "重新启用" : "临时停用"}</button>
         <button type="button" data-codex-gateway-key-replace="${escapeHtml(key.id)}">替换</button>
-        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`).join("");
+        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`;
+    }).join("");
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="fill-models">全部填入</button>`
       : "";
@@ -29038,6 +29084,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const label = removeAccount.dataset.label || "";
       const answer = await codexPlusAsk({ title: "移除账号？", message: `从「${entry.name}」移除账号「${label}」。`, options: [{ value: "remove", label: "移除" }] });
       if (answer) await codexPlusGatewayMutate("remove_gateway_provider_account", { id: entry.id, credentialId: removeAccount.dataset.codexGatewayAccountRemove }, { success: `已移除「${label}」。` });
+      return true;
+    }
+    const tempToggleKey = target.closest("[data-codex-gateway-key-temp-toggle]");
+    if (tempToggleKey && entry) {
+      if (tempToggleKey.disabled) return true;
+      const keyId = tempToggleKey.dataset.codexGatewayKeyTempToggle;
+      const disabled = tempToggleKey.dataset.tempDisabled !== "true";
+      await codexPlusGatewayMutate("set_gateway_key_temporarily_disabled", { relayId: entry.id, keyId, disabled }, {
+        busy: `key-temp:${keyId}`,
+        success: disabled ? "已临时停用该 Key（重启后自动恢复）。" : "已重新启用该 Key。",
+      });
       return true;
     }
     const replaceKey = target.closest("[data-codex-gateway-key-replace]");

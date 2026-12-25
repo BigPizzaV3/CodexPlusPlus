@@ -13992,9 +13992,18 @@ fn shortcut_state(shortcut: install::ShortcutState) -> PathState {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TestVlmRequest {
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub image_encoding: String,
     pub image_data_url: String,
 }
 
@@ -14011,13 +14020,18 @@ pub struct TestVlmResult {
     pub raw_response: Option<String>,
 }
 
-/// 用表单当前 VLM 配置 + 用户上传图片（data URL）测试 VLM 可用性。
-/// 用表单当前值（未保存亦可）；失败也返回结构化 payload 供前端渲染诊断。
+/// 用表单当前 VLM 配置 + 用户上传图片（data URL 或 HTTP 图片 URL）测试 VLM 可用性。
+/// 支持复用已配置供应商、指定 VLM 协议（Chat/Anthropic/Responses）与图片编码方式；
+/// 失败也返回结构化 payload 供前端渲染精确诊断。
 #[tauri::command]
 pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
+    let encoding = codex_plus_core::vision::VlmImageEncoding::parse(&request.image_encoding);
+    let allow_http_url = encoding != codex_plus_core::vision::VlmImageEncoding::DataUrl;
     // 加固 spec §4.1 第二道门：前端校验可被绕过（IPC 直调），类型与大小在
     // 信任边界重新校验；非法输入不发起网络请求。
-    if let Err(reason) = codex_plus_core::vision::validate_image_data_url(&request.image_data_url) {
+    if let Err(reason) =
+        codex_plus_core::vision::validate_vlm_test_image(&request.image_data_url, allow_http_url)
+    {
         return failed(
             "VLM 测试失败：invalid_image",
             TestVlmResult {
@@ -14032,12 +14046,49 @@ pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
             },
         );
     }
-    let config = codex_plus_core::vision::VlmConfig {
-        api_key: request.api_key,
-        model: request.model.clone(),
-        base_url: request.base_url,
+    let config = codex_plus_core::vision::resolve_vlm_config_from_input(
+        codex_plus_core::vision::VlmConfigInput {
+            provider_id: &request.provider_id,
+            protocol: &request.protocol,
+            image_encoding: &request.image_encoding,
+            api_key: &request.api_key,
+            model: &request.model,
+            base_url: &request.base_url,
+        },
+    );
+    let effective_model = config.model.clone();
+    if !config.is_complete() {
+        let reason = config
+            .resolution_error
+            .unwrap_or_else(|| "VLM 配置不完整：请补充模型、地址或复用已配置的供应商".to_string());
+        return failed(
+            "VLM 测试失败：client_error",
+            TestVlmResult {
+                vlm_status: "client_error".to_string(),
+                http_code: None,
+                duration_ms: 0,
+                error: Some(reason),
+                description: None,
+                model: effective_model,
+                raw_request: None,
+                raw_response: None,
+            },
+        );
+    }
+    let user_agent = if config.protocol.effective()
+        == codex_plus_core::vision::VlmProtocol::AnthropicMessages
+        && config.anthropic_impersonate_claude_code
+    {
+        codex_plus_core::anthropic_bridge::CLAUDE_CODE_USER_AGENT
+    } else {
+        config.user_agent.as_str()
     };
-    let client = match codex_plus_core::http_client::vlm_http_client() {
+    let client = match codex_plus_core::http_client::vlm_http_client_for(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
+        user_agent,
+        config.proxy.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             // 加固 spec §4.2：client_error 路径的顶层 message 和 error 字段均过脱敏，全仓库一条规则
@@ -14051,7 +14102,7 @@ pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
                     duration_ms: 0,
                     error: Some(redacted),
                     description: None,
-                    model: request.model,
+                    model: effective_model,
                     raw_request: None,
                     raw_response: None,
                 },
@@ -14066,7 +14117,7 @@ pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
         duration_ms: outcome.duration_ms,
         error: outcome.error,
         description: outcome.text,
-        model: request.model,
+        model: effective_model,
         raw_request: outcome.raw_request,
         raw_response: outcome.raw_response,
     };

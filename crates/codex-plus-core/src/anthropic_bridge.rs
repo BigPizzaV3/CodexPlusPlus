@@ -335,7 +335,7 @@ fn responses_item_has_visible_content(item: &Value) -> bool {
             }
             matches!(
                 part.get("type").and_then(Value::as_str),
-                Some("image_url" | "input_image")
+                Some("image_url" | "input_image" | "image")
             )
         }),
         _ => false,
@@ -1264,11 +1264,16 @@ fn chat_part_to_anthropic_block(part: &Value) -> Option<Value> {
             .filter(|text| !text.is_empty())
             .map(|text| json!({ "type": "text", "text": text })),
         "image_url" | "input_image" => {
-            let raw = part.get("image_url")?;
-            let url = raw
-                .as_str()
-                .or_else(|| raw.get("url").and_then(Value::as_str))?;
+            let url = part
+                .get("image_url")
+                .and_then(|raw| raw.as_str().or_else(|| raw.get("url").and_then(Value::as_str)))
+                .or_else(|| part.get("url").and_then(Value::as_str))?;
             anthropic_image_block(url)
+        }
+        // 已是 Anthropic 原生图片块时原样保留，不要落到文本分支被静默丢弃（#3973）。
+        "image" => {
+            let source = part.get("source").filter(|value| value.is_object())?;
+            Some(json!({ "type": "image", "source": source }))
         }
         // 上游自定义部件（如 VLM 分析结果）统一降级成文本，不能整轮丢弃。
         _ => part
@@ -1280,29 +1285,40 @@ fn chat_part_to_anthropic_block(part: &Value) -> Option<Value> {
 }
 
 /// data URL → base64 源；http(s) URL → url 源。其余形态无法表达，直接丢弃。
-fn anthropic_image_block(url: &str) -> Option<Value> {
+pub(crate) fn anthropic_image_block(url: &str) -> Option<Value> {
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
-    if let Some(rest) = url.strip_prefix("data:") {
-        let (meta, data) = rest.split_once(',')?;
+    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+        let rest = &url[5..];
+        let (meta, raw_data) = rest.split_once(',')?;
         let lowered = meta.to_ascii_lowercase();
         if !lowered.contains("base64") {
             return None;
         }
         let media_type = meta.split(';').next().unwrap_or("").trim();
-        let media_type = if media_type.is_empty() {
+        let media_type = if media_type.is_empty()
+            || media_type.eq_ignore_ascii_case("application/octet-stream")
+        {
             "image/png"
         } else {
             media_type
         };
+        let data: String = raw_data
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        if data.is_empty() {
+            return None;
+        }
         return Some(json!({
             "type": "image",
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    if url.starts_with("http://") || url.starts_with("https://") {
+    let lowered_scheme = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if lowered_scheme.starts_with("http://") || lowered_scheme.starts_with("https://") {
         return Some(json!({
             "type": "image",
             "source": { "type": "url", "url": url }
@@ -3025,5 +3041,72 @@ mod tests {
             .expect("必须写入 encrypted_content");
         let blocks = decode_thinking_blocks(encrypted);
         assert_eq!(blocks[0]["signature"], "sig-multiline");
+    }
+
+    #[test]
+    fn chat_to_responses_to_anthropic_preserves_images_and_native_image_blocks() {
+        // Chat Completions (data URL + HTTP URL + 原生 Anthropic image) -> Responses -> Anthropic Messages
+        let chat = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "DATA:IMAGE/PNG;BASE64,QU\nJD" } },
+                    { "type": "image_url", "image_url": { "url": "https://cdn.example.com/screen.png" } },
+                    {
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": "image/jpeg", "data": "/9j/4AAQ" }
+                    },
+                    { "type": "text", "text": "describe" }
+                ]
+            }]
+        });
+        let responses = crate::gateway::chat_inbound::chat_to_responses(&chat).unwrap();
+        let anthropic =
+            responses_to_anthropic_messages(responses, &options_with_max_tokens(4096)).unwrap();
+        let blocks = anthropic["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4, "all 3 images + text must be preserved: {blocks:?}");
+        assert_eq!(
+            blocks[0],
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "IMAGE/PNG", "data": "QUJD" }
+            })
+        );
+        assert_eq!(
+            blocks[1],
+            json!({
+                "type": "image",
+                "source": { "type": "url", "url": "https://cdn.example.com/screen.png" }
+            })
+        );
+        assert_eq!(
+            blocks[2],
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/jpeg", "data": "/9j/4AAQ" }
+            })
+        );
+        assert_eq!(blocks[3], json!({ "type": "text", "text": "describe" }));
+
+        // 直接 Chat -> Anthropic 也必须保留原生 image 块与 application/octet-stream 回退
+        let direct = chat_completions_to_anthropic_messages(
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "image_url", "image_url": { "url": "data:application/octet-stream;base64,QUJD" } },
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "WXYZ" } }
+                    ]
+                }]
+            }),
+            &options_with_max_tokens(4096),
+        )
+        .unwrap();
+        let direct_blocks = direct["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(direct_blocks.len(), 2);
+        assert_eq!(direct_blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(direct_blocks[1]["source"]["data"], "WXYZ");
     }
 }

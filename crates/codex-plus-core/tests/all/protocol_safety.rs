@@ -198,6 +198,70 @@ async fn vlm_success_sends_description_without_images() {
 }
 
 #[tokio::test]
+async fn vlm_reuses_anthropic_provider_with_base64_and_preserves_bare_input_image() {
+    use wiremock::matchers::{header, path};
+
+    let primary = MockServer::start().await;
+    let vlm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("x-api-key", "sk-vlm-reused"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [{"type": "text", "text": "reused anthropic vlm caption"}]
+        })))
+        .mount(&vlm)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}),
+        ))
+        .mount(&primary)
+        .await;
+
+    let mut configured = settings(RelayProtocol::ChatCompletions, &primary.uri());
+    let mut vlm_provider = codex_plus_core::settings::RelayProfile::default();
+    vlm_provider.id = "vlm-anthropic-reuse".into();
+    vlm_provider.name = "VLM Anthropic".into();
+    vlm_provider.base_url = vlm.uri();
+    vlm_provider.api_key = "sk-vlm-reused".into();
+    vlm_provider.protocol = RelayProtocol::AnthropicMessages;
+    vlm_provider.model = "deepseek-v4.1-flash".into();
+    configured.relay_profiles.push(vlm_provider);
+
+    let relay = &mut configured.relay_profiles[0];
+    relay.model_vlm = json!({"fixture": "vlm"}).to_string();
+    relay.vlm_provider_id = "vlm-anthropic-reuse".into();
+    relay.vlm_image_encoding = "base64".into();
+
+    open_responses_proxy_request_with_settings(
+        &json!({
+            "model": "fixture",
+            "input": [
+                {"type": "input_image", "image_url": "data:image/png;base64,cmV1c2Vk"}
+            ]
+        })
+        .to_string(),
+        configured,
+    )
+    .await
+    .unwrap();
+
+    let vlm_requests = vlm.received_requests().await.unwrap();
+    assert_eq!(vlm_requests.len(), 1);
+    let vlm_body: Value = serde_json::from_slice(&vlm_requests[0].body).unwrap();
+    assert_eq!(vlm_body["model"], "deepseek-v4.1-flash");
+    assert_eq!(vlm_body["messages"][0]["content"][0]["type"], "image");
+    assert_eq!(vlm_body["messages"][0]["content"][0]["source"]["type"], "base64");
+    assert_eq!(vlm_body["messages"][0]["content"][0]["source"]["data"], "cmV1c2Vk");
+
+    let primary_requests = primary.received_requests().await.unwrap();
+    assert_eq!(primary_requests.len(), 1);
+    let primary_body: Value = serde_json::from_slice(&primary_requests[0].body).unwrap();
+    assert!(primary_body.to_string().contains("reused anthropic vlm caption"));
+    assert!(!primary_body.to_string().contains("cmV1c2Vk"));
+}
+
+#[tokio::test]
 async fn legacy_compact_json_requires_one_valid_checkpoint_without_retry() {
     for (body, expected) in [
         (

@@ -177,10 +177,13 @@ impl RedactionSession {
         current
     }
 
-    /// 递归脱敏请求 JSON 中的正文字符串字段，跳过协议元数据键。
+    /// 递归脱敏请求 JSON 中的正文字符串字段，跳过协议元数据键与图片载荷。
     pub fn redact_json_value(&mut self, value: &mut Value) {
         match value {
             Value::String(text) => {
+                if text.len() >= 11 && text[..11].eq_ignore_ascii_case("data:image/") {
+                    return;
+                }
                 let replaced = self.redact_str(text);
                 if replaced != *text {
                     *text = replaced;
@@ -192,8 +195,15 @@ impl RedactionSession {
                 }
             }
             Value::Object(map) => {
+                let is_image_object = map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| matches!(kind, "image" | "image_url" | "input_image"));
                 for (key, val) in map.iter_mut() {
                     if SKIP_KEYS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    if is_image_object && matches!(key.as_str(), "image_url" | "source" | "url" | "data") {
                         continue;
                     }
                     self.redact_json_value(val);
@@ -456,5 +466,41 @@ mod tests {
     fn disabled_settings_returns_none() {
         let settings = RedactionSettings::default();
         assert!(RedactionSession::from_settings(&settings).is_none());
+    }
+
+    #[test]
+    fn redact_json_value_skips_image_payloads_and_data_urls() {
+        let settings = RedactionSettings {
+            enabled: true,
+            builtin_patterns: false,
+            rules: vec![RedactionRule {
+                id: "r1".into(),
+                name: "test".into(),
+                pattern: "QUJD".into(),
+                is_regex: false,
+                enabled: true,
+            }],
+        };
+        let mut session = RedactionSession::from_settings(&settings).unwrap();
+        let mut body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "secret QUJD in text" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUJD" } },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "QUJD" } }
+                ]
+            }]
+        });
+        session.redact_json_value(&mut body);
+        assert_ne!(body["messages"][0]["content"][0]["text"], "secret QUJD in text");
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][2]["source"]["data"],
+            "QUJD"
+        );
     }
 }

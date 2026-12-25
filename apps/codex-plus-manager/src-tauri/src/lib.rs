@@ -612,6 +612,8 @@ pub fn run() {
             gateway_commands::save_gateway_context_preset,
             gateway_commands::save_gateway_subscription_reset_priority,
             gateway_commands::reset_gateway_key_health,
+            gateway_commands::reset_all_gateway_key_health,
+            gateway_commands::set_gateway_key_temporarily_disabled,
             gateway_commands::create_gateway_provider,
             gateway_commands::update_gateway_provider,
             gateway_commands::get_native_auth_state,
