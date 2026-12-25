@@ -1666,7 +1666,7 @@ fn start_window_activation_listener(app: tauri::AppHandle) {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let current = std::fs::read(&path).unwrap_or_default();
             if !current.is_empty() && current != previous {
-                previous = current;
+                previous = current.clone();
                 // 请求若早于用户最近一次关窗隐藏，视为陈旧：消费掉但不弹窗，
                 // 避免「二次启动排队激活 → 用户随即关窗 → 迟到的请求把窗口弹回」
                 // 的焦点抢占（issue #3955）。
