@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../../../assets/inject/renderer-inject/71-model-picker-groups.js", import.meta.url), "utf8");
+const source = ["70-model-catalog.js", "71-model-picker-groups.js"].map(file =>
+  readFileSync(new URL(`../../../assets/inject/renderer-inject/${file}`, import.meta.url), "utf8")).join("\n");
 function runtime(catalog: any) {
-  const names = ["codexPlusModelPickerNormalize", "codexPlusModelPickerNormalizeStrict",
+  const names = ["codexPlusIsModelGroup", "codexPlusModelPickerNormalize", "codexPlusModelPickerNormalizeStrict",
     "codexPlusModelPickerNormalizeLoose", "codexPlusModelPickerNativeLabelKey",
     "codexPlusModelPickerSplitLabel", "providerNameOf", "codexPlusModelPickerCatalogEntries",
     "codexPlusModelPickerCatalogAliases", "codexPlusModelPickerCanRestoreProvider", "codexPlusModelPickerCatalogProviderMap",
@@ -111,6 +112,17 @@ it("clears the remembered default only when a successful catalog explicitly remo
   assert.equal(getDefault(), "provider:b");
   context.codexModelCatalog = { status: "not_applied", codex_plus_default_group_id: "" };
   assert.equal(getDefault(), "");
+});
+
+it("a transport alias for a supplier keeps the native label even when a group uses the same encoding", () => {
+  const supplier = "cpx-route-0123456789abcdef";
+  const group = "cpx-route-1234567890abcdef";
+  const r = runtime({ status: "ok", models: [supplier, group], modelMetadata: {
+    [supplier]: entry("GPT-6.1-Sol", "a"),
+    [group]: { displayName: "新组名", codex_plus_group: "模型组", codex_plus_group_id: "codex-plus-gateway-groups" },
+  } });
+  const entries = r.api.rows({ querySelectorAll: () => [row("6.1 Sol", supplier), row("旧组名", group)] });
+  assert.deepEqual([...entries].map(entry => entry.label), ["6.1 Sol", "新组名"]);
 });
 
 it("canonical row IDs resolve identical labels without borrowing the selected parent model", () => {

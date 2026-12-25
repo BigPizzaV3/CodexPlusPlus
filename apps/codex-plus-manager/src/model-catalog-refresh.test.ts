@@ -139,6 +139,7 @@ it("refreshes the local provider label and config only on a source switch, befor
     ["config", "effective", "ssh:other"], ["config", "read-response", "ssh:other"],
     ["user-saved-config", "ssh:other"], ["gateway-oauth", "read", "ssh:other"],
     ["config", "requirements", "local"], ["accounts", "check"], ["threads", "local"],
+    ["models", "list", "local", "team", { accountId: "team" }],
   ];
   const models = nativeQueryKey();
   const { client, pending } = queryClient([...views, ...other, ...dependencies, models]

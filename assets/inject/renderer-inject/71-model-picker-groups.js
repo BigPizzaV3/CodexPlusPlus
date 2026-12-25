@@ -1058,7 +1058,7 @@
       const model = codexPlusModelPickerRowModel(row) || codexPlusModelPickerRowSlug(row)
         || (remembered?.label === identity.text ? remembered.slug : "");
       const current = model ? exact.get(`model\u0000${model}`) : null;
-      const label = model.startsWith("group/") && current ? current.displayName : identity.text;
+      const label = current && codexPlusIsModelGroup(model, current.groupId) ? current.displayName : identity.text;
       let split = codexPlusModelPickerSplitLabel(label);
       if (split.provider && !providerIds.has(split.provider)
           && ![...codexPlusModelPickerGroupsState.providerNames.values()]
@@ -1221,7 +1221,7 @@
   }
 
   function codexPlusModelPickerMemberGroup(group) {
-    return group.entries?.some((entry) => entry.slug?.startsWith("group/"));
+    return group.entries?.some((entry) => codexPlusIsModelGroup(entry.slug, entry.groupId));
   }
 
   /** 自定义供应商没有品牌资源时，用稳定的名称头像区分不同账号。 */
@@ -1603,7 +1603,7 @@
       const entry = item.slug ? bySlug.get(item.slug)
         : byKey.get(item.k) || byKey.get(codexPlusModelPickerNormalizeLoose(item.name));
       // 旧记录没存路由身份时，同名路由组可能已被删除重建，不能猜成当前这一组。
-      if (!item.slug && entry?.slug.startsWith("group/")) continue;
+      if (!item.slug && entry && codexPlusIsModelGroup(entry.slug, entry.groupId)) continue;
       if (entry && !matched.includes(entry)) matched.push(entry);
       if (matched.length >= 2) break;
     }

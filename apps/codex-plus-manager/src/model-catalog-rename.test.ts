@@ -132,10 +132,15 @@ function catalog(names: Record<string, string>) {
     status: "ok", model_provider: "codex-plus-gateway", model: Object.keys(names)[0],
     default_model: Object.keys(names)[0], effective_config_model: Object.keys(names)[0],
     models: Object.keys(names), sources: [{ id: "relay-profile:codex-plus-gateway" }],
-    modelMetadata: Object.fromEntries(Object.entries(names).map(([slug, displayName]) => [slug, {
-      displayName, description: `${displayName} · 模型组`, codex_plus_group: "模型组",
-      codex_plus_group_id: "__codex_groups__", codex_plus_price: { input: 1, output: 2 },
-    }])),
+    modelMetadata: Object.fromEntries(Object.entries(names).map(([slug, displayName]) => {
+      const group = slug.startsWith("group/") || slug === "cpx-route-1234567890abcdef";
+      const provider = group ? "模型组" : "Relay";
+      return [slug, {
+        displayName, description: `${displayName} · ${provider}`, codex_plus_group: provider,
+        codex_plus_group_id: group ? "codex-plus-gateway-groups" : "provider:relay",
+        codex_plus_price: { input: 1, output: 2 },
+      }];
+    })),
   };
 }
 
@@ -265,10 +270,29 @@ test("installed picker and native model/list use the renamed group after a setti
   assert.equal(refreshedRow.querySelector(".codex-plus-model-group-own-label")?.textContent, "After rename");
 });
 
+test("renaming a non-ASCII group updates existing rows even without the native whitelist patch (#3947)", async () => {
+  const slug = "cpx-route-1234567890abcdef";
+  const app = runtime(catalog({ [slug]: "本地组" }));
+  app.store.set("codexPlus.modelPicker.viewMode.v1", "list");
+  const list = new Element();
+  const native = row("本地组", slug);
+  list.appendChild(native);
+  app.harness.patch(list);
+  native.click();
+  app.change(catalog({ [slug]: "新组名" }));
+  await app.harness.heartbeat();
+  app.harness.patch(list);
+  assert.equal(native.querySelector(".codex-plus-model-group-own-label")?.textContent, "新组名");
+  assert.equal(app.harness.rows(list)[0].name, "新组名");
+  assert.equal(app.harness.recents()[0].slug, slug);
+  assert.equal(app.harness.recents()[0].label, "新组名");
+});
+
 for (const loadEarly of [false, true]) {
   test(`generated catalog ${loadEarly ? "first load before 95" : "heartbeat"} refetches active native composer models`, async () => {
-    const next = catalog({ "group/stable": "After rename" });
-    const app = runtime(loadEarly ? next : catalog({ "group/stable": "Before rename" }), true, loadEarly);
+    const slug = loadEarly ? "group/stable" : "cpx-route-1234567890abcdef";
+    const next = catalog({ [slug]: "After rename" });
+    const app = runtime(loadEarly ? next : catalog({ [slug]: "Before rename" }), true, loadEarly);
     const composer = new Element("button");
     composer.textContent = "Before rename";
     let requests = 0;
@@ -276,7 +300,7 @@ for (const loadEarly of [false, true]) {
       hostId = "local";
       async sendRequest(_method: string, _params: unknown) {
         requests += 1;
-        return { data: [{ model: "group/stable", displayName: "Before rename" }], nextCursor: null };
+        return { data: [{ model: slug, displayName: "Before rename" }], nextCursor: null };
       }
     }
     app.api.setBackendSettings({ codexAppModelWhitelistUnlock: true });
@@ -284,11 +308,11 @@ for (const loadEarly of [false, true]) {
     assert.equal(app.api.installAppServerClientPrototypePatch(), true);
     const native = new Client();
     const queries = [
-      { queryKey: ["models", "list", "local", "apikey", 100, "provider", "catalog.json"], active: true },
+      { queryKey: ["models", "list", "local", loadEarly ? "apikey" : "chatgpt", 100, "provider", "catalog.json"], active: true },
       { queryKey: ["models", "list", "remote", "apikey", 100], active: true },
       { queryKey: ["models", "list", "local", "team", { accountId: "team" }], active: true },
       { queryKey: ["models", "list", "local", "no-auth", 100], active: false },
-    ].map((query) => ({ ...query, invalidated: false, state: { data: { data: [{ model: "group/stable", displayName: "Before rename" }] } } }));
+    ].map((query) => ({ ...query, invalidated: false, state: { data: { data: [{ model: slug, displayName: "Before rename" }] } } }));
     let invalidations = 0;
     let refetched = Promise.resolve();
     const queryClient = {
@@ -302,7 +326,7 @@ for (const loadEarly of [false, true]) {
           query.invalidated = true;
           if (!query.active) return;
           query.state.data = await native.sendRequest("model/list", { includeHidden: true, cursor: null, limit: 100 });
-          composer.textContent = query.state.data.data.find((model) => model.model === "group/stable")!.displayName;
+          composer.textContent = query.state.data.data.find((model) => model.model === slug)!.displayName;
         })).then(() => {});
         return refetched;
       },
@@ -319,7 +343,7 @@ for (const loadEarly of [false, true]) {
       assert.equal(invalidations, 1);
       assert.equal(requests, 1, "only the active local non-team query refetches through the installed native wrapper");
       assert.equal(composer.textContent, "After rename");
-      assert.equal(queries[0].state.data.data[0].model, "group/stable");
+      assert.equal(queries[0].state.data.data[0].model, slug);
       assert.deepEqual(queries.map((query) => query.invalidated), [true, false, false, true]);
       await app.api.loadModelCatalog(true);
       assert.equal(invalidations, 1, "the unchanged catalog does not repeatedly invalidate native queries");
@@ -331,7 +355,7 @@ for (const loadEarly of [false, true]) {
 
 test("legacy recents migrate by the previous catalog identity when another group takes the old name", async () => {
   const app = runtime(catalog({ "group/original": "Old name", "group/other": "Other name" }));
-  app.store.set(recentsKey, JSON.stringify({ items: [{ k: "oldname", label: "Old name", name: "Old name", provider: "模型组", groupId: "__codex_groups__" }] }));
+  app.store.set(recentsKey, JSON.stringify({ items: [{ k: "oldname", label: "Old name", name: "Old name", provider: "模型组", groupId: "codex-plus-gateway-groups" }] }));
   app.change(catalog({ "group/original": "New name", "group/other": "Old name" }));
   await app.harness.heartbeat();
   assert.equal(app.harness.recents()[0].slug, "group/original");
@@ -455,8 +479,8 @@ test("stale native model/list gains new gateway models and drops removed ones wi
 
 test("restart cannot associate an old recent without a stable identity with a reused name", async () => {
   const app = runtime({ ...catalog({}), modelMetadata: {} });
-  app.store.set(recentsKey, JSON.stringify({ items: [{ k: "oldname", label: "Old name", name: "Old name", provider: "模型组", groupId: "__codex_groups__" }] }));
-  app.change(catalog({ "group/original": "New name", "group/other": "Old name" }));
+  app.store.set(recentsKey, JSON.stringify({ items: [{ k: "oldname", label: "Old name", name: "Old name", provider: "模型组", groupId: "codex-plus-gateway-groups" }] }));
+  app.change(catalog({ "group/original": "New name", "cpx-route-1234567890abcdef": "Old name" }));
   await app.api.loadModelCatalog(true);
   assert.equal(app.harness.recents()[0].label, "Old name", "preserve unresolved stored history");
   const list = new Element();

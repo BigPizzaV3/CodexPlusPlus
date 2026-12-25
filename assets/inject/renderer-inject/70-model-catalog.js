@@ -237,6 +237,7 @@
       if (!Array.isArray(key) || !key.some((part) => typeof part === "string"
           && /^(models|model-list|list-models-for-host|available-models)$/u.test(part))) continue;
       if (!key.some((part) => part === "local" || part?.hostId === "local")) continue;
+      if (key[0] === "models" && key[1] === "list" && key[3] === "team") continue;
       try {
         Promise.resolve(client.invalidateQueries({ queryKey: key, exact: true }))
           .catch(() => {});
@@ -317,7 +318,8 @@
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
         const nextMetadata = nextCatalog.modelMetadata || nextCatalog.model_metadata || {};
         const groupNamesChanged = Object.entries(nextMetadata).some(([model, metadata]) =>
-          model.startsWith("group/") && metadata?.displayName !== previousMetadata[model]?.displayName);
+          codexPlusIsModelGroup(model, metadata?.codex_plus_group_id)
+            && metadata?.displayName !== previousMetadata[model]?.displayName);
         window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.(previousCatalog, nextCatalog);
         codexModelCatalog = codexModelCatalogRuntime.catalog = nextCatalog;
         codexModelCatalogRuntime.catalogIdentity = identity;
@@ -384,6 +386,11 @@
     return value && typeof value === "object" ? value : null;
   }
 
+  // 含中文的路由会编码为 cpx-route-*，供应商也可能有这种别名。用目录的组标识区分，兼容旧目录。
+  function codexPlusIsModelGroup(slug, groupId) {
+    return groupId === "codex-plus-gateway-groups" || slug?.startsWith("group/");
+  }
+
   function syncCodexPlusGroupModelQueries() {
     if (!codexPlusModelUnlockEnabled()) return;
     const client = findCodexQueryClient();
@@ -394,7 +401,7 @@
     });
     for (const query of queries) {
       const response = query.state.data;
-      if (!Array.isArray(response?.data)) continue;
+      if (!modelArrayLooksPatchable(response?.data, true)) continue;
       const models = [...response.data];
       const previous = codexPlusModelCollectionSnapshots.get(response.data);
       if (previous) codexPlusModelCollectionSnapshots.set(models, { ...previous });
@@ -403,9 +410,8 @@
       // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
       let changed = patchModelArray(models, true, "local");
       models.forEach((model, index) => {
-        if (!model.model.startsWith("group/")) return;
         const metadata = codexPlusModelMetadata(model.model);
-        if (!metadata) return;
+        if (!metadata || !codexPlusIsModelGroup(model.model, metadata.codex_plus_group_id)) return;
         const next = { ...model };
         for (const key of ["displayName", "description"]) {
           if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
@@ -835,14 +841,15 @@
     let changed = prepareModelCollection(models, allowed, hostId, agentDefault);
     const customModels = codexPlusModelNames();
     if (!customModels.length) return changed;
+    const existing = new Map(models.map((item) => [item.model, item]));
     if (allowed) {
-      const retained = models.filter((item) => allowed.has(item.model));
+      // 翻页客户端会把补齐的首页与后续原生页拼在一起。同一路由保留后页的原生描述符和首次出现的顺序。
+      const retained = [...existing.values()].filter((item) => allowed.has(item.model));
       if (retained.length !== models.length) {
         models.splice(0, models.length, ...retained);
         changed = true;
       }
     }
-    const existing = new Map(models.map((item) => [item.model, item]));
     models.forEach((item, index) => {
       if (customModels.includes(item.model)) {
         const next = { ...item };
@@ -1119,7 +1126,7 @@
   function modelResponseIsComplete(result, params) {
     if (!params || typeof params !== "object") return false;
     if (modelRequestCursor(params) !== null) return false;
-    // Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
+    // 部分 Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
     // 超过 100 条带有 nextCursor，也要把本机目录补进这一页，避免后面的
     // 供应商和模型组被整页截掉。分页游标仍由 Codex 自己继续处理。
     return true;

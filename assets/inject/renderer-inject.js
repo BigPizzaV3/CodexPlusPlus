@@ -36199,6 +36199,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (!Array.isArray(key) || !key.some((part) => typeof part === "string"
           && /^(models|model-list|list-models-for-host|available-models)$/u.test(part))) continue;
       if (!key.some((part) => part === "local" || part?.hostId === "local")) continue;
+      if (key[0] === "models" && key[1] === "list" && key[3] === "team") continue;
       try {
         Promise.resolve(client.invalidateQueries({ queryKey: key, exact: true }))
           .catch(() => {});
@@ -36279,7 +36280,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
         const nextMetadata = nextCatalog.modelMetadata || nextCatalog.model_metadata || {};
         const groupNamesChanged = Object.entries(nextMetadata).some(([model, metadata]) =>
-          model.startsWith("group/") && metadata?.displayName !== previousMetadata[model]?.displayName);
+          codexPlusIsModelGroup(model, metadata?.codex_plus_group_id)
+            && metadata?.displayName !== previousMetadata[model]?.displayName);
         window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.(previousCatalog, nextCatalog);
         codexModelCatalog = codexModelCatalogRuntime.catalog = nextCatalog;
         codexModelCatalogRuntime.catalogIdentity = identity;
@@ -36346,6 +36348,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return value && typeof value === "object" ? value : null;
   }
 
+  // 含中文的路由会编码为 cpx-route-*，供应商也可能有这种别名。用目录的组标识区分，兼容旧目录。
+  function codexPlusIsModelGroup(slug, groupId) {
+    return groupId === "codex-plus-gateway-groups" || slug?.startsWith("group/");
+  }
+
   function syncCodexPlusGroupModelQueries() {
     if (!codexPlusModelUnlockEnabled()) return;
     const client = findCodexQueryClient();
@@ -36356,7 +36363,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     });
     for (const query of queries) {
       const response = query.state.data;
-      if (!Array.isArray(response?.data)) continue;
+      if (!modelArrayLooksPatchable(response?.data, true)) continue;
       const models = [...response.data];
       const previous = codexPlusModelCollectionSnapshots.get(response.data);
       if (previous) codexPlusModelCollectionSnapshots.set(models, { ...previous });
@@ -36365,9 +36372,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
       let changed = patchModelArray(models, true, "local");
       models.forEach((model, index) => {
-        if (!model.model.startsWith("group/")) return;
         const metadata = codexPlusModelMetadata(model.model);
-        if (!metadata) return;
+        if (!metadata || !codexPlusIsModelGroup(model.model, metadata.codex_plus_group_id)) return;
         const next = { ...model };
         for (const key of ["displayName", "description"]) {
           if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
@@ -36797,14 +36803,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     let changed = prepareModelCollection(models, allowed, hostId, agentDefault);
     const customModels = codexPlusModelNames();
     if (!customModels.length) return changed;
+    const existing = new Map(models.map((item) => [item.model, item]));
     if (allowed) {
-      const retained = models.filter((item) => allowed.has(item.model));
+      // 翻页客户端会把补齐的首页与后续原生页拼在一起。同一路由保留后页的原生描述符和首次出现的顺序。
+      const retained = [...existing.values()].filter((item) => allowed.has(item.model));
       if (retained.length !== models.length) {
         models.splice(0, models.length, ...retained);
         changed = true;
       }
     }
-    const existing = new Map(models.map((item) => [item.model, item]));
     models.forEach((item, index) => {
       if (customModels.includes(item.model)) {
         const next = { ...item };
@@ -37081,7 +37088,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function modelResponseIsComplete(result, params) {
     if (!params || typeof params !== "object") return false;
     if (modelRequestCursor(params) !== null) return false;
-    // Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
+    // 部分 Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
     // 超过 100 条带有 nextCursor，也要把本机目录补进这一页，避免后面的
     // 供应商和模型组被整页截掉。分页游标仍由 Codex 自己继续处理。
     return true;
@@ -39423,7 +39430,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const model = codexPlusModelPickerRowModel(row) || codexPlusModelPickerRowSlug(row)
         || (remembered?.label === identity.text ? remembered.slug : "");
       const current = model ? exact.get(`model\u0000${model}`) : null;
-      const label = model.startsWith("group/") && current ? current.displayName : identity.text;
+      const label = current && codexPlusIsModelGroup(model, current.groupId) ? current.displayName : identity.text;
       let split = codexPlusModelPickerSplitLabel(label);
       if (split.provider && !providerIds.has(split.provider)
           && ![...codexPlusModelPickerGroupsState.providerNames.values()]
@@ -39586,7 +39593,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexPlusModelPickerMemberGroup(group) {
-    return group.entries?.some((entry) => entry.slug?.startsWith("group/"));
+    return group.entries?.some((entry) => codexPlusIsModelGroup(entry.slug, entry.groupId));
   }
 
   /** 自定义供应商没有品牌资源时，用稳定的名称头像区分不同账号。 */
@@ -39968,7 +39975,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const entry = item.slug ? bySlug.get(item.slug)
         : byKey.get(item.k) || byKey.get(codexPlusModelPickerNormalizeLoose(item.name));
       // 旧记录没存路由身份时，同名路由组可能已被删除重建，不能猜成当前这一组。
-      if (!item.slug && entry?.slug.startsWith("group/")) continue;
+      if (!item.slug && entry && codexPlusIsModelGroup(entry.slug, entry.groupId)) continue;
       if (entry && !matched.includes(entry)) matched.push(entry);
       if (matched.length >= 2) break;
     }

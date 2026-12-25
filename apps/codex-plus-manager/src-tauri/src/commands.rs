@@ -10495,6 +10495,19 @@ fn persist_repo_skill_cache(cache: &RepoSkillEntries) {
 }
 
 #[tauri::command]
+pub async fn open_local_project_thread(project: String) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::task_board::open_local_project_thread(&project)
+    })
+    .await
+    {
+        Ok(Ok(())) => ok("", json!({})),
+        Ok(Err(error)) => failed(&error.to_string(), json!({})),
+        Err(error) => failed(&error.to_string(), json!({})),
+    }
+}
+
+#[tauri::command]
 pub fn open_external_url(url: String) -> CommandResult<Value> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {

@@ -72,9 +72,10 @@ describe("model/list first page beyond 100 entries (#2910)", () => {
       async sendRequest(method: string, params: { includeHidden?: boolean; cursor?: string | null; limit?: number }) {
         requests.push({ method, params });
         const limit = params?.limit ?? 100;
+        const start = Number(params.cursor ?? 0);
         return {
-          data: names.slice(0, limit).map((model) => ({ model, id: model, displayName: model, hidden: false })),
-          nextCursor: String(limit),
+          data: names.slice(start, start + limit).map((model) => ({ model, id: model, displayName: model, hidden: false })),
+          nextCursor: start + limit < names.length ? String(start + limit) : null,
         };
       }
     }
@@ -85,6 +86,29 @@ describe("model/list first page beyond 100 entries (#2910)", () => {
 
     assert.deepEqual(requests, [{ method: "model/list", params: { includeHidden: true, cursor: null, limit: 100 } }]);
     assert.deepEqual(page.data.map((entry: { model: string }) => entry.model), names);
+    assert.equal(page.nextCursor, "100");
+
+    // 新版客户端也可能继续翻页，再把多页拼入本地账号查询。后页仍需保留原生游标和内容。
+    const tail = await new Client().sendRequest("model/list", { includeHidden: true, cursor: page.nextCursor, limit: 100 });
+    assert.equal(tail.nextCursor, null);
+    assert.deepEqual(tail.data.map(entry => entry.model), names.slice(100));
+    const query = {
+      queryKey: ["models", "list", "local", "chatgpt", 100],
+      state: { data: { data: [...page.data, ...tail.data], nextCursor: null } },
+    };
+    let writes = 0;
+    window.__codexQueryClient = {
+      getQueryCache: () => ({ findAll: () => [query] }),
+      setQueryData(_key: unknown[], data: typeof query.state.data) {
+        writes += 1;
+        query.state.data = data;
+        return data;
+      },
+    };
+    api.syncNativeModelQueries();
+    api.syncNativeModelQueries();
+    assert.equal(writes, 1);
+    assert.deepEqual(Array.from(query.state.data.data, entry => entry.model), names);
   });
 });
 
@@ -143,8 +167,8 @@ describe("gateway Agent default in the native model list", () => {
     const window = runtime();
     const api = window.__codexPlusServiceTierTest;
     const native = { model: "gpt-5.6-terra", isDefault: true };
-    const target = "group/main";
-    const queries = [["local", "personal"], ["local", "team"], ["remote", "personal"]].map(([host, catalog]) => ({
+    const target = "cpx-route-1234567890abcdef";
+    const queries = [["local", "chatgpt"], ["local", "team"], ["remote", "personal"]].map(([host, catalog]) => ({
       queryKey: ["models", "list", host, catalog],
       state: { data: { data: [native], nextCursor: "next" }, dataUpdatedAt: 123 },
     }));
@@ -184,9 +208,10 @@ describe("gateway Agent default in the native model list", () => {
     const api = window.__codexPlusServiceTierTest;
     const native = { model: "native", displayName: "Native" };
     const group = Object.freeze({ model: "group/unlisted", displayName: "group/unlisted", description: "Original description" });
+    const alias = Object.freeze({ model: "cpx-route-1234567890abcdef", displayName: "旧名称" });
     const query = {
       queryKey: ["models", "list", "local", "personal"],
-      state: { data: { data: [native, group] }, dataUpdatedAt: 123 },
+      state: { data: { data: [native, group, alias] }, dataUpdatedAt: 123 },
     };
     let writes = 0;
     window.__codexQueryClient = {
@@ -203,6 +228,7 @@ describe("gateway Agent default in the native model list", () => {
       models: [native.model],
       modelMetadata: {
         [group.model]: { displayName: "Friendly group", description: "Updated description", hidden: true },
+        [alias.model]: { displayName: "中文组", codex_plus_group_id: "codex-plus-gateway-groups" },
         "group/absent": { displayName: "Absent group" },
       },
       sources: [{ id: "relay-profile:codex-plus-gateway" }],
@@ -214,6 +240,7 @@ describe("gateway Agent default in the native model list", () => {
     assert.deepEqual(query.state.data.data.filter(row => row.model.startsWith("group/")), [
       { ...group, displayName: "Friendly group", description: "Updated description" },
     ]);
+    assert.equal(query.state.data.data.find(row => row.model === alias.model)?.displayName, "中文组");
 
     api.setBackendSettings({
       relayProfilesEnabled: true, activeRelayId: "codex-plus-gateway",

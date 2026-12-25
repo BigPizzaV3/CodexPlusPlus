@@ -454,6 +454,39 @@ fn apply_auto_status_writes_the_new_status_once() {
 }
 
 #[test]
+fn local_project_thread_selects_codex_mode_and_only_encodes_the_chosen_directory() {
+    use codex_plus_core::task_board::open_local_project_thread;
+
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("本地 项目&prompt=other#1");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("file.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    set_codex_home_for_tests(Some(temp.path().join("codex-home")));
+    let opened = open_local_project_thread(project.to_str().unwrap());
+    let rejected =
+        [".", "codex://threads/new", file.to_str().unwrap()].map(open_local_project_thread);
+    let links = take_opened_links_for_tests();
+    set_codex_home_for_tests(None);
+    opened.unwrap();
+    assert!(rejected.iter().all(Result::is_err));
+    assert_eq!(links.len(), 1);
+    let url = reqwest::Url::parse(&links[0]).unwrap();
+    assert_eq!(url.scheme(), "codex");
+    assert_eq!(url.host_str(), Some("threads"));
+    assert_eq!(url.path(), "/new");
+    assert_eq!(url.fragment(), None);
+    assert_eq!(
+        url.query_pairs().collect::<Vec<_>>(),
+        vec![
+            ("mode".into(), "codex".into()),
+            ("path".into(), project.to_str().unwrap().into()),
+        ]
+    );
+}
+
+#[test]
 fn start_opens_a_new_thread_link_and_the_board_reports_linked_runs() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();

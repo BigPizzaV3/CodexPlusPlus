@@ -253,7 +253,7 @@ it("兼容旧身份缓存，但忽略其中的展开状态和导航状态", asyn
 });
 
 async function navigationRuntime() {
-  const source = await readShard();
+  const source = await readFile(new URL("./70-model-catalog.js", SHARD_URL), "utf8") + await readShard();
   let focused = "";
   const element = (id: string, selected = false) => {
     const attributes = new Map<string, string>();
@@ -307,6 +307,7 @@ async function navigationRuntime() {
     "codexPlusModelPickerGroups",
     "codexPlusModelPickerUniqueGroupIds",
     "codexPlusModelPickerSelectedRow",
+    "codexPlusIsModelGroup",
     "codexPlusModelPickerMemberGroup",
     "codexPlusModelPickerShell",
     "codexPlusModelPickerContainer",

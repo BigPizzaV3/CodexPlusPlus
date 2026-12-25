@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
 import { t } from "./i18n";
 import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
@@ -73,9 +74,27 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
   const pending = chosen !== null && chosen !== current;
   // 「解锁更多入口」只属于已经生效的纯 API；还没点「应用」时不能提前改。
   const pureApi = value === "none" && !pending;
+  const localProjectAvailable = !pending && value.startsWith("account:")
+    && form?.relayProfilesEnabled && form.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const unlocked = pureApi && Boolean(state?.localLogin);
   const [repairing, setRepairing] = useState(false);
-  const busy = loading || saving || restarting || repairing;
+  const [openingProject, setOpeningProject] = useState(false);
+  const busy = loading || saving || restarting || repairing || openingProject;
+  const startLocalThread = async () => {
+    if (busy || !localProjectAvailable) return;
+    setOpeningProject(true);
+    setError("");
+    try {
+      const project = await open({ directory: true, multiple: false, title: t("选择工作目录") });
+      if (!project) return;
+      const result = await invoke<{ status: string; message: string }>("open_local_project_thread", { project });
+      if (result.status !== "ok") setError(t(result.message));
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setOpeningProject(false);
+    }
+  };
   const repairAccount = metadataRepairAccount(state, pending);
   const repair = async () => {
     if (busy || !repairAccount) return;
@@ -201,6 +220,14 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
           <RefreshCw className={loading ? "animate-spin" : ""} />
         </button>
       </CxRow>
+      {localProjectAvailable ? (
+        <CxRow title={t("本地 Codex 对话")} detail={t("ChatGPT 的 Work 新对话可能只显示云端模型。选择本地项目后，可使用聚合供应商、模型组和对应的思考强度。")}>
+          <button className="cx-secondary" disabled={busy} onClick={() => void startLocalThread()} type="button">
+            {openingProject ? <Loader2 className="animate-spin" /> : null}
+            {t("选择项目并新建")}
+          </button>
+        </CxRow>
+      ) : null}
       {pureApi ? (
         <CxRow
           className="native-auth-unlock"

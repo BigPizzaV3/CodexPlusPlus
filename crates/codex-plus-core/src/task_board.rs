@@ -439,6 +439,18 @@ pub fn new_thread_link(task: &Task) -> String {
     link
 }
 
+/// 明确选择本地 Codex 项目，避免桌面端沿用上一次的 ChatGPT Work 新对话入口。
+pub fn open_local_project_thread(project: &str) -> anyhow::Result<()> {
+    let path = Path::new(project);
+    if !path.is_absolute() || !path.is_dir() {
+        bail!("请选择存在的本地项目目录。");
+    }
+    open_link(&format!(
+        "codex://threads/new?mode=codex&path={}",
+        percent_encode(project)
+    ))
+}
+
 /// 消息里第一个 `[T-数字]` 的编号。
 pub fn task_marker_id(text: &str) -> Option<u64> {
     let head: String = text.chars().take(MARKER_SCAN_CHARS).collect();
@@ -821,6 +833,10 @@ fn pick_folder(initial: Option<&str>) -> anyhow::Result<Option<String>> {
 }
 
 fn open_link(url: &str) -> anyhow::Result<()> {
+    if let Some(opened) = overrides().opened.as_mut() {
+        opened.push(url.to_owned());
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         crate::windows_open_url(url)
@@ -1002,11 +1018,7 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
         "delete" => delete_task(&dir, id()?)?,
         "start" => {
             let task = read_task(&dir, id()?)?;
-            let link = new_thread_link(&task);
-            let recorded = overrides().opened.as_mut().map(|opened| opened.push(link.clone())).is_some();
-            if !recorded {
-                open_link(&link)?;
-            }
+            open_link(&new_thread_link(&task))?;
         }
         // 用系统窗口给任务选项目目录，选好直接写进任务；取消时什么都不改。
         "pickProject" => {

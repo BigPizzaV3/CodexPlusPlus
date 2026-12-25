@@ -992,6 +992,39 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
 });
 
+test("账号聚合从选中的本机项目新建 Codex 对话，取消选择不启动也不更改登录身份", async () => {
+  const auth = component("NativeAuthControl", parse(readSource("./NativeAuthControls.tsx")));
+  const available = (overrides: Props) => evaluate(initial("localProjectAvailable", auth), {
+    form: { relayProfilesEnabled: true, activeRelayId: managedId }, CODEX_GATEWAY_RELAY_ID: managedId,
+    value: "account:fixture", pending: false, ...overrides,
+  });
+  assert.equal(available({}), true);
+  assert.equal(available({ pending: true }), false);
+  assert.equal(available({ value: "none" }), false);
+  assert.equal(available({ form: { relayProfilesEnabled: true, activeRelayId: "direct" } }), false);
+  const calls: unknown[] = [];
+  const errors: string[] = [];
+  const opening: boolean[] = [];
+  let project: string | null = null;
+  const start = evaluate(initial("startLocalThread", auth), {
+    busy: false, localProjectAvailable: true,
+    setOpeningProject: (value: boolean) => opening.push(value),
+    setError: (value: string) => errors.push(value),
+    open: async () => project,
+    invoke: async (command: string, args: Props) => {
+      calls.push([command, args]);
+      return { status: "failed", message: "打开失败" };
+    },
+  });
+  await start();
+  assert.deepEqual(calls, []);
+  project = "/tmp/项目 一";
+  await start();
+  assert.deepEqual(calls, [["open_local_project_thread", { project }]]);
+  assert.deepEqual(opening, [true, false, true, false]);
+  assert.equal(errors.at(-1), "打开失败");
+});
+
 test("Windows 聚合用纯 API 时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {
   const auth = component("NativeAuthControl", parse(readSource("./NativeAuthControls.tsx")));
   const notice = (overrides: Props = {}) => evaluate(initial("notice", auth), {

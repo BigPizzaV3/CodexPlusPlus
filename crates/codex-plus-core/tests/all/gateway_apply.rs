@@ -1748,6 +1748,98 @@ fn codex_rejects_a_pinned_default_with_an_unwritable_provider_id() {
     );
 }
 
+#[test]
+fn local_codex_keeps_custom_groups_and_compaction_limits_across_login_modes() {
+    let _state = crate::common::IsolatedTestState::new();
+    for signed_in in [false, true] {
+        let fixture = fixture(57459);
+        let ctx = &fixture.ctx;
+        std::fs::create_dir_all(&ctx.codex_home).unwrap();
+        ctx.settings
+            .save(&BackendSettings {
+                relay_profiles_enabled: true,
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        if signed_in {
+            std::fs::write(
+                ctx.codex_home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"fixture","access_token":"fixture","refresh_token":"fixture","account_id":"local-test"}}"#,
+            ).unwrap();
+        }
+        let provider = ProviderInput {
+            name: "Relay".into(),
+            base_url: "https://relay.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "model-0".into(),
+            model_list: (0..105)
+                .map(|i| format!("model-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..deepseek_input()
+        };
+        create_provider(&ctx.gateway, &provider, "custom", None).unwrap();
+        ctx.gateway
+            .update(|gateway| {
+                let provider = &mut gateway.providers[0];
+                provider
+                    .model_windows
+                    .insert("deepseek-v4-pro".into(), 288_000);
+                provider
+                    .auto_compact
+                    .models
+                    .insert("deepseek-v4-pro".into(), 90.0);
+                Ok(())
+            })
+            .unwrap();
+        let (_, id) = save_group(
+            &ctx.gateway,
+            &GroupInput {
+                name: "本地组".into(),
+                mode: GroupMode::InOrder,
+                members: vec![GroupMember {
+                    model: "deepseek-v4-pro".into(),
+                    weight: 1,
+                }],
+                ..GroupInput::default()
+            },
+        )
+        .unwrap();
+        enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["model_provider"].as_str() == Some("openai"),
+            signed_in
+        );
+        assert!(config.get("model_auto_compact_token_limit").is_none());
+        let catalog = codex_catalog(ctx);
+        let models = catalog["models"].as_array().unwrap();
+        assert!(models.len() > 100);
+        let slug = codex_plus_core::gateway::route::codex_transport_model(&format!("group/{id}"));
+        let group = models.iter().find(|model| model["slug"] == slug).unwrap();
+        assert_eq!(group["display_name"], "本地组");
+        assert_eq!(group["codex_plus_group_id"], "codex-plus-gateway-groups");
+        assert_eq!(group["visibility"], "list");
+        assert!(
+            group["supported_reasoning_levels"]
+                .as_array()
+                .is_some_and(|levels| !levels.is_empty())
+        );
+        for model in [
+            group,
+            models
+                .iter()
+                .find(|model| model["slug"] == "deepseek-v4-pro")
+                .unwrap(),
+        ] {
+            assert_eq!(model["context_window"], 288_000);
+            assert_eq!(model["auto_compact_token_limit"], 259_200);
+        }
+    }
+}
+
 /// 网关模式给 Codex 的模型目录与直连模式的按模型聚合一样：显示名、推理档位、按供应商分组，
 /// 模型组单独一组。没有内置元数据的模型（第三方的 claude-*）也要有推理档位。
 #[test]
