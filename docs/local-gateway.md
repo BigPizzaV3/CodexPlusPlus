@@ -329,9 +329,9 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
 - 账号类凭据都带 `codex_plus_account` / `codex_plus_gateway` 标记，与各 Agent 自己的登录互不影响。
 - 不接入：Claude 订阅（Anthropic 条款只允许官方客户端使用订阅凭据，且不做绕过其第三方流量识别的处理）。
 - **OpenCode Go / Zen**（预设，用 OpenCode 控制台的 Key；也可在「导入…」里用 `opencode auth login` 保存在
-  `~/.local/share/opencode/auth.json` 的 Key）：同一个网关里每个模型只在一种协议上提供，网关按 models.dev 目录（与价格表
-  共用的缓存）逐个模型切换协议和地址——GPT / Grok / Muse 走 Responses，Claude、MiniMax、部分 Qwen 走 Anthropic，
-  其余走 Chat；目录里没有的按模型名推断。每个请求带 `x-opencode-session`（按对话保持不变，缺了上游回 400）。
+  `~/.local/share/opencode/auth.json` 的 Key）：网关按 models.dev 目录逐个模型选择协议和地址，缺项按模型名推断。
+  GPT / Grok / Muse 走 Responses，Claude、MiniMax、部分 Qwen 走 Anthropic。目录标记为 Chat 的 OpenAI 兼容模型
+  可以显式选用 Responses。每个请求带 `x-opencode-session`（按对话保持不变，缺了上游回 400）。
   Gemini 模型只走 Google 接口、免费模型只对 OpenCode 自己开放，都不列出。
 - **私有接口订阅**（`gateway/subscriptions/`）：Cursor、Kiro、Zed、Command Code、Devin、Factory、
   Gemini Code Assist、Antigravity。每家实现 `Subscription`（登录、刷新、列模型、发对话），在池里是一个普通的
@@ -342,6 +342,27 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
   可在粘贴框里填）；Antigravity 账号有被 Google 停用的风险。
 - 国内厂商的编码套餐（Qoder、WorkBuddy、ZCode、Xiaomi MiMo 等）不内置。
 - 除 ChatGPT API 外，以上登录都是冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险。
+
+## OpenCode Go 聚合接入 DeepSeek-V4.1-Flash
+
+在 Codex 的「聚合」模式下使用 `deepseek-v4.1-flash`，可从下面这组设置开始。
+
+| 位置 | 建议 | 对请求的影响 |
+|---|---|---|
+| 供应商地址与协议 | 使用支持 Responses 的入口，例如 `https://opencode.ai/inference/go/openai/v1`，在供应商设置中选 Responses API | Go 预设默认选 Chat Completions。导入配置中的逐模型协议优先于供应商默认值。 |
+| Codex++ 设置 → 会话 | 只勾选「不发送环境信息里的当前时间」 | 减少每轮变化的时间文本。需要准确时间时可在任务里明确给出。保留工作目录、沙箱与审批、应用和协作模式说明。 |
+| 供应商 → 请求 | 原生 Responses 下关闭「前缀稳定层」 | 只有在 Codex++ 将请求转为 Chat Completions 时，这一层才会整理历史块和移除图片缩放提示。 |
+| 其余高级兼容选项 | 纯标准协议、搜索历史压缩兼容、本地压缩缓存复用、保留外部目录的 Lite 声明、严格 Responses 推理历史兼容、移除托管生图工具均先关闭 | 遇到对应的协议或工具兼容问题时，逐项开启并复测。 |
+| 模型配置 → 元数据 | 保留「匹配：DeepSeek」的内置值 | 原样保存沿用内置模板。清空并保存会撤销自定义覆盖，生成目录时仍可匹配到内置指令。 |
+
+`base_instructions` 是兼容字段，`model_messages.instructions_template` 是指令模板。两处文字相同时也能只发送一份。
+使用本机 Codex CLI 和模拟 Responses 上游验证内置条目时，请求的 `input` 里只有一份开发者指令。最终内容取决于
+Codex 版本和实际生效的模型目录。发送的指令占用上下文，固定前缀可以参与缓存，命中的 Token 仍占窗口。
+
+保存供应商并应用后，新建一条本地 Codex 会话。在「用量 → 请求」检查实际的**上游**路径。
+带有 [#3933 修复](https://github.com/BigPizzaV3/CodexPlusPlus/commit/2095c5b66) 的版本会保留选定的 `/responses`。
+如果仍是 `/chat/completions`，先核对运行版本、实际命中的供应商和逐模型协议。再在同一会话中连续发送几轮消息，
+比较输入 Token 和缓存读取量。上游的缓存策略及其回传的计数也会影响观察结果。
 
 ## 限制
 

@@ -2500,6 +2500,9 @@ function RelayProfileEditor({
                               placeholder={t("需要补充供应商模型信息时填写；不填则使用 Codex++ 默认配置（自动压缩 90%、图片原样发送）。从供应商的 models.json 或 model.json 复制，支持多个模型。")}
                               rows={7}
                             />
+                            {importPrefillSource === "builtin" && Boolean(metadataImportPreview?.metadata.base_instructions) ? (
+                              <p className="field-hint">{t("这里预填了内置模型指令。Codex 会按模板生成请求前缀，建议保留默认值。清空并保存会移除自定义覆盖。")}</p>
+                            ) : null}
                             {metadataImportError ? <div className="relay-model-metadata-import-error" role="alert">{metadataImportError}</div> : null}
                             {metadataImportPreview?.contextWindow && row.window.trim() && metadataImportPreview.contextWindow !== row.window.trim() ? (
                               <div className="relay-model-metadata-import-warning" role="status">
@@ -2892,7 +2895,7 @@ function RelayProfileEditor({
                     onChange={(event) => promptPrefix.onChange(event.currentTarget.checked)}
                     type="checkbox"
                   />
-                  <span><strong>{t("前缀稳定层")}</strong><small>{t("按供应商稳定可选历史块的顺序并移除成对 image_resize_notice；默认关闭，适合已确认上游支持的缓存场景。")}</small></span>
+                  <span><strong>{t("前缀稳定层")}</strong><small>{t("仅在转为 Chat Completions 时整理历史块顺序、移除 image_resize_notice。使用原生 Responses 时可保持关闭。")}</small></span>
                   <ToggleVisual />
                 </label>
                 <label
