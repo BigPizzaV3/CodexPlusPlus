@@ -355,9 +355,9 @@ Windows 上，供应商显式指定的代理或直连优先。未指定时按上
 | 其余高级兼容选项 | 纯标准协议、搜索历史压缩兼容、本地压缩缓存复用、保留外部目录的 Lite 声明、严格 Responses 推理历史兼容、移除托管生图工具均先关闭 | 遇到对应的协议或工具兼容问题时，逐项开启并复测。 |
 | 模型配置 → 元数据 | 保留「匹配：DeepSeek」的内置值 | 原样保存沿用内置模板。清空并保存会撤销自定义覆盖，生成目录时仍可匹配到内置指令。 |
 
-`base_instructions` 是兼容字段，`model_messages.instructions_template` 是指令模板。两处文字相同时也能只发送一份。
-使用本机 Codex CLI 和模拟 Responses 上游验证内置条目时，请求的 `input` 里只有一份开发者指令。最终内容取决于
-Codex 版本和实际生效的模型目录。发送的指令占用上下文，固定前缀可以参与缓存，命中的 Token 仍占窗口。
+`base_instructions` 是兼容字段，`model_messages.instructions_template` 是指令模板。用本机 Codex CLI 和模拟 Responses 上游验证时，
+内置条目的两段文字相同，请求的 `input` 里只有一份开发者指令。把两段文字设成不同内容后，请求采用了指令模板。
+最终内容取决于 Codex 版本和实际生效的模型目录。发送的指令占用上下文，固定前缀可以参与缓存，命中的 Token 仍占窗口。
 
 保存供应商并应用后，新建一条本地 Codex 会话。在「用量 → 请求」检查实际的**上游**路径。
 带有 [#3933 修复](https://github.com/BigPizzaV3/CodexPlusPlus/commit/2095c5b66) 的版本会保留选定的 `/responses`。

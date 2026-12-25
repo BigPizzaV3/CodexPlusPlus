@@ -3180,8 +3180,7 @@ ${count + 1}`;
       section: "vendor",
       apiKeyUrl: "https://console.x.ai"
     },
-    // OpenCode 的模型网关：Go 是按月订阅的开源编码模型，Zen 按量计费。每个模型只在一种协议上提供，
-    // 网关按 models.dev 目录逐个模型选协议，这里的协议只是占位。
+    // Go 按月订阅，Zen 按量计费。网关按目录逐模型选协议，OpenAI 兼容模型会保留用户选定的 Responses。
     {
       key: "opencode-go",
       name: "OpenCode Go",
