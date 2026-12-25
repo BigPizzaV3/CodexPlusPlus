@@ -3911,6 +3911,11 @@ async fn handle_protocol_proxy_connection_inner(
     if !upstream.is_success() {
         let status = upstream.status();
         let upstream_content_type = upstream.content_type.clone();
+        let retry_after = upstream.response.as_ref()
+            .and_then(|response| response.headers().get(reqwest::header::RETRY_AFTER))
+            .and_then(|header| header.to_str().ok())
+            .map(|value| format!("Retry-After: {value}\r\n"))
+            .unwrap_or_default();
         let upstream_body = upstream.read_body().await?;
         // 与成功分支一致：请求检查器也要能看到上游的错误原文（413 等）。
         if crate::gateway::capture::is_enabled() {
@@ -3947,7 +3952,9 @@ async fn handle_protocol_proxy_connection_inner(
             );
         }
         let body = serde_json::to_vec(&error)?;
-        write_http_response(stream, &status, "application/json; charset=utf-8", &body).await?;
+        write_http_response_with_usage(
+            stream, &status, "application/json; charset=utf-8", &body, &retry_after,
+        ).await?;
         log_helper_response(
             "helper.protocol_proxy_upstream_error",
             method,

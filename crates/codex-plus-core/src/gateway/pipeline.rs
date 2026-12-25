@@ -970,7 +970,7 @@ async fn attempt_pipeline(
             ),
         );
     }
-    response.response = None;
+    // 正文已缓存，保留上游响应头以便把 Retry-After 透传给客户端。
     // 本机内存压力拒绝（序列化失败或本机提交余量不足）：立刻短路，不记候选/测速失败，也不故障转移。
     if response
         .buffered_body
