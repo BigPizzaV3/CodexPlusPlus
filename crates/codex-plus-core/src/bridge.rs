@@ -897,7 +897,7 @@ const APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT: Duration = Duration::from_secs(1
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_ATTEMPTS: usize = 3;
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const APP_SERVER_CLIENT_CAPTURE_ON_CALL_FRAME: &str =
-    "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
+    "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;try{window.__codexPlusModelCatalogRuntime?.installAppServerClientPrototypePatch?.()}catch{}return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
 const APP_SERVER_CLIENT_CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const APP_SERVER_CLIENT_CAPTURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -2746,6 +2746,32 @@ assert.equal(run(throwingConstructor, {{}}), false);
 const throwingSetter = Object.defineProperty({{}}, '__codexPlusAppServerClientClass', {{set() {{throw Error('readonly');}}}});
 assert.equal(run(new AppServerClient(), throwingSetter), false);
 assert.equal(run(new AppServerClient(), null), false);
+let patchedClass = null;
+let patchCalls = 0;
+const withRuntime = {{
+  __codexPlusModelCatalogRuntime: {{
+    installAppServerClientPrototypePatch() {{
+      patchCalls += 1;
+      patchedClass = withRuntime.__codexPlusAppServerClientClass;
+    }},
+  }},
+}};
+assert.equal(run(new AppServerClient(), withRuntime), true);
+assert.equal(withRuntime.__codexPlusAppServerClientClass, AppServerClient);
+assert.equal(patchCalls, 1);
+assert.equal(patchedClass, AppServerClient);
+let throwingCalls = 0;
+const throwingPatch = {{
+  __codexPlusModelCatalogRuntime: {{
+    installAppServerClientPrototypePatch() {{
+      throwingCalls += 1;
+      throw Error('patch failed');
+    }},
+  }},
+}};
+assert.equal(run(new AppServerClient(), throwingPatch), true);
+assert.equal(throwingPatch.__codexPlusAppServerClientClass, AppServerClient);
+assert.equal(throwingCalls, 1);
 "#
         );
         let output = std::process::Command::new("node")

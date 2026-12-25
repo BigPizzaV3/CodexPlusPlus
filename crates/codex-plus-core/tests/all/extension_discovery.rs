@@ -708,6 +708,8 @@ async fn unreadable_local_extension_falls_back_to_conflict_and_can_be_reinstalle
         std::fs::create_dir_all(&local).unwrap();
         let oversized = std::fs::File::create(local.join("huge.bin")).unwrap();
         oversized.set_len(codex_plus_core::extension_discovery::PACKAGE_MAX_BYTES + 1).unwrap();
+        // Windows 下保留打开的文件句柄会导致 fs::rename 移动父目录报 Access is denied。
+        drop(oversized);
 
         let prepared = store.prepare_pinned(&endpoints, &manager, &pinned).await.unwrap();
         assert_eq!(prepared["conflict"]["source"], "local");

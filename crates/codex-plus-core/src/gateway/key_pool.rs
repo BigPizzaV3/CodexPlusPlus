@@ -170,6 +170,8 @@ pub fn classify_failure(
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     let quota_hint = has_quota_hint(&text);
     match status {
+        // 余额预留取决于本次请求：尝试下一个候选，原 Key 仍可接收较小的请求。
+        402 if is_balance_reservation_rejection(body) => FailureClass::Failover,
         402 => FailureClass::QuotaExhausted {
             reset_after: reset_after_from_body(&text)
                 .or_else(|| retry_after(headers))
@@ -214,6 +216,15 @@ pub fn classify_failure(
         408 | 500..=599 => FailureClass::ServerError,
         _ => FailureClass::Failover,
     }
+}
+
+fn is_balance_reservation_rejection(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").filter(|error| error.is_object()).unwrap_or(&value);
+    error["code"] == "insufficient_balance"
+        && error["estimatedOutputTokens"].as_u64().is_some_and(|tokens| tokens > 0)
 }
 
 /// `Retry-After`（秒数或 HTTP 日期）与 `retry-after-ms`。
@@ -1454,6 +1465,24 @@ mod tests {
     }
 
     #[test]
+    fn balance_reservation_rejection_fails_over_without_cooling_the_key() {
+        let key = KeyRef {
+            relay_id: "request-balance-reservation-test".into(),
+            key_id: "fixture".into(),
+            purpose: Default::default(),
+            fingerprint: 1,
+        };
+        let now = Instant::now();
+        let class = classify_failure(
+            402, &HeaderMap::new(),
+            br#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
+        );
+        assert!(record_failure(&key, "thinking-model", &class, now));
+        assert_eq!(cooling_remaining(&key, "thinking-model", now), None);
+        reset(&key.relay_id);
+    }
+
+    #[test]
     fn classify_failure_table() {
         let none = HeaderMap::new();
         let cases: Vec<(u16, HeaderMap, &str, FailureClass)> = vec![
@@ -1517,6 +1546,12 @@ mod tests {
                 none.clone(),
                 "{}",
                 FailureClass::QuotaExhausted { reset_after: None },
+            ),
+            (
+                402,
+                none.clone(),
+                r#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
+                FailureClass::Failover,
             ),
             (401, none.clone(), "{}", FailureClass::AuthInvalid),
             (

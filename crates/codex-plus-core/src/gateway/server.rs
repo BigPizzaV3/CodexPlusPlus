@@ -1650,6 +1650,10 @@ async fn handle_claude_messages(
             request_log.record_trace(&trace, response.status_code, wants_stream);
             if !response.is_success() {
                 let content_type = response.content_type.clone();
+                let retry_after = response.response.as_ref()
+                    .and_then(|upstream| upstream.headers().get(reqwest::header::RETRY_AFTER))
+                    .and_then(|header| header.to_str().ok())
+                    .map(str::to_owned);
                 let raw_body = if response.buffered_body.is_none()
                     && let Some(inner) = response.response.take()
                 {
@@ -1687,7 +1691,9 @@ async fn handle_claude_messages(
                         &body,
                     );
                 }
-                write_http_response(stream, &response.status(), JSON, &body).await?;
+                write_with_retry_after(
+                    stream, response.status_code, JSON, retry_after.as_deref(), &body,
+                ).await?;
                 stream.shutdown().await?;
                 return Ok(());
             }
