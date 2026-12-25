@@ -6474,6 +6474,11 @@ pub(crate) struct UpstreamWait<'a> {
 }
 
 impl<'a> UpstreamWait<'a> {
+    #[cfg(test)]
+    pub(crate) fn with_test_idle(idle: std::time::Duration) -> Self {
+        Self { live_request_id: None, idle }
+    }
+
     pub(crate) fn new(live_request_id: Option<&'a str>, settings: &crate::settings::BackendSettings) -> Self {
         Self { live_request_id, idle: upstream_stream_idle_timeout_for_settings(settings) }
     }

@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
+pub(crate) mod buffered_chat;
 pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
@@ -7280,6 +7281,46 @@ async fn open_responses_proxy_request_once(
                 && response_includes_upstream_reasoning(&upstream);
         }
 
+        let mut checked_chat_body = None;
+        let mut skip_chat_http_retry = false;
+        if buffered_mode
+            && auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
+            && is_stream
+            && wire_api == UpstreamWireApi::ChatCompletions
+            && !is_compaction_request
+            && !web_search_execution
+            && upstream_body["tools"].as_array().is_some_and(|tools| {
+                !tools.is_empty() && tools.iter().all(|tool| tool["type"] == "function")
+            })
+            && (upstream.status().is_success() || status_code == 502)
+        {
+            let wait = crate::launcher::UpstreamWait::new(live_request_id, &settings);
+            let retry_timeout = responses_request_header_timeout(
+                settings.upstream_stream_header_timeout_secs, false, false, via_gateway, &request_json,
+            );
+            let checked = buffered_chat::recover(
+                upstream, &upstream_body, &request_json, wait, retry_timeout, |body| {
+                    build_responses_upstream_request(
+                        &relay, &endpoint, body, wire_api, false, original_user_agent, beta_features,
+                        session_headers, official_credential.as_ref(),
+                    )
+                },
+            ).await?;
+            if let Some(reason) = checked.retry_reason {
+                request_attempt += 1;
+                retry_reasons.push(format!("chat_tool_nonstream_retry:{reason}"));
+            }
+            upstream = checked.response;
+            checked_chat_body = checked.body;
+            skip_chat_http_retry = checked.validation_failed || checked.retry_reason.is_some();
+            status_code = upstream.status().as_u16();
+            content_type = upstream.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+        }
+
         // 内置兼容回退也可能重建请求体；最终返回的 trace 绑定最后一次发送。
         request_trace.bind_upstream_model(&upstream_body);
         if let Some(id) = live_request_id {
@@ -7415,6 +7456,7 @@ async fn open_responses_proxy_request_once(
             let payload_shrink_exhausted =
                 status_code == 413 && payload_shrink_attempted_for == Some(attempt);
             if !owner_conflict
+                && !skip_chat_http_retry
                 && let Some(retry) = auto_retry.as_ref().filter(|retry| {
                     retry.retries_status(status_code)
                         && !(gateway_forced && status_code == 429)
@@ -7491,6 +7533,27 @@ async fn open_responses_proxy_request_once(
         {
             // buffered 模式会提前返回，也必须记录普通请求的逻辑上下文字段。
             local_compaction::remember(key, cache_context, exec_adapted);
+        }
+        if let Some(body) = checked_chat_body {
+            request_trace.attempts = request_attempt as u32;
+            fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
+            return Ok(UpstreamProxyResponse {
+                status_code,
+                content_type: "text/event-stream".to_string(),
+                is_stream: true,
+                wire_api: UpstreamWireApi::Responses,
+                compaction: false,
+                native_compaction_passthrough: false,
+                upstream_reasoning_included: false,
+                buffered_body: Some(body),
+                stream_prefix: Vec::new(),
+                request_trace: Some(request_trace),
+                response: None,
+                exec_adapted: false,
+                exec_outcome: None,
+                websocket: None,
+                web_search_context: None,
+            });
         }
         // 200 的流式响应也可能带着 response.failed（官方 server_overloaded
         // 就是先回 200 再在流里失败）。开了「请求避震」时在向 Codex 写出任何字节前先预读；
@@ -17489,17 +17552,30 @@ fn legacy_apply_patch_proxy_name(name: &str) -> Option<&'static str> {
 }
 
 fn reconstruct_custom_tool_call_input_with_context(
-    _tool_context: &CodexToolContext,
-    _upstream_name: &str,
+    tool_context: &CodexToolContext,
+    upstream_name: &str,
     arguments: &str,
 ) -> String {
-    reconstruct_custom_tool_call_input(arguments)
+    let input = reconstruct_custom_tool_call_input(arguments);
+    if tool_context.custom_tools.get(upstream_name)
+        .is_some_and(|spec| spec.kind == CodexCustomToolKind::ApplyPatch)
+        && let Some(fenced) = input.trim().strip_prefix("```")
+        && let Some((_, body)) = fenced.split_once('\n')
+        && let Some(patch) = body.strip_suffix("```")
+        && patch.trim_start().starts_with("*** Begin Patch")
+    {
+        return patch.trim().to_string();
+    }
+    input
 }
 
 fn reconstruct_custom_tool_call_input(arguments: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_string();
     };
+    if let Some(input) = value.as_str() {
+        return input.to_string();
+    }
     value
         .get("input")
         .map(response_output_text)
