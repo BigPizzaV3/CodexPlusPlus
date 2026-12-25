@@ -35,6 +35,12 @@ const QUOTA_MAX_COOLDOWN: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
 const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
+/// 上游「并发上限」类 429（`concurrency_limit_exceeded`，#3963）：不是额度耗尽，也不是持久的频率限流，
+/// 只是瞬时并发冲高，几秒内就恢复（实测几百毫秒到一秒半即可成功）。所以不按普通限流 5 秒起步指数退避，
+/// 而是只短冷却，让 `COOLING_WAIT_LIMIT` 内的冷却等待 / 客户端自身重试立刻接上，避免唯一 Key 被反复冷却
+/// 把 Codex 的重试次数耗光。上游明确给了 `Retry-After` 就照办，但同样压在这个上限内。
+const CONCURRENCY_LIMIT_COOLDOWN: Duration = Duration::from_secs(1);
+const CONCURRENCY_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(20);
 /// 连续多少次 5xx/连接失败后熔断供应商，以及熔断时长。
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_OPEN: Duration = Duration::from_secs(60);
@@ -155,6 +161,13 @@ pub fn classify_failure(
             reset_after: reset_after_from_body(&text)
                 .or_else(|| retry_after(headers))
                 .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
+        },
+        429 if text.contains("concurrency_limit_exceeded") => FailureClass::RateLimited {
+            retry_after: Some(
+                retry_after(headers)
+                    .map(|wait| wait.min(CONCURRENCY_LIMIT_RETRY_AFTER_MAX))
+                    .unwrap_or(CONCURRENCY_LIMIT_COOLDOWN),
+            ),
         },
         429 => FailureClass::RateLimited {
             retry_after: retry_after(headers)
@@ -2159,6 +2172,30 @@ mod tests {
                 "超大重置头值应按未提供处理: {value}"
             );
         }
+    }
+
+    /// 并发上限类 429（#3963）：短冷却，不按普通限流的 5 秒起步指数退避；
+    /// 上游给了 Retry-After 就照办，但压在并发冷却上限内。额度耗尽类 429 不受影响。
+    #[test]
+    fn concurrency_limit_exceeded_gets_short_cooldown() {
+        let body = br#"{"error":{"message":"You exceeded your concurrent request limit for this model","type":"rate_limit_error","code":"concurrency_limit_exceeded"}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_secs(1)) }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "60")]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_secs(20)) }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after-ms", "500")]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_millis(500)) }
+        );
+        let quota = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), quota),
+            FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(3600)) }
+        );
     }
 
     /// 额度耗尽正文里的 resets_at 时间戳溢出 Duration 时，不应 panic，应回退到 Retry-After。
