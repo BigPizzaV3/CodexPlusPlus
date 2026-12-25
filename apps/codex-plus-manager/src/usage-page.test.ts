@@ -66,7 +66,7 @@ test("请求日志为空时说明直连上游的记录范围及如何查看新�
   assert.match(requestLog, /切换为「聚合」后，经过本地服务的新请求会显示在这里/);
 });
 
-async function renderUsageViewWithSummary(summary: UsageSummary): Promise<string> {
+async function renderUsageViewWithSummary(summary: UsageSummary, commands: string[] = []): Promise<string> {
   const require = createRequire(import.meta.url);
   const bundled = await build({
     entryPoints: [fileURLToPath(new URL("./GatewayUsage.tsx", import.meta.url))],
@@ -93,6 +93,7 @@ async function renderUsageViewWithSummary(summary: UsageSummary): Promise<string
     if (id === "@tauri-apps/api/core") {
       return {
         invoke: async (command: string) => {
+          commands.push(command);
           if (command === "load_gateway_usage") return { status: "ok", message: "", ...summary };
           if (command === "load_gateway_balances") return { status: "ok", balances: [] };
           return { status: "ok", message: "" };
@@ -119,6 +120,16 @@ async function renderUsageViewWithSummary(summary: UsageSummary): Promise<string
   await new Promise((resolve) => setTimeout(resolve, 0));
   return renderToStaticMarkup(React.createElement(mod.exports.UsageView, props));
 }
+
+test("网关统计为空时仍提供直连用量入口，展开前不读取本机会话 (#3969)", async () => {
+  const commands: string[] = [];
+  const html = await renderUsageViewWithSummary({
+    totals: counts, days: [], byAgent: [], byProvider: [], byModel: [], costs: [],
+  }, commands);
+  assert.ok(commands.includes("load_gateway_usage"));
+  assert.ok(!commands.includes("load_codex_session_usage"));
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>本机会话（含直连）/);
+});
 
 test("用量页统计卡片各副标题在省略截断时均提供完整悬浮提示 (#3909)", async () => {
   const html = await renderUsageViewWithSummary({

@@ -2658,6 +2658,61 @@ body.gw-sorting * {
   margin-left: auto;
 }
 
+.shell .gw-session-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.shell .gw-session-source p {
+  flex: 1 1 320px;
+  margin: 0;
+}
+
+.shell .gw-session-source [aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.shell .gw-session-usage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 16px 18px;
+  font-size: var(--fs-body);
+}
+
+.shell .gw-session-usage p { margin: 0; }
+.shell .gw-session-usage > button { justify-self: center; }
+.shell .gw-session-scroll { overflow-x: auto; }
+
+.shell .gw-session-usage table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.shell .gw-session-usage :is(th, td) {
+  padding: 9px 8px;
+  font-weight: inherit;
+}
+
+.shell .gw-session-usage thead { color: var(--gw-mute); }
+.shell .gw-session-usage tbody tr { border-top: 1px solid var(--gw-line); }
+.shell .gw-session-usage .gw-session-total { font-weight: 600; }
+.shell .gw-session-usage tr:not(.gw-session-total) > :nth-child(-n+3),
+.shell .gw-session-usage .gw-session-total th { text-align: left; }
+.shell .gw-session-usage .gw-session-model {
+  min-width: 104px;
+  max-width: 220px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* 读用量中（第一次进来或切换时间段）：数字、图表和明细先变淡，读完恢复。 */
 .shell .gw-usage[data-loading] :is(.cx-stats, .gw-chart-card, .gw-usage-table) {
   opacity: 0.55;

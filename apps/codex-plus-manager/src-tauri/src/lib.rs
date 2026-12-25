@@ -660,6 +660,7 @@ pub fn run() {
             gateway_commands::save_agent_config,
             gateway_commands::read_relay_common_config,
             gateway_commands::load_gateway_usage,
+            gateway_commands::load_codex_session_usage,
             gateway_commands::clear_gateway_usage,
             gateway_commands::load_gateway_balances,
             gateway_commands::probe_gateway_provider_billing,

@@ -3517,7 +3517,8 @@ impl SettingsStore {
         Ok(settings)
     }
 
-    pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+    /// 检查本机历史读取权限及其授权记录，不加载或归一化供应商配置。
+    pub fn usage_history_enabled(&self) -> anyhow::Result<bool> {
         match self.read_contents()? {
             Some(contents) => Ok(self.parse_contents(&contents)?.usage_history_enabled),
             None => Ok(BackendSettings::default().usage_history_enabled),

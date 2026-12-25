@@ -14,6 +14,8 @@ use time::{Date, Duration, format_description::well_known::Iso8601};
 use crate::gateway::store::{GatewaySettings, ProviderPrice};
 use crate::request_log::RequestLogEntry;
 
+pub mod sessions;
+
 const USAGE_FILE: &str = "gateway-usage.json";
 const UNDATED_USAGE_DAY: &str = "1970-01-01";
 const MAX_CHART_DAYS: i64 = 3700;
@@ -268,26 +270,13 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
-                // 供应商现价、存档价都拿不到时才考虑公开价格表（models.dev，美元）兜底：
-                // 仅限已删除（退出/移除）且没有任何价格存档的供应商，用户刻意不配价的
-                // 在用供应商不兜底，避免被强行按美元公开价计费，也无法通过清空单价关闭估算（#3464）。
-                let price = match gateway.provider(&row.provider_id) {
-                    Some(provider) => provider.price_for(&row.model).cloned(),
-                    None => gateway
-                        .forgotten_price_for(&row.provider_id, &row.model)
-                        .cloned()
-                        .or_else(|| {
-                            if gateway.forgotten_prices.contains_key(&row.provider_id) {
-                                return None;
-                            }
-                            let resolved = catalog.get_or_insert_with(|| fallback());
-                            let catalog = resolved.as_deref();
-                            fallback_price_cache
-                                .entry(row.model.as_str())
-                                .or_insert_with(|| public_price_for(catalog, &row.model))
-                                .clone()
-                        }),
-                };
+                let price = usage_price(gateway, &row.provider_id, &row.model, || {
+                    let catalog = catalog.get_or_insert_with(|| fallback()).as_deref();
+                    fallback_price_cache
+                        .entry(row.model.as_str())
+                        .or_insert_with(|| public_price_for(catalog, &row.model))
+                        .clone()
+                });
                 let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
                 let provider_label = current_names.get(row.provider_id.as_str())
@@ -425,6 +414,22 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     let mut costs = Vec::new();
     add_cost(&mut costs, &effective, &counts);
     costs.pop()
+}
+
+/// 仅在没有在用供应商和价格存档时查公开价，保留用户清空单价以关闭估算的选择（#3464）。
+fn usage_price(
+    gateway: &GatewaySettings,
+    provider_id: &str,
+    model: &str,
+    fallback: impl FnOnce() -> Option<ProviderPrice>,
+) -> Option<ProviderPrice> {
+    if let Some(provider) = gateway.provider(provider_id) {
+        return provider.price_for(model).cloned();
+    }
+    if gateway.forgotten_prices.contains_key(provider_id) {
+        return gateway.forgotten_price_for(provider_id, model).cloned();
+    }
+    fallback()
 }
 
 /// 按公开价格表（models.dev）兜底查一个模型的估算价格；表格没给或没传时为空。

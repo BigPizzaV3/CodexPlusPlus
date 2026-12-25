@@ -2,7 +2,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { appConfirm } from "./app-dialog";
-import { ChartColumn, ChartLine, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { ChartColumn, ChartLine, ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { getLanguage, t, tf } from "./i18n";
 import {
   agentName,
@@ -34,6 +34,7 @@ import { cachedProviderBalances, loadProviderBalances, subscribeProviderBalances
 import { CxCard, CxEmpty, CxRow, CxSection, CxStats } from "./cx-layout";
 import { Menu, MenuItem } from "./ManagementPages";
 import { UsageVisuals } from "./UsageVisuals";
+import { CodexSessionUsage } from "./CodexSessionUsage";
 import { QuotaCards } from "./ProviderQuotaPanel";
 import { onTabListKeyDown } from "./tablist-keys";
 import { clampUsageViewport, dragUsageViewport, type UsageViewport } from "./usage-chart-viewport";
@@ -53,6 +54,10 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   const [loading, setLoading] = useState(false);
   const [split, setSplit] = useState<"provider" | "model" | "agent">("provider");
   const [chartStyle, setChartStyle] = useState<"bar" | "line">("bar");
+  const [showSessions, setShowSessions] = useState(false);
+  const [sessionRefresh, setSessionRefresh] = useState(0);
+  const sessionId = useId();
+  const refreshSessions = () => setSessionRefresh(value => value + 1);
 
   // 每次读取的序号：快速切换范围时，先发出的请求可能后回来，只认最后一次的结果。
   const latest = useRef(0);
@@ -141,7 +146,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
             </button>
           ))}
         </div>
-        <button aria-label={t("刷新")} className="gw-icon-button gw-usage-refresh" onClick={() => { void load(range); void loadBalances(true); }} title={t("刷新")} type="button">
+        <button aria-label={t("刷新")} className="gw-icon-button gw-usage-refresh" onClick={() => { void load(range); void loadBalances(true); refreshSessions(); }} title={t("刷新")} type="button">
           <RefreshCw className={`h-4 w-4 ${loading || loadingBalances ? "animate-spin" : ""}`} />
         </button>
       </TopbarActions>
@@ -179,7 +184,16 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
         ]}
       />
 
-      <p className="gw-muted">{t("这里统计经 Codex++ 本地服务或协议转换的请求。直连上游、未经过本地服务的请求不会计入。Token 按上报用量统计，订阅额度单独显示。")}</p>
+      <div className="gw-session-source">
+        <p className="gw-muted">{t("这里统计经 Codex++ 本地服务或协议转换的请求。直连上游、未经过本地服务的请求不会计入。Token 按上报用量统计，订阅额度单独显示。")}</p>
+        <button aria-expanded={showSessions} aria-controls={showSessions ? sessionId : undefined} className="cx-secondary"
+          onClick={() => setShowSessions(open => !open)} type="button">
+          {t("本机会话（含直连）")}<ChevronDown aria-hidden="true" />
+        </button>
+      </div>
+      {showSessions ? (
+        <CodexSessionUsage id={sessionId} key={range + sessionRefresh} range={range} onRetry={refreshSessions} />
+      ) : null}
       <CxCard className="gw-chart-card">
         <UsageChartPages label={t(range === "today" || range === "yesterday" ? "每小时 token" : "每天 token")}
           controls={<div className="mg-segmented gw-chart-format" role="group" aria-label={t("图表样式")}>
@@ -207,7 +221,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
                 danger
                 disabled={busy !== null}
                 onClick={() => void (async () => {
-                  if (await appConfirm(t("清空全部用量统计？请求日志不受影响。"), { title: t("清空统计"), confirmText: t("清空"), danger: true })) {
+                  if (await appConfirm(t("清空本地服务的用量统计？请求日志和本机会话历史都会保留。"), { title: t("清空统计"), confirmText: t("清空"), danger: true })) {
                     if (await run("usage:clear", "clear_gateway_usage", undefined, t("清空统计"))) void load(range);
                   }
                 })()}
