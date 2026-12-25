@@ -13,7 +13,7 @@ import { lookupPublicPrices } from "./ProviderExtrasDialog";
 import { Avatar } from "./gateway-ui";
 import { ProviderMetaSyncPanel } from "./ProviderMetaSyncPanel";
 import { filterModels } from "./provider-sync-model";
-import { windowPicks } from "./provider-meta-sync-model";
+import { windowPicks, windowText } from "./provider-meta-sync-model";
 import { useModalShell } from "./use-modal-shell";
 import "./ProviderFormDialog.css";
 
@@ -56,10 +56,10 @@ export function windowSummary(entry: GatewayPoolEntry): string {
   const parts: string[] = [];
   if (own) {
     const values = [...new Set(entry.models.map((model) => ownWindow(entry, model) ?? fallback).filter((value): value is number => Boolean(value)))].sort((a, b) => a - b);
-    const range = values.length > 1 ? `${formatTokens(values[0])}–${formatTokens(values[values.length - 1])}` : formatTokens(values[0]);
+    const range = values.length > 1 ? `${windowText(values[0])}–${windowText(values[values.length - 1])}` : windowText(values[0]);
     parts.push(tf("{0} / {1} 个模型 · {2}", [entry.models.filter((model) => ownWindow(entry, model) ?? fallback).length, entry.models.length, range]));
   } else if (fallback) {
-    parts.push(tf("所有模型 · {0}", [formatTokens(fallback)]));
+    parts.push(tf("所有模型 · {0}", [windowText(fallback)]));
   }
   const outputSummary = maxOutputSummary(entry);
   if (outputSummary) parts.push(outputSummary);
@@ -83,11 +83,6 @@ export function maxOutputSummary(entry: GatewayPoolEntry): string {
 export function withUnlistedWindows(entry: GatewayPoolEntry, shown: string[], windows: Record<string, number>): Record<string, number> {
   const kept = Object.entries(entry.modelWindows ?? {}).filter(([model]) => !shown.some((item) => item.toLowerCase() === model.toLowerCase()));
   return { ...Object.fromEntries(kept), ...windows };
-}
-
-/** 输入框里的写法：1000000 → 1M，200000 → 200K。 */
-function windowText(value: number | null | undefined): string {
-  return value ? formatTokens(value) : "";
 }
 
 export function ProviderWindowsDialog({

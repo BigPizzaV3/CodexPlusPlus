@@ -8,11 +8,26 @@ import {
   normalizePreview,
   reasoningPicks,
   windowPicks,
+  windowText,
   type MetaSyncPreview,
 } from "./provider-meta-sync-model.ts";
+import { parseContextWindow } from "./gateway-model.ts";
+import { autoCompactPercentToTokenLimit } from "./model-metadata.ts";
 import { EN_BACKEND_PATTERNS, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+
+test("窗口编辑和上游同步保留精确 Token 数与压缩阈值（#3960）", () => {
+  assert.equal(windowText(undefined), "");
+  assert.equal(windowText(null), "");
+  assert.equal(windowText(288_000), "288K");
+  assert.equal(windowText(1_000_000), "1M");
+  for (const [tokens, limit] of [[288_000, 259_200], [1_048_576, 943_718], [262_144, 235_930], [128_512, 115_661]]) {
+    const saved = parseContextWindow(windowText(tokens));
+    assert.equal(saved, tokens);
+    assert.equal(autoCompactPercentToTokenLimit(String(saved), "90"), limit);
+  }
+});
 
 const preview: MetaSyncPreview = normalizePreview({
   upstreamModels: 3,

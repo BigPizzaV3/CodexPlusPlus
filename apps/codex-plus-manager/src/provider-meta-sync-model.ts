@@ -1,6 +1,13 @@
 /** 「从上游同步上下文窗口 / 思考等级」（#2807）的勾选口径：和「从上游同步模型列表」一样先看差异、
  * 勾选后才写入。现值是用户手动设的默认不勾（可勾选覆盖），其余默认勾上。 */
-import { formatTokens } from "./gateway-model.ts";
+import { formatTokens, parseContextWindow } from "./gateway-model.ts";
+
+/** 只有能还原原值时才用缩写。用量摘要会取整，填回编辑框会改变窗口和压缩阈值。 */
+export function windowText(value: number | null | undefined): string {
+  if (!value) return "";
+  const short = formatTokens(value);
+  return parseContextWindow(short) === value ? short : String(value);
+}
 
 /** 模型现在的值从哪来（后端 `CurrentSource`）。 */
 export type MetaCurrentSource = "custom" | "synced" | "providerDefault" | "builtin" | "none";
@@ -85,12 +92,12 @@ export function changeRows(preview: MetaSyncPreview, kind: MetaSyncKind, default
   if (kind === "windows") {
     return preview.windows.map((change) => ({
       model: change.model,
-      next: formatTokens(change.window),
-      current: change.current ? formatTokens(change.current) : "",
+      next: windowText(change.window),
+      current: windowText(change.current),
       currentSource: change.currentSource,
       source: change.source,
       manual: change.manual,
-      options: change.options.length > 1 ? change.options.map(formatTokens).join(" / ") : "",
+      options: change.options.length > 1 ? change.options.map(windowText).join(" / ") : "",
     }));
   }
   return preview.reasoning.map((change) => ({
