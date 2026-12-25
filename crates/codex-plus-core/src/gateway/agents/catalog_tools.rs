@@ -457,11 +457,30 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
 const DSH_MANAGED_ROUTE_KEYS: &[&str] =
     &["displayName", "apiKeyEnv", "api", "baseURL", "models", "reasoning"];
 
+/// 路由卡名是否属于拆出来的上游卡（`codexplus-<id>`）。
+fn is_dsh_split_route_key(key: &str) -> bool {
+    key.strip_prefix(PROVIDER_ID)
+        .is_some_and(|rest| rest.starts_with('-') && rest.len() > 1)
+}
+
+/// 路由卡名是否属于 Codex++ 托管的命名空间（旧单卡 / 公共卡 `codexplus` 或 `codexplus-<id>`）。
+fn is_dsh_managed_route_key(key: &str) -> bool {
+    key == PROVIDER_ID || is_dsh_split_route_key(key)
+}
+
+/// 来源里的 `providers` 是否仍为旧版单卡状态（存在 `codexplus`，且尚无任何 `codexplus-*` 拆分卡）。
+fn dsh_source_is_legacy_single_card(source: &str) -> bool {
+    let doc = YamlDoc::parse(source);
+    let keys = yaml_child_keys(&doc, "providers");
+    keys.iter().any(|key| key == PROVIDER_ID) && !keys.iter().any(|key| is_dsh_split_route_key(key))
+}
+
 /// 用户写在我们路由上的非托管字段：(键名, 去掉缩进的整段 YAML)。
 /// 块外 / profile 里的配置优先于上一次接入块里的同名字段。
 ///
-/// 按上游拆成多张卡后，旧版单卡 `codexplus` 上的用户字段（如 `retryPolicy`）会迁移到
-/// 每张新卡上；具体卡上自己写的字段优先于旧卡上的同名字段。
+/// 按上游拆成多张卡后，仅当来源仍是旧版单卡 `codexplus`（尚未拆出 `codexplus-*`）时，
+/// 才把旧卡上的用户字段（如 `retryPolicy`）迁移到每张新卡；已拆卡后各卡只读自身字段，
+/// 避免多上游公共卡 `codexplus` 上的设置串门污染到单供应商卡。
 fn dsh_route_extras(sources: &[Option<&str>], route_key: &str) -> Vec<(String, String)> {
     let mut extras: Vec<(String, String)> = Vec::new();
     let mut collect = |source: Option<&str>, key: &str| {
@@ -478,7 +497,9 @@ fn dsh_route_extras(sources: &[Option<&str>], route_key: &str) -> Vec<(String, S
     };
     if route_key != PROVIDER_ID {
         for source in sources {
-            collect(*source, PROVIDER_ID);
+            if source.is_some_and(dsh_source_is_legacy_single_card) {
+                collect(*source, PROVIDER_ID);
+            }
         }
     }
     for source in sources {
@@ -706,12 +727,25 @@ fn dsh_block_with(
 ) -> String {
     let groups = dsh_route_groups(&wiring.models);
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
-    if groups.iter().any(|group| group.key != PROVIDER_ID) {
-        // 旧版把全部模型放在单卡 `codexplus` 里；拆成按上游的卡后旧卡不再保留，
-        // 免得它带着过期的模型清单继续出现在 DSH 选择器里（用户字段已迁移到新卡）。
-        yaml_set_child(&mut config, "providers", PROVIDER_ID, None);
+    // 清理 user_config 里 Codex++ 托管命名空间下的旧卡（旧版单卡 `codexplus` 与已删供应商遗留的
+    // `codexplus-*` 覆盖），免得过期清单或残缺条目继续留在配置里触发 DSH 校验失败；
+    // 用户自定义字段仍从原始 `previous_config` / `user_config` 提取。
+    for key in yaml_child_keys(&config, "providers") {
+        if is_dsh_managed_route_key(&key) {
+            yaml_set_child(&mut config, "providers", &key, None);
+        }
     }
-    for group in &groups {
+    let sources = [previous_config, user_config];
+    let mut write_route = |key: &str, route: &Value| {
+        let extras = dsh_route_extras(&sources, key);
+        yaml_set_child(&mut config, "providers", key, Some(route));
+        if !extras.is_empty() {
+            let text: String = extras.into_iter().map(|(_, text)| text).collect();
+            yaml_extend_child(&mut config, "providers", key, &text);
+        }
+    };
+    // `yaml_set_child` 新增子键插在映射开头；倒序写入才能让最终卡片顺序与 `Wiring.models` 一致。
+    for group in groups.iter().rev() {
         let group_models: Vec<ModelEntry> = group
             .models
             .iter()
@@ -722,16 +756,11 @@ fn dsh_block_with(
             .find(|model| model.id == wiring.default_model);
         let default_effort = dsh_route_default_effort(&group_models, main);
         let route = dsh_route_json(wiring, &group_models, &group.display_name, default_effort);
-        let extras = dsh_route_extras(&[previous_config, user_config], &group.key);
-        yaml_set_child(&mut config, "providers", &group.key, Some(&route));
-        if !extras.is_empty() {
-            let text: String = extras.into_iter().map(|(_, text)| text).collect();
-            yaml_extend_child(&mut config, "providers", &group.key, &text);
-        }
+        write_route(&group.key, &route);
     }
     if groups.is_empty() {
         let route = dsh_route_json(wiring, &[], &format!("{PROVIDER_NAME} 多上游"), None);
-        yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
+        write_route(PROVIDER_ID, &route);
     }
     let default_provider = groups
         .iter()
@@ -2492,6 +2521,33 @@ fn yaml_set_child(doc: &mut YamlDoc, top: &str, child: &str, value: Option<&Valu
     doc.set_block(top, strip_trailing_comments(&out.concat()));
 }
 
+/// YAML 顶层映射 `top`（块状映射）下全部二级键名；找不到或不是块状映射时为空。
+fn yaml_child_keys(doc: &YamlDoc, top: &str) -> Vec<String> {
+    let Some(block) = doc.block(top) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    if !line_value(lines[0]).is_empty() {
+        return Vec::new();
+    }
+    let Some(first_child) = lines[1..].iter().find(|line| is_content(line)) else {
+        return Vec::new();
+    };
+    let width = leading_spaces(first_child);
+    if width == 0 || first_child.trim_start().starts_with('-') {
+        return Vec::new();
+    }
+    lines[1..]
+        .iter()
+        .filter(|line| {
+            is_content(line)
+                && leading_spaces(line) == width
+                && !line.trim_start().starts_with('-')
+        })
+        .filter_map(|line| line_key(line.trim_start()))
+        .collect()
+}
+
 /// YAML 顶层映射 `top` 下二级键 `child`（块状映射）的各个子键：(键名, 去掉缩进后的整段文本)。
 /// 子键后面的列表项、更深的行、空行与注释都算在它那一段里。找不到或不是块状映射时为空。
 fn yaml_grandchild_entries(text: &str, top: &str, child: &str) -> Vec<(String, String)> {
@@ -3336,6 +3392,11 @@ mod tests {
         // 中文供应商 id 保留在卡名里（YAML 会加引号），显示名带供应商名字。
         assert!(block.contains("      \"codexplus-当然\":\n"), "{block}");
         assert!(block.contains("        displayName: \"Codex++ 当然\"\n"), "{block}");
+        // provider 卡保持 Wiring.models 的先后顺序（默认模型所在的上游卡排在最前）。
+        let capy_pos = block.find("      codexplus-capy:\n").unwrap();
+        let a6_pos = block.find("      codexplus-a6api:\n").unwrap();
+        let zh_pos = block.find("      \"codexplus-当然\":\n").unwrap();
+        assert!(capy_pos < a6_pos && a6_pos < zh_pos, "{block}");
         // 不再有旧版单卡。
         assert!(!block.contains("      codexplus:\n"), "{block}");
         // 模型只出现在自己上游的卡里。
@@ -3446,6 +3507,136 @@ mod tests {
         assert!(!capy_card.contains("reasoning: \"medium\""), "{block}");
         // a6api 卡只有自己的模型，不受 capy 卡影响，保留 medium。
         assert!(a6_card.contains("reasoning: \"medium\""), "{block}");
+    }
+
+    /// 已拆卡后，多上游公共卡 `codexplus` 上的用户字段不再串门污染单供应商卡，
+    /// 单供应商卡上删掉的字段也不会在下次刷新复活。
+    #[test]
+    fn dsh_block_does_not_leak_shared_card_extras_after_split() {
+        let mut model = wiring("dsh");
+        model.default_model = "shared-model".to_string();
+        model.models = vec![
+            entry_with_provider("shared-model", "Shared", None),
+            entry_with_provider("capy-model", "Capy Model", Some(("capy", "Capy"))),
+            entry_with_provider("a6-model", "A6 Model", Some(("a6api", "a6api"))),
+        ];
+        let previous = concat!(
+            "providers:\n",
+            "  codexplus:\n",
+            "    displayName: \"Codex++ 多上游\"\n",
+            "    streamIdleTimeoutMs: 90000\n",
+            "    retryPolicy:\n",
+            "      maxRetries: 5\n",
+            "  codexplus-capy:\n",
+            "    displayName: \"Codex++ Capy\"\n",
+            "  codexplus-a6api:\n",
+            "    displayName: \"Codex++ a6api\"\n",
+            "    retryPolicy:\n",
+            "      maxRetries: 2\n",
+        );
+        let block = dsh_block_with(&model, None, Some(previous));
+        let shared_card = dsh_card(&block, "codexplus");
+        let capy_card = dsh_card(&block, "codexplus-capy");
+        let a6_card = dsh_card(&block, "codexplus-a6api");
+        assert!(shared_card.contains("streamIdleTimeoutMs: 90000"), "{block}");
+        assert!(shared_card.contains("maxRetries: 5"), "{block}");
+        assert!(!capy_card.contains("streamIdleTimeoutMs:"), "{block}");
+        assert!(!capy_card.contains("retryPolicy:"), "{block}");
+        assert!(!a6_card.contains("streamIdleTimeoutMs:"), "{block}");
+        assert!(a6_card.contains("maxRetries: 2"), "{block}");
+        assert!(!a6_card.contains("maxRetries: 5"), "{block}");
+
+        // user_config 同时含公共卡和拆分卡时也不串门。
+        let user = concat!(
+            "providers:\n",
+            "  codexplus:\n",
+            "    streamIdleTimeoutMs: 45000\n",
+            "  codexplus-capy:\n",
+            "    retryPolicy:\n",
+            "      maxRetries: 3\n",
+        );
+        let from_user = dsh_block(&model, Some(user));
+        assert!(
+            dsh_card(&from_user, "codexplus").contains("streamIdleTimeoutMs: 45000"),
+            "{from_user}"
+        );
+        assert!(
+            !dsh_card(&from_user, "codexplus-capy").contains("streamIdleTimeoutMs:"),
+            "{from_user}"
+        );
+        assert!(
+            dsh_card(&from_user, "codexplus-capy").contains("maxRetries: 3"),
+            "{from_user}"
+        );
+        assert!(
+            !dsh_card(&from_user, "codexplus-a6api").contains("streamIdleTimeoutMs:"),
+            "{from_user}"
+        );
+    }
+
+    /// 供应商被删除后，user_config（profile / 块外）里遗留的旧 `codexplus-*` 覆盖一并清理，
+    /// 避免残缺孤儿卡留在配置里触发 DSH 校验失败；用户自己的 provider 与拆分卡顺序不受影响。
+    #[test]
+    fn dsh_block_prunes_deleted_split_cards_from_user_config() {
+        let mut model = wiring("dsh");
+        model.default_model = "a6-model".to_string();
+        model.models = vec![
+            entry_with_provider("a6-model", "A6 Model", Some(("a6api", "a6api"))),
+            entry_with_provider("zhipu-model", "Zhipu Model", Some(("zhipu", "Zhipu"))),
+        ];
+        let user = concat!(
+            "providers:\n",
+            "  mine:\n",
+            "    api: openai-completions\n",
+            "  codexplus-capy:\n",
+            "    streamIdleTimeoutMs: 90000\n",
+            "  codexplus-zhipu:\n",
+            "    streamIdleTimeoutMs: 60000\n",
+            "  codexplus:\n",
+            "    models:\n",
+            "      - id: stale\n",
+        );
+        let block = dsh_block(&model, Some(user));
+        assert!(!block.contains("codexplus-capy:"), "{block}");
+        assert!(!block.contains("      codexplus:\n"), "{block}");
+        assert!(!block.contains("id: stale"), "{block}");
+        assert!(block.contains("      mine:\n"), "{block}");
+        assert!(
+            dsh_card(&block, "codexplus-zhipu").contains("streamIdleTimeoutMs: 60000"),
+            "{block}"
+        );
+        // 卡片按 Wiring.models 正序排在用户 provider 之前。
+        let a6_pos = block.find("      codexplus-a6api:\n").unwrap();
+        let zhipu_pos = block.find("      codexplus-zhipu:\n").unwrap();
+        let mine_pos = block.find("      mine:\n").unwrap();
+        assert!(a6_pos < zhipu_pos && zhipu_pos < mine_pos, "{block}");
+    }
+
+    /// 模型列表为空时，兜底公共卡仍保留用户在 `codexplus` 上配置的 extras，同时清掉旧拆分卡。
+    #[test]
+    fn dsh_block_keeps_extras_when_model_list_is_empty() {
+        let mut model = wiring("dsh");
+        model.models.clear();
+        let previous = concat!(
+            "providers:\n",
+            "  codexplus:\n",
+            "    retryPolicy:\n",
+            "      maxRetries: 5\n",
+            "  codexplus-capy:\n",
+            "    streamIdleTimeoutMs: 90000\n",
+        );
+        let user = concat!(
+            "providers:\n",
+            "  codexplus-capy:\n",
+            "    streamIdleTimeoutMs: 90000\n",
+            "  mine:\n",
+            "    api: openai-completions\n",
+        );
+        let block = dsh_block_with(&model, Some(user), Some(previous));
+        let shared_card = dsh_card(&block, "codexplus");
+        assert!(shared_card.contains("maxRetries: 5"), "{block}");
+        assert!(!block.contains("codexplus-capy:"), "{block}");
+        assert!(block.contains("      mine:\n"), "{block}");
     }
 
     #[test]
