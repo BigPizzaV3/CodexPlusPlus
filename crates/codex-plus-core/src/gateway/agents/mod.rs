@@ -47,6 +47,15 @@ pub enum AgentWire {
     Gemini,
 }
 
+/// 模型的上游供应商（Codex++ 里的供应商 id 与显示名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProvider {
+    /// 供应商 id（网关里的短名，如 `capy`、`a6api`）。
+    pub id: String,
+    /// 供应商显示名（如 `Capy`、`WorkBuddy国际版`）。
+    pub name: String,
+}
+
 /// 写进 Agent 配置的一个模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelEntry {
@@ -67,6 +76,8 @@ pub struct ModelEntry {
     pub default_reasoning_level: Option<String>,
     /// 单次输出上限（目录里多家声明过的取最小值）；没有资料时为空，写入端按窗口推算。
     pub max_output_tokens: Option<u64>,
+    /// 这个模型实际只会发给哪一家供应商；自动组或跨供应商的模型组没有单一上游，为 None。
+    pub provider: Option<ModelProvider>,
 }
 
 /// 接入一个 Agent 时写配置需要的全部信息。

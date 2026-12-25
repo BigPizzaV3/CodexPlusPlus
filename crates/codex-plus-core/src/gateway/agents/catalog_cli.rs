@@ -1297,6 +1297,7 @@ mod tests {
                     supports_reasoning: false,
                     default_reasoning_level: None,
                     max_output_tokens: None,
+                    provider: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
@@ -1307,6 +1308,7 @@ mod tests {
                     supports_reasoning: false,
                     default_reasoning_level: None,
                     max_output_tokens: None,
+                    provider: None,
                 },
             ],
         }
@@ -1397,6 +1399,7 @@ mod tests {
             supports_reasoning: true,
             default_reasoning_level: None,
             max_output_tokens: None,
+            provider: None,
         };
         let text_only = ModelEntry {
             id: "deepseek-v4-flash".to_string(),
@@ -1407,6 +1410,7 @@ mod tests {
             supports_reasoning: false,
             default_reasoning_level: None,
             max_output_tokens: None,
+            provider: None,
         };
         let missing = ModelEntry {
             id: "custom".to_string(),
@@ -1417,6 +1421,7 @@ mod tests {
             supports_reasoning: false,
             default_reasoning_level: None,
             max_output_tokens: None,
+            provider: None,
         };
         assert_eq!(
             pi_model(&vision),
