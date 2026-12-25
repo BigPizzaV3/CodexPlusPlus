@@ -2836,7 +2836,7 @@ mod tests {
         command
             .args([
                 "-c",
-                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"'; head -c 1200000 /dev/zero | tr '\\0' 'x'; printf '\"}}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\\n'; printf '{\"type\":\"turn.completed\"}\\n'",
+                "printf '{\"type\":\"thread.started\",\"thread_id\":\"sess-test\"}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"'; head -c 1200000 /dev/zero | tr '\\0' 'x'; printf '\"}}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\\n'; printf '{\"type\":\"turn.completed\"}\\n'",
             ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
