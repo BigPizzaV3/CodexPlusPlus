@@ -855,6 +855,7 @@ async fn supervise(
     let mut writer_failed = false;
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
+    let mut discarding_long_line = false;
     let mut stdout_buf = [0_u8; 8192];
     let mut stderr_buf = [0_u8; 4096];
     let mut stderr_tail = VecDeque::new();
@@ -974,9 +975,18 @@ async fn supervise(
                 };
                 if count == 0 {
                     stdout_closed = true;
+                    if discarding_long_line {
+                        break Some((
+                            "CLI 输出存在超过 1 MiB 且未以换行结束的单行，已停止任务",
+                            "failed",
+                        ));
+                    }
                     if !pending.is_empty() {
-                        if state.parse_line(&pending).is_err() {
-                            break Some(("CLI 输出不是有效的 NDJSON 协议", "failed"));
+                        if let Err(err) = state.parse_line(&pending) {
+                            break Some((
+                                Box::leak(format!("CLI 输出处理失败：{err:#}").into_boxed_str()),
+                                "failed",
+                            ));
                         }
                         pending.clear();
                     }
@@ -985,24 +995,36 @@ async fn supervise(
                     if stdout_size > MAX_STDOUT_BYTES {
                         break Some(("CLI 输出超过 16 MiB 限制，已停止任务", "failed"));
                     }
-                    let mut invalid = false;
+                    let mut invalid: Option<String> = None;
                     for byte in &stdout_buf[..count] {
+                        if discarding_long_line {
+                            // 超长单行几乎必然是非答案的工具事件（答案上限远小于 1 MiB）：
+                            // 丢弃直到换行，保留会话让任务继续完成（#3958）。
+                            if *byte == b'\n' {
+                                discarding_long_line = false;
+                                pending.clear();
+                                state.progress =
+                                    "CLI 输出出现超过 1 MiB 的单行事件，已跳过以保证任务继续".to_owned();
+                            }
+                            continue;
+                        }
                         if *byte == b'\n' {
-                            if state.parse_line(&pending).is_err() {
-                                invalid = true;
+                            if let Err(err) = state.parse_line(&pending) {
+                                invalid = Some(format!("CLI 输出处理失败：{err:#}"));
                                 break;
                             }
                             pending.clear();
                         } else {
                             pending.push(*byte);
                             if pending.len() > MAX_LINE_BYTES {
-                                invalid = true;
+                                discarding_long_line = true;
+                                pending.clear();
                                 break;
                             }
                         }
                     }
-                    if invalid {
-                        break Some(("CLI 输出无效、答案过长或单行超过 1 MiB 限制，已停止任务", "failed"));
+                    if let Some(reason) = invalid {
+                        break Some((Box::leak(reason.into_boxed_str()), "failed"));
                     }
                 }
             }
@@ -2784,5 +2806,46 @@ mod tests {
             "未包含真实退出码：{}",
             outcome.error
         );
+    }
+
+    #[tokio::test]
+    async fn supervise_skips_oversized_tool_event_and_keeps_task_running() {
+        // #3958：超过 1 MiB 的单行工具 item.completed 事件不应终止任务，应跳过后继续完成。
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("collab.sqlite3"));
+        let mut config = store.config().unwrap();
+        config.enabled = true;
+        if let Some(codex) = config.agents.iter_mut().find(|agent| agent.id == "codex") {
+            codex.enabled = true;
+            codex.executable = "/bin/sh".to_owned();
+        }
+        store.save_config(config).unwrap();
+        let task = store
+            .submit(super::super::TaskRequest {
+                agent_id: "codex".to_owned(),
+                prompt: "Reply only OK.".to_owned(),
+                cwd: temp.path().to_string_lossy().to_string(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
+            })
+            .unwrap();
+
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"'; head -c 1200000 /dev/zero | tr '\\0' 'x'; printf '\"}}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\\n'; printf '{\"type\":\"turn.completed\"}\\n'",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let outcome = supervise(&store, &task, Provider::Codex, child, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "completed", "{}", outcome.error);
+        assert_eq!(outcome.answer, "done");
     }
 }
