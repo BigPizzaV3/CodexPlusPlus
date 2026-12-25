@@ -1287,16 +1287,21 @@
 
   function stopChanges() {
     clearTimeout(changeTimer);
+    changeTimer = null;
+    // 切网可能没有 offline 事件。立即释放请求槽，让同一次唤醒能接着上次的游标监听。
     changeRequest?.abort();
+    changeRequest = null;
     if (listRequest) {
       refreshPending = true;
       listRequest.abort();
+      listRequest = null;
     }
   }
 
   async function watchChanges() {
     if (changeRequest || !listActive()) return;
     clearTimeout(changeTimer);
+    changeTimer = null;
     const request = changeRequest = new AbortController();
     const timeout = setTimeout(() => request.abort(), 20000);
     try {
@@ -1308,16 +1313,18 @@
       fallback = false;
       if (data.changed) await loadThreads();
     } catch (error) {
-      if (!listActive()) return;
+      if (request !== changeRequest || !listActive()) return;
       if (!fallback) toast(`会话变化监听失败，暂时定时刷新：${error.message}`);
       fallback = true;
     } finally {
       clearTimeout(timeout);
-      changeRequest = null;
-      if (listActive()) changeTimer = setTimeout(() => {
-        if (fallback) loadThreads();
-        watchChanges();
-      }, fallback ? 30000 : 200);
+      if (request === changeRequest) {
+        changeRequest = null;
+        if (listActive()) changeTimer = setTimeout(() => {
+          if (fallback) loadThreads();
+          watchChanges();
+        }, fallback ? 30000 : 200);
+      }
     }
   }
 
@@ -1595,9 +1602,9 @@
 
   let socketFailures = 0, connectionGeneration = 0, retryTimer, heartbeat, resumeTimer;
   const syncStatus = { via: "按需加载", reason: "", latency: null };
-  function reportSync(via, reason, latency = null) {
+  function reportSync(via, reason = "", latency = null) {
     syncStatus.via = via;
-    if (reason) syncStatus.reason = reason;
+    syncStatus.reason = reason;
     syncStatus.latency = latency;
     const line = $("mSyncStatus");
     if (line) line.textContent = syncDescription();
@@ -1669,6 +1676,15 @@
     let seq = 0, received = false, lastSeen = Date.now(), pingAt = 0;
     state.socket = socket;
     reportSync("正在连接");
+    function reconnect(reason) {
+      if (state.socket !== socket || state.current !== id) return;
+      closeSocket();
+      if (!received) socketFailures++;
+      reportSync("正在重连", reason);
+      syncNote("连接中断，正在重连…");
+      retryTimer = setTimeout(() => connectSocket(id), Math.min(30000, 1000 * 2 ** socketFailures));
+    }
+    socket.onclose = () => reconnect("实时连接中断");
     socket.onopen = () => {
       if (state.socket !== socket) return;
       lastSeen = Date.now();
@@ -1677,8 +1693,7 @@
     heartbeat = setInterval(() => {
       if (document.hidden || state.socket !== socket) return;
       if ((!received || seq) && Date.now() - lastSeen > 25000) {
-        reportSync("正在重连", "心跳超时");
-        socket.close();
+        reconnect("心跳超时");
       } else if (socket.readyState === WebSocket.OPEN && seq && !pingAt) {
         pingAt = Date.now();
         socket.send("ping");
@@ -1712,21 +1727,15 @@
         closeSocket();
         reportSync("正在重新同步", "会话已转移");
         retryTimer = setTimeout(resumeThread, 600);
-      } else if (message?.type === "closed" || message?.type === "error") {
+      } else if (message?.type === "error") {
+        // 桌面暂时取不到数据源时保留已确认的快照和游标，连续失败后由轮询重新核对。
+        reconnect("实时连接暂不可用");
+      } else if (message?.type === "closed") {
         closeSocket();
         reportSync("按需加载", "会话已关闭");
         if (state.view) applyView({ ...state.view, live: false, requests: [] });
         syncNote("实时连接中断 · 点按刷新");
       }
-    };
-    socket.onclose = () => {
-      if (state.socket !== socket || state.current !== id) return;
-      const timedOut = syncStatus.via === "正在重连";
-      closeSocket();
-      if (!received) socketFailures++;
-      reportSync("正在重连", timedOut ? "" : "实时连接中断");
-      syncNote("连接中断，正在重连…");
-      retryTimer = setTimeout(() => connectSocket(id), Math.min(30000, 1000 * 2 ** socketFailures));
     };
   }
 
