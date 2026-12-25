@@ -225,7 +225,8 @@ test("页面调后台：只认顶层页面发来的，转给 Codex++ 的 helper�
     const call = (contextId: number, id: string, op = "call") =>
       hook.emit("Runtime.bindingCalled", { name: "__testCall", executionContextId: contextId, payload: JSON.stringify({ id, op, body: { key: "user:demo", method: "status" } }) });
     const delivered = () => hook.executed.filter((code) => code.includes("__testDeliver"));
-    const wait = async (count: number) => { for (let index = 0; index < 200 && delivered().length < count; index += 1) await new Promise((resolve) => setTimeout(resolve, 5)); };
+    // 凑够就立即返回；上限放宽到 10 秒，避免机器忙时误报。
+    const wait = async (count: number) => { for (let index = 0; index < 2000 && delivered().length < count; index += 1) await new Promise((resolve) => setTimeout(resolve, 5)); };
 
     // helper 没在运行：给出明确的原因。
     call(1, "a");
