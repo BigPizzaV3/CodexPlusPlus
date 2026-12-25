@@ -856,6 +856,7 @@ async fn supervise(
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
     let mut discarding_long_line = false;
+    let mut protocol_error = String::new();
     let mut stdout_buf = [0_u8; 8192];
     let mut stderr_buf = [0_u8; 4096];
     let mut stderr_tail = VecDeque::new();
@@ -975,56 +976,52 @@ async fn supervise(
                 };
                 if count == 0 {
                     stdout_closed = true;
-                    if discarding_long_line {
-                        break Some((
-                            "CLI 输出存在超过 1 MiB 且未以换行结束的单行，已停止任务",
-                            "failed",
-                        ));
-                    }
                     if !pending.is_empty() {
-                        if let Err(err) = state.parse_line(&pending) {
-                            break Some((
-                                Box::leak(format!("CLI 输出处理失败：{err:#}").into_boxed_str()),
-                                "failed",
-                            ));
+                        if let Err(error) = state.parse_line(&pending) {
+                            protocol_error = protocol_failure(&error, pending.len());
+                            break Some((protocol_error.as_str(), "failed"));
                         }
                         pending.clear();
                     }
                 } else {
-                    stdout_size += count;
-                    if stdout_size > MAX_STDOUT_BYTES {
-                        break Some(("CLI 输出超过 16 MiB 限制，已停止任务", "failed"));
-                    }
-                    let mut invalid: Option<String> = None;
+                    let mut invalid = None;
                     for byte in &stdout_buf[..count] {
                         if discarding_long_line {
-                            // 超长单行几乎必然是非答案的工具事件（答案上限远小于 1 MiB）：
-                            // 丢弃直到换行，保留会话让任务继续完成（#3958）。
-                            if *byte == b'\n' {
-                                discarding_long_line = false;
-                                pending.clear();
-                                state.progress =
-                                    "CLI 输出出现超过 1 MiB 的单行事件，已跳过以保证任务继续".to_owned();
-                            }
+                            // 正在跳过一条超长的工具事件（#3958）：不缓存、不计入总量，到换行为止。
+                            discarding_long_line = *byte != b'\n';
                             continue;
                         }
+                        stdout_size += 1;
                         if *byte == b'\n' {
-                            if let Err(err) = state.parse_line(&pending) {
-                                invalid = Some(format!("CLI 输出处理失败：{err:#}"));
+                            if let Err(error) = state.parse_line(&pending) {
+                                invalid = Some(protocol_failure(&error, pending.len()));
                                 break;
                             }
                             pending.clear();
-                        } else {
-                            pending.push(*byte);
-                            if pending.len() > MAX_LINE_BYTES {
-                                discarding_long_line = true;
-                                pending.clear();
+                            continue;
+                        }
+                        pending.push(*byte);
+                        if pending.len() > MAX_LINE_BYTES {
+                            if !is_oversized_tool_event(provider, &pending) {
+                                invalid = Some(
+                                    "CLI 单行输出超过 1 MiB 限制，且不是可以跳过的工具事件，已停止任务"
+                                        .to_owned(),
+                                );
                                 break;
                             }
+                            // 工具输出的内容本来就不使用：丢掉这一条，任务继续。
+                            stdout_size -= pending.len();
+                            pending.clear();
+                            discarding_long_line = true;
+                            state.progress = "已跳过一条超过 1 MiB 的工具输出，任务继续…".to_owned();
                         }
                     }
                     if let Some(reason) = invalid {
-                        break Some((Box::leak(reason.into_boxed_str()), "failed"));
+                        protocol_error = reason;
+                        break Some((protocol_error.as_str(), "failed"));
+                    }
+                    if stdout_size > MAX_STDOUT_BYTES {
+                        break Some(("CLI 输出超过 16 MiB 限制，已停止任务", "failed"));
                     }
                 }
             }
@@ -1270,6 +1267,74 @@ fn stopped_outcome(session_id: &str, reason: &str) -> Outcome {
         error: reason.to_owned(),
         session_id: session_id.to_owned(),
     }
+}
+
+/// 协议错误的说明：保留具体原因（不是 JSON、缺字段、答案超限等）和这一行的长度，便于定位（#3958）。
+fn protocol_failure(error: &anyhow::Error, line_bytes: usize) -> String {
+    let reason = if error.is::<serde_json::Error>() || error.is::<std::str::Utf8Error>() {
+        format!("不是有效的 NDJSON（{error}）")
+    } else {
+        format!("{error:#}")
+    };
+    format!("CLI 输出处理失败：{reason}；该行 {line_bytes} 字节")
+}
+
+/// 一条超长事件的开头（已读到的前 1 MiB）能否确认它是工具事件：工具输出只影响进度显示，可以跳过；
+/// 答案、完成、失败和认不出来的事件都不能跳过，否则任务会带着缺失的结果「成功」。
+fn is_oversized_tool_event(provider: Provider, head: &[u8]) -> bool {
+    let (kind, item_kind) = event_kinds(head);
+    match provider {
+        Provider::Codex | Provider::Trae => {
+            matches!(
+                kind.as_deref(),
+                Some("item.started" | "item.updated" | "item.completed")
+            ) && item_kind.is_some_and(|item| item != "agent_message")
+        }
+        // Claude 协议里工具结果是 user 消息；最终答案只在 result 事件里。
+        Provider::Claude | Provider::WorkBuddy => kind.as_deref() == Some("user"),
+        Provider::DeepSeek | Provider::Antigravity => false,
+    }
+}
+
+/// 从不完整的 JSON 对象里取顶层 `type` 和 `item.type`；读到截断处为止，已经读出的照样返回。
+fn event_kinds(head: &[u8]) -> (Option<String>, Option<String>) {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct Kinds<'a> {
+        kind: &'a mut Option<String>,
+        item: Option<&'a mut Option<String>>,
+    }
+    impl<'de> DeserializeSeed<'de> for Kinds<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Kinds<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("CLI 事件对象")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match (key.as_str(), self.item.as_deref_mut()) {
+                    ("type", _) => *self.kind = Some(map.next_value()?),
+                    ("item", Some(item)) => {
+                        map.next_value_seed(Kinds { kind: item, item: None })?
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let (mut kind, mut item) = (None, None);
+    let _ = Kinds { kind: &mut kind, item: Some(&mut item) }
+        .deserialize(&mut serde_json::Deserializer::from_slice(head));
+    (kind, item)
 }
 
 struct ProtocolState {
@@ -2808,44 +2873,105 @@ mod tests {
         );
     }
 
+    /// 用 Node 假 CLI 逐条输出事件：Windows 没有 /bin/sh。
+    async fn run_event_script(id: &str, script: &str) -> Outcome {
+        let (directory, store, task) = fixture_task(id);
+        let path = directory.path().join("events.cjs");
+        std::fs::write(&path, script).unwrap();
+        let mut command = Command::new("node");
+        command
+            .arg(&path)
+            .current_dir(directory.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        command.process_group(0);
+        supervise(
+            &store,
+            &task,
+            Provider::from_id(id).unwrap(),
+            command.spawn().unwrap(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+    }
+
+    const EVENT_SCRIPT_HEAD: &str = r#"
+process.stdin.resume();
+const big = (size) => "x".repeat(size);
+const lines = [];
+const emit = (event) => lines.push(typeof event === "string" ? event : JSON.stringify(event));
+const done = () => process.stdout.write(lines.join("\n") + "\n", () => process.exit(0));
+"#;
+
+    /// 超过 1 MiB 的工具事件跳过后继续（#3958）。紧跟在它后面的事件常与它落在同一次读取里，不能一起丢掉；
+    /// 跳过的内容也不占 16 MiB 总量。
     #[tokio::test]
     async fn supervise_skips_oversized_tool_event_and_keeps_task_running() {
-        // #3958：超过 1 MiB 的单行工具 item.completed 事件不应终止任务，应跳过后继续完成。
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::new(temp.path().join("collab.sqlite3"));
-        let mut config = store.config().unwrap();
-        config.enabled = true;
-        if let Some(codex) = config.agents.iter_mut().find(|agent| agent.id == "codex") {
-            codex.enabled = true;
-            codex.executable = "/bin/sh".to_owned();
-        }
-        store.save_config(config).unwrap();
-        let task = store
-            .submit(super::super::TaskRequest {
-                agent_id: "codex".to_owned(),
-                prompt: "Reply only OK.".to_owned(),
-                cwd: temp.path().to_string_lossy().to_string(),
-                continue_task_id: None,
-                role: None,
-                model_group: None,
-                requires_approval: false,
-            })
-            .unwrap();
-
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "printf '{\"type\":\"thread.started\",\"thread_id\":\"sess-test\"}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"aggregated_output\":\"'; head -c 1200000 /dev/zero | tr '\\0' 'x'; printf '\"}}\\n'; printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\\n'; printf '{\"type\":\"turn.completed\"}\\n'",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let child = command.spawn().unwrap();
-        let outcome = supervise(&store, &task, Provider::Codex, child, Duration::from_secs(30))
-            .await
-            .unwrap();
+        let codex = format!(
+            r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "thread.started", thread_id: "sess-test" }});
+for (let index = 0; index < 9; index += 1) {{
+  emit({{ type: "item.completed", item: {{ id: `item_${{index}}`, type: "command_execution", aggregated_output: big(2 * 1024 * 1024 + index) }} }});
+}}
+// 只比上限多几个字节：越过上限、换行和后面的事件落在同一次读取里。
+const barely = (text) => JSON.stringify({{ type: "item.completed", item: {{ id: "barely", type: "command_execution", aggregated_output: text }} }});
+emit(barely(big(1024 * 1024 + 8 - barely("").length)));
+emit({{ type: "item.completed", item: {{ id: "last", type: "agent_message", text: "done" }} }});
+emit({{ type: "turn.completed" }});
+done();"#
+        );
+        let outcome = run_event_script("codex", &codex).await;
         assert_eq!(outcome.status, "completed", "{}", outcome.error);
         assert_eq!(outcome.answer, "done");
+
+        let claude = format!(
+            r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "system", session_id: "sess-test" }});
+emit({{ type: "user", message: {{ role: "user", content: [{{ type: "tool_result", content: big(1200000) }}] }}, session_id: "sess-test" }});
+emit({{ type: "result", subtype: "success", is_error: false, result: "done", session_id: "sess-test" }});
+done();"#
+        );
+        let outcome = run_event_script("claude", &claude).await;
+        assert_eq!(outcome.status, "completed", "{}", outcome.error);
+        assert_eq!(outcome.answer, "done");
+    }
+
+    /// 答案本身超长、不是 JSON、缺 type：任务仍失败，并各自说明原因（#3958）。
+    #[tokio::test]
+    async fn supervise_reports_distinct_protocol_failures() {
+        for (event, expected) in [
+            (r#"{ type: "item.completed", item: { type: "agent_message", text: big(1200000) } }"#, "单行输出超过 1 MiB"),
+            (r#"{ type: "item.completed", item: { type: "agent_message", text: big(300 * 1024) } }"#, "CLI 答案超过 256 KiB 限制"),
+            (r#""not json""#, "不是有效的 NDJSON"),
+            (r#"{ item: {} }"#, "CLI 事件缺少 type"),
+        ] {
+            let script = format!(
+                r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "thread.started", thread_id: "sess-test" }});
+emit({event});
+emit({{ type: "item.completed", item: {{ type: "agent_message", text: "later" }} }});
+emit({{ type: "turn.completed" }});
+done();"#
+            );
+            let outcome = run_event_script("codex", &script).await;
+            assert_eq!(outcome.status, "failed", "{expected}");
+            assert!(outcome.error.contains(expected), "{expected}：{}", outcome.error);
+        }
+    }
+
+    #[test]
+    fn oversized_event_is_only_skippable_when_its_kind_is_known() {
+        let codex = |head: &str| is_oversized_tool_event(Provider::Codex, head.as_bytes());
+        assert!(codex(r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","aggregated_output":"xx"#));
+        assert!(!codex(r#"{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"xx"#));
+        assert!(!codex(r#"{"type":"item.completed","item":{"aggregated_output":"xx"#), "类型在截断之后，认不出来");
+        assert!(!codex(r#"{"type":"turn.failed","error":{"message":"xx"#));
+        assert!(!is_oversized_tool_event(Provider::Claude, br#"{"type":"result","result":"xx"#));
     }
 }
