@@ -1368,10 +1368,16 @@ fn installed_permissions(manager: &UserScriptManager, id: &str) -> Value {
         .map_or(Value::Null, |manifest| package_permissions(&manifest, &directory))
 }
 
+/// 本机已有同 id 目录但无法按正常包计算摘要（如含软链、超文件/体积上限、损坏为非目录）时的占位标记。
+/// 既不会与 64 位十六进制 SHA-256 碰撞，也不会阻断用户确认替换、先备份再重装恢复。
+const UNREADABLE_LOCAL_DIGEST: &str = "unreadable";
+
 fn local_package_digest(manager: &UserScriptManager, id: &str) -> anyhow::Result<Option<String>> {
     let root = manager.user_dir().join(id);
     match std::fs::symlink_metadata(&root) {
-        Ok(_) => package_digest(&root, false).map(Some),
+        Ok(_) => Ok(Some(
+            package_digest(&root, false).unwrap_or_else(|_| UNREADABLE_LOCAL_DIGEST.to_string()),
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }

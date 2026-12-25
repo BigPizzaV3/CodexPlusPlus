@@ -556,6 +556,54 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     assert!(error.contains("gh auth refresh -h github.com -s delete_repo"), "{error}");
 }
 
+#[test]
+fn published_files_modified_matches_repo_case_insensitively_and_ignores_missing_repo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    write_package(root, "case-demo", json!({
+        "name": "大小写对比",
+        "description": "验证发布记录 repo 大小写不敏感匹配与空值防护",
+        "version": "1.0.0",
+        "repository": "tester/codexpp-case-demo",
+        "renderer": "main.js",
+    }), &[("main.js", "codexPlus.extension(() => {});")]);
+    let dir = manager.user_dir().join("case-demo");
+
+    let publish_dir = root.join("extension_publish");
+    fs::create_dir_all(&publish_dir).unwrap();
+    build_archive(&dir, &publish_dir.join("case-demo-v1.0.0.zip")).unwrap();
+    fs::write(
+        root.join("extension_publish.json"),
+        serde_json::to_vec(&json!({
+            "case-demo": { "repo": "TESTER/CODEXPP-CASE-DEMO", "version": "1.0.0" }
+        })).unwrap(),
+    ).unwrap();
+
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
+    fs::write(dir.join("main.js"), "codexPlus.extension(() => { /* edited */ });").unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
+
+    // 清单缺少 repository 且发布记录 repo 为 null 时，不得把 Null == Null 误判为同仓库。
+    fs::write(
+        dir.join("codexpp.json"),
+        serde_json::to_vec(&json!({
+            "id": "case-demo",
+            "name": "大小写对比",
+            "description": "无仓库字段",
+            "version": "1.0.0",
+            "renderer": "main.js",
+        })).unwrap(),
+    ).unwrap();
+    fs::write(
+        root.join("extension_publish.json"),
+        serde_json::to_vec(&json!({
+            "case-demo": { "repo": null, "version": "1.0.0" }
+        })).unwrap(),
+    ).unwrap();
+    assert!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"].is_null());
+}
+
 /// 真实发布：用本机已登录的 gh 发布到 GitHub，再按社区栏的流程从 GitHub 装回来。
 /// 会建公开仓库，只手动跑：`cargo test -p codex-plus-core --test all extension_publish::live -- --ignored --nocapture`
 #[tokio::test]

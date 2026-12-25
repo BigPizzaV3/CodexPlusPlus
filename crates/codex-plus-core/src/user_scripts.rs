@@ -1859,7 +1859,12 @@ impl UserScriptManager {
                         if script.key == extension_package_key(&package.id) {
                             let modified = if let Some(record) = installed {
                                 record.package_digest.as_ref().map(|_| record.channel == crate::extension_discovery::CHANNEL_LOCAL)
-                            } else if let Some(record) = published.get(&package.id).filter(|r| r["repo"] == summary["repo"]) {
+                            } else if let Some(record) = published.get(&package.id).filter(|r| {
+                                r["repo"]
+                                    .as_str()
+                                    .zip(summary["repo"].as_str())
+                                    .is_some_and(|(published_repo, local_repo)| published_repo.eq_ignore_ascii_case(local_repo))
+                            }) {
                                 let comparison = crate::extension_publish::published_digest(config_dir, &package.id, record)
                                     .and_then(|expected| expected.map(|digest| {
                                         crate::extension_discovery::package_digest(&self.user_dir.join(&package.id), true)
