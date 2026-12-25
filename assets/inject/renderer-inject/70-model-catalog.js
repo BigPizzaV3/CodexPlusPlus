@@ -43,7 +43,7 @@
     patchMcp: patchMcpModelResponseData,
     resetAgentDefault: handleGatewayAgentReset,
     refresh: () => loadCodexModelCatalog(true),
-    installAppServerClientPrototypePatch: installCodexAppServerClientPrototypePatch,
+    installAppServerClientPrototypePatch: () => installCodexAppServerClientPrototypePatch(),
   };
   window.__codexPlusModelCatalogRuntime = codexModelCatalogRuntime;
   let codexModelWhitelistRefreshTimer = 0;
