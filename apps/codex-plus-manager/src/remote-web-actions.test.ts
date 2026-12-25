@@ -603,3 +603,164 @@ test("已发出但结果未知的文字不因再次联网而重试，保留原�
   assert.equal(f.button.hidden, true);
   assert.equal(f.hold(), false, "正常联网时由原发送逻辑处理");
 });
+
+type ProjectThread = { id: string; title: string; cwd: string; updatedAt: number; status?: string; project?: { id: string; name: string; cwd: string } };
+type ProjectGroup = { key: string; name: string; cwd: string; threads: ProjectThread[]; updatedAt: number; running: number };
+type SideNode = {
+  tag: string; className: string; text?: string; title?: string; children: SideNode[]; textContent?: string; hidden?: boolean;
+  innerHTML?: string; onclick?: (event?: { stopPropagation(): void }) => void;
+  setAttribute(): void; querySelector(): SideNode; replaceChildren(...items: SideNode[]): void; append(...items: SideNode[]): void;
+};
+
+/** 侧栏和项目页用的最小 DOM：只记下给了什么文字、点了谁。 */
+function sideNode(tag: string, className = "", text?: string): SideNode {
+  const node: SideNode = { tag, className, text, children: [], setAttribute: noop, querySelector: () => sideNode("span"), replaceChildren: noop, append: noop };
+  node.replaceChildren = (...items) => { node.children = items; };
+  node.append = (...items) => { node.children.push(...items); };
+  return node;
+}
+
+function projectHelpers() {
+  return new Function("state", `
+    ${section("const isRunning =", "function renderThreads(")}
+    return { projectsOf, baseName, cwdName };
+  `)({ threads: [], recentThreads: [] }) as {
+    projectsOf(threads: ProjectThread[]): ProjectGroup[];
+    baseName(path: string): string;
+    cwdName(cwd: string): string;
+  };
+}
+
+const byRecent = (a: ProjectThread, b: ProjectThread) => b.updatedAt - a.updatedAt;
+
+/** 一个 Codex 项目（工作目录在项目目录下，另有一个被挪进来的无项目会话）和一个不在任何项目里的目录。 */
+function projectThreads(): { ielts: { id: string; name: string; cwd: string }; rows: ProjectThread[] } {
+  const ielts = { id: "p1", name: "雅思学习项目文档", cwd: "E:\\data\\文档\\项目\\雅思" };
+  const row = (id: string, cwd: string, updatedAt: number, project?: { id: string; name: string; cwd: string }): ProjectThread =>
+    ({ id, title: `会话 ${id}`, cwd, updatedAt, project });
+  return { ielts, rows: [
+    row("in-root", ielts.cwd, 30, ielts),
+    row("moved", "E:\\data\\ai\\codex\\2026-12-25\\new-chat", 40, ielts),
+    { ...row("ding", "E:\\data\\ai\\codex\\2026-12-25\\new-chat-3", 50), status: "active" },
+    row("dog", "E:\\data\\ai\\codex\\2026-12-25\\new-chat-3", 20),
+  ] };
+}
+
+test("会话按 Codex 项目分组并显示项目名：归属优先于工作目录，其余按目录；Windows 目录不再显示整条路径", () => {
+  const { ielts, rows } = projectThreads();
+  const state = { threads: [], recentThreads: null as ProjectThread[] | null };
+  const { projectsOf, baseName, cwdName } = new Function("state", `
+    ${section("const isRunning =", "function renderThreads(")}
+    return { projectsOf, baseName, cwdName };
+  `)(state) as ReturnType<typeof projectHelpers>;
+  assert.equal(baseName("E:\\data\\ai\\codex\\2026-12-25\\1"), "1");
+  assert.equal(baseName("/home/me/demo/"), "demo");
+  assert.equal(baseName(""), "未记录项目");
+
+  const [folder, project] = projectsOf(rows);
+  assert.equal(project.key, "project:p1");
+  assert.equal(project.name, "雅思学习项目文档");
+  assert.equal(project.cwd, ielts.cwd, "在这个项目新建会话用项目目录");
+  assert.deepEqual(project.threads.map(thread => thread.id), ["in-root", "moved"], "被挪进项目的无项目会话按归属归进来");
+  assert.equal(project.updatedAt, 40);
+  assert.equal(folder.key, "cwd:E:\\data\\ai\\codex\\2026-12-25\\new-chat-3");
+  assert.equal(folder.name, "new-chat-3", "不在任何项目里的会话仍按目录分组、显示目录名");
+  assert.deepEqual(folder.threads.map(thread => thread.id), ["ding", "dog"]);
+  assert.equal(folder.running, 1);
+  assert.equal(folder.updatedAt, 50);
+
+  // 旧服务不带归属：全部按目录分组。
+  assert.deepEqual(projectsOf(rows.map(({ project: assigned, ...rest }) => rest)).map(group => group.name), ["new-chat-3", "new-chat", "雅思"]);
+
+  state.recentThreads = rows;
+  assert.equal(cwdName(ielts.cwd), "雅思学习项目文档", "新建会话时选了项目目录，显示项目名");
+  assert.equal(cwdName("E:\\data\\ai\\codex\\2026-12-25\\new-chat-3"), "new-chat-3");
+
+  // 不同日期下的同名目录带上上一级目录区分，不重复的目录名保持简短。
+  const twins: ProjectThread[] = [
+    { id: "a", title: "a", cwd: "E:\\data\\ai\\codex\\2026-12-24\\new-chat-7", updatedAt: 3 },
+    { id: "b", title: "b", cwd: "E:\\data\\ai\\codex\\2026-12-25\\new-chat-7", updatedAt: 2 },
+    { id: "c", title: "c", cwd: "E:\\data\\ai\\codex\\2026-12-25\\new-chat-3", updatedAt: 1 },
+  ];
+  assert.deepEqual(projectsOf(twins).map(group => group.name), ["2026-12-24/new-chat-7", "2026-12-25/new-chat-7", "new-chat-3"]);
+  state.recentThreads = twins;
+  assert.equal(cwdName("E:\\data\\ai\\codex\\2026-12-24\\new-chat-7"), "2026-12-24/new-chat-7");
+});
+
+test("Codex 样式侧栏显示项目名，展开状态跟着分组走，在项目里新建会话落在项目目录", () => {
+  const { ielts, rows } = projectThreads();
+  const { projectsOf } = projectHelpers();
+  const nodes: Record<string, SideNode> = { cxArchived: sideNode("button"), cxResults: sideNode("span"), cxProjects: sideNode("div"), threads: sideNode("div") };
+  const state = { query: "", archived: false, current: null as string | null, draftCwd: ielts.cwd, expanded: new Set<string>(), threads: rows };
+  const listed: string[] = [];
+  const started: string[] = [];
+  // 只记项目下面展开出来的会话；「最近」那一栏本来就平铺列出全部会话。
+  const renderSide = new Function("state", "$", "el", "CX", "can", "projectsOf", "byRecent", "threadRow", "newChat", "moreThreads", `
+    ${section("function renderSide()", "function threadRow(")}
+    return renderSide;
+  `)(state, (id: string) => nodes[id], sideNode, { folder: "folder", folderOpen: "open", compose: "compose" }, () => true, projectsOf, byRecent,
+     (thread: ProjectThread, child: boolean) => {
+       if (child) listed.push(thread.id);
+       return sideNode("div", "child", thread.id);
+     }, (cwd: string) => started.push(cwd), () => []);
+
+  renderSide();
+  const [folder, project] = nodes.cxProjects.children;
+  assert.equal(project.className, "cx-row active", "新聊天选中的项目高亮");
+  assert.equal(project.children[0].text, "雅思学习项目文档");
+  assert.equal(project.children[1].text, "2");
+  assert.equal(project.title, ielts.cwd, "悬停仍能看到项目目录");
+  assert.equal(folder.children[0].text, "new-chat-3");
+  assert.deepEqual(listed, []);
+
+  project.onclick?.();
+  assert.deepEqual(state.expanded, new Set(["project:p1"]));
+  assert.deepEqual(listed, ["moved", "in-root"], "项目里的会话按最近活动排在项目下面");
+  project.children[2].onclick?.({ stopPropagation: noop });
+  assert.deepEqual(started, [ielts.cwd], "在这个项目新建会话：用项目目录");
+  folder.onclick?.();
+  assert.deepEqual(state.expanded, new Set(["project:p1", "cwd:E:\\data\\ai\\codex\\2026-12-25\\new-chat-3"]));
+  // 分组行的名字在它的 span 里，会话行的文字在行上。
+  assert.deepEqual(
+    nodes.cxProjects.children.map(node => node.children[0]?.text ?? node.text),
+    ["new-chat-3", "ding", "dog", "雅思学习项目文档", "moved", "in-root"],
+    "两个分组都展开：分组按最近活动排，组内会话也是",
+  );
+});
+
+test("聊天样式的项目页按分组列出会话，被挪进项目的会话也在其中", () => {
+  const { rows } = projectThreads();
+  const { projectsOf } = projectHelpers();
+  const ui = { project: null as Pick<ProjectGroup, "key" | "name"> | null };
+  const state = { threads: rows, current: null as string | null };
+  const nodes: Record<string, SideNode> = { mProjectTitle: sideNode("h2"), mProjectNew: sideNode("button"), mProjectRows: sideNode("div") };
+  const counts: Record<string, number> = {};
+  const opened: string[] = [];
+  const renderProject = new Function(
+    "ui", "state", "$", "setBackCount", "can", "projectsOf", "byRecent", "el", "unread", "isRunning", "document", "relative", "threadTitle",
+    "firstChar", "chatTime", "openChat", "rowNode", "avatarNode", "moreThreads",
+    `
+    ${section("function renderProject()", "// ---------- 对话 ----------")}
+    return renderProject;
+  `)(ui, state, (id: string) => nodes[id], (id: string, count: number) => { counts[id] = count; }, () => true, projectsOf, byRecent, sideNode,
+     (thread: ProjectThread) => thread.id === "dog", (thread: ProjectThread) => thread.status === "active",
+     { createTextNode: (text: string) => ({ text }) }, () => "", (thread: ProjectThread) => thread.title, () => "会", () => "",
+     (id: string) => opened.push(id),
+     (props: { title: string; onClick: () => void }) => {
+       const node = sideNode("div", "row", props.title);
+       node.onclick = props.onClick;
+       return node;
+     }, () => sideNode("div", "avatar"), () => []);
+
+  ui.project = projectsOf(rows).find(group => group.key === "project:p1")!;
+  renderProject();
+  assert.equal(nodes.mProjectTitle.textContent, "雅思学习项目文档（2）");
+  assert.deepEqual(nodes.mProjectRows.children.map(node => node.text), ["会话 moved", "会话 in-root"]);
+  assert.deepEqual([counts.mProjectBackCount, nodes.mProjectNew.hidden], [1, false], "其他分组里未读的会话数；能发消息就能新建");
+  nodes.mProjectRows.children[0].onclick?.();
+  assert.deepEqual(opened, ["moved"]);
+
+  assert.match(section("function renderList()", "// ---------- 项目（会话）----------"), /openProject\(project\)/);
+  assert.match(section("function openProject(", "function openChat("), /ui\.project = project/);
+  assert.match(script, /\$\("mProjectNew"\)\.onclick = \(\) => openNewSheet\(ui\.project\?\.cwd\)/);
+});

@@ -876,15 +876,22 @@ fn web_page_offers_both_conversation_styles() {
     assert!(page.contains(r#"await api("POST", `/threads/${state.current}/messages`, { text, attachments });"#));
     // 新建会话：列表上可浏览文件夹；项目里的 ⊕ 直接用该项目目录
     assert!(page.contains("function openFolderSheet(start, onPick)") && page.contains(r#"api("GET", `/fs/dirs"#));
-    assert!(page.contains(r#"$("mProjectNew").onclick = () => openNewSheet(ui.project);"#));
+    assert!(page.contains(r#"$("mProjectNew").onclick = () => openNewSheet(ui.project?.cwd);"#));
 }
 
-/// Codex 样式照 Codex 桌面版：图标栏 + 侧栏（新聊天 / 项目 / 最近）+ 居中对话 + 输入卡片；会话按工作目录归到项目。
+/// Codex 样式照 Codex 桌面版：图标栏 + 侧栏（新聊天 / 项目 / 最近）+ 居中对话 + 输入卡片；会话按所属项目归组。
 #[test]
 fn web_page_groups_sessions_by_project() {
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
-    assert!(page.contains("function projectsOf(threads)"), "按工作目录归组");
-    assert!(page.contains(r#"const key = thread.cwd || "";"#), "没记目录的会话单独一组");
+    assert!(page.contains("function projectsOf(threads)"), "按所属项目归组");
+    assert!(
+        page.contains(r#"const projectKey = (thread) => (thread.project?.id ? `project:${thread.project.id}` : `cwd:${thread.cwd || ""}`);"#)
+            && page.contains("const key = projectKey(thread);"),
+        "归在 Codex 项目里的会话用项目分组，其余用工作目录；没记目录的会话单独一组"
+    );
+    assert!(page.contains("name: owned?.name || baseName(thread.cwd)"), "项目显示 Codex 里的名字，没有项目就显示目录名");
+    assert!(page.contains(r#"const baseName = (path) => pathParts(path).pop() || path || "未记录项目";"#) && page.contains(r#"split(/[\\/]/)"#), "Windows 目录用反斜杠，两种分隔符都要认");
+    assert!(page.contains("state.expanded.has(project.key)"), "展开状态跟着分组走");
     assert!(page.contains("project.updatedAt = Math.max(project.updatedAt"), "项目按最近活动排序");
     assert!(page.contains("if (isRunning(thread)) project.running += 1;"), "项目上带运行中数量");
     // 侧栏三段，项目可展开看会话，悬停「新建」直接在该项目里开新聊天（不用选目录）

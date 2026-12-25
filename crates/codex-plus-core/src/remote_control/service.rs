@@ -63,6 +63,8 @@ const MAX_PENDING_AUTO_TITLES: usize = 512;
 const AUTO_TITLE_MAX_CHARS: usize = 60;
 const AUTO_TITLE_PROMPT_MAX_CHARS: usize = 2000;
 const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 项目目录缓存多久。列一页会话就要对一次项目，不必每页都去问桌面；改名、加项目后最迟这么久跟上。
+const PROJECT_CACHE_TTL: Duration = Duration::from_secs(5);
 /// 手机/网页新建空会话且未显式命名时的临时占位标题（促使 rollout 立刻落盘，发首条消息后替换）。
 pub const DEFAULT_REMOTE_THREAD_TITLE: &str = "远程会话";
 
@@ -122,6 +124,8 @@ pub struct RemoteService {
     thread_images: std::sync::Mutex<HashMap<String, ThreadImages>>,
     /// 未显式传名的新会话，待首条消息落地后生成标题（不触碰旧会话与显式/手动标题）。
     auto_title_pending: std::sync::Mutex<HashMap<String, PendingAutoTitle>>,
+    /// Codex 项目目录和取到它的时间（[`Self::catalog`]）。
+    projects: Mutex<Option<(tokio::time::Instant, Arc<super::projects::Catalog>)>>,
     /// 加加（聊天机器人），第一次用到时建。
     jiajia: std::sync::OnceLock<Arc<Jiajia>>,
 }
@@ -138,6 +142,7 @@ impl RemoteService {
             headless: Mutex::new(None),
             thread_images: std::sync::Mutex::new(HashMap::new()),
             auto_title_pending: std::sync::Mutex::new(HashMap::new()),
+            projects: Mutex::new(None),
             jiajia: std::sync::OnceLock::new(),
         })
     }
@@ -389,6 +394,25 @@ impl RemoteService {
         }
     }
 
+    /// Codex 项目目录，给会话列表标上所属项目用。
+    async fn catalog(&self) -> Arc<super::projects::Catalog> {
+        let mut slot = self.projects.lock().await;
+        if let Some((fetched_at, catalog)) = slot.as_ref()
+            && fetched_at.elapsed() < PROJECT_CACHE_TTL
+        {
+            return catalog.clone();
+        }
+        match self.list_projects().await {
+            Ok(list) => {
+                let catalog = Arc::new(super::projects::Catalog::new(list));
+                *slot = Some((tokio::time::Instant::now(), catalog.clone()));
+                catalog
+            }
+            // 读不到不缓存，也不耽误列会话：这时会话照旧按工作目录分组。
+            Err(_) => Arc::new(super::projects::Catalog::default()),
+        }
+    }
+
     pub async fn list_threads(&self, cursor: Option<&str>) -> anyhow::Result<Value> {
         self.find_threads(cursor, "", false).await
     }
@@ -405,6 +429,9 @@ impl RemoteService {
             Some(result) => result,
             None => self.sidecar().await?.call(method, params.clone()).await?,
         };
+        // 会话所属的项目只用来分组和显示名字。桌面端记的归属每次都读：桌面上挪了会话，下一页就能跟上。
+        let catalog = self.catalog().await;
+        let assigned = super::projects::assigned_roots(&self.config.codex_home);
         let row_json = |result: &Value, row: &Value, content_hit: bool| {
             let thread = if content_hit { row.get("thread")? } else { row };
             if thread["ephemeral"] == true { return None; }
@@ -418,6 +445,9 @@ impl RemoteService {
                 "preview":thread["preview"], "cwd":thread["cwd"], "model":thread["model"], "updatedAt":thread["updatedAt"],
                 "status":thread.pointer("/status/type"), "snippet":row.get("snippet"), "archived":archived,
                 "readState":super::operations::receipt(&result["readStates"][id]),
+                "project":catalog
+                    .assigned_to(thread["projectId"].as_str(), thread["cwd"].as_str(), assigned.get(id).map(Vec::as_slice))
+                    .map_or(Value::Null, super::projects::Project::describe),
             }))
         };
         let mut threads = Vec::new();
