@@ -2074,7 +2074,7 @@ fn responses_request_converts_to_chat_completions() {
                 { "role": "system", "content": "You are helpful." },
                 { "role": "user", "content": "hello" }
             ],
-            "max_tokens": 512,
+            "max_completion_tokens": 512,
             "temperature": 0.2,
             "stream": true,
             "stream_options": { "include_usage": true },

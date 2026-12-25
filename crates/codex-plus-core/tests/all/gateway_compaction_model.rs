@@ -4,10 +4,12 @@
 //! 每个用例用自己的供应商 id 与模型名，Key 池、会话固定这些进程内状态互不干扰。
 
 use codex_plus_core::gateway::compaction_model;
-use codex_plus_core::gateway::pipeline::GatewayRequest;
+use codex_plus_core::gateway::pipeline::{GatewayOutcome, GatewayRequest, GatewayUpstream};
 use codex_plus_core::gateway::route;
 use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
-use codex_plus_core::protocol_proxy::{COMPACTION_SUMMARY_INSTRUCTION, ProxySessionHeaders};
+use codex_plus_core::protocol_proxy::{
+    COMPACTION_SUMMARY_INSTRUCTION, ProxySessionHeaders, wrap_non_stream_response_as_compaction,
+};
 use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
 use codex_plus_core::tools::ToolId;
 use serde_json::{Value, json};
@@ -146,6 +148,10 @@ fn ordinary(model: &str) -> Value {
 
 /// 按网关入口的做法经压缩模型那一层发一次，返回要记进请求日志的说明。
 async fn send(gateway: &GatewaySettings, body: Value) -> Vec<String> {
+    send_outcome(gateway, body).await.1
+}
+
+async fn send_outcome(gateway: &GatewaySettings, body: Value) -> (GatewayOutcome, Vec<String>) {
     let model = body["model"].as_str().unwrap().to_string();
     let plan = route::resolve_plan(gateway, &ToolId::Codex, &model, None).unwrap();
     let (outcome, notes) = compaction_model::open(
@@ -170,7 +176,7 @@ async fn send(gateway: &GatewaySettings, body: Value) -> Vec<String> {
     .await
     .unwrap();
     assert!(outcome.trace.attempts >= 1);
-    notes
+    (outcome, notes)
 }
 
 async fn received(server: &MockServer) -> Vec<Value> {
@@ -437,9 +443,10 @@ async fn unknown_compaction_model_falls_back() {
     assert_eq!(received(&main).await[0]["model"], "id3142-f-big");
 }
 
-/// v2 远程压缩：Responses 原生上游签发的加密压缩项只有它自己读得懂，不能改发到别家 Responses 上游。
+/// 压缩模型在另一家 Responses 上游（#3965）：不让它签发主模型读不了的加密压缩项，改要明文摘要；
+/// 主模型下一轮读到的是展开后的摘要文字。
 #[tokio::test]
-async fn remote_compaction_does_not_move_to_another_responses_provider() {
+async fn remote_compaction_on_another_responses_provider_uses_a_text_summary() {
     let (main, cheap) = (upstream(200).await, upstream(200).await);
     let gateway = gateway(
         provider(
@@ -457,13 +464,70 @@ async fn remote_compaction_does_not_move_to_another_responses_provider() {
         "id3142-g-big",
         "id3142-g-flash",
     );
-    let notes = send(&gateway, remote_v2_compaction("id3142-g-big")).await;
-    assert_eq!(
-        notes,
-        vec!["compaction_fallback:incompatible:id3142-g-flash".to_string()]
+    let mut body = remote_v2_compaction("id3142-g-big");
+    body["input"].as_array_mut().unwrap().insert(
+        1,
+        json!({ "type": "reasoning", "summary": [], "encrypted_content": "gAAAAABmain" }),
     );
-    assert!(received(&cheap).await.is_empty());
-    assert!(!received(&main).await.is_empty());
+    let (outcome, notes) = send_outcome(&gateway, body).await;
+    assert_eq!(notes, vec!["compaction_model:id3142-g-flash".to_string()]);
+    assert!(received(&main).await.is_empty());
+    let sent = received(&cheap).await;
+    assert_eq!(sent.len(), 1, "不先试探原生压缩");
+    assert_eq!(sent[0]["model"], "id3142-g-flash");
+    let text = sent[0]["input"].to_string();
+    assert!(!text.contains("compaction_trigger") && !text.contains("gAAAAABmain"), "{text}");
+    assert!(text.contains("CONTEXT CHECKPOINT COMPACTION"), "{text}");
+
+    let GatewayUpstream::Pipeline(mut response) = outcome.upstream else {
+        panic!("应走协议代理链路");
+    };
+    assert!(response.compaction, "答复要重组成一个 compaction 项");
+    let raw = response.take_response().unwrap().bytes().await.unwrap();
+    let wrapped = wrap_non_stream_response_as_compaction(&raw, "id3142-g-big").unwrap();
+    let item = String::from_utf8(wrapped)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap()["response"]["output"][0]
+        .clone();
+    assert_eq!(item["type"], "compaction");
+
+    let mut next = ordinary("id3142-g-big");
+    next["input"].as_array_mut().unwrap().insert(0, item);
+    assert!(send(&gateway, next).await.is_empty());
+    let sent = received(&main).await;
+    let text = sent[0]["input"].to_string();
+    assert!(text.contains("summary") && !text.contains("encrypted_content"), "{text}");
+}
+
+/// 压缩模型和主模型同一家：照常走原生压缩，先把 compaction_trigger 原样交给上游。
+#[tokio::test]
+async fn remote_compaction_on_the_same_provider_stays_native() {
+    let (main, other) = (upstream(200).await, upstream(200).await);
+    let gateway = gateway(
+        provider(
+            "id3965-j-main",
+            &base(&main),
+            "id3965-j-big\nid3965-j-flash",
+            RelayProtocol::Responses,
+        ),
+        provider(
+            "id3965-j-other",
+            &base(&other),
+            "id3965-j-flash",
+            RelayProtocol::Responses,
+        ),
+        "id3965-j-big",
+        "id3965-j-flash",
+    );
+    let notes = send(&gateway, remote_v2_compaction("id3965-j-big")).await;
+    assert_eq!(notes, vec!["compaction_model:id3965-j-flash".to_string()]);
+    assert!(received(&other).await.is_empty(), "同名模型也不落到别家");
+    let first = &received(&main).await[0];
+    assert_eq!(first["model"], "id3965-j-flash");
+    assert!(first["input"].to_string().contains("compaction_trigger"));
 }
 
 /// v2 远程压缩落到 Chat 上游时由 Codex++ 合成明文摘要，和模型无关，可以改发。
@@ -522,7 +586,7 @@ async fn upstream_compaction_state_stays_with_its_provider() {
     let notes = send(&gateway, body).await;
     assert_eq!(
         notes,
-        vec!["compaction_fallback:incompatible:id3142-i-flash".to_string()]
+        vec!["compaction_fallback:checkpoint:id3142-i-flash".to_string()]
     );
     assert!(received(&cheap).await.is_empty());
     assert_eq!(received(&main).await.len(), 1);

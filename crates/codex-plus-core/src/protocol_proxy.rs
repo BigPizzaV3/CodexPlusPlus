@@ -749,6 +749,38 @@ impl ProxyAutoRetry {
     }
 }
 
+/// 上游报「并发上限」、又没有别的候选可换时，原地等别的请求结束再发（#3963）。
+///
+/// Codex 自己不重试 429，直接交回会让会话立刻失败，而这类限制通常一两秒内就解除。
+/// 与「请求避震」的开关无关：它不是重试一个失败的上游，只是在排队。
+#[derive(Default)]
+struct ConcurrencyLimitWait {
+    started: Option<Instant>,
+    attempts: u32,
+}
+
+impl ConcurrencyLimitWait {
+    const BASE_DELAY: Duration = Duration::from_secs(1);
+    const MAX_DELAY: Duration = Duration::from_secs(4);
+
+    /// 下一次等多久；从第一次被拒算起，总时长不超过网关等冷却的上限，超过返回 None。
+    fn next_delay(&mut self, retry_after: Option<Duration>, now: Instant) -> Option<Duration> {
+        let deadline =
+            *self.started.get_or_insert(now) + crate::gateway::pipeline::COOLING_WAIT_LIMIT;
+        let base = Self::BASE_DELAY
+            .saturating_mul(1 << self.attempts.min(2))
+            .min(Self::MAX_DELAY);
+        // 抖动错开同时被拒的几个会话，免得它们又一起撞上去。
+        let backoff = jittered_retry_delay(base, self.attempts);
+        let delay = retry_after.map_or(backoff, |after| after.max(backoff));
+        if now + delay > deadline {
+            return None;
+        }
+        self.attempts += 1;
+        Some(delay)
+    }
+}
+
 fn jittered_retry_delay(base: Duration, retry_index: u32) -> Duration {
     use std::hash::{BuildHasher, Hash, Hasher};
 
@@ -2566,11 +2598,7 @@ fn responses_to_chat_completions_with_context(
     let messages = collapse_system_messages_to_head(messages);
     result["messages"] = json!(messages);
     if let Some(value) = body.get("max_output_tokens") {
-        if is_openai_o_series(model) {
-            result["max_completion_tokens"] = value.clone();
-        } else {
-            result["max_tokens"] = value.clone();
-        }
+        result[chat_output_limit_field(model)] = value.clone();
     }
     if let Some(value) = body.get("max_tokens") {
         result["max_tokens"] = value.clone();
@@ -5986,6 +6014,16 @@ async fn open_responses_proxy_request_once(
             retry
         })
     };
+    // 网关的最后一个候选才原地等；还有别的候选时照旧立即换。单次测试（auto_retry = false）要看上游的真实答复。
+    let mut concurrency_wait = forced
+        .as_ref()
+        .filter(|forced| forced.auto_retry && !gateway_has_more)
+        .filter(|_| !crate::extension_gateway::builtin_replaced("builtin:auto-retry"))
+        .and_then(|forced| {
+            let model = forced.upstream_model.clone().unwrap_or_else(|| source_model.clone());
+            let key = forced.gateway_retry.as_ref()?.key.clone();
+            Some((key, model, ConcurrencyLimitWait::default()))
+        });
     let mut request_attempt = 0_usize;
     let buffered_mode = settings.protocol_proxy_auto_retry_mode == "buffered";
     let commit_policy = StreamStartCommitPolicy::from_settings(&settings);
@@ -6079,13 +6117,18 @@ async fn open_responses_proxy_request_once(
         // Codex 托管的网关供应商：这一跳的上游就是本机网关，超时、压缩探测、exec 适配与
         // 加密历史兼容均由第二跳按真实上游各自执行，第一跳只做原样透传（#3916）。
         let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
+        // 压缩模型在另一家 Responses 上游（#3965）：直接要明文摘要，不要主模型读不了的原生压缩项。
+        let text_compaction =
+            relay.text_compaction && request_has_compaction_trigger(&request_json);
         let preserve_native_request = relay.protocol == RelayProtocol::Responses
+            && !text_compaction
             && (request_has_compaction_trigger(&request_json)
                 || is_responses_compact_proxy_path(request_path));
         // v2 压缩把 compaction_trigger 放在 input 里。即使客户端打到旧的
         // /responses/compact 端点，也要先带 trigger 探测，被明确拒收后再走摘要降级。
         // 不能因为路径是 compact 就当成旧版原生压缩直接透传 400。
         let probe_native_compaction = !via_gateway
+            && !text_compaction
             && request_has_compaction_trigger(&request_json)
             && relay.protocol == RelayProtocol::Responses;
         let mut logical_body = request_json.clone();
@@ -6211,7 +6254,8 @@ async fn open_responses_proxy_request_once(
             && relay.protocol == RelayProtocol::Responses
             && is_responses_compact_proxy_path(request_path)
             && !request_has_compaction_trigger(&request_json);
-        let is_compaction_request = compaction || probe_native_compaction || legacy_native_compaction;
+        let is_compaction_request =
+            compaction || text_compaction || probe_native_compaction || legacy_native_compaction;
         // xAI 的 Responses 接口不认 Codex 的 custom / namespace / 客户端 tool_search 等，
         // 带上就整包拒绝：发出前整理请求，响应再按记录还原（见 xai_responses）。
         let xai_upstream =
@@ -7291,6 +7335,56 @@ async fn open_responses_proxy_request_once(
                     }),
                 );
                 continue;
+            }
+            if status_code == 429
+                && let Some((key, model, wait)) = concurrency_wait.as_mut()
+            {
+                let headers = upstream.headers().clone();
+                let (body, rebuilt) =
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+                upstream = rebuilt;
+                if crate::gateway::key_pool::is_concurrency_limited(status_code, &body)
+                    && let Some(delay) =
+                        wait.next_delay(crate::gateway::key_pool::retry_after(&headers), Instant::now())
+                {
+                    let reason = "upstream_concurrency_limit";
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.upstream_concurrency_wait",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "requestAttempt": request_attempt,
+                            "delayMs": delay.as_millis() as u64,
+                        }),
+                    );
+                    if let Some(id) = live_request_id {
+                        crate::request_log::update_running_phase(id, "waiting");
+                    }
+                    tokio::time::sleep(delay).await;
+                    // 等待期间 Key 被停用、额度用尽，或供应商已熔断：不再发，把手上的 429 交回。
+                    let blocked = crate::gateway::key_pool::retry_blocked(key, model, Instant::now())
+                        .filter(|reason| {
+                            // 同一把 Key 的其他会话放弃等待时会留下 1 秒短冷却，不算数，否则大家一起失败。
+                            *reason != "cooling"
+                                || crate::gateway::key_pool::cooling_remaining(key, model, Instant::now())
+                                    .is_some_and(|left| left > ConcurrencyLimitWait::MAX_DELAY)
+                        });
+                    if let Some(blocked) = blocked {
+                        log_proxy_auto_retry_skipped(&relay, request_attempt, reason, blocked);
+                    } else {
+                        let (message, _, code, _) =
+                            upstream_error_parts(status_code, &content_type, &body);
+                        let detail =
+                            attempt_detail(request_attempt, code.as_deref(), Some(&message), delay);
+                        if let Some(id) = live_request_id {
+                            crate::request_log::update_running_attempt_detail(id, detail.clone());
+                        }
+                        request_trace.attempt_details.push(detail);
+                        retry_reasons.push(reason.to_string());
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                }
             }
             // 已经没有可切换的成员：命中用户在「请求避震」里选的状态码就退避后对这同一个候选重发。
             // 此时还没向 Agent 写出任何字节，可以整次重发。网关模式下 429 交给网关冷却这个模型；
@@ -17719,6 +17813,23 @@ fn supports_reasoning_effort(model: &str) -> bool {
         || model.eq_ignore_ascii_case("gemini-3.8-flash")
 }
 
+/// Chat Completions 里限制输出长度的字段名。
+///
+/// OpenAI 的推理模型（o 系列、GPT-5 及以后）只认 `max_completion_tokens`，收到 `max_tokens` 直接 400（#3962）；
+/// 其余模型（含 Azure 的 `gpt-35-turbo`）和多数兼容上游只认 `max_tokens`。带供应商前缀的写法（`openai/gpt-6-sol`）按最后一段判断。
+pub(crate) fn chat_output_limit_field(model: &str) -> &'static str {
+    let name = model.trim().rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let gpt_major = name.strip_prefix("gpt-").and_then(|rest| {
+        let digits = rest.len() - rest.trim_start_matches(|ch: char| ch.is_ascii_digit()).len();
+        rest[..digits].parse::<u32>().ok()
+    });
+    if is_openai_o_series(&name) || gpt_major.is_some_and(|major| (5..30).contains(&major)) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    }
+}
+
 fn is_openai_o_series(model: &str) -> bool {
     model.len() > 1
         && model.starts_with('o')
@@ -17731,6 +17842,35 @@ fn is_openai_o_series(model: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod response_compatibility_tests {
     use super::*;
+
+    /// GPT-5 及以后只认 max_completion_tokens，其余模型仍用 max_tokens（#3962）。
+    #[test]
+    fn chat_output_limit_field_follows_the_model_family() {
+        for model in ["gpt-5-mini", "gpt-6.2-sol", "openai/gpt-6-astra", "GPT-5.5", "o3", "o4-mini", "gpt-10"] {
+            assert_eq!(chat_output_limit_field(model), "max_completion_tokens", "{model}");
+        }
+        for model in ["gpt-4o", "gpt-35-turbo", "gpt-oss-120b", "deepseek-v4.1", "qwen3", "omni", ""] {
+            assert_eq!(chat_output_limit_field(model), "max_tokens", "{model}");
+        }
+    }
+
+    /// 并发上限的等待：首次约 1 秒、逐步放宽，总时长不超过网关等冷却的上限（#3963）。
+    #[test]
+    fn concurrency_wait_is_bounded_and_honours_retry_after() {
+        let start = Instant::now();
+        let mut wait = ConcurrencyLimitWait::default();
+        let mut now = start;
+        while let Some(delay) = wait.next_delay(None, now) {
+            assert!(delay >= Duration::from_millis(500) && delay <= ConcurrencyLimitWait::MAX_DELAY);
+            now += delay;
+        }
+        assert!(now - start <= crate::gateway::pipeline::COOLING_WAIT_LIMIT);
+        assert!(wait.attempts >= 5, "只等了 {} 次", wait.attempts);
+
+        let mut wait = ConcurrencyLimitWait::default();
+        assert_eq!(wait.next_delay(Some(Duration::from_secs(7)), start), Some(Duration::from_secs(7)));
+        assert_eq!(ConcurrencyLimitWait::default().next_delay(Some(Duration::from_secs(60)), start), None);
+    }
 
     fn non_stream_web_search_settings(max_rounds: u8) -> crate::settings::BackendSettings {
         let mut settings = crate::settings::BackendSettings::default();

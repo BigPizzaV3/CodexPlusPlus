@@ -122,12 +122,16 @@ function requestLogRetryLabel(entry: RequestLogEntry) {
 /** 压缩模型说明的展示文字（#3142）。 */
 function compactionNoteText(note: CompactionNote): string {
   if (note.kind === "model") return tf("压缩改用 {0}", [note.model]);
+  // 分清「没请求压缩模型」和「请求后失败」（#3965）；这条记录里的供应商和错误都属于原模型。
+  if (note.reason === "failed") return tf("已请求压缩模型 {0}，但上游拒绝或出错，改由原模型压缩", [note.model]);
   const reason = note.reason === "unavailable" ? t("压缩模型不可用")
+    : note.reason === "checkpoint" ? t("历史里已有上游加密的压缩记录，只有签发它的供应商能读")
+    : note.reason === "continuation" ? t("续接请求只带增量，只能回原连接")
+    // 旧版本日志里的写法。
     : note.reason === "incompatible" ? t("压缩形态与压缩模型的上游不兼容")
     : note.reason === "window" ? t("压缩模型的窗口装不下待压缩内容")
-    : note.reason === "failed" ? t("压缩模型的上游拒绝或出错")
     : note.reason;
-  return tf("压缩模型 {0} 未使用（{1}），已用原模型", [note.model, reason]);
+  return tf("没有请求压缩模型 {0}（{1}），由原模型压缩", [note.model, reason]);
 }
 
 /** 重试原因的展示：网关记的限速排队换成「限速排队 Xs」，去掉别家压缩上下文换成说明，其它原样。 */

@@ -2105,13 +2105,17 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             "input": "hi",
             "max_output_tokens": 16
         }),
-        RelayProtocol::ChatCompletions => serde_json::json!({
-            "model": model,
-            "messages": [
-                { "role": "user", "content": "hi" }
-            ],
-            "max_tokens": 16
-        }),
+        RelayProtocol::ChatCompletions => {
+            let mut payload = serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "user", "content": "hi" }
+                ]
+            });
+            // GPT-5 及以后的模型只认 max_completion_tokens（#3962）。
+            payload[crate::protocol_proxy::chat_output_limit_field(model)] = serde_json::json!(16);
+            payload
+        }
         RelayProtocol::AnthropicMessages => serde_json::json!({
             "model": model,
             "messages": [

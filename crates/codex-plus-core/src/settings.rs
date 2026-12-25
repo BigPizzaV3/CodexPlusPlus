@@ -221,6 +221,10 @@ pub struct RelayProfile {
         skip_serializing_if = "is_false"
     )]
     pub local_compaction_prompt_at_end: bool,
+    /// 仅本次转发有效：v2 远程压缩不让上游签发原生加密压缩项，改由 Codex++ 合成明文摘要，
+    /// 供另一家的主模型继续读（#3965）。不写入配置。
+    #[serde(skip)]
+    pub text_compaction: bool,
     /// 只保留用户指定外部目录中的 Lite 声明，不为未知模型猜测能力。
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_upstream_catalog_lite: bool,
@@ -530,6 +534,7 @@ impl Default for RelayProfile {
             standard_openai_protocol: false,
             web_search_history_compat: false,
             local_compaction_prompt_at_end: false,
+            text_compaction: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
@@ -2320,6 +2325,7 @@ impl BackendSettings {
                 standard_openai_protocol: false,
                 web_search_history_compat: false,
                 local_compaction_prompt_at_end: false,
+                text_compaction: false,
                 trust_upstream_catalog_lite: false,
                 strict_responses_reasoning: false,
                 strip_image_generation_tool: false,
@@ -2404,6 +2410,7 @@ impl BackendSettings {
             standard_openai_protocol: false,
             web_search_history_compat: false,
             local_compaction_prompt_at_end: false,
+            text_compaction: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,

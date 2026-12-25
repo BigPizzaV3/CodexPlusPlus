@@ -186,6 +186,13 @@ pub fn has_encrypted_items(body: &Value) -> bool {
         .any(|item| encrypted_item(item).is_some())
 }
 
+/// 去掉所有带加密内容的推理项：请求要改发到别家、已知对方解不开时用，不必先被拒收一次。
+pub fn strip_encrypted_reasoning(body: &mut Value) {
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| !matches!(encrypted_item(item), Some((Batch::Reasoning, _))));
+    }
+}
+
 /// `needle` 在 `haystack` 里的所有起始下标。
 fn positions(haystack: &str, needle: &str) -> Vec<usize> {
     haystack

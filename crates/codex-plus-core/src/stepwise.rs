@@ -394,16 +394,18 @@ fn build_upstream_request(
     let (endpoint, body) = match protocol {
         StepwiseProtocol::ChatCompletions => {
             insert_bearer_header(&mut headers, api_key)?;
-            (
-                format!("{base_url}/chat/completions"),
-                json!({
-                    "model": model,
-                    "messages": messages,
-                    "temperature": 0.2,
-                    "max_tokens": settings.codex_app_stepwise_max_output_tokens,
-                    "response_format": { "type": "json_object" },
-                }),
-            )
+            let limit_field = crate::protocol_proxy::chat_output_limit_field(model);
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+                "response_format": { "type": "json_object" },
+            });
+            body[limit_field] = json!(settings.codex_app_stepwise_max_output_tokens);
+            if limit_field == "max_tokens" {
+                // 只认 max_completion_tokens 的推理模型同样不接受自定义 temperature（#3962）。
+                body["temperature"] = json!(0.2);
+            }
+            (format!("{base_url}/chat/completions"), body)
         }
         StepwiseProtocol::Responses => {
             insert_bearer_header(&mut headers, api_key)?;

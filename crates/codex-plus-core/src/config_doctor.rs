@@ -1218,16 +1218,22 @@ pub fn snapshot_prompt_text(snapshot: &Value) -> String {
 }
 
 pub fn ai_request_body(settings: &DoctorSettings, snapshot: &Value) -> Value {
-    json!({
-        "model": settings.model.trim(),
-        "temperature": 0.2,
+    let model = settings.model.trim();
+    let limit_field = crate::protocol_proxy::chat_output_limit_field(model);
+    let mut body = json!({
+        "model": model,
         "stream": false,
-        "max_tokens": 1200,
         "messages": [
             { "role": "system", "content": ai_system_prompt() },
             { "role": "user", "content": snapshot_prompt_text(snapshot) },
         ],
-    })
+    });
+    body[limit_field] = json!(1200);
+    if limit_field == "max_tokens" {
+        // 只认 max_completion_tokens 的推理模型同样不接受自定义 temperature（#3962）。
+        body["temperature"] = json!(0.2);
+    }
+    body
 }
 
 /// 从模型回复里抠出 `{summary, items}`。模型经常裹一层 ```json，这里两种都认；

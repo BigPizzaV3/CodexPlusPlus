@@ -287,6 +287,46 @@ async fn single_key_429_cools_for_retry_after_and_hits_upstream_once() {
     );
 }
 
+fn concurrency_limited() -> Reply {
+    Reply {
+        status: 429,
+        headers: vec![("retry-after-ms", "50".to_string())],
+        body: json!({ "error": {
+            "type": "rate_limit_error",
+            "code": "concurrency_limit_exceeded",
+            "message": "You exceeded your concurrent request limit for this model"
+        } })
+        .to_string(),
+    }
+}
+
+/// 上游报并发上限（#3963）：唯一的 Key 时在网关里等一等再发，不把 429 交给不会重试它的 Codex，
+/// 「请求避震」没开也一样；有别的 Key 可换时仍立即换。
+#[tokio::test]
+async fn concurrency_limit_waits_on_the_only_key_and_fails_over_otherwise() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit <= 2 { concurrency_limited() } else { ok() }
+    }))
+    .await;
+    let single = gateway(vec![provider("rl-concurrency", &base, &["a"])]);
+    let outcome = send(&BackendSettings::default(), &plan(&single)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(outcome.trace.auto_retries, 2);
+    assert_eq!(cooling_ms("rl-concurrency"), None, "等到了就不冷却");
+
+    let (base, seen) = mock_upstream(Arc::new(|key, _| {
+        if key.ends_with("-a") { concurrency_limited() } else { ok() }
+    }))
+    .await;
+    let pair = gateway(vec![provider("rl-concurrency-pair", &base, &["a", "b"])]);
+    let started = Instant::now();
+    let outcome = send(&BackendSettings::default(), &plan(&pair)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert!(started.elapsed() < Duration::from_millis(450), "有别的 Key 时不等");
+    assert!(seen.lock().unwrap().len() <= 2);
+}
+
 /// 无提示的 429：第一次只冷却 5 秒；限流重置头给了就按它。
 #[tokio::test]
 async fn first_429_without_retry_after_cools_briefly() {
