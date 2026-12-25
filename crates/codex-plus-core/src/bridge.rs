@@ -897,7 +897,7 @@ const APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT: Duration = Duration::from_secs(1
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_ATTEMPTS: usize = 3;
 const APP_SERVER_CLIENT_CAPTURE_ENABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const APP_SERVER_CLIENT_CAPTURE_ON_CALL_FRAME: &str =
-    "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
+    "(()=>{try{const ctor=this.constructor;if(typeof ctor!=='function'||ctor===Object||ctor===Function)return false;if(typeof ctor.prototype?.sendRequest!=='function'&&typeof this.sendRequest!=='function')return false;window.__codexPlusAppServerClientClass=ctor;window.__codexPlusModelCatalogRuntime?.installAppServerClientPrototypePatch?.();return window.__codexPlusAppServerClientClass===ctor}catch{return false}})()";
 const APP_SERVER_CLIENT_CAPTURE_COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
 const APP_SERVER_CLIENT_CAPTURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
