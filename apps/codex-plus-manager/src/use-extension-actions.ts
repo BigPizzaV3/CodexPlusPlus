@@ -213,18 +213,16 @@ export function useExtensionActions({
     return result;
   };
 
-  /// 网页拓展一键安装链接（codexplusplus://v1/extension/install?repo=...）：
-  /// 消费待确认链接后切到拓展页、执行 prepare 校验并弹出权限确认框，绝不静默安装。
-  const refreshPendingExtensionInstall = async () => {
-    if (pendingExtensionBusyRef.current) return;
+  /// 市场和本地卡片直接提供目标；网页链接需先消费请求并切到拓展页。两者共用安装确认。
+  const refreshPendingExtensionInstall = async (target?: { repo: string; id?: string | null; channel?: "curated" | "official" }) => {
+    if (pendingExtensionBusyRef.current || pendingExtensionPrepared) return;
     pendingExtensionBusyRef.current = true;
     try {
-      const response = await extensionCommunityRequest<{
+      const link = target ?? (await extensionCommunityRequest<{
         pending?: { repo?: string; id?: string; channel?: string; source?: string } | null;
-      }>("takePendingLink");
-      const link = response?.pending;
+      }>("takePendingLink")).pending;
       if (!link || (!link.repo && !link.id)) return;
-      void navigateRef.current("userScripts");
+      if (!target) void navigateRef.current("userScripts");
       showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
       const prepared = (link.channel === "curated" || link.channel === "official") && link.id
         ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
@@ -259,6 +257,8 @@ export function useExtensionActions({
       else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
       showNotice(tf("已安装 {0}", [target.name]), parts.join(""), "ok");
       await refreshSettings(true);
+      await reloadUserScripts(true);
+      await refreshScriptMarket(true);
     } catch (error) {
       showNotice(t("拓展安装失败"), stringifyError(error), "failed");
     }

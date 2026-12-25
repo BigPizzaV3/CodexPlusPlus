@@ -1821,7 +1821,10 @@
     "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。": "Your sign-in identity is managed by Codex++ under Codex sign-in identity, so native Log Out may not switch accounts. Go to Codex++ Connection & Providers → Codex sign-in identity to switch or sign out, then restart Codex.",
     "知道了": "Got it",
     "前往切换账号": "Switch Account",
-    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record & Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page."
+    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "Some macOS Plugins (Record & Replay, Computer History, Computer Use, Messages) require system privacy permissions (Screen Recording / Accessibility). After unlocking prerequisites, reload the page so the main process materializes them into your current Codex directory. Under API-only login without Unlock more entries, native Codex reports \"computer use is unavailable\"—enable Unlock more entries under Connection & Providers → Codex sign-in identity and restart Codex, or sign in with a ChatGPT account. Other clients like Claude Code can connect codex-plus-cu from the Codex++ Manager Computer Use page.",
+    "保留本地": "Keep local",
+    "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。": "Installing will overwrite the local script, including your edits. The existing file will be backed up first.",
+    "覆盖并安装": "Overwrite and install"
   },
   "patterns": [
     [
@@ -3411,6 +3414,14 @@
     [
       "^「(.+)」连续 3 次继续后额度仍不够，已暂停自动继续$",
       "\"$1\" hit the quota limit 3 times in a row after auto-continue; paused"
+    ],
+    [
+      "^替换 (.+)？$",
+      "Replace $1?"
+    ],
+    [
+      "^本地拓展 (.+) 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。$",
+      "Local extension $1 may contain unpublished changes. Installing will replace local files and move the existing folder to the backup directory."
     ]
   ]
 }

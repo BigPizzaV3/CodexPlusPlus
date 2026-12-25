@@ -353,6 +353,12 @@ fn publishes_end_to_end_against_a_local_remote() {
     assert!(report.has_readme && report.has_license);
     options.published_repo = report.published_repo;
     options.base_version = report.version;
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
+    // 旧版只保留 ZIP，不记录摘要。
+    let state_path = root.join("extension_publish.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["word-count"].as_object_mut().unwrap().remove("packageDigest");
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
 
     // 已有完整发布，不能重复上传。
     let again = publisher.publish(&manager, "word-count", &options);
@@ -367,8 +373,10 @@ fn publishes_end_to_end_against_a_local_remote() {
     let before = fs::read(&entry).unwrap();
     fs::write(&entry, "changed()").unwrap();
     let changed = publisher.publish(&manager, "word-count", &options);
-    assert_eq!(changed["errorCode"], "version_taken", "{changed:#}");
+    assert!(changed["error"].as_str().unwrap().contains("无法续发"), "{changed:#}");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
     fs::write(entry, before).unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
     let resumed = publisher.publish(&manager, "word-count", &options);
     assert_eq!(resumed["ok"], true, "{resumed:#}");
     let steps = resumed["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
@@ -546,6 +554,54 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     // 令牌缺少 delete_repo 权限：给出授权指引。
     let error = publisher.delete_repo("tester/codexpp-noscope").unwrap_err().to_string();
     assert!(error.contains("gh auth refresh -h github.com -s delete_repo"), "{error}");
+}
+
+#[test]
+fn published_files_modified_matches_repo_case_insensitively_and_ignores_missing_repo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    write_package(root, "case-demo", json!({
+        "name": "大小写对比",
+        "description": "验证发布记录 repo 大小写不敏感匹配与空值防护",
+        "version": "1.0.0",
+        "repository": "tester/codexpp-case-demo",
+        "renderer": "main.js",
+    }), &[("main.js", "codexPlus.extension(() => {});")]);
+    let dir = manager.user_dir().join("case-demo");
+
+    let publish_dir = root.join("extension_publish");
+    fs::create_dir_all(&publish_dir).unwrap();
+    build_archive(&dir, &publish_dir.join("case-demo-v1.0.0.zip")).unwrap();
+    fs::write(
+        root.join("extension_publish.json"),
+        serde_json::to_vec(&json!({
+            "case-demo": { "repo": "TESTER/CODEXPP-CASE-DEMO", "version": "1.0.0" }
+        })).unwrap(),
+    ).unwrap();
+
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
+    fs::write(dir.join("main.js"), "codexPlus.extension(() => { /* edited */ });").unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
+
+    // 清单缺少 repository 且发布记录 repo 为 null 时，不得把 Null == Null 误判为同仓库。
+    fs::write(
+        dir.join("codexpp.json"),
+        serde_json::to_vec(&json!({
+            "id": "case-demo",
+            "name": "大小写对比",
+            "description": "无仓库字段",
+            "version": "1.0.0",
+            "renderer": "main.js",
+        })).unwrap(),
+    ).unwrap();
+    fs::write(
+        root.join("extension_publish.json"),
+        serde_json::to_vec(&json!({
+            "case-demo": { "repo": null, "version": "1.0.0" }
+        })).unwrap(),
+    ).unwrap();
+    assert!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"].is_null());
 }
 
 /// 真实发布：用本机已登录的 gh 发布到 GitHub，再按社区栏的流程从 GitHub 装回来。

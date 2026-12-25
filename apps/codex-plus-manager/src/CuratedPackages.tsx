@@ -185,7 +185,6 @@ export function CuratedPackagesSection({
   const row = (item: CuratedPackage) => {
     const update = updates[item.repo.toLowerCase()];
     const local = installedCards.find(item);
-    const canUpdate = item.updateAvailable && local?.package?.channel !== "local";
     const coverBadge = item.official ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge> : <CxBadge>{t("精选")}</CxBadge>;
     const menu = (
       <>
@@ -206,12 +205,6 @@ export function CuratedPackagesSection({
     );
     if (local) return installedCards.render(local, {
       listing: item, sha: item.sha, coverBadge, menu, busy: preparing === item.id,
-      maintenance: (
-        <MenuItem disabled={preparing !== ""} onClick={() => void prepare(item)}>
-          <span className="ext-row-menu-item"><Download size={14} />{canUpdate ? t("更新") : t("重新安装")}</span>
-        </MenuItem>
-      ),
-      status: canUpdate ? { text: t("可更新"), highlight: true } : null,
       metadata: [
         { label: t("锁定提交"), value: item.sha.slice(0, 7) },
         { label: t("更新时间"), value: item.updatedAt?.slice(0, 10) },
@@ -276,9 +269,9 @@ export function CuratedPackagesSection({
       images,
       readme: { repo: detailItem.repo, sha: detailItem.sha },
       metadata: [
-        { label: t("状态"), value: t("未安装") },
+        { label: t("市场版本"), value: detailItem.tag ?? `v${detailItem.version.replace(/^v/i, "")}` },
+        { label: t("本地版本"), value: t("未安装") },
         { label: t("标识"), value: detailItem.id },
-        { label: t("版本"), value: detailItem.tag ?? `v${detailItem.version}` },
         { label: t("锁定提交"), value: detailItem.sha.slice(0, 7) },
         { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => onOpenUrl(repoUrl)} type="button">{detailItem.repo}<ExternalLink size={12} /></button> },
         { label: t("更新时间"), value: detailItem.updatedAt ? detailItem.updatedAt.slice(0, 10) : "" },

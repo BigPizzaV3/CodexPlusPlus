@@ -9,6 +9,9 @@ export type ExtensionListing = {
   preview?: string;
   screenshots?: string[];
   version?: string | null;
+  compatible?: boolean;
+  channel?: "official" | "curated";
+  updateAvailable?: boolean;
   description: string;
 };
 

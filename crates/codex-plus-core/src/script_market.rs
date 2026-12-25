@@ -204,6 +204,14 @@ pub fn install_market_script_content(
             )
         })?;
     }
+    if path.try_exists()? {
+        let backups = manager.user_dir().parent().context("缺少拓展配置目录")?.join(crate::extension_discovery::BACKUP_DIR);
+        std::fs::create_dir_all(&backups)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let backup = backups.join(format!("{stamp}-{}", crate::user_scripts::market_script_filename(&script.id)));
+        let mut output = std::fs::File::create_new(&backup)?;
+        std::io::copy(&mut std::fs::File::open(&path)?, &mut output).context("备份本地脚本失败，已取消替换")?;
+    }
     crate::settings::atomic_write(&path, content)
         .with_context(|| format!("failed to write script {}", path.display()))?;
     manager.record_market_install(script)?;

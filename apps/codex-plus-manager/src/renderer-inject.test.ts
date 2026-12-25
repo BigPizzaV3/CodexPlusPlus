@@ -1224,14 +1224,15 @@ describe("renderer injection header compatibility", () => {
       ${rendererSource("loadScriptMarket", "installScriptFromMarket", "codexPlusScriptMarketFromPayload", "codexPlusExtensionsFilters",
         "codexPlusPackageInstalling", "codexPlusPendingScriptReloads", "codexPlusInventoryRequest", "reloadUserScriptsAfterChange",
         "applyCodexPlusUserScripts", "refreshCodexPlusExtensionsView")}
-      let codexPlusScriptMarket = {}, codexPlusUserScripts, codexPlusUserScriptsLoaded = false;
+      let codexPlusScriptMarket = {}, codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
+      const codexPlusAsk = async (question) => question.options.at(-1);
       let codexPlusExtensionsSelected = { kind: "market", key: "app" };
       const codexPlusExtensionSources = { community: {} }, syncCodexPlusBuiltinExtensionToggles = () => {};
       const codexPlusActiveEntry = () => "extensions", codexPlusExtensionsSelectionDetail = () => codexPlusExtensionsSelected;
       const nav = {}, detail = {}, document = { querySelector: selector => ({
         "[data-codex-plus-page-nav-body]": nav, "[data-codex-plus-extensions-detail]": detail,
       })[selector] };
-      const renderCodexPlusExtensionsNav = () => codexPlusUserScripts?.scripts[0].key;
+      const renderCodexPlusExtensionsNav = () => codexPlusUserScripts.scripts[0]?.key;
       const renderCodexPlusExtensionsDetail = () => codexPlusExtensionsSelected, mountCodexPlusExtensionDetail = () => {};
       return { loadScriptMarket, installScriptFromMarket, nav, detail, filters: codexPlusExtensionsFilters };
     `)(bridge);
@@ -1241,6 +1242,8 @@ describe("renderer injection header compatibility", () => {
     assert.deepEqual(calls, [["/script-market/list", {}], ["/script-market/install", { id: "app" }], ["/user-scripts/reload", {}]]);
     assert.equal(runtime.nav.innerHTML, "user:app");
     assert.deepEqual(runtime.detail.innerHTML, { kind: "installed", key: "user:app" });
+    await runtime.installScriptFromMarket("app");
+    assert.equal(calls.length, 3, "重装旧脚本默认保留本地文件");
   });
 
   it("rejects embedded documents and non-app URLs before touching the page", () => {
@@ -1506,7 +1509,7 @@ let askAnswer = null; const asks = []; const codexPlusAsk = async (question) => 
 const showToast = () => {}; const reloadUserScriptsAfterChange = async () => { calls.push(["reload"]); };
 // 排序菜单开合会挂 / 摘 window 上的按键监听、找菜单节点；这里只需要它们存在。
 const window = { addEventListener() {}, removeEventListener() {} };
-const codexPlusConfirmPreparedInstall = async (prepared) => { asks.push(prepared); return askAnswer; };
+${segment(renderer, "  function codexPlusPackagePermissionLines(", "  async function installPackageFromMarket(")}
 ${segment(renderer, "  const codexPlusExtensionSources = {", "  // ── 事件 ──")}
 ${segment(renderer, "  function codexPlusDshPluginById(", "  // ── 拓展页分栏到此为止 ──")}`
       : `const codexPlusExtensionSources = { community: { preparing: "" } }, calls = [], responses = {}, asks = []; let askAnswer = null;
@@ -1517,6 +1520,7 @@ let codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
 let codexPlusScriptMarket = { scripts: [], packages: [], loaded: false, loading: false, message: "" };
 let codexPlusExtensionsQuery = "", codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
 let codexPlusPackageInstalling = "";
+${segment(renderer, "  function parseCodexVersionParts(", "  function codexPluginUnlockStrategy(")}
 const codexPlusUiIsEnglish = () => false, codexPlusUiWantsTranslation = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
 ${segment(renderer, "  function userScriptStatusLabel(", "  async function uninstallUserScript(")}
 ${segment(renderer, "  function codexPlusExtensionsEntries()", "  const codexPlusAdsUrl =")}
@@ -1720,7 +1724,8 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.ok(installed.includes('data-codex-user-script-key="user&quot;&amp;"'));
     assert.ok(installed.includes('role="switch" aria-checked="true"'));
     assert.ok(installed.includes('role="switch" aria-checked="false"'));
-    assert.doesNotMatch(installed, /data-codex-market-install|Available/);
+    assert.doesNotMatch(installed, /Available/);
+    assert.match(installed, /data-codex-market-install="owned">重新安装/);
     runtime.configure(scripts, market, { filter: "installed", query: "OWNED-DOCUMENT" });
     assert.ok(runtime.overview().includes('data-codex-user-script-key="user&quot;&amp;"'));
     assert.doesNotMatch(runtime.overview(), /Builtin/);
@@ -1835,10 +1840,11 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     // 已装的拓展包回查清单拿到头像；本机源码不提示更新。
     runtime.configure(scripts, market, { packages, selected: { kind: "installed", key: "user:rice-maid-pet" } });
     assert.ok(runtime.detail().includes('src="https://github.com/BigPizzaV3.png?size=64"'));
-    assert.doesNotMatch(runtime.detail(), /可更新|data-codex-package-install/);
-    const updatable = packages.map((item) => item.id === "rice-maid-pet" ? { ...item, localSource: false, updateAvailable: true, tag: "v1.1.0" } : item);
+    assert.doesNotMatch(runtime.detail(), /可更新/);
+    assert.match(runtime.detail(), /data-codex-package-install="rice-maid-pet">重新安装/);
+    const updatable = packages.map((item) => item.id === "rice-maid-pet" ? { ...item, localSource: false, updateAvailable: true, version: "1.1.0", tag: "v1.1.0" } : item);
     runtime.configure(scripts, market, { packages: updatable, selected: { kind: "installed", key: "user:rice-maid-pet" } });
-    assert.doesNotMatch(runtime.detail(), /可更新|data-codex-package-install/, "本机源码优先于市场里的历史安装记录");
+    assert.match(runtime.detail(), /data-codex-package-install="rice-maid-pet">更新/);
     const downloaded = scripts.map((script) => ({ ...script, package: { ...script.package, channel: "official" } }));
     runtime.configure(downloaded, market, { packages: updatable, selected: { kind: "installed", key: "user:rice-maid-pet" } });
     assert.match(runtime.detail(), /data-codex-package-install="rice-maid-pet"[^>]*>更新/);
@@ -1866,7 +1872,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
       entry("bob/high", { stars: 9 }),
       entry("eve/old", { stars: 99, compatible: false, engine: 9 }),
       entry("mallory/sus", { stars: 5, warnings: ["名字仿冒官方"] }),
-      entry("me/mine", { installed: { channel: "local", version: "0.3.0" } }),
+      entry("me/mine", { version: "0.4.0", installed: { channel: "local", version: "0.3.0" } }),
       entry("carol/done", { installed: { channel: "community", version: "1.0.0", tag: "v1.0.0" } }),
     ] }; };
     runtime.load("community");
@@ -1890,7 +1896,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.match(html, /class="ext-cover-version">· v1\.0\.0/);
     assert.match(html, /data-codex-extensions-settings="user:mine"/);
     assert.match(html, /data-codex-user-script-key="user:mine"/);
-    assert.match(html, /role="menuitem" data-codex-community-install="me\/mine">重新安装/);
+    assert.match(html, /role="menuitem" data-codex-community-install="me\/mine">更新/);
     assert.match(html, /data-codex-community-install="eve\/old"[^>]*disabled/);
     assert.match(html, /<a class="codex-plus-extension-card-select" href="https:\/\/github.com\/bob\/high" target="_blank"/);
     // 排序：名称。
@@ -1914,7 +1920,24 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     runtime.click(fakeTarget({ "data-codex-community-install": "bob/high" }));
     await settle(); await settle();
     assert.equal((runtime.calls.at(-1)?.[1] as { action: string }).action, "discard");
+    runtime.responses["/extension-market/community:prepare"] = { token: "t-2", repo: "me/mine", id: "mine", permissions, conflict: {source: "local"} };
+    runtime.answer({value: "keep"});
+    runtime.click(fakeTarget({ "data-codex-community-install": "me/mine" }));
+    await settle();
+    assert.equal(runtime.asks.at(-1).options.at(-1).value, "keep");
+    assert.match(runtime.asks.at(-1).message, /本地文件.*备份/);
+    assert.equal((runtime.calls.at(-1)?.[1] as { action: string }).action, "discard");
 
+    const mine = { key: "user:mine", name: "mine", source: "user", kind: "package",
+      package: { repo: "me/mine", id: "mine", channel: "local", version: "0.3.1", filesModified: true } };
+    for (const selected of [{ kind: "installed", key: "user:mine" }, { kind: "community", key: "me/mine" }]) {
+      runtime.configure([mine], [], { filter: "community", selected });
+      const detail = runtime.detail();
+      assert.match(detail, /data-codex-community-install="me\/mine">更新/);
+      assert.match(detail, /<dt>市场版本<\/dt><dd>v0\.4\.0<\/dd><dt>本地版本<\/dt><dd>v0\.3\.1 <span[^>]*>有改动<\/span><\/dd>/);
+      assert.doesNotMatch(detail, /<dt>本地文件/);
+    }
+    runtime.configure([mine], [], { filter: "community" });
     // 关掉社区：只显示已关闭的说明，不再列条目。
     runtime.responses["/extension-market/community:setEnabled"] = { enabled: false, entries: [] };
     runtime.click(fakeTarget({ "data-codex-community-enabled": "true" }));
@@ -1962,6 +1985,8 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     const runtime = new Function("postJson", `
 let codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
 let renders = 0;
+let asideUpdates = 0;
+const refreshCodexPlusExtensionAside = () => asideUpdates++;
 const codexPlusActiveEntry = () => "extensions", refreshCodexPlusExtensionsView = () => renders++;
 ${segment(renderer, "  function codexPlusScriptMarketFromPayload(", "  async function installScriptFromMarket(")}
 ${segment(renderer, "  const codexPlusExtensionSources = {", "  // ── 排序 ──")}
@@ -1969,6 +1994,7 @@ ${segment(renderer, "  async function loadCodexPlusCommunity(", "  async functio
 let codexPlusScriptMarket = codexPlusScriptMarketFromPayload({ scripts: [{ name: "cached" }] });
 return {
   renders: () => renders, market: () => codexPlusScriptMarket, refresh: loadScriptMarket,
+  asideUpdates: () => asideUpdates,
   install() { codexPlusScriptMarket = codexPlusScriptMarketFromPayload({ scripts: [{ name: "installed" }] }); },
   community: codexPlusExtensionSources.community, loadCommunity: loadCodexPlusCommunity,
   select() { codexPlusExtensionsSelected = { kind: "installed", key: "user:notes" }; }
@@ -2010,6 +2036,7 @@ return {
     replies[5]({ ...community, entries: [{ repo: "alice/notes" }] });
     await background;
     assert.equal(runtime.renders(), 1, "后台变更不重绘已进入的详情");
+    assert.equal(runtime.asideUpdates(), 1, "本地详情只更新资料栏");
   });
 
   it("opens 我的发布 details, uses local changes and binds actions only to a matching repo, id and user key", async () => {
@@ -2040,7 +2067,7 @@ return {
     assert.match(detail, /Private changes/);
     const [main, published] = detail.split("<aside ");
     assert.doesNotMatch(main, /<dt>|发布版本/);
-    assert.match(published, /<dt>版本<\/dt><dd>1\.1\.0/);
+    assert.match(published, /<dt>本地版本<\/dt><dd>v1\.1\.0/);
     assert.match(published, /<dt>发布版本<\/dt><dd>v1\.0\.0/);
     assert.match(published, /本机源码/);
     assert.match(detail, /data-codex-extension-preview disabled><img data-codex-preview-src="codexpp-preview:notes"/);

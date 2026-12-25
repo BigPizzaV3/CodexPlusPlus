@@ -43,7 +43,7 @@ const MANIFEST_MAX_BYTES: usize = 256 * 1024;
 
 const STATE_FILE: &str = "extension_community.json";
 const CACHE_FILE: &str = "extension_discovery.json";
-const BACKUP_DIR: &str = "extension_backups";
+pub(crate) const BACKUP_DIR: &str = "extension_backups";
 /// 暂存目录放在配置目录下，和用户拓展目录同盘，安装时可以直接改名。
 const STAGING_DIR: &str = ".extension_staging";
 const STAGING_META: &str = "prepare.json";
@@ -685,7 +685,7 @@ fn community_channel() -> String {
 }
 
 /// 列表只重读发生变化的文件；覆盖前必须核对实际内容，不依赖修改时间。
-fn package_digest(root: &Path, cached: bool) -> anyhow::Result<String> {
+pub(crate) fn package_digest(root: &Path, cached: bool) -> anyhow::Result<String> {
     use std::sync::{LazyLock, Mutex};
     type CachedFile = (u64, std::time::SystemTime, [u8; 32]);
     static FILES: LazyLock<Mutex<BTreeMap<PathBuf, CachedFile>>> = LazyLock::new(Default::default);
@@ -1065,7 +1065,9 @@ impl CommunityStore {
             extract_package(bytes, id, &package_dir)?;
             let manifest = validate_staged(&staging, id)?;
             let version = manifest.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+            let local = local_package_digest(manager, id)?;
             let meta = json!({
+                "localDigest": local,
                 "repo": repo,
                 "id": id,
                 "version": version,
@@ -1093,7 +1095,7 @@ impl CommunityStore {
                 "safetyProfile": safety,
                 // 本机已装着同 id 的包（更新、重新安装、替换）时带上它现在的能力：确认框据此标出这一版新增了哪些。
                 "previousPermissions": installed_permissions(manager, id),
-                "conflict": local_conflict(&self.load_state(), manager, id, repo),
+                "conflict": local_conflict(&self.load_state(), manager, id, repo, local.as_deref()),
             }))
         })();
         if result.is_err() {
@@ -1130,7 +1132,11 @@ impl CommunityStore {
                 }
             }
         }
-        if !local_conflict(&state, manager, &id, &repo).is_null() && !replace {
+        let local = local_package_digest(manager, &id)?;
+        if meta["localDigest"].as_str() != local.as_deref() {
+            bail!("确认期间本地拓展文件已变化，请重新检查后再安装");
+        }
+        if !local_conflict(&state, manager, &id, &repo, local.as_deref()).is_null() && !replace {
             bail!("本机已有同 id 的拓展 {id}，确认替换后再安装");
         }
         let key = extension_package_key(&id);
@@ -1362,15 +1368,28 @@ fn installed_permissions(manager: &UserScriptManager, id: &str) -> Value {
         .map_or(Value::Null, |manifest| package_permissions(&manifest, &directory))
 }
 
-fn local_conflict(state: &CommunityState, manager: &UserScriptManager, id: &str, repo: &str) -> Value {
-    if std::fs::symlink_metadata(manager.user_dir().join(id)).is_err() {
+/// 本机已有同 id 目录但无法按正常包计算摘要（如含软链、超文件/体积上限、损坏为非目录）时的占位标记。
+/// 既不会与 64 位十六进制 SHA-256 碰撞，也不会阻断用户确认替换、先备份再重装恢复。
+const UNREADABLE_LOCAL_DIGEST: &str = "unreadable";
+
+fn local_package_digest(manager: &UserScriptManager, id: &str) -> anyhow::Result<Option<String>> {
+    let root = manager.user_dir().join(id);
+    match std::fs::symlink_metadata(&root) {
+        Ok(_) => Ok(Some(
+            package_digest(&root, false).unwrap_or_else(|_| UNREADABLE_LOCAL_DIGEST.to_string()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn local_conflict(state: &CommunityState, manager: &UserScriptManager, id: &str, repo: &str, local: Option<&str>) -> Value {
+    if local.is_none() {
         return Value::Null;
     }
     // 旧记录没有可验证的安装基准，不能把用户当前的工作副本认作原版。
     if let Some(record) = state.installs.get(id).filter(|r| r.repo.eq_ignore_ascii_case(repo)) {
-        if !record.package_digest.as_ref().is_some_and(|expected| {
-            package_digest(&manager.user_dir().join(id), false).is_ok_and(|actual| actual == *expected)
-        }) {
+        if record.package_digest.as_deref() != local {
             return json!({ "source": "local" });
         }
     }

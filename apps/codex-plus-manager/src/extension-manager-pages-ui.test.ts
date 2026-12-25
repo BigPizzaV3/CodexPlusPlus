@@ -5,6 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { claudeParts, extensionEnabledForHost, extensionStateForHost } from "./extension-host-model.ts";
 import { extensionImages } from "./extension-ecosystem-model.ts";
+import { compareVersions } from "./claude-page-extensions-model.ts";
 import { managerExtensionPages, managerPageOverrideConflicts } from "./extension-manager-pages.ts";
 import { EN_TEMPLATE } from "./i18n-en.ts";
 
@@ -37,7 +38,7 @@ const textOf = (node: any): string => (node == null || typeof node === "boolean"
 const routeLabels: Record<string, string> = { gatewayUsage: "用量", gatewaySettings: "设置", hub: "本地服务总览", sessions: "会话" };
 
 /** 执行真实的 ScriptRow（React 换成只记录元素树的桩），返回它渲染出来的元素。 */
-function renderRow(props: Record<string, unknown>) {
+function renderRow(props: Record<string, unknown>, appConfirm?: (message: string) => Promise<boolean>) {
   const source = ["ScriptRow", "localScriptStateLabel", "localizedPackageText", "managerRouteLabel"].map(functionSource).join("\n");
   const componentNames = [...source.matchAll(/<([A-Z]\w*)\b/g)].map((match) => match[1]);
   const states: unknown[] = [];
@@ -54,8 +55,9 @@ function renderRow(props: Record<string, unknown>) {
       return [states[index], (next: unknown) => { states[index] = typeof next === "function" ? (next as (value: unknown) => unknown)(states[index]) : next; }];
     },
     useEffect: () => {},
-    claudeParts, extensionEnabledForHost, extensionStateForHost, extensionImages,
+    claudeParts, extensionEnabledForHost, extensionStateForHost, extensionImages, compareVersions, appConfirm,
     githubAvatar: (repo: string) => repo,
+    marketScriptRepository: () => "",
     isKnownRoute: (id: string) => Object.hasOwn(routeLabels, id),
     routeTitle: (id: string) => routeLabels[id],
     localServiceRoutes: ["gatewayProviders", "gatewayRouting", "gateway", "gatewaySettings"],
@@ -91,9 +93,73 @@ test("本地、市场已安装和我发布的卡片都取本机版本与 README�
     assert.equal(detail.props.detail.settings.props.kind, "settings");
     assert.equal(detail.props.detail.settings.props.scriptKey, "user:board");
     assert.equal(detail.props.detail.readme.key, "user:board");
+    const metadata = Object.fromEntries(detail.props.detail.metadata.map(({ label, value }: any) => [label, value]));
+    assert.equal(metadata[source?.published ? "已发布版本" : "市场版本"], "v1.0.0");
+    assert.equal(textOf(metadata["本地版本"]), "v1.2.0-dev");
+    assert.ok(!("本地文件" in metadata));
     detail.props.onClose();
     card.props.onOpenDetail();
     assert.equal(row.render().find((node) => node.type === "ExtensionDetailDialog")!.props.initialTab, "info");
+  }
+});
+
+test("市场和本地详情按文件比对结果标记改动，不用版本号推断", () => {
+  const listing = { repo: "alice/board", id: "board", version: "v1.0.0" };
+  for (const filesModified of [true, false]) {
+    const script = extension({ package: { ...extension().package, repo: listing.repo, filesModified } });
+    for (const source of [undefined, { listing }]) {
+      const row = renderRow({ host: "codex", script, globalEnabled: true, actions, source, listing });
+      row.render().find((node) => node.type === "ExtensionCard")!.props.onOpenDetail();
+      const detail = row.render().find((node) => node.type === "ExtensionDetailDialog")!.props.detail;
+      const metadata = Object.fromEntries(detail.metadata.map(({ label, value }: any) => [label, value]));
+      assert.equal(metadata["市场版本"], "v1.0.0");
+      assert.ok(!("本地文件" in metadata));
+      assert.equal(textOf(metadata["本地版本"]), filesModified ? "v1.0.0 有改动" : "v1.0.0");
+      assert.equal(elements(metadata["本地版本"]).find((node) => node.type === "CxBadge")?.props.tone, filesModified ? "warn" : undefined);
+    }
+  }
+});
+
+test("市场和本地从详情和菜单进入同一安装确认，按版本及精选提交判断是否更新", () => {
+  for (const [version, channel, updateAvailable, label] of [
+    ["v1.0.0", undefined, false, "重新安装"],
+    ["0.9.0", undefined, false, "重新安装"],
+    ["1.10.0", undefined, false, "更新"],
+    ["1.0.0", "curated", true, "更新"],
+  ] as const) {
+    const listing = { repo: "alice/board", id: "board", version, channel, updateAvailable };
+    const script = extension({ package: { ...extension().package, repo: listing.repo, channel: "local", filesModified: true } });
+    for (const source of [undefined, { listing }]) {
+      const prepared: unknown[] = [];
+      const row = renderRow({ host: "codex", script, globalEnabled: true, actions: { prepareExtensionInstall: (target: unknown) => prepared.push(target) }, source, listing });
+      const nodes = row.render();
+      assert.ok(nodes.some((node) => node.type === "MenuItem" && textOf(node) === label));
+      nodes.find((node) => node.type === "ExtensionCard")!.props.onOpenDetail();
+      const detail = row.render().find((node) => node.type === "ExtensionDetailDialog")!.props.detail;
+      elements(detail.actions).find((node) => node.type === "button" && textOf(node) === label)!.props.onClick();
+      assert.deepEqual(prepared, [listing]);
+    }
+  }
+});
+
+test("旧脚本显示本地修改，取消重装不调用安装", async () => {
+  const script = extension({ kind: "script", package: null, market_id: "board", version: "1.0.0", filesModified: true });
+  for (const confirmed of [false, true]) {
+    const installed: string[] = [];
+    const row = renderRow({
+      host: "codex", script, globalEnabled: true,
+      actions: { installMarketScript: (id: string) => installed.push(id) },
+      legacy: { id: "board", version: "1.0.0", tags: [] },
+    }, async (message) => {
+      assert.match(message, /备份.*不会合并本地改动/);
+      return confirmed;
+    });
+    row.render().find((node) => node.type === "ExtensionCard")!.props.onOpenDetail();
+    const detail = row.render().find((node) => node.type === "ExtensionDetailDialog")!.props.detail;
+    assert.equal(textOf(detail.metadata.find((item: any) => item.label === "本地版本").value), "v1.0.0 有改动");
+    elements(detail.actions).find((node) => node.type === "button" && textOf(node) === "重新安装")!.props.onClick();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(installed, confirmed ? ["board"] : []);
   }
 });
 

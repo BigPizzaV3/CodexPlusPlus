@@ -276,6 +276,8 @@ fn is_false(value: &bool) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarketScriptInstall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -665,6 +667,7 @@ impl UserScriptManager {
     }
 
     pub fn record_market_install(&self, script: &MarketScript) -> anyhow::Result<UserScriptConfig> {
+        use sha2::{Digest, Sha256};
         let _guard = self.lock_for_update()?;
         let mut config = self.load_config_for_update()?;
         let key = format!("user:{}", market_script_filename(&script.id));
@@ -672,6 +675,7 @@ impl UserScriptManager {
         config.market.insert(
             key,
             MarketScriptInstall {
+                content_digest: Some(format!("{:x}", Sha256::digest(fs::read(self.user_script_path_for_market_id(&script.id))?))),
                 id: script.id.clone(),
                 name: script.name.clone(),
                 version: script.version.clone(),
@@ -1809,6 +1813,8 @@ impl UserScriptManager {
             .and_then(|value| value.get("scripts").or(Some(value)))
             .and_then(Value::as_object);
         let installs = crate::extension_discovery::installed_records(&self.community_store(), self);
+        let config_dir = self.user_dir.parent().unwrap_or(&self.user_dir);
+        let published = crate::extension_publish::load_publish_state(config_dir);
         Ok(self
             .scan_script_files(config)?
             .into_iter()
@@ -1849,7 +1855,34 @@ impl UserScriptManager {
                     "package": script.package.as_ref().map(|package| {
                         let installed = installs.get(&package.id)
                             .filter(|_| script.key == extension_package_key(&package.id));
-                        package.summary(&script.key, installed)
+                        let mut summary = package.summary(&script.key, installed);
+                        if script.key == extension_package_key(&package.id) {
+                            let modified = if let Some(record) = installed {
+                                record.package_digest.as_ref().map(|_| record.channel == crate::extension_discovery::CHANNEL_LOCAL)
+                            } else if let Some(record) = published.get(&package.id).filter(|r| {
+                                r["repo"]
+                                    .as_str()
+                                    .zip(summary["repo"].as_str())
+                                    .is_some_and(|(published_repo, local_repo)| published_repo.eq_ignore_ascii_case(local_repo))
+                            }) {
+                                let comparison = crate::extension_publish::published_digest(config_dir, &package.id, record)
+                                    .and_then(|expected| expected.map(|digest| {
+                                        crate::extension_discovery::package_digest(&self.user_dir.join(&package.id), true)
+                                            .map(|actual| actual != digest)
+                                    }).transpose());
+                                match comparison {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        summary["fileComparisonError"] = json!(error.to_string());
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            summary["filesModified"] = json!(modified);
+                        }
+                        summary
                     }),
                     "enabled": script.enabled,
                     "claude_enabled": script.package.as_ref()
@@ -1866,6 +1899,7 @@ impl UserScriptManager {
                     "market_id": market.as_ref().map(|item| item.id.as_str()).unwrap_or(""),
                     "version": market.as_ref().map(|item| item.version.as_str()).unwrap_or(""),
                     "installed": market.is_some(),
+                    "filesModified": script.files_modified,
                     "source_url": market.as_ref().map(|item| item.script_url.as_str()).unwrap_or(""),
                     "homepage": market.as_ref().map(|item| item.homepage.as_str()).unwrap_or("")
                 })
@@ -1955,14 +1989,15 @@ impl UserScriptManager {
                 package
             });
             // 单文件脚本的 React 文本节点覆写检查（#3495）：非阻塞，仅在管理页提示，拓展包豁免。
-            let compat_warning = if package.is_none() {
-                fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|script_source| react_text_override_warning(&script_source))
-            } else {
-                None
-            };
+            let script_source = package.is_none().then(|| fs::read_to_string(&path).ok()).flatten();
+            let compat_warning = script_source.as_deref().and_then(react_text_override_warning);
+            let files_modified = config.market.get(&key).and_then(|record| record.content_digest.as_ref())
+                .zip(script_source.as_ref()).map(|(digest, text)| {
+                    use sha2::{Digest, Sha256};
+                    format!("{:x}", Sha256::digest(text.as_bytes())) != *digest
+                });
             scripts.push(UserScriptFile {
+                files_modified,
                 enabled: config.scripts.get(&key).copied().unwrap_or(true),
                 key,
                 name: package
@@ -1982,6 +2017,7 @@ impl UserScriptManager {
 
 #[derive(Debug)]
 struct UserScriptFile {
+    files_modified: Option<bool>,
     key: String,
     name: String,
     source: String,
@@ -3744,6 +3780,7 @@ pub fn market_script_filename(id: &str) -> String {
 fn market_install_from_value(value: &Value) -> Option<MarketScriptInstall> {
     let raw = value.as_object()?;
     Some(MarketScriptInstall {
+        content_digest: string_field(raw, "content_digest"),
         id: string_field(raw, "id")?,
         name: string_field(raw, "name").unwrap_or_default(),
         version: string_field(raw, "version")?,

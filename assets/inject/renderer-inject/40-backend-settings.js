@@ -657,6 +657,28 @@
     return `<button type="button" class="codex-plus-toggle" data-codex-user-script-key="${escapeHtml(local.key)}" data-enabled="${String(!!local.enabled)}" role="switch" aria-checked="${String(!!local.enabled)}" aria-label="启用 ${escapeHtml(name)}"><span></span></button>`;
   }
 
+  function codexPlusExtensionUpdateAvailable(local, item) {
+    if (!local || !item) return false;
+    const installed = local.package?.version || local.version;
+    const stable = /^v?\d+(?:\.\d+)*$/i;
+    if (stable.test(installed) && stable.test(item.version)) {
+      const order = compareCodexVersions(item.version, installed);
+      if (order !== 0) return order > 0;
+    }
+    return local.package?.channel !== "local" && !!item.updateAvailable;
+  }
+
+  function codexPlusDetailReinstall(local, item) {
+    if (!item || item.kind === "mine") return '<span hidden data-codex-detail-reinstall></span>';
+    const community = item.kind === "community";
+    const key = community ? item.repo : item.id;
+    const source = community ? "community" : item.kind === "package" ? "package" : "market";
+    const preparing = codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing;
+    const disabled = preparing || !codexPlusUserScriptsLoaded || item.compatible === false;
+    const update = codexPlusExtensionUpdateAvailable(local, item);
+    return `<button type="button" class="codex-plus-extensions-detail-button${update ? " codex-plus-extensions-detail-primary" : ""}" data-codex-detail-reinstall data-codex-${source}-install="${escapeHtml(key)}"${disabled ? " disabled" : ""}>${preparing === key ? "正在准备…" : update ? "更新" : "重新安装"}</button>`;
+  }
+
   /** 同一底栏，操作分别绑定本地 key、清单 id 和远程 repo，不能混用。 */
   function codexPlusExtensionCardActions(entry, item, market) {
     const { script: local, name, kind } = entry;
@@ -668,7 +690,7 @@
     const actions = [];
     const menu = [];
     const option = (label, attrs, danger = false) => menu.push(`<button type="button" class="codex-plus-menu-item" role="menuitem" ${attrs}${danger ? ' data-danger="true"' : ""}>${label}</button>`);
-    const community = kind === "community";
+    const community = kind === "community" || item?.kind === "community";
     const isPackage = item?.kind === "package";
     const key = community ? repo : item?.id;
     const installAttr = community ? "data-codex-community-install" : isPackage ? "data-codex-package-install" : "data-codex-market-install";
@@ -703,8 +725,8 @@
       else actions.push(`<button type="button" class="codex-plus-extensions-detail-button" ${action}>${label}</button>`);
       option("删除 GitHub 仓库", `data-codex-published-action="deleteRepo" ${attrs}`, true);
     }
-    if (market && local) {
-      option(item.updateAvailable && pkg?.channel !== "local" ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
+    if (local?.source === "user" && item && kind !== "mine") {
+      option(codexPlusExtensionUpdateAvailable(local, item) ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
     }
     if (local?.source === "user") option("删除本地拓展", `data-codex-extensions-uninstall="${escapeHtml(local.key)}"`, true);
     if (menu.length) {
@@ -927,10 +949,7 @@
     const author = codexPlusExtensionAuthor(local, marketItem);
     const description = locale?.description || local?.package?.description || local?.description || marketItem?.description || "";
     const isInstalled = !!local;
-    // 拓展包按锁定提交比对（后端算好，本机源码不算有更新）；单文件脚本按版本号比对。
-    const updateAvailable = marketItem?.kind === "package"
-      ? isInstalled && local.package?.channel !== "local" && !!marketItem.updateAvailable
-      : local?.market_id && marketItem?.version && local.version !== marketItem.version;
+    const updateAvailable = codexPlusExtensionUpdateAvailable(local, marketItem);
 
     // 详情沿用列表的内容宽度，管理操作保持独立。
     const sourceLabel = codexPlusScriptSourceLabel(local, marketItem);
@@ -945,11 +964,8 @@
     if (isInstalled) {
       actions.push(codexPlusExtensionToggle(local, name));
       // 内置脚本在只读目录里，删不掉；只给用户目录的脚本提供卸载。
-      // 精选拓展包有审核过的新提交：和管理器一样直接给「更新」，走同一条确认安装流程。
-      if (updateAvailable && marketItem?.kind === "package") {
-        actions.push(`<button type="button" class="codex-plus-extensions-detail-button codex-plus-extensions-detail-primary" data-codex-package-install="${escapeHtml(marketItem.id)}"${pending ? " disabled" : ""}>${codexPlusPackageInstalling === marketItem.id ? "正在准备…" : "更新"}</button>`);
-      }
       if (local?.source === "user") {
+        actions.push(codexPlusDetailReinstall(local, marketItem));
         actions.push(`<button type="button" class="codex-plus-extensions-detail-button" data-codex-extensions-uninstall="${escapeHtml(local.key)}">卸载</button>`);
       }
       // 和 VS Code 一样，头部的齿轮直达「设置」页签。
@@ -1300,11 +1316,21 @@
       : { ...previous, loaded: true, message: result?.message || "拓展加载失败" };
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     codexPlusScriptMarket = next;
+    if (codexPlusExtensionsSelected?.kind === "installed") refreshCodexPlusExtensionAside();
     if (!codexPlusExtensionsSelected && codexPlusExtensionsFilter !== "dsh") refreshCodexPlusExtensionsView();
   }
 
   async function installScriptFromMarket(id) {
     if (!id || codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing) return;
+    const current = codexPlusUserScripts.scripts.find((script) => script.market_id === id);
+    if (current) {
+      const answer = await codexPlusAsk({
+        title: `替换 ${current.name}？`,
+        message: "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。",
+        options: [{ value: "replace", label: "覆盖并安装" }, { value: "keep", label: "保留本地" }],
+      });
+      if (answer?.value !== "replace") return;
+    }
     codexPlusPackageInstalling = id;
     refreshCodexPlusExtensionsView();
     let result;
@@ -1393,7 +1419,7 @@
         ? `本机已装 ${prepared.conflict.repo || ""} 的${prepared.conflict.channel === "official" ? "官方" : "精选"}版本 ${prepared.id}，社区里的同 id 拓展不能替换它。`
         : prepared.conflict.source === "github"
         ? `本机已有来自 ${prepared.conflict.repo || ""} 的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
-        : `本机已有手动或对话生成的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
+        : `本地拓展 ${prepared.id} 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。`
       : "";
     const message = [
       trust,
@@ -1408,11 +1434,12 @@
     const options = [{ value: "install", label: `${verb}（暂不启用）` }, { value: "enable", label: `${verb}并启用` }];
     // codexPlusAsk 将最后一个选项设为回车默认项，重装时保持原开关。
     if (codexPlusLocalForRepo(prepared)?.enabled === false) options.reverse();
+    if (prepared.conflict) options.push({ value: "keep", label: "保留本地" });
     return codexPlusAsk({
       title: `安装 ${prepared.name || fallbackName}`,
       message,
       options,
-    });
+    }).then((answer) => answer?.value === "keep" ? null : answer);
   }
 
   /**
@@ -3659,6 +3686,9 @@
       if (extensionsSelect) {
         const [kind, ...rest] = extensionsSelect.getAttribute("data-codex-extensions-select").split(":");
         codexPlusExtensionsSelected = { kind, key: rest.join(":") };
+        if (kind === "installed" && !codexPlusExtensionSources.community.loaded && codexPlusExtensionsSelectionDetail()?.local?.package?.repo) {
+          void loadCodexPlusCommunity();
+        }
         if (typeof resetCodexPlusExtensionsDetailTab === "function") resetCodexPlusExtensionsDetailTab();
         refreshCodexPlusExtensionsView();
         overlay.querySelector(".codex-plus-extensions-back")?.focus({ preventScroll: true });

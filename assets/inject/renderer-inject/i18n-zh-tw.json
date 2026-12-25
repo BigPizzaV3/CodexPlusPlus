@@ -2125,7 +2125,10 @@
     "当前登录身份由 Codex++「Codex 登录身份」统一管理，直接点击原生「退出登录」可能无法完成切号。请前往 Codex++「连接与供应商 → Codex 登录身份」切换或退出账号，修改后重启 Codex 生效。": "目前登入身分由 Codex++「Codex 登入身分」統一管理，直接點擊原生「退出登入」可能無法完成切號。請前往 Codex++「連線與供應商 → Codex 登入身分」切換或退出帳號，修改後重啟 Codex 生效。",
     "知道了": "知道了",
     "前往切换账号": "前往切換帳號",
-    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "部分 macOS 外掛（Record & Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。純 API 登入未開啟「解鎖更多入口」時 Codex 原生會提示 computer use is unavailable，請先在「連線與供應商 → Codex 登入身分」開啟「解鎖更多入口」並重啟 Codex，或登入 ChatGPT 帳號；Claude Code 等其他用戶端可在 Codex++ 管理器的「Computer Use」頁接入 codex-plus-cu。"
+    "部分 macOS 插件（Record & Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。纯 API 登录未开启「解锁更多入口」时 Codex 原生会提示 computer use is unavailable，请先在「连接与供应商 → Codex 登录身份」开启「解锁更多入口」并重启 Codex，或登录 ChatGPT 账号；Claude Code 等其他客户端可在 Codex++ 管理器的「Computer Use」页接入 codex-plus-cu。": "部分 macOS 外掛（Record & Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。純 API 登入未開啟「解鎖更多入口」時 Codex 原生會提示 computer use is unavailable，請先在「連線與供應商 → Codex 登入身分」開啟「解鎖更多入口」並重啟 Codex，或登入 ChatGPT 帳號；Claude Code 等其他用戶端可在 Codex++ 管理器的「Computer Use」頁接入 codex-plus-cu。",
+    "保留本地": "保留本機",
+    "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。": "安裝會覆蓋本機腳本，包括你對檔案的修改。原檔案會先備份。",
+    "覆盖并安装": "覆蓋並安裝"
   },
   "templates": {
     "$ {0}\n\n以 ! 开头的消息会在当前会话的工作目录里直接运行：不经沙箱，以你的身份拥有完整权限。命令和输出会加入会话上下文。": "$ {0}\n\n以 ! 開頭的訊息會在當前會話的工作目錄裡直接執行：不經沙箱，以你的身份擁有完整權限。命令和輸出會加入會話上下文。",
@@ -2406,6 +2409,8 @@
     "；恢复原值也失败了：{0}": "；恢復原值也失敗了：{0}",
     "等待额度恢复，之后自动继续（预计 {0}）": "等待額度恢復，之後自動繼續（預計 {0}）",
     "额度已恢复，已自动继续「{0}」": "額度已恢復，已自動繼續「{0}」",
-    "「{0}」连续 3 次继续后额度仍不够，已暂停自动继续": "「{0}」連續 3 次繼續後額度仍不夠，已暫停自動繼續"
+    "「{0}」连续 3 次继续后额度仍不够，已暂停自动继续": "「{0}」連續 3 次繼續後額度仍不夠，已暫停自動繼續",
+    "替换 {0}？": "替換 {0}？",
+    "本地拓展 {0} 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。": "本機擴充套件 {0} 可能含有未釋出的改動。安裝會替換本機檔案，原目錄將移到備份目錄。"
   }
 }

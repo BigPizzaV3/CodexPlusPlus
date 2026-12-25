@@ -1465,6 +1465,7 @@
     "保留开发者消息": "Retain Developer Messages",
     "保留开发者角色消息不被裁剪。": "Keep developer-role messages from being pruned.",
     "保留最近 Worktree 数量": "Recent Worktree Retention Limit",
+    "保留本地": "Keep local",
     "保留登录 shell 的工具": "Preserve Login Shell Tools",
     "信任": "Trust",
     "修复会话索引": "Repair session index",
@@ -1900,6 +1901,7 @@
     "安全图片解码器": "Safe Image Decoder",
     "安装": "Install",
     "安装中…": "Installing…",
+    "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。": "Installing will overwrite the local script, including your edits. The existing file will be backed up first.",
     "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。": "Installing keeps the original Codex appearance. You can enable the skin later. The portrait wallpaper is a separate download.",
     "安装失败": "Installation failed",
     "安装失败，请检查 GitHub 连接及示例文件。": "Installation failed. Check the GitHub connection and sample file.",
@@ -2082,6 +2084,7 @@
     "已配置（留空不改）": "Configured (leave blank to keep)",
     "已隐藏 Mini 浮窗。": "Hid Mini overlay.",
     "市场": "Directory",
+    "市场版本": "Market version",
     "市场里没有可安装的拓展。": "No installable extensions in the marketplace.",
     "帮我看看这个仓库": "Help me look through this repository",
     "常用": "Shortcuts",
@@ -2538,7 +2541,6 @@
     "最大输入字符": "Max input characters",
     "最大输出 tokens": "Max output tokens",
     "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法": "Write max output tokens as a positive integer or like 8k / 64k",
-    "最新版本": "Latest version",
     "最近": "Recent",
     "最近一次检查": "Last check",
     "最近会话": "Recent sessions",
@@ -2547,6 +2549,7 @@
     "最近更新": "Recently updated",
     "最近联系人": "Latest contact",
     "有": "Yes",
+    "有改动": "Modified",
     "有未保存修改": "Unsaved changes",
     "有消息即唤醒": "Wake on Message",
     "服务文件已恢复；扩展保留的请求标识不受此操作影响": "Service file restored; the extension's saved request header setting is unaffected",
@@ -2621,6 +2624,7 @@
     "本地模型下载失败，请重试。": "Local model download failed. Please retry.",
     "本地模型尚未下载": "Local model not downloaded",
     "本地模型已下载": "Local model downloaded",
+    "本地版本": "Local version",
     "本地版本已变更，请重新检查后发布": "The local version changed. Check again before publishing.",
     "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "WebSocket is enabled in both the local gateway and Codex config. Already-running Codex sessions need to be restarted or reloaded to switch to WebSocket.",
     "本地项目分组": "Local project groups",
@@ -3068,6 +3072,7 @@
     "要在手机上打开会话，请启用局域网访问并配对设备。": "Enable LAN access and pair your phone to open conversations from notifications.",
     "要填一个 JSON 对象": "Must be a JSON object",
     "要填一个 JSON 数组": "Must be a JSON array",
+    "覆盖并安装": "Overwrite and install",
     "覆盖推理强度": "Override Reasoning Effort",
     "解锁入口偏好": "Unlocked entries preference",
     "解锁前置开关": "Unlock Prerequisites",
@@ -3587,7 +3592,6 @@
     "最近到期 {0}": "Earliest expiry {0}",
     "本地路由 {0}": "Local route {0}",
     "本机发布 v{0}": "Published here v{0}",
-    "本机已有手动或对话生成的同名拓展 {0}，安装会替换它（旧版本移到备份目录）。": "A hand-written or chat-generated extension {0} already exists; installing replaces it (the old one moves to the backup folder).",
     "本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。": "Extension {1} from {0} is already installed; installing replaces it (the old one moves to the backup folder).",
     "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "{2} from {0} ({1}) is installed; a community extension with the same id cannot replace it.",
     "权重 {0}": "Weight {0}",
@@ -4078,6 +4082,8 @@
     [/^等待额度恢复，之后自动继续（预计 (.+)）$/, "Waiting for quota to recover, then auto-continuing (est. $1)"],
     [/^额度已恢复，已自动继续「(.+)」$/, "Quota recovered; auto-continued \"$1\""],
     [/^「(.+)」连续 3 次继续后额度仍不够，已暂停自动继续$/, "\"$1\" hit the quota limit 3 times in a row after auto-continue; paused"],
+    [/^替换 (.+)？$/, "Replace $1?"],
+    [/^本地拓展 (.+) 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。$/, "Local extension $1 may contain unpublished changes. Installing will replace local files and move the existing folder to the backup directory."],
     [/^(preview|screenshots)：发布包中未找到有效图片或地址不受支持：(.+)$/, "$1: Image is missing from the package or the URL is unsupported: $2"],
     [/^(.+) 声明版本 (.+)，与清单版本 (.*) 不一致，发布不会改写脚本$/, "$1 declares version $2, but the manifest says $3. Publishing will not rewrite the script."],
     [/^发布包中缺少有效的 renderer 入口：(.*)$/, "Missing or invalid renderer entry in the package: $1"],
@@ -4919,6 +4925,7 @@
     "保留开发者消息": "保留開發者訊息",
     "保留开发者角色消息不被裁剪。": "保留開發者角色訊息不被裁剪。",
     "保留最近 Worktree 数量": "保留最近 Worktree 數量",
+    "保留本地": "保留本機",
     "保留现有 LICENSE": "保留現有 LICENSE",
     "保留登录 shell 的工具": "保留登入 shell 的工具",
     "信任": "信任",
@@ -5390,6 +5397,7 @@
     "安装 {2}": "安裝 {2}",
     "安装 {3}": "安裝 {3}",
     "安装中…": "安裝中…",
+    "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。": "安裝會覆蓋本機腳本，包括你對檔案的修改。原檔案會先備份。",
     "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。": "安裝後仍會保留 Codex 原始外觀。你可以再選擇啟用主題，人物桌布需另外安裝。",
     "安装失败": "安裝失敗",
     "安装失败，请检查 GitHub 连接及示例文件。": "安裝失敗，請檢查 GitHub 連線及範例檔案。",
@@ -5614,6 +5622,7 @@
     "已重置「{0}」的 Key 状态。": "已重置「{0}」的 Key 狀態。",
     "已隐藏 Mini 浮窗。": "已隱藏 Mini 浮窗。",
     "市场": "市場",
+    "市场版本": "市場版本",
     "市场里没有可安装的拓展。": "市場裡沒有可安裝的擴充套件。",
     "帮我看看这个仓库": "幫我看看這個倉庫",
     "常用": "常用",
@@ -6132,7 +6141,6 @@
     "最大输入字符": "最大輸入字元",
     "最大输出 tokens": "最大輸出 tokens",
     "最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法": "最大輸出 tokens 要寫成正整數，或 8k / 64k 這樣的寫法",
-    "最新版本": "最新版本",
     "最近": "最近",
     "最近一次检查": "最近一次檢查",
     "最近会话": "最近會話",
@@ -6142,6 +6150,7 @@
     "最近活动 {0}{1}": "最近活動 {0}{1}",
     "最近联系人": "最近聯絡人",
     "有": "有",
+    "有改动": "有改動",
     "有未保存修改": "有未儲存修改",
     "有消息即唤醒": "有訊息即喚醒",
     "服务 {0} 已由 {1} 提供": "服務 {0} 已由 {1} 提供",
@@ -6225,6 +6234,7 @@
     "本地模型下载失败，请重试。": "本機模型下載失敗，請重試。",
     "本地模型尚未下载": "本機模型尚未下載",
     "本地模型已下载": "本機模型已下載",
+    "本地版本": "本機版本",
     "本地版本已变更，请重新检查后发布": "本機版本已變更，請重新檢查後釋出",
     "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "本機閘道器與 Codex 組態均已啟用 WebSocket。已在執行中的 Codex 工作階段需要重啟或重新載入後才會切到 WebSocket。",
     "本地路由 {0}": "本機路由 {0}",
@@ -6506,7 +6516,6 @@
     "点右上角「测试」时用这个模型发一次请求。": "點右上角「測試」時用這個模型發一次請求。",
     "照片宽度": "照片寬度",
     "照片宽度 / 水平偏移 / 垂直偏移": "照片寬度 / 水平偏移 / 垂直偏移",
-    "版本": "版本",
     "版本:": "版本:",
     "版本升级时自动同步更新本地守护进程。": "版本升級時自動同步更新本機守護程序。",
     "状态": "狀態",
@@ -6766,6 +6775,7 @@
     "要填一个 JSON 对象": "要填一個 JSON 物件",
     "要填一个 JSON 数组": "要填一個 JSON 陣列",
     "覆盖失败：": "覆蓋失敗：",
+    "覆盖并安装": "覆蓋並安裝",
     "覆盖推理强度": "覆蓋推理強度",
     "解锁入口偏好": "解鎖入口偏好",
     "解锁前置开关": "解鎖前置開關",
@@ -7541,6 +7551,7 @@
     "无法按结构编辑：{0}": "無法按結構編輯：{0}",
     "显示全部 {0} 个": "顯示全部 {0} 個",
     "更新于 {0}": "更新於 {0}",
+    "替换 {0}？": "替換 {0}？",
     "最后检查：{0} · 恢复消息 {1} · 已存在 {2}": "最後檢查：{0} · 恢復訊息 {1} · 已存在 {2}",
     "最近到期 {0}": "最近到期 {0}",
     "最近活动 {0}{1}": "最近活動 {0}{1}",
@@ -7548,10 +7559,10 @@
     "服务名不合法：{0}": "服務名不合法：{0}",
     "未了结 {0}": "未了結 {0}",
     "未开放的路由：{0}": "未開放的路由：{0}",
+    "本地拓展 {0} 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。": "本機擴充套件 {0} 可能含有未釋出的改動。安裝會替換本機檔案，原目錄將移到備份目錄。",
     "本地服务连接检查不可用：{0}": "本機服務連線檢查不可用：{0}",
     "本地路由 {0}": "本機路由 {0}",
     "本机发布 v{0}": "本機發布 v{0}",
-    "本机已有手动或对话生成的同名拓展 {0}，安装会替换它（旧版本移到备份目录）。": "本機已有手動或對話生成的同名擴充套件 {0}，安裝會替換它（舊版本移到備份目錄）。",
     "本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。": "本機已有來自 {0} 的同名擴充套件 {1}，安裝會替換它（舊版本移到備份目錄）。",
     "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "本機已裝 {0} 的{1}版本 {2}，社群裡的同 id 擴充套件不能替換它。",
     "权重 {0}": "權重 {0}",
@@ -11624,6 +11635,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-extensions-detail-aside dl { display: grid; grid-template-columns: 32% minmax(0, 1fr); gap: 6px 12px; margin: 0; }
       .codex-plus-extensions-detail-aside dt { color: var(--codex-plus-text-secondary); }
       .codex-plus-extensions-detail-aside dd { margin: 0; font-variant-numeric: tabular-nums; user-select: text; }
+      .codex-plus-extensions-detail-aside dd .codex-plus-extension-badge { margin-inline-start: 3px; vertical-align: middle; }
       .codex-plus-extensions-aside-links { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
       .codex-plus-extensions-detail-aside a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }
       .codex-plus-extensions-detail-aside a:hover { text-decoration: underline; }
@@ -16407,6 +16419,28 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     return `<button type="button" class="codex-plus-toggle" data-codex-user-script-key="${escapeHtml(local.key)}" data-enabled="${String(!!local.enabled)}" role="switch" aria-checked="${String(!!local.enabled)}" aria-label="启用 ${escapeHtml(name)}"><span></span></button>`;
   }
 
+  function codexPlusExtensionUpdateAvailable(local, item) {
+    if (!local || !item) return false;
+    const installed = local.package?.version || local.version;
+    const stable = /^v?\d+(?:\.\d+)*$/i;
+    if (stable.test(installed) && stable.test(item.version)) {
+      const order = compareCodexVersions(item.version, installed);
+      if (order !== 0) return order > 0;
+    }
+    return local.package?.channel !== "local" && !!item.updateAvailable;
+  }
+
+  function codexPlusDetailReinstall(local, item) {
+    if (!item || item.kind === "mine") return '<span hidden data-codex-detail-reinstall></span>';
+    const community = item.kind === "community";
+    const key = community ? item.repo : item.id;
+    const source = community ? "community" : item.kind === "package" ? "package" : "market";
+    const preparing = codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing;
+    const disabled = preparing || !codexPlusUserScriptsLoaded || item.compatible === false;
+    const update = codexPlusExtensionUpdateAvailable(local, item);
+    return `<button type="button" class="codex-plus-extensions-detail-button${update ? " codex-plus-extensions-detail-primary" : ""}" data-codex-detail-reinstall data-codex-${source}-install="${escapeHtml(key)}"${disabled ? " disabled" : ""}>${preparing === key ? "正在准备…" : update ? "更新" : "重新安装"}</button>`;
+  }
+
   /** 同一底栏，操作分别绑定本地 key、清单 id 和远程 repo，不能混用。 */
   function codexPlusExtensionCardActions(entry, item, market) {
     const { script: local, name, kind } = entry;
@@ -16418,7 +16452,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const actions = [];
     const menu = [];
     const option = (label, attrs, danger = false) => menu.push(`<button type="button" class="codex-plus-menu-item" role="menuitem" ${attrs}${danger ? ' data-danger="true"' : ""}>${label}</button>`);
-    const community = kind === "community";
+    const community = kind === "community" || item?.kind === "community";
     const isPackage = item?.kind === "package";
     const key = community ? repo : item?.id;
     const installAttr = community ? "data-codex-community-install" : isPackage ? "data-codex-package-install" : "data-codex-market-install";
@@ -16453,8 +16487,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       else actions.push(`<button type="button" class="codex-plus-extensions-detail-button" ${action}>${label}</button>`);
       option("删除 GitHub 仓库", `data-codex-published-action="deleteRepo" ${attrs}`, true);
     }
-    if (market && local) {
-      option(item.updateAvailable && pkg?.channel !== "local" ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
+    if (local?.source === "user" && item && kind !== "mine") {
+      option(codexPlusExtensionUpdateAvailable(local, item) ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
     }
     if (local?.source === "user") option("删除本地拓展", `data-codex-extensions-uninstall="${escapeHtml(local.key)}"`, true);
     if (menu.length) {
@@ -16677,10 +16711,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const author = codexPlusExtensionAuthor(local, marketItem);
     const description = locale?.description || local?.package?.description || local?.description || marketItem?.description || "";
     const isInstalled = !!local;
-    // 拓展包按锁定提交比对（后端算好，本机源码不算有更新）；单文件脚本按版本号比对。
-    const updateAvailable = marketItem?.kind === "package"
-      ? isInstalled && local.package?.channel !== "local" && !!marketItem.updateAvailable
-      : local?.market_id && marketItem?.version && local.version !== marketItem.version;
+    const updateAvailable = codexPlusExtensionUpdateAvailable(local, marketItem);
 
     // 详情沿用列表的内容宽度，管理操作保持独立。
     const sourceLabel = codexPlusScriptSourceLabel(local, marketItem);
@@ -16695,11 +16726,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     if (isInstalled) {
       actions.push(codexPlusExtensionToggle(local, name));
       // 内置脚本在只读目录里，删不掉；只给用户目录的脚本提供卸载。
-      // 精选拓展包有审核过的新提交：和管理器一样直接给「更新」，走同一条确认安装流程。
-      if (updateAvailable && marketItem?.kind === "package") {
-        actions.push(`<button type="button" class="codex-plus-extensions-detail-button codex-plus-extensions-detail-primary" data-codex-package-install="${escapeHtml(marketItem.id)}"${pending ? " disabled" : ""}>${codexPlusPackageInstalling === marketItem.id ? "正在准备…" : "更新"}</button>`);
-      }
       if (local?.source === "user") {
+        actions.push(codexPlusDetailReinstall(local, marketItem));
         actions.push(`<button type="button" class="codex-plus-extensions-detail-button" data-codex-extensions-uninstall="${escapeHtml(local.key)}">卸载</button>`);
       }
       // 和 VS Code 一样，头部的齿轮直达「设置」页签。
@@ -17050,11 +17078,21 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       : { ...previous, loaded: true, message: result?.message || "拓展加载失败" };
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     codexPlusScriptMarket = next;
+    if (codexPlusExtensionsSelected?.kind === "installed") refreshCodexPlusExtensionAside();
     if (!codexPlusExtensionsSelected && codexPlusExtensionsFilter !== "dsh") refreshCodexPlusExtensionsView();
   }
 
   async function installScriptFromMarket(id) {
     if (!id || codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing) return;
+    const current = codexPlusUserScripts.scripts.find((script) => script.market_id === id);
+    if (current) {
+      const answer = await codexPlusAsk({
+        title: `替换 ${current.name}？`,
+        message: "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。",
+        options: [{ value: "replace", label: "覆盖并安装" }, { value: "keep", label: "保留本地" }],
+      });
+      if (answer?.value !== "replace") return;
+    }
     codexPlusPackageInstalling = id;
     refreshCodexPlusExtensionsView();
     let result;
@@ -17143,7 +17181,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         ? `本机已装 ${prepared.conflict.repo || ""} 的${prepared.conflict.channel === "official" ? "官方" : "精选"}版本 ${prepared.id}，社区里的同 id 拓展不能替换它。`
         : prepared.conflict.source === "github"
         ? `本机已有来自 ${prepared.conflict.repo || ""} 的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
-        : `本机已有手动或对话生成的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
+        : `本地拓展 ${prepared.id} 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。`
       : "";
     const message = [
       trust,
@@ -17158,11 +17196,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const options = [{ value: "install", label: `${verb}（暂不启用）` }, { value: "enable", label: `${verb}并启用` }];
     // codexPlusAsk 将最后一个选项设为回车默认项，重装时保持原开关。
     if (codexPlusLocalForRepo(prepared)?.enabled === false) options.reverse();
+    if (prepared.conflict) options.push({ value: "keep", label: "保留本地" });
     return codexPlusAsk({
       title: `安装 ${prepared.name || fallbackName}`,
       message,
       options,
-    });
+    }).then((answer) => answer?.value === "keep" ? null : answer);
   }
 
   /**
@@ -19409,6 +19448,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       if (extensionsSelect) {
         const [kind, ...rest] = extensionsSelect.getAttribute("data-codex-extensions-select").split(":");
         codexPlusExtensionsSelected = { kind, key: rest.join(":") };
+        if (kind === "installed" && !codexPlusExtensionSources.community.loaded && codexPlusExtensionsSelectionDetail()?.local?.package?.repo) {
+          void loadCodexPlusCommunity();
+        }
         if (typeof resetCodexPlusExtensionsDetailTab === "function") resetCodexPlusExtensionsDetailTab();
         refreshCodexPlusExtensionsView();
         overlay.querySelector(".codex-plus-extensions-back")?.focus({ preventScroll: true });
@@ -20617,23 +20659,34 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   function renderCodexPlusExtensionFacts(title, rows) {
     const shown = rows.filter(([, value]) => value);
     return shown.length
-      ? `<section><h3>${escapeHtml(title)}</h3><dl>${shown.map(([label, value]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl></section>`
+      ? `<section><h3>${escapeHtml(title)}</h3><dl>${shown.map(([label, value, modified]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}${modified ? ' <span class="codex-plus-extension-badge" data-tone="warn">有改动</span>' : ""}</dd>`).join("")}</dl></section>`
       : "";
+  }
+
+  // 市场信息异步到达时只更新资料栏，不打断设置表单编辑。
+  function refreshCodexPlusExtensionAside() {
+    const aside = document.querySelector(".codex-plus-extensions-detail-aside");
+    const detail = codexPlusExtensionsSelectionDetail();
+    if (aside && detail) aside.innerHTML = renderCodexPlusExtensionAside({ ...detail, sourceLabel: codexPlusScriptSourceLabel(detail.local, detail.marketItem) });
+    const action = document.querySelector("[data-codex-detail-reinstall]");
+    if (action && detail) action.outerHTML = codexPlusDetailReinstall(detail.local, detail.marketItem);
   }
 
   function renderCodexPlusExtensionAside({ local, marketItem, sourceLabel, community }) {
     const author = local && codexPlusExtensionAuthor(local, marketItem);
     const publisher = marketItem?.author || marketItem?.repo?.split("/")[0];
+    const version = (value) => value ? `v${String(value).replace(/^v/i, "")}` : "暂无";
+    const modified = local?.package?.filesModified ?? local?.filesModified;
+    const mine = marketItem?.kind === "mine";
     const install = renderCodexPlusExtensionFacts("基本信息", [
       ["状态", local ? userScriptStatusLabel(local.status) : "未安装"],
       ["来源", sourceLabel],
-      ["版本", local?.package?.version || local?.version],
+      [mine ? "发布版本" : "市场版本", version(marketItem?.version)],
+      ["本地版本", local ? version(local.package?.version || local.version) : "未安装", modified],
       ["作者", author],
       ["标识符", local?.key],
     ]);
-    const mine = marketItem?.kind === "mine";
     const market = marketItem ? renderCodexPlusExtensionFacts(mine ? "我发布的" : "市场", [
-      [mine ? "发布版本" : "最新版本", marketItem.version ? `v${String(marketItem.version).replace(/^v/i, "")}` : ""],
       ["状态", mine ? (marketItem.listed ? "已上架" : "已下架") : ""],
       ["更新时间", String(marketItem.updatedAt || marketItem.updated_at || marketItem.pushedAt || "").slice(0, 10)],
       ["作者", publisher !== author ? publisher : ""],
@@ -21296,6 +21349,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       state.loaded = true;
     }
     // 时间戳变了但条目和提示没变时，不替换用户正在看的卡片。
+    if (codexPlusExtensionsSelected?.kind === "installed") refreshCodexPlusExtensionAside();
     if (codexPlusExtensionsSelected || codexPlusExtensionsFilter === "dsh") return;
     const content = (listing) => JSON.stringify({ ...listing, fetchedAt: undefined });
     if (previousError !== state.error || content(previous) !== content(state.listing)) codexPlusExtensionSourcesRefresh();

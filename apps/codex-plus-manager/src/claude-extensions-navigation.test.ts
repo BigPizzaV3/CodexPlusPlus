@@ -743,6 +743,7 @@ test("社区列表重进合并请求，强制刷新后不接受迟到的旧数�
     setListing: (value: object) => updates.push(value),
     setLoading: (value: boolean) => loading.push(value),
     setError: (error: string) => assert.equal(error, ""),
+    onEntries: () => {},
     errorText: String,
   });
   const load = vm.runInContext(transpile(`${declarations.map((s) => s.getText(file)).join("\n")}\nload;`), context);

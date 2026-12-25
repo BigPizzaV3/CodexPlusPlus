@@ -1419,6 +1419,7 @@ export function App() {
       refreshUserScriptInventory,
       reloadUserScripts: async () => { await reloadUserScripts(); },
       installMarketScript,
+      prepareExtensionInstall: refreshPendingExtensionInstall,
       setUserScriptsEnabled,
       setUserScriptsSkipNextStart,
       setUserScriptEnabled,
@@ -2652,6 +2653,10 @@ export function App() {
       {pendingExtensionPrepared ? (
         <Suspense fallback={null}>
           <CommunityInstallDialog
+            initialEnabled={settings?.user_scripts?.scripts?.find((script) =>
+              script.key === `user:${pendingExtensionPrepared.id}` &&
+              script.package?.repo?.toLowerCase() === pendingExtensionPrepared.repo.toLowerCase()
+            )?.enabled}
             onCancel={cancelPendingExtensionInstall}
             onInstall={(enable) => void confirmPendingExtensionInstall(enable)}
             prepared={pendingExtensionPrepared}

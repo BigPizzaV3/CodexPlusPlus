@@ -520,6 +520,11 @@ async fn falls_back_to_default_branch_and_guards_local_conflicts() {
     assert!(format!("{refused:#}").contains("确认替换"));
     assert_eq!(std::fs::read_to_string(local.join("main.js")).unwrap(), "// 手写版本");
 
+    std::fs::write(local.join("main.js"), "// 确认后编辑").unwrap();
+    let stale = store.install(&manager, token, true, true).unwrap_err();
+    assert!(stale.to_string().contains("文件已变化"));
+    assert_eq!(std::fs::read_to_string(local.join("main.js")).unwrap(), "// 确认后编辑");
+    std::fs::write(local.join("main.js"), "// 手写版本").unwrap();
     let installed = store.install(&manager, token, true, true).unwrap();
     let backup = std::path::PathBuf::from(installed["backup"].as_str().unwrap());
     assert_eq!(std::fs::read_to_string(backup.join("main.js")).unwrap(), "// 手写版本");
@@ -645,17 +650,103 @@ async fn reinstall_rechecks_same_version_files_after_confirmation_preview() {
     assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
     let records = || codex_plus_core::extension_discovery::installed_records(&store, &manager);
     assert_eq!(records()["notes"].channel, "local");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
     assert_eq!(store.load_state().installs["notes"].channel, "curated");
     assert!(store.install(&manager, second["token"].as_str().unwrap(), true, false).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), edited);
     std::fs::write(&file, original).unwrap();
     assert!(prepare().await.unwrap()["conflict"].is_null());
     assert_eq!(records()["notes"].channel, "curated");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
     let state_path = root.path().join("extension_community.json");
     let mut state = store.load_state();
     state.installs.get_mut("notes").unwrap().package_digest = None;
     std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"].is_null());
     assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+}
+
+#[tokio::test]
+async fn unreadable_local_extension_falls_back_to_conflict_and_can_be_reinstalled() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/codeload/alice/notes/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes", &manifest("notes", "1.0.0"))))
+        .mount(&server)
+        .await;
+    let endpoints = endpoints(&server);
+    let pinned = PinnedPackage {
+        repo: "alice/notes".into(), id: "notes".into(), tag: None, sha: SHA_V1.into(), channel: "curated".into(),
+    };
+
+    // 1. 本地同 id 路径损坏为普通文件：不阻断 prepare，降级为本地冲突并可确认后备份重装。
+    {
+        let root = tempdir().unwrap();
+        let store = CommunityStore::new(root.path());
+        let manager = manager(root.path());
+        std::fs::create_dir_all(manager.user_dir()).unwrap();
+        let local = manager.user_dir().join("notes");
+        std::fs::write(&local, "broken file").unwrap();
+
+        let prepared = store.prepare_pinned(&endpoints, &manager, &pinned).await.unwrap();
+        assert_eq!(prepared["conflict"]["source"], "local");
+        let token = prepared["token"].as_str().unwrap();
+        assert!(store.install(&manager, token, true, false).is_err());
+
+        let installed = store.install(&manager, token, true, true).unwrap();
+        let backup = std::path::PathBuf::from(installed["backup"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "broken file");
+        assert!(local.join("codexpp.json").is_file());
+    }
+
+    // 2. 本地目录体积超过安装包上限：不阻断 prepare，降级为本地冲突并可确认后备份重装。
+    {
+        let root = tempdir().unwrap();
+        let store = CommunityStore::new(root.path());
+        let manager = manager(root.path());
+        let local = manager.user_dir().join("notes");
+        std::fs::create_dir_all(&local).unwrap();
+        let oversized = std::fs::File::create(local.join("huge.bin")).unwrap();
+        oversized.set_len(codex_plus_core::extension_discovery::PACKAGE_MAX_BYTES + 1).unwrap();
+        // Windows 下保留打开的文件句柄会导致 fs::rename 移动父目录报 Access is denied。
+        drop(oversized);
+
+        let prepared = store.prepare_pinned(&endpoints, &manager, &pinned).await.unwrap();
+        assert_eq!(prepared["conflict"]["source"], "local");
+        let token = prepared["token"].as_str().unwrap();
+        let installed = store.install(&manager, token, true, true).unwrap();
+        let backup = std::path::PathBuf::from(installed["backup"].as_str().unwrap());
+        assert!(backup.join("huge.bin").is_file());
+        assert!(local.join("codexpp.json").is_file());
+    }
+
+    // 3. 本地目录包含软链（Unix）：降级为冲突；确认期间目录被删除时仍拒绝安装，否则备份重装。
+    #[cfg(unix)]
+    {
+        let root = tempdir().unwrap();
+        let store = CommunityStore::new(root.path());
+        let manager = manager(root.path());
+        let local = manager.user_dir().join("notes");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("main.js"), "// local").unwrap();
+        std::os::unix::fs::symlink(local.join("main.js"), local.join("link.js")).unwrap();
+
+        let stale = store.prepare_pinned(&endpoints, &manager, &pinned).await.unwrap();
+        assert_eq!(stale["conflict"]["source"], "local");
+        std::fs::remove_dir_all(&local).unwrap();
+        let changed = store.install(&manager, stale["token"].as_str().unwrap(), true, true).unwrap_err();
+        assert!(changed.to_string().contains("文件已变化"));
+
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("main.js"), "// local").unwrap();
+        std::os::unix::fs::symlink(local.join("main.js"), local.join("link.js")).unwrap();
+        let prepared = store.prepare_pinned(&endpoints, &manager, &pinned).await.unwrap();
+        assert_eq!(prepared["conflict"]["source"], "local");
+        let installed = store.install(&manager, prepared["token"].as_str().unwrap(), true, true).unwrap();
+        let backup = std::path::PathBuf::from(installed["backup"].as_str().unwrap());
+        assert!(std::fs::symlink_metadata(backup.join("link.js")).unwrap().file_type().is_symlink());
+        assert!(local.join("codexpp.json").is_file());
+    }
 }
 
 #[tokio::test]

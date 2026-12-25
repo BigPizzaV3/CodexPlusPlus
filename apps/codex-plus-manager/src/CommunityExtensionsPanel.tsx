@@ -285,6 +285,8 @@ export function CommunityExtensionsPanel({
     try {
       const next = await pendingListing;
       if (revision !== listingRevision) return;
+      // 切到本地页会卸载市场面板，仍要把这次请求的结果交给同源卡片。
+      onEntries?.(next.enabled ? next.entries : []);
       if (JSON.stringify(next) !== JSON.stringify(cachedListing)) {
         cachedListing = next;
         setListing(next);
@@ -297,7 +299,7 @@ export function CommunityExtensionsPanel({
         setLoading(false);
       }
     }
-  }, []);
+  }, [onEntries]);
 
   useEffect(() => {
     void load(lastRefresh.current !== refreshNonce);
@@ -459,11 +461,6 @@ export function CommunityExtensionsPanel({
     </>;
     if (local) return installedCards.render(local, {
       listing: entry, badges, coverBadge, menu, busy: preparing === entry.repo,
-      maintenance: (
-        <MenuItem disabled={!entry.compatible || preparing !== ""} onClick={() => void prepare(entry)}>
-          <span className="ext-row-menu-item"><Download size={14} />{t("重新安装")}</span>
-        </MenuItem>
-      ),
       metadata: [
         { label: t("许可"), value: entry.license },
         { label: t("更新时间"), value: entry.pushedAt.slice(0, 10) },
@@ -635,9 +632,9 @@ export function CommunityExtensionsPanel({
       images,
       readme: { repo: detailEntry.repo },
       metadata: [
-        { label: t("状态"), value: t("未安装") },
+        { label: t("市场版本"), value: detailEntry.version ? `v${detailEntry.version.replace(/^v/i, "")}` : "—" },
+        { label: t("本地版本"), value: t("未安装") },
         { label: t("标识"), value: detailEntry.id },
-        { label: t("版本"), value: detailEntry.version ? `v${detailEntry.version}` : "" },
         { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => openExternal(detailEntry.url)} type="button">{detailEntry.repo}<ExternalLink size={12} /></button> },
         { label: t("许可"), value: detailEntry.license || "" },
         { label: t("更新时间"), value: detailEntry.pushedAt ? detailEntry.pushedAt.slice(0, 10) : "" },
@@ -832,7 +829,7 @@ export function InstallDialog({ prepared, onCancel, onInstall, initialEnabled = 
                 ? tf("本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。", [prepared.conflict.repo ?? "", prepared.conflict.channel === "official" ? t("官方") : t("精选"), prepared.id])
                 : prepared.conflict.source === "github"
                 ? tf("本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。", [prepared.conflict.repo ?? "", prepared.id])
-                : tf("本机已有手动或对话生成的同名拓展 {0}，安装会替换它（旧版本移到备份目录）。", [prepared.id])}
+                : tf("本地拓展 {0} 可能有改动。继续会先备份整个目录，再用市场版本替换，不会合并本地改动。", [prepared.id])}
             </p>
           ) : null}
           {blocked ? null : (
