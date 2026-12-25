@@ -2614,6 +2614,11 @@ function RelayProfileEditor({
                 <p className="pf-hint">
                   {t("自动压缩留空沿用默认；需要自定义 Fast（priority）或元数据，点对应行右侧的配置图标。")}
                 </p>
+                {modelWindowRows.some((row) => row.autoCompact.trim()) ? (
+                  <p className="pf-hint">
+                    {t("Codex 判断压缩时，会在上报用量之外另行估算历史推理，所以可能还没到设定值就压缩。请求经过 Codex++ 本地代理时，可在 Codex 里的「Codex++ 设置 → 会话」打开「按上报用量判断压缩（实验）」。")}
+                  </p>
+                ) : null}
             </section>
             {showApiFields ? (
               <section className="pf-section relay-field-model-routes">

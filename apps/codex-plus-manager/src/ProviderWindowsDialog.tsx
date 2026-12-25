@@ -291,6 +291,9 @@ export function ProviderWindowsDialog({
             ) : (
               <p className="pf-note">{t("留空的模型用「其它模型」那一行；都不填就用模型自带的资料。最大输出 tokens 和自动压缩阈值均可按模型填写，留空沿用默认。")}</p>
             )}
+            {Object.values(percents).some((value) => value.trim()) ? (
+              <p className="pf-note">{t("Codex 判断压缩时，会在上报用量之外另行估算历史推理，所以可能还没到设定值就压缩。请求经过 Codex++ 本地代理时，可在 Codex 里的「Codex++ 设置 → 会话」打开「按上报用量判断压缩（实验）」。")}</p>
+            ) : null}
             {entry.models.length >= SEARCH_THRESHOLD ? (
               <Input aria-label={t("搜索模型")} className="pf-table-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索模型")} value={query} />
             ) : null}

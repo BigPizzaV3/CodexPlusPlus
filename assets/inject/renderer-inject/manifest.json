@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3284
+      "lines": 3290
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3427
+      "lines": 3433
     },
     {
       "name": "01-registry.js",
@@ -78,7 +78,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 4516
+      "lines": 4525
     },
     {
       "name": "41-extension-detail.js",
@@ -263,7 +263,7 @@
     {
       "name": "96-feature-lab.js",
       "description": "内置拓展 Feature Lab：原生实验开关列表与启停",
-      "lines": 2675
+      "lines": 2740
     },
     {
       "name": "96-hooks-editor.js",

@@ -46,6 +46,10 @@ async function runtime() {
       labNext: codexPlusStatsigLabNextOverrides,
       labDefault: codexPlusStatsigLabDefaultLabel,
       labUnknown: codexPlusStatsigLabUnknownRows,
+      presets: codexPlusStatsigLabPresets,
+      mergeOn: codexPlusFeatureLabMergeGateIdsOn,
+      allOn: codexPlusFeatureLabGateIdsAllOn,
+      removeOn: codexPlusFeatureLabRemoveGateIdsOn,
     };`,
   )() as {
     normalize(raw: unknown): Feature | null;
@@ -59,6 +63,10 @@ async function runtime() {
     labChoice(overrides: unknown, id: string): string;
     labNext(overrides: unknown, id: string, choice: string): Record<string, string>;
     labDefault(entry: unknown): string;
+    presets: Record<"ui" | "bundled", { label: string; undoLabel: string; gates: string[] }>;
+    mergeOn(overrides: unknown, ids: string[]): Record<string, string>;
+    allOn(overrides: unknown, ids: string[]): boolean;
+    removeOn(overrides: unknown, ids: string[]): Record<string, string>;
     labUnknown(
       catalog: Array<{ id: string }>,
       overrides: Record<string, string>,
@@ -287,4 +295,27 @@ it("Statsig 页签：「其他开关」只列不在清单里的，按查询次�
   assert.deepEqual(rows.map((row) => row.id), ["333", "222", "999"]);
   assert.equal(rows[0].native, false);
   assert.equal(rows[2].native, null, "只有覆盖记录、没被查询过的原值未知");
+});
+
+it("Statsig 预设：全部打开后可以撤回，只动这个预设的项，另一个预设和手动选择都保留（#3957）", async () => {
+  const api = await runtime();
+  const { ui, bundled } = api.presets;
+  assert.deepEqual(ui.gates.filter((id) => bundled.gates.includes(id)), [], "两个预设没有共用的开关，撤回互不影响");
+  assert.notEqual(ui.label, ui.undoLabel);
+  assert.notEqual(bundled.label, bundled.undoLabel);
+
+  const manual = { "42": "off", "43": "on" };
+  const both = api.mergeOn(api.mergeOn(manual, ui.gates), bundled.gates);
+  assert.ok(api.allOn(both, ui.gates) && api.allOn(both, bundled.gates));
+  const snapshot = structuredClone(both);
+  const undone = api.removeOn(both, bundled.gates);
+  assert.deepEqual(both, snapshot, "不改入参");
+  assert.deepEqual(undone, api.mergeOn(manual, ui.gates));
+  assert.ok(!api.allOn(undone, bundled.gates) && api.allOn(undone, ui.gates));
+
+  // 打开预设后又手动改过其中一项：按钮回到「解锁」，撤回也不碰手动选的「强制关闭」。
+  const changed = api.labNext(both, bundled.gates[0], "off");
+  assert.equal(api.allOn(changed, bundled.gates), false);
+  assert.equal(api.removeOn(changed, bundled.gates)[bundled.gates[0]], "off");
+  assert.equal(api.allOn({}, []), false);
 });

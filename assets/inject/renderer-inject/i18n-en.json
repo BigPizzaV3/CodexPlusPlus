@@ -1502,6 +1502,10 @@
     "要填一个 JSON 数组": "Must be a JSON array",
     "覆盖推理强度": "Override Reasoning Effort",
     "解锁前置开关": "Unlock Prerequisites",
+    "全部恢复默认": "Reset All to Default",
+    "恢复界面与导航增强": "Restore UI & Navigation Defaults",
+    "恢复内置插件套件": "Restore Bundled Plugin Suite Defaults",
+    "把所有 Statsig 开关恢复默认？": "Reset all Statsig flags to default?",
     "解锁界面与导航增强": "Unlock UI & Navigation Enhancements",
     "计划模式下约 8.8K 字；去掉后计划模式的行为约束也一起没了": "~8.8K chars in Plan mode; removing it also drops Plan mode behavior constraints",
     "让会话导航轨随系统播放音乐跳动频谱（走内置 system-audio-spectrum）。": "Animate the session sidebar with a live spectrum driven by system audio (uses built-in system-audio-spectrum).",
@@ -3035,6 +3039,14 @@
     [
       "^features\\.(.+?) 已写入，但当前版本不接受这个开关（仍为(.+)）。$",
       "features.$1 was written, but the current version does not accept this flag (still $2)."
+    ],
+    [
+      "^已把 (\\d+) 项开关恢复为跟随默认，点「重新加载 Codex 页面」后完整生效。$",
+      "Restored $1 flag(s) to default. Click \"Reload Codex Page\" for full effect."
+    ],
+    [
+      "^会清除 (\\d+) 项手动选择，包括两个解锁按钮打开的项和你逐项改过的项。总开关保持不变。$",
+      "This clears $1 manual choice(s), including flags enabled by the two unlock buttons and those you changed one by one. The master toggle stays as is."
     ],
     [
       "^已开启 (\\d+) 项开关并打开总开关，点「重新加载 Codex 页面」后完整生效。$",

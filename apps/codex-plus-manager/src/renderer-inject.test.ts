@@ -1092,6 +1092,29 @@ describe("renderer injection header compatibility", () => {
     assert.match(installRendererStyle()[0].textContent ?? "", /width: calc\(100vw \/ var\(--codex-plus-zoom, 1\)\)/);
   });
 
+  it("collapses the open page's own groups in the left nav (#3957)", () => {
+    const html = new Function("section", `
+      const escapeHtml = String, codexPlusEmbeddedSection = section, codexPlusActiveEntry = () => "remote";
+      const codexPlusFoldedPages = () => [{ entry: "remote", label: "远程控制", icon: "" }, { entry: "weixin", label: "微信连接", icon: "" }];
+      ${rendererSource("codexPlusFoldedPagesNavHtml")}
+      return codexPlusFoldedPagesNavHtml();
+    `) as (section: unknown) => string;
+    const section = { entry: "remote", active: "devices", nav: { groups: [{ id: "remote", label: "连接" }, { id: "devices", label: "设备" }] } };
+    const item = (source: string, entry: string) => source.match(new RegExp(`<button[^>]*data-codex-plus-page-link="${entry}"[^>]*>`))?.[0] ?? "";
+
+    const open = html({ ...section, collapsed: false });
+    assert.match(open, /codex-plus-page-nav-children/);
+    assert.match(item(open, "remote"), /data-active="false".*aria-expanded="true"/);
+
+    const collapsed = html({ ...section, collapsed: true });
+    assert.doesNotMatch(collapsed, /codex-plus-page-nav-children/);
+    // 选中的分组看不见了，改由这一页自己高亮。
+    assert.match(item(collapsed, "remote"), /data-active="true".*aria-expanded="false"/);
+    // 没有分组可收的页面不带展开状态。
+    assert.doesNotMatch(item(collapsed, "weixin"), /aria-expanded/);
+    assert.match(rendererSource("installCodexPlusEmbeddedNav"), /if \(section && link === section\.entry\) \{\s*section\.collapsed = !section\.collapsed;\s*render\(\);/);
+  });
+
   it("keeps the page aligned to the rail across zoom changes and clears invalid zoom", () => {
     const values = new Map<string, string>();
     const overlay = { dataset: {}, classList: { contains: (key: string) => key === "codex-plus-page-overlay" },

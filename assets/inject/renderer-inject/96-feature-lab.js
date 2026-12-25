@@ -655,10 +655,12 @@
   const codexPlusStatsigLabPresets = {
     ui: {
       label: "解锁界面与导航增强",
+      undoLabel: "恢复界面与导航增强",
       gates: ["2631421850", "1485025891", "505458", "183803860", "2635985366"],
     },
     bundled: {
       label: "一键解锁内置插件套件",
+      undoLabel: "恢复内置插件套件",
       gates: [
         "1506311413",
         "2791276931",
@@ -684,6 +686,21 @@
     for (const rawId of gateIds || []) {
       const id = String(rawId || "").trim();
       if (/^\d{1,12}$/.test(id)) next[id] = "on";
+    }
+    return next;
+  }
+
+  /** 一批开关是否都已强制打开（预设按钮据此在「解锁」和「恢复」之间切换）。 */
+  function codexPlusFeatureLabGateIdsAllOn(overrides, gateIds) {
+    const ids = (gateIds || []).map((id) => String(id));
+    return ids.length > 0 && ids.every((id) => overrides?.[id] === "on");
+  }
+
+  /** 把一批被强制打开的开关恢复成「跟随默认」，返回新的覆盖表。手动选的「强制关闭 / 不覆盖」保留。不改入参。 */
+  function codexPlusFeatureLabRemoveGateIdsOn(overrides, gateIds) {
+    const next = codexPlusFeatureLabMergeGateIdsOn(overrides, []);
+    for (const id of gateIds || []) {
+      if (next[String(id)] === "on") delete next[String(id)];
     }
     return next;
   }
@@ -1714,6 +1731,7 @@
       <div class="cpl-toolbar">
         <button type="button" class="cpl-preset-ui">${codexPlusStatsigLabPresets.ui.label}</button>
         <button type="button" class="cpl-preset-bundled">${codexPlusStatsigLabPresets.bundled.label}</button>
+        <button type="button" class="cpl-reset-all">全部恢复默认</button>
         <button type="button" class="cpl-page-reload">重新加载 Codex 页面</button>
       </div>
       <div class="cpl-status" role="status"></div>
@@ -1739,6 +1757,7 @@
     const masterDesc = root.querySelector(".cpl-master-desc");
     const presetUiBtn = root.querySelector(".cpl-preset-ui");
     const presetBundledBtn = root.querySelector(".cpl-preset-bundled");
+    const resetAllBtn = root.querySelector(".cpl-reset-all");
     const status = root.querySelector(".cpl-status");
     const gateSearch = root.querySelector(".cpl-gate-search");
     const riskMenuSlot = root.querySelector(".cpl-risk-menu-slot");
@@ -1790,6 +1809,20 @@
       masterDesc.textContent = on
         ? "已打开：下面的覆盖在页面重新加载后生效。"
         : "已关闭：下面的选择会保存，但打开总开关前都不生效（原值照常显示）。";
+    };
+
+    /** 预设已全部打开时按钮变成「恢复：…」，再点一次撤回；没有逐项覆盖时「全部恢复默认」不可点（#3957）。 */
+    const drawPresets = () => {
+      const overrides = userOverrides();
+      for (const [button, preset] of [
+        [presetUiBtn, codexPlusStatsigLabPresets.ui],
+        [presetBundledBtn, codexPlusStatsigLabPresets.bundled],
+      ]) {
+        const applied = codexPlusFeatureLabGateIdsAllOn(overrides, preset.gates);
+        button.textContent = applied ? preset.undoLabel : preset.label;
+        button.setAttribute("aria-pressed", applied ? "true" : "false");
+      }
+      resetAllBtn.disabled = Object.keys(overrides).length === 0;
     };
 
     const buildRow = ({ id, title, description, note, risk, defaultLabel, native, extra }) => {
@@ -1899,11 +1932,33 @@
 
     const drawAll = () => {
       drawMaster();
+      drawPresets();
       drawKnown();
       drawUnknown();
     };
 
+    /** 保存恢复后的覆盖表。总开关不动：它可能还管着用户自己选的其他项。 */
+    const restoreOverrides = async (nextOverrides, button) => {
+      const count = Object.keys(userOverrides()).length - Object.keys(nextOverrides).length;
+      button.disabled = true;
+      setStatus("正在保存…");
+      try {
+        await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", nextOverrides);
+        if (typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
+        setStatus(`已把 ${count} 项开关恢复为跟随默认，点「重新加载 Codex 页面」后完整生效。`, "ok");
+      } catch (error) {
+        setStatus(`保存失败：${error?.message || error}`, "error");
+      } finally {
+        button.disabled = false;
+        drawAll();
+      }
+    };
+
     const applyPreset = async (preset, button) => {
+      if (codexPlusFeatureLabGateIdsAllOn(userOverrides(), preset.gates)) {
+        await restoreOverrides(codexPlusFeatureLabRemoveGateIdsOn(userOverrides(), preset.gates), button);
+        return;
+      }
       button.disabled = true;
       setStatus(`正在应用「${preset.label}」…`);
       try {
@@ -1972,6 +2027,16 @@
 
     presetUiBtn.addEventListener("click", () => void applyPreset(codexPlusStatsigLabPresets.ui, presetUiBtn));
     presetBundledBtn.addEventListener("click", () => void applyPreset(codexPlusStatsigLabPresets.bundled, presetBundledBtn));
+    resetAllBtn.addEventListener("click", async () => {
+      const count = Object.keys(userOverrides()).length;
+      if (!count) return;
+      const answer = await ctx.ask({
+        title: "把所有 Statsig 开关恢复默认？",
+        message: `会清除 ${count} 项手动选择，包括两个解锁按钮打开的项和你逐项改过的项。总开关保持不变。`,
+        options: [{ value: "reset", label: "全部恢复默认" }],
+      });
+      if (answer?.value === "reset") await restoreOverrides({}, resetAllBtn);
+    });
 
     let searchTimer = null;
     gateSearch.addEventListener("input", () => {

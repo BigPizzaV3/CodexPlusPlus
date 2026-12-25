@@ -2338,7 +2338,7 @@
     };
     // 这一页自己的分组：右边只显示选中的一组（页面整块重画后，MutationObserver 在绘制前补回 data-active），
     // 选中的组记在同一个 localStorage 键里。
-    const section = sectionNav ? { entry: codexPlusActiveEntry(), nav: sectionNav, active: codexPlusSectionNavActive(sectionNav) } : null;
+    const section = sectionNav ? { entry: codexPlusActiveEntry(), nav: sectionNav, active: codexPlusSectionNavActive(sectionNav), collapsed: false } : null;
     codexPlusEmbeddedSection = section;
     const syncSection = () => {
       if (section && pageBody) {
@@ -2378,6 +2378,13 @@
         return;
       }
       const link = button.getAttribute("data-codex-plus-page-link");
+      // 点的就是开着的这一页：收起 / 展开它下面的分组，右边的内容不动（#3957）。
+      if (section && link === section.entry) {
+        section.collapsed = !section.collapsed;
+        render();
+        nav.querySelector(`[data-codex-plus-page-link="${section.entry}"]`)?.focus?.({ preventScroll: true });
+        return;
+      }
       if (link) return openCodexPlusFoldedPage(link);
       const group = button.getAttribute("data-codex-plus-settings-nav");
       if (!group) return;
@@ -2718,23 +2725,25 @@
   }
 
   /**
-   * 开着的那一页自己的分组（远程控制、微信连接，installCodexPlusEmbeddedNav 设置）：{ entry, nav, active }。
-   * 分组挂在左栏那一项下面，右边只显示选中的一组。
+   * 开着的那一页自己的分组（远程控制、微信连接，installCodexPlusEmbeddedNav 设置）：{ entry, nav, active, collapsed }。
+   * 分组挂在左栏那一项下面，右边只显示选中的一组；再点那一项收起分组，重新打开页面时恢复展开。
    */
   let codexPlusEmbeddedSection = null;
 
   /**
    * 左栏最上面的「页面」一节：收进 Codex++ 入口的页面，点一项打开那一页。
    * 设置页和图标栏悬浮卡片共用；当前开着的那一页标成选中（设置页本身开着时一项都不选）。
-   * 开着的那一页有自己的分组时，分组缩进列在它下面，选中的是分组，页面那一项不再整行高亮。
+   * 开着的那一页有自己的分组时，分组缩进列在它下面，选中的是分组，页面那一项不再整行高亮；
+   * 分组收起后看不到选中项，改回页面那一项高亮。
    */
   function codexPlusFoldedPagesNavHtml() {
     const current = codexPlusActiveEntry();
     return `
       <div class="codex-plus-page-nav-section-title" role="presentation">页面</div>${codexPlusFoldedPages().map((page) => {
       const section = page.entry === current && codexPlusEmbeddedSection?.entry === page.entry ? codexPlusEmbeddedSection : null;
-      const on = page.entry === current && !section;
-      const children = section
+      const expanded = Boolean(section) && !section.collapsed;
+      const on = page.entry === current && !expanded;
+      const children = expanded
         ? `
       <div class="codex-plus-page-nav-children" role="group" aria-label="${escapeHtml(page.label)}分组">${section.nav.groups.map((group) => {
           const active = group.id === section.active;
@@ -2742,7 +2751,7 @@
         }).join("")}</div>`
         : "";
       return `
-      <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
+      <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ` data-expanded="${expanded}" aria-expanded="${expanded}"` : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
     }).join("")}`;
   }
 
