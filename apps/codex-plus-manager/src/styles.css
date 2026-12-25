@@ -2634,6 +2634,14 @@ input[type="range"]:disabled {
   min-width: 0;
 }
 
+.compact-limit-preview {
+  display: block;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .relay-model-cell-label {
   display: none;
   color: hsl(var(--muted-foreground));

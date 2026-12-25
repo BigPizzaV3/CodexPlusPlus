@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import { isValidAutoCompactPercent, normalizeAutoCompactEditing, normalizeAutoCompactPercent } from "./auto-compact.ts";
 import {
+  autoCompactPercentToTokenLimit,
   builtinEntryToImportDocument,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataImageSupport,
@@ -39,6 +40,14 @@ import {
 } from "./model-metadata.ts";
 
 describe("model metadata helpers", () => {
+  it("previews the catalog limit for per-model windows without rounding the percentage first", () => {
+    assert.equal(autoCompactPercentToTokenLimit("288K", "90%"), 259200);
+    assert.equal(autoCompactPercentToTokenLimit("272000", "88.235294%"), 240000);
+    assert.equal(autoCompactPercentToTokenLimit("1M", "87.5"), 875000);
+    assert.equal(autoCompactPercentToTokenLimit("", "90%"), null);
+    assert.equal(autoCompactPercentToTokenLimit("128K", ""), null);
+  });
+
   it("changes tool mode only for the selected model and does not inherit a borrowed template", () => {
     const base = { one: { display_name: "A", supports_search_tool: true }, two: { tool_mode: "direct" } };
     const updated = setModelToolMode(JSON.stringify(base), "One[1M]", "code_mode_only");

@@ -69,6 +69,7 @@ import { ModelPicker, type PickerState } from "./ProviderFormDialog";
 import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
+  autoCompactPercentToTokenLimit,
   builtinEntryToImportDocument,
   builtinRowBackfillValue,
   clearModelMetadataForSlug,
@@ -142,7 +143,7 @@ import { CxLoading } from "./cx-layout";
 import { errorText } from "@/lib/utils";
 import { useModalShell } from "./use-modal-shell";
 import { usePopoverLayer } from "./use-popover-layer";
-import { t, tf } from "@/i18n";
+import { intlLocale, t, tf } from "@/i18n";
 import {
   deriveRelayProfileFromFiles,
   applyRelayProfilePatchToFiles,
@@ -2190,6 +2191,10 @@ function RelayProfileEditor({
                         return null;
                       }
                       const slug = row.model.trim();
+                      const compactLimit = autoCompactPercentToTokenLimit(
+                        suffixWindowString(slug) ?? (row.window.trim() || profile.contextWindow),
+                        row.autoCompact.trim() || DEFAULT_AUTO_COMPACT_PERCENT,
+                      );
                         // 面板身份只用 index：slug 双轨（draft 副本 vs 实时输入）曾导致
                         // 改名时面板整体卸载、blur 后重挂抢焦点。
                         const importing = metadataImportTarget?.index === index;
@@ -2308,8 +2313,9 @@ function RelayProfileEditor({
                                 setMetadataImportError("");
                               }}
                               options={autoCompactOptions(row.autoCompact).map((value) => ({ value, label: value }))}
-                              title={t("自动压缩留空时沿用 Codex 默认行为；填写百分比后会按该模型的上下文窗口重新计算阈值。")}
+                              title={t("按该模型的上下文窗口和百分比计算自动压缩阈值。")}
                             />
+                            {compactLimit !== null ? <small className="compact-limit-preview">{compactLimit.toLocaleString(intlLocale())} tokens</small> : null}
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
                             <span className="relay-model-cell-label">{t("发图方式")}</span>
@@ -2619,7 +2625,7 @@ function RelayProfileEditor({
                 </p>
                 {modelWindowRows.some((row) => row.autoCompact.trim()) ? (
                   <p className="pf-hint">
-                    {t("Codex 判断压缩时，会在上报用量之外另行估算历史推理，所以可能还没到设定值就压缩。请求经过 Codex++ 本地代理时，可在 Codex 里的「Codex++ 设置 → 会话」打开「按上报用量判断压缩（实验）」。")}
+                    {t("Codex 额外估算历史推理时可能提前压缩。经本地代理的请求可在「会话 → Codex → 修复与维护」开启「按上报用量判断压缩（实验）」。如在一轮结束时提前压缩，请检查 Codex++ 设置里的「回合结束后压缩」。")}
                   </p>
                 ) : null}
             </section>

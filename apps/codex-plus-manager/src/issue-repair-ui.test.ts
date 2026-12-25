@@ -59,6 +59,7 @@ test("active ProjectSessionPage owns repair panel and enabled actions call exist
     sessionIndexRepairItem: enhancementItem("sessionIndexRepairEnabled"),
     threadModelFollowItem: enhancementItem("threadModelFollowSwitchEnabled"),
     keepProjectsItem: enhancementItem("keepProjectsWithoutAccount"),
+    reportedUsageItem: enhancementItem("codexAppReportedUsageCompaction"),
   });
   vm.runInContext(ts.transpileModule(fn.getText(app).replace(/^export /, ""), { compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", target: ts.ScriptTarget.ES2022 } }).outputText, context);
   let synced = 0; let repaired = 0; let saved = 0; let recovered = 0;
@@ -100,6 +101,16 @@ test("active ProjectSessionPage owns repair panel and enabled actions call exist
   assert.ok(providerToggle, "provider sync toggle is rendered by its catalog title");
   providerToggle.props.onChange({ currentTarget: { checked: true } });
   assert.equal(drafts[1].providerSyncEnabled, true);
+  const compactionToggle = () => nodes.find((node) => node.type === "input" && node.props["aria-label"] === "按上报用量判断压缩（实验）");
+  assert.equal(compactionToggle().props.disabled, true);
+  const activeForm = { ...props.form, enhancementsEnabled: true };
+  render({ ...props, form: activeForm });
+  assert.equal(compactionToggle().props.checked, false);
+  assert.equal(compactionToggle().props.disabled, false);
+  compactionToggle().props.onChange({ currentTarget: { checked: true } });
+  assert.deepEqual({ ...drafts[2] }, { ...activeForm, codexAppReportedUsageCompaction: true });
+  render({ ...props, form: drafts[2] });
+  assert.equal(compactionToggle().props.checked, true);
   tree.props.onToggle({ currentTarget: { open: false } });
   assert.equal(render(props).props.open, false);
   tree = render({ ...props, providerSyncProgress: { active: true, percent: 25 } });

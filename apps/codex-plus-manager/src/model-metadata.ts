@@ -115,7 +115,7 @@ function autoCompactPercentToScaled(value: string): bigint | null {
   return scaled > 0n && scaled <= SCALED_PERCENT_DENOMINATOR ? scaled : null;
 }
 
-function autoCompactPercentToTokenLimit(
+export function autoCompactPercentToTokenLimit(
   contextWindow: string,
   autoCompactPercent: string,
 ): number | null {

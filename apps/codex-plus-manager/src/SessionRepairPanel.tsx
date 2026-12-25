@@ -18,11 +18,12 @@ import type {
 } from "./app-types";
 import { formatProgressPercent, formatTime, SettingRow, SettingsAutoSave, ToggleVisual } from "./app-shared";
 
-/// 会话维护页的四条开关与 Codex 设置页「会话」分组共用清单里的文案（#2846 拆开后分别显示）。
+/// 会话维护页与 Codex 设置页「会话」分组共用清单里的文案。
 const providerSyncItem = enhancementItem("providerSyncEnabled");
 const sessionIndexRepairItem = enhancementItem("sessionIndexRepairEnabled");
 const threadModelFollowItem = enhancementItem("threadModelFollowSwitchEnabled");
 const keepProjectsItem = enhancementItem("keepProjectsWithoutAccount");
+const reportedUsageItem = enhancementItem("codexAppReportedUsageCompaction");
 
 const providerSyncSourceLabels: Record<ProviderSyncTargetSource, string> = {
   get config() { return t("配置"); },
@@ -132,6 +133,18 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
                   aria-label={t(keepProjectsItem.title)}
                   checked={Boolean(form.keepProjectsWithoutAccount)}
                   onChange={(event) => onFormChange({ ...form, keepProjectsWithoutAccount: event.currentTarget.checked })}
+                  type="checkbox"
+                />
+                <ToggleVisual />
+              </label>
+            </SettingRow>
+            <SettingRow title={t(reportedUsageItem.title)} description={form.enhancementsEnabled ? t(reportedUsageItem.description) : t("内置拓展已全部暂停")}>
+              <label className="relay-bare-switch">
+                <input
+                  aria-label={t(reportedUsageItem.title)}
+                  checked={Boolean(form.codexAppReportedUsageCompaction)}
+                  disabled={!form.enhancementsEnabled}
+                  onChange={(event) => onFormChange({ ...form, codexAppReportedUsageCompaction: event.currentTarget.checked })}
                   type="checkbox"
                 />
                 <ToggleVisual />
