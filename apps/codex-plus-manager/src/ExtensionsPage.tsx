@@ -14,6 +14,7 @@ import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
 import { MyPublishedPanel } from "./MyPublishedPanel";
 import { AppSelect } from "./AppSelect";
 import { ClaudePageExtensions } from "./ClaudePageExtensions";
+import { compareVersions } from "./claude-page-extensions-model";
 import { useClaudeEnhance } from "./claude-enhance";
 import { ExtensionConfigForm } from "./extension-config-form";
 import { ExtensionManagerPanel } from "./ExtensionManagerPanel";
@@ -491,11 +492,6 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
     const local = installed.byMarketId.get(script.id);
     if (local) return scriptRow(local, {
       coverBadge: <CxBadge>{t("脚本")}</CxBadge>,
-      status: script.updateAvailable ? { text: t("可更新"), highlight: true } : null,
-      busy: installingMarketIds[script.id],
-      maintenance: <MenuItem disabled={installingMarketIds[script.id]} onClick={() => void installMarketScript(script.id)}>
-        <span className="ext-row-menu-item"><Download size={14} />{script.updateAvailable ? t("更新") : t("重新安装")}</span>
-      </MenuItem>,
     });
     return (
     <MarketScriptCard
@@ -736,9 +732,9 @@ function MarketScriptCard({
     description: script.description,
     readme: homepageRepo ? { repo: homepageRepo } : undefined,
     metadata: [
-      { label: t("状态"), value: t("未安装") },
+      { label: t("市场版本"), value: `v${script.version.replace(/^v/i, "")}` },
+      { label: t("本地版本"), value: t("未安装") },
       { label: t("标识"), value: script.id },
-      { label: t("版本"), value: `v${script.version}` },
       { label: t("更新时间"), value: updatedText || script.updatedAt || "" },
       { label: t("主页"), value: script.homepage ? <button className="ext-detail-repo-link" onClick={() => void actions.openExternalUrl(script.homepage)} type="button">{homepageRepo || script.homepage}<ExternalLink size={12} /></button> : "" },
     ],
@@ -1043,7 +1039,8 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
   const [remixOpen, setRemixOpen] = useState(false);
   const [detailTab, setDetailTab] = useState<ExtensionDetailTab | null>(null);
   const [toggling, setToggling] = useState(false);
-  const busy = toggling || source?.busy;
+  const [preparing, setPreparing] = useState(false);
+  const busy = toggling || preparing || source?.busy;
   const toggle = async () => {
     setToggling(true);
     try {
@@ -1054,6 +1051,28 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
   };
   const pkg = script.package;
   const remote = source?.listing ?? listing;
+  const marketVersion = remote?.version || legacy?.version;
+  const marketTarget = source?.published ? listing : remote;
+  const canMaintain = canDelete && !!(marketTarget || legacy);
+  const canUpdate = canMaintain && (legacy?.updateAvailable || marketTarget?.updateAvailable || (
+    marketTarget?.version && version && compareVersions(marketTarget.version.replace(/^v/i, ""), version.replace(/^v/i, "")) > 0
+  ));
+  const maintenanceLabel = canUpdate ? t("更新") : t("重新安装");
+  const maintain = async () => {
+    setDetailTab(null);
+    setPreparing(true);
+    try {
+      if (marketTarget) {
+        await actions.prepareExtensionInstall(marketTarget);
+      } else if (legacy && await appConfirm(tf("将先备份本地脚本“{0}”，再用市场版本替换，不会合并本地改动。确定继续？", [script.name]), {
+        title: maintenanceLabel, confirmText: maintenanceLabel, danger: true,
+      })) {
+        await actions.installMarketScript(legacy.id);
+      }
+    } finally {
+      setPreparing(false);
+    }
+  };
   const repo = pkg?.repo || "";
   const homepage = repo ? `https://github.com/${repo}` : script.homepage || legacy?.homepage || "";
   const legacyRepo = legacy ? marketScriptRepository(homepage) : "";
@@ -1170,9 +1189,12 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
     ) : null,
     metadata: [
       { label: t("状态"), value: [label, stateHint].filter(Boolean).join(" · ") },
+      { label: source?.published ? t("已发布版本") : t("市场版本"), value: marketVersion ? `v${marketVersion.replace(/^v/i, "")}` : "—" },
+      { label: t("本地版本"), value: <>
+        {version ? `v${version.replace(/^v/i, "")}` : "—"}
+        {(pkg?.filesModified ?? script.filesModified) ? <> <CxBadge tone="warn">{t("有改动")}</CxBadge></> : null}
+      </> },
       { label: t("标识"), value: pkg?.id || script.market_id || script.key },
-      { label: t("本地版本"), value: version },
-      { label: source?.published ? t("已发布版本") : t("市场版本"), value: remote?.version || legacy?.version },
       { label: t("来源"), value: sourceKind },
       { label: repo ? t("仓库") : t("主页"), value: homepage ? <button className="ext-detail-repo-link" onClick={() => void actions.openExternalUrl(homepage)} type="button">{repo || homepage}<ExternalLink size={12} /></button> : "" },
       ...(source?.metadata ?? []),
@@ -1181,6 +1203,11 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
     tags: legacy?.tags,
     actions: (
       <>
+        {canMaintain ? (
+          <button className="cx-secondary" disabled={busy || marketTarget?.compatible === false} onClick={() => void maintain()} type="button">
+            <Download aria-hidden="true" />{maintenanceLabel}
+          </button>
+        ) : null}
         {canPublish ? (
           <button className="cx-secondary" disabled={busy} onClick={() => { setDetailTab(null); setRemixOpen(true); }} type="button">
             <Wand2 aria-hidden="true" />{t("用 AI 改造（Remix）")}
@@ -1211,7 +1238,7 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
         </CxBadge>
       )}
       stateTone={stateTone}
-      status={source?.status ?? (source?.listing && pkg?.channel === "local" ? { text: t("本机源码") } : null)}
+      status={canUpdate ? { text: t("可更新"), highlight: true } : source?.status ?? (source?.listing && pkg?.channel === "local" ? { text: t("本机源码") } : null)}
       description={detailText || t("暂无描述。")}
       meta={[localFootMeta, detailHover, label, stateHint].filter(Boolean).join("\n")}
       footMeta={author}
@@ -1265,6 +1292,11 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
                 <span className="ext-row-menu-item"><Upload size={14} />{t("发布到 GitHub")}</span>
               </MenuItem>
             </>
+          ) : null}
+          {canMaintain ? (
+            <MenuItem disabled={busy || marketTarget?.compatible === false} onClick={() => void maintain()}>
+              <span className="ext-row-menu-item"><Download size={14} />{maintenanceLabel}</span>
+            </MenuItem>
           ) : null}
           {source?.maintenance}
           {canDelete ? (

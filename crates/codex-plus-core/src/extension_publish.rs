@@ -25,6 +25,44 @@ const PUBLISH_STATE: &str = "extension_publish.json";
 const MAX_FILES: usize = crate::extension_discovery::PACKAGE_MAX_FILES;
 const MAX_BYTES: u64 = crate::extension_discovery::PACKAGE_MAX_BYTES;
 
+/// 旧发布记录没有摘要。发布器按 package_files 的相同顺序写入 ZIP，可直接按包摘要规则读取。
+pub(crate) fn published_digest(config: &Path, id: &str, record: &Value) -> anyhow::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::sync::{LazyLock, Mutex};
+    type CachedArchive = (std::time::SystemTime, u64, String);
+    static CACHE: LazyLock<Mutex<BTreeMap<PathBuf, CachedArchive>>> = LazyLock::new(Default::default);
+    if let Some(digest) = record["packageDigest"].as_str() {
+        return Ok(Some(digest.to_owned()));
+    }
+    let Some(version) = record["version"].as_str().filter(|v| is_semver(v)) else { return Ok(None) };
+    validate_extension_id(id)?;
+    let path = config.join(PUBLISH_DIR).join(crate::extension_discovery::asset_name(id, &format!("v{version}")));
+    if !path.try_exists()? { return Ok(None) }
+    let file = std::fs::File::open(&path)?;
+    let metadata = file.metadata()?;
+    let stamp = metadata.modified()?;
+    if let Some((time, size, digest)) = CACHE.lock().unwrap().get(&path) {
+        if stamp == *time && metadata.len() == *size { return Ok(Some(digest.clone())) }
+    }
+    let mut archive = zip::ZipArchive::new(file)?;
+    if archive.len() > MAX_FILES { bail!("发布包文件过多") }
+    let mut digest = Sha256::new();
+    let mut remaining = MAX_BYTES;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        digest.update(entry.name().as_bytes());
+        digest.update([0]);
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut entry.take(remaining + 1), &mut hash)?;
+        remaining = remaining.checked_sub(size).context("发布包过大")?;
+        digest.update(hash.finalize());
+    }
+    let digest = format!("{:x}", digest.finalize());
+    CACHE.lock().unwrap().insert(path, (stamp, metadata.len(), digest.clone()));
+    Ok(Some(digest))
+}
+
 /// 一处疑似密钥：只给文件与行号，不回传命中内容。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SecretHit {
@@ -899,11 +937,13 @@ impl Publisher {
                 let tagged = self.git(&["rev-parse", &format!("{tag_ref}^{{commit}}")], &work)?;
                 // 按 Git 实际提交的文件树比较，避免 Windows 的 LF/CRLF 转换导致误判。
                 self.git(&["add", "-A", "--force"], &work)?;
-                if releases.lines().any(|name| name == tag)
-                    || tagged != self.git(&["rev-parse", "HEAD"], &work)?
+                if releases.lines().any(|name| name == tag) {
+                    return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
+                }
+                if tagged != self.git(&["rev-parse", "HEAD"], &work)?
                     || self.git(&["write-tree"], &work)? != self.git(&["rev-parse", "HEAD^{tree}"], &work)?
                 {
-                    return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
+                    anyhow::bail!("{repo} 已有标签 {tag}，但没有对应的 Release。标签与默认分支或待发布文件不一致，无法续发。");
                 }
                 ensure_unchanged()?;
                 Ok(format!("{tag} 与待发布内容一致，继续创建 release"))
@@ -939,6 +979,7 @@ impl Publisher {
             state.insert(id.to_string(), json!({
                 "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs(),
                 "preview": resolve(&report.preview), "screenshots": screenshots,
+                "packageDigest": crate::extension_discovery::package_digest(&work, false)?,
             }));
             crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), &serde_json::to_vec_pretty(&state)?)?;
             CommunityStore::new(&self.config_dir).forget_install(id)?;

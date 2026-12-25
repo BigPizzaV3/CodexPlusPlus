@@ -353,6 +353,12 @@ fn publishes_end_to_end_against_a_local_remote() {
     assert!(report.has_readme && report.has_license);
     options.published_repo = report.published_repo;
     options.base_version = report.version;
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
+    // 旧版只保留 ZIP，不记录摘要。
+    let state_path = root.join("extension_publish.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    state["word-count"].as_object_mut().unwrap().remove("packageDigest");
+    fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
 
     // 已有完整发布，不能重复上传。
     let again = publisher.publish(&manager, "word-count", &options);
@@ -367,8 +373,10 @@ fn publishes_end_to_end_against_a_local_remote() {
     let before = fs::read(&entry).unwrap();
     fs::write(&entry, "changed()").unwrap();
     let changed = publisher.publish(&manager, "word-count", &options);
-    assert_eq!(changed["errorCode"], "version_taken", "{changed:#}");
+    assert!(changed["error"].as_str().unwrap().contains("无法续发"), "{changed:#}");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
     fs::write(entry, before).unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
     let resumed = publisher.publish(&manager, "word-count", &options);
     assert_eq!(resumed["ok"], true, "{resumed:#}");
     let steps = resumed["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();

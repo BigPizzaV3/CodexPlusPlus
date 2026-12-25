@@ -520,6 +520,11 @@ async fn falls_back_to_default_branch_and_guards_local_conflicts() {
     assert!(format!("{refused:#}").contains("确认替换"));
     assert_eq!(std::fs::read_to_string(local.join("main.js")).unwrap(), "// 手写版本");
 
+    std::fs::write(local.join("main.js"), "// 确认后编辑").unwrap();
+    let stale = store.install(&manager, token, true, true).unwrap_err();
+    assert!(stale.to_string().contains("文件已变化"));
+    assert_eq!(std::fs::read_to_string(local.join("main.js")).unwrap(), "// 确认后编辑");
+    std::fs::write(local.join("main.js"), "// 手写版本").unwrap();
     let installed = store.install(&manager, token, true, true).unwrap();
     let backup = std::path::PathBuf::from(installed["backup"].as_str().unwrap());
     assert_eq!(std::fs::read_to_string(backup.join("main.js")).unwrap(), "// 手写版本");
@@ -645,16 +650,19 @@ async fn reinstall_rechecks_same_version_files_after_confirmation_preview() {
     assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
     let records = || codex_plus_core::extension_discovery::installed_records(&store, &manager);
     assert_eq!(records()["notes"].channel, "local");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], true);
     assert_eq!(store.load_state().installs["notes"].channel, "curated");
     assert!(store.install(&manager, second["token"].as_str().unwrap(), true, false).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), edited);
     std::fs::write(&file, original).unwrap();
     assert!(prepare().await.unwrap()["conflict"].is_null());
     assert_eq!(records()["notes"].channel, "curated");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"], false);
     let state_path = root.path().join("extension_community.json");
     let mut state = store.load_state();
     state.installs.get_mut("notes").unwrap().package_digest = None;
     std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(manager.inventory().unwrap()["scripts"][0]["package"]["filesModified"].is_null());
     assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
 }
 

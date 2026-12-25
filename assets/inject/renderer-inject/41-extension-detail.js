@@ -342,23 +342,34 @@
   function renderCodexPlusExtensionFacts(title, rows) {
     const shown = rows.filter(([, value]) => value);
     return shown.length
-      ? `<section><h3>${escapeHtml(title)}</h3><dl>${shown.map(([label, value]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl></section>`
+      ? `<section><h3>${escapeHtml(title)}</h3><dl>${shown.map(([label, value, modified]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}${modified ? ' <span class="codex-plus-extension-badge" data-tone="warn">有改动</span>' : ""}</dd>`).join("")}</dl></section>`
       : "";
+  }
+
+  // 市场信息异步到达时只更新资料栏，不打断设置表单编辑。
+  function refreshCodexPlusExtensionAside() {
+    const aside = document.querySelector(".codex-plus-extensions-detail-aside");
+    const detail = codexPlusExtensionsSelectionDetail();
+    if (aside && detail) aside.innerHTML = renderCodexPlusExtensionAside({ ...detail, sourceLabel: codexPlusScriptSourceLabel(detail.local, detail.marketItem) });
+    const action = document.querySelector("[data-codex-detail-reinstall]");
+    if (action && detail) action.outerHTML = codexPlusDetailReinstall(detail.local, detail.marketItem);
   }
 
   function renderCodexPlusExtensionAside({ local, marketItem, sourceLabel, community }) {
     const author = local && codexPlusExtensionAuthor(local, marketItem);
     const publisher = marketItem?.author || marketItem?.repo?.split("/")[0];
+    const version = (value) => value ? `v${String(value).replace(/^v/i, "")}` : "暂无";
+    const modified = local?.package?.filesModified ?? local?.filesModified;
+    const mine = marketItem?.kind === "mine";
     const install = renderCodexPlusExtensionFacts("基本信息", [
       ["状态", local ? userScriptStatusLabel(local.status) : "未安装"],
       ["来源", sourceLabel],
-      ["版本", local?.package?.version || local?.version],
+      [mine ? "发布版本" : "市场版本", version(marketItem?.version)],
+      ["本地版本", local ? version(local.package?.version || local.version) : "未安装", modified],
       ["作者", author],
       ["标识符", local?.key],
     ]);
-    const mine = marketItem?.kind === "mine";
     const market = marketItem ? renderCodexPlusExtensionFacts(mine ? "我发布的" : "市场", [
-      [mine ? "发布版本" : "最新版本", marketItem.version ? `v${String(marketItem.version).replace(/^v/i, "")}` : ""],
       ["状态", mine ? (marketItem.listed ? "已上架" : "已下架") : ""],
       ["更新时间", String(marketItem.updatedAt || marketItem.updated_at || marketItem.pushedAt || "").slice(0, 10)],
       ["作者", publisher !== author ? publisher : ""],

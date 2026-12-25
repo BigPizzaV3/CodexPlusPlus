@@ -1977,11 +1977,16 @@ fn install_market_script_ignores_checksum_mismatch_and_replaces_existing_file() 
 
     codex_plus_core::script_market::install_market_script_content(&manager, &script, b"new")
         .unwrap();
+    let backup = std::fs::read_dir(temp.path().join("extension_backups")).unwrap().next().unwrap().unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), b"old");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["filesModified"], false);
 
     assert_eq!(
         std::fs::read_to_string(user_dir.join("market-demo.js")).unwrap(),
         "new"
     );
+    std::fs::write(user_dir.join("market-demo.js"), "changed").unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["filesModified"], true);
 }
 
 #[tokio::test]

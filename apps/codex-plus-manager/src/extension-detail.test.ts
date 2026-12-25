@@ -276,9 +276,26 @@ test("逐项保存不覆盖其它窗口写入的字段；JSON 写错不保存并
   assert.equal(status.textContent, "要填一个 JSON 数组");
 });
 
+test("本地和市场版本并列，文件状态独立于版本号", () => {
+  const rt = runtime();
+  for (const [filesModified, version, status] of [
+    [true, "1.2.0", ' <span class="codex-plus-extension-badge" data-tone="warn">有改动</span>'],
+    [false, "2.0.0", ""],
+    [null, null, ""],
+  ] as const) {
+    const local = { ...pkgScript, package: { ...pkgScript.package, filesModified } };
+    const marketItem = version ? { version } : null;
+    const html = rt.renderCodexPlusExtensionDetailTabs({ local, marketItem, sourceLabel: "用户" });
+    assert.ok(html.includes(`<dt>市场版本</dt><dd>${version ? `v${version}` : "暂无"}</dd><dt>本地版本</dt><dd>v1.2.0${status}</dd>`));
+    assert.doesNotMatch(html, /<dt>本地文件/);
+  }
+});
+
 test("单文件脚本不请求 README；安装与市场信息都在右侧，换选中项回到介绍", () => {
   const single = { key: "user:solo.js", name: "solo", kind: "script", source: "user", enabled: true, status: "loaded" };
   const rt = runtime({ scripts: [single] });
+  const changed = rt.renderCodexPlusExtensionDetailTabs({ local: { ...single, version: "1.0", filesModified: true }, marketItem: null, sourceLabel: "用户" });
+  assert.match(changed, /<dt>本地版本<\/dt><dd>v1\.0 <span[^>]*>有改动<\/span><\/dd>/);
   const html = rt.renderCodexPlusExtensionDetailTabs({ local: single, marketItem: null, sourceLabel: "用户" });
   assert.match(html, /没有提供 README/);
   assert.match(html.split("<aside ")[1], /基本信息.*user:solo\.js/);
@@ -296,7 +313,8 @@ test("单文件脚本不请求 README；安装与市场信息都在右侧，换�
   assert.match(aside, /<dd>v2\.0\.0<\/dd>/);
   assert.match(aside, /user:solo\.js/);
   assert.equal(aside.match(/<dt>作者<\/dt>/g)?.length, 1);
-  assert.match(marketHtml, /<dt>最新版本<\/dt><dd>v2\.0\.0<\/dd><dt>更新时间<\/dt><dd>2026-10-01<\/dd><dt>作者<\/dt><dd>作者<\/dd>/);
+  assert.match(marketHtml, /<dt>市场版本<\/dt><dd>v2\.0\.0<\/dd><dt>本地版本<\/dt><dd>未安装<\/dd>/);
+  assert.match(marketHtml, /<dt>更新时间<\/dt><dd>2026-10-01<\/dd><dt>作者<\/dt><dd>作者<\/dd>/);
   assert.match(marketHtml, /<h3>标签<\/h3><div class="codex-plus-extensions-detail-tags"><span>效率<\/span>/);
 
   const tabs = ["readme", "settings"].map((id) => ({ id, attrs: { "data-codex-extensions-tab": id, role: "tab", "aria-selected": "false" } as Record<string, string> }));

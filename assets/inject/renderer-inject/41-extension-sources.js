@@ -472,6 +472,7 @@
       state.loaded = true;
     }
     // 时间戳变了但条目和提示没变时，不替换用户正在看的卡片。
+    if (codexPlusExtensionsSelected?.kind === "installed") refreshCodexPlusExtensionAside();
     if (codexPlusExtensionsSelected || codexPlusExtensionsFilter === "dsh") return;
     const content = (listing) => JSON.stringify({ ...listing, fetchedAt: undefined });
     if (previousError !== state.error || content(previous) !== content(state.listing)) codexPlusExtensionSourcesRefresh();
