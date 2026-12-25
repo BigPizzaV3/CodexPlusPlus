@@ -1190,7 +1190,7 @@ export const EN_PLAIN: Record<string, string> = {
   // cx-pages:gateway —— gateway 组新增词条写在这一行下面
   "每 2 秒读取一次新请求": "Reads new requests every 2 seconds",
   "还没有请求日志": "No request logs yet",
-  "在 Codex 或已接入本地服务的 Agent 里发起一次对话后即可看到。": "Start a conversation in Codex or a connected agent to see it here.",
+  "直连上游、未经过本地服务的请求没有日志。将连接方式切换为「聚合」后，经过本地服务的新请求会显示在这里。": "Requests sent directly to the provider without going through the local service have no logs. Switch to aggregate mode to see new requests routed through the local service.",
   "按供应商价格估算": "From provider prices",
   "管理共享供应商": "Manage shared providers",
   "高级": "Advanced",
@@ -5608,7 +5608,7 @@ export const EN_PLAIN: Record<string, string> = {
   "启动本地服务": "Start local service",
   "Codex++ 本地服务当前没有运行，走本地服务的 Agent 会连不上。": "Codex++ local service is not running; agents using it will not be able to connect.",
   "无法访问剪贴板，请手动复制。": "Cannot access clipboard; please copy manually.",
-  "统计经过 Codex++ 代理的请求；Token 用量以已收到的计数为准。订阅剩余额度单独显示。": "Counts requests routed through the Codex++ proxy; token usage reflects received counts. Subscription quotas are shown separately.",
+  "这里统计经 Codex++ 本地服务或协议转换的请求。直连上游、未经过本地服务的请求不会计入。Token 按上报用量统计，订阅额度单独显示。": "Includes requests routed through the Codex++ local service or protocol converter. Direct requests that bypass the service are excluded. Token counts reflect reported usage. Subscription quotas are shown separately.",
   "快捷概览": "Quick overview",
   "管理拓展": "Manage extensions",
   "查看会话": "View sessions",

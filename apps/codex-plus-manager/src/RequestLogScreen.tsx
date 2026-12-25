@@ -890,7 +890,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
             </button>
           </CxEmpty>
         ) : (
-          <CxEmpty title={t("还没有请求日志")} detail={t("在 Codex 或已接入本地服务的 Agent 里发起一次对话后即可看到。")} />
+          <CxEmpty title={t("还没有请求日志")} detail={t("直连上游、未经过本地服务的请求没有日志。将连接方式切换为「聚合」后，经过本地服务的新请求会显示在这里。")} />
         )}
       </CxCard>
       {sinceMs !== null || more || partial ? (

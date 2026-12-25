@@ -55,8 +55,15 @@ test("用量页：费用并进统计格，明细是带表头的表格，没填�
   assert.match(usage, /data-cost=\{anyCost\}/);
   assert.match(usage, /<AgentShare groups=\{summary\.byAgent\} \/>/);
   assert.match(usage, /className="gw-bar-empty"/);
+  assert.match(usage, /直连上游、未经过本地服务的请求不会计入/);
   const css = read("GatewayPage.css");
   assert.match(css, /\.shell \.gw-usage-table\[data-cost="false"\] \.gw-usage-row > :nth-child\(7\)/);
+});
+
+test("请求日志为空时说明直连上游的记录范围及如何查看新请求", () => {
+  const requestLog = read("RequestLogScreen.tsx");
+  assert.match(requestLog, /直连上游、未经过本地服务的请求没有日志/);
+  assert.match(requestLog, /切换为「聚合」后，经过本地服务的新请求会显示在这里/);
 });
 
 async function renderUsageViewWithSummary(summary: UsageSummary): Promise<string> {
