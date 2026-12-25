@@ -1370,22 +1370,45 @@
   }
 
   const isRunning = (thread) => thread.status === "active" || thread.status === "running" || thread.status === "inProgress";
-  const baseName = (path) => String(path || "").replace(/\/+$/, "").split("/").pop() || path || "未记录项目";
+  /** 路径按两种分隔符拆开。Windows 的目录用反斜杠，只认 `/` 会把整条路径当成名字。 */
+  const pathParts = (path) => String(path || "").replace(/[\\/]+$/, "").split(/[\\/]/);
+  const baseName = (path) => pathParts(path).pop() || path || "未记录项目";
   const byRecent = (a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
   const threadTitle = (thread) => thread.title || thread.preview || "（未命名）";
 
-  /** 会话按工作目录归到项目里，项目按最近活动排序。 */
+  /** 会话所在分组的键：归在 Codex 项目里的用项目，其余用工作目录。 */
+  const projectKey = (thread) => (thread.project?.id ? `project:${thread.project.id}` : `cwd:${thread.cwd || ""}`);
+
+  /**
+   * 会话归到项目里，项目按最近活动排序，和 Codex 侧栏一致。`thread.project` 是 Codex 记下的归属
+   * （含被挪进项目的无项目会话，它们的工作目录不在项目目录下）；没归属的按工作目录归到目录所在的项目，
+   * 不在任何项目里的仍按目录分组、显示目录名。
+   */
   function projectsOf(threads) {
     const map = new Map();
     for (const thread of threads) {
-      const key = thread.cwd || "";
-      const project = map.get(key) || { cwd: key, name: baseName(key), threads: [], updatedAt: 0, running: 0 };
+      const owned = thread.project?.id ? thread.project : null;
+      const key = projectKey(thread);
+      const project = map.get(key) || { key, cwd: owned?.cwd || thread.cwd || "", name: owned?.name || baseName(thread.cwd), threads: [], updatedAt: 0, running: 0 };
       project.threads.push(thread);
       project.updatedAt = Math.max(project.updatedAt, Number(thread.updatedAt) || 0);
       if (isRunning(thread)) project.running += 1;
       map.set(key, project);
     }
-    return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    // 按目录分组的会话常有同名目录（`2026-12-24/new-chat`、`2026-12-25/new-chat`），重名的带上上一级目录区分。
+    const groups = [...map.values()];
+    const named = new Map(groups.map((group) => [group.name, 0]));
+    for (const group of groups) named.set(group.name, named.get(group.name) + 1);
+    for (const group of groups) {
+      const parts = pathParts(group.cwd);
+      if (group.key.startsWith("cwd:") && named.get(group.name) > 1 && parts.length > 1) group.name = `${parts[parts.length - 2]}/${group.name}`;
+    }
+    return groups.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** 新建会话时选中的目录显示成名字：是 Codex 项目就用项目名，否则用目录名。 */
+  function cwdName(cwd) {
+    return projectsOf(state.recentThreads || state.threads).find((project) => project.cwd === cwd)?.name || baseName(cwd);
   }
 
   function renderThreads() {
@@ -1423,7 +1446,7 @@
     const box = $("cxProjects");
     if (!projects.length) box.replaceChildren(el("div", "cx-empty", query ? "没有匹配的项目" : "没有项目"));
     else box.replaceChildren(...projects.flatMap((project) => {
-      const open = state.expanded.has(project.cwd) || !!query;
+      const open = state.expanded.has(project.key) || !!query;
       const row = el("div", `cx-row${!state.current && state.draftCwd === project.cwd ? " active" : ""}`);
       row.innerHTML = open ? CX.folderOpen : CX.folder;
       row.title = project.cwd;
@@ -1437,8 +1460,8 @@
         row.append(add);
       }
       row.onclick = () => {
-        if (state.expanded.has(project.cwd)) state.expanded.delete(project.cwd);
-        else state.expanded.add(project.cwd);
+        if (state.expanded.has(project.key)) state.expanded.delete(project.key);
+        else state.expanded.add(project.key);
         renderSide();
       };
       return open ? [row, ...[...project.threads].sort(byRecent).map((thread) => threadRow(thread, true))] : [row];
@@ -1484,7 +1507,7 @@
     const hello = el("div", "cx-hello");
     hello.innerHTML = CX.logo;
     hello.append(
-      el("h2", "", state.draftCwd ? `在「${baseName(state.draftCwd)}」里开始` : "开始构建"),
+      el("h2", "", state.draftCwd ? `在「${cwdName(state.draftCwd)}」里开始` : "开始构建"),
       el("p", "", state.draftCwd ? "优先使用电脑上的 Codex，桌面不可用时在后台运行，不切换当前窗口。" : "先在输入框下方选一个项目文件夹。"),
     );
     log.replaceChildren(hello);
@@ -1508,7 +1531,7 @@
     $("cxMore").hidden = true;
     const generation = connectionGeneration;
     lastReadAttempt = null;
-    if (thread?.cwd) state.expanded.add(thread.cwd);
+    if (thread) state.expanded.add(projectKey(thread));
     renderThreads();
     $("app").classList.add("viewing");
     state.stickNext = true;
@@ -3462,7 +3485,7 @@
     const current = state.view?.controls || options?.current || {};
     const nodes = [pill(CX.plus, "", "", (event) => attachMenu(event.currentTarget), { title: "添加图片或文件" })];
     if (isNew) {
-      nodes.push(pill(CX.folder, state.draftCwd ? baseName(state.draftCwd) : "选择项目", "", (event) => projectMenu(event.currentTarget), { title: state.draftCwd }));
+      nodes.push(pill(CX.folder, state.draftCwd ? cwdName(state.draftCwd) : "选择项目", "", (event) => projectMenu(event.currentTarget), { title: state.draftCwd }));
     } else {
       const locked = state.applying || !can("full");
       const mode = options?.permissionModes?.find((item) => item.id === current.permissionMode);
@@ -4236,17 +4259,19 @@
           time: chatTime(project.updatedAt),
           active: wide() && sessions.some((thread) => thread.id === state.current),
           // 只有一个会话的项目直接进对话（和微信单聊一样）。
-          onClick: () => (single ? openChat(sessions[0].id, "list") : openProject(project.cwd)),
+          onClick: () => (single ? openChat(sessions[0].id, "list") : openProject(project)),
         });
       }), ...moreThreads());
     }
 
     // ---------- 项目（会话）----------
     function renderProject() {
-      if (ui.project === null) return;
-      const sessions = state.threads.filter((thread) => (thread.cwd || "") === ui.project).sort(byRecent);
-      $("mProjectTitle").textContent = `${baseName(ui.project)}（${sessions.length}）`;
-      setBackCount("mProjectBackCount", state.threads.filter((thread) => unread(thread) && (thread.cwd || "") !== ui.project).length);
+      const current = ui.project;
+      if (current === null) return;
+      const project = projectsOf(state.threads).find((entry) => entry.key === current.key);
+      const sessions = [...(project?.threads || [])].sort(byRecent);
+      $("mProjectTitle").textContent = `${current.name}（${sessions.length}）`;
+      setBackCount("mProjectBackCount", state.threads.filter((thread) => unread(thread) && !sessions.includes(thread)).length);
       $("mProjectNew").hidden = !can("message");
       const rows = $("mProjectRows");
       if (!sessions.length) return rows.replaceChildren(el("div", "m-empty", "这个项目还没有会话"));
@@ -5095,7 +5120,7 @@
       let cwd = presetCwd ?? chosenCwd ?? projects[0]?.cwd ?? "";
       const draft = openNewSheet.draft || { name: "", text: "" };
       openNewSheet.draft = null;
-      openSheet(presetCwd != null ? `在「${baseName(presetCwd)}」新建会话` : "新建会话", (body) => {
+      openSheet(presetCwd != null ? `在「${projects.find((project) => project.cwd === presetCwd)?.name || baseName(presetCwd)}」新建会话` : "新建会话", (body) => {
         const name = el("input");
         name.placeholder = "会话名称（可选）";
         name.value = draft.name;
@@ -5828,8 +5853,8 @@
       $("mTabChats").setAttribute("aria-selected", String(side !== "settings"));
       $("mTabSettings").setAttribute("aria-selected", String(side === "settings"));
     }
-    function openProject(cwd) {
-      ui.project = cwd;
+    function openProject(project) {
+      ui.project = project;
       history.pushState({ m: "project" }, "");
       show("project");
       renderProject();
@@ -5923,7 +5948,7 @@
     $("mFilter").onclick = openFilterSheet;
     $("mHost").onclick = openHostSheet;
     $("mNew").onclick = () => openNewSheet(null);
-    $("mProjectNew").onclick = () => openNewSheet(ui.project);
+    $("mProjectNew").onclick = () => openNewSheet(ui.project?.cwd);
     $("mProjectBack").onclick = goBack;
     $("mChatBack").onclick = goBack;
     $("mChatMore").onclick = openMoreSheet;

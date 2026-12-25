@@ -27,6 +27,7 @@ pub use native::{
     pending_computer_use_at, reply_computer_use,
 };
 mod operations;
+mod projects;
 mod workspace;
 pub mod patch;
 pub mod server;
