@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use crate::gateway::agents::files::{self, AgentStash, FileSet};
-use crate::gateway::agents::{AgentSpec, ModelEntry, Wiring};
+use crate::gateway::agents::{AgentSpec, ModelEntry, ModelProvider, Wiring};
 use crate::gateway::apply::{ApplyContext, gateway_base_url};
 use crate::gateway::drift::Drift;
 use crate::gateway::restore as stash;
@@ -60,6 +60,7 @@ pub fn wiring(
                 supports_reasoning: caps.reasoning,
                 default_reasoning_level: caps.default_reasoning_level,
                 max_output_tokens: caps.max_output_tokens,
+                provider: model_provider(gateway, binding, &model),
                 id: model,
             }
         })
@@ -76,6 +77,23 @@ pub fn wiring(
         small_model,
         models,
     }
+}
+
+/// 模型的上游供应商：模型实际只会发给一家时记下它；自动组或跨供应商的模型组返回 None。
+fn model_provider(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<ModelProvider> {
+    let members = route::model_entry_members(gateway, binding, model);
+    let (first, _) = members.first()?;
+    if members.iter().any(|(relay, _)| relay.id != first.id) {
+        return None;
+    }
+    Some(ModelProvider {
+        id: first.id.clone(),
+        name: first.name.clone(),
+    })
 }
 
 /// 把 Agent 的配置指向网关。已经接着时再写一遍（模型列表变了），改到的键追加进原有存档。
@@ -457,5 +475,46 @@ mod tests {
 
         assert_eq!(wired.models.len(), 100, "一条接线要覆盖全部模型");
         assert_eq!(builds, 1, "100 个模型只该建一次成员目录");
+    }
+
+    /// 单家供应的模型记下上游供应商；多家共用的裸模型没有单一上游，留空。
+    #[test]
+    fn wiring_records_single_provider_and_leaves_shared_models_unattributed() {
+        use crate::settings::{RelayProfile, RelayProtocol};
+        use serde_json::json;
+
+        let mut gateway = GatewaySettings::default();
+        for (id, name, models) in [("a", "Provider A", "m1\nm2"), ("b", "Provider B", "m2")] {
+            gateway.providers.push(
+                serde_json::from_value(json!({
+                    "relay": RelayProfile {
+                        id: id.into(),
+                        name: name.into(),
+                        protocol: RelayProtocol::ChatCompletions,
+                        base_url: "https://gateway.test/v1".into(),
+                        api_key: "sk-test".into(),
+                        model: "m1".into(),
+                        model_list: models.into(),
+                        ..RelayProfile::default()
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        let binding = AgentBinding {
+            model: "m1".into(),
+            token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
+            ..AgentBinding::default()
+        };
+        let wired = wiring(&gateway, &binding, "pi", 57321);
+        let m1 = wired.models.iter().find(|model| model.id == "m1").unwrap();
+        assert_eq!(m1.provider.as_ref().map(|p| p.id.as_str()), Some("a"));
+        assert_eq!(
+            m1.provider.as_ref().map(|p| p.name.as_str()),
+            Some("Provider A")
+        );
+        // m2 两家都有：裸名走自动组，没有单一上游。
+        let m2 = wired.models.iter().find(|model| model.id == "m2").unwrap();
+        assert!(m2.provider.is_none(), "{:?}", m2.provider);
     }
 }

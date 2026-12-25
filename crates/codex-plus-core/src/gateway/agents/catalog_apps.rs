@@ -1869,6 +1869,7 @@ mod tests {
                     supports_reasoning: false,
                     default_reasoning_level: None,
                     max_output_tokens: None,
+                    provider: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
@@ -1879,6 +1880,7 @@ mod tests {
                     supports_reasoning: false,
                     default_reasoning_level: None,
                     max_output_tokens: None,
+                    provider: None,
                 },
             ],
         }
