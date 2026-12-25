@@ -1889,6 +1889,31 @@ impl CodexToolContext {
         self.custom_tools.contains_key(upstream_name)
     }
 
+    fn checked_chat_arguments(&self, name: &str, arguments: &str) -> Option<Value> {
+        let input = arguments.trim();
+        if input.is_empty() {
+            return Some(json!({}));
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(input) {
+            return value.is_object().then_some(value);
+        }
+        // apply_patch 可以直接返回补丁文本，但不能将未结束的补丁或截断的 JSON 当作输入。
+        let patch = self.custom_tools.get(name)?.kind == CodexCustomToolKind::ApplyPatch;
+        let mut lines = input.lines();
+        if patch
+            && lines.next() == Some("*** Begin Patch")
+            && lines.next_back() == Some("*** End Patch")
+            && lines.any(|line| {
+                line.starts_with("*** Add File: ")
+                    || line.starts_with("*** Delete File: ")
+                    || line.starts_with("*** Update File: ")
+            })
+        {
+            return Some(json!({ "input": arguments }));
+        }
+        None
+    }
+
     fn is_tool_search_proxy(&self, upstream_name: &str) -> bool {
         self.custom_tools.get(upstream_name).map(|spec| spec.kind)
             == Some(CodexCustomToolKind::ToolSearch)
@@ -11748,6 +11773,19 @@ async fn checked_nano_tool_stream(
     if let Some(fields) = retry_body.as_object_mut() {
         fields.remove("stream_options");
     }
+    if reason == "malformed_tool_call"
+        && let Some(messages) = retry_body.get_mut("messages").and_then(Value::as_array_mut)
+    {
+        // 只修正本次重试的输出格式，不能把未执行的调用写进对话历史。
+        const INSTRUCTION: &str = "If you need a tool, return one complete call to a declared tool with all required arguments.";
+        if let Some(system) = messages.first_mut().filter(|message| message["role"] == "system") {
+            if let Some(content) = system["content"].as_str() {
+                system["content"] = json!(format!("{content}\n\n{INSTRUCTION}"));
+            }
+        } else {
+            messages.insert(0, json!({ "role": "system", "content": INSTRUCTION }));
+        }
+    }
     let result = async {
         let retry = build_retry(&retry_body).map_err(|_| "fallback request could not be built")?;
         let mut response = send_upstream_request_with_header_timeout(retry, retry_header_timeout)
@@ -11832,7 +11870,9 @@ fn validate_nano_chat_sse(bytes: &[u8], request: &Value, original: &Value) -> Re
             tool["function"]["name"].as_str() == Some(call.name.as_str())
         }));
         let Some(declared) = declared else { return Err("malformed_tool_call") };
-        let args: Value = serde_json::from_str(&call.arguments).map_err(|_| "malformed_tool_call")?;
+        let args = converter.state.tool_context
+            .checked_chat_arguments(&call.name, &call.arguments)
+            .ok_or("malformed_tool_call")?;
         let required = declared.pointer("/function/parameters/required").and_then(Value::as_array);
         if !args.is_object() || required.is_some_and(|keys| keys.iter().any(|key| {
             key.as_str().is_some_and(|key| args.get(key).is_none())
@@ -11884,16 +11924,67 @@ mod nano_tool_stream_tests {
     use super::*;
     use crate::settings::BackendSettings;
 
+    fn tool_finish_stream(delta: Value) -> String {
+        let chunk = json!({"choices":[{"delta":delta,"finish_reason":"tool_calls"}]});
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn chat_tool_finish_accepts_raw_patch_and_rejects_unfinished_patch() {
+        let original = json!({"tools":[{"type":"custom","name":"apply_patch"}]});
+        let upstream = json!({"tools":[{"type":"function","function":{
+            "name":"apply_patch","parameters":{"type":"object","required":["input"]}
+        }}]});
+        let raw = "*** Begin Patch\n*** Add File: fixture.txt\n+fixture\n*** End Patch";
+        for (patch, valid) in [(raw, true), (raw.strip_suffix("\n*** End Patch").unwrap(), false)] {
+            let stream = tool_finish_stream(json!({"tool_calls":[{"index":0,"id":"call_patch",
+                "function":{"name":"apply_patch","arguments":patch}}]}));
+            let output = chat_sse_to_responses_sse_with_request(&stream, &original);
+            let done = output.split("\n\n").filter_map(sse_block_json).find(|event| {
+                event["type"] == "response.output_item.done"
+                    && event["item"]["type"] == "custom_tool_call"
+            });
+            if valid {
+                assert_eq!(done.unwrap()["item"]["input"], raw);
+                assert!(output.contains("event: response.completed"));
+                assert!(validate_nano_chat_sse(stream.as_bytes(), &upstream, &original).is_ok());
+            } else {
+                assert!(done.is_none());
+                assert!(output.contains("event: response.failed"));
+                assert_eq!(
+                    validate_nano_chat_sse(stream.as_bytes(), &upstream, &original),
+                    Err("malformed_tool_call")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chat_tool_finish_with_text_only_completes_without_tools() {
+        let stream = tool_finish_stream(json!({"content":"Here is the answer."}));
+        let output = validate_nano_chat_sse(stream.as_bytes(), &json!({}), &json!({})).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("event: response.completed"));
+        assert!(!output.contains("event: response.failed"));
+        assert!(!output.contains("function_call"));
+        assert!(output.contains("Here is the answer."));
+
+        let empty = tool_finish_stream(json!({}));
+        assert!(validate_nano_chat_sse(empty.as_bytes(), &json!({}), &json!({})).is_err());
+    }
+
     #[tokio::test]
     async fn nano_malformed_stream_retries_once_and_releases_only_valid_fallback() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        let first = concat!(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"partial\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n",
-            "data: {\"error\":{\"message\":\"Partial response received, but the final tool call was malformed and was not executed.\"}}\n\n",
-        );
+        let first = tool_finish_stream(json!({"tool_calls":[{"index":0,"id":"partial",
+            "function":{"name":"lookup","arguments":"{\"key\":"}}]}));
+        let rejected = chat_sse_to_responses_sse(&first);
+        assert!(rejected.contains("event: response.failed"));
+        assert!(!rejected.contains("event: response.function_call_arguments.done"));
+        assert!(!rejected.contains("event: response.output_item.done"));
         Mock::given(method("POST")).and(path("/first"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(first, "text/event-stream"))
             .expect(1).mount(&server).await;
@@ -11911,14 +12002,28 @@ mod nano_tool_stream_tests {
         let tool = json!({"name":"lookup","parameters":{"type":"object","required":["key"]}});
         let original = json!({"tools":[{"type":"function","name":"lookup","parameters":tool["parameters"]}]});
         let mut request = json!({"stream":true,"stream_options":{"include_usage":true},
+            "messages":[{"role":"system","content":"Original instructions."},{"role":"user","content":"Fixture"}],
             "tools":[{"type":"function","function":tool}]});
         let client = reqwest::Client::new();
         let initial = client.post(format!("{}/first", server.uri())).send().await.unwrap();
         let wait = crate::launcher::UpstreamWait::new(None, &BackendSettings::default());
+        let rejected_provider_stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"partial\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"error\":{\"message\":\"Partial response received, but the final tool call was malformed and was not executed.\"}}\n\n",
+        );
+        assert_eq!(
+            validate_nano_chat_sse(rejected_provider_stream.as_bytes(), &request, &original),
+            Err("malformed_tool_call")
+        );
         let result = checked_nano_tool_stream(initial, &mut request, &original, None, wait, |retry| {
             assert_eq!(retry["stream"], false);
             assert_eq!(retry["parallel_tool_calls"], false);
             assert!(retry.get("stream_options").is_none());
+            let instruction = retry["messages"][0]["content"].as_str().unwrap();
+            assert!(instruction.starts_with("Original instructions."));
+            assert!(instruction.contains("one complete call"));
+            assert_eq!(retry["messages"][1]["content"], "Fixture");
+            assert!(!retry["messages"].to_string().contains("partial"));
             Ok(client.post(format!("{}/retry", server.uri())).json(retry))
         }).await;
         assert_eq!(result.retry_reason, Some("malformed_tool_call"));
@@ -12905,7 +13010,18 @@ impl ChatSseState {
 
     fn prepare_pending_tool_calls(&mut self) -> bool {
         if self.tools.is_empty() {
-            return self.finish_reason.as_deref() != Some("tool_calls");
+            if self.finish_reason.as_deref() != Some("tool_calls") {
+                return true;
+            }
+            // 有些上游把纯文本答复标记为 tool_calls。只有确实有正文时才降级。
+            if !self.text.text.trim().is_empty()
+                || (!self.inline_think.unclosed()
+                    && !self.inline_think.remainder().trim().is_empty())
+            {
+                self.finish_reason = Some("stop".to_string());
+                return true;
+            }
+            return false;
         }
         if matches!(self.finish_reason.as_deref(), Some("length" | "content_filter")) {
             return false;
@@ -12920,9 +13036,7 @@ impl ChatSseState {
             };
             if state.name.trim().is_empty()
                 || !call_ids.insert(call_id)
-                || (!state.arguments.trim().is_empty()
-                    && !serde_json::from_str::<Value>(&state.arguments)
-                        .is_ok_and(|args| args.is_object()))
+                || self.tool_context.checked_chat_arguments(&state.name, &state.arguments).is_none()
             {
                 return false;
             }
@@ -12941,7 +13055,7 @@ impl ChatSseState {
     fn fail_invalid_tool_calls(&mut self, output: &mut String) {
         self.failed_into(
             output,
-            "Chat upstream did not complete a valid set of tool calls.".into(),
+            "Chat upstream returned a malformed tool call. Retry the turn for a fresh response.".into(),
             Some(STREAM_INCOMPLETE_CODE.into()),
         );
     }
@@ -18310,7 +18424,18 @@ pub(crate) mod response_compatibility_tests {
 
     #[test]
     fn invalid_chat_tool_batch_closes_the_response_and_any_existing_message() {
-        for delta in [json!({}), json!({"reasoning_content": "reason", "content": "text"})] {
+        for delta in [
+            json!({}),
+            json!({
+                "reasoning_content": "reason",
+                "content": "text",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_partial",
+                    "function": {"name": "lookup", "arguments": "{"}
+                }]
+            }),
+        ] {
             let chat = json!({"choices": [{"delta": delta, "finish_reason": "tool_calls"}]});
             let output = chat_sse_to_responses_sse(&format!("data: {chat}\n\ndata: [DONE]\n\n"));
             let events: Vec<_> = output.split("\n\n").filter_map(sse_block_json).collect();
