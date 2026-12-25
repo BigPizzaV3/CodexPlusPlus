@@ -2914,6 +2914,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistentLong":
+        return "整个会话固定（长期保留）";
       case "sessionPersistent":
         return "整个会话固定（重启保留）";
       case "session":
@@ -2926,6 +2928,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistentLong":
+        return "重启后仍优先使用同一成员。上次回答后 30 天过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "sessionPersistent":
         return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":

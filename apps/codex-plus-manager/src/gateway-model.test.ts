@@ -1038,6 +1038,7 @@ test("跨重启固定须显式选择，普通会话与缓存固定仍独立", ()
   assert.equal(groupStickyLabel("session"), "整个会话固定");
   assert.match(groupStickyLabel("sessionPersistent"), /重启保留/);
   assert.match(groupStickyDescription("sessionPersistent"), /24 小时.*10 分钟.*不保存密钥/);
+  assert.match(groupStickyDescription("sessionPersistentLong"), /30 天.*10 分钟.*不保存密钥/);
 });
 
 test("接入页跨折叠分组查找 Agent，支持命令 ID 与显示名称", () => {

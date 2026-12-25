@@ -66,7 +66,7 @@ test("速度：按供应商和小写模型名查", () => {
   assert.equal(speedOf(payload(), "openrouter", "x"), null);
 });
 
-test("模型组编辑器：五种模式、四种会话固定、通配符成员；共享供应商显示额度并能刷新", () => {
+test("模型组编辑器：五种模式、五种会话固定、通配符成员；共享供应商显示额度并能刷新", () => {
   assert.equal(groupModeLabel("usage"), "额度优先");
   assert.equal(groupModeLabel("fast"), "速度优先");
   assert.equal(groupStickyLabel(undefined), "缓存期内固定", "旧数据没有 sticky 时按默认");
@@ -75,7 +75,7 @@ test("模型组编辑器：五种模式、四种会话固定、通配符成员�
   assert.match(page, /\{ value: "fast", label: t\("速度优先"\) \}/);
   assert.equal(groupStickyLabel("session"), "整个会话固定");
   assert.equal(groupStickyLabel("sessionPersistent"), "整个会话固定（重启保留）");
-  assert.match(page, /const STICKY_OPTIONS: GroupSticky\[\] = \["cache", "session", "sessionPersistent", "off"\]/);
+  assert.match(page, /const STICKY_OPTIONS: GroupSticky\[\] = \["cache", "session", "sessionPersistent", "sessionPersistentLong", "off"\]/);
   assert.equal(page.match(/STICKY_OPTIONS\.map\(/g)?.length, 2, "组卡片和编辑弹窗共用相同的固定策略");
   assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel, sharedWith: owner\?\.sharedFrom \? sharedWith : undefined \}\)/);
   assert.match(page, /patternMatches\(payload, member\.model\)/);

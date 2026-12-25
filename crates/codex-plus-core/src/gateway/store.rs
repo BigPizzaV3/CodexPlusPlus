@@ -694,6 +694,8 @@ pub enum GroupSticky {
     Session,
     /// 按原到期时间恢复未过期的会话，临时顶替不续期。仅显式启用时写入。
     SessionPersistent,
+    /// 同上，但上次回答后保留 30 天。仅显式启用时写入。
+    SessionPersistentLong,
     /// 不固定：每个请求按模式重新排。
     Off,
 }

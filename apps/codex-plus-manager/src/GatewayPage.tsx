@@ -211,7 +211,7 @@ export function GatewayPage({
 
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
-const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "sessionPersistent", "off"];
+const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "sessionPersistent", "sessionPersistentLong", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
