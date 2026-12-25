@@ -95,7 +95,13 @@ impl Catalog {
             })
             .or_else(|| {
                 let cwd = normalize(cwd?);
-                self.projects.iter().find(|project| project.keys.iter().any(|root| within(root, &cwd)))
+                // 项目目录可以互相嵌套：归到最里层的那个，和列表顺序无关。
+                self.projects
+                    .iter()
+                    .flat_map(|project| project.keys.iter().map(move |root| (root, project)))
+                    .filter(|(root, _)| within(root, &cwd))
+                    .max_by_key(|(root, _)| root.len())
+                    .map(|(_, project)| project)
             })
     }
 }
@@ -224,6 +230,19 @@ mod tests {
             ielts,
             "对不上的归属不挡住按工作目录匹配"
         );
+    }
+
+    #[test]
+    fn nested_projects_use_the_innermost_one_in_any_order() {
+        let outer = json!({"id":"outer","name":"外层","roots":[{"path":"/home/me/mono"}]});
+        let inner = json!({"id":"inner","name":"里层","roots":[{"path":"/home/me/mono/apps/web"}]});
+        for list in [vec![outer.clone(), inner.clone()], vec![inner, outer]] {
+            let catalog = Catalog::new(list);
+            let id = |cwd: &str| catalog.assigned_to(None, Some(cwd), None).map(|project| project.id.clone());
+            assert_eq!(id("/home/me/mono/apps/web/src").as_deref(), Some("inner"));
+            assert_eq!(id("/home/me/mono/apps/api").as_deref(), Some("outer"));
+            assert_eq!(id("/home/me/other"), None);
+        }
     }
 
     #[test]
