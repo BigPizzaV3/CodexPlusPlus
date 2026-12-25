@@ -6192,17 +6192,37 @@ async fn open_responses_proxy_request_once(
         if let Some(candidate) = local_candidate {
             logical_body = candidate.body;
         }
-        // #3106：Responses 原生上游签发的加密压缩项（Fernet 密文），Chat / Anthropic 桥接读不了。
-        // 还能切到下一个候选时保持原来的做法（交给后面也许能读它的 Responses 上游）；
-        // 已经没得切（最后一个候选、聚合 / 强制上游不切换）时换成占位说明继续发，
-        // 否则这段历史每轮都要重放，每条后续消息都 400，会话永久锁死。
-        let native_compaction_degraded = if relay.requires_protocol_proxy_conversion()
-            && !(has_more_candidates && !strict_aggregate_model)
-        {
-            degrade_native_compaction_history(&mut logical_body)
-        } else {
-            0
-        };
+        // Resolve provider-specific checkpoints on the actual bridge hop.
+        // The original request remains available to native Responses candidates.
+        let mut native_compaction_degraded = 0;
+        if relay.requires_protocol_proxy_conversion() && !via_gateway {
+            if crate::foreign_compaction_handoff::has_foreign_compaction(&logical_body)
+                && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                    session_headers.thread_id,
+                    session_headers.session_id,
+                    &logical_body,
+                )
+            {
+                let codex_home = crate::codex_sqlite::default_codex_home_dir();
+                let mut body = logical_body;
+                let (restored, body) = tokio::task::spawn_blocking(move || {
+                    let restored = crate::foreign_compaction_handoff::restore_bridge_context(
+                        &codex_home, &thread_id, &mut body,
+                    ).unwrap_or(0);
+                    (restored, body)
+                }).await?;
+                logical_body = body;
+                if restored > 0 {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.foreign_compaction_context_restored",
+                        json!({"relayId": relay.id, "checkpoints": restored}),
+                    );
+                }
+            }
+            if !(has_more_candidates && !strict_aggregate_model) {
+                native_compaction_degraded = degrade_native_compaction_history(&mut logical_body);
+            }
+        }
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
         }
