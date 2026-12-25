@@ -46,7 +46,7 @@ mod windows_crash_summary;
 pub mod weixin_connect_bridge;
 pub mod dream_skin_bridge;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -65,6 +65,22 @@ static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
 /// 防止启动期或轻量模式重建期间多次触发显示请求时并发拉起多个等待任务（#3909）。
 static SHOW_WHEN_READY_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOW_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+/// 主窗口最近一次被用户隐藏（关到托盘）的 Unix 时间（毫秒精度不足，用纳秒）；0 表示从未隐藏。
+/// 用于丢弃早于本次隐藏的陈旧窗口激活请求（issue #3955）。
+static LAST_MAIN_WINDOW_HIDE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+fn current_unix_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+/// 激活请求是否已被之后的用户隐藏动作作废：请求时间戳不晚于最近一次隐藏时间即视为陈旧。
+fn activation_request_superseded_by_hide(request_nanos: u64, last_hide_nanos: u64) -> bool {
+    last_hide_nanos != 0 && request_nanos <= last_hide_nanos
+}
+
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
@@ -1409,6 +1425,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
             sync_webview_visibility(&close_event_window, false);
+            LAST_MAIN_WINDOW_HIDE_NANOS.store(current_unix_nanos(), Ordering::SeqCst);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
             lightweight::schedule_release(&close_event_app);
@@ -1430,6 +1447,7 @@ fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     lightweight::remember_geometry(&window);
     let _ = window.hide();
     sync_webview_visibility(&window, false);
+    LAST_MAIN_WINDOW_HIDE_NANOS.store(current_unix_nanos(), Ordering::SeqCst);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
 }
@@ -1649,6 +1667,22 @@ fn start_window_activation_listener(app: tauri::AppHandle) {
             let current = std::fs::read(&path).unwrap_or_default();
             if !current.is_empty() && current != previous {
                 previous = current;
+                // 请求若早于用户最近一次关窗隐藏，视为陈旧：消费掉但不弹窗，
+                // 避免「二次启动排队激活 → 用户随即关窗 → 迟到的请求把窗口弹回」
+                // 的焦点抢占（issue #3955）。
+                let request_nanos = std::str::from_utf8(&current)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u64>().ok());
+                let superseded = match request_nanos {
+                    Some(nanos) => activation_request_superseded_by_hide(
+                        nanos,
+                        LAST_MAIN_WINDOW_HIDE_NANOS.load(Ordering::SeqCst),
+                    ),
+                    None => LAST_MAIN_WINDOW_HIDE_NANOS.load(Ordering::SeqCst) != 0,
+                };
+                if superseded {
+                    continue;
+                }
                 let app = app.clone();
                 let handle = app.clone();
                 let _ = handle.run_on_main_thread(move || {
@@ -1806,4 +1840,31 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 #[ctor::ctor]
 fn enter_test_sandbox() {
     codex_plus_core::test_sandbox::enter();
+}
+
+#[cfg(test)]
+mod activation_request_staleness_tests {
+    use super::activation_request_superseded_by_hide;
+
+    #[test]
+    fn request_before_last_hide_is_stale() {
+        // 请求写入早于用户关窗隐藏：陈旧，不弹窗（issue #3955）。
+        assert!(activation_request_superseded_by_hide(1_000, 2_000));
+    }
+
+    #[test]
+    fn request_at_or_after_last_hide_is_fresh() {
+        assert!(!activation_request_superseded_by_hide(2_001, 2_000));
+    }
+
+    #[test]
+    fn request_same_instant_as_hide_is_stale() {
+        assert!(activation_request_superseded_by_hide(2_000, 2_000));
+    }
+
+    #[test]
+    fn no_prior_hide_keeps_every_request() {
+        // 进程从未隐藏过窗口（含刚启动），任何激活请求都应正常弹窗。
+        assert!(!activation_request_superseded_by_hide(1_000, 0));
+    }
 }

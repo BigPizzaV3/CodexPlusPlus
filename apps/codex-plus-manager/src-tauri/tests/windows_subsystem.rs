@@ -42,6 +42,8 @@ fn manager_repeated_launch_activates_existing_window() {
     assert!(lib_rs.contains("windows_activate_visible_process_window(process.process_id)"));
     assert!(!lib_rs.contains("windows_activate_process_window("));
     assert!(lib_rs.contains("window_activation_request_path()"));
+    // 陈旧激活请求（早于用户最近一次关窗隐藏）不弹窗（issue #3955）。
+    assert!(lib_rs.contains("activation_request_superseded_by_hide("));
 
     // 启动器唤起 Codex 的行为不变：仍可显示隐藏的 Codex 窗口。
     let launcher_rs = std::fs::read_to_string(concat!(
