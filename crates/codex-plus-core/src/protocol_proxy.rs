@@ -17326,33 +17326,27 @@ fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         input_tokens_include_cache = false;
     }
 
-    let usage_input_tokens = if input_tokens_include_cache {
-        input_tokens.saturating_sub(
-            cached_tokens
-                + effective_cache_creation_tokens(
-                    cache_creation,
-                    cache_creation_5m,
-                    cache_creation_1h,
-                ),
-        )
+    let created = effective_cache_creation_tokens(cache_creation, cache_creation_5m, cache_creation_1h);
+    // Chat 转换后的 input_tokens 单列普通输入。中转已拆开上报时，不能再扣一次命中数（#3980）。
+    let usage_input_tokens = if input_tokens_include_cache && cached_tokens <= input_tokens {
+        input_tokens.saturating_sub(cached_tokens).saturating_sub(created)
     } else {
         input_tokens
     };
     let should_recalculate_total = usage.get("total_tokens").is_none()
         || cached_tokens > 0
-        || effective_cache_creation_tokens(cache_creation, cache_creation_5m, cache_creation_1h)
-            > 0
+        || created > 0
         || usage.get("promptTokenCount").is_some();
     let total_tokens = if should_recalculate_total {
         usage_input_tokens
-            + output_tokens
-            + cached_tokens
-            + effective_cache_creation_tokens(cache_creation, cache_creation_5m, cache_creation_1h)
+            .saturating_add(output_tokens)
+            .saturating_add(cached_tokens)
+            .saturating_add(created)
     } else {
         usage
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(usage_input_tokens + output_tokens)
+            .unwrap_or_else(|| usage_input_tokens.saturating_add(output_tokens))
     };
     let mut result = json!({
         "input_tokens": usage_input_tokens,
@@ -17410,7 +17404,7 @@ fn effective_cache_creation_tokens(
     if cache_creation > 0 {
         cache_creation
     } else {
-        cache_creation_5m + cache_creation_1h
+        cache_creation_5m.saturating_add(cache_creation_1h)
     }
 }
 

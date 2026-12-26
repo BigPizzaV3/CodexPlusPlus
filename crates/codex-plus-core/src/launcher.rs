@@ -4371,7 +4371,7 @@ mod final_response_gateway_tests;
 #[cfg(test)]
 #[path = "launcher/reported_usage_tests.rs"]
 mod reported_usage_tests;
-/// 转换非流式响应，同时为请求日志保留转换后省略的显式缓存零值。
+/// 转换非流式响应。Chat 转换会拆出缓存命中，日志直接从上游读取总输入与显式零值。
 pub(crate) fn non_stream_body_to_responses(
     wire_api: crate::protocol_proxy::UpstreamWireApi,
     upstream_body: &[u8],
@@ -4393,11 +4393,11 @@ pub(crate) fn non_stream_body_to_responses(
         }
     }
     let upstream_json: serde_json::Value = serde_json::from_slice(upstream_body)?;
-    let explicit_chat_zero = wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions
-        && upstream_json
-            .pointer("/usage/prompt_tokens_details/cached_tokens")
-            .or_else(|| upstream_json.pointer("/usage/input_tokens_details/cached_tokens"))
-            .and_then(Value::as_u64) == Some(0);
+    let chat_usage = if wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions {
+        crate::request_log::usage_from_body_json(&upstream_json)
+    } else {
+        None
+    };
     // Anthropic 上游先落成 chat 响应体，再复用同一份 chat → Responses 映射；
     // 签名思考块要挂回 Responses 的 reasoning item，下一轮才能原样回放。
     let (chat_json, thinking_blocks) =
@@ -4424,13 +4424,7 @@ pub(crate) fn non_stream_body_to_responses(
     if !thinking_blocks.is_empty() {
         crate::anthropic_bridge::attach_thinking_to_responses(&mut response_json, &thinking_blocks);
     }
-    let mut usage = crate::request_log::usage_from_response_json(&response_json);
-    if let Some(usage) = usage.as_mut()
-        && explicit_chat_zero
-        && usage.cached_tokens == 0
-    {
-        usage.cached_tokens_known = true;
-    }
+    let usage = chat_usage.or_else(|| crate::request_log::usage_from_response_json(&response_json));
     Ok((response_json, usage))
 }
 
@@ -12326,8 +12320,9 @@ mod proxy_stream_tests {
     }
 
     #[tokio::test]
-    async fn chat_usage_keeps_explicit_zero_in_logs_without_changing_wire_format() {
-        for cached in [None, Some(0), Some(7)] {
+    async fn chat_usage_keeps_total_input_and_explicit_zero_in_logs() {
+        for cached in [None, Some(0), Some(7), Some(40)] {
+            let total_input = if cached == Some(40) { 50 } else { 10 };
             let mut usage = serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2});
             if let Some(cached) = cached {
                 usage["prompt_tokens_details"] = serde_json::json!({"cached_tokens": cached});
@@ -12340,8 +12335,10 @@ mod proxy_stream_tests {
             let logged = logged.unwrap();
             assert_eq!(logged.cached_tokens_known, cached.is_some());
             assert_eq!(logged.cached_tokens, cached.unwrap_or(0));
-            assert_eq!(logged.input_tokens, 10 - cached.unwrap_or(0));
+            assert_eq!(logged.input_tokens, total_input);
             assert_eq!(logged.output_tokens, 2);
+            assert_eq!(response["usage"]["input_tokens"], total_input - cached.unwrap_or(0));
+            assert_eq!(response["usage"]["total_tokens"], total_input + 2);
             assert_eq!(response.pointer("/usage/input_tokens_details/cached_tokens").and_then(Value::as_u64),
                 cached.filter(|&value| value > 0));
 
@@ -12353,7 +12350,7 @@ mod proxy_stream_tests {
             let logged = logged.unwrap();
             assert_eq!(logged.cached_tokens_known, cached.is_some());
             assert_eq!(logged.cached_tokens, cached.unwrap_or(0));
-            assert_eq!(logged.input_tokens, 10);
+            assert_eq!(logged.input_tokens, total_input);
             assert_eq!(logged.output_tokens, 2);
             assert_eq!(body.contains("\"cached_tokens\""), cached.is_some_and(|value| value > 0));
         }

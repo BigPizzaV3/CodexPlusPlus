@@ -729,19 +729,12 @@ struct AnthropicUsage {
 
 /// Responses usage → Anthropic usage：Anthropic 的 `input_tokens` 不含缓存命中部分。
 fn anthropic_usage(usage: Option<&Value>) -> AnthropicUsage {
-    let number = |pointer: &str| {
-        usage
-            .and_then(|usage| usage.pointer(pointer))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let total_input = number("/input_tokens");
-    let cached = number("/input_tokens_details/cached_tokens");
+    let usage = super::chat_outbound::responses_usage(usage);
     AnthropicUsage {
-        input_tokens: total_input.saturating_sub(cached),
-        cache_read_input_tokens: cached,
-        output_tokens: number("/output_tokens"),
-        reasoning_tokens: number("/output_tokens_details/reasoning_tokens"),
+        input_tokens: usage.input_tokens.saturating_sub(usage.cached_tokens),
+        cache_read_input_tokens: usage.cached_tokens,
+        output_tokens: usage.output_tokens,
+        reasoning_tokens: usage.reasoning_tokens,
     }
 }
 

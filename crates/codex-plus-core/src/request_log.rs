@@ -208,11 +208,21 @@ pub struct RequestUsage {
     pub service_tier: Option<String>,
 }
 
+/// 部分 Chat 中转将命中数单列（#3980）。仅在命中数超过输入时才能从这两个数确定需要补加。
+/// 正常的含缓存输入及已修正的历史记录再次经过这里时保持原值。
+pub(crate) fn input_including_cache(input: u64, cached: u64) -> u64 {
+    if cached > input {
+        input.saturating_add(cached)
+    } else {
+        input
+    }
+}
+
 impl RequestUsage {
     /// 缓存命中率（cached / input），没有输入 token 时为 None。
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        (self.cached_tokens_known && self.input_tokens > 0)
-            .then(|| self.cached_tokens as f64 / self.input_tokens as f64)
+        let input = input_including_cache(self.input_tokens, self.cached_tokens);
+        (self.cached_tokens_known && input > 0).then(|| self.cached_tokens as f64 / input as f64)
     }
 }
 
@@ -479,10 +489,26 @@ impl RequestLogEntry {
     pub fn finish(&mut self, finished_at_ms: u64) {
         self.timestamp_ms = finished_at_ms;
         self.duration_ms = finished_at_ms.saturating_sub(self.started_at_ms);
-        self.cache_hit_ratio = self.usage.as_ref().and_then(RequestUsage::cache_hit_ratio);
+        self.normalize_cached_input();
         self.state = Some(if self.success { "success" } else { "failed" }.to_string());
         self.estimated_output_tokens = None;
     }
+
+    fn normalize_cached_input(&mut self) {
+        if let Some(usage) = self.usage.as_mut() {
+            usage.input_tokens = input_including_cache(usage.input_tokens, usage.cached_tokens);
+        }
+        self.cache_hit_ratio = self.usage.as_ref().and_then(RequestUsage::cache_hit_ratio);
+    }
+}
+
+// 整页、增量游标和实时 tail 统一修正旧日志，不改写原文件或游标字节偏移。
+fn parse_log_entry(line: &[u8]) -> serde_json::Result<RequestLogEntry> {
+    let mut entry: RequestLogEntry = serde_json::from_slice(line)?;
+    if entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens > usage.input_tokens) {
+        entry.normalize_cached_input();
+    }
+    Ok(entry)
 }
 
 fn log_path_override() -> Option<PathBuf> {
@@ -1054,7 +1080,7 @@ pub fn read_request_log_page_at(
         if line.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line) else {
+        let Ok(entry) = parse_log_entry(line) else {
             continue;
         };
         if page.oldest_ms.is_none() {
@@ -1114,7 +1140,7 @@ pub fn read_request_logs_after_at(
     // 游标那一行必须还是同一条记录，否则日志被清空或裁剪过，偏移已经不作数。
     let first = chunks.next().unwrap_or_default();
     let first_offset = first.len() as u64;
-    match serde_json::from_slice::<RequestLogEntry>(first.trim_ascii()) {
+    match parse_log_entry(first.trim_ascii()) {
         Ok(entry) if entry.id == cursor.id => {}
         _ => return Ok(None),
     }
@@ -1131,7 +1157,7 @@ pub fn read_request_logs_after_at(
         if line.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line) else {
+        let Ok(entry) = parse_log_entry(line) else {
             continue;
         };
         delta.cursor = RequestLogCursor { offset: start, id: entry.id.clone() };
@@ -1154,7 +1180,7 @@ pub fn read_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<Re
     };
     let mut entries = VecDeque::with_capacity(limit.min(1024));
     for line in contents.split(|byte| *byte == b'\n') {
-        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
+        if let Ok(entry) = parse_log_entry(line.trim_ascii()) {
             entries.push_back(entry);
             if entries.len() > limit {
                 entries.pop_front();
@@ -1341,18 +1367,14 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
                         for chunk in delta.split_inclusive(|byte| *byte == b'\n') {
                             if chunk.ends_with(b"\n") {
                                 new_parsed_offset += chunk.len() as u64;
-                                if let Ok(entry) =
-                                    serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
-                                {
+                                if let Ok(entry) = parse_log_entry(chunk.trim_ascii()) {
                                     cached.entries.push_back(entry);
                                     if cached.entries.len() > RECENT_TAIL_CACHE_LIMIT {
                                         cached.entries.pop_front();
                                         cached.exhausted = false;
                                     }
                                 }
-                            } else if let Ok(entry) =
-                                serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
-                            {
+                            } else if let Ok(entry) = parse_log_entry(chunk.trim_ascii()) {
                                 trailing_entry = Some(entry);
                             }
                         }
@@ -1421,14 +1443,14 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
         for chunk in chunks {
             if chunk.ends_with(b"\n") {
                 parsed_offset += chunk.len() as u64;
-                if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                if let Ok(entry) = parse_log_entry(chunk.trim_ascii()) {
                     entries.push_back(entry);
                     if entries.len() > keep_cap {
                         entries.pop_front();
                         dropped = true;
                     }
                 }
-            } else if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+            } else if let Ok(entry) = parse_log_entry(chunk.trim_ascii()) {
                 trailing_entry = Some(entry);
             }
         }
@@ -1648,7 +1670,11 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
 /// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段与 service_tier）。
 pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    if let Some(usage) = usage_from_response_json(&value) {
+    usage_from_body_json(&value)
+}
+
+pub(crate) fn usage_from_body_json(value: &Value) -> Option<RequestUsage> {
+    if let Some(usage) = usage_from_response_json(value) {
         return Some(usage);
     }
     let mut parsed = usage_from_usage_value(value.get("usage")?)?;
@@ -1688,7 +1714,7 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Some(RequestUsage {
-        input_tokens,
+        input_tokens: input_including_cache(input_tokens, cached_tokens.unwrap_or(0)),
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
@@ -1857,6 +1883,52 @@ mod tests {
             assert_eq!(parsed.final_response_id.as_deref(), Some("resp_delivered"));
             assert_eq!(parsed.final_response_evidence.as_deref(), Some(marker));
         }
+    }
+
+    #[test]
+    fn chat_usage_includes_separate_cache_reads_once() {
+        for (prompt, cached, total) in [
+            (117_609, 433_920, 551_529),
+            (551_529, 433_920, 551_529),
+            (90, 90, 90),
+            (0, 90, 90),
+            (90, 0, 90),
+            (1, u64::MAX, u64::MAX),
+        ] {
+            let body = json!({"service_tier": "priority", "usage": {
+                "prompt_tokens": prompt, "completion_tokens": 3155,
+                "prompt_tokens_details": {"cached_tokens": cached},
+                "completion_tokens_details": {"reasoning_tokens": 42}
+            }});
+            let usage = usage_from_body_bytes(body.to_string().as_bytes()).unwrap();
+            assert_eq!(usage.input_tokens, total);
+            assert_eq!(usage.cached_tokens, cached);
+            assert_eq!(usage.output_tokens, 3155);
+            assert_eq!(usage.reasoning_tokens, 42);
+            assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+            assert_eq!(usage.cache_hit_ratio(), Some(cached as f64 / total as f64));
+        }
+    }
+
+    #[test]
+    fn legacy_request_log_readers_repair_cached_input_and_stale_ratios() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("request-log.jsonl");
+        let mut row = entry("legacy");
+        row.wire_api = "ChatCompletions".into();
+        row.usage.as_mut().unwrap().input_tokens = 100;
+        row.cache_hit_ratio = Some(9.0);
+        let line = format!("{}\n", serde_json::to_string(&row).unwrap());
+        std::fs::write(&path, &line).unwrap();
+        for entries in [
+            read_request_logs_at(&path, 1).unwrap(),
+            read_recent_request_logs_at(&path, 1).unwrap(),
+            read_request_log_page_at(&path, 1, &RequestLogFilter::default()).unwrap().entries,
+        ] {
+            assert_eq!(entries[0].usage.as_ref().unwrap().input_tokens, 1000);
+            assert_eq!(entries[0].cache_hit_ratio, Some(0.9));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
     }
 
     #[test]

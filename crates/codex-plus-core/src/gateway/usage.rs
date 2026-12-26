@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use time::{Date, Duration, format_description::well_known::Iso8601};
 
 use crate::gateway::store::{GatewaySettings, ProviderPrice};
-use crate::request_log::RequestLogEntry;
+use crate::request_log::{RequestLogEntry, input_including_cache};
 
 pub mod sessions;
 
@@ -55,12 +55,16 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl UsageCounts {
+    fn normalize_cached_input(&mut self) {
+        self.input_tokens = input_including_cache(self.input_tokens, self.cached_tokens);
+    }
+
     fn add(&mut self, other: &UsageCounts) {
         self.calls += other.calls;
         self.errors += other.errors;
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cached_tokens += other.cached_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.reasoning_tokens += other.reasoning_tokens;
         self.duration_ms += other.duration_ms;
         self.timed_calls += other.timed_calls;
@@ -125,8 +129,18 @@ impl UsageStore {
     fn load(&self) -> anyhow::Result<UsageFile> {
         match std::fs::read_to_string(&self.path) {
             Ok(text) if text.trim().is_empty() => Ok(UsageFile::default()),
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("无法解析 {}", self.path.display())),
+            Ok(text) => {
+                let mut file: UsageFile = serde_json::from_str(&text)
+                    .with_context(|| format!("无法解析 {}", self.path.display()))?;
+                // 旧数据按日行和小时桶分别校正，避免汇总或追加新请求后被其他行的普通输入掩盖。
+                for row in file.days.values_mut().flatten() {
+                    row.counts.normalize_cached_input();
+                }
+                for counts in file.hourly.values_mut().flat_map(|hours| hours.values_mut()) {
+                    counts.normalize_cached_input();
+                }
+                Ok(file)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UsageFile::default()),
             Err(error) => Err(error).with_context(|| format!("无法读取 {}", self.path.display())),
         }
@@ -145,7 +159,8 @@ impl UsageStore {
         self.record_at(day, None, row)
     }
 
-    fn record_at(&self, day: &str, hour: Option<u8>, row: UsageRow) -> anyhow::Result<()> {
+    fn record_at(&self, day: &str, hour: Option<u8>, mut row: UsageRow) -> anyhow::Result<()> {
+        row.counts.normalize_cached_input();
         let _guard = write_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -355,8 +370,8 @@ impl UsageStore {
             &mut summary.by_model,
         ] {
             groups.sort_by(|left, right| {
-                (right.counts.input_tokens + right.counts.output_tokens)
-                    .cmp(&(left.counts.input_tokens + left.counts.output_tokens))
+                right.counts.input_tokens.saturating_add(right.counts.output_tokens)
+                    .cmp(&left.counts.input_tokens.saturating_add(left.counts.output_tokens))
                     .then(right.counts.calls.cmp(&left.counts.calls))
             });
         }
@@ -397,7 +412,8 @@ fn add_group(
 /// 一条请求按供应商里填的价格估算的费用；没填价格或没有 token 时为空。
 pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<UsageCost> {
     let usage = entry.usage.as_ref()?;
-    if usage.input_tokens == 0 && usage.output_tokens == 0 {
+    let input_tokens = input_including_cache(usage.input_tokens, usage.cached_tokens);
+    if input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
     let price = match gateway.provider(&entry.relay_id) {
@@ -406,7 +422,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     }?;
     let effective = price.for_service_tier(usage.service_tier.as_deref())?;
     let counts = UsageCounts {
-        input_tokens: usage.input_tokens,
+        input_tokens,
         output_tokens: usage.output_tokens,
         cached_tokens: usage.cached_tokens,
         ..UsageCounts::default()
@@ -990,6 +1006,59 @@ mod tests {
         assert_eq!(shift_day("2026-10-01", -1), "2026-09-30");
         assert_eq!(shift_day("2026-12-31", 1), "2027-01-01");
         assert_eq!(local_day(0).len(), 10);
+    }
+
+    #[test]
+    fn separate_cache_reads_are_repaired_before_costs_and_aggregation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("gateway-usage.json"));
+        let request = entry(Some("opencode"), "ds", 117_609, 3155, 433_920);
+        let (day, hour) = local_day_and_hour(request.timestamp_ms).unwrap();
+        let mut provider = GatewayProvider::new(RelayProfile {
+            id: "ds".into(), ..RelayProfile::default()
+        }, "");
+        provider.price = Some(ProviderPrice {
+            input: 2.0, cached_input: 0.5, output: 8.0, ..ProviderPrice::default()
+        });
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider);
+        let expected_cost = (117_609.0 * 2.0 + 433_920.0 * 0.5 + 3155.0 * 8.0) / 1_000_000.0;
+        assert!((entry_cost(&request, &gateway).unwrap().amount - expected_cost).abs() < 1e-9);
+
+        let legacy = serde_json::json!({
+            "days": {day.clone(): [{
+                "agent": "opencode", "providerId": "ds", "provider": "DS",
+                "model": request.usage_model(), "calls": 9, "inputTokens": 117609,
+                "outputTokens": 3155, "cachedTokens": 433920, "futureField": 11
+            }]},
+            "hourly": {day.clone(): {hour.to_string(): {
+                "calls": 9, "inputTokens": 117609, "outputTokens": 3155, "cachedTokens": 433920
+            }}}
+        }).to_string();
+        std::fs::write(&store.path, &legacy).unwrap();
+        for days in [None, Some(30), Some(1)] {
+            let summary = store.summary(&day, days, &gateway).unwrap();
+            assert_eq!(summary.totals.input_tokens, 551_529);
+            assert_eq!(summary.totals.cached_tokens, 433_920);
+            assert_eq!(summary.daily_routes[0].counts.input_tokens, 551_529);
+            assert_eq!(summary.by_model[0].counts.input_tokens, 551_529);
+            assert!((summary.costs[0].amount - expected_cost).abs() < 1e-9);
+            if let Some(hours) = summary.hours {
+                assert_eq!(hours[0].counts.input_tokens, 551_529);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), legacy);
+        // 追加正常的大请求后，旧行的异常会被总量掩盖，必须在相加前逐行修复。
+        record_entry_in(&store, &entry(Some("opencode"), "ds", 900_000, 10, 20)).unwrap();
+        record_entry_in(&store, &request).unwrap();
+        let total = 551_529 * 2 + 900_000;
+        let summary = store.summary(&day, Some(1), &gateway).unwrap();
+        assert_eq!(summary.totals.input_tokens, total);
+        assert_eq!(summary.hours.unwrap()[0].counts.input_tokens, total);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(saved["days"][&day][0]["inputTokens"], total);
+        assert_eq!(saved["days"][&day][0]["futureField"], 11);
+        assert_eq!(saved["hourly"][&day][hour.to_string()]["inputTokens"], total);
     }
 
     #[test]
