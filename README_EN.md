@@ -266,6 +266,12 @@ When a new version is found, Codex++ downloads the installer in the background a
 
 ## FAQ
 
+**Can signing in to several ChatGPT accounts lead to restrictions?**
+
+The number of accounts saved on this device alone cannot predict whether OpenAI will restrict an account. Use only accounts assigned to you, follow your organization’s rules, keep credentials private, and avoid rotating accounts to bypass service limits.
+
+To stop at a subscription’s configured cap, choose **Stop requests** under **ChatGPT subscription quota → When cap is reached** for that provider. Auto groups also stop checking later members at that point. If you receive a warning, follow the review or appeal instructions in OpenAI’s notice. [Account sharing policy](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [Terms of Use](https://openai.com/policies/terms-of-use/) · [Account warnings and appeals](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
+
 **Where can I see remaining usage and organize local sessions?**
 
 Enable either option under **Interface and everyday actions** in Codex++. View the current ChatGPT account’s 5-hour and weekly limits in the sidebar, below the composer or in the toolbar. Choose a refresh interval or click to refresh. Compact mode and low-usage warnings are optional. Project groups index up to 1,000 recent local sessions by project ID or working directory. Search, reorder, or star projects without editing folders or native trust settings. Preferences stay on this device and are saved per recognized account. Both features start off.

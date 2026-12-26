@@ -442,6 +442,15 @@ API Key 只保存在本机，界面里只显示打码后的样子；提交反馈
 ## 常见问题
 
 <details>
+  <summary><strong>在供应商里登录多个 ChatGPT 账号，会被限制使用吗？</strong></summary>
+
+仅凭本机保存的账号数量，无法判断 OpenAI 是否会限制某个账号。只使用你本人获准使用的账号，遵守所在组织的规定，避免共享登录凭据或通过轮换账号绕过服务限额。
+
+如果希望某个订阅达到自设上限后就停止，在该供应商的「ChatGPT 订阅额度」中将「达到上限后」设为「停止请求」。自动组遇到这个上限时也会停止查找后续成员。收到账号警告时，请按 OpenAI 通知中的说明核查或申诉。[账号使用政策](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [使用条款](https://openai.com/policies/terms-of-use/) · [账号警告和申诉](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
+
+</details>
+
+<details>
   <summary><strong>怎样在侧栏查看订阅余量、整理本机项目？</strong></summary>
 
 在 Codex++ 的「界面与日常操作」中按需打开「显示 ChatGPT 剩余额度」和「本地项目分组」。两项默认关闭。
