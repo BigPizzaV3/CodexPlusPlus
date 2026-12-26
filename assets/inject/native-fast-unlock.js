@@ -830,6 +830,13 @@
       ? matchedEntries
       : [...matchedEntries.slice(0, 16), ...matchedEntries.slice(-(maxEntries - 16))];
     const rspack = root.__codexPlusNativeFastRspack;
+    // 26.1218 的预测由已加载的编辑器插件提供。仅开预测时无需改写或重载入口。
+    const rendererPredictions = !!root.__codexPlusNativePredictionsRspack
+      && active.some(item => item.id === "predictions")
+      && entries.length > 0 && entries.every(url => /\/\d+\.[a-f\d]+\.js$/.test(url));
+    if (rendererPredictions && active.length === 1 && !features.fast && !features.picker) {
+      return { ok: true, modules: [], diagnostics: { format: "rspack", reason: "renderer-only", rewriters: { predictions: "renderer" } } };
+    }
     if ((features.fast || features.picker) && rspack) {
       const candidates = [];
       for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
@@ -846,7 +853,9 @@
           if (!chunkUrl) return { ok: false, modules: [], diagnostics: { reason: "unsupported-rspack-register", rewriters: { fast: "unsupported-rspack-register" } } };
           const chunk = await (options.fetchText ?? defaultFetchText)(chunkUrl);
           const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, features);
-          for (const rewriter of active.filter(item => item.id !== "fast")) prepared.diagnostics.rewriters[rewriter.id] = "unsupported-rspack";
+          for (const rewriter of active.filter(item => item.id !== "fast")) {
+            prepared.diagnostics.rewriters[rewriter.id] = rendererPredictions && rewriter.id === "predictions" ? "renderer" : "unsupported-rspack";
+          }
           return prepared;
         } catch {
           return { ok: false, modules: [], diagnostics: { reason: "rspack-modules-unavailable", rewriters: { fast: "rspack-modules-unavailable" } } };

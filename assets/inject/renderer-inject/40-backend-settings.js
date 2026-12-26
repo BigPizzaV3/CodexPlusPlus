@@ -165,6 +165,7 @@
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider ?? null,
       });
       if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
       return true;

@@ -9139,6 +9139,22 @@ fn extension_launches_for_this_start<T>(settings: &BackendSettings, launches: Ve
 mod extension_launch_gate_tests {
     use super::*;
 
+    #[test]
+    fn renderer_only_predictions_skip_reload_without_marking_fast_as_compiled() {
+        for (renderer, failed, complete) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let state = serde_json::json!({"rendererOnly": renderer, "failed": failed});
+            let result = serde_json::json!({"result":{"result":{"value":state.to_string()}}});
+            assert_eq!(
+                native_module_launch_state(&result),
+                (false, complete, failed)
+            );
+        }
+    }
+
     /// 增强总开关关着时拓展的启动声明一个也不用（启动前后脚本不跑、不加启动参数）；开着时原样交给启动流程。
     #[test]
     fn extension_launches_follow_the_enhancements_switch() {
@@ -9228,7 +9244,7 @@ async fn apply_native_module_patches_on_launch(debug_port: u16) -> anyhow::Resul
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
-    let probe = "JSON.stringify({ready:window.__codexPlusNativeFastAssetPatchReady===true,compiled:window.__codexPlusNativeFastCompiled==='v1',failed:['unsupported','failed'].includes(window.__codexPlusNativeFastPatchState)})";
+    let probe = "JSON.stringify({ready:window.__codexPlusNativeFastAssetPatchReady===true,compiled:window.__codexPlusNativeFastCompiled==='v1',rendererOnly:window.__codexPlusNativeFastPatchState==='renderer-only',failed:['unsupported','failed'].includes(window.__codexPlusNativeFastPatchState)})";
     let state = crate::bridge::evaluate_script(websocket_url, probe).await?;
     let state = native_module_launch_state(&state);
     if state.1 {
@@ -9273,11 +9289,9 @@ fn native_module_launch_state(result: &Value) -> (bool, bool, bool) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return (false, false, false);
     };
-    (
-        value.get("ready").and_then(Value::as_bool) == Some(true),
-        value.get("compiled").and_then(Value::as_bool) == Some(true),
-        value.get("failed").and_then(Value::as_bool) == Some(true),
-    )
+    let failed = value["failed"] == true;
+    let complete = value["compiled"] == true || (value["rendererOnly"] == true && !failed);
+    (value["ready"] == true, complete, failed)
 }
 
 async fn confirmed_pet_overlay_targets(

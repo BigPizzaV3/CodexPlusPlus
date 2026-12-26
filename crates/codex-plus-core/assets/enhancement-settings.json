@@ -165,14 +165,14 @@
       "group": "input",
       "control": "bool",
       "title": "原生输入预测（实验）",
-      "description": "实验功能，默认关闭。在 Codex 原生输入框显示下一句灰字预测，按 Tab 接受为可编辑草稿，不会自动发送。仅对使用 API Key / 自定义供应商的本机对话生效；每个回合结束都会用当前供应商额外请求一次，消耗该供应商额度。ChatGPT 登录与远程 / SSH / 云端对话保持原样。重新启动 Codex 后生效。",
+      "description": "实验功能，默认关闭。开启客户端的建议显示偏好后，按 Tab 可将灰字填入可编辑草稿。仅适用于使用 API Key / 自定义供应商的本机对话。混合登录需为当前会话使用的自定义 Responses 供应商配置独立认证。每次自动预测会消耗一次该供应商的请求额度。重新启动 Codex 后生效。",
       "surfaces": [
         "codex"
       ],
       "restart": true,
       "titleEn": "Native composer predictions (experimental)",
-      "descriptionEn": "Experimental, off by default. Shows a gray next-message prediction in the native Codex composer; press Tab to accept it as an editable draft. It is never sent automatically. Only applies to local conversations using an API key or custom provider; every finished turn makes one extra request to the current provider and consumes its quota. ChatGPT sign-in and remote, SSH or cloud conversations are unchanged. Restart Codex to apply.",
-      "descriptionTw": "實驗功能，預設關閉。在 Codex 原生輸入框顯示下一句灰字預測，按 Tab 接受為可編輯草稿，不會自動傳送。僅對使用 API Key / 自訂供應商的本機對話生效；每個回合結束都會用當前供應商額外請求一次，消耗該供應商額度。ChatGPT 登入與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
+      "descriptionEn": "Experimental, off by default. Enable suggestions in Codex and press Tab to accept a prediction as an editable draft. Supports local conversations with an API key or a custom provider. With ChatGPT sign-in, the conversation must use a custom Responses provider with separate credentials. Each prediction consumes one request from that provider’s quota. Restart Codex to apply.",
+      "descriptionTw": "實驗功能，預設關閉。開啟用戶端的建議顯示偏好後，按 Tab 可將灰字填入可編輯草稿。僅適用於使用 API Key / 自訂供應商的本機對話。混合登入需為目前對話使用的自訂 Responses 供應商設定獨立驗證。每次自動預測會消耗一次該供應商的請求額度。重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppThirdPartyReasoningCollapse",

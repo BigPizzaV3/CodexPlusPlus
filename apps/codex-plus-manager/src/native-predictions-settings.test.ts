@@ -20,7 +20,7 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
   assert.equal(item.title, "原生输入预测（实验）");
   // 管理器只留增强总开关，内置拓展的开关只在 Codex 里的 Codex++ 设置页里。
   assert.deepEqual(item.surfaces, ["codex"]);
-  for (const phrase of ["实验", "默认关闭", "额度", "API Key / 自定义供应商", "本机对话", "重新启动 Codex 后生效"]) {
+  for (const phrase of ["实验", "默认关闭", "额度", "API Key / 自定义供应商", "本机对话", "混合登录", "独立认证", "可编辑草稿", "重新启动 Codex 后生效"]) {
     assert.ok(item.description.includes(phrase), phrase);
   }
   assert.ok(EN_PLAIN[item.title]);
@@ -29,21 +29,22 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
   assert.match(app, /codexAppNativePredictions: false,/);
 });
 
-test("backend loads and saves publish only the native predictions policy flags", async () => {
+test("backend loads and saves publish only native prediction flags and the effective provider id", async () => {
   const extract = (fragment: string, name: string) => {
     const body = fragment.match(new RegExp(`^  async function ${name}\\([^]*?^  \\}`, "m"))?.[0];
     assert.ok(body, name);
     return body;
   };
-  const publications: Array<Record<string, boolean>> = [];
+  const publications: Array<Record<string, unknown>> = [];
   let response: Record<string, unknown> = {
     enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true,
+    nativePredictionsProvider: "fixture",
     relayProfiles: [{ configContents: "private backend fixture" }],
   };
   const context = vm.createContext({
     window: {
       __CODEX_PLUS_TEST_SERVICE_TIER__: true,
-      __codexPlusNativePredictions: { runtime: { update: (value: Record<string, boolean>) => publications.push({ ...value }) } },
+      __codexPlusNativePredictions: { runtime: { update: (value: Record<string, unknown>) => publications.push({ ...value }) } },
     },
     codexPlusBackendSettings: { enhancementsEnabled: true },
     codexPlusBackendSettingsLoaded: false,
@@ -57,7 +58,7 @@ test("backend loads and saves publish only the native predictions policy flags",
   response = { ...response, codexAppNativePredictions: false };
   await context.setBackendSetting("codexAppNativePredictions", false);
   assert.deepEqual(publications, [
-    { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true },
-    { enhancementsEnabled: true, codexAppNativePredictions: false, nativePredictionsLocalApiConfigured: true },
+    { enhancementsEnabled: true, codexAppNativePredictions: true, nativePredictionsLocalApiConfigured: true, nativePredictionsProvider: "fixture" },
+    { enhancementsEnabled: true, codexAppNativePredictions: false, nativePredictionsLocalApiConfigured: true, nativePredictionsProvider: "fixture" },
   ]);
 });

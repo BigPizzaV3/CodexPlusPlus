@@ -153,8 +153,11 @@ const NATIVE_FAST_UNLOCK_SCRIPT: &str = concat!(
     "\n",
     include_str!("../../../assets/inject/native-fast-rspack.js"),
 );
-const NATIVE_PREDICTIONS_SCRIPT: &str =
-    include_str!("../../../assets/inject/native-predictions.js");
+const NATIVE_PREDICTIONS_SCRIPT: &str = concat!(
+    include_str!("../../../assets/inject/native-predictions.js"),
+    "\n",
+    include_str!("../../../assets/inject/native-predictions-rspack.js"),
+);
 pub(crate) const NATIVE_THREAD_GOAL_SCRIPT: &str =
     include_str!("../../../assets/inject/native-thread-goal.js");
 const STEPWISE_SCRIPT: &str = concat!(
@@ -813,6 +816,8 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
     // 所以页面每次刷新它都会在根节点建立之前执行一次：DOM 增强必须等文档就绪，不能访问空的根节点。
     // 实时注入时 body 已在，包这一层等于立即执行。以前只在开了原生 Fast / 输入预测时才包（那时才发 Page.enable）。
     let renderer_runtime = renderer_after_document_ready(renderer_for_settings(settings));
+    let local_api =
+        crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir());
     let stepwise_runtime =
         if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
             stepwise_script()
@@ -845,9 +850,11 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
             format!(
                 "{}\nwindow.__codexPlusNativeFastUnlock.runtime.update({});\n{}\nwindow.__codexPlusNativePredictions.runtime.update({});",
                 native_fast_unlock_script(),
-                json!(crate::native_fast::runtime_settings(settings)),
+                json!(crate::native_fast::runtime_settings(settings, &local_api)),
                 native_predictions_script(),
-                json!(crate::native_predictions::runtime_settings(settings)),
+                json!(crate::native_predictions::runtime_settings(
+                    settings, &local_api
+                )),
             ),
             format!("{}\n{}", NATIVE_THREAD_GOAL_SCRIPT, renderer_runtime)
         ),

@@ -43,7 +43,6 @@ struct InterceptorState {
     failure_reason: Option<String>,
 }
 
-#[derive(Clone, Copy)]
 struct ModuleSettings {
     fast: crate::native_fast::RuntimeSettings,
     predictions: crate::native_predictions::RuntimeSettings,
@@ -51,9 +50,10 @@ struct ModuleSettings {
 
 impl ModuleSettings {
     fn load(settings: &crate::settings::BackendSettings) -> Self {
+        let api = crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir());
         Self {
-            fast: crate::native_fast::runtime_settings(settings),
-            predictions: crate::native_predictions::runtime_settings(settings),
+            fast: crate::native_fast::runtime_settings(settings, &api),
+            predictions: crate::native_predictions::runtime_settings(settings, &api),
         }
     }
 
@@ -110,7 +110,6 @@ pub(super) async fn install(
     let mut state = InterceptorState::default();
     let module_settings = ModuleSettings::load(&settings);
     let prefixes = module_settings.prefixes();
-    let bootstrap = bootstrap_script(module_settings);
     let initialized = async {
         let location = evaluate(&mut session, "location.protocol").await?;
         if location
@@ -118,8 +117,9 @@ pub(super) async fn install(
             .and_then(Value::as_str)
             == Some("app:")
         {
-            initialize_module(&mut session, &mut state, &bootstrap, &generation).await
+            initialize_module(&mut session, &mut state, module_settings, &generation).await
         } else {
+            let bootstrap = bootstrap_script(module_settings);
             initialize(&mut session, &mut state, &bootstrap, &prefixes).await
         }
     }
@@ -135,7 +135,7 @@ pub(super) async fn install(
         }
         return Err(error);
     }
-    if !bridge_generation_is_current(&generation) {
+    if state.script_id.is_none() || !bridge_generation_is_current(&generation) {
         cleanup(&mut session, &generation, &state).await;
         return Ok(());
     }
@@ -159,7 +159,7 @@ pub(super) async fn install(
 async fn initialize_module(
     session: &mut Session,
     state: &mut InterceptorState,
-    bootstrap: &str,
+    settings: ModuleSettings,
     generation: &BridgeGeneration,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -172,6 +172,10 @@ async fn initialize_module(
         bridge_generation_is_current(generation),
         "native Fast generation expired"
     );
+    let predictions_only = settings.predictions.enhancements_enabled
+        && settings.predictions.codex_app_native_predictions
+        && !settings.fast.codex_app_native_fast_unlock;
+    let bootstrap = bootstrap_script(settings);
     let current_bootstrap =
         bootstrap.replace("window.__codexPlusNativeFastAssetPatchReady=true;", "");
     let mut navigation_retries = 0;
@@ -205,6 +209,25 @@ async fn initialize_module(
         "bridge.native_module_patch_prepared",
         module_preparation_diagnostics(value),
     );
+    // 仅开预测时，Rspack 版使用当前页面的编辑器插件，不注册资产拦截器或触发重载。
+    if predictions_only
+        && value["ok"] == true
+        && value["modules"] == json!([])
+        && value["diagnostics"]["format"] == "rspack"
+        && value["diagnostics"]["reason"] == "renderer-only"
+        && value["diagnostics"]["rewriters"] == json!({"predictions":"renderer"})
+    {
+        anyhow::ensure!(
+            bridge_generation_is_current(generation),
+            "native Fast generation expired"
+        );
+        evaluate(
+            session,
+            "window.__codexPlusNativeFastPatchState='renderer-only'",
+        )
+        .await?;
+        return Ok(());
+    }
     if value["ok"] != true {
         // Fast 的原因最具体；没有时用整体原因。只取脚本自己产生的原因码，限长。
         state.failure_reason = value
@@ -868,13 +891,21 @@ mod tests {
                 enhancements_enabled: true,
                 codex_app_native_predictions: predictions,
                 native_predictions_local_api_configured: local_api,
+                native_predictions_provider: local_api.then(|| "custom".to_string()),
             },
         }
     }
 
     #[tokio::test]
     async fn app_modules_register_preload_without_fetch_interception_or_csp_bypass() {
-        for (prepared, superseded) in [(true, false), (false, false), (true, true)] {
+        for (prepared, superseded, renderer_only, fast) in [
+            (true, false, false, true),
+            (false, false, false, true),
+            (true, true, false, true),
+            (false, false, true, false),
+            (false, false, true, true),
+            (false, true, true, false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let generation = next_bridge_generation(&format!("native-fast-module-{address}"));
@@ -906,7 +937,11 @@ mod tests {
                                 if superseded {
                                     release_bridge_generation(&server_generation);
                                 }
-                                json!({"result":{"value":if prepared {
+                                json!({"result":{"value":if renderer_only {
+                                    json!({"ok":true,"modules":[],"diagnostics":{
+                                        "format":"rspack","reason":"renderer-only","rewriters":{"predictions":"renderer"}
+                                    }})
+                                } else if prepared {
                                     json!({"ok":true,"modules":[
                                         // Fast 按内容认块：入口可以不叫 app-initial，按完成标记认。
                                         {"url":"app://-/assets/app-boot-test.js","patchedSource":"patched-module;window.__codexPlusNativeFastCompiled=\"v1\";"},
@@ -942,15 +977,16 @@ mod tests {
             let result = initialize_module(
                 &mut session,
                 &mut state,
-                &bootstrap_script(module_settings(true, false, true)),
+                module_settings(fast, false, true),
                 &generation,
             )
             .await;
-            assert_eq!(result.is_ok(), prepared && !superseded);
+            let use_renderer = renderer_only && !fast && !superseded;
+            assert_eq!(result.is_ok(), (prepared && !superseded) || use_renderer);
             assert_eq!(state.script_id.is_some(), prepared && !superseded);
             assert!(!state.fetch_attempted);
             // 准备失败时记下原因码，供设置页显示；没有 Fast 原因时用整体原因。
-            if !prepared && !superseded {
+            if !prepared && !superseded && !renderer_only {
                 assert_eq!(state.failure_reason.as_deref(), Some("unsupported"));
             } else {
                 assert_eq!(state.failure_reason, None);
@@ -958,6 +994,13 @@ mod tests {
             session.close().await;
             release_bridge_generation(&generation);
             let commands = server.await.unwrap();
+            assert_eq!(
+                commands.iter().any(|command| {
+                    command["params"]["expression"]
+                        == "window.__codexPlusNativeFastPatchState='renderer-only'"
+                }),
+                use_renderer
+            );
             let registration = commands
                 .iter()
                 .find(|c| c["method"] == "Page.addScriptToEvaluateOnNewDocument");
@@ -1055,7 +1098,7 @@ mod tests {
         initialize_module(
             &mut session,
             &mut state,
-            &bootstrap_script(module_settings(true, true, false)),
+            module_settings(true, true, false),
             &generation,
         )
         .await
@@ -1397,6 +1440,7 @@ mod tests {
                 "codexAppNativePredictions": true,
                 "enhancementsEnabled": true,
                 "nativePredictionsLocalApiConfigured": true,
+                "nativePredictionsProvider": "custom",
             })
         );
         assert!(bootstrap.contains("__codexPlusNativeFastPatchState='armed'"));

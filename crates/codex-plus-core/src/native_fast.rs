@@ -13,77 +13,87 @@ pub(crate) struct RuntimeSettings {
     pub native_fast_local_api_configured: bool,
 }
 
-pub(crate) fn runtime_settings(settings: &BackendSettings) -> RuntimeSettings {
+pub(crate) fn runtime_settings(settings: &BackendSettings, api: &LocalApiModes) -> RuntimeSettings {
     RuntimeSettings {
         enhancements_enabled: settings.enhancements_enabled,
         codex_app_native_fast_unlock: settings.codex_app_native_fast_unlock,
-        native_fast_local_api_configured: local_api_configured_from_home(
-            &crate::codex_home::default_codex_home_dir(),
-        ),
+        native_fast_local_api_configured: api.fast,
     }
 }
 
-pub(crate) fn local_api_configured_from_home(home: &Path) -> bool {
-    std::fs::read_to_string(home.join("config.toml"))
-        .ok()
-        .is_some_and(|contents| local_api_configured_from_config(&contents))
+/// Fast 仍只认纯 API。预测还需要供应商 ID 与会话逐次核对，共用同一份生效配置快照。
+#[derive(Default)]
+pub(crate) struct LocalApiModes {
+    pub fast: bool,
+    pub predictions_provider: Option<String>,
 }
 
+pub(crate) fn local_api_modes(home: &Path) -> LocalApiModes {
+    std::fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|contents| parse_local_api_modes(&contents))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn local_api_configured_from_home(home: &Path) -> bool {
+    local_api_modes(home).fast
+}
+
+#[cfg(test)]
 fn local_api_configured_from_config(contents: &str) -> bool {
-    let Ok(document) = contents.parse::<DocumentMut>() else {
-        return false;
-    };
-    // 不从管理器的选中档案猜身份：关闭配置同步或外部编辑后，实际生效的配置可能不同。
+    parse_local_api_modes(contents).is_some_and(|api| api.fast)
+}
+
+fn parse_local_api_modes(contents: &str) -> Option<LocalApiModes> {
+    let document = contents.parse::<DocumentMut>().ok()?;
+    // 关闭同步或外部编辑后，管理器中的选中档案可能与实际配置不同。
     let profile = match document.get("profile") {
         None => None,
-        Some(item) => {
-            let Some(profile) = item.as_str().and_then(|name| {
-                document
-                    .get("profiles")?
-                    .as_table_like()?
-                    .get(name)?
-                    .as_table_like()
-            }) else {
-                return false;
-            };
-            Some(profile)
-        }
+        Some(item) => Some(
+            document
+                .get("profiles")?
+                .as_table_like()?
+                .get(item.as_str()?)?
+                .as_table_like()?,
+        ),
     };
-    let Some(provider_id) = profile
+    let provider_id = profile
         .and_then(|profile| profile.get("model_provider"))
         .or_else(|| document.get("model_provider"))
         .and_then(Item::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
-        return false;
-    };
-    // 官方登录与 Bedrock 继续遵循原生身份门控，不能借配置覆盖放行空账号。
+        .filter(|id| !id.is_empty())?;
     if ["openai", "amazon-bedrock", "amazonBedrock"]
         .iter()
         .any(|reserved| provider_id.eq_ignore_ascii_case(reserved))
     {
-        return false;
+        return None;
     }
-    let Some(provider) = document
-        .get("model_providers")
-        .and_then(Item::as_table_like)
-        .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table_like)
-    else {
-        return false;
-    };
-    // 只接受明确声明的 Responses API 连接。配置缺失、无效或身份未知时不放行。
-    if provider.get("requires_openai_auth").and_then(Item::as_bool) != Some(false)
-        || provider.get("wire_api").and_then(Item::as_str) != Some("responses")
-    {
-        return false;
+    let provider = document
+        .get("model_providers")?
+        .as_table_like()?
+        .get(provider_id)?
+        .as_table_like()?;
+    let login = provider.get("requires_openai_auth")?.as_bool()?;
+    if provider.get("wire_api")?.as_str()? != "responses" {
+        return None;
     }
-    provider
-        .get("base_url")
-        .and_then(Item::as_str)
-        .and_then(|value| reqwest::Url::parse(value.trim()).ok())
-        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    let url = reqwest::Url::parse(provider.get("base_url")?.as_str()?.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    // 混合登录只接受本供应商显式配置的独立认证，不解析环境变量或登录凭据。
+    let independent_auth = ["experimental_bearer_token", "env_key"].iter().any(|key| {
+        provider
+            .get(key)
+            .and_then(Item::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    Some(LocalApiModes {
+        fast: !login,
+        predictions_provider: (!login || independent_auth).then(|| provider_id.to_owned()),
+    })
 }
 
 #[cfg(test)]
@@ -97,6 +107,46 @@ requires_openai_auth = false
 base_url = "https://provider.example/v1"
 experimental_bearer_token = "private-fixture-token"
 "#;
+
+    #[test]
+    fn mixed_login_only_allows_predictions_for_the_selected_independently_authenticated_api() {
+        let mixed = CUSTOM.replace("= false", "= true");
+        let api = parse_local_api_modes(&mixed).unwrap();
+        assert!(!api.fast);
+        assert_eq!(api.predictions_provider.as_deref(), Some("custom"));
+        let empty = mixed.replace("private-fixture-token", " ");
+        assert!(
+            parse_local_api_modes(&empty)
+                .unwrap()
+                .predictions_provider
+                .is_none()
+        );
+        let env = format!(
+            "profile = 'api'\n{empty}env_key = 'FIXTURE_API_KEY'\n[profiles.api]\nmodel_provider = 'custom'\n"
+        );
+        let api = parse_local_api_modes(&env).unwrap();
+        assert!(!api.fast);
+        assert_eq!(api.predictions_provider.as_deref(), Some("custom"));
+        for invalid in [
+            env.replace("'custom'", "'openai'"),
+            env.replace("'custom'", "'amazon-bedrock'"),
+            env.replace("'api'", "'unknown'"),
+            env.replace("responses", "chat"),
+            env.replace("https://", "file://"),
+            env.replace("= true", "= 'true'"),
+            env.replace("'FIXTURE_API_KEY'", "' '"),
+        ] {
+            assert!(
+                parse_local_api_modes(&invalid)
+                    .and_then(|api| api.predictions_provider)
+                    .is_none()
+            );
+        }
+        let pure = CUSTOM.replace("private-fixture-token", "");
+        let api = parse_local_api_modes(&pure).unwrap();
+        assert!(api.fast);
+        assert_eq!(api.predictions_provider.as_deref(), Some("custom"));
+    }
 
     #[test]
     fn custom_api_without_native_login_is_recognized_without_reading_auth() {

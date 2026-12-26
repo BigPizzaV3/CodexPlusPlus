@@ -1,34 +1,26 @@
-//! 原生输入预测（实验）的运行时投影；只输出布尔值，不把供应商地址或凭据送入补丁。
+//! 原生输入预测（实验）只投影开关和用于核对会话的供应商 ID。
 
 use crate::settings::BackendSettings;
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RuntimeSettings {
     pub enhancements_enabled: bool,
     pub codex_app_native_predictions: bool,
-    /// 当前生效配置是否为本机自定义 API；与原生 Fast 共用同一份判定。
     pub native_predictions_local_api_configured: bool,
+    pub native_predictions_provider: Option<String>,
 }
 
-pub(crate) fn runtime_settings(settings: &BackendSettings) -> RuntimeSettings {
-    runtime_settings_with_local_api(
-        settings,
-        crate::native_fast::local_api_configured_from_home(
-            &crate::codex_home::default_codex_home_dir(),
-        ),
-    )
-}
-
-pub(crate) fn runtime_settings_with_local_api(
+pub(crate) fn runtime_settings(
     settings: &BackendSettings,
-    local_api_configured: bool,
+    api: &crate::native_fast::LocalApiModes,
 ) -> RuntimeSettings {
     RuntimeSettings {
         enhancements_enabled: settings.enhancements_enabled,
         codex_app_native_predictions: settings.codex_app_native_predictions,
-        native_predictions_local_api_configured: local_api_configured,
+        native_predictions_local_api_configured: api.predictions_provider.is_some(),
+        native_predictions_provider: api.predictions_provider.clone(),
     }
 }
 
@@ -43,7 +35,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn projection_contains_only_feature_flags() {
+    fn projection_contains_only_feature_flags_and_provider_id() {
         let mut settings = BackendSettings::default();
         assert!(!settings.codex_app_native_predictions);
         assert!(!native_modules_requested(&settings));
@@ -52,12 +44,17 @@ mod tests {
         settings.enhancements_enabled = false;
         assert!(!native_modules_requested(&settings));
         settings.enhancements_enabled = true;
+        let api = crate::native_fast::LocalApiModes {
+            fast: false,
+            predictions_provider: Some("custom".into()),
+        };
         assert_eq!(
-            serde_json::to_value(runtime_settings_with_local_api(&settings, true)).unwrap(),
+            serde_json::to_value(runtime_settings(&settings, &api)).unwrap(),
             json!({
                 "enhancementsEnabled": true,
                 "codexAppNativePredictions": true,
                 "nativePredictionsLocalApiConfigured": true,
+                "nativePredictionsProvider": "custom",
             })
         );
         settings.codex_app_native_predictions = false;

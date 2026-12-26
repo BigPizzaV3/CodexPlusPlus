@@ -14576,11 +14576,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
         nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
       });
-      // 原生输入预测只接收自己的开关和本机 API 布尔投影。
+      // 预测用供应商 ID 核对实际会话，不能转发完整的供应商配置。
       globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider ?? null,
       });
     } catch (_) {
       return false;
@@ -16061,6 +16062,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider ?? null,
       });
       if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
       return true;
@@ -63859,7 +63861,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       // 「关」处理（builtin_takeover），顶替它的拓展用 preload（页面最早期脚本）、launch（启动前后）、网关中间件写等价功能。
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
-      { id: "native-predictions", name: "原生输入预测" },
+      { id: "native-predictions", name: "原生输入预测", apply(ctx) {
+        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+      } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },

@@ -1599,7 +1599,8 @@ fn settings_payload_value(
         &settings.active_relay_profile(),
     );
     settings.dictation = crate::dictation::effective_settings(&settings);
-    let native_fast = crate::native_fast::runtime_settings(&settings);
+    let local_api =
+        crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir());
     // 页面心跳比较这两项，发拓展事件 relayProfile/switched、modelCatalog/changed（见 40-backend-settings.js）。
     let active_relay_profile_public = public_active_relay_profile(&settings);
     let catalog_fingerprint = model_catalog_fingerprint(&settings);
@@ -1678,12 +1679,15 @@ fn settings_payload_value(
         object.insert("codexMultiInstance".to_string(), Value::Bool(is_multi_instance));
         object.insert(
             "nativeFastLocalApiConfigured".to_string(),
-            Value::Bool(native_fast.native_fast_local_api_configured),
+            Value::Bool(local_api.fast),
         );
-        // 原生输入预测与 Fast 共用同一份本机自定义 API 判定，只读一次 config.toml。
         object.insert(
             "nativePredictionsLocalApiConfigured".to_string(),
-            Value::Bool(native_fast.native_fast_local_api_configured),
+            Value::Bool(local_api.predictions_provider.is_some()),
+        );
+        object.insert(
+            "nativePredictionsProvider".to_string(),
+            json!(local_api.predictions_provider),
         );
     }
     Ok(value)

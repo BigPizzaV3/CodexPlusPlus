@@ -1,0 +1,264 @@
+(() => {
+  // 26.1218 的编辑器和原子定位适配自 @Meteora1015 的 #3987。只读取已执行模块。
+  const root = typeof window === "object" ? window : {};
+
+  function bindings(runtime) {
+    if (!runtime?.c || !runtime.m) return null;
+    const found = {};
+    for (const key of Object.keys(runtime.c)) {
+      const factory = runtime.m[key];
+      if (typeof factory !== "function") continue;
+      const original = factory.__codexPlusNativeFastOriginal ?? factory;
+      if (typeof original !== "function" || !runtime.c[key]?.exports) continue;
+      const source = Function.prototype.toString.call(original);
+      const kind = source.includes("composer.prediction.pressTabToAccept") && source.includes("cumberbatch-composition")
+        ? "editor" : source.includes("cumberbatch-has-accepted-prediction") && source.includes("latestTurnId")
+          ? "atoms" : source.includes("requestUserMessagePrediction") && source.includes("cacheTarget:")
+            ? "query" : null;
+      if (!kind) continue;
+      if (found[kind]) return null;
+      found[kind] = { source, key, exports: runtime.c[key].exports };
+    }
+    const { editor, atoms, query } = found;
+    if (!editor || !atoms || !query) return null;
+    const values = Object.values(editor.exports);
+    const one = pattern => {
+      const fns = values.filter(v => typeof v === "function" && pattern.test(Function.prototype.toString.call(v)));
+      return fns.length === 1 ? fns[0] : null;
+    };
+    const create = one(/inlineMentionIconRegistry[\s\S]*cumberbatch-content/);
+    const mount = one(/\.reconfigure\(\{plugins:[\s\S]*\.isCurrent\(\)/);
+    const show = one(/\.prediction===[\s\S]*\.parsePromptText\(/);
+    const pluginKey = values.find(v => v?.key?.startsWith?.("cumberbatch$") && typeof v.get === "function");
+    // 从已执行工厂的导入关系定位偏好、官方可用性和原生可预测回合，不依赖文件名或模块编号。
+    const ref = (source, name) => {
+      const match = new RegExp("(?:var |,)" + name.replaceAll("$", "\\$") + '=[\\w$]+\\("([\\w$]+)"\\)').exec(source);
+      return match?.[1];
+    };
+    const pref = /[\w$]+\(([\w$]+)\.([\w$]+),"4290031608"\)&&([\w$]+)\.([\w$]+)\([\w$]+,([\w$]+)\.([\w$]+)\(\)\.enabled\)/.exec(atoms.source);
+    const target = /,([\w$]+)=[\w$]+\.[\w$]+\(([\w$]+)\.([\w$]+)\),[\s\S]{0,1900}?cacheTarget:[\w$]+,target:\1,accountId:/.exec(query.source);
+    if (!pref || !target || ref(query.source, target[2]) !== atoms.key) return null;
+    const get = i => runtime.c[ref(atoms.source, pref[i])]?.exports?.[pref[i + 1]];
+    const flag = get(1), read = get(3), setting = get(5), latest = atoms.exports[target[3]];
+    if (!flag || !latest || typeof read !== "function" || typeof setting !== "function" ||
+        !create || !mount || !show || !pluginKey) return null;
+    // 新版 RPC 不一定经过旧的 dispatcher。只观察原生编辑器看到的末轮状态，
+    // 不读聊天正文；首次打开已完成的旧对话不会自动采样。
+    const turn = /([\w$]+)=[\w$]+\(([\w$]+)\.([\w$]+),[\w$]+\)\?\.at\(-1\)\?\?null,([\w$]+)=[\w$]+\(\2\.([\w$]+),\1\);if\(null==\4\|\|"inProgress"===\4\.status/.exec(atoms.source);
+    const turns = turn && runtime.c[ref(atoms.source, turn[2])]?.exports;
+    const keys = turns?.[turn?.[3]], byKey = turns?.[turn?.[5]];
+    if (!keys || !byKey) return null;
+    const lastTurn = (get, id) => {
+      const key = get(keys, { hostId: "local", threadId: id })?.at(-1);
+      const last = key == null ? null : get(byKey, key);
+      return last && { id: last.turnId, status: last.status, started: last.turnStartedAtMs, automationKind: last.automationKind };
+    };
+    return {
+      create, mount, show, pluginKey,
+      lastTurn: (scope, id) => lastTurn(scope.get.bind(scope), id),
+      watch: (scope, id, emit) => scope.watch?.(({ get }) => emit(lastTurn(get, id))),
+      enabled(scope) {
+        return scope.get(flag, "4290031608") === false && read(scope.get.bind(scope), setting().enabled) === true;
+      },
+      target: scope => scope.get(latest),
+    };
+  }
+
+  function context(editor, id) {
+    let node = editor;
+    while (node) {
+      const key = Object.keys(node).find(k => k.startsWith("__reactFiber$"));
+      if (!key) { node = node.parentElement; continue; }
+      let controller, scope;
+      for (let fiber = node[key]; fiber; fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        const candidate = props?.composerController ?? props?.editor;
+        if (candidate?.view?.dom === editor && !candidate.view.isDestroyed) controller = candidate;
+        // ComposerScope 由组件的 useMemo 持有，只查当前编辑器的祖先链。
+        for (let h = fiber.memoizedState, i = 0; h && !scope && i < 120; h = h.next, i++) {
+          const value = h.memoizedState?.[0];
+          if (value?.scope?.__scopeBrand === "ComposerScope" && value.value?.kind === "local" &&
+              value.value.conversationId === id && typeof value.get === "function") scope = value;
+        }
+        if (scope && controller) return { scope, controller };
+      }
+      break;
+    }
+    return null;
+  }
+
+  function surface() {
+    const roots = [...document.querySelectorAll('[data-codex-composer-root][data-composer-placement="thread"]')]
+      .filter(el => el.getClientRects().length && el.offsetWidth);
+    if (roots.length !== 1) return null;
+    const card = roots[0];
+    const editor = card.querySelector('.ProseMirror[contenteditable="true"]');
+    const id = card.querySelector("[data-above-composer-conversation-id]")?.dataset.aboveComposerConversationId;
+    if (!editor || !id || !editor.offsetWidth) return null;
+    return { id, editor };
+  }
+
+  function install(ctx, host) {
+    const api = root.__codexPlusNativePredictions;
+    if (!api) return;
+    const current = host.surface ?? surface;
+    const locate = host.context ?? context;
+    let native = host.native;
+    let loading = false;
+    let attempts = 0;
+    let active = null;
+    let disposed = false;
+
+    function enabled() {
+      return !disposed && api.runtime.relax("local") && !!api.state.settings?.nativePredictionsProvider
+        && !api.state.marks.availability;
+    }
+
+    function clear(a) {
+      a.abort?.abort();
+      a.abort = null;
+      a.pending = null;
+      const unmount = a.unmount;
+      a.plugin = a.unmount = null;
+      try { unmount?.(); } catch { /* 编辑器已卸载 */ }
+    }
+
+    function detach() {
+      const old = active;
+      active = null;
+      if (!old) return;
+      try { old.off?.(); } catch { /* 旧 scope 已销毁 */ }
+      clear(old);
+    }
+
+    function editorAvailable(a) {
+      const view = a.controller.view;
+      if (view.isDestroyed || view.composing || view.state.doc.textContent || view.state.doc.content.size !== 2) return false;
+      const installed = native.pluginKey.get(view.state);
+      return !installed || installed === a.plugin;
+    }
+
+    function valid(a, turn) {
+      if (active !== a || !enabled() || !native.enabled(a.scope) || !editorAvailable(a) || !a.controller.view.editable) return false;
+      const here = current();
+      const target = native.target(a.scope);
+      return here?.editor === a.editor && here.id === a.id && target?.hostId === "local"
+        && target.threadId === a.id && target.latestTurnId === turn;
+    }
+
+    async function predict(a, turn) {
+      const abort = a.abort = new AbortController();
+      const live = () => !abort.signal.aborted && valid(a, turn);
+      try {
+        const client = await root.__codexPlusResolveLocalHostClient?.();
+        if (!client || !live()) return;
+        const target = { hostId: "local", threadId: a.id, latestTurnId: turn, generationTrigger: "live" };
+        const result = await api.sampleLocal(client, target, abort.signal, live);
+        if (!result?.text || !live() || result.sourceThreadId !== a.id || result.sourceTurnId !== turn) return;
+        // 原生插件持有灰字和 Tab 行为。已有原生插件时不接管，也不直接写入文档或发送消息。
+        const view = a.controller.view;
+        if (native.pluginKey.get(view.state)) return;
+        const plugin = native.create(a.scope, a.controller, { canRecord: () => false });
+        a.plugin = plugin.plugin;
+        a.unmount = native.mount(view, plugin);
+        if (!live() || native.pluginKey.get(view.state) !== a.plugin) return clear(a);
+        native.show(a.controller, result, "local");
+        api.diagnostic("painted");
+      } catch {
+        if (!abort.signal.aborted) {
+          clear(a);
+          api.diagnostic("renderer_failed");
+        }
+      }
+    }
+
+    // 只有当前编辑器观察到的新回合才有资格触发采样，浏览已完成的历史会话不花额度。
+    function observe(a, last) {
+      if (a !== active || !last?.id) return;
+      const prior = a.last;
+      if (prior?.id === last.id && prior.status === last.status) return;
+      a.last = last;
+      clear(a);
+      if (last.status !== "completed" || last.automationKind != null || !prior || !editorAvailable(a)) return;
+      const finished = prior.status === "inProgress" && (prior.id === last.id || (last.started > 0 && prior.started === last.started));
+      // 极快的回合可能在两次扫描间完成，须同时验证开始时间和末轮变化。
+      if (!finished && !(prior.id !== last.id && last.started >= a.since)) return;
+      a.pending = last.id;
+      // 编辑器目标可能稍晚于回合状态就绪。这里只等待本地 UI，不重复请求供应商。
+      const check = () => { if (a === active && a.pending === last.id) scan(); };
+      queueMicrotask(check);
+      for (const delay of [120, 600, 1800, 4000]) ctx.setTimeout(check, delay);
+      ctx.setTimeout(() => { if (a.pending === last.id) a.pending = null; }, 4500);
+    }
+
+    async function discover() {
+      if (loading || attempts >= 4) return;
+      loading = true;
+      attempts += 1;
+      try {
+        native = bindings(await host.resolveRuntime());
+      } catch { /* 懒加载模块尚未就绪 */ }
+      if (disposed) return;
+      if (native) return scan();
+      if (attempts >= 4) return api.diagnostic("rspack_unavailable");
+      // 冷启动时扫描很密集，给懒加载模块实际留出初始化时间。
+      ctx.setTimeout(() => {
+        loading = false;
+        scan();
+      }, 1500);
+    }
+
+    function scan() {
+      try {
+        if (!enabled()) return detach();
+        const here = current();
+        if (!here) return detach();
+        if (!native) return void discover();
+        if (active && (active.id !== here.id || active.editor !== here.editor || active.controller.view.isDestroyed)) detach();
+        const pair = active ?? locate(here.editor, here.id);
+        if (!pair || !api.observePreference(native.enabled(pair.scope))) return detach();
+        if (!active) {
+          const a = active = { ...here, ...pair, since: Date.now() };
+          a.off = native.watch(a.scope, a.id, last => observe(a, last));
+        }
+        const a = active;
+        observe(a, native.lastTurn(a.scope, a.id));
+        if (a.abort && !valid(a, a.last?.id)) clear(a);
+        const turn = a.pending;
+        if (!turn) return;
+        // 只等原生目标就绪，已有草稿、正在组字或官方插件接管时放弃本轮。
+        if (!editorAvailable(a)) return clear(a);
+        if (!valid(a, turn)) return;
+        a.pending = null;
+        if (api.state.samples.has(a.id + "\u0000" + turn)) return;
+        void predict(a, turn);
+      } catch {
+        detach();
+        api.diagnostic("scan_failed");
+      }
+    }
+
+    api.state.detachComposer = detach;
+    ctx.on("dispose", () => {
+      disposed = true;
+      detach();
+      if (api.state.detachComposer === detach) delete api.state.detachComposer;
+    });
+    ctx.on("relayProfile/switched", detach);
+    ctx.on("settings/changed", scan);
+    ctx.on("settings/loaded", scan);
+    ctx.on("codex/turn/started", scan);
+    ctx.on("codex/turn/completed", scan);
+    for (const event of ["beforeinput", "compositionstart"]) {
+      ctx.listen(root, event, e => {
+        if (active?.editor.contains(e.target)) clear(active);
+      }, true);
+    }
+    ctx.onScan(scan);
+    ctx.on("ready", scan);
+  }
+
+  const adapter = { bindings, context, surface, install };
+  if (typeof window === "object") window.__codexPlusNativePredictionsRspack = adapter;
+  if (typeof module === "object" && module.exports) module.exports = adapter;
+})();
