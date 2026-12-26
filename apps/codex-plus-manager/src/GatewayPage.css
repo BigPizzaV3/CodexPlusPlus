@@ -3001,7 +3001,7 @@ body.gw-sorting * {
 }
 
 .shell .gw-usage-share em {
-  width: 42px;
+  min-width: 4em;
   color: var(--gw-mute);
   font-size: var(--fs-small);
   font-style: normal;

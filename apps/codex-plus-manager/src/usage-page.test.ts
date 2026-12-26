@@ -131,6 +131,22 @@ test("网关统计为空时仍提供直连用量入口，展开前不读取本�
   assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>本机会话（含直连）/);
 });
 
+test("有失败请求时成功率不进位到 100%，极小的非零命中和占比保留方向", async () => {
+  const totals = { ...counts, calls: 4096, errors: 1, inputTokens: 100_000, cachedTokens: 99_991 };
+  const html = await renderUsageViewWithSummary({
+    totals, days: [], byAgent: [], byModel: [], costs: [],
+    byProvider: [
+      { ...totals, calls: 4095, inputTokens: 99_990, key: "a", label: "A", cachedTokens: 99_990 },
+      { ...counts, calls: 1, inputTokens: 10, key: "b", label: "B", cachedTokens: 1 },
+    ],
+  });
+  assert.match(html, /成功 &gt;99\.9% · 1 失败/);
+  assert.match(html, /<em>&lt;0\.1%<\/em>/);
+  assert.match(html, /<em>&gt;99\.9%<\/em>/);
+  assert.match(html, /<span class="gw-usage-num">100%<\/span>/);
+  assert.doesNotMatch(html, /成功 100/);
+});
+
 test("用量页统计卡片各副标题在省略截断时均提供完整悬浮提示 (#3909)", async () => {
   const html = await renderUsageViewWithSummary({
     totals: {
@@ -183,7 +199,7 @@ test("用量页统计卡片在无费用与无推理 token 时同样保留副标�
     byAgent: [],
   });
 
-  assert.match(html, /<span class="cx-stat-hint" title="在供应商里填上价格后估算">在供应商里填上价格后估算<\/span>/);
+  assert.match(html, /<span class="cx-stat-hint" title="在供应商里填上价格后估算">设置单价后估算<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="12K 输入 · 6\.8K 输出">12K 输入 · 6\.8K 输出<\/span>/);
   assert.match(html, /<span class="cx-stat-hint" title="全部成功 · 生图 2 次">/);
   assert.match(html, /<span class="cx-stat-hint" title="新请求开始记录">新请求开始记录<\/span>/);

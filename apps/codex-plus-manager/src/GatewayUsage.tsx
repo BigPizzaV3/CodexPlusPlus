@@ -30,6 +30,7 @@ import {
 } from "./gateway-model";
 import { AGENT_ICONS, AgentIcon, Avatar, type Run } from "./gateway-ui";
 import { successRate } from "./hub-overview-model";
+import { formatUsagePercentValue } from "./usage-visuals-model";
 import { openRequestLog, requestLogAgent } from "./UsageTabs";
 import { TopbarActions } from "./TopbarActions";
 import { cachedProviderBalances, loadProviderBalances, subscribeProviderBalances } from "./provider-balances";
@@ -145,11 +146,11 @@ export function UsageView({ payload, busy, run, initialRange }: {
   const rate = totals ? successRate(totals) : null;
   const average = totals ? averageDuration(totals) : null;
   const cost = costText(summary?.costs);
-  const costHint = empty ? t("还没有请求") : cost ? t("按供应商价格估算") : t("在供应商里填上价格后估算");
-  const costHintTitle = cost ? t("按供应商里填写的价格") : costHint;
+  const costHint = empty ? t("还没有请求") : cost ? t("按供应商价格估算") : t("设置单价后估算");
+  const costHintTitle = empty ? costHint : cost ? t("按供应商里填写的价格") : t("在供应商里填上价格后估算");
   const tokenHint = tf("{0} 输入 · {1} 输出", [formatTokens(totals?.inputTokens ?? 0), formatTokens(totals?.outputTokens ?? 0)]);
   const tokenHintTitle = totals?.reasoningTokens ? `${tokenHint} · ${tf("推理 {0}", [formatTokens(totals.reasoningTokens)])}` : tokenHint;
-  const callHint = `${rate === null ? t("还没有请求") : totals?.errors ? tf("成功 {0}% · {1} 失败", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}${totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}`;
+  const callHint = `${rate === null ? t("还没有请求") : totals?.errors ? tf("成功 {0}% · {1} 失败", [formatUsagePercentValue(rate, 1), totals.errors]) : t("全部成功")}${totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}`;
   const groups: UsageGroup[] = split === "provider" ? summary?.byProvider ?? [] : split === "model" ? summary?.byModel ?? [] : summary?.byAgent ?? [];
   const tokenTotal = Math.max(1, groups.reduce((sum, group) => sum + group.inputTokens + group.outputTokens, 0));
   const usageCost = (group: UsageGroup) => costText(group.costs);
@@ -204,7 +205,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
           },
           {
             label: t("缓存命中"),
-            value: hit === null ? "—" : `${Math.round(hit * 100)}%`,
+            value: hit === null ? "—" : `${formatUsagePercentValue(hit)}%`,
             hint: hit === null ? t("没有输入") : tf("读取 {0}", [formatTokens(totals?.cachedTokens ?? 0)]),
           },
           {
@@ -316,12 +317,12 @@ export function UsageView({ payload, busy, run, initialRange }: {
                   <strong title={split === "model" || split === "provider" ? name : group.label}>{name || t("未知")}</strong>
                 </span>
                 <span className="gw-usage-share">
-                  <span className="gw-usage-bar"><i style={{ width: `${Math.max(2, share * 100)}%` }} /></span>
-                  <em>{share >= 0.995 ? "100%" : `${(share * 100).toFixed(share < 0.1 ? 1 : 0)}%`}</em>
+                  <span className="gw-usage-bar"><i style={{ width: `${share * 100}%` }} /></span>
+                  <em>{formatUsagePercentValue(share, share > 0 && share < 0.1 ? 1 : 0)}%</em>
                 </span>
                 <span className="gw-usage-num">{group.calls}</span>
                 <span className="gw-usage-num" title={tf("{0} 输入 · {1} 输出", [formatTokens(group.inputTokens), formatTokens(group.outputTokens)])}>{formatTokens(total)}</span>
-                <span className="gw-usage-num">{groupHit === null ? "—" : `${Math.round(groupHit * 100)}%`}</span>
+                <span className="gw-usage-num">{groupHit === null ? "—" : `${formatUsagePercentValue(groupHit)}%`}</span>
                 <span className="gw-usage-num" data-tone={group.errors ? "err" : undefined}>{group.errors || "—"}</span>
                 <span className="gw-usage-num">{usageCost(group) || "—"}</span>
               </div>
@@ -388,7 +389,7 @@ function AgentShare({ groups }: { groups: UsageGroup[] }) {
       </div>
       <div className="gw-usage-agents-legend">
         {groups.map((group) => (
-          <span key={group.key}><i data-agent={group.key} />{agentName(group.key)}<b>{Math.round((tokens(group) / total) * 100)}%</b></span>
+          <span key={group.key}><i data-agent={group.key} />{agentName(group.key)}<b>{formatUsagePercentValue(tokens(group) / total)}%</b></span>
         ))}
       </div>
     </div>

@@ -483,6 +483,8 @@ type RequestLogUsage = {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  /** 上游明确上报的零命中与旧记录里补的零值分开显示。 */
+  cachedTokensKnown?: boolean;
   reasoningTokens?: number;
   serviceTier?: string;
 };

@@ -5,6 +5,14 @@ export type UsageDimension = (typeof USAGE_DIMENSIONS)[number];
 export type UsageVisualFilters = Partial<Record<UsageDimension, string>>;
 export type UsageVisualMetric = "tokens" | "calls";
 
+/** 返回百分号前的数值。避免取整把极小的正值显示成 0%，或把未满的比例显示成 100%。 */
+export function formatUsagePercentValue(ratio: number, decimals: 0 | 1 = 0): string {
+  if (ratio > 0 && ratio < 0.001) return "<0.1";
+  if (ratio > 0.999 && ratio < 1) return ">99.9";
+  const nearLimit = (ratio > 0 && ratio < 0.01) || (ratio >= 0.99 && ratio < 1);
+  return (ratio * 100).toFixed(nearLimit ? 1 : decimals);
+}
+
 const MAX_DAYS = 53 * 7;
 const MAX_NAMED_NODES = 6;
 const DAY_MS = 86_400_000;

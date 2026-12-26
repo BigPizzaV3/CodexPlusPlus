@@ -17,9 +17,14 @@
   overflow: visible;
 }
 
+:root .shell .cx-stat:has(.hub-split-text) {
+  flex-grow: 1.25;
+}
+
 :root .shell .hub-split-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
   white-space: nowrap;
 }
 

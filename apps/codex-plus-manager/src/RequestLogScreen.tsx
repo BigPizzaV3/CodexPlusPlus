@@ -29,6 +29,7 @@ import {
   type UsageRange,
 } from "./gateway-model";
 import type { RequestLogFocus } from "./UsageTabs";
+import { formatUsagePercentValue } from "./usage-visuals-model";
 import { usePolling } from "./use-polling";
 import { Menu, MenuItem } from "./ManagementPages";
 import { errorText, tryWriteClipboardText } from "@/lib/utils";
@@ -73,21 +74,6 @@ function formatRequestLogTokens(value?: number | null) {
   return String(value);
 }
 
-/** 缓存命中率展示：≥99% 保留一位小数，只有完全命中才显示 100%。 */
-function formatRequestLogCacheHitRatio(
-  inputTokens?: number | null,
-  cachedTokens?: number | null,
-  ratio?: number | null,
-) {
-  const input = inputTokens ?? 0;
-  const cached = cachedTokens ?? 0;
-  if (input <= 0 || cached <= 0) return "-";
-  if (cached >= input) return "100%";
-  const percent = (ratio ?? cached / input) * 100;
-  if (percent >= 99) return `${percent.toFixed(1)}%`;
-  return `${Math.round(percent)}%`;
-}
-
 /** 会话 id 展示：UUIDv7 前缀按时间递增、容易重名，这里取末 8 位区分。 */
 function formatRequestLogSession(threadId?: string | null): string {
   const value = (threadId ?? "").trim();
@@ -98,8 +84,10 @@ function formatRequestLogSession(threadId?: string | null): string {
 function formatRequestLogDuration(durationMs: number) {
   if (!Number.isFinite(durationMs) || durationMs < 0) return "-";
   if (durationMs < 1000) return `${durationMs}ms`;
-  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)}s`;
-  return `${Math.floor(durationMs / 60_000)}m${Math.round((durationMs % 60_000) / 1000)}s`;
+  const tenths = Math.round(durationMs / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const seconds = Math.round(durationMs / 1000);
+  return `${Math.floor(seconds / 60)}m${seconds % 60}s`;
 }
 
 function requestLogRetryLabel(entry: RequestLogEntry) {
@@ -187,6 +175,10 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
   const [cancelPending, setCancelPending] = useState(false);
   const cancelling = cancelPending || entry.phase === "cancelling";
   const cancelled = !running && requestWasCancelled(entry);
+  const usage = entry.usage;
+  const cached = usage?.cachedTokens;
+  const cacheKnown = usage != null && cached != null && (cached > 0 || usage.cachedTokensKnown || entry.cacheHitRatio != null);
+  const hit = cacheKnown && usage.inputTokens > 0 ? entry.cacheHitRatio ?? cached / usage.inputTokens : null;
   const detailId = `request-log-detail-${entry.id}`;
   const purpose = requestPurpose(entry);
   const safeError = useMemo(() => maskRequestText(entry.error ?? ""), [entry.error]);
@@ -311,7 +303,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
           <span aria-colspan={4} className="request-log-error-cell" role="cell" title={errorSummary}>{errorSummary}</span>
         ) : (
           <>
-            <span className="request-log-muted" role="cell" title={running ? t("token 用量由上游在请求完成时返回，流式过程中无法准确统计") : ""}>
+            <span className="request-log-muted" role="cell" title={running ? t("token 用量由上游在请求完成时返回，流式过程中无法准确统计") : usage?.inputTokens?.toLocaleString(intlLocale())}>
               {running ? (isImageRequest(entry) ? t("生成中") : t("流式中")) : formatRequestLogTokens(entry.usage?.inputTokens)}
             </span>
             <span
@@ -319,7 +311,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
               role="cell"
               title={running
                 ? t("按流式增量估算，完成后会更新为准确值")
-                : ""}
+                : usage?.outputTokens?.toLocaleString(intlLocale())}
             >
               {running
                 ? entry.estimatedOutputTokens
@@ -327,19 +319,13 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                   : (isImageRequest(entry) ? t("生成中") : t("流式中"))
                 : formatRequestLogTokens(entry.usage?.outputTokens)}
             </span>
-            <span className="request-log-cache" role="cell">
+            <span className="request-log-cache" role="cell" title={!running && cacheKnown ? cached.toLocaleString(intlLocale()) : undefined}>
               {running ? (
                 <span className="request-log-muted">{(isImageRequest(entry) ? t("生成中") : t("流式中"))}</span>
-              ) : entry.usage?.cachedTokens ? (
+              ) : cacheKnown ? (
                 <>
-                  {formatRequestLogTokens(entry.usage.cachedTokens)}
-                  <small>
-                    {formatRequestLogCacheHitRatio(
-                      entry.usage.inputTokens,
-                      entry.usage.cachedTokens,
-                      entry.cacheHitRatio,
-                    )}
-                  </small>
+                  {formatRequestLogTokens(cached)}
+                  <small>{hit == null ? "-" : `${formatUsagePercentValue(hit)}%`}</small>
                 </>
               ) : "-"}
             </span>

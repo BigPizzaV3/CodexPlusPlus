@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatMoney, formatRequestCost, formatTokens, type UsageCost, type UsageRange } from "./gateway-model";
+import { formatUsagePercentValue } from "./usage-visuals-model";
 import { intlLocale, t, tf } from "./i18n";
 
 type SessionTotals = {
@@ -33,7 +34,7 @@ function Counts({ totals }: { totals: SessionTotals }) {
       <td title={inputTokens.toLocaleString(intlLocale())}>{formatTokens(inputTokens)}</td>
       <td title={outputTokens.toLocaleString(intlLocale())}>{formatTokens(outputTokens)}</td>
       <td title={cachedTokens === null ? t("部分记录缺少缓存计数。") : cachedTokens.toLocaleString(intlLocale())}>
-        {known ? formatTokens(cachedTokens) + " · " + Math.round(cachedTokens / inputTokens * 100) + "%" : "—"}
+        {known ? `${formatTokens(cachedTokens)} · ${formatUsagePercentValue(cachedTokens / inputTokens)}%` : "—"}
       </td>
       <td title={partial ? tf("可计价 {0} Tokens", [pricedTokens.toLocaleString(intlLocale())]) : undefined}>
         {cost || "—"}{partial ? "*" : ""}

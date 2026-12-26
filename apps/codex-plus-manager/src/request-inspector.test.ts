@@ -221,6 +221,32 @@ test("文本、截断 JSON、SSE、路径与错误摘要过滤常见凭据，保
   assert.equal(maskRequestText('{"input_tokens": 5, "max_tokens": 6}'), '{"input_tokens": 5, "max_tokens": 6}');
 });
 
+test("请求日志区分缓存未上报、零值和部分命中，耗时取整时向分钟进位", async () => {
+  const ui = gatewayUI(async () => ({ status: "ok", entries: [{ ...capture, success: true }] }));
+  const render = ui.mount(ui.RequestLogScreen);
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+  const row = find(render(), p => p.entry?.id === capture.id);
+  const draw = (cachedTokens: number, cachedTokensKnown?: boolean) => ui.mount((row.type as any).type, {
+    ...row.props,
+    entry: {
+      ...row.props.entry, durationMs: 119_800, firstTokenMs: 59_980,
+      usage: { inputTokens: 100_000, outputTokens: 14, cachedTokens, cachedTokensKnown },
+    },
+  })();
+  const cache = (count: number, known?: boolean) => find(draw(count, known), p => p.className === "request-log-cache");
+  assert.equal(text(cache(0)), "-");
+  assert.equal(text(cache(0, false)), "-");
+  assert.equal(text(cache(0, true)), "00%");
+  assert.equal(text(cache(1, true)), "1<0.1%");
+  assert.equal(text(cache(99_999)), "100.0k>99.9%");
+  assert.equal(text(cache(100_000, true)), "100.0k100%");
+  assert.equal(cache(99_999).props.title, "99,999");
+  const time = find(draw(0), p => p.className === "request-log-duration");
+  assert.equal(text(time), "2m0s首字 1m0s");
+});
+
 test("展开失败日志优先显示脱敏摘要，错误详情、悬停提示和路径不回显凭据", async () => {
   const ui = gatewayUI(async command => {
     assert.equal(command, "load_request_logs");
