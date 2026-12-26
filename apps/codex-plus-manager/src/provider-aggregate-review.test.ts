@@ -139,6 +139,66 @@ describe("provider and gateway recovery on the same turn", () => {
     return env;
   }
 
+  it("uses the active gateway for a saved official resume after provider sync", async () => {
+    for (const status of ["idle", "notLoaded"] as const) {
+      for (const input of [{ modelProvider: "openai" }, { model_provider: "openai" },
+        { config: { model_provider: "openai", model_reasoning_effort: "high" } }]) {
+        const env = runtime("pureApi", "openai", status);
+        env.settings.relayProfiles[0].id = env.settings.activeRelayId = "codex-plus-gateway";
+        const params = { threadId: "thread", model: "chosen-model", ...input };
+        const original = structuredClone(params);
+        const frame = ["push", ["pipeline", -19, ["resumeThread"], [params]]];
+        const plan = env.resumePlan(frame, "local", null);
+        const next = await plan.before(params, true, frame, new AbortController().signal);
+        assert.equal(env.preparations.length, 1);
+        assert.equal(env.state.indexedProvider, "custom");
+        assert.equal(next.modelProvider, "custom");
+        assert.equal(next.model_provider, undefined);
+        assert.equal(next.config?.model_provider, undefined);
+        assert.equal(next.config?.model_reasoning_effort, params.config?.model_reasoning_effort);
+        assert.equal(next.model, "chosen-model");
+        assert.deepEqual(params, original);
+        if (status === "idle") assert.equal(env.state.connectedProvider, "custom");
+      }
+    }
+  });
+
+  it("clears stale official overrides from direct resumes after the index was already aligned", async () => {
+    const env = runtime("pureApi", "custom", "notLoaded");
+    env.settings.relayProfiles[0].id = env.settings.activeRelayId = "codex-plus-gateway";
+    const params = { threadId: "thread", model: "chosen-model",
+      config: { model_provider: "openai", model_reasoning_effort: "high" } };
+    const resumed = await env.client.sendRequest("thread/resume", params);
+    assert.equal(resumed.modelProvider, "custom");
+    assert.equal(resumed.model, "chosen-model");
+    assert.equal(resumed.reasoningEffort, "high");
+    assert.equal(env.calls.at(-1)?.params.config.model_provider, undefined);
+    assert.equal(params.config.model_provider, "openai");
+    assert.deepEqual(env.preparations, []);
+  });
+
+  it("ignores a stale official provider on the first turn after switching to the gateway", async () => {
+    const env = await switchedGateway();
+    const candidate = { executionHostId: "local", conversationId: "thread",
+      resume: { conversationId: "thread", modelProvider: "openai" },
+      start: { request: { threadId: "thread", input: [[]], model: "chosen-model", effort: "high" } } };
+    await env.plan(["resolve", 1, candidate]).before("thread", true, candidate, new AbortController().signal);
+    assert.equal(env.state.connectedProvider, "custom");
+    assert.equal(env.preparations.length, 1);
+    const resume = env.calls.find((call) => call.method === "thread/resume");
+    assert.equal(resume?.params.model, "chosen-model");
+    assert.equal(resume?.params.config.model_reasoning_effort, "high");
+  });
+
+  it("points to provider sync instead of forcing a cold official thread onto the gateway", async () => {
+    const env = runtime("pureApi", "openai", "notLoaded", false);
+    env.settings.relayProfiles[0].id = env.settings.activeRelayId = "codex-plus-gateway";
+    await assert.rejects(env.client.sendRequest("thread/resume", { threadId: "thread" }),
+      /切换供应商时同步会话归属/);
+    assert.deepEqual(env.preparations, []);
+    assert.equal(env.calls.some((call) => call.method === "thread/resume"), false);
+  });
+
   for (const mode of ["direct", "candidate"]) {
     it(`recovers the provider and gateway once through the ${mode} path`, async () => {
       const env = await switchedGateway();

@@ -704,6 +704,13 @@
             (reqMethod, reqParams, reqOptions) => client.sendRequest(reqMethod, reqParams, reqOptions), client, null, signal,
             false, previousManaged || inspectManaged);
           signal?.throwIfAborted();
+          if (prepared?.staleOfficial && dataOnly) {
+            // 参数已解码成副本，保留模型、推理档位和上下文，只更新已对齐的供应商。
+            params.modelProvider = prepared.targetProvider;
+            delete params.model_provider;
+            if (params.config?.model_provider === "openai") delete params.config.model_provider;
+            nextWireParams = codexPlusRpcEncode(params);
+          }
           if (prepared && dataOnly && method === "resumeConversation") {
             const cached = await client.getConversation(params.conversationId);
             signal?.throwIfAborted();
