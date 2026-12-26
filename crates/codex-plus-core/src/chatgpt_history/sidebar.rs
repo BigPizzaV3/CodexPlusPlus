@@ -144,8 +144,14 @@ mod tests {
                         let browser = if stage == 4 && changed { "restarted" } else { "original" };
                         json!({"Browser":"desktop", "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/browser/{browser}")})
                     } else {
-                        json!([{"type":"page", "id":"main", "url":"app://-/index.html",
-                            "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/main")}])
+                        // Recreating the auxiliary page during a read must not invalidate the main page.
+                        let dictation = format!("dictation-{stage}");
+                        json!([
+                            {"type":"page", "id":dictation, "url":"app://-/index.html?initialRoute=%2Fglobal-dictation",
+                             "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/{dictation}")},
+                            {"type":"page", "id":"main", "url":"app://-/index.html",
+                             "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/main")}
+                        ])
                     }.to_string();
                     let mut request = [0; 4096];
                     assert!(peer.read(&mut request).await.unwrap() > 0);
