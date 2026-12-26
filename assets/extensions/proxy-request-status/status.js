@@ -92,6 +92,22 @@
     return String(value || "").replace(/^local:/, "").trim();
   }
 
+  // /proxy-status 的 relayName 随实际发送的候选更新。隐藏本地转发层，避免把它当成账号。
+  function codexPlusProxyStatusRoute(request) {
+    const relay = String(request.relayName || "").trim();
+    const model = String(request.model || "").trim();
+    const name = relay === "Codex++ 本地服务" ? "" : relay;
+    const bare = relay && model.startsWith(relay + "/") ? model.slice(relay.length + 1) : model;
+    // 显式模型的前缀也可能含邮箱。只在展示层脱敏，不改动提供给其他拓展的原始快照。
+    return [name, bare].filter(Boolean).map((value) => value.replace(
+      /[^\s/@·]+@[^\s/@·]+/gu,
+      (email) => {
+        const local = Array.from(email.split("@")[0]);
+        return local.length > 4 ? local.slice(0, 2).join("") + "****" + local.slice(-2).join("") : local[0] + "****";
+      },
+    ));
+  }
+
   function codexPlusProxyStatusText() {
     const language = (document.documentElement?.lang || navigator.language || "").toLowerCase();
     const zh = language.startsWith("zh");
@@ -251,8 +267,7 @@
     const lastErrorMessage = String(lastAttempt?.message || "").trim();
     const lastError = lastErrorCode || lastErrorMessage.slice(0, 80);
 
-    const meta = [];
-    if (request.model) meta.push(String(request.model));
+    const meta = codexPlusProxyStatusRoute(request);
     const startedAtMs = Number(request.startedAtMs) || 0;
     if (startedAtMs > 0) meta.push(codexPlusProxyStatusFormatDuration(codexPlusProxyStatusState.nowMs - startedAtMs));
     const estimated = Number(request.estimatedOutputTokens) || 0;
