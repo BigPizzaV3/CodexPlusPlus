@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
+pub(crate) mod buffered_chat;
 pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
@@ -938,14 +939,19 @@ fn auto_retry_skip_for_invalid_encrypted_content(status_code: u16, body: &[u8]) 
 async fn buffer_upstream_error_response(
     mut response: reqwest::Response,
     limit: usize,
-) -> (Vec<u8>, reqwest::Response) {
+    wait: Option<crate::launcher::UpstreamWait<'_>>,
+) -> anyhow::Result<(Vec<u8>, reqwest::Response)> {
     let status = response.status();
     let version = response.version();
     let headers = response.headers().clone();
     let mut body: Vec<u8> = Vec::new();
     let mut chunks = Vec::new();
     while body.len() < limit {
-        match response.chunk().await {
+        let next = match wait {
+            Some(wait) => wait.run(response.chunk()).await.map_err(buffered_chat::Aborted)?,
+            None => response.chunk().await,
+        };
+        match next {
             Ok(Some(chunk)) => {
                 body.extend_from_slice(&chunk);
                 chunks.push(Ok(chunk));
@@ -966,7 +972,7 @@ async fn buffer_upstream_error_response(
     *rebuilt.status_mut() = status;
     *rebuilt.version_mut() = version;
     *rebuilt.headers_mut() = headers;
-    (body, reqwest::Response::from(rebuilt))
+    Ok((body, reqwest::Response::from(rebuilt)))
 }
 
 /// 构造一次失败尝试的日志摘要；message 只保留前 200 字符，避免日志膨胀。
@@ -3469,7 +3475,7 @@ impl UpstreamProxyResponse {
             return Ok(bytes);
         }
         let remaining = UPSTREAM_ERROR_BODY_READ_LIMIT.saturating_sub(prefix.len());
-        let body = read_truncated_upstream_body(&mut response, remaining).await?;
+        let body = read_truncated_upstream_body(&mut response, remaining, None).await?;
         if prefix.is_empty() {
             return Ok(body);
         }
@@ -4467,9 +4473,15 @@ pub(crate) const UPSTREAM_ERROR_BODY_READ_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) async fn read_truncated_upstream_body(
     response: &mut reqwest::Response,
     limit: usize,
+    wait: Option<crate::launcher::UpstreamWait<'_>>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+    loop {
+        let next = match wait {
+            Some(wait) => wait.run(response.chunk()).await.map_err(buffered_chat::Aborted)?,
+            None => response.chunk().await,
+        };
+        let Some(chunk) = next.map_err(reqwest::Error::without_url)? else { break };
         let room = limit.saturating_sub(body.len());
         if chunk.len() >= room {
             body.extend_from_slice(&chunk[..room]);
@@ -5348,7 +5360,7 @@ impl ChatSseToResponsesConverter {
         }
 
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
-            if at_eof {
+            if at_eof || self.state.hold_tools {
                 self.fail_incomplete_into(output);
             }
             return;
@@ -5628,7 +5640,7 @@ pub async fn open_responses_proxy_request_for_relay(
 const EXTENSION_RETRY_LIMIT: usize = 3;
 
 #[allow(clippy::too_many_arguments)]
-async fn open_responses_proxy_request_with_settings_and_user_agent(
+pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
     body: &str,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
@@ -6040,6 +6052,8 @@ async fn open_responses_proxy_request_once(
     let mut merge_namespaces_for = None;
     // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
     let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
+    // 仅在整段缓冲的 Chat 工具批次校验失败后重放一次已改写的请求。
+    let mut chat_replay = None;
     // #3879：哪个候选已经做过 413 缩小重发。每个候选最多一轮，重跑同一候选时不再做。
     let mut payload_shrink_attempted_for: Option<usize> = None;
     let mut request_trace = crate::request_log::RequestTrace {
@@ -6057,6 +6071,8 @@ async fn open_responses_proxy_request_once(
         let attempt = candidate_index;
         candidate_index += 1;
         let relay = relays[attempt].clone();
+        let retrying_chat = chat_replay.is_some();
+        let is_stream = is_stream && !retrying_chat;
         // 工具拒收重发：直接用上一次实际发出的请求体，不再过中间件和兼容改写，免得改写两遍。
         let tool_replay = tool_retry.begin_attempt(attempt);
         let replaying_tool_request = tool_replay.is_some();
@@ -6474,7 +6490,7 @@ async fn open_responses_proxy_request_once(
         {
             upstream_context["__credential"] = json!({ "apiKey": relay.api_key.trim(), "protocol": relay.protocol });
         }
-        if let Some(body) = tool_replay {
+        if let Some(body) = tool_replay.or_else(|| chat_replay.take()) {
             upstream_body = body;
         } else if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
         .await
@@ -6555,6 +6571,18 @@ async fn open_responses_proxy_request_once(
                 exec_adapted: false, exec_outcome: None, websocket, response,
             });
         }
+        // 即使重试预算已经用尽，也要检查最后一批工具。错误体预读与成功流共用取消和空闲时限。
+        let buffer_chat = buffered_mode
+            && auto_retry.is_some()
+            && (is_stream || retrying_chat)
+            && wire_api == UpstreamWireApi::ChatCompletions
+            && !is_compaction_request
+            && !experimental_local_compaction
+            && !web_search_execution
+            && upstream_body["tools"].as_array().is_some_and(|tools| {
+                !tools.is_empty() && tools.iter().all(|tool| tool["type"] == "function")
+            });
+        let chat_wait = buffer_chat.then(|| crate::launcher::UpstreamWait::new(live_request_id, &settings));
         let mut key = None;
         let mut exec_adapted = forced_adapted;
         let send = async {
@@ -6580,7 +6608,7 @@ async fn open_responses_proxy_request_once(
             send_responses_upstream_request_with_context_1m(
                 &relay, &endpoint, &upstream_body, wire_api, is_stream,
                 original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                header_timeout, requested_context_1m,
+                header_timeout, requested_context_1m, chat_wait,
             ).await
         };
         // 网关在候选循环中监听取消。直连搜索首轮尚未进入流转发，取消时直接退出，
@@ -6598,6 +6626,7 @@ async fn open_responses_proxy_request_once(
         };
         let mut upstream = match sent {
             Ok(upstream) => upstream,
+            Err(error) if error.is::<buffered_chat::Aborted>() => return Err(error),
             Err(error) if local_memory_pressure_of(&error).is_some() => {
                 // 本机连请求体都序列化不出来：不是上游的错，不记失败、不切换候选。
                 let pressure = local_memory_pressure_of(&error).unwrap_or(LocalMemoryPressure { written_bytes: 0 });
@@ -6681,6 +6710,7 @@ async fn open_responses_proxy_request_once(
                         official_credential.as_ref(),
                         header_timeout,
                         requested_context_1m,
+                        chat_wait,
                     )
                         .await
                     };
@@ -6730,7 +6760,7 @@ async fn open_responses_proxy_request_once(
 
         // #3879：第三方中转回 413 Payload Too Large：有限次数地缩小请求体（图片转 JPEG / Zstd）后重发。
         // 每个候选只做一轮，连同最初的 413 最多 3 次上游请求；官方端点与本机一跳不做。
-        if status_code == 413
+        if status_code == 413 && !retrying_chat
             && payload_shrink_attempted_for != Some(attempt)
             && payload_shrink_eligible(&relay, &endpoint, official_member)
         {
@@ -6747,8 +6777,9 @@ async fn open_responses_proxy_request_once(
                 header_timeout,
                 upstream,
                 requested_context_1m,
+                chat_wait,
             ))
-            .await;
+            .await?;
             upstream = recovery.response;
             status_code = upstream.status().as_u16();
             content_type = upstream
@@ -6963,7 +6994,7 @@ async fn open_responses_proxy_request_once(
                     upstream = send_responses_upstream_request_with_context_1m(
                         &relay, &endpoint, &adapted, wire_api, is_stream,
                         original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-                        header_timeout, requested_context_1m,
+                        header_timeout, requested_context_1m, None,
                     ).await?;
                 }
                 Ok::<_, anyhow::Error>(upstream)
@@ -7241,6 +7272,7 @@ async fn open_responses_proxy_request_once(
                 official_credential.as_ref(),
                 header_timeout,
                 requested_context_1m,
+                None,
             )
             .await
             {
@@ -7278,6 +7310,47 @@ async fn open_responses_proxy_request_once(
                 .to_string();
             upstream_reasoning_included = wire_api == UpstreamWireApi::Responses
                 && response_includes_upstream_reasoning(&upstream);
+        }
+
+        let mut checked_chat_body = None;
+        let mut skip_chat_http_retry = retrying_chat;
+        if let Some(wait) = chat_wait && !upstream.status().is_success() {
+            upstream = buffered_chat::read_error_response(upstream, wait).await?;
+        } else if let Some(wait) = chat_wait {
+            match Box::pin(buffered_chat::read_and_check(
+                &mut upstream, &upstream_body, &request_json, wait, live_request_id,
+            )).await? {
+                Ok(checked) => {
+                    request_trace.first_output_at_ms = checked.first_output_at_ms;
+                    request_trace.buffered_chat_usage = Some(checked.usage);
+                    checked_chat_body = Some(checked.body);
+                }
+                Err(failure) => {
+                    if !retrying_chat && !has_more_candidates && !gateway_has_more
+                        && let Some(reason) = failure.retry_reason()
+                        && let Some(delay) = schedule_proxy_auto_retry(
+                            &mut auto_retry, &relay, request_attempt, &reason,
+                            crate::gateway::key_pool::retry_after(upstream.headers()),
+                            &mut retry_reasons, live_request_id,
+                        ).await
+                    {
+                        let detail = attempt_detail(request_attempt, Some(failure.code()), None, delay);
+                        if let Some(id) = live_request_id {
+                            crate::request_log::update_running_attempt_detail(id, detail.clone());
+                        }
+                        request_trace.attempt_details.push(detail);
+                        if failure.switch_to_nonstream() {
+                            chat_replay = Some(buffered_chat::nonstream_body(upstream_body));
+                        }
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    upstream = failure.response()?;
+                    status_code = upstream.status().as_u16();
+                    content_type = "application/json".into();
+                    skip_chat_http_retry = true;
+                }
+            }
         }
 
         // 内置兼容回退也可能重建请求体；最终返回的 trace 绑定最后一次发送。
@@ -7322,8 +7395,8 @@ async fn open_responses_proxy_request_once(
             let mut owner_conflict = false;
             if status_code == 409 {
                 let (body, rebuilt) =
-                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT)
-                        .await;
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT, chat_wait)
+                        .await?;
                 upstream = rebuilt;
                 owner_conflict =
                     crate::gateway::key_pool::is_encrypted_agent_owner_conflict(status_code, &body);
@@ -7358,12 +7431,12 @@ async fn open_responses_proxy_request_once(
                 );
                 continue;
             }
-            if status_code == 429
+            if status_code == 429 && !retrying_chat
                 && let Some((key, model, wait)) = concurrency_wait.as_mut()
             {
                 let headers = upstream.headers().clone();
                 let (body, rebuilt) =
-                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT, chat_wait).await?;
                 upstream = rebuilt;
                 if crate::gateway::key_pool::is_concurrency_limited(status_code, &body)
                     && let Some(delay) =
@@ -7415,6 +7488,7 @@ async fn open_responses_proxy_request_once(
             let payload_shrink_exhausted =
                 status_code == 413 && payload_shrink_attempted_for == Some(attempt);
             if !owner_conflict
+                && !skip_chat_http_retry
                 && let Some(retry) = auto_retry.as_ref().filter(|retry| {
                     retry.retries_status(status_code)
                         && !(gateway_forced && status_code == 429)
@@ -7427,7 +7501,7 @@ async fn open_responses_proxy_request_once(
                 // 不重试时把重建的响应（原状态码、响应头、响应体）原样交回。
                 let headers = upstream.headers().clone();
                 let (body, rebuilt) =
-                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT).await;
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT, chat_wait).await?;
                 upstream = rebuilt;
                 let class = crate::gateway::key_pool::classify_failure(status_code, &headers, &body);
                 let (message, _, code, _) = upstream_error_parts(status_code, &content_type, &body);
@@ -7479,6 +7553,9 @@ async fn open_responses_proxy_request_once(
                         crate::request_log::update_running_attempt_detail(id, detail.clone());
                     }
                     request_trace.attempt_details.push(detail);
+                    if buffer_chat && status_code == 502 && code == "empty_response" {
+                        chat_replay = Some(buffered_chat::nonstream_body(upstream_body));
+                    }
                     candidate_index = attempt;
                     continue 'request_attempts;
                 }
@@ -7491,6 +7568,27 @@ async fn open_responses_proxy_request_once(
         {
             // buffered 模式会提前返回，也必须记录普通请求的逻辑上下文字段。
             local_compaction::remember(key, cache_context, exec_adapted);
+        }
+        if let Some(body) = checked_chat_body {
+            request_trace.attempts = request_attempt as u32;
+            fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
+            return Ok(UpstreamProxyResponse {
+                status_code,
+                content_type: "text/event-stream".to_string(),
+                is_stream: true,
+                wire_api: UpstreamWireApi::Responses,
+                compaction: false,
+                native_compaction_passthrough: false,
+                upstream_reasoning_included: false,
+                buffered_body: Some(body),
+                stream_prefix: Vec::new(),
+                request_trace: Some(request_trace),
+                response: None,
+                exec_adapted: false,
+                exec_outcome: None,
+                websocket: None,
+                web_search_context: None,
+            });
         }
         // 200 的流式响应也可能带着 response.failed（官方 server_overloaded
         // 就是先回 200 再在流里失败）。开了「请求避震」时在向 Codex 写出任何字节前先预读；
@@ -11266,7 +11364,7 @@ pub(crate) async fn recover_payload_too_large(
     session_headers: ProxySessionHeaders<'_>,
     header_timeout: Option<Duration>,
     original: reqwest::Response,
-) -> PayloadTooLargeRecovery {
+) -> anyhow::Result<PayloadTooLargeRecovery> {
     recover_payload_too_large_with_context_1m(
         relay,
         endpoint,
@@ -11279,6 +11377,7 @@ pub(crate) async fn recover_payload_too_large(
         header_timeout,
         original,
         false,
+        None,
     )
     .await
 }
@@ -11296,9 +11395,10 @@ async fn recover_payload_too_large_with_context_1m(
     header_timeout: Option<Duration>,
     original: reqwest::Response,
     requested_context_1m: bool,
-) -> PayloadTooLargeRecovery {
+    chat_wait: Option<crate::launcher::UpstreamWait<'_>>,
+) -> anyhow::Result<PayloadTooLargeRecovery> {
     // 先把原 413 读进内存：可能要原样交回，期间连接被对端关掉也不丢正文。
-    let (_, original) = buffer_upstream_error_response(original, PAYLOAD_TOO_LARGE_BODY_LIMIT).await;
+    let (_, original) = buffer_upstream_error_response(original, PAYLOAD_TOO_LARGE_BODY_LIMIT, chat_wait).await?;
     let raw_bytes = json_encoded_len(upstream_body);
     let images = inspect_inline_images(upstream_body);
     let mut recovery = PayloadTooLargeRecovery {
@@ -11341,14 +11441,14 @@ async fn recover_payload_too_large_with_context_1m(
         let Ok((mut response, compressed, sent)) = attempt else {
             recovery.action = "zstd_probe_send_failed";
             recovery.extra_sends = 1;
-            return recovery;
+            return Ok(recovery);
         };
         recovery.extra_sends = 1;
         let status = response.status().as_u16();
         let mut rejected = status == 415;
         if status == 400 {
             let (probe, rebuilt) =
-                buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+                buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1, chat_wait).await?;
             response = rebuilt;
             rejected = upstream_rejects_zstd_probe(status, &probe);
         }
@@ -11359,7 +11459,7 @@ async fn recover_payload_too_large_with_context_1m(
             recovery.zstd = compressed;
             recovery.action = if shrunk.is_some() { "image_shrink_zstd_retry" } else { "zstd_retry" };
             recovery.shrunk_body = shrunk;
-            return recovery;
+            return Ok(recovery);
         }
         drop(response);
         remember_zstd_unsupported(&relay.id);
@@ -11376,7 +11476,7 @@ async fn recover_payload_too_large_with_context_1m(
         let Some(shrunk_body) = shrunk else {
             // 没有更小的东西可发：交回原来的 413，不把它换成费解的 400 / 415。
             recovery.action = "zstd_rejected_original_413";
-            return recovery;
+            return Ok(recovery);
         };
         match send_payload_attempt(
             relay, endpoint, &shrunk_body, wire_api, is_stream,
@@ -11395,10 +11495,10 @@ async fn recover_payload_too_large_with_context_1m(
             Err(_) => recovery.action = "image_shrink_send_failed",
         }
         recovery.extra_sends = 2;
-        return recovery;
+        return Ok(recovery);
     }
     let Some(shrunk_body) = shrunk else {
-        return recovery;
+        return Ok(recovery);
     };
     // 已用过 Zstd（或已知不支持）：照这家原来的压缩设置，用压小后的请求体发一次；
     // 若用户开了 Zstd 且压小后过了网关 413 却被后端以 415 / 400 拒收压缩正文，
@@ -11420,7 +11520,7 @@ async fn recover_payload_too_large_with_context_1m(
                     zstd_rejected = true;
                 } else if status == 400 {
                     let (probe, rebuilt) =
-                        buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+                        buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1, chat_wait).await?;
                     response = rebuilt;
                     zstd_rejected = upstream_rejects_zstd_probe(status, &probe);
                 }
@@ -11431,7 +11531,7 @@ async fn recover_payload_too_large_with_context_1m(
                 recovery.zstd = compressed;
                 recovery.shrunk_body = Some(shrunk_body);
                 recovery.action = "image_shrink_retry";
-                return recovery;
+                return Ok(recovery);
             }
             drop(response);
             remember_zstd_unsupported(&relay.id);
@@ -11447,7 +11547,7 @@ async fn recover_payload_too_large_with_context_1m(
             );
             if json_encoded_len(&shrunk_body) >= raw_bytes {
                 recovery.action = "zstd_rejected_original_413";
-                return recovery;
+                return Ok(recovery);
             }
             match send_payload_attempt(
                 relay, endpoint, &shrunk_body, wire_api, is_stream,
@@ -11472,7 +11572,7 @@ async fn recover_payload_too_large_with_context_1m(
             recovery.action = "image_shrink_send_failed";
         }
     }
-    recovery
+    Ok(recovery)
 }
 
 async fn send_responses_upstream_request(
@@ -11499,6 +11599,7 @@ async fn send_responses_upstream_request(
         official_credential,
         header_timeout,
         false,
+        None,
     )
     .await
 }
@@ -11516,6 +11617,7 @@ async fn send_responses_upstream_request_with_context_1m(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     header_timeout: impl Into<Option<Duration>>,
     requested_context_1m: bool,
+    chat_wait: Option<crate::launcher::UpstreamWait<'_>>,
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
     let want_zstd = relay.compresses_zstd_request_body()
@@ -11538,7 +11640,8 @@ async fn send_responses_upstream_request_with_context_1m(
             fallback_reason = Some("415");
         } else if status == reqwest::StatusCode::BAD_REQUEST {
             // 多探测一个字节以识别超限正文。未命中时把已读前缀和剩余流一起交还。
-            let (body, rebuilt) = buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+            let (body, rebuilt) =
+                buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1, chat_wait).await?;
             response = rebuilt;
             if upstream_rejects_compressed_body_json(&body) {
                 fallback_reason = Some("400-invalid_json");
@@ -12418,6 +12521,7 @@ struct ToolCallState {
     added: bool,
     done: bool,
     final_input_event_sent: bool,
+    pending_extra_content: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -12433,6 +12537,9 @@ struct ChatSseState {
     reasoning: ReasoningItemState,
     inline_think: InlineThinkState,
     tools: BTreeMap<usize, ToolCallState>,
+    /// 整段缓冲时等全批校验通过再分配 ID、发布工具事件和写入签名缓存。
+    hold_tools: bool,
+    conflicting_tool_fragments: bool,
     output_items: Vec<(u32, Value)>,
     latest_usage: Option<Value>,
     /// 上游原始 usage，逐块合并：Anthropic 的输入在 message_start、输出在 message_delta 里分开到。
@@ -12466,6 +12573,8 @@ impl Default for ChatSseState {
             reasoning: ReasoningItemState::default(),
             inline_think: InlineThinkState::default(),
             tools: BTreeMap::new(),
+            hold_tools: false,
+            conflicting_tool_fragments: false,
             output_items: Vec::new(),
             latest_usage: None,
             upstream_usage: None,
@@ -12588,11 +12697,16 @@ impl ChatSseState {
             {
                 self.flush_inline_think_at_boundary_into(output);
                 self.finalize_reasoning_into(output);
-                for tool_call in tool_calls {
-                    self.push_tool_call_delta_into(tool_call, output);
+                for (position, tool_call) in tool_calls.iter().enumerate() {
+                    self.push_tool_call_delta_into(tool_call, position, output);
                 }
                 // 遇到工具后的正文属于新的消息，不能复用已结束的文本项或推理项。
                 self.finalize_text_into(output);
+            } else if self.hold_tools
+                && let Some(function) = delta.get("function_call").filter(|value| value.is_object())
+            {
+                let call = json!({"id": function["id"], "function": function});
+                self.push_tool_call_delta_into(&call, 0, output);
             }
         }
 
@@ -12779,8 +12893,10 @@ impl ChatSseState {
         );
     }
 
-    fn push_tool_call_delta_into(&mut self, tool_call: &Value, output: &mut String) {
-        let chat_index = tool_call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    fn push_tool_call_delta_into(&mut self, tool_call: &Value, position: usize, output: &mut String) {
+        let fallback = if self.hold_tools { position } else { 0 };
+        let chat_index = tool_call.get("index").and_then(Value::as_u64)
+            .map(|index| index as usize).unwrap_or(fallback);
         let id_delta = tool_call
             .get("id")
             .and_then(Value::as_str)
@@ -12790,11 +12906,11 @@ impl ChatSseState {
             .get("name")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let args_delta = function
-            .get("arguments")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let args_delta = match function.get("arguments") {
+            Some(Value::String(text)) => text.clone(),
+            Some(value) if self.hold_tools && !value.is_null() => value.to_string(),
+            _ => String::new(),
+        };
 
         let mut should_add = false;
         let mut output_index = None;
@@ -12803,6 +12919,14 @@ impl ChatSseState {
 
         {
             let state = self.tools.entry(chat_index).or_default();
+            // 同一个 index 的不同工具不能拼成一个可执行调用。空值和相同的重发片段仍可继续。
+            if self.hold_tools && (
+                id_delta.as_ref().is_some_and(|id| !id.trim().is_empty() && !state.call_id.is_empty() && id != &state.call_id)
+                || name_delta.as_ref().is_some_and(|name| !name.is_empty() && !state.name.is_empty() && name != &state.name)
+            ) {
+                self.conflicting_tool_fragments = true;
+                return;
+            }
             if state.call_id.is_empty()
                 && let Some(id) = id_delta.as_deref().filter(|id| !id.trim().is_empty())
             {
@@ -12812,7 +12936,11 @@ impl ChatSseState {
             }
             // 流式场景下 thought_signature/extra_content 通常随首个分片到达，
             // 此时 call_id 已就位；按 call_id 记住，供下一轮回传（issue #332/#1012）。
-            if !state.call_id.is_empty() {
+            if self.hold_tools {
+                if let Some(extra) = tool_call_extra_content(tool_call) {
+                    state.pending_extra_content = Some(extra);
+                }
+            } else if !state.call_id.is_empty() {
                 remember_tool_call_extra_content(&state.call_id, tool_call);
             }
             if let Some(name) = name_delta {
@@ -12822,6 +12950,9 @@ impl ChatSseState {
             }
             if !args_delta.is_empty() {
                 state.arguments.push_str(&args_delta);
+            }
+            if self.hold_tools {
+                return;
             }
 
             // Custom tool output items must use the `ctc_` ID namespace. Some
@@ -13262,6 +13393,14 @@ impl ChatSseState {
                 state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
                 let added_item = tool_call_added_item(state, assigned, &self.tool_context);
                 push_sse(output, "response.output_item.added", added_item);
+                if self.hold_tools {
+                    if let Some(extra) = state.pending_extra_content.take()
+                        && let Ok(mut cache) = tool_call_extra_content_cache().lock()
+                    {
+                        cache.remember(&state.call_id, extra);
+                    }
+                    push_tool_call_delta_sse(output, state, assigned, &state.arguments, &self.tool_context);
+                }
             }
 
             let state = self.tools.get_mut(&key).expect("tool state exists");
@@ -13343,6 +13482,13 @@ impl ChatSseState {
     }
 
     fn failed_with_code(&mut self, output: &mut String, message: String, error_type: Option<String>, code: Option<&str>) {
+        if self.hold_tools {
+            self.tools.clear();
+            self.conflicting_tool_fragments = false;
+            self.flush_inline_think_at_boundary_into(output);
+            self.finalize_reasoning_into(output);
+            self.finalize_text_into(output);
+        }
         if !self.completed {
             self.complete_streamed_tool_calls_into(output, "failed");
         }
@@ -13988,7 +14134,7 @@ fn search_namespace_name(tool: &Value) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-fn search_output_namespaces(body: &Value) -> impl Iterator<Item = (&str, &Value)> {
+pub(crate) fn search_output_namespaces(body: &Value) -> impl Iterator<Item = (&str, &Value)> {
     body.get("input")
         .and_then(Value::as_array)
         .into_iter()
@@ -15220,7 +15366,7 @@ fn build_codex_tool_context(
                 name.to_string(),
                 CodexCustomToolSpec {
                     openai_name: name.to_string(),
-                    kind: CodexCustomToolKind::Raw,
+                    kind: detect_codex_custom_tool_kind(tool, name),
                 },
             );
             context.has_custom_tools = true;
@@ -17489,11 +17635,24 @@ fn legacy_apply_patch_proxy_name(name: &str) -> Option<&'static str> {
 }
 
 fn reconstruct_custom_tool_call_input_with_context(
-    _tool_context: &CodexToolContext,
-    _upstream_name: &str,
+    tool_context: &CodexToolContext,
+    upstream_name: &str,
     arguments: &str,
 ) -> String {
-    reconstruct_custom_tool_call_input(arguments)
+    if !tool_context.custom_tools.get(upstream_name)
+        .is_some_and(|spec| spec.kind == CodexCustomToolKind::ApplyPatch)
+    {
+        return reconstruct_custom_tool_call_input(arguments);
+    }
+    let input = unwrap_apply_patch_arguments(arguments);
+    if let Some(fenced) = input.trim().strip_prefix("```")
+        && let Some((_, body)) = fenced.split_once('\n')
+        && let Some(patch) = body.strip_suffix("```")
+        && patch.trim_start().starts_with("*** Begin Patch")
+    {
+        return patch.trim().to_string();
+    }
+    input
 }
 
 fn reconstruct_custom_tool_call_input(arguments: &str) -> String {
@@ -22700,7 +22859,7 @@ fn transform_apply_patch_item(json: &mut Value, declared_as_function: bool) -> b
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
     // 只认精确的 `apply_patch`：子串匹配会命中 `mcp__gh__apply_patch_to_pr` 这类
     // MCP 工具，把它们的 JSON 参数改成非 JSON 文本，工具调用直接报废。
-    if name != "apply_patch" {
+    if name != "apply_patch" || !chat_function_namespace(item).is_empty() {
         return false;
     }
     // function 形态的 apply_patch 要求 arguments 是 `{"input": ...}` JSON，原样保留。
@@ -23438,6 +23597,10 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
         let mcp = wrapped("function_call", "mcp__gh__apply_patch_to_pr");
         let mut t = ResponsesSseTransformer::for_request(None);
         assert_eq!(t.push_bytes(mcp.as_bytes()), mcp.as_bytes());
+        let namespaced = wrapped("function_call", "apply_patch")
+            .replace("\"name\":", "\"namespace\":\"mcp__demo\",\"name\":");
+        let mut t = ResponsesSseTransformer::for_request(None);
+        assert_eq!(t.push_bytes(namespaced.as_bytes()), namespaced.as_bytes());
 
         // 声明成 function 的 apply_patch：JSON 参数就是正确格式。
         let function_request = json!({"tools": [{"type": "function", "name": "apply_patch", "parameters": {}}]});
@@ -24689,7 +24852,7 @@ mod payload_too_large_tests {
             relay, endpoint, body, UpstreamWireApi::Responses, false,
             None, None, ProxySessionHeaders::default(), Some(Duration::from_secs(5)), original,
         )
-        .await
+        .await.unwrap()
     }
 
     #[tokio::test]

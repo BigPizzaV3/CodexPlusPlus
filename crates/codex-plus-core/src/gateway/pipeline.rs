@@ -1310,7 +1310,8 @@ fn conversation_seed(request: &GatewayRequest<'_>) -> Option<String> {
 
 /// 这些错误是请求内容本身不被支持（附件、加密内容、原生搜索、缺视觉配置）或本机内存压力，换上游也一样。
 fn is_request_rejection(error: &anyhow::Error) -> bool {
-    error.is::<crate::responses_websocket::Unsupported>()
+    error.is::<crate::protocol_proxy::buffered_chat::Aborted>()
+        || error.is::<crate::responses_websocket::Unsupported>()
         || error.is::<crate::responses_websocket::RequiresHttp>()
         || error.is::<crate::responses_websocket::ContinuationLost>()
         || error

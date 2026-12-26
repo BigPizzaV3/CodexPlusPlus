@@ -3802,16 +3802,33 @@ async fn handle_protocol_proxy_connection_inner(
         matches!(&opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex);
     let opened = match &opener {
         ProxyOpener::Legacy => {
-            crate::protocol_proxy::open_responses_proxy_request_for_path_with_session_headers_and_live_id(
+            let settings = SettingsStore::default().load().unwrap_or_default();
+            // 整段缓冲期间还没有向客户端写数据。提前监听断开，避免退出后再次发起工具请求。
+            let watch_disconnect = settings.protocol_proxy_auto_retry
+                && settings.protocol_proxy_auto_retry_mode == "buffered"
+                && request_json.as_ref().is_some_and(|request| {
+                    request["stream"] == true
+                        && (request["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+                            || crate::protocol_proxy::search_output_namespaces(request).next().is_some())
+                });
+            let open = crate::protocol_proxy::open_responses_proxy_request_with_settings_and_user_agent(
                 request_body,
+                settings,
                 request_user_agent,
                 path,
                 request_beta_features,
                 session_headers,
                 Some(live_request_id.as_str()),
-            )
-            .await
-            .map(|upstream| (upstream, None))
+                None,
+            );
+            tokio::select! {
+                biased;
+                _ = crate::gateway::pipeline::client_gone(Some(stream)), if watch_disconnect => {
+                    request_log.record_stream(Some("客户端提前断开"), None, None);
+                    return Ok(());
+                }
+                result = Box::pin(open) => result.map(|upstream| (upstream, None)),
+            }
         }
         ProxyOpener::Gateway(agent) => {
             request_log.set_agent(agent);
@@ -6474,6 +6491,11 @@ pub(crate) struct UpstreamWait<'a> {
 }
 
 impl<'a> UpstreamWait<'a> {
+    #[cfg(test)]
+    pub(crate) fn with_test_idle(idle: std::time::Duration) -> Self {
+        Self { live_request_id: None, idle }
+    }
+
     pub(crate) fn new(live_request_id: Option<&'a str>, settings: &crate::settings::BackendSettings) -> Self {
         Self { live_request_id, idle: upstream_stream_idle_timeout_for_settings(settings) }
     }
@@ -6545,13 +6567,13 @@ const STREAM_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_mil
 
 // 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
 // 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
-fn needs_chat_body_end(response: &reqwest::Response) -> bool {
+pub(crate) fn needs_chat_body_end(response: &reqwest::Response) -> bool {
     response.headers().contains_key(reqwest::header::TRANSFER_ENCODING)
         || response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
         || !matches!(response.version(), reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11)
 }
 
-async fn chat_body_end_verified<T: AsRef<[u8]>>(
+pub(crate) async fn chat_body_end_verified<T: AsRef<[u8]>>(
     chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
 ) -> bool {
     tokio::time::timeout(STREAM_TERMINAL_GRACE, async {
