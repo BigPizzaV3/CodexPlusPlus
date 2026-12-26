@@ -100,6 +100,7 @@ export const EN_PLAIN: Record<string, string> = {
   "方案二：需要第三方模型操作电脑时，使用 Codex 自带的 Computer Use，或通过下方「设置 Computer Use」为其他 MCP 客户端接入 codex-plus-cu。": "Option 2: to let third-party models control the computer, use Codex's built-in Computer Use, or use \"Set up Computer Use\" below to connect codex-plus-cu to other MCP clients.",
   "方案二：需要第三方模型操作电脑时，使用 Codex 自带的 Computer Use。": "Option 2: to let third-party models control the computer, use Codex's built-in Computer Use.",
   "请求体超过上游大小限制（HTTP 413）": "Request body exceeds the upstream size limit (HTTP 413)",
+  "上游音频处理服务暂时不可用，请稍后重试。": "Upstream audio processing is temporarily unavailable. Please try again later.",
   "这是上游中转（如 OpenResty / Nginx 的 client_max_body_size）拒绝了过大的请求，不是 Codex++ 本地代理的上限。": "The upstream relay (e.g. OpenResty / Nginx client_max_body_size) rejected an oversized request. This is not the Codex++ local proxy limit.",
   "可在供应商「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact、新开会话来缩小请求体。": "In the relay's \"Advanced compatibility options\", turn on \"Large image compression\" or \"Upstream Zstd request compression\", or run /compact in Codex or start a new conversation to shrink the request body.",
   "请求体": "Request body",

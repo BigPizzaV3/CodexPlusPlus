@@ -106,6 +106,7 @@ export const TW_PLAIN: Record<string, string> = {
   "方案二：需要第三方模型操作电脑时，使用 Codex 自带的 Computer Use，或通过下方「设置 Computer Use」为其他 MCP 客户端接入 codex-plus-cu。": "方案二：需要第三方模型操作電腦時，使用 Codex 內建的 Computer Use，或透過下方「設定 Computer Use」為其他 MCP 用戶端接入 codex-plus-cu。",
   "方案二：需要第三方模型操作电脑时，使用 Codex 自带的 Computer Use。": "方案二：需要第三方模型操作電腦時，使用 Codex 內建的 Computer Use。",
   "请求体超过上游大小限制（HTTP 413）": "請求體超過上游大小限制（HTTP 413）",
+  "上游音频处理服务暂时不可用，请稍后重试。": "上游音訊處理服務暫時無法使用，請稍後重試。",
   "这是上游中转（如 OpenResty / Nginx 的 client_max_body_size）拒绝了过大的请求，不是 Codex++ 本地代理的上限。": "這是上游中轉（如 OpenResty / Nginx 的 client_max_body_size）拒絕了過大的請求，不是 Codex++ 本機代理的上限。",
   "可在供应商「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact、新开会话来缩小请求体。": "可在供應商「進階相容選項」中開啟「大圖壓縮」或「上游 Zstd 請求體壓縮」，或在 Codex 中執行 /compact、新開會話來縮小請求體。",
   "请求体": "請求體",

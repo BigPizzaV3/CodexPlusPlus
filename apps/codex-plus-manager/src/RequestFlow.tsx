@@ -12,6 +12,7 @@ import { t, tf } from "./i18n";
 import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, providerDisplayName, relativeTime, type GatewayPayload } from "./gateway-model";
 import { AgentIcon } from "./gateway-ui";
 import { clockTime, flowAgent, flowElapsed, flowStatus, returningLinks, type FlowEntry } from "./request-flow-model";
+import { isAudioProcessingUnavailable } from "./request-purpose";
 import "./RequestFlow.css";
 
 /**
@@ -113,7 +114,11 @@ export function FlowRequestRow({ entry, payload, now = Date.now() }: { entry: Fl
           {relay ? <><i>/</i><i className="flow-provider-mark" data-flow-provider={flowProviderSlot(entry.relayId ?? "")} aria-hidden="true" /><span title={relay}>{relay}</span></> : null}
           {tokens ? <><i>/</i><span className="rf-tokens">{tokens}</span></> : null}
         </span>
-        {failure ? <span className="rf-error" title={failure}>{failure}</span> : null}
+        {failure ? (
+          <span className="rf-error" title={failure}>
+            {isAudioProcessingUnavailable(failure) ? t("上游音频处理服务暂时不可用，请稍后重试。") : failure}
+          </span>
+        ) : null}
       </span>
       <span className="rf-side">
         <b>

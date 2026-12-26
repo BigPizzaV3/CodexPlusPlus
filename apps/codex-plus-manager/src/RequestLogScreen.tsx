@@ -37,7 +37,7 @@ import { intlLocale, t, tf } from "@/i18n";
 import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import { RequestBodyInspector, type RequestBodyInspectorPoolItem } from "./RequestBodyInspector";
 import type { RequestLogEntry, Status } from "./app-types";
-import { isPayloadTooLarge, requestDiagnostic, requestDispatch, requestErrorSummary, requestPayloadFacts, requestPurpose } from "./request-purpose";
+import { isAudioProcessingUnavailable, isPayloadTooLarge, requestDiagnostic, requestDispatch, requestErrorSummary, requestPayloadFacts, requestPurpose } from "./request-purpose";
 import { requestLogAgent } from "./app-shared";
 
 type RequestLogsResult = {
@@ -160,6 +160,7 @@ const REQUEST_LOG_POLL_MS = 2000;
 
 /** 失败请求在列表里直接显示的错误摘要（JSON 取 message、HTML 错误页取标题，逻辑见 request-purpose.ts）。 */
 function requestLogErrorSummary(error: string): string {
+  if (isAudioProcessingUnavailable(error)) return t("上游音频处理服务暂时不可用，请稍后重试。");
   return requestErrorSummary(error);
 }
 

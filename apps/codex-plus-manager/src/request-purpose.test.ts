@@ -75,6 +75,23 @@ test("错误摘要对 JSON 与普通文本保持原行为", () => {
   assert.equal(requestErrorSummary("first line\nsecond"), "first line");
 });
 
+test("音频暂不可用只匹配明确的错误码，脱敏诊断保留分类", () => {
+  const diagnosis = (error: string) => JSON.parse(requestDiagnostic({
+    id: "r", path: "/v1/responses", relayId: "a", relayName: "a", model: "m", upstreamModel: "m", wireApi: "responses",
+    method: "POST", statusCode: 200, stream: true, success: false, attempts: 1, autoRetries: 0,
+    timestampMs: 10, startedAtMs: 1, durationMs: 9, streamOutcome: "response.failed", error,
+  })).failure;
+  for (const error of [
+    "code=audio_processing_unavailable，message=Audio processing is temporarily unavailable.",
+    '{"error":{"code":"audio_processing_unavailable","message":"temporarily unavailable"}}',
+  ]) {
+    assert.equal(diagnosis(error), "audio_processing_unavailable");
+  }
+  for (const error of ["code=audio_processing_unavailable_forever", "audio input is not supported by this model", "temporarily unavailable"]) {
+    assert.equal(diagnosis(error), "stream_failed");
+  }
+});
+
 test("HTTP 413 诊断分类为 payload_too_large，并带上请求体字节数", () => {
   const entry = {
     statusCode: 413, success: false, stream: true, durationMs: 120, attempts: 1, autoRetries: 0,

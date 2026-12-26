@@ -646,7 +646,7 @@ const PROXY_AUTO_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
 /// 不重试时连同原响应头原样交回。
 const PROXY_AUTO_RETRY_ERROR_BODY_LIMIT: usize = 64 * 1024;
 
-/// 「请求避震」（自动退避重试）的状态：200 流内的过载/容量失败，以及命中用户所选状态码的
+/// 「请求避震」（自动退避重试）的状态：200 流内可恢复的失败，以及命中用户所选状态码的
 /// HTTP 错误共用同一份次数与等待预算。不跨请求持久化。
 ///
 /// 只对这一次请求的当前候选退避重发，不换 Key、不换供应商；网关模式下每次退避前后都查
@@ -1561,7 +1561,10 @@ fn stream_failure_detail(code: Option<&str>, message: Option<&str>) -> String {
 /// 整段缓冲没有终态或预读期间首字前断流时记的失败码（#3563、#3716）。
 const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
 
-/// 流内只重试断流、容量与过载错误。额度耗尽、登录失效即使带 overloaded 也不重试。
+const AUDIO_UNAVAILABLE_CODE: &str = "audio_processing_unavailable";
+const AUDIO_RETRY_REASON: &str = "upstream_stream_failed:audio_processing_unavailable";
+
+/// 断流、容量与过载可沿用已有的候选切换策略。音频服务临时不可用另按原候选处理。
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
     if code.is_some_and(|c| c.trim().eq_ignore_ascii_case(STREAM_INCOMPLETE_CODE)) {
         return !failure_is_quota_or_auth(code, message);
@@ -1569,13 +1572,13 @@ fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> boo
     stream_failure_is_overload(code, message)
 }
 
-// 断流可参与既有的预读重试判定，但不能把断流错误转译成 server_overloaded。
+// 断流与音频服务临时不可用都要保留原始错误码。
 fn stream_failure_is_overload(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
     }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
-    if code == STREAM_INCOMPLETE_CODE {
+    if matches!(code.as_str(), STREAM_INCOMPLETE_CODE | AUDIO_UNAVAILABLE_CODE) {
         return false;
     }
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
@@ -1594,6 +1597,53 @@ fn stream_failure_is_overload(code: Option<&str>, message: Option<&str>) -> bool
         || message.contains("model is at capacity")
         || message.contains("at capacity")
         || message.contains("overloaded")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsesStreamRetry {
+    FailoverOrRetry,
+    RetryAudioOnce,
+}
+
+/// #3977：临时音频错误只在创建或排队阶段对原候选退避一次。仅在命中该错误时
+/// 检查已预读的帧，流式宽限期和整段缓冲都不能重放已开始的输出或工具调用。
+fn responses_stream_retry(
+    code: Option<&str>,
+    message: Option<&str>,
+    prefix: &[u8],
+    retry_reasons: &[String],
+) -> Option<ResponsesStreamRetry> {
+    if !code.is_some_and(|code| code.trim().eq_ignore_ascii_case(AUDIO_UNAVAILABLE_CODE)) {
+        return stream_failure_is_retryable(code, message).then_some(ResponsesStreamRetry::FailoverOrRetry);
+    }
+    if failure_is_quota_or_auth(code, message)
+        || retry_reasons.iter().any(|reason| reason == AUDIO_RETRY_REASON)
+    {
+        return None;
+    }
+    let mut start = 0;
+    while let Some(end) = next_sse_boundary(prefix, start) {
+        let block = std::str::from_utf8(&prefix[start..end]).ok()?;
+        start = end;
+        if block.lines().all(|line| line.is_empty() || line.starts_with(':')) {
+            continue;
+        }
+        let event = sse_block_type(block)?;
+        let data = sse_block_json(block)?;
+        if let Some(output) = data.pointer("/response/output").or_else(|| data.get("output"))
+            && !output.is_null()
+            && !output.as_array().is_some_and(Vec::is_empty)
+        {
+            return None;
+        }
+        if matches!(event.as_str(), "response.failed" | "error") {
+            return Some(ResponsesStreamRetry::RetryAudioOnce);
+        }
+        if !is_pre_output_stream_event(&event) {
+            return None;
+        }
+    }
+    None
 }
 
 /// 预读 Responses 流开头：识别「200 + 流内 response.failed」的容量错误，
@@ -7711,19 +7761,21 @@ async fn open_responses_proxy_request_once(
                         continue 'request_attempts;
                     }
                     if let Some((code, message)) = terminal_failure
-                        && stream_failure_is_retryable(code.as_deref(), message.as_deref())
+                        && let Some(retry) = responses_stream_retry(
+                            code.as_deref(), message.as_deref(), &body, &retry_reasons,
+                        )
                     {
-                        if !strict_aggregate_model {
-                            crate::relay_rotation::record_relay_request_failure(&settings);
-                        }
-                        // 还有候选成员时先立即换下一个，别让同一个过载成员占住等待时间。
-                        if has_more_candidates {
-                            continue;
-                        }
-                        let reason = format!(
-                            "upstream_buffered_overload:{}",
-                            code.clone().unwrap_or_default()
-                        );
+                        let reason = if retry == ResponsesStreamRetry::RetryAudioOnce {
+                            AUDIO_RETRY_REASON.to_string()
+                        } else {
+                            if !strict_aggregate_model {
+                                crate::relay_rotation::record_relay_request_failure(&settings);
+                            }
+                            if has_more_candidates {
+                                continue;
+                            }
+                            format!("upstream_buffered_overload:{}", code.as_deref().unwrap_or_default())
+                        };
                         if let Some(delay) = schedule_proxy_auto_retry(
                             &mut auto_retry,
                             &relay,
@@ -7895,8 +7947,9 @@ async fn open_responses_proxy_request_once(
                     }
                     // 没开「请求避震」时这里只是为 #2777 / #2917 预读，其它失败照旧原样交给 Codex
                     // （过载由 ResponsesSseTransformer 改写成 Codex 认得的 server_overloaded，交给 Codex 自己重试）。
-                    let retryable = auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
-                        && stream_failure_is_retryable(code.as_deref(), message.as_deref());
+                    let retry = auto_retry.as_ref().filter(|state| state.has_budget()).and_then(|_| {
+                        responses_stream_retry(code.as_deref(), message.as_deref(), &prefix, &retry_reasons)
+                    });
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "protocol_proxy.upstream_stream_failed",
                         json!({
@@ -7904,26 +7957,22 @@ async fn open_responses_proxy_request_once(
                             "relayName": relay.name,
                             "code": code,
                             "message": message,
-                            "retryable": retryable,
+                            "retryable": retry.is_some(),
                             "requestAttempt": request_attempt,
                         }),
                     );
-                    if retryable {
-                        if !strict_aggregate_model {
-                            crate::relay_rotation::record_relay_request_failure(&settings);
-                        }
-                        // 聚合还有候选成员时先立即换下一个，别让同一个过载成员占住等待时间。
-                        if has_more_candidates {
-                            continue;
-                        }
-                        // 重试原因带上根因 code，请求日志里能直接看出为什么重试。
-                        let retry_reason = match code
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|code| !code.is_empty())
-                        {
-                            Some(code) => format!("upstream_stream_failed:{code}"),
-                            None => "upstream_stream_failed:unknown".to_string(),
+                    if let Some(retry) = retry {
+                        let retry_reason = if retry == ResponsesStreamRetry::RetryAudioOnce {
+                            AUDIO_RETRY_REASON.to_string()
+                        } else {
+                            if !strict_aggregate_model {
+                                crate::relay_rotation::record_relay_request_failure(&settings);
+                            }
+                            if has_more_candidates {
+                                continue;
+                            }
+                            let code = code.as_deref().map(str::trim).filter(|code| !code.is_empty());
+                            format!("upstream_stream_failed:{}", code.unwrap_or("unknown"))
                         };
                         if let Some(delay) = schedule_proxy_auto_retry(
                             &mut auto_retry,
@@ -21459,6 +21508,31 @@ mod proxy_auto_retry_tests {
         assert!(text.contains("\"code\":\"server_overloaded\""), "{text}");
         assert!(!text.contains("server_is_overloaded"), "{text}");
         assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn audio_processing_errors_keep_their_code_and_respect_auth_and_output() {
+        let failure = |output: Value, message: &str| {
+            let data = json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed", "output": output,
+                    "error": { "code": AUDIO_UNAVAILABLE_CODE, "message": message }
+                }
+            });
+            format!("event: response.failed\ndata: {data}\n\n")
+        };
+        let code = Some(AUDIO_UNAVAILABLE_CODE);
+        let message = "Audio processing is overloaded";
+        let early = failure(json!([]), message);
+        let mut transformer = ResponsesSseTransformer::default();
+        assert_eq!(transformer.push_bytes(early.as_bytes()), early.as_bytes());
+        for rejection in ["unauthorized", "insufficient_quota"] {
+            let body = failure(json!([]), rejection);
+            assert!(responses_stream_retry(code, Some(rejection), body.as_bytes(), &[]).is_none());
+        }
+        let late = failure(json!([{"type":"function_call"}]), message);
+        assert!(responses_stream_retry(code, Some(message), late.as_bytes(), &[]).is_none());
     }
 
     #[test]
