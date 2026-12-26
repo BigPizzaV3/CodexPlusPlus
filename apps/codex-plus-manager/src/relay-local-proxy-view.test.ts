@@ -32,6 +32,8 @@ test("OpenAI 会话身份单独触发本地转发，保留并列原因，纯官�
     ["旧版独立代理", "OpenAI 会话身份", "移除生图工具"]);
   assert.deepEqual(localProxyReasons({ ...remote, relayMode: "official", officialMixApiKey: false }), []);
   assert.deepEqual(localProxyReasons({ ...base, sessionProvider: "custom" }), []);
+  assert.deepEqual(localProxyReasons({ ...base, modelVlm: '{"another":"strip"}' }), ["图片处理"]);
+  assert.deepEqual(localProxyReasons({ ...base, modelVlm: '{"another":"vlm"}' }), ["图片处理"]);
 });
 
 test("非 Responses 协议 / 模型路由仍判为需要代理", () => {

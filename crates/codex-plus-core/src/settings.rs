@@ -827,10 +827,26 @@ impl RelayProfile {
         })
     }
 
+    /// 即使协议无需转换，这些请求改写也依赖本地转发。生成配置与启动代理共用同一判断。
+    pub(crate) fn requires_local_forwarding(&self) -> bool {
+        self.has_model_routes()
+            || self.uses_no_auth()
+            || self.uses_independent_proxy()
+            || self.web_search_history_compat_enabled()
+            || self.local_compaction_prompt_at_end_enabled()
+            || self.request_compatibility_enabled()
+            || self.rewrites_auto_review_model()
+            || self.strips_image_generation_tool()
+            || self.enables_pure_api_image_generation()
+            || self.strips_responses_image_detail()
+            || self.strips_responses_output_encrypted_content()
+            || self.compression_requires_proxy()
+            || (self.relay_mode != RelayMode::Aggregate
+                && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+                && crate::vision::has_image_preprocessing(&self.model_vlm))
+    }
+
     /// 上游协议是否需要本地协议代理转换（Codex 侧恒以 Responses 说话）。
-    ///
-    /// 与「Chat Completions 专有行为」区分开：`standard_openai_protocol`、
-    /// 原生远程压缩、VLM 等开关只认 `ChatCompletions`，不要用本函数替代。
     pub fn requires_protocol_proxy_conversion(&self) -> bool {
         matches!(
             self.protocol,
@@ -2511,20 +2527,11 @@ impl BackendSettings {
     }
 
     pub fn active_relay_transport_uses_protocol_proxy(&self) -> bool {
-        self.active_aggregate_relay_profile().is_some()
-            || self.active_relay_profile().requires_protocol_proxy_conversion()
-            || self.active_relay_profile().has_model_routes()
-            || self.active_relay_profile().uses_no_auth()
-            || self.active_relay_profile().uses_independent_proxy()
-            || self.active_relay_profile().web_search_history_compat_enabled()
-            || self.active_relay_profile().local_compaction_prompt_at_end_enabled()
-            || self.active_relay_profile().request_compatibility_enabled()
-            || self.active_relay_profile().rewrites_auto_review_model()
-            || self.active_relay_profile().strips_image_generation_tool()
-            || self.active_relay_profile().enables_pure_api_image_generation()
-            || self.active_relay_profile().strips_responses_image_detail()
-            || self.active_relay_profile().strips_responses_output_encrypted_content()
-            || self.active_relay_profile().compression_requires_proxy()
+        if self.active_aggregate_relay_profile().is_some() {
+            return true;
+        }
+        let profile = self.active_relay_profile();
+        profile.requires_protocol_proxy_conversion() || profile.requires_local_forwarding()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {

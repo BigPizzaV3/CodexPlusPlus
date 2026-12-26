@@ -8642,6 +8642,62 @@ base_url = "https://responses.example.test/v1"
 }
 
 #[test]
+fn responses_image_modes_control_both_the_helper_and_the_written_endpoint() {
+    for (modes, proxy) in [
+        ("", false),
+        ("{}", false),
+        ("malformed", false),
+        (r#"{"fixture":"send-as-is"}"#, false),
+        (r#"{" ":"strip"}"#, false),
+        (r#"{"fixture":"strip"}"#, true),
+        (r#"{"another-model":"vlm","unknown":123}"#, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut profile = responses_profile_with_model("fixture");
+        profile.model_vlm = modes.into();
+        profile.vlm_model = "vision".into();
+        profile.vlm_api_key = "fixture".into();
+        profile.vlm_base_url = "https://vision.example.test/v1".into();
+        normalize_relay_profile_for_storage(&mut profile).unwrap();
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: profile.id.clone(),
+            relay_profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.active_relay_transport_uses_protocol_proxy(),
+            proxy,
+            "{modes}"
+        );
+        apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
+            temp.path(),
+            &profile,
+            "",
+            61234,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+        let config = written.parse::<toml_edit::DocumentMut>().unwrap();
+        let upstream = "https://responses.example.test/v1";
+        let expected = if proxy {
+            "http://127.0.0.1:61234/v1"
+        } else {
+            upstream
+        };
+        assert_eq!(
+            config["model_providers"]["custom"]["base_url"].as_str(),
+            Some(expected),
+            "{modes}"
+        );
+        assert_eq!(
+            codex_plus_core::relay_config::relay_profile_base_url(&profile),
+            upstream
+        );
+    }
+}
+
+#[test]
 fn managed_provider_repair_failure_after_apply_does_not_report_switch_failure() {
     let _state = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();

@@ -185,6 +185,87 @@ fn the_last_key_can_be_replaced_but_not_deleted() {
 }
 
 #[test]
+fn temporary_disable_follows_the_credential_between_single_and_multi_key_slots() {
+    let (_temp, store, id) = setup("Keys Temporary 3972", &[KEY_A]);
+    let check = |disabled_id: &str, expected: &[&str]| {
+        let now = Instant::now();
+        let saved = relay(&store, &id);
+        let (available, _) = key_pool::order_keys(&saved, KeyRotationMode::Sticky, None, now);
+        let ids: Vec<_> = available
+            .iter()
+            .map(|item| item.key.key_id.as_str())
+            .collect();
+        assert_eq!(ids, expected);
+        let snapshot = key_pool::snapshot(now);
+        let disabled: Vec<_> = snapshot
+            .keys
+            .iter()
+            .filter(|key| key.relay_id == id && key.manually_disabled)
+            .map(|key| key.key_id.as_str())
+            .collect();
+        assert_eq!(disabled, [disabled_id]);
+        let key = key_pool::expand_keys(&saved)
+            .into_iter()
+            .find(|item| item.key.key_id == disabled_id)
+            .unwrap()
+            .key;
+        assert_eq!(
+            key_pool::retry_blocked(&key, "m1", now),
+            Some("key_disabled")
+        );
+    };
+    let original = stored_text(&store);
+    let queued = key_pool::expand_keys(&relay(&store, &id)).remove(0).key;
+    store
+        .set_key_temporarily_disabled(&id, "default", true)
+        .unwrap();
+    assert_eq!(stored_text(&store), original);
+    add_provider_key(&store, &id, KEY_B).unwrap();
+    check("default", &["key-2"]);
+    let named = key_pool::expand_keys(&relay(&store, &id))
+        .into_iter()
+        .find(|candidate| candidate.key.key_id == "default")
+        .unwrap()
+        .key;
+    assert_eq!(
+        key_pool::retry_blocked(&queued, "m1", Instant::now()),
+        Some("key_disabled")
+    );
+    assert!(key_pool::try_acquire(&queued, Default::default(), Instant::now()).is_none());
+    assert!(add_provider_key(&store, &id, KEY_B).is_err());
+    check("default", &["key-2"]);
+    delete_provider_key(&store, &id, "key-2").unwrap();
+    check("primary", &[]);
+    assert!(key_pool::try_acquire(&named, Default::default(), Instant::now()).is_none());
+    store
+        .set_key_temporarily_disabled(&id, "default", false)
+        .unwrap();
+    assert!(key_pool::retry_blocked(&queued, "m1", Instant::now()).is_none());
+    let limits = key_pool::KeyLimits {
+        rpm: None,
+        concurrency: Some(1),
+    };
+    let held = key_pool::try_acquire(&named, limits, Instant::now()).unwrap();
+    assert!(key_pool::try_acquire(&queued, limits, Instant::now()).is_none());
+    drop(held);
+    add_provider_key(&store, &id, KEY_C).unwrap();
+    store
+        .set_key_temporarily_disabled(&id, "key-2", true)
+        .unwrap();
+    delete_provider_key(&store, &id, "default").unwrap();
+    check("primary", &[]);
+    assert!(
+        store
+            .set_key_temporarily_disabled(&id, "default", false)
+            .is_err()
+    );
+    check("primary", &[]);
+    replace_provider_key(&store, &id, "key-2", KEY_NEW).unwrap();
+    assert!(!key_pool::is_key_manually_disabled(&id, "primary"));
+    key_pool::reset(&id);
+}
+
+#[test]
 fn deleting_or_replacing_a_key_clears_its_pool_state() {
     let (_temp, store, id) = setup("Keys Pool 2782", &[KEY_A, KEY_B, KEY_C]);
     let before = relay(&store, &id);

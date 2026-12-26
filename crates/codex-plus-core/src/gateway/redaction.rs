@@ -181,7 +181,10 @@ impl RedactionSession {
     pub fn redact_json_value(&mut self, value: &mut Value) {
         match value {
             Value::String(text) => {
-                if text.len() >= 11 && text[..11].eq_ignore_ascii_case("data:image/") {
+                if text
+                    .get(.."data:image/".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+                {
                     return;
                 }
                 let replaced = self.redact_str(text);
@@ -486,14 +489,17 @@ mod tests {
             "messages": [{
                 "role": "user",
                 "content": [
-                    { "type": "text", "text": "secret QUJD in text" },
+                    { "type": "text", "text": "请帮我看一下 QUJD" },
                     { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUJD" } },
                     { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "QUJD" } }
                 ]
             }]
         });
         session.redact_json_value(&mut body);
-        assert_ne!(body["messages"][0]["content"][0]["text"], "secret QUJD in text");
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "请帮我看一下 {{redact-0001}}"
+        );
         assert_eq!(
             body["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,QUJD"

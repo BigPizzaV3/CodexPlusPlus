@@ -234,10 +234,9 @@ async fn open_candidates(
         let released = key_pool::limit_released();
         tokio::pin!(released);
         released.as_mut().enable();
-        let total = pending.len();
         // 这一轮因限速满了跳过的候选（按原顺序）：不算失败、不冷却，都试完了再排队等它们。
         let mut deferred: Vec<&GatewayCandidate> = Vec::new();
-        for (index, candidate) in pending.into_iter().enumerate() {
+        for (index, &candidate) in pending.iter().enumerate() {
             let gateway = if crate::official_login::member_uses_official_login_transport(
                 &candidate.relay,
             ) {
@@ -262,14 +261,20 @@ async fn open_candidates(
             let Some(slot) =
                 key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now())
             else {
-                deferred.push(candidate);
+                // 排队或故障转移期间被停用的 Key 不再等名额。
+                if !manually_disabled(candidate) {
+                    deferred.push(candidate);
+                }
                 continue;
             };
             let slot = AttemptSlot {
                 slot: Some(slot),
                 refund: crate::responses_websocket::active(),
             };
-            let has_more = index + 1 < total || !deferred.is_empty();
+            let has_more = pending[index + 1..]
+                .iter()
+                .chain(&deferred)
+                .any(|next| !manually_disabled(next));
             trace.attempts += 1;
             trace.relay_id = candidate.relay.id.clone();
             trace.relay_name = candidate.relay.name.clone();
@@ -324,15 +329,10 @@ async fn open_candidates(
             let started = Instant::now();
             // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
             trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
-            // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers，
-            // 或该目标模型配置了图片剥离 / VLM 预处理（#3973）时，改走协议代理链路以确保预处理生效。
-            let needs_image_preprocessing = crate::vision::image_handling_mode(
-                &candidate.upstream_model,
-                &candidate.relay.model_vlm,
-            ) != crate::vision::ImageHandling::SendAsIs;
+            // 原生直通直接处理 messages 内的图片，保留 stop_sequences 等 Anthropic 专有字段。
+            // 拓展接管鉴权时仍需走协议代理的 upstream 段。
             let is_native = request.anthropic.is_some()
                 && candidate.relay.protocol == RelayProtocol::AnthropicMessages
-                && !needs_image_preprocessing
                 && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             // 最后一个候选（!has_more）：走 Responses 管道时直接接管 responses_body，走原生 Anthropic 时释放它，
             // 不再为单候选额外克隆整棵几十 MiB 的 JSON 树（#3362）。
@@ -350,7 +350,7 @@ async fn open_candidates(
                     match native {
                         Some(passthrough) => {
                             trace.wire_api = "AnthropicMessages".to_string();
-                            attempt_native(candidate, passthrough, &request).await
+                            attempt_native(settings, candidate, passthrough, &request).await
                         }
                         None => {
                             Box::pin(attempt_pipeline(
@@ -486,9 +486,9 @@ async fn open_candidates(
                     None
                 }
                 Err(AttemptError::Fatal(error)) => {
-                    if error
-                        .downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>()
-                        .is_some()
+                    // 本地预处理失败时还没有向主模型发请求，退还它的 RPM 名额。
+                    if error.is::<crate::protocol_proxy::LocalMemoryPressure>()
+                        || error.is::<crate::vision::VlmPreprocessError>()
                     {
                         slot.cancel();
                     }
@@ -507,6 +507,10 @@ async fn open_candidates(
                         &candidate.upstream_model,
                     );
                     log_attempt_failure(candidate, None, Some(&error), has_more);
+                    // 最后一个可用候选已经接管了请求体，不能因其它 Key 此刻重新启用而转发空体。
+                    if !has_more {
+                        return Err(error);
+                    }
                     Some(error)
                 }
             };
@@ -553,7 +557,11 @@ async fn open_candidates(
         queued += now.elapsed();
         pending = deferred;
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务的所有上游都失败了")))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务没有可用的上游，请检查供应商和 Key 的启用状态")))
+}
+
+fn manually_disabled(candidate: &GatewayCandidate) -> bool {
+    key_pool::candidate_disabled(&candidate.key)
 }
 
 /// 把候选失败记入 Key 池；若是官方订阅账号的额度耗尽，同时即时更新订阅额度缓存。
@@ -772,6 +780,7 @@ async fn wait_for_cooling_key<'a>(
         let next = plan
             .waiting
             .iter()
+            .filter(|item| !manually_disabled(&item.candidate))
             .map(|item| {
                 let remaining = key_pool::cooling_remaining(
                     &item.candidate.key,
@@ -1356,6 +1365,7 @@ fn is_zstd_invalid_json_400(body: &[u8]) -> bool {
 }
 
 async fn attempt_native(
+    settings: &BackendSettings,
     candidate: &GatewayCandidate,
     passthrough: &AnthropicPassthrough<'_>,
     request: &GatewayRequest<'_>,
@@ -1417,6 +1427,19 @@ async fn attempt_native(
             }
         }
         anthropic_inbound::sanitize_for_native_anthropic(&mut body);
+        let mode = crate::vision::image_handling_mode(&candidate.upstream_model, &relay.model_vlm);
+        if mode != crate::vision::ImageHandling::SendAsIs {
+            Box::pin(crate::vision::preprocess_images(
+                &mut body,
+                relay,
+                Some(settings),
+                &candidate.upstream_model,
+                request.session_headers.thread_id,
+                mode,
+            ))
+            .await
+            .map_err(|error| AttemptError::Fatal(error.into()))?;
+        }
         let (builder, compressed) =
             build_native_request(&body, relay.compresses_zstd_request_body());
         if crate::gateway::capture::is_enabled()

@@ -308,6 +308,60 @@ async fn all_full_waits_for_a_released_slot_then_continues() {
 }
 
 #[tokio::test]
+async fn queued_requests_skip_keys_disabled_after_planning() {
+    let (base, seen) = mock_upstream().await;
+    let gateway = gateway(vec![provider(
+        "kl-disabled", &base, &["a", "b"], limits(None, Some(1)),
+    )]);
+    let plan = plan(&gateway, None);
+    let held: Vec<_> = plan.candidates.iter()
+        .map(|candidate| key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap())
+        .collect();
+    let pending = send(&plan, None, Duration::from_secs(5));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    key_pool::set_key_manually_disabled("kl-disabled", "a", true);
+    drop(held);
+    let outcome = pending.await.unwrap();
+    assert!(queued(&outcome));
+    assert_eq!(*seen.lock().unwrap(), ["sk-kl-disabled-b"]);
+    key_pool::set_key_manually_disabled("kl-disabled", "b", true);
+    assert!(send(&plan, None, Duration::from_secs(5)).await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    key_pool::reset("kl-disabled");
+}
+
+#[tokio::test]
+async fn disabling_the_last_key_wakes_waiters_without_consuming_a_slot() {
+    let (base, seen) = mock_upstream().await;
+    let id = "kl-disable-last";
+    let gateway = gateway(vec![provider(id, &base, &["a"], limits(None, Some(1)))]);
+    let plan = plan(&gateway, None);
+    let candidate = &plan.candidates[0];
+    let held = key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap();
+    let pending = send(&plan, None, Duration::from_secs(10));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    key_pool::set_key_manually_disabled(id, &candidate.key.key_id, true);
+    let result = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert!(seen.lock().unwrap().is_empty());
+    drop(held);
+    key_pool::reset(id);
+}
+
+#[tokio::test]
 async fn rpm_queue_wakes_when_the_window_slides() {
     let (base, seen) = mock_upstream().await;
     let gateway = gateway(vec![provider(

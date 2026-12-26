@@ -819,6 +819,7 @@
     "回退旧的 Landlock 沙箱实现。": "Fall back to the legacy Landlock Sandbox implementation.",
     "回退未完成": "Rollback incomplete",
     "图片共用一份额度。": "Share a single token budget across all images.",
+    "图片处理": "Images",
     "图片或视频": "Images or videos",
     "图片生成动画": "Image Generation Animation",
     "图片缩放提示": "Image Resize Notice",

@@ -2684,18 +2684,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         return true;
     }
     let proxy_mode = profile.requires_protocol_proxy_conversion()
-        || profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
+        || profile.requires_local_forwarding()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -8000,20 +7989,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
     }
     let has_managed_proxy_config = is_managed_relay_transport(profile, &provider_base_url)
         || saved_proxy_endpoint_has_real_upstream(profile, &provider_base_url);
-    if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
-        || has_managed_proxy_config
-    {
+    if profile.requires_local_forwarding() || has_managed_proxy_config {
         if !profile.upstream_base_url.trim().is_empty() {
             return profile.upstream_base_url.trim().to_string();
         }
@@ -8397,19 +8373,7 @@ pub(crate) fn complete_relay_profile_config_with_proxy_port_and_settings(
             aggregate_syncs_member_login_with_settings(profile, effective_settings),
         );
     }
-    let provider_base_url = if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
-    {
+    let provider_base_url = if profile.requires_local_forwarding() {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
         codex_base_url_for_protocol(base_url.trim(), profile.protocol, proxy_port)

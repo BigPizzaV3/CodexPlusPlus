@@ -14033,12 +14033,9 @@ pub struct TestVlmResult {
 /// 失败也返回结构化 payload 供前端渲染精确诊断。
 #[tauri::command]
 pub async fn test_vlm(request: TestVlmRequest) -> CommandResult<TestVlmResult> {
-    let encoding = codex_plus_core::vision::VlmImageEncoding::parse(&request.image_encoding);
-    let allow_http_url = encoding != codex_plus_core::vision::VlmImageEncoding::DataUrl;
-    // 加固 spec §4.1 第二道门：前端校验可被绕过（IPC 直调），类型与大小在
-    // 信任边界重新校验；非法输入不发起网络请求。
+    // 所有编码都接受 HTTP(S) 输入。Data URL / Base64 由真实请求共用的准备步骤下载并转码。
     if let Err(reason) =
-        codex_plus_core::vision::validate_vlm_test_image(&request.image_data_url, allow_http_url)
+        codex_plus_core::vision::validate_vlm_test_image(&request.image_data_url, true)
     {
         return failed(
             "VLM 测试失败：invalid_image",
@@ -14239,6 +14236,23 @@ fn default_log_lines() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vlm_data_url_encoding_accepts_remote_image_input() {
+        // 留空模型和地址，让 IPC 校验通过后停在配置检查，不访问网络。
+        for (url, expected) in [
+            ("https://example.test/image.png", "client_error"),
+            ("ftp://example.test/image.png", "invalid_image"),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "imageEncoding": "dataUrl",
+                "imageDataUrl": url,
+            }))
+            .unwrap();
+            let result = tauri::async_runtime::block_on(super::test_vlm(request));
+            assert_eq!(result.payload.vlm_status, expected);
+        }
+    }
+
     #[test]
     fn weixin_import_directory_checks_local_path_and_outbound_policy() {
         let root = tempfile::tempdir().unwrap();

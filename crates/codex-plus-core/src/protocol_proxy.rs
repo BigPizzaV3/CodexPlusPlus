@@ -9694,30 +9694,16 @@ async fn upstream_request_parts_with_meta(
                     }
                 }
             }
-            ImageHandling::Strip => {
-                for key in &["messages", "input"] {
-                    if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
-                        crate::vision::strip_images_only(arr);
-                    }
-                }
-            }
-            ImageHandling::Vlm => {
-                let vlm_config = crate::vision::resolve_vlm_config_for_relay(relay, settings);
-
-                for key in &["messages", "input"] {
-                    if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
-                        crate::vision::strip_image_blocks_with_context(
-                            arr,
-                            &vlm_config,
-                            &relay.model_windows,
-                            &relay.context_window,
-                            &model,
-                            session_headers.thread_id,
-                            relay.protocol == crate::settings::RelayProtocol::Responses,
-                        )
-                        .await?;
-                    }
-                }
+            mode => {
+                crate::vision::preprocess_images(
+                    &mut body,
+                    relay,
+                    settings,
+                    &model,
+                    session_headers.thread_id,
+                    mode,
+                )
+                .await?;
             }
         }
     }

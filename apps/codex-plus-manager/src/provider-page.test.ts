@@ -393,6 +393,29 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.equal(page.gwEditable(poolEntry("x", { source: "extension:demo" })), false);
   });
 
+  it("从页面点击临时停用与重新启用会更新 Key 状态并保留未保存的草稿", async () => {
+    const result = gatewayResult([poolEntry("gw-a")]);
+    const disabled = { relayId: "gw-a", keyId: "primary", state: "disabled", manuallyDisabled: true };
+    const page = loadPage({ postJson: (_path, payload) => ({
+      ...result,
+      health: { providers: [], keys: payload.args.disabled ? [disabled] : [] },
+    }) });
+    page.gwApply(result);
+    page.gwSelect("gw-a");
+    page.gwInput({ target: { dataset: { codexGatewayField: "name" }, value: "未保存" } });
+    for (const next of [true, false]) {
+      await page.click({ target: fake({ "data-codex-gateway-key-temp-toggle": "default", "data-temp-disabled": String(!next) }) });
+      assert.deepEqual(page.calls.at(-1)?.payload, {
+        command: "set_gateway_key_temporarily_disabled",
+        args: { relayId: "gw-a", keyId: "default", disabled: next },
+      });
+      assert.match(page.gwDetail(), next ? />重新启用<\/button>/ : />临时停用<\/button>/);
+      assert.equal(page.gw.dirty, true);
+      assert.equal(page.gw.draft.name, "未保存");
+    }
+    assert.equal(page.calls.length, 2);
+  });
+
   it("编辑保存原样带回价格与代理，Key 留空表示不改", async () => {
     const page = loadPage({ postJson: (path, payload) => (payload?.command === "update_gateway_provider" ? gatewayResult() : listResult()) });
     page.gwApply(gatewayResult());

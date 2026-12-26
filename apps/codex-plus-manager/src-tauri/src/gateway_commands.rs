@@ -5093,17 +5093,11 @@ pub fn set_gateway_key_temporarily_disabled(
     key_id: String,
     disabled: bool,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let gateway = match GatewayStore::default().load() {
-        Ok(gateway) => gateway,
-        Err(error) => return failed(&format!("读取本地服务配置失败：{error}"), current_payload()),
-    };
-    let Some(provider) = gateway.provider(&relay_id) else {
-        return failed(&format!("供应商不存在：{relay_id}"), current_payload());
-    };
-    let Some(runtime_key_id) = key_pool::resolve_runtime_key_id(&provider.relay, &key_id) else {
-        return failed("这个 Key 已经不在了，刷新后再试", current_payload());
-    };
-    key_pool::set_key_manually_disabled(&relay_id, &runtime_key_id, disabled);
+    if let Err(error) =
+        GatewayStore::default().set_key_temporarily_disabled(&relay_id, &key_id, disabled)
+    {
+        return failed(&format!("{error:#}"), current_payload());
+    }
     let message = if disabled {
         "已临时停用该 Key（重启后自动恢复）。"
     } else {

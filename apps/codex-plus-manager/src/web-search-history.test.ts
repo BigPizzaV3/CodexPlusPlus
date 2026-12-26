@@ -6,12 +6,7 @@ import ts from "typescript";
 import {
   independentProxyEnabled,
   setIndependentProxyConfigured,
-  requestCompatibilityEnabled,
-  stripImageGenerationToolEnabled,
-  stripResponsesImageDetailEnabled,
-  stripResponsesOutputEncryptedContentEnabled,
-  imageCompressEnabled, zstdRequestCompressionEnabled,
-  pureApiImageGenerationEnabled,
+  requiresLocalForwarding,
   modelRouteSaveRequiresRestart,
   normalizeRelayModelRoutes,
   PROTOCOL_PROXY_BASE_URL,
@@ -64,7 +59,7 @@ test("experimental search history compatibility is per-provider and starts the h
 
 test("checkbox draft and generated config route to proxy and restore the real upstream on disable", () => {
   const context = vm.createContext({
-    requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, PROTOCOL_PROXY_BASE_URL, webSearchHistoryCompatEnabled, normalizeRelayModelRoutes,
+    requiresLocalForwarding, PROTOCOL_PROXY_BASE_URL, normalizeRelayModelRoutes,
     relaySessionProvider: () => "custom",
     sessionProviderForProtocol: (provider: string) => provider,
     isAggregateRelayProfile: () => false,

@@ -121,6 +121,21 @@ test("the first active model route transitions from no helper to a required help
   assert.equal(modelRouteSaveRequiresRestart(before, after, source.baseUrl), true);
 });
 
+test("只为有有效图片预处理规则的直连供应商启动本地代理", () => {
+  const source = profile("source");
+  const before = settings([source]);
+  for (const modelVlm of ["", "{}", "invalid", '["strip"]', '{"":"strip"}', '{"model":"send-as-is"}']) {
+    assert.equal(settingsRequireLocalHelper(settings([{ ...source, modelVlm }])), false);
+  }
+  for (const mode of ["strip", "vlm"]) {
+    const modelVlm = JSON.stringify({ another: mode, unknown: 123 });
+    const after = settings([{ ...source, modelVlm }]);
+    assert.equal(settingsRequireLocalHelper(after), true);
+    assert.equal(modelRouteSaveRequiresRestart(before, after, source.baseUrl), true);
+    assert.equal(settingsRequireLocalHelper(settings([{ ...source, relayMode: "official", modelVlm }])), false);
+  }
+});
+
 test("enabling no-auth upstream restarts into the local helper", () => {
   const source = profile("source");
   const before = settings([source]);

@@ -9,7 +9,7 @@
 //! 状态只放内存：网关跑在 Codex++ 管理器进程里，重启后从头探测即可，不值得落盘。
 //! 默认「会话粘性」：同一会话固定用一个 Key，出错才换，避免按请求轮换打散上游 prompt cache。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -463,6 +463,8 @@ fn rate_limit_backoff(retry_after: Option<Duration>, consecutive: u32) -> Durati
 #[derive(Default)]
 struct PoolState {
     keys: HashMap<(String, String), KeyHealth>,
+    /// 已排队的候选仍带旧 id。凭据换槽后，让旧指纹也能查到当前的停用状态。
+    moved_keys: HashMap<(String, u64), String>,
     /// (relay_id, 会话) → key_id
     sticky: HashMap<(String, String), String>,
     round_robin: HashMap<String, usize>,
@@ -471,8 +473,29 @@ struct PoolState {
 impl PoolState {
     fn clear_all(&mut self) {
         self.keys.clear();
+        self.moved_keys.clear();
         self.sticky.clear();
         self.round_robin.clear();
+    }
+
+    fn forget_key(&mut self, relay_id: &str, key_id: &str) -> Option<KeyHealth> {
+        let slot = (relay_id.to_string(), key_id.to_string());
+        self.moved_keys
+            .retain(|(relay, _), id| !(relay == relay_id && id == key_id));
+        self.sticky
+            .retain(|(relay, _), pinned| !(relay == relay_id && pinned == key_id));
+        usage_lock().remove(&slot);
+        self.keys.remove(&slot)
+    }
+
+    fn runtime_slot(&self, key: &KeyRef) -> (String, String) {
+        let identity = (key.relay_id.clone(), key.fingerprint);
+        let id = self.moved_keys.get(&identity).unwrap_or(&key.key_id);
+        (identity.0, id.clone())
+    }
+
+    fn health_for(&self, key: &KeyRef) -> Option<&KeyHealth> {
+        self.keys.get(&self.runtime_slot(key))
     }
 }
 
@@ -628,7 +651,8 @@ pub fn breaker_open(relay_id: &str, now: Instant) -> bool {
 }
 
 pub(super) fn breaker_open_for(key: &KeyRef, model: &str, now: Instant) -> bool {
-    lock().keys.get(&(key.relay_id.clone(), key.key_id.clone()))
+    lock()
+        .health_for(key)
         .is_some_and(|health| health.breaker_for(key.purpose, model, now).is_some())
 }
 
@@ -738,10 +762,7 @@ pub(super) fn order_credentials_for(
     let mut soonest: Option<Duration> = None;
     for mut candidate in all {
         candidate.key.purpose = purpose;
-        let health = state
-            .keys
-            .get(&(candidate.key.relay_id.clone(), candidate.key.key_id.clone()));
-        if let Some(health) = health {
+        if let Some(health) = state.health_for(&candidate.key) {
             if health.manually_disabled
                 || health.disabled_fingerprint == Some(candidate.key.fingerprint)
             {
@@ -849,8 +870,7 @@ fn rotation_counter(state: &mut PoolState, relay_id: &str, advance: bool) -> usi
 /// （供应商熔断不算，见 [`WaitReason::Breaker`]）。`upstream_model` 为空时只看整个 Key 的冷却。
 pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<Duration> {
     lock()
-        .keys
-        .get(&(key.relay_id.clone(), key.key_id.clone()))
+        .health_for(key)
         .and_then(|health| health.cooling_for(key.purpose, upstream_model, now))
 }
 
@@ -864,7 +884,8 @@ pub(super) fn probe_rate_limit(
 ) -> bool {
     let now = Instant::now();
     let mut state = lock();
-    let Some(entry) = state.keys.get_mut(&(key.relay_id.clone(), key.key_id.clone())) else {
+    let slot = state.runtime_slot(key);
+    let Some(entry) = state.keys.get_mut(&slot) else {
         return false;
     };
     if key.purpose != RequestPurpose::General || model.trim().is_empty()
@@ -898,16 +919,18 @@ pub(super) fn probe_rate_limit(
 /// 供应商正处于熔断时返回原因；这时本地不再重试，错误交回网关按原有逻辑冷却 / 换候选 / 回 429。
 pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<&'static str> {
     let state = lock();
-    if let Some(health) = state.keys.get(&(key.relay_id.clone(), key.key_id.clone())) {
-        if health.manually_disabled || health.disabled_fingerprint == Some(key.fingerprint) {
-            return Some("key_disabled");
-        }
-        if health.cooling_for(key.purpose, upstream_model, now).is_some() {
-            return Some("cooling");
-        }
+    let health = state.health_for(key)?;
+    if health.manually_disabled || health.disabled_fingerprint == Some(key.fingerprint) {
+        return Some("key_disabled");
     }
-    state.keys.get(&(key.relay_id.clone(), key.key_id.clone()))
-        .and_then(|health| health.breaker_for(key.purpose, upstream_model, now))
+    if health
+        .cooling_for(key.purpose, upstream_model, now)
+        .is_some()
+    {
+        return Some("cooling");
+    }
+    health
+        .breaker_for(key.purpose, upstream_model, now)
         .map(|_| "breaker_open")
 }
 
@@ -932,10 +955,8 @@ pub fn record_failure_with_policy(
     now: Instant,
 ) -> bool {
     let mut state = lock();
-    let entry = state
-        .keys
-        .entry((key.relay_id.clone(), key.key_id.clone()))
-        .or_default();
+    let slot = state.runtime_slot(key);
+    let entry = state.keys.entry(slot).or_default();
     entry.last_failure = Some(class.label().to_string());
     entry.last_failure_at_ms = Some(now_unix_ms());
     match class {
@@ -988,7 +1009,12 @@ pub fn record_failure_with_policy(
 /// 成功只清理同用途、同模型的故障，不替其它通道续期或解除限制。
 pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&str>) {
     let mut state = lock();
-    if let Some(entry) = state.keys.get_mut(&(key.relay_id.clone(), key.key_id.clone())) {
+    let slot = state.runtime_slot(key);
+    if let Some(entry) = state.keys.get_mut(&slot) {
+        // 停用前发出的请求可能刚刚完成，不能因此重新固定会话。
+        if entry.manually_disabled {
+            return;
+        }
         entry.auth_cooldown_until = None;
         entry.disabled_fingerprint = None;
         entry.models.remove(&(key.purpose, upstream_model.trim().to_string()));
@@ -1001,10 +1027,9 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
         if state.sticky.len() >= STICKY_LIMIT {
             state.sticky.clear();
         }
-        state.sticky.insert(
-            (key.relay_id.clone(), conversation.to_string()),
-            key.key_id.clone(),
-        );
+        state
+            .sticky
+            .insert((slot.0, conversation.to_string()), slot.1);
     }
 }
 
@@ -1012,8 +1037,9 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
 /// 下一次请求按策略重新选 Key。会话已经改固定到别的 Key 时不动。
 pub fn unpin_conversation(key: &KeyRef, conversation: &str) {
     let mut state = lock();
-    let slot = (key.relay_id.clone(), conversation.to_string());
-    if state.sticky.get(&slot).is_some_and(|pinned| *pinned == key.key_id) {
+    let (relay_id, key_id) = state.runtime_slot(key);
+    let slot = (relay_id, conversation.to_string());
+    if state.sticky.get(&slot) == Some(&key_id) {
         state.sticky.remove(&slot);
     }
 }
@@ -1102,6 +1128,7 @@ pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at
 pub fn reset(relay_id: &str) {
     let mut state = lock();
     state.keys.retain(|(relay, _), _| relay != relay_id);
+    state.moved_keys.retain(|(relay, _), _| relay != relay_id);
     state.sticky.retain(|(relay, _), _| relay != relay_id);
     state.round_robin.remove(relay_id);
 }
@@ -1146,6 +1173,7 @@ pub fn set_key_manually_disabled(relay_id: &str, key_id: &str, disabled: bool) {
         state
             .sticky
             .retain(|(relay, _), pinned| !(relay == relay_id && pinned == key_id));
+        limit_notify().notify_waiters();
     } else if let Some(entry) = state.keys.get_mut(&slot) {
         entry.manually_disabled = false;
         let clean = entry.auth_cooldown_until.is_none()
@@ -1166,6 +1194,74 @@ pub fn is_key_manually_disabled(relay_id: &str, key_id: &str) -> bool {
         .is_some_and(|health| health.manually_disabled)
 }
 
+pub(super) fn candidate_disabled(key: &KeyRef) -> bool {
+    lock()
+        .health_for(key)
+        .is_some_and(|health| health.manually_disabled)
+}
+
+/// 单 Key 用 primary，多 Key 用各自的 id。编辑落盘后按实际凭据迁移手动停用状态，
+/// 并清理换值、删除或复用的槽位。新 Key 不能继承同名旧 Key 的状态。
+pub(super) fn reconcile_api_keys(before: &RelayProfile, after: &RelayProfile) {
+    fn slots(relay: &RelayProfile) -> HashMap<&str, &str> {
+        let mut slots: HashMap<_, _> = relay
+            .api_keys
+            .iter()
+            .filter(|entry| !entry.api_key.trim().is_empty())
+            .map(|entry| (entry.id.as_str(), entry.api_key.trim()))
+            .collect();
+        if slots.len() < 2 {
+            let value = slots
+                .values()
+                .next()
+                .copied()
+                .unwrap_or(relay.api_key.trim());
+            slots.clear();
+            if !value.is_empty() {
+                slots.insert(PRIMARY_KEY_ID, value);
+            }
+        }
+        slots
+    }
+
+    let old = slots(before);
+    let new = slots(after);
+    let changed: HashSet<_> = old
+        .keys()
+        .chain(new.keys())
+        .copied()
+        .filter(|id| old.get(id) != new.get(id))
+        .collect();
+    let mut state = lock();
+    let mut removed = HashMap::new();
+    for id in changed {
+        let health = state.forget_key(&before.id, id);
+        if let Some(&value) = old.get(id) {
+            let previous = if old.len() == 1 {
+                primary_fingerprint(before)
+            } else {
+                fingerprint(value)
+            };
+            removed.insert(
+                value,
+                (previous, health.is_some_and(|h| h.manually_disabled)),
+            );
+        }
+    }
+    for (id, value) in new {
+        let Some(&(previous, disabled)) = removed.get(value) else {
+            continue;
+        };
+        state
+            .moved_keys
+            .insert((after.id.clone(), previous), id.to_string());
+        if disabled {
+            let slot = (after.id.clone(), id.to_string());
+            state.keys.entry(slot).or_default().manually_disabled = true;
+        }
+    }
+}
+
 /// 关闭「认证失败时自动停用 Key」时，立刻解除当前内存中已被 401/403 停用的所有 Key（#3386），
 /// 保留其他仍在进行的限流冷却与熔断状态。
 pub fn clear_auth_disabled() {
@@ -1179,13 +1275,7 @@ pub fn clear_auth_disabled() {
 ///
 /// 会话固定指向已删的 Key 时，下次请求按策略重新选 Key；进行中的请求名额释放时找不到计数，自然无事。
 pub fn forget_key(relay_id: &str, key_id: &str) {
-    let mut state = lock();
-    state.keys.remove(&(relay_id.to_string(), key_id.to_string()));
-    state
-        .sticky
-        .retain(|(relay, _), pinned| !(relay == relay_id && pinned == key_id));
-    drop(state);
-    usage_lock().remove(&(relay_id.to_string(), key_id.to_string()));
+    lock().forget_key(relay_id, key_id);
 }
 
 /// UI 展示用的健康快照，不含 Key 原文。
@@ -1394,8 +1484,9 @@ pub fn limit_state(key: &KeyRef, limits: KeyLimits, now: Instant) -> KeyLimitSta
     if limits.is_unlimited() {
         return KeyLimitState::Free;
     }
+    let slot = lock().runtime_slot(key);
     let mut table = usage_lock();
-    match table.get_mut(&(key.relay_id.clone(), key.key_id.clone())) {
+    match table.get_mut(&slot) {
         Some(usage) => {
             usage.prune(now);
             usage.state(limits, now)
@@ -1405,12 +1496,20 @@ pub fn limit_state(key: &KeyRef, limits: KeyLimits, now: Instant) -> KeyLimitSta
 }
 
 /// 占一个名额：有名额时记一次发出（计入 RPM）并把进行中加一，返回的 [`KeySlot`] drop 时释放并发名额。
-/// 满了返回 None。没设上限时不记任何东西，直接给一个空名额。
+/// 名额已满或路由之后被手动停用时返回 None。没设上限时不计数，直接给一个空名额。
 pub fn try_acquire(key: &KeyRef, limits: KeyLimits, now: Instant) -> Option<KeySlot> {
+    let state = lock();
+    let id = state.runtime_slot(key);
+    if state
+        .keys
+        .get(&id)
+        .is_some_and(|health| health.manually_disabled)
+    {
+        return None;
+    }
     if limits.is_unlimited() {
         return Some(KeySlot { held: None });
     }
-    let id = (key.relay_id.clone(), key.key_id.clone());
     let mut table = usage_lock();
     let usage = table.entry(id.clone()).or_default();
     usage.prune(now);
@@ -2450,6 +2549,7 @@ mod tests {
         // 临时停用 k1：立即跳过 k1 且不进入 waiting，请求直接交由 k2；避震重试也拦截 k1。
         set_key_manually_disabled(&relay.id, "k1", true);
         assert!(is_key_manually_disabled(&relay.id, "k1"));
+        assert!(try_acquire(&candidates[0].key, KeyLimits::default(), now).is_none());
         assert_eq!(retry_blocked(&candidates[0].key, "m", now), Some("key_disabled"));
 
         let after_disable = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, Some("conv-manual"), now, true);
@@ -2472,7 +2572,12 @@ mod tests {
             let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
             clear_auth_disabled();
         }
-        record_success(&candidates[0].key, "m", None);
+        record_success(&candidates[0].key, "m", Some("conv-manual"));
+        assert!(
+            !lock()
+                .sticky
+                .contains_key(&(relay.id.clone(), "conv-manual".into()))
+        );
         assert!(is_key_manually_disabled(&relay.id, "k1"));
 
         // 重新启用 k1：立刻恢复参与选择并清理健康快照里的临时停用记录。

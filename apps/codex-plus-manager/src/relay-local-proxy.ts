@@ -6,6 +6,7 @@
 // 这里保持纯函数、不依赖 i18n 等带副作用别名的模块，便于 node --test 直接测。
 import { isAggregateProfile } from "./aggregate-members.ts";
 import type { RelayProfile } from "./app-types.ts";
+import { imagePreprocessingEnabled } from "./model-routes.ts";
 
 type RelayModelRouteLike = { model: string; targetRelayId: string };
 
@@ -33,6 +34,7 @@ export function localProxyReasons(profile: RelayProfile, legacyProxy = false): s
   if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
   if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
   if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+  if (imagePreprocessingEnabled(profile)) reasons.push("图片处理");
   if (profile.imageCompress === true || (profile.imageCompress === "history" && profile.protocol === "responses")) reasons.push("大图压缩");
   if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
   // 后台任务模型改写（auto_review）与严格 Responses 推理兼容都要过本地代理。

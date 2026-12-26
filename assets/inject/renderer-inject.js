@@ -1783,6 +1783,7 @@
     "回退旧的 Landlock 沙箱实现。": "Fall back to the legacy Landlock Sandbox implementation.",
     "回退未完成": "Rollback incomplete",
     "图片共用一份额度。": "Share a single token budget across all images.",
+    "图片处理": "Images",
     "图片或视频": "Images or videos",
     "图片生成动画": "Image Generation Animation",
     "图片缩放提示": "Image Resize Notice",
@@ -5279,6 +5280,7 @@
     "固定按键输入的监听器出错：{0}": "固定按鍵輸入的監聽器出錯：{0}",
     "图片共用一份额度。": "圖片共用一份額度。",
     "图片加载失败": "圖片載入失敗",
+    "图片处理": "圖片處理",
     "图片或视频": "圖片或影片",
     "图片生成动画": "圖片生成動畫",
     "图片缩放提示": "圖片縮放提示",
@@ -22626,6 +22628,91 @@ var codexPlusProviderEditing = (() => {
     return normalized;
   }
 
+  // apps/codex-plus-manager/src/model-routes.ts
+  var PROTOCOL_PROXY_BASE_URL = "http://127.0.0.1:57321/v1";
+  var independentProxyProfiles = /* @__PURE__ */ new Set();
+  function independentProxyEnabled(profile) {
+    return !!profile.id && independentProxyProfiles.has(profile.id) && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function normalizeRelayModelRoutes(routes) {
+    if (!Array.isArray(routes)) return [];
+    return routes.map((route) => ({
+      model: typeof route?.model === "string" ? route.model : "",
+      targetRelayId: typeof route?.targetRelayId === "string" ? route.targetRelayId : "",
+      targetModel: typeof route?.targetModel === "string" ? route.targetModel : ""
+    }));
+  }
+  function findRelayModelRouteIssue(sources, allProfiles) {
+    for (const source of sources) {
+      if (source.relayMode === "aggregate") continue;
+      const seenModels = /* @__PURE__ */ new Set();
+      for (const route of normalizeRelayModelRoutes(source.modelRoutes)) {
+        const model = route.model.trim();
+        const targetRelayId = route.targetRelayId.trim();
+        if (!model || !targetRelayId) return { kind: "incomplete", model, sourceRelayId: source.id };
+        if (seenModels.has(model)) return { kind: "duplicate", model, sourceRelayId: source.id };
+        seenModels.add(model);
+        if (targetRelayId === source.id) return { kind: "self", model, sourceRelayId: source.id };
+        const target = allProfiles.find((candidate) => candidate.id === targetRelayId);
+        if (!target) return { kind: "missingTarget", model, sourceRelayId: source.id };
+        if (target.relayMode === "aggregate") return { kind: "aggregateTarget", model, sourceRelayId: source.id };
+        if (target.protocol !== "responses") return { kind: "targetProtocol", model, sourceRelayId: source.id };
+        const targetHasApiCredentials = !(target.relayMode === "official" && !target.officialMixApiKey) && Boolean(
+          target.baseUrl.trim() && (target.apiKey.trim() || target.relayMode === "pureApi" && target.noAuth)
+        );
+        if (!targetHasApiCredentials) return { kind: "targetCredentials", model, sourceRelayId: source.id };
+      }
+    }
+    return null;
+  }
+  function webSearchHistoryCompatEnabled(profile) {
+    return profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function localCompactionPromptAtEndEnabled(profile) {
+    return profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripImageGenerationToolEnabled(profile) {
+    return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripResponsesImageDetailEnabled(profile) {
+    return profile.stripResponsesImageDetail === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripResponsesOutputEncryptedContentEnabled(profile) {
+    return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function imagePreprocessingEnabled(profile) {
+    if (!profile.modelVlm || profile.relayMode === "aggregate" || profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    try {
+      const modes = JSON.parse(profile.modelVlm);
+      return !!modes && typeof modes === "object" && !Array.isArray(modes) && Object.entries(modes).some(([model, mode]) => model.trim() && (mode === "strip" || mode === "vlm"));
+    } catch {
+      return false;
+    }
+  }
+  function imageCompressEnabled(profile) {
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function zstdRequestCompressionEnabled(profile) {
+    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function pureApiImageGenerationEnabled(profile) {
+    return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
+  }
+  function requiresLocalForwarding(profile) {
+    return independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imagePreprocessingEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile);
+  }
+  function requestCompatibilityEnabled(profile) {
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    if (profile.protocol === "responses" && profile.strictResponsesReasoning === true) return true;
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return false;
+    try {
+      const map = JSON.parse(profile.modelMetadata);
+      return !!map && typeof map === "object" && !Array.isArray(map) && Object.values(map).some((entry) => entry && typeof entry === "object" && ["omit", "passthrough"].includes(entry.codex_plus_reasoning_parameters));
+    } catch {
+      return false;
+    }
+  }
+
   // apps/codex-plus-manager/src/relay-local-proxy.ts
   function profileHasModelRoutes(routes) {
     return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
@@ -22645,6 +22732,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
     if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
     if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (imagePreprocessingEnabled(profile)) reasons.push("图片处理");
     if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
     if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
     if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
@@ -22739,73 +22827,6 @@ var codexPlusProviderEditing = (() => {
   }
   function suffixWindowString(rowName) {
     return parseModelRowName(rowName).suffixWindow;
-  }
-
-  // apps/codex-plus-manager/src/model-routes.ts
-  var PROTOCOL_PROXY_BASE_URL = "http://127.0.0.1:57321/v1";
-  var independentProxyProfiles = /* @__PURE__ */ new Set();
-  function independentProxyEnabled(profile) {
-    return !!profile.id && independentProxyProfiles.has(profile.id) && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function normalizeRelayModelRoutes(routes) {
-    if (!Array.isArray(routes)) return [];
-    return routes.map((route) => ({
-      model: typeof route?.model === "string" ? route.model : "",
-      targetRelayId: typeof route?.targetRelayId === "string" ? route.targetRelayId : "",
-      targetModel: typeof route?.targetModel === "string" ? route.targetModel : ""
-    }));
-  }
-  function findRelayModelRouteIssue(sources, allProfiles) {
-    for (const source of sources) {
-      if (source.relayMode === "aggregate") continue;
-      const seenModels = /* @__PURE__ */ new Set();
-      for (const route of normalizeRelayModelRoutes(source.modelRoutes)) {
-        const model = route.model.trim();
-        const targetRelayId = route.targetRelayId.trim();
-        if (!model || !targetRelayId) return { kind: "incomplete", model, sourceRelayId: source.id };
-        if (seenModels.has(model)) return { kind: "duplicate", model, sourceRelayId: source.id };
-        seenModels.add(model);
-        if (targetRelayId === source.id) return { kind: "self", model, sourceRelayId: source.id };
-        const target = allProfiles.find((candidate) => candidate.id === targetRelayId);
-        if (!target) return { kind: "missingTarget", model, sourceRelayId: source.id };
-        if (target.relayMode === "aggregate") return { kind: "aggregateTarget", model, sourceRelayId: source.id };
-        if (target.protocol !== "responses") return { kind: "targetProtocol", model, sourceRelayId: source.id };
-        const targetHasApiCredentials = !(target.relayMode === "official" && !target.officialMixApiKey) && Boolean(
-          target.baseUrl.trim() && (target.apiKey.trim() || target.relayMode === "pureApi" && target.noAuth)
-        );
-        if (!targetHasApiCredentials) return { kind: "targetCredentials", model, sourceRelayId: source.id };
-      }
-    }
-    return null;
-  }
-  function stripImageGenerationToolEnabled(profile) {
-    return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function stripResponsesImageDetailEnabled(profile) {
-    return profile.stripResponsesImageDetail === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function stripResponsesOutputEncryptedContentEnabled(profile) {
-    return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function imageCompressEnabled(profile) {
-    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function zstdRequestCompressionEnabled(profile) {
-    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function pureApiImageGenerationEnabled(profile) {
-    return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
-  }
-  function requestCompatibilityEnabled(profile) {
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    if (profile.protocol === "responses" && profile.strictResponsesReasoning === true) return true;
-    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return false;
-    try {
-      const map = JSON.parse(profile.modelMetadata);
-      return !!map && typeof map === "object" && !Array.isArray(map) && Object.values(map).some((entry) => entry && typeof entry === "object" && ["omit", "passthrough"].includes(entry.codex_plus_reasoning_parameters));
-    } catch {
-      return false;
-    }
   }
 
   // apps/codex-plus-manager/src/provider-api-keys.ts
@@ -22939,9 +22960,7 @@ var codexPlusProviderEditing = (() => {
     };
   }
   function buildRelayConfigToml(profile, options) {
-    const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profile.protocol !== "responses" || requiresLocalForwarding(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -23071,10 +23090,8 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
-      const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch || "modelVlm" in patch) {
+      const baseUrlForConfig = next.protocol !== "responses" || requiresLocalForwarding(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -28402,7 +28419,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     // 共享供应商的点击都交给 44 分片。
     const gatewayAction = target.closest("[data-codex-gateway-action]")?.dataset.codexGatewayAction || "";
-    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
+    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-temp-toggle], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
       const deletingId = gatewayAction === "delete" ? codexPlusGatewayPageState.selectedId : "";
       if (gatewayAction === "cancel-new") state.view = "list";
       if (gatewayAction === "new") {
@@ -28648,7 +28665,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /**
-   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus 和手动停用的 Key 标识，
    * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
    */
   function codexPlusGatewaySignature(payload) {
@@ -28664,6 +28681,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
           status ? [status.state, status.text, status.args] : null];
       }),
+      (payload?.health?.keys || []).filter((key) => key.manuallyDisabled).map((key) => [key.relayId, key.keyId]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -28695,8 +28713,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     state.busy = "";
     const ok = result?.status === "ok" || result?.status === "warning";
     if (ok) {
-      state.isNew = false;
-      codexPlusGatewayApplyResult(result);
+      if (command === "set_gateway_key_temporarily_disabled" && state.payload && result.health) {
+        // 临时启停只更新内存状态，重新选择供应商会覆盖表单里的未保存修改。
+        state.payload = { ...state.payload, health: result.health };
+        state.signature = codexPlusGatewaySignature(state.payload);
+      } else {
+        state.isNew = false;
+        codexPlusGatewayApplyResult(result);
+      }
       codexPlusGatewaySetStatus(`${success || result.message || "已保存。"} 已打开的对话下一条请求就用新的共享供应商。`, "ok");
       showToast(success || "共享供应商已更新", { type: "success" });
     } else {

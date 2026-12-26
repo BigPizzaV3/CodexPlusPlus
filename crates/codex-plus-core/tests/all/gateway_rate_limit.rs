@@ -379,6 +379,39 @@ async fn all_keys_cooling_waits_for_the_soonest_key_then_retries() {
     assert_eq!(seen.lock().unwrap().len(), 2, "冷却期间不打上游");
 }
 
+#[tokio::test]
+async fn disabled_key_does_not_resume_when_its_cooldown_expires() {
+    let id = "rl-disable-while-waiting";
+    let (base, seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+    let gateway = gateway(vec![provider(id, &base, &["a"])]);
+    let candidate = plan(&gateway).candidates.remove(0);
+    key_pool::record_failure(
+        &candidate.key,
+        &candidate.upstream_model,
+        &key_pool::FailureClass::RateLimited {
+            retry_after: Some(Duration::from_millis(300)),
+        },
+        Instant::now(),
+    );
+    let waiting = plan(&gateway);
+    assert_eq!(waiting.waiting.len(), 1);
+    let settings = BackendSettings::default();
+    let pending = send(&settings, &waiting);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut pending)
+            .await
+            .is_err()
+    );
+    key_pool::set_key_manually_disabled(id, &candidate.key.key_id, true);
+    assert!(matches!(
+        pending.await.upstream,
+        GatewayUpstream::Cooling(_)
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+    key_pool::reset(id);
+}
+
 /// 冷却比等待上限还久（上游要求等两分钟）：照旧马上回本地 429，不把请求挂着，也不打上游。
 #[tokio::test]
 async fn long_cooling_still_answers_locally_without_hitting_upstream() {

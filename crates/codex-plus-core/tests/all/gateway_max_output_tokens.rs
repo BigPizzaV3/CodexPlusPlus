@@ -344,6 +344,21 @@ async fn mock_upstream() -> MockServer {
     server
 }
 
+fn gateway_request(responses_body: Value, native: Option<&Value>) -> GatewayRequest<'_> {
+    GatewayRequest {
+        responses_body,
+        anthropic: native.map(|body| AnthropicPassthrough { body, beta: None }),
+        user_agent: None,
+        session_headers: ProxySessionHeaders::default(),
+        live_request_id: None,
+        auto_retry: false,
+        is_stream: false,
+        upstream_path: "/responses",
+        client: None,
+        queue_timeout: std::time::Duration::from_secs(5),
+    }
+}
+
 async fn send_once(
     agent: ToolId,
     gateway: &GatewaySettings,
@@ -356,22 +371,17 @@ async fn send_once(
     let outcome = pipeline::open(
         &BackendSettings::default(),
         &plan,
-        GatewayRequest {
-            responses_body,
-            anthropic: native.map(|body| AnthropicPassthrough { body, beta: None }),
-            user_agent: None,
-            session_headers: ProxySessionHeaders::default(),
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: std::time::Duration::from_secs(5),
-        },
+        gateway_request(responses_body, native),
     )
     .await
     .unwrap();
     assert_eq!(outcome.trace.attempts, 1);
+    if native.is_some() {
+        assert!(matches!(
+            outcome.upstream,
+            pipeline::GatewayUpstream::Native(_)
+        ));
+    }
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1, "只该发出一次上游请求");
     serde_json::from_slice(&requests[0].body).unwrap()
@@ -432,6 +442,104 @@ async fn native_anthropic_passthrough_clamps_max_tokens_and_thinking_budget() {
     let sent = send_once(ToolId::Claude, &gateway, model, responses_body(model, None), Some(&native), &server).await;
     assert_eq!(sent["max_tokens"], 32_000, "{sent}");
     assert_eq!(sent["thinking"]["budget_tokens"], 16_000, "{sent}");
+}
+
+#[tokio::test]
+async fn native_anthropic_image_modes_preserve_stop_sequences_and_token_limit() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+
+    let model = "claude-native-image";
+    for mode in ["send-as-is", "strip", "vlm"] {
+        for with_image in [false, true] {
+            let server = mock_upstream().await;
+            let vision = mock_upstream().await;
+            let mut provider = pool_provider(
+                "native-images-3973",
+                &server.uri(),
+                model,
+                RelayProtocol::AnthropicMessages,
+            );
+            provider.max_output_tokens = Some(512);
+            provider.relay.model_vlm = json!({(model): mode}).to_string();
+            if with_image {
+                provider.relay.vlm_base_url = format!("{}/v1", vision.uri());
+                provider.relay.vlm_model = "vision".into();
+                provider.relay.vlm_api_key = "fixture".into();
+            }
+            let gateway = pool_gateway("claude", model, provider);
+            let image_url = format!("https://image.test/{}.png", uuid::Uuid::new_v4());
+            let mut native = json!({
+                "model": model, "max_tokens": 1024, "stop_sequences": ["END"],
+                "messages": [{"role": "user", "content": "hello"}]
+            });
+            if with_image {
+                native["messages"][0]["content"] = json!([
+                    {"type": "text", "text": "hello"},
+                    {"type": "image", "source": {"type": "url", "url": image_url}}
+                ]);
+            }
+            let sent = send_once(
+                ToolId::Claude,
+                &gateway,
+                model,
+                anthropic_to_responses(&native).unwrap(),
+                Some(&native),
+                &server,
+            )
+            .await;
+            assert_eq!(sent["max_tokens"], 512);
+            assert_eq!(sent["stop_sequences"], native["stop_sequences"]);
+            let calls = vision.received_requests().await.unwrap();
+            assert_eq!(calls.len(), usize::from(with_image && mode == "vlm"));
+            if !with_image || mode == "send-as-is" {
+                assert_eq!(sent["messages"], native["messages"]);
+            } else {
+                let part = &sent["messages"][0]["content"][1];
+                assert_eq!(part["type"], "text");
+                let expected = if mode == "strip" {
+                    "[图片已省略]"
+                } else {
+                    "[图片描述] ok"
+                };
+                assert!(part["text"].as_str().unwrap().contains(expected));
+                assert!(!sent.to_string().contains(&image_url));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_vlm_failure_does_not_send_the_image_or_spend_primary_rpm() {
+    use codex_plus_core::gateway::{anthropic_inbound::anthropic_to_responses, key_pool};
+
+    let server = mock_upstream().await;
+    let model = "claude-native-missing-vlm";
+    let mut provider = pool_provider(
+        model,
+        &server.uri(),
+        model,
+        RelayProtocol::AnthropicMessages,
+    );
+    provider.key_rpm = Some(1);
+    provider.relay.model_vlm = json!({(model): "vlm"}).to_string();
+    let gateway = pool_gateway("claude", model, provider);
+    let plan = route::resolve_plan(&gateway, &ToolId::Claude, model, None).unwrap();
+    let native = json!({
+        "model": model, "max_tokens": 100,
+        "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "url", "url": "https://image.test/missing-vlm.png"}}
+        ]}]
+    });
+    let request = gateway_request(anthropic_to_responses(&native).unwrap(), Some(&native));
+    let result = pipeline::open(&BackendSettings::default(), &plan, request).await;
+    let error = result.err().expect("缺少 VLM 配置时应返回本地错误");
+    assert!(error.is::<codex_plus_core::vision::VlmPreprocessError>());
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let candidate = &plan.candidates[0];
+    assert_eq!(
+        key_pool::limit_state(&candidate.key, candidate.limits, std::time::Instant::now()),
+        key_pool::KeyLimitState::Free
+    );
 }
 
 /// Responses 入站 → Chat Completions 上游：设了最大输出时写入 max_tokens，未设时不额外注入。

@@ -1769,6 +1769,24 @@ impl GatewayStore {
         Ok(settings)
     }
 
+    /// 与增删 Key 共用写锁，避免解析完 primary 后凭据列表发生变化。临时状态只写入内存。
+    pub fn set_key_temporarily_disabled(
+        &self,
+        relay_id: &str,
+        key_id: &str,
+        disabled: bool,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock();
+        let (settings, _) = read_store(&self.path).context("读取本地服务配置失败")?;
+        let provider = settings
+            .provider(relay_id)
+            .with_context(|| format!("供应商不存在：{relay_id}"))?;
+        let runtime_id = super::key_pool::resolve_runtime_key_id(&provider.relay, key_id)
+            .context("这个 Key 已经不在了，刷新后再试")?;
+        super::key_pool::set_key_manually_disabled(relay_id, &runtime_id, disabled);
+        Ok(())
+    }
+
     /// 只修改 Codex 的自动组排序偏好，不改变接入状态或共享池的持久顺序。
     pub fn set_subscription_reset_priority(&self, enabled: bool) -> anyhow::Result<()> {
         self.update(|gateway| {
@@ -1824,6 +1842,21 @@ impl GatewayStore {
         // 引用同步出的变化（新引用、转换、去掉）也要写回，哪怕这次编辑本身什么都没改。
         if settings != before || report.changed {
             write_store(&self.path, &settings)?;
+            // 与落盘共用写锁，避免并发增删 Key 时按过期的列表迁移内存状态。
+            let previous: HashMap<_, _> = before
+                .providers
+                .iter()
+                .map(|provider| (&provider.relay.id, &provider.relay))
+                .collect();
+            for provider in &settings.providers {
+                let relay = &provider.relay;
+                if let Some(old) = previous.get(&relay.id)
+                    && (old.api_keys != relay.api_keys || old.api_key != relay.api_key)
+                    && super::apply::manages_api_keys(relay)
+                {
+                    super::key_pool::reconcile_api_keys(old, relay);
+                }
+            }
             forget_removed(&report);
         }
         if self.path == Self::default_path() {

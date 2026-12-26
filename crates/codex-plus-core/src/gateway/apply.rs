@@ -21,7 +21,6 @@ use serde_json::{Map, Value, json};
 
 use crate::gateway::agents;
 use crate::gateway::drift::{self, Drift};
-use crate::gateway::key_pool;
 use crate::gateway::restore::{self as stash, ChangedKey, FileStash, KeyPath};
 use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
@@ -5100,7 +5099,7 @@ pub fn mask_api_key(key: &str) -> String {
 
 /// 能在界面上单独管理 API Key 的供应商。订阅账号（凭据是登录得到的 token）、官方登录、
 /// 聚合、不校验 Key 的本机服务都不列 Key。
-fn manages_api_keys(relay: &RelayProfile) -> bool {
+pub(super) fn manages_api_keys(relay: &RelayProfile) -> bool {
     !crate::official_login::member_uses_official_login_transport(relay)
         && crate::gateway::accounts::relay_account_kind(relay).is_none()
         && (relay.relay_mode != RelayMode::Official || relay.official_mix_api_key)
@@ -5193,7 +5192,7 @@ pub fn add_provider_key(
     key: &str,
 ) -> anyhow::Result<GatewaySettings> {
     let key = clean_new_key(key)?;
-    let (_, key_id) = store.update(|gateway| {
+    store.update(|gateway| {
         let relay = keyed_relay_mut(gateway, id)?;
         if relay
             .api_keys
@@ -5210,15 +5209,12 @@ pub fn add_provider_key(
             .unwrap_or_default();
         let key_id = format!("key-{number}");
         relay.api_keys.push(RelayApiKey {
-            id: key_id.clone(),
+            id: key_id,
             name: format!("Key {number}"),
             api_key: key,
         });
-        finish_key_edit(relay)?;
-        Ok(key_id)
+        finish_key_edit(relay)
     })?;
-    // 新标识按理没有旧状态；万一和早先删掉的 Key 同名，也不继承它的冷却。
-    key_pool::forget_key(id, &key_id);
     store.load()
 }
 
@@ -5245,7 +5241,6 @@ pub fn replace_provider_key(
         entry.api_key = key;
         finish_key_edit(relay)
     })?;
-    forget_key_state(id, key_id);
     store.load()
 }
 
@@ -5282,15 +5277,7 @@ pub fn delete_provider_key(
         crate::gateway::credentials::ensure_enabled_credential(provider);
         Ok(())
     })?;
-    forget_key_state(id, key_id);
     store.load()
-}
-
-/// 清掉 Key 池里与这个 Key 相关的状态。只剩一个 Key 时 Key 池按 `primary` 记，一并清掉，
-/// 免得剩下的 Key 继承早先单 Key 时的冷却。
-fn forget_key_state(relay_id: &str, key_id: &str) {
-    key_pool::forget_key(relay_id, key_id);
-    key_pool::forget_key(relay_id, key_pool::PRIMARY_KEY_ID);
 }
 
 /// 只改供应商的价格与独立代理（订阅账号也能改；地址、Key、模型不动）。

@@ -225,6 +225,8 @@ impl VlmImageEncoding {
 #[derive(Clone, Debug, Default)]
 pub struct VlmConfig {
     pub api_key: String,
+    /// 仅复用共享池凭据时设置，供排队、下载图片和重试后重新检查 Key 状态。
+    pub gateway_key: Option<crate::gateway::key_pool::KeyRef>,
     pub model: String,
     pub base_url: String,
     /// 可选：复用已配置供应商 ID（共享供应商或直连供应商）。
@@ -252,6 +254,15 @@ pub struct VlmConfig {
 }
 
 impl VlmConfig {
+    fn credential_error(&self) -> Option<String> {
+        if let Some(error) = &self.resolution_error {
+            return Some(error.clone());
+        }
+        let key = self.gateway_key.as_ref()?;
+        crate::gateway::key_pool::retry_blocked(key, &self.model, Instant::now())
+            .map(|_| format!("VLM 引用的供应商「{}」所选凭据当前不可用", self.provider_id))
+    }
+
     fn has_custom_auth_header(&self) -> bool {
         self.custom_headers.iter().any(|header| {
             let key = header.key.trim();
@@ -262,7 +273,7 @@ impl VlmConfig {
 
     /// 配置是否足以发起 VLM 请求。
     pub fn is_complete(&self) -> bool {
-        if self.resolution_error.is_some() {
+        if self.credential_error().is_some() {
             return false;
         }
         if self.model.trim().is_empty() || self.base_url.trim().is_empty() {
@@ -423,9 +434,13 @@ pub fn resolve_vlm_config_with_sources(
             }
         };
 
+        let mut gateway_key = None;
         let api_key = {
             let explicit = input.api_key.trim();
-            if !explicit.is_empty() {
+            if gw_provider.is_some_and(|provider| !provider.enabled) {
+                resolution_error = Some(format!("VLM 引用的供应商「{provider_id}」已停用"));
+                String::new()
+            } else if !explicit.is_empty() {
                 explicit.to_string()
             } else if let Some(provider) = gw_provider
                 && let Some(gw) = gateway
@@ -439,12 +454,15 @@ pub fn resolve_vlm_config_with_sources(
                     Instant::now(),
                     false,
                 );
-                order
-                    .available
-                    .first()
-                    .map(|candidate| candidate.relay.api_key.trim().to_string())
-                    .filter(|key| !key.is_empty())
-                    .unwrap_or_else(|| first_relay_api_key(source_relay))
+                if let Some(candidate) = order.available.into_iter().next() {
+                    gateway_key = Some(candidate.key);
+                    first_relay_api_key(&candidate.relay)
+                } else {
+                    resolution_error = Some(format!(
+                        "VLM 引用的供应商「{provider_id}」当前没有可用凭据，请检查 Key 状态和模型限制"
+                    ));
+                    String::new()
+                }
             } else {
                 first_relay_api_key(source_relay)
             }
@@ -468,6 +486,7 @@ pub fn resolve_vlm_config_with_sources(
 
         VlmConfig {
             api_key,
+            gateway_key,
             model,
             base_url,
             provider_id: provider_id.to_string(),
@@ -555,18 +574,31 @@ pub enum ImageHandling {
     Vlm,
 }
 
+/// 逐项解析，单个未知模式不能让其它模型的图片处理设置一起失效。
+fn image_modes(raw: &str) -> std::collections::BTreeMap<String, ImageHandling> {
+    let Ok(Value::Object(map)) = serde_json::from_str(raw) else {
+        return Default::default();
+    };
+    map.into_iter()
+        .filter(|(model, _)| !model.trim().is_empty())
+        .filter_map(|(model, value)| Some((model, serde_json::from_value(value).ok()?)))
+        .collect()
+}
+
+pub(crate) fn has_image_preprocessing(raw: &str) -> bool {
+    image_modes(raw)
+        .values()
+        .any(|mode| *mode != ImageHandling::SendAsIs)
+}
+
 /// 解析 model_vlm JSON，返回该模型的图片处理模式。
 ///
 /// 未命中任何一级回退时返回 `SendAsIs`（默认行为不变，per-profile 单值配置也
 /// 不进这张 map，不受影响）。
 pub fn image_handling_mode(model: &str, model_vlm_json: &str) -> ImageHandling {
-    if let Ok(map) =
-        serde_json::from_str::<std::collections::BTreeMap<String, ImageHandling>>(model_vlm_json)
-        && let Some(mode) = lookup_model_map(&map, model)
-    {
-        return *mode;
-    }
-    ImageHandling::SendAsIs
+    lookup_model_map(&image_modes(model_vlm_json), model)
+        .copied()
+        .unwrap_or(ImageHandling::SendAsIs)
 }
 
 /// 图片块所在的字段名。
@@ -631,6 +663,25 @@ fn is_image_block(part: &Value) -> bool {
     )
 }
 
+/// Responses 也可能把图片直接放在 input[]。按独立的 user 消息处理，保留与其它输入的顺序。
+fn wrap_bare_images(messages: &mut [Value]) {
+    for item in messages.iter_mut().filter(|item| is_image_block(item)) {
+        let image = item.take();
+        *item = json!({"role": "user"});
+        item["content"] = Value::Array(vec![image]);
+    }
+}
+
+fn text_block_type(field: &str, responses: bool) -> &'static str {
+    if !responses {
+        "text"
+    } else if field == "output" {
+        "output_text"
+    } else {
+        "input_text"
+    }
+}
+
 fn strip_images_in_parts(parts: &mut Vec<Value>, block_type: &str, replace_with_placeholder: bool) {
     let mut new_parts: Vec<Value> = Vec::with_capacity(parts.len());
     for mut part in parts.drain(..) {
@@ -654,34 +705,65 @@ fn strip_images_in_parts(parts: &mut Vec<Value>, block_type: &str, replace_with_
 /// 纯剥离模式：删除所有消息中的图片块，替换为 "[图片已省略]"。
 /// 不调 VLM，不入缓存，不注入描述。
 pub fn strip_images_only(messages: &mut [Value]) {
-    for msg in messages.iter_mut() {
+    // 兼容只传消息数组的调用方。转发链路直接按请求字段区分协议。
+    let responses = messages.iter().any(|msg| {
+        is_image_block(msg) || msg.get("output").is_some()
+            || msg.get("content").and_then(Value::as_array).is_some_and(|parts| {
+                parts.iter().any(|part| part["type"] == "input_image")
+            })
+    });
+    strip_images_for_protocol(messages, responses);
+}
+
+fn strip_images_for_protocol(messages: &mut [Value], responses: bool) {
+    if responses {
+        wrap_bare_images(messages);
+    }
+    for msg in messages {
         let Some(key) = content_key(msg) else {
             continue;
         };
-        // Responses 的 function_call_output.output[] 用 output_text，
-        // 普通 content 用 text。
-        let block_type = if key == "output" {
-            "output_text"
-        } else {
-            "text"
-        };
-        let Some(content) = msg.get_mut(key) else {
-            continue;
-        };
-
-        match content {
-            Value::Array(parts) => {
-                strip_images_in_parts(parts, block_type, true);
-            }
-            Value::String(s) => {
-                // 字符串 content 到这里已经不该再含图片了：Chat Completions 侧的
-                // tool 输出由 protocol_proxy::tool_output_content 保留成结构化数组，
-                // 图片随后被 relocate_tool_output_images 搬进 user 消息。
-                let _ = s;
-            }
-            _ => {}
+        if let Some(parts) = msg.get_mut(key).and_then(Value::as_array_mut) {
+            strip_images_in_parts(parts, text_block_type(key, responses), true);
         }
     }
+}
+
+/// 协议代理和 Anthropic 原生直通共用图片处理，仅改写消息，保留原生请求参数。
+pub(crate) async fn preprocess_images(
+    body: &mut Value,
+    relay: &crate::settings::RelayProfile,
+    settings: Option<&crate::settings::BackendSettings>,
+    model: &str,
+    thread_id: Option<&str>,
+    mode: ImageHandling,
+) -> Result<(), VlmPreprocessError> {
+    let config = match mode {
+        ImageHandling::SendAsIs => return Ok(()),
+        ImageHandling::Strip => None,
+        ImageHandling::Vlm => Some(resolve_vlm_config_for_relay(relay, settings)),
+    };
+    for field in ["messages", "input"] {
+        let Some(messages) = body.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let responses = field == "input";
+        if let Some(config) = &config {
+            strip_image_blocks_with_context(
+                messages,
+                config,
+                &relay.model_windows,
+                &relay.context_window,
+                model,
+                thread_id,
+                responses,
+            )
+            .await?;
+        } else {
+            strip_images_for_protocol(messages, responses);
+        }
+    }
+    Ok(())
 }
 
 // ── URL hashing ───────────────────────────────────────────────────────
@@ -984,18 +1066,20 @@ enum PreparedVlmImage {
     AnthropicUrl(String),
 }
 
-fn is_http_url(url: &str) -> bool {
+pub(crate) fn is_http_url(url: &str) -> bool {
     let trimmed = url.trim();
-    let head = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
-    head.starts_with("http://") || head.starts_with("https://")
+    ["http://", "https://"].iter().any(|scheme| {
+        trimmed
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
 }
 
-fn parse_image_data_url_parts(url: &str) -> Option<(String, String)> {
-    let trimmed = url.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+pub(crate) fn parse_image_data_url_parts(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.trim().split_at_checked("data:".len())?;
+    if !scheme.eq_ignore_ascii_case("data:") {
         return None;
     }
-    let rest = &trimmed[5..];
     let (meta, raw_data) = rest.split_once(',')?;
     if !meta.to_ascii_lowercase().contains("base64") {
         return None;
@@ -1729,16 +1813,17 @@ pub async fn test_vlm_once(
         .acquire()
         .await
         .expect("vlm semaphore closed");
-    if let Some(reason) = config.resolution_error.as_ref() {
-        return VlCallOutcome {
-            status: "client_error".to_string(),
-            http_code: None,
-            duration_ms: 0,
-            error: Some(reason.clone()),
-            text: None,
-            raw_request: None,
-            raw_response: None,
-        };
+    let client_error = |reason| VlCallOutcome {
+        status: "client_error".to_string(),
+        http_code: None,
+        duration_ms: 0,
+        error: Some(reason),
+        text: None,
+        raw_request: None,
+        raw_response: None,
+    };
+    if let Some(reason) = config.credential_error() {
+        return client_error(reason);
     }
     let protocol = config.effective_protocol();
     let endpoint = vlm_endpoint_for_protocol(&config.base_url, protocol);
@@ -1796,6 +1881,9 @@ pub async fn test_vlm_once(
     );
     let display = redact_vlm_request_for_display(&body);
     let raw_request = serde_json::to_string_pretty(&display).ok();
+    if let Some(reason) = config.credential_error() {
+        return client_error(reason);
+    }
     let started = std::time::Instant::now();
     let request_builder = apply_vlm_request_headers(client.post(&endpoint), config);
     let response = match request_builder
@@ -1929,6 +2017,9 @@ async fn read_bounded_response_bytes(
 
 /// 单 batch VLM 调用（支持多协议、多图片编码、独立代理、流式响应体上限与错误脱敏截断）。
 async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, VlmCallError> {
+    if let Some(reason) = config.credential_error() {
+        return Err(VlmCallError::Other(reason));
+    }
     let protocol = config.effective_protocol();
     let user_agent = if protocol == VlmProtocol::AnthropicMessages
         && config.anthropic_impersonate_claude_code
@@ -1955,6 +2046,9 @@ async fn call_vlm_batch(urls: &[String], config: &VlmConfig) -> Result<String, V
         protocol,
         config.anthropic_max_tokens,
     );
+    if let Some(reason) = config.credential_error() {
+        return Err(VlmCallError::Other(reason));
+    }
     let request_builder = apply_vlm_request_headers(client.post(&url), config);
     let resp = request_builder
         .json(&body)
@@ -2175,15 +2269,7 @@ fn inject_text_into_message(msg: &mut Value, text: &str, responses: bool) {
     let Some(key) = content_key(msg) else {
         return;
     };
-    // Responses 的 function_call_output.output[] 只接受 output_text，
-    // 普通消息用 input_text；Chat Completions 一律 text。
-    let block_type = if !responses {
-        "text"
-    } else if key == "output" {
-        "output_text"
-    } else {
-        "input_text"
-    };
+    let block_type = text_block_type(key, responses);
     let make_block = |t: &str| serde_json::json!({"type": block_type, "text": t});
     match msg.get_mut(key) {
         Some(Value::Array(parts)) => {
@@ -2308,6 +2394,9 @@ pub(crate) async fn strip_image_blocks_with_context(
     thread_id: Option<&str>,
     responses: bool,
 ) -> Result<VlmPreprocessReport, VlmPreprocessError> {
+    if responses {
+        wrap_bare_images(messages);
+    }
     // 0. 先确认有没有图片。纯文本请求直接返回，不产生误导性的 overflow 日志。
     let all_image_msgs = collect_recent_image_messages(messages, ANALYZE_DEPTH_LIMIT);
     // 必须先读取上一轮锚点，再把本轮请求写成 Pending；否则会覆盖可复用的 Anchor。
@@ -2490,7 +2579,7 @@ pub(crate) async fn strip_image_blocks_with_context(
         }
         if !round_urls.is_empty() && !vlm_config.is_complete() {
             return Err(VlmPreprocessError::MissingConfiguration(
-                vlm_config.resolution_error.clone(),
+                vlm_config.credential_error(),
             ));
         }
         if let Err(vlm_err) =
@@ -2985,7 +3074,7 @@ mod tests {
         strip_images_only(&mut messages);
         let parts = messages[0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["type"], "input_text");
         assert_eq!(parts[0]["text"], "[图片已省略]");
     }
 
@@ -4955,7 +5044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vlm_once_anthropic_base64_fetches_remote_http_image() {
+    async fn test_vlm_once_anthropic_base64_and_data_url_fetch_remote_http_image() {
         use base64::Engine as _;
         use wiremock::matchers::body_partial_json;
 
@@ -5007,10 +5096,15 @@ mod tests {
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let image_url = format!("{}/sample.png", mock_server.uri());
-        let outcome = test_vlm_once(&config, &image_url, &client).await;
-
-        assert_eq!(outcome.status, "ok", "outcome={outcome:?}");
-        assert_eq!(outcome.text.as_deref(), Some("fetched and encoded"));
+        for image_encoding in [VlmImageEncoding::Base64, VlmImageEncoding::DataUrl] {
+            let config = VlmConfig {
+                image_encoding,
+                ..config.clone()
+            };
+            let outcome = test_vlm_once(&config, &image_url, &client).await;
+            assert_eq!(outcome.status, "ok", "outcome={outcome:?}");
+            assert_eq!(outcome.text.as_deref(), Some("fetched and encoded"));
+        }
     }
 
     #[tokio::test]
@@ -5225,6 +5319,97 @@ mod tests {
             .custom_headers
             .iter()
             .any(|h| h.key.eq_ignore_ascii_case("x-opencode-session") && !h.value.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn shared_vlm_never_sends_with_an_unavailable_credential() {
+        use crate::gateway::key_pool::{self, FailureClass};
+        use crate::gateway::store::{GatewayProvider, GatewaySettings};
+        use crate::settings::{RelayHeaderKeyValue, RelayMode, RelayProfile};
+
+        let server = MockServer::start().await;
+        let id = "gw-vlm-credential-guard";
+        let relay = RelayProfile {
+            id: id.into(),
+            relay_mode: RelayMode::PureApi,
+            api_key: "fixture-key".into(),
+            base_url: server.uri(),
+            model: "vision".into(),
+            ..Default::default()
+        };
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(GatewayProvider::new(relay, "manual"));
+        let resolve = |gw: &GatewaySettings, api_key: &str| {
+            resolve_vlm_config_with_sources(
+                VlmConfigInput {
+                    provider_id: id,
+                    api_key,
+                    ..Default::default()
+                },
+                None,
+                Some(gw),
+            )
+        };
+        let ready = resolve(&gateway, "");
+        assert!(ready.is_complete());
+        let key = ready.gateway_key.as_ref().unwrap();
+        key_pool::set_key_manually_disabled(id, &key.key_id, true);
+        let blocked = resolve(&gateway, "");
+        assert!(blocked.api_key.is_empty());
+        assert!(
+            blocked
+                .resolution_error
+                .as_deref()
+                .unwrap()
+                .contains("没有可用凭据")
+        );
+        let image = "data:image/png;base64,QUJD";
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 同时覆盖解析时已经停用，以及解析后等名额、准备图片期间才停用。
+        for config in [&blocked, &ready] {
+            assert!(!config.is_complete());
+            assert!(
+                call_vlm_batch_with_retry(&[image.into()], config)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                test_vlm_once(config, image, &client).await.status,
+                "client_error"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let custom = resolve(&gateway, "explicit");
+        assert!(custom.is_complete());
+        assert_eq!(custom.api_key, "explicit");
+        key_pool::set_key_manually_disabled(id, &key.key_id, false);
+        key_pool::record_failure(
+            key,
+            "vision",
+            &FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(60)),
+            },
+            Instant::now(),
+        );
+        assert!(!resolve(&gateway, "").is_complete());
+        key_pool::reset(id);
+        gateway.providers[0].enabled = false;
+        assert!(!resolve(&gateway, "").is_complete());
+        gateway.providers[0].enabled = true;
+        gateway.providers[0].relay.api_key.clear();
+        gateway.providers[0].relay.no_auth = true;
+        assert!(resolve(&gateway, "").is_complete());
+        gateway.providers[0].relay.no_auth = false;
+        gateway.providers[0]
+            .relay
+            .custom_headers
+            .push(RelayHeaderKeyValue {
+                key: "Authorization".into(),
+                value: "Bearer fixture".into(),
+            });
+        assert!(resolve(&gateway, "").is_complete());
     }
 
     #[tokio::test]

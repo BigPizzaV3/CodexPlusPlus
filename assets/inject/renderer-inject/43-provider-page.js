@@ -1794,7 +1794,7 @@
     }
     // 共享供应商的点击都交给 44 分片。
     const gatewayAction = target.closest("[data-codex-gateway-action]")?.dataset.codexGatewayAction || "";
-    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
+    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-temp-toggle], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
       const deletingId = gatewayAction === "delete" ? codexPlusGatewayPageState.selectedId : "";
       if (gatewayAction === "cancel-new") state.view = "list";
       if (gatewayAction === "new") {

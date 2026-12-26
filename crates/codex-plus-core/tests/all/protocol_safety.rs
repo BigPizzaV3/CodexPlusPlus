@@ -198,6 +198,74 @@ async fn vlm_success_sends_description_without_images() {
 }
 
 #[tokio::test]
+async fn responses_preprocesses_bare_images_and_uses_input_text_placeholders() {
+    for mode in ["send-as-is", "strip", "vlm"] {
+        let primary = MockServer::start().await;
+        let vision = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": []})))
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "bare image caption"}}]
+            })))
+            .mount(&vision)
+            .await;
+        let mut configured = settings(RelayProtocol::Responses, &primary.uri());
+        let relay = &mut configured.relay_profiles[0];
+        relay.model_vlm = json!({"fixture": mode, "unrelated": "unknown"}).to_string();
+        relay.vlm_base_url = vision.uri();
+        relay.vlm_api_key = "fixture".into();
+        relay.vlm_model = "vision".into();
+        let url = format!("https://image.test/{}.png", uuid::Uuid::new_v4());
+        let mut input = json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "before"}]},
+            {"type": "input_image", "image_url": url}
+        ]);
+        if mode == "strip" {
+            input.as_array_mut().unwrap().extend([
+                json!({"role":"user", "content": [{"type":"input_image", "image_url": url}]}),
+                json!({"type":"image_url", "image_url":{"url":url}}),
+                json!({"type":"image", "source":{"type":"url", "url":url}}),
+            ]);
+        }
+        let body = json!({"model": "fixture", "input": input});
+        open_responses_proxy_request_with_settings(&body.to_string(), configured)
+            .await
+            .unwrap();
+        let requests = primary.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let calls = vision.received_requests().await.unwrap();
+        assert_eq!(calls.len(), usize::from(mode == "vlm"));
+        assert_eq!(sent["input"][0]["content"], input[0]["content"]);
+        if mode == "send-as-is" {
+            assert_eq!(sent["input"][1], input[1]);
+            continue;
+        }
+        assert!(!sent.to_string().contains(&url));
+        let items = sent["input"].as_array().unwrap();
+        assert_eq!(items.len(), input.as_array().unwrap().len());
+        for item in &items[1..] {
+            assert_eq!(item["role"], "user");
+            assert_eq!(item["content"][0]["type"], "input_text");
+            let expected = if mode == "strip" {
+                "[图片已省略]"
+            } else {
+                "bare image caption"
+            };
+            assert!(
+                item["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn vlm_reuses_anthropic_provider_with_base64_and_preserves_bare_input_image() {
     use wiremock::matchers::{header, path};
 

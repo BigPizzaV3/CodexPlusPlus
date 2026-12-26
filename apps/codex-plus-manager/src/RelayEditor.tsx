@@ -111,7 +111,7 @@ import {
   type BuiltinModelMetadataMatch,
   type ImportedModelMetadata,
 } from "./model-metadata";
-import { setIndependentProxyConfigured, modelRouteSaveRequiresRestart, normalizeRelayModelRoutes, type RelayModelRoute } from "./model-routes";
+import { imagePreprocessingEnabled, setIndependentProxyConfigured, modelRouteSaveRequiresRestart, normalizeRelayModelRoutes, type RelayModelRoute } from "./model-routes";
 import {
   mergeModelWindowRows,
   modelWindowRowsFromProfile,
@@ -711,9 +711,10 @@ export function RelayProfileDetail({
     if (proxyChanged) setIndependentProxyConfigured(profile.id, proxyConfiguredNow);
     let proxySaved = !proxyChanged;
     try {
-      const draftWithWindows = proxyChanged && !isAggregateRelayProfile(draftWithModelRows())
-        ? applyRelayProfilePatchToFiles(draftWithModelRows(), { baseUrl: draftWithModelRows().baseUrl }, { allowGenerateFiles: isNew })
-        : draftWithModelRows();
+      const imageRoutingChanged = imagePreprocessingEnabled(profile) !== imagePreprocessingEnabled(currentDraft);
+      const draftWithWindows = (proxyChanged || imageRoutingChanged) && !isAggregateRelayProfile(currentDraft)
+        ? applyRelayProfilePatchToFiles(currentDraft, { baseUrl: currentDraft.baseUrl }, { allowGenerateFiles: isNew })
+        : currentDraft;
       const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
       const next = normalizeSettings(isNew
         ? addRelayProfile(form, normalizedDraft)

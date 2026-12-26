@@ -4,18 +4,11 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import {
-  independentProxyEnabled,
-  localCompactionPromptAtEndEnabled,
   normalizeRelayModelRoutes,
   PROTOCOL_PROXY_BASE_URL,
-  pureApiImageGenerationEnabled,
-  requestCompatibilityEnabled,
+  requiresLocalForwarding,
   settingsRequireLocalHelper,
-  stripImageGenerationToolEnabled,
-  stripResponsesImageDetailEnabled,
   stripResponsesOutputEncryptedContentEnabled,
-  imageCompressEnabled, zstdRequestCompressionEnabled,
-  webSearchHistoryCompatEnabled,
 } from "./model-routes.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
@@ -63,16 +56,8 @@ test("output.encrypted_content compatibility is per-provider and starts the loca
 
 test("checkbox edits route config to the proxy and restore the real upstream on disable", () => {
   const context = vm.createContext({
-    requestCompatibilityEnabled,
-    stripImageGenerationToolEnabled,
-    stripResponsesImageDetailEnabled,
-    stripResponsesOutputEncryptedContentEnabled,
-    imageCompressEnabled, zstdRequestCompressionEnabled,
-    pureApiImageGenerationEnabled,
-    independentProxyEnabled,
+    requiresLocalForwarding,
     PROTOCOL_PROXY_BASE_URL,
-    localCompactionPromptAtEndEnabled,
-    webSearchHistoryCompatEnabled,
     normalizeRelayModelRoutes,
     normalizeRelaySessionProvider: (provider: string) => provider,
     tomlString: (value: string) => value,

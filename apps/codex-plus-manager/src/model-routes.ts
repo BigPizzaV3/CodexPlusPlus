@@ -23,6 +23,7 @@ export type RelayModelRouteProfile = {
   zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
+  modelVlm?: string;
   modelRoutes?: RelayModelRoute[];
 };
 
@@ -144,6 +145,21 @@ export function stripResponsesOutputEncryptedContentEnabled(
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }
 
+/** 任一模型启用剥离或识图，整个供应商都需要经本地代理，以便运行时按模型处理。 */
+export function imagePreprocessingEnabled(
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "modelVlm">,
+): boolean {
+  if (!profile.modelVlm || profile.relayMode === "aggregate"
+    || (profile.relayMode === "official" && !profile.officialMixApiKey)) return false;
+  try {
+    const modes: unknown = JSON.parse(profile.modelVlm);
+    return !!modes && typeof modes === "object" && !Array.isArray(modes)
+      && Object.entries(modes).some(([model, mode]) => model.trim() && (mode === "strip" || mode === "vlm"));
+  } catch {
+    return false;
+  }
+}
+
 /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不限协议，聚合与官方直连不处理。 */
 export function imageCompressEnabled(
   profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress" | "protocol">,
@@ -169,6 +185,23 @@ export function pureApiImageGenerationEnabled(
   return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
 }
 
+/** 生成配置、修改现有配置和判断是否需要启动本地服务时，共用相同的转发开关。 */
+export function requiresLocalForwarding(
+  profile: Omit<RelayModelRouteProfile, "name" | "baseUrl" | "apiKey">,
+): boolean {
+  return independentProxyEnabled(profile)
+    || webSearchHistoryCompatEnabled(profile)
+    || localCompactionPromptAtEndEnabled(profile)
+    || requestCompatibilityEnabled(profile)
+    || stripImageGenerationToolEnabled(profile)
+    || stripResponsesImageDetailEnabled(profile)
+    || stripResponsesOutputEncryptedContentEnabled(profile)
+    || imagePreprocessingEnabled(profile)
+    || imageCompressEnabled(profile)
+    || zstdRequestCompressionEnabled(profile)
+    || pureApiImageGenerationEnabled(profile);
+}
+
 export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): boolean {
   if (settings.enhancementsEnabled) return true;
   const active = settings.relayProfiles.find((profile) => profile.id === settings.activeRelayId)
@@ -178,16 +211,7 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     || active.protocol === "chatCompletions"
     || (active.relayMode === "pureApi" && active.noAuth === true)
     || (active.relayMode === "official" && active.officialMixApiKey)
-    || independentProxyEnabled(active)
-    || webSearchHistoryCompatEnabled(active)
-    || localCompactionPromptAtEndEnabled(active)
-    || requestCompatibilityEnabled(active)
-    || stripImageGenerationToolEnabled(active)
-    || stripResponsesImageDetailEnabled(active)
-    || stripResponsesOutputEncryptedContentEnabled(active)
-    || imageCompressEnabled(active)
-    || zstdRequestCompressionEnabled(active)
-    || pureApiImageGenerationEnabled(active)
+    || requiresLocalForwarding(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
       (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),
     );

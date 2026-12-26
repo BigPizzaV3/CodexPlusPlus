@@ -1287,38 +1287,13 @@ fn chat_part_to_anthropic_block(part: &Value) -> Option<Value> {
 /// data URL → base64 源；http(s) URL → url 源。其余形态无法表达，直接丢弃。
 pub(crate) fn anthropic_image_block(url: &str) -> Option<Value> {
     let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
-        let rest = &url[5..];
-        let (meta, raw_data) = rest.split_once(',')?;
-        let lowered = meta.to_ascii_lowercase();
-        if !lowered.contains("base64") {
-            return None;
-        }
-        let media_type = meta.split(';').next().unwrap_or("").trim();
-        let media_type = if media_type.is_empty()
-            || media_type.eq_ignore_ascii_case("application/octet-stream")
-        {
-            "image/png"
-        } else {
-            media_type
-        };
-        let data: String = raw_data
-            .chars()
-            .filter(|ch| !ch.is_ascii_whitespace())
-            .collect();
-        if data.is_empty() {
-            return None;
-        }
+    if let Some((media_type, data)) = crate::vision::parse_image_data_url_parts(url) {
         return Some(json!({
             "type": "image",
             "source": { "type": "base64", "media_type": media_type, "data": data }
         }));
     }
-    let lowered_scheme = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    if lowered_scheme.starts_with("http://") || lowered_scheme.starts_with("https://") {
+    if crate::vision::is_http_url(url) {
         return Some(json!({
             "type": "image",
             "source": { "type": "url", "url": url }
@@ -3045,6 +3020,7 @@ mod tests {
 
     #[test]
     fn chat_to_responses_to_anthropic_preserves_images_and_native_image_blocks() {
+        assert!(anthropic_image_block("图片地址无效").is_none());
         // Chat Completions (data URL + HTTP URL + 原生 Anthropic image) -> Responses -> Anthropic Messages
         let chat = json!({
             "model": "deepseek-v4.1-flash",

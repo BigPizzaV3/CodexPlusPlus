@@ -86,7 +86,7 @@
   }
 
   /**
-   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus 和手动停用的 Key 标识，
    * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
    */
   function codexPlusGatewaySignature(payload) {
@@ -102,6 +102,7 @@
             quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
           status ? [status.state, status.text, status.args] : null];
       }),
+      (payload?.health?.keys || []).filter((key) => key.manuallyDisabled).map((key) => [key.relayId, key.keyId]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -133,8 +134,14 @@
     state.busy = "";
     const ok = result?.status === "ok" || result?.status === "warning";
     if (ok) {
-      state.isNew = false;
-      codexPlusGatewayApplyResult(result);
+      if (command === "set_gateway_key_temporarily_disabled" && state.payload && result.health) {
+        // 临时启停只更新内存状态，重新选择供应商会覆盖表单里的未保存修改。
+        state.payload = { ...state.payload, health: result.health };
+        state.signature = codexPlusGatewaySignature(state.payload);
+      } else {
+        state.isNew = false;
+        codexPlusGatewayApplyResult(result);
+      }
       codexPlusGatewaySetStatus(`${success || result.message || "已保存。"} 已打开的对话下一条请求就用新的共享供应商。`, "ok");
       showToast(success || "共享供应商已更新", { type: "success" });
     } else {
