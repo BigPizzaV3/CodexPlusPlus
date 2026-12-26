@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { EN_PLAIN } from "./i18n-en.ts";
+import { TW_PLAIN } from "./i18n-zh-tw.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -24,7 +25,10 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
     assert.ok(item.description.includes(phrase), phrase);
   }
   assert.ok(EN_PLAIN[item.title]);
-  assert.match(EN_PLAIN[item.description], /quota/);
+  assert.match(item.description, /登录 ChatGPT.*独立认证.*圆箭头刷新.*不会自动发送/);
+  assert.match(EN_PLAIN[item.description], /separate provider credentials.*refresh.*quota/);
+  assert.equal(EN_PLAIN[item.description], item.descriptionEn);
+  assert.equal(TW_PLAIN[item.description], item.descriptionTw);
   assert.match(app, /codexAppNativePredictions: boolean;/);
   assert.match(app, /codexAppNativePredictions: false,/);
 });

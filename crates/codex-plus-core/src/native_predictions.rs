@@ -8,16 +8,15 @@ use serde::Serialize;
 pub(crate) struct RuntimeSettings {
     pub enhancements_enabled: bool,
     pub codex_app_native_predictions: bool,
-    /// 当前生效配置是否为本机自定义 API；与原生 Fast 共用同一份判定。
+    /// 自定义 Responses API，包括有独立认证的混合登录配置。
     pub native_predictions_local_api_configured: bool,
 }
 
 pub(crate) fn runtime_settings(settings: &BackendSettings) -> RuntimeSettings {
     runtime_settings_with_local_api(
         settings,
-        crate::native_fast::local_api_configured_from_home(
-            &crate::codex_home::default_codex_home_dir(),
-        ),
+        crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir())
+            .predictions,
     )
 }
 
