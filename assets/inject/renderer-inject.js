@@ -2768,6 +2768,7 @@
     "正文里的 - [ ] 清单": "- [ ] checklist in description",
     "此 Agent 暂无法验证": "This agent cannot be verified yet",
     "此会话仍使用旧供应商连接，请重新启动 Codex 后重试": "This session is still using the previous provider connection. Restart Codex and try again.",
+    "此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。": "This session belongs to the official provider. To migrate past sessions, enable “Sync thread ownership when switching providers” under Sessions → Codex → Repair and maintenance, then restart Codex.",
     "此会话格式不支持可靠截断，未执行回滚。": "This conversation format does not support reliable truncation; rollback skipped.",
     "此会话正在检查连接，请稍后重新发送": "This session is checking its connection. Please resend shortly.",
     "此平台不支持浏览器连接检测": "Browser connection check is not supported on this platform",
@@ -6414,6 +6415,7 @@
     "正文里的 - [ ] 清单": "正文裡的 - [ ] 清單",
     "此 Agent 暂无法验证": "此 Agent 暫無法驗證",
     "此会话仍使用旧供应商连接，请重新启动 Codex 后重试": "此會話仍使用舊供應商連線，請重新啟動 Codex 後重試",
+    "此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。": "此會話屬於官方供應商。如需遷移歷史會話，請在「會話 → Codex → 修復與維護」開啟「切換供應商時同步會話歸屬」，然後重新啟動 Codex。",
     "此会话格式不支持可靠截断，未执行回滚。": "此會話格式不支援可靠截斷，未執行回滾。",
     "此会话正在检查连接，请稍后重新发送": "此會話正在檢查連線，請稍後重新發送",
     "此平台不支持浏览器连接检测": "此平臺不支援瀏覽器連線檢測",
@@ -12885,6 +12887,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       if (codexPlusBackendSettings.providerSyncEnabled) {
         const prepared = await prepareCodexThreadProviderWithTimeout(method, params, hostId, sendRequest, internalResume);
         if (prepared === false) return params;
+        if (prepared?.staleOfficial) {
+          params = { ...params, modelProvider: prepared.targetProvider };
+          delete params.model_provider;
+          if (params.config?.model_provider === "openai") {
+            params.config = { ...params.config };
+            delete params.config.model_provider;
+          }
+        }
       }
       if (!params.threadId) return params;
       const specified = (value) => typeof value === "string" && !!value.trim();
@@ -12947,6 +12957,11 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         } else if (status === "active") {
           if (read.thread.modelProvider !== target) warnCodexActiveOldProvider();
           return params;
+        } else if (!codexPlusBackendSettings.providerSyncEnabled && codexGatewayRecoveryEnabled()
+            && target === "custom" && read.thread.modelProvider === "openai"
+            && !read.thread.ephemeral && params.intent !== "view") {
+          // app-server 不允许只靠 resume 参数改变已保存的归属（#3975）。
+          throw new Error("此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。");
         } else if (status === "idle" && read.thread.modelProvider === target) {
           return params;
         } else if (status !== "notLoaded" && read.thread.modelProvider !== target) {
@@ -13151,7 +13166,12 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
       const sourceProvider = read.thread.modelProvider;
       const requestedProvider = params.modelProvider ?? params.model_provider ?? params.config?.model_provider;
-      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed"
+      // 旧会话的恢复参数可能仍带 openai。仅在开启同步且网关与内核均确认使用 custom 时迁移。
+      const staleOfficial = codexPlusBackendSettings.providerSyncEnabled && !managed && codexGatewayRecoveryEnabled()
+        && (requestedProvider === "openai" || (requestedProvider === "custom" && params.config?.model_provider === "openai"))
+        && ["openai", "custom"].includes(sourceProvider)
+        && config.config.model_provider === "custom" && codexRemoteSessionTargetProvider() === "custom";
+      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed" || staleOfficial
         ? codexRemoteSessionTargetProvider() || config.config.model_provider || "openai"
         : requestedProvider ?? config.config.model_provider ?? "openai");
       if (targetProvider === "codex_plus_managed" && !managed) return null;
@@ -13167,7 +13187,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         && sourceProvider !== "codex_plus_managed" && targetProvider !== "codex_plus_managed";
       if (!codexPlusBackendSettings.providerSyncEnabled && !managed
           && sourceProvider !== "codex_plus_managed" && runtimeProvider !== "codex_plus_managed") return null;
-      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) return null;
+      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) {
+        return staleOfficial ? { sourceProvider, targetProvider, staleOfficial } : null;
+      }
       if (window.__codexPlusContextRefreshPending?.has(threadId)
           || window.__codexPlusConnectionRecoveryPending?.has(threadId)) {
         throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -13325,7 +13347,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       const prepared = state.pending;
       state.pending = null;
       // 宿主使用原来的 resume 候选恢复；旧客户端也保留原始 model/effort 参数。
-      return prepared;
+      return staleOfficial ? { ...prepared, staleOfficial } : prepared;
     } finally {
       unlock();
     }
@@ -51642,6 +51664,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             (reqMethod, reqParams, reqOptions) => client.sendRequest(reqMethod, reqParams, reqOptions), client, null, signal,
             false, previousManaged || inspectManaged);
           signal?.throwIfAborted();
+          if (prepared?.staleOfficial && dataOnly) {
+            // 参数已解码成副本，保留模型、推理档位和上下文，只更新已对齐的供应商。
+            params.modelProvider = prepared.targetProvider;
+            delete params.model_provider;
+            if (params.config?.model_provider === "openai") delete params.config.model_provider;
+            nextWireParams = codexPlusRpcEncode(params);
+          }
           if (prepared && dataOnly && method === "resumeConversation") {
             const cached = await client.getConversation(params.conversationId);
             signal?.throwIfAborted();

@@ -1221,6 +1221,7 @@ export const EN_PLAIN: Record<string, string> = {
   "Codex++ 自带的功能，开关与参数在 Codex 里的「Codex++」设置页管理": "Features shipped with Codex++; toggles and options live on the Codex++ settings page inside Codex",
   "资源超限": "Assets too large",
   "兼容性提示": "Compatibility notice",
+  "已跳过旧版 Codex Live Token Cost 对登录信息的覆盖，保留用量统计。": "Codex++ blocked an older version of Codex Live Token Cost from overwriting sign-in data. Usage tracking is still available.",
   "该单文件脚本监听页面变化并直接改写页面原生文本节点，可能导致 Codex 界面报错；如遇异常请停用此脚本。": "This single-file script watches page mutations and directly rewrites native text nodes, which may cause Codex UI errors; disable it if issues occur.",
   "已安装的拓展被下架": "Installed extensions were delisted",
   "GitHub 星数": "GitHub stars",

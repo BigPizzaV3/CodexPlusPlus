@@ -1990,7 +1990,13 @@ impl UserScriptManager {
             });
             // 单文件脚本的 React 文本节点覆写检查（#3495）：非阻塞，仅在管理页提示，拓展包豁免。
             let script_source = package.is_none().then(|| fs::read_to_string(&path).ok()).flatten();
-            let compat_warning = script_source.as_deref().and_then(react_text_override_warning);
+            let compat_warning = script_source.as_deref().and_then(|text| {
+                if live_token_cost_overwrites_account(&key, text) {
+                    Some("已跳过旧版 Codex Live Token Cost 对登录信息的覆盖，保留用量统计。".to_string())
+                } else {
+                    react_text_override_warning(text)
+                }
+            });
             let files_modified = config.market.get(&key).and_then(|record| record.content_digest.as_ref())
                 .zip(script_source.as_ref()).map(|(digest, text)| {
                     use sha2::{Digest, Sha256};
@@ -3642,6 +3648,19 @@ fn resolve_package_entry(root: &std::path::Path, entry: &str) -> anyhow::Result<
 /// 语法有错、没有进注入包的脚本：脚本 key → 页面编译时的报错。
 type BrokenScripts = BTreeMap<String, String>;
 
+// 市场版 0.7.9 每次刷新用量都把模拟账号写入原生登录缓存，导致桌面端反复要求登录（#3975）。
+const LIVE_TOKEN_COST_ACCOUNT_WRITE: &str =
+    "client.setQueryData(PROFILE_ACCOUNT_INFO_QUERY_KEY.slice(), profileAccountInfoQueryData());";
+
+fn live_token_cost_overwrites_account(key: &str, source: &str) -> bool {
+    key == "user:market-codex-live-token-cost.js"
+        && source.contains(r#"const PROFILE_ACCOUNT_INFO_QUERY_KEY = ["vscode", "account-info"];"#)
+        && source.contains(LIVE_TOKEN_COST_ACCOUNT_WRITE)
+        && source.split_once("function profileAccountInfoQueryData()")
+            .and_then(|(_, body)| body.split_once("function syncProfileAccountInfoQueryCache("))
+            .is_some_and(|(body, _)| body.contains("hasChatGptToken: false"))
+}
+
 /// 一个脚本进注入包的源码；停用的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
 fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
     if !script.enabled {
@@ -3650,9 +3669,15 @@ fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
     match &script.package {
         Some(package) if package.error.is_some() => None,
         Some(package) => Some(package_source(package)),
-        None => Some(fs::read_to_string(&script.path).unwrap_or_else(|error| {
-            format!("throw new Error({});", json!(error.to_string()))
-        })),
+        None => {
+            let source = fs::read_to_string(&script.path).unwrap_or_else(|error| {
+                format!("throw new Error({});", json!(error.to_string()))
+            });
+            if live_token_cost_overwrites_account(&script.key, &source) {
+                return Some(source.replace(LIVE_TOKEN_COST_ACCOUNT_WRITE, "return false;"));
+            }
+            Some(source)
+        }
     }
 }
 
@@ -4155,6 +4180,48 @@ mod react_text_override_tests {
 #[cfg(test)]
 mod runtime_status_tests {
     use super::*;
+
+    #[test]
+    fn live_token_cost_keeps_usage_updates_out_of_the_native_account_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user");
+        fs::create_dir_all(&user).unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user.clone(),
+            temp.path().join("config.json"),
+        );
+        let script = manager.user_script_path_for_market_id("codex-live-token-cost");
+        let original = r#"const PROFILE_ACCOUNT_INFO_QUERY_KEY = ["vscode", "account-info"];
+function profileAccountInfoQueryData() { return { hasChatGptToken: false, }; }
+function syncProfileAccountInfoQueryCache(client) {
+    client.setQueryData(PROFILE_ACCOUNT_INFO_QUERY_KEY.slice(), profileAccountInfoQueryData());
+    return true;
+}
+client.setQueryData(["profile", "usage"], data);
+syncProfileAccountInfoQueryCache(client);
+"#;
+        fs::write(&script, original).unwrap();
+        for bundle in [
+            manager.build_initial_bundle().unwrap(),
+            manager.build_reload_bundle().unwrap(),
+            manager.enabled_script_blocks().unwrap().remove(0).1,
+        ] {
+            assert!(!bundle.contains("client.setQueryData(PROFILE_ACCOUNT_INFO_QUERY_KEY"));
+            assert!(bundle.contains(r#"client.setQueryData(["profile", "usage"], data);"#));
+        }
+        assert_eq!(fs::read_to_string(&script).unwrap(), original);
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        assert!(listed["scripts"][0]["compatWarning"].as_str().unwrap().contains("登录信息"));
+
+        // 其余脚本及已修复的同名版本保留原文。
+        fs::write(user.join("different.js"), original).unwrap();
+        let updated = original.replace("hasChatGptToken: false", "hasChatGptToken: fromKernel");
+        fs::write(&script, &updated).unwrap();
+        let bundle = manager.build_enabled_bundle().unwrap();
+        assert!(bundle.contains(original));
+        assert!(bundle.contains(&updated));
+    }
 
     fn target(id: &str, title: &str, url: &str, websocket: &str) -> crate::cdp::CdpTarget {
         crate::cdp::CdpTarget {

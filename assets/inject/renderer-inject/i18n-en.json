@@ -1295,6 +1295,7 @@
     "正在重置…": "Resetting…",
     "正文里的 - [ ] 清单": "- [ ] checklist in description",
     "此会话仍使用旧供应商连接，请重新启动 Codex 后重试": "This session is still using the previous provider connection. Restart Codex and try again.",
+    "此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。": "This session belongs to the official provider. To migrate past sessions, enable “Sync thread ownership when switching providers” under Sessions → Codex → Repair and maintenance, then restart Codex.",
     "此会话格式不支持可靠截断，未执行回滚。": "This conversation format does not support reliable truncation; rollback skipped.",
     "此会话正在检查连接，请稍后重新发送": "This session is checking its connection. Please resend shortly.",
     "此平台不支持浏览器连接检测": "Browser connection check is not supported on this platform",

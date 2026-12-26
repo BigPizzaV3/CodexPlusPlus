@@ -156,6 +156,14 @@
       if (codexPlusBackendSettings.providerSyncEnabled) {
         const prepared = await prepareCodexThreadProviderWithTimeout(method, params, hostId, sendRequest, internalResume);
         if (prepared === false) return params;
+        if (prepared?.staleOfficial) {
+          params = { ...params, modelProvider: prepared.targetProvider };
+          delete params.model_provider;
+          if (params.config?.model_provider === "openai") {
+            params.config = { ...params.config };
+            delete params.config.model_provider;
+          }
+        }
       }
       if (!params.threadId) return params;
       const specified = (value) => typeof value === "string" && !!value.trim();
@@ -218,6 +226,11 @@
         } else if (status === "active") {
           if (read.thread.modelProvider !== target) warnCodexActiveOldProvider();
           return params;
+        } else if (!codexPlusBackendSettings.providerSyncEnabled && codexGatewayRecoveryEnabled()
+            && target === "custom" && read.thread.modelProvider === "openai"
+            && !read.thread.ephemeral && params.intent !== "view") {
+          // app-server 不允许只靠 resume 参数改变已保存的归属（#3975）。
+          throw new Error("此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。");
         } else if (status === "idle" && read.thread.modelProvider === target) {
           return params;
         } else if (status !== "notLoaded" && read.thread.modelProvider !== target) {
@@ -422,7 +435,12 @@
       if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
       const sourceProvider = read.thread.modelProvider;
       const requestedProvider = params.modelProvider ?? params.model_provider ?? params.config?.model_provider;
-      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed"
+      // 旧会话的恢复参数可能仍带 openai。仅在开启同步且网关与内核均确认使用 custom 时迁移。
+      const staleOfficial = codexPlusBackendSettings.providerSyncEnabled && !managed && codexGatewayRecoveryEnabled()
+        && (requestedProvider === "openai" || (requestedProvider === "custom" && params.config?.model_provider === "openai"))
+        && ["openai", "custom"].includes(sourceProvider)
+        && config.config.model_provider === "custom" && codexRemoteSessionTargetProvider() === "custom";
+      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed" || staleOfficial
         ? codexRemoteSessionTargetProvider() || config.config.model_provider || "openai"
         : requestedProvider ?? config.config.model_provider ?? "openai");
       if (targetProvider === "codex_plus_managed" && !managed) return null;
@@ -438,7 +456,9 @@
         && sourceProvider !== "codex_plus_managed" && targetProvider !== "codex_plus_managed";
       if (!codexPlusBackendSettings.providerSyncEnabled && !managed
           && sourceProvider !== "codex_plus_managed" && runtimeProvider !== "codex_plus_managed") return null;
-      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) return null;
+      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) {
+        return staleOfficial ? { sourceProvider, targetProvider, staleOfficial } : null;
+      }
       if (window.__codexPlusContextRefreshPending?.has(threadId)
           || window.__codexPlusConnectionRecoveryPending?.has(threadId)) {
         throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -596,7 +616,7 @@
       const prepared = state.pending;
       state.pending = null;
       // 宿主使用原来的 resume 候选恢复；旧客户端也保留原始 model/effort 参数。
-      return prepared;
+      return staleOfficial ? { ...prepared, staleOfficial } : prepared;
     } finally {
       unlock();
     }
