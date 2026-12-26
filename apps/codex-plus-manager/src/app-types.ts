@@ -143,6 +143,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppNativeFastUnlock: boolean;
   /** 原生输入预测（实验）：自定义 API 的本机对话使用 Codex 自带的灰字预测与 Tab 接受，默认关。 */
   codexAppNativePredictions: boolean;
+  codexAppPredictionCompact: boolean;
+  codexAppPredictionCache: boolean;
   /** 第三方模型回答完自动折叠过程（本地代理补阶段标记），默认关。 */
   codexAppThirdPartyReasoningCollapse: boolean;
   /** 拿不到远程功能开关（国内网络）时补开「替我审批」入口（#2817），默认关。 */

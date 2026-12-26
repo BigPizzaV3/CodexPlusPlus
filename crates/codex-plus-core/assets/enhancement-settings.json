@@ -165,14 +165,42 @@
       "group": "input",
       "control": "bool",
       "title": "原生输入预测（实验）",
-      "description": "实验功能，默认关闭。在 Codex 原生输入框显示下一句灰字预测，按 Tab 接受为可编辑草稿，不会自动发送。仅对使用 API Key / 自定义供应商的本机对话生效；每个回合结束都会用当前供应商额外请求一次，消耗该供应商额度。ChatGPT 登录与远程 / SSH / 云端对话保持原样。重新启动 Codex 后生效。",
+      "description": "实验功能，默认关闭。仅适用于 API Key / 自定义供应商的本机对话，支持登录 ChatGPT 后同时使用独立认证的中转站。回复结束后可自动预测。新版输入框可点星光生成或点圆箭头刷新。每次预测或刷新都会额外消耗供应商额度。按 Tab 采纳灰字为草稿，不会自动发送。官方供应商与远程 / SSH / 云端对话保持原样。重新启动 Codex 后生效。",
       "surfaces": [
         "codex"
       ],
       "restart": true,
       "titleEn": "Native composer predictions (experimental)",
-      "descriptionEn": "Experimental, off by default. Shows a gray next-message prediction in the native Codex composer; press Tab to accept it as an editable draft. It is never sent automatically. Only applies to local conversations using an API key or custom provider; every finished turn makes one extra request to the current provider and consumes its quota. ChatGPT sign-in and remote, SSH or cloud conversations are unchanged. Restart Codex to apply.",
-      "descriptionTw": "實驗功能，預設關閉。在 Codex 原生輸入框顯示下一句灰字預測，按 Tab 接受為可編輯草稿，不會自動傳送。僅對使用 API Key / 自訂供應商的本機對話生效；每個回合結束都會用當前供應商額外請求一次，消耗該供應商額度。ChatGPT 登入與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
+      "descriptionEn": "Experimental, off by default. For local threads with a custom API provider, including ChatGPT sign-in with separate provider credentials. Predictions can run after a reply. In the new composer, click the sparkle to predict or the circular arrow to refresh. Each prediction or refresh uses additional provider quota. Tab accepts the suggestion as a draft without sending. Official providers and remote, SSH or cloud threads are unchanged. Restart Codex to apply.",
+      "descriptionTw": "實驗功能，預設關閉。僅適用於 API Key / 自訂供應商的本機對話，支援登入 ChatGPT 後同時使用獨立認證的中轉站。回覆結束後可自動預測。新版輸入框可點星光生成或點圓箭頭重新整理。每次預測或重新整理都會額外消耗供應商額度。按 Tab 採納灰字為草稿，不會自動傳送。官方供應商與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
+    },
+    {
+      "key": "codexAppPredictionCompact",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "使用精简上下文预测",
+      "description": "默认关闭。新版输入框可将当前对话最近 32 轮内过滤后的问答（最多 32,000 字）发给当前供应商和会话模型，代替完整上下文采样。每次预测消耗额度。仅支持 Codex++ 管理的单一 Responses 供应商，无法确认路由时停止预测。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Predict with shorter context",
+      "descriptionEn": "Off by default. In the new composer, send filtered questions and final replies from up to 32 recent turns (32,000 characters) to the current provider and thread model instead of sampling the full context. Each prediction uses quota. Requires one Codex++ managed Responses provider. Stops if the route cannot be verified.",
+      "descriptionTw": "預設關閉。新版輸入框可將目前對話最近 32 輪內過濾後的問答（最多 32,000 字）傳給目前供應商和對話模型，取代完整上下文取樣。每次預測消耗額度。僅支援 Codex++ 管理的單一 Responses 供應商，無法確認路由時停止預測。"
+    },
+    {
+      "key": "codexAppPredictionCache",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "在本机保留未采纳的预测",
+      "description": "默认关闭。新版输入框按供应商和对话加密保存最后一条建议，无固定期限。Tab 采纳或新一轮开始后失效，刷新成功后替换。Esc 隐藏，点时钟免费恢复。关闭后停止读写，已有记录保留在本机。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Keep unused predictions on this device",
+      "descriptionEn": "Off by default. In the new composer, keep the latest suggestion encrypted locally per provider and thread without a fixed expiry. Tab or a new turn invalidates it. A successful refresh replaces it. Esc hides it. Click the clock to restore for free. Disabling stops reads and writes but leaves existing records on this device.",
+      "descriptionTw": "預設關閉。新版輸入框依供應商和對話加密儲存最後一則建議，無固定期限。Tab 採納或新一輪開始後失效，重新整理成功後取代。Esc 隱藏，點時鐘免費還原。關閉後停止讀寫，已有記錄保留在本機。"
     },
     {
       "key": "codexAppThirdPartyReasoningCollapse",

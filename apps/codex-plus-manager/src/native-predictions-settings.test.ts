@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { EN_PLAIN } from "./i18n-en.ts";
+import { TW_PLAIN } from "./i18n-zh-tw.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -24,9 +25,29 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
     assert.ok(item.description.includes(phrase), phrase);
   }
   assert.ok(EN_PLAIN[item.title]);
-  assert.match(EN_PLAIN[item.description], /quota/);
+  assert.match(item.description, /登录 ChatGPT.*独立认证.*圆箭头刷新.*不会自动发送/);
+  assert.match(EN_PLAIN[item.description], /separate provider credentials.*refresh.*quota/);
+  assert.equal(EN_PLAIN[item.description], item.descriptionEn);
+  assert.equal(TW_PLAIN[item.description], item.descriptionTw);
   assert.match(app, /codexAppNativePredictions: boolean;/);
   assert.match(app, /codexAppNativePredictions: false,/);
+});
+
+test("compact sampling and local persistence are separate opt-ins under native predictions", () => {
+  for (const key of ["codexAppPredictionCompact", "codexAppPredictionCache"]) {
+    const item = catalog.items.find((entry: { key: string }) => entry.key === key);
+    assert.equal(item.parent, "native-predictions");
+    assert.equal(item.control, "bool");
+    assert.equal(item.group, "input");
+    assert.deepEqual(item.surfaces, ["codex"]);
+    assert.match(item.description, /默认关闭/);
+    assert.match(item.description, key.endsWith("Cache") ? /加密.*Esc.*免费恢复/ : /32 轮.*32,000 字.*额度/);
+    assert.equal(EN_PLAIN[item.title], item.titleEn);
+    assert.ok(TW_PLAIN[item.title]);
+    assert.equal(EN_PLAIN[item.description], item.descriptionEn);
+    assert.equal(TW_PLAIN[item.description], item.descriptionTw);
+    assert.ok(app.includes(key + ": false,"));
+  }
 });
 
 test("backend loads and saves publish only the native predictions policy flags", async () => {

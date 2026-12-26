@@ -4872,6 +4872,7 @@
     "使用当前供应商继续？": "使用當前供應商繼續？",
     "使用所选的 ChatGPT 账号登录。": "使用所選的 ChatGPT 帳號登入。",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
+    "使用精简上下文预测": "使用精簡上下文預測",
     "使用系统选择器": "使用系統選擇器",
     "使用要求": "使用要求",
     "使用说明": "使用說明",
@@ -5312,6 +5313,7 @@
     "在左边列表里点一个任务，或用 ↑ ↓ 切换。": "在左邊列表裡點一個任務，或用 ↑ ↓ 切換。",
     "在手机上用": "在手機上用",
     "在本地实时语音/视觉会话中推送本地画面帧。": "在本機即時語音/視覺會話中推送本機畫面幀。",
+    "在本机保留未采纳的预测": "在本機保留未採納的預測",
     "在本机按计划起会话。": "在本機按計劃起會話。",
     "在本机运行这条命令？": "在本機執行這條命令？",
     "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
@@ -62361,7 +62363,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 「关」处理（builtin_takeover），顶替它的拓展用 preload（页面最早期脚本）、launch（启动前后）、网关中间件写等价功能。
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
-      { id: "native-predictions", name: "原生输入预测" },
+      { id: "native-predictions", name: "原生输入预测", apply(ctx) {
+        window.__codexPlusNativePredictionsRspack?.install(ctx, {
+          options() {
+            const s = codexPlusBackendSettings;
+            if (!s?.nativePredictionsProvider) return null;
+            const profile = s.activeRelayProfilePublic;
+            const managed = s.relayProfilesEnabled === true && profile?.aggregate === false &&
+              ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+              s.activeRelayCodexProvider === s.nativePredictionsProvider;
+            return {
+              provider: s.nativePredictionsProvider,
+              source: s.modelCatalogSourceIdentity,
+              compact: s.codexAppPredictionCompact === true,
+              cache: s.codexAppPredictionCache === true,
+              managed,
+            };
+          },
+        });
+      } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },

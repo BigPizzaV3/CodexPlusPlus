@@ -288,9 +288,18 @@ pub async fn complete(params: &Value) -> anyhow::Result<Value> {
 
 /// 发一次请求，边收边把文字 / 推理增量交给 `on_delta`，结束后整理成与 [`complete`] 相同的回复。
 pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> anyhow::Result<Value> {
-    let body = request_body(params, default_model())?;
+    let prediction = params.get("nativePredictionRoute");
+    let body = request_body(params, if prediction.is_some() { None } else { default_model() })?;
     let run = async {
-        let mut response = crate::protocol_proxy::open_responses_proxy_request(&body.to_string(), Some("CodexPlusPlus/extension-llm")).await?;
+        let agent = Some("CodexPlusPlus/extension-llm");
+        let mut response = if let Some(expected) = prediction {
+            crate::native_predictions::open_compact_request(
+                crate::settings::SettingsStore::default().load()?,
+                expected, &body, &crate::codex_home::default_codex_home_dir(), agent,
+            ).await?
+        } else {
+            crate::protocol_proxy::open_responses_proxy_request(&body.to_string(), agent).await?
+        };
         let status = response.status_code;
         let mut deltas = SseDeltas::default();
         // 代理预读的流开头要先处理，再接着读剩下的。
@@ -328,7 +337,7 @@ pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> a
         anyhow::bail!("模型调用失败（HTTP {status}）：{detail}");
     }
     let mut reply = reply;
-    if reply["model"].is_null() {
+    if prediction.is_none() && reply["model"].is_null() {
         reply["model"] = body["model"].clone();
     }
     reply.as_object_mut().map(|object| object.remove("error"));
