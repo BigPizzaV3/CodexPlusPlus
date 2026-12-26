@@ -142,7 +142,10 @@ test("官方账号真实表单保留名称模型代理和额度编辑，不暴�
   tree = f.render();
   find(tree, element => element.props?.["aria-label"] === "添加模型").props.onChange({ currentTarget: { value: "model-b" } });
   tree = f.render();
-  find(tree, element => element.props?.["aria-label"] === "添加模型").props.onKeyDown({ key: "Enter", preventDefault() {} });
+  const modelInput = find(tree, element => element.props?.["aria-label"] === "添加模型");
+  modelInput.props.onKeyDown({ key: "Enter", nativeEvent: { isComposing: true }, preventDefault: () => assert.fail("输入法回车仍在组字") });
+  modelInput.props.onKeyDown({ key: ",", keyCode: 229, nativeEvent: {}, preventDefault: () => assert.fail("输入法逗号仍在组字") });
+  modelInput.props.onKeyDown({ key: "Enter", nativeEvent: { isComposing: false }, preventDefault() {} });
   tree = f.render();
   find(tree, element => element.props?.["aria-label"] === "设 model-b 为默认模型").props.onClick();
   tree = f.render();

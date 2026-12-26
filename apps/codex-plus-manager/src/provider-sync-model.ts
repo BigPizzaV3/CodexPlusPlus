@@ -84,3 +84,13 @@ export function filterModels<T>(items: T[], query: string, name: (item: T) => st
 export function defaultSyncRemovals(removed: string[], keyCount: number) {
   return new Set(keyCount > 1 ? [] : removed);
 }
+
+/** 重取同一份上游目录时保留勾选和手动取消的选项，只有首次出现的差异才用默认值。 */
+export function refreshSyncSelection(previous: string[], selected: Set<string>, next: string[], defaults = new Set<string>()) {
+  const known = new Set(previous.map(modelSlug));
+  const checked = new Set([...selected].map(modelSlug));
+  return new Set(next.filter((model) => {
+    const slug = modelSlug(model);
+    return known.has(slug) ? checked.has(slug) : defaults.has(model);
+  }));
+}

@@ -7,6 +7,7 @@ import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, s
 import { relativeTime } from "./gateway-model.ts";
 import { homePath } from "./lib/utils.ts";
 import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
+import { TW_TEMPLATE } from "./i18n-zh-tw.ts";
 import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 type Tree = { type: string; props: Record<string, any>; children: unknown[] };
@@ -153,6 +154,37 @@ test("session management exposes bulk actions only during selection and finishin
   assert.equal(bulkButtons(tree).length, 0);
   button(tree, "选择多个…").props.onClick();
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
+});
+
+test("只有一页时保留会话总数，隐藏无法使用的翻页按钮", () => {
+  const tree = fixture({ sessions: { sessions: [session("only", "/projects")], totalCount: 1, hasMore: false, offset: 0, limit: 50 } }).render();
+  const footer = nodes(tree).find((node) => node.props.className === "cx-session-pagination");
+  assert.equal(text(footer), "共 1 个会话");
+  assert.ok(!nodes(footer).some((node) => node.type === "button"));
+});
+
+test("会话翻页只在新页加载成功后回到首组，普通刷新保留位置", async () => {
+  const screen = { scrollTop: 980 };
+  let focused = 0;
+  const f = fixture({}, { pageEffects: true });
+  const first = f.render();
+  first.props.ref.current = {
+    closest: () => screen,
+    querySelector: () => ({ focus: () => focused++ }),
+  };
+  button(first, "下一页").props.onClick();
+  assert.equal(button(f.render(), "下一页").props.disabled, true);
+  assert.equal(screen.scrollTop, 980);
+  await flushActions();
+  const next = f.render({ sessions: { sessions: [session("third", "/projects/beta")], totalCount: 3, hasMore: false, offset: 2, limit: 2 } });
+  assert.equal(screen.scrollTop, 0);
+  assert.equal(focused, 1);
+  screen.scrollTop = 340;
+  button(next, "刷新").props.onClick();
+  await flushActions();
+  f.render();
+  assert.equal(screen.scrollTop, 340);
+  assert.equal(focused, 1);
 });
 
 test("search and pagination retain selected sessions, and cancelled deletion keeps them available", async () => {
@@ -345,6 +377,12 @@ test("loading, empty and no-match states are distinct; deleting the open session
   const emptyTitle = (tree: Tree) => nodes(tree).find((node) => node.type === "CxEmpty")?.props.title;
   const loadingLabel = (tree: Tree) => nodes(tree).find((node) => node.type === "CxLoading")?.props.label;
   assert.equal(loadingLabel(fixture({ sessions: null }).render()), "正在读取会话…");
+  const pending = fixture({ sessions: { sessions: [session("first", "/a")], query: "", archived: false, totalCount: 1, hasMore: false, offset: 0, limit: 2 } });
+  nodes(pending.render()).find((node) => node.type === "CxToolbar")!.props.onQuery("second");
+  assert.equal(loadingLabel(pending.render()), "正在读取会话…");
+  button(pending.render(), "已归档").props.onClick();
+  assert.equal(loadingLabel(pending.render()), "正在读取会话…");
+  assert.equal(nodes(pending.render()).some((node) => node.type === "CxRow"), false);
   const empty = fixture({ sessions: { sessions: [], totalCount: 0, hasMore: false, offset: 0, limit: 2 } });
   assert.equal(emptyTitle(empty.render()), "还没有会话");
   const toolbar = nodes(empty.render()).find((node) => node.type === "CxToolbar")!;
@@ -655,6 +693,13 @@ test("source filtering combines search and archive; empty group offers both ways
   assert.deepEqual(requests.slice(-2), [[0, { query: "", archived: true, sourceGroupKey: "later" }], [0, { query: "", archived: true }]]);
 });
 
+test("会话总数和清空索引确认在英文和繁中模板中保留条数", () => {
+  for (const key of ["共 {0} 个会话", "将从临时索引移除全部 {0} 条会话，云端对话会保留。"]) {
+    assert.match(EN_TEMPLATE[key], /\{0\}/);
+    assert.match(TW_TEMPLATE[key], /\{0\}/);
+  }
+});
+
 test("source view and rules drawer resolve English labels and interpolated strings", () => {
   for (const key of ["按来源", "未知来源", "会话来源分组规则", "全部来源", "此来源组没有匹配的会话", "未能完整读取来源组，保留原有选择", "全选此来源组", "未能保存规则，草稿仍保留。", "匹配原值不能为空。", "不能重复匹配同一字段的同一原值。"]) {
     assert.ok(EN_PLAIN[key], key);
@@ -672,6 +717,28 @@ test("a missing list response after rules save offers retry rather than spinning
   const empty = nodes(f.render({ sessions: null })).find((node) => node.type === "CxEmpty");
   assert.equal(empty?.props.title, "读取会话失败");
   assert.ok(button(empty, "刷新"));
+});
+
+test("服务端失败返回空筛选时结束加载，显示一次错误并允许刷新", () => {
+  const f = fixture({
+    initialFilter: { query: "project", archived: false },
+    sessions: { ...sourcePage, status: "failed", message: "会话数据库暂不可用", sessions: [], query: "", archived: null, sourceGroups: [] },
+  });
+  const tree = f.render();
+  const rows = nodes(tree);
+  assert.equal(rows.find((node) => node.type === "CxEmpty")?.props.detail, "会话数据库暂不可用");
+  assert.ok(!rows.some((node) => node.type === "CxLoading" || node.props.title === "部分会话读取失败"));
+  assert.ok(button(tree, "刷新"));
+});
+
+test("会话首次读取中断时展示具体原因，重试时恢复加载状态", () => {
+  const f = fixture({ sessions: null, readError: "服务暂时不可用" });
+  const tree = f.render();
+  const empty = nodes(tree).find((node) => node.type === "CxEmpty");
+  assert.equal(empty?.props.title, "读取会话失败");
+  assert.equal(empty?.props.detail, "服务暂时不可用");
+  assert.ok(button(empty, "刷新"));
+  assert.ok(nodes(f.render({ readError: "" })).some((node) => node.type === "CxLoading"));
 });
 
 test("whole-source selection merges off-page rows but keeps existing selection on partial, conflict, empty and transport results", async () => {
@@ -852,11 +919,12 @@ test("starting a rule from a recognized source prefills its untouched values and
 test("App drops stale list results and syncs narrow rule and retention saves into both settings states", async () => {
   const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const exposure = ["localSessionFilter", "localSessionRequest", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
+  const exposure = ["localSessionFilter", "localSessionRequest", "pendingSessionSearch", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => exposure.includes(decl.name.getText(app))));
   const calls: { command: string; args: any; result: ReturnType<typeof deferred<any>> }[] = [];
   const lists: unknown[] = [];
   const notices: unknown[] = [];
+  const readErrors: string[] = [];
   const policy = { groupKey: '["auto","cli",null]', enabled: true, olderThanDays: 30, keepLatestCount: null, includeArchived: false };
   const enabledPolicy = { ...policy, approvedRulesDigest: "rules-before" };
   const orphan = { ...enabledPolicy, groupKey: '["rule","originator","removed-originator"]' };
@@ -866,6 +934,8 @@ test("App drops stale list results and syncs narrow rule and retention saves int
   let form = { revision: "settings-1", unsaved: true, sessionRetentionPolicies: before };
   const context = vm.createContext({
     useRef: (current: unknown) => ({ current }), sameLocalSessionFilter, isSuccessStatus,
+    sessionsVisibleRef: { current: true }, stringifyError: String,
+    setSessionReadError: (message: string) => readErrors.push(message),
     run: (work: () => unknown) => work(), showResultNotice: (_title: string, result: { message: string }) => notices.push(result.message), t: (value: string) => value,
     call: (command: string, args: unknown) => {
       assert.match(command, /^(list_local_sessions|list_source_group_sessions|save_session_source_rules|save_session_retention_policy)$/);
@@ -883,11 +953,13 @@ test("App drops stale list results and syncs narrow rule and retention saves int
     const stale = api.refreshLocalSessions(true, 0, base);
     assert.deepEqual(calls.at(-1)!.args.request, { offset: 0, limit: 50, query: "", archived: false, sourceGroupKey: null });
     api.updateLocalSessionFilter(filter);
+    assert.equal(api.pendingSessionSearch.current, true);
     calls.at(-1)!.result.resolve(sourcePage);
     assert.equal(await stale, null);
   }
   assert.deepEqual(lists, []);
   const older = api.refreshLocalSessions(true, 50);
+  assert.equal(api.pendingSessionSearch.current, false);
   const olderCall = calls.at(-1)!;
   const newer = api.refreshLocalSessions(true, 0);
   const newerCall = calls.at(-1)!;
@@ -896,6 +968,16 @@ test("App drops stale list results and syncs narrow rule and retention saves int
   await newer;
   olderCall.result.resolve({ ...sourcePage, offset: 50 });
   assert.equal(await older, null);
+  assert.deepEqual(lists, [sourcePage]);
+  const obsoleteFailure = api.refreshLocalSessions(false);
+  const obsoleteCall = calls.at(-1)!;
+  const failedRead = api.refreshLocalSessions(false);
+  calls.at(-1)!.result.resolve(Promise.reject("服务暂时不可用"));
+  assert.equal(await failedRead, null);
+  obsoleteCall.result.resolve(Promise.reject("更早的错误"));
+  assert.equal(await obsoleteFailure, null);
+  assert.equal(readErrors.at(-1), "服务暂时不可用");
+  assert.deepEqual(notices, []);
   assert.deepEqual(lists, [sourcePage]);
   const groupRequest = { sourceGroupKey: "later", expectedSourceRulesRevision: "rules-1", query: "", archived: false, cwd: null };
   const group = api.listSourceGroupSessions(groupRequest);

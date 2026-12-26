@@ -24,6 +24,21 @@
 .shell .plugin-market-feedback {
   overflow-wrap: anywhere;
 }
+.shell .plugin-market-feedback .cx-banner .cx-row-title strong {
+  white-space: normal;
+}
+.shell .plugin-market-operation {
+  position: sticky;
+  top: var(--cx-sticky-header-height, 0px);
+  z-index: 1;
+  max-height: 35vh;
+  overflow: auto;
+  padding-block: 6px;
+  background: hsl(var(--background));
+}
+.shell .plugin-market-operation ~ * .plugin-market-row button {
+  scroll-margin-top: calc(var(--cx-sticky-header-height, 0px) + 96px);
+}
 .shell .plugin-market-error {
   color: hsl(var(--status-error));
 }

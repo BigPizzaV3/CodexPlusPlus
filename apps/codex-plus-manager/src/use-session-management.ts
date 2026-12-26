@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   BackendSettings,
   CommandResult,
@@ -16,7 +16,7 @@ import {
   sameLocalSessionFilter,
   type SessionSourceRule,
 } from "./management-model";
-import { isSuccessStatus } from "./app-shared";
+import { isSuccessStatus, stringifyError } from "./app-shared";
 import { t, tf } from "@/i18n";
 import {
   type DeleteLocalSessionResult,
@@ -27,45 +27,69 @@ import { appConfirm } from "./app-dialog";
 import { sessionDeleteSucceeded } from "./AgentSessions";
 import type { AppCore } from "./app-core";
 
-export type SessionManagementDeps = Pick<AppCore, "run" | "call" | "showResultNotice" | "setSettings" | "setSettingsForm" | "showNotice">;
+export type SessionManagementDeps = Pick<AppCore, "run" | "call" | "showResultNotice" | "setSettings" | "setSettingsForm" | "showNotice"> & {
+  sessionsVisible: boolean;
+};
 
 /** 会话列表：读取、筛选、来源规则、删除（可撤销）与归档。 */
-export function useSessionManagement({ run, call, showResultNotice, setSettings, setSettingsForm, showNotice }: SessionManagementDeps) {
+export function useSessionManagement({ run, call, showResultNotice, setSettings, setSettingsForm, showNotice, sessionsVisible }: SessionManagementDeps) {
   const [sessionIndexCleanupDialog, setSessionIndexCleanupDialog] = useState<{
     candidates: SessionIndexCleanupCandidate[];
     resolve: (selectedIds: string[] | null) => void;
   } | null>(null);
   const [localSessions, setLocalSessions] = useState<LocalSessionsResult | null>(null);
+  const [sessionReadError, setSessionReadError] = useState("");
+  const sessionsVisibleRef = useRef(sessionsVisible);
+  sessionsVisibleRef.current = sessionsVisible;
   const localSessionsRef = useRef(localSessions);
   localSessionsRef.current = localSessions;
 
   /** 会话页的搜索词和归档筛选；导航、删除后的刷新沿用最近一次的条件。 */
   const localSessionFilter = useRef<LocalSessionFilter>({ query: "", archived: false });
   const localSessionRequest = useRef(0);
+  const pendingSessionSearch = useRef(false);
   const updateLocalSessionFilter = (filter: LocalSessionFilter) => {
-    if (!sameLocalSessionFilter(localSessionFilter.current, filter)) localSessionRequest.current += 1;
+    if (!sameLocalSessionFilter(localSessionFilter.current, filter)) {
+      localSessionRequest.current += 1;
+      pendingSessionSearch.current = true;
+      setSessionReadError("");
+    }
     localSessionFilter.current = filter;
   };
   const refreshLocalSessions = async (silent = false, offset = 0, filter?: LocalSessionFilter): Promise<LocalSessionsResult | null> => {
     if (filter) updateLocalSessionFilter(filter);
+    // 离开会话页时若新条件尚未发送，重新进入时不能沿用旧条件的页码。
+    if (!filter && pendingSessionSearch.current) offset = 0;
+    pendingSessionSearch.current = false;
+    setSessionReadError("");
     const requestedFilter = localSessionFilter.current;
     const { query, archived, sourceGroupKey = null } = requestedFilter;
     const sequence = ++localSessionRequest.current;
-    const result = await run(() =>
-      call<LocalSessionsResult>("list_local_sessions", {
+    let result: LocalSessionsResult;
+    try {
+      result = await call<LocalSessionsResult>("list_local_sessions", {
         request: { offset, limit: 50, query, archived, sourceGroupKey },
-      }),
-    );
-    if (result) {
-      if (sequence !== localSessionRequest.current || !sameLocalSessionFilter(requestedFilter, localSessionFilter.current)) return null;
-      if (isSuccessStatus(result.status) && !result.sessions.length && result.offset > 0) {
-        return refreshLocalSessions(silent, Math.max(0, result.offset - result.limit));
-      }
-      setLocalSessions(result);
-      if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("会话管理"), result, { silentSuccess: true });
+      });
+    } catch (error) {
+      if (sequence !== localSessionRequest.current) return null;
+      const message = stringifyError(error) || t("读取会话失败");
+      setSessionReadError(message);
+      if (!sessionsVisibleRef.current) showNotice(t("调用失败"), message, "failed");
+      return null;
     }
+    if (sequence !== localSessionRequest.current || !sameLocalSessionFilter(requestedFilter, localSessionFilter.current)) return null;
+    if (isSuccessStatus(result.status) && !result.sessions.length && result.offset > 0) {
+      return refreshLocalSessions(silent, Math.max(0, result.offset - result.limit));
+    }
+    setLocalSessions(result);
+    if (!sessionsVisibleRef.current && (!silent || !isSuccessStatus(result.status))) showResultNotice(t("会话管理"), result, { silentSuccess: true });
     return result;
   };
+
+  // 输入后立即切换页签会取消页面里的防抖计时器。只补发仍未发出的检索。
+  useEffect(() => {
+    if (sessionsVisible && pendingSessionSearch.current) void refreshLocalSessions(true);
+  }, [sessionsVisible]);
 
   const listSourceGroupSessions = (request: ListSourceGroupSessionsRequest) =>
     run(() => call<LocalSessionsResult>("list_source_group_sessions", { request }));
@@ -221,6 +245,7 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     deleteLocalSessions,
     archiveLocalSessions,
     localSessions,
+    sessionReadError,
     localSessionFilter,
     updateLocalSessionFilter,
     listSourceGroupSessions,

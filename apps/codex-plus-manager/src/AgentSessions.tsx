@@ -16,9 +16,10 @@ import { matchesManagementQuery, normalizeProjectPath } from "./management-model
 import { SessionRow, useCopyFeedback } from "./ProjectSessionPage";
 import { TopbarActions } from "./TopbarActions";
 import { filterVisibleSessionAgents } from "./sidebar-agents";
+import { errorText } from "./lib/utils";
 
 type LocalSession = { id: string; title: string; cwd: string; updatedAtMs: number; archived?: boolean };
-type AgentList = { sessions: AgentSessionView[]; total: number };
+type AgentList = { sessions: AgentSessionView[]; total: number; query?: string };
 
 const SESSION_AGENTS: SessionAgent[] = ["codex", "claude", "grok"];
 /** 每个页签最多显示的会话数；Codex 的会话按页取（后端每页最多 100 条）。 */
@@ -29,7 +30,7 @@ const SESSION_GROUP_PREVIEW = 5;
 const SEARCH_DEBOUNCE_MS = 300;
 
 /** 读过的列表留到下次进页面；Codex 的列表和读它时用的搜索词一起记。 */
-const memo: { lists: Partial<Record<SessionAgent, AgentList>>; codexQuery: string; agent: SessionAgent | "all" } = { lists: {}, codexQuery: "", agent: "all" };
+const memo: { lists: Partial<Record<SessionAgent, AgentList>>; agent: SessionAgent | "all" } = { lists: {}, agent: "all" };
 
 /** 所有会话列表共用 matchesManagementQuery：每个词都要出现在标题、目录或 ID 里。 */
 const matchesSession = (session: AgentSessionView, query: string) => matchesManagementQuery([session.title, session.cwd, session.id], query);
@@ -45,7 +46,7 @@ async function loadCodexSessions(query: string): Promise<AgentList> {
     sessions.push(...(page.sessions ?? []).map((session): AgentSessionView => ({ agent: "codex", id: session.id, title: session.title, cwd: session.cwd, updatedAtMs: session.updatedAtMs, archived: session.archived })));
     if (!page.hasMore || !page.sessions?.length) break;
   }
-  return { sessions, total: Math.max(total, sessions.length) };
+  return { sessions, total: Math.max(total, sessions.length), query };
 }
 
 async function loadAgentSessions(agent: SessionAgent, codexQuery: string): Promise<AgentList> {
@@ -60,8 +61,8 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
   const [lists, setLists] = useState<Partial<Record<SessionAgent, AgentList>>>(memo.lists);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
   const agent = fixedAgent ?? ownAgent;
-  const [query, setQuery] = useState(memo.codexQuery);
-  const [codexQuery, setCodexQuery] = useState(memo.codexQuery);
+  const [query, setQuery] = useState(memo.lists.codex?.query ?? "");
+  const codexQuery = query.trim();
   const [loading, setLoading] = useState<Set<SessionAgent>>(new Set());
   const [errors, setErrors] = useState<Partial<Record<SessionAgent, string>>>({});
   const setAgent = (next: SessionAgent | "all") => {
@@ -72,45 +73,70 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
   const effectiveAgent: SessionAgent | "all" = !fixedAgent && agent !== "all" && !visibleSessionAgents.includes(agent) ? "all" : agent;
   // 「全部」只读未隐藏 Agent 的会话。
   const wanted = useMemo(() => (effectiveAgent === "all" ? visibleSessionAgents : [effectiveAgent]), [effectiveAgent, visibleSessionAgents]);
-  const requests = useRef(new Map<SessionAgent, number>());
+  const requests = useRef(new Map<SessionAgent, Promise<AgentList>>());
+  // 撤销删除等异步操作结束后，只能按仍在显示的搜索词重新加载。
+  const currentQuery = useRef<string | null>(codexQuery);
+  useEffect(() => {
+    currentQuery.current = codexQuery;
+    return () => { currentQuery.current = null; };
+  }, [codexQuery]);
+  useEffect(() => {
+    const pending = requests.current;
+    return () => pending.clear();
+  }, []);
+  const finishLoading = (item: SessionAgent) => {
+    requests.current.delete(item);
+    setLoading((old) => {
+      const next = new Set(old);
+      next.delete(item);
+      return next;
+    });
+  };
 
-  const load = async (agents: SessionAgent[], searchQuery = codexQuery) => {
-    if (!agents.length) return;
+  const load = async (agents: SessionAgent[]) => {
+    const searchQuery = currentQuery.current;
+    if (!agents.length || searchQuery === null) return;
     setLoading((old) => new Set([...old, ...agents]));
     await Promise.all(agents.map(async (item) => {
-      const request = (requests.current.get(item) ?? 0) + 1;
+      const request = loadAgentSessions(item, searchQuery);
       requests.current.set(item, request);
       try {
-        const list = await loadAgentSessions(item, searchQuery);
+        const list = await request;
         if (requests.current.get(item) !== request) return;
         memo.lists = { ...memo.lists, [item]: list };
-        if (item === "codex") memo.codexQuery = searchQuery;
         setLists(memo.lists);
         setErrors((old) => ({ ...old, [item]: undefined }));
       } catch (error) {
-        if (requests.current.get(item) === request) setErrors((old) => ({ ...old, [item]: String(error) }));
+        if (requests.current.get(item) === request) setErrors((old) => ({ ...old, [item]: errorText(error) || t("会话读取失败") }));
       } finally {
-        if (requests.current.get(item) === request) setLoading((old) => { const next = new Set(old); next.delete(item); return next; });
+        if (requests.current.get(item) === request) finishLoading(item);
       }
     }));
   };
   // 进入页签时只读还没读过的 Agent。
   useEffect(() => {
-    void load(wanted.filter((item) => !memo.lists[item] || (item === "codex" && memo.codexQuery !== codexQuery)));
+    void load(wanted.filter((item) => item !== "codex" && !memo.lists[item] && !requests.current.has(item)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wanted]);
   // Codex 的会话可能有上千条，搜索词停下来后交给后端在全部会话里搜。
+  const wantsCodex = wanted.includes("codex");
   useEffect(() => {
-    if (codexQuery === memo.codexQuery || !wanted.includes("codex")) return;
-    void load(["codex"], codexQuery);
+    if (!wantsCodex || memo.lists.codex?.query === codexQuery) return;
+    if (!codexQuery) {
+      void load(["codex"]);
+      return;
+    }
+    const timer = setTimeout(() => void load(["codex"]), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [codexQuery]);
-  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(searchTimer.current), []);
+  }, [codexQuery, wantsCodex]);
   const search = (value: string) => {
+    // 即使新词命中了缓存、不再发请求，也要废弃先前仍在途的结果。
+    if (value.trim() !== codexQuery) {
+      if (requests.current.has("codex")) finishLoading("codex");
+      if (errors.codex) setErrors((old) => ({ ...old, codex: undefined }));
+    }
     setQuery(value);
-    clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => setCodexQuery(value.trim()), SEARCH_DEBOUNCE_MS);
   };
 
   const matched = useMemo(() => wanted
@@ -123,11 +149,11 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     const list = lists[item];
     if (!list) return sum;
     const local = list.sessions.filter((session) => matchesSession(session, query)).length;
-    return sum + (item === "codex" ? Math.max(list.total, local) : local);
+    return sum + (item === "codex" && list.query === codexQuery ? Math.max(list.total, local) : local);
   }, 0);
   const now = Date.now();
-  const loaded = wanted.every((item) => lists[item] || errors[item]);
   const failed = wanted.filter((item) => errors[item]);
+  const waitingForSearch = wantsCodex && lists.codex?.query !== codexQuery && !errors.codex;
 
   const [deleting, setDeleting] = useState<string | null>(null);
   // 刚删掉的 Codex 会话：页面上给一个「撤销」，按删除结果里的 token 从备份恢复。
@@ -137,7 +163,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
       const list = memo.lists[item];
       if (!list) continue;
       const sessions = list.sessions.filter((session) => `${session.agent}:${session.id}` !== key);
-      if (sessions.length !== list.sessions.length) memo.lists = { ...memo.lists, [item]: { sessions, total: Math.max(0, list.total - 1) } };
+      if (sessions.length !== list.sessions.length) memo.lists = { ...memo.lists, [item]: { ...list, sessions, total: Math.max(0, list.total - 1) } };
     }
     setLists(memo.lists);
   };
@@ -211,7 +237,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     return [...map.values()];
   }, [shown]);
   const preview = query.trim() ? Infinity : SESSION_GROUP_PREVIEW;
-  const busy = wanted.some((item) => loading.has(item));
+  const busy = waitingForSearch || wanted.some((item) => loading.has(item) || (!lists[item] && !errors[item]));
   const refresh = () => void load(wanted);
 
   return (
@@ -222,7 +248,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
           {t("刷新")}
         </button>
       </TopbarActions>
-      <CxToolbar onQuery={search} placeholder={t("搜索标题或目录")} query={query} />
+      <CxToolbar onQuery={search} placeholder={t("搜索标题、目录或会话 ID")} query={query} />
       {fixedAgent ? null : (
         <CxFilters
           items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <AgentIcon agent={item.id} className="gw-tab-icon" /> : undefined }))}
@@ -232,9 +258,16 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
         />
       )}
       {failed.length ? (
-        <CxBanner tone="warn" icon={<TriangleAlert />} title={t("部分会话读取失败")} detail={failed.map((item) => `${agentName(item)}: ${errors[item]}`).join("\n")}>
-          <button className="cx-secondary" disabled={busy} onClick={() => void load(failed)} type="button">{t("重试")}</button>
-        </CxBanner>
+        <div role="alert">
+          <CxBanner
+            tone="warn"
+            icon={<TriangleAlert />}
+            title={failed.length === wanted.length ? t("会话读取失败") : t("部分会话读取失败")}
+            detail={failed.map((item) => `${agentName(item)}: ${errors[item]}`).join("\n")}
+          >
+            <button className="cx-secondary" disabled={busy} onClick={() => void load(failed)} type="button">{t("重试")}</button>
+          </CxBanner>
+        </div>
       ) : null}
       {undo ? (
         <CxBanner tone="ok" icon={<Undo2 />} title={tf("已删除「{0}」", [undo.title])} detail={t("删除前已备份，可以撤销。")}>
@@ -244,7 +277,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
           </button>
         </CxBanner>
       ) : null}
-      {total > shown.length ? <p className="cx-session-limit" role="status">{tf("显示前 {0} 个，共 {1} 个；搜索可以找到其余会话。", [shown.length, total])}</p> : null}
+      {!busy && total > shown.length && shown.length > 0 ? <p className="cx-session-limit" role="status">{tf("显示前 {0} 个，共 {1} 个；搜索可以找到其余会话。", [shown.length, total])}</p> : null}
       {groups.map((group) => {
         const expanded = openGroups.has(group.key);
         const visible = expanded ? group.sessions : group.sessions.slice(0, preview);
@@ -287,14 +320,12 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
           </CxSection>
         );
       })}
-      {!shown.length ? (
+      {!shown.length && !failed.length ? (
         <CxCard>
-          {!loaded ? (
-            <CxLoading />
+          {busy ? (
+            <CxLoading label={t("正在读取会话…")} />
           ) : query.trim() ? (
             <CxEmpty title={t("没有匹配的会话")}><button className="cx-secondary" onClick={() => search("")} type="button">{t("清除搜索")}</button></CxEmpty>
-          ) : failed.length === wanted.length ? (
-            <CxEmpty title={t("会话读取失败")}><button className="cx-secondary" disabled={busy} onClick={refresh} type="button">{t("重试")}</button></CxEmpty>
           ) : (
             <CxEmpty title={t("还没有会话")} detail={t("在 Agent 里开始对话后，会话会出现在这里。")} />
           )}

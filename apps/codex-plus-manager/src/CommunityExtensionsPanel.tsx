@@ -6,6 +6,7 @@ import { CxBadge, CxBanner, CxCard, CxEmpty } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
 import { Switch } from "./gateway-ui";
 import { t, tf } from "./i18n";
+import { matchesManagementQuery } from "./management-model";
 import { ExtensionCard, ExtensionDetailDialog, useAvailableDetail, type ExtensionDetailInfo, type InstalledCards } from "./ExtensionCard";
 import { extensionImages } from "./extension-ecosystem-model";
 import { CurationReviewDialog, useCurationStatus } from "./ExtensionCuration";
@@ -328,11 +329,11 @@ export function CommunityExtensionsPanel({
   }, [dedupedTotalCount, onCountChange]);
 
   const { entries, hiddenLowQualityCount } = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
+    const query = search.trim();
     let hiddenCount = 0;
     const list = (listing?.entries ?? []).filter((entry) => {
       if (excludedRepoSet.has(entry.repo.toLowerCase())) return false;
-      const matched = !query || [entry.name, entry.id, entry.repo, entry.description, entry.author, ...entry.keywords].join(" ").toLocaleLowerCase().includes(query);
+      const matched = !query || matchesManagementQuery([entry.name, entry.id, entry.repo, entry.description, entry.author, ...entry.keywords], query);
       if (!matched) return false;
       // 非搜索状态下默认隐藏明显测试/占位仓库，保持社区列表整洁。
       if (!query && !showHiddenLowQuality && entry.lowQuality && !installedCards.find(entry)) {

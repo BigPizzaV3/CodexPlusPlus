@@ -1011,7 +1011,7 @@ export type Actions = {
   multiLaunchPending: string | null;
   multiLaunchInstances: MultiLaunchInstance[];
   multiLaunchInstancesLoading: boolean;
-  multiLaunchActionPending: string | null;
+  multiLaunchActionPending: { instanceId: string; action: "restore" | "restart" | "stop" } | null;
   refreshMultiLaunchInstances: (silent?: boolean) => Promise<MultiLaunchInstancesResult | null>;
   restoreMultiLaunchInstance: (instance: MultiLaunchInstance) => Promise<void>;
   restartMultiLaunchInstance: (instance: MultiLaunchInstance) => Promise<void>;

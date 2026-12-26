@@ -41,7 +41,7 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, refreshSyncSelection, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { SubscriptionExpiry } from "./SubscriptionExpiry";
@@ -269,7 +269,12 @@ export function ProviderFormDialog({
         const models = latest.models;
         setPickerAutoFocus(source === "manual");
         // 不论多少都让用户挑（#2785）：已在列表里的默认勾上（取消勾选表示移除），上游新增的默认不勾。
-        setPicker({ rows: pickerRows(models, fetched), selected: new Set(models), query: "", fetched: fetched.length });
+        const rows = pickerRows(models, fetched);
+        const previous = latest.picker;
+        const selected = previous
+          ? refreshSyncSelection(previous.rows.map((row) => row.model), previous.selected, rows.map((row) => row.model), new Set(models))
+          : new Set(models);
+        setPicker({ rows, selected, query: previous?.query ?? "", fetched: fetched.length });
         if (source === "auto") setFetchNote(null);
       }
     } catch (error) {
@@ -559,6 +564,7 @@ export function ProviderFormDialog({
                 onBlur={() => { if (modelInput.trim()) { setDraft((previous) => addModel(previous, modelInput)); setModelInput(""); } }}
                 onChange={(event) => setModelInput(event.currentTarget.value)}
                 onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   if (event.key === "Enter" || event.key === ",") {
                     event.preventDefault();
                     if (modelInput.trim()) setDraft((previous) => addModel(previous, modelInput));
@@ -756,6 +762,15 @@ export function ModelPicker({
   const outcome = pickerOutcome(picker.rows, picker.selected);
   // 勾选列表也是一层：Esc 只收起它，不关掉整个表单。
   useEscapeLayer(true, () => setPicker(null));
+  const searchInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (autoFocusSearch) searchInput.current?.closest(".pf-picker")?.scrollIntoView({ block: "nearest" });
+  }, [autoFocusSearch, picker.rows]);
+  const clearSearch = () => {
+    setPicker({ ...picker, query: "" });
+    searchInput.current?.focus({ preventScroll: true });
+  };
+  useEscapeLayer(Boolean(picker.query), clearSearch);
   const toggle = (model: string) => {
     const selected = new Set(picker.selected);
     if (selected.has(model)) selected.delete(model);
@@ -774,14 +789,18 @@ export function ModelPicker({
         <Search />
         <input
           autoFocus={autoFocusSearch}
+          ref={searchInput}
+          aria-label={t("搜索模型")}
           onChange={(event) => setPicker({ ...picker, query: event.currentTarget.value })}
           onKeyDown={(event) => {
             // 这个搜索框在表单里：回车只是搜索，不能提交整个表单。
+            if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter") event.preventDefault();
           }}
           placeholder={tf("上游有 {0} 个模型，搜索后勾选", [picker.fetched])}
           value={picker.query}
         />
+        {picker.query ? <button aria-label={t("清除搜索")} className="pf-icon" onClick={clearSearch} type="button"><X /></button> : null}
         <button className="pf-link" disabled={!visibleNew.length} onClick={() => setPicker({ ...picker, selected: new Set([...picker.selected, ...visibleNew]) })} title={t("勾选搜索结果里所有新增的模型")} type="button">{t("全选新增")}</button>
         <button className="pf-link" disabled={!visibleNew.some((model) => picker.selected.has(model))} onClick={() => setPicker({ ...picker, selected: new Set([...picker.selected].filter((model) => !visibleNew.includes(model))) })} title={t("取消勾选搜索结果里新增的模型，已在列表里的不动")} type="button">{t("全不选新增")}</button>
       </div>

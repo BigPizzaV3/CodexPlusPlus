@@ -80,6 +80,7 @@ export function SessionRow({ title, updatedAtMs, now, icon, badges, detail, tool
 
 export function ProjectSessionPage({
   sessions,
+  readError,
   initialFilter,
   onRefresh,
   onFilterChange,
@@ -99,6 +100,7 @@ export function ProjectSessionPage({
   repairPanel,
 }: {
   sessions: SessionPageData | null;
+  readError?: string;
   initialFilter?: LocalSessionFilter;
   // 不传 filter 时沿用上次的搜索词和归档筛选。
   onRefresh: (offset?: number, filter?: LocalSessionFilter) => Promise<unknown>;
@@ -144,6 +146,8 @@ export function ProjectSessionPage({
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const groupRequest = useRef(0);
   const refreshRequest = useRef(0);
+  const pageRoot = useRef<HTMLDivElement>(null);
+  const requestedPage = useRef<number | null>(null);
   const browseScope = useRef<SourceBrowse | null>(null);
   const mounted = useRef(true);
   const [, redrawSourcePages] = useState(0);
@@ -188,13 +192,26 @@ export function ProjectSessionPage({
       if (sequence === refreshRequest.current) setRefreshing(false);
     }
   };
+  const turnPage = (offset: number) => {
+    requestedPage.current = offset;
+    void refreshList(offset);
+  };
+  useEffect(() => {
+    if (!sessions || requestedPage.current === null || refreshing) return;
+    const target = requestedPage.current;
+    requestedPage.current = null;
+    if (refreshFailed || target !== sessions.offset) return;
+    const screen = pageRoot.current?.closest(".screen");
+    if (screen) screen.scrollTop = 0;
+    pageRoot.current?.querySelector<HTMLElement>(".cx-session-group-toggle")?.focus({ preventScroll: true });
+  }, [sessions, refreshing, refreshFailed]);
   const all = sessions?.sessions || [];
   const sourceGroups = sessions?.sourceGroups ?? [];
   const sourceCaptions = sessionSourceCaptions(sourceGroups);
-  const sourceScoped = mode === "source" || Boolean(sourceGroupKey || sessions?.sourceGroupKey);
+  const queryPending = sessions?.query !== undefined && sessions.query !== query.trim();
   const sourceFilterPending = (sessions?.sourceGroupKey ?? "") !== sourceGroupKey ||
-    (sourceScoped && sessions?.archived !== undefined && sessions.archived !== sessionArchiveFilter(archiveView)) ||
-    (mode === "source" && sessions?.query !== undefined && sessions.query !== query.trim());
+    (sessions?.archived !== undefined && sessions.archived !== sessionArchiveFilter(archiveView)) ||
+    (mode === "source" && queryPending);
   // 后端结果到来之前，先在当前页里按新输入的词筛一遍，输入时列表立即跟着变。
   const visible = sourceFilterPending ? [] : all.filter((session) => matchesManagementQuery([session.title, session.cwd, session.id, session.modelProvider], query));
   const now = Date.now();
@@ -253,6 +270,7 @@ export function ProjectSessionPage({
   const selectedRows = [...selected.values()];
   const setFilter = (filter: LocalSessionFilter) => {
     cancelGroupSelection();
+    requestedPage.current = null;
     refreshRequest.current += 1;
     setRefreshFailed(false);
     setRefreshing(false);
@@ -274,7 +292,7 @@ export function ProjectSessionPage({
     setFilter(filter);
     setArchiveView(view);
     setSelected(new Map());
-    if (sourceScoped) void refreshList(0, filter); else void onRefresh(0, filter);
+    void refreshList(0, filter);
   };
   const showSource = (key: string, nextQuery = query) => {
     const filter = filterFor(nextQuery, archiveView, key);
@@ -405,11 +423,16 @@ export function ProjectSessionPage({
   };
   const pageSize = sessions?.limit || 50;
   const page = sessions ? Math.floor(sessions.offset / pageSize) + 1 : 0;
+  const hasOtherPages = Boolean(sessions?.offset || sessions?.hasMore);
   const searching = Boolean(query.trim());
-  const empty = !refreshFailed && (refreshing && (!sessions || sourceFilterPending) || !sessions || sourceFilterPending && query.trim() !== sessions.query)
+  // 后端整体读取失败时会返回默认的空筛选。此时查询词不同也不能继续等待。
+  const listFailed = Boolean(readError || sessions?.status && !isSuccessStatus(sessions.status));
+  const errorDetail = readError || (listFailed && sessions?.message ? t(sessions.message) : undefined);
+  const waiting = !refreshFailed && !readError && (!sessions || (sourceFilterPending || queryPending) && (refreshing || !listFailed));
+  const empty = waiting
     ? <CxLoading label={t("正在读取会话…")} />
-    : !sessions || sourceFilterPending || sessions.status && !isSuccessStatus(sessions.status)
-      ? <CxEmpty title={t("读取会话失败")}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>
+    : !sessions || sourceFilterPending || queryPending || listFailed
+      ? <CxEmpty title={t("读取会话失败")} detail={errorDetail}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>
     : sourceGroupKey
       ? <CxEmpty title={t("此来源组没有匹配的会话")}><Button className="cx-secondary" onClick={() => showSource("")}>{t("清除来源筛选")}</Button>{searching ? <Button className="cx-secondary" onClick={() => showSource(sourceGroupKey, "")}>{t("清除搜索")}</Button> : null}</CxEmpty>
     : searching
@@ -419,7 +442,7 @@ export function ProjectSessionPage({
         : <CxEmpty title={t("还没有会话")} detail={t("在 Codex 里开始对话后，会话会出现在这里。")}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>;
   const hasResults = mode === "source" ? groups.length > 0 : visible.length > 0;
   const selectedSource = sourceGroups.find((summary) => summary.key === sourceGroupKey);
-  return <div className="mg-page cx-page mg-session-page">
+  return <div className="mg-page cx-page mg-session-page" ref={pageRoot}>
     <TopbarActions>
       <Button className="cx-secondary" onClick={() => openSourceManager({ tab: "rules" })}><SlidersHorizontal size={14} aria-hidden="true" />{t("来源管理")}</Button>
       <Button className="cx-secondary" disabled={refreshing} onClick={() => void refreshList()} title={t("刷新列表")} aria-label={t("刷新列表")}><RefreshCw size={14} aria-hidden="true" className={refreshing ? "animate-spin" : undefined} />{t("刷新")}</Button>
@@ -466,7 +489,7 @@ export function ProjectSessionPage({
       <CxBanner tone={copyFailed ? "warn" : "info"} title={t(copyFailed ? "复制失败" : "已复制")} />
     </div> : null}
     {sourceNotice ? <CxBanner tone={sourceNotice.empty ? "info" : "warn"} title={sourceNotice.empty ? t("此来源组没有匹配的会话") : t("未能完整读取来源组，保留原有选择")} detail={sourceNotice.detail} /> : null}
-    {sessions?.status && sessions.status !== "ok" && sessions.message ? <CxBanner tone="warn" title={t("部分会话读取失败")} detail={t(sessions.message)} /> : null}
+    {hasResults && errorDetail ? <CxBanner tone="warn" title={t(readError ? "读取会话失败" : "部分会话读取失败")} detail={errorDetail} /> : null}
     {!hasResults ? <CxCard>{empty}</CxCard> : groups.map((group, index) => {
       const open = isOpen(group.key);
       const groupId = `session-group-${mode}-${index}`;
@@ -520,10 +543,12 @@ export function ProjectSessionPage({
         </div>
       </section>;
     })}
-    {mode !== "source" && sessions && visible.length ? <div className="cx-session-pagination">
-      <span>{tf("第 {0} 页 · 共 {1} 个会话", [page, sessions.totalCount])}</span>
-      <Button className="cx-secondary" onClick={() => void onRefresh(Math.max(0, (sessions?.offset || 0) - pageSize))} disabled={!sessions || !sessions.offset}><ArrowLeft size={14} aria-hidden="true" />{t("上一页")}</Button>
-      <Button className="cx-secondary" onClick={() => void onRefresh((sessions?.offset || 0) + pageSize)} disabled={!sessions?.hasMore}>{t("下一页")}<ArrowRight size={14} aria-hidden="true" /></Button>
+    {mode !== "source" && sessions && !queryPending && visible.length ? <div className="cx-session-pagination">
+      <span>{hasOtherPages ? tf("第 {0} 页 · 共 {1} 个会话", [page, sessions.totalCount]) : tf("共 {0} 个会话", [sessions.totalCount])}</span>
+      {hasOtherPages ? <>
+        <Button className="cx-secondary" onClick={() => turnPage(Math.max(0, sessions.offset - pageSize))} disabled={refreshing || !sessions.offset}><ArrowLeft size={14} aria-hidden="true" />{t("上一页")}</Button>
+        <Button className="cx-secondary" onClick={() => turnPage(sessions.offset + pageSize)} disabled={refreshing || !sessions.hasMore}>{t("下一页")}<ArrowRight size={14} aria-hidden="true" /></Button>
+      </> : null}
     </div> : null}
     {repairPanel}
     {sourceManager ? <SessionSourceManagement initialTarget={sourceManager} rules={sourceRules} policies={retentionPolicies} settingsRevision={settingsRevision} sourceRulesRevision={sessions?.sourceRulesRevision}

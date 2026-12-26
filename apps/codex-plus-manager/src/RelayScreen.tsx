@@ -1319,7 +1319,7 @@ function SortableRelayProfileCard({
               <span title={isAggregateRelayProfile(profile) ? t("聚合供应商会在真实对话中轮转成员，请测试成员供应商") : t("发送 hi 测试")}>{t("测试")}</span>
             </MenuItem>
             <MenuItem
-              disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
+              disabled={!multiLaunchSupported(profile) || !!actions.multiLaunchPending}
               onClick={() => { if (multiLaunchSupported(profile)) void actions.launchMultiInstance(profile); }}
             >
               <span title={isAggregateRelayProfile(profile)

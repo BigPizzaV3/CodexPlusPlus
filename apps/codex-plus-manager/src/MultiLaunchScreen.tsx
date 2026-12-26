@@ -37,11 +37,13 @@ import { RelayProfileDetail } from "./RelayEditor";
 
 export function CodexMultiLaunchScreen({
   form,
+  instancesError,
   relayFiles,
   onOpenRelay,
   actions,
 }: {
   form: BackendSettings;
+  instancesError: string;
   relayFiles: RelayFilesResult | null;
   onOpenRelay: () => void;
   actions: Actions;
@@ -92,8 +94,10 @@ export function CodexMultiLaunchScreen({
     }
     await loadInstanceOptions();
   };
-  const { CxAddRow, CxBadge, CxCard, CxEmpty, CxRow, CxSection, CxStatusIcon } = AgentCx;
+  const { CxAddRow, CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon } = AgentCx;
   const instances = actions.multiLaunchInstances;
+  const actionPending = actions.multiLaunchActionPending;
+  const loading = actions.multiLaunchInstancesLoading;
   const launchableProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
   return (
     <div className="mg-page relay-management-page cx-page multi-launch-page">
@@ -116,31 +120,38 @@ export function CodexMultiLaunchScreen({
           // 一个刷新同时读供应商和运行实例。
           <button
             className="cx-secondary"
-            disabled={actions.multiLaunchInstancesLoading}
+            disabled={loading}
             onClick={() => {
               void actions.refreshSettings(true);
               void actions.refreshMultiLaunchInstances(false);
             }}
             type="button"
           >
-            <RefreshCw className={actions.multiLaunchInstancesLoading ? "animate-spin" : ""} />
+            <RefreshCw className={loading ? "animate-spin" : ""} />
             {t("刷新")}
           </button>
         )}
       />
       <CxSection
         aside={windows ? t("最小化后实例仍在后台运行，可从托盘的「Codex 窗口」恢复。") : undefined}
-        count={instances.length}
-        title={t("运行中的实例")}
+        count={!instances.length && (loading || instancesError) ? undefined : instances.length}
+        title={instances.some((instance) => !multiLaunchInstanceRunning(instance)) ? t("实例列表") : t("运行中的实例")}
       >
-        <CxCard className="multi-launch-running-panel">
+        {instancesError ? (
+          <div role="alert">
+            <CxBanner tone="warn" title={instances.length ? t("刷新失败，当前显示上次读取的实例。") : t("读取实例列表失败")} detail={t(instancesError)}>
+              <button className="cx-secondary" disabled={loading} onClick={() => void actions.refreshMultiLaunchInstances(false)} type="button">{t("重试")}</button>
+            </CxBanner>
+          </div>
+        ) : null}
+        {instances.length || !instancesError ? <CxCard className="multi-launch-running-panel">
           {instances.length ? instances.map((instance) => {
             const status = multiLaunchInstanceStatus(instance);
             const running = multiLaunchInstanceRunning(instance);
             const mainInstance = multiLaunchInstanceIsMain(instance);
             const canStop = multiLaunchInstanceCanStop(instance);
             const canRestart = multiLaunchInstanceCanRestart(instance);
-            const pending = actions.multiLaunchActionPending === instance.instanceId;
+            const pending = actionPending?.instanceId === instance.instanceId ? actionPending.action : null;
             const label = formatMultiLaunchInstanceLabel(instance, { main: t("主 Codex"), fallback: t("Codex 实例") });
             // 启动失败的原因必须让用户看得见：Windows 上多开曾经完全不吭声。
             const failure = multiLaunchInstanceFailure(instance);
@@ -173,50 +184,48 @@ export function CodexMultiLaunchScreen({
                   {windows && running ? (
                     <button
                       className="cx-secondary"
-                      disabled={!restoreWindowRequest(instance) || !!actions.multiLaunchActionPending}
+                      disabled={!restoreWindowRequest(instance) || !!actionPending}
                       onClick={() => void actions.restoreMultiLaunchInstance(instance)}
                       title={instance.windowId ? t("恢复窗口") : t("无法确认窗口所属进程，请刷新后重试。")}
                       type="button"
                     >
                       <AppWindow />
-                      {t("恢复")}
+                      {pending === "restore" ? t("恢复中…") : t("恢复")}
                     </button>
                   ) : null}
                   <span title={(!canRestart || pending || mainInstance) ? restartTitle : undefined}>
                     <button
                       className="cx-secondary"
-                      disabled={!canRestart || pending}
+                      disabled={!canRestart || !!actionPending}
                       onClick={() => void actions.restartMultiLaunchInstance(instance)}
                       style={(!canRestart || mainInstance) ? { pointerEvents: "none" } : undefined}
                       title={restartTitle}
                       type="button"
                     >
                       <RotateCcw />
-                      {pending ? t("处理中") : t("重启")}
+                      {pending === "restart" ? t("正在重启…") : t("重启")}
                     </button>
                   </span>
                   {/* 停止带文字，和「重启」并排；只有图标时看不出是什么。 */}
                   <span title={(!canStop || pending || mainInstance) ? stopTitle : undefined}>
                     <button
-                      aria-label={stopTitle}
+                      aria-label={pending === "stop" ? t("正在停止…") : stopTitle}
                       className="cx-secondary"
-                      disabled={!canStop || pending}
+                      disabled={!canStop || !!actionPending}
                       onClick={() => void actions.stopMultiLaunchInstance(instance)}
                       style={(!canStop || mainInstance) ? { pointerEvents: "none" } : undefined}
                       title={stopTitle}
                       type="button"
                     >
                       <PowerOff />
-                      {t("停止")}
+                      {pending === "stop" ? t("正在停止…") : t("停止")}
                     </button>
                   </span>
                 </CxRow>
               </div>
             );
-          }) : (
-            <CxEmpty title={actions.multiLaunchInstancesLoading ? t("正在读取运行实例…") : t("当前没有已发现的 Codex 实例。")} />
-          )}
-        </CxCard>
+          }) : loading ? <CxLoading label={t("正在读取运行实例…")} /> : <CxEmpty title={t("当前没有已发现的 Codex 实例。")} />}
+        </CxCard> : null}
       </CxSection>
       <CxSection
         aside={<span title={t("每个身份使用独立的配置、会话和用户数据目录，可与其他单一 Responses 或 Chat Completions 供应商同时运行。")}><Info className="multi-launch-hint-icon" /></span>}
@@ -251,7 +260,7 @@ export function CodexMultiLaunchScreen({
                 >
                   <button
                     className="cx-secondary"
-                    disabled={unsupported || pending}
+                    disabled={unsupported || !!actions.multiLaunchPending}
                     onClick={() => void actions.launchMultiInstance(profile)}
                     title={aggregate
                       ? t("聚合供应商暂不支持独立多开")

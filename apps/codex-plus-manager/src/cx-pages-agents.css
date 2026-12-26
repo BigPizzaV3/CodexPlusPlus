@@ -329,6 +329,8 @@
 
 :root .shell .multi-launch-page [data-failed="true"] {
   color: hsl(var(--status-error));
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 :root .shell .multi-launch-page .multi-launch-hint-icon {

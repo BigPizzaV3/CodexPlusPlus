@@ -32,6 +32,7 @@ import {
   type EnhancementSettingItem,
 } from "./enhancement-catalog";
 import { getLanguage, t, tf } from "@/i18n";
+import { matchesManagementQuery } from "./management-model";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
 import type { Actions, BackendSettings, BuiltinExtension, ScriptMarketItem, ScriptMarketResult, SettingsResult } from "./app-types";
@@ -392,23 +393,12 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
   const [claudeStatus, setClaudeStatus] = useState<Record<string, ClaudePageStatus>>({});
   const claudeEnhance = useClaudeEnhance();
   const pane = codexHost ? codexPane : claudePane === "installed" ? "local" : "page";
-  const query = search.trim().toLocaleLowerCase();
+  const query = search.trim();
   const filteredMarketScripts = useMemo(() => {
     if (!query) return marketScripts;
-    return marketScripts.filter((script) => {
-      const haystack = [
-        script.name,
-        script.author,
-        script.description,
-        script.version,
-        script.homepage,
-        ...script.tags,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLocaleLowerCase();
-      return haystack.includes(query);
-    });
+    return marketScripts.filter((script) => matchesManagementQuery([
+      script.id, script.name, script.author, script.description, script.version, script.homepage, ...script.tags,
+    ], query));
   }, [query, marketScripts]);
   const curatedRepos = useMemo(
     () => marketPackages.map((item) => String(item.repo ?? "").toLowerCase()).filter(Boolean),
@@ -447,9 +437,21 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
   const hasMarketUpdateTimes = marketScripts.some((script) => parseMarketTime(script.updatedAt) !== null);
   const localEnabled = codexHost ? inventory?.enabled !== false : inventory?.claude_enabled === true;
   const skipNextStart = Boolean(inventory?.skip_next_start);
-  const localScripts = (query
-    ? scripts.filter((script) => [script.name, script.key, script.package?.id, script.package?.description].filter(Boolean).join(" ").toLocaleLowerCase().includes(query))
-    : scripts);
+  const localScripts = !query ? scripts : scripts.filter((script) => {
+    const pkg = script.package;
+    const listing = listings.get(script.key);
+    const legacy = script.market_id ? marketScripts.find((item) => item.id === script.market_id) : undefined;
+    return matchesManagementQuery([
+      script.name, script.key, pkg?.id ?? "", pkg?.description ?? "", pkg?.repo ?? "", pkg?.version ?? script.version ?? "",
+      localizedPackageText(pkg?.locales, "title", script.name),
+      localizedPackageText(pkg?.locales, "description", pkg?.description || listing?.description || legacy?.description || ""),
+      pkg?.author || listing?.author || legacy?.author || "", listing?.repo ?? "",
+    ], query);
+  });
+  const builtins = inventory?.builtins ?? [];
+  const matchedBuiltins = !query ? builtins : builtins.filter((item) => matchesManagementQuery([
+    t("内置拓展"), item.id, item.key, item.name, t(item.name), item.description, t(item.description), item.replacedBy ?? "",
+  ], query));
   const enabledScripts = localScripts.filter((script) => extensionEnabledForHost(script, host));
   const idleScripts = localScripts.filter((script) => !extensionEnabledForHost(script, host));
   // 抢先顶替的拓展按本地列表里显示的名字说，找不到（不该发生）时退回它的页面标题。
@@ -673,14 +675,14 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
             </CxSection>
           ) : null}
           {/* Claude 下空列表由页面扩展那部分说（两类都没有时它给出「浏览扩展市场」）。 */}
-          {codexHost && !localScripts.length ? (
+          {codexHost && !localScripts.length && !(query && matchedBuiltins.length) ? (
             <div className="ext-market-empty" role="status">
               <span>{query ? t("没有匹配的拓展。") : t("还没有本地拓展。")}</span>{" "}
               {query ? <button className="cx-link" onClick={() => setSearch("")} type="button">{t("清除搜索")}</button>
                 : <button className="cx-link" onClick={() => setPane("market")} type="button">{t("浏览市场")}</button>}
             </div>
           ) : null}
-          {codexHost && inventory?.builtins?.length ? <BuiltinExtensionsSummary builtins={inventory.builtins} /> : null}
+          {codexHost && matchedBuiltins.length ? <BuiltinExtensionsSummary builtins={matchedBuiltins} searching={Boolean(query)} /> : null}
         </div>
       )}
     </div>
@@ -975,7 +977,25 @@ function localizedPackageText(
 
 /// 本地拓展列表底部的内置拓展摘要：Codex++ 自带的功能都是内置拓展，开关与参数统一在 Codex 里的 Codex++ 设置页管理，
 /// 这里只给个数和被顶替的项（只读，不可点），免得两处各有一套开关。
-function BuiltinExtensionsSummary({ builtins }: { builtins: BuiltinExtension[] }) {
+function BuiltinExtensionsSummary({ builtins, searching }: { builtins: BuiltinExtension[]; searching: boolean }) {
+  if (searching) return (
+    <CxSection title={t("内置拓展")} count={builtins.length}>
+      <CxCard>
+        {builtins.map((item) => (
+          <CxRow
+            key={item.key}
+            icon={<Blocks />}
+            title={t(item.name)}
+            detail={item.description ? t(item.description) : item.id}
+            badges={item.replacedBy
+              ? <CxBadge tone="warn">{tf("已被顶替：{0}", [item.replacedBy.replace(/^user:/, "")])}</CxBadge>
+              : <CxBadge tone={item.enabled ? "ok" : "neutral"}>{item.enabled ? t("已启用") : t("未启用")}</CxBadge>}
+          />
+        ))}
+      </CxCard>
+      <p className="cx-set-note">{t("Codex++ 自带的功能，开关与参数在 Codex 里的「Codex++」设置页管理")}</p>
+    </CxSection>
+  );
   const enabled = builtins.filter((builtin) => builtin.enabled && !builtin.replacedBy).length;
   const replaced = builtins.filter((builtin) => builtin.replacedBy);
   return (

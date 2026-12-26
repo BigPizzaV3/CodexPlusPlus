@@ -5,6 +5,7 @@
  */
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
+import { onTabListKeyDown } from "./tablist-keys";
 import {
   providerInput,
   withUnlistedMaxOutputTokens,
@@ -95,13 +96,14 @@ export function PoolProviderEditHost({
   const tabs = dialog.kind === "test" ? [] : poolProviderTabs(entry, tabScope);
   const renderTabs = onOpen && tabs.length > 1
     ? (runIfClean: (action: () => void) => void) => (
-      <nav aria-label={t("供应商设置分区")} className="pf-tabs" role="tablist">
+      <nav aria-label={t("供应商设置分区")} className="pf-tabs" onKeyDown={onTabListKeyDown} role="tablist">
         {tabs.map((tab) => {
           const active = dialog.kind === tab.kind;
           return (
             <button
               aria-selected={active}
               data-active={active}
+              data-autofocus={active && tabSwitched ? true : undefined}
               key={tab.kind}
               onClick={() => {
                 if (active) return;
@@ -113,6 +115,7 @@ export function PoolProviderEditHost({
                 });
               }}
               role="tab"
+              tabIndex={active ? 0 : -1}
               type="button"
             >
               {t(tab.label)}

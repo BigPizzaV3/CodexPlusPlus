@@ -14,6 +14,7 @@ import {
 } from "./extension-host-model.ts";
 import { defaultMarketSort, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
 import { installedExtensions, extensionImages } from "./extension-ecosystem-model.ts";
+import { matchesManagementQuery } from "./management-model.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const text = readAppSource();
@@ -199,7 +200,7 @@ function extensionHarness() {
     },
     useMemo: (compute: () => unknown) => compute(),
     useEffect: () => undefined,
-    claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost,
+    claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost, matchesManagementQuery,
     defaultMarketSort, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
     githubAvatar: (repo: string) => repo,
     formatMarketUpdatedAt: (value: string) => value,
@@ -319,6 +320,31 @@ test("Claude 页只显示已声明适配的本地包，并按 Claude 开关排�
   assert.ok(open);
   open.props.onClick();
   assert.deepEqual(h.calls, [["openClaude"]]);
+});
+
+test("本地搜索按本地化名称、作者和内置项筛选，空状态与匹配项互斥", () => {
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  Object.assign(props.settings.user_scripts.scripts[0].package, {
+    author: "Demo Studio", locales: { zh: { title: "专注时钟", description: "休息提醒" } },
+  });
+  Object.assign(props.settings.user_scripts.builtins[0], { name: "轮次回退", key: "builtin:turn-rewind", description: "" });
+  const render = () => elements(h.render("UserScriptsScreen", props));
+  const filters = render().find((node) => node.type === "CxFilters")!;
+  filters.props.onChange("local");
+  const search = (value: string) => {
+    filters.props.trailing.props.onQuery(value);
+    return render();
+  };
+  const local = search("Studio 专注时钟 休息");
+  assert.equal(local.filter((node) => node.type === h.context.ScriptRow).length, 1);
+  assert.ok(!local.some((node) => node.type === "BuiltinExtensionsSummary"));
+  const builtin = search("轮次");
+  assert.equal(builtin.find((node) => node.type === "BuiltinExtensionsSummary")?.props.builtins.length, 1);
+  assert.ok(!builtin.some((node) => node.props.className === "ext-market-empty"));
+  const empty = search("no-such-extension");
+  assert.ok(!empty.some((node) => node.type === "BuiltinExtensionsSummary"));
+  assert.ok(empty.some((node) => node.props.className === "ext-market-empty"));
 });
 
 test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力的拓展", () => {

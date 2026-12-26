@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { defaultSyncRemovals, modelSlug, pendingPickerModels, pickerOutcome, pickerRows, upstreamDiff } from "./provider-sync-model.ts";
+import { defaultSyncRemovals, modelSlug, pendingPickerModels, pickerOutcome, pickerRows, refreshSyncSelection, upstreamDiff } from "./provider-sync-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -37,7 +37,8 @@ test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全�
   const form = read("ProviderFormDialog.tsx");
   assert.doesNotMatch(form, /FETCHED_DIRECT_LIMIT/);
   assert.doesNotMatch(read("provider-form-model.ts"), /FETCHED_DIRECT_LIMIT/);
-  assert.match(form, /setPicker\(\{ rows: pickerRows\(models, fetched\), selected: new Set\(models\), query: "", fetched: fetched\.length \}\)/);
+  assert.match(form, /const rows = pickerRows\(models, fetched\)/);
+  assert.match(form, /setPicker\(\{ rows, selected, query: previous\?\.query \?\? "", fetched: fetched\.length \}\)/);
   const picker = form.slice(form.indexOf("function ModelPicker("));
   assert.match(picker, /t\("将移除"\)/, "取消勾选的已有模型标出「将移除」");
   assert.match(picker, /t\("全选新增"\)/);
@@ -47,7 +48,7 @@ test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全�
 test("模型弹窗里的「从上游同步」：先拉预览、不写入；下架的默认勾选移除，新增的默认不勾、可搜索、全选 / 全不选", () => {
   const dialog = read("ProviderModelsDialog.tsx");
   assert.match(dialog, /invoke<PreviewResult>\("preview_gateway_provider_models_sync", \{ id: entry\.id, keyId: keyId \|\| null \}\)/);
-  assert.match(dialog, /setRemove\(defaultSyncRemovals\(diff\.removed, keys\.length\)\);\r?\n\s*setAdd\(new Set\(\)\);/);
+  assert.match(dialog, /defaultSyncRemovals\(next\.removed, keys\.length\)/);
   assert.match(dialog, /t\("全选"\)/);
   assert.match(dialog, /t\("全不选"\)/);
   assert.match(dialog, /tf\("默认模型 \{0\} 将被移除，改用 \{1\}。"/);
@@ -76,6 +77,15 @@ test("新加的弹窗样式挂在 .gw-portal 下（弹窗是 portal，正式版�
     assert.ok(rules.length, selector);
     for (const rule of rules) assert.match(rule, /^\.gw-portal /, rule);
   }
+});
+
+test("重复同步保留手动勾选及取消，按最新名称返回，失效差异不再提交", () => {
+  const previous = ["old", "Keep", "gone"];
+  const selected = new Set(["old", "gone"]);
+  const next = ["OLD[1M]", "keep", "new"];
+  assert.deepEqual([...refreshSyncSelection(previous, selected, next)], ["OLD[1M]"]);
+  assert.deepEqual([...refreshSyncSelection(previous, selected, next, defaultSyncRemovals(next, 1))], ["OLD[1M]", "new"]);
+  assert.deepEqual([...refreshSyncSelection(previous, selected, next, defaultSyncRemovals(next, 2))], ["OLD[1M]"]);
 });
 
 test("多 Key 同步仅查询选中凭据，不将其余 Key 的模型默认勾选移除", () => {

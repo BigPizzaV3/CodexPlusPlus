@@ -268,7 +268,6 @@ export function App() {
     try { window.localStorage.setItem(TOUR_STORAGE_KEY, String(TOUR_VERSION)); } catch { /* 存不了就只影响本次 */ }
     setTourOpen(false);
   }, []);
-  // 「会话」页默认看所有 Agent；切到 Codex 页签才是带删除 / 归档 / 修复的完整会话管理。
   // 会话页默认看 Codex 的完整会话管理（删除、归档、移动、撤销都在这里）。
   const [sessionTab, setSessionTab] = useState<SessionTab>("codex");
   const [recoveryRefreshRequest, setRecoveryRefreshRequest] = useState(0);
@@ -1114,6 +1113,7 @@ export function App() {
     multiLaunchPending,
     multiLaunchInstances,
     multiLaunchInstancesLoading,
+    multiLaunchInstancesError,
     multiLaunchActionPending,
   } = useMultiLaunch({ run, call, showNotice, route });
   const {
@@ -1125,6 +1125,7 @@ export function App() {
     deleteLocalSessions,
     archiveLocalSessions,
     localSessions,
+    sessionReadError,
     localSessionFilter,
     updateLocalSessionFilter,
     listSourceGroupSessions,
@@ -1133,7 +1134,7 @@ export function App() {
     saveSessionRetentionPolicy,
     sessionIndexCleanupDialog,
     setSessionIndexCleanupDialog,
-  } = useSessionManagement({ run, call, showResultNotice, setSettings, setSettingsForm, showNotice });
+  } = useSessionManagement({ run, call, showResultNotice, setSettings, setSettingsForm, showNotice, sessionsVisible: route === "sessions" && sessionTab === "codex" });
   const {
     refreshProviderSyncTargets,
     refreshSessionIndexRepairReport,
@@ -2307,6 +2308,7 @@ export function App() {
           {route === "multiLaunch" ? (
             <CodexMultiLaunchScreen
               form={settingsForm}
+              instancesError={multiLaunchInstancesError}
               relayFiles={relayFiles}
               onOpenRelay={() => void navigate("relay")}
               actions={actions}
@@ -2359,6 +2361,7 @@ export function App() {
           {route === "sessions" && sessionTab === "codex" ? (
             <ProjectSessionPage
               sessions={localSessions}
+              readError={sessionReadError}
               initialFilter={localSessionFilter.current}
               onRefresh={(offset, filter) => actions.refreshLocalSessions(false, offset ?? 0, filter)}
               onFilterChange={updateLocalSessionFilter}

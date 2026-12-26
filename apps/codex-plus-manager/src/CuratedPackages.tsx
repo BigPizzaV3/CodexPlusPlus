@@ -14,6 +14,7 @@ import { ExtensionCard, ExtensionDetailDialog, githubAvatar, useAvailableDetail,
 import { extensionImages } from "./extension-ecosystem-model";
 import { CurationReviewDialog, curationRequest, useCurationStatus, type CuratedUpdate } from "./ExtensionCuration";
 import { t, tf } from "./i18n";
+import { matchesManagementQuery } from "./management-model";
 import { parseMarketTime, type ScriptMarketSort } from "./script-market-model";
 
 // 与 crates/codex-plus-core/src/script_market.rs 的 market_packages_payload 对应。
@@ -132,9 +133,9 @@ export function CuratedPackagesSection({
       .catch(() => undefined);
     return () => { alive = false; };
   }, [curation?.maintainer, packageKey]);
-  const query = search.trim().toLocaleLowerCase();
+  const query = search.trim();
   const visible = packages.filter((item) =>
-    !query || [item.name, item.id, item.repo, item.description, item.author, ...item.tags].join(" ").toLocaleLowerCase().includes(query),
+    !query || matchesManagementQuery([item.name, item.id, item.repo, item.description, item.author, ...item.tags], query),
   );
   const sortPackages = (items: CuratedPackage[]): CuratedPackage[] => {
     if (sort === "default") return items;

@@ -8,7 +8,7 @@ import {
   multiLaunchInstanceVisible,
   restoreWindowRequest,
 } from "./multi-launch-model";
-import type { CommandResult, MultiLaunchInstancesResult, RelayProfile } from "./app-types";
+import type { Actions, CommandResult, MultiLaunchInstancesResult, RelayProfile } from "./app-types";
 import {
   MULTI_LAUNCH_POLL_INTERVAL_MS,
   MULTI_LAUNCH_POLL_TIMEOUT_MS,
@@ -18,6 +18,7 @@ import { t, tf } from "@/i18n";
 import { keepIfSame, usePolling } from "./use-polling";
 import { isSuccessStatus } from "./app-shared";
 import { appConfirm } from "./app-dialog";
+import { errorText } from "./lib/utils";
 import type { AppCore } from "./app-core";
 
 export type MultiLaunchDeps = Pick<AppCore, "run" | "call" | "showNotice" | "route">;
@@ -26,9 +27,10 @@ export type MultiLaunchDeps = Pick<AppCore, "run" | "call" | "showNotice" | "rou
 export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps) {
   const [multiLaunchPending, setMultiLaunchPending] = useState<string | null>(null);
   const [multiLaunchInstances, setMultiLaunchInstances] = useState<MultiLaunchInstance[]>([]);
-  const [multiLaunchInstancesLoading, setMultiLaunchInstancesLoading] = useState(false);
-  const [multiLaunchActionPending, setMultiLaunchActionPending] = useState<string | null>(null);
-  const multiLaunchInstancesRequestRef = useRef(false);
+  const [multiLaunchInstancesLoading, setMultiLaunchInstancesLoading] = useState(true);
+  const [multiLaunchInstancesError, setMultiLaunchInstancesError] = useState("");
+  const [multiLaunchActionPending, setMultiLaunchActionPending] = useState<Actions["multiLaunchActionPending"]>(null);
+  const instancesRequest = useRef<Promise<MultiLaunchInstancesResult | null> | null>(null);
 
   const launchMultiInstance = async (profile: RelayProfile) => {
     if (multiLaunchPending) return;
@@ -38,7 +40,7 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
         request: { profileId: profile.id },
       }));
       if (!result) return;
-      if (result.alreadyRunning) {
+      if (!isSuccessStatus(result.status) || result.alreadyRunning) {
         showNotice(t("Codex多开"), result.message, result.status);
         await refreshMultiLaunchInstances(true);
         return;
@@ -46,7 +48,7 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
       // 父进程只知道「worker 已拉起」，真正起来没有要等它就绪（最长 90 秒），
       // 所以这里不直接报成功，改为轮询到有结论再给提示。
       await refreshMultiLaunchInstances(true);
-      const outcome = await pollMultiLaunchOutcome(profile.id);
+      const outcome = await pollMultiLaunchOutcome(result.instanceId || profile.id);
       if (outcome === "ready") {
         showNotice(t("Codex多开"), t("Codex 多开实例已就绪。"), "ok");
       } else if (outcome === "failed") {
@@ -79,33 +81,38 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
     return "pending";
   };
 
-  const refreshMultiLaunchInstances = async (silent = true) => {
-    if (multiLaunchInstancesRequestRef.current) return null;
-    multiLaunchInstancesRequestRef.current = true;
-    if (!silent) setMultiLaunchInstancesLoading(true);
+  const readInstances = async () => {
     try {
-      const result = await run(() => call<MultiLaunchInstancesResult>("list_codex_multi_instances"));
-      if (result) {
-        // 失败实例必须留在列表里：多开在 Windows 上起不来时，
-        // 界面要给出「启动失败 + 原因」，只留运行中的会让它彻底消失。
-        const instances = Array.isArray(result.instances)
-          ? result.instances.filter(multiLaunchInstanceVisible)
-          : [];
-        // 每 3 秒轮询一次：列表没变时沿用旧数组，免得整个 App 重渲染。
-        setMultiLaunchInstances((previous) => keepIfSame(previous, instances));
-        if (!silent && !isSuccessStatus(result.status)) showNotice(t("当前运行实例"), result.message, result.status);
+      const result = await call<MultiLaunchInstancesResult>("list_codex_multi_instances");
+      // 读取失败也可能带有空数组。只用成功的快照替换列表，保留其中启动失败的实例及原因。
+      if (!isSuccessStatus(result.status) || !Array.isArray(result.instances)) {
+        setMultiLaunchInstancesError(result.message || t("读取失败"));
+        return null;
       }
+      const instances = result.instances.filter(multiLaunchInstanceVisible);
+      setMultiLaunchInstances((previous) => keepIfSame(previous, instances));
+      setMultiLaunchInstancesError("");
       return result;
-    } finally {
-      multiLaunchInstancesRequestRef.current = false;
-      if (!silent) setMultiLaunchInstancesLoading(false);
+    } catch (error) {
+      setMultiLaunchInstancesError(errorText(error) || t("读取失败"));
+      return null;
     }
+  };
+
+  const refreshMultiLaunchInstances = (silent = true) => {
+    if (!silent) setMultiLaunchInstancesLoading(true);
+    // 手动刷新与后台轮询同时发生时，共用这一轮的结果。
+    instancesRequest.current ??= readInstances().finally(() => {
+      instancesRequest.current = null;
+      setMultiLaunchInstancesLoading(false);
+    });
+    return instancesRequest.current;
   };
 
   const restoreMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
     const request = restoreWindowRequest(instance);
     if (!request || multiLaunchActionPending) return;
-    setMultiLaunchActionPending(instance.instanceId);
+    setMultiLaunchActionPending({ instanceId: instance.instanceId, action: "restore" });
     try {
       const result = await run(() => call<MultiLaunchResult>("restore_codex_multi_instance", { request }));
       if (result && !isSuccessStatus(result.status)) {
@@ -124,7 +131,7 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
       return;
     }
     if (multiLaunchActionPending) return;
-    setMultiLaunchActionPending(instance.instanceId);
+    setMultiLaunchActionPending({ instanceId: instance.instanceId, action: "restart" });
     try {
       const result = await run(() => call<MultiLaunchResult>("restart_codex_multi_instance", {
         request: { instanceId: instance.instanceId },
@@ -144,7 +151,7 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
     if (multiLaunchActionPending) return;
     const name = formatMultiLaunchInstanceLabel(instance, { main: t("主 Codex"), fallback: t("Codex 实例") });
     if (!(await appConfirm(tf("确定结束“{0}”吗？", [name]), { title: t("结束实例"), confirmText: t("结束"), danger: true }))) return;
-    setMultiLaunchActionPending(instance.instanceId);
+    setMultiLaunchActionPending({ instanceId: instance.instanceId, action: "stop" });
     try {
       const result = await run(() => call<CommandResult<{ instanceId?: string }>>("stop_codex_multi_instance", {
         request: { instanceId: instance.instanceId },
@@ -166,6 +173,7 @@ export function useMultiLaunch({ run, call, showNotice, route }: MultiLaunchDeps
     multiLaunchPending,
     multiLaunchInstances,
     multiLaunchInstancesLoading,
+    multiLaunchInstancesError,
     multiLaunchActionPending,
   };
 }

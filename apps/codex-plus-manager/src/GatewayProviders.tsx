@@ -88,6 +88,8 @@ import { ProviderTestDialog } from "./ProviderTestDialog";
 import { takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
+import { matchesManagementQuery } from "./management-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
 import { useSponsorPresets } from "./sponsor-store";
 
@@ -1430,7 +1432,7 @@ function AgentPicks({ payload, picked, onChange }: { payload: GatewayPayload | n
   );
 }
 
-type CatalogItem = { key: string; name: string; sub?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
+type CatalogItem = { key: string; name: string; sub?: string; search?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
 
 /** 编辑时给哪些 Agent 用（#3030）：每个已接入 Agent 一个开关，改的是各自的「挑选」排除列表。 */
 function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload | null; busy: string | null; run: Run; entry: GatewayPoolEntry }) {
@@ -1508,13 +1510,13 @@ function ProviderCatalog({
   const sponsors = useSponsorPresets();
   const presets = useMemo(() => gatewayPresets(sponsors), [sponsors]);
   const needle = query.trim().toLowerCase();
-  const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets
-    .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl))
+    .filter((preset) => preset.section === section)
     .map((preset) => ({
       key: preset.key,
       name: preset.name,
       sub: presetHost(preset.baseUrl),
+      search: preset.baseUrl,
       added: presetAdded(payload, preset),
       onClick: () => onPreset(preset),
     }));
@@ -1528,7 +1530,7 @@ function ProviderCatalog({
       { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
     ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
+    .filter((item) => !directOnly || item.supportsDirect)
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1539,11 +1541,12 @@ function ProviderCatalog({
   // 与 ChatGPT 官方订阅一致：Codex 直连模式也保留 auth.json 导入（导入后可直接直连或在「Codex 登录身份」切换）；
   // Claude Code 直连模式不展示 ChatGPT auth.json（#3936）。
   const allowPasteAuthJson = Boolean(onPasteAuthJson) && (!directOnly || scope !== "claude");
-  if (allowPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", "json", t("订阅"), t("粘贴导入"))) {
+  if (allowPasteAuthJson) {
     subscriptions.push({
       key: "login:paste-auth-json",
       name: "ChatGPT auth.json",
       sub: t("粘贴 auth.json / Token"),
+      search: t("粘贴导入"),
       added: false,
       onClick: onPasteAuthJson!,
     });
@@ -1551,7 +1554,6 @@ function ProviderCatalog({
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
   const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
     .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
-    .filter((item) => hit(item.name, t("订阅"), t("实验")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1566,7 +1568,12 @@ function ProviderCatalog({
     { key: "relay", tabLabel: t("中转"), title: t("中转"), hint: t("一个密钥用多家模型"), items: presetItems("relay") },
     { key: "local", tabLabel: t("本机"), title: t("本机"), hint: t("本机运行的模型服务"), items: presetItems("local") },
     { key: "experimental", tabLabel: t("实验订阅"), title: t("实验订阅"), hint: t("冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险；不再新增"), items: experimentalSubscriptions },
-  ].filter((section) => section.items.length);
+  ].map((section) => ({
+    ...section,
+    items: section.items.filter((item) => matchesManagementQuery([
+      section.tabLabel, section.title, item.name, item.sub ?? "", item.search ?? "", item.added ? t("已添加") : "",
+    ], needle)),
+  })).filter((section) => section.items.length);
 
   // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
   const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
@@ -1577,6 +1584,12 @@ function ProviderCatalog({
   // Esc 栈：从这里打开的「导入…」在上面一层，Esc 先关导入，不会把整个添加流程关掉。
   const titleId = useId();
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const searchInput = useRef<HTMLInputElement>(null);
+  const clearQuery = () => {
+    setQuery("");
+    searchInput.current?.focus({ preventScroll: true });
+  };
+  useEscapeLayer(Boolean(query), clearQuery);
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -1592,23 +1605,25 @@ function ProviderCatalog({
           </div>
         </header>
         <div className="gw-catalog-toolbar">
-          <label className="gw-sheet-search gw-catalog-search">
+          <div className="gw-sheet-search gw-catalog-search">
             <Search className="h-4 w-4" />
-            <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
-          </label>
+            <input aria-label={t("查找供应商…")} autoFocus data-autofocus ref={searchInput} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
+            {query ? <button aria-label={t("清除搜索")} className="gw-icon-button" onClick={clearQuery} type="button"><X className="h-4 w-4" /></button> : null}
+          </div>
           <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
             <Plus className="h-3.5 w-3.5" />
             <span>{t("自定义配置")}</span>
           </button>
         </div>
         {allSections.length > 1 ? (
-          <div className="gw-catalog-tabs" role="tablist" aria-label={t("供应商分类")}>
+          <div className="gw-catalog-tabs" role="tablist" aria-label={t("供应商分类")} onKeyDown={onTabListKeyDown}>
             <button
               aria-selected={activeCategory === "all"}
               className="gw-catalog-tab"
               data-active={activeCategory === "all"}
-              onClick={() => setCategory("all")}
+              onClick={() => { setQuery(""); setCategory("all"); }}
               role="tab"
+              tabIndex={activeCategory === "all" ? 0 : -1}
               type="button"
             >
               {t("全部")}
@@ -1621,6 +1636,7 @@ function ProviderCatalog({
                 key={section.key}
                 onClick={() => { setQuery(""); setCategory(section.key); }}
                 role="tab"
+                tabIndex={activeCategory === section.key ? 0 : -1}
                 type="button"
               >
                 {section.tabLabel}
@@ -1654,10 +1670,12 @@ function ProviderCatalog({
                 <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
                 <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
               </> : <p>{t("没有匹配的供应商")}</p>}
-              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
-                <Plus className="h-3.5 w-3.5" />
-                <span>{client ? t("接入独立 API") : t("自定义配置")}</span>
-              </button>
+              {client ? (
+                <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("接入独立 API")}</span>
+                </button>
+              ) : <button className="gw-text-button" onClick={clearQuery} type="button">{t("清除搜索")}</button>}
             </div>
           ) : null}
         </div>

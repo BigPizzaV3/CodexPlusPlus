@@ -1805,6 +1805,8 @@
 }
 
 :root.mac-titlebar .shell .screen {
+  /* 吸顶反馈要避开标题栏的 14px 上边距、32px 标题行和 10px 下边距。 */
+  --cx-sticky-header-height: 56px;
   padding-top: 0;
 }
 

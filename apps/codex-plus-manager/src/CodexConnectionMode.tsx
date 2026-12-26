@@ -538,7 +538,7 @@ export function CodexProviderList({
               </MenuItem>
               <MenuSeparator />
               <MenuItem
-                disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
+                disabled={!multiLaunchSupported(profile) || !!actions.multiLaunchPending}
                 onClick={() => { if (multiLaunchSupported(profile)) void actions.launchMultiInstance(profile); }}
               >
                 {t("用这个供应商多开")}

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronRight, Download, KeyRound, LoaderCircle, PackageOpen, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -78,6 +78,8 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   const [notice, setNotice] = useState<{ message: string; failed: boolean; restart: boolean; connector?: MarketConnector } | null>(null);
   const [detailPlugin, setDetailPlugin] = useState<MarketPlugin | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
+  const overviewScroll = useRef(0);
+  const navigation = useRef<{ focus: string; top: number } | null>(null);
   const detailDialog = useRef<HTMLDialogElement | null>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const catalogRef = useRef(catalogs);
@@ -135,7 +137,15 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     void loadCatalog(source, false);
   }, [loadCatalog, source]);
 
-  useEffect(() => { setPage(0); }, [query, filter, shelfSlug]);
+  useLayoutEffect(() => {
+    const destination = navigation.current;
+    const root = pageRef.current;
+    if (!destination || !root) return;
+    navigation.current = null;
+    const screen = root.closest(".screen");
+    if (screen) screen.scrollTop = destination.top;
+    root.querySelector<HTMLElement>(destination.focus)?.focus({ preventScroll: true });
+  }, [shelfSlug, page]);
 
   useEffect(() => {
     if (detailPlugin && detailDialog.current && !detailDialog.current.open) detailDialog.current.showModal();
@@ -160,9 +170,26 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   const listed = searching ? filtered : shelf ? shelf.plugins : plugins;
   const { totalPages, currentPage, visible } = pluginMarketPage(listed, page, PAGE_SIZE);
 
-  const openShelf = (slug: string | null) => {
+  const openShelf = (slug: string) => {
+    overviewScroll.current = pageRef.current?.closest(".screen")?.scrollTop ?? 0;
+    navigation.current = { focus: ".plugin-market-shelf h2 button", top: 0 };
     setShelfSlug(slug);
-    pageRef.current?.scrollIntoView({ block: "start" });
+    setPage(0);
+  };
+  const returnToOverview = (slug: string) => {
+    navigation.current = { focus: `#plugin-market-shelf-${CSS.escape(slug)} button`, top: overviewScroll.current };
+    setShelfSlug(null);
+    setPage(0);
+  };
+  const turnPage = (next: number) => {
+    navigation.current = { focus: ".plugin-market-row-main", top: 0 };
+    setPage(next);
+  };
+  const changeFilter = (nextFilter: MarketFilter, nextQuery = query) => {
+    setFilter(nextFilter);
+    setQuery(nextQuery);
+    setShelfSlug(null);
+    setPage(0);
   };
 
   const install = async (plugin: MarketPlugin) => {
@@ -305,9 +332,9 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <CxFilters
           items={filterItems}
           label={t("筛选插件")}
-          onChange={setFilter}
+          onChange={changeFilter}
           trailing={(
-            <CxToolbar onQuery={setQuery} placeholder={t("搜索插件")} query={query}>
+            <CxToolbar onQuery={(text) => changeFilter(filter, text)} placeholder={t("搜索插件")} query={query}>
               <button aria-label={t("刷新索引")} className="cx-icon-button" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} title={t("刷新索引")} type="button">
                 <RefreshCw aria-hidden="true" className={loading ? "plugin-market-spinner" : ""} />
               </button>
@@ -327,18 +354,19 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         ) : null}
       </div>
 
-      {progress ? (
-        <div aria-live="polite" className="plugin-market-feedback" role="status">
-          <CxBanner icon={<LoaderCircle aria-hidden="true" className="plugin-market-spinner" />} title={progress} />
-        </div>
-      ) : error || (filter === "installed" && nativeError) ? (
+      {error || (filter === "installed" && nativeError) ? (
         <div className="plugin-market-feedback plugin-market-error" role="alert">
           <CxBanner icon={<X aria-hidden="true" />} title={error || nativeError} tone="warn">
             <button className="cx-secondary" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} type="button">{t("重试")}</button>
           </CxBanner>
         </div>
+      ) : null}
+      {progress ? (
+        <div aria-live="polite" className="plugin-market-feedback plugin-market-operation" role="status">
+          <CxBanner icon={<LoaderCircle aria-hidden="true" className="plugin-market-spinner" />} title={progress} />
+        </div>
       ) : notice ? (
-        <div aria-live="polite" className={`plugin-market-feedback ${notice.failed ? "plugin-market-error" : ""}`} role={notice.failed ? "alert" : "status"}>
+        <div className={`plugin-market-feedback plugin-market-operation ${notice.failed ? "plugin-market-error" : ""}`} role={notice.failed ? "alert" : "status"}>
           <CxBanner
             detail={!notice.restart ? undefined
               : notice.connector === "mcp" ? t("新开聊天后加载。连接器要先登录：打开 Codex 的「设置 → MCP」，找到这个插件的服务后登录。")
@@ -386,17 +414,19 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <section aria-busy={loading} className="plugin-market-shelf">
           {shelf ? (
             <h2>
-              <button aria-label={t("返回全部插件")} className="cx-icon-button" onClick={() => openShelf(null)} type="button"><ArrowLeft aria-hidden="true" /></button>
+              <button aria-label={t("返回全部插件")} className="cx-icon-button" onClick={() => returnToOverview(shelf.slug)} type="button"><ArrowLeft aria-hidden="true" /></button>
               {shelf.title}<span className="plugin-market-shelf-count">{shelf.plugins.length}</span>
             </h2>
           ) : searching ? <h2>{tf("{0} 个结果", [listed.length])}</h2> : null}
           <ul className="plugin-market-rows">{visible.map(row)}</ul>
         </section>
+      ) : market && filter === "updates" && !query.trim() && !error ? (
+        <CxCard><CxEmpty title={t("没有可用的更新。")} /></CxCard>
       ) : !error ? (
         <CxCard>
           <CxEmpty title={market ? t("没有匹配的插件。") : t("尚未加载插件清单。")}>
             {market && searching ? (
-              <button className="cx-secondary" onClick={() => { setQuery(""); setFilter("all"); }} type="button">{t("清除筛选")}</button>
+              <button className="cx-secondary" onClick={() => changeFilter("all", "")} type="button">{t("清除筛选")}</button>
             ) : !market ? (
               <button className="cx-secondary" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} type="button">{t("刷新索引")}</button>
             ) : null}
@@ -404,11 +434,11 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         </CxCard>
       ) : null}
 
-      {!overview && listed.length > PAGE_SIZE ? (
+      {!overview && !(filter === "installed" && configList) && listed.length > PAGE_SIZE ? (
         <nav aria-label={t("插件列表分页")} className="plugin-market-pagination">
-          <Button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} variant="outline"><ArrowLeft aria-hidden="true" />{t("上一页")}</Button>
+          <Button disabled={currentPage === 0} onClick={() => turnPage(currentPage - 1)} variant="outline"><ArrowLeft aria-hidden="true" />{t("上一页")}</Button>
           <span aria-live="polite">{tf("第 {0} / {1} 页", [currentPage + 1, totalPages])}</span>
-          <Button disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)} variant="outline">{t("下一页")}<ArrowRight aria-hidden="true" /></Button>
+          <Button disabled={currentPage + 1 >= totalPages} onClick={() => turnPage(currentPage + 1)} variant="outline">{t("下一页")}<ArrowRight aria-hidden="true" /></Button>
         </nav>
       ) : null}
 
