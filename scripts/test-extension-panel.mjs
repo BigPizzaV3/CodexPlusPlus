@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +17,27 @@ const state = path.join(root, "state");
 const config = path.join(root, "config");
 const panel = path.join(config, "Codex++", "user_scripts", "panel-test");
 const bin = path.join(root, "bin");
-const executable = path.join(bin, path.basename(source));
+
+async function stageManager() {
+  // macOS 签名绑定 Info.plist。只复制 .app 中的二进制，系统会在进入 main 前终止进程。
+  const bundle = path.resolve(path.dirname(source), "../..");
+  const relative = path.relative(bundle, source);
+  if (process.platform === "darwin" && bundle.endsWith(".app")
+      && relative === path.join("Contents", "MacOS", path.basename(source))) {
+    const dest = path.join(bin, path.basename(bundle));
+    await cp(bundle, dest, { recursive: true, verbatimSymlinks: true });
+    return path.join(dest, relative);
+  }
+
+  const executable = path.join(bin, path.basename(source));
+  await copyFile(source, executable);
+  if (process.platform === "win32") {
+    for (const name of await readdir(path.dirname(source))) {
+      if (name.toLowerCase().endsWith(".dll")) await copyFile(path.join(path.dirname(source), name), path.join(bin, name));
+    }
+  }
+  return executable;
+}
 
 async function port() {
   const server = createServer();
@@ -31,12 +51,7 @@ async function port() {
 let child;
 try {
   for (const dir of [bin, profile, state, panel]) await mkdir(dir, { recursive: true });
-  await copyFile(source, executable);
-  if (process.platform === "win32") {
-    for (const name of await readdir(path.dirname(source))) {
-      if (name.endsWith(".dll")) await copyFile(path.join(path.dirname(source), name), path.join(bin, name));
-    }
-  }
+  const executable = await stageManager();
   // 启动时走管理器现有的页面导航和顶替入口，避免依赖语言、侧栏坐标或调试端口。
   await writeFile(path.join(state, "latest-status.json"), JSON.stringify({
     status: "stopped", message: "Isolated test", started_at_ms: 0,
@@ -91,6 +106,10 @@ try {
       break;
     }
     await wait(200);
+  }
+  if (!result) {
+    const exit = child.signalCode ?? child.exitCode;
+    throw new Error(exit === null ? "等待面板后台回执超时" : `管理器在面板回执前退出（${exit}）`);
   }
   assert.deepEqual(result, { text: "已连接", isolated: true, denied: true });
   console.log("面板通过后台调用更新了 DOM，沙箱和数据权限检查通过。");
