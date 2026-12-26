@@ -80,7 +80,10 @@ fn reconnecting_legacy_disabled_mcp_survives_context_sync() {
         std::fs::write(&path, &legacy).unwrap();
         let status = integration::status(home.path(), &executable(), &state).unwrap();
         assert!(status.disabled && !status.registered);
-        assert!(managed_mcp::disabled_in_context(&integration::SPEC, &legacy));
+        assert!(managed_mcp::disabled_in_context(
+            &integration::SPEC,
+            &legacy
+        ));
         let managed = integration::upsert_managed_context(&legacy, &executable(), &state).unwrap();
         let receipt = integration::install(home.path(), &executable(), &state).unwrap();
         assert!(receipt.status.registered && !receipt.status.disabled);

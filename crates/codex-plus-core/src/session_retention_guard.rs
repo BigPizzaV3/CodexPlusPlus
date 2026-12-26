@@ -95,7 +95,9 @@ impl SessionWriterLocks {
     pub fn acquire(home: &Path) -> Result<Self, GuardDeferReason> {
         match fs::symlink_metadata(home.join(LOCK_DIRECTORY)) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self(None)),
-            Err(error) => Err(GuardDeferReason::WriterProtocolUnverified(error.to_string())),
+            Err(error) => Err(GuardDeferReason::WriterProtocolUnverified(
+                error.to_string(),
+            )),
             Ok(_) => Ok(Self(Some(acquire_coordination_lock(home)?))),
         }
     }

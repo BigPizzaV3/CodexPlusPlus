@@ -43,12 +43,18 @@ impl OfficialLoopback {
     pub fn new(url: &str) -> Self {
         assert!(url.starts_with("http://127.0.0.1:"));
         let lock = global_state_lock();
-        let previous = ["CODEX_PLUS_OFFICIAL_BASE_URL", "CODEX_PLUS_OFFICIAL_TOKEN_URL"]
-            .map(|name| (name, std::env::var_os(name)));
+        let previous = [
+            "CODEX_PLUS_OFFICIAL_BASE_URL",
+            "CODEX_PLUS_OFFICIAL_TOKEN_URL",
+        ]
+        .map(|name| (name, std::env::var_os(name)));
         for (name, _) in &previous {
             unsafe { std::env::set_var(name, url) };
         }
-        Self { previous, _lock: lock }
+        Self {
+            previous,
+            _lock: lock,
+        }
     }
 
     pub fn provider(
@@ -76,11 +82,15 @@ impl OfficialLoopback {
                     "id_token": format!("header.{claims}.signature"),
                     "access_token": "fixture", "account_id": id,
                 }
-            }).to_string(),
+            })
+            .to_string(),
             ..Default::default()
         };
         let mut provider = GatewayProvider::new(relay, "login:chatgpt");
-        provider.subscription_policy = Some(SubscriptionPolicy { on_limit, ..Default::default() });
+        provider.subscription_policy = Some(SubscriptionPolicy {
+            on_limit,
+            ..Default::default()
+        });
         provider.proxy = "direct".into();
         provider
     }

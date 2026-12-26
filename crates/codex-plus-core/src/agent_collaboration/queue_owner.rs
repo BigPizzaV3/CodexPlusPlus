@@ -36,8 +36,15 @@ impl Owner {
         let path = dir.join(format!("{token}.{LOCK_EXTENSION}"));
         // 锁住临时文件后再发布，避免清理者在创建与加锁之间把它当成过期标记。
         let temporary = dir.join(format!("{token}.tmp"));
-        let file = OpenOptions::new().create_new(true).read(true).write(true).open(&temporary)?;
-        if let Err(error) = file.try_lock_exclusive().and_then(|()| std::fs::rename(&temporary, &path)) {
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&temporary)?;
+        if let Err(error) = file
+            .try_lock_exclusive()
+            .and_then(|()| std::fs::rename(&temporary, &path))
+        {
             let _ = std::fs::remove_file(temporary);
             return Err(error);
         }

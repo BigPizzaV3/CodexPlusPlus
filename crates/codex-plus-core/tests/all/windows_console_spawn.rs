@@ -159,7 +159,9 @@ fn nearest_cfg_excludes_windows(lines: &[&str], index: usize) -> bool {
     let function = lines[..index].iter().rposition(|line| {
         line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("pub(crate) fn ")
     });
-    let start = index.saturating_sub(CFG_LOOKBACK_LINES).max(function.unwrap_or(0));
+    let start = index
+        .saturating_sub(CFG_LOOKBACK_LINES)
+        .max(function.unwrap_or(0));
     let Some(cfg) = lines[start..=index]
         .iter()
         .rev()

@@ -73,7 +73,9 @@ impl OwnedJob {
             GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
             THREAD_SUSPEND_RESUME,
         };
-        let pid = child.id().ok_or_else(|| std::io::Error::other("试运行进程已退出"))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("试运行进程已退出"))?;
         // SAFETY: 只读线程快照，句柄各由一个 OwnedHandle 回收。恢复前再次核对线程归属。
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
@@ -87,7 +89,9 @@ impl OwnedJob {
                 Thread32Next(snapshot, &mut entry)?;
             }
             let thread = OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID,
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                false,
+                entry.th32ThreadID,
             )?;
             let _thread = OwnedHandle::from_raw_handle(thread.0);
             anyhow::ensure!(GetProcessIdOfThread(thread) == pid, "试运行线程归属已变化");

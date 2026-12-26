@@ -29,7 +29,9 @@ pub(super) fn delete(
         // 直接打开原生库的调用方也要在同一把维护锁下检查中断日志。
         let managed = home.is_some()
             || !writable_session_db_paths_for_candidates(&recovery_home, paths).is_empty();
-        let _guard = managed.then(|| session_mutation_guard(&recovery_home)).transpose()?;
+        let _guard = managed
+            .then(|| session_mutation_guard(&recovery_home))
+            .transpose()?;
         provider_sync::ensure_no_pending_recovery(&recovery_home)?;
         let mut writers = adapter.writer_locks()?;
         writers.lock_thread(&id)?;
@@ -81,7 +83,8 @@ pub(super) fn delete(
             _ => None,
         };
         for path in &targets {
-            if let Err(error) = batch.delete_database(path, session, has_thread_copy, &mut progress) {
+            if let Err(error) = batch.delete_database(path, session, has_thread_copy, &mut progress)
+            {
                 progress.failures.push(error.to_string());
             }
         }
@@ -107,7 +110,13 @@ pub(super) fn delete(
             && progress.failures.is_empty()
         {
             tx.commit()?;
-            progress.paths.push(adapter.backup_store.path_for(&token).to_string_lossy().into_owned());
+            progress.paths.push(
+                adapter
+                    .backup_store
+                    .path_for(&token)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             progress.tokens.push(token);
             progress.fallback_changed = true;
         }
@@ -170,11 +179,13 @@ fn contains_session<'a>(
             ("automation_runs", "thread_id"),
             ("inbox_items", "thread_id"),
         ] {
-            if has_table(&db, table)? && db.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (?1, ?2))"),
-                [id, &local_id],
-                |row| row.get::<_, bool>(0),
-            )? {
+            if has_table(&db, table)?
+                && db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (?1, ?2))"),
+                    [id, &local_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
                 return Ok(true);
             }
         }
@@ -286,12 +297,18 @@ impl Batch<'_> {
     ) -> anyhow::Result<Option<(rusqlite::Transaction<'db>, String)>> {
         let kind = SchemaKind::NativeHistory;
         let tables = snapshot(db, kind, self.id)?;
-        if tables.values().all(|rows| rows.as_array().is_none_or(Vec::is_empty)) {
+        if tables
+            .values()
+            .all(|rows| rows.as_array().is_none_or(Vec::is_empty))
+        {
             return Ok(None);
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         tx.pragma_update(None, "defer_foreign_keys", "ON")?;
-        ensure!(snapshot(&tx, kind, self.id)? == tables, "native history changed");
+        ensure!(
+            snapshot(&tx, kind, self.id)? == tables,
+            "native history changed"
+        );
         delete_rows(&tx, kind, self.id, &tables)?;
         // turn 与 item 可能互相引用。把延期到 COMMIT 的外键错误也提前暴露给主库。
         let broken: bool = tx.query_row(
@@ -320,7 +337,9 @@ impl Batch<'_> {
         let mut db = open_database(path)?;
         let kind = match schema_kind(&db)? {
             Some(kind) => kind,
-            None if has_columns(&db, "inbox_items", &["thread_id"])? => SchemaKind::CodexAutomationRuns,
+            None if has_columns(&db, "inbox_items", &["thread_id"])? => {
+                SchemaKind::CodexAutomationRuns
+            }
             None => anyhow::bail!("Unsupported local storage schema"),
         };
         let id = if kind == SchemaKind::GenericSessions {
@@ -339,7 +358,8 @@ impl Batch<'_> {
         if kind != SchemaKind::GenericSessions {
             let thread = tables.get("threads").and_then(|rows| rows.get(0));
             if let Some(thread) = thread {
-                sources = self.rollout_sources(Some(thread["rollout_path"].as_str().unwrap_or_default()))?;
+                sources = self
+                    .rollout_sources(Some(thread["rollout_path"].as_str().unwrap_or_default()))?;
             } else if !has_thread_copy && progress.files.is_empty() {
                 // 仅余自动化/收件箱时也可能有唯一正文；有登记的主记录时只用它指定的分片。
                 sources = self.rollout_sources(None)?;
@@ -393,7 +413,14 @@ impl Batch<'_> {
         let store = &self.adapter.backup_store;
         let (token, files) =
             store.write_backup_with_files(id, path, Value::Object(tables.clone()), sources)?;
-        verify_backup_file_owners(store, self.adapter.codex_home.as_deref(), &token, id, tables, &files)?;
+        verify_backup_file_owners(
+            store,
+            self.adapter.codex_home.as_deref(),
+            &token,
+            id,
+            tables,
+            &files,
+        )?;
         Ok((token, files))
     }
 
@@ -481,8 +508,7 @@ impl Batch<'_> {
         sources: &[BackupFileSource],
     ) -> anyhow::Result<Vec<(String, PathBuf)>> {
         let mut owners = Vec::new();
-        let mut stmt =
-            db.prepare("SELECT id, COALESCE(rollout_path, '') FROM threads")?;
+        let mut stmt = db.prepare("SELECT id, COALESCE(rollout_path, '') FROM threads")?;
         for row in stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -507,10 +533,7 @@ impl Batch<'_> {
         let path = Path::new(file["path"].as_str().context("missing rollout path")?);
         let source = BackupFileSource {
             path: path.to_owned(),
-            original_path: file["source_path"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            original_path: file["source_path"].as_str().unwrap_or_default().to_owned(),
         };
         self.verify_references(None, &[source], &[])?;
         self.adapter.backup_store.source_file_unchanged(file)?;

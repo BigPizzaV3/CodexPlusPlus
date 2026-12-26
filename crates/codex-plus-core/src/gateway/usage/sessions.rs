@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    GatewaySettings, ProviderPrice, UsageCost, UsageCounts, UsageProvider, add_cost, public_price_for,
+    GatewaySettings, ProviderPrice, UsageCost, UsageCounts, UsageProvider, add_cost,
+    public_price_for,
 };
 use crate::model_pricing::PriceCatalog;
 
@@ -109,7 +110,10 @@ impl<'a> UsageProvider<'a> {
     fn for_session(gateway: &'a GatewaySettings, id: &str, identity: Option<&str>) -> Self {
         let mut provider = Self::resolve(gateway, id, identity);
         // 本机会话可合并多笔请求。短 id 被复用且没有身份时，不能把整组按某一任账号计价。
-        if identity.is_none() && provider.key != id && let Some(archive) = provider.archive {
+        if identity.is_none()
+            && provider.key != id
+            && let Some(archive) = provider.archive
+        {
             let reused = gateway.provider(id).is_some()
                 || gateway.forgotten_prices.iter().any(|(key, price)| {
                     crate::gateway::credentials::usage_identity(id, key).is_some()
@@ -204,7 +208,10 @@ impl SessionUsage {
         let mut providers = HashMap::new();
         for day in days {
             for row in day.breakdowns {
-                let key = (row.price_provider().to_owned(), row.account_identity.clone());
+                let key = (
+                    row.price_provider().to_owned(),
+                    row.account_identity.clone(),
+                );
                 let provider = providers.entry(key).or_insert_with_key(|(id, identity)| {
                     UsageProvider::for_session(gateway, id, identity.as_deref())
                 });
@@ -321,7 +328,10 @@ mod tests {
                 ..Default::default()
             };
             let mut provider = GatewayProvider::new(relay, "login:copilot");
-            provider.price = Some(ProviderPrice { input, ..Default::default() });
+            provider.price = Some(ProviderPrice {
+                input,
+                ..Default::default()
+            });
             provider
         };
         let a = login("alpha", 2.0);
@@ -331,10 +341,12 @@ mod tests {
         gateway.providers.push(a);
         assert!(apply::forget_provider_in(&mut gateway, "session-reused"));
         gateway.providers.push(b);
-        let row = |identity: Option<&str>| json!({
-            "role":"main", "model":"text-m", "provider":"session-reused", "accountIdentity":identity,
-            "recordCount":1, "usage":{"inputTokens":1_000_000, "outputTokens":0, "cachedInputTokens":0, "cachedKnown":true},
-        });
+        let row = |identity: Option<&str>| {
+            json!({
+                "role":"main", "model":"text-m", "provider":"session-reused", "accountIdentity":identity,
+                "recordCount":1, "usage":{"inputTokens":1_000_000, "outputTokens":0, "cachedInputTokens":0, "cachedKnown":true},
+            })
+        };
         let history = json!({
             "status":"ok","accountingVersion":2,"source":"persistent-local-rollout",
             "days":[{"date":"2026-12-24","breakdowns":[row(Some(&identity_a)),row(Some(&identity_b)),row(None)]}]

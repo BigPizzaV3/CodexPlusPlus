@@ -362,10 +362,14 @@ mod tests {
             let manager = manager_guard_port();
             let launcher = launcher_guard_port();
             assert_ne!(manager, launcher);
-            let _manager = acquire_resilient_loopback_port_guard_with(manager, root.path(), busy).unwrap();
-            let _launcher = acquire_resilient_loopback_port_guard_with(launcher, root.path(), busy).unwrap();
+            let _manager =
+                acquire_resilient_loopback_port_guard_with(manager, root.path(), busy).unwrap();
+            let _launcher =
+                acquire_resilient_loopback_port_guard_with(launcher, root.path(), busy).unwrap();
             for port in [manager, launcher] {
-                assert!(acquire_resilient_loopback_port_guard_with(port, root.path(), busy).is_err());
+                assert!(
+                    acquire_resilient_loopback_port_guard_with(port, root.path(), busy).is_err()
+                );
             }
         }
         unsafe {

@@ -140,7 +140,10 @@ pub async fn save_agent_mcp(
         }
         Ok((_, Err(error), config)) => failed(
             &format!("保存 MCP 配置失败：{error:#}"),
-            AgentMcpPayload { config, backup_path: None },
+            AgentMcpPayload {
+                config,
+                backup_path: None,
+            },
         ),
         Err(error) => failed(
             &format!("保存 MCP 配置失败：{error:#}"),

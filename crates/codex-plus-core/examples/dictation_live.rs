@@ -182,7 +182,10 @@ fn create_diagnostic_directory(path: &Path) -> Result<PathBuf> {
         .canonicalize()?;
     let in_temp = parent.starts_with(std::env::temp_dir().canonicalize()?);
     #[cfg(unix)]
-    let in_temp = in_temp || Path::new("/tmp").canonicalize().is_ok_and(|root| parent.starts_with(root));
+    let in_temp = in_temp
+        || Path::new("/tmp")
+            .canonicalize()
+            .is_ok_and(|root| parent.starts_with(root));
     ensure!(
         in_temp,
         "diagnostic directory must be inside a temporary directory"

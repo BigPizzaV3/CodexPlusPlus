@@ -2,7 +2,6 @@
 
 mod stream;
 
-pub(crate) use stream::UsageStream;
 use crate::SQLiteStorageAdapter;
 use chrono::{DateTime, Local, NaiveDate};
 use codex_plus_core::models::SessionRef;
@@ -12,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+pub(crate) use stream::UsageStream;
 
 const READ_BUDGET: u64 = 4 * 1024 * 1024;
 const CACHE_LIMIT: usize = 16;
@@ -64,7 +64,11 @@ pub fn session_summary(adapter: &SQLiteStorageAdapter, session: &SessionRef) -> 
     reader.touched = Instant::now();
     if reader.read(adapter, &path, &id).is_err() {
         cache.remove(&path);
-        return unavailable(&id, "会话记录暂不可读或历史分片不完整", now.timestamp_millis());
+        return unavailable(
+            &id,
+            "会话记录暂不可读或历史分片不完整",
+            now.timestamp_millis(),
+        );
     }
     reader.summary(now.date_naive(), now.timestamp_millis())
 }
@@ -86,7 +90,9 @@ struct Tokens {
 impl Tokens {
     fn add(&mut self, other: crate::whale_history::Tokens) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.cached_input_tokens = self.cached_input_tokens.saturating_add(other.cached_input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
     }
@@ -121,7 +127,8 @@ impl Summary {
         if kind == "session_meta" {
             self.verified = crate::rollout::session_meta_id(record)
                 .and_then(normalize_session_id)
-                .as_deref() == Some(&self.id);
+                .as_deref()
+                == Some(&self.id);
             return;
         }
         if !self.verified {
@@ -297,17 +304,30 @@ struct CachedRollout {
 impl CachedRollout {
     fn new(id: &str) -> Self {
         Self {
-            summary: Summary { id: id.to_owned(), ..Summary::default() },
+            summary: Summary {
+                id: id.to_owned(),
+                ..Summary::default()
+            },
             stream: UsageStream::default(),
             touched: Instant::now(),
         }
     }
 
-    fn read(&mut self, adapter: &SQLiteStorageAdapter, path: &Path, id: &str) -> anyhow::Result<()> {
+    fn read(
+        &mut self,
+        adapter: &SQLiteStorageAdapter,
+        path: &Path,
+        id: &str,
+    ) -> anyhow::Result<()> {
         if adapter.prepare_whale_stream(&mut self.stream, id, path)? {
-            self.summary = Summary { id: id.to_owned(), ..Summary::default() };
+            self.summary = Summary {
+                id: id.to_owned(),
+                ..Summary::default()
+            };
         }
-        self.stream.read(READ_BUDGET, |event, delta| self.summary.accept(event, delta))?;
+        self.stream.read(READ_BUDGET, |event, delta| {
+            self.summary.accept(event, delta)
+        })?;
         Ok(())
     }
     fn summary(&self, today: NaiveDate, now: i64) -> Value {
@@ -578,7 +598,10 @@ mod tests {
         let fixture = Fixture::new(true);
         let now = Utc::now().to_rfc3339();
         let mut body = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID}}));
-        let noise = format!("{}\n", json!({"type":"response_item","payload":{"text":"x".repeat(16384)}}));
+        let noise = format!(
+            "{}\n",
+            json!({"type":"response_item","payload":{"text":"x".repeat(16384)}})
+        );
         while body.len() < READ_BUDGET as usize {
             body.push_str(&noise);
         }

@@ -202,12 +202,16 @@ mod tests {
         let mut retry = request("one");
         retry.created_at += 1;
         assert!(first.same_target(&retry));
-        assert_eq!(enqueue_pending_remote_control_recovery(Some(&path), retry).unwrap(), first);
+        assert_eq!(
+            enqueue_pending_remote_control_recovery(Some(&path), retry).unwrap(),
+            first
+        );
         let mut replacement = request("one");
         replacement.profile_id = "another-profile".to_string();
         replacement.target_provider = "another-provider".to_string();
         replacement.config_generation = "new-generation".to_string();
-        let actual = enqueue_pending_remote_control_recovery(Some(&path), replacement.clone()).unwrap();
+        let actual =
+            enqueue_pending_remote_control_recovery(Some(&path), replacement.clone()).unwrap();
         assert_eq!(actual, first);
         assert!(!actual.same_target(&replacement));
         enqueue_pending_remote_control_recovery(Some(&path), request("two")).unwrap();
@@ -235,7 +239,8 @@ mod tests {
             let mut candidate = request("mobile");
             candidate.target_provider = provider.to_owned();
             barrier.wait();
-            let queued = enqueue_pending_remote_control_recovery(Some(&path), candidate.clone()).unwrap();
+            let queued =
+                enqueue_pending_remote_control_recovery(Some(&path), candidate.clone()).unwrap();
             (queued.same_target(&candidate), queued)
         };
         let (a, b) = std::thread::scope(|scope| {
@@ -245,7 +250,10 @@ mod tests {
         });
         assert_ne!(a.0, b.0, "只有获胜的配置可以更新目录");
         assert_eq!(a.1, b.1);
-        assert_eq!(load_pending_remote_control_recoveries(Some(&path)).unwrap(), [a.1]);
+        assert_eq!(
+            load_pending_remote_control_recoveries(Some(&path)).unwrap(),
+            [a.1]
+        );
     }
 
     #[test]

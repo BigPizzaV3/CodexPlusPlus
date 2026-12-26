@@ -290,10 +290,13 @@ fn continued_side_chat_pins_the_effective_parent_prefix_and_current_archived_lea
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            let mut row: Value = serde_json::from_str(&line
-                .replace("parent-", "current-")
-                .replace("Juniper", "Cedar")
-                .replace("10:00:00.000Z", "10:10:00.000Z")).unwrap();
+            let mut row: Value = serde_json::from_str(
+                &line
+                    .replace("parent-", "current-")
+                    .replace("Juniper", "Cedar")
+                    .replace("10:00:00.000Z", "10:10:00.000Z"),
+            )
+            .unwrap();
             // 原生旧版续接叶片从 0 重新编号，新会话需把有效历史连续排序。
             row["ordinal"] = json!(index);
             row
@@ -308,35 +311,70 @@ fn continued_side_chat_pins_the_effective_parent_prefix_and_current_archived_lea
     fs::create_dir_all(home.join("sqlite")).unwrap();
     for (name, path, time) in [
         ("sqlite/codex-dev.db", parent.clone(), 10),
-        ("state_5.sqlite", home.join(format!("sessions/rollout-{leaf_id}.jsonl")), 20),
+        (
+            "state_5.sqlite",
+            home.join(format!("sessions/rollout-{leaf_id}.jsonl")),
+            20,
+        ),
     ] {
         let db = Connection::open(home.join(name)).unwrap();
-        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,updated_at_ms INTEGER)").unwrap();
-        db.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", (PARENT, path.to_str().unwrap(), time)).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,updated_at_ms INTEGER)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3)",
+            (PARENT, path.to_str().unwrap(), time),
+        )
+        .unwrap();
     }
-    let captured = source_snapshot(home, &json!({
-        "host_id":"local","source_id":PARENT,"latest_timestamp":true
-    })).unwrap();
+    let captured = source_snapshot(
+        home,
+        &json!({
+            "host_id":"local","source_id":PARENT,"latest_timestamp":true
+        }),
+    )
+    .unwrap();
     assert_eq!(captured["latest_timestamp_ms"], 1_792_577_400_000_i64);
     assert_eq!(captured["source_ref"]["parent_turn_id"], "current-turn");
-    assert!(save(home, &input).unwrap_err().to_string().contains("旧历史副本"));
+    assert!(
+        save(home, &input)
+            .unwrap_err()
+            .to_string()
+            .contains("旧历史副本")
+    );
     input.as_object_mut().unwrap().remove("source_content");
     input["source_ref"] = captured["source_ref"].clone();
     let result = save(home, &input).unwrap();
     assert_eq!(result["parent_turn_id"], "current-turn");
     let rows = saved_rows(&result);
-    assert_eq!(rows.iter().filter(|row| row["type"] == "session_meta").count(), 1);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["type"] == "session_meta")
+            .count(),
+        1
+    );
     assert_eq!(rows[0]["payload"]["cwd"], "/new-project");
     assert!(rows[0]["payload"].get("history_base").is_none());
-    let turns = rows.iter()
+    let turns = rows
+        .iter()
         .filter(|row| row["payload"]["type"] == "task_started")
         .map(|row| row["payload"]["turn_id"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(turns, ["parent-turn", "current-turn", "side-turn"]);
-    assert!(rows.iter().enumerate().all(|(i, row)| row["ordinal"] == i as u64));
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, row)| row["ordinal"] == i as u64)
+    );
     input["save_id"] = json!("55555555-5555-4555-8555-555555555555");
     fs::write(&parent, original.replace("Juniper", "Changed")).unwrap();
-    assert!(save(home, &input).unwrap_err().to_string().contains("改写或截断"));
+    assert!(
+        save(home, &input)
+            .unwrap_err()
+            .to_string()
+            .contains("改写或截断")
+    );
     fs::remove_file(&parent).unwrap();
     assert!(source_snapshot(home, &json!({"host_id":"local","source_id":PARENT})).is_err());
 }

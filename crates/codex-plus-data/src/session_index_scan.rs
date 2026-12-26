@@ -151,7 +151,9 @@ pub(crate) fn scan_reader(
                 break;
             }
             if let Some(ordinal) = row["ordinal"].as_u64() {
-                if ordinal < segment.start_ordinal || last_ordinal.is_some_and(|last| ordinal <= last) {
+                if ordinal < segment.start_ordinal
+                    || last_ordinal.is_some_and(|last| ordinal <= last)
+                {
                     bail!("续接分片的记录序号发生重叠");
                 }
                 last_ordinal = Some(ordinal);

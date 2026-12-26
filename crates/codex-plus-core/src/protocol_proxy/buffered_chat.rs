@@ -703,7 +703,11 @@ mod tests {
         assert_eq!(completed["response"]["status"], "incomplete");
         assert!(output.contains("partial answer"));
         assert!(!output.contains("response.function_call_arguments.done"));
-        assert!(!completed["response"]["output"].to_string().contains("call_a"));
+        assert!(
+            !completed["response"]["output"]
+                .to_string()
+                .contains("call_a")
+        );
         let buffered = validate(partial.as_bytes(), &json!({}), &json!({})).unwrap();
         let buffered = std::str::from_utf8(&buffered).unwrap();
         assert!(buffered.contains("partial answer"));

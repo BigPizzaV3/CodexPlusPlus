@@ -799,7 +799,8 @@ fn restore_custom_response(mut response: Value, names: &BTreeSet<String>) -> Res
         match item.get("type").and_then(Value::as_str) {
             Some("function_call") if adapted_name(item, "function_call") => {
                 ensure!(
-                    item.get("status").is_none_or(|status| status == "completed"),
+                    item.get("status")
+                        .is_none_or(|status| status == "completed"),
                     "adapted function_call did not complete successfully"
                 );
                 let arguments = item
