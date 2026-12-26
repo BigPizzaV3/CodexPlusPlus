@@ -33,6 +33,23 @@ test("native predictions is an experimental opt-in shown only on the Codex setti
   assert.match(app, /codexAppNativePredictions: false,/);
 });
 
+test("compact sampling and local persistence are separate opt-ins under native predictions", () => {
+  for (const key of ["codexAppPredictionCompact", "codexAppPredictionCache"]) {
+    const item = catalog.items.find((entry: { key: string }) => entry.key === key);
+    assert.equal(item.parent, "native-predictions");
+    assert.equal(item.control, "bool");
+    assert.equal(item.group, "input");
+    assert.deepEqual(item.surfaces, ["codex"]);
+    assert.match(item.description, /默认关闭/);
+    assert.match(item.description, key.endsWith("Cache") ? /加密.*Esc.*免费恢复/ : /32 轮.*32,000 字.*额度/);
+    assert.equal(EN_PLAIN[item.title], item.titleEn);
+    assert.ok(TW_PLAIN[item.title]);
+    assert.equal(EN_PLAIN[item.description], item.descriptionEn);
+    assert.equal(TW_PLAIN[item.description], item.descriptionTw);
+    assert.ok(app.includes(key + ": false,"));
+  }
+});
+
 test("backend loads and saves publish only the native predictions policy flags", async () => {
   const extract = (fragment: string, name: string) => {
     const body = fragment.match(new RegExp(`^  async function ${name}\\([^]*?^  \\}`, "m"))?.[0];

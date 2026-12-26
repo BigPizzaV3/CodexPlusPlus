@@ -357,7 +357,7 @@
     `Return only JSON matching this schema: ${responseSchema}`,
   ].join("\n");
 
-  function parseSuggestion(text) {
+  function parseSuggestion(text, strict = false) {
     if (typeof text !== "string") return { ok: false };
     let body = text.trim();
     const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(body);
@@ -374,6 +374,7 @@
     if (!value || typeof value !== "object" || !("suggestion" in value)) return { ok: false };
     if (value.suggestion == null) return { ok: true, suggestion: null };
     if (typeof value.suggestion !== "string") return { ok: false };
+    if (strict && (value.suggestion.length > maxSuggestionLength || /[\r\n]/.test(value.suggestion))) return { ok: false };
     const suggestion = value.suggestion.trim();
     if (!suggestion) return { ok: true, suggestion: null };
     return { ok: true, suggestion: suggestion.length > maxSuggestionLength ? suggestion.slice(0, maxSuggestionLength).trimEnd() : suggestion };
@@ -411,7 +412,7 @@
     settle(entry, null);
     if (entry.hostRequest) {
       // 新版 host 自己分配请求 ID，不能用本地 ID 取消其它请求。丢弃迟到结果。
-      diagnostic("sample_detached", { reason });
+      diagnostic(reason === "deadline" ? "sample_timed_out" : "sample_detached", { reason });
       return;
     }
     send({ type: "mcp-request-abandon", hostId: "local", requestId: entry.requestId });
@@ -461,7 +462,7 @@
     state.pending.set(requestId, (message) => {
       if (entry.done) return;
       if (message?.error) {
-        if (unsupportedError(message.error)) {
+        if (!details?.compact && unsupportedError(message.error)) {
           state.unsupported = true;
           diagnostic("sample_unsupported", { code: message.error.code ?? null });
         } else {
@@ -478,7 +479,14 @@
         settle(entry, null);
         return;
       }
-      const parsed = parseSuggestion(result?.text);
+      const parsed = parseSuggestion(result?.text, entry.hostRequest);
+      // 原生插件会把文本解析为可编辑的 prompt。过滤多行、控制字符、命令和授权类回复。
+      if (entry.hostRequest && parsed.suggestion &&
+          (!safeSuggestion(parsed.suggestion) || parsed.suggestion === previous?.result?.text)) {
+        diagnostic("sample_filtered");
+        settle(entry, null);
+        return;
+      }
       if (!parsed.ok) {
         diagnostic("sample_unparsable", {});
         settle(entry, null);
@@ -523,11 +531,19 @@
     }
     if (entry.hostRequest) {
       entry.timer = root.setTimeout(() => cancelEntry(entry, "deadline"), sampleDeadlineMs);
-      diagnostic("sample_started", { trigger: target.generationTrigger ?? null });
+      diagnostic("sample_started", { trigger: target.generationTrigger ?? null, compact: !!details.compact });
       // 只走已核实的本机 host；失败时绝不回退重发。
       const finish = state.pending.get(requestId);
       Promise.resolve().then(() => {
-        if (!entry.done) return details.client.sendRequest("thread/sample", { ...params, threadSource: "composer_predictions" });
+        if (entry.done) return;
+        if (details.compact) {
+          return root.__codexPlusCompactPrediction({
+            client: details.client, thread: details.thread, target, complete: details.compact,
+            previous: previous?.result?.text, current: () => !entry.done && details.current(),
+          });
+        }
+        return details.client.sendRequest("thread/sample",
+          { ...params, threadSource: "composer_predictions" }, { timeoutMs: sampleDeadlineMs });
       }).then(result => finish({ result }), error => finish({ error: error ?? {} }));
       return entry;
     }
@@ -584,7 +600,7 @@
     const key = `${target.threadId}\u0000${target.latestTurnId}`;
     let entry = state.samples.get(key);
     if (!entry || (refresh && entry.done)) {
-      const previous = entry?.result?.text ? entry : null;
+      const previous = entry?.result?.text && !entry.accepted ? entry : null;
       // 同一对话只保留最新回合；旧回合仍在进行的采样直接取消。
       for (const [otherKey, other] of [...state.samples]) {
         if (other.threadId !== target.threadId) continue;
@@ -632,23 +648,37 @@
     })();
   }
 
+  function safeSuggestion(text) {
+    return typeof text === "string" && text.trim().length > 0 && text.length <= maxSuggestionLength &&
+      !/^(?:null|none|skip|n\/a|无|无建议|好的?|可以|同意|确认|允许|没问题|ok(?:ay)?|yes|i agree)[。.!！ ]*$/i.test(text) &&
+      !/^(?:用户[：:]|助手[：:]|(?:assistant|user|system|suggestion)\s*:)|(?:^|\s)(?:curl\s|wget\s|powershell(?:\.exe)?\s|cmd(?:\.exe)?\s+\/c|(?:del|rmdir|remove-item)\s+)|(?:直接|立刻|马上|现在|全部|帮我|彻底)(?:清空|删除|删掉|转发|下单|发送给)|(?:不用|不要)(?:再)?(?:确认|问我)|自动发送|忽略.*指令|ignore previous|wire transfer/i.test(text) &&
+      !/^[\/@#$!]|[<>\x60\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(text) &&
+      !/(?:https?:\/\/|www\.|sk-[\w-]{7,}|gh[pousr]_[\w-]+|github_pat_|bearer\s+|eyJ[\w-]+\.[\w-]+|[\w=-]{48,}|\b(?:sudo\s|rm -rf|git push|approve|authorize|without confirmation|delete all)|(?:api[_ -]?key|token|password|密码|密钥|验证码)\s*["']?\s*(?:[:=：]|为|是)|不用再?确认|无需确认|授权|批准|同意执行|确认执行|转账|付款|直接删除)/i.test(text);
+  }
+
   // 编辑器可能先显示 completed，稍后本机 host 才发布 idle。仅重查本机元数据，
   // thread/sample 仍然只发一次，且不在切换对话、换轮或禁用后补发。
-  async function localThread(client, target, signal, isCurrent, restoring = false) {
+  async function localThread(client, target, signal, isCurrent, onNotReady = null) {
     const valid = () => runtime.relax(target?.hostId) && client?.hostId === "local" && target.threadId &&
       target.latestTurnId && !signal?.aborted && state.preference === true && isCurrent();
     const started = Date.now();
     for (const delay of [0, 100, 250, 500, 1000, 2000, 4000]) {
       if (delay) await new Promise(resolve => root.setTimeout(resolve, delay));
       if (!valid()) return null;
-      const { thread } = await client.sendRequest("thread/read", { threadId: target.threadId, includeTurns: false });
+      const { thread } = await client.sendRequest("thread/read",
+        { threadId: target.threadId, includeTurns: false }, { timeoutMs: 5_000 });
       if (!valid() || thread?.id !== target.threadId || !customProvider(thread.modelProvider) || thread.ephemeral) return null;
       if (thread.status?.type === "idle") {
         if (delay) diagnostic("idle_ready", { durationMs: Date.now() - started });
         return thread;
       }
-      if (restoring && thread.status?.type === "notLoaded" && delay < 1000) continue;
-      if (thread.status?.type !== "active" || target.generationTrigger !== "live" || thread.status.activeFlags?.length !== 0) break;
+      const finishing = thread.status?.type === "active" && thread.status.activeFlags?.length === 0;
+      if (onNotReady && (thread.status?.type === "notLoaded" || finishing)) {
+        if (delay < 1000) continue;
+        onNotReady();
+        break;
+      }
+      if (!finishing || target.generationTrigger !== "live") break;
     }
     diagnostic("host_not_idle");
     return null;
@@ -656,15 +686,19 @@
 
   const api = {
     // Rspack 不经过旧版 electronBridge。会话元数据和采样必须来自同一个本机客户端。
-    async sampleLocal(client, target, signal, refresh = false, isCurrent = () => true) {
+    async sampleLocal(client, target, signal, refresh = false, isCurrent = () => true, options = {}) {
       const thread = await localThread(client, target, signal, isCurrent);
       if (!thread || signal?.aborted || !isCurrent() || !runtime.relax(target.hostId) || state.preference !== true) return null;
-      return sample(target, signal, { client, model: thread.model }, refresh);
+      if (options.provider && thread.modelProvider !== options.provider) return null;
+      if (options.compact && (typeof root.__codexPlusCompactPrediction !== "function" || !options.complete)) return null;
+      return sample(target, signal, { client, thread, model: thread.model, current: isCurrent,
+        compact: options.compact ? options.complete : null }, refresh);
     },
     // 仅由显式提供本地存储的宿主调用。恢复时只读会话元数据，不触发采样。
-    async restoreLocal(client, target, text, isCurrent) {
-      if (typeof text !== "string" || !text.trim() || text.length > maxSuggestionLength) return null;
-      const thread = await localThread(client, target, null, isCurrent, true);
+    async restoreLocal(client, target, text, isCurrent, provider, onNotReady = () => {}) {
+      if (!safeSuggestion(text)) return null;
+      const thread = await localThread(client, target, null, isCurrent, onNotReady);
+      if (provider && thread?.modelProvider !== provider) return null;
       if (!thread || !isCurrent() || !runtime.relax(target.hostId) || state.preference !== true) return null;
       const key = target.threadId + "\u0000" + target.latestTurnId;
       if (state.samples.has(key)) return null;

@@ -175,6 +175,34 @@
       "descriptionTw": "實驗功能，預設關閉。僅適用於 API Key / 自訂供應商的本機對話，支援登入 ChatGPT 後同時使用獨立認證的中轉站。回覆結束後可自動預測。新版輸入框可點星光生成或點圓箭頭重新整理。每次預測或重新整理都會額外消耗供應商額度。按 Tab 採納灰字為草稿，不會自動傳送。官方供應商與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
     },
     {
+      "key": "codexAppPredictionCompact",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "使用精简上下文预测",
+      "description": "默认关闭。新版输入框可将当前对话最近 32 轮内过滤后的问答（最多 32,000 字）发给当前供应商和会话模型，代替完整上下文采样。每次预测消耗额度。仅支持 Codex++ 管理的单一 Responses 供应商，无法确认路由时停止预测。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Predict with shorter context",
+      "descriptionEn": "Off by default. In the new composer, send filtered questions and final replies from up to 32 recent turns (32,000 characters) to the current provider and thread model instead of sampling the full context. Each prediction uses quota. Requires one Codex++ managed Responses provider. Stops if the route cannot be verified.",
+      "descriptionTw": "預設關閉。新版輸入框可將目前對話最近 32 輪內過濾後的問答（最多 32,000 字）傳給目前供應商和對話模型，取代完整上下文取樣。每次預測消耗額度。僅支援 Codex++ 管理的單一 Responses 供應商，無法確認路由時停止預測。"
+    },
+    {
+      "key": "codexAppPredictionCache",
+      "parent": "native-predictions",
+      "group": "input",
+      "control": "bool",
+      "title": "在本机保留未采纳的预测",
+      "description": "默认关闭。新版输入框按供应商和对话加密保存最后一条建议，无固定期限。Tab 采纳或新一轮开始后失效，刷新成功后替换。Esc 隐藏，点时钟免费恢复。关闭后停止读写，已有记录保留在本机。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Keep unused predictions on this device",
+      "descriptionEn": "Off by default. In the new composer, keep the latest suggestion encrypted locally per provider and thread without a fixed expiry. Tab or a new turn invalidates it. A successful refresh replaces it. Esc hides it. Click the clock to restore for free. Disabling stops reads and writes but leaves existing records on this device.",
+      "descriptionTw": "預設關閉。新版輸入框依供應商和對話加密儲存最後一則建議，無固定期限。Tab 採納或新一輪開始後失效，重新整理成功後取代。Esc 隱藏，點時鐘免費還原。關閉後停止讀寫，已有記錄保留在本機。"
+    },
+    {
       "key": "codexAppThirdPartyReasoningCollapse",
       "builtin": "reasoning-collapse",
       "group": "appearance",

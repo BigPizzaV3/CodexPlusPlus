@@ -156,6 +156,10 @@ const NATIVE_FAST_UNLOCK_SCRIPT: &str = concat!(
 const NATIVE_PREDICTIONS_SCRIPT: &str = concat!(
     include_str!("../../../assets/inject/native-predictions.js"),
     "\n",
+    include_str!("../../../assets/inject/native-predictions-compact.js"),
+    "\n",
+    include_str!("../../../assets/inject/native-predictions-cache.js"),
+    "\n",
     include_str!("../../../assets/inject/native-predictions-rspack.js"),
 );
 pub(crate) const NATIVE_THREAD_GOAL_SCRIPT: &str =

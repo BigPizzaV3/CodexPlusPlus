@@ -31,6 +31,9 @@ pub(crate) fn local_api_configured_from_home(home: &Path) -> bool {
 pub(crate) struct LocalApiModes {
     pub fast: bool,
     pub predictions: bool,
+    // 仅后端核对精简预测的路由，地址不进入页面。
+    pub provider: String,
+    pub endpoint: String,
 }
 
 pub(crate) fn local_api_modes(home: &Path) -> LocalApiModes {
@@ -50,28 +53,20 @@ fn parse_local_api_modes(contents: &str) -> Option<LocalApiModes> {
     // 不从管理器的选中档案猜身份：关闭配置同步或外部编辑后，实际生效的配置可能不同。
     let profile = match document.get("profile") {
         None => None,
-        Some(item) => {
-            let Some(profile) = item.as_str().and_then(|name| {
-                document
-                    .get("profiles")?
-                    .as_table_like()?
-                    .get(name)?
-                    .as_table_like()
-            }) else {
-                return None;
-            };
-            Some(profile)
-        }
+        Some(item) => Some(
+            document
+                .get("profiles")?
+                .as_table_like()?
+                .get(item.as_str()?)?
+                .as_table_like()?,
+        ),
     };
-    let Some(provider_id) = profile
+    let provider_id = profile
         .and_then(|profile| profile.get("model_provider"))
         .or_else(|| document.get("model_provider"))
         .and_then(Item::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
-        return None;
-    };
+        .filter(|id| !id.is_empty())?;
     // 官方登录与 Bedrock 继续遵循原生身份门控，不能借配置覆盖放行空账号。
     if ["openai", "amazon-bedrock", "amazonBedrock"]
         .iter()
@@ -79,14 +74,11 @@ fn parse_local_api_modes(contents: &str) -> Option<LocalApiModes> {
     {
         return None;
     }
-    let Some(provider) = document
-        .get("model_providers")
-        .and_then(Item::as_table_like)
-        .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table_like)
-    else {
-        return None;
-    };
+    let provider = document
+        .get("model_providers")?
+        .as_table_like()?
+        .get(provider_id)?
+        .as_table_like()?;
     // 只接受明确声明的 Responses API 连接。配置缺失、无效或身份未知时不放行。
     let login = provider.get("requires_openai_auth")?.as_bool()?;
     if provider.get("wire_api")?.as_str()? != "responses" {
@@ -106,6 +98,8 @@ fn parse_local_api_modes(contents: &str) -> Option<LocalApiModes> {
     Some(LocalApiModes {
         fast: !login,
         predictions: !login || independent,
+        provider: provider_id.to_owned(),
+        endpoint: url.to_string(),
     })
 }
 

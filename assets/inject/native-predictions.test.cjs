@@ -405,6 +405,36 @@ function moduleList(overrides = {}) {
 }
 
 async function runChannelTests() {
+  // #3984：预测单独启用时不改写 Rspack，与 Fast 或模型选择器同时启用时保留各自路径。
+  for (const [fast, picker] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const { channel, window, reloads } = channelHarness(enabled, { enhancementsEnabled: true, codexAppNativeFastUnlock: fast });
+    window.__codexPlusNativePredictionsRspack = {};
+    window.__codexPlusGatewayPickerPatchRequested = picker;
+    let fetched = 0;
+    window.__codexPlusNativeFastRspack = {
+      isRuntime: () => true,
+      readFactories: () => ({}),
+      registrationChunk: () => "app://-/assets/2.abc.js",
+      prepare: (chunk, url, factories, rewrite, entry, features) => {
+        assert.equal(features.fast, fast);
+        assert.equal(features.picker, picker);
+        return { ok: true, modules: [], diagnostics: { rewriters: {
+          ...(fast && { fast: "patched" }), ...(picker && { picker: "patched" }),
+        } } };
+      },
+    };
+    const prepared = await channel.prepareDocumentModules({
+      location: window.location,
+      document: { scripts: [{ src: "app://-/assets/1.abc.js" }] },
+      fetchText: async () => { fetched++; return "fixture"; },
+    });
+    assert.equal(prepared.diagnostics.rewriters.predictions, "renderer");
+    assert.equal(fetched, fast || picker ? 2 : 0);
+    assert.equal(prepared.diagnostics.rewriters.fast, fast ? "patched" : undefined);
+    assert.equal(prepared.diagnostics.rewriters.picker, picker ? "patched" : undefined);
+    if (!fast && !picker) assert.equal(prepared.diagnostics.reason, "renderer-only");
+    assert.equal(reloads(), 0);
+  }
   {
     const { channel } = channelHarness();
     const prepared = channel.prepareModules(moduleList());
