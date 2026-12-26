@@ -213,6 +213,12 @@ jobs:
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
 
+      - name: Test extension panel in WebView2
+        # #3978：常规构建复用集成测试生成的内嵌前端程序，手动打包时直接验收安装包中的程序。
+        if: matrix.run_tests && !inputs.rust_test_filter
+        timeout-minutes: 2
+        run: node scripts/test-extension-panel.mjs ${{ github.event_name == 'workflow_dispatch' && 'dist/windows/app' || 'target/debug' }}/codex-plus-plus.exe
+
       - name: Build Windows installer
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
