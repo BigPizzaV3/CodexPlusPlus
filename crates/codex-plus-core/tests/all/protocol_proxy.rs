@@ -9753,6 +9753,150 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
     );
 }
 
+const AUDIO_UNAVAILABLE: &str = concat!(
+    "event: response.failed\n",
+    "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":",
+    "{\"code\":\"audio_processing_unavailable\",\"message\":\"Audio processing is temporarily unavailable. Please try again.\"}}}\n\n",
+);
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_audio_unavailable_once_on_the_same_request() {
+    let _lock = settings_path_test_lock();
+    for mode in ["streaming", "streaming-legacy", "buffered"] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backup = wiremock::MockServer::start().await;
+        let failure = format!(": ping\r\n\r\ndata: {{\"type\":\"response.created\"}}\n\n{AUDIO_UNAVAILABLE}");
+        let server = tokio::spawn(serve_scripted_responses(
+            listener,
+            vec![
+                proxy_sse_response(&failure),
+                proxy_sse_response(&success_stream()),
+            ],
+        ));
+        let mut settings = aggregate_proxy_settings(
+            &format!("audio-retry-{mode}"),
+            format!("http://{address}/v1"),
+            format!("{}/v1", backup.uri()),
+        );
+        settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_mode = mode.into();
+        settings.protocol_proxy_auto_retry_interval_seconds = 0;
+        settings.protocol_proxy_auto_retry_max_attempts = 1;
+        let request = json!({
+            "model": "gpt-6.3-astra", "stream": true,
+            "input": [{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AAAA"}]}],
+        });
+        let mut result = open_responses_proxy_request_with_settings(&request.to_string(), settings)
+            .await
+            .unwrap();
+        let trace = result.request_trace.as_ref().unwrap();
+        assert_eq!(trace.attempts, 2, "{mode}");
+        assert_eq!(trace.auto_retries, 1);
+        assert_eq!(
+            trace.retry_reasons,
+            ["upstream_stream_failed:audio_processing_unavailable"]
+        );
+        assert_eq!(
+            trace.attempt_details[0].code.as_deref(),
+            Some("audio_processing_unavailable")
+        );
+        assert!(trace.attempt_details[0].delay_ms.is_some_and(|ms| ms >= 250));
+        assert_eq!(result.read_body().await.unwrap(), success_stream().as_bytes());
+        assert!(
+            backup.received_requests().await.unwrap().is_empty(),
+            "音频不能因临时错误转给备用供应商"
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for raw in requests {
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["input"], request["input"], "重试不能丢弃或改写音频");
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_preserves_audio_failure_when_disabled_or_after_output() {
+    for mode in ["streaming", "buffered"] {
+        for (enabled, prefix) in [
+            (false, ""),
+            (
+                true,
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.audio.delta\",\"delta\":\"AAAA\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.web_search_call.in_progress\"}\n\n",
+            ),
+            (true, "data: unknown\n\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let failure = format!("{prefix}{AUDIO_UNAVAILABLE}");
+            let mut settings =
+                single_relay_proxy_settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+            settings.protocol_proxy_auto_retry = enabled;
+            settings.protocol_proxy_auto_retry_mode = mode.into();
+            settings.protocol_proxy_auto_retry_interval_seconds = 0;
+            settings.protocol_proxy_auto_retry_commit_delay_ms = 1000;
+            settings.protocol_proxy_auto_retry_max_attempts = 1;
+            let server = tokio::spawn(serve_scripted_responses(
+                listener,
+                vec![proxy_sse_response(&failure)],
+            ));
+            let mut result = open_responses_proxy_request_with_settings(
+                r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+                settings,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.request_trace.as_ref().unwrap().attempts,
+                1,
+                "{mode}: {prefix}"
+            );
+            assert_eq!(result.read_body().await.unwrap(), failure.as_bytes());
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_stops_after_one_audio_retry_even_when_unlimited() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut settings = single_relay_proxy_settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 0;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    let error = "data: {\"type\":\"error\",\"code\":\"audio_processing_unavailable\"}\n\n";
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(error), proxy_sse_response(AUDIO_UNAVAILABLE)],
+    ));
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 2);
+    assert_eq!(result.read_body().await.unwrap(), AUDIO_UNAVAILABLE.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn proxy_auto_retry_recovers_from_eof_before_first_output() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

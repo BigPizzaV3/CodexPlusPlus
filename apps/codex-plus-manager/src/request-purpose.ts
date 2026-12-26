@@ -29,6 +29,12 @@ export function requestDispatch(entry: DispatchEntry) {
   return "未知";
 }
 
+/** 兼容流式日志的 code=… 和上游 JSON 错误。模型不支持音频时另有错误码。 */
+export function isAudioProcessingUnavailable(error: string): boolean {
+  return /(?:^|[\s，,：:])code\s*=\s*audio_processing_unavailable(?=$|[\s，,；;])/i.test(error)
+    || /"code"\s*:\s*"audio_processing_unavailable"/i.test(error);
+}
+
 /** 针对断连与 429 的反馈摘要。只输出固定枚举与计数，绝不透出原文、URL、身份或请求头。 */
 export function requestDiagnostic(entry: RequestLogEntry) {
   const reason = entry.streamOutcome || entry.error || "";
@@ -38,6 +44,7 @@ export function requestDiagnostic(entry: RequestLogEntry) {
     : reason.includes("请求已在请求日志中手动取消") ? "cancelled"
     : reason.includes("客户端提前断开") ? "client_disconnected"
     : isPayloadTooLarge(entry) ? "payload_too_large"
+    : isAudioProcessingUnavailable(entry.error || reason) ? "audio_processing_unavailable"
     : entry.stream ? "stream_failed" : "request_failed";
   const protocol = ["responses", "chatcompletions", "anthropicmessages", "gemini"].find(p => p === entry.wireApi?.toLowerCase());
   return JSON.stringify({

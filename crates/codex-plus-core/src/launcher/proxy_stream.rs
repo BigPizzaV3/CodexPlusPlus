@@ -76,14 +76,26 @@ pub(crate) async fn forward_upstream_stream<S: SseSink>(
             .stripping_backend_events(foreign_client);
         let mut output = transformer.push_bytes(&body);
         output.extend(transformer.flush_pending());
-        *terminal = transformer.final_response_usage();
-        log.entry.usage = transformer.take_usage();
+        let chat = upstream.request_trace.as_ref().and_then(|trace| trace.buffered_chat_usage.as_deref());
+        if let Some(chat) = chat {
+            *terminal = None;
+            log.entry.usage = chat.request.clone();
+        } else {
+            *terminal = transformer.final_response_usage();
+            log.entry.usage = transformer.take_usage();
+        }
         let detail = transformer.take_failure_detail();
         let failure = transformer.finish();
         if let Some(reason) = failure.as_deref() {
             log.record_stream(Some(reason), None, detail.clone());
         }
         super::send_downstream_chunk(sink, &output, log).await?;
+        if let Some(chat) = chat && failure.is_none() {
+            *terminal = chat.terminal.clone();
+            if let Some(usage) = &chat.context {
+                crate::context_usage::record_usage(thread_id, &chat.model, usage);
+            }
+        }
         (failure, detail, first_output)
     } else if let Some(context) = upstream.web_search_context.take() {
         let wait = super::UpstreamWait::new(Some(&id), &context.settings);

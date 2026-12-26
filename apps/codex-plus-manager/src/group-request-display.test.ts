@@ -22,6 +22,17 @@ const bundled = await build({
 const component = { exports: {} as { FlowRequestRow: ComponentType<Record<string, unknown>> } };
 new Function("require", "module", "exports", bundled.outputFiles[0].text)(require, component, component.exports);
 
+test("总览和托盘请求行解释音频服务临时错误，悬停仍能查看原始错误码", () => {
+  const error = "code=audio_processing_unavailable，message=Audio processing is temporarily unavailable. Please try again.";
+  const entry = {
+    model: "chatgpt-2/gpt-6.3-astra", upstreamModel: "gpt-6.3-astra", startedAtMs: 1,
+    timestampMs: 95001, durationMs: 95000, statusCode: 200, success: false, error,
+  };
+  const html = renderToStaticMarkup(createElement(component.exports.FlowRequestRow, { entry, payload: null, now: 96000 }));
+  assert.ok(html.includes('title="' + error + '"'));
+  assert.ok(html.includes(">上游音频处理服务暂时不可用，请稍后重试。</span>"));
+});
+
 test("实际请求行在多组再次改名后更新正文与悬停提示，并保留传入的路由标识", () => {
   const payload = {
     groups: [
