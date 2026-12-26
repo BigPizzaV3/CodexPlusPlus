@@ -35,13 +35,18 @@ export function isAudioProcessingUnavailable(error: string): boolean {
     || /"code"\s*:\s*"audio_processing_unavailable"/i.test(error);
 }
 
+/** 手动中断沿用失败日志格式，流式请求可能只在 streamOutcome 里标记。 */
+export function requestWasCancelled(entry: Pick<RequestLogEntry, "success" | "streamOutcome" | "error">): boolean {
+  return !entry.success && (entry.streamOutcome || entry.error || "").includes("请求已在请求日志中手动取消");
+}
+
 /** 针对断连与 429 的反馈摘要。只输出固定枚举与计数，绝不透出原文、URL、身份或请求头。 */
 export function requestDiagnostic(entry: RequestLogEntry) {
   const reason = entry.streamOutcome || entry.error || "";
   const failure = entry.success ? "ok"
     : reason.includes("上游响应流空闲超时") ? "stream_idle_timeout"
     : reason.includes("stream ended before completion event") ? "early_eof"
-    : reason.includes("请求已在请求日志中手动取消") ? "cancelled"
+    : requestWasCancelled(entry) ? "cancelled"
     : reason.includes("客户端提前断开") ? "client_disconnected"
     : isPayloadTooLarge(entry) ? "payload_too_large"
     : isAudioProcessingUnavailable(entry.error || reason) ? "audio_processing_unavailable"

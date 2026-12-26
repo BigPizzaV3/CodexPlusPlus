@@ -249,12 +249,22 @@ test("启动键在 Codex 顶栏操作之后，运行时可重启，侧栏可停�
   assert.match(readSource("../src-tauri/src/lib.rs"), /commands::stop_codex_plus,/);
 });
 
-test("提示卡悬停暂停，失败时才能复制详情", () => {
+test("提示卡悬停暂停，失败时才能复制详情，拒绝访问后可以重试", async () => {
   const copied: string[] = [];
   const paused: boolean[] = [];
+  let allowed = false;
+  let copyResult: boolean | null = null;
+  const clipboard = { writeText: async (value: string) => {
+    if (!allowed) throw new Error("denied");
+    copied.push(value);
+  } };
+  const write = component("tryWriteClipboardText", parse(readSource("./lib/utils.ts")));
   const dialog = evaluate(functionSource("NoticeDialog").replace(/^export /, ""), {
-    ...notice, useState: () => [false, (value: boolean) => paused.push(value)],
-    navigator: { clipboard: { writeText: async (value: string) => { copied.push(value); } } },
+    ...notice,
+    useState: (initial: boolean | null) => initial === null
+      ? [copyResult, (value: boolean) => { copyResult = value; }]
+      : [initial, (value: boolean) => paused.push(value)],
+    tryWriteClipboardText: evaluate(write.getText().replace(/^export /, ""), { navigator: { clipboard } }),
     CircleX: "error", CheckCircle2: "success", Copy: "copy", X: "close",
   });
   const show = (status: string) => dialog({ notice: { status, title: "保存", message: "详情" } });
@@ -264,7 +274,12 @@ test("提示卡悬停暂停，失败时才能复制详情", () => {
   assert.equal(card["data-tone"], "error");
   card.onMouseEnter(); card.onMouseLeave();
   assert.deepEqual(paused, [true, false]);
-  byClass(error, "toast-action")[0].props.onClick();
+  await byClass(error, "toast-action")[0].props.onClick();
+  assert.match(words(show("failed")), /复制失败，请检查剪贴板权限/);
+  allowed = true;
+  await byClass(show("failed"), "toast-action")[0].props.onClick();
+  assert.match(words(show("failed")), /已复制/);
+  assert.doesNotMatch(words(show("failed")), /复制失败/);
   assert.deepEqual(copied, ["保存\n详情"]);
   assert.equal(byClass(show("ok"), "toast-action").length, 0);
   assert.equal(byClass(error, "toast-progress").length, 0);

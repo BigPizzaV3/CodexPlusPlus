@@ -4223,7 +4223,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return cache;
   }
   function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
-    return entry.balances !== null && now - entry.at < ttl;
+    return !entry.failed && entry.balances !== null && now - entry.at < ttl;
   }
   function providerBalanceFor(balances, id) {
     return balances?.find((balance) => balance.providerId === id) ?? null;
@@ -4231,12 +4231,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function loadProviderBalances(loader, options = {}) {
     const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
     if (inflight) return inflight;
-    if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+    if (!force && !cache.failed && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
       return Promise.resolve(cache.balances);
     }
-    inflight = loader().then((result) => result.balances ?? []).catch(() => cache.balances ?? []).then((balances) => {
-      cache.balances = balances;
-      cache.at = Date.now();
+    inflight = loader().then((result) => result.status && result.status !== "ok" ? null : result.balances ?? []).catch(() => null).then((next) => {
+      cache = next === null ? { ...cache, failed: true } : { balances: next, at: Date.now() };
+      const balances = cache.balances ?? [];
       for (const listener of listeners) listener(balances);
       return balances;
     }).finally(() => {

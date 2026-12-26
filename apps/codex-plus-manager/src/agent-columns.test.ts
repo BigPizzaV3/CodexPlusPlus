@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import * as columns from "./agent-columns.ts";
-import { homePath } from "./lib/utils.ts";
+import { errorText, homePath } from "./lib/utils.ts";
 import { maskAccountName } from "./gateway-model.ts";
 import * as mcp from "./agent-mcp-model.ts";
 import * as image from "./image-mcp-model.ts";
@@ -57,7 +57,7 @@ function fixture(storage = new Map<string, string>(), scrollBar?: object) {
       },
       lazy: () => "Dialog",
     },
-    "./gateway-model": { maskAccountName }, "./lib/utils": { homePath },
+    "./gateway-model": { maskAccountName }, "./lib/utils": { errorText, homePath },
     "./agent-columns": columns, "./agent-mcp-model": mcp,
     "./image-mcp-model": image, "./deepseek-tools-model": deepseek, "./management-model": { matchesManagementQuery },
     "./skill-agent-batch": { skillAgentLabel, skillBatchRegistry },
@@ -305,6 +305,23 @@ test("滚动某行或共用滚动条时只同步 Agent 列，容器本身不移�
   bar.scrollLeft = 95;
   scroll!({ target: bar });
   assert.equal(list.dataset.agentsMore, "false");
+});
+
+test("搜索 MCP 同名服务时匹配各可见 Agent 的配置，展示命中的命令", async () => {
+  const { nodes, render, writes } = fixture();
+  const draw = () => render("McpPage", {
+    entries: [{ id: "one", kind: "mcp", enabled: true, tomlBody: 'command = "codex"' }],
+    managementAgents: catalog, connected: ["claude"],
+  });
+  draw();
+  nodes.find((node) => node.type === "CxToolbar")!.props.onQuery("one claude");
+  draw();
+  assert.ok(nodes.some((node) => node.type === "CxLoading"));
+  await tick();
+  draw();
+  const row = nodes.find((node) => node.type === "CxRow" && node.props.title === "one");
+  assert.match(row?.props.detail, /Claude Code · command = "claude"/);
+  assert.deepEqual(writes, []);
 });
 
 test("MCP 重开沿用隐藏偏好，行开关、编辑、删除与 JSON 导入均不触及隐藏的 Codex", async () => {

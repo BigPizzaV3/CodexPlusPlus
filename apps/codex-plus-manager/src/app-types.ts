@@ -531,6 +531,8 @@ export type RequestLogEntry = {
   upstreamStartedAtMs?: number | null;
   /** 运行中按流式增量粗估的输出 token。 */
   estimatedOutputTokens?: number | null;
+  /** 请求进行中的阶段，其他窗口发起的取消也会标记为 cancelling。 */
+  phase?: string | null;
   error?: string | null;
   streamOutcome?: string | null;
   usage?: RequestLogUsage | null;

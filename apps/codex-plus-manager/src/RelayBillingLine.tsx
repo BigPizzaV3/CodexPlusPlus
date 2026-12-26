@@ -1,6 +1,6 @@
 // 供应商卡片上的中转站（sub2api / new-api）倍率 / 余额。直连供应商和网关共享供应商共用：
 // 两边只是识别请求不同（直连传整个 profile，网关按 id 由后端取 Key）。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
 import { t, tf } from "./i18n";
@@ -233,15 +233,13 @@ function newApiAccessText(probe: RelayBillingProbe): { text: string; failed: boo
  * 几张卡片一起要也只查一次；卡片 5 分钟内不重查，点刷新才强制重查。
  */
 export function useProviderBalance(id: string, enabled: boolean) {
-  const [balances, setBalances] = useState<ProviderBalance[] | null>(() => cachedProviderBalances().balances);
+  const { balances, failed } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
   const [loading, setLoading] = useState(false);
   const load = useCallback((force: boolean) => {
     setLoading(true);
     void loadProviderBalances(() => invoke<{ status: string; balances?: ProviderBalance[] }>("load_gateway_balances"), { force })
-      .then(setBalances)
       .finally(() => setLoading(false));
   }, []);
-  useEffect(() => subscribeProviderBalances(setBalances), []);
   useEffect(() => {
     if (!enabled) return;
     // 缓存里没有这家（刚添加、刚打开）时重查一次，其余按缓存时间。
@@ -250,6 +248,7 @@ export function useProviderBalance(id: string, enabled: boolean) {
   }, [enabled, id, load]);
   return {
     balance: enabled ? providerBalanceFor(balances, id) : null,
+    failed: enabled && Boolean(failed),
     loading,
     refresh: () => load(true),
   };

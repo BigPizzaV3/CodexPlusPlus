@@ -272,13 +272,20 @@ export function RequestRetrySettings({
   onFormChange: (value: BackendSettings) => void;
 }) {
   const [retryStatusInput, setRetryStatusInput] = useState("");
-  const setRetryStatusCodes = (codes: number[]) =>
-    onFormChange({ ...form, protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(codes) });
-  const addRetryStatusCodes = () => {
-    const next = retryStatusInput.split(/[,，\s]+/).map(Number);
-    if (!normalizeRetryStatusCodes(next).length) return;
-    setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...next]);
-    setRetryStatusInput("");
+  const [retryStatusError, setRetryStatusError] = useState<{ message: string; common: boolean } | null>(null);
+  const setRetryStatusCodes = (codes: number[]) => {
+    setRetryStatusError(null);
+    onFormChange({ ...form, protocolProxyAutoRetryStatusCodes: codes });
+  };
+  const addRetryStatusCodes = (common = false) => {
+    const update = retryStatusCodeUpdate(form.protocolProxyAutoRetryStatusCodes,
+      common ? COMMON_RETRY_STATUS_CODES.join(",") : retryStatusInput);
+    if ("error" in update) {
+      setRetryStatusError({ message: update.error, common });
+      return;
+    }
+    setRetryStatusCodes(update.codes);
+    if (!common) setRetryStatusInput("");
   };
   const retry = form.protocolProxyAutoRetry;
   const nonTransientRetryCodes = nonTransientRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes);
@@ -390,6 +397,7 @@ export function RequestRetrySettings({
               <div className="gw-retry-codes" role="group" aria-label={t("重试的 HTTP 状态码")}>
                 {form.protocolProxyAutoRetryStatusCodes.map((status) => (
                   <button
+                    aria-label={tf("移除 {0}", [status])}
                     className="gw-chip gw-retry-code"
                     key={status}
                     onClick={() => setRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes.filter((item) => item !== status))}
@@ -400,11 +408,17 @@ export function RequestRetrySettings({
                   </button>
                 ))}
                 <input
+                  aria-describedby={retryStatusError && !retryStatusError.common ? "gw-retry-error" : undefined}
+                  aria-invalid={retryStatusError != null && !retryStatusError.common}
                   aria-label={t("输入状态码后回车")}
                   className="gw-retry-input"
                   inputMode="numeric"
-                  onChange={(event) => setRetryStatusInput(event.currentTarget.value)}
+                  onChange={(event) => {
+                    setRetryStatusInput(event.currentTarget.value);
+                    setRetryStatusError(null);
+                  }}
                   onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
                       addRetryStatusCodes();
@@ -413,9 +427,14 @@ export function RequestRetrySettings({
                   placeholder={t("加状态码，回车")}
                   value={retryStatusInput}
                 />
+                <button className="cx-secondary" disabled={!retryStatusInput.trim()} onClick={() => addRetryStatusCodes()} type="button">
+                  {t("添加")}
+                </button>
                 <button
                   className="cx-secondary"
-                  onClick={() => setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...COMMON_RETRY_STATUS_CODES])}
+                  disabled={COMMON_RETRY_STATUS_CODES.every((code) => form.protocolProxyAutoRetryStatusCodes.includes(code))}
+                  aria-describedby={retryStatusError?.common ? "gw-retry-error" : undefined}
+                  onClick={() => addRetryStatusCodes(true)}
                   type="button"
                 >
                   {t("填入常用")}
@@ -430,6 +449,7 @@ export function RequestRetrySettings({
                   </button>
                 ) : null}
               </div>
+              {retryStatusError ? <p className="field-hint cx-set-error" id="gw-retry-error" role="alert">{retryStatusError.message}</p> : null}
               {nonTransientRetryCodes.length > 0 ? (
                 <div className="hint-line enhance-service-note" data-retry-caution="non-transient-4xx" role="note">
                   <AlertTriangle aria-hidden="true" size={14} />
@@ -1266,6 +1286,19 @@ function formatBytes(bytes: number) {
 
 /** 「填入常用」：限流与常见的服务端/网关瞬时错误。 */
 const COMMON_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
+
+/** 自动保存前整批校验。超出上限时直接排序截断，会把已有的较大状态码挤掉。 */
+export function retryStatusCodeUpdate(current: number[], input: string): { codes: number[] } | { error: string } {
+  const parts = input.split(/[,，\s]+/).filter(Boolean);
+  if (!parts.length || parts.some((part) => !/^[45]\d{2}$/.test(part))) {
+    return { error: t("请输入 400 到 599 的三位状态码，多个用逗号或空格分隔。") };
+  }
+  const merged = new Set([...current, ...parts.map(Number)]);
+  if (merged.size === current.length) return { error: t("这些状态码已添加。") };
+  const codes = normalizeRetryStatusCodes([...merged]);
+  if (codes.length < merged.size) return { error: t("最多可添加 20 个状态码，请先移除部分已有项。") };
+  return { codes };
+}
 
 /** 非瞬时 4xx 状态码：重试通常无法恢复，容易消耗预算并导致客户端超时（#3952）。 */
 export const NON_TRANSIENT_RETRY_STATUS_CODES = [400, 403, 404, 422] as const;

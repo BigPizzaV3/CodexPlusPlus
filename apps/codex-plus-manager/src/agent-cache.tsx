@@ -3,12 +3,12 @@ import { appConfirm } from "./app-dialog";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import { t, tf } from "./i18n";
-import { homePath } from "./lib/utils";
-import { cacheApps, cacheCleanupSummary, cacheSelection, selectableCacheGroups, type CacheGroup } from "./agent-cache-model";
+import { errorText, homePath } from "./lib/utils";
+import { cacheApps, cacheCleanupSummary, cacheSelection, restoreCacheSelection, selectableCacheGroups, type CacheGroup } from "./agent-cache-model";
 import { APP_LOGO_URL } from "./gateway-ui";
 import { AgentGlyph } from "./hub-shared";
 import { TopbarActions } from "./TopbarActions";
-import { CxBadge, CxBanner, CxCard, CxEmpty, CxRow, CxSection, CxStats } from "./cx-layout";
+import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStats } from "./cx-layout";
 import { Menu, MenuItem } from "./ManagementPages";
 import "./ToolPages.css";
 
@@ -53,8 +53,9 @@ function AppSelection({ app, groups, selected, disabled, onChange }: {
 export function AgentCachePanel() {
   const [report, setReport] = useState<CacheReport | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
-  const [busy, setBusy] = useState<"scan" | "clean" | null>(null);
-  const [error, setError] = useState("");
+  const [busy, setBusy] = useState<"scan" | "clean" | null>("scan");
+  const [scanError, setScanError] = useState("");
+  const [cleanError, setCleanError] = useState("");
   const [result, setResult] = useState<CleanResult | null>(null);
   const inFlight = useRef(false);
   const mounted = useRef(true);
@@ -70,25 +71,28 @@ export function AgentCachePanel() {
   const chosenFiles = chosenSummary.files;
   const totalBytes = groups.reduce((sum, group) => sum + group.totalBytes, 0);
   const eligibleBytes = groups.reduce((sum, group) => sum + group.eligibleBytes, 0);
-  const apps = cacheApps(groups);
+  // 后端开始扫描时就撤销上次快照。失败后旧报告只用于恢复勾选，不能再提交。
+  const ready = report !== null && !scanError;
+  const apps = ready ? cacheApps(groups) : [];
+  const emptyApps = apps.filter((app) => !app.groups.length).map((app) => app.name);
   const selectable = cacheSelection(groups, "all");
 
-  /** `keepResult`：清理后自动重扫时保留上一次的清理结果或失败原因。重扫期间旧报告留在页面上，扫完再换。 */
-  async function scan(keepResult = false) {
+  async function scan(afterClean = false) {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy("scan");
-    if (!keepResult) { setResult(null); setError(""); }
     try {
       const response = await invoke<Response<{ report?: CacheReport }>>("scan_agent_cache");
-      if (response.status !== "ok" || !response.report) throw new Error(t(response.message));
-      // 扫描完直接勾上推荐项（不含日志），大多数人只需要点一次「清理」。
+      if (response.status !== "ok" || !response.report) throw new Error(response.message);
       if (mounted.current) {
+        setScanError("");
         setReport(response.report);
-        setSelected(cacheSelection(response.report.groups, "recommended"));
+        setSelected(report && !afterClean
+          ? restoreCacheSelection(response.report.groups, chosen)
+          : cacheSelection(response.report.groups, "recommended"));
       }
     } catch (cause) {
-      if (mounted.current) setError(String(cause));
+      if (mounted.current) setScanError(t(errorText(cause)) || t("缓存扫描失败"));
     } finally {
       inFlight.current = false;
       if (mounted.current) setBusy(null);
@@ -96,10 +100,9 @@ export function AgentCachePanel() {
   }
 
   async function clean() {
-    if (inFlight.current || !report || !chosenFiles) return;
+    if (inFlight.current || !report || scanError || !chosenFiles) return;
     inFlight.current = true;
     setBusy("clean");
-    setError("");
     let submitted = false;
     try {
       const includesLogs = chosen.some((group) => group.kind === "logs");
@@ -111,19 +114,23 @@ export function AgentCachePanel() {
       ), { title: t("确认清理 AI Agent 缓存"), confirmText: t("清理"), danger: true });
       if (!accepted || !mounted.current) return;
       submitted = true;
+      setCleanError("");
+      setResult(null);
       const response = await invoke<Response<{ result?: CleanResult }>>("clean_agent_cache", {
         scanId: report.scanId, groupIds: chosen.map((group) => group.id), confirmed: true,
       });
-      if (response.status !== "ok" || !response.result) throw new Error(t(response.message));
+      if (response.status !== "ok" || !response.result) throw new Error(response.message);
       if (mounted.current) setResult(response.result);
     } catch (cause) {
-      if (mounted.current) setError(String(cause));
+      if (mounted.current) setCleanError(t(errorText(cause)) || t("缓存清理失败"));
     } finally {
       inFlight.current = false;
       if (mounted.current) {
         setBusy(null);
-        // 旧报告留着，等紧接着的重扫换成新的；选择清空，免得对着已删掉的目录再点一次清理。
-        if (submitted) setSelected([]);
+        if (submitted) {
+          setReport(null);
+          setSelected([]);
+        }
       }
     }
     // 清理后旧快照已失效：直接重扫给出剩余占用，不让用户对着空卡片再手动点一次。
@@ -141,29 +148,29 @@ export function AgentCachePanel() {
   return (
     <div className="tp-page cache-page cx-cache-page" aria-busy={busy !== null}>
       <TopbarActions>
-        <button className="cx-secondary" disabled={busy !== null} onClick={() => void scan()} type="button">
+        {!scanError && <button className="cx-secondary" disabled={busy !== null} onClick={() => void scan()} type="button">
           <RefreshCw className={busy === "scan" ? "animate-spin" : ""} />
           {busy === "scan" ? t("正在扫描缓存…") : report ? t("重新扫描") : t("扫描缓存")}
-        </button>
-        <Menu label={t("批量选择")}>
+        </button>}
+        {ready && selectable.length > 0 ? <Menu label={t("批量选择")}>
           <MenuItem disabled={busy !== null || selectable.length === 0} onClick={() => setSelected(cacheSelection(groups, "recommended"))}>{t("推荐选择")}</MenuItem>
           <MenuItem disabled={busy !== null || selectable.length === 0} onClick={() => setSelected(selectable)}>{t("全部选择（含日志）")}</MenuItem>
           <MenuItem disabled={busy !== null || selected.length === 0} onClick={() => setSelected([])}>{t("取消选择")}</MenuItem>
-        </Menu>
+        </Menu> : null}
       </TopbarActions>
 
       {/* 总账：扫描到多少、能清多少、选了多少，清理按钮跟着总账走。 */}
-      <div className="cx-cache-summary">
+      {ready && groups.length > 0 ? <div className="cx-cache-summary">
         <CxStats items={[
-          { label: t("已扫描"), value: report ? bytes(totalBytes) : "—" },
-          { label: t("可清理"), value: report ? bytes(eligibleBytes) : "—" },
+          { label: t("已扫描"), value: bytes(totalBytes) },
+          { label: t("可清理"), value: bytes(eligibleBytes) },
           { label: t("已选择"), value: bytes(chosenBytes), hint: tf("{0} 个文件", [chosenFiles]) },
         ]} />
         <button className="cx-primary" disabled={busy !== null || chosenFiles === 0} onClick={() => void clean()}
           title={t("大小按文件逻辑长度统计，实际释放空间可能不同。缓存可能在应用重启后重新生成。")} type="button">
           <Trash2 />{busy === "clean" ? t("正在确认或清理缓存…") : t("清理所选缓存")}
         </button>
-      </div>
+      </div> : null}
 
       <div role="status" aria-live="polite">
         {result ? (
@@ -173,25 +180,33 @@ export function AgentCachePanel() {
           />
         ) : null}
       </div>
-      {error ? <div role="alert"><CxBanner title={error} tone="warn" /></div> : null}
+      {cleanError ? <div role="alert"><CxBanner title={t("缓存清理失败")} detail={cleanError === t("缓存清理失败") ? undefined : cleanError} tone="warn" /></div> : null}
+      {(result?.failures.length ?? 0) > 0 ? <details className="tp-details" open>
+        <summary>{t("查看清理失败的文件")}</summary>
+        <ul>{result?.failures.map((failure, index) => <li key={index}>{failure}</li>)}</ul>
+      </details> : null}
+      {!ready && busy === "scan" ? <CxCard><CxLoading label={t("正在扫描缓存…")} rows={5} /></CxCard>
+        : scanError ? <div role="alert"><CxBanner title={t("缓存扫描失败")} detail={scanError === t("缓存扫描失败") ? undefined : scanError} tone="warn">
+          <button className="cx-secondary" onClick={() => void scan()} type="button">{t("重试")}</button>
+        </CxBanner></div>
+        : groups.length && !selectable.length ? <CxBanner title={t("当前没有可清理的缓存文件")} />
+        : null}
 
-      {apps.map((app) => {
+      {apps.filter((app) => app.groups.length).map((app) => {
         const appSelected = chosen.filter((group) => group.app === app.name);
         const selectedBytes = appSelected.reduce((sum, group) => sum + group.eligibleBytes, 0);
         return <CxSection key={app.name}
           aside={<>
-            {report ? <span>{selectedBytes ? tf("已选择 {0}", [bytes(selectedBytes)]) : tf("可清理 {0}", [bytes(app.eligibleBytes)])}</span> : null}
+            <span>{appSelected.length ? tf("已选择 {0}", [bytes(selectedBytes)]) : tf("可清理 {0}", [bytes(app.eligibleBytes)])}</span>
             <AppSelection app={app.name} groups={app.groups} selected={selected} disabled={busy !== null} onChange={setSelected} />
           </>}
           title={<span className="cx-cache-app">
             <span className="cache-app-icon">{app.name === "Codex++" ? <img alt="" src={APP_LOGO_URL} /> : <AgentGlyph agent={app.name === "Claude" ? "claude" : "codex"} />}</span>
             {app.name}
-            {report ? <span className="cx-section-count">{bytes(app.totalBytes)}</span> : null}
+            <span className="cx-section-count">{bytes(app.totalBytes)}</span>
           </span>}>
           <CxCard>
-            {!report ? <CxEmpty title={busy === "scan" ? t("正在扫描…") : t("扫描后查看占用")} /> : null}
-            {report && app.groups.length === 0 ? <CxEmpty title={t("未发现可统计的缓存目录；如有扫描提示，请查看被跳过的目录。")} /> : null}
-            {report ? app.groups.map((group) => {
+            {app.groups.map((group) => {
               const usable = group.cleanable && group.eligibleFiles > 0;
               const showEligibleDiff = group.cleanable && group.eligibleBytes !== group.totalBytes;
               return <CxRow key={group.id}
@@ -209,18 +224,19 @@ export function AgentCachePanel() {
                   onChange={(event) => setSelected(event.currentTarget.checked
                     ? [...new Set([...selected, group.id])] : selected.filter((id) => id !== group.id))} />
               </CxRow>;
-            }) : null}
+            })}
           </CxCard>
         </CxSection>;
       })}
 
-      {(report?.warnings.length ?? 0) > 0 ? <details className="tp-details" open>
+      {emptyApps.length > 0 ? <CxCard><CxEmpty
+        title={emptyApps.join(" · ")}
+        detail={t("未发现可统计的缓存目录；如有扫描提示，请查看被跳过的目录。")}
+      /></CxCard> : null}
+
+      {ready && report.warnings.length > 0 ? <details className="tp-details" open>
         <summary>{t("扫描提示（部分目录可能未统计）")}</summary>
         <ul>{report?.warnings.map((warning, index) => <li key={index}>{t(warning)}</li>)}</ul>
-      </details> : null}
-      {(result?.failures.length ?? 0) > 0 ? <details className="tp-details" open>
-        <summary>{t("查看清理失败的文件")}</summary>
-        <ul>{result?.failures.map((failure, index) => <li key={index}>{failure}</li>)}</ul>
       </details> : null}
       <p className="tp-foot">{t("会话、凭据、配置、插件和虚拟机资源不在清理范围。临时文件仅统计；最近 24 小时修改的文件、链接及变化的文件会跳过。")}</p>
     </div>

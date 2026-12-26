@@ -355,7 +355,8 @@ export function loadInitialRoute(): Route {
   const previewRoute = initialPreviewRoute();
   const previewTarget = previewRoute ? resolveRouteAlias<string>(previewRoute) : null;
   if (previewTarget && isKnownRoute(previewTarget)) {
-    return previewTarget;
+    // 旧共享供应商页已移除。启动预览尚无当前 Agent，沿用默认的 Codex 供应商入口。
+    return previewTarget === "gatewayProviders" ? "relay" : previewTarget;
   }
   if (params.get("showUpdate") === "1" || window.location.hash === "#about") {
     return "settings";

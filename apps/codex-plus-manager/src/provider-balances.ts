@@ -12,11 +12,13 @@ export type ProviderBalanceCache = {
   balances: ProviderBalance[] | null;
   /** 查询完成的时间。 */
   at: number;
+  /** 最近一次请求失败，保留上次成功查询的金额和时间。 */
+  failed?: boolean;
 };
 
 type Loader = () => Promise<{ status?: string; balances?: ProviderBalance[] }>;
 
-const cache: ProviderBalanceCache = { balances: null, at: 0 };
+let cache: ProviderBalanceCache = { balances: null, at: 0 };
 let inflight: Promise<ProviderBalance[]> | null = null;
 const listeners = new Set<(balances: ProviderBalance[]) => void>();
 
@@ -26,7 +28,7 @@ export function cachedProviderBalances(): ProviderBalanceCache {
 
 /** 不强制刷新时能否直接用缓存。 */
 export function providerBalancesFresh(entry: ProviderBalanceCache, now: number, ttl = PROVIDER_BALANCE_TTL_MS): boolean {
-  return entry.balances !== null && now - entry.at < ttl;
+  return !entry.failed && entry.balances !== null && now - entry.at < ttl;
 }
 
 /** 某个供应商的余额；不在结果里（没有余额接口或已关闭）为 null。 */
@@ -47,16 +49,16 @@ export function subscribeProviderBalances(listener: (balances: ProviderBalance[]
 export function loadProviderBalances(loader: Loader, options: { force?: boolean; maxAge?: number | null } = {}): Promise<ProviderBalance[]> {
   const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
   if (inflight) return inflight;
-  if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+  if (!force && !cache.failed && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
     return Promise.resolve(cache.balances);
   }
   inflight = loader()
-    .then((result) => result.balances ?? [])
-    // 查不到时保留上次的结果，不清空已显示的余额。
-    .catch(() => cache.balances ?? [])
-    .then((balances) => {
-      cache.balances = balances;
-      cache.at = Date.now();
+    .then((result) => result.status && result.status !== "ok" ? null : result.balances ?? [])
+    .catch(() => null)
+    .then((next) => {
+      // 失败不是查到空列表，订阅者需要知道金额是否仍为上一次的结果。
+      cache = next === null ? { ...cache, failed: true } : { balances: next, at: Date.now() };
+      const balances = cache.balances ?? [];
       for (const listener of listeners) listener(balances);
       return balances;
     })
@@ -68,8 +70,7 @@ export function loadProviderBalances(loader: Loader, options: { force?: boolean;
 
 /** 测试用：清掉缓存和进行中的请求。 */
 export function resetProviderBalancesForTest() {
-  cache.balances = null;
-  cache.at = 0;
+  cache = { balances: null, at: 0 };
   inflight = null;
   listeners.clear();
 }

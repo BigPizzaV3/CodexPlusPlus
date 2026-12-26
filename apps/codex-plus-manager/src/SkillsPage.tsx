@@ -448,6 +448,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     onManagementAgentsChange);
   // 显式折叠/展开记录：分组数 <= 3 时默认展开，更多分组默认折叠。
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
+  const [collapsedMatches, setCollapsedMatches] = useState<Set<string>>(new Set());
   // 每组展开了多少行（默认 SKILL_GROUP_PAGE）。
   const [rowLimits, setRowLimits] = useState<Record<string, number>>({});
   const [storedGroups] = useState(() => {
@@ -918,9 +919,28 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     })).filter(group => group.items.length);
     return allGroups.map((group) => ({ ...group, items: group.items.filter((skill) => skill.installed
       && (!searching || (skill.displayInstances || [skill]).some((item) => matchesManagementQuery(
-        [item.id, item.name, item.description, item.repoKey, sourceLabel(item), ...(item.locations || []).map((location) => location.manifestPath)], deferredQuery)))) }))
+        [item.id, item.name, item.description, item.repoKey, group.label, sourceLabel(item), ...(item.locations || []).map((location) => location.manifestPath)], deferredQuery)))) }))
       .filter((group) => group.items.length || (!searching && group.kind !== "repo"));
   }, [allGroups, discoverGroups, deferredQuery, tab]);
+
+  // 新搜索自动展开命中的组，之后尊重用户对这些组的折叠操作。
+  const expandGroups = (keys: string[], expanded: boolean) => {
+    setGroupExpanded((previous) => {
+      const next = new Map(previous);
+      for (const key of keys) next.set(key, expanded);
+      return next;
+    });
+    if (deferredQuery.trim()) {
+      setCollapsedMatches((previous) => {
+        const next = new Set(previous);
+        for (const key of keys) {
+          if (expanded) next.delete(key);
+          else next.add(key);
+        }
+        return next;
+      });
+    }
+  };
   const openUrl = async (url: string) => {
     try { await invoke("open_external_url", { url }); }
     catch (e) { await notify("Skills", String(e), "failed"); }
@@ -1060,9 +1080,17 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         <MenuItem onClick={() => setBackupsOpen(true)} disabled={busy}>{t("查看 Skill 备份")}</MenuItem>
       </Menu>
     </>} />
-    <CxFilters label="Skills" value={tab} onChange={(next) => { setTab(next); if (next === "installed" && tab !== next) void load("list_installed_skills", true); }}
+    <CxFilters label="Skills" value={tab} onChange={(next) => {
+      if (tab === next) return;
+      setTab(next);
+      setCollapsedMatches(new Set());
+      if (next === "installed") void load("list_installed_skills", true);
+    }}
       items={[{ id: "installed", label: t("已安装"), count: installedCount }, { id: "discover", label: t("发现"), count: discoverCount }]}
-      search={<CxToolbar query={query} onQuery={setQuery} placeholder={t("搜索 Skills 或仓库")} />}
+      search={<CxToolbar query={query} onQuery={(value) => {
+        setQuery(value);
+        setCollapsedMatches(new Set());
+      }} placeholder={t("搜索 Skills 或仓库")} />}
       trailing={<>
         {tab === "installed" && <button type="button" className="mg-icon-button" title={t("新建分组")} aria-label={t("新建分组")}
           onClick={createCustomGroup}><FolderPlus size={16}/></button>}
@@ -1075,9 +1103,9 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
           }}>{groupSortDirection === "asc" ? <ArrowDownAZ size={16}/> : groupSortDirection === "desc" ? <ArrowDownZA size={16}/> : <ArrowDownUp size={16}/>}</button>
         {groups.length > 1 ? <>
           <button type="button" className="mg-icon-button" title={t("全部折叠")} aria-label={t("全部折叠")}
-            onClick={() => setGroupExpanded((old) => { const next = new Map(old); groups.forEach((group) => next.set(group.key, false)); return next; })}><ChevronsUp size={16}/></button>
+            onClick={() => expandGroups(groups.map((group) => group.key), false)}><ChevronsUp size={16}/></button>
           <button type="button" className="mg-icon-button" title={t("全部展开")} aria-label={t("全部展开")}
-            onClick={() => setGroupExpanded(new Map(allGroups.map((group) => [group.key, true])))}><ChevronsDown size={16}/></button>
+            onClick={() => expandGroups(groups.map((group) => group.key), true)}><ChevronsDown size={16}/></button>
         </> : null}
       </>} />
     {reviews.length > 0 && <CxBanner tone="warn" icon={<CloudDownload />} title={<span role="status">{tf("{0} 项更新待确认", [reviews.length])}</span>}
@@ -1110,7 +1138,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         <DndContext sensors={groupSensors} collisionDetection={closestCenter} onDragEnd={handleGroupDragEnd}>
           <SortableContext items={groups.map((group) => group.key)} strategy={verticalListSortingStrategy}>{groups.map((group) => {
         const defaultExpanded = groups.length <= 3;
-        const collapsed = !(groupExpanded.get(group.key) ?? defaultExpanded) && !deferredQuery.trim();
+        const collapsed = deferredQuery.trim() ? collapsedMatches.has(group.key) : !(groupExpanded.get(group.key) ?? defaultExpanded);
         const shownItems = group.items.slice(0, rowLimits[group.key] ?? SKILL_GROUP_PAGE);
         const hiddenRows = group.items.length - shownItems.length;
         const allGroupItems = (tab === "installed" ? allGroups : discoverGroups).find((item) => item.key === group.key)?.items || group.items;
@@ -1129,7 +1157,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         return <SortableSkillGroup group={group} key={group.key} disabled={!movable || !!query.trim() || busy}>{(handle) => <>
           <header className="cx-skill-group-head">
             {handle}
-            <button type="button" className="cx-skill-group-toggle" aria-expanded={!collapsed} onClick={() => setGroupExpanded((old) => { const next = new Map(old); next.set(group.key, collapsed); return next; })}>
+            <button type="button" className="cx-skill-group-toggle" aria-expanded={!collapsed} onClick={() => expandGroups([group.key], collapsed)}>
               <ChevronDown size={14} className={collapsed ? "mg-chevron-collapsed" : ""}/><strong title={group.label}>{group.label}</strong><span className="cx-section-count">{group.items.length}</span>
               {attentionCount > 0 && <CxBadge tone="warn">{tf("{0} 项需留意", [attentionCount])}</CxBadge>}
               {availableCount > 0 && <CxBadge tone="ok">{tf("{0} 项可更新", [availableCount])}</CxBadge>}

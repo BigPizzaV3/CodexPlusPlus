@@ -91,11 +91,11 @@ export function ProviderBillingRefresh({ entry, profile }: { entry: GatewayPoolE
 }
 
 function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null; keys: number }) {
-  const { billing: { probe, failure }, balances: { balance } } = useRowBilling(entry, profile);
+  const { billing: { probe, failure }, balances: { balance, failed } } = useRowBilling(entry, profile);
   const parts = probe ? relayBillingParts(probe) : [];
   const access = probe ? newApiAccessHint(probe) : null;
   const balanceAmount = typeof balance?.amount === "number" && Number.isFinite(balance.amount) ? balance.amount : null;
-  const balanceError = balanceAmount === null ? balance?.error : undefined;
+  const balanceError = failed ? t("余额查询失败，请稍后重试。") : balance?.error;
   const showKeyCount = keys >= 2;
   if (!showKeyCount && !parts.length && balanceAmount === null && !balanceError && !access?.failed && !failure) return null;
   return (
@@ -103,7 +103,9 @@ function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry 
       {showKeyCount ? <KeyCount count={keys} /> : null}
       {parts.map(({ text, tone }) => <span data-tone={tone} key={text}>{text}</span>)}
       {balanceAmount !== null && balance
-        ? <span data-tone={balanceAmount <= 0 ? "danger" : undefined}>{tf("余额 {0}", [formatRelayAmount(balanceAmount, balance.currency)])}</span>
+        ? <span data-tone={failed ? "warning" : balanceAmount <= 0 ? "danger" : undefined} title={failed ? t("余额刷新失败，当前显示上次读取的余额。") : undefined}>
+            {failed ? tf("上次余额 {0}", [formatRelayAmount(balanceAmount, balance.currency)]) : tf("余额 {0}", [formatRelayAmount(balanceAmount, balance.currency)])}
+          </span>
         : balanceError ? <span data-tone="warning" title={t(balanceError)}>{t("余额查询失败")}</span> : null}
       {access?.failed ? <span data-tone="warning" title={access.text}>{t("余额查询失败")}</span> : null}
       {failure && <span data-tone="warning">{t("暂时获取失败")}</span>}

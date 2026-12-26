@@ -21,6 +21,14 @@ export function cacheSelection(groups: CacheGroup[], mode: "recommended" | "all"
     .map((group) => group.id);
 }
 
+// 目录增减会让扫描快照里的序号重排。只沿用同一应用、类别和路径的勾选。
+export function restoreCacheSelection(groups: CacheGroup[], previous: CacheGroup[]) {
+  return selectableCacheGroups(groups)
+    .filter((group) => previous.some((item) =>
+      item.app === group.app && item.kind === group.kind && item.path === group.path))
+    .map((group) => group.id);
+}
+
 // 确认框只显示应用汇总，避免目录数量增加时把操作按钮挤出屏幕。
 export function cacheCleanupSummary(groups: CacheGroup[]) {
   const eligible = selectableCacheGroups(groups);

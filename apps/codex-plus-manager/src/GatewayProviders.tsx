@@ -1039,14 +1039,14 @@ function PoolRow({
           {!enabled ? t("已关闭")
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
             : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
-          {enabled && (billing.probe || vendorBalance.balance) ? (
+          {enabled && (billing.probe || entry.balanceApi) ? (
             // 和「重新识别」同一种隐形按钮：悬停这一行才出现，不挤动「● 可用」。
             <RelayBillingRefreshButton
               className="relay-billing-retry"
               loading={billing.loading || vendorBalance.loading}
               onRefresh={() => {
                 if (billing.probe) billing.refresh();
-                if (vendorBalance.balance) vendorBalance.refresh();
+                if (entry.balanceApi) vendorBalance.refresh();
               }}
             />
           ) : null}

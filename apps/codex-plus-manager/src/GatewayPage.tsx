@@ -10,6 +10,7 @@ import { appConfirm } from "./app-dialog";
 import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, GripVertical, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { tryWriteClipboardText } from "@/lib/utils";
 import { DynamicRoutingPanel } from "./DynamicRoutingPanel";
 import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
@@ -1533,11 +1534,14 @@ function GatewayView({
   const saveOptions = (keyRotation: string, restore: boolean, disableAuth = disableOnAuthError) =>
     void run("options", "save_gateway_options", { keyRotation, restoreOnExit: restore, disableOnAuthError: disableAuth }, t("保存本地服务选项"), true);
   const listen = `http://127.0.0.1:${payload.port}`;
-  const copy = (key: string, value: string) => {
-    void navigator.clipboard?.writeText(value).then(() => {
-      setCopied(key);
-      window.setTimeout(() => setCopied((current) => (current === key ? null : current)), 1500);
-    }).catch(() => void notify(t("复制失败"), t("无法访问剪贴板，请手动复制。"), "warning"));
+  const copy = async (key: string, value: string) => {
+    if (!await tryWriteClipboardText(value)) {
+      setCopied(null);
+      void notify(t("复制失败"), t("无法访问剪贴板，请手动复制。"), "warning");
+      return;
+    }
+    setCopied(key);
+    window.setTimeout(() => setCopied((current) => (current === key ? null : current)), 1500);
   };
   const copyButton = (key: string, value: string) => (
     <button aria-label={t("复制")} className="cx-set-icon-button" onClick={() => copy(key, value)} title={t("复制")} type="button">

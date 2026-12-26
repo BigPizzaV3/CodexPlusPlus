@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { t, tf } from "@/i18n";
-import { errorText } from "@/lib/utils";
+import { errorText, tryWriteClipboardText } from "@/lib/utils";
 import { appConfirm } from "./app-dialog";
 import { maskAccountName } from "./gateway-model";
 import { onTabListKeyDown } from "./tablist-keys";
@@ -471,7 +471,9 @@ export function RequestBodyInspector({
   const [rawMode, setRawMode] = useState(false);
   const [showBody, setShowBody] = useState(false);
   const [headersOpen, setHeadersOpen] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyResult, setCopyResult] = useState<{ key: string; ok: boolean } | null>(null);
+  const copyAttempt = useRef(0);
+  const copiedKey = copyResult?.ok ? copyResult.key : null;
 
   // 转换对比状态
   const [diffPair, setDiffPair] = useState<DiffPair>("request");
@@ -496,6 +498,8 @@ export function RequestBodyInspector({
     setReplayState("idle");
     setActiveTab("inbound");
     setShowBody(false);
+    copyAttempt.current++;
+    setCopyResult(null);
     setReplayMode("gateway");
     setLoading(true);
     setLoadError("");
@@ -533,18 +537,19 @@ export function RequestBodyInspector({
     };
   }, [requestId]);
 
-  const copyText = useCallback((key: string, text: string) => {
+  const copyText = useCallback(async (key: string, text: string) => {
     if (!text) return;
-    navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopiedKey(key);
-        window.setTimeout(() => {
-          setCopiedKey((current) => (current === key ? null : current));
-        }, 1600);
-      },
-      () => {},
-    );
-  }, []);
+    const attempt = ++copyAttempt.current;
+    const result = { key, ok: await tryWriteClipboardText(text) };
+    if (activeRequest.current !== requestId || attempt !== copyAttempt.current) return;
+    setCopyResult(result);
+    if (result.ok) {
+      window.setTimeout(() => setCopyResult((current) => current === result ? null : current), 1600);
+    }
+  }, [requestId]);
+  const copyFailure = (key: string) => copyResult?.key === key && !copyResult.ok
+    ? <span className="rbi-badge rbi-badge-warn" role="alert">{t("复制失败，请检查剪贴板权限。")}</span>
+    : null;
 
   const stageBody = useMemo((): CapturedBody | null => {
     if (!capture) return null;
@@ -727,6 +732,8 @@ export function RequestBodyInspector({
       if (!confirmed || activeRequest.current !== requestId) return;
       setReplayState("sending");
       setReplayError("");
+      copyAttempt.current++;
+      setCopyResult(null);
       setReplayResult(null);
       const res = await invoke<ReplayResponse>("request_inspect_request", {
         action: "replay",
@@ -901,6 +908,7 @@ export function RequestBodyInspector({
                   {copiedKey === `body-${activeTab}` ? t("已复制") : t("复制")}
                 </button>
               ) : null}
+              {showBody && copyFailure(`body-${activeTab}`)}
             </div>
           </div>
 
@@ -1271,6 +1279,7 @@ export function RequestBodyInspector({
                     )}
                     {copiedKey === "replay-res" ? t("已复制") : t("复制响应")}
                   </button>
+                  {copyFailure("replay-res")}
                 </div>
               </div>
               <pre className="rbi-code rbi-code-replay">

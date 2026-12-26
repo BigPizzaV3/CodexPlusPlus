@@ -873,11 +873,25 @@ test("collapsing search results preserves hidden groups' open and closed states"
   ui.search("alpha");
   assert.deepEqual(ui.order(), ["repo:a/repo", "repo:b/repo"]);
   ui.find((node) => node.type === "button" && node.props["aria-label"] === "全部折叠").props.onClick(); ui.render();
+  assert.equal(ui.groupHead("repo:a/repo").props["aria-expanded"], false);
+  assert.equal(ui.groupHead("repo:b/repo").props["aria-expanded"], false);
+  ui.groupHead("repo:a/repo").props.onClick(); ui.render();
+  assert.equal(ui.groupHead("repo:a/repo").props["aria-expanded"], true);
+  ui.groupHead("repo:a/repo").props.onClick(); ui.render();
+  assert.equal(ui.groupHead("repo:a/repo").props["aria-expanded"], false);
+  ui.search("alpha-two");
+  assert.equal(ui.groupHead("repo:b/repo").props["aria-expanded"], true);
   ui.search("");
   assert.equal(ui.groupHead("repo:a/repo").props["aria-expanded"], false);
   assert.equal(ui.groupHead("repo:b/repo").props["aria-expanded"], false);
   assert.equal(ui.groupHead("repo:z/repo").props["aria-expanded"], false);
   assert.equal(ui.groupHead("custom:Manual").props["aria-expanded"], true);
+  ui.search("alpha");
+  ui.find((node) => node.type === "button" && node.props["aria-label"] === "全部展开").props.onClick(); ui.render();
+  ui.search("");
+  assert.equal(ui.groupHead("repo:a/repo").props["aria-expanded"], true);
+  assert.equal(ui.groupHead("repo:b/repo").props["aria-expanded"], true);
+  assert.equal(ui.groupHead("repo:z/repo").props["aria-expanded"], false);
 });
 
 test("collapsed installed groups support per-agent batch enable and disable", async () => {

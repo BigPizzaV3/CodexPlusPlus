@@ -75,6 +75,31 @@ async function inspector(patch: Record<string, unknown> = {}) {
   return { ui, calls, props, render, click, finish, unmount: () => cleanup?.() };
 }
 
+test("报文复制不可用时提示检查权限，仍可继续查看或手动复制", async () => {
+  const { render, click } = await inspector();
+  click("查看正文");
+  await click("复制");
+  assert.match(text(render()), /复制失败，请检查剪贴板权限/);
+  assert.ok(action(render(), "收起正文"));
+  assert.ok(action(render(), "复制"));
+});
+
+test("再次重放后不沿用上次响应的复制失败提示", async () => {
+  const { ui, render, click, finish } = await inspector();
+  click("一键重放");
+  const replay = click("发送重放");
+  action(dialog(ui), "确认发送").onClick();
+  finish();
+  await replay;
+  await click("复制响应");
+  assert.match(text(render()), /复制失败，请检查剪贴板权限/);
+  const next = click("发送重放");
+  action(dialog(ui), "确认发送").onClick();
+  await next;
+  assert.ok(action(render(), "复制响应"));
+  assert.doesNotMatch(text(render()), /复制失败/);
+});
+
 test("折叠正文时分别核实入站与出站终端工具，不泄露自定义名称或从对话内容猜测", async () => {
   const { render, click } = await inspector({
     inboundRequest: body(JSON.stringify({ input: "write_stdin", tools: [
@@ -215,6 +240,60 @@ test("展开失败日志优先显示脱敏摘要，错误详情、悬停提示�
   assert.match(text(expanded), /unauthorized/);
   assert.doesNotMatch(text(expanded), /fixture-private/);
   assert.ok(nodes(expanded).every(node => !node.props.title?.includes("fixture-private")));
+});
+
+test("清空成功后重读失败也移除旧请求和展开报文，清空被拒绝时保留原记录", async () => {
+  let cleared = false;
+  let allowClear = false;
+  const ui = gatewayUI(async command => {
+    if (command === "clear_request_logs") {
+      cleared = allowClear;
+      return cleared ? { status: "ok" } : { status: "failed", message: "文件正被占用" };
+    }
+    assert.equal(command, "load_request_logs");
+    if (cleared) throw new Error("读取中断");
+    return { status: "ok", entries: [{ ...capture, success: true }], more: true };
+  });
+  const render = ui.mount(ui.RequestLogScreen);
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+  const row = () => nodes(render()).find(node => node.props.entry?.id === capture.id);
+  row()!.props.onToggle(capture.id);
+  for (allowClear of [false, true]) {
+    action(render(), "清空日志").onClick();
+    action(dialog(ui), "清空").onClick();
+    await settle();
+    if (!allowClear) assert.equal(row()!.props.expanded, true);
+  }
+  assert.equal(row(), undefined);
+  assert.doesNotMatch(text(render()), /只显示最近/);
+  assert.ok(find(render(), p => p.detail === "读取中断"));
+});
+
+test("中断请求时阻止重复操作，失败后可重试，复制失败也给出提示", async () => {
+  let reads = 0;
+  const ui = gatewayUI(async command => {
+    if (command === "cancel_request_log_live") return { status: "failed", message: "该请求已结束或不存在。" };
+    assert.equal(command, "load_request_logs");
+    reads++;
+    return { status: "ok", entries: [{ ...capture, state: "running" }] };
+  });
+  const render = ui.mount(ui.RequestLogScreen);
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+  const row = find(render(), p => p.entry?.id === capture.id);
+  const draw = ui.mount((row.type as any).type, { ...row.props, expanded: true });
+  action(draw(), "取消").onClick({ stopPropagation() {} });
+  assert.equal(action(draw(), "正在取消…").disabled, true);
+  await settle();
+  assert.equal(action(draw(), "取消").disabled, false);
+  assert.match(text(render()), /该请求已结束或不存在/);
+  assert.equal(reads, 1);
+  action(draw(), "复制请求 ID").onClick({ stopPropagation() {} });
+  await settle();
+  assert.match(text(render()), /检查剪贴板权限/);
 });
 
 test("昨天按本地日历标注全天，窄屏筛选可换行，单栏对比标注阶段", () => {

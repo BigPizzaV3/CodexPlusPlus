@@ -49,7 +49,23 @@ test("厂商余额：「用量」页只要查过就用缓存，查不到时保�
   const kept = await loadProviderBalances(async () => { throw new Error("offline"); }, { force: true });
   assert.deepEqual(kept, [deepseek]);
   assert.deepEqual(seen, [1, 1]);
+  assert.equal(cachedProviderBalances().at, cache.at);
+  assert.equal(cachedProviderBalances().failed, true);
+  assert.equal(providerBalancesFresh(cachedProviderBalances(), cache.at + 1), false);
+  assert.deepEqual(await loadProviderBalances(async () => ({ status: "failed", balances: [] })), [deepseek]);
+  assert.deepEqual(await loadProviderBalances(async () => ({ status: "ok", balances: [] }), { maxAge: null }), []);
+  assert.ok(!cachedProviderBalances().failed);
+  assert.deepEqual(seen, [1, 1, 1, 0]);
   unsubscribe();
+});
+
+test("首次读取失败不会缓存成成功的空列表，再次进入用量页会重试", async () => {
+  resetProviderBalancesForTest();
+  await loadProviderBalances(async () => { throw new Error("offline"); });
+  assert.deepEqual(cachedProviderBalances(), { balances: null, at: 0, failed: true });
+  const balances = await loadProviderBalances(async () => ({ balances: [deepseek] }), { maxAge: null });
+  assert.deepEqual(balances, [deepseek]);
+  assert.ok(!cachedProviderBalances().failed);
 });
 
 test("厂商余额：按供应商 id 取，缓存新鲜度按时间算", () => {
@@ -72,7 +88,7 @@ test("DeepSeek 等厂商的卡片余额和「用量」页共用一份查询，�
   assert.match(providers, /useProviderBalance\(entry\.id, enabled && Boolean\(entry\.balanceApi\)\)/);
   // 余额只在名字下面那一行显示一次（ProviderRowReadings），右边只留刷新入口。
   assert.doesNotMatch(providers, /ProviderBalancePoolBadge|RelayBillingPoolBadge|RelayBillingPoolLabel/);
-  assert.match(providers, /if \(vendorBalance\.balance\) vendorBalance\.refresh\(\);/);
+  assert.match(providers, /if \(entry\.balanceApi\) vendorBalance\.refresh\(\);/);
   assert.match(readFileSync(new URL("./ProviderRowReadings.tsx", import.meta.url), "utf8"), /useProviderBalance\(entry\?\.id \?\? "", /);
   // 卡片和「用量」页都走共享缓存，不各自直接调后端。
   assert.match(billingLine, /loadProviderBalances\(\(\) => invoke<[^>]+>\("load_gateway_balances"\), \{ force \}\)/);

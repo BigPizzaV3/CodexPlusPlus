@@ -73,6 +73,8 @@
 }
 
 .cx-prompts-apply-menu {
+  /* 定位完成时立即接收键盘焦点，避免减少动态效果模式延迟 visibility。 */
+  transition-property: none;
   z-index: 60;
   min-width: 224px;
   max-height: 300px;
@@ -102,7 +104,8 @@
   cursor: pointer;
 }
 
-.cx-prompts-apply-menu button:hover:not(:disabled) {
+.cx-prompts-apply-menu button:hover:not(:disabled),
+.cx-prompts-apply-menu button:focus-visible {
   background: hsl(var(--accent));
 }
 

@@ -11,12 +11,12 @@ const finish = app.indexOf(end, begin);
 assert.ok(begin >= 0 && finish > begin, "找不到请求列表筛选逻辑");
 
 // 执行页面实际的 useMemo 回调，覆盖搜索与其他本地筛选的组合。
-import { requestDispatch, requestPurpose } from "./request-purpose.ts";
+import { requestDispatch, requestPurpose, requestWasCancelled } from "./request-purpose.ts";
 const select = new Function(
-  "t", "requestPurpose", "requestDispatch",
+  "t", "requestPurpose", "requestDispatch", "requestWasCancelled",
   "entries", "query", "filter", "sessionFilter", "agentScope", "requestLogAgent", "displayNames",
   app.slice(begin + start.length, finish),
-).bind(null, (value: string) => value, requestPurpose, requestDispatch);
+).bind(null, (value: string) => value, requestPurpose, requestDispatch, requestWasCancelled);
 
 const base = {
   state: "success",
@@ -67,6 +67,28 @@ test("原有错误文本仍可匹配状态数字", () => {
   const loaded = [{ ...base, id: "error-text", statusCode: 200, error: "upstream 429" }];
   const selected = select(loaded, "429", "all", "all", "all", (entry: typeof base) => entry.agent, new Map());
   assert.deepEqual(selected.map((entry: { id: string }) => entry.id), ["error-text"]);
+});
+
+test("按请求 ID 精确定位，支持跨 Agent、状态、模型和错误的多词检索", () => {
+  assert.deepEqual(ids("  Claude   失败  unavailable "), ["503"]);
+  assert.deepEqual(ids("CODEX example-model 失败"), ["429"]);
+  assert.deepEqual(ids("含重试 成功"), ["retried"]);
+  assert.deepEqual(ids("RETRIED"), ["retried"]);
+  assert.deepEqual(ids("retrie"), []);
+  assert.deepEqual(ids("含重试 429"), []);
+});
+
+test("手动中断、尚在取消与上游流失败的状态和检索相符", () => {
+  const requests = [
+    { ...base, id: "manual", success: false, stream: true, streamOutcome: "请求已在请求日志中手动取消" },
+    { ...base, id: "failed", success: false, stream: true, error: "上游响应流空闲超时" },
+    { ...base, id: "pending", state: "running", success: false, phase: "cancelling" },
+  ];
+  const find = (query: string) => select(requests, query, "all", "all", "all", () => "codex", new Map())
+    .map((entry: { id: string }) => entry.id);
+  assert.deepEqual(find("已取消"), ["manual"]);
+  assert.deepEqual(find("流失败"), ["failed"]);
+  assert.deepEqual(find("正在取消"), ["pending"]);
 });
 
 test("搜索提示在中英文中均包含状态码", () => {

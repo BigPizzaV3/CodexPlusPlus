@@ -93,6 +93,18 @@ function loadRetrySettingsModule() {
   return mod.exports;
 }
 
+test("添加重试码整批校验，拒绝无效格式、重复项和会挤掉已有项的超限输入", () => {
+  const { retryStatusCodeUpdate } = loadRetrySettingsModule();
+  assert.deepEqual(retryStatusCodeUpdate([429], "599, 400，429 503 503"), { codes: [400, 429, 503, 599] });
+  for (const input of ["408 600", "399", "4e2", "403.0", "err", ",，", "429"]) {
+    assert.ok("error" in retryStatusCodeUpdate([429], input), input);
+  }
+  const current = Array.from({ length: 20 }, (_, i) => 500 + i);
+  assert.ok("error" in retryStatusCodeUpdate(current, "408"));
+  assert.ok("error" in retryStatusCodeUpdate(current, "429,500,502,503,504"));
+  assert.deepEqual(retryStatusCodeUpdate(current.slice(1), "408"), { codes: [408, ...current.slice(1)] });
+});
+
 test("non-transient 4xx retry codes show inline caution hint and have EN/ZH-TW translations (#3952)", () => {
   const { RequestRetrySettings, nonTransientRetryStatusCodes } = loadRetrySettingsModule();
   assert.deepEqual(nonTransientRetryStatusCodes([]), []);

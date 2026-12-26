@@ -518,6 +518,9 @@ test("用量未读到与真实零用量分别显示，失败可重试，首页�
   await settle();
   assert.equal(values()[3], 0);
   assert.ok(find(usage(), p => p.title === "这段时间还没有请求。"));
+  assert.ok(!nodes(usage()).some(n => n.props.className === "gw-chart-card"));
+  assert.ok(!nodes(usage()).some(n => n.props.role === "tablist" && n.props["aria-label"] === "明细"));
+  assert.ok(action(usage(), "清空统计"));
 });
 
 test("后端筛选为空时能清除筛选，日志加载失败时可重试，只有真正的空日志才引导接入", async () => {
