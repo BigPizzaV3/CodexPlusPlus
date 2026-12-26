@@ -98,6 +98,7 @@ mod tests {
             target("web", "https://chatgpt.com/c/00000000", 9229),
             target("other", "app://-/index.html", 9230),
             target("quick", "app://-/index.html?initialRoute=%2Fchatgpt%2Fquick-chat", 9229),
+            target("dictation", "app://-/index.html?initialRoute=%2Fglobal-dictation", 9229),
         ];
         assert!(main_page(&pages, 9229).is_err());
         pages.push(target("main", "app://-/index.html", 9229));

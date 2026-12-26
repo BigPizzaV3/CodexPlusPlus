@@ -479,6 +479,7 @@ enum AuxiliaryPage {
     AvatarOverlay,
     QuickChat,
     Spotlight,
+    GlobalDictation,
 }
 
 fn auxiliary_page(target: &CdpTarget) -> Option<AuxiliaryPage> {
@@ -500,6 +501,7 @@ fn auxiliary_page(target: &CdpTarget) -> Option<AuxiliaryPage> {
         "/chatgpt/quick-chat" | "/chatgpt/quick-chat-prewarm" => Some(AuxiliaryPage::QuickChat),
         _ if path.starts_with("/chatgpt/quick-chat/") => Some(AuxiliaryPage::QuickChat),
         "/spotlight" => Some(AuxiliaryPage::Spotlight),
+        "/global-dictation" => Some(AuxiliaryPage::GlobalDictation),
         _ => None,
     }
 }
@@ -526,7 +528,7 @@ pub fn extension_cdp_kind(target: &CdpTarget) -> Option<&'static str> {
     match auxiliary_page(target) {
         Some(AuxiliaryPage::AvatarOverlay) => Some("avatar-overlay"),
         Some(AuxiliaryPage::QuickChat) => Some("quick-chat"),
-        Some(AuxiliaryPage::Spotlight) => None,
+        Some(AuxiliaryPage::Spotlight | AuxiliaryPage::GlobalDictation) => None,
         None => Some("main"),
     }
 }
@@ -737,6 +739,8 @@ mod endpoint_tests {
         for (route, kind) in [
             ("%2Fspotlight", None),
             ("/spotlight", None),
+            ("%2Fglobal-dictation", None),
+            ("/global-dictation", None),
             ("%2Favatar-overlay%3Fx%3D1", Some("avatar-overlay")),
             ("%2Fchatgpt%2Fquick-chat-prewarm%23x", Some("quick-chat")),
         ] {
