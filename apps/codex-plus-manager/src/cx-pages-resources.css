@@ -992,12 +992,14 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .session-repair-rows .setting-row-control {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 :root .shell .session-repair-rows .app-select {
-  min-width: 220px;
+  flex: 1 1 164px;
+  min-width: 0;
 }
 
 :root .shell .session-repair-rows > .settings-autosave {

@@ -443,6 +443,9 @@
 /* ── 内容区 ──────────────────────────────────────────────────── */
 
 :root .shell .screen {
+  /* 正文的固有宽度不能撑大整页；标题栏折行后按实际高度给正文让位。 */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: max-content;
   gap: 16px;
   padding: 36px 44px 56px;
   background: hsl(var(--background));
@@ -481,9 +484,11 @@
 :root .shell .cx-page-head {
   display: flex;
   min-height: 32px;
+  flex: none;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   margin-bottom: 2px;
 }
 
@@ -494,18 +499,21 @@
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+:root .shell .cx-page-head .topbar-actions,
+:root .shell .cx-page-head .topbar-page-actions {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 :root .shell .cx-page-head .topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-:root .shell .cx-page-head .topbar-page-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  margin-left: auto;
 }
 
 /* 自动保存平时不出字，空壳不能再占一份 gap，否则右侧按钮会比别的页面靠左。 */
@@ -1265,6 +1273,29 @@
   gap: 8px;
 }
 
+/* 带多组操作的行先给名称和说明留出空间，放不下的操作另起一行靠右。 */
+:root .shell :is(.gw-pool-lists, .claude-l10n-hero, .cx-collab-page, .native-auth-control, .cx-prompts-page, .cx-skill-groups) .cx-row {
+  flex-wrap: wrap;
+  row-gap: 0;
+
+  & > .cx-row-main {
+    flex-basis: 240px;
+  }
+
+  & > .cx-row-controls {
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: auto;
+    padding-block: 8px;
+  }
+
+  & .cx-row-title {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+}
+
 :root .shell .cx-badge {
   display: inline-flex;
   height: 20px;
@@ -1361,22 +1392,22 @@
 }
 
 :root .shell .cx-stats {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
   overflow: hidden;
   border-radius: var(--cx-radius);
-  background: hsl(var(--card));
+  background: hsl(var(--cx-row-divider));
 }
 
 :root .shell .cx-stat {
   display: flex;
   min-width: 0;
+  flex: 1 1 0;
   flex-direction: column;
   gap: 4px;
   padding: 14px 13px;
-}
-
-:root .shell .cx-stat + .cx-stat {
-  border-left: 1px solid hsl(var(--cx-row-divider));
+  background: hsl(var(--card));
 }
 
 :root .shell .cx-stat-label,
@@ -1394,11 +1425,18 @@
   font-weight: 550;
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 :root .shell .cx-stat-value[data-tone="ok"] { color: hsl(var(--status-success)); }
 :root .shell .cx-stat-value[data-tone="warn"] { color: hsl(var(--status-warning)); }
 :root .shell .cx-stat-value[data-tone="danger"] { color: hsl(var(--status-error)); }
+
+@media (max-width: 760px) {
+  :root .shell .home-page .cx-stat {
+    flex-basis: 45%;
+  }
+}
 
 :root .shell .cx-empty {
   display: flex;

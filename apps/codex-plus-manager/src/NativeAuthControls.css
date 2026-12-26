@@ -45,26 +45,21 @@
   margin: 0;
 }
 /* 说明里有「需要从 Codex++ 启动」，不能被截断。 */
-:root .shell .native-auth-unlock .cx-row-detail {
+:root .shell .native-auth-unlock .cx-row-detail,
+:root .shell .native-auth-current .cx-row-detail {
   white-space: normal;
   overflow-wrap: anywhere;
-}
-:root .shell .native-auth-current > .cx-row-main {
-  flex: 0 0 auto;
 }
 :root .shell .native-auth-current .native-auth-codex-icon {
   width: 16px;
   height: 16px;
 }
 :root .shell .native-auth-current > .cx-row-controls {
-  flex: 1 1 auto;
-  justify-content: flex-end;
-  max-width: none;
-  margin-left: auto;
+  flex: 1 1 365px;
   min-width: 0;
 }
 :root .shell .native-auth-current .app-select {
-  flex: 0 1 auto;
+  flex: 1 1 100px;
   width: auto;
   max-width: 280px;
   min-width: 0;

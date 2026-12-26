@@ -2930,7 +2930,7 @@ body.gw-sorting * {
 /* 明细表 */
 .shell .gw-usage-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1.5fr) minmax(110px, 1.2fr) 64px 72px 72px 52px 96px;
+  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 72px 72px 52px 96px;
   align-items: center;
   gap: 12px;
   min-height: 48px;
@@ -3020,11 +3020,18 @@ body.gw-sorting * {
 
 /* 一个价格都没填时不占「费用」一列。 */
 .shell .gw-usage-table[data-cost="false"] .gw-usage-row {
-  grid-template-columns: minmax(150px, 1.5fr) minmax(110px, 1.2fr) 64px 72px 72px 52px;
+  grid-template-columns: minmax(0, 1.5fr) minmax(64px, 1.2fr) 64px 72px 72px 52px;
 }
 
 .shell .gw-usage-table[data-cost="false"] .gw-usage-row > :nth-child(7) {
   display: none;
+}
+
+@media (max-width: 1060px) {
+  .shell .gw-usage-row {
+    gap: 8px;
+    padding-inline: 12px;
+  }
 }
 
 @media (max-width: 900px) {

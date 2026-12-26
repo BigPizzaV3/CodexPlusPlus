@@ -293,15 +293,16 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
-  padding-right: 16px;
   border-radius: var(--cx-radius);
   background: hsl(var(--card));
 }
 
 :root .shell .cx-cache-summary .cx-stats {
   flex: 1 1 auto;
-  background: transparent;
+}
+
+:root .shell .cx-cache-summary > button {
+  margin: 12px 14px 12px auto;
 }
 
 :root .shell .cx-cache-app {
@@ -1088,21 +1089,21 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
-/* 示例提示：一行胶囊。横向可滚动的行没有最小高度，不写 flex: none 会被压成 0。 */
+/* 示例和设置说明随内容区折行，缩放后也能读到完整文字。 */
 :root .shell .cx-collab-examples {
   flex: none;
-  flex-wrap: nowrap;
-  overflow-x: auto;
 }
 
 :root .shell .cx-collab-examples > span {
-  flex: none;
-  padding: 4px 11px;
   border-radius: var(--radius-full);
   background: transparent;
   color: hsl(var(--foreground) / 0.8);
   font-size: var(--fs-body);
-  white-space: nowrap;
+}
+
+:root .shell .cx-collab-page .cx-row-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* 子 Agent 一张卡、一行一个，行间细线；展开的配置缩进接在行下面。 */
@@ -1144,6 +1145,11 @@
 :root .shell .cx-collab-page .agent-collaboration-integration {
   padding: 0;
   border: 0;
+}
+
+:root .shell .cx-collab-page .agent-collaboration-manual > summary {
+  width: auto;
+  white-space: nowrap;
 }
 
 :root .shell .cx-collab-page .agent-collaboration-manual-body {

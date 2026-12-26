@@ -1158,6 +1158,29 @@ test("两列外壳、管理页无外框；紧凑层和插件页规则带外壳�
   market.check('.shell:not(.dark) .plugin-market-icon img[data-variant="dark"]', { display: "none" });
 });
 
+test("缩放后正文能随窗口收窄，标题栏和操作折行后占用实际高度", () => {
+  cursor.check(":root .shell .screen", { "grid-template-columns": "minmax(0, 1fr)", "grid-template-rows": "max-content" });
+  cursor.check(":root .shell .cx-page-head", { flex: "none", "flex-wrap": "wrap" });
+  for (const actions of [".topbar-actions", ".topbar-page-actions"]) {
+    cursor.check(`:root .shell .cx-page-head ${actions}`, { "max-width": "100%", "flex-wrap": "wrap" });
+  }
+});
+
+test("请求日志的断点随 WebKit 字号缩放，最窄时来源和模型共用一列", () => {
+  const gateway = stylesheet("./cx-pages-gateway.css");
+  const positions = new Map<string, string>();
+  gateway.root.walkAtRules("container", (query) => {
+    if (!query.params.startsWith("request-logs ")) return;
+    assert.match(query.params, /max-width:\s*[\d.]+em\)/);
+    query.walkRules((rule) => {
+      rule.walkDecls("grid-area", (decl) => { positions.set(rule.selector, decl.value); });
+    });
+  });
+  const row = ":root .shell .request-log-page .request-log-row";
+  assert.equal(positions.get(`${row} > :nth-child(3)`), "1 / 3");
+  assert.equal(positions.get(`${row} > :nth-child(4)`), "2 / 3");
+});
+
 test("开关行只拦截文字点击，图形可操作，整行不显示手型或悬停效果", () => {
   const installs = nodes(parse(readSource("./main.tsx")), ts.isCallExpression).filter((call) => call.expression.getText() === "installSwitchOnlyClicks");
   assert.equal(installs.length, 1);

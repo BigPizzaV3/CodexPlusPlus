@@ -19,7 +19,7 @@
 /* 卡片 */
 .agent-collaboration-section { flex-shrink:0; min-width:0; padding:14px 16px; border:1px solid hsl(var(--border)); border-radius:var(--radius-md); background:hsl(var(--card)); }
 .agent-collaboration-section-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:12px; }
-.agent-collaboration-section-head>div { display:flex; min-width:0; flex-direction:column; gap:3px; }
+.agent-collaboration-section-head>div:first-child { display:flex; min-width:0; flex-direction:column; gap:3px; }
 .agent-collaboration-section-head h2 { display:flex; align-items:center; gap:8px; font-size:var(--fs-body); font-weight:600; line-height:1.4; }
 .agent-collaboration-section-head p { color:hsl(var(--muted-foreground)); font-size:var(--fs-small); line-height:1.55; overflow-wrap:anywhere; }
 .agent-collaboration-section>.agent-collaboration-hint { margin-top:10px; }
@@ -79,8 +79,8 @@
 .agent-collaboration-detail-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; }
 .agent-collaboration-detail-head>div:first-child { display:flex; align-items:center; gap:8px; }
 .agent-collaboration-detail-head h3 { font-size:var(--fs-body); }
-.agent-collaboration-detail-actions { display:flex; gap:6px; }
-.agent-collaboration-task-meta { display:grid; grid-template-columns:66px minmax(0,1fr); gap:5px 10px; margin:0; font-size:var(--fs-small); line-height:1.55; }
+.agent-collaboration-detail-actions { display:flex; flex-wrap:wrap; gap:6px; }
+.agent-collaboration-task-meta { display:grid; grid-template-columns:fit-content(35%) minmax(0,1fr); gap:5px 10px; margin:0; font-size:var(--fs-small); line-height:1.55; }
 .agent-collaboration-task-meta dt { color:hsl(var(--muted-foreground)); }
 .agent-collaboration-task-meta dd { min-width:0; margin:0; overflow-wrap:anywhere; }
 .agent-collaboration-output { display:flex; min-width:0; flex-direction:column; gap:6px; }

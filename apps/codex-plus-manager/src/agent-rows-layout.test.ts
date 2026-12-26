@@ -202,7 +202,8 @@ test("详情保留原生折叠，窄窗允许换行，路径可收缩而标签�
   }
   assert.equal(value(".gw-detail-advanced > summary svg", "right"), "100%");
   assert.equal(value(".gw-agent .gw-detail-row.gw-detail-foot", "grid-template-columns"), "minmax(0, 1fr) auto");
-  assert.equal(value(".gw-agent > .gw-agent-row.cx-row", "flex-wrap", "(max-width: 860px)"), "wrap");
+  assert.equal(value(".gw-agent > .gw-agent-row.cx-row", "flex-wrap"), "wrap");
+  assert.equal(value(".gw-agent-row .cx-row-controls", "display", "(max-width: 760px)"), "contents");
   assert.equal(value(".gw-agent-row .gw-picker-button > .gw-picker-label", "flex"), "none");
 });
 

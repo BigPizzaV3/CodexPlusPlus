@@ -70,7 +70,7 @@
 :root .shell .gw-agent > .gw-agent-row.cx-row {
   display: flex;
   min-height: 60px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   row-gap: 0;
   padding: 0 12px 0 0;
   border-bottom: 0;
@@ -80,12 +80,6 @@
   flex: 1 1 200px;
   min-width: 140px;
   overflow: hidden;
-}
-
-@media (max-width: 860px) {
-  :root .shell .gw-agent > .gw-agent-row.cx-row {
-    flex-wrap: wrap;
-  }
 }
 
 :root .shell .gw-agent > .gw-agent-row[data-clickable="true"] {
@@ -163,8 +157,11 @@
   min-width: 200px;
   max-width: 100%;
   flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 10px;
   margin-left: auto;
+  padding-block: 6px;
 }
 
 /* 右侧默认模型下拉：不铺底，像 Cursor 行尾的下拉一样只显示文字和箭头。 */
@@ -172,6 +169,22 @@
   width: auto;
   max-width: 340px;
   flex: 0 1 auto;
+}
+
+/* 小窗口把编辑配置放在名称旁，第二行留给模型和启停操作。 */
+@media (max-width: 760px) {
+  :root .shell .gw-agent > .gw-agent-row.cx-row {
+    padding-bottom: 8px;
+  }
+
+  :root .shell .gw-agent-row .cx-row-controls {
+    display: contents;
+  }
+
+  :root .shell .gw-agent-row .gw-picker {
+    flex-basis: 218px;
+    margin-left: auto;
+  }
 }
 
 :root .shell .gw-agent-row .gw-picker-button {
@@ -320,6 +333,13 @@
   color: hsl(var(--status-warning));
 }
 
+/* 五项统计在窄窗口排成三项、两项，金额和次数各自占完整的一格。 */
+@media (max-width: 840px) {
+  :root .shell .gw-usage .cx-stat {
+    flex-basis: 30%;
+  }
+}
+
 /* 图表卡：去掉旧卡片的描边，留白与其它卡片一致。 */
 :root .shell .gw-usage .gw-chart-card {
   padding: 16px 18px 14px;
@@ -350,6 +370,7 @@
 /* 标题、页签、工具条和表格同宽；页签只占自己的高度，表格卡占满剩下的高度并在卡内滚动。 */
 :root .shell .screen.request-log-screen {
   grid-template-rows: auto auto minmax(0, 1fr);
+  overflow-y: auto;
 }
 
 /* 「请求」页被拓展顶替、又切回内置页面时，页签下面多一条「使用拓展页面」横幅：它单独占一行，表格卡仍占满剩下的高度。 */
@@ -368,6 +389,18 @@
 
 :root .shell .request-log-page > :not(.request-log-card) {
   flex-shrink: 0;
+}
+
+/* 窗口放大到 150% 时筛选栏可能分成四行，收紧间距给列表留出空间。 */
+@media (max-height: 600px) {
+  :root .shell .screen.request-log-screen {
+    gap: 8px;
+    padding-bottom: 12px;
+  }
+
+  :root .shell .screen.request-log-screen > .request-log-page {
+    gap: 6px;
+  }
 }
 
 :root .shell .request-log-page .request-log-auto {
@@ -425,7 +458,8 @@
 :root .shell .request-log-page .request-log-card {
   container: request-logs / inline-size;
   display: flex;
-  min-height: 0;
+  /* 筛选标签或提示较多时允许外层滚动，避免只剩吸顶的表头。 */
+  min-height: 160px;
   flex: 1 1 auto;
   flex-direction: column;
 }
@@ -440,9 +474,11 @@
 }
 
 :root .shell .request-log-page .request-log-row {
-  grid-template-columns: 64px 48px 112px minmax(150px, 1.6fr) 72px 54px 54px 92px 60px 104px;
+  grid-template-columns: 100px 64px 96px minmax(90px, 1fr) 54px repeat(3, minmax(48px, 76px)) 56px 68px;
+  min-width: 0;
   min-height: 40px;
-  padding: 6px 14px;
+  column-gap: 6px;
+  padding: 6px 12px;
   font-size: var(--fs-body);
 }
 
@@ -544,14 +580,11 @@
   color: hsl(var(--foreground));
 }
 
-/* 默认窗口（1180 宽）内容区约 856px：时间列 100px 完整容纳隔日时间戳（12/5 22:06:10），状态列 64px，模型列弹性；中/窄屏依次隐藏重试、缓存、费用列防止横向溢出。 */
-:root .shell .request-log-page .request-log-row {
-  grid-template-columns: 100px 64px 96px minmax(110px, 1.6fr) 54px 48px 48px 66px 56px 68px;
+/* 流式状态、重试说明等本地化文本可能比数字长，不能盖到下一列。 */
+:root .shell .request-log-page .request-log-toggle,
+:root .shell .request-log-page .request-log-row > :is(.request-log-muted, .request-log-retry, .request-log-cache) {
   min-width: 0;
-}
-
-:root .shell .request-log-page .request-log-toggle {
-  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -579,9 +612,10 @@
   text-decoration: underline;
 }
 
-@container request-logs (max-width: 810px) {
+/* WebKit 页面缩放时，容器查询里的 px 和实际列宽比例不一致。用随字号缩放的 em 判断可用空间。 */
+@container request-logs (max-width: 62em) {
   :root .shell .request-log-page .request-log-row {
-    grid-template-columns: 100px 64px 92px minmax(110px, 1.6fr) 48px 48px 54px 66px;
+    grid-template-columns: 100px 64px 92px minmax(90px, 1fr) repeat(2, minmax(48px, 76px)) 54px 68px;
   }
 
   :root .shell .request-log-page .request-log-row > :nth-child(5),
@@ -594,9 +628,9 @@
   }
 }
 
-@container request-logs (max-width: 666px) {
+@container request-logs (max-width: 51em) {
   :root .shell .request-log-page .request-log-row {
-    grid-template-columns: 96px 64px 86px minmax(0, 1.6fr) 46px 46px 64px;
+    grid-template-columns: 96px 64px 86px minmax(88px, 1fr) repeat(2, minmax(46px, 76px)) 68px;
   }
 
   :root .shell .request-log-page .request-log-row > :nth-child(9) {
@@ -605,6 +639,31 @@
 
   :root .shell .request-log-page .request-log-error-cell {
     grid-column: span 2;
+  }
+}
+
+/* 缩放后来源和模型共用一列，上下对齐表头，保留输入、输出和失败原因。 */
+@container request-logs (max-width: 44em) {
+  :root .shell .request-log-page .request-log-row {
+    grid-template-columns: 64px 64px minmax(0, 1fr) repeat(2, minmax(46px, 12%)) 68px;
+    gap: 2px 6px;
+    padding-inline: 10px;
+  }
+
+  :root .shell .request-log-page .request-log-row > * {
+    grid-row: 1 / span 2;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(3) {
+    grid-area: 1 / 3;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(4) {
+    grid-area: 2 / 3;
+  }
+
+  :root .shell .request-log-page .request-log-toggle {
+    white-space: normal;
   }
 }
 
@@ -1116,17 +1175,41 @@
   gap: 10px;
 }
 
-/* 供应商列表行统一两行等高：左侧只留名称与副标题，额度 / Key 预览 / 倍率 / 余额匀到右侧辅助列，
-   各行高度保持一致且左右视觉均衡。 */
+/* 连接方式、默认模型和更多菜单按可用空间折行。 */
+:root .shell :is(.relay-management-page, .claude-providers) .cx-section-head h2 {
+  flex-shrink: 0;
+}
+
+:root .shell :is(.relay-management-page, .claude-providers) .cx-section-aside {
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* 给同行的更多菜单留出按钮和间距。 */
+:root .shell .cx-section-aside .gw-picker {
+  max-width: calc(100% - 34px);
+}
+
+@media (max-width: 760px) {
+  :root .shell .cx-section-aside .cx-connection-switch + .gw-picker {
+    width: 100%;
+  }
+}
+
+/* 额度、倍率和余额放在名称右侧，空间不足时整组移到名称下方。 */
 :root .shell .gw-pool-lists .cx-row {
   min-height: 54px;
 }
 
 :root .shell .gw-pool-lists .cx-row-main {
+  flex-wrap: wrap;
+  row-gap: 4px;
   padding: 7px 0 7px 14px;
 }
 
 :root .shell .gw-pool-lists .cx-row-copy {
+  flex-basis: 160px;
   gap: 2px;
 }
 
@@ -1139,14 +1222,18 @@
   line-height: 1.4;
 }
 
+:root .shell .gw-pool-lists .cx-row-aside {
+  max-width: 100%;
+}
+
 :root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line {
+  max-width: 100%;
   justify-content: flex-end;
-  flex-wrap: nowrap;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 3px 10px;
   margin-top: 0;
   font-size: var(--fs-small);
   line-height: 1.4;
-  white-space: nowrap;
 }
 
 :root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line code {

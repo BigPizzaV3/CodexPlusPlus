@@ -188,7 +188,7 @@ export function CxBanner({ icon, title, detail, children, tone = "info" }: {
 
 export function CxStats({ items }: { items: Array<{ label: ReactNode; value: ReactNode; hint?: ReactNode; hintTitle?: string; tone?: "ok" | "warn" | "danger" }> }) {
   return (
-    <div className="cx-stats" style={{ gridTemplateColumns: `repeat(${Math.max(items.length, 1)}, minmax(0, 1fr))` }}>
+    <div className="cx-stats">
       {items.map((item, index) => {
         const hintTitle = item.hintTitle ?? (typeof item.hint === "string" ? item.hint : undefined);
         return (

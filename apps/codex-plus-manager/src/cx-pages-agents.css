@@ -414,6 +414,7 @@
 
 :root .shell .claude-local-advanced-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 14px;
   margin: 0;
