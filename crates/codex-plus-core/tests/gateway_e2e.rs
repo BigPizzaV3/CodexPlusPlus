@@ -103,10 +103,14 @@ fn relay(
 }
 
 fn chat_sse(text: &str) -> String {
+    chat_sse_with_usage(text, json!({"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}))
+}
+
+fn chat_sse_with_usage(text: &str, usage: Value) -> String {
     [
         json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]}),
         json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}),
+        json!({"id":"c1","object":"chat.completion.chunk","model":"up","choices":[],"usage":usage}),
     ]
     .iter()
     .map(|chunk| format!("data: {chunk}\n\n"))
@@ -2202,14 +2206,18 @@ fn gateway_end_to_end() {
 
     // —— 8f. 通用 Agent（OpenCode）：Chat Completions 与 Gemini 入站都经网关转给 Chat 上游 ——
     let (generic_base, generic_seen) = mock_upstream(vec![
-        (200, "text/event-stream", chat_sse("通用流式")),
+        (200, "text/event-stream", chat_sse_with_usage("通用流式", json!({
+            "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25,
+            "prompt_tokens_details": {"cached_tokens": 7}
+        }))),
         (
             200,
             "application/json",
             json!({
                 "id": "c9", "object": "chat.completion", "model": "up",
                 "choices": [{ "index": 0, "message": { "role": "assistant", "content": "通用整段" }, "finish_reason": "stop" }],
-                "usage": { "prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12 }
+                "usage": { "prompt_tokens": 117609, "completion_tokens": 3155,
+                    "prompt_tokens_details": {"cached_tokens": 433920} }
             })
             .to_string(),
         ),
@@ -2259,7 +2267,8 @@ fn gateway_end_to_end() {
         .collect();
     assert_eq!(streamed, "通用流式");
     assert!(
-        chunks.iter().any(|chunk| chunk["usage"]["total_tokens"].as_u64() == Some(25)),
+        chunks.iter().any(|chunk| chunk["usage"]["total_tokens"] == 25
+            && chunk["usage"]["prompt_tokens"] == 20 && chunk["usage"]["prompt_tokens_details"]["cached_tokens"] == 7),
         "{text}"
     );
     {
@@ -2280,6 +2289,23 @@ fn gateway_end_to_end() {
     let completion: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(completion["object"], "chat.completion");
     assert_eq!(completion["choices"][0]["message"]["content"], "通用整段");
+    assert_eq!(completion["usage"]["prompt_tokens"], 551_529);
+    assert_eq!(completion["usage"]["total_tokens"], 554_684);
+    // 流式与非流式的实际网关日志都要保留总输入，不能用中间格式的普通输入覆盖。
+    let mut logged = Vec::new();
+    for _ in 0..50 {
+        logged = codex_plus_core::request_log::read_request_logs(100).unwrap()
+            .into_iter()
+            .filter(|entry| entry.relay_id == "generic" && entry.agent.as_deref() == Some("opencode"))
+            .filter_map(|entry| entry.usage.map(|usage| (usage.input_tokens, usage.cached_tokens)))
+            .collect();
+        if logged.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    logged.sort_unstable();
+    assert_eq!(logged, [(20, 7), (551_529, 433_920)]);
     // 工具调用：tool_calls 增量、finish_reason = tool_calls。
     let (status, text) = post(
         port,

@@ -918,13 +918,24 @@ pub(crate) fn responses_usage(usage: Option<&Value>) -> ResponsesUsage {
     };
     let input_tokens = number("/input_tokens").unwrap_or(0);
     let output_tokens = number("/output_tokens").unwrap_or(0);
+    let cached_tokens = number("/input_tokens_details/cached_tokens").unwrap_or(0);
+    let total_tokens = number("/total_tokens")
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    // Chat → Responses 的中间格式把缓存单列；只有总量精确对得上时才补回，原生 Responses 已含缓存。
+    let input_tokens = if cached_tokens > 0
+        && input_tokens.checked_add(cached_tokens).and_then(|n| n.checked_add(output_tokens)) == Some(total_tokens)
+    {
+        input_tokens + cached_tokens
+    } else {
+        input_tokens
+    };
     ResponsesUsage {
         input_tokens,
-        cached_tokens: number("/input_tokens_details/cached_tokens").unwrap_or(0),
+        cached_tokens,
         cached_tokens_known: number("/input_tokens_details/cached_tokens").is_some(),
         output_tokens,
         reasoning_tokens: number("/output_tokens_details/reasoning_tokens").unwrap_or(0),
-        total_tokens: number("/total_tokens").unwrap_or(input_tokens + output_tokens),
+        total_tokens,
     }
 }
 
