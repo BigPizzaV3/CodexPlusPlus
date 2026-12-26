@@ -63,14 +63,50 @@ impl OwnedJob {
         Ok(job)
     }
 
-    pub(super) fn terminate(&self) {
+    /// 试运行以 CREATE_SUSPENDED 启动，只在作业绑定完成后恢复其主线程，
+    /// 避免 cmd 在绑定前就派生出作业之外的进程。
+    pub(super) fn resume_suspended(&self, child: &tokio::process::Child) -> anyhow::Result<()> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows::Win32::System::Threading::{
+            GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME,
+        };
+        let pid = child.id().ok_or_else(|| std::io::Error::other("试运行进程已退出"))?;
+        // SAFETY: 只读线程快照，句柄各由一个 OwnedHandle 回收。恢复前再次核对线程归属。
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+            let _snapshot = OwnedHandle::from_raw_handle(snapshot.0);
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            Thread32First(snapshot, &mut entry)?;
+            while entry.th32OwnerProcessID != pid {
+                Thread32Next(snapshot, &mut entry)?;
+            }
+            let thread = OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID,
+            )?;
+            let _thread = OwnedHandle::from_raw_handle(thread.0);
+            anyhow::ensure!(GetProcessIdOfThread(thread) == pid, "试运行线程归属已变化");
+            anyhow::ensure!(ResumeThread(thread) == 1, "无法恢复试运行进程");
+        }
+        Ok(())
+    }
+
+    pub(super) fn terminate(&self) -> std::io::Result<()> {
         // SAFETY: this job contains only our CLI and descendants, never a desktop process.
-        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
 impl Drop for OwnedJob {
     fn drop(&mut self) {
-        self.terminate();
+        let _ = self.terminate();
     }
 }

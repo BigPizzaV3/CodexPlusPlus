@@ -7,6 +7,25 @@ type UpdateCandidate = {
   updateAvailable?: boolean;
 };
 
+type UpdateAsset = {
+  latestVersion?: string | null;
+  assetName?: string | null;
+  assetUrl?: string | null;
+  assetSha256?: string | null;
+};
+
+export function hasUpdateAsset(update?: UpdateAsset | null): update is UpdateAsset & {
+  latestVersion: string;
+  assetName: string;
+  assetUrl: string;
+} {
+  return Boolean(update?.latestVersion?.trim() && update.assetName?.trim() && update.assetUrl?.trim());
+}
+
+export function updateAssetKey(update?: UpdateAsset | null) {
+  return JSON.stringify([update?.latestVersion, update?.assetName, update?.assetSha256]);
+}
+
 type ReminderStorage = Pick<Storage, "getItem" | "setItem">;
 
 /** 存在 settings.json 里的更新提醒偏好（#1272）。 */
@@ -33,38 +52,46 @@ function localDay(now: Date): string {
 }
 
 /** 与后端 `parse_version_tag` 同规则：去掉前缀 v，取开头的数字段；解析不了返回 null。 */
-function versionParts(value: string): number[] | null {
+function versionParts(value: string): bigint[] | null {
   const digits = value.trim().replace(/^[vV]+/, "").match(/^[0-9.]+/)?.[0];
   if (!digits) return null;
-  const parts = digits.split(".").map((part) => Number.parseInt(part, 10));
-  return parts.some((part) => !Number.isFinite(part)) ? null : parts;
+  const parts = digits.split(".");
+  return parts.includes("") ? null : parts.map(BigInt);
 }
 
-/** candidate 不高于 skipped 时返回 true；版本号解析不了就只按字面相同判断。 */
-export function isVersionSkipped(candidate: string, skipped: string): boolean {
-  if (!skipped.trim()) return false;
+/** 与 Rust compare_version_tags 共用排序规则，供客户端更新和扩展市场使用。 */
+export function compareVersionTags(candidate: string, current: string): number | null {
   const left = versionParts(candidate);
-  const right = versionParts(skipped);
-  if (!left || !right) return candidate.trim() === skipped.trim();
+  const right = versionParts(current);
+  if (!left || !right) return null;
   for (let index = 0; index < Math.max(left.length, right.length); index++) {
-    const a = left[index] ?? 0;
-    const b = right[index] ?? 0;
-    if (a !== b) return a < b;
+    const a = left[index] ?? 0n;
+    const b = right[index] ?? 0n;
+    if (a !== b) return a < b ? -1 : 1;
   }
   // 与 Rust compare_version_tags 一致：同号正式版高于预发布版，忽略构建元数据。
   const prerelease = (value: string) => value.split("+", 1)[0].match(/-(.+)$/)?.[1].trim().toLowerCase();
   const a = prerelease(candidate);
-  const b = prerelease(skipped);
-  if (!a || !b) return !b;
+  const b = prerelease(current);
+  if (a === b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
   const identifiers = (value: string) => value.split(".").map(part => /^\d+$/.test(part) ? BigInt(part) : part);
   const from = identifiers(a);
   const to = identifiers(b);
   for (let index = 0; index < Math.min(from.length, to.length); index++) {
     if (from[index] === to[index]) continue;
-    if (typeof from[index] !== typeof to[index]) return typeof from[index] === "bigint";
-    return from[index] < to[index];
+    if (typeof from[index] !== typeof to[index]) return typeof from[index] === "bigint" ? -1 : 1;
+    return from[index] < to[index] ? -1 : 1;
   }
-  return from.length <= to.length;
+  return Math.sign(from.length - to.length);
+}
+
+/** candidate 不高于 skipped 时返回 true；版本号解析不了就只按字面相同判断。 */
+export function isVersionSkipped(candidate: string, skipped: string): boolean {
+  if (!skipped.trim()) return false;
+  const ordering = compareVersionTags(candidate, skipped);
+  return ordering === null ? candidate.trim() === skipped.trim() : ordering <= 0;
 }
 
 export class UpdateNotifications {

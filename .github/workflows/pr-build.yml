@@ -337,12 +337,8 @@ jobs:
       - name: Build universal macOS DMG
         if: github.event_name == 'workflow_dispatch'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION#V}"
-          VERSION="${VERSION//\//-}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then
-            VERSION="0.0.0-${GITHUB_RUN_NUMBER}"
-          fi
+          VERSION="$(node -p 'require("./apps/codex-plus-manager/package.json").version')"
+          node scripts/release-meta.mjs check "$VERSION"
           # 未设置 MACOS_SIGNING_IDENTITY，脚本自动退回 ad-hoc 签名。
           bash scripts/installer/macos/build-universal.sh "$VERSION"
 
@@ -356,8 +352,11 @@ jobs:
           test "${#apps[@]}" = "2"
           test -f "dist/macos/stage/.hidden"
           grep -qx "Codex++ 管理工具.app" "dist/macos/stage/.hidden"
+          version="$(node -p 'require("./apps/codex-plus-manager/package.json").version')"
           for app in "dist/macos/stage/Codex++.app" "dist/macos/stage/Codex++ 管理工具.app"; do
             test -f "$app/Contents/Info.plist"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$version"
             test -f "$app/Contents/PkgInfo"
             test -x "$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
             if [[ "$app" == *"管理工具.app" ]]; then
@@ -459,16 +458,21 @@ jobs:
       - name: Check native browser inspector bundle
         run: node scripts/assemble-native-browser-inspector.mjs --check
 
+      - name: Packaging and maintenance regression tests
+        run: >-
+          node --test
+          scripts/tests/release-meta.test.mjs
+          scripts/tests/release-assets.test.mjs
+          scripts/tests/local-build-processes.test.mjs
+          scripts/tests/maintenance.test.mjs
+          scripts/tests/i18n-scan.test.mjs
+
       - name: Check i18n dictionary coverage
         shell: bash
         run: |
           set -euo pipefail
-          out="$(node tools/i18n-verify.mjs 2>&1 || true)"
-          echo "$out" | grep -E '^(plain|template|  MISSING|Dictionary)' || true
-          if echo "$out" | grep -q 'MISSING from dictionary'; then
-            echo "$out"
-            exit 1
-          fi
+          report="$(node tools/i18n-verify.mjs --ci)"
+          jq -es 'length == 1 and .[0].missing == 0 and (.[0].stale | type == "number" and . >= 0 and . == floor)' <<<"$report"
 
       - name: TypeScript check
         working-directory: apps/codex-plus-manager
@@ -515,15 +519,27 @@ jobs:
           set -euo pipefail
           deb_file="$(find dist/linux -maxdepth 1 -name "*.deb" -print -quit)"
           test -n "$deb_file"
+          version="$(node -p 'require("./apps/codex-plus-manager/package.json").version')"
+          deb_version="${version/-/~}"
+          deb_version="${deb_version//-/+}"
           test "$(dpkg-deb -f "$deb_file" Package)" = "codex-plus-plus"
-          test "$(dpkg-deb -f "$deb_file" Version)" = "$(node -p 'require("./apps/codex-plus-manager/package.json").version')"
+          test "$(dpkg-deb -f "$deb_file" Version)" = "$deb_version"
+          if [[ "$version" == *-* ]]; then dpkg --compare-versions "$deb_version" lt "${version%%-*}"; fi
+          dpkg-deb -f "$deb_file" Depends | grep -F 'libayatana-appindicator3-1'
+          dpkg-deb --fsys-tarfile "$deb_file" | tar --numeric-owner -tvf - | awk '$2 != "0/0" { print; bad=1 } END { exit (NR == 0 || bad) }'
           dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus"
-          if dpkg-deb -c "$deb_file" | grep -Fq "./usr/bin/codex-plus-plus-manager"; then exit 1; fi
+          if dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus-manager"; then exit 1; fi
+          # 忽略构建机已装的开发包，核对仅依赖 control 的全新安装会带入托盘运行库。
+          LC_ALL=C apt-get -s -o Dir::State::status=/dev/null --no-install-recommends install "./$deb_file" | grep -E '^Inst lib(ayatana-)?appindicator3-1'
           sudo apt-get install -y "./$deb_file"
           test -x /usr/bin/codex-plus-plus
           dpkg -V codex-plus-plus
-          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
-          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          ldconfig -p | grep -E 'lib(ayatana-)?appindicator3\.so\.1'
+          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+            printf '%s\n' "$libraries" >&2
+            exit 1
+          fi
+          printf '%s\n' "$libraries"
       - name: Upload DEB
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -580,14 +596,18 @@ jobs:
           set -euo pipefail
           pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
           test -n "$pkg_file"
-          pacman -Qip "$pkg_file"
-          test "$(pacman -Qip "$pkg_file" | awk -F': ' '/^Name/ {print $2}')" = "codex-plus-plus"
-          test "$(pacman -Qip "$pkg_file" | awk -F': ' '/^Architecture/ {print $2}')" = "x86_64"
+          info="$(LC_ALL=C pacman -Qip "$pkg_file")"
+          printf '%s\n' "$info"
+          test "$(awk -F': ' '/^Name/ {print $2}' <<<"$info")" = "codex-plus-plus"
+          test "$(awk -F': ' '/^Architecture/ {print $2}' <<<"$info")" = "x86_64"
           # 真装一次：依赖名写错（例如 Arch 仓库里没有某个包）会在这里直接失败。
           pacman -U --noconfirm "$pkg_file"
           test -x /usr/bin/codex-plus-plus
-          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
-          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+            printf '%s\n' "$libraries" >&2
+            exit 1
+          fi
+          printf '%s\n' "$libraries"
           # epoch=1 时 makepkg 产物文件名含冒号（1:x.y.z-1），upload-artifact@v4 禁止路径中出现 ':'；
           # 与 release-assets.yml 保持一致，复制到不含冒号的统一文件名后再上传。
           version="$(node -p 'require("./apps/codex-plus-manager/package.json").version')"

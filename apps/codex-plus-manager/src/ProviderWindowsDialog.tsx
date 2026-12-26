@@ -9,7 +9,7 @@ import { intlLocale, t, tf } from "./i18n";
 import { autoCompactPercentToTokenLimit } from "./model-metadata";
 import { formatTokens, maskAccountName, parseContextWindow, parseMaxOutputTokens, type GatewayPoolEntry } from "./gateway-model";
 import { parseCompactPercent } from "./gateway-auto-compact-model";
-import { lookupPublicPrices } from "./ProviderExtrasDialog";
+import { usePublicModelLookup } from "./ProviderExtrasDialog";
 import { Avatar } from "./gateway-ui";
 import { ProviderMetaSyncPanel } from "./ProviderMetaSyncPanel";
 import { filterModels } from "./provider-sync-model";
@@ -20,9 +20,7 @@ import "./ProviderFormDialog.css";
 /** 「其它模型」那一行的键：没单独写窗口的模型用它。 */
 const FALLBACK = "";
 
-type LookupState = { state: "idle" } | { state: "loading" } | { state: "done"; found: number };
-
-/** 从上游同步填进来、保存时仍是上游值的窗口：保存后再记成「同步来的」，下次同步才会默认跟着上游更新。 */
+/** 与窗口一起提交的同步来源，后端仅给最终值一致的行做标记。 */
 export type WindowSyncPick = { model: string; window: number };
 
 /** 模型多到这个数时，表格上方给一个搜索框。 */
@@ -80,9 +78,46 @@ export function maxOutputSummary(entry: GatewayPoolEntry): string {
 
 /** 弹窗只列了部分模型（编辑弹窗里按编辑中的列表打开）时，没列出的模型原来单独写的窗口照旧带上，
  * 保存是整表替换，不能把它们丢掉。 */
+function unlistedValues(values: Record<string, number> | null | undefined, shown: string[]) {
+  const names = new Set(shown.map(model => model.toLowerCase()));
+  return Object.fromEntries(Object.entries(values ?? {}).filter(([model]) => !names.has(model.toLowerCase())));
+}
+
 export function withUnlistedWindows(entry: GatewayPoolEntry, shown: string[], windows: Record<string, number>): Record<string, number> {
-  const kept = Object.entries(entry.modelWindows ?? {}).filter(([model]) => !shown.some((item) => item.toLowerCase() === model.toLowerCase()));
-  return { ...Object.fromEntries(kept), ...windows };
+  return { ...unlistedValues(entry.modelWindows, shown), ...windows };
+}
+
+export function providerWindowSnapshot(entry: GatewayPoolEntry) {
+  return {
+    models: entry.models,
+    windows: entry.modelWindows ?? {},
+    fallback: entry.contextWindow ?? null,
+    autoCompact: { models: entry.autoCompact?.models ?? {}, fallback: entry.autoCompact?.fallback ?? null },
+    maxOutputTokens: { models: entry.modelMaxOutputTokens ?? {}, fallback: entry.maxOutputTokens ?? null },
+  };
+}
+
+/** 一列只保留有改动的单元格。首次输入时记下看到的值，未改的行始终跟随新快照。 */
+function useWindowColumn(models: string[], read: (model: string) => string, parse: (text: string) => number | null) {
+  const [edits, setEdits] = useState<Record<string, { original: string; value: string }>>({});
+  const current = Object.fromEntries([...models, FALLBACK].map(model => [model, read(model)]));
+  const values = { ...current };
+  let conflict = false;
+  for (const [model, edit] of Object.entries(edits)) {
+    if (!Object.hasOwn(current, model) || (current[model] !== edit.original && parse(current[model]) !== parse(edit.value))) {
+      conflict = true;
+    }
+    values[model] = edit.value;
+  }
+  const update = (patch: Record<string, string>) => setEdits(previous => {
+    const next = { ...previous };
+    for (const [model, value] of Object.entries(patch)) {
+      if (value === current[model]) delete next[model];
+      else next[model] = { original: previous[model]?.original ?? current[model], value };
+    }
+    return next;
+  });
+  return { values, update, dirty: Object.keys(edits).length > 0, conflict };
 }
 
 export function ProviderWindowsDialog({
@@ -113,36 +148,25 @@ export function ProviderWindowsDialog({
   noEnterAnimation?: boolean;
 }) {
   const titleId = useId();
-  const [initialRows] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = { [FALLBACK]: windowText(entry.contextWindow) };
-    for (const model of entry.models) initial[model] = windowText(ownWindow(entry, model));
-    return initial;
+  const windowColumn = useWindowColumn(entry.models,
+    model => windowText(model ? ownWindow(entry, model) : entry.contextWindow), parseContextWindow);
+  const outputColumn = useWindowColumn(entry.models,
+    model => String((model ? ownMaxOutput(entry, model) : entry.maxOutputTokens) || ""), parseMaxOutputTokens);
+  const percentColumn = useWindowColumn(entry.models,
+    model => String((model ? ownPercent(entry, model) : entry.autoCompact?.fallback) || ""), parseCompactPercent);
+  const { values: rows, update: setRows } = windowColumn;
+  const { values: maxOutputs, update: setMaxOutputs } = outputColumn;
+  const { values: percents, update: setPercents } = percentColumn;
+  const { lookup, fillPublic } = usePublicModelLookup("windows", entry.baseUrl, entry.models, rows, hits => {
+    setRows(Object.fromEntries(hits.map(([model, match]) => [model, windowText(match.context)])));
   });
-  const [rows, setRows] = useState<Record<string, string>>(initialRows);
-  // 最大输出 tokens：按模型 + 默认值，空表示沿用默认行为。
-  const [initialMaxOutputs] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = { [FALLBACK]: entry.maxOutputTokens ? String(entry.maxOutputTokens) : "" };
-    for (const model of entry.models) initial[model] = ownMaxOutput(entry, model) ? String(ownMaxOutput(entry, model)) : "";
-    return initial;
-  });
-  const [maxOutputs, setMaxOutputs] = useState<Record<string, string>>(initialMaxOutputs);
-  // 自动压缩阈值（#3100）：窗口的百分比，空表示用 Codex 默认。只在设了窗口的模型上有意义。
-  const [initialPercents] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = { [FALLBACK]: entry.autoCompact?.fallback ? String(entry.autoCompact.fallback) : "" };
-    for (const model of entry.models) initial[model] = ownPercent(entry, model) ? String(ownPercent(entry, model)) : "";
-    return initial;
-  });
-  const [percents, setPercents] = useState<Record<string, string>>(initialPercents);
-  const [lookup, setLookup] = useState<LookupState>({ state: "idle" });
   // 从上游同步：展开同步面板；填进来的值记下来做高亮，保存时还没被改掉的记成同步来的。
   const [syncOpen, setSyncOpen] = useState(upstreamSync && syncOnOpen);
   const [filled, setFilled] = useState<Record<string, number>>({});
   const [query, setQuery] = useState("");
   const shownModels = useMemo(() => filterModels(entry.models, query, (model) => model), [entry.models, query]);
-  const dirty =
-    JSON.stringify(rows) !== JSON.stringify(initialRows)
-    || JSON.stringify(maxOutputs) !== JSON.stringify(initialMaxOutputs)
-    || JSON.stringify(percents) !== JSON.stringify(initialPercents);
+  const dirty = windowColumn.dirty || outputColumn.dirty || percentColumn.dirty;
+  const conflict = windowColumn.conflict || outputColumn.conflict || percentColumn.conflict;
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
 
   // 写错的（不是 128k / 1M / 纯数字，或小于 1000）在保存前标出来。
@@ -156,20 +180,6 @@ export function ProviderWindowsDialog({
 
   // 阈值写错的同样标出来：不是 1~100 的数字。
   const invalidPercent = Object.entries(percents).filter(([, text]) => Number.isNaN(parseCompactPercent(text))).map(([model]) => model);
-
-  const fillPublic = async () => {
-    setLookup({ state: "loading" });
-    const found = await lookupPublicPrices(entry.baseUrl, entry.models);
-    const hits = Object.entries(found).filter(([, match]) => match.context);
-    if (hits.length) {
-      setRows((previous) => {
-        const next = { ...previous };
-        for (const [model, match] of hits) next[model] = windowText(match.context);
-        return next;
-      });
-    }
-    setLookup({ state: "done", found: hits.length });
-  };
 
   const fromUpstream = (model: string) => filled[model] !== undefined && parseContextWindow(rows[model] ?? "") === filled[model];
   const compactPreview = (model: string) => {
@@ -192,7 +202,7 @@ export function ProviderWindowsDialog({
         aria-label={t("上下文窗口")}
         onChange={(event) => {
           const text = event.currentTarget.value;
-          setRows((previous) => ({ ...previous, [model]: text }));
+          setRows({ [model]: text });
         }}
         placeholder={model === FALLBACK ? t("用模型自带资料") : "—"}
         spellCheck={false}
@@ -203,7 +213,7 @@ export function ProviderWindowsDialog({
         inputMode="numeric"
         onChange={(event) => {
           const text = event.currentTarget.value;
-          setMaxOutputs((previous) => ({ ...previous, [model]: text }));
+          setMaxOutputs({ [model]: text });
         }}
         placeholder={model === FALLBACK ? (entry.protocol === "anthropicMessages" ? "8192" : t("默认")) : "—"}
         spellCheck={false}
@@ -215,7 +225,7 @@ export function ProviderWindowsDialog({
           aria-label={t("自动压缩阈值")}
           onChange={(event) => {
             const text = event.currentTarget.value;
-            setPercents((previous) => ({ ...previous, [model]: text }));
+            setPercents({ [model]: text });
           }}
           placeholder={model === FALLBACK ? t("默认") : "—"}
           spellCheck={false}
@@ -236,18 +246,18 @@ export function ProviderWindowsDialog({
         data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          if (invalid.length || invalidMaxOutput.length || invalidPercent.length) return;
-          const windows: Record<string, number> = {};
+          if (busy || conflict || invalid.length || invalidMaxOutput.length || invalidPercent.length) return;
+          const windows = unlistedValues(entry.modelWindows, entry.models);
           for (const model of entry.models) {
             const value = parseContextWindow(rows[model] ?? "");
             if (value) windows[model] = value;
           }
-          const maxOutputModels: Record<string, number> = {};
+          const maxOutputModels = unlistedValues(entry.modelMaxOutputTokens, entry.models);
           for (const model of entry.models) {
             const value = parseMaxOutputTokens(maxOutputs[model] ?? "");
             if (value !== null) maxOutputModels[model] = value;
           }
-          const models: Record<string, number> = {};
+          const models = unlistedValues(entry.autoCompact?.models, entry.models);
           for (const model of entry.models) {
             const value = parseCompactPercent(percents[model] ?? "");
             if (value !== null) models[model] = value;
@@ -323,7 +333,7 @@ export function ProviderWindowsDialog({
               onFill={(preview, picked) => {
                 // 填精确数值（不用 128K 这类缩写，免得换算有误差）。
                 const picks = windowPicks(preview, picked);
-                setRows((previous) => ({ ...previous, ...Object.fromEntries(picks.map((pick) => [pick.model, String(pick.window)])) }));
+                setRows(Object.fromEntries(picks.map((pick) => [pick.model, String(pick.window)])));
                 setFilled((previous) => ({ ...previous, ...Object.fromEntries(picks.map((pick) => [pick.model, pick.window])) }));
               }}
             />
@@ -332,7 +342,7 @@ export function ProviderWindowsDialog({
 
         <footer className="pf-foot">
           <span className="pf-error">
-            {invalid.length
+            {conflict ? t("设置版本已变化，草稿无法保存。请重新打开编辑。") : invalid.length
               ? t("窗口要写成 128k、1M 或至少 1000 的数字")
               : invalidMaxOutput.length
                 ? t("最大输出 tokens 要写成正整数，或 8k / 64k 这样的写法")
@@ -341,7 +351,7 @@ export function ProviderWindowsDialog({
                   : ""}
           </span>
           <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
-          <Button disabled={busy || invalid.length > 0 || invalidMaxOutput.length > 0 || invalidPercent.length > 0} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
+          <Button disabled={busy || conflict || invalid.length > 0 || invalidMaxOutput.length > 0 || invalidPercent.length > 0} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>
     </div>,

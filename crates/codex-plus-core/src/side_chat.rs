@@ -93,14 +93,26 @@ fn trim_snapshot_rows(rows: &mut Vec<SnapshotRow>, boundary: &Value) -> anyhow::
 pub fn source_snapshot(home: &Path, payload: &Value) -> anyhow::Result<Value> {
     local_only(payload)?;
     let source_id = uuid(payload, "source_id")?;
-    let (_, bytes) = crate::rollout_file::read_rollout(home, &source_id, None)?;
-    let source_ref = json!({
+    let history = crate::rollout_file::read_rollout(home, &source_id, None)?;
+    let bytes = history.bytes;
+    let mut source_ref = json!({
         "byte_length": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        "chain_sha256": history.chain_sha256,
         "last_turn_id": payload.get("last_turn_id"), "before_turn_id": payload.get("before_turn_id"),
     });
     let mut rows =
         parse_snapshot_rows(std::str::from_utf8(&bytes).context("会话文件不是有效的 UTF-8")?)?;
     trim_snapshot_rows(&mut rows, &source_ref)?;
+    source_ref["parent_turn_id"] = json!(rows.iter().rev().find_map(|row| {
+        let payload = row.payload.as_ref()?;
+        if row.kind.as_deref() == Some("event_msg")
+            && payload.kind.as_deref() == Some("task_started")
+        {
+            payload.turn_id.as_deref()
+        } else {
+            None
+        }
+    }));
     let mut result = json!({"status":"ok", "source_id":source_id, "source_ref":source_ref});
     // Codex 26.1201 起页面在旁支出现时补采，只需要知道主历史最新一行的时间（毫秒），不传整份时间集合。
     // 任一行缺时间或解析失败都回 null，由页面按「无法确认」处理。
@@ -163,7 +175,19 @@ fn trim_source_rows(rows: &mut Vec<Value>, boundary: &Value) -> anyhow::Result<(
 
 fn read_source_rows(home: &Path, source_id: &str, payload: &Value) -> anyhow::Result<Vec<Value>> {
     let Some(reference) = payload.get("source_ref") else {
-        // 兼容本轮热更新前已经缓存在页面里的历史副本。
+        // 热更新前页面可能只缓存了旧父片原文。它没有链指纹，不能用作续接会话的分叉凭据。
+        use crate::rollout_history::{discover, header, locate_leaf, registrations};
+        let current = if registrations(home, Some(source_id))?.is_empty() {
+            discover(home, source_id, None)?
+        } else {
+            Some(locate_leaf(home, source_id)?)
+        };
+        if let Some(path) = current
+            && header(&path)?
+                .is_some_and(|meta| meta.history_base.is_some() || meta.invalid_history_base)
+        {
+            bail!("主会话已续接，无法从旧历史副本核对分叉位置；原旁支已保留");
+        }
         return parse_rows(text(payload, "source_content")?);
     };
     let length = reference["byte_length"]
@@ -171,8 +195,18 @@ fn read_source_rows(home: &Path, source_id: &str, payload: &Value) -> anyhow::Re
         .filter(|length| *length > 0)
         .context("主历史读取位置无效")?;
     let expected = text(reference, "sha256")?;
-    let (_, bytes) = crate::rollout_file::read_rollout(home, source_id, Some(length))?;
-    if bytes.len() as u64 != length || format!("{:x}", Sha256::digest(&bytes)) != expected {
+    let history = crate::rollout_file::read_rollout(home, source_id, Some(length))
+        .context("主会话历史已被改写或截断，无法核对分叉位置；原旁支已保留")?;
+    // 老版快照只固定了一个文件。续接后即使它恰好仍是有效前缀，也无法证明当时读到了叶片。
+    let chain_matches = match reference["chain_sha256"].as_str() {
+        Some(chain) => history.chain_sha256 == chain,
+        None => !history.continued,
+    };
+    let bytes = history.bytes;
+    if !chain_matches
+        || bytes.len() as u64 != length
+        || format!("{:x}", Sha256::digest(&bytes)) != expected
+    {
         bail!("主会话历史已被改写或截断，无法还原创建旁支时的内容；原旁支已保留");
     }
     let mut rows = parse_rows(std::str::from_utf8(&bytes).context("会话文件不是有效的 UTF-8")?)?;
@@ -210,10 +244,27 @@ pub fn save(home: &Path, payload: &Value) -> anyhow::Result<Value> {
         bail!("旁支还没有可保存的对话");
     }
     let mut rows = read_source_rows(home, &source_id, payload)?;
-    let meta = rows.first_mut().context("主会话历史为空")?;
-    if meta["type"] != "session_meta" || meta["payload"]["id"] != source_id {
+    let (meta, rest) = rows.split_first_mut().context("主会话历史为空")?;
+    if crate::rollout_history::session_meta_id(meta) != Some(source_id.as_str()) {
         bail!("主会话历史与来源不符");
     }
+    // 新会话独立保存整条历史。续接片的元数据覆盖早期字段，不能把旧物理片引用带到新文件。
+    let fields = meta["payload"]
+        .as_object_mut()
+        .context("主会话元数据缺失")?;
+    for row in rest.iter_mut().filter(|row| row["type"] == "session_meta") {
+        if crate::rollout_history::session_meta_id(row) != Some(source_id.as_str()) {
+            bail!("主会话历史与来源不符");
+        }
+        fields.append(
+            row["payload"]
+                .as_object_mut()
+                .context("续接分片元数据缺失")?,
+        );
+    }
+    fields.remove("history_base");
+    fields.remove("subagent_history_start_ordinal");
+    fields.remove("parent_thread_id");
     if meta["payload"]["history_mode"] != "paginated" {
         bail!("当前版本只支持保存分页历史的旁支");
     }
@@ -222,6 +273,19 @@ pub fn save(home: &Path, payload: &Value) -> anyhow::Result<Value> {
     meta["payload"]["session_id"] = json!(save_id);
     meta["payload"]["forked_from_id"] = json!(source_id);
     meta["payload"]["timestamp"] = json!(timestamp);
+    rows.retain(|row| row["type"] != "session_meta" || row["payload"]["id"] == save_id);
+    let parent_turn_id = rows.iter().rev().find_map(|row| {
+        if row["type"] == "event_msg" && row["payload"]["type"] == "task_started" {
+            row["payload"]["turn_id"].as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    });
+    if let Some(boundary) = payload["source_ref"].get("parent_turn_id")
+        && boundary.as_str() != parent_turn_id.as_deref()
+    {
+        bail!("主会话分叉位置发生变化，原旁支已保留");
+    }
     // 只更新结构字段，不替换用户消息或工具输出中出现的原会话 ID。
     for row in &mut rows {
         if row["type"] == "event_msg" && row["payload"]["thread_id"] == source_id {
@@ -330,7 +394,10 @@ pub fn save(home: &Path, payload: &Value) -> anyhow::Result<Value> {
         &format!("rollout-{filename_time}-{save_id}.jsonl"),
         &content,
     )?;
-    Ok(json!({"status":"ok", "session_id":save_id, "path":path, "turn_count":turns.len()}))
+    Ok(
+        json!({"status":"ok", "session_id":save_id, "path":path, "turn_count":turns.len(),
+        "parent_turn_id":parent_turn_id}),
+    )
 }
 
 fn parse_rows(content: &str) -> anyhow::Result<Vec<Value>> {

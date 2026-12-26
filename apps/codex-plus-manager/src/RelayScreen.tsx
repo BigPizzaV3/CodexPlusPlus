@@ -489,7 +489,7 @@ export function RelayScreen({
   /** Codex 经本地服务时在直连列表点了某家供应商的「使用」：直接静默断开并切到该直连供应商。 */
   onSwitchDirectFromGateway?: (profileId: string) => void;
   /** 直连模式下点击某个 ChatGPT 账号的「使用」：把该账号写入 Codex 登录态并切到官方直连。 */
-  onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
+  onSwitchChatgptDirect?: (accountRef: string, accountName: string, accountRevision?: string) => void;
   /** 从 Claude 等页点「在 Codex 里编辑」跳过来时直接打开对应供应商的编辑页。 */
   initialEditRelayId?: string | null;
   onConsumedEditRelay?: () => void;
@@ -539,8 +539,8 @@ export function RelayScreen({
   const detailPoolEntry = !isNewProfile && detailProfile
     ? (gatewayPayload?.pool ?? []).find((entry) => entry.linkedCodexRelay === detailProfile.id || entry.source === `codex:${detailProfile.id}`) ?? null
     : null;
-  const saveRelaySettings = async (next: BackendSettings) => {
-    return actions.saveSettingsValue(next, true);
+  const saveRelaySettings = async (next: BackendSettings, expectedRevision?: string) => {
+    return actions.saveSettingsValue(next, true, expectedRevision);
   };
   const [catalogBusy, setCatalogBusy] = useState(false);
   const checkManagedCatalog = async () => {
@@ -931,7 +931,7 @@ export function RelayScreen({
         activeOfficialDirect,
         localLoginEnabled: normalized.chatgptCompatEnabled === true,
       }) ? (
-        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={(next) => void saveRelaySettings(next)} />
+        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={saveRelaySettings} />
       ) : null}
       <SkydiveControl
         chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}

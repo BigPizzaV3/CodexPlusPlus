@@ -1,5 +1,7 @@
 //! 共享后台索引：正文留在后台，只向拓展提供用量和已完成工具回执。
-use super::{Aggregate, CacheAccounting, Query, Record, Tokens, file_identity};
+use super::{CacheAccounting, Query, Tokens, file_identity};
+#[cfg(test)]
+use super::{Aggregate, Record};
 use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -19,6 +21,7 @@ mod index_budget;
 mod live_receipts;
 mod native_endpoints;
 mod oversized;
+pub(crate) use oversized::Spool as OversizedRow;
 mod provider_cache;
 mod provider_capture;
 mod segments;
@@ -562,6 +565,7 @@ impl RequestEvidenceCache {
         }
     }
 
+    #[cfg(test)]
     fn supplement_missing_session_models(
         &self,
         sessions: &mut BTreeMap<String, Value>,
@@ -790,6 +794,7 @@ impl RequestEvidenceCache {
         (records, replay, gap)
     }
 
+    #[cfg(test)]
     fn supplement_captured(
         &mut self,
         events: &[UsageEvent],
@@ -945,6 +950,7 @@ impl RequestEvidenceCache {
         (recovered, limited)
     }
 
+    #[cfg(test)]
     fn attribute_with_cache(
         &mut self,
         events: &mut [UsageEvent],
@@ -1940,6 +1946,7 @@ impl RequestEvidenceCache {
             "logReads":self.reads,"logBytesRead":self.bytes_read})
     }
 
+    #[cfg(test)]
     fn infer_providers(
         &self,
         events: &mut [UsageEvent],
@@ -2478,6 +2485,7 @@ enum ClassificationEvidence {
 }
 
 impl ClassificationEvidence {
+    #[cfg(test)]
     fn of(event: &UsageEvent) -> Self {
         match Self::from_source(event.provider_source.as_deref(), event.context_conflicts.any()) {
             evidence @ (Self::UpstreamExact | Self::RequestExact | Self::SupplierOnly) => evidence,
@@ -2688,8 +2696,10 @@ struct FileState {
 
 #[derive(Default)]
 struct Index {
+    #[cfg(test)]
     supplier_evidence: supplier_evidence::Cache,
     collision_families: HashSet<[u8; 32]>,
+    #[cfg(test)]
     settings_path: Option<PathBuf>,
     storage_dir: Option<PathBuf>,
     files: BTreeMap<PathBuf, FileState>,
@@ -2702,34 +2712,48 @@ struct Index {
     native_cache_loaded: bool,
     native_cache_version: Option<i64>,
     provider_cache: provider_cache::ProviderCache,
+    #[cfg(test)]
     legacy_evidence: LegacyEvidenceCache,
 }
 
 #[derive(Default)]
 struct Snapshot {
     supplier_evidence: Value,
+    #[cfg(test)]
     live_requests: Vec<RequestEvidence>,
     events: Vec<UsageEvent>,
     tools: Vec<ToolRecord>,
     sessions: HashSet<String>,
     aliases: BTreeMap<String, String>,
     cursors: BTreeMap<String, (String, Tokens)>,
+    #[cfg(test)]
     files: usize,
     ignored: usize,
+    #[cfg(test)]
     compressed: usize,
+    #[cfg(test)]
     indexed: usize,
+    #[cfg(test)]
     errors: usize,
     issues: usize,
+    #[cfg(test)]
     bytes_read: u64,
+    #[cfg(test)]
     elapsed_ms: u128,
+    #[cfg(test)]
     ready: bool,
+    #[cfg(test)]
     activity_truncated: bool,
+    #[cfg(test)]
     count_cache_available: bool,
+    #[cfg(test)]
     unobserved_count_conflicts: usize,
+    #[cfg(test)]
     updated_at: i64,
     provider_names: BTreeMap<String, String>,
     session_info: BTreeMap<String, Value>,
     scope_parents: BTreeMap<String, String>,
+    #[cfg(test)]
     provider_recovery: Value,
     provider_evidence: Value,
 }
@@ -3392,6 +3416,7 @@ impl LegacyEvidenceDocument {
     }
 }
 
+#[cfg(test)]
 impl Index {
     fn supplement_legacy_evidence(&mut self, settings: &Path, snapshot: &mut Snapshot) {
         self.legacy_evidence
@@ -3440,6 +3465,7 @@ struct LegacyMatches {
 }
 
 impl LegacyEvidenceCache {
+    #[cfg(test)]
     fn apply(
         &mut self,
         document: anyhow::Result<Option<LegacyEvidenceDocument>>,
@@ -3673,6 +3699,7 @@ impl Index {
         anyhow::bail!("native evidence changed during reload")
     }
 
+    #[cfg(test)]
     fn native_evidence_available(
         &mut self,
         home: &Path,
@@ -4321,11 +4348,11 @@ impl Index {
             &snapshot.aliases,
             &self.provider_cache,
             if !snapshot.count_cache_available {
-                native_endpoints::ScanCoverage::Unavailable
+                native_endpoints::ScanCoverage::UNAVAILABLE
             } else if scan_complete {
-                native_endpoints::ScanCoverage::Complete
+                native_endpoints::ScanCoverage::COMPLETE
             } else {
-                native_endpoints::ScanCoverage::Partial(&incomplete_rollout_sessions)
+                native_endpoints::ScanCoverage::partial(&incomplete_rollout_sessions)
             },
             None,
         );
@@ -4547,6 +4574,7 @@ impl FileState {
         self.inherited_contexts.last_mut().unwrap()
     }
 
+    #[cfg(test)]
     fn read_with_budget(
         &mut self,
         path: &Path,
@@ -5924,7 +5952,10 @@ impl Snapshot {
         }
         (session, sessions)
     }
+}
 
+#[cfg(test)]
+impl Snapshot {
     fn scoped_usage(&self, requested: &str, query: &Query, bounds: Option<(i64, i64)>) -> Value {
         let (session, sessions) = self.scope_members(requested);
         let ids = ordered_scope_ids(session, &sessions);

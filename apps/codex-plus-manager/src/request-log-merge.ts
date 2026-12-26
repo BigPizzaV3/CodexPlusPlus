@@ -9,6 +9,11 @@ function requestStartedAt(entry: MergeableEntry): number {
   return entry.startedAtMs > 0 ? entry.startedAtMs : entry.timestampMs ?? 0;
 }
 
+function usageTimestamp(entry: MergeableEntry): number {
+  if (entry.state !== "running" && entry.timestampMs && entry.timestampMs > 0) return entry.timestampMs;
+  return requestStartedAt(entry);
+}
+
 /** 整页重读回来的列表：内容没变的记录沿用旧对象（行组件靠引用判断要不要重渲染），整体没变时原样返回旧数组。 */
 export function reuseRequestLogEntries<T extends MergeableEntry>(previous: T[], next: T[]): T[] {
   const previousById = new Map(previous.map((entry) => [entry.id, entry]));
@@ -31,6 +36,7 @@ export function mergeRequestLogDelta<T extends MergeableEntry>(
   delta: T[],
   limit: number,
   sinceMs: number | null | undefined,
+  untilMs?: number | null,
 ): { entries: T[]; truncated: boolean } {
   const previousById = new Map(previous.map((entry) => [entry.id, entry]));
   const incoming = new Map<string, T>();
@@ -43,8 +49,11 @@ export function mergeRequestLogDelta<T extends MergeableEntry>(
     if (incoming.has(entry.id) || entry.state === "running") continue;
     merged.push(entry);
   }
-  const inRange = sinceMs == null ? merged : merged.filter((entry) => requestStartedAt(entry) >= sinceMs);
-  inRange.sort((a, b) => b.startedAtMs - a.startedAtMs);
+  const inRange = merged.filter((entry) => {
+    const timestamp = usageTimestamp(entry);
+    return (sinceMs == null || timestamp >= sinceMs) && (untilMs == null || timestamp < untilMs);
+  });
+  inRange.sort((a, b) => requestStartedAt(b) - requestStartedAt(a));
   const truncated = inRange.length > limit;
   const entries = truncated ? inRange.slice(0, limit) : inRange;
   const unchanged = entries.length === previous.length && entries.every((entry, index) => entry === previous[index]);

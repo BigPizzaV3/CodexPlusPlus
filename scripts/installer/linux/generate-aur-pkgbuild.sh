@@ -36,6 +36,14 @@ post_install() {
 post_upgrade() {
     post_install
 }
+
+pre_remove() {
+    if [ -r /usr/lib/codex-plus-plus/pre-uninstall.sh ]; then
+        /bin/sh /usr/lib/codex-plus-plus/pre-uninstall.sh
+    else
+        echo "旧版安装包未带卸载钩子，请先在管理器中断开各 Agent 的本地网关。" >&2
+    fi
+}
 EOF
 
 cat > "$OUT_DIR/PKGBUILD" <<EOF

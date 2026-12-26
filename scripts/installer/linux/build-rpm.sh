@@ -42,8 +42,9 @@ if [ -z "$VERSION" ]; then
 fi
 VERSION="${VERSION#v}"
 VERSION="${VERSION#V}"
-RPM_VERSION="${VERSION//-/_}"
-if ! [[ "$RPM_VERSION" =~ ^[0-9A-Za-z._+]+$ ]]; then
+RPM_VERSION="${VERSION/-/~}"
+RPM_VERSION="${RPM_VERSION//-/_}"
+if ! [[ "$RPM_VERSION" =~ ^[0-9A-Za-z._+]+(~[0-9A-Za-z._+]+)?$ ]]; then
     echo "error: invalid RPM package version: $VERSION" >&2
     exit 1
 fi
@@ -171,6 +172,7 @@ without modifying the official app.asar or installation directory.
 %install
 install -Dm755 "${binary}" "%{buildroot}/usr/bin/codex-plus-plus"
 install -d "%{buildroot}/usr/lib/${PACKAGE_NAME}"
+install -Dm644 "${SCRIPT_DIR}/pre-uninstall.sh" "%{buildroot}/usr/lib/${PACKAGE_NAME}/pre-uninstall.sh"
 cp -r "${PROJECT_DIR}/dist" "%{buildroot}/usr/lib/${PACKAGE_NAME}/dist"
 if [ -f "${icon_src}" ]; then
     install -Dm644 "${icon_src}" "%{buildroot}/usr/share/icons/hicolor/512x512/apps/${PACKAGE_NAME}.png"
@@ -188,6 +190,11 @@ if [ -d /usr/share/applications ]; then
     update-desktop-database -q /usr/share/applications 2>/dev/null || true
 fi
 
+%preun
+if [ "\$1" -eq 0 ]; then
+    /bin/sh /usr/lib/codex-plus-plus/pre-uninstall.sh || exit 1
+fi
+
 %postun
 if [ -d /usr/share/icons/hicolor ]; then
     gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
@@ -198,6 +205,7 @@ fi
 
 %files
 /usr/bin/codex-plus-plus
+/usr/lib/${PACKAGE_NAME}/pre-uninstall.sh
 /usr/lib/${PACKAGE_NAME}/dist
 /usr/share/applications/${PACKAGE_NAME}.desktop
 /usr/share/icons/hicolor/512x512/apps/${PACKAGE_NAME}.png

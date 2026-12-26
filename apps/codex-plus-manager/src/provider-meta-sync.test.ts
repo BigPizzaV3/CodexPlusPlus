@@ -92,9 +92,12 @@ test("上下文窗口、思考等级的「从上游同步」并进各自的编�
   assert.match(source, /onClick=\{\(\) => setWindowsOpen\("sync"\)\}/);
   assert.match(source, /onClick=\{\(\) => setReasoningOpen\("sync"\)\}/);
   assert.equal(source.match(/upstreamSync=\{metaSyncable\}/g)?.length, 2);
-  // 保存后仍是上游值的，再按同步写一遍，记成「同步来的」。
-  assert.match(source, /"apply_gateway_provider_windows_sync", \{ id: entry\.id, picks: synced \}/);
-  assert.match(source, /"apply_gateway_provider_reasoning_sync", \{ id: entry\.id, picks: synced \}/);
+  // 最终值和同步来源必须在同一次写入提交。
+  for (const host of [source, read("CodexPoolEditHost.tsx")]) {
+    assert.match(host, /maxOutputTokens, synced, original: providerWindowSnapshot\(entry\)/);
+    assert.match(host, /"save_gateway_provider_metadata", \{ id: entry\.id, modelMetadata, synced, original \}/);
+    assert.doesNotMatch(host, /"apply_gateway_provider_(windows|reasoning)_sync"/);
+  }
   assert.doesNotMatch(source, /ProviderMetaSyncDialog/);
   const panel = read("ProviderMetaSyncPanel.tsx");
   // 打开时只预览，填入只改弹窗里的表格；初始勾选按手动值区分。

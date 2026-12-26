@@ -10,6 +10,10 @@ const MAX_JSON: u64 = 128 * 1024 * 1024;
 const MAX_ROWS: usize = 50_000;
 const MAX_INDEX: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("index too large")]
+pub struct IndexTooLarge;
+
 #[derive(Deserialize)]
 struct ExportRow {
     conversation_id: Option<String>,
@@ -56,29 +60,47 @@ impl<'de> Visitor<'de> for &mut Index {
             let Some(id) = id.filter(|id| valid_id(id)) else {
                 return Err(serde::de::Error::custom("invalid conversation id"));
             };
-            let title = row.title.map(|s| s.trim().chars().take(1024).collect::<String>());
-            self.bytes += id.len() + title.as_ref().map_or(0, String::len) + 96;
-            if self.rows.len() >= MAX_ROWS || self.bytes > MAX_INDEX {
-                return Err(serde::de::Error::custom("index too large"));
-            }
-            self.rows.push(IndexRow {
+            let mut entry = IndexRow {
                 conversation_id: id,
-                title,
-                update_time: [row.update_time, row.create_time].into_iter().flatten().find(|v| *v > 0.0 && *v < 8.64e12),
-                is_archived: row.is_archived,
-            });
+                title: Some(row.title.as_deref().unwrap_or("").trim().chars().take(1024).collect()),
+                update_time: Some([row.update_time, row.create_time].into_iter().flatten()
+                    .find(|v| *v > 0.0 && *v < 8.64e12).unwrap_or(0.0)),
+                is_archived: Some(row.is_archived.unwrap_or(false)),
+            };
+            // 按另存时的默认值和 JSON 转义计数。所有分卷合为一个数组，首行计入两端括号。
+            let encoded = serde_json::to_vec(&entry).map_err(serde::de::Error::custom)?;
+            self.bytes += encoded.len() + if self.rows.is_empty() { 2 } else { 1 };
+            // 部分分卷缺失的字段要留给前端与已导入记录合并。
+            if row.title.is_none() {
+                entry.title = None;
+            }
+            if entry.update_time == Some(0.0) && row.update_time != Some(0.0) {
+                entry.update_time = None;
+            }
+            entry.is_archived = row.is_archived;
+            self.rows.push(entry);
+            if self.too_large() {
+                return Err(serde::de::Error::custom(IndexTooLarge));
+            }
         }
         Ok(())
     }
 }
 
 impl Index {
+    fn too_large(&self) -> bool {
+        self.rows.len() > MAX_ROWS || self.bytes > MAX_INDEX
+    }
+
     fn read_part(&mut self, reader: impl Read, size: u64, remaining: &mut u64) -> Result<()> {
         ensure!(size <= *remaining, "export too large");
         // 既要限制实际字节数，也要读至 EOF 触发 ZIP 的 CRC 校验。
         let mut limited = reader.take(size + 1);
         let mut de = serde_json::Deserializer::from_reader(BufReader::new(&mut limited));
-        de.deserialize_seq(&mut *self)?;
+        let result = de.deserialize_seq(&mut *self);
+        // serde 把 Visitor 的自定义错误转为文本，向管理器保留可区分的超限原因。
+        ensure!(!self.too_large(), IndexTooLarge);
+        result?;
         de.end()?;
         ensure!(limited.limit() == 1, "incorrect export size");
         *remaining -= size;
@@ -129,7 +151,8 @@ pub fn read_export_zip<R: Read + Seek>(reader: R) -> Result<Vec<IndexRow>> {
 }
 
 pub fn encode_index(rows: &[IndexRow]) -> Result<Vec<u8>> {
-    ensure!((1..=MAX_ROWS).contains(&rows.len()), "invalid index size");
+    ensure!(!rows.is_empty(), "invalid index size");
+    ensure!(rows.len() <= MAX_ROWS, IndexTooLarge);
     for row in rows {
         ensure!(valid_id(&row.conversation_id), "invalid conversation id");
         ensure!(row.title.as_ref().is_some_and(|s| s.chars().count() <= 1024)
@@ -137,7 +160,7 @@ pub fn encode_index(rows: &[IndexRow]) -> Result<Vec<u8>> {
             && row.is_archived.is_some(), "invalid index");
     }
     let bytes = serde_json::to_vec(rows)?;
-    ensure!(bytes.len() <= MAX_INDEX, "index too large");
+    ensure!(bytes.len() <= MAX_INDEX, IndexTooLarge);
     Ok(bytes)
 }
 
@@ -176,6 +199,69 @@ mod tests {
         let mut remaining = 3;
         index.read_part(&b"[]"[..], 2, &mut remaining).unwrap();
         assert!(index.read_part(&b"[]"[..], 2, &mut remaining).is_err());
+    }
+
+    #[test]
+    fn import_counts_escaped_snapshot_bytes_across_parts_and_accepts_the_exact_limit() {
+        let parts = [
+            r#"[{"conversation_id":"test-chat-1","title":"a\"b\\c\n文","update_time":0,"is_archived":false}]"#,
+            r#"[{"conversation_id":"test-chat-2","title":"Title","update_time":123.45,"is_archived":true}]"#,
+        ];
+        let mut index = Index::default();
+        let mut remaining = MAX_JSON;
+        for part in parts {
+            index.read_part(part.as_bytes(), part.len() as u64, &mut remaining).unwrap();
+        }
+        let saved = encode_index(&index.rows).unwrap();
+        assert_eq!(index.bytes, saved.len());
+        let mut reopened = Index::default();
+        reopened.read_part(saved.as_slice(), saved.len() as u64, &mut remaining).unwrap();
+        assert_eq!(encode_index(&reopened.rows).unwrap(), saved);
+
+        // 让下一行恰好写满剩余空间，再把相同的输入缩减一个可用字节。
+        let row_bytes = serde_json::to_vec(&index.rows[0]).unwrap().len() + 1;
+        index.bytes = MAX_INDEX - row_bytes;
+        let first = parts[0];
+        index.read_part(first.as_bytes(), first.len() as u64, &mut remaining).unwrap();
+        assert_eq!(index.bytes, MAX_INDEX);
+        index.bytes = MAX_INDEX - row_bytes + 1;
+        let error = index.read_part(first.as_bytes(), first.len() as u64, &mut remaining).unwrap_err();
+        assert!(error.is::<IndexTooLarge>());
+    }
+
+    #[test]
+    fn merged_fifty_thousand_row_index_reopens_and_escaped_overflow_fails_on_import() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write_batch = |start: usize, count: usize, title: &str| -> Result<_> {
+            let path = root.path().join(format!("part-{start}.json"));
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            file.write_all(b"[")?;
+            for i in start..start + count {
+                if i > start {
+                    file.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut file, &IndexRow {
+                    conversation_id: format!("019e1f2a-aaaa-7bbb-8ccc-{i:012}"),
+                    title: Some(title.to_owned()),
+                    update_time: Some(1767123456.0),
+                    is_archived: Some(false),
+                })?;
+            }
+            file.write_all(b"]")?;
+            file.flush()?;
+            Ok(path)
+        };
+        let title = "A".repeat(206);
+        let mut merged = read_export_json(&[write_batch(0, 25_000, &title)?])?;
+        merged.extend(read_export_json(&[write_batch(25_000, 25_000, &title)?])?);
+        let snapshot = root.path().join("snapshot.json");
+        std::fs::write(&snapshot, encode_index(&merged)?)?;
+        drop(merged);
+        assert_eq!(read_export_json(&[snapshot])?.len(), MAX_ROWS);
+
+        let quoted = write_batch(0, 38_000, &"\"Chapter\" ".repeat(30))?;
+        assert!(read_export_json(&[quoted]).is_err_and(|error| error.is::<IndexTooLarge>()));
+        Ok(())
     }
 
     #[test]

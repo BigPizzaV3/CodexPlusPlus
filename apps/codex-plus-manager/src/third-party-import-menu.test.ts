@@ -55,11 +55,11 @@ describe("从第三方导入对话框", () => {
   });
 
   it("逐条勾选：已导入的标出来、不能勾；两个来源勾的一起导入，cc-switch 只导勾着的", () => {
-    assert.match(dialog, /disabled=\{busy \|\| item\.imported \|\| item\.upstream \|\| \(item\.source === "ccswitch" && ccsPathDirty\)\}/);
+    assert.match(dialog, /disabled=\{busy \|\| item\.imported \|\| item\.upstream \|\| unavailable\}/);
     assert.match(dialog, /\{item\.imported \? <em className="gw-import-badge">\{t\("已导入"\)\}<\/em> : null\}/);
-    assert.match(dialog, /if \(ccsChosen\.length\) await actions\.importCcsProviders\(bindings, ccsChosen\);\n\s*if \(plan\.magpie\.length\) await actions\.importMagpieProviders\(plan\.magpie\);/);
+    assert.match(dialog, /if \(ccsChosen\.length && !await actions\.importCcsProviders\(bindings, ccsChosen, previewRevision\)\) return;\n\s*if \(plan\.magpie\.length && !await actions\.importMagpieProviders\(plan\.magpie\)\)/);
     // 路径改了还没应用：cc-switch 那一栏的列表是旧库的，不算进这次导入。
-    assert.match(dialog, /const ccsChosen = ccsPathDirty \? \[\] : plan\.ccswitch;/);
+    assert.match(dialog, /const ccsChosen = ccsUnavailable \? \[\] : plan\.ccswitch;/);
     assert.match(dialog, /disabled=\{busy \|\| total === 0\}/);
   });
 
@@ -84,7 +84,7 @@ describe("从第三方导入对话框", () => {
     assert.match(dialog, /\{upstreamMode && upstreamItem \? renderRow\(upstreamItem\) : \(/);
     // 导入计划带上方式；当作上游那一条不靠勾选、也不能取消。
     assert.match(dialog, /const plan = importPlan\(items, picked, magpieMode\);/);
-    assert.match(dialog, /const on = !item\.imported && \(item\.upstream \|\| picked\.has\(key\)\);/);
+    assert.match(dialog, /const on = !unavailable && !item\.imported && \(item\.upstream \|\| picked\.has\(key\)\);/);
     assert.match(dialog, /disabled=\{busy \|\| item\.imported \|\| item\.upstream \|\|/);
     // 「全选未导入的」只在复制方式下管复制的那些；页签上的数字也只数可复制的供应商。
     assert.match(dialog, /const pending = upstreamMode \? \[\] : copyItems\.filter\(\(item\) => !item\.imported\);/);

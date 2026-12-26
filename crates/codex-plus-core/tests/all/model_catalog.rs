@@ -134,6 +134,11 @@ async fn model_catalog_default_identity_never_guesses_the_first_model() {
         ("", ""),
         ("default_model = 'candidate'\n", ""),
         ("model = 'root'\n", "root"),
+        ("model = 'real'\ninstructions = \"\"\"\nmodel = 'sample'\n\"\"\"\n", "real"),
+        (
+            "profile = 'work'\n[other]\nmodel = 'sample'\n[profiles.work] # active\nmodel = 'real'\n",
+            "real",
+        ),
         (
             "model = 'root'\nprofile = 'work'\n[profiles.work]\nmodel = 'profile'\n",
             "profile",

@@ -1,6 +1,6 @@
 /** 供应商的价格与独立代理：在共享供应商的详情里编辑（添加 / 编辑供应商的弹窗只管连接、Key 与模型）。
  * 价格按模型填：同一家的不同模型价格往往差好几倍。 */
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Eye, EyeOff, Pencil, Plus, RefreshCw, X } from "lucide-react";
@@ -11,11 +11,12 @@ import { AppSelect } from "./AppSelect";
 import { DIRECT_PROXY, isDirectProxy, maskAccountName, parseKeyLimit, proxyAddressError, type GatewayPoolEntry, type ProviderPrice } from "./gateway-model";
 import {
   EMPTY_PRICE_ROW,
+  applyPublicPrices,
   formatPrice,
   modelPricesFromRows,
   priceFromRow,
   priceRowFrom,
-  priceRowFromMatch,
+  priceRowsWithCurrency,
   type PriceMatch,
   type PriceRow,
 } from "./provider-form-model";
@@ -44,8 +45,41 @@ export async function lookupPublicPrices(baseUrl: string, models: string[]): Pro
 type PriceState =
   | { state: "idle" }
   | { state: "loading" }
-  | { state: "done"; found: number }
-  | { state: "error"; message: string };
+  | { state: "done"; found: number };
+
+/** 公开资料返回时，跳过已经换站、移除或在等待期间又改过的行。 */
+export function usePublicModelLookup(
+  kind: "price" | "windows",
+  baseUrl: string,
+  models: string[],
+  rows: Record<string, string | PriceRow>,
+  apply: (hits: Array<[string, PriceMatch]>) => void,
+) {
+  const [lookup, setLookup] = useState<PriceState>({ state: "idle" });
+  const latest = useRef({ baseUrl, models, rows, apply });
+  latest.current = { baseUrl, models, rows, apply };
+  const sequence = useRef(0);
+  useEffect(() => () => { sequence.current++; }, []);
+  const fillPublic = async () => {
+    if (!models.length) return;
+    const request = ++sequence.current;
+    setLookup({ state: "loading" });
+    const found = await lookupPublicPrices(baseUrl, models);
+    if (request !== sequence.current) return;
+    const current = latest.current;
+    if (baseUrl !== current.baseUrl) {
+      setLookup({ state: "idle" });
+      return;
+    }
+    const visible = new Set(current.models);
+    const hits = Object.entries(found).filter(([model, match]) =>
+      (kind === "price" || match.context) && visible.has(model)
+      && JSON.stringify(current.rows[model]) === JSON.stringify(rows[model]));
+    if (hits.length) current.apply(hits);
+    setLookup({ state: "done", found: hits.length });
+  };
+  return { lookup, fillPublic };
+}
 
 /** 「其它模型」那一行的键：没单独填价的模型用它。 */
 export const PRICE_FALLBACK_KEY = "";
@@ -81,6 +115,9 @@ export function initialPriceRows(entry: Pick<GatewayPoolEntry, "models" | "price
   for (const model of entry.models) initial[model] = priceRowFrom(entry.modelPrices?.[model]);
   for (const model of extraModels) {
     if (model && !(model in initial)) initial[model] = priceRowFrom(entry.modelPrices?.[model]);
+  }
+  for (const [model, price] of Object.entries(entry.modelPrices ?? {})) {
+    if (model && !(model in initial)) initial[model] = priceRowFrom(price);
   }
   return initial;
 }
@@ -119,27 +156,17 @@ export function ProviderPriceFields({
   onChangeCurrency: (currency: string) => void;
   onApplyMatches: (hits: Array<[string, PriceMatch]>) => void;
 }) {
-  const [price, setPrice] = useState<PriceState>({ state: "idle" });
+  const { lookup: price, fillPublic: fillPublicPrices } = usePublicModelLookup("price", baseUrl, models, rows, onApplyMatches);
   const [query, setQuery] = useState("");
   const shownModels = useMemo(() => filterModels(models, query, (model) => model), [models, query]);
-
-  const fillPublicPrices = async () => {
-    if (!models.length) return;
-    setPrice({ state: "loading" });
-    const found = await lookupPublicPrices(baseUrl, models);
-    const hits = Object.entries(found);
-    if (hits.length) {
-      onChangeCurrency("USD");
-      onApplyMatches(hits);
-    }
-    setPrice({ state: "done", found: hits.length });
-  };
+  const currencies = [...new Set([...models, FALLBACK].map(model => rows[model]?.currency || currency))];
+  const mixed = currencies.length > 1;
 
   const row = (model: string, label: ReactNode) => {
     const value = rows[model] ?? EMPTY_PRICE_ROW;
     return (
       <div className="pf-price-row pf-price-row-fast" key={model || "*"}>
-        {label}
+        {mixed ? <div className="pf-price-model">{label}<small>{value.currency || currency}</small></div> : label}
         <Input aria-label={t("输入")} inputMode="decimal" onChange={(event) => onChangeRow(model, { input: event.currentTarget.value })} placeholder="—" value={value.input} />
         <Input aria-label={t("缓存命中")} inputMode="decimal" onChange={(event) => onChangeRow(model, { cached: event.currentTarget.value })} placeholder="—" value={value.cached} />
         <Input aria-label={t("输出")} inputMode="decimal" onChange={(event) => onChangeRow(model, { output: event.currentTarget.value })} placeholder="—" value={value.output} />
@@ -158,11 +185,12 @@ export function ProviderPriceFields({
           menuWidth={140}
           onChange={onChangeCurrency}
           options={[
+            ...(mixed ? [{ value: "mixed", label: currencies.join(" / "), disabled: true }] : []),
             { value: "USD", label: "$ USD" },
             { value: "CNY", label: "¥ CNY" },
           ]}
           size="sm"
-          value={currency === "CNY" ? "CNY" : "USD"}
+          value={mixed ? "mixed" : currencies[0]}
         />
         <button className="pf-action" disabled={!models.length || price.state === "loading"} onClick={() => void fillPublicPrices()} type="button">
           <RefreshCw className={price.state === "loading" ? "animate-spin" : ""} />{t("按公开价格填写")}
@@ -347,9 +375,8 @@ export function ProviderExtrasDialog({
             if (!proxyError) onSave(entry.price ?? null, null, proxyValue);
             return;
           }
-          const perModel: Record<string, PriceRow> = { ...rows };
-          delete perModel[FALLBACK];
-          onSave(priceFromRow(rows[FALLBACK] ?? EMPTY_PRICE_ROW, currency), modelPricesFromRows(perModel, currency), entry.proxy ?? "");
+          const { price, modelPrices } = serializePriceRows(rows, currency);
+          onSave(price, modelPrices, entry.proxy ?? "");
         }}
       >
         <header className="pf-head">
@@ -368,12 +395,11 @@ export function ProviderExtrasDialog({
               baseUrl={entry.baseUrl}
               currency={currency}
               models={entry.models}
-              onApplyMatches={(hits) => setRows((previous) => {
-                const next = { ...previous };
-                for (const [model, match] of hits) next[model] = priceRowFromMatch(match);
-                return next;
-              })}
-              onChangeCurrency={setCurrency}
+              onApplyMatches={hits => setRows(previous => applyPublicPrices(previous, hits))}
+              onChangeCurrency={value => {
+                setCurrency(value);
+                setRows(previous => priceRowsWithCurrency(previous, value));
+              }}
               onChangeRow={setRow}
               rows={rows}
             />

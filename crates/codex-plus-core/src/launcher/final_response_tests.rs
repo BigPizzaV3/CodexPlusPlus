@@ -3,6 +3,7 @@ use crate::extension_gateway as extensions;
 
 fn log_fixture() -> ProxyRequestLog {
     ProxyRequestLog {
+        redaction: None,
         started: std::time::Instant::now(),
         entry: serde_json::from_value(serde_json::json!({
             "id":"forwarded-fixture","timestampMs":0,"startedAtMs":0,"durationMs":0,

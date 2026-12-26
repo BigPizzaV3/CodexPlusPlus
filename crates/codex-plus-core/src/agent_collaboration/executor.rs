@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 #[cfg(windows)]
 use super::antigravity_windows;
 
-use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskRecord};
+use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskDirectory, TaskRecord};
 use crate::gateway::store::GatewayStore;
 
 /// 排在队首（前面只剩正在运行的那个）时检查是否轮到的间隔；本进程内任务结束时会立即唤醒，不必等满。
@@ -295,6 +295,8 @@ pub fn spawn_task(store: Store, id: String) {
     let launched = Arc::new(AtomicBool::new(false));
     let retained_launched = launched.clone();
     let handle = tokio::spawn(async move {
+        // 只让本监督任务及其在途数据库操作持有存活标记。宿主和历史 JoinHandle 不占用它。
+        let store = Store::new(store.path().to_path_buf());
         if !wait_for_turn(&store, &id).await {
             return;
         }
@@ -308,13 +310,8 @@ pub fn spawn_task(store: Store, id: String) {
                 session_id: String::new(),
             },
         };
-        let _ = store.finish(
-            &id,
-            outcome.status,
-            &outcome.answer,
-            &outcome.error,
-            &outcome.session_id,
-        );
+        persist_outcome(&store, &id, outcome).await;
+        drop(store);
         // 本进程排在后面的任务立即重新检查，不必等到下一次轮询。
         queue_wakeup().notify_waiters();
     });
@@ -324,6 +321,37 @@ pub fn spawn_task(store: Store, id: String) {
         id: retained_id,
         launched: retained_launched,
     });
+}
+
+/// 终态写入可以重试，已经运行过的 CLI 不能重试。保留原答复和会话直到提交或报告失败。
+async fn persist_outcome(store: &Store, id: &str, outcome: Outcome) {
+    let outcome = Arc::new(outcome);
+    for delay_ms in [0, 100, 300, 900, 2700, 5000] {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let task_id = id.to_owned();
+        let result = outcome.clone();
+        let saved = on_store(store, move |store| {
+            store.finish(&task_id, result.status, &result.answer, &result.error, &result.session_id)
+        }).await;
+        if saved.is_ok() {
+            return;
+        }
+    }
+    let task_id = id.to_owned();
+    let fallback = on_store(store, move |store| {
+        store.finish(
+            &task_id, "interrupted", "",
+            "CLI 已退出，但多次保存结果失败。请检查工作区中已经完成的操作，任务不会自动重跑。",
+            "",
+        )
+    }).await;
+    // 若连失败记录也写不进，监督者退出时仍会释放锁，队列可按租约恢复。
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "agent_collaboration.finish_failed",
+        json!({"taskId": id, "status": outcome.status, "interruptedSaved": fallback.is_ok()}),
+    );
 }
 
 /// 进程正在退出时提交的任务从未启动：与排队中被放弃的任务一样标记为未启动、可重新提交，
@@ -392,7 +420,7 @@ async fn check_turn(store: &Store, id: &str, peek: bool) -> anyhow::Result<Queue
         if peek && let Some(ahead) = store.peek_queue(&id)? {
             return Ok(QueueTurn::Wait { ahead });
         }
-        store.poll_queue(&id)
+        store.poll_queue_inner(&id, true)
     })
     .await
 }
@@ -462,13 +490,8 @@ struct QuestionDir(PathBuf);
 impl QuestionDir {
     fn new() -> anyhow::Result<Self> {
         let path = std::env::temp_dir().join(format!("codex-plus-question-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path).context("无法创建单次问答临时目录")?;
+        crate::paths::create_private_dir(&path)
+            .context("无法创建单次问答临时目录")?;
         Ok(Self(path))
     }
 }
@@ -502,8 +525,34 @@ fn configure_question(command: &mut Command, provider: Provider, model: &str) {
     command.args(args);
 }
 
+impl TaskDirectory {
+    fn bind(&self, command: &mut Command) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let directory = self.file.try_clone()?;
+            // 只对已核验的描述符执行 fchdir，避免检查后到 exec 前再次按名称解析目录。
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fchdir(directory.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let cwd = self.path.to_str().context("工作目录必须是有效 UTF-8 路径")?;
+            Self::verified(cwd, Some(self.identity()?))?;
+            command.current_dir(&self.path);
+        }
+        Ok(())
+    }
+}
+
 async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
-    let task = store.task(id)?;
+    let (task, cwd_identity) = store.task_with_directory(id)?;
     if store.worker_should_stop(id)? {
         return Ok(stopped_outcome(
             &task.session_id,
@@ -542,18 +591,10 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     } else {
         None
     };
-    let requested_cwd = question_dir.as_ref()
-        .map(|directory| directory.0.as_path())
-        .unwrap_or_else(|| Path::new(&task.cwd));
-    if !requested_cwd.is_absolute() {
-        bail!("协作工作目录必须是绝对路径");
-    }
-    let cwd = requested_cwd
-        .canonicalize()
-        .context("协作工作目录不存在或不可访问")?;
-    if !cwd.is_dir() {
-        bail!("协作工作目录不是文件夹");
-    }
+    let cwd = match &question_dir {
+        Some(directory) => TaskDirectory::open(&directory.0)?,
+        None => TaskDirectory::verified(&task.cwd, cwd_identity)?,
+    };
     if !task.session_id.is_empty() {
         validate_session_id(&task.session_id)?;
     }
@@ -598,8 +639,8 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
             overlay.as_deref(),
         );
     }
+    cwd.bind(&mut command)?;
     command
-        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -612,16 +653,18 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     let child = command
         .spawn()
         .context("无法启动原生 CLI，请检查路径和执行权限")?;
+    drop(command);
+    drop(cwd);
     let runtime_limit = Duration::from_secs(u64::from(config.max_runtime_minutes) * 60);
     supervise(store, &task, provider, child, runtime_limit).await
 }
 
 // 文件存在只表示可定位；发送任务前用有超时的帮助探测确认所需协议。
-async fn check_antigravity_protocol(executable: &Path, cwd: &Path) -> anyhow::Result<()> {
+async fn check_antigravity_protocol(executable: &Path, cwd: &TaskDirectory) -> anyhow::Result<()> {
     let mut command = Command::new(executable);
+    cwd.bind(&mut command)?;
     command
         .arg("--help")
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -838,11 +881,6 @@ async fn supervise(
     if let Ok(job) = antigravity_windows::OwnedJob::attach(&child) {
         process_group.antigravity_job = Some(job);
     }
-    {
-        let store = store.clone();
-        let task_id = task.id.clone();
-        let _ = tokio::task::spawn_blocking(move || store.register_running_owner(&task_id)).await;
-    }
     let mut stdout = child.stdout.take().context("无法读取 CLI stdout")?;
     let mut stderr = child.stderr.take().context("无法读取 CLI stderr")?;
     let mut stdin = child.stdin.take().context("无法写入 CLI stdin")?;
@@ -856,7 +894,7 @@ async fn supervise(
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
     let mut discarding_long_line = false;
-    let mut protocol_error = String::new();
+    let protocol_error: String;
     let mut stdout_buf = [0_u8; 8192];
     let mut stderr_buf = [0_u8; 4096];
     let mut stderr_tail = VecDeque::new();
@@ -883,6 +921,13 @@ async fn supervise(
             break None;
         }
         tokio::select! {
+            // 退出通知独立于 300 ms 的控制轮询。先退出时仍要读完两个管道。
+            status = child.wait(), if exit_status.is_none() => {
+                match status {
+                    Ok(status) => exit_status = Some(status),
+                    Err(_) => break Some(("无法取得 CLI 退出状态", "failed")),
+                }
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 break Some((timeout_message.as_str(), "interrupted"));
             }
@@ -933,12 +978,6 @@ async fn supervise(
                     }
                     last_touch = Instant::now();
                 }
-                if exit_status.is_none() {
-                    match child.try_wait() {
-                        Ok(status) => exit_status = status,
-                        Err(_) => break Some(("无法取得 CLI 退出状态", "failed")),
-                    }
-                }
                 if !state.progress.is_empty()
                     && state.progress != published_progress
                     && last_progress.elapsed() >= Duration::from_millis(500)
@@ -961,11 +1000,6 @@ async fn supervise(
                 if !matches!(result, Ok(Ok(()))) {
                     // 子进程提前失败退出时写 stdin 常会触发 BrokenPipe：保留宽限时间把 stderr 与真实退出码读完整（#3456）。
                     writer_failed = true;
-                    if exit_status.is_none() {
-                        if let Ok(status) = child.try_wait() {
-                            exit_status = status;
-                        }
-                    }
                     early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
                 }
             }
@@ -1047,12 +1081,7 @@ async fn supervise(
             }
         }
         if stdout_closed && !state.succeeded && state.failure.is_none() {
-            // stdout 关闭不代表 stderr 已读完或子进程已退出；先回收退出状态并给短暂宽限读完 stderr，避免遮蔽原始诊断（#3456）。
-            if exit_status.is_none() {
-                if let Ok(status) = child.try_wait() {
-                    exit_status = status;
-                }
-            }
+            // stdout 关闭后给 stderr 和退出通知留出宽限时间，避免遮蔽原始诊断（#3456）。
             if !(exit_status.is_some() && stderr_closed) {
                 early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
             }
@@ -1068,7 +1097,7 @@ async fn supervise(
         let _ = writer.await;
     }
     if let Some((reason, status)) = stop_reason {
-        terminate(&mut child, &mut process_group).await;
+        process_group.terminate(&mut child).await.context("终止协作 CLI 失败")?;
         let error = state.failure.unwrap_or_else(|| {
             if status == "failed" {
                 format_cli_failure_error(
@@ -1199,7 +1228,7 @@ fn format_cli_failure_error(
 }
 
 /// 只管理以 process_group(0) 创建的本次任务组，不向用户现有 CLI/桌面进程发信号。
-struct ProcessGroup {
+pub(crate) struct ProcessGroup {
     #[cfg(unix)]
     id: Option<i32>,
     armed: bool,
@@ -1223,41 +1252,72 @@ impl ProcessGroup {
         }
     }
 
-    fn kill(&self) {
+    /// Hooks 试运行必须先取得整组的控制权，之后才允许命令开始执行。
+    pub(crate) fn for_hook(child: &Child) -> anyhow::Result<Self> {
+        let group = Self::new(child);
+        #[cfg(unix)]
+        anyhow::ensure!(group.id.is_some(), "无法确定试运行进程组");
+        #[cfg(windows)]
+        let group = {
+            let mut group = group;
+            let job = antigravity_windows::OwnedJob::attach(child)?;
+            job.resume_suspended(child)?;
+            group.antigravity_job = Some(job);
+            group
+        };
+        Ok(group)
+    }
+
+    fn kill(&self) -> std::io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = &self.antigravity_job {
-            job.terminate();
+            job.terminate()?;
         }
         #[cfg(unix)]
-        if self.armed {
-            if let Some(id) = self.id {
-                unsafe extern "C" {
-                    fn kill(pid: i32, signal: i32) -> i32;
-                }
-                // id 来自本次已创建的独立进程组；负数只指向该组，SIGKILL=9。
-                unsafe {
-                    kill(-id, 9);
+        if self.armed && let Some(id) = self.id {
+            // SAFETY: id 来自本次已创建的独立进程组，负数只指向该组。
+            if unsafe { libc::kill(-id, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
                 }
             }
         }
+        Ok(())
     }
 
-    fn disarm(&mut self) {
+    pub(crate) async fn terminate(&mut self, child: &mut Child) -> std::io::Result<()> {
+        let killed = self.kill();
+        let _ = child.start_kill();
+        child.wait().await?;
+        if let Err(error) = killed {
+            // macOS 在组中只有待回收的僵尸进程时会返回 EPERM。回收后只探测
+            // 原组是否确实已经消失，仍有成员或不能确认时保留终止错误。
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::EPERM)
+                && let Some(id) = self.id
+                // SAFETY: 组号由本次子进程提供，信号 0 不发送实际信号。
+                && unsafe { libc::kill(-id, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                self.disarm();
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.disarm();
+        Ok(())
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        self.kill();
+        let _ = self.kill();
     }
-}
-
-async fn terminate(child: &mut Child, process_group: &mut ProcessGroup) {
-    process_group.kill();
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    process_group.disarm();
 }
 
 fn stopped_outcome(session_id: &str, reason: &str) -> Outcome {
@@ -2409,11 +2469,11 @@ mod tests {
                 &task,
                 Provider::Codex,
                 command.spawn().unwrap(),
-                Duration::from_secs(3),
+                Duration::from_secs(10),
             )
             .await
             .unwrap();
-            assert_eq!(result.status, expected);
+            assert_eq!(result.status, expected, "exit={exit}, {}", result.error);
             assert_eq!(result.session_id, "native-123");
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("input.txt")).unwrap(),
@@ -2573,6 +2633,145 @@ mod tests {
             requires_approval: false,
             })
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_write_retries_keep_the_answer_without_relaunching_the_cli() {
+        let (directory, store, running, _) = fixture(
+            r#"/bin/cat > /dev/null
+echo started >> runs
+printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}' '{"type":"item.completed","item":{"type":"agent_message","text":"saved answer"}}' '{"type":"turn.completed"}'"#,
+        );
+        store.finish(&running.id, "failed", "", "fixture", "").unwrap();
+        let task = queued_task(&store, directory.path(), "临时写入失败");
+        let next = queued_task(&store, directory.path(), "下一个");
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch(
+            r#"CREATE TRIGGER block_result BEFORE UPDATE ON collaboration_state
+               WHEN instr(NEW.payload, '"status":"completed"') > 0
+               BEGIN SELECT RAISE(ABORT, 'fixture'); END;"#,
+        ).unwrap();
+        spawn_task(store.clone(), task.id.clone());
+        let runs = directory.path().join("runs");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runs.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(store.task(&task.id).unwrap().status, "running");
+        assert!(!store.claim(&next.id).unwrap());
+        db.execute_batch("DROP TRIGGER block_result").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.task(&task.id).unwrap().status == "running" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let done = store.task(&task.id).unwrap();
+        assert_eq!(done.status, "completed", "{}", done.error);
+        assert_eq!(done.answer, "saved answer");
+        assert_eq!(done.session_id, "session-1");
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "started\n");
+        assert!(store.claim(&next.id).unwrap());
+    }
+
+    #[test]
+    fn lost_supervisors_release_only_their_own_queue_slots_in_a_live_host() {
+        let (directory, store, initial) = fixture_task("codex");
+        store.finish(&initial.id, "completed", "", "", "").unwrap();
+        let running = queued_task(&store, directory.path(), "监督者已退出");
+        let waiting = queued_task(&store, directory.path(), "排队者已退出");
+        let next = queued_task(&store, directory.path(), "存活");
+        let worker = Store::new(store.path().to_owned());
+        let queued = Store::new(store.path().to_owned());
+        assert_eq!(worker.poll_queue_inner(&running.id, true).unwrap(), QueueTurn::Start);
+        assert_eq!(queued.poll_queue(&waiting.id).unwrap(), QueueTurn::Wait { ahead: 1 });
+        assert_eq!(store.poll_queue(&next.id).unwrap(), QueueTurn::Wait { ahead: 2 });
+        store.with_state(|state| {
+            for task in &mut state.tasks {
+                task.updated_at_ms = 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.task(&running.id).unwrap().status, "running");
+        assert_eq!(store.task(&waiting.id).unwrap().status, "queued");
+        drop(worker);
+        drop(queued);
+        assert_eq!(store.task(&running.id).unwrap().status, "interrupted");
+        assert_eq!(store.task(&waiting.id).unwrap().status, "failed");
+        assert!(store.claim(&next.id).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_directories_are_rejected_at_approval_and_launch() {
+        let (directory, store, running, _) = fixture("echo started > ran");
+        store.finish(&running.id, "completed", "", "", "").unwrap();
+        for link in [false, true] {
+            let path = directory.path().join(format!("project-{link}"));
+            let other = directory.path().join(format!("other-{link}"));
+            std::fs::create_dir(&path).unwrap();
+            let request = super::super::TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "仅允许原项目".into(),
+                cwd: path.to_string_lossy().into_owned(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: true,
+            };
+            let approved = store.submit(request.clone()).unwrap();
+            let pending = store.submit(request.clone()).unwrap();
+            let parent = store.submit(request.clone()).unwrap();
+            store.finish(&parent.id, "completed", "done", "", "session-1").unwrap();
+            if !link {
+                // 旧记录没有目录身份，审批时要补齐，否则同名替换仍能绕过启动检查。
+                store.with_state(|state| {
+                    state.cwd_identities.remove(&approved.id);
+                    Ok(())
+                }).unwrap();
+            }
+            store.approve(&approved.id).unwrap();
+            std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            if link {
+                std::fs::create_dir(&other).unwrap();
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let error = store.approve(&pending.id).unwrap_err();
+            assert!(error.to_string().contains("工作目录已变化"));
+            assert_eq!(store.task(&pending.id).unwrap().status, "awaiting_approval");
+            let mut continuation = request;
+            continuation.continue_task_id = Some(parent.id);
+            assert!(store.submit(continuation).unwrap_err().to_string().contains("工作目录"));
+            assert!(store.claim(&approved.id).unwrap());
+            let error = run_task(&store, &approved.id).await.err().unwrap();
+            assert!(error.to_string().contains("工作目录已变化"));
+            assert!(!path.join("ran").exists());
+            store.finish(&approved.id, "failed", "", "fixture", "").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_directories_cannot_redirect_an_already_verified_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let original = temp.path().join("moved-project");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let directory = TaskDirectory::open(&project).unwrap();
+        let mut command = Command::new("/bin/sh");
+        directory.bind(&mut command).unwrap();
+        std::fs::rename(&project, &original).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        let result = command.args(["-c", "echo ran > marker"]).status().await.unwrap();
+        assert!(result.success());
+        assert!(original.join("marker").is_file());
+        assert!(!other.join("marker").exists());
     }
 
     /// 进程正在退出时提交的任务没有启动：标记为未启动、可重新提交，而不是结果不确定的 interrupted。

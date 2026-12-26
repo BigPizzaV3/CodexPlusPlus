@@ -3,11 +3,14 @@
 //! 全程只读：数据库以只读方式打开（WAL 下用 immutable 兜底），rollout 只读不写。返回的是
 //! 整理过的条目（消息、工具调用、工具结果、推理摘要），不含加密推理内容与 Codex 注入的环境上下文。
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::codex_sqlite::thread_updated_at_expression;
+use crate::rollout_history::{self, RegistrationIndex};
 use anyhow::Context;
-use rusqlite::{Connection, OpenFlags, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 
 /// 一页最多取多少条，防止拓展一次把超长会话全拉进页面。
@@ -45,65 +48,111 @@ pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     Connection::open_with_flags(uri, flags).with_context(|| format!("无法只读打开 {}", path.display()))
 }
 
-pub(crate) fn table_columns(connection: &Connection) -> anyhow::Result<Vec<String>> {
+pub(crate) fn table_columns(connection: &Connection) -> anyhow::Result<HashSet<String>> {
     let mut statement = connection.prepare("PRAGMA table_info(threads)")?;
-    let columns = statement.query_map([], |row| row.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?.collect::<Result<_, _>>()?;
     Ok(columns)
 }
 
-fn open_thread_db_with_path(home: &Path) -> anyhow::Result<(PathBuf, Connection, Vec<String>)> {
+// 列表和订阅使用活动库。精确查询按目标线程的时间选择，空库或仅含别的线程的库不能遮挡它。
+fn thread_db_for(home: &Path, id: Option<&str>) -> anyhow::Result<(Connection, HashSet<String>)> {
     #[cfg(test)]
     TEST_THREAD_DB_OPENS.with(|count| count.set(count.get() + 1));
-    for path in crate::codex_sqlite::codex_session_db_paths_from_home(home) {
-        if !path.exists() {
+    let paths = crate::codex_sqlite::codex_session_db_paths_from_home(home);
+    let mut best = None;
+    for path in &paths {
+        if !path.is_file() {
             continue;
         }
-        if let Ok(connection) = open_readonly(&path) {
-            let columns = table_columns(&connection)?;
-            if columns.iter().any(|column| column == "id") && columns.iter().any(|column| column == "rollout_path") {
-                return Ok((path, connection, columns));
-            }
+        let Ok(connection) = open_readonly(path) else {
+            continue;
+        };
+        let Ok(columns) = table_columns(&connection) else {
+            continue;
+        };
+        if !columns.contains("id") || !columns.contains("rollout_path") {
+            continue;
+        }
+        if paths.len() == 1 {
+            return Ok((connection, columns));
+        }
+        let updated = thread_updated_at_expression(&columns);
+        let sql = if id.is_some() {
+            // 与正文登记使用同一排序；即使时间为 NULL，存在目标行也比没有目标行优先。
+            format!("SELECT {updated} FROM threads WHERE id = ?1 ORDER BY {updated} DESC LIMIT 1")
+        } else {
+            let created = created_ms(&columns);
+            format!("SELECT MAX(COALESCE({updated}, {created}, 0)) FROM threads")
+        };
+        let Ok(time) = connection
+            .query_row(&sql, params_from_iter(id), |row| row.get::<_, Option<i64>>(0))
+            .optional()
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(previous, _)| time > *previous) {
+            best = Some((time, (connection, columns)));
         }
     }
-    anyhow::bail!("没有找到 Codex 的会话数据库")
+    best.map(|(_, db)| db).context("没有找到 Codex 的会话数据库")
 }
 
-pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)> {
-    let (_, connection, columns) = open_thread_db_with_path(home)?;
-    Ok((connection, columns))
+pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, HashSet<String>)> {
+    thread_db_for(home, None)
+}
+
+fn created_ms(columns: &HashSet<String>) -> &'static str {
+    match (columns.contains("created_at_ms"), columns.contains("created_at")) {
+        (true, true) => "COALESCE(created_at_ms, created_at * 1000)",
+        (true, false) => "created_at_ms",
+        (false, true) => "created_at * 1000",
+        _ => "NULL",
+    }
 }
 
 /// 线程表里我们会读的列；旧版本缺的列按空值处理。
 const THREAD_COLUMNS: &[&str] = &[
-    "id", "title", "cwd", "model", "created_at", "updated_at", "archived", "first_user_message", "rollout_path", "git_branch",
+    "id", "title", "cwd", "model", "created_at", "updated_at", "archived", "first_user_message", "git_branch",
 ];
 
-fn select_list(columns: &[String]) -> String {
+fn select_list(columns: &HashSet<String>) -> String {
     THREAD_COLUMNS
         .iter()
-        .map(|column| if columns.iter().any(|existing| existing == column) { (*column).to_string() } else { format!("NULL AS {column}") })
+        .map(|&column| match column {
+            "created_at" => format!("{} AS created_at", created_ms(columns)),
+            "updated_at" if columns.contains("updated_at_ms") || columns.contains("updated_at") => {
+                format!("{} AS updated_at", thread_updated_at_expression(columns))
+            }
+            _ if columns.contains(column) => column.to_owned(),
+            _ => format!("NULL AS {column}"),
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn thread_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<String>)> {
+// sessionQuery 的既有时间单位为 Unix 秒。同一秒内的更新也要推进订阅游标。
+fn timestamp_seconds(ms: Option<i64>) -> Value {
+    match ms {
+        Some(ms) if ms % 1000 == 0 => json!(ms / 1000),
+        Some(ms) => json!(ms as f64 / 1000.0),
+        None => Value::Null,
+    }
+}
+
+fn thread_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let text = |index: usize| row.get::<_, Option<String>>(index).ok().flatten();
     let number = |index: usize| row.get::<_, Option<i64>>(index).ok().flatten();
-    let rollout = text(8);
-    Ok((
-        json!({
-            "id": text(0).unwrap_or_default(),
-            "title": text(1).unwrap_or_default(),
-            "cwd": text(2).unwrap_or_default(),
-            "model": text(3).unwrap_or_default(),
-            "createdAt": number(4),
-            "updatedAt": number(5),
-            "archived": number(6).unwrap_or(0) != 0,
-            "preview": truncate(&text(7).unwrap_or_default(), 200),
-            "gitBranch": text(9).unwrap_or_default(),
-        }),
-        rollout,
-    ))
+    Ok(json!({
+        "id": text(0).unwrap_or_default(),
+        "title": text(1).unwrap_or_default(),
+        "cwd": text(2).unwrap_or_default(),
+        "model": text(3).unwrap_or_default(),
+        "createdAt": timestamp_seconds(number(4)),
+        "updatedAt": timestamp_seconds(number(5)),
+        "archived": number(6).unwrap_or(0) != 0,
+        "preview": truncate(&text(7).unwrap_or_default(), 200),
+        "gitBranch": text(8).unwrap_or_default(),
+    }))
 }
 
 /// 会话列表：`{ search?, archived?, limit?, offset? }`，按更新时间倒序。
@@ -132,14 +181,13 @@ pub fn list_sessions(home: &Path, query: &Value) -> anyhow::Result<Value> {
         }
     }
     let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
+    let order = " ORDER BY updated_at DESC, created_at DESC, id DESC";
     let total: i64 = connection.query_row(&format!("SELECT count(*) FROM threads{filter}"), params_from_iter(values.iter()), |row| row.get(0))?;
     let sql = format!("SELECT {} FROM threads{filter}{order} LIMIT {limit} OFFSET {offset}", select_list(&columns));
     let mut statement = connection.prepare(&sql)?;
     let sessions = statement
         .query_map(params_from_iter(values.iter()), thread_value)?
         .filter_map(Result::ok)
-        .map(|(session, _)| session)
         .collect::<Vec<_>>();
     Ok(json!({ "sessions": sessions, "total": total, "offset": offset, "limit": limit }))
 }
@@ -147,7 +195,7 @@ pub fn list_sessions(home: &Path, query: &Value) -> anyhow::Result<Value> {
 /// 按条件筛会话：条件下推到 SQL，不受「最近 500 条」限制。
 /// `{ id?, cwd?（前缀）, archived?, createdAfter?, createdBefore?, limit? }`
 fn filter_sessions(home: &Path, options: &Value) -> anyhow::Result<Value> {
-    let (connection, columns) = thread_db(home)?;
+    let (connection, columns) = thread_db_for(home, options.get("id").and_then(Value::as_str))?;
     let has = |column: &str| columns.iter().any(|existing| existing == column);
     let mut conditions = Vec::new();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -168,41 +216,36 @@ fn filter_sessions(home: &Path, options: &Value) -> anyhow::Result<Value> {
         conditions.push("cwd LIKE ? ESCAPE '\\'".to_string());
         values.push(format!("{}%", cwd.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")).into());
     }
-    if has("created_at") {
-        if let Some(after) = options.get("createdAfter").and_then(Value::as_i64) {
-            conditions.push("created_at >= ?".to_string());
-            values.push(after.into());
+    if has("created_at") || has("created_at_ms") {
+        let created = created_ms(&columns);
+        if let Some(after) = options.get("createdAfter").and_then(Value::as_f64) {
+            conditions.push(format!("{created} >= ?"));
+            values.push((after * 1000.0).into());
         }
-        if let Some(before) = options.get("createdBefore").and_then(Value::as_i64) {
-            conditions.push("created_at < ?".to_string());
-            values.push(before.into());
+        if let Some(before) = options.get("createdBefore").and_then(Value::as_f64) {
+            conditions.push(format!("{created} < ?"));
+            values.push((before * 1000.0).into());
         }
     }
     let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).clamp(1, MAX_PAGE as u64);
     let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
+    let order = " ORDER BY updated_at DESC, created_at DESC, id DESC";
     let sql = format!("SELECT {} FROM threads{filter}{order} LIMIT {limit}", select_list(&columns));
     let mut statement = connection.prepare(&sql)?;
     let sessions = statement
         .query_map(params_from_iter(values.iter()), thread_value)?
         .filter_map(Result::ok)
-        .map(|(session, _)| session)
         .collect::<Vec<_>>();
     Ok(Value::Array(sessions))
 }
 
-fn find_thread(home: &Path, id: &str) -> anyhow::Result<(Value, Option<PathBuf>)> {
-    let (connection, columns) = thread_db(home)?;
-    let sql = format!("SELECT {} FROM threads WHERE id = ?1", select_list(&columns));
-    let (session, rollout) = connection
-        .query_row(&sql, [id], thread_value)
-        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))?;
-    Ok((session, rollout.filter(|path| !path.is_empty()).map(PathBuf::from)))
-}
-
 /// 单个会话的元信息。
 pub fn get_session(home: &Path, id: &str) -> anyhow::Result<Value> {
-    Ok(find_thread(home, id)?.0)
+    let (connection, columns) = thread_db_for(home, Some(id))?;
+    let sql = format!("SELECT {} FROM threads WHERE id = ?1", select_list(&columns));
+    connection
+        .query_row(&sql, [id], thread_value)
+        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))
 }
 
 fn truncate(text: &str, limit: usize) -> String {
@@ -249,13 +292,10 @@ fn output_text(output: &Value) -> String {
 /// 把 rollout 整理成事件日志：`{ type, seq, time, data }`，seq 从 0 连续编号。
 /// 类型：`turn/start`、`user/message`、`assistant/message`、`assistant/reasoning`、`tool/call`、`tool/result`、
 /// `turn/complete`（含耗时）、`turn/aborted`（含原因）、`token/usage`、`session/compacted`。
-fn parse_rollout_line(line: &str, base_seq: usize, turn: &mut String, events: &mut Vec<Value>) {
+fn parse_rollout_event(event: &Value, base_seq: usize, turn: &mut String, events: &mut Vec<Value>) {
     let push = |events: &mut Vec<Value>, kind: &str, time: &str, data: Value| {
         let seq = base_seq + events.len();
         events.push(json!({ "type": kind, "seq": seq, "time": time, "data": data }));
-    };
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
-        return;
     };
     let payload = &event["payload"];
     let time = event.get("timestamp").and_then(Value::as_str).unwrap_or_default();
@@ -338,67 +378,46 @@ fn parse_rollout_line(line: &str, base_seq: usize, turn: &mut String, events: &m
 }
 
 mod rollout_cache;
-use rollout_cache::cached_rollout_events;
 
-/// 线程 rollout 路径缓存：(home, thread_id) → (db_path, db+wal 文件指纹, rollout_path)。
-/// 仅在数据库主文件与 WAL 文件指纹未变且 rollout 仍存在时跳过打开 SQLite。
-const ROLLOUT_PATH_CACHE_LIMIT: usize = 256;
-type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
-type DbStamp = (FileStamp, FileStamp);
-type CachedRolloutPath = (PathBuf, DbStamp, PathBuf);
-static ROLLOUT_PATH_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<(
-        std::collections::HashMap<(PathBuf, String), CachedRolloutPath>,
-        std::collections::VecDeque<(PathBuf, String)>,
-    )>,
-> = std::sync::LazyLock::new(Default::default);
-
-fn file_stamp(path: &Path) -> FileStamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+pub(crate) fn registration_index(home: &Path) -> anyhow::Result<Arc<RegistrationIndex>> {
+    RegistrationIndex::snapshot(
+        home,
+        || crate::codex_sqlite::thread_reference_db_candidates(home),
+        || {
+            #[cfg(test)]
+            TEST_THREAD_DB_OPENS.with(|count| count.set(count.get() + 1));
+            RegistrationIndex::load(crate::codex_sqlite::codex_session_db_paths_from_home(home))
+        },
+    )
 }
 
-fn db_file_stamp(db_path: &Path) -> DbStamp {
-    let mut wal = db_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    (file_stamp(db_path), file_stamp(Path::new(&wal)))
+struct SessionReader<'a> {
+    home: &'a Path,
+    registrations: Arc<RegistrationIndex>,
+    fragments: Option<rollout_history::HistoryIndex>,
 }
 
-fn rollout_path_for_thread(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
-    let key = (home.to_path_buf(), id.to_string());
-    {
-        let cache = ROLLOUT_PATH_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((db_path, cached_stamp, rollout_path)) = cache.0.get(&key)
-            && db_file_stamp(db_path) == *cached_stamp
-            && rollout_path.is_file()
-        {
-            return Ok(rollout_path.clone());
+impl<'a> SessionReader<'a> {
+    fn new(home: &'a Path) -> anyhow::Result<Self> {
+        Ok(Self { home, registrations: registration_index(home)?, fragments: None })
+    }
+
+    fn window(&mut self, id: &str, required_from: usize) -> anyhow::Result<(usize, Arc<Vec<Value>>)> {
+        let leaf = self.registrations.path_for(self.home, id)?;
+        let mut file = std::fs::File::open(&leaf)?;
+        let meta = rollout_history::checked_file_header(&leaf, id, &mut file)?;
+        // 一次跨会话搜索最多遍历一次会话目录，普通单片的轮询完全跳过目录扫描。
+        if self.fragments.is_none() && meta.as_ref().is_some_and(|meta| meta.history_base.is_some()) {
+            self.fragments = Some(rollout_history::HistoryIndex::new(rollout_history::files(self.home)?));
         }
-    }
-    let (db_path, connection, _) = open_thread_db_with_path(home)?;
-    let rollout: Option<String> = connection
-        .query_row("SELECT rollout_path FROM threads WHERE id = ?1", [id], |row| row.get(0))
-        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))?;
-    let rollout = rollout
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
-    let stamp = db_file_stamp(&db_path);
-    let mut cache = ROLLOUT_PATH_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (map, order) = &mut *cache;
-    if map.insert(key.clone(), (db_path, stamp, rollout.clone())).is_none() {
-        order.push_back(key);
-    }
-    while order.len() > ROLLOUT_PATH_CACHE_LIMIT {
-        if let Some(oldest) = order.pop_front() {
-            map.remove(&oldest);
+        let history = self.fragments.as_ref().unwrap_or(&rollout_history::HistoryIndex::default())
+            .resolve_from_header(id, &leaf, meta)?;
+        history.require_complete()?;
+        for segment in &history.segments {
+            self.registrations.verify(self.home, id, &segment.path)?;
         }
+        rollout_cache::history_window(file, id, &history.segments, required_from)
     }
-    Ok(rollout)
 }
 
 fn clone_event(event: &Value) -> Value {
@@ -407,16 +426,17 @@ fn clone_event(event: &Value) -> Value {
     event.clone()
 }
 
-fn session_events(home: &Path, id: &str) -> anyhow::Result<(Value, std::sync::Arc<Vec<Value>>)> {
-    let (session, rollout) = find_thread(home, id)?;
-    let rollout = rollout.with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
-    let events = cached_rollout_events(&rollout)?;
-    Ok((session, events))
+/// 订阅在游标前一条事件上留一个标记，等长改写、截短后又增长也能发现。
+/// 只比较事件本身，缓存淘汰、扩容或正常追加不会使游标失效。
+fn event_anchor(event: &Value) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    event.hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
-fn session_events_only(home: &Path, id: &str) -> anyhow::Result<std::sync::Arc<Vec<Value>>> {
-    let rollout = rollout_path_for_thread(home, id)?;
-    cached_rollout_events(&rollout)
+fn session_events_only(home: &Path, id: &str) -> anyhow::Result<Arc<Vec<Value>>> {
+    Ok(SessionReader::new(home)?.window(id, 0)?.1)
 }
 
 /// 事件里可供文本检索的内容。
@@ -494,7 +514,9 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
         "listSessions" => list_sessions(home, &options)?["sessions"].take(),
         "filterSessions" => filter_sessions(home, &options)?,
         "readSession" => {
-            let (session, events) = session_events(home, &id_param()?)?;
+            let id = id_param()?;
+            let session = get_session(home, &id)?;
+            let events = session_events_only(home, &id)?;
             json!({ "session": session, "events": events.as_ref() })
         }
         "readTitle" => {
@@ -511,22 +533,26 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             let types = type_filter(&options);
             let (offset, limit) = page(&options, 100);
             let from_end = options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false);
-            let path = rollout_path_for_thread(home, &id_param()?)?;
-            let (first, events) = if from_end && types.is_none() && offset == 0 && limit == 1 {
-                (0, rollout_cache::cached_rollout_tail(&path)?)
+            let required_from = if from_end && types.is_none() && offset == 0 && limit == 1 {
+                usize::MAX
             } else if !from_end && types.is_none() {
                 // 预热发现新事件时会按绝对偏移往前回补。按类型筛选后的偏移不再等于 seq。
-                rollout_cache::cached_rollout_window(&path, offset)?
+                offset
             } else {
-                (0, cached_rollout_events(&path)?)
+                0
             };
+            let (first, events) = SessionReader::new(home)?.window(&id_param()?, required_from)?;
             let matched = events.iter().filter(|event| matches_types(event, &types));
             let light = |event: &Value| lightweight(clone_event(event));
             if from_end {
                 // watcher 只要末尾一条，不用在每次注入时收集整份会话的事件引用。
                 let mut page: Vec<_> = matched.rev().skip(offset).take(limit).map(light).collect();
                 page.reverse();
-                Value::Array(page)
+                if options["withCursor"] == true && types.is_none() && offset == 0 {
+                    json!({ "events": page, "tail": first + events.len(), "anchor": events.last().map(event_anchor) })
+                } else {
+                    Value::Array(page)
+                }
             } else {
                 Value::Array(matched.skip(offset - first).take(limit).map(light).collect())
             }
@@ -548,11 +574,22 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
         }
         "readEventsSince" => {
             let seq = options.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let path = rollout_path_for_thread(home, &id_param()?)?;
-            let (first, events) = rollout_cache::cached_rollout_window(&path, seq)?;
+            let with_cursor = options["withCursor"] == true;
+            let start = if with_cursor { seq.saturating_sub(1) } else { seq };
+            let (first, events) = SessionReader::new(home)?.window(&id_param()?, start)?;
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).min(MAX_PAGE as u64) as usize;
             let slice = events.get(seq - first..).unwrap_or(&[]);
-            Value::Array(slice.iter().take(limit).map(clone_event).collect())
+            let page = &slice[..slice.len().min(limit)];
+            if with_cursor {
+                let previous = (seq - first).checked_sub(1).and_then(|index| events.get(index)).map(event_anchor);
+                let reset = options["anchor"].as_str().is_some_and(|anchor| Some(anchor) != previous.as_deref());
+                let anchor = page.last().map(event_anchor).or(previous);
+                let mut result = json!({ "tail": first + events.len(), "anchor": anchor, "reset": reset });
+                result["events"] = Value::Array(if reset { vec![] } else { page.iter().map(clone_event).collect() });
+                result
+            } else {
+                Value::Array(page.iter().map(clone_event).collect())
+            }
         }
         "readEvent" => {
             let events = session_events_only(home, &id_param()?)?;
@@ -583,9 +620,12 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
                 Some(id) => vec![id.to_string()],
                 None => all_session_ids(home, options.get("archived").and_then(Value::as_bool).unwrap_or(false))?
             };
+            let mut reader = SessionReader::new(home)?;
             let mut matches = Vec::new();
+            let mut incomplete = false;
             for id in sessions {
-                let Ok(events) = session_events_only(home, &id) else {
+                let Ok((_, events)) = reader.window(&id, 0) else {
+                    incomplete = true;
                     continue;
                 };
                 for event in events.iter() {
@@ -598,7 +638,11 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
                 }
             }
             let next = (matches.len() > offset + limit).then(|| (offset + limit).to_string());
-            json!({ "items": matches.into_iter().skip(offset).take(limit).collect::<Vec<_>>(), "nextCursor": next })
+            let mut result = json!({ "items": matches.into_iter().skip(offset).take(limit).collect::<Vec<_>>(), "nextCursor": next });
+            if incomplete {
+                result["incomplete"] = Value::Bool(true);
+            }
+            result
         }
         other => anyhow::bail!("会话查询没有方法 {other}"),
     })
@@ -613,8 +657,11 @@ fn all_session_ids(home: &Path, archived: bool) -> anyhow::Result<Vec<String>> {
     } else {
         ""
     };
-    let order = if has("updated_at") { " ORDER BY updated_at DESC" } else { "" };
-    let mut statement = connection.prepare(&format!("SELECT id FROM threads{filter}{order}"))?;
+    let updated = thread_updated_at_expression(&columns);
+    let created = created_ms(&columns);
+    let mut statement = connection.prepare(&format!(
+        "SELECT id FROM threads{filter} ORDER BY {updated} DESC, {created} DESC, id DESC"
+    ))?;
     let ids = statement.query_map([], |row| row.get::<_, String>(0))?.filter_map(Result::ok).collect();
     Ok(ids)
 }

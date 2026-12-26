@@ -64,6 +64,28 @@ describe("gateway model default patch (#3058)", () => {
     assert.equal(value.versionOptions[0].options, originalOptions);
   });
 
+  it("restores native defaults after changing only the gateway default, respecting native replacements", () => {
+    const catalog = { model: "provider-a/model-a", default_model: "provider-a/model-a" };
+    const patch = runtime(catalog);
+    const versions = [{ id: "latest", defaultModelSlug: "native", options: [{ model: "native" }] }];
+    const value = { defaultModelSlug: "native", default_model: "native", versionOptions: versions };
+    assert.equal(patch(value, allowed), true);
+    assert.equal(value.defaultModelSlug, catalog.model);
+    assert.equal(value.versionOptions[0].options[0].model, catalog.model);
+    catalog.default_model = "provider-a/model-b";
+    assert.equal(patch(value, allowed), true);
+    assert.equal(value.defaultModelSlug, catalog.default_model);
+    assert.equal(value.versionOptions[0].defaultModelSlug, catalog.default_model);
+    assert.equal(value.versionOptions[0].options[0].model, catalog.default_model);
+    assert.equal(patch(value, allowed), false);
+    value.default_model = "changed-by-native";
+    assert.equal(patch(value, null), true);
+    assert.equal(value.defaultModelSlug, "native");
+    assert.equal(value.default_model, "changed-by-native");
+    assert.equal(value.versionOptions, versions);
+    assert.equal(value.versionOptions[0].options[0].model, "native");
+  });
+
   it("does nothing when every default already belongs to the gateway catalog", () => {
     const patch = runtime({ model: "provider-a/model-a" });
     const value = {

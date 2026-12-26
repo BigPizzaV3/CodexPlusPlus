@@ -180,13 +180,11 @@ fn create_diagnostic_directory(path: &Path) -> Result<PathBuf> {
         .parent()
         .context("diagnostic directory has no parent")?
         .canonicalize()?;
-    let mut temporary_roots = vec![std::env::temp_dir().canonicalize()?];
+    let in_temp = parent.starts_with(std::env::temp_dir().canonicalize()?);
     #[cfg(unix)]
-    if let Ok(path) = Path::new("/tmp").canonicalize() {
-        temporary_roots.push(path);
-    }
+    let in_temp = in_temp || Path::new("/tmp").canonicalize().is_ok_and(|root| parent.starts_with(root));
     ensure!(
-        temporary_roots.iter().any(|root| parent.starts_with(root)),
+        in_temp,
         "diagnostic directory must be inside a temporary directory"
     );
     // create_dir 拒绝使用已有目录，日志不会覆盖之前的联调文件。
@@ -226,6 +224,7 @@ async fn transcribe_test_audio(
             json!({
                 "requestId": request_id,
                 "helperToken": token,
+                "serviceRevision": status["serviceRevision"],
                 "audioBase64": base64::engine::general_purpose::STANDARD.encode(audio),
                 "mimeType": "audio/wav",
                 "filename": "dictation-live-test.wav",

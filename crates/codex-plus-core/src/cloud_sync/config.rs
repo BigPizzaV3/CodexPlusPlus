@@ -345,7 +345,55 @@ pub(super) fn write_config_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()
 }
 
 pub fn save_config_at(state_dir: &Path, config: &CloudSyncConfig) -> anyhow::Result<()> {
-    write_config_bytes(&config_path_in(state_dir), &config_bytes(config)?)
+    let path = config_path_in(state_dir);
+    let _lock = crate::settings::lock_json_file(&path)?;
+    write_config_bytes(&path, &config_bytes(config)?)
+}
+
+pub fn save_config_from_ui(incoming: CloudSyncConfig) -> anyhow::Result<CloudSyncConfig> {
+    let state_dir = crate::paths::default_app_state_dir();
+    let path = config_path_in(&state_dir);
+    let _lock = crate::settings::lock_json_file(&path)?;
+    let mut merged = CloudSyncConfig::checked_merge_from_ui(&load_config_at(&state_dir)?, incoming)?;
+    merged.ensure_device_identity();
+    write_config_bytes(&path, &config_bytes(&merged)?)?;
+    Ok(merged)
+}
+
+// 网络传输期间不持锁。只允许本次传输更新它开始时看到的那一版配置。
+pub(super) struct SyncRecord {
+    before: Option<Vec<u8>>,
+}
+
+impl SyncRecord {
+    pub(super) fn begin(state_dir: &Path) -> anyhow::Result<Self> {
+        let path = config_path_in(state_dir);
+        let _lock = crate::settings::lock_json_file(&path)?;
+        let before = if path.is_file() { Some(fs::read(&path)?) } else { None };
+        Ok(Self { before })
+    }
+
+    pub(super) fn write_locked(
+        self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let current = match fs::read(path) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => None,
+            Err(error) => return Err(error).context("读取本机 cloud-sync.json 失败"),
+        };
+        anyhow::ensure!(current == self.before, "传输期间云同步配置已更新，请重新载入后再同步");
+        write_config_bytes(path, bytes)?;
+        Ok(current)
+    }
+
+    pub(super) fn finish(self, state_dir: &Path, next: &CloudSyncConfig) -> anyhow::Result<()> {
+        let path = config_path_in(state_dir);
+        let _lock = crate::settings::lock_json_file(&path)?;
+        self.write_locked(&path, &config_bytes(next)?)?;
+        Ok(())
+    }
 }
 
 pub fn save_config(config: &CloudSyncConfig) -> anyhow::Result<()> {

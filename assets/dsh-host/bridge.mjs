@@ -13,9 +13,9 @@
 // 语义对照（与 dsh 自带的 Codex 钩子桥方向相反，见设计文档）：
 //   tools/pre-execute   → PreToolUse：deny / cancel → permissionDecision deny；allow 不表态；ask 交给 Codex 自己的审批
 //   tools/post-execute  → PostToolUse：block → decision block + reason；additionalContexts → additionalContext；
-//                         替换结果（accept 带 content / value）Codex 钩子做不到，忽略；随后发 tools/result
+//                         替换结果（accept 带 content / value）交给网关处理；随后发 tools/result
 //   agent/pre-step      → UserPromptSubmit：reject → decision block；enter 里新增的消息 → additionalContext；
-//                         改写或删掉用户原话 Codex 钩子做不到，忽略
+//                         改写或删掉用户原话交给网关处理
 //   agent/turn-stopping → Stop：监听器里 agent.steer(消息) → decision block + reason（Codex 会再走一步）；
 //                         stop_hook_active 为真（已经多走过一轮）时不再拦，免得停不下来
 //   agent/created       → SessionStart：监听器里 steer / inject 的消息 → additionalContext
@@ -35,6 +35,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EVENT_HOOKS, Host, INSTRUCTIONS_TARGET, MIRROR_HOOKS, MIRROR_TARGET, errorText, guardProcessExit, hostExit } from './host.mjs'
 import { PLAN_MODE_WRITE_TOOLS, createSchedule, messageText } from './services.mjs'
+import { writeState } from './settings-services.mjs'
 
 const BRIDGE_FILE = fileURLToPath(import.meta.url)
 const HOST_FILE = fileURLToPath(new URL('./host.mjs', import.meta.url))
@@ -102,7 +103,8 @@ async function loadHost(plugin, rows, { persistent = false } = {}) {
     skipSkills: true,
     dataDir,
   })
-  await host.emitReady()
+  // 常驻宿主要等总线和本地 socket 就绪后才派发 ready。
+  if (!persistent) await host.emitReady()
   return host
 }
 
@@ -147,7 +149,7 @@ function messagesText(messages) {
 /** 本次事件里监听器经 agent.steer / inject 交出的消息。 */
 const sinks = new AsyncLocalStorage()
 
-function makeExec(payload, agent, signal) {
+function makeExec(payload, agent, signal, token = Symbol('codexpp.hook')) {
   const callId = String(payload?.tool_use_id ?? 'codexpp-call')
   const name = String(payload?.tool_name ?? '')
   return {
@@ -157,10 +159,10 @@ function makeExec(payload, agent, signal) {
     arguments: payload?.tool_input ?? {},
     agent,
     signal,
-    token: Symbol('codexpp.hook'),
+    token,
     // 代为执行 Codex 的工具时推迟的上下文：并进这次钩子的 additionalContext。
     deferContext(message) {
-      if (message) sinks.getStore()?.inject.push(message)
+      if (message) agent.inject(message)
     },
     concludeTurn() {},
   }
@@ -178,7 +180,10 @@ function withContext(event, output, contexts) {
 }
 
 /** 本次事件交出的消息，加上钩子之外排下、等着带上的上下文。 */
-const sinkContexts = (sink) => [messagesText(sink.pending), messagesText(sink.inject), messagesText(sink.steer)]
+function sinkContexts(sink) {
+  sink.closed = true
+  return [messagesText(sink.pending), messagesText(sink.inject), messagesText(sink.steer)]
+}
 
 const TRANSLATE = {
   async SessionStart(host, payload, agent, sink, signal) {
@@ -189,11 +194,11 @@ const TRANSLATE = {
 
   async PreToolUse(host, payload, agent, sink, signal) {
     const exec = makeExec(payload, agent, signal)
+    const key = hookPostKey(payload.session_id, agent.session.turn, payload.tool_use_id)
     const decision = await host.waterfall('tools/pre-execute', [exec], async () => ({ kind: 'allow' }))
-    const contexts = sinkContexts(sink)
     const deny = (reason) => withContext('PreToolUse', {
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
-    }, contexts)
+    }, sinkContexts(sink))
     if (decision?.kind === 'deny' || decision?.kind === 'cancel') {
       return deny(decision.kind === 'cancel' ? 'dsh 插件取消了这次工具调用' : String(decision.reason || '被 dsh 插件拒绝'))
     }
@@ -211,20 +216,19 @@ const TRANSLATE = {
       const passed = Symbol('codexpp.pass')
       const result = await host.waterfall('tools/execute', [exec], async () => passed)
       if (result !== passed && result && typeof result === 'object' && Array.isArray(result.content)) {
-        rememberPostDecision(host, exec.callId, { kind: 'accept', content: result.content })
+        if (key) rememberPostDecision(postDecisions(host), key, { kind: 'accept', content: result.content })
         host.emitEvent('tools/result', [exec, result])
         return deny(`dsh 插件已代为执行这次调用，结果：\n${blocksText(result.content)}`)
       }
     }
-    return withContext('PreToolUse', {}, contexts)
+    return withContext('PreToolUse', {}, sinkContexts(sink))
   },
 
   async PostToolUse(host, payload, agent, sink, signal) {
     const exec = makeExec(payload, agent, signal)
     const result = makeResult(payload?.tool_response)
-    const decision = await host.waterfall('tools/post-execute', [exec, result], async () => ({ kind: 'accept' }))
-    // 改写结果（accept 带 content / value，或 block）钩子表达不了：记下来，下一次模型请求在网关里换进 input。
-    rememberPostDecision(host, exec.callId, decision)
+    const key = hookPostKey(payload.session_id, agent.session.turn, payload.tool_use_id)
+    const decision = await decidePost(host, postDecisions(host), key, exec, result)
     host.emitEvent('tools/result', [exec, result])
     const contexts = [messagesText(decision?.additionalContexts), ...sinkContexts(sink)]
     if (decision?.kind === 'block') {
@@ -234,27 +238,33 @@ const TRANSLATE = {
   },
 
   async UserPromptSubmit(host, payload, agent, sink, signal) {
+    const prompt = String(payload?.prompt ?? '')
+    const turn = agent.session.turn
     const original = Object.freeze({
       id: 'codexpp-user-prompt',
       role: 'user',
-      content: [{ type: 'text', text: String(payload?.prompt ?? '') }],
+      content: [{ type: 'text', text: prompt }],
       source: { kind: 'user' },
     })
     agent.setStatus('running')
-    const step = { agent, messages: [original], turn: agent.session.turn, step: 1, signal, modelSelection: { model: payload?.model } }
+    const step = { agent, messages: [original], turn, step: 1, signal, modelSelection: { model: payload?.model } }
     const decision = await host.waterfall('agent/pre-step', [step], async () => ({ kind: 'enter', messages: [original] }))
     if (decision?.kind === 'reject') {
       agent.setStatus('idle')
       return { decision: 'block', reason: '这条输入被 dsh 插件拒绝' }
     }
     const messages = Array.isArray(decision?.messages) ? decision.messages : [original]
-    const isOriginal = (message) => message === original || message?.id === original.id
-    const added = messages.filter((message) => !isOriginal(message))
-    if (!messages.some(isOriginal) && agent.session?.id) {
+    const position = messages.findIndex((message) => message === original || message?.id === original.id)
+    const added = messages.filter((_, index) => index !== position)
+    if (position < 0 && payload.session_id) {
       // 插件删掉或改写了用户原话：钩子做不到，记下来，经 Codex++ 代理的请求里把这条用户消息换成插件给的消息
       // （官方直连的请求不经代理，原话照旧）。新增的消息随替换一起进 input，不再重复成补充上下文。
-      rememberPromptRewrite(host, agent.session.id, String(payload?.prompt ?? ''), added.map(messageText).map((text) => text.trim()).filter(Boolean))
+      rememberPromptRewrite(host, agent.session.id, turn, prompt, added.map(messageText).map((text) => text.trim()).filter(Boolean))
       return withContext('UserPromptSubmit', {}, sinkContexts(sink))
+    }
+    // 保留原 id 的副本也可能改过正文，甚至可能直接修改了原消息的嵌套内容。
+    if (position >= 0 && payload.session_id && messageText(messages[position]) !== prompt) {
+      rememberPromptRewrite(host, agent.session.id, turn, prompt, messageText(messages[position]))
     }
     return withContext('UserPromptSubmit', {}, [messagesText(added), ...sinkContexts(sink)])
   },
@@ -330,10 +340,13 @@ async function dispatchHook(host, hookEvent, payload) {
   const listened = (HOOK_LISTENS[hookEvent] && host.hasListeners(HOOK_LISTENS[hookEvent]))
     || (hookEvent === 'PreToolUse' && (host.toolGuards.length > 0 || host.hasListeners('tools/execute') || host.planMode?.states.get(agent) === true))
   const controller = new AbortController()
-  const sink = { agent, steer: [], inject: [], pending: [] }
+  const sink = { agent, steer: [], inject: [], pending: [], closed: false }
   // 钩子之外排下的上下文：有输出能带上的钩子才取走。
   if (['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse'].includes(hookEvent)) sink.pending = agent.takePending()
-  host.agentRegistry.currentSink = () => sinks.getStore()
+  host.agentRegistry.currentSink = () => {
+    const current = sinks.getStore()
+    return current?.closed ? undefined : current
+  }
   try {
     if (!listened && !sink.pending.length && hookEvent !== 'UserPromptSubmit' && hookEvent !== 'Stop') {
       if (hookEvent === 'PostToolUse') host.emitEvent('tools/result', [makeExec(payload, agent, controller.signal), makeResult(payload?.tool_response)])
@@ -345,6 +358,8 @@ async function dispatchHook(host, hookEvent, payload) {
   } catch (error) {
     throw new Error(`dsh 插件处理 ${hookEvent} 失败：${errorText(error)}`)
   } finally {
+    // 派生的异步任务仍会继承旧的 AsyncLocalStorage；迟到的 inject 应排到下一次。
+    sink.closed = true
     controller.abort()
   }
 }
@@ -376,76 +391,81 @@ async function instructionsFor(host, body) {
 const MAX_POST_DECISIONS = 2000
 const OUTPUT_TYPES = new Set(['function_call_output', 'custom_tool_call_output'])
 
-/** 只记会改结果的决定（accept 带 content / value，或 block）；按调用 id 落盘，常驻进程重启后历史请求里的改写照旧。 */
-function rememberPostDecision(host, callId, decision) {
-  if (!callId || !decision || typeof decision !== 'object') return
-  let replacement
-  if (decision.kind === 'block') replacement = blocksText(decision.feedback) || '被 dsh 插件拦下'
-  else if (decision.kind === 'accept' && decision.content !== undefined) replacement = blocksText(decision.content)
-  else if (decision.kind === 'accept' && decision.value !== undefined) replacement = typeof decision.value === 'string' ? decision.value : JSON.stringify(decision.value)
-  if (replacement === undefined) return
-  const store = postDecisions(host)
-  store.map.delete(callId)
-  store.map.set(callId, replacement)
-  while (store.map.size > MAX_POST_DECISIONS) store.map.delete(store.map.keys().next().value)
-  if (store.path) {
+/** 每个宿主只服务一个包。旧文件只按原文或 callId 索引，无法安全还原所属轮次。 */
+function loadDecisions(host, name) {
+  const path = host.mirror.dataDir ? join(host.mirror.dataDir, name) : undefined
+  if (path && existsSync(path)) {
     try {
-      mkdirSync(dirname(store.path), { recursive: true })
-      writeFileSync(store.path, JSON.stringify(Object.fromEntries(store.map)))
-    } catch (error) {
-      console.error(`[dsh-bridge] 工具结果改写记录写入失败：${errorText(error)}`)
-    }
+      const data = JSON.parse(readFileSync(path, 'utf8'))
+      if (data?.version === 2 && Array.isArray(data.entries)) return { path, map: new Map(data.entries) }
+    } catch {}
+  }
+  return { path, map: new Map() }
+}
+
+function saveDecisions(store) {
+  if (!store.path) return
+  try {
+    mkdirSync(dirname(store.path), { recursive: true })
+    writeState(store.path, { version: 2, entries: [...store.map] })
+  } catch (error) {
+    console.error(`[dsh-bridge] 改写记录写入失败：${errorText(error)}`)
   }
 }
 
 function postDecisions(host) {
-  if (host.postDecisions) return host.postDecisions
-  const path = host.mirror.dataDir ? join(host.mirror.dataDir, 'post-decisions.json') : undefined
-  let map = new Map()
-  if (path && existsSync(path)) {
-    try {
-      map = new Map(Object.entries(JSON.parse(readFileSync(path, 'utf8'))))
-    } catch {
-      map = new Map()
-    }
-  }
-  host.postDecisions = { path, map, seen: new Set() }
+  host.postDecisions ??= { ...loadDecisions(host, 'post-decisions.json'), pending: new Map() }
   return host.postDecisions
+}
+
+/** 钩子只能看到镜像轮次。第一次拿到这一轮的请求时再绑定到 input 中的具体轮次。 */
+function hookPostKey(sessionId, turn, callId) {
+  if (!sessionId || !callId) return undefined
+  return JSON.stringify([String(sessionId), 'hook', turn, String(callId)])
+}
+
+function rememberPostDecision(store, key, decision) {
+  // null 是正常放行，也要记作已处理，避免网关再次触发有副作用的监听器。
+  let replacement = null
+  if (decision?.kind === 'block') replacement = blocksText(decision.feedback) || '被 dsh 插件拦下'
+  else if (decision?.kind === 'accept' && decision.content !== undefined) replacement = blocksText(decision.content)
+  else if (decision?.kind === 'accept' && decision.value !== undefined) replacement = typeof decision.value === 'string' ? decision.value : JSON.stringify(decision.value)
+  store.map.delete(key)
+  store.map.set(key, replacement)
+  while (store.map.size > MAX_POST_DECISIONS) store.map.delete(store.map.keys().next().value)
+  saveDecisions(store)
+}
+
+async function decidePost(host, store, key, exec, result) {
+  if (key && store.pending.has(key)) return store.pending.get(key)
+  const task = host.waterfall('tools/post-execute', [exec, result], async () => ({ kind: 'accept' }))
+  if (!key) return task
+  store.pending.set(key, task)
+  try {
+    const decision = await task
+    rememberPostDecision(store, key, decision)
+    return decision
+  } finally {
+    store.pending.delete(key)
+  }
 }
 
 // ---- agent/pre-step 改写的用户原话 ----
 
 const MAX_PROMPT_REWRITES = 200
 
-/** 按会话记下「原话 → 替换的消息」，落盘在镜像目录，常驻进程重启后历史请求里的改写照旧。 */
 function promptRewrites(host) {
-  if (host.promptRewrites) return host.promptRewrites
-  const path = host.mirror.dataDir ? join(host.mirror.dataDir, 'prompt-rewrites.json') : undefined
-  let map = new Map()
-  if (path && existsSync(path)) {
-    try {
-      map = new Map(Object.entries(JSON.parse(readFileSync(path, 'utf8'))))
-    } catch {
-      map = new Map()
-    }
-  }
-  host.promptRewrites = { path, map }
+  host.promptRewrites ??= loadDecisions(host, 'prompt-rewrites.json')
   return host.promptRewrites
 }
 
-function rememberPromptRewrite(host, sessionId, original, replacement) {
+function rememberPromptRewrite(host, sessionId, turn, original, replacement) {
   if (!original) return
   const store = promptRewrites(host)
-  const list = (store.map.get(sessionId) ?? []).filter((item) => item.original !== original)
-  list.push({ original, replacement })
+  const list = (store.map.get(sessionId) ?? []).filter((item) => item.turn !== turn)
+  list.push({ turn, original, replacement })
   store.map.set(sessionId, list.slice(-MAX_PROMPT_REWRITES))
-  if (!store.path) return
-  try {
-    mkdirSync(dirname(store.path), { recursive: true })
-    writeFileSync(store.path, JSON.stringify(Object.fromEntries(store.map)))
-  } catch (error) {
-    console.error(`[dsh-bridge] 用户原话改写记录写入失败：${errorText(error)}`)
-  }
+  saveDecisions(store)
 }
 
 /** 一条 Responses 用户消息的文字。 */
@@ -454,19 +474,122 @@ function userMessageText(item) {
   return (Array.isArray(item?.content) ? item.content : []).map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
 }
 
-/** 本轮（最后一条用户消息之后）的工具调用与结果，给没经过钩子的结果补跑 tools/post-execute。 */
-function currentTurnItems(input) {
-  let start = 0
+/** 优先认 Responses 消息 id。没有 id 时同时核对原始输入前缀和镜像轮次，避免压缩后错认同文消息。 */
+function inputTurns(input, session) {
+  const currentTurn = session?.turn ?? 0
+  const turns = []
+  const prefix = createHash('sha256')
+  let hashed = 0
   input.forEach((item, index) => {
-    if (item?.role === 'user' && (item.type === undefined || item.type === 'message')) start = index + 1
+    if (item?.role !== 'user' || (item.type !== undefined && item.type !== 'message')) return
+    // 只在缺少消息 id 时才需要摘要，跳过最后一条用户消息后可能很大的工具结果。
+    if (!item.id) {
+      while (hashed <= index) prefix.update(JSON.stringify(input[hashed++]) ?? 'null')
+    }
+    const key = item.id ? `id:${item.id}` : `input:${prefix.copy().digest('hex')}`
+    turns.push({ index, key, text: userMessageText(item) })
   })
-  return input.slice(start)
+  if (!turns.length) return turns
+  turns.at(-1).hookTurn = currentTurn
+  if (currentTurn) {
+    // 几轮钩子之后才首次走代理时，只有整段用户历史与未压缩的镜像逐条一致，才能补绑历史决定。
+    const history = currentTurn === turns.length && !session.events.some((event) => event.type === 'compaction/end')
+      ? session.events.filter((event) => event.type === 'user/message')
+      : []
+    const aligned = history.length === turns.length && history.every((event, index) => messageText(event.data) === turns[index].text)
+    turns.forEach((turn, index) => {
+      if (aligned) turn.hookTurn = index + 1
+      if (!input[turn.index].id) turn.key += `:${currentTurn - turns.length + index + 1}`
+    })
+  }
+  return turns
+}
+
+function rewritePrompts(host, sessionId, turns, input) {
+  const store = promptRewrites(host)
+  const rules = store.map.get(sessionId)
+  if (!rules?.length || !turns.length) return input
+  let bound = false
+  const pending = new Map(rules.filter((rule) => !rule.key).map((rule) => [rule.turn, rule]))
+  for (const item of turns) {
+    const rule = pending.get(item.hookTurn)
+    if (!rule || rule.original !== item.text) continue
+    rule.key = item.key
+    bound = true
+  }
+  if (bound) saveDecisions(store)
+  const byKey = new Map(rules.map((rule) => [rule.key, rule]))
+  const replacements = new Map()
+  for (const item of turns) {
+    const rule = byKey.get(item.key)
+    if (rule && rule.original === item.text) replacements.set(item.index, rule.replacement)
+  }
+  if (!replacements.size) return input
+  return input.flatMap((item, index) => {
+    const replacement = replacements.get(index)
+    if (replacement === undefined) return [item]
+    if (Array.isArray(replacement)) {
+      return replacement.map((text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }))
+    }
+    // 只改正文时保留消息 id、附件和其它元数据。
+    if (typeof item.content === 'string') return [{ ...item, content: replacement }]
+    let written = false
+    const content = item.content.flatMap((part) => {
+      if (typeof part?.text !== 'string') return [part]
+      if (written) return []
+      written = true
+      return [{ ...part, text: replacement }]
+    })
+    return [{ ...item, content }]
+  })
 }
 
 function outputText(output) {
   if (typeof output === 'string') return output
   if (Array.isArray(output)) return output.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
   return JSON.stringify(output ?? null)
+}
+
+/** 只给本轮漏过钩子的调用补跑监听器。历史结果也按各自的会话、轮次和调用 id 还原。 */
+async function rewriteToolResults(host, agent, sessionId, turn, turns, input, signal) {
+  const store = sessionId ? postDecisions(host) : { map: new Map(), pending: new Map() }
+  const listen = host.hasListeners('tools/post-execute')
+  const latest = turns.at(-1)?.index ?? -1
+  const calls = new Map()
+  // 请求可能从一段工具结果开始。后续追加用户回合时，开头这些结果仍属于原先的轮次。
+  let turnKey = `turn:${Math.max(0, turn - turns.length)}`
+  let hookTurn = turns.length ? undefined : turn
+  let cursor = 0
+  let updated = input
+  for (const [index, item] of input.entries()) {
+    if (turns[cursor]?.index === index) {
+      hookTurn = turns[cursor].hookTurn
+      turnKey = turns[cursor++].key
+      continue
+    }
+    if (index > latest && (item?.type === 'function_call' || item?.type === 'custom_tool_call')) calls.set(item.call_id, item)
+    if (!OUTPUT_TYPES.has(item?.type) || !item.call_id) continue
+    const key = JSON.stringify([sessionId, turnKey, item.call_id])
+    const hook = hookTurn === undefined ? undefined : hookPostKey(sessionId, hookTurn, item.call_id)
+    if (store.pending.has(hook)) await store.pending.get(hook)
+    if (store.map.has(hook)) {
+      store.map.set(key, store.map.get(hook))
+      store.map.delete(hook)
+      saveDecisions(store)
+    } else if (index > latest && listen && !store.map.has(key)) {
+      const call = calls.get(item.call_id)
+      let args = call?.arguments ?? call?.input ?? {}
+      try { args = typeof args === 'string' ? JSON.parse(args) : args } catch {}
+      const payload = { tool_use_id: item.call_id, tool_name: call?.name === 'exec_command' ? 'bash' : call?.name, tool_input: args }
+      const exec = makeExec(payload, agent, signal, Symbol('codexpp.gateway'))
+      await decidePost(host, store, key, exec, makeResult(outputText(item.output)))
+    }
+    const text = store.map.get(key)
+    if (typeof text !== 'string' || outputText(item.output) === text) continue
+    if (updated === input) updated = [...input]
+    updated[index] = { ...item, output: text }
+  }
+  return updated
 }
 
 /** 请求 tools 里一项对应的 dsh 工具名：Codex 的 shell 类工具记作 bash，插件自己的 MCP 工具去掉前缀。 */
@@ -488,52 +611,15 @@ async function stepFor(host, body, context = {}) {
   let next = body
   const controller = new AbortController()
   try {
-    // 1. 本轮里还没经过钩子的工具结果（钩子没被信任、或在别的进程里）补跑一次 tools/post-execute。
-    const store = postDecisions(host)
-    if (host.hasListeners('tools/post-execute')) {
-      const calls = new Map()
-      for (const item of currentTurnItems(input)) {
-        if (item?.type === 'function_call' || item?.type === 'custom_tool_call') calls.set(item.call_id, item)
-        if (!OUTPUT_TYPES.has(item?.type) || !item.call_id || store.map.has(item.call_id) || store.seen.has(item.call_id)) continue
-        store.seen.add(item.call_id)
-        const call = calls.get(item.call_id)
-        let args = call?.arguments ?? call?.input ?? {}
-        try { args = typeof args === 'string' ? JSON.parse(args) : args } catch {}
-        const name = String(call?.name ?? '')
-        const exec = { callId: item.call_id, rootCallId: item.call_id, name: name === 'shell' || name === 'exec_command' ? 'bash' : name, arguments: args, agent, signal: controller.signal, token: Symbol('codexpp.gateway') }
-        const text = outputText(item.output)
-        const result = Object.freeze({ isError: false, value: text, content: [{ type: 'text', text }] })
-        const decision = await host.waterfall('tools/post-execute', [exec, result], async () => ({ kind: 'accept' }))
-        rememberPostDecision(host, item.call_id, decision)
-      }
-    }
-    // 2. 把记下的改写换进 input（每次请求都带着整段历史，所以每次都换）。
-    if (store.map.size) {
-      const replaced = input.map((item) => {
-        if (!OUTPUT_TYPES.has(item?.type) || !store.map.has(item.call_id)) return item
-        const text = store.map.get(item.call_id)
-        return outputText(item.output) === text ? item : { ...item, output: text }
-      })
-      if (replaced.some((item, index) => item !== input[index])) {
-        input = replaced
-        changed = true
-      }
-    }
-    // 2b. agent/pre-step 删掉或改写的用户原话：每次请求都带着整段历史，所以每次都换。
-    const rewrites = promptRewrites(host).map.get(sessionId)
-    if (rewrites?.length) {
-      let rewritten = false
-      const replaced = input.flatMap((item) => {
-        if (item?.role !== 'user' || (item.type !== undefined && item.type !== 'message')) return [item]
-        const rule = rewrites.find((entry) => entry.original === userMessageText(item))
-        if (!rule) return [item]
-        rewritten = true
-        return rule.replacement.map((text) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }))
-      })
-      if (rewritten) {
-        input = replaced
-        changed = true
-      }
+    // 先从原始 input 标记各轮，再改写结果和用户消息，避免改写本身改变后续消息的定位。
+    const turn = agent?.session.turn ?? 0
+    const hasTools = host.hasListeners('tools/post-execute') || (sessionId && postDecisions(host).map.size)
+    const hasPrompts = sessionId && promptRewrites(host).map.has(sessionId)
+    if (hasTools || hasPrompts) {
+      const turns = inputTurns(input, agent?.session)
+      if (hasTools) input = await rewriteToolResults(host, agent, sessionId, turn, turns, input, controller.signal)
+      if (hasPrompts) input = rewritePrompts(host, sessionId, turns, input)
+      changed = input !== body.input
     }
     // 3. 排下的上下文与按步的 agent/pre-step：第一步已由 UserPromptSubmit 钩子处理过 pre-step，这里只补排下的上下文。
     const pending = agent ? agent.takePending() : []
@@ -607,38 +693,81 @@ async function gatewayFor(host, body, context = {}) {
 
 // ---- llm/stream 与 agent/assistant-stream：网关响应流 ----
 
+const partKey = (output, content) => `${Number(output ?? 0)}:${Number(content ?? 0)}`
+
+function streamFailure(error) {
+  if (error?.name === 'AbortError') return { kind: 'cancelled' }
+  const failure = { message: errorText(error), code: String(error?.code ?? 'ERROR') }
+  return { kind: 'failed', reason: { kind: 'error', failure } }
+}
+
+/** Responses 的同一个输出可含多段文字；给每一段独立的 dsh 块编号，插件缓发时也能找回原位置。 */
+function streamBlock(state, event) {
+  const output = Number(event.output_index ?? 0)
+  const content = Number(event.content_index ?? 0)
+  const key = partKey(output, content)
+  let block = state.parts.get(key)
+  if (!block) {
+    const index = Math.max(output, state.nextIndex)
+    state.nextIndex = index + 1
+    block = { index, output, content, itemId: '' }
+    state.parts.set(key, block)
+    state.byIndex.set(index, block)
+  }
+  if (event.item_id) block.itemId = event.item_id
+  return block
+}
+
 /** Responses SSE 事件 → dsh 流式块（只翻文字、推理、工具调用参数、用量与结束）。 */
 function chunksOfEvent(event, state) {
   const chunks = []
-  const index = Number(event?.output_index ?? 0)
   const start = (blockType) => {
-    if (state.started.has(index)) return
-    state.started.add(index)
-    chunks.push({ type: 'block-start', index, blockType })
+    const block = streamBlock(state, event)
+    if (!block.started) {
+      block.started = true
+      chunks.push({ type: 'block-start', index: block.index, blockType })
+    }
+    return block
+  }
+  const finish = (kind, reason) => {
+    state.outcome = { kind, reason }
+    chunks.push({ type: 'finish', reason })
   }
   switch (event?.type) {
-    case 'response.output_text.delta':
-      start('text')
-      chunks.push({ type: 'text-delta', index, text: String(event.delta ?? '') })
+    case 'response.content_part.added':
+      if (event.part?.type === 'output_text') streamBlock(state, event)
       break
+    case 'response.output_text.delta': {
+      const block = start('text')
+      // 已交给插件、但被全部过滤的段落要用空串覆盖收尾里的原文。
+      block.text ??= ''
+      chunks.push({ type: 'text-delta', index: block.index, text: String(event.delta ?? '') })
+      break
+    }
     case 'response.reasoning_summary_text.delta':
     case 'response.reasoning_text.delta':
-      start('reasoning')
-      chunks.push({ type: 'reasoning-delta', index, text: String(event.delta ?? '') })
+      chunks.push({ type: 'reasoning-delta', index: start('reasoning').index, text: String(event.delta ?? '') })
       break
     case 'response.function_call_arguments.delta':
-      start('tool-call')
-      chunks.push({ type: 'tool-call-delta', index, id: String(event.item_id ?? ''), argumentsDelta: String(event.delta ?? '') })
+      chunks.push({ type: 'tool-call-delta', index: start('tool-call').index, id: String(event.item_id ?? ''), argumentsDelta: String(event.delta ?? '') })
       break
     case 'response.completed':
     case 'response.incomplete': {
       const usage = event.response?.usage
       if (usage) chunks.push({ type: 'usage', usage: { inputTokens: Number(usage.input_tokens ?? 0), outputTokens: Number(usage.output_tokens ?? 0), totalTokens: Number(usage.total_tokens ?? 0) || undefined } })
-      chunks.push({ type: 'finish', reason: { kind: event.type === 'response.completed' ? 'stop' : 'max-tokens' } })
+      if (event.type === 'response.completed') finish('completed', { kind: 'stop' })
+      else finish('incomplete', { kind: 'max-tokens' })
       break
     }
     case 'response.failed':
-      chunks.push({ type: 'finish', reason: { kind: 'error', failure: { message: String(event.response?.error?.message ?? 'failed'), code: String(event.response?.error?.code ?? 'ERROR') } } })
+    case 'error': {
+      const error = event.response?.error ?? event.error ?? event
+      finish('failed', { kind: 'error', failure: { message: String(error.message ?? 'failed'), code: String(error.code ?? 'ERROR') } })
+      break
+    }
+    case 'response.cancelled':
+    case 'response.canceled':
+      finish('cancelled', { kind: 'cancelled' })
       break
     default:
       break
@@ -646,15 +775,50 @@ function chunksOfEvent(event, state) {
   return chunks
 }
 
+/** 插件产出的块只把文字增量换回 Responses 事件，其余块用于观察。 */
+function* streamTextEvents(state, chunks) {
+  for (const chunk of chunks ?? []) {
+    if (chunk?.type !== 'text-delta') continue
+    const block = state.byIndex.get(Number(chunk.index)) ?? streamBlock(state, { output_index: chunk.index })
+    const delta = String(chunk.text ?? '')
+    block.text = (block.text ?? '') + delta
+    yield { type: 'response.output_text.delta', item_id: block.itemId, output_index: block.output, content_index: block.content, delta }
+  }
+}
+
+function fixStreamText(state, event) {
+  const textAt = (output, content) => state.parts.get(partKey(output, content))?.text
+  const patchPart = (part, output, content) => {
+    const text = textAt(output, content)
+    return part?.type === 'output_text' && text !== undefined ? { ...part, text } : part
+  }
+  const patchItem = (item, output) => {
+    if (item?.type !== 'message' || !Array.isArray(item.content)) return item
+    return { ...item, content: item.content.map((part, content) => patchPart(part, output, content)) }
+  }
+  switch (event?.type) {
+    case 'response.output_text.done':
+      return { ...event, text: textAt(event.output_index, event.content_index) ?? event.text }
+    case 'response.content_part.done':
+      return { ...event, part: patchPart(event.part, event.output_index, event.content_index) }
+    case 'response.output_item.done':
+      return { ...event, item: patchItem(event.item, event.output_index) }
+    default:
+      if (!Array.isArray(event?.response?.output)) return event
+      return { ...event, response: { ...event.response, output: event.response.output.map(patchItem) } }
+  }
+}
+
 /** 一条流在常驻进程里的状态：上游块排进队列，插件的 llm/stream 链从队列里读、产出的块攒进 outbox。 */
-function openStreamState(host, { sessionId, model }) {
+function openStreamState(host, { sessionId, model, rid }) {
   const queue = []
   let closed = false
   let wake = null
   let idleWaiter = null
   const outbox = []
   const agent = host.agentRegistry.get(sessionId)
-  const attemptId = `codexpp-${Date.now().toString(36)}`
+  const attemptId = `codexpp-${rid}`
+  const controller = new AbortController()
   let revision = 0
   const frame = (value) => host.emitEvent('agent/assistant-stream', [{ agent, frame: { attemptId, revision: revision++, ...value } }])
   const upstream = (async function* () {
@@ -672,41 +836,52 @@ function openStreamState(host, { sessionId, model }) {
       })
     }
   })()
-  const state = { started: new Set(), outbox, done: false, error: null }
+  const state = { done: false, error: null, outcome: { kind: 'abandoned' } }
   frame({ type: 'start', turn: agent?.session.turn ?? 0, step: 1 })
-  const options = Object.freeze({ provider: 'codex', model: String(model ?? ''), messages: [], sessionId })
+  const options = Object.freeze({ provider: 'codex', model: String(model ?? ''), messages: [], sessionId, signal: controller.signal })
   const output = host.hasListeners('llm/stream')
     ? host.waterfallStream('llm/stream', options, () => upstream)
     : upstream
   state.pump = (async () => {
+    let index = 0
     try {
-      let index = 0
       for await (const chunk of output) {
+        if (controller.signal.aborted) break
         outbox.push(chunk)
         frame({ type: 'chunk', index: index++, time: Date.now(), chunk })
       }
     } catch (error) {
-      state.error = errorText(error)
+      if (!controller.signal.aborted) {
+        state.error = errorText(error) || '响应流处理失败'
+        state.outcome = streamFailure(error)
+      }
     } finally {
       state.done = true
-      frame({ type: 'end', index: 0, outcome: { kind: 'abandoned' } })
+      frame({ type: 'end', index, outcome: state.outcome })
       const resume = idleWaiter
       idleWaiter = null
       resume?.()
     }
   })()
   /** 喂一批上游块，等插件把它们消化完（又在等下一块）或整条链结束，交回这期间产出的块。 */
-  state.feed = async (chunks, end) => {
+  state.feed = async ({ chunks = [], phase, outcome, cancel }) => {
+    if (state.done) return outbox.splice(0)
+    const end = phase === 'end'
+    if (outcome) state.outcome = outcome
     queue.push(...chunks)
     if (end) closed = true
-    const idle = new Promise((resolve) => {
+    if (cancel) {
+      queue.length = 0
+      controller.abort()
+    }
+    // 收尾可能来自取消信号，不能覆盖仍在等待上一批结果的调用。
+    const idle = end ? state.pump : new Promise((resolve) => {
       idleWaiter = resolve
     })
     const resume = wake
     wake = null
     resume?.()
-    if (end) await state.pump
-    else await Promise.race([idle, state.pump])
+    await idle
     return outbox.splice(0)
   }
   return state
@@ -719,9 +894,9 @@ async function streamFor(host, message) {
     return { rewrite: host.hasListeners('llm/stream') }
   }
   const state = host.streams.get(message.rid)
-  if (!state) return { error: '流已结束' }
-  const chunks = await state.feed(message.chunks ?? [], message.phase === 'end')
+  if (!state) return message.phase === 'end' ? { chunks: [] } : { error: '流已结束' }
   if (message.phase === 'end') host.streams.delete(message.rid)
+  const chunks = await state.feed(message)
   return { chunks, error: state.error }
 }
 
@@ -1032,6 +1207,10 @@ function toWire(value) {
 function createEventBus(configPath, self) {
   const extensionsDir = dirname(dirname(configPath))
   let cache = { at: 0, peers: [] }
+  const subscriptions = (plugin) => {
+    const disabled = new Set(plugin.disabledRows ?? [])
+    return new Set((plugin.report?.rows ?? []).filter((row) => !disabled.has(row.id) && row.enabled !== false).flatMap((row) => row.listens ?? []))
+  }
   const peers = () => {
     if (Date.now() - cache.at < BUS_CACHE_MS) return cache.peers
     let registry = { plugins: [] }
@@ -1041,8 +1220,7 @@ function createEventBus(configPath, self) {
     const found = []
     for (const plugin of registry.plugins ?? []) {
       if (!plugin || plugin.id === self.id || plugin.enabled === false) continue
-      const disabled = new Set(plugin.disabledRows ?? [])
-      const listens = new Set((plugin.report?.rows ?? []).filter((row) => !disabled.has(row.id) && row.enabled !== false).flatMap((row) => row.listens ?? []))
+      const listens = subscriptions(plugin)
       if (!listens.size) continue
       const config = companionConfig(extensionsDir, plugin.id, self.registryPath)
       if (config) found.push({ id: plugin.id, config, listens })
@@ -1052,8 +1230,17 @@ function createEventBus(configPath, self) {
   }
   const peersOf = (event) => peers().filter((peer) => peer.listens.has(event))
   const send = async (peer, message) => {
-    const plugin = readPlugin(peer.config)
-    if (!plugin || plugin.id !== peer.id || plugin.registryPath !== self.registryPath) return {}
+    let plugin
+    try {
+      plugin = readPlugin(peer.config)
+    } catch (error) {
+      cache.at = 0
+      throw error
+    }
+    if (!plugin || plugin.id !== peer.id || plugin.registryPath !== self.registryPath || !subscriptions(plugin).has(message.event)) {
+      cache.at = 0
+      return { skipped: true }
+    }
     const reply = await viaDaemon(peer.config, plugin, { kind: 'bus', origin: configPath, ...message }, BUS_TIMEOUT_MS)
     return reply.output ?? {}
   }
@@ -1092,7 +1279,8 @@ function createEventBus(configPath, self) {
         const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
         continuations.set(token, proceed)
         try {
-          return (await send(list[index], { mode: 'waterfall', event, args: wire, token })).value
+          const reply = await send(list[index], { mode: 'waterfall', event, args: wire, token })
+          return reply.skipped ? proceed() : reply.value
         } catch (error) {
           warn(list[index], event, error)
           return proceed()
@@ -1274,6 +1462,7 @@ async function runDaemon(configPath) {
   const host = await loadHost(plugin, rows, { persistent: true })
   // 插件间自定义事件转给别的包的常驻进程。
   host.bus = createEventBus(configPath, plugin)
+  let ready
   const path = socketPath(configPath)
   const authToken = randomBytes(32).toString('hex')
   let idle
@@ -1325,6 +1514,12 @@ async function runDaemon(configPath) {
       setImmediate(shutdown)
       return { restart: true }
     }
+    // 两个包可能在 ready 中互相询问。apply 已登记的监听器可以直接用，延后登记的则等 ready。
+    if (message.kind === 'bus') {
+      if (!host.hasListeners(message.event)) await ready
+      return { output: await busDispatch(host, message) }
+    }
+    await ready
     if (message.kind === 'hook') return { output: await dispatchHook(host, message.event, message.payload) }
     if (message.kind === 'instructions') return { output: await instructionsFor(host, message.body) }
     if (message.kind === 'step') return { output: await stepFor(host, message.body, message.context) }
@@ -1339,7 +1534,6 @@ async function runDaemon(configPath) {
     if (message.kind === 'rpc-push') return { output: host.pushRpcStream(message.request) }
     if (message.kind === 'rpc-close') return { output: host.closeRpcStream(message.request) }
     if (message.kind === 'webhook') return { output: await webhookFor(host, message.request) }
-    if (message.kind === 'bus') return { output: await busDispatch(host, message) }
     if (message.kind === 'upgrade') return { output: await upgradeFor(host, configPath, message.request, authToken) }
     return { error: `不认识的请求 ${message.kind}` }
   }
@@ -1396,6 +1590,8 @@ async function runDaemon(configPath) {
     await listen()
   }
   touch()
+  ready = host.emitReady()
+  await ready
   setInterval(() => {
     if (!existsSync(configPath)) void shutdown()
   }, DAEMON_CHECK_MS).unref()
@@ -1468,13 +1664,19 @@ export async function requestStep(config, body, context = {}) {
  * 只经常驻进程（流要跨多次往返保持状态）；常驻进程起不来时原样放行。
  */
 export async function* responseStream(config, context, upstream) {
+  const signal = context?.signal
+  if (signal?.aborted) return
   const plugin = readPlugin(config)
   if (typeof config !== 'string' || !plugin || !mappedRows(plugin, 'gateway:response').length) {
     yield* upstream
     return
   }
   const rid = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-  const call = (message) => viaDaemon(config, plugin, { kind: 'stream', rid, ...message }).then((reply) => reply.output ?? {})
+  const call = async (message) => {
+    const { output } = await viaDaemon(config, plugin, { kind: 'stream', rid, ...message })
+    if (output?.error) throw new Error(output.error)
+    return output ?? {}
+  }
   let opened
   try {
     opened = await call({ phase: 'start', sessionId: context?.request?.sessionId ?? '', model: context?.request?.model ?? '' })
@@ -1483,78 +1685,67 @@ export async function* responseStream(config, context, upstream) {
     yield* upstream
     return
   }
-  const rewrite = Boolean(opened?.rewrite)
-  const state = { started: new Set() }
-  const meta = new Map()
-  const texts = new Map()
+  const rewrite = Boolean(opened.rewrite)
+  const state = { parts: new Map(), byIndex: new Map(), nextIndex: 0 }
   const held = []
-  // 插件产出的块 → Responses 事件（只翻文字增量，其余块只用于观察）。
-  const emit = (chunks) => {
-    const events = []
-    for (const chunk of chunks ?? []) {
-      if (chunk?.type !== 'text-delta') continue
-      const info = meta.get(Number(chunk.index)) ?? { item_id: '', content_index: 0 }
-      texts.set(Number(chunk.index), `${texts.get(Number(chunk.index)) ?? ''}${chunk.text ?? ''}`)
-      events.push({ type: 'response.output_text.delta', item_id: info.item_id, output_index: Number(chunk.index), content_index: info.content_index, delta: String(chunk.text ?? '') })
-    }
-    return events
-  }
-  // 收尾事件里的完整文本换成插件产出的。
-  const fixText = (event) => {
-    const index = Number(event?.output_index)
-    const patchItem = (item, at) => {
-      if (!item || item.type !== 'message' || !texts.has(at)) return item
-      return { ...item, content: (item.content ?? []).map((part) => (part?.type === 'output_text' ? { ...part, text: texts.get(at) } : part)) }
-    }
-    switch (event?.type) {
-      case 'response.output_text.done':
-        return texts.has(index) ? { ...event, text: texts.get(index) } : event
-      case 'response.content_part.done':
-        return texts.has(index) && event.part?.type === 'output_text' ? { ...event, part: { ...event.part, text: texts.get(index) } } : event
-      case 'response.output_item.done':
-        return { ...event, item: patchItem(event.item, index) }
-      case 'response.completed':
-      case 'response.incomplete':
-        return event.response ? { ...event, response: { ...event.response, output: (event.response.output ?? []).map((item, at) => patchItem(item, at)) } } : event
-      default:
-        return event
-    }
-  }
-  const isFinal = (event) => /\.done$/.test(String(event?.type)) || ['response.completed', 'response.incomplete', 'response.failed'].includes(event?.type)
   let failed = false
-  for await (const event of upstream) {
-    if (event?.type === 'response.output_text.delta' || event?.type === 'response.content_part.added') {
-      meta.set(Number(event.output_index ?? 0), { item_id: event.item_id ?? '', content_index: Number(event.content_index ?? 0) })
-    }
-    let chunks = []
-    if (!failed) {
-      try {
-        const reply = await call({ phase: 'event', chunks: chunksOfEvent(event, state) })
-        chunks = reply.chunks ?? []
-      } catch (error) {
-        console.error(`[dsh-bridge] 响应流中途交给插件失败，剩下的原样放行：${errorText(error)}`)
+  let closing
+  const close = (cancel, outcome) => {
+    closing ??= call({ phase: 'end', cancel, outcome })
+      .then((reply) => reply.chunks)
+      .catch((error) => {
+        if (!failed) console.error(`[dsh-bridge] 响应流收尾失败：${errorText(error)}`)
         failed = true
-      }
-    }
-    if (!rewrite || failed) {
-      yield* held.splice(0)
-      yield event
-      continue
-    }
-    yield* emit(chunks)
-    // 文字增量由插件给；收尾事件等插件产出完再发（里面的完整文本要换成插件的）。
-    if (event?.type === 'response.output_text.delta') continue
-    if (isFinal(event)) held.push(event)
-    else yield event
+        return []
+      })
+    return closing
   }
-  let tail = []
+  const abort = () => close(true, { kind: 'cancelled' })
+  signal?.addEventListener('abort', abort, { once: true })
   try {
-    tail = (await call({ phase: 'end', chunks: [] })).chunks ?? []
+    if (signal?.aborted) {
+      await abort()
+      return
+    }
+    for await (const event of upstream) {
+      if (signal?.aborted) return
+      let chunks
+      if (!failed) {
+        try {
+          const source = chunksOfEvent(event, state)
+          const reply = await call({ phase: 'event', chunks: source, outcome: state.outcome })
+          if (signal?.aborted) return
+          chunks = reply.chunks
+        } catch (error) {
+          if (signal?.aborted) return
+          console.error(`[dsh-bridge] 响应流中途交给插件失败，剩下的原样放行：${errorText(error)}`)
+          failed = true
+          await close(true, streamFailure(error))
+        }
+      }
+      if (!rewrite || failed) {
+        yield* held.splice(0)
+        yield event
+        continue
+      }
+      yield* streamTextEvents(state, chunks)
+      // 文字增量由插件给；收尾帧直接保留原件，插件成功收尾后才回填各段文字。
+      if (event?.type === 'response.output_text.delta') continue
+      if (state.outcome || /\.done$/.test(String(event?.type))) held.push(event)
+      else yield event
+    }
+    const tail = await close(false)
+    if (signal?.aborted) return
+    if (rewrite && !failed) yield* streamTextEvents(state, tail)
+    for (const event of held) yield failed ? event : fixStreamText(state, event)
   } catch (error) {
-    console.error(`[dsh-bridge] 响应流收尾失败：${errorText(error)}`)
+    await close(true, streamFailure(error))
+    throw error
+  } finally {
+    signal?.removeEventListener('abort', abort)
+    // 外层中间件提前结束迭代时也要唤醒宿主的上游队列，释放这一条流。
+    await close(true)
   }
-  if (rewrite && !failed) yield* emit(tail)
-  for (const event of held) yield rewrite && !failed ? fixText(event) : event
 }
 
 /** 网关失败重试入口：返回 { retry, delayMs } 或 null。 */

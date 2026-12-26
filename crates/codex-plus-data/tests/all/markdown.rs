@@ -421,3 +421,130 @@ fn markdown_export_rejects_legacy_files_claimed_by_different_threads() {
     assert_eq!(result.status, ExportStatus::Failed);
     assert!(result.markdown.is_none());
 }
+
+fn write_segment(path: &Path, data: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if path.extension().unwrap() == "zst" {
+        fs::write(path, zstd::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
+    } else {
+        fs::write(path, data).unwrap();
+    }
+}
+
+fn user_message(ordinal: u64, text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "response_item", "ordinal": ordinal, "payload": {
+        "type": "message", "role": "user", "content": [{"type":"input_text", "text": text}]
+    }})
+}
+
+#[test]
+fn newest_archived_leaf_uses_exact_bytes_and_global_ordinals_and_reports_gaps() {
+    use serde_json::json;
+    let id = "019e1f2a-dddd-7eee-8fff-0123456789ab";
+    let mid = "019e1f2a-dddd-7eee-8fff-0123456789ac";
+    let leaf_id = "019e1f2a-dddd-7eee-8fff-0123456789ad";
+    for suffix in [".jsonl", ".jsonl.zst"] {
+        let root = tempdir().unwrap();
+        let home = root.path();
+        let old_db = home.join("old.db");
+        let new_db = home.join("state_5.sqlite");
+        let parent = home.join(format!("sessions/rollout-{id}{suffix}"));
+        let middle = home.join(format!("sessions/rollout-{mid}{suffix}"));
+        let leaf = home.join(format!("sessions/rollout-{leaf_id}.jsonl"));
+        let archived = home.join(format!("archived_sessions/rollout-{leaf_id}{suffix}"));
+        let first_meta = json!({"type":"session_meta","ordinal":0,"payload":{"id":id}});
+        let first = format!("{first_meta}\r\n{}", user_message(1, "第一段末行"));
+        write_segment(&parent, &first);
+        let second_meta = json!({"type":"session_meta","ordinal":2,"payload":{"id":id,
+            "history_base":{"thread_id":id,"end_byte_offset":first.len(),"end_ordinal_exclusive":2}}});
+        write_segment(
+            &middle,
+            &format!(
+                "{second_meta}\n{}\n{}\n",
+                user_message(3, "保留"),
+                user_message(4, "已回退")
+            ),
+        );
+        let last_meta = json!({"type":"session_meta","ordinal":4,"payload":{"id":id,
+            "history_base":{"thread_id":mid,"end_ordinal_exclusive":4}}});
+        write_segment(
+            &archived,
+            &format!("{last_meta}\n{}\n", user_message(5, "最新")),
+        );
+        create_codex_thread_db(&old_db, &parent, id, "Old");
+        create_codex_thread_db(&new_db, &leaf, id, "Latest");
+        for (db, time) in [(&old_db, 10), (&new_db, 20)] {
+            Connection::open(db)
+                .unwrap()
+                .execute_batch(&format!(
+                    "ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER DEFAULT {time}"
+                ))
+                .unwrap();
+        }
+        let export = || {
+            codex_plus_data::export_markdown_from_paths(
+                [old_db.clone(), new_db.clone()],
+                &session(id, "Ignored"),
+            )
+        };
+        let complete = export();
+        assert_eq!(
+            complete.status,
+            ExportStatus::Exported,
+            "{}",
+            complete.message
+        );
+        let body = complete.markdown.unwrap();
+        assert!(body.starts_with("# Latest\n"));
+        assert!(body.contains("第一段末行") && body.contains("保留") && body.contains("最新"));
+        assert!(!body.contains("已回退"));
+        fs::remove_file(middle).unwrap();
+        let partial = export();
+        assert!(partial.message.contains("历史不完整") && partial.message.contains(mid));
+        let body = partial.markdown.unwrap();
+        assert!(body.contains("序号 4 之前") && body.contains("最新") && body.contains(mid));
+        assert!(!body.contains("第一段末行"));
+        fs::remove_file(archived).unwrap();
+        assert_eq!(
+            export().status,
+            ExportStatus::Failed,
+            "不能回退到旧库登记的父片"
+        );
+    }
+}
+
+#[test]
+fn export_excludes_only_declared_parent_snapshots_before_the_fork() {
+    use serde_json::json;
+    for suffix in [".jsonl", ".jsonl.zst"] {
+        let home = tempdir().unwrap();
+        let db = home.path().join("state_5.sqlite");
+        let path = home.path().join(format!("sessions/child{suffix}"));
+        create_codex_thread_db(&db, &path, "child", "Child");
+        let meta = json!({"type":"session_meta","ordinal":0,"payload":{"id":"child",
+            "parent_thread_id":"parent","forked_from_id":"parent","subagent_history_start_ordinal":3}});
+        for (owner, ordinal, valid) in [
+            ("parent", 1, true),
+            ("another", 1, false),
+            ("parent", 3, false),
+        ] {
+            let inherited = json!({"type":"session_meta","ordinal":ordinal,"payload":{"id":owner}});
+            write_segment(
+                &path,
+                &format!(
+                    "{meta}\n{inherited}\n{}\n{}\n",
+                    user_message(2, "private"),
+                    user_message(4, "own")
+                ),
+            );
+            let result = MarkdownExportService::new(Some(&db)).export(&session("child", ""));
+            if valid {
+                let body = result.markdown.unwrap();
+                assert!(body.contains("own") && !body.contains("private"));
+            } else {
+                assert_eq!(result.status, ExportStatus::Failed);
+                assert!(result.markdown.is_none());
+            }
+        }
+    }
+}

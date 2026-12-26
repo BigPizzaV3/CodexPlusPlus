@@ -28,6 +28,19 @@ pub fn read_stabilize_prompt_prefix(profile_id: &str) -> anyhow::Result<bool> {
         .unwrap_or(false))
 }
 
+pub fn snapshot_instance_features(profile_id: &str, worker_state: &Path) -> anyhow::Result<()> {
+    snapshot_instance_features_at(&path(), profile_id, worker_state)
+}
+
+fn snapshot_instance_features_at(source: &Path, profile_id: &str, worker_state: &Path) -> anyhow::Result<()> {
+    let mut features = load(source)?;
+    features.retain(|id, _| id == profile_id);
+    crate::settings::atomic_write(
+        &worker_state.join("relay-features.json"),
+        &serde_json::to_vec_pretty(&features)?,
+    )
+}
+
 pub fn set_stabilize_prompt_prefix(profile_id: &str, enabled: bool) -> anyhow::Result<()> {
     set_stabilize_prompt_prefix_at(&path(), profile_id, enabled)
 }
@@ -61,6 +74,24 @@ fn set_stabilize_prompt_prefix_at(path: &Path, profile_id: &str, enabled: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_features_follow_only_the_selected_profile_and_clear_old_values() {
+        let source = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        let path = source.path().join("relay-features.json");
+        let copy = worker.path().join("relay-features.json");
+        set_stabilize_prompt_prefix_at(&path, "chosen", true).unwrap();
+        set_stabilize_prompt_prefix_at(&path, "other", true).unwrap();
+        snapshot_instance_features_at(&path, "chosen", worker.path()).unwrap();
+        let selected = load(&copy).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(selected["chosen"]["stabilizePromptPrefix"]);
+        set_stabilize_prompt_prefix_at(&path, "chosen", false).unwrap();
+        snapshot_instance_features_at(&path, "chosen", worker.path()).unwrap();
+        assert!(load(&copy).unwrap().is_empty());
+        assert!(load(&path).unwrap().contains_key("other"));
+    }
 
     #[test]
     fn unreadable_or_invalid_flags_are_never_overwritten() {

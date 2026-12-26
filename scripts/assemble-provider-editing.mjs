@@ -24,6 +24,7 @@ const { build } = require("esbuild");
 // 直连 / 聚合供应商的编辑函数挂在顶层；网关供应商池的纯函数（gateway-model.ts）挂在 `.gateway` 下，
 // Codex 统一供应商列表的规则（codex-unified-providers.ts）挂在 `.unified` 下。
 const entryContents = [
+  "export { isAdExpired } from \"./ads-cache.ts\";",
   "export * from \"./relay-profile-editing.ts\";",
   "export { aggregateMemberCandidates, isOfficialLoginMemberProfile } from \"./aggregate-members.ts\";",
   "export { clampAggregateRoutePriority } from \"./aggregate-routes.ts\";",
@@ -34,7 +35,7 @@ const entryContents = [
   // Codex 统一供应商列表（直连 + 共享合成一份）的规则，挂在 `.unified` 下。
   "export * as unified from \"./codex-unified-providers.ts\";",
   "export * as billing from \"./relay-billing.ts\";",
-  "export { cachedProviderBalances, loadProviderBalances, providerBalanceFor } from \"./provider-balances.ts\";",
+  "export { cachedProviderBalances, loadProviderBalances, providerBalanceFor, syncProviderBalancePool } from \"./provider-balances.ts\";",
   "export { usableResetCardCount, soonestResetCardExpiry } from \"./reset-card-operation.ts\";",
 ].join("\n");
 const shim = path.join(root, "scripts/provider-editing-i18n-shim.mjs");

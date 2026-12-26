@@ -96,10 +96,15 @@ fn ordinary(text: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn scan(path: &Path) -> anyhow::Result<ScanResult> {
-    scan_reader(BufReader::new(File::open(path)?))
+    scan_reader(BufReader::new(File::open(path)?), None)
 }
 
-pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult> {
+pub(crate) fn scan_reader(
+    mut reader: impl BufRead,
+    segment: Option<&crate::rollout::Segment>,
+) -> anyhow::Result<ScanResult> {
+    let mut prefix = segment.map(|segment| segment.prefix());
+    let mut last_ordinal = None;
     let mut line = String::new();
     let mut thread = None::<String>;
     let mut inherited_from = HashSet::<String>::new();
@@ -127,8 +132,12 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
     let mut issues = Vec::new();
     let mut stream_position = 0usize;
     loop {
+        if prefix.as_ref().is_some_and(|prefix| prefix.complete()) {
+            break;
+        }
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
             break;
         }
         stream_position = stream_position.saturating_add(1);
@@ -137,6 +146,17 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
             Err(_) if !line.ends_with('\n') => bail!("会话记录尾行不完整"),
             Err(error) => return Err(error).context("会话记录包含无效 JSON 行"),
         };
+        if let (Some(segment), Some(prefix)) = (segment, prefix.as_mut()) {
+            if !prefix.include(&row, bytes)? {
+                break;
+            }
+            if let Some(ordinal) = row["ordinal"].as_u64() {
+                if ordinal < segment.start_ordinal || last_ordinal.is_some_and(|last| ordinal <= last) {
+                    bail!("续接分片的记录序号发生重叠");
+                }
+                last_ordinal = Some(ordinal);
+            }
+        }
         let p = &row["payload"];
         if row["type"] == "session_meta" {
             let id = p["id"].as_str().context("会话标识缺失")?;
@@ -494,6 +514,9 @@ pub(crate) fn scan_reader(mut reader: impl BufRead) -> anyhow::Result<ScanResult
                 stream_position,
             ));
         }
+    }
+    if let Some(prefix) = prefix {
+        prefix.finish()?;
     }
     for candidates in responses.into_values() {
         let mut response_counts = HashMap::<String, usize>::new();

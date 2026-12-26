@@ -2,8 +2,8 @@ name: Release assets
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     Windows / macOS 并行构建，附件传到草稿
-#   收尾     生成 SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
+#   构建     各平台只暂存本轮产物，通过发布门槛后统一更新 Release
+#   收尾     合并已有附件，校验并上传安装包、SHA256SUMS.txt 与 latest.json，附件齐了才公开发布
 # 草稿期间用户看不到这一版，某个平台失败也不会让「检查更新」读到缺附件的 Latest。
 # 手动在网页上发布 Release 不再触发构建；补跑某个平台用 workflow_dispatch。
 
@@ -27,7 +27,7 @@ on:
           - macos
           - linux
       publish:
-        description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
+        description: "公开草稿须选 all，且本轮 Windows x64 与 macOS 均构建成功"
         default: false
         type: boolean
 
@@ -50,10 +50,17 @@ jobs:
       contents: write
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
+      commit: ${{ steps.verify.outputs.commit }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Validate publish selection
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.platform != 'all'
+        run: |
+          echo "::error::公开草稿须选 platform=all。单平台补跑请取消 publish。"
+          exit 1
+
       - name: Validate release tag format
         shell: bash
         run: |
@@ -70,18 +77,39 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Verify version files match tag
-        # 只拦推 tag 的新发版；补跑旧 tag 时那一版可能还没有这些文件或校验脚本。
-        if: github.event_name == 'push'
-        run: node scripts/release-meta.mjs check "$RELEASE_TAG"
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/release-meta.mjs ]]; then
+            node scripts/release-meta.mjs check "$RELEASE_TAG"
+          fi
+          # 早期 tag 可能缺少校验器。通过 Cargo 解析继承的版本，核对实际编译的包及已有前端清单。
+          cargo metadata --offline --locked --no-deps --format-version 1 > "$RUNNER_TEMP/release-packages.json"
+          node - "$RUNNER_TEMP/release-packages.json" <<'NODE'
+          const fs = require("node:fs");
+          const version = process.env.RELEASE_TAG.slice(1);
+          const { packages } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const apps = packages.filter(({ name }) => ["codex-plus-core", "codex-plus-manager"].includes(name));
+          if (!apps.length) throw new Error("无法确认 Cargo 应用版本");
+          for (const file of ["apps/codex-plus-manager/package.json", "apps/codex-plus-manager/src-tauri/tauri.conf.json"]) {
+            if (fs.existsSync(file)) apps.push({ name: file, version: JSON.parse(fs.readFileSync(file, "utf8")).version });
+          }
+          for (const app of apps) {
+            if (app.version !== version) throw new Error(`${app.name} 的版本 ${app.version} 与标签 ${version} 不一致`);
+          }
+          NODE
+          commit="$(git rev-parse --verify HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Prepare release notes
         shell: bash
         run: |
           set -euo pipefail
-          if ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
+          if [[ ! -f scripts/release-meta.mjs ]] || ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
             echo "::warning::CHANGELOG.md 里没有 ${RELEASE_TAG#v} 这一节，改用 GitHub 自动生成的说明"
             gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > notes.md
           fi
@@ -114,8 +142,6 @@ jobs:
   windows-installer:
     name: Windows installer (${{ matrix.windows_arch }})
     needs: prepare
-    permissions:
-      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: ${{ matrix.runner }}
     # arm64 不参与发布门槛（同 Linux .deb）：失败只少 arm64 附件，x64 / macOS 照常发布，事后补跑。
@@ -134,7 +160,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -199,6 +225,9 @@ jobs:
       - name: Stage Windows app files
         shell: pwsh
         run: |
+          $expected = $env:RELEASE_TAG.Substring(1)
+          $compiled = (Get-Item -LiteralPath "target/release/codex-plus-plus.exe").VersionInfo.ProductVersion
+          if ($compiled -cne $expected) { throw "Windows 应用版本 $compiled 与标签 $expected 不一致" }
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
@@ -237,12 +266,15 @@ jobs:
             Pop-Location
           }
 
-      - name: Upload Windows installer
-        # Release（含草稿）已由 prepare 建好，这里只按 tag 上传。
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/windows/*.exe dist/windows/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-windows-${{ matrix.windows_arch }}
+          path: |
+            dist/windows/*.exe
+            dist/windows/*.zip
+          if-no-files-found: error
+          overwrite: true
 
   # 通用包的两个架构以前在同一台机器上先后编译（占发版总时长的大头），
   # 现在各占一台 runner 并行编，产物交给 macos-dmg 合并、签名、公证。
@@ -261,7 +293,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -312,8 +344,6 @@ jobs:
 
   macos-dmg:
     needs: [prepare, macos-build]
-    permissions:
-      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     # 单个通用包（universal）同时支持 Intel 与 Apple Silicon，
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
@@ -327,7 +357,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Import Developer ID certificate
         env:
@@ -430,6 +460,8 @@ jobs:
           grep -qx "Codex++ 管理工具.app" "dist/macos/stage/.hidden"
           for app in "dist/macos/stage/Codex++.app" "dist/macos/stage/Codex++ 管理工具.app"; do
             test -f "$app/Contents/Info.plist"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "${RELEASE_TAG#v}"
             test -f "$app/Contents/PkgInfo"
             test -x "$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
             if [[ "$app" == *"管理工具.app" ]]; then
@@ -461,16 +493,17 @@ jobs:
             echo "notarized: $dmg"
           done
 
-      - name: Upload macOS DMG
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/macos/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage macOS release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-macos
+          path: dist/macos/*.dmg
+          if-no-files-found: error
+          overwrite: true
 
   # Linux .deb（#2820）。不参与发布门槛：失败只少这一个附件，Windows / macOS 照常发布。
   linux-deb:
     needs: prepare
-    permissions:
-      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux DEB (Ubuntu 24.04, ${{ matrix.deb_arch }})
     strategy:
@@ -486,7 +519,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -597,30 +630,41 @@ jobs:
           test -n "$deb_file"
           version="${RELEASE_TAG#[vV]}"
           deb_arch="${{ matrix.deb_arch }}"
+          deb_version="${version/-/~}"
+          deb_version="${deb_version//-/+}"
           test "$(dpkg-deb -f "$deb_file" Package)" = "codex-plus-plus"
-          test "$(dpkg-deb -f "$deb_file" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb_file" Version)" = "$deb_version"
+          if [[ "$version" == *-* ]]; then dpkg --compare-versions "$deb_version" lt "${version%%-*}"; fi
           test "$(dpkg-deb -f "$deb_file" Architecture)" = "$deb_arch"
+          dpkg-deb -f "$deb_file" Depends | grep -F 'libayatana-appindicator3-1'
+          dpkg-deb --fsys-tarfile "$deb_file" | tar --numeric-owner -tvf - | awk '$2 != "0/0" { print; bad=1 } END { exit (NR == 0 || bad) }'
           dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus"
+          # 忽略构建机已装的开发包，核对仅依赖 control 的全新安装会带入托盘运行库。
+          LC_ALL=C apt-get -s -o Dir::State::status=/dev/null --no-install-recommends install "./$deb_file" | grep -E '^Inst lib(ayatana-)?appindicator3-1'
           sudo apt-get install -y "./$deb_file"
           test -x /usr/bin/codex-plus-plus
           dpkg -V codex-plus-plus
-          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
-          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          ldconfig -p | grep -E 'lib(ayatana-)?appindicator3\.so\.1'
+          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+            printf '%s\n' "$libraries" >&2
+            exit 1
+          fi
+          printf '%s\n' "$libraries"
           # 统一成 CodexPlusPlus-<版本>-linux-<架构>.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + 架构识别。
           mkdir -p dist/release
           cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-${deb_arch}.deb"
 
-      - name: Upload Linux DEB
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/release/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage Linux DEB release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-deb-${{ matrix.deb_arch }}
+          path: dist/release/*.deb
+          if-no-files-found: error
+          overwrite: true
 
   # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-pacman:
     needs: prepare
-    permissions:
-      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux pacman (Arch Linux, x86_64)
     timeout-minutes: 45
@@ -636,13 +680,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 滚动镜像里的包需要先同步数据库；git / sudo / gh 供 checkout、run-as-user 与上传使用。
-          pacman -Syu --noconfirm --needed git sudo rust nodejs npm github-cli
+          # 滚动镜像里的包需要先同步数据库。
+          pacman -Syu --noconfirm --needed git sudo rust nodejs npm
 
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -712,20 +756,23 @@ jobs:
           pacman -U --noconfirm "$pkg_file"
           test -x /usr/bin/codex-plus-plus
           test -f /usr/lib/codex-plus-plus/dist/index.html
-          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
-          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+            printf '%s\n' "$libraries" >&2
+            exit 1
+          fi
+          printf '%s\n' "$libraries"
 
-      - name: Upload pacman package
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/release/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage pacman release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-pacman
+          path: dist/release/*.pkg.tar.zst
+          if-no-files-found: error
+          overwrite: true
 
   # Fedora / RHEL .rpm 包（#3147）。与 .deb / pacman 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
   linux-rpm:
     needs: prepare
-    permissions:
-      contents: write
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux RPM (Fedora, x86_64)
     timeout-minutes: 45
@@ -737,7 +784,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dnf install -y git curl nodejs npm gh \
+          dnf install -y git curl nodejs npm \
             gcc gcc-c++ make pkgconf-pkg-config rpm-build desktop-file-utils \
             openssl-devel sqlite-devel dbus-devel glib2-devel gtk3-devel \
             webkit2gtk4.1-devel libsoup3-devel alsa-lib-devel libayatana-appindicator-gtk3-devel
@@ -745,7 +792,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -793,19 +840,30 @@ jobs:
           rpm_file="$(find dist/linux -maxdepth 1 -name '*.rpm' -print -quit)"
           test -n "$rpm_file"
           rpm -qpi "$rpm_file"
+          rpm_version="${version/-/~}"
+          rpm_version="${rpm_version//-/_}"
+          test "$(rpm -qp --queryformat '%{VERSION}' "$rpm_file")" = "$rpm_version"
+          if [[ "$version" == *-* ]]; then
+            test "$(rpm --eval "%{lua:print(rpm.vercmp('$rpm_version', '${version%%-*}'))}")" = -1
+          fi
           rpm -qpl "$rpm_file" | grep -F "/usr/bin/codex-plus-plus"
           dnf install -y "$rpm_file"
           test -x /usr/bin/codex-plus-plus
-          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
-          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          if ! libraries="$(LC_ALL=C ldd /usr/bin/codex-plus-plus 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+            printf '%s\n' "$libraries" >&2
+            exit 1
+          fi
+          printf '%s\n' "$libraries"
           mkdir -p dist/release
           cp "$rpm_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.rpm"
 
-      - name: Upload Linux RPM
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/release/*.rpm --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage Linux RPM release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-rpm
+          path: dist/release/*.rpm
+          if-no-files-found: error
+          overwrite: true
 
   latest-json:
     name: Upload checksums, latest.json and publish
@@ -815,7 +873,7 @@ jobs:
       actions: write
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
     # macos-build 也要单独判：它失败时 macos-dmg 只会显示 skipped，光看 macos-dmg 会被当成「没跑这个平台」放行。
-    if: always() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
+    if: always() && !cancelled() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
     runs-on: ubuntu-latest
     needs:
       - prepare
@@ -827,85 +885,36 @@ jobs:
       - linux-pacman
       - linux-rpm
     steps:
-      - name: Upload SHA256SUMS.txt
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.RELEASE_TAG }}
-          REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 按 Release 上现有的全部安装包重算，单平台补跑后也是完整清单。
-          gh release download "$TAG" --repo "$REPO" --pattern 'CodexPlusPlus-*' --dir assets --clobber
-          (cd assets && sha256sum CodexPlusPlus-* | sort -k2 > ../SHA256SUMS.txt)
-          cat SHA256SUMS.txt
-          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$REPO"
+      # 补跑旧 tag 也使用发起本轮工作流的版本来收尾。
+      - name: Checkout release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
 
-      - name: Generate latest.json
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ env.RELEASE_TAG }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release view "$TAG" --repo "$REPO" --json assets,body,tagName,url > release.json
-          node <<'NODE'
-          const fs = require("fs");
-          const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
-          const repo = process.env.REPO;
-          const tag = release.tagName || process.env.TAG;
-          const version = tag.replace(/^v/i, "");
-          const required = [
-            "CodexPlusPlus-" + version + "-windows-x64-setup.exe",
-            "CodexPlusPlus-" + version + "-windows-x64.zip",
-            "CodexPlusPlus-" + version + "-macos-universal.dmg"
-          ];
-          for (const name of required) {
-            if (!(release.assets || []).some((asset) => asset.name === name && asset.size > 0)) {
-              throw new Error("发布附件缺失或为空：" + name);
-            }
-          }
-          const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
-          // 从本轮刚生成的 SHA256SUMS.txt 读取权威摘要写入 latest.json，客户端无需多发一次请求即可校验安装包（#3567）。
-          const checksums = new Map();
-          if (fs.existsSync("SHA256SUMS.txt")) {
-            for (const line of fs.readFileSync("SHA256SUMS.txt", "utf8").split(/\r?\n/)) {
-              const match = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-              if (match) checksums.set(match[2].trim(), match[1].toLowerCase());
-            }
-          }
-          // arm64 附件排在最后：2.9.0 之前的客户端不分架构，取第一个 setup.exe；
-          // 按字母序 arm64 会排在 x64 前面，x64 机器会拿到 arm64 安装包（安装包的架构检查会直接中止），自动更新就失败了。
-          const isArm64 = (name) => /-arm64[-.]/i.test(name);
-          const assets = (release.assets || [])
-            .map((asset) => asset.name)
-            .filter((name) => name !== "latest.json")
-            .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
-            .map((name) => ({
-              name,
-              url: `${baseUrl}/${encodeURIComponent(name)}`,
-              ...(checksums.has(name) ? { sha256: checksums.get(name) } : {}),
-            }));
-          const payload = {
-            version: `v${version}`,
-            prerelease: version.includes("-"),
-            // 草稿的 release.url 是临时 untagged 地址，静态元数据必须使用正式 tag 链接。
-            url: `https://github.com/${repo}/releases/tag/${tag}`,
-            body: release.body || "",
-            assets
-          };
-          fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
-          NODE
-          cat latest.json
+      - name: Collect staged assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-asset-*
+          path: staged
+          merge-multiple: true
 
-      - name: Upload latest.json
+      - name: Generate latest.json and synchronize release assets
+        id: synchronize
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.RELEASE_TAG }}
-          REPO: ${{ github.repository }}
-        shell: bash
-        run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"
+          RELEASE_PLATFORM: ${{ inputs.platform || 'all' }}
+        run: node scripts/release-assets.mjs
+
+      - name: Keep original assets for recovery
+        if: failure() && steps.synchronize.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-backup-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets/original
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Publish Release
         # 推 tag 的发版自动发布；补跑只在勾了 publish 时发布。两个平台都得在这一轮成功。

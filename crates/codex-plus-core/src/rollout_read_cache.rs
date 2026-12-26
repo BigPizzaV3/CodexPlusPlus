@@ -6,8 +6,50 @@ use std::sync::{Arc, Mutex, Weak};
 
 type Slot<T> = Mutex<Option<T>>;
 
+/// 路径可能被归档、回填或原地覆盖，读取和复核都以已经打开的文件为准。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RolloutStamp {
+    pub identity: (u64, u64),
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    pub changed: Option<i128>,
+}
+
+impl RolloutStamp {
+    pub fn read(file: &File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            identity: crate::codex_sqlite::opened_file_identity(file)?,
+            len: meta.len(),
+            modified: meta.modified()?,
+            changed: change_stamp(file, &meta),
+        })
+    }
+}
+
 pub struct RolloutReadCache<T, const LIMIT: usize> {
     index: Mutex<Index<T>>,
+}
+
+/// 只保存片段的校验值，不另存原始会话内容。小文件覆盖全文，长文件校验头、中、尾。
+/// 同一文件原地截短又长过旧长度时，单看文件身份和长度不足以判断。
+pub fn prefix_signature(file: &mut File, len: u64) -> std::io::Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: u64 = 4096;
+    let mut bytes = [0u8; WINDOW as usize];
+    let mut hash = DefaultHasher::new();
+    let last = len.saturating_sub(WINDOW);
+    for offset in [0, last / 2, last] {
+        let slice = &mut bytes[..len.min(WINDOW) as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(slice)?;
+        hash.write(slice);
+        if last == 0 {
+            break;
+        }
+    }
+    Ok(hash.finish())
 }
 
 struct Index<T> {

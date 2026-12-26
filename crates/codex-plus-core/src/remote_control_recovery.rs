@@ -1,8 +1,7 @@
-use crate::settings::{RelayProfile, atomic_write};
+use crate::settings::{RelayProfile, atomic_write, lock_json_file};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 const STATE_VERSION: u32 = 1;
 
@@ -16,6 +15,16 @@ pub struct PendingRemoteControlRecovery {
     pub created_at: i64,
 }
 
+impl PendingRemoteControlRecovery {
+    /// 同一配置重复上报时保留首次时间，不把重试当作新的归属。
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.profile_id == other.profile_id
+            && self.target_provider == other.target_provider
+            && self.config_generation == other.config_generation
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingRemoteControlRecoveryState {
@@ -27,11 +36,6 @@ struct PendingRemoteControlRecoveryState {
 
 fn state_version() -> u32 {
     STATE_VERSION
-}
-
-fn state_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub fn config_generation(profile: &RelayProfile, target_provider: &str) -> String {
@@ -48,44 +52,64 @@ pub fn load_pending_remote_control_recoveries(
     path: Option<&Path>,
 ) -> anyhow::Result<Vec<PendingRemoteControlRecovery>> {
     let path = pending_path(path);
-    let _guard = state_lock()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Remote Control recovery state lock poisoned"))?;
+    let _guard = lock_json_file(&path)?;
     Ok(load_state(&path)?.requests)
 }
 
 pub fn enqueue_pending_remote_control_recovery(
     path: Option<&Path>,
     request: PendingRemoteControlRecovery,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PendingRemoteControlRecovery> {
     validate_request(&request)?;
     let path = pending_path(path);
-    let _guard = state_lock()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Remote Control recovery state lock poisoned"))?;
+    let _guard = lock_json_file(&path)?;
     let mut state = load_state(&path)?;
     // The first observed profile/provider snapshot is authoritative. Retries for the same
     // thread must not overwrite it after the user switches relay profiles.
-    if state
+    if let Some(existing) = state
         .requests
         .iter()
-        .any(|existing| existing.thread_id == request.thread_id)
+        .find(|existing| existing.thread_id == request.thread_id)
     {
-        return Ok(());
+        return Ok(existing.clone());
     }
-    state.requests.push(request);
-    save_state(&path, &state)
+    state.requests.push(request.clone());
+    save_state(&path, &state)?;
+    Ok(request)
 }
 
 pub fn complete_pending_remote_control_recovery(
     path: Option<&Path>,
     thread_id: &str,
 ) -> anyhow::Result<()> {
+    complete_request(path, thread_id, None)
+}
+
+/// 旧启动器的收尾可能晚于另一个进程的新一轮入队。仅移除本次实际处理的请求。
+pub fn complete_matching_remote_control_recovery(
+    path: Option<&Path>,
+    request: &PendingRemoteControlRecovery,
+) -> anyhow::Result<()> {
+    complete_request(path, &request.thread_id, Some(request))
+}
+
+fn complete_request(
+    path: Option<&Path>,
+    thread_id: &str,
+    expected: Option<&PendingRemoteControlRecovery>,
+) -> anyhow::Result<()> {
     let path = pending_path(path);
-    let _guard = state_lock()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Remote Control recovery state lock poisoned"))?;
+    let _guard = lock_json_file(&path)?;
     let mut state = load_state(&path)?;
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            state
+                .requests
+                .iter()
+                .all(|item| item.thread_id != thread_id || item == expected),
+            "remote control recovery request changed before completion"
+        );
+    }
     let original_len = state.requests.len();
     state
         .requests
@@ -174,9 +198,18 @@ mod tests {
     fn pending_recovery_state_deduplicates_and_completes_by_thread() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("pending.json");
-        enqueue_pending_remote_control_recovery(Some(&path), request("one")).unwrap();
-        let replacement = request("one");
-        enqueue_pending_remote_control_recovery(Some(&path), replacement.clone()).unwrap();
+        let first = enqueue_pending_remote_control_recovery(Some(&path), request("one")).unwrap();
+        let mut retry = request("one");
+        retry.created_at += 1;
+        assert!(first.same_target(&retry));
+        assert_eq!(enqueue_pending_remote_control_recovery(Some(&path), retry).unwrap(), first);
+        let mut replacement = request("one");
+        replacement.profile_id = "another-profile".to_string();
+        replacement.target_provider = "another-provider".to_string();
+        replacement.config_generation = "new-generation".to_string();
+        let actual = enqueue_pending_remote_control_recovery(Some(&path), replacement.clone()).unwrap();
+        assert_eq!(actual, first);
+        assert!(!actual.same_target(&replacement));
         enqueue_pending_remote_control_recovery(Some(&path), request("two")).unwrap();
 
         assert_eq!(
@@ -190,6 +223,47 @@ mod tests {
             vec![request("two")]
         );
         complete_pending_remote_control_recovery(Some(&path), "two").unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_enqueue_returns_one_authoritative_target() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        let barrier = std::sync::Barrier::new(2);
+        let enqueue = |provider: &str| {
+            let mut candidate = request("mobile");
+            candidate.target_provider = provider.to_owned();
+            barrier.wait();
+            let queued = enqueue_pending_remote_control_recovery(Some(&path), candidate.clone()).unwrap();
+            (queued.same_target(&candidate), queued)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| enqueue("a"));
+            let second = enqueue("b");
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(a.0, b.0, "只有获胜的配置可以更新目录");
+        assert_eq!(a.1, b.1);
+        assert_eq!(load_pending_remote_control_recoveries(Some(&path)).unwrap(), [a.1]);
+    }
+
+    #[test]
+    fn delayed_completion_cannot_remove_a_new_request_for_the_same_thread() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        let old = enqueue_pending_remote_control_recovery(Some(&path), request("one")).unwrap();
+        complete_matching_remote_control_recovery(Some(&path), &old).unwrap();
+        let mut new = old.clone();
+        new.created_at += 1;
+        enqueue_pending_remote_control_recovery(Some(&path), new.clone()).unwrap();
+        assert!(complete_matching_remote_control_recovery(Some(&path), &old).is_err());
+        assert_eq!(
+            load_pending_remote_control_recoveries(Some(&path)).unwrap(),
+            [new.clone()]
+        );
+        complete_matching_remote_control_recovery(Some(&path), &new).unwrap();
+        complete_matching_remote_control_recovery(Some(&path), &new).unwrap();
         assert!(!path.exists());
     }
 

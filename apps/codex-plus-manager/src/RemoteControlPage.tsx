@@ -1,6 +1,7 @@
 /** 远程控制：在浏览器 / 手机里查看与操控 Codex 桌面里的会话（发消息、插话、停止、审批、回答提问、改模型与权限）。 */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, Check, Copy, ExternalLink, KeyRound, QrCode, Smartphone, Trash2, X } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { ChatRobotSettings } from "./ChatRobotSettings";
@@ -10,6 +11,7 @@ import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
 import { t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
 import { keepIfSame, usePolling } from "./use-polling";
+import { isWindowVisible } from "./window-visibility";
 
 export type DeviceRole = "view" | "message" | "full";
 
@@ -151,8 +153,25 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   const tunnelUrlSyncedRef = useRef(false);
   const deviceCount = useRef<number | null>(null);
   const hadPairingRef = useRef(false);
+  const statusRequest = useRef(0);
+  const actionPending = useRef(false);
+  const refreshAfterAction = useRef(false);
+
+  const refreshStatus = useCallback(async () => {
+    if (actionPending.current) {
+      refreshAfterAction.current = true;
+      return;
+    }
+    const request = ++statusRequest.current;
+    const next = await remoteControlRequest("status");
+    if (request === statusRequest.current) setStatus((current) => keepIfSame(current, next));
+  }, []);
 
   const run = useCallback(async (action: RemoteControlAction, args?: Record<string, string | boolean>) => {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    // 已发出的轮询可能晚于本次操作完成，发起操作时就让旧快照失效。
+    statusRequest.current += 1;
     setBusy(true);
     setError(null);
     try {
@@ -163,28 +182,39 @@ export function RemoteControlPage({ running, pending, onConnect }: {
         setStatus(await remoteControlRequest("status"));
       } catch {}
     } finally {
+      actionPending.current = false;
       setBusy(false);
+      if (refreshAfterAction.current) {
+        refreshAfterAction.current = false;
+        void refreshStatus().catch(() => {});
+      }
     }
-  }, []);
+  }, [refreshStatus]);
 
   useEffect(() => {
     void run("status");
-  }, [run]);
+    const refreshVisible = () => {
+      if (isWindowVisible()) void refreshStatus().catch(() => {});
+    };
+    const listener = listen("codex-plus-remote-control-changed", refreshVisible, { target: "main" }).catch(() => null);
+    window.addEventListener("focus", refreshVisible);
+    return () => {
+      window.removeEventListener("focus", refreshVisible);
+      void listener.then((unlisten) => unlisten?.());
+    };
+  }, [run, refreshStatus]);
 
-  // 配对进行中或隧道启动中：每 2 秒读一次状态（窗口不可见时暂停）；
-  // 倒计时单独每秒走一格，到期自动收起二维码。
+  // 其他窗口也能开关服务，已上线的快速隧道重连后会换地址。可见时持续低频核对，
+  // 配对或连接期间加快刷新；usePolling 在窗口恢复可见时立即补读。
   usePolling(checkBackend, 10000, { enabled: !!status?.running && !pending });
   const pairing = status?.pairing ?? null;
   const tunnel = status?.tunnel;
   const openTunnel = tunnel?.mode === "opentunnel";
   const tunnelProvider = openTunnel ? "OpenTunnel" : "Cloudflare";
-  usePolling(async () => {
-    const next = await remoteControlRequest("status");
-    setStatus((current) => keepIfSame(current, next));
-  }, 2000, {
-    enabled: !busy && Boolean(pairing || (status?.internet?.enabled && status?.lan?.running) || (tunnel?.enabled && !tunnel?.online)),
-    immediate: false,
-  });
+  const connecting = status?.running && (
+    (status.internet?.enabled && !status.internet.online) || (tunnel?.enabled && !tunnel.online)
+  );
+  usePolling(refreshStatus, pairing || connecting ? 2000 : 10000, { enabled: !busy, immediate: false });
   usePolling(() => setNow(Date.now() / 1000), 1000, { enabled: Boolean(pairing) });
 
   useEffect(() => {

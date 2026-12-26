@@ -630,14 +630,14 @@ fn remember_copilot_plan(relay: &RelayProfile, auth: &Value, response: &Value) {
     let Some(login) = copilot_login_hash(auth) else { return };
     let student = student_sku(response).is_some();
     if student || response["access_type_sku"].as_str().is_some_and(|s| !s.trim().is_empty()) {
-        super::quota::set_student_status(relay.credential_ref(), login, student);
+        super::quota::set_student_status(super::quota::local_usage_key(relay), login, student);
     }
 }
 
 fn effective_copilot_sku<'a>(relay: &RelayProfile, auth: &'a Value) -> &'a str {
     let sku = auth["sku"].as_str().unwrap_or_default();
     if !matches!(copilot_plan_label(sku, "").as_str(), "Copilot Business" | "Copilot Enterprise")
-        && copilot_login_hash(auth).is_some_and(|id| super::quota::confirmed_student(&relay.credential_ref(), id))
+        && copilot_login_hash(auth).is_some_and(|id| super::quota::confirmed_student(&super::quota::local_usage_key(relay), id))
     {
         return "student";
     }
@@ -1411,6 +1411,7 @@ fn grok_from_auth(relay: &RelayProfile, value: &Value) -> Option<RelayProfile> {
         return None;
     }
     let mut updated = relay.clone();
+    updated.auth_contents = value.to_string();
     updated.api_key = token.to_string();
     updated.base_url = GROK_PROXY_BASE.to_string();
     sync_grok_proxy_headers(&mut updated);
@@ -1425,16 +1426,7 @@ async fn prepare_grok(relay: &RelayProfile, value: &Value) -> anyhow::Result<Rel
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = LOCK.get_or_init(Default::default).lock().await;
     let store = crate::gateway::store::GatewayStore::default();
-    let latest = store
-        .load()
-        .ok()
-        .and_then(|gateway| {
-            gateway
-                .credential(&relay.credential_ref())
-                .and_then(|latest| account_kind(&latest))
-                .map(|(_, value)| value)
-        })
-        .unwrap_or_else(|| value.clone());
+    let latest: Value = serde_json::from_str(&latest_login(&store, relay)?.auth_contents)?;
     if let Some(ready) = grok_from_auth(relay, &latest) {
         return Ok(ready);
     }
@@ -1488,9 +1480,9 @@ fn grok_finish_refresh(
     }
     if auth != *latest {
         let auth_contents = auth.to_string();
-        persist_account_auth(store, relay, "grok", |stored| {
+        persist_account_auth(store, relay, latest, "grok", |stored| {
             stored.auth_contents = auth_contents;
-        });
+        })?;
     }
     let tokens = parsed?;
     let mut updated = relay.clone();
@@ -1501,42 +1493,60 @@ fn grok_finish_refresh(
     Ok(updated)
 }
 
-/// 刷新得到的凭据写回 gateway.json：后台刷新 token 和界面命令可能同时改，带锁读改写免得互相覆盖。
-/// 写不进去要留痕——refresh token 可能已经轮换，没存下来下次就得重新登录。日志里不写凭据。
-fn persist_account_auth(
+/// 等刷新锁期间，原槽位可能已晋升为另一个人。只复用同一登录的更新。
+pub(super) fn latest_login(
     store: &crate::gateway::store::GatewayStore,
     relay: &RelayProfile,
+) -> anyhow::Result<RelayProfile> {
+    let latest = store.load()?.credential(&relay.credential_ref())
+        .context("账号已经移除，请重新选择")?;
+    if latest.auth_contents != relay.auth_contents
+        && !relay_account_kind(relay).is_some_and(|kind| {
+            relay_account_kind(&latest).as_deref() == Some(kind.as_str())
+                && super::credentials::same_login(&kind, &relay.auth_contents, &latest.auth_contents)
+        })
+    {
+        bail!("账号已变更，请重新选择");
+    }
+    Ok(latest)
+}
+
+/// 在配置锁内比较发起刷新时的完整凭据，包含身份与令牌。相同账号重新登录也会使旧刷新失效。
+pub(super) fn persist_account_auth(
+    store: &crate::gateway::store::GatewayStore,
+    relay: &RelayProfile,
+    expected: &Value,
     kind: &str,
     apply: impl FnOnce(&mut RelayProfile),
-) {
+) -> anyhow::Result<()> {
     let result = store.update(|gateway| {
-        if relay.account_id.is_empty() {
-            if let Some(provider) = gateway
-                .providers
-                .iter_mut()
-                .find(|provider| provider.relay.id == relay.id)
-            {
-                apply(&mut provider.relay);
-            }
-        } else {
-            // 一家里的其余账号：在它的视图上改，只把凭据写回那个账号（地址、Key 由凭据现推，不单独存）。
-            let reference = relay.credential_ref();
-            if let Some(mut view) = gateway.credential(&reference) {
-                apply(&mut view);
-                gateway.set_credential_auth(&reference, view.auth_contents);
-            }
+        let reference = relay.credential_ref();
+        let Some(mut view) = gateway.credential(&reference) else {
+            return Ok(false);
+        };
+        if serde_json::from_str::<Value>(&view.auth_contents).ok().as_ref() != Some(expected) {
+            return Ok(false);
         }
-        Ok(())
+        if relay.account_id.is_empty() {
+            let provider = gateway.providers.iter_mut().find(|p| p.relay.id == relay.id)
+                .context("账号已经移除")?;
+            apply(&mut provider.relay);
+            Ok(true)
+        } else {
+            apply(&mut view);
+            Ok(gateway.set_credential_auth(&reference, view.auth_contents))
+        }
     });
-    if let Err(error) = result {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "gateway.account_token_persist_failed",
-            json!({
-                "relayId": relay.id,
-                "kind": kind,
-                "error": error.to_string(),
-            }),
-        );
+    match result {
+        Ok((_, true)) => Ok(()),
+        Ok((_, false)) => bail!("刷新期间账号登录已变更，请重试"),
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "gateway.account_token_persist_failed",
+                json!({ "relayId": relay.id, "kind": kind, "error": error.to_string() }),
+            );
+            Err(error.context("保存刷新后的账号登录失败"))
+        }
     }
 }
 
@@ -1993,6 +2003,7 @@ fn chatgpt_api_from_auth(relay: &RelayProfile, value: &Value) -> Option<RelayPro
         return None;
     }
     let mut updated = relay.clone();
+    updated.auth_contents = value.to_string();
     updated.api_key = token.to_string();
     updated.base_url = value
         .get("api_base")
@@ -2011,16 +2022,7 @@ async fn prepare_chatgpt_api(relay: &RelayProfile, value: &Value) -> anyhow::Res
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = LOCK.get_or_init(Default::default).lock().await;
     let store = crate::gateway::store::GatewayStore::default();
-    let latest = store
-        .load()
-        .ok()
-        .and_then(|gateway| {
-            gateway
-                .credential(&relay.credential_ref())
-                .and_then(|latest| account_kind(&latest))
-                .map(|(_, value)| value)
-        })
-        .unwrap_or_else(|| value.clone());
+    let latest: Value = serde_json::from_str(&latest_login(&store, relay)?.auth_contents)?;
     if let Some(ready) = chatgpt_api_from_auth(relay, &latest) {
         return Ok(ready);
     }
@@ -2111,9 +2113,9 @@ fn siwc_finish_refresh(
     updated.auth_contents = auth.to_string();
     if auth != *latest {
         let auth_contents = updated.auth_contents.clone();
-        persist_account_auth(store, relay, "chatgpt-api", |stored| {
+        persist_account_auth(store, relay, latest, "chatgpt-api", |stored| {
             stored.auth_contents = auth_contents;
-        });
+        })?;
     }
     if response
         .get("access_token")
@@ -2374,16 +2376,11 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     let _guard = LOCK.get_or_init(Default::default).lock().await;
     // 等锁期间别的请求可能已经换过了。
     let store = crate::gateway::store::GatewayStore::default();
-    if let Some(latest) = store.load().ok().and_then(|gateway| {
-        gateway.credential(&relay.credential_ref())
-    }) && let Some((kind, latest_value)) = account_kind(&latest)
-        && kind == "copilot"
-        && copilot_login_hash(value).is_some_and(|login| copilot_login_hash(&latest_value) == Some(login))
-        && let Some(ready) = copilot_from_auth(relay, &latest_value)
-    {
+    let latest: Value = serde_json::from_str(&latest_login(&store, relay)?.auth_contents)?;
+    if let Some(ready) = copilot_from_auth(relay, &latest) {
         return Ok(ready);
     }
-    let github_token = value
+    let github_token = latest
         .get("github_token")
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -2392,7 +2389,7 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     }
     let token = copilot_exchange(github_token, relay_proxy(relay).as_deref()).await?;
     let mut updated = relay.clone();
-    let mut auth = value.clone();
+    let mut auth = latest.clone();
     auth["copilot_token"] = json!(token.token);
     auth["expires_at_ms"] = json!(token.expires_at_ms);
     auth["api_base"] = json!(token.api_base);
@@ -2402,13 +2399,11 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     updated.auth_contents = auth.to_string();
     updated.api_key = token.token.clone();
     updated.base_url = format!("{}#", token.api_base);
-    persist_account_auth(&store, relay, "copilot", |stored| {
-        // 换票期间用户可能已切换此槽位的登录，不能用旧账号的结果覆盖它。
-        if stored.auth_contents != relay.auth_contents { return; }
+    persist_account_auth(&store, relay, &latest, "copilot", |stored| {
         stored.auth_contents = updated.auth_contents.clone();
         stored.api_key = updated.api_key.clone();
         stored.base_url = updated.base_url.clone();
-    });
+    })?;
     Ok(updated)
 }
 
@@ -3002,6 +2997,56 @@ mod tests {
         );
         relay.id = "chatgpt-api".to_string();
         relay
+    }
+
+    #[test]
+    fn refresh_results_cannot_overwrite_a_promoted_or_reauthenticated_login() {
+        use crate::gateway::credentials::remove_account;
+        use crate::settings::RelayAccount;
+
+        for (kind, field) in [
+            ("grok", "email"), ("chatgpt-api", "subject"), ("copilot", "login"), ("sub:kiro", "account"),
+        ] {
+            let auth = |who: &str, revision: u32| json!({
+                "codex_plus_account": kind, (field): who, "credentials": { "revision": revision },
+            });
+            let id = format!("refresh-race-{}", kind.replace(':', "-"));
+            let mut relay = expired_chatgpt_api_relay();
+            relay.id.clone_from(&id);
+            let original = auth("a", 1);
+            relay.auth_contents = original.to_string();
+            relay.accounts.push(RelayAccount {
+                id: "second".into(),
+                name: "B".into(),
+                auth_contents: auth("b", 1).to_string(),
+            });
+            let (_temp, store) = store_with(relay.clone());
+            let second = store.load().unwrap().credential(&format!("{id}~second")).unwrap();
+            remove_account(&store, &id, "primary").unwrap();
+            assert!(latest_login(&store, &relay).is_err());
+            assert!(latest_login(&store, &second).is_err());
+            let fresh = json!({ "access_token": "synthetic", "expires_in": 3600 });
+            let refused = match kind {
+                "grok" => grok_finish_refresh(&store, &relay, &original, &fresh, "fixture").is_err(),
+                "chatgpt-api" => siwc_finish_refresh(&store, &relay, &original, &fresh).is_err(),
+                _ => persist_account_auth(&store, &relay, &original, kind, |stored| {
+                    stored.auth_contents = auth("a", 2).to_string();
+                }).is_err(),
+            };
+            assert!(refused, "{kind}");
+            assert_eq!(stored_auth(&store, &id), auth("b", 1));
+            let promoted = store.load().unwrap().credential(&id).unwrap();
+            store.update(|gateway| {
+                assert!(gateway.set_credential_auth(&id, auth("b", 2).to_string()));
+                Ok(())
+            }).unwrap();
+            assert!(persist_account_auth(&store, &promoted, &auth("b", 1), kind, |_| {
+                panic!("旧版本不能进入写回分支");
+            }).is_err());
+            assert_eq!(stored_auth(&store, &id), auth("b", 2));
+            let latest = latest_login(&store, &promoted).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&latest.auth_contents).unwrap(), auth("b", 2));
+        }
     }
 
     #[test]

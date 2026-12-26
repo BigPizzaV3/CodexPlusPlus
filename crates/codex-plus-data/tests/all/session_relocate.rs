@@ -1,6 +1,7 @@
 //! 会话目录重定位（#1085）：目录重映射和批量移动要把会话库、侧边栏目录库、rollout、全局状态一起改到新目录。
 
 use codex_plus_data::{SessionRelocationRequest, apply_session_relocation, plan_session_relocation};
+use codex_plus_data::session_relocate::apply_previewed_session_relocation;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::fs;
@@ -563,5 +564,408 @@ fn retry_fixes_only_stale_local_project_membership_and_keeps_remote_hints() {
     assert_eq!(
         fixture.state()["thread-workspace-root-hints"],
         json!({"ssh:t1":"/old", "remote":"/old"})
+    );
+}
+
+const FIRST: &str = "11111111-1111-4111-8111-111111111111";
+const MIDDLE: &str = "22222222-2222-4222-8222-222222222222";
+const LEAF: &str = "33333333-3333-4333-8333-333333333333";
+
+#[test]
+fn relocation_rechecks_the_confirmed_rows_and_files_before_any_writes() {
+    let f = Fixture::new();
+    f.thread("t1", "/old", false, Some(&rollout_records("/old", "/old")));
+    let request = remap("/old", "/new");
+    let preview = plan_session_relocation(f.home(), &request).unwrap();
+    assert_eq!(preview.items.len(), 1);
+    let confirm =
+        |token| apply_previewed_session_relocation(f.home(), &request, &f.backups(), token);
+    f.thread(
+        "t2",
+        "/old/sub",
+        false,
+        Some(&rollout_records("/old/sub", "/old/sub")),
+    );
+    assert!(
+        confirm(&preview.snapshot_sha256)
+            .unwrap_err()
+            .to_string()
+            .contains("重新检查")
+    );
+    let renewed = plan_session_relocation(f.home(), &request).unwrap();
+    assert_eq!(renewed.items.len(), 2);
+    let path = f.rollout("t1");
+    let original = fs::read_to_string(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    // 等长覆盖后还原 mtime，单靠文件身份、长度和时间会漏掉这次变化。
+    fs::write(&path, original.replace("openai", "custom")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(confirm(&renewed.snapshot_sha256).is_err());
+    let renewed = plan_session_relocation(f.home(), &request).unwrap();
+    fs::write(&path, format!("{original}\n")).unwrap();
+    assert!(confirm(&renewed.snapshot_sha256).is_err());
+    assert_eq!(f.cwd("t1"), "/old");
+    assert_eq!(f.cwd("t2"), "/old/sub");
+    assert_eq!(f.rollout_records("t2")[0]["payload"]["cwd"], "/old/sub");
+    assert!(!f.backups().exists());
+    let plan = plan_session_relocation(f.home(), &request).unwrap();
+    assert_eq!(confirm(&plan.snapshot_sha256).unwrap().moved, 2);
+}
+
+#[test]
+fn relocation_retries_only_the_remaining_global_hints_and_backup() {
+    let f = Fixture::new();
+    f.thread("t1", "/new", false, Some(&rollout_records("/new", "/new")));
+    f.write_state(json!({"thread-workspace-root-hints": {"t1": "/old"}}));
+    let backup = f.home().join(".codex-global-state.json.bak");
+    fs::create_dir(&backup).unwrap();
+    let request = remap("/old", "/new");
+    let plan = plan_session_relocation(f.home(), &request).unwrap();
+    assert!(plan.items.is_empty() && plan.project_roots.is_empty());
+    assert_eq!(plan.global_hints, 1);
+    let report =
+        apply_previewed_session_relocation(f.home(), &request, &f.backups(), &plan.snapshot_sha256)
+            .unwrap();
+    assert_eq!(report.global_hints_updated, 1);
+    assert_eq!(report.failures.len(), 1);
+    assert!(!report.backup_updated);
+    assert_eq!(f.state()["thread-workspace-root-hints"]["t1"], "/new");
+    let main = fs::read(f.home().join(".codex-global-state.json")).unwrap();
+    fs::remove_dir(&backup).unwrap();
+    for stale in [false, true] {
+        if stale {
+            fs::write(&backup, b"{}").unwrap();
+        }
+        let plan = plan_session_relocation(f.home(), &request).unwrap();
+        assert!(plan.backup_pending);
+        assert_eq!(plan.global_hints, 0);
+        let report = apply_previewed_session_relocation(
+            f.home(),
+            &request,
+            &f.backups(),
+            &plan.snapshot_sha256,
+        )
+        .unwrap();
+        assert!(report.backup_updated && report.failures.is_empty());
+        assert_eq!(fs::read(&backup).unwrap(), main);
+        assert!(
+            !plan_session_relocation(f.home(), &request)
+                .unwrap()
+                .backup_pending
+        );
+    }
+}
+
+#[test]
+fn relocation_resolves_stale_archived_files_and_only_changes_structured_paths() {
+    for request in [move_to(&[FIRST], "/new"), remap("/old", "/new")] {
+        for stale_index in [true, false] {
+            let f = Fixture::new();
+            let mut records = rollout_records("/old", "/old/sub");
+            let instruction = r"/old/src/demo.rs 里保留 \n 和 C:\example";
+            records[0]["payload"]["base_instructions"]["text"] = json!(instruction);
+            records[1]["payload"]["user_instructions"] = json!(instruction);
+            records[1]["payload"]["sandbox_policy"] =
+                json!({"writable_roots":["/old/cache"], "note":instruction});
+            f.thread(
+                FIRST,
+                if stale_index { "/old" } else { "/new" },
+                true,
+                Some(&records),
+            );
+            let path = f
+                .home()
+                .join("archived_sessions")
+                .join(format!("rollout-{FIRST}.jsonl.zst"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                zstd::encode_all(fs::File::open(f.rollout(FIRST)).unwrap(), 1).unwrap(),
+            )
+            .unwrap();
+            fs::remove_file(f.rollout(FIRST)).unwrap();
+            let report = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert_eq!(
+                (
+                    report.moved,
+                    report.rollouts_missing,
+                    report.rollouts_rewritten
+                ),
+                (1, 0, 1)
+            );
+            assert_eq!(f.cwd(FIRST), "/new");
+            let stored: String = Connection::open(f.state_db())
+                .unwrap()
+                .query_row("SELECT rollout_path FROM threads", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(Path::new(&stored), path);
+            let text = String::from_utf8(zstd::decode_all(fs::File::open(&path).unwrap()).unwrap())
+                .unwrap();
+            let rows = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(rows[0]["payload"]["cwd"], "/new");
+            assert_eq!(
+                rows[0]["payload"]["runtime_workspace_roots"],
+                json!(["/new"])
+            );
+            assert_eq!(rows[0]["payload"]["base_instructions"]["text"], instruction);
+            assert_eq!(rows[1]["payload"]["cwd"], "/new/sub");
+            assert_eq!(rows[1]["payload"]["user_instructions"], instruction);
+            assert_eq!(
+                rows[1]["payload"]["sandbox_policy"]["writable_roots"],
+                json!(["/new/cache"])
+            );
+            assert_eq!(rows[1]["payload"]["sandbox_policy"]["note"], instruction);
+            assert!(
+                plan_session_relocation(f.home(), &request)
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn relocation_keeps_the_three_segment_history_and_rebases_each_inherited_prefix() {
+    let meta = |ordinal, base| {
+        let mut payload = json!({"id":FIRST,"cwd":"/old","history_mode":"paginated"});
+        if let Some((id, end)) = base {
+            payload["history_base"] =
+                json!({"thread_id":id,"end_ordinal_exclusive":ordinal,"end_byte_offset":end});
+        }
+        format!(
+            "{}\r\n",
+            json!({"type":"session_meta","ordinal":ordinal,"payload":payload})
+        )
+    };
+    let message = |ordinal, body| {
+        format!(
+            "{}\r\n",
+            json!({
+                "type":"response_item","ordinal":ordinal,
+                "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":body}]}
+            })
+        )
+    };
+    let target = "/a-longer-destination-for-rebased-history";
+    for request in [move_to(&[FIRST], target), remap("/old", target)] {
+        for compressed in [true, false] {
+            let f = Fixture::new();
+            f.thread(FIRST, "/old", false, None);
+            fs::create_dir_all(f.home().join("sessions")).unwrap();
+            let save = |id, data: &str| {
+                let mut path = f.rollout(id);
+                if compressed {
+                    path.set_extension("jsonl.zst");
+                    fs::write(&path, zstd::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
+                } else {
+                    fs::write(&path, data).unwrap();
+                }
+                path
+            };
+            let first = meta(0, None) + &message(1, "FIRST");
+            let middle = meta(2, Some((FIRST, first.len()))) + &message(3, "SECOND");
+            let leaf = meta(4, Some((MIDDLE, middle.len()))) + &message(5, "CURRENT");
+            let first_path = save(FIRST, &first);
+            let middle_path = save(MIDDLE, &(middle + &message(4, "SUPERSEDED")));
+            let leaf_path = save(LEAF, &leaf);
+            let other = f.home().join("sqlite/codex-dev.db");
+            fs::copy(f.state_db(), &other).unwrap();
+            for (path, file, at) in [(&other, &first_path, 10), (&f.state_db(), &leaf_path, 20)] {
+                let db = Connection::open(path).unwrap();
+                db.execute("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER", [])
+                    .unwrap();
+                db.execute(
+                    "UPDATE threads SET rollout_path=?1, updated_at_ms=?2",
+                    (file.to_str().unwrap(), at),
+                )
+                .unwrap();
+            }
+            let report = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+            assert!(report.failures.is_empty(), "{report:?}");
+            assert_eq!((report.moved, report.rollouts_rewritten), (1, 3));
+            for path in [&first_path, &middle_path, &leaf_path] {
+                let header = codex_plus_core::rollout_history::header(path)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(header.cwd.as_deref(), Some(target));
+            }
+            let session = codex_plus_core::models::SessionRef::new(FIRST, "test").unwrap();
+            let result = codex_plus_data::markdown::export_markdown_in_home(
+                [other, f.state_db()],
+                &session,
+                Some(f.home()),
+            );
+            let output = result
+                .markdown
+                .unwrap_or_else(|| panic!("{}", result.message));
+            assert!(
+                output.contains("FIRST") && output.contains("SECOND") && output.contains("CURRENT"),
+                "{output}"
+            );
+            assert!(!output.contains("SUPERSEDED"));
+        }
+    }
+}
+
+#[test]
+fn relocation_rejects_a_bad_second_copy_before_replacing_any_file() {
+    for request in [move_to(&[FIRST], "/new"), remap("/old", "/new")] {
+        for foreign in [true, false] {
+            let f = Fixture::new();
+            f.thread(FIRST, "/old", false, Some(&rollout_records("/old", "/old")));
+            let original = fs::read(f.rollout(FIRST)).unwrap();
+            let other = f.home().join("sqlite/codex-dev.db");
+            fs::copy(f.state_db(), &other).unwrap();
+            let path = f.rollout(MIDDLE).with_extension("jsonl.zst");
+            let mut data = String::from_utf8(original.clone()).unwrap();
+            if foreign {
+                data = data.replace(FIRST, MIDDLE);
+            }
+            let mut encoded = zstd::encode_all(data.as_bytes(), 1).unwrap();
+            if !foreign {
+                encoded.pop();
+            }
+            fs::write(&path, &encoded).unwrap();
+            Connection::open(f.state_db())
+                .unwrap()
+                .execute(
+                    "UPDATE threads SET rollout_path=?1",
+                    [path.to_str().unwrap()],
+                )
+                .unwrap();
+            let plan = plan_session_relocation(f.home(), &request).unwrap();
+            assert_eq!(plan.items.len(), 1);
+            let report = apply_previewed_session_relocation(
+                f.home(),
+                &request,
+                &f.backups(),
+                &plan.snapshot_sha256,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    report.moved,
+                    report.rollouts_rewritten,
+                    report.failures.len()
+                ),
+                (0, 0, 1),
+                "{report:?}"
+            );
+            assert_eq!(fs::read(f.rollout(FIRST)).unwrap(), original);
+            assert_eq!(fs::read(&path).unwrap(), encoded);
+            assert_eq!(f.cwd(FIRST), "/old");
+            assert_eq!(f.catalog_cwd(FIRST), "/old");
+            let cwd: String = Connection::open(other)
+                .unwrap()
+                .query_row("SELECT cwd FROM threads", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cwd, "/old");
+        }
+    }
+}
+
+#[test]
+fn relocation_keeps_the_source_when_a_writer_is_active_or_history_fields_are_invalid() {
+    for fault in ["writer", "foreign", "late", "invalid"] {
+        let f = Fixture::new();
+        f.thread(FIRST, "/old", false, Some(&rollout_records("/old", "/old")));
+        let path = f.rollout(FIRST);
+        let writer = if fault == "writer" {
+            let locks = f.home().join("thread-writer-locks");
+            fs::create_dir(&locks).unwrap();
+            fs::File::create(locks.join(".coordination.lock")).unwrap();
+            let busy = fs::File::create(locks.join(format!("{FIRST}.lock"))).unwrap();
+            busy.try_lock().unwrap();
+            Some(busy)
+        } else {
+            let mut rows = f.rollout_records(FIRST);
+            match fault {
+                "foreign" => {
+                    rows.push(json!({"type":"session_meta","payload":{"id":MIDDLE,"cwd":"/old"}}))
+                }
+                "late" => rows.push(json!({"type":"session_meta","payload":{"id":FIRST,
+                    "history_base":{"thread_id":MIDDLE,"end_byte_offset":42}}})),
+                _ => {
+                    rows[0]["payload"]["history_base"] = json!({"thread_id":MIDDLE,
+                    "end_ordinal_exclusive":2,"end_byte_offset":"invalid"})
+                }
+            }
+            fs::write(
+                &path,
+                rows.iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            None
+        };
+        let original = fs::read(&path).unwrap();
+        let request = remap("/old", "/new");
+        let report = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+        assert_eq!(
+            (
+                report.moved,
+                report.rollouts_rewritten,
+                report.failures.len()
+            ),
+            (0, 0, 1),
+            "{fault}: {report:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(f.cwd(FIRST), "/old");
+        assert_eq!(f.catalog_cwd(FIRST), "/old");
+        if let Some(writer) = writer {
+            drop(writer);
+            assert_eq!(
+                apply_session_relocation(f.home(), &request, &f.backups())
+                    .unwrap()
+                    .moved,
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn project_relocation_leaves_the_original_project_available_for_a_root_only_retry() {
+    let f = Fixture::new();
+    f.thread("t1", "/old", false, Some(&rollout_records("/old", "/old")));
+    f.write_state(json!({"local-projects":{"p":{"rootPaths":["/old"]}}}));
+    let db = Connection::open(f.state_db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO project_roots VALUES('p', 0, '/old');
+         CREATE TRIGGER restore_root AFTER UPDATE OF path ON project_roots
+         WHEN NEW.path='/new' BEGIN UPDATE project_roots SET path=OLD.path; END;",
+    )
+    .unwrap();
+    let request = remap("/old", "/new");
+    let report = apply_session_relocation(f.home(), &request, &f.backups()).unwrap();
+    assert_eq!((report.moved, report.failures.len()), (1, 1), "{report:?}");
+    assert_eq!(
+        f.state()["local-projects"]["p"]["rootPaths"],
+        json!(["/old"])
+    );
+    db.execute_batch("DROP TRIGGER restore_root").unwrap();
+    let plan = plan_session_relocation(f.home(), &request).unwrap();
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.project_roots.len(), 1);
+    let retry =
+        apply_previewed_session_relocation(f.home(), &request, &f.backups(), &plan.snapshot_sha256)
+            .unwrap();
+    assert!(retry.failures.is_empty(), "{retry:?}");
+    assert_eq!(retry.project_roots_updated, 2);
+    assert_eq!(
+        f.state()["local-projects"]["p"]["rootPaths"],
+        json!(["/new"])
     );
 }

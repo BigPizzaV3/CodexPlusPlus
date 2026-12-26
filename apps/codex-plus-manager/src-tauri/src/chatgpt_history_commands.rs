@@ -1,5 +1,5 @@
 //! 仅管理器主窗口可用。路径由原生对话框取得，不接受前端传入的文件路径。
-use codex_plus_core::chatgpt_history::{IndexRow, encode_index, read_export_json, read_export_zip};
+use codex_plus_core::chatgpt_history::{IndexRow, IndexTooLarge, encode_index, read_export_json, read_export_zip};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::Path;
@@ -7,6 +7,10 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 
 fn extension(path: &Path, expected: &str) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
+fn index_error(error: anyhow::Error, fallback: &str) -> String {
+    if error.is::<IndexTooLarge>() { "index_too_large" } else { fallback }.into()
 }
 
 #[tauri::command]
@@ -45,7 +49,7 @@ pub async fn import_chatgpt_export(window: tauri::WebviewWindow, zip: bool) -> R
         let file = File::open(path)?;
         anyhow::ensure!(file.metadata()?.len() <= 512 * 1024 * 1024, "archive too large");
         Ok(Some(read_export_zip(BufReader::new(file))?))
-    }).await.map_err(|_| "import_failed")?.map_err(|_| "import_failed".into())
+    }).await.map_err(|_| "import_failed")?.map_err(|error| index_error(error, "import_failed"))
 }
 
 #[tauri::command]
@@ -72,5 +76,5 @@ pub async fn save_chatgpt_index(window: tauri::WebviewWindow, rows: Vec<IndexRow
         }
         options.open(path)?.write_all(&bytes)?;
         Ok(true)
-    }).await.map_err(|_| "save_failed")?.map_err(|_| "save_failed".into())
+    }).await.map_err(|_| "save_failed")?.map_err(|error| index_error(error, "save_failed"))
 }

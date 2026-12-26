@@ -47,6 +47,56 @@ output(JSON.stringify({ reads, received }));
     assert_eq!(result["received"]["fifth"], json!([0]));
 }
 
+#[tokio::test]
+async fn node_observers_resume_at_subscription_time_after_a_history_change() {
+    use codex_plus_core::extension_node::{run_runner, with_host_client};
+    let Some(node) = codex_plus_core::dsh_plugins::locate_node() else { return };
+    let runner = with_host_client(r#"
+/*HOST_CLIENT*/
+let tick;
+globalThis.setTimeout = callback => { tick = callback; return 0; };
+const recent = Array.from({ length: 21 }, (_, i) => ({ id: "s" + i, createdAt: 100, updatedAt: 200 }));
+const old = { seq: 0, type: "turn/aborted", time: new Date(100000).toISOString() };
+let events = [old];
+const output = process.stdout.write.bind(process.stdout);
+process.stdout.write = line => {
+  const { host, method, params } = JSON.parse(line);
+  const history = (params.id || params.sessionId) === "s20" ? events : [old];
+  let result;
+  if (method === "listSessions") result = recent.slice(0, params.limit);
+  if (method === "listEvents") {
+    const { fromEnd, offset, limit } = params.options;
+    result = fromEnd ? history.slice(-limit) : history.slice(offset, offset + limit);
+  }
+  if (method === "readEventsSince") result = history.slice(params.seq, params.seq + params.limit);
+  handleHostReply({ hostReply: host, result });
+  return true;
+};
+const all = [], single = [], resets = [];
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const stopAll = sessionQuery.observeAll((event, { sessionId }) => all.push([sessionId, event.seq]));
+await settle();
+recent.unshift(recent.pop());
+events.push({ seq: 1, type: "user/message", time: new Date().toISOString() });
+await tick();
+stopAll();
+events = Array.from({ length: 100 }, (_, seq) => ({ ...old, seq }));
+const stop = sessionQuery.observeSession("s20", event => single.push(event.seq), { onReset: reset => resets.push(reset) });
+await settle();
+events = [old, { seq: 1, type: "user/message", time: new Date().toISOString() }];
+await tick();
+await tick();
+events.push({ seq: 2, type: "assistant/message", time: new Date().toISOString() });
+await tick();
+stop();
+output(JSON.stringify({ all, single, resets }));
+"#);
+    let result = run_runner(&node, &runner, &Value::Null, std::time::Duration::from_secs(5)).await.unwrap();
+    assert_eq!(result["all"], json!([["s20", 1]]));
+    assert_eq!(result["single"], json!([1, 2]));
+    assert_eq!(result["resets"], json!([{ "sessionId": "s20", "fromSeq": 100, "nextSeq": 1 }]));
+}
+
 fn home_with_threads() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let rollout = temp.path().join("rollout-a.jsonl");
@@ -89,6 +139,138 @@ fn home_with_threads() -> tempfile::TempDir {
 
 fn ids(value: &Value) -> Vec<String> {
     value.as_array().unwrap().iter().map(|session| session["id"].as_str().unwrap().to_string()).collect()
+}
+
+fn message(text: &str) -> Value {
+    json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":text}]}})
+}
+
+#[test]
+fn active_database_and_precise_timestamps_drive_lists_and_exact_lookups() -> anyhow::Result<()> {
+    let _guard = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    fs::create_dir(home.join("sqlite"))?;
+    let old = rusqlite::Connection::open(home.join("sqlite/codex-dev.db"))?;
+    old.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT,updated_at INTEGER)")?;
+    let active = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    active.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT,updated_at_ms INTEGER,created_at_ms INTEGER);
+        INSERT INTO threads VALUES ('a','a.jsonl',1766600000001,1500), ('b','b.jsonl',1766600000002,1000)")?;
+    for id in ["a", "b", "older", "latest"] {
+        fs::write(home.join(format!("{id}.jsonl")), format!("{}\n", message(id)))?;
+    }
+    let list = || call(home, "listSessions", &json!({}));
+    let sessions = list()?;
+    assert_eq!(ids(&sessions), ["b", "a"]);
+    assert_eq!(sessions[0]["updatedAt"], json!(1766600000.002));
+    assert_eq!(sessions[1]["createdAt"], 1.5);
+    assert_eq!(ids(&call(home, "filterSessions", &json!({"createdAfter":1.5}))?), ["a"]);
+    assert_eq!(call(home, "listEvents", &json!({"id":"a"}))?[0]["data"]["text"], "a");
+    assert_eq!(call(home, "searchEvents", &json!({"query":"b"}))?["items"][0]["sessionId"], "b");
+    old.execute_batch("INSERT INTO threads VALUES ('older','older.jsonl',1)")?;
+    assert_eq!(ids(&list()?), ["b", "a"], "旧库的孤立记录不重新进入订阅范围");
+    assert_eq!(ids(&call(home, "filterSessions", &json!({"id":"older"}))?), ["older"]);
+    assert_eq!(call(home, "readSession", &json!("older"))?["events"][0]["data"]["text"], "older");
+    old.execute_batch("INSERT INTO threads VALUES ('a','latest.jsonl',1766600001)")?;
+    assert_eq!(call(home, "readEventsSince", &json!({"sessionId":"a","seq":0}))?[0]["data"]["text"], "latest");
+    assert_eq!(call(home, "readSession", &json!("a"))?["session"]["updatedAt"], 1766600001);
+    active.execute_batch("UPDATE threads SET updated_at_ms=1766600001001 WHERE id='a'")?;
+    assert_eq!(ids(&list()?), ["a", "b"]);
+    assert_eq!(call(home, "readSession", &json!("a"))?["events"][0]["data"]["text"], "a");
+    active.execute_batch("UPDATE threads SET updated_at_ms=NULL, created_at_ms=1766600002000 WHERE id='a'")?;
+    let exact = call(home, "readSession", &json!("a"))?;
+    assert_eq!(exact["session"]["updatedAt"], 1766600001);
+    assert_eq!(exact["events"][0]["data"]["text"], "latest");
+    active.execute_batch("UPDATE threads SET updated_at_ms=NULL WHERE id='b'")?;
+    assert_eq!(ids(&call(home, "filterSessions", &json!({"id":"b"}))?), ["b"]);
+    Ok(())
+}
+
+#[test]
+fn events_verify_metadata_and_conflicting_registrations_even_on_cache_hits() -> anyhow::Result<()> {
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    let foreign = format!("{}\n{}\n", json!({"type":"session_meta","payload":{"id":"t-b"}}), message("foreign"));
+    fs::write(home.join("b.jsonl.zst"), zstd::encode_all(foreign.as_bytes(), 1)?)?;
+    db.execute_batch("UPDATE threads SET rollout_path='b.jsonl.zst' WHERE id='t-b'")?;
+    assert_eq!(call(home, "readSession", &json!("t-b"))?["events"][0]["data"]["text"], "foreign");
+    let reject = |id| -> anyhow::Result<()> {
+        for method in ["readSession", "readEventsSince", "listEvents", "filterEvents", "readEvent"] {
+            assert!(call(home, method, &json!({"sessionId":id,"seq":0})).is_err(), "{method}");
+        }
+        let found = call(home, "searchEvents", &json!({"query":"foreign", "sessionId":id}))?;
+        assert_eq!(found["items"], json!([]));
+        assert_eq!(found["incomplete"], true);
+        Ok(())
+    };
+    db.execute_batch("UPDATE threads SET rollout_path='b.jsonl' WHERE id='t-a'")?;
+    reject("t-a")?;
+    reject("t-b")?;
+    db.execute_batch("DELETE FROM threads WHERE id='t-b'")?;
+    reject("t-a")?;
+    Ok(())
+}
+
+#[test]
+fn continued_events_use_only_verified_prefixes_and_keep_sequence_across_compression() -> anyhow::Result<()> {
+    use std::io::Write;
+    let _guard = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    fs::create_dir(home.join("sessions"))?;
+    let id = "019e1f2a-aaaa-7bbb-8ccc-0123456789ab";
+    let parent = home.join(format!("sessions/rollout-{id}.jsonl.zst"));
+    let leaf = "sessions/rollout-019e1f2a-bbbb-7bbb-8ccc-0123456789ab.jsonl";
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    db.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT)")?;
+    db.execute("INSERT INTO threads VALUES (?1,?2)", [id, leaf])?;
+    let prefix = format!("{}\r\n{}\r\n{}\r\n",
+        json!({"type":"session_meta","payload":{"id":id}}),
+        json!({"type":"turn_context","payload":{"turn_id":"first"}}), message("source"));
+    let write_parent = |content: &str| -> anyhow::Result<()> {
+        let full = format!("{content}{}\n", message("discarded"));
+        fs::write(&parent, zstd::encode_all(full.as_bytes(), 1)?)?;
+        Ok(())
+    };
+    write_parent(&prefix)?;
+    let meta = json!({"type":"session_meta","payload":{"id":id,"history_base":{
+        "thread_id":id,"end_byte_offset":prefix.len(),"end_ordinal_exclusive":3
+    }}});
+    let current = format!("{meta}\n{}\n", message("current"));
+    let compressed_leaf = home.join(format!("{leaf}.zst"));
+    fs::write(&compressed_leaf, zstd::encode_all(current.as_bytes(), 1)?)?;
+    let read = || call(home, "readSession", &json!(id));
+    let events = read()?["events"].take();
+    assert_eq!(events.as_array().unwrap().len(), 3);
+    assert_eq!(events[1]["data"]["text"], "source");
+    assert_eq!(events[2]["data"]["turn"], "first");
+    assert_eq!(events[2]["seq"], 2);
+    assert_eq!(call(home, "listEvents", &json!({"id":id,"fromEnd":true,"limit":1}))?[0]["seq"], 2);
+    assert_eq!(call(home, "searchEvents", &json!({"query":"source"}))?["items"][0]["event"]["seq"], 1);
+    assert_eq!(call(home, "searchEvents", &json!({"query":"discarded"}))?["items"], json!([]));
+    fs::write(home.join(leaf), &current)?;
+    fs::remove_file(&compressed_leaf)?;
+    assert_eq!(read()?["events"], events);
+    let mut output = fs::OpenOptions::new().append(true).open(home.join(leaf))?;
+    writeln!(output, "{}", message("appended"))?;
+    let next = call(home, "readEventsSince", &json!({"sessionId":id,"seq":3}))?;
+    assert_eq!(next[0]["data"]["text"], "appended");
+    assert_eq!(next[0]["data"]["turn"], "first");
+    write_parent(&prefix.replace("source", "edited"))?;
+    assert_eq!(read()?["events"][1]["data"]["text"], "edited");
+    let missing = format!("archived_sessions/old-{id}.jsonl");
+    db.execute("INSERT INTO threads VALUES ('other',?1)", [missing])?;
+    assert!(read().is_err(), "失效登记仍引用同一个物理分片，不能跳过归属冲突");
+    db.execute("DELETE FROM threads WHERE id='other'", [])?;
+    assert_eq!(read()?["events"][1]["data"]["text"], "edited");
+    write_parent(&prefix.replace("source", "longer source"))?;
+    assert!(read().is_err(), "字节和序号边界不一致时不能发布部分历史");
+    fs::remove_file(parent)?;
+    assert!(read().is_err(), "前序分片删除后缓存也应失效");
+    Ok(())
 }
 
 #[test]
@@ -176,6 +358,42 @@ fn read_title_keeps_names_separate_between_homes() {
     fs::remove_file(&second_index).unwrap();
     fs::create_dir(&second_index).unwrap();
     assert_eq!(call(second.path(), "readTitle", &json!("t-a")).unwrap(), "画曲线图");
+}
+
+#[test]
+fn subscription_cursor_detects_shrink_and_replacement_but_accepts_appends() {
+    use std::io::Write;
+    let _guard = crate::common::global_state_lock();
+    let temp = home_with_threads();
+    let home = temp.path();
+    let path = home.join("rollout-a.jsonl");
+    let tail = call(home, "listEvents", &json!({"id":"t-a","options":{"fromEnd":true,"limit":1,"withCursor":true}})).unwrap();
+    assert_eq!(tail["tail"], 11);
+    assert!(tail["anchor"].is_string());
+    let read = || call(home, "readEventsSince", &json!({
+        "sessionId":"t-a", "seq":11, "withCursor":true, "anchor":tail["anchor"],
+    })).unwrap();
+    let idle = read();
+    assert_eq!(idle["anchor"], tail["anchor"]);
+    assert_eq!(idle["reset"], false);
+    assert_eq!(idle["events"], json!([]));
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", json!({"type":"compacted","payload":{}})).unwrap();
+    drop(file);
+    let updated = read();
+    assert_eq!(updated["reset"], false);
+    assert_eq!(updated["tail"], 12);
+    assert_eq!(updated["events"][0]["type"], "session/compacted");
+    assert_ne!(updated["anchor"], tail["anchor"]);
+    let replaced = fs::read_to_string(&path).unwrap().replace("interrupted", "replacement");
+    fs::write(&path, replaced).unwrap();
+    assert_eq!(read()["reset"], true);
+    fs::write(&path, "").unwrap();
+    let truncated = read();
+    assert_eq!(truncated["tail"], 0);
+    assert_eq!(truncated["reset"], true);
+    assert_eq!(truncated["events"], json!([]));
+    assert_eq!(call(home, "readEventsSince", &json!({"sessionId":"t-a","seq":11})).unwrap(), json!([]));
 }
 
 #[test]

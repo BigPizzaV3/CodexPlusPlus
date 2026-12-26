@@ -15,7 +15,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
+
+use crate::relay_config::{RelayFileChange, read_optional_bytes};
+use crate::settings::SettingsStore;
 
 pub const MARKETPLACE_NAME: &str = "codex-plus-plugin-market";
 /// 本地账号的兼容服务用的插件目录与插件包（见 [`compat`]）。
@@ -39,14 +42,16 @@ struct Source {
 }
 
 impl Source {
+    const PUBLIC: Self = Self {
+        id: "public",
+        repository: "BigPizzaV3/CodexPlusPlusPluginCache",
+        index_file: "plugin-index.json",
+        private: false,
+    };
+
     fn parse(value: &str) -> anyhow::Result<Self> {
         match value {
-            "public" => Ok(Self {
-                id: "public",
-                repository: "BigPizzaV3/CodexPlusPlusPluginCache",
-                index_file: "plugin-index.json",
-                private: false,
-            }),
+            "public" => Ok(Self::PUBLIC),
             // 完整库已改为公开仓库（#2804）：和公开库一样匿名拉取，不需要 gh 登录。
             "full" => Ok(Self {
                 id: "full",
@@ -137,6 +142,26 @@ struct InstalledPlugin {
     name: String,
     version: String,
     tree: String,
+    #[serde(default)]
+    uninstall_pending: bool,
+}
+
+impl InstalledPlugin {
+    fn matches_package(&self, plugin: &PluginEntry) -> bool {
+        self.name == plugin.name
+            && self.version == plugin.version
+            && self.tree.eq_ignore_ascii_case(&plugin.tree)
+    }
+}
+
+type InstallRecord<'a> = (Source, &'a InstalledPlugin);
+
+fn config_key((source, installed): InstallRecord<'_>) -> String {
+    format!(
+        "{}@{}",
+        installed.name,
+        plugin_market_name(source, &installed.id)
+    )
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -314,14 +339,27 @@ fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
         .context("无法保存插件市场状态")
 }
 
+/// 多文件提交只在后续步骤失败时按本次实际写入的内容回滚。
+fn write_reversible_json(path: PathBuf, value: &impl Serialize) -> anyhow::Result<RelayFileChange> {
+    check_regular_file(&path)?;
+    let before = read_optional_bytes(&path)?;
+    let written = serde_json::to_vec_pretty(value)?;
+    crate::settings::atomic_write(&path, &written).context("无法保存插件市场状态")?;
+    Ok(RelayFileChange {
+        path,
+        before,
+        written: Some(written),
+    })
+}
+
 fn read_state(home: &Path) -> anyhow::Result<InstalledState> {
     let path = state_path(home);
     check_regular_file(&path)?;
     match fs::read(&path) {
         Ok(bytes) => {
-            let state: InstalledState =
+            let mut state: InstalledState =
                 serde_json::from_slice(&bytes).context("插件安装记录损坏")?;
-            for (key, plugin) in &state.plugins {
+            for (key, plugin) in &mut state.plugins {
                 let source = Source::parse(&plugin.source)?;
                 if key != &install_key(source, &plugin.id)
                     || !valid_id(&plugin.id)
@@ -331,12 +369,43 @@ fn read_state(home: &Path) -> anyhow::Result<InstalledState> {
                 {
                     bail!("插件安装记录包含无效路径");
                 }
+                if !plugin.uninstall_pending {
+                    plugin.uninstall_pending =
+                        interrupted_legacy_uninstall(home, source, &plugin.id);
+                }
             }
             Ok(state)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(InstalledState::default()),
         Err(error) => Err(error).context("无法读取插件安装记录"),
     }
+}
+
+/// 旧版最后才删除安装记录。只在两个专属目录都已不存在、还留有该安装的完成进度时，
+/// 才把旧记录视作待清理；只缺包、读目录失败或没有进度文件都不足以判定。
+fn interrupted_legacy_uninstall(home: &Path, source: Source, id: &str) -> bool {
+    let market = plugin_market_root(home, source, id);
+    let cache = home
+        .join("plugins/cache")
+        .join(plugin_market_name(source, id));
+    if !matches!(directory_present(home, &market), Ok(false))
+        || !matches!(directory_present(home, &cache), Ok(false))
+    {
+        return false;
+    }
+    let path = status_path(home, source, id);
+    if check_regular_file(&path).is_err() {
+        return false;
+    }
+    let status = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    status.is_some_and(|value| {
+        value["source"] == source.id
+            && value["id"] == id
+            && value["stage"] == "complete"
+            && value["busy"] == false
+    })
 }
 
 fn gh_binary() -> PathBuf {
@@ -497,65 +566,92 @@ async fn load_index(
     Ok((index, false))
 }
 
-/// 旧公开库的安装记录是不是这个完整库条目的同一个插件。公开库里的 id 有两种：
-/// 和完整库一样的官方 id，或者直接用插件名（来自 OpenAI 的 Git 市场的那些）。
-fn legacy_install_of(installed: &InstalledPlugin, plugin: &PluginEntry) -> bool {
-    installed.source == "public"
-        && (installed.id == plugin.id || (installed.id == installed.name && installed.name == plugin.name))
+/// 先按整个完整库匹配官方 ID。旧公开库拿名字当 ID 的条目只在名称唯一、
+/// 且这份安装没有按 ID 匹配到别处时才合并。浏览、更新和卸载共用这一份归属判断。
+fn legacy_installations<'a>(
+    index: &'a PluginIndex,
+    state: &'a InstalledState,
+) -> BTreeMap<&'a str, InstallRecord<'a>> {
+    let mut matches = BTreeMap::new();
+    if !state.plugins.values().any(|item| item.source == "public") {
+        return matches;
+    }
+    let mut names = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for plugin in &index.plugins {
+        ids.insert(plugin.id.as_str());
+        if let Some(item) = state.plugins.get(&install_key(Source::PUBLIC, &plugin.id))
+            && item.id != item.name
+        {
+            matches.insert(plugin.id.as_str(), (Source::PUBLIC, item));
+        }
+        names
+            .entry(plugin.name.as_str())
+            .and_modify(|id| *id = None)
+            .or_insert(Some(plugin.id.as_str()));
+    }
+    for item in state.plugins.values() {
+        if item.source == "public"
+            && item.id == item.name
+            && let Some(Some(id)) = names.get(item.name.as_str())
+            && (*id == item.id || !ids.contains(item.id.as_str()))
+        {
+            matches.entry(*id).or_insert((Source::PUBLIC, item));
+        }
+    }
+    matches
 }
 
-/// 这个索引条目在本机的安装记录，连同它实际装在哪个来源名下。公开库已并入完整库：
-/// 以前从公开库装的同一个插件也算装上了，它的文件和配置仍在公开库那个市场名下。
-fn installed_record<'a>(
+fn installed_present(home: &Path, source: Source, installed: &InstalledPlugin) -> bool {
+    directory_present(home, &installed_dir(home, source, installed)).unwrap_or(false)
+}
+
+/// 目录 ID 对应的实际安装。卸载中断时保留清理入口，即使包目录已经删除。
+fn catalog_installs<'a>(
     home: &Path,
     source: Source,
-    plugin: &PluginEntry,
+    index: &'a PluginIndex,
     state: &'a InstalledState,
-) -> Option<(Source, &'a InstalledPlugin)> {
-    let present = |source: Source, installed: &InstalledPlugin| {
-        fs::symlink_metadata(installed_dir(home, source, installed))
-            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+) -> BTreeMap<&'a str, InstallRecord<'a>> {
+    let mut records = if source.id == "full" {
+        legacy_installations(index, state)
+    } else {
+        BTreeMap::new()
     };
-    if let Some(installed) = state
-        .plugins
-        .get(&install_key(source, &plugin.id))
-        .filter(|installed| present(source, installed))
-    {
-        return Some((source, installed));
-    }
-    if source.id != "full" {
-        return None;
-    }
-    let public = Source::parse("public").ok()?;
-    state
+    records
+        .retain(|_, (owner, item)| item.uninstall_pending || installed_present(home, *owner, item));
+    for item in state
         .plugins
         .values()
-        .find(|installed| legacy_install_of(installed, plugin) && present(public, installed))
-        .map(|installed| (public, installed))
+        .filter(|item| item.source == source.id)
+    {
+        if item.uninstall_pending || installed_present(home, source, item) {
+            records.insert(item.id.as_str(), (source, item));
+        }
+    }
+    records
 }
 
 fn plugin_payload(
-    home: &Path,
     source: Source,
     plugin: &PluginEntry,
-    state: &InstalledState,
+    record: Option<InstallRecord<'_>>,
 ) -> Value {
-    let record = installed_record(home, source, plugin, state);
     let local = record.map(|(_, installed)| installed);
     let mut result = serde_json::to_value(plugin).unwrap_or_else(|_| json!({}));
+    result["source"] = json!(source.id);
     result["iconUrl"] = json!(native_icon(&plugin.icon_url).unwrap_or_default());
     result["iconUrlDark"] = json!(native_icon(&plugin.icon_url_dark).unwrap_or_default());
     result["installed"] = json!(local.is_some());
+    result["uninstallPending"] = json!(local.is_some_and(|item| item.uninstall_pending));
+    result["installedConfigKey"] = json!(record.map(config_key).unwrap_or_default());
     result["marketplaceName"] = json!(match record {
         Some((owner, installed)) => plugin_market_name(owner, &installed.id),
         None => plugin_market_name(source, &plugin.id),
     });
     result["installedVersion"] = json!(local.map(|item| item.version.as_str()).unwrap_or_default());
     result["updateAvailable"] = json!(
-        local
-            .map(|item| item.version != plugin.version
-                || !item.tree.eq_ignore_ascii_case(&plugin.tree))
-            .unwrap_or(false)
+        local.is_some_and(|item| !item.uninstall_pending && !item.matches_package(plugin))
     );
     result
 }
@@ -565,11 +661,30 @@ pub async fn list_plugins(home: &Path, source: &str, refresh: bool) -> anyhow::R
     let home = prepare_home(home)?;
     let (index, cached) = load_index(&home, source, refresh).await?;
     let state = read_state(&home)?;
+    let records = catalog_installs(&home, source, &index, &state);
     let plugins = index
         .plugins
         .iter()
-        .map(|plugin| plugin_payload(&home, source, plugin, &state))
+        .map(|plugin| plugin_payload(source, plugin, records.get(plugin.id.as_str()).copied()))
         .collect::<Vec<_>>();
+    // 旧公开库归属不明、两库同时有安装或目录已下架时，仍能按实际来源和 ID 单独卸载。
+    let represented: BTreeSet<_> = index
+        .plugins
+        .iter()
+        .filter_map(|entry| records.get(entry.id.as_str()))
+        .map(|(owner, item)| (owner.id, item.id.as_str()))
+        .collect();
+    let mut additional = Vec::new();
+    for item in state.plugins.values() {
+        let owner = Source::parse(&item.source)?;
+        if (source.id == "full" || source.id == owner.id)
+            && !represented.contains(&(owner.id, item.id.as_str()))
+            && (item.uninstall_pending || installed_present(&home, owner, item))
+        {
+            let plugin = installed_fallback(&home, owner, item);
+            additional.push(plugin_payload(owner, &plugin, Some((owner, item))));
+        }
+    }
     Ok(json!({
         "status": "ok",
         "message": if cached { "已读取本地插件索引。" } else { "插件索引已刷新。" },
@@ -578,6 +693,7 @@ pub async fn list_plugins(home: &Path, source: &str, refresh: bool) -> anyhow::R
         "updatedAt": index.updated_at,
         "total": plugins.len(),
         "plugins": plugins,
+        "additionalInstalled": additional,
         "sections": native_sections(&index),
         "cached": cached,
     }))
@@ -641,6 +757,14 @@ pub fn install_status(home: &Path, source: &str, id: &str) -> anyhow::Result<Val
         bail!("插件 id 无效");
     }
     let home = prepare_home(home)?;
+    let state = read_state(&home)?;
+    let installed = state.plugins.get(&install_key(source, id));
+    if installed.is_some_and(|item| item.uninstall_pending) {
+        return Ok(json!({
+            "status": "ok", "source": source.id, "id": id, "busy": false,
+            "stage": "failed", "message": "插件卸载未完成，请重试卸载。",
+        }));
+    }
     let path = status_path(&home, source, id);
     check_regular_file(&path)?;
     let mut value: Value = match fs::read(&path) {
@@ -662,24 +786,16 @@ pub fn install_status(home: &Path, source: &str, id: &str) -> anyhow::Result<Val
         value["stage"] = json!("failed");
         value["message"] = json!("上一次安装已中断，可重新安装。");
     }
-    if value["stage"] == "complete" {
-        if let Ok(state) = read_state(&home) {
-            if let Some(plugin) = state
-                .plugins
-                .values()
-                .find(|plugin| plugin.source == source.id && plugin.id == id)
-            {
-                value["installedVersion"] = json!(plugin.version);
-                value["restartRequired"] = json!(true);
-                value["nativeResult"] = native_install_result(&home, source, Some(plugin));
-                if let Ok(bytes) = fs::read(index_path(&home, source)) {
-                    if let Ok(index) = parse_index(&bytes, source) {
-                        if let Some(entry) = index.plugins.iter().find(|entry| entry.id == id) {
-                            value["plugin"] = plugin_payload(&home, source, entry, &state);
-                        }
-                    }
-                }
-            }
+    if value["stage"] == "complete"
+        && let Some(plugin) = installed
+    {
+        value["installedVersion"] = json!(plugin.version);
+        value["restartRequired"] = json!(true);
+        value["nativeResult"] = native_install_result(&home, source, Some(plugin));
+        if let Some(index) = cached_index(&home, source)
+            && let Some(entry) = index.plugins.iter().find(|entry| entry.id == id)
+        {
+            value["plugin"] = plugin_payload(source, entry, Some((source, plugin)));
         }
     }
     Ok(value)
@@ -1306,12 +1422,16 @@ fn validate_payload(directory: &Path, plugin: &PluginEntry) -> anyhow::Result<()
     Ok(())
 }
 
-fn ensure_table<'a>(document: &'a mut DocumentMut, key: &str) -> anyhow::Result<&'a mut Table> {
-    if document.get(key).is_none() {
-        document[key] = Item::Table(Table::new());
+fn ensure_table<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+) -> anyhow::Result<&'a mut dyn TableLike> {
+    if !parent.contains_key(key) {
+        parent.insert(key, Item::Table(Table::new()));
     }
-    document[key]
-        .as_table_mut()
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
         .context("现有插件配置不是 TOML 表，拒绝覆盖")
 }
 
@@ -1337,40 +1457,26 @@ fn updated_config(
     let mut document = contents
         .parse::<DocumentMut>()
         .map_err(|_| anyhow::anyhow!("Codex 配置格式错误，请先修复 config.toml"))?;
-    let marketplaces = ensure_table(&mut document, "marketplaces")?;
+    let marketplaces = ensure_table(document.as_table_mut(), "marketplaces")?;
     let market_name = plugin_market_name(source, &plugin.id);
-    if marketplaces.get(&market_name).is_none() {
-        marketplaces[&market_name] = Item::Table(Table::new());
-    }
-    let market = marketplaces[&market_name]
-        .as_table_mut()
-        .context("独立市场配置冲突，拒绝覆盖")?;
+    let market = ensure_table(marketplaces, &market_name)?;
+    let market_path = plugin_market_root(home, source, &plugin.id);
     if let Some(existing) = market.get("source") {
-        if existing.as_str()
-            != Some(
-                plugin_market_root(home, source, &plugin.id)
-                    .to_string_lossy()
-                    .as_ref(),
-            )
-        {
+        if existing.as_str() != Some(market_path.to_string_lossy().as_ref()) {
             bail!("同名市场已指向其他目录，拒绝覆盖现有配置");
         }
     }
-    market["source_type"] = toml_edit::value("local");
-    market["source"] = toml_edit::value(
-        plugin_market_root(home, source, &plugin.id)
-            .to_string_lossy()
-            .as_ref(),
+    crate::managed_mcp::set_value_preserving_decor(market, "source_type", "local".into());
+    crate::managed_mcp::set_value_preserving_decor(
+        market,
+        "source",
+        market_path.to_string_lossy().as_ref().into(),
     );
-    let plugins = ensure_table(&mut document, "plugins")?;
+    let plugins = ensure_table(document.as_table_mut(), "plugins")?;
     let key = format!("{}@{market_name}", plugin.name);
-    if plugins.get(&key).is_none() {
-        plugins[&key] = Item::Table(Table::new());
-    }
-    let plugin = plugins[&key]
-        .as_table_mut()
-        .context("插件启用配置冲突，拒绝覆盖")?;
-    plugin["enabled"] = toml_edit::value(true);
+    let plugin = ensure_table(plugins, &key)?;
+    crate::mcp_config::set_server_enabled(plugin, true)
+        .map_err(|_| anyhow::anyhow!("插件启停字段必须是布尔值"))?;
     Ok((original, document.to_string()))
 }
 
@@ -1380,27 +1486,88 @@ fn write_config_if_unchanged(
     updated: &str,
 ) -> anyhow::Result<()> {
     if config_bytes(home)?.as_deref() != original {
-        bail!("Codex 配置已被其他窗口更新，请重试安装；未覆盖新的配置");
+        bail!("Codex 配置已被其他窗口更新，请刷新后重试");
     }
-    crate::settings::atomic_write(&home.join("config.toml"), updated.as_bytes())
-        .context("无法启用已安装插件")
+    crate::settings::atomic_write_secret(&home.join("config.toml"), updated.as_bytes())
+        .context("无法更新插件配置")
 }
 
-fn receipt_matches(home: &Path, source: Source, plugin: &PluginEntry) -> bool {
-    let path = plugin_market_root(home, source, &plugin.id).join("ready.json");
-    if check_regular_file(&path).is_err() {
-        return false;
+fn read_receipt(home: &Path, source: Source, id: &str) -> anyhow::Result<Option<InstalledPlugin>> {
+    let root = plugin_market_root(home, source, id);
+    if !owned_directory_present(home, &market_root(home).join("markets"), &root)? {
+        return Ok(None);
     }
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InstalledPlugin>(&bytes).ok())
-        .is_some_and(|item| {
-            item.source == source.id
-                && item.id == plugin.id
-                && item.name == plugin.name
-                && item.version == plugin.version
-                && item.tree.eq_ignore_ascii_case(&plugin.tree)
-        })
+    let path = root.join("ready.json");
+    check_regular_file(&path)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("无法读取插件收据"),
+    };
+    let item: InstalledPlugin = serde_json::from_slice(&bytes).context("插件收据损坏")?;
+    anyhow::ensure!(
+        item.source == source.id
+            && item.id == id
+            && valid_component(&item.name, false)
+            && valid_component(&item.version, true)
+            && valid_hash(&item.tree),
+        "插件收据与安装目录不匹配"
+    );
+    Ok(Some(item))
+}
+
+/// 同版本换树时，目录路径相同。尚未写入 installed.json 的包以已经校验的收据为准。
+fn cached_package(
+    home: &Path,
+    source: Source,
+    plugin: &PluginEntry,
+    state: &InstalledState,
+) -> anyhow::Result<Option<InstalledPlugin>> {
+    let current = state.plugins.get(&install_key(source, &plugin.id));
+    anyhow::ensure!(
+        !current.is_some_and(|item| item.uninstall_pending),
+        "插件卸载未完成，请重试卸载。"
+    );
+    let same_path =
+        |item: &InstalledPlugin| item.name == plugin.name && item.version == plugin.version;
+    let receipt = read_receipt(home, source, &plugin.id)?.filter(same_path);
+    Ok(receipt.or_else(|| current.filter(|item| same_path(item)).cloned()))
+}
+
+/// 仅在同一来源、ID、名称和版本拥有该目录时换树。新包已经校验，旧包留到所有写入成功。
+fn replace_package(
+    target: &Path,
+    downloaded: &Path,
+    receipt_dir: &Path,
+    installed: &InstalledPlugin,
+    publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let backup = receipt_dir.join(format!("previous-{}", uuid::Uuid::new_v4()));
+    fs::rename(target, &backup).context("无法暂存原插件包")?;
+    let mut receipt = None;
+    let mut swapped = false;
+    let result = (|| {
+        receipt = Some(write_reversible_json(
+            receipt_dir.join("ready.json"),
+            installed,
+        )?);
+        fs::rename(downloaded, target).context("无法替换插件包")?;
+        swapped = true;
+        publish()
+    })();
+    if let Err(error) = result {
+        if swapped {
+            fs::rename(target, downloaded).context("无法移回未提交的插件包")?;
+        }
+        // 即使收据未能写入，原包也必须回到原位。
+        let restored = receipt.as_ref().map(RelayFileChange::restore).transpose();
+        fs::rename(&backup, target).context("无法恢复原插件包")?;
+        restored.context("无法恢复原插件收据")?;
+        return Err(error);
+    }
+    // 仅清理本次换树暂存的旧包，其他版本及同名插件不受影响。
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
 }
 
 fn market_manifest(home: &Path, source: Source, plugin: &PluginEntry) -> Value {
@@ -1425,6 +1592,7 @@ fn commit_install(
         "config.lock",
         "另一个窗口正在更新插件配置，请稍后重试",
     )?;
+    let _live = crate::relay_config::native_auth_write_guard(home)?;
     let mut state = read_state(home)?;
     let target = package_root(home, source, plugin);
     let (original_config, config) = updated_config(home, source, plugin)?;
@@ -1435,6 +1603,7 @@ fn commit_install(
         name: plugin.name.clone(),
         version: plugin.version.clone(),
         tree: plugin.tree.clone(),
+        uninstall_pending: false,
     };
     let target_exists = match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
@@ -1442,45 +1611,75 @@ fn commit_install(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error).context("无法检查插件安装位置"),
     };
+    let previous = cached_package(home, source, plugin, &state)?;
     if target_exists {
-        let same = state
-            .plugins
-            .get(&install_key(source, &plugin.id))
-            .is_some_and(|item| {
-                item.version == plugin.version && item.tree.eq_ignore_ascii_case(&plugin.tree)
-            });
-        if !same && !receipt_matches(home, source, plugin) {
-            bail!("同名同版本的插件缓存已存在，拒绝覆盖；请使用新的插件版本");
-        }
+        anyhow::ensure!(previous.is_some(), "同名同版本的插件缓存已存在，拒绝覆盖");
         validate_payload(&target, plugin)?;
-    } else {
-        let downloaded = downloaded.context("插件下载目录不存在")?;
-        validate_payload(downloaded, plugin)?;
-        let receipt_dir = plugin_market_root(home, source, &plugin.id);
-        ensure_directory(home, &receipt_dir)?;
-        // 先记录已校验下载，配置或状态写失败后可以继续完成，避免覆盖缓存。
-        write_json(&receipt_dir.join("ready.json"), &installed)?;
-        // 仅移动本次下载目录；从不清除既有版本或用户文件。
-        fs::rename(downloaded, &target).context("无法保存已下载的插件")?;
     }
+    let staged = if target_exists && previous.is_some_and(|item| item.matches_package(plugin)) {
+        None
+    } else {
+        let path = downloaded.context("插件下载目录不存在")?;
+        validate_payload(path, plugin)?;
+        Some(path)
+    };
     state
         .plugins
-        .insert(install_key(source, &plugin.id), installed);
-    let manifest_dir = plugin_market_root(home, source, &plugin.id).join(".agents/plugins");
+        .insert(install_key(source, &plugin.id), installed.clone());
+    let receipt_dir = plugin_market_root(home, source, &plugin.id);
+    let manifest_dir = receipt_dir.join(".agents/plugins");
     ensure_directory(home, &manifest_dir)?;
-    write_json(
-        &manifest_dir.join("marketplace.json"),
-        &market_manifest(home, source, plugin),
-    )?;
-    write_config_if_unchanged(home, original_config.as_deref(), &config)?;
-    write_json(&state_path(home), &state)?;
+    let publish = || {
+        let manifest = write_reversible_json(
+            manifest_dir.join("marketplace.json"),
+            &market_manifest(home, source, plugin),
+        )?;
+        if let Err(error) = write_config_if_unchanged(home, original_config.as_deref(), &config) {
+            manifest.restore().context("无法恢复原插件市场清单")?;
+            return Err(error);
+        }
+        if let Err(error) = write_json(&state_path(home), &state) {
+            let change = RelayFileChange {
+                path: home.join("config.toml"),
+                before: original_config,
+                written: Some(config.into_bytes()),
+            };
+            let restored = change.restore();
+            manifest.restore().context("无法恢复原插件市场清单")?;
+            restored.context("无法恢复原插件配置")?;
+            return Err(error);
+        }
+        Ok(())
+    };
+    match staged {
+        None => publish()?,
+        Some(path) if target_exists => {
+            replace_package(&target, path, &receipt_dir, &installed, publish)?;
+        }
+        Some(path) => {
+            // 首次安装先记录已校验下载，配置或状态写失败后可以继续完成。
+            write_json(&receipt_dir.join("ready.json"), &installed)?;
+            fs::rename(path, &target).context("无法保存已下载的插件")?;
+            publish()?;
+        }
+    }
     Ok(json!({
         "status": "ok", "message": "插件文件已安装并启用，重启 Codex 后加载。",
-        "plugin": plugin_payload(home, source, plugin, &state), "restartRequired": true,
+        "plugin": plugin_payload(source, plugin, Some((source, &installed))), "restartRequired": true,
     }))
 }
 
 pub async fn install_plugin(home: &Path, source: &str, id: &str) -> anyhow::Result<Value> {
+    install_plugin_checked(home, source, id, None).await
+}
+
+/// 从已安装页更新时，目录或其他窗口可能已改变安装归属，先核对用户选中的配置键。
+pub async fn install_plugin_checked(
+    home: &Path,
+    source: &str,
+    id: &str,
+    expected_key: Option<&str>,
+) -> anyhow::Result<Value> {
     let source = Source::parse(source)?;
     if !valid_id(id) {
         bail!("插件 id 无效");
@@ -1496,23 +1695,25 @@ pub async fn install_plugin(home: &Path, source: &str, id: &str) -> anyhow::Resu
             .find(|plugin| plugin.id == id)
             .context("插件市场中未找到该插件，请刷新索引")?;
         let state = read_state(&home)?;
-        let existing = state
-            .plugins
-            .get(&install_key(source, &plugin.id))
-            .is_some_and(|item| {
-                item.version == plugin.version
-                    && item.tree.eq_ignore_ascii_case(&plugin.tree)
-                    && package_root(&home, source, plugin).is_dir()
-            });
+        if let Some(expected) = expected_key {
+            let current = catalog_installs(&home, source, &index, &state);
+            anyhow::ensure!(
+                current.get(id).is_some_and(|record| !record.1.uninstall_pending && config_key(*record) == expected),
+                "插件安装归属已变化，请刷新插件列表重试"
+            );
+        }
+        let existing = cached_package(&home, source, plugin, &state)?
+            .is_some_and(|item| item.matches_package(plugin) && installed_present(&home, source, &item));
         // 以前从旧公开库装的同一个插件：装上这一份后换掉它，不然会有两份同名插件。
-        let legacy = (source.id == "full")
-            .then(|| state.plugins.values().find(|item| legacy_install_of(item, plugin)))
-            .flatten()
-            .map(|item| item.id.clone());
-        let mut installed = if existing
-            || (package_root(&home, source, plugin).is_dir()
-                && receipt_matches(&home, source, plugin))
-        {
+        let legacy = if source.id == "full" {
+            legacy_installations(&index, &state)
+                .get(id)
+                .copied()
+                .filter(|record| expected_key.is_none_or(|key| config_key(*record) == key))
+        } else {
+            None
+        };
+        let mut installed = if existing {
             commit_install(&home, source, plugin, None)?
         } else {
             // 下载之前先验证当前配置，避免无意义下载或覆盖不可解析配置。
@@ -1522,8 +1723,8 @@ pub async fn install_plugin(home: &Path, source: &str, id: &str) -> anyhow::Resu
             set_status(&home, source, id, true, "fetching", "正在校验并启用插件…")?;
             commit_install(&home, source, plugin, Some(downloaded.package_path()))?
         };
-        if let Some(legacy) = legacy {
-            if let Err(error) = remove_installed(&home, Source::parse("public")?, &legacy) {
+        if let Some((owner, legacy)) = legacy {
+            if let Err(error) = remove_installed(&home, owner, &legacy.id, None, market_settings(&home).as_ref()) {
                 installed["message"] = json!(format!(
                     "插件文件已安装并启用，重启 Codex 后加载。以前从旧公开库装的那一份没能移除：{error}"
                 ));
@@ -1569,18 +1770,22 @@ fn owned_directory_present(
     if target.parent() != Some(allowed_root) || !owned_market_name(name) {
         bail!("插件目录不在插件市场的安装位置内，拒绝删除");
     }
+    directory_present(home, target)
+}
+
+fn directory_present(home: &Path, target: &Path) -> anyhow::Result<bool> {
     let relative = target
         .strip_prefix(home)
-        .context("插件目录超出 CODEX_HOME，拒绝删除")?;
+        .context("插件目录超出 CODEX_HOME")?;
     let mut current = home.to_path_buf();
     for component in relative.components() {
         if !matches!(component, Component::Normal(_)) {
-            bail!("插件目录包含非法目录段，拒绝删除");
+            bail!("插件目录包含非法目录段");
         }
         current.push(component);
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => bail!("插件目录被文件或符号链接占用，拒绝删除"),
+            Ok(_) => bail!("插件目录被文件或符号链接占用"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error).context("无法检查插件目录"),
         }
@@ -1602,6 +1807,7 @@ fn config_without_plugin(
     home: &Path,
     source: Source,
     id: &str,
+    key: &str,
 ) -> anyhow::Result<(Option<Vec<u8>>, Option<String>)> {
     let original = config_bytes(home)?;
     let Some(bytes) = original.as_deref() else {
@@ -1618,17 +1824,13 @@ fn config_without_plugin(
         .get_mut("marketplaces")
         .and_then(Item::as_table_like_mut)
     {
-        // 市场名带 source:id 散列，只有本插件会用；仍核对 source 末段，防止误删同名的手写条目。
-        let owned = marketplaces.get(&market_name).is_some_and(|market| {
-            match market.get("source").and_then(Item::as_str) {
-                None => true,
-                Some(path) => {
-                    Path::new(path).file_name().and_then(|name| name.to_str())
-                        == Some(market_name.as_str())
-                }
-            }
-        });
-        if owned {
+        if let Some(market) = marketplaces.get(&market_name) {
+            let expected = plugin_market_root(home, source, id);
+            anyhow::ensure!(
+                market.get("source").and_then(Item::as_str).map(Path::new)
+                    == Some(expected.as_path()),
+                "同名市场已指向其他目录，拒绝移除现有配置"
+            );
             marketplaces.remove(&market_name);
             changed = true;
         }
@@ -1640,16 +1842,7 @@ fn config_without_plugin(
         .get_mut("plugins")
         .and_then(Item::as_table_like_mut)
     {
-        let suffix = format!("@{market_name}");
-        let keys = plugins
-            .iter()
-            .map(|(key, _)| key.to_owned())
-            .filter(|key| key.ends_with(&suffix))
-            .collect::<Vec<_>>();
-        for key in &keys {
-            plugins.remove(key);
-        }
-        if !keys.is_empty() {
+        if plugins.remove(key).is_some() {
             changed = true;
             if plugins.is_empty() {
                 document.remove("plugins");
@@ -1659,10 +1852,28 @@ fn config_without_plugin(
     Ok((original, changed.then(|| document.to_string())))
 }
 
+/// 仅当前实例的 CODEX_HOME 对应管理器的公共配置。独立的 home 不能改动主实例设置。
+fn market_settings(home: &Path) -> Option<SettingsStore> {
+    let current = crate::codex_home::default_codex_home_dir()
+        .canonicalize()
+        .ok()?;
+    (current == home).then(SettingsStore::default)
+}
+
 /// 卸载与安装对称，只撤销安装写入的内容：
 /// `plugins/cache/<市场名>/`、`.tmp/codex-plus-plugin-market/markets/<市场名>/`、
 /// config.toml 中的 `[marketplaces.<市场名>]` 与 `[plugins."<插件>@<市场名>"]`、安装记录和状态文件。
 pub fn uninstall_plugin(home: &Path, source: &str, id: &str) -> anyhow::Result<Value> {
+    uninstall_plugin_checked(home, source, id, None)
+}
+
+/// 管理器把用户确认的配置键一并带回。另一窗口更新了归属时，不能卸载新匹配的安装。
+pub fn uninstall_plugin_checked(
+    home: &Path,
+    source: &str,
+    id: &str,
+    expected_key: Option<&str>,
+) -> anyhow::Result<Value> {
     let source = Source::parse(source)?;
     if !valid_id(id) {
         bail!("插件 id 无效");
@@ -1671,25 +1882,28 @@ pub fn uninstall_plugin(home: &Path, source: &str, id: &str) -> anyhow::Result<V
     let _lock = acquire_lock(&home, "install.lock", "正在安装插件，请等待完成后再卸载")?;
     // 这个条目装在旧公开库名下时，卸的是那一份。
     let state = read_state(&home)?;
-    let legacy = (source.id == "full" && !state.plugins.contains_key(&install_key(source, id)))
-        .then(|| cached_index(&home, source))
-        .flatten()
-        .and_then(|index| {
-            let entry = index.plugins.iter().find(|entry| entry.id == id)?;
-            let installed = state.plugins.values().find(|item| legacy_install_of(item, entry))?;
-            Some(installed.id.clone())
-        });
-    match legacy {
-        Some(legacy) => remove_installed(&home, Source::parse("public")?, &legacy)?,
-        None => remove_installed(&home, source, id)?,
-    }
+    let index = cached_index(&home, source);
+    let record = index.as_ref().and_then(|index| {
+        catalog_installs(&home, source, index, &state)
+            .get(id)
+            .copied()
+    });
+    let (owner, local_id) = record.map_or((source, id), |(owner, item)| (owner, item.id.as_str()));
+    remove_installed(
+        &home,
+        owner,
+        local_id,
+        expected_key,
+        market_settings(&home).as_ref(),
+    )?;
     let state = read_state(&home)?;
-    let plugin = cached_index(&home, source).and_then(|index| {
+    let plugin = index.as_ref().and_then(|index| {
+        let records = catalog_installs(&home, source, index, &state);
         index
             .plugins
             .iter()
             .find(|entry| entry.id == id)
-            .map(|entry| plugin_payload(&home, source, entry, &state))
+            .map(|entry| plugin_payload(source, entry, records.get(id).copied()))
     });
     Ok(json!({
         "status": "ok", "message": "插件已卸载，重启 Codex 后生效。",
@@ -1698,7 +1912,13 @@ pub fn uninstall_plugin(home: &Path, source: &str, id: &str) -> anyhow::Result<V
 }
 
 /// 移除一份安装：配置、缓存目录、市场清单和安装记录。调用方持有安装锁。
-fn remove_installed(home: &Path, source: Source, id: &str) -> anyhow::Result<()> {
+fn remove_installed(
+    home: &Path,
+    source: Source,
+    id: &str,
+    expected_key: Option<&str>,
+    store: Option<&SettingsStore>,
+) -> anyhow::Result<()> {
     let _config_lock = acquire_lock(
         home,
         "config.lock",
@@ -1710,34 +1930,71 @@ fn remove_installed(home: &Path, source: Source, id: &str) -> anyhow::Result<()>
     let cache_root = cache_parent.join(&market_name);
     let markets_parent = market_root(home).join("markets");
     let receipt_root = plugin_market_root(home, source, id);
-    let (original_config, config) = config_without_plugin(home, source, id)?;
-    let recorded = state.plugins.remove(&install_key(source, id)).is_some();
-    // 改动任何东西之前先校验两个目录，路径异常时整个卸载不生效。
-    let cache_present = owned_directory_present(home, &cache_parent, &cache_root)?;
-    let receipt_present = owned_directory_present(home, &markets_parent, &receipt_root)?;
-    if !recorded && config.is_none() && !cache_present && !receipt_present {
-        bail!("该插件未通过插件市场安装，无需卸载");
-    }
-    // 先撤销配置，Codex 不再加载该插件；配置被其他窗口改过时不删任何文件。
-    if let Some(config) = config {
-        if config_bytes(home)?.as_deref() != original_config.as_deref() {
-            bail!("Codex 配置已被其他窗口更新，请重试卸载；未覆盖新的配置");
+    let status = status_path(home, source, id);
+    // 卸载不能只凭目录名或配置后缀认领文件。先核对记录、下载收据、配置键和目录。
+    owned_directory_present(home, &cache_parent, &cache_root)?;
+    check_regular_file(&status)?;
+    let receipt = read_receipt(home, source, id)?;
+    let key = install_key(source, id);
+    let mut installed = state
+        .plugins
+        .get(&key)
+        .cloned()
+        .or_else(|| receipt.clone())
+        .context("该插件未通过插件市场安装，无需卸载")?;
+    let plugin_key = config_key((source, &installed));
+    anyhow::ensure!(
+        expected_key.is_none_or(|expected| expected == plugin_key)
+            && receipt.is_none_or(|item| item.name == installed.name),
+        "插件安装归属已变化，请刷新插件列表重试"
+    );
+    let (original_config, config) = config_without_plugin(home, source, id, &plugin_key)?;
+    // 先持久化可重试的卸载意图。写入失败时，插件文件、配置及安装记录仍是完整的一份。
+    installed.uninstall_pending = true;
+    state.plugins.insert(key.clone(), installed);
+    let publish = || -> anyhow::Result<()> {
+        let _live = crate::relay_config::native_auth_write_guard(home)?;
+        anyhow::ensure!(
+            config_bytes(home)?.as_deref() == original_config.as_deref(),
+            "Codex 配置已被其他窗口更新，请重试卸载；未覆盖新的配置"
+        );
+        let pending = write_reversible_json(state_path(home), &state)?;
+        if let Some(config) = config
+            && let Err(error) = write_config_if_unchanged(home, original_config.as_deref(), &config)
+        {
+            pending
+                .restore()
+                .context("无法恢复原插件安装记录，请重试卸载")?;
+            return Err(error.context("无法移除插件配置"));
         }
-        crate::settings::atomic_write(&home.join("config.toml"), config.as_bytes())
-            .context("无法移除插件配置")?;
+        Ok(())
+    };
+    if let Some(store) = store {
+        let before = store.load()?;
+        let mut settings = before.clone();
+        crate::relay_config::delete_context_entry_from_settings(
+            &mut settings,
+            "plugin",
+            &plugin_key,
+        )?;
+        if settings == before {
+            store.with_current_revision(&before.settings_revision, publish)?;
+        } else {
+            // 与 MCP 同步保持相同锁序。live 写入失败时，设置存储会回滚公共配置。
+            store.save_with_commit(&settings, |_| publish())?;
+        }
+    } else {
+        publish()?;
     }
     remove_owned_directory(home, &cache_parent, &cache_root)?;
     remove_owned_directory(home, &markets_parent, &receipt_root)?;
-    if recorded {
-        write_json(&state_path(home), &state)?;
-    }
-    let status = status_path(home, source, id);
-    check_regular_file(&status)?;
     match fs::remove_file(&status) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("无法清除插件安装状态"),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法清除插件安装状态"),
     }
+    state.plugins.remove(&key);
+    write_json(&state_path(home), &state)
 }
 
 /// Codex 的 ChatGPT 登录在不在（auth.json）。在的话原生插件页直接读官方云端目录，托管连接器也能连。
@@ -1909,16 +2166,16 @@ fn configured_plugin_enabled(home: &Path) -> anyhow::Result<BTreeMap<String, boo
         .map_err(|_| anyhow::anyhow!("Codex 配置格式错误，请先修复 config.toml"))?;
     Ok(document
         .get("plugins")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .map(|plugins| {
             plugins
                 .iter()
                 .filter_map(|(name, entry)| {
-                    entry
-                        .as_table()
-                        .and_then(|table| table.get("enabled"))
-                        .and_then(Item::as_bool)
-                        .map(|enabled| (name.to_owned(), enabled))
+                    let table = entry.as_table_like()?;
+                    Some((
+                        name.to_owned(),
+                        crate::relay_config::context_entry_enabled(table),
+                    ))
                 })
                 .collect()
         })
@@ -2008,16 +2265,17 @@ fn native_cached_manifest(root: &Path, name: &str) -> Option<(String, Value)> {
 }
 
 /// 仅返回 Codex++ 插件市场托管的本地安装记录，不枚举其他来源的 Codex 插件。
-/// 不检查包目录、不拉取索引、不创建缓存；source 仅为 public/full，不包含仓库或路径。
+/// 不拉取索引、不创建缓存；source 仅为 public/full，不包含仓库或路径。
 pub fn installed_summary(home: &Path) -> anyhow::Result<Value> {
     let state = read_state(home)?;
     let enabled = configured_plugin_enabled(home)?;
     let plugins = state
         .plugins
         .values()
+        .filter(|plugin| !plugin.uninstall_pending)
         .map(|plugin| {
             let source = Source::parse(&plugin.source)?;
-            let id = format!("{}@{}", plugin.name, plugin_market_name(source, &plugin.id));
+            let id = config_key((source, plugin));
             Ok(json!({
                 "enabled": enabled.get(&id).copied().unwrap_or(true),
                 "id": id,
@@ -2036,14 +2294,14 @@ fn native_summary(
     revision: Option<&str>,
     plugin: &PluginEntry,
     alias: &str,
-    state: &InstalledState,
+    record: Option<InstallRecord<'_>>,
     enabled: &BTreeMap<String, bool>,
 ) -> Value {
     // 装在旧公开库名下的，id 和本地目录都按那个市场名算：配置里的启用状态、Codex 加载的插件用的是它。
-    let record = installed_record(home, source, plugin, state);
+    let record = record.filter(|(_, item)| !item.uninstall_pending);
     let installed = record.is_some();
     let id = match record {
-        Some((owner, local)) => format!("{}@{}", local.name, plugin_market_name(owner, &local.id)),
+        Some(record) => config_key(record),
         None => format!("{}@{}", plugin.name, plugin_market_name(source, &plugin.id)),
     };
     let local_version = record.map(|(_, local)| local.version.as_str());
@@ -2113,12 +2371,22 @@ fn native_list_payload(
         }
     };
     let aliases = native_aliases(&index);
+    let records = catalog_installs(home, source, &index, state);
     let plugins = index
         .plugins
         .iter()
         .map(|plugin| {
             let alias = aliases.get(&plugin.id).map(String::as_str).unwrap_or(&plugin.name);
-            let mut summary = native_summary(home, source, Some(&index.revision), plugin, alias, state, enabled);
+            let record = records.get(plugin.id.as_str()).copied();
+            let mut summary = native_summary(
+                home,
+                source,
+                Some(&index.revision),
+                plugin,
+                alias,
+                record,
+                enabled,
+            );
             // 这份目录只在没有 ChatGPT 登录时给出（见 native_request）。
             annotate_connectors(&mut summary, plugin);
             // 列表有上万条，完整描述只在详情（plugin/read）里给。
@@ -2157,6 +2425,7 @@ fn managed_entry<'a>(
     index: &'a PluginIndex,
     source: Source,
     params: &Value,
+    records: &BTreeMap<&str, InstallRecord<'_>>,
 ) -> anyhow::Result<(&'a PluginEntry, String)> {
     let aliases = native_aliases(index);
     let name = params
@@ -2174,7 +2443,8 @@ fn managed_entry<'a>(
             .find_map(|plugin| {
                 let expected_id =
                     format!("{}@{}", plugin.name, plugin_market_name(source, &plugin.id));
-                (id == expected_id).then(|| {
+                let actual = records.get(plugin.id.as_str()).copied().map(config_key);
+                (id == expected_id || actual.as_deref() == Some(id)).then(|| {
                     (
                         plugin,
                         aliases
@@ -2277,25 +2547,25 @@ fn installed_skill_summaries(root: &Path, manifest: &Value, enabled: bool) -> Ve
 fn native_detail(
     home: &Path,
     source: Source,
-    index: &PluginIndex,
+    index: Option<&PluginIndex>,
     plugin: &PluginEntry,
     alias: &str,
-    state: &InstalledState,
+    record: Option<InstallRecord<'_>>,
     enabled: &BTreeMap<String, bool>,
 ) -> Value {
     let mut summary = native_summary(
         home,
         source,
-        Some(&index.revision),
+        index.map(|index| index.revision.as_str()),
         plugin,
         alias,
-        state,
+        record,
         enabled,
     );
     let mut skills = Vec::new();
     let mut mcp_servers = Vec::new();
     let mut declared = None;
-    if let Some((owner, record)) = installed_record(home, source, plugin, state) {
+    if let Some((owner, record)) = record.filter(|(_, item)| !item.uninstall_pending) {
         let mut local = plugin.clone();
         local.version.clone_from(&record.version);
         let directory = installed_dir(home, owner, record);
@@ -2341,7 +2611,9 @@ fn native_detail(
     if !codex_signed_in(home) {
         annotate_connectors(&mut summary, declared.as_ref().unwrap_or(plugin));
     }
-    annotate_snapshot(&mut summary, index);
+    if let Some(index) = index {
+        annotate_snapshot(&mut summary, index);
+    }
     json!({ "plugin": {
         "summary": summary, "marketplaceName": virtual_market_name(source), "marketplacePath": virtual_market_path(home, source).to_string_lossy(),
         "description": plugin.description, "skills": skills, "mcpServers": mcp_servers,
@@ -2371,7 +2643,9 @@ fn installed_fallback(home: &Path, source: Source, installed: &InstalledPlugin) 
         icon_url: String::new(),
         icon_url_dark: String::new(),
     };
-    if let Ok(manifest) = plugin_manifest(&package_root(home, source, &plugin)) {
+    if !installed.uninstall_pending
+        && let Ok(manifest) = plugin_manifest(&package_root(home, source, &plugin))
+    {
         plugin.display_name = manifest
             .pointer("/interface/displayName")
             .and_then(Value::as_str)
@@ -2423,51 +2697,61 @@ pub async fn native_request(home: &Path, method: &str, params: Value) -> anyhow:
         | "installed-plugins" => {
             // 提及、聊天初始化等高频路径只读本地已安装记录，不拉市场目录。
             let mut marketplaces = Vec::new();
-            let full_index = cached_index(&home, Source::parse("full")?);
-            // 以前从公开库装的、完整库里有同一个插件的，算在完整库名下。
-            let merged = |installed: &InstalledPlugin| {
-                full_index.as_ref().and_then(|index| {
-                    index.plugins.iter().find(|entry| legacy_install_of(installed, entry))
-                })
-            };
-            for name in ["public", "full"] {
-                let source = Source::parse(name)?;
-                let index = if name == "full" { full_index.clone() } else { cached_index(&home, source) };
-                let aliases = index.as_ref().map(native_aliases).unwrap_or_default();
-                let mut plugins = Vec::new();
-                for installed in state.plugins.values().filter(|installed| {
-                    if name == "full" {
-                        installed.source == "full" || merged(installed).is_some()
-                    } else {
-                        installed.source == "public" && merged(installed).is_none()
+            let full = Source::parse("full")?;
+            let full_index = cached_index(&home, full);
+            let public_index = cached_index(&home, Source::PUBLIC);
+            // 反查目录分组时仍以实际安装 ID 为准。无法唯一归属的旧安装单独留在公开库。
+            let mut merged = BTreeMap::new();
+            if let Some(index) = &full_index {
+                for (id, (owner, installed)) in catalog_installs(&home, full, index, &state) {
+                    if owner.id == "public" {
+                        merged.insert(installed.id.as_str(), id);
                     }
-                }) {
+                }
+            }
+            for (source, index) in [
+                (Source::PUBLIC, public_index.as_ref()),
+                (full, full_index.as_ref()),
+            ] {
+                let aliases = index.map(native_aliases).unwrap_or_default();
+                let mut plugins = Vec::new();
+                for installed in state.plugins.values() {
+                    let owner = Source::parse(&installed.source)?;
+                    let merged_id = if owner.id == "public" {
+                        merged.get(installed.id.as_str()).copied()
+                    } else {
+                        None
+                    };
+                    let group = if merged_id.is_some() { full } else { owner };
+                    if group.id != source.id
+                        || installed.uninstall_pending
+                        || !installed_present(&home, owner, installed)
+                    {
+                        continue;
+                    }
+                    let id = merged_id.unwrap_or(&installed.id);
                     let fallback;
-                    let entry = if let Some(entry) = merged(installed).filter(|_| name == "full") {
-                        entry
-                    } else if let Some(entry) = index.as_ref().and_then(|index| {
-                        index.plugins.iter().find(|entry| entry.id == installed.id)
+                    let entry = if let Some(entry) = index.and_then(|index| {
+                        index.plugins.iter().find(|entry| entry.id == id)
                     }) {
                         entry
                     } else {
-                        fallback = installed_fallback(&home, source, installed);
+                        fallback = installed_fallback(&home, owner, installed);
                         &fallback
                     };
                     let summary = native_summary(
                         &home,
                         source,
-                        index.as_ref().map(|index| index.revision.as_str()),
+                        index.map(|index| index.revision.as_str()),
                         entry,
                         aliases
                             .get(&entry.id)
                             .map(String::as_str)
                             .unwrap_or(&entry.name),
-                        &state,
+                        Some((owner, installed)),
                         &enabled,
                     );
-                    if summary["installed"].as_bool().unwrap_or(false) {
-                        plugins.push(summary);
-                    }
+                    plugins.push(summary);
                 }
                 if !plugins.is_empty() {
                     marketplaces.push(native_market(&home, source, plugins));
@@ -2477,10 +2761,53 @@ pub async fn native_request(home: &Path, method: &str, params: Value) -> anyhow:
         }
         "plugin/read" | "read-plugin" | "plugin/install" | "install-plugin" => {
             let source = managed_source(&home, &params)?;
-            let (index, _) = load_index(&home, source, false).await?;
-            let (plugin, alias) = managed_entry(&index, source, &params)?;
-            if matches!(method, "plugin/install" | "install-plugin") {
-                install_plugin(&home, source.id, &plugin.id).await?;
+            let installing = matches!(method, "plugin/install" | "install-plugin");
+            let cached = cached_index(&home, source);
+            // 未并入完整库的安装可能已下架，旧公开库甚至没有索引。按已安装页发出的
+            // 实际配置键读本地详情，不能改用同名目录项或要求重新下载旧索引。
+            if !installing {
+                let key = params
+                    .get("pluginId")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str);
+                let name = params.get("pluginName").and_then(Value::as_str);
+                let mut local = state.plugins.values().filter(|item| {
+                    item.source == source.id
+                        && !item.uninstall_pending
+                        && match key {
+                            Some(key) => key == config_key((source, item)),
+                            None => source.id == "public" && name == Some(item.name.as_str()),
+                        }
+                });
+                if let Some(item) = local.next()
+                    && local.next().is_none()
+                    && cached
+                        .as_ref()
+                        .is_none_or(|index| !index.plugins.iter().any(|p| p.id == item.id))
+                    && installed_present(&home, source, item)
+                {
+                    let plugin = installed_fallback(&home, source, item);
+                    return Ok(native_detail(
+                        &home,
+                        source,
+                        None,
+                        &plugin,
+                        &item.name,
+                        Some((source, item)),
+                        &enabled,
+                    ));
+                }
+            }
+            let index = match cached {
+                Some(index) => index,
+                None => load_index(&home, source, false).await?.0,
+            };
+            let records = catalog_installs(&home, source, &index, &state);
+            let (plugin, alias) = managed_entry(&index, source, &params, &records)?;
+            let record = records.get(plugin.id.as_str()).copied();
+            if installing {
+                let expected = record.map(config_key);
+                install_plugin_checked(&home, source.id, &plugin.id, expected.as_deref()).await?;
                 let state = read_state(&home)?;
                 Ok(native_install_result(
                     &home,
@@ -2489,7 +2816,13 @@ pub async fn native_request(home: &Path, method: &str, params: Value) -> anyhow:
                 ))
             } else {
                 Ok(native_detail(
-                    &home, source, &index, plugin, &alias, &state, &enabled,
+                    &home,
+                    source,
+                    Some(&index),
+                    plugin,
+                    &alias,
+                    record,
+                    &enabled,
                 ))
             }
         }
@@ -2543,6 +2876,11 @@ mod tests {
         assert_eq!(notes["installedVersion"], "1.0.0");
         assert_eq!(notes["updateAvailable"], true);
         assert_eq!(notes["marketplaceName"], legacy_market.as_str());
+        assert_eq!(
+            notes["installedConfigKey"],
+            format!("notes@{legacy_market}")
+        );
+        assert_eq!(listed["additionalInstalled"], json!([]));
         assert_eq!(listed["plugins"][1]["installed"], false);
 
         // 原生页面上它的 id 仍是装的那一份的（配置里的启用状态按它记），并且只列在完整库名下。
@@ -2555,7 +2893,10 @@ mod tests {
         assert_eq!(installed["marketplaces"].as_array().unwrap().len(), 1);
         assert_eq!(installed["marketplaces"][0]["name"], "codex-plus-index-full");
         assert_eq!(installed["marketplaces"][0]["plugins"][0]["id"], format!("notes@{legacy_market}"));
-        let params = json!({ "marketplacePath": virtual_market_path(&home, full), "pluginName": "notes" });
+        let params = json!({
+            "marketplacePath": virtual_market_path(&home, full),
+            "pluginName": "notes", "pluginId": summary["id"],
+        });
         let detail = native_request(&home, "plugin/read", params).await.unwrap();
         assert_eq!(detail["plugin"]["skills"].as_array().unwrap().len(), 1);
 
@@ -2570,6 +2911,59 @@ mod tests {
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(!config.contains(&legacy_market), "{config}");
         assert!(config.contains(&plugin_market_name(full, "plugin_notes")), "{config}");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_legacy_install_stays_separate_and_cannot_be_claimed_by_either_variant() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let mut legacy = entry();
+        legacy.id = legacy.name.clone();
+        let download = home.join(".tmp/legacy");
+        write_payload(&download, &legacy);
+        let installed = commit_install(&home, Source::PUBLIC, &legacy, Some(&download)).unwrap();
+        let key = installed["plugin"]["installedConfigKey"].as_str().unwrap();
+        let original = fs::read(home.join("config.toml")).unwrap();
+        let first = entry();
+        let mut second = entry();
+        second.id = "variant-b".into();
+        second.tree = "c".repeat(40);
+        cache_indexes(&home, vec![first.clone(), second.clone()]);
+
+        let listed = list_plugins(&home, "full", false).await.unwrap();
+        assert_eq!(listed["plugins"][0]["installed"], false);
+        assert_eq!(listed["plugins"][1]["installed"], false);
+        assert_eq!(listed["additionalInstalled"][0]["source"], "public");
+        assert_eq!(listed["additionalInstalled"][0]["installedConfigKey"], key);
+        let installed = native_request(&home, "plugin/installed", json!({}))
+            .await
+            .unwrap();
+        let market = &installed["marketplaces"][0];
+        assert_eq!(market["name"], "codex-plus-index-public");
+        assert_eq!(market["plugins"][0]["codexPlusIndexId"], legacy.id);
+        let params = json!({
+            "remoteMarketplaceName": market["name"],
+            "pluginName": market["plugins"][0]["name"],
+            "pluginId": market["plugins"][0]["id"],
+        });
+        let detail = native_request(&home, "plugin/read", params).await.unwrap();
+        assert_eq!(detail["plugin"]["summary"]["id"], key);
+        assert_eq!(detail["plugin"]["summary"]["codexPlusIndexId"], legacy.id);
+        assert_eq!(detail["plugin"]["skills"].as_array().unwrap().len(), 1);
+        for plugin in [&first, &second] {
+            assert!(uninstall_plugin(&home, "full", &plugin.id).is_err());
+            assert!(
+                install_plugin_checked(&home, "full", &plugin.id, Some(key))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(uninstall_plugin_checked(&home, "public", &legacy.id, Some("wrong@key")).is_err());
+        assert!(package_root(&home, Source::PUBLIC, &legacy).is_dir());
+        assert_eq!(read_state(&home).unwrap().plugins.len(), 1);
+        assert_eq!(fs::read(home.join("config.toml")).unwrap(), original);
+        uninstall_plugin_checked(&home, "public", &legacy.id, Some(key)).unwrap();
+        assert!(read_state(&home).unwrap().plugins.is_empty());
     }
 
     #[tokio::test]
@@ -2982,7 +3376,7 @@ exit 1
         assert_eq!(classify_git_failure(&output.stderr), GitFailure::Network);
     }
 
-    fn entry() -> PluginEntry {
+    pub(super) fn entry() -> PluginEntry {
         PluginEntry {
             id: "plugin_test".into(),
             name: "sample".into(),
@@ -3017,7 +3411,7 @@ exit 1
         }
     }
 
-    fn write_payload(path: &Path, plugin: &PluginEntry) {
+    pub(super) fn write_payload(path: &Path, plugin: &PluginEntry) {
         fs::create_dir_all(path.join(".codex-plugin")).unwrap();
         fs::write(
             path.join(".codex-plugin/plugin.json"),
@@ -3170,7 +3564,12 @@ exit 1
         );
         assert!(other_cache.join("keep.txt").is_file());
         assert!(other_market.join("keep.txt").is_file());
-        let listed = plugin_payload(&home, source, &plugin, &read_state(&home).unwrap());
+        let state = read_state(&home).unwrap();
+        let record = state
+            .plugins
+            .get(&install_key(source, &plugin.id))
+            .map(|item| (source, item));
+        let listed = plugin_payload(source, &plugin, record);
         assert_eq!(listed["installed"], false);
         // 已卸载后再次卸载要明确报错，不碰任何文件。
         assert!(uninstall_plugin(&home, "public", &plugin.id).is_err());
@@ -3183,6 +3582,126 @@ exit 1
         write_payload(&download, &plugin);
         commit_install(&home, source, &plugin, Some(&download)).unwrap();
         assert!(package_root(&home, source, &plugin).is_dir());
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_selected_key_from_saved_and_live_contexts() {
+        use crate::settings::{BackendSettings, RelayProfile};
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(&temp.path().join("home")).unwrap();
+        let source = Source::PUBLIC;
+        let plugin = entry();
+        let download = home.join(".tmp/downloaded");
+        write_payload(&download, &plugin);
+        let live = home.join("config.toml");
+        fs::write(&live, "[plugins.\"sample@other\"]\nenabled = true\n").unwrap();
+        let result = commit_install(&home, source, &plugin, Some(&download)).unwrap();
+        let key = result["plugin"]["installedConfigKey"].as_str().unwrap();
+        let common = format!(
+            "[plugins]\n\"{key}\" = {{ enabled = true }}\n\"sample@other\" = {{ enabled = true }}\n"
+        );
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        store
+            .save(&BackendSettings {
+                relay_context_config_contents: common.clone(),
+                relay_profiles: vec![RelayProfile {
+                    id: "fixture".into(),
+                    config_contents: common,
+                    ..RelayProfile::default()
+                }],
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        assert!(
+            store
+                .load()
+                .unwrap()
+                .relay_context_config_contents
+                .contains(key)
+        );
+        remove_installed(&home, source, &plugin.id, Some(key), Some(&store)).unwrap();
+        let after = store.load().unwrap();
+        assert!(!after.relay_context_config_contents.contains(key));
+        assert!(after.relay_context_config_contents.contains("sample@other"));
+        assert!(!after.relay_profiles[0].config_contents.contains(key));
+        let live = fs::read_to_string(live).unwrap();
+        let synced = crate::relay_config::sync_live_config_context_entries(
+            &live,
+            &after.relay_context_config_contents,
+        )
+        .unwrap();
+        for text in [live, synced] {
+            let doc: DocumentMut = text.parse().unwrap();
+            assert!(doc["plugins"].get(key).is_none());
+            assert_eq!(
+                doc["plugins"]["sample@other"]["enabled"].as_bool(),
+                Some(true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_uninstall_is_retryable_after_removing_files_and_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let plugin = entry();
+        let source = cache_indexes(&home, vec![plugin.clone()]);
+        let download = home.join(".tmp/downloaded");
+        write_payload(&download, &plugin);
+        let result = commit_install(&home, source, &plugin, Some(&download)).unwrap();
+        let key = result["plugin"]["installedConfigKey"].as_str().unwrap();
+        set_status(&home, source, &plugin.id, false, "complete", "done").unwrap();
+        // 模拟已清理配置和目录、尚未删除进度和最终记录时进程中断。
+        let mut state = read_state(&home).unwrap();
+        fs::write(home.join("config.toml"), "").unwrap();
+        let cache = home.join("plugins/cache");
+        let root = cache.join(plugin_market_name(source, &plugin.id));
+        remove_owned_directory(&home, &cache, &root).unwrap();
+        let market = plugin_market_root(&home, source, &plugin.id);
+        remove_owned_directory(&home, &market_root(&home).join("markets"), &market).unwrap();
+
+        // 旧版本没有卸载标志，但会留下该插件的完成进度。
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        let record = &mut legacy["plugins"][install_key(source, &plugin.id)];
+        record.as_object_mut().unwrap().remove("uninstallPending");
+        write_json(&state_path(&home), &legacy).unwrap();
+        assert_eq!(
+            list_plugins(&home, "full", false).await.unwrap()["plugins"][0]["uninstallPending"],
+            true
+        );
+        assert_eq!(installed_summary(&home).unwrap()["plugins"], json!([]));
+        assert_eq!(
+            install_status(&home, "full", &plugin.id).unwrap()["stage"],
+            "failed"
+        );
+
+        // 新版本清理到进度文件也已经删除，仍可凭持久化的标志重试。
+        state
+            .plugins
+            .get_mut(&install_key(source, &plugin.id))
+            .unwrap()
+            .uninstall_pending = true;
+        write_json(&state_path(&home), &state).unwrap();
+        fs::remove_file(status_path(&home, source, &plugin.id)).unwrap();
+        let listed = list_plugins(&home, "full", false).await.unwrap();
+        assert_eq!(listed["plugins"][0]["uninstallPending"], true);
+        assert_eq!(listed["plugins"][0]["updateAvailable"], false);
+        assert_eq!(installed_summary(&home).unwrap()["plugins"], json!([]));
+        assert_eq!(
+            install_status(&home, "full", &plugin.id).unwrap()["stage"],
+            "failed"
+        );
+        let native = native_request(&home, "plugin/installed", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(native["marketplaces"], json!([]));
+        uninstall_plugin_checked(&home, "full", &plugin.id, Some(key)).unwrap();
+        assert!(!status_path(&home, source, &plugin.id).exists());
+        assert!(read_state(&home).unwrap().plugins.is_empty());
+        assert_eq!(
+            list_plugins(&home, "full", false).await.unwrap()["plugins"][0]["installed"],
+            false
+        );
     }
 
     #[test]
@@ -3285,6 +3804,58 @@ exit 1
     }
 
     #[test]
+    fn same_version_swap_restores_the_old_package_and_receipt_if_publication_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let plugin = entry();
+        let source = Source::PUBLIC;
+        let download = home.join(".tmp/download");
+        write_payload(&download, &plugin);
+        fs::write(download.join("marker"), "old").unwrap();
+        commit_install(&home, source, &plugin, Some(&download)).unwrap();
+        let target = package_root(&home, source, &plugin);
+        let receipt = plugin_market_root(&home, source, &plugin.id);
+        let before = fs::read(receipt.join("ready.json")).unwrap();
+        let mut next = read_receipt(&home, source, &plugin.id).unwrap().unwrap();
+        next.tree = "b".repeat(40);
+        write_payload(&download, &plugin);
+        fs::write(download.join("marker"), "new").unwrap();
+        assert!(
+            replace_package(&target, &download, &receipt, &next, || {
+                assert_eq!(fs::read_to_string(target.join("marker")).unwrap(), "new");
+                bail!("模拟提交失败")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(receipt.join("ready.json")).unwrap(), before);
+        assert_eq!(fs::read_to_string(target.join("marker")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(download.join("marker")).unwrap(), "new");
+        assert!(
+            read_state(&home).unwrap().plugins[&install_key(source, &plugin.id)]
+                .matches_package(&plugin)
+        );
+    }
+
+    #[test]
+    fn same_version_swap_requires_ownership_even_if_the_manifest_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let plugin = entry();
+        let target = package_root(&home, Source::PUBLIC, &plugin);
+        write_payload(&target, &plugin);
+        fs::write(target.join("marker"), "unowned").unwrap();
+        let download = home.join(".tmp/download");
+        write_payload(&download, &plugin);
+        assert!(commit_install(&home, Source::PUBLIC, &plugin, Some(&download)).is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("marker")).unwrap(),
+            "unowned"
+        );
+        assert!(read_state(&home).unwrap().plugins.is_empty());
+        assert!(!home.join("config.toml").exists());
+    }
+
+    #[test]
     fn failed_payload_does_not_mark_plugin_installed_or_change_config() {
         let temp = tempfile::tempdir().unwrap();
         let home = prepare_home(temp.path()).unwrap();
@@ -3303,10 +3874,7 @@ exit 1
             .is_err()
         );
         let source = Source::parse("public").unwrap();
-        assert_eq!(
-            plugin_payload(&home, source, &plugin, &read_state(&home).unwrap())["installed"],
-            false
-        );
+        assert!(read_state(&home).unwrap().plugins.is_empty());
         assert_eq!(
             fs::read_to_string(home.join("config.toml")).unwrap(),
             "model = \"original\"\n"
@@ -3563,6 +4131,51 @@ enabled = true
     }
 
     #[tokio::test]
+    async fn native_and_managed_installation_lists_respect_inline_switches() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let plugin = entry();
+        let remote = home.join("plugins/cache/openai-curated-remote/sample");
+        write_payload(&remote.join("1.0.0"), &plugin);
+        write_json(
+            &remote.join(".codex-remote-plugin-install.json"),
+            &json!({ "schema_version": 1, "remote_plugin_id": "fixture" }),
+        )
+        .unwrap();
+        write_payload(&home.join("plugins/cache/personal/sample/1.0.0"), &plugin);
+        let download = home.join(".tmp/sample");
+        write_payload(&download, &plugin);
+        let installed = commit_install(&home, Source::PUBLIC, &plugin, Some(&download)).unwrap();
+        let key = installed["plugin"]["installedConfigKey"].as_str().unwrap();
+        for inline in [true, false] {
+            let rows = ["sample@personal", "sample@openai-curated-remote", key].map(|id| {
+                if inline {
+                    format!("\"{id}\" = {{ enabled = false }}")
+                } else {
+                    format!("[plugins.\"{id}\"]\nenabled = false")
+                }
+            });
+            let prefix = if inline { "[plugins]\n" } else { "" };
+            fs::write(
+                home.join("config.toml"),
+                format!("{prefix}{}\n", rows.join("\n")),
+            )
+            .unwrap();
+            let list = native_installed_plugins(&home).unwrap();
+            assert_eq!(list.len(), 2);
+            assert!(list.iter().all(|item| item["enabled"] == false));
+            assert_eq!(
+                installed_summary(&home).unwrap()["plugins"][0]["enabled"],
+                false
+            );
+            let native = native_request(&home, "plugin/installed", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(native["marketplaces"][0]["plugins"][0]["enabled"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn native_installed_is_local_only_and_uses_real_ids_for_enabled_state() {
         let temp = tempfile::tempdir().unwrap();
         let home = prepare_home(temp.path()).unwrap();
@@ -3619,7 +4232,10 @@ enabled = true
         for entry in [&first, &second] {
             let params = json!({ "pluginName": aliases.get(&entry.id).unwrap() });
             assert_eq!(
-                managed_entry(&manifest, public, &params).unwrap().0.id,
+                managed_entry(&manifest, public, &params, &BTreeMap::new())
+                    .unwrap()
+                    .0
+                    .id,
                 entry.id
             );
         }
@@ -3736,7 +4352,7 @@ enabled = true
     }
 
     /// 两个来源的索引都写进缓存，列表请求就不会去联网。
-    fn cache_indexes(home: &Path, plugins: Vec<PluginEntry>) -> Source {
+    pub(super) fn cache_indexes(home: &Path, plugins: Vec<PluginEntry>) -> Source {
         let full = Source::parse("full").unwrap();
         fs::write(
             index_path(home, Source::parse("public").unwrap()),
@@ -3922,13 +4538,17 @@ enabled = true
             plugin.id = id.into();
             plugin.name = name.into();
             plugin.requires_auth = true;
+            let state = read_state(&home).unwrap();
             let detail = native_detail(
                 &home,
                 source,
-                &index(plugin.clone()),
+                Some(&index(plugin.clone())),
                 &plugin,
                 name,
-                &read_state(&home).unwrap(),
+                state
+                    .plugins
+                    .get(&install_key(source, id))
+                    .map(|item| (source, item)),
                 &configured_plugin_enabled(&home).unwrap(),
             );
             let summary = &detail["plugin"]["summary"];

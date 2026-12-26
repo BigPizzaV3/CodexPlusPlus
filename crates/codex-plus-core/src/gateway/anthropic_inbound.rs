@@ -255,6 +255,15 @@ fn tool_result_output(block: &Value) -> anyhow::Result<Value> {
                     .join("\n");
                 Value::String(prefix(text))
             } else {
+                if is_error {
+                    if let Some(Value::String(text)) =
+                        converted.first_mut().and_then(|part| part.get_mut("text"))
+                    {
+                        *text = prefix(std::mem::take(text));
+                    } else {
+                        converted.insert(0, json!({"type":"input_text","text":"Error:"}));
+                    }
+                }
                 Value::Array(converted)
             }
         }
@@ -414,15 +423,27 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn convert_tool_choice(choice: &Value) -> Option<Value> {
+fn convert_tool_choice(choice: &Value, declarations: &[Value]) -> Option<Value> {
     match choice.get("type").and_then(Value::as_str)? {
         "auto" => Some(json!("auto")),
         "any" => Some(json!("required")),
         "none" => Some(json!("none")),
-        "tool" => Some(json!({
-            "type": "function",
-            "name": choice.get("name").and_then(Value::as_str).unwrap_or_default()
-        })),
+        "tool" => {
+            let name = choice
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if declarations.iter().any(|tool| {
+                tool["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("web_search"))
+                    && tool["name"].as_str().unwrap_or("web_search") == name
+            }) {
+                Some(json!({"type":"web_search"}))
+            } else {
+                Some(json!({"type":"function", "name":name}))
+            }
+        }
         _ => None,
     }
 }
@@ -460,11 +481,11 @@ pub fn anthropic_to_responses(request: &Value) -> anyhow::Result<Value> {
 
     if request["tool_choice"]["type"] == "none" {
         body.insert("tool_choice".to_string(), json!("none"));
-    } else if let Some(tools) = object.get("tools").and_then(Value::as_array) {
-        let tools = convert_tools(tools);
+    } else if let Some(declarations) = object.get("tools").and_then(Value::as_array) {
+        let tools = convert_tools(declarations);
         if !tools.is_empty() {
             body.insert("tools".to_string(), Value::Array(tools));
-            if let Some(choice) = object.get("tool_choice").and_then(convert_tool_choice) {
+            if let Some(choice) = object.get("tool_choice").and_then(|choice| convert_tool_choice(choice, declarations)) {
                 body.insert("tool_choice".to_string(), choice);
             }
             if object
@@ -735,6 +756,38 @@ mod tests {
         assert_eq!(
             input[2]["content"][0]["image_url"],
             "https://example.test/a.png"
+        );
+    }
+
+    #[test]
+    fn failed_multimodal_tool_results_keep_error_and_image() {
+        let image =
+            json!({"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}});
+        for content in [
+            json!([image]),
+            json!([{"type":"text","text":"missing"},image]),
+        ] {
+            let output = tool_result_output(&json!({"is_error":true,"content":content})).unwrap();
+            assert!(output[0]["text"].as_str().unwrap().starts_with("Error:"));
+            assert_eq!(output[1]["type"], "input_image");
+        }
+    }
+
+    #[test]
+    fn forced_server_search_is_distinct_from_a_client_function() {
+        let mut request = json!({
+            "messages":[], "tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"read"}],
+            "tool_choice":{"type":"tool","name":"web_search"}
+        });
+        let body = anthropic_to_responses(&request).unwrap();
+        assert_eq!(body["tool_choice"], json!({"type":"web_search"}));
+        let error = crate::protocol_proxy::responses_to_chat_completions(body).unwrap_err();
+        assert!(error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>());
+        request["tools"][0] = json!({"name":"web_search","input_schema":{"type":"object"}});
+        let body = anthropic_to_responses(&request).unwrap();
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"function","name":"web_search"})
         );
     }
 

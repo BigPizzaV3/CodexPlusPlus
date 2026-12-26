@@ -8,8 +8,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::relay_rotation::RotationEvent;
-use crate::settings::BackendSettings;
+use crate::relay_rotation::RotationAttempt;
 
 type CacheKey = [u8; 32];
 const CACHE_CAPACITY: usize = 256;
@@ -79,7 +78,7 @@ pub(crate) struct ExecOutcome {
     /// 协商得来的适配才有缓存键；按上游类型直接适配的没有，也不进协商缓存。
     key: Option<CacheKey>,
     adaptation: crate::responses_exec::ToolAdaptation,
-    settings: BackendSettings,
+    rotation: RotationAttempt,
     finished: bool,
 }
 
@@ -87,12 +86,12 @@ impl ExecOutcome {
     pub(crate) fn new(
         key: Option<CacheKey>,
         adaptation: crate::responses_exec::ToolAdaptation,
-        settings: &BackendSettings,
+        rotation: RotationAttempt,
     ) -> Self {
         Self {
             key,
             adaptation,
-            settings: settings.clone(),
+            rotation,
             finished: false,
         }
     }
@@ -119,14 +118,9 @@ impl ExecOutcome {
                 }
             }
         }
-        crate::relay_rotation::record_relay_request_event(
-            &self.settings,
-            if success {
-                RotationEvent::Success
-            } else {
-                RotationEvent::Failure
-            },
-        );
+        if !success {
+            self.rotation.failure();
+        }
     }
 }
 
@@ -374,19 +368,19 @@ mod tests {
 
     #[test]
     fn only_completed_validated_outcomes_create_bounded_cache_evidence() {
-        let settings = BackendSettings::default();
+        let rotation = RotationAttempt::default();
         let canceled_key = Sha256::digest(b"canceled-exec-outcome").into();
         drop(ExecOutcome::new(
             Some(canceled_key),
             crate::responses_exec::ToolAdaptation::exec(),
-            &settings,
+            rotation,
         ));
         assert!(!cached(&canceled_key));
         let good_key = Sha256::digest(b"successful-exec-outcome").into();
         let mut valid = ExecOutcome::new(
             Some(good_key),
             crate::responses_exec::ToolAdaptation::exec(),
-            &settings,
+            rotation,
         );
         valid.finish(true);
         assert!(cached(&good_key));
@@ -395,7 +389,7 @@ mod tests {
         let mut invalid = ExecOutcome::new(
             Some(good_key),
             crate::responses_exec::ToolAdaptation::exec(),
-            &settings,
+            rotation,
         );
         invalid.finish(false);
         assert!(!cached(&good_key));
@@ -404,7 +398,7 @@ mod tests {
             ExecOutcome::new(
                 Some(key),
                 crate::responses_exec::ToolAdaptation::exec(),
-                &settings,
+                rotation,
             )
             .finish(true);
         }

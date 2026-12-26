@@ -14,8 +14,8 @@ async fn load_config_blocking() -> Result<CloudSyncConfig, String> {
         .map_err(|error| format!("{error:#}"))
 }
 
-async fn save_config_blocking(config: CloudSyncConfig) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || cloud_sync::save_config(&config))
+async fn save_config_blocking(config: CloudSyncConfig) -> Result<CloudSyncConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || cloud_sync::save_config_from_ui(config))
         .await
         .map_err(|error| format!("保存云同步配置任务异常：{error}"))?
         .map_err(|error| format!("{error:#}"))
@@ -102,11 +102,8 @@ pub async fn cloud_sync_request(app: tauri::AppHandle, action: String, payload: 
             Ok(config_payload(&cfg))
         }
         "save" => {
-            let existing = load_config_blocking().await?;
             let incoming = parse_config_from_payload(&payload)?;
-            let mut merged = CloudSyncConfig::checked_merge_from_ui(&existing, incoming).map_err(|err| err.to_string())?;
-            merged.ensure_device_identity();
-            save_config_blocking(merged.clone()).await?;
+            let merged = save_config_blocking(incoming).await?;
             Ok(config_payload(&merged))
         }
         "test" => {

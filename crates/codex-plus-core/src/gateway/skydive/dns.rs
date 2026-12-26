@@ -20,6 +20,10 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(dead_code, reason = "仅 macOS 从系统代理构造，连接逻辑跨平台共用")
+)]
 pub enum ExternalProxy {
     Http { url: String, addr: SocketAddr },
     Socks5 { url: String, addr: SocketAddr },
@@ -36,6 +40,7 @@ impl ExternalProxy {
 #[derive(Default)]
 struct DnsCache {
     entries: Mutex<HashMap<(String, u16), (Ipv4Addr, Instant)>>,
+    #[cfg(target_os = "macos")]
     scutil_servers: Mutex<Option<(Vec<SocketAddr>, Instant)>>,
     scutil_proxy: Mutex<Option<(Option<ExternalProxy>, Instant)>>,
     /// 内部 HTTP-CONNECT -> SOCKS5 桥接监听端口，防止外部代理探测误选中自身。
@@ -216,7 +221,7 @@ pub fn default_dns_servers() -> Vec<SocketAddr> {
     servers
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn parse_macos_external_proxy(output: &str) -> Option<ExternalProxy> {
     let mut values = HashMap::new();
     for line in output.lines() {
@@ -304,14 +309,6 @@ pub fn detect_external_proxy(exclude_ports: &[u16]) -> Option<ExternalProxy> {
         !(addr.ip().is_loopback()
             && (exclude_ports.contains(&addr.port()) || internal_ports.contains(&addr.port())))
     })
-}
-
-/// 返回可供 `reqwest` 使用的外部代理 URL（仅 HTTP/HTTPS；SOCKS5 代理请改用 `resolve_reqwest_proxy_url`）。
-pub fn external_http_proxy_url(exclude_ports: &[u16]) -> Option<String> {
-    match detect_external_proxy(exclude_ports)? {
-        ExternalProxy::Http { url, .. } => Some(url),
-        ExternalProxy::Socks5 { .. } => None,
-    }
 }
 
 struct Socks5BridgeEntry {
@@ -1017,7 +1014,6 @@ mod tests {
         assert_eq!(c.get("chatgpt.com", 443), Some(Ipv4Addr::new(104, 18, 32, 47)));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn parses_macos_https_and_socks5_proxies() {
         let socks_only = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 7891\n}\n";

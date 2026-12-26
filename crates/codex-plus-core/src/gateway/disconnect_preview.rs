@@ -683,13 +683,8 @@ impl Sandbox {
             "codexplus-disconnect-preview-{}",
             uuid::Uuid::new_v4()
         ));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&root).context("无法创建私有断开预演目录")?;
+        crate::paths::create_private_dir(&root)
+            .context("无法创建私有断开预演目录")?;
         Ok(Self { root })
     }
 

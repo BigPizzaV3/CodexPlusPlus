@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -126,4 +127,41 @@ test("动态后端候选、普通词典回退、缺失和确实过时的键分�
     new Set(["后端原文", "只在日志里出现"]),
   );
   assert.deepEqual(result, { missing: ["新增"], stale: ["已移除"], unresolved: ["后端原文"] });
+});
+
+test("CI 验证器区分执行异常、仅过期和大量诊断中的缺词", (context) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "codex-i18n-verify-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, "src"));
+  for (const file of ["i18n-en.ts", "i18n-zh-tw.ts"]) writeFileSync(path.join(dir, "src", file), "");
+  copyFileSync(new URL("../../tools/i18n-verify.mjs", import.meta.url), path.join(dir, "verify.mjs"));
+  writeFileSync(path.join(dir, "i18n-scan.mjs"), `
+    export const appRoot = process.cwd();
+    export function collectUsedKeys() {
+      if (process.env.MODE === "error") throw new Error("fixture failure");
+      return { usedPlain: new Set(["使用"]), usedTemplate: new Set(), unresolvedArguments: [] };
+    }
+    export const readRecordEntries = () => [["使用", "Used"]];
+    export const collectInjectReferences = () => [];
+    export const backendLiteralCandidates = () => new Set();
+    export const dictionaryIssues = (keys) => ({
+      missing: keys.size && process.env.MODE === "missing" ? ["遗漏"] : [],
+      stale: keys.size ? Array.from({ length: 900 }, () => "a".repeat(300)) : [],
+      unresolved: [],
+    });
+  `);
+  const run = (mode, args = ["--ci"]) => spawnSync(process.execPath, ["verify.mjs", ...args], {
+    cwd: dir, env: { MODE: mode }, encoding: "utf8",
+  });
+  const error = run("error");
+  assert.equal(error.status, 1);
+  assert.match(error.stderr, /fixture failure/);
+  const missing = run("missing");
+  assert.equal(missing.status, 2);
+  assert.deepEqual(JSON.parse(missing.stdout), { missing: 1, stale: 900 });
+  assert.match(missing.stderr, /遗漏/);
+  const stale = run("stale");
+  assert.equal(stale.status, 0);
+  assert.deepEqual(JSON.parse(stale.stdout), { missing: 0, stale: 900 });
+  assert.equal(run("stale", []).status, 3);
 });

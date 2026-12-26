@@ -7,6 +7,7 @@ export const BACKEND_SETTINGS_CHANGED_EVENT = "codex-plus:backend-settings-chang
 export type BackendSettingsChangedDetail = {
   /** 为 true 时主界面整份替换 settingsForm，用于云同步拉取等全量写回场景。 */
   replace?: boolean;
+  promptPresetsChanged?: boolean;
 };
 
 export function announceBackendSettingsChanged(detail?: BackendSettingsChangedDetail) {

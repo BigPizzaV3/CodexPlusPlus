@@ -2,7 +2,7 @@
 //!
 //! 开启后，请求发往上游之前把用户消息 / 工具输出中命中规则的密钥、口令或自定义敏感片段替换成
 //! 占位符 `{{redact-0001}}`；模型回复（含流式 SSE 跨分片）返回客户端之前再按映射表还原回原文。
-//! 默认关闭（opt-in），关闭时零开销；采用零外部依赖扫描，无 ReDoS 风险。
+//! 默认关闭（opt-in），开启时在每个请求内编译并复用正则。
 
 use std::collections::HashMap;
 
@@ -20,11 +20,24 @@ pub struct RedactionRule {
     #[serde(default)]
     pub name: String,
     pub pattern: String,
-    /// 支持 `*` 通配符前缀/后缀模式（或兼容旧 `regex:` 标记的通配匹配）；false 为精确字面量匹配。
+    /// `regex:` 使用 Rust 正则；保留旧版单个星号的词前缀 / 后缀通配写法。
     #[serde(default)]
     pub is_regex: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl RedactionRule {
+    fn wildcard(&self) -> Option<(&str, &str)> {
+        let (prefix, suffix) = self.pattern.split_once('*')?;
+        if prefix.is_empty()
+            || self.is_regex && prefix.chars().chain(suffix.chars())
+                .any(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '-'))
+        {
+            return None;
+        }
+        Some((prefix, suffix))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +65,18 @@ impl RedactionSettings {
     pub fn is_default(&self) -> bool {
         !self.enabled && self.builtin_patterns && self.rules.is_empty()
     }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.is_regex && rule.wildcard().is_none()
+                && (rule.pattern.trim().is_empty() || regex::Regex::new(&rule.pattern).is_err())
+            {
+                // 正则自身可能包含敏感词，错误消息只给位置。
+                anyhow::bail!("第 {} 条脱敏规则的正则表达式为空、无效或不受支持", index + 1);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 协议元数据键：不能脱敏，以免破坏模型名、角色、工具调用 ID 等协议结构。
@@ -60,6 +85,12 @@ const SKIP_KEYS: &[&str] = &[
     "role",
     "type",
     "id",
+    "file_id",
+    "file_ids",
+    "file_data",
+    "previous_response_id",
+    "encrypted_content",
+    "signature",
     "call_id",
     "tool_call_id",
     "tool_use_id",
@@ -84,6 +115,7 @@ pub struct RedactionSession {
     builtin_patterns: bool,
     literals: Vec<String>,
     wildcards: Vec<(String, String)>,
+    regexes: Vec<regex::Regex>,
 }
 
 impl RedactionSession {
@@ -93,25 +125,22 @@ impl RedactionSession {
         }
         let mut literals = Vec::new();
         let mut wildcards = Vec::new();
+        let mut regexes = Vec::new();
         for rule in &settings.rules {
             if !rule.enabled || rule.pattern.trim().is_empty() {
                 continue;
             }
             let pat = rule.pattern.as_str();
-            if rule.is_regex || pat.contains('*') {
-                // 支持 `prefix*suffix` 或 `prefix*` 形式的高速边界扫描（例如 `SECRET_*`）
-                if let Some((prefix, suffix)) = pat.split_once('*') {
-                    if !prefix.is_empty() {
-                        wildcards.push((prefix.to_string(), suffix.to_string()));
-                    }
-                } else {
-                    literals.push(pat.to_string());
-                }
+            if let Some((prefix, suffix)) = rule.wildcard() {
+                wildcards.push((prefix.to_owned(), suffix.to_owned()));
+            } else if rule.is_regex && let Ok(regex) = regex::Regex::new(pat) {
+                regexes.push(regex);
             } else {
+                // 老配置中未通过校验的表达式继续按原字面量处理。
                 literals.push(pat.to_string());
             }
         }
-        if !settings.builtin_patterns && literals.is_empty() && wildcards.is_empty() {
+        if !settings.builtin_patterns && literals.is_empty() && wildcards.is_empty() && regexes.is_empty() {
             return None;
         }
         Some(Self {
@@ -121,6 +150,7 @@ impl RedactionSession {
             builtin_patterns: settings.builtin_patterns,
             literals,
             wildcards,
+            regexes,
         })
     }
 
@@ -144,36 +174,48 @@ impl RedactionSession {
         if input.is_empty() {
             return String::new();
         }
-        let mut current = input.to_string();
-
-        // 1. 自定义精确字面量规则
-        let literals = self.literals.clone();
-        for lit in literals {
-            if !lit.is_empty() && current.contains(lit.as_str()) {
-                let placeholder = self.placeholder_for(&lit);
-                current = current.replace(&lit, &placeholder);
-            }
+        // 所有规则只匹配原文，防止数字等宽泛正则再次替换上条规则生成的占位符。
+        let mut ranges = Vec::new();
+        for literal in &self.literals {
+            ranges.extend(input.match_indices(literal).map(|(start, text)| start..start + text.len()));
         }
-
-        // 2. 自定义通配规则（prefix*suffix，匹配连续非空白 token）
-        let wildcards = self.wildcards.clone();
-        for (prefix, suffix) in wildcards {
-            let found = find_wildcard_tokens(&current, &prefix, &suffix);
-            for secret in found {
-                let placeholder = self.placeholder_for(&secret);
-                current = current.replace(&secret, &placeholder);
-            }
+        for (prefix, suffix) in &self.wildcards {
+            ranges.extend(find_wildcard_tokens(input, prefix, suffix));
         }
-
-        // 3. 内置高置信度密钥识别（PEM 私钥 + 常见 API Key / Token）
+        for regex in &self.regexes {
+            ranges.extend(regex.find_iter(input).filter(|m| !m.is_empty()).map(|m| m.range()));
+        }
         if self.builtin_patterns {
-            let found = find_builtin_secrets(&current);
-            for secret in found {
-                let placeholder = self.placeholder_for(&secret);
-                current = current.replace(&secret, &placeholder);
-            }
+            ranges.extend(find_builtin_secrets(input));
         }
-
+        if ranges.is_empty() {
+            return input.to_string();
+        }
+        // 合并重叠规则，按原规则顺序编号，避免为从未发出的部分匹配额外建立可还原的映射。
+        let mut ranges: Vec<_> = ranges.into_iter().enumerate().collect();
+        ranges.sort_unstable_by_key(|(_, range)| range.start);
+        let mut ranges = ranges.into_iter().peekable();
+        let mut merged = Vec::new();
+        while let Some((mut priority, mut range)) = ranges.next() {
+            while let Some((index, overlap)) = ranges.next_if(|(_, next)| next.start < range.end) {
+                priority = priority.min(index);
+                range.end = range.end.max(overlap.end);
+            }
+            merged.push((priority, range));
+        }
+        merged.sort_unstable_by_key(|(priority, _)| *priority);
+        for (_, range) in &merged {
+            self.placeholder_for(&input[range.clone()]);
+        }
+        merged.sort_unstable_by_key(|(_, range)| range.start);
+        let mut current = String::with_capacity(input.len());
+        let mut offset = 0;
+        for (_, range) in merged {
+            current.push_str(&input[offset..range.start]);
+            offset = range.end;
+            current.push_str(&self.forward[&input[range]]);
+        }
+        current.push_str(&input[offset..]);
         current
     }
 
@@ -218,32 +260,37 @@ impl RedactionSession {
 
     /// 将整段回复文本中的占位符还原回原文。
     pub fn restore_text(&self, input: &str) -> String {
-        if self.reverse.is_empty() || !input.contains(PLACEHOLDER_PREFIX) {
-            return input.to_string();
-        }
-        let mut out = input.to_string();
-        for (placeholder, secret) in &self.reverse {
-            if out.contains(placeholder.as_str()) {
-                out = out.replace(placeholder, secret);
-            }
-        }
-        out
+        self.restore(input, false)
     }
 
     /// 针对 JSON 字符串值还原占位符（在 SSE/JSON 转义文本中安全还原，使用 JSON 字符串转义）。
     pub fn restore_json_encoded_bytes(&self, input: &str) -> String {
+        self.restore(input, true)
+    }
+
+    fn restore(&self, input: &str, json_escaped: bool) -> String {
         if self.reverse.is_empty() || !input.contains(PLACEHOLDER_PREFIX) {
             return input.to_string();
         }
-        let mut out = input.to_string();
-        for (placeholder, secret) in &self.reverse {
-            if out.contains(placeholder.as_str()) {
-                let escaped = serde_json::to_string(secret)
-                    .map(|s| s[1..s.len() - 1].to_string())
-                    .unwrap_or_else(|_| secret.clone());
-                out = out.replace(placeholder, &escaped);
+        // 只扫描上游原始文本，不再替换刚刚还原的内容（原词自身也可能含占位符）。
+        let mut out = String::with_capacity(input.len());
+        let mut offset = 0;
+        for (start, _) in input.match_indices(PLACEHOLDER_PREFIX) {
+            let digits = input[start + PLACEHOLDER_PREFIX.len()..].bytes()
+                .take_while(u8::is_ascii_digit).count();
+            let end = start + PLACEHOLDER_PREFIX.len() + digits + PLACEHOLDER_SUFFIX.len();
+            let Some(secret) = input.get(start..end).and_then(|token| self.reverse.get(token)) else {
+                continue;
+            };
+            out.push_str(&input[offset..start]);
+            if json_escaped && let Ok(quoted) = serde_json::to_string(secret) {
+                out.push_str(&quoted[1..quoted.len() - 1]);
+            } else {
+                out.push_str(secret);
             }
+            offset = end;
         }
+        out.push_str(&input[offset..]);
         out
     }
 
@@ -264,7 +311,7 @@ fn is_word_boundary_before(bytes: &[u8], pos: usize) -> bool {
     pos == 0 || !is_token_char(bytes[pos - 1])
 }
 
-fn find_wildcard_tokens(text: &str, prefix: &str, suffix: &str) -> Vec<String> {
+fn find_wildcard_tokens(text: &str, prefix: &str, suffix: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut offset = 0;
     while let Some(idx) = text[offset..].find(prefix) {
@@ -279,14 +326,14 @@ fn find_wildcard_tokens(text: &str, prefix: &str, suffix: &str) -> Vec<String> {
             && !candidate.starts_with(PLACEHOLDER_PREFIX)
             && (suffix.is_empty() || candidate.ends_with(suffix))
         {
-            out.push(candidate.to_string());
+            out.push(start..start + token_len);
         }
         offset = start + token_len.max(prefix.len());
     }
     out
 }
 
-fn find_builtin_secrets(text: &str) -> Vec<String> {
+fn find_builtin_secrets(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
 
     // 1. PEM 私钥块
@@ -299,7 +346,7 @@ fn find_builtin_secrets(text: &str) -> Vec<String> {
                 let end_marker = after_header + end_rel;
                 if let Some(tail_rel) = text[end_marker..].find("PRIVATE KEY-----") {
                     let end = end_marker + tail_rel + "PRIVATE KEY-----".len();
-                    found.push(text[start..end].to_string());
+                    found.push(start..end);
                     offset = end;
                     continue;
                 }
@@ -339,10 +386,7 @@ fn find_builtin_secrets(text: &str) -> Vec<String> {
                     end += 1;
                 }
                 if end - start >= min_len {
-                    let candidate = &text[start..end];
-                    if !found.iter().any(|existing| existing == candidate) {
-                        found.push(candidate.to_string());
-                    }
+                    found.push(start..end);
                     pos = end;
                     continue;
                 }
@@ -367,20 +411,11 @@ impl<'a> StreamRestorer<'a> {
             return chunk.to_string();
         }
         self.pending.push_str(chunk);
-        let restored = if self.json_escaped {
-            self.session.restore_json_encoded_bytes(&self.pending)
-        } else {
-            self.session.restore_text(&self.pending)
-        };
-        let hold = trailing_partial_placeholder_len(&restored);
-        if hold == 0 {
-            self.pending.clear();
-            restored
-        } else {
-            let split = restored.len() - hold;
-            self.pending = restored[split..].to_string();
-            restored[..split].to_string()
-        }
+        // 只保留上游原文的半个占位符。已经还原的内容即使恰巧以同样的前缀结尾也不能再次还原。
+        let split = self.pending.len() - trailing_partial_placeholder_len(&self.pending);
+        let ready = self.session.restore(&self.pending[..split], self.json_escaped);
+        self.pending.drain(..split);
+        ready
     }
 
     pub fn finish(&mut self) -> String {
@@ -469,6 +504,46 @@ mod tests {
     fn disabled_settings_returns_none() {
         let settings = RedactionSettings::default();
         assert!(RedactionSession::from_settings(&settings).is_none());
+    }
+
+    #[test]
+    fn stream_only_restores_original_placeholders_once() {
+        let mut session = RedactionSession::from_settings(&RedactionSettings {
+            enabled: true,
+            ..Default::default()
+        }).unwrap();
+        session.placeholder_for("value");
+        let token = session.placeholder_for("{{red");
+        let mut restorer = session.stream_restorer(true);
+        let first = restorer.push(&token);
+        let second = restorer.push("act-0001}}");
+        assert_eq!(first + &second + &restorer.finish(), "{{redact-0001}}");
+    }
+
+    #[test]
+    fn validates_real_regex_and_preserves_legacy_wildcards_without_rematching_tokens() {
+        let mut settings: RedactionSettings = serde_json::from_value(json!({
+            "enabled":true, "builtinPatterns":false,
+            "rules":[
+                {"id":"numbered","pattern":"blue[0-9]+","isRegex":true},
+                {"id":"digits","pattern":"[0-9]+","isRegex":true},
+                {"id":"legacy","pattern":"green*","isRegex":true},
+                {"id":"boundary","pattern":r"\b单词\b","isRegex":true}
+            ]
+        })).unwrap();
+        settings.validate().unwrap();
+        let mut session = RedactionSession::from_settings(&settings).unwrap();
+        let original = "单词 x单词 blue123 blue123 greenfield";
+        let masked = session.redact_str(original);
+        assert_eq!(masked, "{{redact-0003}} x单词 {{redact-0002}} {{redact-0002}} {{redact-0001}}");
+        assert_eq!(session.restore_text(&masked), original);
+        assert_eq!(session.reverse.len(), 3);
+        for invalid in ["", "sensitive-example["] {
+            settings.rules[0].pattern = invalid.to_string();
+            let reason = settings.validate().unwrap_err().to_string();
+            assert!(reason.contains("第 1 条"));
+            assert!(!reason.contains("sensitive-example"));
+        }
     }
 
     #[test]

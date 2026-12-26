@@ -94,21 +94,51 @@ export function hasPrice(draft: ProviderDraft): boolean {
 }
 
 /** 价格表里一行的输入框文字（每百万 token）；fast 为可选 Fast 档位倍率（如 2）。 */
-export type PriceRow = { input: string; cached: string; output: string; fast?: string };
+export type PriceRow = {
+  input: string;
+  cached: string;
+  output: string;
+  currency?: string;
+  fast?: string;
+  fastPrices?: Pick<ProviderPrice, "fastInput" | "fastCachedInput" | "fastOutput">;
+};
 
 export const EMPTY_PRICE_ROW: PriceRow = { input: "", cached: "", output: "" };
 
 export function priceRowFrom(price: ProviderPrice | null | undefined): PriceRow {
   if (!price) return EMPTY_PRICE_ROW;
-  const row: PriceRow = { input: String(price.input), cached: String(price.cachedInput), output: String(price.output) };
+  const row: PriceRow = { input: String(price.input), cached: String(price.cachedInput), output: String(price.output), currency: price.currency };
   if (price.fastMultiplier != null && Number.isFinite(price.fastMultiplier) && price.fastMultiplier > 0) {
     row.fast = String(price.fastMultiplier);
+  }
+  const { fastInput, fastCachedInput, fastOutput } = price;
+  if (fastInput != null || fastCachedInput != null || fastOutput != null) {
+    row.fastPrices = { fastInput, fastCachedInput, fastOutput };
   }
   return row;
 }
 
-export function priceRowFromMatch(match: PriceMatch): PriceRow {
-  return { input: formatPrice(match.input), cached: formatPrice(match.cachedInput), output: formatPrice(match.output) };
+export function priceRowFromMatch(match: PriceMatch, previous?: PriceRow): PriceRow {
+  const currency = match.currency || "USD";
+  return {
+    input: formatPrice(match.input),
+    cached: formatPrice(match.cachedInput),
+    output: formatPrice(match.output),
+    currency,
+    ...(previous?.fast ? { fast: previous.fast } : {}),
+    ...(previous?.currency === currency && previous.fastPrices ? { fastPrices: previous.fastPrices } : {}),
+  };
+}
+
+/** 只有手动选择整表币种才统一各行；公开价格匹配只更新命中行。 */
+export function priceRowsWithCurrency(rows: Record<string, PriceRow>, currency: string) {
+  return Object.fromEntries(Object.entries(rows).map(([model, row]) => [model, { ...row, currency }]));
+}
+
+export function applyPublicPrices(rows: Record<string, PriceRow>, hits: Array<[string, PriceMatch]>) {
+  const next = { ...rows };
+  for (const [model, match] of hits) next[model] = priceRowFromMatch(match, rows[model]);
+  return next;
 }
 
 function priceValue(text: string): number {
@@ -120,11 +150,12 @@ function priceValue(text: string): number {
 export function priceFromRow(row: PriceRow, currency: string): ProviderPrice | null {
   const fastMultiplier = row.fast ? priceValue(row.fast) : 0;
   const price: ProviderPrice = {
-    currency: currency || "USD",
+    currency: row.currency || currency || "USD",
     input: priceValue(row.input),
     cachedInput: priceValue(row.cached),
     output: priceValue(row.output),
     ...(fastMultiplier > 0 ? { fastMultiplier } : {}),
+    ...row.fastPrices,
   };
   return price.input || price.cachedInput || price.output ? price : null;
 }

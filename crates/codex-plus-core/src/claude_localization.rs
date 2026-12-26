@@ -499,9 +499,13 @@ fn home_dir() -> PathBuf {
 }
 
 /// 副本名不再带「CN」：汉化只是可选增强之一，装了 Computer Use 之类的功能时名字不该暗示语言。
+#[cfg(target_os = "macos")]
 const COPY_BUNDLE_NAME: &str = "Claude Enhanced.app";
+#[cfg(not(target_os = "macos"))]
 const COPY_DIR_NAME: &str = "Claude Enhanced";
+#[cfg(target_os = "macos")]
 const LEGACY_BUNDLE_NAME: &str = "Claude CN.app";
+#[cfg(not(target_os = "macos"))]
 const LEGACY_DIR_NAME: &str = "Claude CN";
 
 #[cfg(target_os = "macos")]
@@ -939,7 +943,7 @@ fn initial_status(source: &Path, copy: &Path) -> ClaudeLocalizationStatus {
         voice_input: settings.as_ref().is_none_or(|settings| settings.claude_app_voice_input),
         localization: settings.as_ref().is_none_or(|settings| settings.claude_app_localization),
         extensions: settings.as_ref().is_some_and(|settings| settings.claude_app_extensions),
-        computer_use: computer_use_enabled(),
+        computer_use: settings.as_ref().is_some_and(|settings| settings.claude_app_computer_use),
         computer_use_supported: cfg!(target_os = "macos"),
         bash_timeout: bash_timeout_settings(),
         bash_timeout_warning: None,
@@ -949,9 +953,8 @@ fn initial_status(source: &Path, copy: &Path) -> ClaudeLocalizationStatus {
 
 /// 副本是否需要用当前源码与设置重新制作。
 ///
-/// Computer Use 只在能改写 asar 的平台参与比较：Windows 的准备脚本不改 asar，
-/// 回执里也就不会写 `computerUse`；若仍按「回执里没有 = 关」比较，开关一旦打开
-/// 就会永远判定需要更新，点「更新副本」后依旧提示需要更新（#2673）。
+/// Computer Use 只在能改写 asar 的平台参与比较。Windows 的准备脚本不改 asar，
+/// 旧版 MSIX 回执也可能缺少该字段，开关变化时无需重建（#2673）。
 fn copy_needs_rebuild(
     prepared: bool,
     receipt: Option<&Value>,
@@ -1286,6 +1289,7 @@ fn run_script(
     script: &str,
     source: &Path,
     copy: &Path,
+    computer_use: bool,
     args: &[&str],
     progress: &dyn Fn(u8, &str),
 ) -> Result<()> {
@@ -1332,7 +1336,7 @@ fn run_script(
         // 只有勾选后才改写副本 asar（并关闭 asar 完整性校验）。
         .env(
             "CODEX_PLUS_CLAUDE_COMPUTER_USE",
-            if computer_use_enabled() { "1" } else { "0" },
+            if computer_use { "1" } else { "0" },
         )
         // 同理：注入器按这个决定要不要带中文界面那一段。
         .env(
@@ -1472,6 +1476,14 @@ fn prune_old_backups(root: &Path, latest_backup: &Path) {
     }
 }
 
+fn prepared_receipt(source_build: &str, computer_use: bool, msix: bool) -> Value {
+    let mut receipt = json!({ "sourceBuild": source_build, "computerUse": computer_use });
+    if msix {
+        receipt["msix"] = Value::Bool(true);
+    }
+    receipt
+}
+
 pub fn perform(action: &str) -> Result<ClaudeLocalizationResult> {
     perform_with_progress(action, &|_, _| {})
 }
@@ -1489,6 +1501,8 @@ pub fn perform_with_progress(
     let _guard = OPERATION
         .try_lock()
         .map_err(|_| anyhow::anyhow!("另一项补丁 Desktop 操作正在进行"))?;
+    // 切换页面后设置仍可改变。制作、复核和回执共用操作开始时的值，结束时 status() 再读当前设置。
+    let computer_use = computer_use_enabled();
     let deadline = Instant::now() + STATUS_TIMEOUT;
     let source = source_app(deadline)?;
     ensure!(AppLayout::current().exists(&source), "未检测到 Claude，请先安装官方应用");
@@ -1522,13 +1536,13 @@ pub fn perform_with_progress(
             let script = if cfg!(target_os = "windows") { "build-copy.ps1" } else { "build-copy.py" };
             progress(2, "准备补丁版目录");
             let prepare_result: Result<()> = (|| {
-                run_script(&script_runtime, script, &source, &staged, &[], progress)?;
+                run_script(&script_runtime, script, &source, &staged, computer_use, &[], progress)?;
                 // Windows 的 fuse 由这里改写（PowerShell 逐字节扫描 exe 太慢），改完立即复核。
                 windows_copy_inspect_fuse(&staged, true)?;
                 // 新版 Claude 的本地界面打包成 ion-dist.asar：Windows 由这里改写（#2884）。
                 windows_packed_ion(&staged, true)?;
                 progress(92, "校验补丁版");
-                run_script(&script_runtime, script, &source, &staged, &["--check"], progress)?;
+                run_script(&script_runtime, script, &source, &staged, computer_use, &["--check"], progress)?;
                 windows_copy_inspect_fuse(&staged, false)?;
                 windows_packed_ion(&staged, false)?;
                 // 校验通过后才替换；旧副本保留，构建失败时不会影响它。
@@ -1545,14 +1559,9 @@ pub fn perform_with_progress(
             }
             // 替换成功后只保留最新一份 Claude-backup-*，避免每次重建堆积 500MB-1GB 副本。
             prune_old_backups(&root, &old_root);
-            let mut receipt = json!({
-                "sourceBuild": app_version(&source, "CFBundleVersion", Instant::now() + STATUS_TIMEOUT)?,
-                "computerUse": computer_use_enabled()
-            });
-            if msix {
-                receipt["msix"] = Value::Bool(true);
-            }
-            fs::write(root.join("prepared.json"), serde_json::to_vec(&receipt)?)?;
+            let source_build = app_version(&source, "CFBundleVersion", Instant::now() + STATUS_TIMEOUT)?;
+            let receipt = prepared_receipt(&source_build, computer_use, msix);
+            crate::settings::atomic_write(&root.join("prepared.json"), &serde_json::to_vec(&receipt)?)?;
             if msix {
                 "已从 Windows 商店版 Claude 复制出补丁版并打开调试开关，官方包未修改。".to_string()
             } else {
@@ -1561,7 +1570,7 @@ pub fn perform_with_progress(
         }
         "check" => {
             let script = if cfg!(target_os = "windows") { "build-copy.ps1" } else { "build-copy.py" };
-            run_script(&script_runtime, script, &source, &copy, &["--check"], &|_, _| {})?;
+            run_script(&script_runtime, script, &source, &copy, computer_use, &["--check"], &|_, _| {})?;
             windows_copy_inspect_fuse(&copy, false)?;
             windows_packed_ion(&copy, false)?;
             "副本签名、中文词表、注入开关及 app.asar 一致性校验通过。".to_string()
@@ -1573,7 +1582,7 @@ pub fn perform_with_progress(
                 find_runtime("node", Instant::now() + STATUS_TIMEOUT)?.context("未找到带内置 WebSocket 的 Node.js 22 或更新版本")?
             };
             let script = if cfg!(target_os = "windows") { "build-copy.ps1" } else { "build-copy.py" };
-            run_script(&script_runtime, script, &source, &copy, &["--check"], &|_, _| {})?;
+            run_script(&script_runtime, script, &source, &copy, computer_use, &["--check"], &|_, _| {})?;
             // 启动前确认副本的 inspect fuse 是开的，不再等 45 秒才报「inspector 没有启动」。
             windows_copy_inspect_fuse(&copy, false)?;
             windows_packed_ion(&copy, false)?;
@@ -1587,7 +1596,7 @@ pub fn perform_with_progress(
                 &crate::claude_local_backend::page_injection_plan(),
                 localization,
                 action == "restore",
-                |locale| run_script(&launcher, script, &source, &copy,
+                |locale| run_script(&launcher, script, &source, &copy, computer_use,
                     &[if cfg!(windows) { "-Locale" } else { "--locale" }, locale], &|_, _| {}),
                 || claude_running(Instant::now() + PROBE_TIMEOUT),
             )?;
@@ -2026,8 +2035,18 @@ print(found.name if found else "dir")
     }
 
     #[test]
+    fn copy_receipt_uses_the_build_option_when_settings_change_during_preparation() {
+        for at_start in [true, false] {
+            let receipt = prepared_receipt("26.1", at_start, false);
+            assert_eq!(receipt["computerUse"], at_start);
+            assert!(!copy_needs_rebuild(true, Some(&receipt), "26.1", "26.1", "26.1", at_start, true));
+            assert!(copy_needs_rebuild(true, Some(&receipt), "26.1", "26.1", "26.1", !at_start, true));
+        }
+    }
+
+    #[test]
     fn windows_never_asks_to_rebuild_for_computer_use() {
-        // #2673：Windows 的 MSIX 回执没有 computerUse；开关打开时不能因此永远要求更新。
+        // #2673：旧版 MSIX 回执可能没有 computerUse；开关打开时不能因此永远要求更新。
         let receipt = json!({ "sourceBuild": "26.1", "msix": true });
         assert!(!copy_needs_rebuild(true, Some(&receipt), "26.1", "26.1", "26.1", true, false));
         // macOS 仍按回执比较：开关与回执不一致就该重建。

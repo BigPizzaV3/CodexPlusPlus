@@ -382,6 +382,65 @@ fn pairing_issues_device_tokens_that_can_be_revoked() {
 }
 
 #[test]
+fn failed_device_changes_keep_authorization_and_pairing_retryable() {
+    use codex_plus_core::remote_control::devices::{self, Role};
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let path = temp.dir.path().join("remote-control.json");
+    let backup = temp.dir.path().join("saved.json");
+    let first = devices::start_pairing(Role::View);
+    let (device, token) = devices::redeem(&first.code, "一").unwrap();
+    let next = devices::start_pairing(Role::Message);
+
+    // 用目录临时占住文件路径，在各平台都能稳定制造持久化失败。
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(devices::set_role(&device.id, Role::Full).is_err());
+    assert_eq!(devices::authorize_device(&token, None).unwrap().role(), Role::View);
+    assert!(devices::revoke(&device.id).is_err());
+    assert!(devices::device_exists(&device.id));
+    assert!(devices::redeem(&next.code, "二").is_err());
+    assert_eq!(devices::list().len(), 1);
+    assert!(devices::current_pairing().is_some());
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    devices::revoke(&device.id).unwrap();
+    let (paired, _) = devices::redeem(&next.code, "二").unwrap();
+    devices::reload();
+    assert!(devices::current_pairing().is_none());
+    assert_eq!(devices::list(), vec![paired]);
+}
+
+#[cfg(unix)]
+#[test]
+fn device_changes_wait_for_a_successful_atomic_write() {
+    use codex_plus_core::remote_control::{self as remote, devices::{self, Role}};
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let (device, token) = devices::redeem(&devices::start_pairing(Role::View).code, "test").unwrap();
+    let original = temp.state_text();
+    let next = devices::start_pairing(Role::Message);
+    let folder = temp.dir.path();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // 有些 CI 进程即使对只读目录也有写入权，这种环境由上面的路径故障回归覆盖。
+    let can_write = std::fs::File::create(folder.join("probe")).is_ok();
+    let role = devices::set_role(&device.id, Role::Full);
+    let revoke = devices::revoke(&device.id);
+    let redeem = devices::redeem(&next.code, "next");
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if can_write { return; }
+    assert!(role.is_err() && revoke.is_err() && redeem.is_err());
+    assert_eq!(temp.state_text(), original);
+    assert_eq!(devices::authorize_device(&token, None).unwrap().role(), Role::View);
+    assert_eq!(devices::list().len(), 1);
+    devices::revoke(&device.id).unwrap();
+    let (new_device, _) = devices::redeem(&next.code, "next").unwrap();
+    assert_eq!(remote::load_state_from(&remote::state_path()).devices, vec![new_device]);
+}
+
+#[test]
 fn pairing_code_is_voided_after_too_many_wrong_attempts() {
     use codex_plus_core::remote_control::devices::{self, Role};
     let _guard = crate::common::global_state_lock();
@@ -545,6 +604,36 @@ fn state_round_trips_and_defaults_to_disabled() {
 
     std::fs::write(&path, b"not json").unwrap();
     assert_eq!(load_state_from(&path), RemoteControlState::default(), "坏文件按默认处理");
+}
+
+#[test]
+fn startup_preserves_incompatible_and_unchanged_remote_state() {
+    use codex_plus_core::remote_control::{self as remote, devices};
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let path = temp.dir.path().join("remote-control.json");
+    let incompatible = r#"{"devices":[{"id":"one","name":"test","role":"future","tokenSha256":"test","createdAt":0}]}"#;
+    std::fs::write(&path, incompatible).unwrap();
+    remote::start_from_saved_state();
+    assert!(remote::status()["error"].is_string());
+    assert!(remote::update_state(|state| state.lan_enabled = true).is_err());
+    assert_eq!(temp.state_text(), incompatible);
+
+    let restored = incompatible.replace("future", "view");
+    std::fs::write(&path, &restored).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        let unreadable = std::fs::read(&path).is_err();
+        remote::start_from_saved_state();
+        if unreadable { assert!(remote::status()["error"].is_string()); }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(temp.state_text(), restored);
+    }
+    remote::start_from_saved_state();
+    assert_eq!(temp.state_text(), restored, "启动没有改动时保留原始文件");
+    assert!(devices::device_exists("one"), "载入失败后应重试读取设备");
 }
 
 /// 服务启停：起在空闲端口上，网页可访问、`/api` 没令牌被拒、Host 不对被拒，停掉后端口释放。
@@ -762,8 +851,14 @@ fn current_controls_prefer_thread_settings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_page_bridge_route_shares_the_manager_dispatch() {
     use codex_plus_core::remote_control::{bridge_route, dispatch, mark_hosted_by_this_process};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let _guard = crate::common::global_state_lock();
     let _temp = TempState::new();
+    let changes = std::sync::Arc::new(AtomicUsize::new(0));
+    let notified = changes.clone();
+    codex_plus_core::remote_control::on_bridge_change(move || {
+        notified.fetch_add(1, Ordering::SeqCst);
+    });
 
     // 管理器还没标记托管时（例如 bridge 跑在别的进程）不能在这里起服务。
     // 托管标记是进程级的：同进程里别的用例先标记过就跳过这一步。
@@ -784,8 +879,10 @@ async fn codex_page_bridge_route_shares_the_manager_dispatch() {
     assert!(dispatch("startPairing", &json!({ "role": "full" })).unwrap_err().to_string().contains("局域网"), "没开局域网不能配对");
     assert!(dispatch("startPairing", &json!({ "role": "root" })).is_err(), "未知权限");
     assert!(dispatch("revokeDevice", &json!({ "id": "missing" })).is_err());
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "状态轮询不会再触发管理器刷新");
     let cancelled = bridge_route(&json!({ "action": "cancelPairing" })).unwrap();
     assert_eq!(cancelled["pairing"], Value::Null);
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
 }
 
 /// Codex 远程控制页的「钉钉与飞书通知」（bridge `/remote-control/robots`）：与管理器共用一份分发，
@@ -900,7 +997,8 @@ fn web_page_groups_sessions_by_project() {
     }
     assert!(page.contains("add.onclick = (event) => { event.stopPropagation(); newChat(project.cwd); };"));
     // 新聊天：先停在空白页，第一句话发出去才建会话；项目从输入卡片下方选，也能浏览文件夹
-    assert!(page.contains("async function createAndSend(text, attachments)"));
+    assert!(page.contains("async function createAndSend(draft, text, attachments)"));
+    assert!(page.contains("if (!draft.createdThreadId)"), "首发失败后应沿用已创建的会话");
     assert!(page.contains(r#"const data = await api("POST", "/threads", { cwd, text: attachments.length ? undefined : text || undefined });"#));
     assert!(page.contains("m.openFolderSheet(state.draftCwd || null"), "新聊天可浏览这台电脑的文件夹");
     // 对话：助手回复按 Markdown 显示（只建 DOM），命令可展开，改文件卡片带 +N -M
@@ -1607,6 +1705,339 @@ fn service_tier_settings_parse_normalize_and_reflect() {
     assert!(page.contains("changeSettings({ serviceTier })"));
 }
 
+/// 与真实侧车走相同的 stdio 接口，用临时目录里的信号控制回执、迁移、退订和退出。
+#[cfg(unix)]
+fn mock_background() -> (tempfile::TempDir, std::sync::Arc<codex_plus_core::remote_control::service::RemoteService>) {
+    use codex_plus_core::remote_control::service::{RemoteService, ServiceConfig};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("Mock.app");
+    let cli = app.join("Contents/Resources/codex");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    for folder in ["A", "B"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+    }
+    std::fs::write(&cli, r#"#!/bin/sh
+exec "${NODE_BIN:-node}" "$CODEX_HOME/background.cjs"
+"#).unwrap();
+    std::fs::write(root.path().join("background.cjs"), r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const file = name => path.join(process.env.CODEX_HOME, name);
+const mark = (name, data = "ready") => fs.writeFileSync(file(name), data);
+const loaded = new Set();
+const send = message => process.stdout.write(JSON.stringify(message) + "\n");
+function waitFor(name, callback) {
+  const timer = setInterval(() => { if (fs.existsSync(file(name))) { clearInterval(timer); callback(); } }, 5);
+}
+require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, method, params = {}} = JSON.parse(line);
+  if (id === undefined) return;
+  const ok = result => send({id, result});
+  const reject = () => send({id, error: {code: -32600, message: "rejected"}});
+  const threadId = params.threadId;
+  const moved = fs.existsSync(file("moved"));
+  switch (method) {
+    case "initialize": return ok({});
+    case "project/list": return ok({data: []});
+    case "thread/list": {
+      if (params.searchTerm === "body") return reject();
+      if (params.cursor && params.cursor !== "title+/50") return reject();
+      const start = params.cursor ? 50 : 0;
+      const data = Array.from({length: start ? 1 : 50}, (_, i) => ({
+        id: "title-" + (start + i), name: params.searchTerm, archived: params.archived,
+      }));
+      return ok({data, nextCursor: start ? null : "title+/50"});
+    }
+    case "thread/search": {
+      if (params.searchTerm === "match") return ok({data: []});
+      if (params.cursor && params.cursor !== "body-2") return reject();
+      const row = id => ({thread: {id, archived: params.archived}, snippet: "matching"});
+      if (params.cursor) return ok({data: [row("title-50"), row("body-2")]});
+      return ok({data: [row("title-0"), row("body-1")], nextCursor: "body-2"});
+    }
+    case "thread/read":
+      if (fs.existsSync(file("recovered"))) {
+        const type = fs.readFileSync(file("recovered"), "utf8");
+        const turns = type === "active" ? [{id: "recovered-turn", status: "inProgress", items: []}] : [];
+        return ok({thread: {id: threadId, status: {type}, turns}});
+      }
+      return ok({thread: {id: threadId, cwd: file(moved ? "B" : "A"), model: "original", reasoningEffort: "high",
+        turns: moved ? [{id: "external", status: "completed", items: []}] : []}});
+    case "thread/start": loaded.add("new"); return ok({thread: {id: "new"}});
+    case "thread/name/set": return reject();
+    case "thread/resume":
+      loaded.add(threadId);
+      mark("cwd", path.basename(params.cwd));
+      return ok({model: "original", reasoningEffort: "high"});
+    case "thread/loaded/list":
+      if (fs.existsSync(file("busy")) && !params.cursor) return ok({data: ["other"], nextCursor: "loaded-2"});
+      return ok({data: [...loaded]});
+    case "thread/unsubscribe":
+      if (fs.existsSync(file("busy"))) { mark("unload-failed"); return reject(); }
+      loaded.delete(threadId);
+      mark("released-" + threadId);
+      return ok({});
+    case "model/list":
+      if (!params.cursor) return ok({data: [{model: "original", defaultReasoningEffort: "low"}], nextCursor: "models-2"});
+      return ok({data: [{model: "next", defaultEffort: "medium"}]});
+    case "turn/steer": return ok({turnId: params.expectedTurnId});
+    case "turn/start": {
+      const text = params.input[0].text;
+      mark("params", JSON.stringify(params));
+      const turn = {id: "active", status: "inProgress", items: []};
+      if (text === "lost") return;
+      if (text === "reject") return waitFor("proceed", reject);
+      if (text === "wait") return waitFor("proceed", () => ok({turn}));
+      if (text === "exit") { waitFor("exit", () => process.exit()); return ok({turn}); }
+      turn.status = "completed";
+      send({method: "turn/completed", params: {threadId, turn}});
+      return ok({turn});
+    }
+    default: return reject();
+  }
+});
+"#).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let service = RemoteService::new(ServiceConfig {
+        codex_home: root.path().to_owned(), app_dir: Some(app), debug_port: Some(0),
+    });
+    (root, service)
+}
+
+#[cfg(unix)]
+async fn wait_for_background(condition: impl Fn() -> bool) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() { tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.expect("等待模拟后台状态超时");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_pages_titles_and_content_independently_over_http() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+
+    let (_root, service) = mock_background();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "search-test";
+    let server = tokio::spawn(serve(listener, std::sync::Arc::new(ServerContext {
+        service: service.clone(), token: token.to_owned(), port, scope: Scope::Loopback, tunnel: None,
+    })));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let page = |query: &str| {
+        let request = client.get(format!("http://127.0.0.1:{port}/api/threads?query={query}")).bearer_auth(token);
+        async move {
+            let response: Value = request.send().await.unwrap().json().await.unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            response["data"].clone()
+        }
+    };
+    let first = page("match").await;
+    assert_eq!(first["threads"].as_array().unwrap().len(), 50);
+    let second = page(&format!("match&cursor={}", first["nextCursor"].as_str().unwrap())).await;
+    assert_eq!(second["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(second["threads"][0]["id"], "title-50");
+    assert!(second["nextCursor"].is_null());
+
+    let first = page("mixed&archived=true").await;
+    assert_eq!(first["threads"].as_array().unwrap().len(), 51);
+    assert_eq!(first["threads"][0]["id"], "title-0");
+    assert_eq!(first["threads"][50]["snippet"], "matching");
+    let second = page(&format!("mixed&archived=true&cursor={}", first["nextCursor"].as_str().unwrap())).await;
+    assert_eq!(second["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(second["threads"][0]["id"], "title-50");
+    assert_eq!(second["threads"][1]["id"], "body-2");
+    assert_eq!(second["threads"][1]["archived"], true);
+    assert!(second["nextCursor"].is_null());
+
+    let first = page("body").await;
+    assert_eq!(first["nextCursor"], "body-2", "标题搜索不可用时保留正文游标");
+    let second = page("body&cursor=body-2").await;
+    assert_eq!(second["threads"][1]["id"], "body-2");
+    assert!(second["nextCursor"].is_null());
+    service.shutdown().await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_reconnect_refreshes_shared_history_cwd_and_next_model_defaults() {
+    use codex_plus_core::remote_control::service::StreamSource;
+    let (root, service) = mock_background();
+    let (first, second) = tokio::join!(service.ensure_headless("one"), service.ensure_headless("one"));
+    let session = first.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&session, &second.unwrap()));
+    service.send("one", "before move").await.unwrap();
+    wait_for_background(|| !session.is_holding() && root.path().join("released-one").exists()).await;
+    assert_eq!(std::fs::read_to_string(root.path().join("cwd")).unwrap(), "A");
+    let updates = session.subscribe();
+    service.update_settings("one", &json!({"model":"next", "effort":null})).await.unwrap();
+    assert!(updates.has_changed().unwrap());
+    std::fs::write(root.path().join("moved"), "").unwrap();
+    let StreamSource::Background(stream) = service.stream_source("one").await.unwrap() else { panic!() };
+    assert!(std::sync::Arc::ptr_eq(&session, &stream));
+    let view = stream.view().await;
+    assert_eq!(view["turns"][0]["turnId"], "external");
+    assert_eq!(view["controls"]["model"], "next");
+    assert_eq!(view["cwd"], root.path().join("B").to_string_lossy().as_ref());
+    service.send("one", "task").await.unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("cwd")).unwrap(), "B");
+    let params: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params["model"], "next");
+    assert_eq!(params["effort"], "medium");
+    assert_eq!(session.view().await["controls"]["effort"], "medium");
+    wait_for_background(|| !session.is_holding()).await;
+    let settings = service.update_settings("one", &json!({"model":"missing", "effort":null})).await.unwrap();
+    assert_eq!(settings["turns"][0]["turnId"], "external");
+    assert!(service.send("one", "no model default").await.is_err());
+    assert!(!session.is_holding());
+    assert_eq!(session.view().await["controls"]["model"], "missing");
+    let last: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params, last, "没有模型默认值时不能静默沿用上一轮的档位");
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_rejection_releases_locks_and_keeps_newer_settings() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    service.update_settings("one", &json!({"model":"bad","serviceTier":"fast"})).await.unwrap();
+    let edit = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        service.update_settings("one", &json!({"model":"next","effort":"low"})).await.unwrap();
+        std::fs::write(root.path().join("proceed"), "").unwrap();
+    };
+    let (sent, ()) = tokio::join!(service.send("one", "reject"), edit);
+    assert!(sent.is_err());
+    assert!(!session.is_holding() && root.path().join("released-one").exists());
+    let controls = session.view().await["controls"].clone();
+    assert_eq!(controls["model"], "next");
+    assert_eq!(controls["effort"], "low");
+    assert_eq!(controls["serviceTier"], "fast");
+    service.send("one", "retry").await.unwrap();
+    let params: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params["model"], "next");
+    assert_eq!(params["effort"], "low");
+    assert_eq!(params["serviceTier"], "fast");
+    assert!(service.create_thread(root.path().to_str().unwrap(), "demo").await.is_err());
+    assert!(root.path().join("released-new").exists());
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_missing_ack_requires_confirmation_before_handoff_or_followup() {
+    for recovered in ["active", "idle"] {
+        let (root, service) = mock_background();
+        let session = service.ensure_headless("one").await.unwrap();
+        // 等到请求发出再取消调用，模拟请求方断开且侧车没发轮次通知。
+        tokio::select! {
+            _ = wait_for_background(|| root.path().join("params").exists()) => {},
+            result = service.send("one", "lost") => panic!("不应提前收到回执：{result:?}"),
+        }
+        assert!(session.stop().await.is_err());
+        assert!(service.send("one", "too early").await.is_err());
+        assert!(session.is_holding());
+        assert!(!root.path().join("released-one").exists());
+        std::fs::write(root.path().join("recovered"), recovered).unwrap();
+        if recovered == "active" {
+            let sent = service.send("one", "followup").await.unwrap();
+            assert_eq!(sent["kind"], "steer");
+            assert_eq!(sent["result"]["turnId"], "recovered-turn");
+            assert!(session.stop().await.is_err());
+        } else {
+            session.stop().await.unwrap();
+            assert!(root.path().join("released-one").exists());
+        }
+        service.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_queued_send_steers_after_the_first_ack_and_exit_wakes_subscribers() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    let followup = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        assert!(!session.is_running().await);
+        service.send("one", "followup").await.unwrap()
+    };
+    let acknowledge = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(root.path().join("proceed"), "").unwrap();
+    };
+    let (first, second, ()) = tokio::join!(service.send("one", "wait"), followup, acknowledge);
+    assert_eq!(first.unwrap()["kind"], "start");
+    assert_eq!(second["kind"], "steer");
+    assert_eq!(second["result"]["turnId"], "active");
+    assert!(session.stop().await.is_err(), "活动轮次不能移交");
+    service.send("two", "exit").await.unwrap();
+    let mut updates = session.subscribe();
+    std::fs::write(root.path().join("exit"), "").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), updates.changed()).await.unwrap().unwrap();
+    assert!(!session.is_alive());
+    assert!(!session.is_holding());
+    let replacement = service.ensure_headless("one").await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&session, &replacement));
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_socket_reconnects_on_process_exit_even_with_an_outstanding_ack() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let (root, service) = mock_background();
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    service.send(&thread_id, "exit").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve(listener, std::sync::Arc::new(ServerContext {
+        service: service.clone(), token: "stream-test".into(), port, scope: Scope::Loopback, tunnel: None,
+    })));
+    let url = format!("ws://127.0.0.1:{port}/api/threads/{thread_id}/stream?token=stream-test&sync=1");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+    let first: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(first["type"], "view");
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["view"]["runtime"], "active");
+    // 不确认首帧，模拟仍有心跳但普通变更推送受背压限制的连接。
+    std::fs::write(root.path().join("exit"), "").unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(6), socket.next()).await.unwrap().unwrap().unwrap();
+    let closed: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(closed["type"], "closed");
+    assert_eq!(closed["reconnect"], true);
+    service.shutdown().await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_unload_failure_stays_owned_until_a_confirmed_retry() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    std::fs::write(root.path().join("busy"), "").unwrap();
+    service.send("one", "task").await.unwrap();
+    wait_for_background(|| root.path().join("unload-failed").exists()).await;
+    assert!(session.is_holding());
+    assert!(session.stop().await.is_err());
+    assert!(session.is_alive() && session.is_holding());
+    assert!(service.send("one", "too early").await.is_err(), "退订结果未确认时不可复用旧写锁");
+    std::fs::remove_file(root.path().join("busy")).unwrap();
+    session.stop().await.unwrap();
+    assert!(!session.is_alive() && !session.is_holding());
+    assert!(root.path().join("released-one").exists());
+    service.shutdown().await;
+}
+
 /// 真实 HTTP 入口 + 假侧车 app-server 端到端回归（#3898）：
 /// - 未传 name 的空会话创建后立即落盘并出现在列表里；发首条消息后标题自动更新为首条消息摘要，
 ///   `/api/threads`、`/api/threads/:id` 与 `/api/changes` 三处同步反映，第二条消息不再覆盖；
@@ -1720,6 +2151,10 @@ rl.on("line", line => {
     const t = threads.get(params.threadId);
     if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
     const text = (params.input || []).filter(p => p.type === "text").map(p => p.text).join("\n");
+    if (text === "首次拒绝" && !t.rejected) {
+      t.rejected = true;
+      return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "first turn rejected" } });
+    }
     const turnId = `turn-${t.turns.length + 1}`;
     const turn = { id: turnId, status: "completed", items: [{ type: "userMessage", id: `u-${turnId}`, content: params.input || [] }] };
     t.turns.push(turn);
@@ -1866,6 +2301,19 @@ rl.on("line", line => {
     assert_eq!(row["title"], "整理本周发布说明");
     let (_, view_wt) = http_json(port, token, "GET", &format!("/api/threads/{with_text_id}"), None).await;
     assert_eq!(view_wt["data"]["title"], "整理本周发布说明");
+
+    // 首发被拒后保留已创建的 ID，用户可直接在原会话重试。
+    let (st, failed) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd, "text": "首次拒绝" }))).await;
+    assert_eq!(st, 400);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["data"]["firstMessage"], "rejected", "{failed}");
+    let retry_id = failed["data"]["threadId"].as_str().unwrap();
+    let (st, retry) = http_json(port, token, "POST", &format!("/api/threads/{retry_id}/messages"), Some(json!({ "text": "首次拒绝" }))).await;
+    assert_eq!(st, 200, "{retry}");
+    let (_, retried) = http_json(port, token, "GET", &format!("/api/threads/{retry_id}"), None).await;
+    assert_eq!(retried["data"]["turns"].as_array().unwrap().len(), 1);
+    let (_, after_retry) = http_json(port, token, "GET", "/api/threads", None).await;
+    assert_eq!(after_retry["data"]["threads"].as_array().unwrap().len(), list3["data"]["threads"].as_array().unwrap().len() + 1);
 
     // 3. 客户端显式传 name（自定义名以及字面量「远程会话」）→ 发消息绝不覆盖
     for explicit in ["我的固定标题", "远程会话"] {
@@ -2107,6 +2555,7 @@ fn device_role_change_wakes_changes_long_poll() {
 
         let (st, initial) = get_json(port, &device_token, "/api/changes").await;
         assert_eq!(st, 200);
+        assert_eq!(initial["data"]["viewerRole"], "message");
         let cursor = initial["data"]["cursor"].as_str().unwrap().to_string();
 
         let started = Instant::now();
@@ -2124,11 +2573,15 @@ fn device_role_change_wakes_changes_long_poll() {
             .unwrap();
         assert_eq!(st, 200);
         assert_eq!(woke["data"]["changed"], true);
+        assert_eq!(woke["data"]["viewerRole"], "full", "不能回传进入长轮询时的旧角色");
         assert!(started.elapsed() < Duration::from_secs(3));
 
         let (st, me) = get_json(port, &device_token, "/api/me").await;
         assert_eq!(st, 200);
         assert_eq!(me["data"]["role"], "full");
+        remote::set_device_role(&device.id, "view").unwrap();
+        let (_, downgraded) = get_json(port, &device_token, "/api/changes").await;
+        assert_eq!(downgraded["data"]["viewerRole"], "view");
     });
 
     remote::stop();

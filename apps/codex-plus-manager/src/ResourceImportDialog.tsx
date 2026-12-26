@@ -29,6 +29,7 @@ export type McpImportPayload = {
   targetAgents: string[];
   unavailableAgents?: string[];
   completedAgents?: string[];
+  targetRevisions?: Record<string, string>;
 };
 
 export type SkillImportPayload = {
@@ -115,6 +116,7 @@ function mcpDisabled(item: McpImportItem): boolean {
 }
 
 function mcpSkipReason(item: McpImportItem, agent: string): string | undefined {
+  if (item.transport === "sse" && agent !== "claude") return t("跳过此项，目标不支持 SSE");
   if (agent !== "claude") return;
   if (mcpDisabled(item)) return t("跳过停用项，保留本机配置");
   if (item.claudeSkipReason && item.advancedKeys?.length) {
@@ -222,7 +224,7 @@ export function ResourceImportDialog({
             <>
               <div className="space-y-2">
                 {request.items.map((item) => {
-                  const isHttp = item.transport === "http";
+                  const isHttp = item.transport === "http" || item.transport === "sse";
                   const endpoint = isHttp ? item.url || t("未填写") : formatMcpCommand(item) || t("未填写");
                   return (
                     <div

@@ -45,6 +45,7 @@
   const capacityAutoRetryLabelPattern = /^(?:重试|再试一次|重新尝试|Retry|Try again)$/;
   const capacityAutoRetryState = {
     timer: null,
+    session: "",
     attempts: 0,
     nextAttemptAt: 0,
     absenceTicks: 0,
@@ -53,6 +54,58 @@
     userPaused: false,
     note: "",
   };
+  const capacityAutoRetrySessions = new Map();
+  const capacityAutoRetryExcluded = '[hidden], [inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-codex-inactive-chat-pane], [role="dialog"], [role="menu"], [aria-modal="true"], [data-codex-plus-ext]';
+
+  function capacityAutoRetryVisible(node) {
+    if (!node || node.isConnected === false || node.closest?.(capacityAutoRetryExcluded)) return false;
+    if (typeof visibleElement === "function" && !visibleElement(node)) return false;
+    return node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+
+  function capacityAutoRetryContext() {
+    const ref = typeof currentSessionRef === "function" ? currentSessionRef() : null;
+    const pages = [...document.querySelectorAll('[data-app-shell-active-page="true"]')].filter(capacityAutoRetryVisible);
+    const roots = pages.length ? pages : [...document.querySelectorAll("main")].filter(capacityAutoRetryVisible);
+    if (roots.length > 1) return null;
+    const root = roots[0] || document.body;
+    const markers = [...root?.querySelectorAll("[data-above-composer-conversation-id]") || []].filter((node) => {
+      const pane = node.closest("[data-codex-composer-root], .thread-scroll-container");
+      return !node.closest(capacityAutoRetryExcluded) && (!pane || capacityAutoRetryVisible(pane));
+    });
+    const matches = [];
+    for (const node of markers) {
+      const raw = node.getAttribute("data-above-composer-conversation-id") || "";
+      const separator = raw.lastIndexOf(":");
+      const id = raw.slice(separator + 1);
+      if (!id || (ref?.session_id && ref.session_id !== id)) continue;
+      const hosts = new Set([
+        ref?.host_id, separator > 0 ? raw.slice(0, separator) : "",
+        node.getAttribute("data-above-composer-host-id"),
+        node.closest("[data-codex-composer-root]")?.getAttribute("data-composer-host-id"),
+      ].filter(Boolean));
+      if (hosts.size <= 1) matches.push({ node, id, host: [...hosts][0] });
+    }
+    if (markers.length && matches.length !== 1) return null;
+    const marker = matches[0];
+    const scope = marker?.node.closest(".thread-scroll-container") || root;
+    if (!scope || (markers.length > 1 && scope === root)) return null;
+    const session = JSON.stringify([marker?.host || ref?.host_id || "", marker?.id || ref?.session_id || window.location?.href || ""]);
+    return { scope, session };
+  }
+
+  function capacityAutoRetrySwitchSession(session) {
+    const state = capacityAutoRetryState;
+    if (state.session === session) return;
+    if (state.session && (state.attempts || state.userPaused)) {
+      const { attempts, nextAttemptAt, exhausted, userPaused, absenceTicks } = state;
+      capacityAutoRetrySessions.set(state.session, { attempts, nextAttemptAt, exhausted, userPaused, absenceTicks });
+    }
+    capacityAutoRetryResetRun();
+    Object.assign(state, { session, absenceTicks: 0, nativeCountdown: false }, capacityAutoRetrySessions.get(session));
+    capacityAutoRetrySessions.delete(session);
+    capacityAutoRetryRenderChip("");
+  }
 
   function capacityAutoRetrySettings() {
     try {
@@ -115,22 +168,15 @@
    * 从后往前找：历史轮次的横幅没有重试按钮（vGe 在没有 retryTurnId 时只渲染文案），
    * 只有最新那一条才有，但反向遍历同时也避开了「旧横幅先被点到」的可能。
    */
-  function findCapacityAutoRetryBanner() {
-    const roots = [];
-    const main = document.querySelector("main");
-    if (main) roots.push(main);
-    roots.push(document.body);
-    for (const root of roots) {
-      if (!root) continue;
-      const asides = root.querySelectorAll("aside");
-      for (let index = asides.length - 1; index >= 0; index -= 1) {
-        const aside = asides[index];
-        // 对话框/菜单里的 aside 不是对话横幅，别误点。
-        if (aside.closest?.('[role="dialog"], [role="menu"], [aria-modal="true"]')) continue;
-        const button = Array.from(aside.querySelectorAll("button"))
-          .find((node) => capacityAutoRetryLabelPattern.test((node.textContent || "").trim()));
-        if (button) return { aside, button };
-      }
+  function findCapacityAutoRetryBanner(context = capacityAutoRetryContext()) {
+    if (!context || document.hidden) return null;
+    const asides = context.scope.querySelectorAll("aside");
+    for (let index = asides.length - 1; index >= 0; index -= 1) {
+      const aside = asides[index];
+      if (!capacityAutoRetryVisible(aside)) continue;
+      const button = Array.from(aside.querySelectorAll("button"))
+        .find((node) => capacityAutoRetryLabelPattern.test((node.textContent || "").trim()) && capacityAutoRetryVisible(node));
+      if (button) return { aside, button };
     }
     return null;
   }
@@ -181,6 +227,7 @@
     stop.textContent = _capacityRetryL("停止", "Stop");
     stop.style.cssText = "display:none;cursor:pointer;color:inherit;background:transparent;border:0;font:inherit;text-decoration:underline;padding:0";
     resume.addEventListener("click", () => {
+      if (capacityAutoRetryContext()?.session !== capacityAutoRetryState.session) return;
       capacityAutoRetryState.userPaused = false;
       capacityAutoRetryState.exhausted = false;
       capacityAutoRetryState.attempts = 0;
@@ -188,9 +235,10 @@
       capacityAutoRetryTick();
     });
     stop.addEventListener("click", () => {
+      if (capacityAutoRetryContext()?.session !== capacityAutoRetryState.session) return;
       capacityAutoRetryState.userPaused = true;
       capacityAutoRetryState.nextAttemptAt = 0;
-      capacityAutoRetryRenderChip();
+      capacityAutoRetryRenderChip("paused");
     });
     // 用 appendChild 而不是 append(...)：cdp_bridge.rs 的 Node 注入 harness 里
     // 元素 stub 只实现了 appendChild，用 append 会在那里直接崩。
@@ -265,14 +313,23 @@
   }
 
   function capacityAutoRetryTick() {
+    clearTimeout(capacityAutoRetryState.timer);
     capacityAutoRetryState.timer = null;
     if (!capacityAutoRetryEnabled()) {
+      capacityAutoRetrySessions.clear();
       capacityAutoRetryResetRun();
       capacityAutoRetryState.absenceTicks = 0;
       capacityAutoRetryRenderChip("");
       return;
     }
-    const banner = findCapacityAutoRetryBanner();
+    const context = capacityAutoRetryContext();
+    if (!context || document.hidden) {
+      capacityAutoRetryRenderChip("");
+      capacityAutoRetrySchedule(capacityAutoRetryIdlePollMs);
+      return;
+    }
+    capacityAutoRetrySwitchSession(context.session);
+    const banner = findCapacityAutoRetryBanner(context);
     if (!banner) {
       // 横幅消失 = 本轮容量错误结束（重试成功、或用户换了模型/新开了对话）。
       // 不立刻清零：点击到新横幅渲染之间会有短暂空档，按 tick 数确认后再复位。
@@ -300,7 +357,8 @@
       capacityAutoRetrySchedule(capacityAutoRetryIdlePollMs * 2);
       return;
     }
-    if (banner.button.disabled) {
+    if (banner.button.disabled || banner.button.closest?.('[aria-disabled="true"], fieldset[disabled]')
+        || window.getComputedStyle?.(banner.button)?.pointerEvents === "none") {
       // 重试请求在途（yGe 的 isRetrying 会禁用按钮），等它结束。
       capacityAutoRetryRenderChip("waiting");
       capacityAutoRetrySchedule(capacityAutoRetryIdlePollMs);
@@ -327,10 +385,10 @@
     // 冒泡事件，所以原生 click() 与真实点击等价。
     try {
       banner.button.click();
+      capacityAutoRetryState.attempts += 1;
     } catch {
       // 点击抛错不该打断循环，等下一轮再试。
     }
-    capacityAutoRetryState.attempts += 1;
     capacityAutoRetryState.nextAttemptAt = Date.now() + capacityAutoRetryWaitMs();
     capacityAutoRetryRenderChip("waiting");
     capacityAutoRetrySchedule(capacityAutoRetryWaitingPollMs);
@@ -344,6 +402,7 @@
   function syncCodexPlusCapacityAutoRetry() {
     if (!capacityAutoRetryEnabled()) {
       clearTimeout(capacityAutoRetryState.timer);
+      capacityAutoRetrySessions.clear();
       capacityAutoRetryState.timer = null;
       capacityAutoRetryResetRun();
       capacityAutoRetryState.absenceTicks = 0;

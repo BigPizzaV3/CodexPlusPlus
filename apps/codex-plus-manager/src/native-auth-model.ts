@@ -1,5 +1,6 @@
 export type SavedAuthAccount = {
   id: string;
+  accountRevision?: string;
   name: string;
   email: string;
   workspaceId: string;
@@ -45,10 +46,25 @@ export function savedAuthLabel(account: SavedAuthAccount): string {
  * 下拉的值换成 `set_codex_login_identity` 的参数。
  * 在下拉里选「纯 API」传 "api"：解锁开关照上次的来（#3904）；"local" / "none" 只由「解锁更多入口」开关发，表示用户亲手开 / 关。
  */
-export function loginIdentityArgs(value: string): { kind: "account" | "current" | "api" | "local" | "none"; accountRef: string | null } {
+export function loginIdentityArgs(value: string, accounts?: SavedAuthAccount[]): { kind: "account" | "current" | "api" | "local" | "none"; accountRef: string | null; accountRevision?: string } {
   if (value.startsWith("current:")) return { kind: "current", accountRef: value.slice("current:".length) };
-  if (value.startsWith("account:")) return { kind: "account", accountRef: value.slice("account:".length) };
+  if (value.startsWith("account:")) {
+    const accountRef = value.slice("account:".length);
+    const accountRevision = accounts?.find(account => account.id === accountRef)?.accountRevision;
+    return { kind: "account", accountRef, ...(accountRevision ? { accountRevision } : {}) };
+  }
   return { kind: value === "local" || value === "api" ? value : "none", accountRef: null };
+}
+
+export type LoginChoice = { value: string; accountRevision?: string };
+
+/** 同一供应商的主账号引用可以复用，选择要和当时展示的账号版本一起核对。 */
+export function loginChoiceAvailable(choice: LoginChoice, state: NativeAuthState): boolean {
+  if (choice.value.startsWith("current:")) return Boolean(state.currentLoginRevision) && choice.value === `current:${state.currentLoginRevision}`;
+  if (choice.value.startsWith("account:")) {
+    return state.accounts.some(account => choice.value === `account:${account.id}` && choice.accountRevision === account.accountRevision);
+  }
+  return choice.value === "none";
 }
 
 /**
@@ -81,7 +97,7 @@ export function metadataRepairAccount(state: NativeAuthState | null, pending: bo
 }
 
 /** 识别 auth.json 内容是否包含真实的 ChatGPT 订阅 OAuth 凭据（标准嵌套或顶层平铺格式），排除本地虚拟账号占位凭据。 */
-export function authJsonLooksLikeChatGptSubscription(contents: string): boolean {
+export function authJsonLooksLikeChatGptSubscription(contents: string, requirePair = false): boolean {
   const trimmed = contents.trim();
   if (!trimmed) return false;
   try {
@@ -93,7 +109,7 @@ export function authJsonLooksLikeChatGptSubscription(contents: string): boolean 
     const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
     const refreshToken = typeof tokens.refresh_token === "string" ? tokens.refresh_token.trim() : "";
     const accountId = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
-    if (!accessToken && !refreshToken) return false;
+    if (requirePair ? !accessToken || !refreshToken : !accessToken && !refreshToken) return false;
     if (refreshToken === "local-refresh" || accountId === "acc-local") return false;
     return true;
   } catch {

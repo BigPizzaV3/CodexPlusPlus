@@ -102,11 +102,12 @@ impl ParsedChatResponse {
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("web_search 工具调用缺少 id"))?;
-            let arguments = function
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
-            let queries = query_from_arguments(arguments)
+            let arguments: std::borrow::Cow<'_, str> = match &function["arguments"] {
+                Value::String(value) => value.as_str().into(),
+                object @ Value::Object(_) => object.to_string().into(),
+                _ => bail!("web_search 工具参数必须是 JSON 对象"),
+            };
+            let queries = query_from_arguments(&arguments)
                 .with_context(|| format!("web_search 调用 {call_id} 缺少有效查询词"))?;
             calls.push(WebSearchToolCall {
                 call_id: call_id.to_string(),
@@ -398,7 +399,7 @@ fn parse_chat_sse_response(text: &str) -> anyhow::Result<ParsedChatResponse> {
     let mut model = String::new();
     let mut content = String::new();
     let mut reasoning = String::new();
-    let mut tool_calls: BTreeMap<u64, Value> = BTreeMap::new();
+    let mut tool_calls = BTreeMap::new();
     let mut finish_reason = None;
     let mut usage = None;
     let mut saw_done = false;
@@ -478,31 +479,16 @@ fn parse_chat_sse_response(text: &str) -> anyhow::Result<ParsedChatResponse> {
         {
             reasoning.push_str(value);
         }
-        if let Some(deltas) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tool_call in deltas {
-                let index = tool_call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(tool_calls.len() as u64);
-                let state = tool_calls.entry(index).or_insert_with(|| {
-                    json!({ "id": "", "type": "function", "function": { "name": "", "arguments": "" } })
-                });
-                if let Some(value) = tool_call.get("id").and_then(Value::as_str) {
-                    state["id"] = json!(value);
-                }
-                if let Some(function) = tool_call.get("function") {
-                    if let Some(value) = function.get("name").and_then(Value::as_str) {
-                        state["function"]["name"] = json!(value);
-                    }
-                    if let Some(value) = function.get("arguments").and_then(Value::as_str) {
-                        let arguments = state
-                            .pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        state["function"]["arguments"] = json!(format!("{arguments}{value}"));
-                    }
-                }
-            }
+        let calls =
+            crate::protocol_proxy::chat_call_deltas(delta).context("Chat SSE 工具列表格式错误")?;
+        for (position, call) in calls.iter().enumerate() {
+            crate::protocol_proxy::ToolCallState::merge_fragment(
+                &mut tool_calls,
+                call,
+                position,
+                calls.len(),
+            )
+            .context("Chat SSE 工具身份或参数片段冲突")?;
         }
     }
     if !saw_done && finish_reason.is_none() {
@@ -514,7 +500,12 @@ fn parse_chat_sse_response(text: &str) -> anyhow::Result<ParsedChatResponse> {
         message["reasoning_content"] = json!(reasoning);
     }
     if !tool_calls.is_empty() {
-        message["tool_calls"] = json!(tool_calls.into_values().collect::<Vec<_>>());
+        message["tool_calls"] = Value::Array(
+            tool_calls
+                .values()
+                .map(crate::protocol_proxy::ToolCallState::as_chat_call)
+                .collect(),
+        );
     }
     Ok(ParsedChatResponse {
         id: if id.is_empty() {
@@ -1415,6 +1406,26 @@ mod tests {
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call_search");
         assert_eq!(messages[2]["content"], "Web search result");
+    }
+
+    #[test]
+    fn search_stream_preserves_parallel_tool_fragments_and_call_metadata() {
+        let first = json!({"choices":[{"delta":{"tool_calls":[
+            {"id":"one","function":{},"extra_content":{"tag":"a"}},
+            {"id":"two","function":{"name":"list","arguments":{"path":"b"}}}
+        ]}}]});
+        let second = json!({"choices":[{"delta":{"tool_calls":[
+            {"id":"one","function":{"name":"read","arguments":{"path":"a"}}}
+        ]},"finish_reason":"tool_calls"}]});
+        let parsed = parse_chat_sse_response(&format!(
+            "data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"
+        ))
+        .unwrap();
+        let calls = &parsed.message["tool_calls"];
+        assert_eq!(calls.as_array().unwrap().len(), 2);
+        assert_eq!(calls[0]["extra_content"]["tag"], "a");
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"path":"a"}"#);
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"path":"b"}"#);
     }
 
     #[test]

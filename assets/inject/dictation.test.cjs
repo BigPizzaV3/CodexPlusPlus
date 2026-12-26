@@ -8,13 +8,13 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
   const requests = [], events = [], frames = [];
   let resolveResponse, getMedia;
-  class Textarea {
-    constructor() { this._value = "existing draft"; this.selectionStart = this.selectionEnd = this._value.length; this.dataset = {}; this.isConnected = true; }
+  class Textarea extends EventTarget {
+    constructor() { super(); this._value = "existing draft"; this.selectionStart = this.selectionEnd = this._value.length; this.dataset = {}; this.isConnected = true; }
     get value() { return this._value; }
     set value(value) { this._value = value; }
     setSelectionRange(from, to) { this.selectionStart = from; this.selectionEnd = to; }
     focus() { document.activeElement = this; }
-    dispatchEvent(event) { events.push(event.type); }
+    dispatchEvent(event) { events.push(event.type); return super.dispatchEvent(event); }
     closest(selector) { return selector.includes("inert") ? null : root; }
   }
   const editor = new Textarea();
@@ -50,7 +50,7 @@ function fixture() {
     helperBase: "http://127.0.0.1:57321", showToast: message => events.push(message),
     loadOptionalCodexAppModule: async () => ({}),
     postJson: async (path, payload) => {
-      if (path === "/dictation/status") return { enabled: true, configured: true, helperToken: "fake-capability" };
+      if (path === "/dictation/status") return { enabled: true, configured: true, helperToken: "fake-capability", serviceRevision: "voice-v1" };
       if (path === "/dictation/cancel") { events.push({ cancel: payload.requestId }); return { status: "cancelled" }; }
       assert.equal(path, "/dictation/transcribe");
       requests.push({ path, payload });
@@ -108,6 +108,7 @@ function fixture() {
   assert.deepEqual(Buffer.from(encoded, "base64"), Buffer.from(binary), "chunked base64 preserves non-text audio across chunk boundaries");
 
   let releaseAudio;
+  encoding.state.service = await encoding.context.postJson("/dictation/status");
   encoding.state.blob = { size: 5, type: "audio/webm", arrayBuffer: () => new Promise(resolve => { releaseAudio = resolve; }) };
   const encodingPending = encoding.retry(); await flush();
   encoding.cancel(); releaseAudio(new Uint8Array([1, 2, 3, 4, 5]).buffer); await encodingPending;
@@ -156,6 +157,7 @@ function fixture() {
   assert.equal(success.requests.length, 1);
   assert.equal(success.requests[0].path, "/dictation/transcribe");
   assert.equal(success.requests[0].payload.helperToken, "fake-capability");
+  assert.equal(success.requests[0].payload.serviceRevision, "voice-v1");
   assert.equal(success.requests[0].payload.apiKey, undefined, "never attach coding or ASR credentials in renderer");
   assert.equal(success.requests[0].payload.filename, "dictation.webm");
   assert.equal(success.requests[0].payload.mimeType, "audio/webm");
@@ -177,11 +179,75 @@ function fixture() {
   const permission = fixture(); let grantPermission;
   permission.setMedia(() => new Promise(resolve => { grantPermission = resolve; }));
   const pending = permission.start(permission.footer); await flush();
-  permission.cancel();
+  permission.context.window.__codexPlusDictationGlobalToggle();
+  assert.equal(permission.state.phase, "idle", "second hotkey cancels a pending microphone request");
   grantPermission({ getTracks: () => [{ stop: () => permission.events.push("late-track-stop") }] });
   await pending;
   assert.ok(permission.events.includes("late-track-stop"), "cancel while permission is pending releases subsequently granted mic");
   assert.equal(permission.state.phase, "idle");
+
+  const nativeToggle = fixture();
+  const clicks = [];
+  const nativeButton = (label) => ({
+    getAttribute: key => key === "aria-label" ? label : null, querySelector: () => null,
+    click: () => clicks.push(label),
+  });
+  const toggle = nativeToggle.context.window.__codexPlusDictationGlobalToggle;
+  const settings = nativeToggle.context.codexPlusBackendSettings;
+  settings.chatgptCompatEnabled = true;
+  let buttons = [nativeButton("Start dictation")];
+  nativeToggle.root.querySelectorAll = selector => selector === "button" ? buttons : [nativeToggle.editor];
+  settings.dictation.enabled = false;
+  toggle();
+  assert.deepEqual(clicks, []);
+  settings.dictation.enabled = true;
+  toggle();
+  buttons = [nativeButton("Transcribe and send"), nativeButton("Stop dictation")];
+  toggle();
+  buttons.pop();
+  toggle();
+  buttons = [nativeButton("Stop and insert")];
+  toggle();
+  buttons = [nativeButton("Stop and send")];
+  toggle();
+  buttons = [{ ...nativeButton("Stop dictation"), textContent: "Transcribe and send" }];
+  toggle();
+  assert.deepEqual(clicks, ["Start dictation", "Stop dictation", "Stop and insert"]);
+  assert.equal(nativeToggle.state.phase, "idle");
+
+  const rerouted = fixture();
+  const initialPost = rerouted.context.postJson;
+  let serviceRevision = "voice-v1";
+  rerouted.context.postJson = async (route, payload) => route === "/dictation/status"
+    ? { ...await initialPost(route, payload), serviceRevision, provider: "sensevoice" }
+    : initialPost(route, payload);
+  rerouted.context.codexPlusDictationSenseVoiceWav = async () => {
+    serviceRevision = "voice-v2";
+    return new Blob(["wav"], { type: "audio/wav" });
+  };
+  await rerouted.start(rerouted.footer);
+  rerouted.state.startedAt -= 1000;
+  rerouted.stop("insert");
+  await flush();
+  assert.equal(rerouted.requests.length, 0, "changing the service during encoding cannot redirect audio");
+  assert.equal(rerouted.state.phase, "error");
+  assert.equal(rerouted.state.blob, null);
+  rerouted.cancel();
+
+  for (const change of [{ enabled: false }, { configured: false, serviceRevision: "voice-v2" }]) {
+    const switched = fixture();
+    await switched.start(switched.footer);
+    const post = switched.context.postJson;
+    switched.context.postJson = async (path, payload) => path === "/dictation/status"
+      ? { ...await post(path, payload), ...change }
+      : post(path, payload);
+    switched.state.startedAt -= 1000;
+    switched.stop("insert"); await flush();
+    assert.equal(switched.requests.length, 0);
+    assert.match(switched.state.error, /重录/);
+    assert.equal(switched.state.blob, null, "a disabled or newly unconfigured service must not offer stale audio for retry");
+    switched.cancel();
+  }
 
   const changed = fixture();
   await changed.start(changed.footer); changed.state.startedAt -= 1000;
@@ -200,6 +266,67 @@ function fixture() {
   assert.equal(sending.events.includes("send"), false, "wait for native state update");
   sending.frames.shift()(); sending.frames.shift()(); await flush();
   assert.equal(sending.events.includes("send"), true);
+
+  const selection = fixture();
+  selection.editor.setSelectionRange(0, 8);
+  await selection.start(selection.footer);
+  selection.state.startedAt -= 1000;
+  selection.stop("send"); await flush(); selection.resolve("updated"); await flush();
+  selection.frames.shift()(); selection.frames.shift()(); await flush();
+  assert.equal(selection.editor.value, "updated draft");
+  assert.ok(selection.events.includes("send"));
+
+  for (const mode of ["ignored", "rewritten", "changed-owner", "cancelled"]) {
+    const f = fixture();
+    let threadId = "one";
+    f.context.codexPlusComposerTarget = () => ({ root: f.root, threadId, hostId: "local" });
+    await f.start(f.footer);
+    f.state.startedAt -= 1000;
+    f.stop("send"); await flush();
+    if (mode === "ignored") {
+      f.state.target.composerId = "one";
+      f.state.nativeApi = { context: () => ({ composerId: "one", root: f.root }), append: () => true };
+    } else {
+      f.editor.addEventListener("input", () => {
+        if (mode === "rewritten") f.editor.value = "another draft";
+        if (mode === "changed-owner") threadId = "two";
+        if (mode === "cancelled") f.cancel();
+      });
+    }
+    f.resolve("draft");
+    await flush();
+    assert.equal(f.frames.length, 0, mode);
+    assert.equal(f.events.includes("send"), false, mode);
+    assert.equal(f.state.phase, mode === "cancelled" ? "idle" : "result", mode);
+    f.cancel();
+  }
+
+  for (const stage of ["recognition", "frame", "undo", "caret", "reused"]) {
+    const f = fixture();
+    let threadId = "one";
+    f.context.codexPlusComposerTarget = () => ({ root: f.root, threadId, hostId: "local" });
+    await f.start(f.footer);
+    f.state.startedAt -= 1000;
+    f.stop("send");
+    await flush();
+    if (stage === "recognition") f.editor.value = "replacement";
+    if (stage === "undo") f.editor.dispatchEvent(new Event("input"));
+    if (stage === "caret") f.editor.setSelectionRange(0, 4);
+    if (stage === "reused") threadId = "two";
+    f.resolve("spoken");
+    await flush();
+    if (stage === "frame") {
+      f.frames.shift()();
+      f.editor.value = "replacement";
+      f.frames.shift()();
+      await flush();
+    }
+    assert.equal(f.events.includes("send"), false, stage);
+    assert.equal(f.editor.value, ["frame", "recognition"].includes(stage) ? "replacement" : "existing draft", stage);
+    assert.equal(f.state.phase, "result", stage);
+    assert.equal(f.state.text, "spoken", stage);
+    f.cancel();
+  }
 
   const switched = fixture();
   await switched.start(switched.footer); switched.state.startedAt -= 1000;
@@ -426,7 +553,7 @@ function fixture() {
       registerCodexPlusExtensionSelector() {}, visibleElement: () => true, isExtensionUiNode: () => false,
       codexPlusBackendSettingsLoaded: true, codexPlusBackendSettings: { dictation: { enabled: true } },
       helperBase: "http://127.0.0.1:57321", showToast() {}, loadOptionalCodexAppModule: async () => ({}),
-      postJson: async () => ({ enabled: true, configured: true, helperToken: "test" }),
+      postJson: async () => ({ enabled: true, configured: true, helperToken: "test", serviceRevision: "voice-v1" }),
     });
     vm.runInContext(`${source}\n globalThis.installDictation = installCodexPlusDictation;`, context);
     return { context, document: documentShim, nodes };
@@ -472,5 +599,14 @@ function fixture() {
   const legacyMounted = legacy.document.querySelectorAll("[data-dictation-controls]");
   assert.equal(legacyMounted.length, 1, "footer-only composers keep a single entry");
   assert.equal(legacyMounted[0].parentElement, legacy.nodes.footer);
+  const state = vm.runInContext("codexPlusDictation", legacy.context);
+  state.phase = "transcribing";
+  state.target = { id: "another-composer", href: "app://-/thread/other" };
+  legacy.context.installDictation();
+  assert.equal(legacyMounted[0].querySelector("button").disabled, true);
+  assert.ok(legacy.document.getElementById("codex-plus-dictation-recovery"));
+  legacy.context.cancelCodexPlusDictation();
+  legacy.context.installDictation();
+  assert.equal(legacyMounted[0].querySelector("button").disabled, false);
   console.log("dictation recording, insertion, cancellation, retry and send contracts passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });

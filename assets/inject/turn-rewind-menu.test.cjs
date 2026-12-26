@@ -237,7 +237,7 @@ class Element {
   identity.turnId = 'desktop-selected';
   const original = ['desktop-baseline', identity.turnId].map(turnId => ({ turnId, status: 'completed', items: [] }));
   let serverTurns, loadedTurns, mode, notification, openCount = 0, managerDisposals = 0, subscriptionDisposals = 0;
-  let report, panelResult, changeTargetOnOpen = false;
+  let report, panelResult, changeTargetOnOpen = false, subscriptions = 0;
   let resumeState, historyTruncated, hasUnreadTurn, historyComplete, activeDeferrals = 0;
   context.dispatchEvent = () => assert.fail('refresh the open chat without navigating');
   const desktopWrites = [];
@@ -247,11 +247,18 @@ class Element {
       return { ...state, id, resumeState, hasUnreadTurn,
         unconfirmedTurnSubmissions: historyTruncated && mode === 'pending-local-turn' ? [{ terminal: false }] : [] };
     },
-    async hasLocalHistorySubscription() { return mode !== 'follower'; },
+    async hasLocalHistorySubscription() {
+      if (mode === 'changed-during-role-check' && desktopWrites.includes('prompt')) {
+        assert.equal(activeDeferrals, 1);
+        serverTurns = serverTurns.concat({ turnId: 'independent-turn', status: 'completed' });
+      }
+      return mode !== 'follower';
+    },
     async ensureConversationHistoryLoaded(id, parents, options) { assert.equal(options.force, true); },
     async getLoadedConversationHistory() { return { isComplete: historyComplete, turns: loadedTurns }; },
     subscribe(options) {
       assert.equal(options.key.threadId, identity.threadId);
+      subscriptions++;
       notification = options.listener;
       return Promise.resolve({ [Symbol.dispose]() { subscriptionDisposals++; notification = null; } });
     },
@@ -275,6 +282,9 @@ class Element {
           return { data: turn ? [{ id: turn.turnId, status: turn.status }] : [] };
         }
         const index = Number(params.cursor ?? 0);
+        if (mode === 'changed-during-validation' && desktopWrites.includes('prompt') && index === serverTurns.length - 1) {
+          loadedTurns.at(-1).items.push({ type: 'agentMessage', text: '更正：撤销验证失败。' });
+        }
         return { data: serverTurns.slice(index, index + 1).map(turn => ({ id: turn.turnId, status: turn.status })),
           nextCursor: index + 1 < serverTurns.length ? String(index + 1) : null };
       }
@@ -284,6 +294,7 @@ class Element {
         return { thread: { id: params.threadId, status: { type: mode === 'active-after-revert' ? 'active' : 'idle' } } };
       }
       assert.equal(method, 'thread/revert');
+      assert.equal(activeDeferrals, 1);
       assert.equal(params.beforeTurnId, mode === 'rewind-first' ? 'desktop-baseline' : 'desktop-selected');
       desktopWrites.push('revert');
       historyTruncated = true;
@@ -352,7 +363,7 @@ class Element {
   context.refreshTurnRewindMenus();
   assert.equal(button.getAttribute('aria-disabled'), 'false');
   for (mode of ['ready', 'stale-ui', 'rewind-first', 'active-after-revert', 'new-turn-after-revert', 'pending-local-turn', 'hydrate-failed',
-    'stale-history', 'concurrent', 'follower', 'partial-history']) {
+    'stale-history', 'concurrent', 'changed-during-role-check', 'changed-during-validation', 'follower', 'partial-history']) {
     identity.turnId = mode === 'rewind-first' ? 'desktop-baseline' : 'desktop-selected';
     loadedTurns = original;
     serverTurns = mode === 'stale-history' ? original.slice(0, 1) : original;
@@ -383,7 +394,8 @@ class Element {
       assert.equal(panelResult[2], true);
     } else {
       assert.equal(report.status, 'incomplete', mode);
-      assert.deepEqual(desktopWrites, mode === 'concurrent' ? ['prompt'] : [], mode);
+      const stoppedAfterPrompt = ['concurrent', 'changed-during-role-check', 'changed-during-validation'].includes(mode);
+      assert.deepEqual(desktopWrites, stoppedAfterPrompt ? ['prompt'] : [], mode);
     }
   }
   const writesBeforeReusedMenu = desktopWrites.length;
@@ -392,7 +404,7 @@ class Element {
   assert.equal(desktopWrites.length, writesBeforeReusedMenu, 'menu changed while opening the RPC');
   assert.match(toasts.at(-1), /菜单已变化/);
   assert.equal(managerDisposals, openCount, 'release every opened manager, including a reused menu');
-  assert.equal(subscriptionDisposals, 9, 'release the notification subscription on completion and errors');
+  assert.equal(subscriptionDisposals, subscriptions, 'release the notification subscription on completion and errors');
   assert.equal(notification, null);
 
   // 重注入保留控制器对象，不丢在途任务；旧观察器和菜单项被回收。

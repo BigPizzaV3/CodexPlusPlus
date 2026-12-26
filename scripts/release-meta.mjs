@@ -21,6 +21,7 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // 每个版本号文件：读出当前版本，以及把旧版本换成新版本。
 // Cargo.lock 只改工作区自己的包（没有 source 字段的条目），不碰第三方依赖里碰巧同号的版本。
+const lockBlockStart = /(?=^\[\[package\]\]\r?$)/m;
 export const VERSION_FILES = [
   {
     file: "Cargo.toml",
@@ -35,11 +36,11 @@ export const VERSION_FILES = [
     },
     bump: (text, from, to) =>
       text
-        .split("\n[[package]]\n")
+        .split(lockBlockStart)
         .map((block) =>
           isWorkspaceLockBlock(block) ? block.replace(`\nversion = "${from}"`, `\nversion = "${to}"`) : block,
         )
-        .join("\n[[package]]\n"),
+        .join(""),
   },
   {
     file: "apps/codex-plus-manager/package.json",
@@ -56,7 +57,7 @@ export const VERSION_FILES = [
     bump: (text, from, to) =>
       text
         .replace(new RegExp(`^(  "version": )"${escapeRegExp(from)}"`, "m"), `$1"${to}"`)
-        .replace(new RegExp(`("": \\{\\n\\s+"name": "[^"]+",\\n\\s+"version": )"${escapeRegExp(from)}"`), `$1"${to}"`),
+        .replace(new RegExp(`("": \\{\\r?\\n\\s+"name": "[^"]+",\\r?\\n\\s+"version": )"${escapeRegExp(from)}"`), `$1"${to}"`),
   },
   {
     file: "apps/codex-plus-manager/src-tauri/tauri.conf.json",
@@ -76,7 +77,7 @@ function isWorkspaceLockBlock(block) {
 }
 
 function workspaceLockBlocks(text) {
-  return text.split("\n[[package]]\n").filter(isWorkspaceLockBlock);
+  return text.split(lockBlockStart).filter(isWorkspaceLockBlock);
 }
 
 export function readText(file) {

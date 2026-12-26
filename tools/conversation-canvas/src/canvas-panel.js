@@ -104,9 +104,22 @@
   const nativeReadTasks=new Set(),historyCache=persistentHistoryCache();
   let organizationAbort=new AbortController();
   let organizerConfig={channel:'native'},testingApi=false,activeApiTester=null;
+  const recordCache=new Map(),annotationCache=new Map();
+  const sideRetryNotice='上次创建侧边对话的结果尚未确认，本批资料尚未发送。点击「重建并继续」会先核对回执，必要时新建空白侧边对话。也可在整理设置中切换通道。';
   const externalOrganizer=createApiOrganizer({request:nativeApiRequest});
   const settingsReady=canvasStore('organizer-settings').then(value=>{if(value)organizerConfig=value;updateOrganizerTitle();}).catch(()=>{$('api-status').textContent='设置读取失败，请重新保存配置。';});
-  function updateOrganizerTitle(){$('organize').title=organizerConfig.channel==='external'?`外接 API · ${organizerConfig.model||'待配置'} · 后台分批整理`:'GPT-5.6 Luna · 中 · 后台分批整理';}
+  function updateOrganizerTitle(){
+    const record=recordCache.get(active);
+    const external=organizerConfig.channel==='external';
+    const button=$('organize');
+    if(!external&&unconfirmedSideCreation(record?.job?.session)){
+      button.textContent='重建并继续';
+      button.title=sideRetryNotice;
+      return;
+    }
+    button.textContent=record?.job?'继续整理':record?.published?.done?'增量整理':'整理脉络';
+    button.title=external?`外接 API · ${organizerConfig.model||'待配置'} · 后台分批整理`:'GPT-5.6 Luna · 中 · 后台分批整理';
+  }
   function showApiFields(){const external=$('api-channel').value==='external';$('api-external').hidden=!external;$('api-native-note').hidden=external;for(const field of $('api-external').querySelectorAll('input,select,button'))field.disabled=!external;}
   function readApiForm(){return apiConfig({channel:$('api-channel').value,baseUrl:$('api-url').value,model:$('api-model').value,key:$('api-key').value,remember:$('api-remember').checked,speed:$('api-speed').value});}
   settingsButton.onclick=async()=>{await settingsReady;if(disposed||organizing)return;for(const [name,value] of [['channel',organizerConfig.channel],['url',organizerConfig.baseUrl],['model',organizerConfig.model],['key',organizerConfig.key]])$(`api-${name}`).value=value||'';$('api-remember').checked=!!organizerConfig.remember;$('api-speed').value=organizerConfig.speed||'fast';showApiFields();settingsForm.hidden=false;};
@@ -120,7 +133,6 @@
     catch(error){if(!disposed)$('api-status').textContent=error.message;}
     finally{tester.dispose();activeApiTester=null;testingApi=false;if(!disposed){$('api-fields').disabled=false;$('organize').disabled=false;}}
   };
-  const recordCache=new Map(),annotationCache=new Map();
   let pendingOffset=0,pendingOpen=false,sourceState={page:0};
   let collapsedNodes=new Set();
   const collapsedByThread=new Map();
@@ -133,8 +145,11 @@
   async function hydrateAnnotations(id){
     const record=await canvasStore(`tree:${id}`);recordCache.set(id,record);
     if(active===id&&!organizing){
-      $('organize').textContent=record?.job?'继续整理':record?.published?.done?'增量整理':'整理脉络';
-      if(!data&&record?.job)organizationStatus(`已恢复整理进度 · 已保存 ${record.job.state.batchCount} 批，点击「继续整理」接续${record.job.kind==='rebuild'?'；原任务树保留至重新整理完成':''}`);
+      updateOrganizerTitle();
+      if(!data&&record?.job){
+        const retrySide=organizerConfig.channel==='native'&&unconfirmedSideCreation(record.job.session);
+        organizationStatus(retrySide?sideRetryNotice:`已恢复整理进度 · 已保存 ${record.job.state.batchCount} 批，点击「继续整理」接续${record.job.kind==='rebuild'?'；原任务树保留至重新整理完成':''}`);
+      }
     }
     if(record?.published){annotationCache.set(id,record.published);return;}
     try{const legacy=JSON.parse(localStorage.getItem(`conversation-canvas:organized:${id}`));if(legacy?.threadId===id&&Array.isArray(legacy.nodes))annotationCache.set(id,legacy);}catch{}
@@ -143,28 +158,46 @@
   async function organize(){
     if(organizing||testingApi)return;
     const id=currentId();if(!id)return;
+    const previous=recordCache.get(id)?.job?.session;
+    const retryCreationId=unconfirmedSideCreation(previous)?previous.creationId:null;
     organizing=id;organizationAbort=new AbortController();const signal=organizationAbort.signal;
     $('organize').disabled=true;settingsButton.disabled=true;$('pause-organize').hidden=false;
     try{
       await settingsReady;const config=apiConfig(organizerConfig);
       organizationStatus('正在读取待整理资料…');
-      await sync(true);
-      while(pending===id){signal.throwIfAborted();await new Promise(resolve=>setTimeout(resolve,250));}
-      if(!data?.messages.length||data.threadId!==id||currentId()!==id)throw Error('当前对话尚未读取完成，请稍后重试');
+      const snapshot=await sync(true);
+      signal.throwIfAborted();
+      if(!snapshot?.messages.length||snapshot.threadId!==id||currentId()!==id)throw Error('未能读取当前对话的最新内容，请刷新后重试');
       await hydrateAnnotations(id);
-      const snapshot=data,old=storedAnnotations(id);
+      signal.throwIfAborted();
+      if(currentId()!==id||data!==snapshot)throw Error('当前对话已变化，请刷新后重试');
+      const old=storedAnnotations(id);
       const record=recordCache.get(id)||{published:old.nodes.length?old:null};
+      // 新快照确认成功后，才让用户明确重试的旧创建请求失效。
+      if(config.channel==='external'||pendingSideCreations.get(id)===retryCreationId)pendingSideCreations.delete(id);
       const applyGraph=result=>{annotationCache.set(id,result);if(!disposed&&active===id){data={...data,...buildGraph(data.messages,result)};selected=null;$('details').hidden=true;render();status(`已同步${nativeReadTasks.has(id)?'（原生分页）':''} · ${result.nodes.length} 个任务节点`);}};
       const showProgress=text=>{if(active!==id)return;const job=recordCache.get(id)?.job;const repair=job?.pending?.repair;organizationStatus(`${job?.kind==='rebuild'?'重整中，当前展示上次结果 · ':''}${repair?`补正 ${repair.attempt}/2 · `:''}${text}`);};
       const saved=await organizeLong({messages:snapshot.messages,record,signal,compact:config.channel==='external',
-        save:async document=>{await canvasStore(`tree:${id}`,document);recordCache.set(id,document);},
+        save:async document=>{
+          await canvasStore(`tree:${id}`,document);
+          recordCache.set(id,document);
+          if(!disposed&&!organizing&&active===id&&document.job?.session?.phase==='ready'){
+            updateOrganizerTitle();
+            organizationStatus('侧边对话已就绪，点击「继续整理」接续当前批次。');
+          }
+        },
         progress:showProgress,onGraph:applyGraph,
         run:(prompt,requestId,session,onSession)=>config.channel==='external'
           ?externalOrganizer.run(config,prompt,requestId,session,onSession,signal,text=>showProgress(`第 ${(recordCache.get(id)?.job?.state?.batchCount||0)+1} 批 · ${text}`))
           :nativeSideChat(id,prompt,text=>showProgress(`第 ${(recordCache.get(id)?.job?.state?.batchCount||0)+1} 批 · ${text}`),signal,{session,onSession,requestId})});
       if(!disposed&&active===id)organizationStatus(`整理完成 · ${saved.published.nodes.length} 个任务节点，进度已保存；新增消息可增量整理`);
-    }catch(error){if(!disposed&&active===id)organizationStatus(error.name==='AbortError'?'已暂停，已完成批次保留。后台模型可能仍在运行，点击继续可接收结果。':`整理暂未完成：${error.message}。已完成批次保留，点击继续重试。`);}
-    finally{organizing=null;if(!disposed){$('organize').disabled=false;settingsButton.disabled=false;$('organize').textContent=recordCache.get(active)?.job?'继续整理':'增量整理';$('pause-organize').hidden=true;}}
+    }catch(error){
+      if(!disposed&&active===id){
+        if(error.name==='AbortError')organizationStatus('已暂停，已完成批次保留。后台模型可能仍在运行，点击继续可接收结果。');
+        else if(error.name==='SideCreationPendingError')organizationStatus(sideRetryNotice);
+        else organizationStatus(`整理暂未完成：${error.message}。已完成批次保留，点击继续重试。`);
+      }
+    }finally{organizing=null;if(!disposed){$('organize').disabled=false;settingsButton.disabled=false;updateOrganizerTitle();$('pause-organize').hidden=true;}}
   }
   function currentId(){
     const route=(location.href.match(uuid)||[])[0];if(route)return route;
@@ -265,8 +298,13 @@
     signal.throwIfAborted();progress('会话较大，正在改用原生分页读取…');
     const {manager}=await nativeContext(id);
     const messages=await readNativeHistory((method,params)=>manager.sendRequest(method,params,{priority:'background',timeoutMs:15000}),id,historyCache,progress,signal);
-    const signature=[];for(const message of messages){signal.throwIfAborted();signature.push(message.id+':'+await messageDigest(message));}
-    return {status:'ok',kind:'canvas-messages',session_id:id,messages,content:signature.join('|')};
+    // 轮次结束时文本可能早已收齐。刷新面板要识别状态变化，整理证据仍按原文去重。
+    const signature=[];
+    for(const message of messages){
+      signal.throwIfAborted();
+      signature.push([message.id,message.turnId,message.turnStatus,message.turnUpdatedAt,await messageDigest(message)]);
+    }
+    return {status:'ok',kind:'canvas-messages',session_id:id,messages,content:JSON.stringify(signature)};
   }
   async function sync(force=false){
     const id=currentId();
@@ -275,19 +313,27 @@
       historyAbort?.abort();taskCanvas.context(id);pendingOffset=0;pendingOpen=false;sourceState={page:0};collapsedByThread.set(active,collapsedNodes);collapsedNodes=collapsedByThread.get(id)||new Set();active=id;organizationStatus(organizing===id?'GPT-5.6 Luna · 中 · 正在后台整理…':'');requestSequence++;pending=null;data=null;revision='';selected=null;lastRead=0;
       $('pending-tray').replaceChildren();$('transcript').replaceChildren();$('details').hidden=true;$('subtitle').textContent='';$('title').textContent='当前对话';tab('map');
     }
-    if(pending===id||(!force&&Date.now()-lastRead<5000))return;
-    const seq=++requestSequence;pending=id;lastRead=Date.now();if(!data)status('正在读取当前对话…');
-    const abort=new AbortController();historyAbort=abort;
+    if(pending)return pending;
+    if(!force&&Date.now()-lastRead<5000)return;
+    lastRead=Date.now();if(!data)status('正在读取当前对话…');
+    historyAbort=new AbortController();
+    pending=readSnapshot(id,++requestSequence,historyAbort.signal);
+    return pending;
+  }
+  async function readSnapshot(id,seq,signal){
     try{
       await hydrateAnnotations(id);
-      const result=await readCanvasSource(id,abort.signal,text=>{if(!disposed&&seq===requestSequence)status(text);});
+      signal.throwIfAborted();
+      const result=await readCanvasSource(id,signal,text=>{if(!disposed&&seq===requestSequence)status(text);});
       if(disposed||seq!==requestSequence||id!==currentId())return;
       if(result?.status!=='ok')throw new Error(result?.message||'Codex++ 会话读取失败');
+      if(result.session_id!==id||!['canvas-messages','codex-rollout'].includes(result.kind))throw Error('会话接口返回了不匹配的数据');
       if(!data||result.content!==revision){
         data=result.kind==='canvas-messages'?{threadId:id,title:storedAnnotations(id).title||'当前对话',messages:result.messages,...buildGraph(result.messages,storedAnnotations(id))}:graphFromExport(result,id,storedAnnotations(id));revision=result.content;render();
         diagnostic('native_data',{nodeCount:data.nodes.length,messageCount:data.messages.length});
       }
       status(`已同步${nativeReadTasks.has(id)?'（原生分页）':''} · ${data.nodes.filter(n=>n.summaryKind!=='原文摘录').length} 个任务节点`);
+      return data;
     }catch(e){
       if(!disposed&&seq===requestSequence){status(`读取失败：${e.message}`);diagnostic('native_error',{message:e.message});}
     }finally{if(seq===requestSequence)pending=null;}
@@ -321,5 +367,5 @@
   window.addEventListener('resize',updatePanelBounds);window.addEventListener('keydown',onEscape);
   const timer=setInterval(()=>{const hidden=!currentId();if(toggle.hidden!==hidden)toggle.hidden=hidden;if(pane.classList.contains('open')){sync();if(hidden)closePanel();}},1500);
   mountEntry();
-  window.__conversationCanvasCleanup=()=>{disposed=true;boundsObserver.disconnect();taskCanvas.dispose();activeApiTester?.dispose();externalOrganizer.dispose();historyAbort?.abort();organizationAbort.abort();requestSequence++;clearInterval(timer);observer.disconnect();cancelAnimationFrame(mountFrame);window.removeEventListener('resize',updatePanelBounds);window.removeEventListener('keydown',onEscape);toggle.remove();ownedGroup?.remove();entryStyle.remove();host.remove();};
+  window.__conversationCanvasCleanup=()=>{disposed=true;pendingSideCreations.clear();boundsObserver.disconnect();taskCanvas.dispose();activeApiTester?.dispose();externalOrganizer.dispose();historyAbort?.abort();organizationAbort.abort();requestSequence++;clearInterval(timer);observer.disconnect();cancelAnimationFrame(mountFrame);window.removeEventListener('resize',updatePanelBounds);window.removeEventListener('keydown',onEscape);toggle.remove();ownedGroup?.remove();entryStyle.remove();host.remove();};
 })();

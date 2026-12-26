@@ -3,6 +3,7 @@
 //! 只暴露给管理器前端；不注册到用户脚本路由，也不经过 HTTP 层。
 //! 具体行为都在 `codex_plus_core::computer_use` 里，这里只做参数解析与提示文案。
 
+use codex_plus_core::computer_use::TurnHookTarget;
 use serde_json::{Value, json};
 
 use crate::commands::{CommandResult, failed, ok};
@@ -60,101 +61,135 @@ impl TargetRef {
         }
     }
 
-    /// 回合钩子要写的配置文件与事件列表；没有回合钩子的目标为 `None`。
-    /// Claude Code / BaoCode 装 `CLAUDE_EVENTS` 全集，Devin 只装 `Stop`（它没有 SubagentStop）。
-    fn hooks_target(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+    fn hooks_target(&self) -> Option<TurnHookTarget> {
         match self {
-            Self::Builtin(codex_plus_core::computer_use::Target::ClaudeCode) => Some((
-                codex_plus_core::claude_hooks::claude_settings_path(),
-                &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
-            )),
-            Self::Builtin(codex_plus_core::computer_use::Target::BaoCode) => Some((
-                codex_plus_core::claude_hooks::baocode_settings_path(),
-                &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
-            )),
-            Self::Builtin(codex_plus_core::computer_use::Target::Devin) => Some((
-                codex_plus_core::claude_hooks::devin_settings_path(),
-                &codex_plus_core::claude_hooks::DEVIN_EVENTS,
-            )),
-            Self::Builtin(_) => None,
-            Self::Custom(custom) => custom
-                .claude_settings_path()
-                .map(|path| (path, &codex_plus_core::claude_hooks::CLAUDE_EVENTS[..])),
+            Self::Builtin(target) => TurnHookTarget::builtin(*target),
+            Self::Custom(custom) => TurnHookTarget::custom(custom),
         }
     }
 }
 
 #[tauri::command]
-pub async fn computer_use_install(target: String) -> CommandResult<Value> {
-    let parsed = match TargetRef::resolve(&target) {
-        Ok(target) => target,
-        Err(error) => return failed(&error.to_string(), json!({})),
-    };
-    let hooks_target = parsed.hooks_target();
-    let outcome = match parsed {
-        TargetRef::Builtin(builtin) => {
-            run_blocking(move || codex_plus_core::computer_use::install(builtin)).await
-        }
-        TargetRef::Custom(custom) => {
-            run_blocking(move || codex_plus_core::computer_use::install_custom(&custom.id)).await
-        }
-    };
-    match outcome {
-        Ok(receipt) => {
-            // Claude Code 与 Devin 有 hooks。装完 MCP 顺手挂上回合结束钩子，
-            // 否则浏览器标签不会在回合结束时清理（见 claude_hooks 模块注释）。
-            let hooks = hooks_target.and_then(|(path, events)| {
-                codex_plus_core::claude_hooks::install_events_at(&path, events).ok()
-            });
-            let message = if receipt.changed {
-                "已接入；重启对应客户端后生效。"
-            } else {
-                "已是接入状态，无需改动。"
-            };
-            // 前端的 `CuMutation` 直接读 payload 顶层的 `changed` / `backupPath`，
-            // 所以钩子信息是追加字段，不能把 receipt 再包一层。
-            let mut payload = serde_json::to_value(receipt).unwrap_or_else(|_| json!({}));
-            if let Some(object) = payload.as_object_mut() {
-                object.insert("hooks".into(), json!(hooks));
-            }
-            ok(message, payload)
-        }
-        Err(error) => failed(&error, json!({})),
-    }
+pub async fn computer_use_install(target: String, hooks_only: Option<bool>) -> CommandResult<Value> {
+    mutate_target(target, true, hooks_only.unwrap_or_default()).await
 }
 
 #[tauri::command]
-pub async fn computer_use_uninstall(target: String) -> CommandResult<Value> {
-    let parsed = match TargetRef::resolve(&target) {
-        Ok(target) => target,
-        Err(error) => return failed(&error.to_string(), json!({})),
+pub async fn computer_use_uninstall(target: String, hooks_only: Option<bool>) -> CommandResult<Value> {
+    mutate_target(target, false, hooks_only.unwrap_or_default()).await
+}
+
+async fn mutate_target(target: String, install: bool, hooks_only: bool) -> CommandResult<Value> {
+    use codex_plus_core::computer_use;
+    let outcome = run_blocking(move || {
+        let parsed = TargetRef::resolve(&target)?;
+        let hooks_target = parsed.hooks_target();
+        let receipt = if hooks_only {
+            anyhow::ensure!(hooks_target.is_some(), "此目标没有回合钩子");
+            None
+        } else {
+            Some(match (parsed, install) {
+                (TargetRef::Builtin(builtin), true) => computer_use::install(builtin)?,
+                (TargetRef::Builtin(builtin), false) => computer_use::uninstall(builtin)?,
+                (TargetRef::Custom(custom), true) => computer_use::install_custom(&custom.id)?,
+                (TargetRef::Custom(custom), false) => computer_use::uninstall_custom(&custom.id)?,
+            })
+        };
+        Ok(finish_mutation(receipt, hooks_target.as_ref(), install))
+    }).await;
+    outcome.unwrap_or_else(|error| failed(&error, json!({})))
+}
+
+fn finish_mutation(
+    receipt: Option<codex_plus_core::computer_use::InstallReceipt>,
+    hooks_target: Option<&TurnHookTarget>,
+    install: bool,
+) -> CommandResult<Value> {
+    // MCP 已写入时始终保留顶层的 changed、backupPath 和更新后的目标列表。
+    let message = match (receipt.as_ref().map(|item| item.changed), install) {
+        (None, true) => "已安装浏览器回合钩子。",
+        (None, false) => "已移除浏览器回合钩子。",
+        (Some(true), true) => "已接入；重启对应客户端后生效。",
+        (Some(true), false) => "已移除接入；原配置已备份。",
+        (Some(false), true) => "已是接入状态，无需改动。",
+        (Some(false), false) => "本来就没有接入，未改动配置。",
     };
-    let hooks_target = parsed.hooks_target();
-    let outcome = match parsed {
-        TargetRef::Builtin(builtin) => {
-            run_blocking(move || codex_plus_core::computer_use::uninstall(builtin)).await
-        }
-        TargetRef::Custom(custom) => {
-            run_blocking(move || codex_plus_core::computer_use::uninstall_custom(&custom.id)).await
-        }
+    let mut payload = receipt.as_ref().map(|item| json!(item)).unwrap_or_else(|| json!({}));
+    payload["mcpStatus"] = json!(if receipt.is_some() { "ok" } else { "skipped" });
+    let Some(target) = hooks_target else {
+        payload["hooks"] = Value::Null;
+        return ok(message, payload);
     };
-    match outcome {
-        Ok(receipt) => {
-            // 撤掉接入时同步摘掉回合结束钩子，别在用户不用的客户端里留一条空命令。
-            let hooks = hooks_target
-                .and_then(|(path, _)| codex_plus_core::claude_hooks::uninstall_at(&path).ok());
-            let message = if receipt.changed {
-                "已移除接入；原配置已备份。"
-            } else {
-                "本来就没有接入，未改动配置。"
-            };
-            let mut payload = serde_json::to_value(receipt).unwrap_or_else(|_| json!({}));
-            if let Some(object) = payload.as_object_mut() {
-                object.insert("hooks".into(), json!(hooks));
-            }
+    match target.update(install) {
+        Ok(hooks) => {
+            payload["hooks"] = json!(hooks);
+            payload["hooks"]["status"] = json!("ok");
             ok(message, payload)
         }
-        Err(error) => failed(&error, json!({})),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            payload["hooks"] = json!({"status": "failed", "path": target.path.to_string_lossy(), "message": detail});
+            let operation = if install { "安装" } else { "移除" };
+            let reason = format!("{operation}浏览器回合钩子失败：{detail}");
+            if receipt.is_none() {
+                return failed(&reason, payload);
+            }
+            let mcp = if install { "MCP 已接入" } else { "MCP 已移除" };
+            CommandResult {
+                status: "partial".into(),
+                message: format!("{mcp}，{reason}"),
+                payload,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_hook_failures_keep_the_mcp_receipt_and_can_be_retried_separately() {
+    use codex_plus_core::computer_use::{CustomTarget, InstallReceipt, Target};
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("custom.json");
+    let target = TurnHookTarget::custom(&CustomTarget {
+        id: "custom-fixture".into(),
+        name: String::new(),
+        kind: Target::ClaudeCode,
+        path: config.to_string_lossy().into_owned(),
+    }).unwrap();
+    let path = &target.path;
+    let installed = r#"{"mcpServers":{"codex-plus-browser":{"command":"CodexPlusPlus","args":["--codex-plus-browser-mcp"]}}}"#;
+    for install in [true, false] {
+        let mcp = if install { installed } else { "{}" };
+        std::fs::write(&config, mcp).unwrap();
+        let receipt = InstallReceipt {
+            target: "custom-fixture".into(),
+            changed: true,
+            backup_path: Some("mcp-backup".into()),
+            targets: Default::default(),
+            custom_targets: Vec::new(),
+        };
+        std::fs::write(path, "{").unwrap();
+        let failed = finish_mutation(Some(receipt), Some(&target), install);
+        assert_eq!(failed.status, "partial");
+        assert_eq!(failed.payload["mcpStatus"], "ok");
+        assert_eq!(failed.payload["hooks"]["status"], "failed");
+        assert_eq!(failed.payload["changed"], true);
+        assert_eq!(failed.payload["backupPath"], "mcp-backup");
+        assert!(failed.message.contains("JSON"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
+        std::fs::write(path, "{}").unwrap();
+        if !install {
+            codex_plus_core::claude_hooks::install_at(path).unwrap();
+        }
+        let stale = finish_mutation(None, Some(&target), !install);
+        assert_eq!(stale.status, "failed");
+        assert!(stale.message.contains("接入状态已变化"));
+        let retried = finish_mutation(None, Some(&target), install);
+        assert_eq!(retried.status, "ok");
+        assert_eq!(retried.payload["mcpStatus"], "skipped");
+        assert_eq!(retried.payload["hooks"]["changed"], true);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), mcp);
+        assert_eq!(std::fs::read_to_string(path).unwrap().contains("--codex-plus-browser-turn-end"), install);
     }
 }
 

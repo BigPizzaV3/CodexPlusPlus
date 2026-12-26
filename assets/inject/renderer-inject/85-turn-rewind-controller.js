@@ -12,16 +12,27 @@
         : (turn?.items || []).filter(item => item?.type === 'userMessage').flatMap(item => item.content || []);
       return input.filter(x => x?.type === 'text').map(x => x.text || '').join('\n');
     }
-    function assistantText(turn) {
-      return (turn?.items || []).filter(x => ['assistant', 'agentMessage'].includes(x.type))
-        .map(x => typeof x.text === 'string' ? x.text : typeof x.content === 'string' ? x.content : '')
-        .join('\n');
+    function assistantText(turn, lastOnly = false) {
+      const messages = (turn?.items || []).filter(x => ['assistant', 'agentMessage'].includes(x.type))
+        .map(x => typeof x.text === 'string' ? x.text : typeof x.content === 'string' ? x.content : '');
+      return lastOnly ? messages.at(-1) || '' : messages.join('\n');
     }
-    function parseResult(text, token) {
-      const lines = String(text).split(/\r?\n/).map(x => x.trim());
-      const candidates = lines.filter(x => x.startsWith(prefix + token + '='));
-      if (candidates.length !== 1) throw Error('AI 没有返回唯一的回滚结果，已保留会话记录。');
-      const value = JSON.parse(candidates[0].slice((prefix + token + '=').length));
+    function parseResult(text, token, finalMessage = text) {
+      const marker = prefix + token + '=';
+      const candidates = String(text).split(/\r\n?|\n/).filter(line => line.trimStart().startsWith(marker));
+      const lines = String(finalMessage).trimEnd().split(/\r\n?|\n/);
+      const last = lines.pop();
+      let fence = '';
+      for (const line of lines) {
+        const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (!match) continue;
+        if (!fence) fence = match[1];
+        else if (match[1].startsWith(fence) && !match[2].trim()) fence = '';
+      }
+      if (candidates.length !== 1 || fence || /^(?: {4}| *\t)/.test(last) || !last.trimStart().startsWith(marker)) {
+        throw Error('AI 没有在最后一行返回唯一的回滚结果，已保留会话记录。');
+      }
+      const value = JSON.parse(last.trimStart().slice(marker.length));
       if (!['complete', 'partial', 'blocked'].includes(value.status) ||
           !Array.isArray(value.undone) || !Array.isArray(value.unresolved) || !Array.isArray(value.verification)) {
         throw Error('回滚结果格式不完整，已保留会话记录。');
@@ -107,7 +118,7 @@
         update(message, done = false, success = false) {
           body.textContent = message;
           title.textContent = done ? success ? '回退完成' : '回退未完成' : '正在回退';
-          stop.hidden = done || record.historyTruncated === true;
+          stop.hidden = done || record.stopRequested === true || record.revertSubmitted === true;
           close.hidden = !done;
         }
       };
@@ -125,19 +136,20 @@
       if (active.has(threadId)) throw Error('此聊天已有回退任务。');
       const token = dependencies.token || root.crypto.randomUUID().replaceAll('-', '');
       const record = { id: token, threadId, turnId, startedAt: new Date().toISOString(), status: 'preparing' };
-      let cancelled = false;
+      let submitted = false;
+      let rollbackFinished = false;
       let timedOut = false;
-      let cancelWait = () => {};
-      let rollbackTurnId = null;
+      let cancelWait, identifyTurn;
+      const identified = new Promise(resolve => { identifyTurn = resolve; });
+      let releaseDeferral = () => {};
       let disposeCompleted = () => {};
       let disposeStarted = () => {};
       const persist = dependencies.saveRun || saveRun;
-      const panel = dependencies.panel || statusPanel(record, async () => {
-        if (record.historyTruncated) return;
-        cancelled = true;
-        if (rollbackTurnId) await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
-        cancelWait(Error('回退已停止。已经撤销的操作不会自动重做，原对话保留。'));
-        panel.update('正在停止。已经撤销的操作不会自动重做，原对话会保留。');
+      const panel = dependencies.panel || statusPanel(record, () => {
+        if (active.get(threadId) !== record || record.stopRequested || record.revertSubmitted || record.finishedAt) return;
+        record.stopRequested = true;
+        panel.update('正在停止回退，等待确认回滚轮次。已经撤销的操作不会自动重做。');
+        cancelWait?.(Error('已请求停止回退，原对话保留。'));
       });
       active.set(threadId, record);
       try {
@@ -158,7 +170,7 @@
             throw Error('无法读取目标区间的完整执行记录，未执行回滚。');
           }
         }
-        if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        if (record.stopRequested || !isEnabled()) throw Error('回退已停止，原对话保留。');
         if (turns.some(t => t.status === 'inProgress')) throw Error('读取期间出现新任务，原对话保留。');
         const selected = turns.slice(index);
         if (selected.some(t => !t.turnId)) throw Error('目标区间含未确定轮次，未执行回滚。');
@@ -168,57 +180,79 @@
         if (record.prompt.length > 600000) throw Error('目标区间过大，暂不自动回滚；原对话保留。');
         record.status = 'running';
         await persist(record);
+        if (record.stopRequested || !isEnabled()) throw Error('回退已停止，原对话保留。');
         panel.update(`正在撤销选中轮次及后续 ${selected.length - 1} 轮的操作。\n可能需要在原聊天中处理权限请求。完成前请勿发送其他消息。`);
-        const originalIds = turns.map(t => t.turnId);
+        const originalIds = record.historyBefore.map(t => t.turnId);
+        const existing = new Set(originalIds);
         let completionResolve, completionReject;
         const completed = new Promise((resolve, reject) => { completionResolve = resolve; completionReject = reject; });
         completed.catch(() => {});
-        cancelWait = completionReject;
-        // Register before submission: a short turn may complete before sendFollowUpMessage returns.
+        function observeRollback(turns, completeHistory) {
+          if (!submitted || active.get(threadId) !== record || !Array.isArray(turns)) return;
+          const own = turns.find(t => t.turnId && !existing.has(t.turnId)
+            && inputText(t).startsWith(`【Codex 回退执行请求 ${token}】`));
+          if (!own || (record.rollbackTurnId && record.rollbackTurnId !== own.turnId)) return;
+          record.rollbackTurnId = own.turnId;
+          identifyTurn(own.turnId);
+          if (completeHistory && own.status && own.status !== 'inProgress') {
+            rollbackFinished = true;
+            completionResolve(own);
+          }
+        }
+        // 先订阅再发送。停止时仍需接收迟到的轮次 ID，只中断本次提交。
         disposeStarted = m.addConversationStateCallback?.((id, nextState) => {
           if (id !== threadId || !nextState) return;
-          const latest = m.getLoadedConversationHistoryTurns?.(threadId) || nextState.turns || [];
-          for (const t of latest) if (inputText(t).includes(`【Codex 回退执行请求 ${token}】`)) rollbackTurnId = t.turnId;
+          observeRollback(nextState.turns, false);
+          if (!record.rollbackTurnId) observeRollback(m.getLoadedConversationHistoryTurns?.(threadId), false);
         }) || (() => {});
         disposeCompleted = await m.addTurnCompletedListener(async event => {
           if (event.conversationId !== threadId) return;
           try {
             const current = await m.getCompleteConversationTurns(threadId);
-            const own = current.find(t => inputText(t).includes(`【Codex 回退执行请求 ${token}】`));
-            if (own && event.turnId === own.turnId) { rollbackTurnId = own.turnId; completionResolve(own); }
+            observeRollback(current.filter(t => t.turnId === event.turnId), true);
           } catch (error) { completionReject(error); }
         });
         if (m.validateHistory) await m.validateHistory(threadId, originalIds);
-        if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
-        await m.sendFollowUpMessage(threadId, { prompt: record.prompt, turnTrigger: 'user' });
-        const ownAfterSend = (await m.getCompleteConversationTurns(threadId)).find(t => inputText(t).includes(`【Codex 回退执行请求 ${token}】`));
-        if (ownAfterSend) {
-          rollbackTurnId = ownAfterSend.turnId;
-          if (ownAfterSend.status !== 'inProgress') completionResolve(ownAfterSend);
+        if (record.stopRequested || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        async function submitAndWait() {
+          submitted = true;
+          await m.sendFollowUpMessage(threadId, { prompt: record.prompt, turnTrigger: 'user' });
+          if (active.get(threadId) === record) observeRollback(await m.getCompleteConversationTurns(threadId), true);
+          return completed;
         }
         let timer;
-        const own = await Promise.race([completed, new Promise((_, reject) => {
+        const interrupted = new Promise((_, reject) => {
+          cancelWait = reject;
           timer = root.setTimeout(() => { timedOut = true; reject(Error('回滚等待超时，原对话保留。')); }, dependencies.timeoutMs || 1800000);
-        })]).finally(() => root.clearTimeout(timer));
-        if (cancelled || own.status !== 'completed') throw Error('回滚未正常完成，原对话保留。');
-        const report = parseResult(assistantText(own), token);
+        });
+        const own = await Promise.race([submitAndWait(), interrupted]).finally(() => root.clearTimeout(timer));
+        if (record.stopRequested || own.status !== 'completed') throw Error('回滚未正常完成，原对话保留。');
+        const output = assistantText(own);
+        const finalMessage = assistantText(own, true);
+        const report = parseResult(output, token, finalMessage);
         record.result = report;
-        record.rollbackTurnId = own.turnId;
         record.status = 'reviewed';
         await persist(record);
         if (report.status !== 'complete' || report.unresolved.length !== 0) {
           throw Error('部分操作无法撤销，原对话保留。\n' + report.unresolved.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join('\n'));
         }
-        const now = await m.getCompleteConversationTurns(threadId);
-        const expected = originalIds.concat(own.turnId);
-        if (now.length !== expected.length || now.some((t, i) => t.turnId !== expected[i]) || now.some(t => t.status === 'inProgress')) {
-          throw Error('回滚期间会话发生了其他变化，为避免删除新消息，原对话保留。');
-        }
         record.status = 'reverting';
         await persist(record);
-        if (m.validateHistory) await m.validateHistory(threadId, expected);
+        if (record.stopRequested || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        if (m.acquireRewindDeferral) releaseDeferral = await m.acquireRewindDeferral(threadId);
         if ((await m.getStreamRole?.(threadId))?.role === 'follower') throw Error('聊天执行权已转移，原对话保留。');
-        if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        const now = await m.getCompleteConversationTurns(threadId);
+        const expected = originalIds.concat(record.rollbackTurnId);
+        if (m.validateHistory) await m.validateHistory(threadId, expected);
+        // 旧版桌面会原地更新 turns。把同步检查放在最后一次 RPC 之后，随后立即提交。
+        if (now.length !== expected.length || now.some((t, i) => t.turnId !== expected[i]) || now.some(t => t.status === 'inProgress')
+            || now.at(-1).status !== 'completed' || assistantText(now.at(-1)) !== output
+            || assistantText(now.at(-1), true) !== finalMessage) {
+          throw Error('回滚期间会话发生了其他变化，为避免删除新消息，原对话保留。');
+        }
+        if (record.stopRequested || !isEnabled()) throw Error('回退已停止，原对话保留。');
+        record.revertSubmitted = true;
+        panel.update('正在截断会话，等待后台确认。');
         const response = await m.sendRequest('thread/revert', { threadId, beforeTurnId: turnId });
         record.historyTruncated = true;
         panel.update('后台已截断会话，正在刷新当前窗口。');
@@ -232,8 +266,21 @@
         panel.update('AI 已报告操作回滚完成，会话已回退到选中轮之前。\n选中轮、后续轮次和回滚请求已移出原会话。恢复记录保存在本机，可导出查看。', true, true);
         return record;
       } catch (error) {
-        if (!record.historyTruncated && (cancelled || timedOut) && rollbackTurnId) {
-          await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
+        if (submitted && !rollbackFinished && (record.stopRequested || timedOut)) {
+          let timer;
+          const stop = identified.then(async turnId => {
+            if (active.get(threadId) !== record || rollbackFinished) return;
+            if (await m.interruptConversation(threadId, 'user-stop', turnId) === false) throw Error();
+          });
+          try {
+            await Promise.race([stop, new Promise((_, reject) => {
+              timer = root.setTimeout(reject, Math.min(dependencies.timeoutMs || 10000, 10000));
+            })]);
+          } catch {
+            error = Error('无法确认回滚轮次已停止，请在原聊天中检查并手动停止。原对话保留。');
+          } finally {
+            root.clearTimeout(timer);
+          }
         }
         record.status = record.historyTruncated ? 'ui-refresh-required' : 'incomplete';
         record.error = record.historyTruncated
@@ -243,6 +290,7 @@
         panel.update(record.error, true, record.historyTruncated === true);
         return record;
       } finally {
+        releaseDeferral();
         disposeCompleted();
         disposeStarted();
         active.delete(threadId);

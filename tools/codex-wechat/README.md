@@ -64,7 +64,7 @@ python tools/codex-wechat/codex_wechat.py run --config tools/codex-wechat/config
 - `account_id`：机器人账号 ID，用于过滤自己发出的消息。
 - `allow_user_ids`：允许调用 Codex 的 iLink 用户 ID。
 - `prefix`：触发前缀，默认 `/codex`。
-- `codex.backend`：`app-server` 或 `exec`。默认 `app-server`，失败时会回退到 `exec`。
+- `codex.backend`：`app-server` 或 `exec`。默认使用 `app-server`，只有启动或准备会话失败时才回退到 `exec`。开轮后失去回执会提示核对执行状态。
 - `codex.workspace`：Codex 工作目录。
 - `codex.model`：可选，传给 `--model`。
 - `codex.profile`：可选，传给 `--profile`。
@@ -73,7 +73,7 @@ python tools/codex-wechat/codex_wechat.py run --config tools/codex-wechat/config
 
 ## 当前限制
 
-- 这是 PoC，`app-server` 后端会按微信用户复用一个临时 thread；重启脚本后上下文会丢失。
+- `app-server` 按微信用户复用临时 thread。脚本或子进程重启后，下一条消息会建立新的临时会话。
 - 图片、文件、视频暂时只会转成文字占位说明，尚未下载并传给 Codex。
-- 微信长回复会按 `max_reply_chars` 分段发送。
+- 微信长回复按 `max_reply_chars` 分段发送。助手在 `state_dir` 按账号记录游标和确认进度。待发回复和对应的上下文凭据仅在确认前保留，重启后从未确认的分段继续发送。
 - 后续如果要产品化，建议把 thread 映射持久化，并接进 Codex++ 管理工具。

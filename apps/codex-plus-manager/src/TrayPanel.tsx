@@ -11,7 +11,7 @@ import "./flow-provider-colors.css";
  * 会拉起进程的操作（启动 / 重启 / 停止 Codex）不在面板里重做一遍，而是发给主窗口，
  * 走主窗口现有的流程（校验、冲突弹窗、等待启动结果），做完主窗口回一个结果。
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
@@ -38,7 +38,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { t, tf } from "./i18n";
+import { getLanguage, setLanguage, subscribeLanguage, syncStoredLanguage, t, tf } from "./i18n";
 import { useEscapeLayer } from "./use-escape-layer";
 import { ModelList, Floating, ownCurrent } from "./GatewayAgents";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
@@ -71,6 +71,7 @@ import { HubTopology } from "./HubOverview";
 import type { HubLink } from "./hub-overview-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
 import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
+import { cachedProviderBalances, loadProviderBalances, subscribeProviderBalances, syncProviderBalancePool } from "./provider-balances";
 import { busyLinks, liveFlowRoutes, flowColumns, flowStatus } from "./request-flow-model";
 import {
   activeRelayItem,
@@ -82,6 +83,7 @@ import {
   storeTrayTab,
   trayQuotaRows,
   usageGlance,
+  TRAY_LANGUAGE_EVENT,
   TRAY_REQUEST_EVENT,
   TRAY_RESULT_EVENT,
   TRAY_TABS,
@@ -140,20 +142,28 @@ type Pending = { id: string; kind: TrayRequest["kind"]; target?: string };
 type Flash = { tone: "ok" | "error"; text: string };
 
 export function TrayPanel() {
+  useSyncExternalStore(subscribeLanguage, getLanguage, getLanguage);
   const [tab, setTabState] = useState<TrayTabId>(() => readStoredTrayTab());
   const [overview, setOverview] = useState<TrayOverview | null>(null);
   const [settings, setSettings] = useState<TraySettings | null>(null);
-  const [payload, setPayload] = useState<GatewayPayload | null>(null);
+  const [payload, setGatewayPayload] = useState<GatewayPayload | null>(null);
+  const setPayload = (next: GatewayPayload) => {
+    syncProviderBalancePool(next.pool);
+    setGatewayPayload(next);
+  };
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [range, setRange] = useState<UsageRange>("today");
   const [usage, setUsage] = useState<Partial<Record<UsageRange, UsageSummary>>>({});
-  const [balances, setBalances] = useState<ProviderBalance[] | null>(null);
+  const { balances, failed: balancesFailed, at: balancesAt } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
   const [balancesLoading, setBalancesLoading] = useState(false);
-  const [balancesFailed, setBalancesFailed] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [flash, setFlash] = useState<Flash | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmingQuit, setConfirmingQuit] = useState(false);
+  const [checkingQuit, setCheckingQuit] = useState(false);
+  const checkingQuitRef = useRef(false);
+  const gatewaySequence = useRef(0);
+  const logsSequence = useRef(0);
   const pendingRef = useRef<Pending | null>(null);
   const tabRef = useRef(tab);
   const rangeRef = useRef(range);
@@ -176,19 +186,26 @@ export function TrayPanel() {
     }
   };
   const loadGateway = async () => {
+    const sequence = ++gatewaySequence.current;
     try {
       const result = await invoke<GatewayResult>("load_gateway");
-      if (result.gateway && Array.isArray(result.pool)) setPayload(result as GatewayPayload);
+      if (sequence !== gatewaySequence.current || result.status !== "ok"
+        || !result.gateway || !Array.isArray(result.pool) || typeof result.helperRunning !== "boolean") return null;
+      setPayload(result as GatewayPayload);
+      return result.helperRunning;
     } catch {
-      // 网关读不到时网关页签显示说明。
+      return null;
     }
   };
   const loadLogs = async () => {
+    const sequence = ++logsSequence.current;
     try {
-      const result = await invoke<{ entries?: LogEntry[] }>("load_request_logs", { limit: 40 });
-      setLogs(result.entries ?? []);
+      const result = await invoke<{ status: string; entries?: LogEntry[] }>("load_request_logs", { limit: 40 });
+      if (sequence !== logsSequence.current || result.status !== "ok" || !Array.isArray(result.entries)) return null;
+      setLogs(result.entries);
+      return result.entries.some((entry) => entry.state === "running");
     } catch {
-      setLogs([]);
+      return null;
     }
   };
   const loadUsage = async (which: UsageRange) => {
@@ -202,12 +219,10 @@ export function TrayPanel() {
   const loadBalances = async () => {
     setBalancesLoading(true);
     try {
-      const result = await invoke<{ balances?: ProviderBalance[] }>("load_gateway_balances");
-      setBalances(result.balances ?? []);
-      setBalancesFailed(false);
-    } catch {
-      // 查询本身失败不能说成「没有可以查询余额的供应商」。
-      setBalancesFailed(true);
+      await loadProviderBalances(
+        () => invoke<{ status: string; balances?: ProviderBalance[] }>("load_gateway_balances"),
+        { force: true },
+      );
     } finally {
       setBalancesLoading(false);
     }
@@ -215,11 +230,14 @@ export function TrayPanel() {
 
   /** 只读当前页签用得到的数据；Codex 状态在页头也要用，每次都读。 */
   const loadTab = async (which: TrayTabId) => {
-    const jobs: Array<Promise<void>> = [loadOverview()];
-    if (which === "home") jobs.push(loadSettings(), loadUsage("today"), loadGateway());
-    if (which === "usage") jobs.push(loadUsage(rangeRef.current), loadGateway());
-    if (which === "gateway") jobs.push(loadGateway(), loadLogs());
-    if (which === "flow") jobs.push(loadUsage("today"), loadGateway());
+    const jobs: Array<Promise<unknown>> = [loadOverview()];
+    if (which === "home") jobs.push(loadSettings(), loadUsage("today"));
+    if (which === "usage") jobs.push(loadUsage(rangeRef.current));
+    if (which === "flow") jobs.push(loadUsage("today"));
+    if (!checkingQuitRef.current) {
+      jobs.push(loadGateway());
+      if (which === "gateway") jobs.push(loadLogs());
+    }
     await Promise.all(jobs);
   };
 
@@ -231,18 +249,29 @@ export function TrayPanel() {
 
   useEffect(() => {
     applyTheme();
+    void syncStoredLanguage().catch(() => {});
     void loadTab(tabRef.current);
-    const onStorage = () => applyTheme();
+    const onStorage = (event: StorageEvent) => {
+      applyTheme();
+      void syncStoredLanguage(event.key).catch(() => {});
+    };
     const onFocus = () => {
       applyTheme();
+      void syncStoredLanguage().catch(() => {});
       void loadTab(tabRef.current);
     };
+    const unlisten = listen<unknown>(TRAY_LANGUAGE_EVENT, ({ payload }) => {
+      if (payload === "zh" || payload === "zh-TW" || payload === "en") {
+        void setLanguage(payload, false).catch(() => {});
+      }
+    }).catch(() => undefined);
     window.addEventListener("storage", onStorage);
     window.addEventListener("focus", onFocus);
     const stopWatchingSystemTheme = watchSystemTheme(() => applyTheme());
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onFocus);
+      void unlisten.then((stop) => stop?.());
       stopWatchingSystemTheme();
     };
     // 只在挂载时注册。
@@ -266,6 +295,7 @@ export function TrayPanel() {
     };
     const unsubscribe = subscribeWindowVisibility((visible) => {
       if (visible) {
+        void syncStoredLanguage().catch(() => {});
         void loadTab(tab);
         startTimer();
       } else {
@@ -306,17 +336,11 @@ export function TrayPanel() {
     return () => window.clearTimeout(timer);
   }, [flash]);
 
-  const needsQuitConfirm = Boolean(payload?.helperRunning || logs.some((entry) => entry.state === "running"));
-
   useEffect(() => {
     if (!confirmingQuit) return;
-    if (!needsQuitConfirm) {
-      setConfirmingQuit(false);
-      return;
-    }
     const timer = window.setTimeout(() => setConfirmingQuit(false), 5000);
     return () => window.clearTimeout(timer);
-  }, [confirmingQuit, needsQuitConfirm]);
+  }, [confirmingQuit]);
 
   const finishPending = (current: Pending, ok: boolean, message?: string) => {
     pendingRef.current = null;
@@ -364,6 +388,32 @@ export function TrayPanel() {
   };
 
   const action = (name: "open" | "windows" | "quit" | "hide") => void invoke("tray_panel_action", { action: name });
+
+  const requestQuit = async () => {
+    if (checkingQuitRef.current) return;
+    checkingQuitRef.current = true;
+    setCheckingQuit(true);
+    let timer: number | undefined;
+    try {
+      // 即使面板刚打开、旧快照显示服务已关，也必须重新核对服务和进行中的请求。
+      const checks = Promise.all([loadGateway(), loadLogs()]);
+      const gatewayRead = gatewaySequence.current;
+      const status = await Promise.race([
+        checks,
+        new Promise<null>((resolve) => { timer = window.setTimeout(() => resolve(null), 10_000); }),
+      ]);
+      if (gatewayRead === gatewaySequence.current && status?.every((active) => active === false)) {
+        action("quit");
+        return;
+      }
+      if (!status || status.includes(null)) setFlash({ tone: "error", text: t("状态未知") });
+      setConfirmingQuit(true);
+    } finally {
+      window.clearTimeout(timer);
+      checkingQuitRef.current = false;
+      setCheckingQuit(false);
+    }
+  };
 
   // 面板靠失焦收起；没拿到焦点时不会失焦，就一直置顶关不掉（#3213）。给一个收起按钮，Esc 也收起。
   // 面板里的弹层后登记、排在上面，Esc 先关它们。
@@ -432,7 +482,8 @@ export function TrayPanel() {
         {tab === "usage" ? (
           <UsageTab
             balances={balances}
-            balancesFailed={balancesFailed}
+            balancesAt={balancesAt}
+            balancesFailed={Boolean(balancesFailed)}
             balancesLoading={balancesLoading}
             onLoadBalances={() => void loadBalances()}
             onOpenRoute={openRoute}
@@ -446,7 +497,10 @@ export function TrayPanel() {
             summary={usage[range] ?? null}
           />
         ) : null}
-        {tab === "gateway" ? <GatewayTab logs={logs} onOpenRoute={openRoute} onPayload={setPayload} payload={payload} /> : null}
+        {tab === "gateway" ? <GatewayTab logs={logs} onOpenRoute={openRoute} onPayload={(next) => {
+          gatewaySequence.current++;
+          setPayload(next);
+        }} payload={payload} /> : null}
         {tab === "flow" ? <FlowTab onOpenRoute={openRoute} payload={payload} today={usage.today ?? null} /> : null}
       </div>
 
@@ -485,13 +539,11 @@ export function TrayPanel() {
         ) : (
           <button
             className="tp-foot-button"
-            onClick={() => {
-              if (needsQuitConfirm) setConfirmingQuit(true);
-              else action("quit");
-            }}
+            disabled={checkingQuit}
+            onClick={() => void requestQuit()}
             type="button"
           >
-            {t("退出")}
+            {checkingQuit ? t("正在检查…") : t("退出")}
           </button>
         )}
       </footer>
@@ -663,6 +715,7 @@ function UsageTab({
   summary,
   payload,
   balances,
+  balancesAt,
   balancesFailed,
   balancesLoading,
   onRange,
@@ -673,6 +726,7 @@ function UsageTab({
   summary: UsageSummary | null;
   payload: GatewayPayload | null;
   balances: ProviderBalance[] | null;
+  balancesAt: number;
   balancesFailed: boolean;
   balancesLoading: boolean;
   onRange: (range: UsageRange) => void;
@@ -758,9 +812,10 @@ function UsageTab({
           )}
           title={t("余额")}
         >
-          {balancesFailed ? (
-            <p className="tp-note">{t("余额查询失败，请稍后重试。")}</p>
-          ) : balances === null ? (
+          {balancesFailed ? <p className="tp-note">
+            {balances?.length ? `${t("余额刷新失败，当前显示上次读取的余额。")} ${new Date(balancesAt).toLocaleString()}` : t("余额查询失败，请稍后重试。")}
+          </p> : null}
+          {balancesFailed && !balances?.length ? null : balances === null ? (
             <p className="tp-note">{t("会联网查询共享供应商里中转站和 DeepSeek 等厂商的余额。")}</p>
           ) : balances.length === 0 ? (
             <p className="tp-note">{t("没有可以查询余额的供应商。")}</p>

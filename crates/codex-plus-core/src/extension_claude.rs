@@ -28,14 +28,13 @@ pub struct ClaudeDesktopExtension {
     pub events: BTreeMap<String, String>,
     #[serde(default)]
     pub tools: Vec<ClaudeTool>,
-    // 页面部分的三个字段：规则在 claude-local（ClaudeMom 与 Codex++ 共用），这里只收下原值，
-    // 解析结果放在 `page` 里。
-    #[serde(default, skip_serializing)]
-    renderer: Option<Value>,
-    #[serde(default, skip_serializing)]
-    styles: Option<Value>,
-    #[serde(default, skip_serializing)]
-    methods: Option<Value>,
+    // 页面字段已由 claude-local 解析到 page。允许这三个字段，仍拒绝其他未知字段。
+    #[serde(default, rename = "renderer", skip_serializing)]
+    _renderer: serde::de::IgnoredAny,
+    #[serde(default, rename = "styles", skip_serializing)]
+    _styles: serde::de::IgnoredAny,
+    #[serde(default, rename = "methods", skip_serializing)]
+    _methods: serde::de::IgnoredAny,
     /// 页面部分：注入 Claude 页面的脚本、样式，和页面可以调用的后台方法。Chat、Cowork、Code 页面都生效。
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub page: Option<claude_local::extensions::ClaudePage>,

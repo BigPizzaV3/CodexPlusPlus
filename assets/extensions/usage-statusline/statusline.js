@@ -56,6 +56,7 @@
   const codexPlusUsageState = {
     /** 拓展装着时为 true：观察与轮询只在这期间跑。 */
     running: false,
+    generation: 0,
     timer: 0,
     pollJob: null,
     emptyRounds: 0,
@@ -624,24 +625,30 @@
     return tokens > 0 ? weightedMs / tokens : null;
   }
 
+  /** 同一轮取最新的观测值，时间相同或都缺失时，优先保留尾读结果。 */
+  function codexPlusUsagePutTurnUsage(byTurn, turnId, value) {
+    const previous = byTurn.get(turnId);
+    const before = Number.isFinite(previous?.observedAt) ? previous.observedAt : -Infinity;
+    const after = Number.isFinite(value.observedAt) ? value.observedAt : -Infinity;
+    if (before > after || (before === after && previous?.live && !value.live)) return false;
+    byTurn.set(turnId, value);
+    return true;
+  }
+
   /**
    * `/thread-usage-history` 会保留同一轮里的每次模型调用。消息角标只使用该 turn 的
    * 最后一条 usage，不能把工具步骤累加成整轮总量。turn_id 缺失的旧记录直接忽略。
    */
-  function codexPlusUsageFinalTurnUsage(history) {
-    const result = new Map();
+  function codexPlusUsageFinalTurnUsage(history, current) {
+    const result = new Map(current);
     if (!Array.isArray(history)) return result;
-    history.forEach((entry, index) => {
+    history.forEach((entry) => {
       const turnId = String(entry?.turn_id || "").trim();
       if (!turnId) return;
       const usage = codexPlusUsageMessageUsage(entry?.usage);
       if (!usage || usage.total <= 0) return;
       const observedAt = Date.parse(entry?.observed_at);
-      const previous = result.get(turnId);
-      if (previous && Number.isFinite(previous.observedAt) && Number.isFinite(observedAt)
-        && observedAt < previous.observedAt) return;
-      if (previous && !Number.isFinite(observedAt) && previous.index > index) return;
-      result.set(turnId, { usage, observedAt, index });
+      codexPlusUsagePutTurnUsage(result, turnId, { usage, observedAt });
     });
     return result;
   }
@@ -650,7 +657,7 @@
   function codexPlusUsageLiveTurnUsage(events) {
     const result = new Map();
     if (!Array.isArray(events)) return result;
-    events.forEach((event, index) => {
+    events.forEach((event) => {
       const turnId = String(event?.turn_id || "").trim();
       if (!turnId) return;
       const usage = codexPlusUsageMessageUsage({
@@ -662,7 +669,7 @@
         contextLimit: event?.context_window,
       });
       if (!usage || usage.total <= 0) return;
-      result.set(turnId, { usage, observedAt: Date.parse(event?.t), index });
+      codexPlusUsagePutTurnUsage(result, turnId, { usage, observedAt: Date.parse(event?.t), live: true });
     });
     return result;
   }
@@ -897,8 +904,7 @@
     const byTurn = new Map(current?.byTurn instanceof Map ? current.byTurn : []);
     let changed = false;
     for (const [turnId, value] of codexPlusUsageLiveTurnUsage(events)) {
-      byTurn.set(turnId, value);
-      changed = true;
+      if (codexPlusUsagePutTurnUsage(byTurn, turnId, value)) changed = true;
     }
     if (!changed) return current || null;
     const bundle = {
@@ -918,20 +924,22 @@
     if (!id || !codexPlusUsageState.running) return Promise.resolve(null);
     const pending = codexPlusUsageState.turnUsageLiveInFlight.get(id);
     if (pending) return pending;
+    const generation = codexPlusUsageState.generation;
     const task = (async () => {
       try {
         const result = await codexPlusUsageHost.call("/thread-usage-live", { session_id: id });
-        if (!codexPlusUsageState.running || result?.status !== "ok" || !Array.isArray(result.events)) {
+        if (!codexPlusUsageState.running || generation !== codexPlusUsageState.generation
+          || result?.status !== "ok" || !Array.isArray(result.events)) {
           return null;
         }
         return codexPlusUsageMergeLiveTurnUsage(id, result.events);
       } catch {
         // 常规轮询会继续补数；完成事件上的尾读失败不单独刷诊断日志。
         return null;
-      } finally {
-        codexPlusUsageState.turnUsageLiveInFlight.delete(id);
       }
-    })();
+    })().finally(() => {
+      if (codexPlusUsageState.turnUsageLiveInFlight.get(id) === task) codexPlusUsageState.turnUsageLiveInFlight.delete(id);
+    });
     codexPlusUsageState.turnUsageLiveInFlight.set(id, task);
     return task;
   }
@@ -950,27 +958,34 @@
     }
     const pending = codexPlusUsageState.turnUsageInFlight.get(id);
     if (pending) return pending;
+    const generation = codexPlusUsageState.generation;
+    const current = () => codexPlusUsageState.running && generation === codexPlusUsageState.generation;
+    const rememberFailure = () => {
+      // 发请求后可能刚收到实时用量，失败时仍保留这份数据。
+      if (codexPlusUsageState.turnUsage.has(id)) return;
+      codexPlusUsageRememberTurnUsage(id, {
+        byTurn: new Map(),
+        loadedAt: Date.now(),
+        failed: true,
+      });
+    };
     const task = (async () => {
       try {
         const result = await codexPlusUsageHost.call("/thread-usage-history", { session_id: id });
-        if (!codexPlusUsageState.running) return null;
+        if (!current()) return null;
         if (result?.status !== "ok" || !Array.isArray(result.history)) {
           const status = String(result?.status || "invalid").slice(0, 32);
           codexPlusUsageDiagnoseOnce("usage_statusline_turn_usage_unavailable", status, {
             status,
             message: String(result?.message || "").slice(0, 200),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
-              byTurn: new Map(),
-              loadedAt: Date.now(),
-              failed: true,
-            });
-          }
+          rememberFailure();
           return null;
         }
+        const latest = codexPlusUsageState.turnUsage.get(id);
         const bundle = {
-          byTurn: codexPlusUsageFinalTurnUsage(result.history),
+          ...latest,
+          byTurn: codexPlusUsageFinalTurnUsage(result.history, latest?.byTurn),
           loadedAt: Date.now(),
           failed: false,
         };
@@ -978,24 +993,18 @@
         if (codexPlusUsageState.threadId === id) codexPlusUsageRenderTurnUsage(id);
         return bundle;
       } catch (error) {
-        if (codexPlusUsageState.running) {
+        if (current()) {
           codexPlusUsageHost.diagnose("usage_statusline_turn_usage_failed", {
             errorName: error?.name || "",
             errorMessage: error?.message || String(error),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
-              byTurn: new Map(),
-              loadedAt: Date.now(),
-              failed: true,
-            });
-          }
+          rememberFailure();
         }
         return null;
-      } finally {
-        codexPlusUsageState.turnUsageInFlight.delete(id);
       }
-    })();
+    })().finally(() => {
+      if (codexPlusUsageState.turnUsageInFlight.get(id) === task) codexPlusUsageState.turnUsageInFlight.delete(id);
+    });
     codexPlusUsageState.turnUsageInFlight.set(id, task);
     return task;
   }
@@ -1140,7 +1149,8 @@
   }
 
   async function codexPlusUsageRefresh(threadId) {
-    if (codexPlusUsageState.inFlight) return null;
+    if (!codexPlusUsageState.running || codexPlusUsageState.inFlight) return null;
+    const generation = codexPlusUsageState.generation;
     codexPlusUsageState.inFlight = true;
     try {
       // ctx.call 遇到 status: "failed" 会 reject，和桥接出错一样按失败计数。
@@ -1148,6 +1158,7 @@
         codexPlusUsageHost.call("/thread-usage-live", { session_id: threadId }),
         codexPlusUsageHost.call("/request-log/recent", { limit: 100 }).catch(() => null),
       ]);
+      if (!codexPlusUsageState.running || generation !== codexPlusUsageState.generation) return null;
       codexPlusUsageState.failures = 0;
       if (result?.status !== "ok" || !Array.isArray(result.events)) {
         // 栏位照样显示占位符；这里只把宿主给的原因记一次，便于区分「没挂上」和「没数据」。
@@ -1165,12 +1176,13 @@
       codexPlusUsageMergeLiveTurnUsage(threadId, result.events);
       return { threadId, events: result.events, requests };
     } finally {
-      codexPlusUsageState.inFlight = false;
+      if (generation === codexPlusUsageState.generation) codexPlusUsageState.inFlight = false;
     }
   }
 
   async function codexPlusUsageTick(active = false) {
     if (!codexPlusUsageState.running) return;
+    const generation = codexPlusUsageState.generation;
     if (!codexPlusUsageEnabled()) {
       codexPlusUsageHide();
       codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
@@ -1195,6 +1207,7 @@
     try {
       update = await codexPlusUsageRefresh(threadId);
     } catch (error) {
+      if (!codexPlusUsageState.running || generation !== codexPlusUsageState.generation) return;
       if (codexPlusUsageState.threadId === threadId) codexPlusUsageState.failures += 1;
       if (codexPlusUsageState.failures === codexPlusUsageFailureLimit) {
         codexPlusUsageHost.diagnose("usage_statusline_bridge_failed", {
@@ -1203,7 +1216,7 @@
         });
       }
     }
-    if (!codexPlusUsageState.running) return;
+    if (!codexPlusUsageState.running || generation !== codexPlusUsageState.generation) return;
     codexPlusUsageRemember(threadId, update);
     const current = codexPlusUsageSyncPlacement();
     if (!current || current.threadId !== threadId) {
@@ -1261,6 +1274,8 @@
 
   function stopCodexPlusUsageStatusLine() {
     codexPlusUsageState.running = false;
+    codexPlusUsageState.generation += 1;
+    codexPlusUsageState.inFlight = false;
     codexPlusUsageState.pollJob?.stop();
     codexPlusUsageState.pollJob = null;
     clearTimeout(codexPlusUsageState.timer);

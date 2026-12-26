@@ -95,6 +95,16 @@ pub(crate) fn valid_helper_token(token: Option<&str>) -> bool {
     token.is_some_and(|token| token == helper_token())
 }
 
+/// 录音与转写须使用同一份有效配置。仅向特权桥返回进程内可比的版本，
+/// 不暴露地址、凭据或能在进程外复算的凭据摘要。
+pub(crate) fn service_revision(settings: &DictationSettings) -> String {
+    static SALT: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
+    let mut digest = Sha256::new();
+    digest.update(SALT.as_bytes());
+    digest.update(serde_json::to_vec(settings).expect("serializable dictation settings"));
+    format!("{:x}", digest.finalize())
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct DictationError {
@@ -1039,6 +1049,7 @@ fn validate_local_pcm16(pcm: &[u8]) -> Result<(), DictationError> {
 
 /// 专供本地语音 WebSocket 使用；非 SenseVoice 配置会在进入转写器前被拒绝，
 /// 不会沿用通用 `transcribe` 的 API provider 路径。
+#[cfg(test)]
 pub(crate) async fn transcribe_local_pcm16(
     settings: &DictationSettings,
     pcm: &[u8],
@@ -1426,6 +1437,11 @@ pub async fn transcribe_bridge(
         if !settings.enabled {
             return Err(DictationError::new(403, "语音输入未启用"));
         }
+        if payload.get("serviceRevision").and_then(Value::as_str)
+            != Some(service_revision(settings).as_str())
+        {
+            return Err(DictationError::new(409, "语音服务配置已变更，请确认后重录"));
+        }
         let (audio, filename, mime_type, language) = bridge_audio(payload)?;
         let recording = Recording {
             audio: &audio,
@@ -1676,9 +1692,12 @@ mod tests {
             base_url: "local://sensevoice".to_string(),
             ..Default::default()
         };
-        let error = transcribe_bridge(&settings, &bridge_payload(b"invalid-wave", "audio/wav"))
-            .await
-            .unwrap_err();
+        let error = transcribe_bridge(
+            &settings,
+            &bridge_payload(&settings, b"invalid-wave", "audio/wav"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("WAV"));
 
@@ -1690,9 +1709,12 @@ mod tests {
             base_url: "local://sensevoice".to_string(),
             ..Default::default()
         };
-        let error = transcribe_bridge(&legacy, &bridge_payload(b"invalid-wave", "audio/wav"))
-            .await
-            .unwrap_err();
+        let error = transcribe_bridge(
+            &legacy,
+            &bridge_payload(&legacy, b"invalid-wave", "audio/wav"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("WAV"));
     }
@@ -1969,10 +1991,11 @@ mod tests {
         server.abort();
     }
 
-    fn bridge_payload(audio: &[u8], mime: &str) -> Value {
+    fn bridge_payload(settings: &DictationSettings, audio: &[u8], mime: &str) -> Value {
         json!({
             "requestId": uuid::Uuid::new_v4().to_string(),
             "helperToken": helper_token(),
+            "serviceRevision": service_revision(settings),
             "audioBase64": base64::engine::general_purpose::STANDARD.encode(audio),
             "mimeType": mime,
             "filename": "untrusted.wav",
@@ -1989,7 +2012,11 @@ mod tests {
         ] {
             assert_eq!(bridge_audio(&payload).err().unwrap().status, 400);
         }
-        let mut payload = bridge_payload(b"binary", "audio/webm;codecs=opus");
+        let mut payload = bridge_payload(
+            &DictationSettings::default(),
+            b"binary",
+            "audio/webm;codecs=opus",
+        );
         let (audio, filename, mime, language) = bridge_audio(&payload).unwrap();
         assert_eq!(audio, b"binary");
         assert_eq!(filename, "dictation.webm");
@@ -2040,6 +2067,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dictation_bridge_binds_audio_to_the_service_at_recording_start() {
+        let server = MockServer::start().await;
+        let current = configured(&server);
+        assert!(public_status(&current).get("serviceRevision").is_none());
+        for previous in [
+            DictationSettings {
+                provider: DictationProvider::SenseVoice,
+                ..current.clone()
+            },
+            DictationSettings {
+                base_url: format!("{}/old", server.uri()),
+                ..current.clone()
+            },
+            DictationSettings {
+                api_key: "fixture-previous".into(),
+                ..current.clone()
+            },
+            DictationSettings {
+                model: "previous".into(),
+                ..current.clone()
+            },
+        ] {
+            let payload = bridge_payload(&previous, &test_wav(&[1, 2]), "audio/wav");
+            let error = transcribe_bridge(&current, &payload).await.unwrap_err();
+            assert_eq!(error.status, 409);
+            assert!(error.message.contains("重录"));
+        }
+        let mut missing = bridge_payload(&current, b"fixture", "audio/webm");
+        missing.as_object_mut().unwrap().remove("serviceRevision");
+        assert_eq!(
+            transcribe_bridge(&current, &missing)
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn dictation_bridge_preserves_binary_and_sanitizes_upstream_fields() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2054,7 +2121,7 @@ mod tests {
             .mount(&server)
             .await;
         let audio = b"\x00\x80\xffA\r\n--binary-boundaryX\r\nmore";
-        let payload = bridge_payload(audio, "audio/wav");
+        let payload = bridge_payload(&configured(&server), audio, "audio/wav");
         let result = transcribe_bridge(&configured(&server), &payload)
             .await
             .unwrap();
@@ -2078,7 +2145,7 @@ mod tests {
     #[tokio::test]
     async fn dictation_bridge_cancel_before_registration_rejects_late_audio() {
         let server = MockServer::start().await;
-        let payload = bridge_payload(b"late secret audio", "audio/wav");
+        let payload = bridge_payload(&configured(&server), b"late secret audio", "audio/wav");
         assert_eq!(cancel_bridge(&payload).unwrap()["cancelled"], true);
         assert_eq!(cancel_bridge(&payload).unwrap()["cancelled"], true);
         let error = transcribe_bridge(&configured(&server), &payload)
@@ -2129,14 +2196,14 @@ mod tests {
             let _ = server_cancel_receiver.await;
             let _ = stream.shutdown().await;
         });
-        let payload = bridge_payload(b"delayed-audio", "audio/wav");
-        let request_payload = payload.clone();
         let settings = DictationSettings {
             enabled: true,
             base_url: format!("http://{addr}/v1"),
             timeout_seconds: 30,
             ..Default::default()
         };
+        let payload = bridge_payload(&settings, b"delayed-audio", "audio/wav");
+        let request_payload = payload.clone();
         let job = tokio::spawn(async move { transcribe_bridge(&settings, &request_payload).await });
         tokio::time::timeout(Duration::from_secs(3), started_receiver)
             .await
@@ -2163,7 +2230,7 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let payload = bridge_payload(b"secret-audio", "audio/wav");
+        let payload = bridge_payload(&configured(&server), b"secret-audio", "audio/wav");
         let error = transcribe_bridge(&configured(&server), &payload)
             .await
             .unwrap_err();
@@ -2177,7 +2244,7 @@ mod tests {
         ] {
             assert!(!error.message.contains(secret));
         }
-        let mut invalid = bridge_payload(b"secret-audio", "audio/wav");
+        let mut invalid = bridge_payload(&configured(&server), b"secret-audio", "audio/wav");
         invalid["helperToken"] = json!("fake-invalid-token");
         assert_eq!(
             transcribe_bridge(&configured(&server), &invalid)

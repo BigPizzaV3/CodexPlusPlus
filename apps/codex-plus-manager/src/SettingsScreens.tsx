@@ -16,6 +16,7 @@ import { DisplaySettings } from "./DisplaySettings";
 import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "./log-view-model";
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
+import { hasUpdateAsset } from "./update-notification";
 import { Menu, MenuItem } from "./ManagementPages";
 import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
@@ -754,33 +755,34 @@ export function AboutScreen({
             {/* 一行摘要 + 一个操作：有新版本时主按钮是「安装」（已在后台下好）或「下载并安装」，检查更新退到旁边。 */}
             {(() => {
               const latest = update?.updateAvailable ? update.latestVersion ?? "" : "";
-              const download = latest && updateDownload?.version === latest ? updateDownload : null;
-              const ready = Boolean(latest) && (update?.downloaded === true || download?.state === "ready");
+              const installable = Boolean(latest) && hasUpdateAsset(update);
+              const download = installable && updateDownload?.version === latest ? updateDownload : null;
+              const ready = installable && (update?.downloaded === true || download?.state === "ready");
               const downloading = !ready && download?.state === "downloading";
-              const detail = latest
-                ? ready
+              const detail = () => {
+                if (!latest) return update?.latestVersion ? t("已是最新版本") : t("尚未检查更新");
+                if (!installable) return t("此版本暂未提供适用于当前系统的安装包。");
+                if (ready) return update?.autoRestart
                   ? t("新版本已下载，点「安装」更新；安装时 Codex++ 会关闭并自动重启")
-                  : downloading
-                    ? download?.percent != null
-                      ? tf("正在后台下载 {0}%，下完不会自动安装", [Math.round(download.percent)])
-                      : t("正在后台下载，下完不会自动安装")
-                    : download?.state === "failed"
-                      ? t("后台下载没成功，点「下载并安装」重试")
-                      : t("从 GitHub Release 下载安装包更新")
-                : update?.latestVersion
-                  ? t("已是最新版本")
-                  : t("尚未检查更新");
+                  : t("新版本已下载，点「安装」后 Codex++ 会关闭。请完成安装后重新打开 Codex++。");
+                if (downloading) return download?.percent != null
+                  ? tf("正在后台下载 {0}%，下完不会自动安装", [Math.round(download.percent)])
+                  : t("正在后台下载，下完不会自动安装");
+                return download?.state === "failed"
+                  ? t("后台下载没成功，点「下载并安装」重试")
+                  : t("从 GitHub Release 下载安装包更新");
+              };
               return (
                 <CxRow
                   badges={latest ? <><CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge>{update?.prerelease ? <CxBadge tone="warn">Beta</CxBadge> : null}</> : null}
-                  detail={<>{detail}{latest && update?.assetName ? ` · ${update.assetName}` : ""}</>}
+                  detail={<>{detail()}{installable && update?.assetName ? ` · ${update.assetName}` : ""}</>}
                   icon={<img alt="" src={APP_LOGO_URL} />}
                   title={`Codex++ ${version}`}
                   tooltip={download?.state === "failed" ? download.message : undefined}
                 >
                   <button className="cx-secondary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
                   {latest ? (
-                    <button className="cx-primary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
+                    <button className="cx-primary" disabled={!installable || updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
                       <Download />
                       {updateInstallProgress.active ? t("正在安装…") : ready ? t("安装") : t("下载并安装")}
                     </button>

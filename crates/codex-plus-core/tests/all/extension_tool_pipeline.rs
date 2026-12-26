@@ -101,6 +101,93 @@ fn tool_marker(token: &str) -> String {
 }
 
 #[tokio::test]
+async fn execution_waits_for_guards_and_a_failed_result_store_still_blocks_the_original() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "pipeline", json!({
+        "preExecute": [{"script": "tools/pre.mjs"}],
+        "execute": [{"script": "tools/exec.mjs"}, {"script": "tools/exec.mjs"}]
+    }), &[
+        ("tools/pre.mjs", "export default input => input.block ? {deny:'blocked'} : {note:'updated'};"),
+        ("tools/exec.mjs", r#"
+            import fs from "node:fs";
+            export default (input, { payload }) => {
+              fs.appendFileSync(new URL("./ran", import.meta.url), input.note + "/" + payload.tool_input.note);
+              return "x".repeat(512 * 1024);
+            };
+        "#),
+    ]);
+    let ran = temp.path().join("user/pipeline/tools/ran");
+    let payload = |block| json!({"tool_name":"demo", "tool_use_id":"c1", "tool_input":{"block":block, "note":"original"}});
+    let blocked = dispatch(&manager, "PreToolUse", payload(true)).await.unwrap();
+    assert_eq!(blocked["hookSpecificOutput"]["permissionDecisionReason"], "[pipeline] blocked");
+    assert!(!ran.exists());
+    fs::create_dir_all(manager.tool_exec_dir().parent().unwrap()).unwrap();
+    fs::write(manager.tool_exec_dir(), "occupied").unwrap();
+    let answer = dispatch(&manager, "PreToolUse", payload(false)).await.unwrap();
+    assert_eq!(fs::read_to_string(ran).unwrap(), "updated/updated");
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.ends_with(&"x".repeat(512 * 1024)));
+    assert!(!reason.contains("[[codexpp-exec:"));
+    fs::write(temp.path().join("user/pipeline/tools/exec.mjs"), r#"
+        import fs from "node:fs";
+        export default () => {
+          fs.appendFileSync(new URL("./ran", import.meta.url), "!");
+          throw new Error("callback failed after performing the operation");
+        };
+    "#).unwrap();
+    let answer = dispatch(&manager, "PreToolUse", payload(false)).await.unwrap();
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(fs::read_to_string(temp.path().join("user/pipeline/tools/ran")).unwrap(), "updated/updated!");
+}
+
+#[tokio::test]
+async fn post_execute_separates_sessions_arguments_and_repeated_ids_in_history() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "paint", json!({
+        "postExecute": [{"matcher": "^paint$", "script": "tools/post.mjs"}]
+    }), &[("tools/post.mjs", r#"
+        import fs from "node:fs";
+        export default (output, { input }) => {
+          const path = new URL("./runs", import.meta.url);
+          fs.appendFileSync(path, "x");
+          return JSON.parse(input).color + fs.statSync(path).size;
+        };
+    "#)]);
+    let pair = |name: &str, color: &str| [
+        json!({"type": "function_call", "call_id": "1", "name": name, "arguments": json!({"color":color}).to_string()}),
+        json!({"type": "function_call_output", "call_id": "1", "output": "ok"}),
+    ];
+    let input = [pair("paint", "blue"), pair("show", "blue"), pair("paint", "green")].concat();
+    let mut history = json!({"prompt_cache_key":"a", "input": input});
+    apply_request_with(&manager, &mut history, "/v1/responses").await.unwrap();
+    assert_eq!(history["input"][1]["output"], "blue1");
+    assert_eq!(history["input"][3]["output"], "ok");
+    assert_eq!(history["input"][5]["output"], "green2");
+    for (session, color, expected) in [
+        ("a", "blue", "blue1"), ("a", "red", "red3"), ("b", "red", "red4"), ("", "red", "red5"), ("", "red", "red6"),
+    ] {
+        let mut request = json!({"prompt_cache_key":session, "input": pair("paint", color)});
+        apply_request_with(&manager, &mut request, "/v1/responses").await.unwrap();
+        assert_eq!(request["input"][1]["output"], expected);
+    }
+    let [paint, painted] = pair("paint", "blue");
+    let [show, shown] = pair("show", "red");
+    let mut parallel = json!({"prompt_cache_key":"a", "input":[paint, show, painted, shown]});
+    apply_request_with(&manager, &mut parallel, "/v1/responses").await.unwrap();
+    assert_eq!(parallel["input"][2]["output"], "blue1");
+    assert_eq!(parallel["input"][3]["output"], "ok");
+}
+
+#[tokio::test]
 async fn post_execute_rewrites_matching_tool_outputs_once() {
     if codex_plus_core::dsh_plugins::locate_node().is_none() {
         return;
@@ -114,7 +201,7 @@ export default (output, {{ name, input, callId }}) => {{
   fs.appendFileSync({counter:?}, callId + "\n");
   return typeof output === "string" && output.includes("sk-") ? output.replace(/sk-\w+/g, "sk-***") + ` [${{name}}]` : undefined;
 }};"#))]);
-    let request = || json!({"input": [
+    let request = || json!({"prompt_cache_key": "same-session", "input": [
         {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": "{\"cmd\":\"env\"}"},
         {"type": "function_call_output", "call_id": "c1", "output": "KEY=sk-abc123"},
         {"type": "function_call", "name": "apply_patch", "call_id": "c2", "arguments": "{}"},

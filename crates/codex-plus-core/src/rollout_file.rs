@@ -8,26 +8,86 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// 共用文件定位和读取；length 仅指定读取截止位置，不包含保存的大小策略。
+pub(crate) struct SourceHistory {
+    pub bytes: Vec<u8>,
+    pub chain_sha256: String,
+    pub continued: bool,
+}
+
+/// 截止值是各段有效前缀拼接后的长度。保存时仍允许最后一个分片在分叉后追加。
 pub(crate) fn read_rollout(
     home: &Path,
     session_id: &str,
     length: Option<u64>,
-) -> anyhow::Result<(PathBuf, Vec<u8>)> {
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        bail!("会话 ID 为空");
-    }
-    let path =
-        find_rollout(home, session_id).ok_or_else(|| anyhow::anyhow!("找不到原生会话文件"))?;
+) -> anyhow::Result<SourceHistory> {
+    use crate::rollout_history::{
+        checked_file_header, locate_leaf, physical_id, reader_from, resolve_history,
+        visit_segment_lines,
+    };
+    use sha2::{Digest, Sha256};
+
+    let leaf = locate_leaf(home, session_id)?;
+    let history = resolve_history(home, session_id, &leaf)?;
+    history.require_complete()?;
+    let owners = crate::rollout_history::RegistrationIndex::load(
+        crate::codex_sqlite::writable_session_db_paths_from_home(home),
+    )?;
     let mut bytes = Vec::new();
-    fs::File::open(&path)
-        .and_then(|file| {
-            file.take(length.unwrap_or(u64::MAX))
-                .read_to_end(&mut bytes)
-        })
-        .with_context(|| format!("读取会话文件失败：{}", path.display()))?;
-    Ok((path, bytes))
+    let mut chain = Sha256::new();
+    let mut previous = (None, None, None);
+    for segment in &history.segments {
+        owners.verify(home, session_id, &segment.path)?;
+        let mut file = fs::File::open(&segment.path)?;
+        let meta = checked_file_header(&segment.path, session_id, &mut file)?
+            .context("主会话的分片缺少元数据")?;
+        let base = meta
+            .history_base
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()?;
+        if meta.invalid_history_base
+            || (base, meta.end_ordinal, meta.end_byte) != previous
+            || meta.subagent_history_start_ordinal.is_some() != segment.has_inherited_snapshot
+        {
+            bail!("主会话文件在读取期间发生变化，请稍后重试");
+        }
+        previous = (
+            physical_id(&segment.path),
+            segment.end_ordinal,
+            segment.end_byte,
+        );
+        // 指纹不使用目录或压缩后缀，归档与重新压缩不会改变分片身份。
+        chain.update(serde_json::to_vec(&(
+            physical_id(&segment.path).map(Uuid::into_bytes),
+            segment.start_ordinal,
+            segment.end_ordinal,
+            segment.end_byte,
+        ))?);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        let input = reader_from(&segment.path, file)?;
+        if segment.path == leaf && !segment.has_inherited_snapshot {
+            // 热路径保留轻量快照解析，避免为长会话的每条工具输出构造完整 JSON。
+            let remaining = length
+                .unwrap_or(u64::MAX)
+                .saturating_sub(bytes.len() as u64);
+            input.take(remaining).read_to_end(&mut bytes)?;
+        } else {
+            visit_segment_lines(segment, session_id, input, |_, raw| {
+                bytes.extend_from_slice(raw);
+                Ok(())
+            })?;
+        }
+    }
+    if let Some(length) = length {
+        bytes.truncate(usize::try_from(length)?);
+    }
+    Ok(SourceHistory {
+        bytes,
+        chain_sha256: format!("{:x}", chain.finalize()),
+        continued: history.segments.len() > 1,
+    })
 }
 
 /// 原子写入完整历史。索引登记由调用方或原生 thread/resume 完成。
@@ -60,33 +120,4 @@ pub(crate) fn write_rollout(
     let _ = fs::remove_file(&temporary);
     result.context("写入会话文件失败")?;
     Ok(path)
-}
-
-fn find_rollout(home: &Path, session_id: &str) -> Option<PathBuf> {
-    for root in [home.join("sessions"), home.join("archived_sessions")] {
-        if let Some(path) = find_rollout_in(&root, session_id) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn find_rollout_in(root: &Path, session_id: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_rollout_in(&path, session_id) {
-                return Some(found);
-            }
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
-            && path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|name| name.contains(session_id))
-        {
-            return Some(path);
-        }
-    }
-    None
 }

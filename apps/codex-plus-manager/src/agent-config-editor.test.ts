@@ -306,7 +306,7 @@ test("通用配置页有未保存的修改时，返回列表和侧栏切页都�
     const confirmDiscard = ${appInitializer("confirmDiscard")};
     (${appInitializer("setRoute")});
   `), {
-    ...translate, appConfirm, dirtyPage,
+    ...translate, appConfirm, dirtyPage, navigationSequence: { current: 0 },
     setInitialUsageRange: () => {},
     useCallback: (fn: unknown) => fn,
     setRelayCommonOpen: (open: boolean) => closed.push(open), setRouteState: (route: string) => routes.push(route),

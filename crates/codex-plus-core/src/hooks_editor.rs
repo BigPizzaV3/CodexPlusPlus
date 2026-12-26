@@ -14,11 +14,13 @@
 //! 这几条路由都不在拓展白名单里：能写文件、能执行命令。
 
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 /// hooks.json 的上限；Codex 自己不限制，但正常文件不会这么大，防止误读大文件卡住页面。
 const MAX_HOOKS_FILE_BYTES: u64 = 1024 * 1024;
@@ -124,6 +126,9 @@ fn canonical_path(path: &Path) -> PathBuf {
     if let Ok(path) = std::fs::canonicalize(path) {
         return path;
     }
+    // 目标尚未创建的链接也应与直接写目标路径的窗口共用锁。
+    let linked = crate::settings::resolve_symlink_target(path);
+    let path = linked.as_deref().unwrap_or(path);
     match (path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()), path.file_name()) {
         (Some(parent), Some(name)) => parent.join(name),
         _ => path.to_path_buf(),
@@ -239,7 +244,10 @@ pub fn write_file(codex_home: &Path, payload: &Value) -> anyhow::Result<Value> {
         .get("expectedVersion")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("缺少 expectedVersion"))?;
-    let current = match std::fs::read(&path) {
+    // 原子替换会改变 inode；同一文件的用户层、项目层和链接路径共用稳定的旁路锁。
+    let target = canonical_path(&path);
+    let _lock = crate::settings::lock_json_file(&target)?;
+    let current = match std::fs::read(&target) {
         Ok(bytes) => content_version(Some(&bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("读取 {} 失败", path.display())),
@@ -247,7 +255,7 @@ pub fn write_file(codex_home: &Path, payload: &Value) -> anyhow::Result<Value> {
     if current != expected {
         bail!("文件已在别处被修改，请重新读取后再保存");
     }
-    crate::settings::atomic_write(&path, text.as_bytes())?;
+    crate::settings::atomic_write(&target, text.as_bytes())?;
     Ok(json!({
         "status": "ok",
         "path": path.to_string_lossy(),
@@ -255,11 +263,16 @@ pub fn write_file(codex_home: &Path, payload: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-fn truncate_output(bytes: &[u8]) -> (String, bool) {
-    if bytes.len() <= MAX_TEST_OUTPUT_BYTES {
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+async fn capture_output(mut stream: impl AsyncRead + Unpin) -> std::io::Result<(String, bool)> {
+    let mut bytes = Vec::new();
+    (&mut stream).take(MAX_TEST_OUTPUT_BYTES as u64 + 1).read_to_end(&mut bytes).await?;
+    let truncated = bytes.len() > MAX_TEST_OUTPUT_BYTES;
+    if truncated {
+        bytes.truncate(MAX_TEST_OUTPUT_BYTES);
+        // 超限后也要持续排空管道，避免子进程阻塞在写输出。
+        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
     }
-    (String::from_utf8_lossy(&bytes[..MAX_TEST_OUTPUT_BYTES]).into_owned(), true)
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 /// 试运行用的 shell：`(程序, 参数前缀, 说明)`。
@@ -292,7 +305,7 @@ pub async fn test_run(codex_home: &Path, payload: &Value) -> anyhow::Result<Valu
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("command 为空"))?;
     let command_windows = payload.get("commandWindows").and_then(Value::as_str);
-    let stdin = payload.get("stdin").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let stdin = payload.get("stdin").and_then(Value::as_str).unwrap_or_default();
     let timeout_secs = payload
         .get("timeoutSec")
         .and_then(Value::as_u64)
@@ -317,19 +330,32 @@ pub async fn test_run(codex_home: &Path, payload: &Value) -> anyhow::Result<Valu
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // 管理器是 GUI 进程，不设这个标志 cmd 会闪黑框。
+    #[cfg(unix)]
+    command.process_group(0);
+    // 绑定到私有作业后再恢复 cmd，防止包装器在绑定前启动子进程。
     #[cfg(windows)]
-    command.creation_flags(crate::windows_create_no_window());
-    let mut child = command.spawn().with_context(|| format!("无法启动 {program}"))?;
+    command.creation_flags(
+        crate::windows_create_no_window() | windows::Win32::System::Threading::CREATE_SUSPENDED.0,
+    );
 
     let started = Instant::now();
-    if let Some(mut pipe) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        // 命令不读 stdin 时写入会遇到断管，不算失败。
-        let _ = pipe.write_all(stdin.as_bytes()).await;
-        drop(pipe);
-    }
-    let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+    let deadline = started + Duration::from_secs(timeout_secs);
+    let mut child = command.spawn().with_context(|| format!("无法启动 {program}"))?;
+    let mut group = crate::agent_collaboration::executor::ProcessGroup::for_hook(&child)
+        .context("无法启动独立的 Hooks 试运行进程组")?;
+    let mut pipe = child.stdin.take().context("无法写入试运行输入")?;
+    let stdout = child.stdout.take().context("无法读取试运行输出")?;
+    let stderr = child.stderr.take().context("无法读取试运行错误输出")?;
+    let write_input = async move {
+        // 不读取事件的命令可能提前关闭 stdin；只忽略断管。
+        match pipe.write_all(stdin.as_bytes()).await {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
+    };
+    let waited = tokio::time::timeout_at(deadline, async {
+        tokio::try_join!(child.wait(), write_input, capture_output(stdout), capture_output(stderr))
+    }).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     let base = json!({
         "status": "ok",
@@ -341,18 +367,18 @@ pub async fn test_run(codex_home: &Path, payload: &Value) -> anyhow::Result<Valu
     let mut result = base;
     match waited {
         Err(_) => {
-            // wait_with_output 的 future 被丢弃时子进程随 kill_on_drop 结束。
+            group.terminate(&mut child).await.context("试运行超时，终止进程组失败")?;
             result["timedOut"] = json!(true);
             result["exitCode"] = Value::Null;
             result["stdout"] = json!("");
             result["stderr"] = json!("");
         }
         Ok(output) => {
-            let output = output.context("等待进程结束失败")?;
-            let (stdout, stdout_truncated) = truncate_output(&output.stdout);
-            let (stderr, stderr_truncated) = truncate_output(&output.stderr);
+            let (status, (), (stdout, stdout_truncated), (stderr, stderr_truncated)) =
+                output.context("试运行进程通信失败")?;
+            group.disarm();
             result["timedOut"] = json!(false);
-            result["exitCode"] = json!(output.status.code());
+            result["exitCode"] = json!(status.code());
             result["stdout"] = json!(stdout);
             result["stderr"] = json!(stderr);
             result["truncated"] = json!(stdout_truncated || stderr_truncated);

@@ -53,7 +53,17 @@ type CuStatus = {
   targets?: Partial<CuTargets>;
   customTargets?: CuCustomTarget[];
 };
-type CuMutation = { status: string; message: string; changed: boolean; backupPath?: string; targets?: Partial<CuTargets>; customTargets?: CuCustomTarget[] };
+type CuAction = "install" | "uninstall";
+type CuMutation = {
+  status: string;
+  message: string;
+  changed?: boolean;
+  backupPath?: string;
+  targets?: Partial<CuTargets>;
+  customTargets?: CuCustomTarget[];
+  hooks?: { status: "ok" | "failed"; message?: string; path: string } | null;
+};
+type HookFailure = { action: CuAction; message: string; label: string };
 type CuFailureKind = "unsupported_platform" | "runtime_missing" | "untrusted_parent" | "permission_required" | "client_unsupported" | "service_unavailable" | "error";
 type CuCheck = {
   status: string;
@@ -176,7 +186,7 @@ const customDirHint: Record<CuTargetId, string> = {
 };
 // 后端的状态说明里，这两句与徽标完全同义，再显示一行只会把列表拉长。
 const redundantMessages = new Set(["已接入", "尚未接入"]);
-const installable = (state?: CuTargetState) => state === "missing" || state === "needs_update" || state === "foreign";
+const installable = (state?: CuTargetState) => state === "missing" || state === "needs_update";
 
 // 语言可在运行中切换，状态文案必须渲染时取，不能缓存在模块级常量里。
 function stateLabel(state: CuTargetState): string {
@@ -242,6 +252,7 @@ function ComputerUseMacPage() {
   const [status, setStatus] = useState<CuStatus | null>(null);
   const [check, setCheck] = useState<CuCheck | null>(null);
   const [backups, setBackups] = useState<Record<string, string>>({});
+  const [hookFailures, setHookFailures] = useState<Record<string, HookFailure>>({});
   const [newKind, setNewKind] = useState<CuTargetId>("claudeCode");
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
@@ -430,14 +441,24 @@ function ComputerUseMacPage() {
     }
   });
 
+  const clearHookFailure = (target: string) => setHookFailures((current) => {
+    if (!current[target]) return current;
+    const next = { ...current };
+    delete next[target];
+    return next;
+  });
+
   /** `target` 是内置目标 id 或自定义目标的 `custom-…` id。 */
-  const mutateTarget = (target: string, action: "install" | "uninstall") => {
+  const mutateTarget = (target: string, action: CuAction, hooksOnly = false) => {
     const custom = status?.customTargets?.find((item) => item.id === target);
     const label = custom
       ? tf("{0} · 自定义", [custom.label])
       : status?.targets?.[target as CuTargetId]?.label || targetFallback[target as CuTargetId]?.label || target;
     return runExclusive(`${action}:${target}`, async (alive) => {
-      const result = await invoke<CuMutation>(action === "install" ? "computer_use_install" : "computer_use_uninstall", { target });
+      const result = await invoke<CuMutation>(
+        action === "install" ? "computer_use_install" : "computer_use_uninstall",
+        hooksOnly ? { target, hooksOnly: true } : { target },
+      );
       if (!alive()) return;
       if (result.targets || result.customTargets) {
         setStatus((current) => (current ? {
@@ -446,14 +467,23 @@ function ComputerUseMacPage() {
           customTargets: result.customTargets ?? current.customTargets,
         } : current));
       }
-      if (result.status === "ok") {
-        setNotice(action === "install" ? tf("{0} · 已接入，重启客户端后加载工具", [label]) : tf("{0} · 已移除", [label]));
+      if (!hooksOnly && (result.status === "ok" || result.status === "partial")) {
         setBackups((current) => {
           const next = { ...current };
-          if (action === "install" && result.backupPath) next[target] = result.backupPath;
+          if (result.backupPath) next[target] = result.backupPath;
           else delete next[target];
           return next;
         });
+      }
+      if (result.hooks?.status === "failed") {
+        const message = result.message || result.hooks.message || t("操作失败，请重试。");
+        setHookFailures((current) => ({ ...current, [target]: { action, label, message } }));
+      } else if (result.status === "ok") {
+        clearHookFailure(target);
+        setNotice(hooksOnly ? result.message : action === "install"
+          ? tf("{0} · 已接入，重启客户端后加载工具", [label])
+          : tf("{0} · 已移除", [label]));
+        if (result.hooks) await loadApproval();
       } else {
         setActionError(result.message || t("操作失败，请重试。"));
       }
@@ -519,6 +549,7 @@ function ComputerUseMacPage() {
       const result = await invoke<CuStatus>("computer_use_custom_remove", { id: target.id });
       if (!alive()) return;
       if (result.status === "ok") {
+        clearHookFailure(target.id);
         setStatus(result);
         setBackups((current) => {
           const next = { ...current };
@@ -758,7 +789,7 @@ function ComputerUseMacPage() {
       title={title}
       tooltip={[message, backup ? tf("已备份到 {0}", [backup]) : ""].filter(Boolean).join("\n") || undefined}
     >
-      {state === "needs_update" || (registered && state === "foreign")
+      {state === "needs_update"
         ? <button className="cx-secondary" type="button" disabled={locked || !found} title={blockedReason} onClick={() => void mutateTarget(id, "install")}>
             {busy === `install:${id}` ? <Loader2 size={14} className="cu-spin" /> : null}{t("更新")}
           </button>
@@ -850,6 +881,15 @@ function ComputerUseMacPage() {
       {readError || actionError ? (
         <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
       ) : null}
+      {Object.entries(hookFailures).map(([id, failure]) => (
+        <div key={id} role="alert">
+          <CxBanner icon={<AlertTriangle />} title={failure.label} detail={failure.message} tone="warn">
+            <button className="cx-secondary" type="button" disabled={locked} onClick={() => void mutateTarget(id, failure.action, true)}>
+              {t("仅重试回合钩子")}
+            </button>
+          </CxBanner>
+        </div>
+      ))}
       {activeTab !== "skydive" && status && !found ? (
         // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
         <div role="status"><CxBanner

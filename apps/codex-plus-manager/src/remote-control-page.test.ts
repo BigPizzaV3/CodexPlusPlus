@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
+import vm from "node:vm";
+import ts from "typescript";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 /**
@@ -8,6 +10,131 @@ import { readAppSource } from "./app-source.test-helper.ts";
  * 钉死路由登记、命令名与后端注册一致、文案都有英文。
  */
 const read = (path: string) => readFile(new URL(path, import.meta.url), "utf8");
+
+test("隧道重连、跨窗口开关与迟到的状态轮询保持一致", async () => {
+  const code = ts.transpileModule(await read("./RemoteControlPage.tsx"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const window = new EventTarget();
+  const hooks: any[] = [];
+  const controls = new Map<string, any>();
+  const requests: Array<{ action: string; resolve: (value: unknown) => void }> = [];
+  const exports: Record<string, any> = {};
+  let cursor = 0;
+  let poll: (() => Promise<void>) | undefined;
+  let copied = "";
+  const jsx = (_: unknown, props: any) => controls.set(props.label ?? props["aria-label"], props);
+  const modules: Record<string, unknown> = {
+    react: {
+      useRef: (current: unknown) => hooks[cursor++] ??= { current },
+      useCallback: (fn: unknown) => hooks[cursor++] ??= fn,
+      useState(initial: any) {
+        const i = cursor++;
+        if (!(i in hooks)) hooks[i] = typeof initial === "function" ? initial() : initial;
+        return [hooks[i], (v: any) => { hooks[i] = typeof v === "function" ? v(hooks[i]) : v; }];
+      },
+      useEffect(fn: () => void) {
+        const i = cursor++;
+        if (!hooks[i]) { hooks[i] = true; fn(); }
+      },
+    },
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "./window-visibility": { isWindowVisible: () => true },
+    "@tauri-apps/api/event": {
+      async listen(event: string, listener: () => void, options: { target: string }) {
+        assert.equal(options.target, "main");
+        window.addEventListener(event, listener);
+        return () => window.removeEventListener(event, listener);
+      },
+    },
+    "./i18n": { t: String, tf: (key: string, args: string[]) => key.replace("{0}", args[0]) },
+    "./use-polling": {
+      keepIfSame: (_: unknown, next: unknown) => next,
+      usePolling(fn: typeof poll, _ms: number, options: { enabled: boolean; immediate?: boolean }) {
+        if (options.immediate === false && options.enabled) poll = fn;
+      },
+    },
+    "@tauri-apps/api/core": {
+      invoke: (_command: string, { action }: { action: string }) => new Promise(resolve => requests.push({ action, resolve })),
+    },
+  };
+  vm.runInNewContext(code, {
+    exports, window, require: (id: string) => modules[id] ?? {}, setTimeout: () => {},
+    navigator: { clipboard: { writeText: (text: string) => { copied = text; } } },
+  });
+  const render = () => {
+    controls.clear();
+    cursor = 0;
+    poll = undefined;
+    exports.RemoteControlPage({ running: false, pending: false });
+  };
+  const reply = async (action: string, next: unknown) => {
+    const request = requests.shift();
+    assert.equal(request?.action, action);
+    request!.resolve(next);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    render();
+  };
+  const active = (url: string) => ({
+    enabled: true, running: true, tunnel: { enabled: true, mode: "quick", online: !!url, publicUrl: url },
+  });
+  render();
+  await reply("status", active("A"));
+  void poll!();
+  await reply("status", active(""));
+  assert.equal(controls.has("复制地址 A"), false);
+  void poll!();
+  await reply("status", active("B"));
+  controls.get("复制地址 B").onClick();
+  assert.equal(copied, "B");
+  void poll!();
+  const stale = requests.shift()!;
+  controls.get("启用远程控制").onToggle();
+  await reply("disable", { enabled: false, running: false });
+  requests.push(stale);
+  await reply("status", active("A"));
+  assert.equal(controls.get("启用远程控制").on, false);
+  assert.ok(poll, "关闭后仍需发现其他窗口的启用操作");
+  window.dispatchEvent(new Event("focus"));
+  await reply("status", active("C"));
+  assert.equal(controls.get("启用远程控制").on, true);
+  assert.ok(controls.has("复制地址 C"));
+  window.dispatchEvent(new Event("codex-plus-remote-control-changed"));
+  await reply("status", { enabled: false, running: false });
+  assert.equal(controls.get("启用远程控制").on, false);
+  controls.get("启用远程控制").onToggle();
+  window.dispatchEvent(new Event("codex-plus-remote-control-changed"));
+  assert.deepEqual(requests.map(r => r.action), ["enable"]);
+  await reply("enable", active("D"));
+  await reply("status", { enabled: false, running: false });
+  assert.equal(controls.get("启用远程控制").on, false);
+});
+
+test("Codex 内远控页也丢弃开关操作前发出的旧状态快照", async () => {
+  const source = await read("../../../assets/inject/renderer-inject/45-remote-control-page.js");
+  const requests: Array<(value: unknown) => void> = [];
+  const { state, poll, run } = new Function("postJson", "document", `
+    ${source}
+    renderCodexPlusRemotePage = () => {};
+    return { state: codexPlusRemotePageState, poll: codexPlusRemotePoll, run: codexPlusRemoteRun };
+  `)(() => new Promise(resolve => requests.push(resolve)), { querySelector: () => ({}) });
+  poll();
+  poll();
+  assert.equal(requests.length, 1);
+  const stale = requests.shift()!;
+  const close = run("disable");
+  requests.shift()!({ status: "ok", enabled: false });
+  await close;
+  poll();
+  stale({ status: "ok", enabled: true });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(state.data.enabled, false);
+  assert.ok(state.pollRequest);
+  requests.shift()!({ status: "ok", enabled: true });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(state.data.enabled, true);
+  assert.equal(state.pollRequest, null);
+});
 
 test("远程控制页挂在侧栏 Codex 下面、紧跟「微信连接」，⌘K 仍能搜到，并在路由表中渲染", async () => {
   const app = readAppSource();

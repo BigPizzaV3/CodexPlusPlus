@@ -1,11 +1,121 @@
 use codex_plus_core::script_market::{
-    download_script, fetch_market_manifest, market_package_request, market_scripts_payload,
+    download_script, fetch_market_manifest, install_market_script_content, market_package_request, market_scripts_payload,
     parse_market_manifest,
 };
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[test]
+fn single_file_updates_and_deletes_leave_the_original_intact_on_error() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("user_scripts.json");
+    let manager = UserScriptManager::new(root.path().join("builtin"), root.path().join("user"), &config);
+    let manifest = parse_market_manifest(json!({"scripts":[
+        {"id":"note","name":"Note","version":"1","script_url":"https://fixture.invalid/one"},
+        {"id":"note","name":"Note","version":"2","script_url":"https://fixture.invalid/two"}
+    ]})).unwrap();
+    install_market_script_content(&manager, &manifest.scripts[0], b"// v1").unwrap();
+    let lock = root.path().join("user_scripts.json.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(install_market_script_content(&manager, &manifest.scripts[1], b"// v2").is_err());
+    assert_eq!(manager.load_config().market["user:market-note.js"].version, "1");
+    assert!(manager.build_enabled_bundle().unwrap().contains("// v1"));
+    std::fs::remove_dir(&lock).unwrap();
+    let malformed = json!({"market":{"user:market-note.js":{"id":"note"}}}).to_string();
+    std::fs::write(&config, &malformed).unwrap();
+    assert!(install_market_script_content(&manager, &manifest.scripts[1], b"// v2").is_err());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), malformed);
+    std::fs::write(&config, "{").unwrap();
+    assert!(manager.delete_user_script_with_trash("user:market-note.js", &root.path().join("trash")).is_err());
+    assert_eq!(std::fs::read_to_string(manager.user_dir().join("market-note.js")).unwrap(), "// v1");
+}
+
+#[test]
+fn interrupted_installs_finish_only_after_the_metadata_was_committed() {
+    use sha2::{Digest, Sha256};
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("scripts.json");
+        let manager = UserScriptManager::new(root.path().join("builtin"), root.path().join("user"), &config);
+        let manifest = parse_market_manifest(json!({"scripts":[
+            {"id":"note","name":"Note","version":"1","script_url":"https://fixture.invalid/one"},
+            {"id":"note","name":"Note","version":"2","script_url":"https://fixture.invalid/two"}
+        ]})).unwrap();
+        install_market_script_content(&manager, &manifest.scripts[0], b"// old").unwrap();
+        let original = std::fs::read(&config).unwrap();
+        install_market_script_content(&manager, &manifest.scripts[1], b"// new").unwrap();
+        let latest = std::fs::read(&config).unwrap();
+        if !committed {
+            std::fs::write(&config, original).unwrap();
+        }
+        let nonce = uuid::Uuid::new_v4();
+        let candidate = manager.user_dir().join(format!(".codexpp-market-{nonce}"));
+        let receipt = root.path().join("scripts.json.market-pending");
+        std::fs::write(manager.user_dir().join("market-note.js"), "// old").unwrap();
+        std::fs::write(&candidate, "// new").unwrap();
+        std::fs::write(&receipt, json!({
+            "id":"note", "nonce":nonce.to_string(),
+            "previous_digest":format!("{:x}", Sha256::digest(b"// old")),
+            "config_digest":format!("{:x}", Sha256::digest(latest))
+        }).to_string()).unwrap();
+        let bundle = manager.build_enabled_bundle().unwrap();
+        assert!(bundle.contains(if committed { "// new" } else { "// old" }));
+        let inventory = manager.inventory().unwrap();
+        assert_eq!(inventory["scripts"][0]["version"], if committed { "2" } else { "1" });
+        assert_eq!(inventory["scripts"][0]["filesModified"], false);
+        assert!(!receipt.exists() && !candidate.exists());
+    }
+}
+
+#[test]
+fn market_ids_are_distinct_even_when_the_legacy_filename_is_already_taken() {
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let manager = UserScriptManager::new(root.path().join("builtin"), root.path().join("user"), root.path().join("scripts.json"));
+        let manifest = parse_market_manifest(json!({"scripts":[
+            {"id":"note.blue","name":"Dot","version":"1","script_url":"https://fixture.invalid/dot"},
+            {"id":"note-blue","name":"Dash","version":"1","script_url":"https://fixture.invalid/dash"},
+            {"id":"Note-blue","name":"Capital","version":"1","script_url":"https://fixture.invalid/capital"}
+        ]})).unwrap();
+        let dot = &manifest.scripts[0];
+        install_market_script_content(&manager, dot, b"// dot").unwrap();
+        if legacy {
+            let old = manager.user_script_path_for_market_id(&dot.id);
+            let key = format!("user:{}", old.file_name().unwrap().to_string_lossy());
+            let mut config = manager.load_config();
+            let record = config.market.remove(&key).unwrap();
+            config.market.insert("user:market-note-blue.js".into(), record);
+            config.scripts.remove(&key);
+            std::fs::rename(old, manager.user_dir().join("market-note-blue.js")).unwrap();
+            manager.save_config(&config).unwrap();
+        }
+        let path = manager.user_script_path_for_market_id(&dot.id);
+        let key = format!("user:{}", path.file_name().unwrap().to_string_lossy());
+        manager.set_script_enabled(&key, false).unwrap();
+        install_market_script_content(&manager, &manifest.scripts[1], b"// dash").unwrap();
+        install_market_script_content(&manager, &manifest.scripts[2], b"// capital").unwrap();
+        install_market_script_content(&manager, dot, b"// dot updated").unwrap();
+        let config = manager.load_config();
+        assert_eq!(config.market.len(), 3);
+        assert!(!config.scripts[&key]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "// dot updated");
+        let bundle = manager.build_enabled_bundle().unwrap();
+        assert!(bundle.contains("// dash") && bundle.contains("// capital") && !bundle.contains("// dot"));
+        let listing = market_scripts_payload(&manager, &manifest, "ok", "");
+        assert!(listing["scripts"].as_array().unwrap().iter().all(|item| item["installed"] == true));
+        // 旧记录与新记录同时声称拥有同一 id 时，不能猜测应该替换哪份。
+        let mut ambiguous = config;
+        let duplicate = ambiguous.market[&key].clone();
+        ambiguous.market.insert("user:market-duplicate.js".into(), duplicate);
+        manager.save_config(&ambiguous).unwrap();
+        assert!(install_market_script_content(&manager, dot, b"// ambiguous").is_err());
+        assert_eq!(manager.load_config(), ambiguous);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "// dot updated");
+    }
+}
 
 // 脚本市场改走统一代理客户端后（#1329 / #1339），回环地址仍需直连，
 // 即便进程里设置了 HTTPS_PROXY 也不能把本地请求送进代理。

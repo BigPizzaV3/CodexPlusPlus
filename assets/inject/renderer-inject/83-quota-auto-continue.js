@@ -169,7 +169,9 @@
     if (raw.selected && typeof raw.selected === "object") {
       for (const [id, entry] of Object.entries(raw.selected)) {
         if (!id || !entry || typeof entry !== "object") continue;
+        if (entry.hostId != null && entry.hostId !== "local") continue;
         selected[id] = {
+          hostId: "local",
           selectionId: typeof entry.selectionId === "string" && entry.selectionId
             ? entry.selectionId : `legacy-${Number(entry.selectedAtMs) || 0}`,
           selectedAtMs: Number(entry.selectedAtMs) || 0,
@@ -180,6 +182,7 @@
                 kind: entry.waiting.kind === "gateway429" ? "gateway429" : "direct",
                 confirmed: entry.waiting.confirmed === true,
                 model: typeof entry.waiting.model === "string" ? entry.waiting.model : "",
+                route: typeof entry.waiting.route === "string" ? entry.waiting.route : "",
                 lastAvailabilityState: typeof entry.waiting.lastAvailabilityState === "string" ? entry.waiting.lastAvailabilityState : "unknown",
                 lastSource: typeof entry.waiting.lastSource === "string" ? entry.waiting.lastSource : null,
                 resetAtMs: typeof entry.waiting.resetAtMs === "number" && Number.isFinite(entry.waiting.resetAtMs) ? entry.waiting.resetAtMs : null,
@@ -321,6 +324,7 @@
         const existing = state.selected[threadId];
         if (!existing) {
           state.selected[threadId] = {
+            hostId: "local",
             selectionId: `${ownerId}-${++selectionSeq}`,
             selectedAtMs: deps.now(),
             waiting: null,
@@ -372,8 +376,8 @@
       sync();
     }
 
-    async function inspectThread(threadId, { forceTurns = false, prepareSend = false } = {}) {
-      const meta = await deps.readThreadMeta(threadId, prepareSend);
+    async function inspectThread(threadId, { forceTurns = false, prepareSend = false, checkedModel = "" } = {}) {
+      const meta = await deps.readThreadMeta(threadId, prepareSend, checkedModel);
       if (!meta || meta.exists === false) {
         inspectCache.delete(threadId);
         return { eligible: false, exists: false, meta: null, turns: null, lastTurn: null, failureKind: "none" };
@@ -388,7 +392,7 @@
       if (!forceTurns && !busy && cached && cached.updatedAt !== null && meta.updatedAt !== null && cached.updatedAt === meta.updatedAt) {
         turns = cached.turns;
       } else {
-        turns = await deps.readThreadTurns(threadId, meta.client);
+        turns = meta.preparedTurns || await deps.readThreadTurns(threadId, meta.client);
         if (!Array.isArray(turns)) turns = [];
         // updatedAt 只精确到秒，运行中的一轮可能在同一秒内失败；只缓存已经结束的结果。
         const settled = turns.length && ["completed", "failed", "interrupted"].includes(turns[turns.length - 1]?.status);
@@ -424,14 +428,14 @@
       return turns.some((turn) => turn?.status === "completed" || turn?.madeProgress === true);
     }
 
-    async function processThread(threadId) {
+    async function processThread(threadId, rechecked = null) {
       if (!deps.isEnabled() || !deps.isCurrent()) return;
       let state = loadState();
       let entry = state.selected[threadId];
       if (!entry || entry.stopped) return;
       const { selectionId } = entry;
 
-      const info = await inspectThread(threadId, { forceTurns: false });
+      const info = rechecked || await inspectThread(threadId, { forceTurns: false });
       if (!deps.isEnabled() || !deps.isCurrent()) return;
 
       // 重新读取存储避免覆盖用户同时做的取消操作。
@@ -489,8 +493,10 @@
         return;
       }
 
-      const existingWaiting = entry.waiting && entry.waiting.turnId === turnId ? entry.waiting : null;
       const model = info.meta.model || "";
+      const route = info.meta.route || "";
+      const existingWaiting = entry.waiting?.turnId === turnId && entry.waiting.kind === info.failureKind
+        && entry.waiting.model === model && entry.waiting.route === route ? entry.waiting : null;
       const rawQuota = await deps.checkQuota(model);
       if (!deps.isEnabled() || !deps.isCurrent()) return;
 
@@ -547,6 +553,7 @@
         kind: info.failureKind,
         confirmed: true,
         model,
+        route,
         lastAvailabilityState: quota.state,
         lastSource: quota.source,
         resetAtMs: quota.resetAtMs,
@@ -564,7 +571,7 @@
       if (entry.lastAutoContinuedAtMs && deps.now() - entry.lastAutoContinuedAtMs < minGapMs) return;
 
       // 先恢复未加载会话、检查执行状态，再读最后一轮。落盘到发起请求之间不再等待。
-      const verify = await inspectThread(threadId, { forceTurns: true, prepareSend: true });
+      const verify = await inspectThread(threadId, { forceTurns: true, prepareSend: true, checkedModel: model });
       if (!deps.isEnabled() || !deps.isCurrent()) return;
       if (!verify.eligible || !verify.exists || !verify.meta) return;
       if (verify.meta.archived || verify.meta.ephemeral || verify.meta.local === false
@@ -574,6 +581,12 @@
       const freshState = loadState();
       const freshEntry = freshState.selected[threadId];
       if (freshEntry?.selectionId !== selectionId || freshEntry.stopped || freshState.handledTurnIds.includes(turnId)) return;
+      // 恢复未加载会话或用户改模型后，旧读数和之前的 429 确认都不能跨路由沿用。
+      // 在同一把执行锁内仅补查一次，若仍在变化就留给下次轮询。
+      if ((verify.meta.model || "") !== model || (verify.meta.route || "") !== route) {
+        if (!rechecked && (!model || verify.meta.model)) return processThread(threadId, verify);
+        return;
+      }
 
       // 发送前先把已处理的轮次 id 落盘：发送结果不明或抛错也绝不重发。
       freshState.handledTurnIds.push(turnId);
@@ -588,7 +601,7 @@
 
       const text = deps.continueText();
       try {
-        await deps.sendContinue(threadId, text, { client: verify.meta.client, selectionId, turnId });
+        await deps.sendContinue(threadId, text, { client: verify.meta.client, selectionId, turnId, model });
         const latest = getEntry(threadId);
         if (!deps.isEnabled() || !deps.isCurrent() || latest?.selectionId !== selectionId || latest.stopped) return;
         const displayTitle = freshEntry.title || `#${threadId.slice(-8)}`;
@@ -722,8 +735,22 @@
       || /[\\/]archived_sessions[\\/]/.test(String(thread?.path || ""));
   }
 
+  function quotaAutoContinueThreadFlags(thread, state) {
+    const requests = [
+      ...(Array.isArray(state?.requests) ? state.requests : []),
+      ...(Array.isArray(thread.requests) ? thread.requests : []),
+    ];
+    return {
+      archived: quotaAutoContinueArchived(thread) || state?.archived === true || state?.isArchived === true,
+      shared: state?.threadAccess === "shared" || thread.threadAccess === "shared",
+      local: (state?.hostId == null || state.hostId === "local") && (thread.hostId == null || thread.hostId === "local"),
+      running: state?.threadRuntimeStatus?.type === "active" || thread.status?.type === "active",
+      hasPendingRequests: requests.some((req) => req && req.completed !== true),
+    };
+  }
+
   // 临时读不到（刚启动、连接断开）一律抛出，由轮询退避重试；只有确实没有这个会话才返回 exists: false。
-  async function quotaAutoContinueReadThreadMeta(threadId, prepareSend = false) {
+  async function quotaAutoContinueReadThreadMeta(threadId, prepareSend = false, checkedModel = "", resumed = null) {
     const client = await quotaAutoContinueLocalClient();
     if (!client) throw new Error("本机会话服务不可用");
     let state = null;
@@ -743,19 +770,13 @@
       throw error;
     }
     if (!thread || thread.id !== threadId) return { exists: false };
-    const archived = quotaAutoContinueArchived(thread) || state?.archived === true || state?.isArchived === true;
-    const shared = state?.threadAccess === "shared" || thread.threadAccess === "shared";
-    const local = (state?.hostId == null || state.hostId === "local")
-      && (thread.hostId == null || thread.hostId === "local");
-    const active = state?.threadRuntimeStatus?.type === "active" || thread.status?.type === "active";
-    const requests = [
-      ...(Array.isArray(state?.requests) ? state.requests : []),
-      ...(Array.isArray(thread?.requests) ? thread.requests : []),
-    ];
-    const hasPendingRequests = requests.some((req) => req && req.completed !== true);
-    if (prepareSend && thread.status?.type === "notLoaded" && local && !shared && !archived
-        && !thread.ephemeral && thread.canAcceptDirectInput !== false && !active && !hasPendingRequests) {
-      await client.sendRequest("thread/resume", { threadId, excludeTurns: true });
+    let flags = quotaAutoContinueThreadFlags(thread, state);
+    const prepare = prepareSend && flags.local && !flags.shared && !flags.archived
+      && !thread.ephemeral && thread.canAcceptDirectInput !== false && !flags.running && !flags.hasPendingRequests;
+    if (prepare && !resumed && thread.status?.type === "notLoaded") {
+      const result = await client.sendRequest("thread/resume", { threadId, excludeTurns: true });
+      if (result?.thread?.id && result.thread.id !== threadId) return { exists: false };
+      return quotaAutoContinueReadThreadMeta(threadId, true, checkedModel, result || {});
     }
     let execution = null;
     if (typeof client.getThreadExecutionState === "function") {
@@ -765,24 +786,40 @@
         if (prepareSend) throw error;
       }
     }
-    const running = active || Boolean(execution?.activeTurnId) || execution?.inProgress === true;
+    const executing = Boolean(execution?.activeTurnId) || execution?.inProgress === true;
+    let preparedTurns = null;
+    if (prepare && !executing) {
+      // 读执行状态和历史时也能切换模型，最后取一次原生会话选择，复用本次已读取的失败轮。
+      preparedTurns = await quotaAutoContinueReadThreadTurns(threadId, client);
+      state = await codexPlusRemoteConversation(client, threadId);
+      flags = quotaAutoContinueThreadFlags(thread, state);
+    }
     const settings = state?.latestThreadSettings;
-    const model = settings?.model ?? state?.latestModel ?? thread.model ?? "";
+    // 恢复结果可补全旧的内存记录，但不能覆盖查额期间用户新选的模型。
+    const selected = settings?.model || state?.latestModel || "";
+    const restored = selected && selected !== checkedModel ? null : resumed;
+    const model = restored?.model || restored?.thread?.model || selected || thread.model || "";
+    const backend = typeof codexPlusBackendSettings === "object" ? codexPlusBackendSettings : null;
+    const route = JSON.stringify([
+      settings?.modelProvider || state?.modelProvider || "",
+      restored?.modelProvider || restored?.thread?.modelProvider || thread.modelProvider || "",
+      backend?.relayProfilesEnabled, backend?.activeRelayId, backend?.activeAggregateRelayId,
+      backend?.activeRelayCodexProvider, backend?.modelCatalogSourceIdentity, backend?.modelCatalogFingerprint,
+    ]);
     const title = String(thread.name || state?.title || thread.preview || "").trim();
     return {
       client: prepareSend ? client : null,
+      preparedTurns,
       exists: true,
-      archived,
+      ...flags,
       ephemeral: thread.ephemeral === true,
-      local,
-      shared,
       canAcceptDirectInput: thread.canAcceptDirectInput !== false,
-      running,
-      hasPendingRequests,
+      running: flags.running || executing,
       updatedAt: thread.updatedAt ?? state?.updatedAt ?? null,
       statusType: thread.status?.type || state?.threadRuntimeStatus?.type || "idle",
       historyMode: thread.historyMode || null,
-      model: String(model || ""),
+      model: String(model).trim(),
+      route,
       title,
     };
   }
@@ -843,7 +880,7 @@
     };
   }
 
-  async function quotaAutoContinueSendContinue(threadId, text, { client, selectionId, turnId }) {
+  async function quotaAutoContinueSendContinue(threadId, text, { client, selectionId, turnId, model }) {
     const entry = quotaAutoContinueController.getEntry(threadId);
     if (!quotaAutoContinueEnabled() || !codexPlusInjectionStillCurrent()
         || entry?.selectionId !== selectionId || entry.stopped || entry.lastAutoContinuedTurnId !== turnId) {
@@ -851,6 +888,7 @@
     }
     await client.sendRequest("turn/start", {
       threadId,
+      ...(model ? { model } : {}),
       input: [{ type: "text", text }],
     });
     // 这一轮已经开始，撤掉「等待额度恢复」的浮标。
@@ -900,15 +938,11 @@
   }
 
   function quotaAutoContinueCurrentThreadId() {
-    if (typeof currentSessionRef === "function") {
-      const id = currentSessionRef()?.session_id;
-      if (id) return String(id);
-    }
-    if (typeof locationThreadId === "function") {
-      const id = locationThreadId();
-      if (id) return String(id);
-    }
-    return "";
+    const ref = typeof currentSessionRef === "function" ? currentSessionRef() : null;
+    const id = ref?.session_id || (typeof locationThreadId === "function" ? locationThreadId() : "");
+    if (!id) return "";
+    if (ref && "host_id" in ref) return ref.host_id === "local" ? String(id) : "";
+    return window.location?.pathname === `/local/${id}` ? String(id) : "";
   }
 
   /** 确保不与 81-capacity-auto-retry.js 的浮标重叠。 */
@@ -956,8 +990,9 @@
     action.style.cssText = "display:none;cursor:pointer;color:inherit;background:transparent;border:0;font:inherit;text-decoration:underline;padding:0;white-space:nowrap";
     action.addEventListener("click", () => {
       const kind = action.dataset.actionKind || "";
-      const threadId = action.dataset.threadId || quotaAutoContinueCurrentThreadId();
-      if (!threadId) return;
+      const threadId = action.dataset.threadId;
+      if (!threadId || !quotaAutoContinueEnabled() || threadId !== quotaAutoContinueCurrentThreadId()
+          || threadId !== quotaAutoContinueCurrentView.threadId) return;
       if (kind === "enable") {
         quotaAutoContinueController.setSelected(threadId, true, quotaAutoContinueCurrentView.title);
         void quotaAutoContinueController.tick();
@@ -1073,7 +1108,8 @@
         isQuotaFailed = true;
       } else if (info.eligible && info.lastTurn && info.failureKind === "gateway429") {
         const entry = quotaAutoContinueController.getEntry(threadId);
-        if (entry?.waiting?.turnId === info.lastTurn.id && entry.waiting.confirmed) {
+        if (entry?.waiting?.turnId === info.lastTurn.id && entry.waiting.confirmed
+            && entry.waiting.model === info.meta?.model && entry.waiting.route === info.meta?.route) {
           isQuotaFailed = true;
           resetAtMs = entry.waiting.resetAtMs ?? null;
         } else {
@@ -1101,7 +1137,8 @@
   /**
    * 会话行「…」菜单自绘项：显示是否已选中，点一下切换；通过订阅集实时刷新，避免缓存菜单打勾状态过期。
    */
-  function renderQuotaAutoContinueRowAction({ container, session_id, title, close }) {
+  function renderQuotaAutoContinueRowAction({ container, row, session_id, host_id, title, close }) {
+    if (!row || !session_id || host_id !== "local") { container.hidden = true; return; }
     const button = document.createElement("button");
     button.type = "button";
     button.setAttribute("role", "menuitemcheckbox");
@@ -1134,8 +1171,13 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
+      const current = row.isConnected && sessionRefFromRow(row);
+      if (!quotaAutoContinueEnabled() || current?.host_id !== host_id || current?.session_id !== session_id) {
+        close?.();
+        return;
+      }
       const next = !quotaAutoContinueController.isSelected(session_id);
-      quotaAutoContinueController.setSelected(session_id, next, title);
+      quotaAutoContinueController.setSelected(session_id, next, current.title || title);
       update();
       if (next) void quotaAutoContinueController.tick();
       close?.();

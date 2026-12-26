@@ -331,7 +331,9 @@ pub(crate) fn request_purpose(request: &Value) -> Option<RequestPurpose> {
 #[serde(rename_all = "camelCase")]
 pub struct RequestLogEntry {
     pub id: String,
+    #[serde(default)]
     pub timestamp_ms: u64,
+    #[serde(default)]
     pub started_at_ms: u64,
     pub duration_ms: u64,
     pub method: String,
@@ -346,6 +348,9 @@ pub struct RequestLogEntry {
     pub upstream_model: String,
     pub relay_id: String,
     pub relay_name: String,
+    /// 实际发送时的登录身份摘要。账号槽位和供应商短 ID 均可复用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identity: Option<String>,
     pub wire_api: String,
     pub attempts: u32,
     pub auto_retries: u32,
@@ -437,6 +442,39 @@ impl RequestLogEntry {
         self.payload_shrunk = self.payload_shrunk.or(other.payload_shrunk);
     }
 
+    /// 连接失败时没有上游响应携带的 trace，保留发送前登记的最后一家及累计尝试。
+    fn merge_running_attempts(&mut self, running: &Self) {
+        if running.attempts > self.attempts {
+            self.attempts = running.attempts;
+            self.upstream_started_at_ms = running.upstream_started_at_ms;
+            self.stream = running.stream;
+            if !running.relay_id.is_empty() {
+                self.relay_id.clone_from(&running.relay_id);
+                self.relay_name.clone_from(&running.relay_name);
+                self.account_identity.clone_from(&running.account_identity);
+                self.upstream_model.clone_from(&running.upstream_model);
+                self.wire_api.clone_from(&running.wire_api);
+            }
+        }
+        if self.account_identity.is_none() && (self.relay_id.is_empty() || self.relay_id == running.relay_id) {
+            self.account_identity.clone_from(&running.account_identity);
+        }
+        if running.auto_retries > self.auto_retries {
+            self.auto_retries = running.auto_retries;
+            let mut reasons = running.retry_reasons.clone();
+            reasons.extend(self.retry_reasons.drain(..).filter(|reason| !running.retry_reasons.contains(reason)));
+            self.retry_reasons = reasons;
+        }
+        if self.attempt_details.len() < running.attempt_details.len() {
+            self.attempt_details.clone_from(&running.attempt_details);
+        } else if self.attempt_details.len() == running.attempt_details.len() {
+            // 同一份重试摘要从协议层返回时仍按候选内编号，保留派发时记录的跨候选序号。
+            for (detail, live) in self.attempt_details.iter_mut().zip(&running.attempt_details) {
+                detail.attempt = detail.attempt.max(live.attempt);
+            }
+        }
+    }
+
     pub fn new_id(started_at_ms: u64) -> String {
         let sequence = ENTRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         format!("{started_at_ms}-{sequence}")
@@ -457,6 +495,19 @@ impl RequestLogEntry {
             self.model.trim()
         } else {
             self.upstream_model.trim()
+        }
+    }
+
+    fn start_time_ms(&self) -> u64 {
+        if self.started_at_ms > 0 { self.started_at_ms } else { self.timestamp_ms }
+    }
+
+    /// 已完成的请求按完成时间归入用量和明细，进行中按开始时间；旧日志可能只存一个时间。
+    pub(crate) fn usage_timestamp_ms(&self) -> u64 {
+        if self.state.as_deref() == Some("running") || self.timestamp_ms == 0 {
+            self.start_time_ms()
+        } else {
+            self.timestamp_ms
         }
     }
 
@@ -530,13 +581,29 @@ fn live_requests() -> &'static std::sync::Mutex<std::collections::BTreeMap<Strin
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-fn live_cancels() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
-> {
-    static CANCELS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+struct RequestControl {
+    cancel: tokio::sync::watch::Sender<bool>,
+    route: Option<crate::gateway::activity::RouteRecorder>,
+}
+
+fn live_controls() -> &'static std::sync::Mutex<std::collections::HashMap<String, RequestControl>> {
+    static CONTROLS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, RequestControl>>,
     > = std::sync::OnceLock::new();
-    CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    CONTROLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 同一外部请求可能先试压缩模型，再回退主模型。只结算最终返回给客户端的那次选路。
+pub(crate) fn defer_running_route(
+    id: &str,
+    route: crate::gateway::activity::RouteRecorder,
+) -> Option<crate::gateway::activity::RouteRecorder> {
+    let mut controls = live_controls().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(control) = controls.get_mut(id) {
+        control.route = Some(route);
+        return None;
+    }
+    Some(route)
 }
 
 /// 在请求日志里手动取消一条进行中的请求（#3250）。
@@ -546,11 +613,11 @@ pub fn cancel_live_request(id: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let sender = live_cancels()
+    let sender = live_controls()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(trimmed)
-        .cloned();
+        .map(|control| control.cancel.clone());
     let Some(sender) = sender else {
         return false;
     };
@@ -565,11 +632,11 @@ pub async fn wait_cancelled(id: Option<&str>) {
     let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
         return std::future::pending().await;
     };
-    let rx = live_cancels()
+    let rx = live_controls()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(id)
-        .map(tokio::sync::watch::Sender::subscribe);
+        .map(|control| control.cancel.subscribe());
     let Some(mut rx) = rx else {
         return std::future::pending().await;
     };
@@ -589,13 +656,14 @@ pub fn start_request(entry: &RequestLogEntry) {
     let mut live = live_requests()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut cancels = live_cancels()
+    let mut controls = live_controls()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     live.insert(entry.id.clone(), entry.clone());
-    cancels
-        .entry(entry.id.clone())
-        .or_insert_with(|| tokio::sync::watch::channel(false).0);
+    controls.entry(entry.id.clone()).or_insert_with(|| RequestControl {
+        cancel: tokio::sync::watch::channel(false).0,
+        route: None,
+    });
 }
 
 pub(crate) fn mark_local_rejection(id: &str) {
@@ -625,21 +693,23 @@ pub(crate) fn update_running_context(id: &str, body: &Value) {
 
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
-    // 网关按响应头记了成功的流：这里拿到最终结果，半途断流补记 Key 失败（#3563）。
+    // 此处拿到流的最终结果，网关据此一次性结算 Key 健康（#3563）。
     crate::gateway::pipeline::settle_stream(
         &entry.id,
         entry.success,
         entry.stream_outcome.as_deref(),
     );
-    let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
-    if let Ok(mut cancels) = live_cancels().lock() {
-        cancels.remove(&entry.id);
+    let control = live_controls().lock().unwrap_or_else(|error| error.into_inner()).remove(&entry.id);
+    if let Some(route) = control.and_then(|control| control.route) {
+        route.finish_delivery(entry);
     }
+    let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
     let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
         // 请求体统计由协议代理直接写进进行中条目（#3879），调用方快照里没有时从这里补。
         // 要在下面按字段移走 recorded 之前做。
         logged.merge_payload_stats_from(&recorded);
+        logged.merge_running_attempts(&recorded);
         logged.context_summary = logged.context_summary.or(recorded.context_summary);
         logged.route = logged.route.or(recorded.route);
         logged.locally_rejected |= recorded.locally_rejected;
@@ -676,6 +746,8 @@ pub fn update_running(entry: &RequestLogEntry) {
         && let Some(current) = live.get_mut(&entry.id)
     {
         let mut updated = entry.clone();
+        // 200 响应头可以公开，成败要等响应正文和下游交付结束后由 finish_request 确认。
+        updated.success = false;
         // 预读/转发会直接发布进度，调用方持有的快照可能尚未同步，不能将其清掉。
         updated.first_token_ms = current.first_token_ms.or(updated.first_token_ms);
         updated.estimated_output_tokens = current
@@ -688,6 +760,7 @@ pub fn update_running(entry: &RequestLogEntry) {
         updated.locally_rejected |= current.locally_rejected;
         updated.context_summary = current.context_summary.take().or(updated.context_summary);
         updated.merge_payload_stats_from(current);
+        updated.merge_running_attempts(current);
         *current = updated;
     }
 }
@@ -704,6 +777,9 @@ pub(crate) fn update_running_payload_stats(id: &str, trace: &RequestTrace) {
 
 /// 选定真实上游后只更新路由；不触碰预读/转发已发布的首字、阶段和输出估算。
 pub(crate) fn update_running_route(id: &str, trace: &RequestTrace, stream: bool) {
+    if crate::gateway::pipeline::stage_running_route(id, trace, stream) {
+        return;
+    }
     if let Ok(mut live) = live_requests().lock()
         && let Some(entry) = live.get_mut(id)
     {
@@ -712,6 +788,28 @@ pub(crate) fn update_running_route(id: &str, trace: &RequestTrace, stream: bool)
         entry.upstream_model = trace.upstream_model.clone();
         entry.wire_api = trace.wire_api.clone();
         entry.stream = stream;
+    }
+}
+
+pub(crate) fn publish_gateway_attempt(
+    id: &str,
+    trace: &RequestTrace,
+    stream: bool,
+    account_identity: Option<&str>,
+) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.account_identity = account_identity.map(str::to_owned);
+        entry.relay_id.clone_from(&trace.relay_id);
+        entry.relay_name.clone_from(&trace.relay_name);
+        entry.upstream_model.clone_from(&trace.upstream_model);
+        entry.wire_api.clone_from(&trace.wire_api);
+        entry.stream = stream;
+        entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+        entry.attempts = trace.attempts;
+        entry.auto_retries = trace.auto_retries;
+        entry.retry_reasons.clone_from(&trace.retry_reasons);
     }
 }
 
@@ -753,6 +851,9 @@ pub fn update_running_retry(
     auto_retries: u32,
     retry_reasons: Vec<String>,
 ) {
+    if crate::gateway::pipeline::stage_running_retry(id, attempts, auto_retries, &retry_reasons) {
+        return;
+    }
     if let Ok(mut live) = live_requests().lock()
         && let Some(entry) = live.get_mut(id)
     {
@@ -772,10 +873,11 @@ pub fn update_running_output_estimate(id: &str, tokens: u64) {
 }
 
 /// 记录一次失败尝试摘要；进行中的请求详情即可看到重试原因。
-pub fn update_running_attempt_detail(id: &str, detail: RequestAttemptDetail) {
+pub fn update_running_attempt_detail(id: &str, mut detail: RequestAttemptDetail) {
     if let Ok(mut live) = live_requests().lock()
         && let Some(entry) = live.get_mut(id)
     {
+        detail.attempt = entry.attempts.max(detail.attempt);
         entry.attempt_details.push(detail);
     }
 }
@@ -972,39 +1074,35 @@ fn trim_request_log(
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
 pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
-    let mut entries = read_request_logs_at(&request_log_path(), limit)?;
-    entries.extend(running_requests());
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
-    entries.truncate(limit);
-    Ok(entries)
+    Ok(read_request_log_page(limit, &RequestLogFilter::default())?.entries)
 }
 
 /// 请求日志的筛选条件（从用量统计点进来时用）：空的不筛。
 #[derive(Clone, Debug, Default)]
 pub struct RequestLogFilter {
-    /// 只要这个时间之后开始的请求。
+    /// 用量归属时间的下界（含）。
     pub since_ms: Option<u64>,
-    /// 不含此刻及之后开始的请求。
+    /// 用量归属时间的上界（不含）。
     pub until_ms: Option<u64>,
     pub agent: Option<String>,
     pub relay_id: Option<String>,
     /// 只要没有供应商归属（`relay_id` 为空）的请求：对应用量统计「按供应商」里的「未知」行，和不筛供应商是两回事。
     pub relay_unknown: bool,
-    /// 按用量统计的模型名（[`RequestLogEntry::usage_model`]）筛，忽略大小写。
+    /// 按用量统计的模型名（[`RequestLogEntry::usage_model`]）筛，空字符串只匹配未知模型。
     pub model: Option<String>,
 }
 
 impl RequestLogFilter {
     pub fn matches(&self, entry: &RequestLogEntry) -> bool {
-        let started = if entry.started_at_ms > 0 {
-            entry.started_at_ms
-        } else {
-            entry.timestamp_ms
-        };
-        self.since_ms.is_none_or(|since| started >= since)
-            && self.until_ms.is_none_or(|until| started < until)
+        let timestamp = entry.usage_timestamp_ms();
+        self.since_ms.is_none_or(|since| timestamp >= since)
+            && self.until_ms.is_none_or(|until| timestamp < until)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
-            && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
+            && self.relay_id.as_deref().is_none_or(|relay| {
+                entry.relay_id == relay
+                    || crate::gateway::credentials::usage_identity(&entry.relay_id, relay)
+                        .is_some_and(|identity| identity == entry.account_identity.as_deref().unwrap_or("legacy"))
+            })
             && (!self.relay_unknown || entry.relay_id.trim().is_empty())
             && self
                 .model
@@ -1040,6 +1138,8 @@ pub struct RequestLogCursor {
 pub struct RequestLogDelta {
     /// 新完成的请求 + 现在仍在进行的请求，按开始时间倒序。
     pub entries: Vec<RequestLogEntry>,
+    /// 所有新落盘行里最早的开始时间，包含被筛掉的记录。
+    pub oldest_ms: Option<u64>,
     /// 新的游标；没有新记录时和传入的相同。
     pub cursor: RequestLogCursor,
 }
@@ -1049,7 +1149,7 @@ pub fn read_request_log_page(limit: usize, filter: &RequestLogFilter) -> std::io
     let mut page = read_request_log_page_at(&request_log_path(), limit, filter)?;
     page.entries
         .extend(running_requests().into_iter().filter(|entry| filter.matches(entry)));
-    page.entries.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    page.entries.sort_by_key(|entry| std::cmp::Reverse(entry.start_time_ms()));
     if page.entries.len() > limit {
         page.entries.truncate(limit);
         page.more = true;
@@ -1071,7 +1171,8 @@ pub fn read_request_log_page_at(
         Err(error) => return Err(error),
     };
     let mut page = RequestLogPage::default();
-    let mut entries = VecDeque::with_capacity(limit.min(1024));
+    // 长请求可能很晚才追加。只保留开始时间最近的 limit 条，同毫秒时按物理顺序打破平局。
+    let mut entries = BTreeMap::new();
     let mut offset = 0u64;
     for raw in contents.split_inclusive(|byte| *byte == b'\n') {
         let start = offset;
@@ -1083,20 +1184,19 @@ pub fn read_request_log_page_at(
         let Ok(entry) = parse_log_entry(line) else {
             continue;
         };
-        if page.oldest_ms.is_none() {
-            page.oldest_ms = Some(entry.started_at_ms.max(1));
-        }
+        let started = entry.start_time_ms();
+        page.oldest_ms = Some(page.oldest_ms.unwrap_or(u64::MAX).min(started.max(1)));
         page.cursor = Some(RequestLogCursor { offset: start, id: entry.id.clone() });
         if !filter.matches(&entry) {
             continue;
         }
-        entries.push_back(entry);
+        entries.insert((started, start), entry);
         if entries.len() > limit {
-            entries.pop_front();
+            entries.pop_first();
             page.more = true;
         }
     }
-    page.entries = entries.into_iter().rev().collect();
+    page.entries = entries.into_values().rev().collect();
     Ok(page)
 }
 
@@ -1112,7 +1212,7 @@ pub fn read_request_logs_after(
     delta
         .entries
         .extend(running_requests().into_iter().filter(|entry| filter.matches(entry)));
-    delta.entries.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    delta.entries.sort_by_key(|entry| std::cmp::Reverse(entry.start_time_ms()));
     Ok(Some(delta))
 }
 
@@ -1144,7 +1244,7 @@ pub fn read_request_logs_after_at(
         Ok(entry) if entry.id == cursor.id => {}
         _ => return Ok(None),
     }
-    let mut delta = RequestLogDelta { entries: Vec::new(), cursor: cursor.clone() };
+    let mut delta = RequestLogDelta { cursor: cursor.clone(), ..Default::default() };
     let mut offset = cursor.offset + first_offset;
     for chunk in chunks {
         let start = offset;
@@ -1160,6 +1260,7 @@ pub fn read_request_logs_after_at(
         let Ok(entry) = parse_log_entry(line) else {
             continue;
         };
+        delta.oldest_ms = Some(delta.oldest_ms.unwrap_or(u64::MAX).min(entry.start_time_ms().max(1)));
         delta.cursor = RequestLogCursor { offset: start, id: entry.id.clone() };
         if filter.matches(&entry) {
             delta.entries.push(entry);
@@ -1527,20 +1628,29 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
 }
 
 pub fn clear_request_logs() -> std::io::Result<()> {
-    clear_request_logs_at(&request_log_path())
+    clear_log(&request_log_path(), true)
 }
 
 pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
+    clear_log(path, false)
+}
+
+fn clear_log(path: &Path, clear_captures: bool) -> std::io::Result<()> {
     let _guard = lock_request_log()?;
     let _lock = lock_request_log_file(path)?;
     let mut positions = CapturePositions::load(path)?;
     if !positions.committed.is_empty() {
         positions.invalidate(path)?;
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    let remove = || match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    if clear_captures {
+        crate::gateway::capture::clear_after_log_removal(remove)?;
+    } else {
+        remove()?;
     }
     invalidate_recent_tail_cache(path);
     Ok(())
@@ -1854,6 +1964,7 @@ mod tests {
             upstream_model: "gpt-6.1-sol".to_string(),
             relay_id: "relay-a".to_string(),
             relay_name: "供应商 4".to_string(),
+            account_identity: None,
             wire_api: "Responses".to_string(),
             attempts: 2,
             auto_retries: 1,
@@ -1883,6 +1994,34 @@ mod tests {
             inline_image_bytes: None,
             payload_shrunk: None,
         }
+    }
+
+    #[test]
+    fn final_usage_keeps_only_the_identity_of_the_actual_gateway_attempt() {
+        let mut running = entry("usage-account");
+        running.account_identity = Some("account-b".into());
+        let mut finished = entry("usage-account");
+        finished.merge_running_attempts(&running);
+        assert_eq!(finished.account_identity.as_deref(), Some("account-b"));
+        let saved = serde_json::to_value(&finished).unwrap();
+        assert_eq!(saved["accountIdentity"], "account-b");
+
+        // 终态已明确来自另一家时不能套上旧账号。较新的实际重试则连同供应商一起接管归属。
+        let mut other = entry("usage-account");
+        other.relay_id = "relay-other".into();
+        other.merge_running_attempts(&running);
+        assert!(other.account_identity.is_none());
+        running.attempts += 1;
+        other.merge_running_attempts(&running);
+        assert_eq!(other.relay_id, running.relay_id);
+        assert_eq!(other.account_identity, running.account_identity);
+
+        running.attempts += 1;
+        running.account_identity = None;
+        other.merge_running_attempts(&running);
+        assert!(other.account_identity.is_none());
+        let saved = serde_json::to_value(other).unwrap();
+        assert!(saved.get("accountIdentity").is_none());
     }
 
     #[test]
@@ -2128,6 +2267,76 @@ mod tests {
     }
 
     #[test]
+    fn page_keeps_latest_starts_but_cursor_tracks_last_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(REQUEST_LOG_FILE);
+        for index in 0..300 {
+            let mut fast = entry(&format!("fast-{index}"));
+            fast.started_at_ms = 100 + index;
+            fast.finish(fast.started_at_ms + 1);
+            append_request_log_at(&path, &fast).unwrap();
+        }
+        let filter = RequestLogFilter::default();
+        let before = read_request_log_page_at(&path, 300, &filter).unwrap();
+        let mut slow = entry("slow");
+        slow.started_at_ms = 30;
+        slow.finish(500);
+        append_request_log_at(&path, &slow).unwrap();
+        let delta = read_request_logs_after_at(&path, &filter, &before.cursor.unwrap()).unwrap().unwrap();
+        assert_eq!(delta.oldest_ms, Some(30));
+        for limit in [2, 300] {
+            let page = read_request_log_page_at(&path, limit, &filter).unwrap();
+            assert!(page.more);
+            assert_eq!(page.oldest_ms, Some(30));
+            assert_eq!(page.cursor.as_ref().unwrap().id, "slow");
+            assert_eq!(page.entries.len(), limit);
+            assert_eq!(page.entries[0].id, "fast-299");
+            assert_eq!(page.entries.last().unwrap().id, format!("fast-{}", 300 - limit));
+        }
+    }
+
+    #[test]
+    fn usage_and_logs_share_the_completion_day_across_midnight() {
+        use crate::gateway::usage::{UsageStore, local_day, record_entry_in};
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        let mut low = 1_790_000_000_000;
+        let previous_day = local_day(low);
+        let mut midnight = low + 90_000_000;
+        while low + 1 < midnight {
+            let middle = (low + midnight) / 2;
+            if local_day(middle) == previous_day {
+                low = middle;
+            } else {
+                midnight = middle;
+            }
+        }
+        let today = RequestLogFilter { since_ms: Some(midnight), ..Default::default() };
+        let yesterday = RequestLogFilter { until_ms: Some(midnight), ..Default::default() };
+        let mut row = entry("overnight");
+        row.started_at_ms = low;
+        row.timestamp_ms = midnight;
+        row.state = Some("running".into());
+        assert!(yesterday.matches(&row) && !today.matches(&row));
+        row.finish(midnight);
+        let path = temp.path().join(REQUEST_LOG_FILE);
+        append_request_log_at(&path, &row).unwrap();
+        record_entry_in(&store, &row).unwrap();
+        let summary = store.summary(&local_day(midnight), Some(1), &Default::default()).unwrap();
+        assert_eq!(summary.totals.calls, 1);
+        let current = read_request_log_page_at(&path, 1, &today).unwrap();
+        assert_eq!(current.entries[0].id, row.id);
+        assert!(read_request_log_page_at(&path, 1, &yesterday).unwrap().entries.is_empty());
+        for missing in ["startedAtMs", "timestampMs"] {
+            let mut legacy = serde_json::to_value(&row).unwrap();
+            legacy.as_object_mut().unwrap().remove(missing);
+            let legacy: RequestLogEntry = serde_json::from_value(legacy).unwrap();
+            assert_eq!(today.matches(&legacy), missing == "startedAtMs");
+            assert_eq!(yesterday.matches(&legacy), missing == "timestampMs");
+        }
+    }
+
+    #[test]
     fn page_filters_by_time_agent_provider_and_model() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("request-log.jsonl");
@@ -2164,6 +2373,13 @@ mod tests {
         let kimi = RequestLogFilter { model: Some("kimi-k2".to_string()), ..Default::default() };
         assert_eq!(ids(&read_request_log_page_at(&path, 10, &kimi).unwrap()), vec!["e2", "e1"], "模型名忽略大小写");
 
+        let unknown = RequestLogFilter { model: Some(String::new()), ..Default::default() };
+        let mut image = entry("image");
+        image.upstream_model.clear();
+        assert!(!unknown.matches(&image));
+        image.model = "  ".into();
+        assert!(unknown.matches(&image));
+
         let relay = RequestLogFilter { relay_id: Some("relay-b".to_string()), since_ms: Some(3_500), ..Default::default() };
         assert_eq!(ids(&read_request_log_page_at(&path, 10, &relay).unwrap()), vec!["e3"]);
 
@@ -2180,6 +2396,9 @@ mod tests {
         assert_eq!(ids(&limited), vec!["e3", "e2"]);
         assert!(limited.more, "符合条件的不止这些");
         assert_eq!(limited.oldest_ms, Some(1_000), "最早一条按整个文件算");
+
+        append_request_log_at(&path, &image).unwrap();
+        assert_eq!(ids(&read_request_log_page_at(&path, 10, &unknown).unwrap()), vec!["image"]);
     }
 
     #[test]
@@ -3141,6 +3360,7 @@ mod tests {
             upstream_model: "gpt-5".to_string(),
             relay_id: "r1".to_string(),
             relay_name: "Relay".to_string(),
+            account_identity: None,
             wire_api: "Responses".to_string(),
             attempts: 1,
             auto_retries: 0,

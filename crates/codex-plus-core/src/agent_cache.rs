@@ -1,12 +1,14 @@
 //! AI 应用缓存白名单。清理只接受后端扫描快照，逐文件删除，不递归删除目录。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
+
+use crate::paths;
 
 const MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const PLAN_TTL: Duration = Duration::from_secs(10 * 60);
@@ -84,11 +86,17 @@ impl FileIdentity {
     }
 }
 
+/// data 层在备份写锁和恢复状态锁内逐份提供超过保留期限的清单及正文。
+pub type BackupInventory = fn(&Path, &mut dyn FnMut(&[PathBuf])) -> Result<()>;
+
 pub struct CachePlan {
     pub report: CacheReport,
     home: PathBuf,
     roots: Vec<CacheRoot>,
     files: Vec<CacheFile>,
+    backup_inventory: Option<BackupInventory>,
+    backups: BTreeMap<PathBuf, Vec<CacheFile>>,
+    locations: Option<CacheLocations>,
     created: SystemTime,
 }
 
@@ -103,15 +111,61 @@ pub struct CacheCleanResult {
 }
 
 pub fn scan_default() -> Result<CachePlan> {
-    let home = crate::user_dirs::BaseDirs::new()
-        .context("无法识别用户目录")?
-        .home_dir()
-        .canonicalize()?;
-    let codex = crate::codex_home::default_codex_home_dir();
-    scan(&home, discover_roots(&home, &codex)?, SystemTime::now())
+    scan_current(None)
 }
 
+pub fn scan_default_with_backups(inventory: BackupInventory) -> Result<CachePlan> {
+    scan_current(Some(inventory))
+}
+
+#[derive(PartialEq)]
+struct CacheLocations {
+    home: PathBuf,
+    codex: PathBuf,
+    state: PathBuf,
+}
+
+impl CacheLocations {
+    fn current() -> Result<Self> {
+        Ok(Self {
+            home: crate::user_dirs::BaseDirs::new()
+                .context("无法识别用户目录")?
+                .home_dir()
+                .canonicalize()?,
+            codex: crate::codex_home::default_codex_home_dir(),
+            state: paths::default_app_state_dir(),
+        })
+    }
+
+    fn roots(&self) -> Result<Vec<CacheRoot>> {
+        discover_roots_in(&self.home, &self.codex, &self.state)
+    }
+}
+
+fn scan_current(inventory: Option<BackupInventory>) -> Result<CachePlan> {
+    let locations = CacheLocations::current()?;
+    let mut plan = scan_with_inventory(&locations.home, locations.roots()?, SystemTime::now(), inventory)?;
+    plan.locations = Some(locations);
+    Ok(plan)
+}
+
+pub fn in_managed_cache(path: &Path) -> bool {
+    let Ok(roots) = CacheLocations::current().and_then(|locations| locations.roots()) else {
+        return false;
+    };
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    roots.iter().any(|root| {
+        let directory = root.path.canonicalize().unwrap_or_else(|_| root.path.clone());
+        relative_cache_path(&directory, &target).is_some()
+    })
+}
+
+#[cfg(test)]
 fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
+    discover_roots_in(home, codex, &home.join(".codex-session-delete"))
+}
+
+fn discover_roots_in(home: &Path, codex: &Path, state: &Path) -> Result<Vec<CacheRoot>> {
     let mut roots = Vec::new();
     let mut add = |app: &str, kind, path: PathBuf, cleanable| {
         roots.push(CacheRoot {
@@ -124,20 +178,9 @@ fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
     // CODEX_HOME 在用户目录外或通过符号链接配置时，只忽略这部分。
     add("Codex", "cache", codex.join("cache"), true);
     add("Codex", "temporary", codex.join(".tmp"), false);
-    // Codex++ 的会话删除备份和更新下载目录不属于 Codex 会话正文，
-    // 允许用户在扫描预览后按文件清理，避免 GB 级历史备份长期占满磁盘。
-    add(
-        "Codex++",
-        "backup",
-        home.join(".codex-session-delete/backups"),
-        true,
-    );
-    add(
-        "Codex++",
-        "update",
-        home.join(".codex-session-delete/updates"),
-        true,
-    );
+    // 未接入备份保留策略时只能统计，绝不按普通缓存逐文件删除。
+    add("Codex++", "backup", state.join("backups"), false);
+    add("Codex++", "update", state.join("updates"), true);
     add("Claude", "cache", home.join(".claude/cache"), true);
 
     #[cfg(target_os = "macos")]
@@ -194,6 +237,11 @@ fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
     for (app, base) in app_data {
         add_app_cache_roots(&mut roots, app, &base, home)?;
     }
+    // 独立实例可以位于白名单目录内，不能因去重把撤销备份交给外层缓存处理。
+    roots.retain(|root| {
+        is_state_group(&root.app, root.kind)
+            || !inside_state(&root.path, state)
+    });
     roots.sort_by(|a, b| {
         a.path
             .components()
@@ -205,7 +253,7 @@ fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
     // 自定义 CODEX_HOME 可能落在另一白名单目录内，避免重复统计或重复清理。
     let mut distinct: Vec<CacheRoot> = Vec::new();
     for root in roots {
-        if !distinct
+        if is_state_group(&root.app, root.kind) || !distinct
             .iter()
             .any(|parent| relative_cache_path(&parent.path, &root.path).is_some())
         {
@@ -213,6 +261,15 @@ fn discover_roots(home: &Path, codex: &Path) -> Result<Vec<CacheRoot>> {
         }
     }
     Ok(distinct)
+}
+
+fn is_state_group(app: &str, kind: &str) -> bool {
+    app == "Codex++" && matches!(kind, "backup" | "update")
+}
+
+fn inside_state(path: &Path, state: &Path) -> bool {
+    relative_cache_path(state, path).is_some()
+        || relative_cache_path(&paths::default_state_base_dir(), path).is_some()
 }
 
 #[cfg(windows)]
@@ -294,9 +351,57 @@ fn protected_path(home: &Path, path: &Path) -> bool {
                     | "auth.json"
                     | "config.toml"
                     | "settings.json"
+                    | "settings.path"
+                    | "settings.json.lock"
+                    | "settings.json.publish.lock"
+                    | "session-retention.lock"
+                    | ".session-backups.lock"
             )
         })
     })
+}
+
+struct ProtectedPaths {
+    settings: BTreeSet<PathBuf>,
+    states: Vec<PathBuf>,
+}
+
+impl ProtectedPaths {
+    fn current() -> Self {
+        let mut settings = BTreeSet::new();
+        let mut protect = |path: &Path| {
+            settings.insert(paths::strip_verbatim_prefix(path));
+            if let Ok(target) = path.canonicalize() {
+                settings.insert(paths::strip_verbatim_prefix(&target));
+            }
+        };
+        protect(&paths::settings_path_pointer_path());
+        // 多开实例也能看到主实例放在公共缓存目录中的自定义配置。
+        for path in [Some(paths::default_settings_path()), paths::read_settings_path_pointer()]
+            .into_iter()
+            .flatten()
+        {
+            for target in [Some(path.clone()), crate::settings::resolve_symlink_target(&path)]
+                .into_iter()
+                .flatten()
+            {
+                protect(&target);
+                protect(&target.with_extension("json.lock"));
+                protect(&target.with_extension("json.publish.lock"));
+            }
+        }
+        let mut states = vec![paths::default_app_state_dir(), paths::default_state_base_dir()];
+        states.extend(states.clone().iter().filter_map(|path| path.canonicalize().ok()));
+        states.sort();
+        states.dedup();
+        Self { settings, states }
+    }
+
+    fn contains(&self, home: &Path, path: &Path, state_group: bool) -> bool {
+        protected_path(home, path)
+            || self.settings.contains(&paths::strip_verbatim_prefix(path))
+            || (!state_group && self.states.iter().any(|state| relative_cache_path(state, path).is_some()))
+    }
 }
 
 fn add_app_cache_roots(
@@ -417,7 +522,17 @@ fn shown(path: &Path) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan> {
+    scan_with_inventory(home, roots, now, None)
+}
+
+fn scan_with_inventory(
+    home: &Path,
+    roots: Vec<CacheRoot>,
+    now: SystemTime,
+    backup_inventory: Option<BackupInventory>,
+) -> Result<CachePlan> {
     let scan_id = uuid::Uuid::new_v4().to_string();
     let mut plan = CachePlan {
         report: CacheReport {
@@ -428,8 +543,12 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
         home: home.into(),
         roots: Vec::new(),
         files: Vec::new(),
+        backup_inventory,
+        backups: BTreeMap::new(),
+        locations: None,
         created: now,
     };
+    let protected = ProtectedPaths::current();
     let mut visited = 0;
     for root in roots {
         if !root.path.exists() {
@@ -441,7 +560,9 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
                 .push(format!("已跳过不安全的目录：{}", shown(&root.path)));
             continue;
         }
-        if root.cleanable && protected_path(home, &root.path) {
+        if (root.cleanable || root.kind == "backup")
+            && protected.contains(home, &root.path, is_state_group(&root.app, root.kind))
+        {
             plan.report
                 .warnings
                 .push(format!("已跳过受保护的目录：{}", shown(&root.path)));
@@ -461,6 +582,7 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
         };
         walk(
             home,
+            &protected,
             &root.path,
             &mut group,
             &mut plan.files,
@@ -469,6 +591,39 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
             &mut visited,
             0,
         );
+        if root.kind == "backup" && visited < MAX_ENTRIES
+            && let Some(inventory) = backup_inventory
+        {
+            let collect = &mut |paths: &[PathBuf]| {
+                let Some(manifest) = paths.first() else { return };
+                let files: Option<Vec<_>> = paths.iter().map(|path| {
+                    if !path.starts_with(&root.path) || !safe_path(home, path)
+                        || protected.contains(home, path, true)
+                    {
+                        return None;
+                    }
+                    let metadata = fs::symlink_metadata(path).ok()?;
+                    CacheFile::snapshot(path, &group.id, &metadata, now)
+                }).collect();
+                if let Some(files) = files {
+                    plan.backups.insert(manifest.clone(), files);
+                }
+            };
+            match inventory(&root.path, collect) {
+                Ok(()) => {
+                    group.cleanable = true;
+                    for file in plan.backups.values().flatten() {
+                        group.eligible_files += 1;
+                        group.eligible_bytes = group.eligible_bytes.saturating_add(file.size);
+                    }
+                    group.skipped_files = group.skipped_files.saturating_sub(group.eligible_files);
+                }
+                Err(error) => {
+                    plan.backups.clear();
+                    plan.report.warnings.push(format!("无法核对会话撤销备份，已跳过：{error}"));
+                }
+            }
+        }
         plan.report.groups.push(group);
         plan.roots.push(root);
         if visited >= MAX_ENTRIES {
@@ -483,6 +638,7 @@ fn scan(home: &Path, roots: Vec<CacheRoot>, now: SystemTime) -> Result<CachePlan
 
 fn walk(
     home: &Path,
+    protected: &ProtectedPaths,
     path: &Path,
     group: &mut CacheGroup,
     files: &mut Vec<CacheFile>,
@@ -491,7 +647,7 @@ fn walk(
     visited: &mut usize,
     depth: usize,
 ) {
-    if group.cleanable && protected_path(home, path) {
+    if group.cleanable && protected.contains(home, path, is_state_group(&group.app, &group.kind)) {
         group.skipped_files += 1;
         return;
     }
@@ -520,6 +676,7 @@ fn walk(
                     match entry {
                         Ok(entry) => walk(
                             home,
+                            protected,
                             &entry.path(),
                             group,
                             files,
@@ -541,18 +698,52 @@ fn walk(
         }
     } else if metadata.is_file() {
         group.total_bytes = group.total_bytes.saturating_add(metadata.len());
-        if group.cleanable && eligible(&metadata, now) {
+        if group.cleanable && let Some(file) = CacheFile::snapshot(path, &group.id, &metadata, now) {
             group.eligible_bytes = group.eligible_bytes.saturating_add(metadata.len());
             group.eligible_files += 1;
-            files.push(CacheFile {
-                group: group.id.clone(),
-                path: path.into(),
-                size: metadata.len(),
-                modified: metadata.modified().unwrap(),
-                identity: FileIdentity::of(&metadata),
-            });
+            files.push(file);
         } else {
             group.skipped_files += 1;
+        }
+    }
+}
+
+impl CacheFile {
+    fn snapshot(path: &Path, group: &str, metadata: &Metadata, now: SystemTime) -> Option<Self> {
+        if !eligible(metadata, now) {
+            return None;
+        }
+        Some(Self {
+            group: group.into(),
+            path: path.into(),
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+            identity: FileIdentity::of(metadata),
+        })
+    }
+
+    fn unchanged(&self, home: &Path, protected: &ProtectedPaths, state_group: bool, now: SystemTime) -> bool {
+        safe_path(home, &self.path)
+            && !protected.contains(home, &self.path, state_group)
+            && fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+                eligible(&metadata, now)
+                    && metadata.len() == self.size
+                    && metadata.modified().ok() == Some(self.modified)
+                    && FileIdentity::of(&metadata) == self.identity
+            })
+    }
+
+    fn remove(&self, result: &mut CacheCleanResult) -> bool {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                result.removed_files += 1;
+                result.removed_bytes = result.removed_bytes.saturating_add(self.size);
+                true
+            }
+            Err(error) => {
+                result.failures.push(format!("{}：{error}", shown(&self.path)));
+                false
+            }
         }
     }
 }
@@ -628,29 +819,60 @@ impl CachePlan {
                 "请先退出 {app} 应用及其 CLI，再重新扫描清理。"
             );
         }
+        if let Some(locations) = &self.locations {
+            ensure!(locations == &CacheLocations::current()?, "缓存目录已更改，请重新扫描。");
+        }
         let mut result = CacheCleanResult::default();
-        for file in self.files.iter().filter(|file| ids.contains(&file.group)) {
-            // 不删除目录，也不碰扫描后创建、变化或被替换的文件。
-            let unchanged = safe_path(&self.home, &file.path)
-                && fs::symlink_metadata(&file.path).is_ok_and(|metadata| {
-                    eligible(&metadata, now)
-                        && metadata.len() == file.size
-                        && metadata.modified().ok() == Some(file.modified)
-                        && FileIdentity::of(&metadata) == file.identity
-                });
-            if !unchanged {
-                result.skipped_files += 1;
-                continue;
-            }
-            match fs::remove_file(&file.path) {
-                Ok(()) => {
-                    result.removed_files += 1;
-                    result.removed_bytes = result.removed_bytes.saturating_add(file.size);
+        // 与迁移共用配置写锁。先释放再取得备份写锁，避免与会话清理反向取锁。
+        if self.files.iter().any(|file| ids.contains(&file.group)) {
+            let settings = crate::settings::SettingsStore::default();
+            let _write = self.locations.as_ref().map(|_| settings.write_lock()).transpose()?;
+            let protected = ProtectedPaths::current();
+            let state_groups: BTreeSet<_> = self.report.groups.iter()
+                .filter(|group| is_state_group(&group.app, &group.kind))
+                .map(|group| &group.id)
+                .collect();
+            for file in self.files.iter().filter(|file| ids.contains(&file.group)) {
+                if file.unchanged(&self.home, &protected, state_groups.contains(&file.group), now) {
+                    file.remove(&mut result);
+                } else {
+                    result.skipped_files += 1;
                 }
-                Err(error) => result
-                    .failures
-                    .push(format!("{}：{error}", shown(&file.path))),
             }
+        }
+        if let Some(inventory) = self.backup_inventory
+            && let Some((root, group)) = self.roots.iter().zip(&self.report.groups)
+                .find(|(root, group)| root.kind == "backup" && ids.contains(&group.id))
+        {
+            let mut remaining = group.eligible_files;
+            if safe_path(&self.home, &root.path) {
+                let visit = &mut |paths: &[PathBuf]| {
+                    let Some(files) = paths.first().and_then(|key| self.backups.get(key)) else {
+                        return;
+                    };
+                    let protected = ProtectedPaths::current();
+                    if !files.iter().map(|file| &file.path).eq(paths)
+                        || !files.iter().all(|file| file.unchanged(&self.home, &protected, true, now))
+                    {
+                        return;
+                    }
+                    // 状态改变或任一正文被替换时，整份跳过。清单仍在时绝不移除正文。
+                    remaining -= 1;
+                    if files[0].remove(&mut result) {
+                        for blob in &files[1..] {
+                            remaining -= 1;
+                            blob.remove(&mut result);
+                        }
+                        if let Some(dir) = files.get(1).and_then(|blob| blob.path.parent()) {
+                            let _ = fs::remove_dir(dir);
+                        }
+                    }
+                };
+                if let Err(error) = inventory(&root.path, visit) {
+                    result.failures.push(format!("无法核对会话撤销备份，已跳过：{error}"));
+                }
+            }
+            result.skipped_files += remaining;
         }
         Ok(result)
     }
@@ -1012,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn discovers_session_delete_backups_and_updates_as_confirmed_cleanup_groups() {
+    fn backups_require_a_retention_inventory_but_updates_are_cleanable() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         old_file(
@@ -1031,8 +1253,71 @@ mod tests {
             .iter()
             .filter(|group| group.app == "Codex++")
             .collect::<Vec<_>>();
-        assert!(groups.iter().any(|group| group.kind == "backup" && group.eligible_files == 1));
+        assert!(groups.iter().any(|group| group.kind == "backup" && !group.cleanable && group.eligible_files == 0));
         assert!(groups.iter().any(|group| group.kind == "update" && group.eligible_files == 1));
+    }
+
+    #[test]
+    fn custom_settings_and_locks_are_protected_even_if_selected_after_scan() {
+        let _guard = paths::settings_path_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let codex = home.join(".codex");
+        let path = codex.join("cache/my-profile.json");
+        let lock = path.with_extension("json.lock");
+        let publication = path.with_extension("json.publish.lock");
+        for file in [&path, &lock, &publication] {
+            old_file(file, "protected");
+        }
+        old_file(&codex.join("cache/removable"), "old");
+        let make_plan = || scan(&home, discover_roots(&home, &codex).unwrap(), SystemTime::now()).unwrap();
+        let plan = make_plan();
+        let id = plan.report.scan_id.clone();
+        let ids = selected(&plan);
+        let previous = paths::set_settings_path_for_tests(Some(path.clone()));
+        let after = make_plan();
+        let result = plan.clean_with_processes(&id, &ids, true, SystemTime::now(), BTreeSet::new());
+        paths::set_settings_path_for_tests(previous);
+        assert_eq!(after.files.len(), 1);
+        assert_eq!(result.unwrap().removed_files, 1);
+        assert!(path.is_file() && lock.is_file() && publication.is_file());
+    }
+
+    #[test]
+    fn undo_backups_are_rechecked_as_a_unit_before_cleanup() {
+        fn inventory(root: &Path, visit: &mut dyn FnMut(&[PathBuf])) -> Result<()> {
+            for name in ["expired", "changed", "pending"] {
+                if !root.join(format!("{name}.protected")).exists() {
+                    visit(&[root.join(format!("{name}.json")), root.join(format!("{name}.files/part.blob"))]);
+                }
+            }
+            Ok(())
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let state = home.join("separate");
+        let root = state.join("backups");
+        for name in ["expired", "changed", "pending"] {
+            old_file(&root.join(format!("{name}.json")), "manifest");
+            old_file(&root.join(format!("{name}.files/part.blob")), "data");
+        }
+        old_file(&root.join("session-retention.json"), "protected");
+        old_file(&root.join("expired.files/unlisted"), "user file");
+        let roots = discover_roots_in(&home, &home.join(".codex"), &state).unwrap();
+        let plan = scan_with_inventory(&home, roots, SystemTime::now(), Some(inventory)).unwrap();
+        let id = plan.report.scan_id.clone();
+        let ids = selected(&plan);
+        assert_eq!(plan.report.groups[0].eligible_files, 6);
+        fs::write(root.join("pending.protected"), "new record").unwrap();
+        fs::write(root.join("changed.files/part.blob"), "new data").unwrap();
+        let result = plan.clean_with_processes(&id, &ids, true, SystemTime::now(), BTreeSet::new()).unwrap();
+        assert_eq!((result.removed_files, result.skipped_files), (2, 4));
+        assert!(!root.join("expired.json").exists());
+        assert!(!root.join("expired.files/part.blob").exists());
+        for file in ["expired.files/unlisted", "session-retention.json", "changed.json", "pending.json",
+            "changed.files/part.blob", "pending.files/part.blob"] {
+            assert!(root.join(file).is_file(), "{file}");
+        }
     }
 
     #[test]

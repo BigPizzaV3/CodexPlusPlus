@@ -11,9 +11,10 @@
 //! | Bearer | `bearer_token` | 写成 `Authorization` 头 | 写成 `Authorization` 头 |
 //! | 停用 | `enabled = false` | 确认后移至 Codex++ 私有存储 | `enabled = false` |
 //!
-//! 写入只改动目标那一条，其余内容（包括同一条里本工具不认识的键）原样保留；
+//! 写入只改动目标条目。补丁写入保留未知键，Grok 编辑器提交整张表以支持删除高级字段。
 //! 写前备份，写时若文件已被其他程序改过就拒绝覆盖（复用 Computer Use 的写入路径）。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
@@ -24,7 +25,10 @@ use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
 use crate::computer_use::{parse_json_object, read_text, write_with_backup};
 use crate::gateway::agents::{files::parse_jsonc, jsonc_edit};
-use crate::mcp_config::{McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, parse_mcp_toml_body, set_server_enabled};
+use crate::mcp_config::{
+    McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, is_sse_transport,
+    json_unsupported_fields, parse_mcp_toml_body, set_server_enabled, validate_mcp_transport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAgent {
@@ -99,7 +103,39 @@ const SSE_TYPE: &str = "type = \"sse\"\n";
 
 pub fn is_sse(body: &str) -> anyhow::Result<bool> {
     let doc: DocumentMut = body.parse().context("MCP 配置不是合法的 TOML")?;
-    Ok(doc.get("type").and_then(Item::as_str) == Some("sse"))
+    Ok(is_sse_transport(doc.as_table()))
+}
+
+/// 导入确认只传回版本号。路径、原生字段和停用副本均参与比较，其他顶层配置不影响预览。
+pub struct McpTargetSnapshot {
+    pub ids: HashSet<String>,
+    pub revision: String,
+}
+
+impl McpTargetSnapshot {
+    pub fn from_toml(path: &Path, configs: &[&str]) -> anyhow::Result<Self> {
+        let mut ids = HashSet::new();
+        let mut servers = Vec::new();
+        for config in configs {
+            let doc = crate::relay_config::parse_toml_document(config)?;
+            let mut selected = DocumentMut::new();
+            if let Some(item) = doc.get("mcp_servers") {
+                let table = item.as_table_like().context("mcp_servers 必须是 TOML 表")?;
+                ids.extend(table.iter().map(|(id, _)| id.to_owned()));
+                selected["mcp_servers"] = item.clone();
+            }
+            servers.push(selected.to_string());
+        }
+        Self::new(path, ids, &servers)
+    }
+
+    fn new(path: &Path, ids: HashSet<String>, servers: impl Serialize) -> anyhow::Result<Self> {
+        let bytes = serde_json::to_vec(&(path.as_os_str().as_encoded_bytes(), servers))?;
+        Ok(Self {
+            ids,
+            revision: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
 }
 
 /// 写入或移除一条。`toml_body` 为 `None` 表示移除；返回备份文件位置（没有改动或新建文件时为空）。
@@ -142,9 +178,65 @@ impl McpUpdate {
         })
     }
 
+    pub fn snapshot(&self) -> anyhow::Result<McpTargetSnapshot> {
+        let before = self.before.as_deref();
+        if self.agent == McpAgent::Grok {
+            return McpTargetSnapshot::from_toml(&self.path, &[before.unwrap_or_default()]);
+        }
+        let mut root = if self.agent == McpAgent::Claude {
+            Value::Object(parse_json_object(before.unwrap_or("{}"), &self.path)?)
+        } else {
+            json_root(self.agent, before, &self.path)?
+        };
+        let (servers, _) = json_servers(self.agent, &mut root)?;
+        let ids = servers
+            .keys()
+            .chain(self.paused_before.keys())
+            .cloned()
+            .collect();
+        McpTargetSnapshot::new(&self.path, ids, (servers, &self.paused_before))
+    }
+
+    /// 直接编辑提交的是完整表体。新建和跨列复制必须基于同一份原生快照检查重名。
+    pub fn set_from_editor(
+        &mut self,
+        id: &str,
+        body: &str,
+        create_only: bool,
+    ) -> anyhow::Result<()> {
+        if create_only {
+            ensure!(
+                !self.snapshot()?.ids.contains(id),
+                "目标 Agent 已有同名服务器，请从列表中编辑。"
+            );
+        }
+        self.render(id, Some(body), true)
+    }
+
     pub fn set(&mut self, id: &str, toml_body: Option<&str>) -> anyhow::Result<()> {
+        self.render(id, toml_body, false)
+    }
+
+    fn render(&mut self, id: &str, toml_body: Option<&str>, replace: bool) -> anyhow::Result<()> {
         validate_id(id)?;
-        let form = toml_body.map(parse_mcp_toml_body).transpose()?;
+        let form = toml_body
+            .map(|body| -> anyhow::Result<_> {
+                let doc = body
+                    .parse::<DocumentMut>()
+                    .context("MCP 配置不是合法的 TOML")?;
+                validate_mcp_transport(doc.as_table())?;
+                let form = parse_mcp_toml_body(body)?;
+                if self.agent != McpAgent::Grok {
+                    let fields = json_unsupported_fields(&form)?;
+                    ensure!(
+                        fields.is_empty(),
+                        "此 Agent 无法保留以下字段，未写入：{}",
+                        fields.join("、")
+                    );
+                }
+                Ok(form)
+            })
+            .transpose()?;
         if let Some(form) = &form
             && is_sse(&form.extra_toml)?
         {
@@ -170,7 +262,7 @@ impl McpUpdate {
             McpAgent::Claude => {
                 render_claude(current, &self.path, id, form.as_ref(), &mut self.paused)?
             }
-            McpAgent::Grok => render_grok(current, &self.path, id, form.as_ref())?,
+            McpAgent::Grok => render_grok(current, &self.path, id, form.as_ref(), replace)?,
             McpAgent::Json { .. } => {
                 render_json(self.agent, current, &self.path, id, form.as_ref())?
             }
@@ -183,10 +275,13 @@ impl McpUpdate {
 
     pub fn commit(self) -> anyhow::Result<Option<PathBuf>> {
         // Computer Use 也会改写这些原生文件。跨进程共用锁，在锁内复核和发布。
-        crate::computer_use::with_lock(|| self.commit_locked())
+        crate::computer_use::with_lock(|| self.commit_locked(write_paused_claude))
     }
 
-    fn commit_locked(self) -> anyhow::Result<Option<PathBuf>> {
+    fn commit_locked(
+        self,
+        write_paused: impl Fn(&Path, &Map<String, Value>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<PathBuf>> {
         let path = &self.path;
         ensure!(
             read_text(path)? == self.before,
@@ -199,23 +294,51 @@ impl McpUpdate {
                 "Claude Code 的停用配置已变化，请刷新后重试"
             );
         }
-        // 停用先保存原始对象，启用先恢复原生文件。中途失败时至少有一份完整配置，原生文件优先。
+        // 停用先保存副本，启用先恢复原生文件。第二步失败只撤销仍属于本次提交的改动。
         let stash_changed = self.paused != self.paused_before;
         let stashing = stash_changed && self.paused.len() >= self.paused_before.len();
-        if stashing {
-            write_paused_claude(path, &self.paused)?;
+        if self.rendered.is_some()
+            && let Some(parent) = path.parent()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建 {} 失败", parent.display()))?;
         }
-        let backup = if let Some(rendered) = self.rendered {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("创建 {} 失败", parent.display()))?;
+        if stashing {
+            write_paused(path, &self.paused)?;
+        }
+        let backup = if let Some(rendered) = self.rendered.as_deref() {
+            match write_with_backup(path, self.before.as_deref(), rendered) {
+                Ok(backup) => backup,
+                Err(error) => {
+                    if stashing && read_paused_claude(path)? == self.paused {
+                        write_paused(path, &self.paused_before).with_context(|| {
+                            format!("原生配置写入失败（{error}），恢复停用副本失败")
+                        })?;
+                    }
+                    return Err(error);
+                }
             }
-            write_with_backup(path, self.before.as_deref(), &rendered)?
         } else {
             None
         };
-        if stash_changed && !stashing {
-            write_paused_claude(path, &self.paused)?;
+        if stash_changed
+            && !stashing
+            && let Err(error) = write_paused(path, &self.paused)
+        {
+            if self.rendered.is_some() {
+                ensure!(
+                    read_text(path)? == self.rendered,
+                    "清理停用副本失败，Claude Code 配置已另行修改，请刷新检查：{error}"
+                );
+                let restored = match self.before {
+                    Some(before) => crate::settings::atomic_write(path, before.as_bytes()),
+                    None => std::fs::remove_file(path).map_err(anyhow::Error::from),
+                };
+                restored.with_context(|| {
+                    format!("无法恢复 Claude Code 配置，原生变更可能已生效，请刷新检查：{error}")
+                })?;
+            }
+            return Err(error).context("清理 Claude Code 停用副本失败，请重试");
         }
         Ok(backup)
     }
@@ -360,7 +483,7 @@ fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, for
             ensure!(!(entry.contains_key("url") && entry.contains_key("httpUrl")),
                 "{id} 同时包含 SSE 和 HTTP 地址，未修改");
         }
-        let sse = is_sse(&form.extra_toml)? || entry.contains_key("url") && !entry.contains_key("httpUrl");
+        let sse = is_sse(&form.extra_toml)?;
         let typed = entry.contains_key("type");
         apply_claude_form(entry, form)?;
         set_json_enabled(agent, entry, form.enabled);
@@ -484,14 +607,15 @@ fn toggle_claude(
         .as_object_mut()
         .context("Claude Code 的 mcpServers 不是对象")?;
     if enabled {
-        ensure!(
-            !servers.contains_key(id),
-            "Claude Code 已有同名配置，请刷新后重试"
-        );
         let original = paused
             .remove(id)
             .context("找不到 Claude Code 的停用配置，请刷新后重试")?;
         ensure!(original.is_object(), "Claude Code 的停用配置无效");
+        if let Some(active) = servers.get(id) {
+            // 上次在清理前中断：只有原生对象完全一致才允许补做清理。
+            ensure!(active == &original, "Claude Code 已有同名配置，请刷新后重试");
+            return Ok(before.unwrap_or_default().to_owned());
+        }
         servers.insert(id.into(), original);
     } else {
         let original = servers
@@ -520,7 +644,7 @@ fn claude_to_form(object: &Map<String, Value>) -> McpServerForm {
             .unwrap_or_default()
     };
     let url = text("url");
-    let kind = text("type");
+    let kind = text("type").trim().to_ascii_lowercase();
     let http = !url.is_empty() || kind == "http" || kind == "sse";
     McpServerForm {
         transport: if http { McpTransport::Http } else { McpTransport::Stdio },
@@ -615,7 +739,7 @@ fn apply_claude_form(entry: &mut Map<String, Value>, form: &McpServerForm) -> an
             }
         }
         McpTransport::Http => {
-            let sse = is_sse(&form.extra_toml)? || entry.get("type").and_then(Value::as_str) == Some("sse");
+            let sse = is_sse(&form.extra_toml)?;
             entry.insert("type".into(), Value::String(if sse { "sse" } else { "http" }.into()));
             entry.insert("url".into(), Value::String(form.url.clone()));
             let headers = headers_with_bearer(form);
@@ -658,14 +782,19 @@ fn read_grok(text: &str, path: &Path) -> anyhow::Result<Vec<AgentMcpEntry>> {
             let key = if key == "headers" { "http_headers" } else { key };
             body.as_table_mut().insert(key, value.clone());
         }
-        let enabled = table.get("enabled").and_then(Item::as_bool) != Some(false)
-            && table.get("disabled").and_then(Item::as_bool) != Some(true);
+        let enabled = crate::relay_config::context_entry_enabled(table);
         entries.push(AgentMcpEntry { id: id.to_string(), toml_body: body.to_string(), enabled });
     }
     Ok(entries)
 }
 
-fn render_grok(before: Option<&str>, path: &Path, id: &str, form: Option<&McpServerForm>) -> anyhow::Result<Option<String>> {
+fn render_grok(
+    before: Option<&str>,
+    path: &Path,
+    id: &str,
+    form: Option<&McpServerForm>,
+    replace: bool,
+) -> anyhow::Result<Option<String>> {
     let mut doc: DocumentMut = before
         .unwrap_or("")
         .parse()
@@ -683,14 +812,15 @@ fn render_grok(before: Option<&str>, path: &Path, id: &str, form: Option<&McpSer
                 doc.insert("mcp_servers", Item::Table(servers));
             }
             let servers = doc["mcp_servers"]
-                .as_table_mut()
+                .as_table_like_mut()
                 .with_context(|| format!("{} 的 mcp_servers 不是表，未修改", path.display()))?;
-            // 保留旧表里本工具不认识的键（例如 tool_timeouts），再用表单覆盖认识的键。
+            // 普通补丁保留未知键。编辑器提交完整表体，允许用户主动删除高级字段。
             let mut merged = match servers.get(id) {
+                Some(item) if replace && item.is_table_like() => Table::new(),
                 Some(item) => item.clone().into_table().map_err(|_| anyhow::anyhow!("{id} 不是表，未修改"))?,
                 None => Table::new(),
             };
-            for key in ["command", "args", "env", "cwd", "url", "headers", "startup_timeout_sec", "enabled", "disabled"] {
+            for key in ["command", "args", "env", "cwd", "url", "headers", "startup_timeout_sec", "enabled", "disabled", "type"] {
                 merged.remove(key);
             }
             for (key, value) in next.iter() {
@@ -733,6 +863,114 @@ mod tests {
 
     const STDIO: &str = "command = \"npx\"\nargs = [\"-y\", \"@modelcontextprotocol/server-github\"]\nenv = { GITHUB_TOKEN = \"t\" }\n";
     const HTTP: &str = "url = \"https://mcp.example.com/mcp\"\nbearer_token = \"abc\"\nhttp_headers = { X-Team = \"core\" }\n";
+
+    #[test]
+    fn mcp_editor_rejects_unrepresentable_json_fields_and_invalid_transports() {
+        let dir = tempfile::tempdir().unwrap();
+        for agent in [
+            McpAgent::Claude,
+            McpAgent::Grok,
+            McpAgent::Json {
+                id: "opencode",
+                custom: false,
+                local_only: false,
+            },
+        ] {
+            let path = dir.path().join(agent.id());
+            save_at(agent, &path, "demo", Some("command = 'existing'")).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            for body in [
+                "args = ['only']",
+                "command = '  '",
+                "url = ''",
+                "type = 'http'\ncommand = 'old'",
+                "command = 'x'\nurl = 'https://example.invalid'",
+            ] {
+                assert!(save_at(agent, &path, "demo", Some(body)).is_err());
+            }
+            let mut update = McpUpdate::read_at(agent, &path).unwrap();
+            assert!(
+                update
+                    .set_from_editor("demo", "command = 'new'", true)
+                    .is_err()
+            );
+            if agent != McpAgent::Grok {
+                let limited = "command = 'local'\ncwd = '/work'\nstartup_timeout_sec = 10\ndisabled_tools = ['write']\n[tools.read]\nenabled = false";
+                let error = update
+                    .set_from_editor("copy", limited, true)
+                    .unwrap_err()
+                    .to_string();
+                for field in ["cwd", "startup_timeout_sec", "disabled_tools", "tools"] {
+                    assert!(error.contains(field));
+                }
+                for body in [
+                    "url = 'https://example.invalid'\nenv = { DEMO = 'example' }",
+                    "command = 'demo'\nhttp_headers = { Example = 'example' }",
+                ] {
+                    assert!(update.set_from_editor("copy", body, true).is_err());
+                }
+            }
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn mcp_editor_replaces_grok_table_and_http_replaces_previous_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grok.toml");
+        let body = "command = 'local'\ndisabled_tools = ['write']\n[tools.read]\nenabled = false";
+        save_at(McpAgent::Grok, &path, "demo", Some(body)).unwrap();
+        let mut edit = McpUpdate::read_at(McpAgent::Grok, &path).unwrap();
+        edit.set_from_editor("demo", "command = 'changed'", false)
+            .unwrap();
+        edit.commit().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc = text.parse::<DocumentMut>().unwrap();
+        let demo = &doc["mcp_servers"]["demo"];
+        assert_eq!(demo["command"].as_str(), Some("changed"));
+        assert!(demo.get("disabled_tools").is_none() && demo.get("tools").is_none());
+
+        let claude = dir.path().join("claude.json");
+        let sse = "url = 'https://example.invalid/events'\ntype = 'sse'";
+        save_at(McpAgent::Claude, &claude, "demo", Some(sse)).unwrap();
+        save_at(McpAgent::Claude, &claude, "demo", Some(HTTP)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(claude).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["demo"]["type"], "http");
+    }
+
+    #[test]
+    fn mcp_claude_cleanup_failure_rolls_back_and_identical_retry_only_cleans_stash() {
+        let _guard = crate::paths::settings_path_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.json");
+        let active = r#"{"mcpServers":{"one":{"command":"local","unknown":42}}}"#;
+        std::fs::write(&path, active).unwrap();
+        set_enabled_at(McpAgent::Claude, &path, "one", false).unwrap();
+        let disabled = std::fs::read_to_string(&path).unwrap();
+        let mut edit = McpUpdate::read_at(McpAgent::Claude, &path).unwrap();
+        assert!(
+            edit.set_from_editor("one", "command = 'other'", true)
+                .is_err()
+        );
+        edit.rendered =
+            Some(toggle_claude(Some(&disabled), &path, "one", true, &mut edit.paused).unwrap());
+        assert!(
+            edit.commit_locked(|_, _| bail!("模拟停用文件不可写"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disabled);
+        assert!(read_paused_claude(&path).unwrap().contains_key("one"));
+
+        // 旧版进程在恢复原生条目后中断。完全相同的原生对象只清副本，不重新格式化。
+        std::fs::write(&path, active).unwrap();
+        assert!(
+            set_enabled_at(McpAgent::Claude, &path, "one", true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), active);
+        assert!(read_paused_claude(&path).unwrap().is_empty());
+    }
 
     #[test]
     fn native_json_servers_use_client_specific_containers_and_transports() {

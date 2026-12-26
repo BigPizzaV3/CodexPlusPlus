@@ -4,65 +4,70 @@
  * 删除前确认；Codex 会话走它自己的删除（带备份，可以撤销），Claude Code / Grok 的会话移进废纸篓，可以找回。
  * Claude Desktop 的会话由后端按 Desktop 的会话记录合并（标题、归档状态以 Desktop 为准），删除要求 Desktop 已退出。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw, TriangleAlert, Undo2, X } from "lucide-react";
 import { appConfirm } from "./app-dialog";
+import { sessionUndo } from "./session-undo";
+import { invalidateCodexSessions, onCodexSessionsInvalidated, sessionDeleteSucceeded, sessionListCache as memo, type AgentList, type AgentLists } from "./session-list-cache";
 import { t, tf } from "./i18n";
 import { agentName, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
 import { AgentIcon, type Notify } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxSection, CxToolbar } from "./cx-layout";
-import { matchesManagementQuery, normalizeProjectPath } from "./management-model";
+import { normalizeProjectPath, sessionResumeCommand, type ManagedSession } from "./management-model";
 import { SessionRow, useCopyFeedback } from "./ProjectSessionPage";
 import { TopbarActions } from "./TopbarActions";
 import { filterVisibleSessionAgents } from "./sidebar-agents";
 import { errorText } from "./lib/utils";
 
-type LocalSession = { id: string; title: string; cwd: string; updatedAtMs: number; archived?: boolean };
-type AgentList = { sessions: AgentSessionView[]; total: number; query?: string };
+type SessionPage<Row> = { status: string; message: string; sessions?: Row[]; limit?: number; hasMore?: boolean; totalCount?: number };
 
 const SESSION_AGENTS: SessionAgent[] = ["codex", "claude", "grok"];
-/** 每个页签最多显示的会话数；Codex 的会话按页取（后端每页最多 100 条）。 */
-const SHOWN_LIMIT = 300;
-const CODEX_SESSION_PAGE = 100;
+const SESSION_PAGE_SIZE = 100;
 /** 每个项目先显示的会话数；搜索时全部显示。 */
 const SESSION_GROUP_PREVIEW = 5;
 const SEARCH_DEBOUNCE_MS = 300;
 
-/** 读过的列表留到下次进页面；Codex 的列表和读它时用的搜索词一起记。 */
-const memo: { lists: Partial<Record<SessionAgent, AgentList>>; agent: SessionAgent | "all" } = { lists: {}, agent: "all" };
-
-/** 所有会话列表共用 matchesManagementQuery：每个词都要出现在标题、目录或 ID 里。 */
-const matchesSession = (session: AgentSessionView, query: string) => matchesManagementQuery([session.title, session.cwd, session.id], query);
-
-/** Codex 的会话：带上搜索词在后端全部会话里找，只取前 SHOWN_LIMIT 条，总数用后端给的。 */
-async function loadCodexSessions(query: string): Promise<AgentList> {
-  const sessions: AgentSessionView[] = [];
-  let total = 0;
-  for (let offset = 0; offset < SHOWN_LIMIT; offset += CODEX_SESSION_PAGE) {
-    const page = await invoke<{ status: string; message: string; sessions?: LocalSession[]; hasMore?: boolean; totalCount?: number }>("list_local_sessions", { request: { offset, limit: CODEX_SESSION_PAGE, query } });
-    if (page.status !== "ok" && !page.sessions?.length) throw new Error(page.message);
-    total = page.totalCount ?? sessions.length;
-    sessions.push(...(page.sessions ?? []).map((session): AgentSessionView => ({ agent: "codex", id: session.id, title: session.title, cwd: session.cwd, updatedAtMs: session.updatedAtMs, archived: session.archived })));
-    if (!page.hasMore || !page.sessions?.length) break;
+async function loadAgentSessions(agent: SessionAgent, query: string, previous?: AgentList): Promise<AgentList> {
+  const offset = previous?.nextOffset ?? 0;
+  const limit = SESSION_PAGE_SIZE;
+  let page: SessionPage<AgentSessionView>;
+  if (agent === "codex") {
+    const result = await invoke<SessionPage<ManagedSession>>("list_local_sessions", { request: { offset, limit, query, archived: null, sourceGroupKey: null } });
+    page = {
+      ...result,
+      sessions: result.sessions?.map(({ id, title, cwd, updatedAtMs, archived, dbPath, readOnly }) => ({
+        agent, id, title, cwd, updatedAtMs: updatedAtMs ?? 0, archived, dbPath, readOnly,
+      })),
+    };
+  } else {
+    page = await invoke<SessionPage<AgentSessionView>>("list_agent_sessions", { agent, query, offset, limit });
   }
-  return { sessions, total: Math.max(total, sessions.length), query };
-}
-
-async function loadAgentSessions(agent: SessionAgent, codexQuery: string): Promise<AgentList> {
-  if (agent === "codex") return loadCodexSessions(codexQuery);
-  const result = await invoke<{ sessions?: AgentSessionView[] }>("list_agent_sessions", { agent });
-  const sessions = result.sessions ?? [];
-  return { sessions, total: sessions.length };
+  const rows = page.sessions ?? [];
+  // 部分库的详情读取失败时，本页返回的行数可能少于已扫描的条数。按后端页长继续读取。
+  const nextOffset = offset + Math.max(page.limit ?? 0, rows.length);
+  const byId = new Map(previous?.sessions.map((session) => [session.id, session]));
+  for (const session of rows) byId.set(session.id, session);
+  const sessions = [...byId.values()];
+  const total = Math.max(page.totalCount ?? 0, sessions.length);
+  return {
+    sessions, total, query, nextOffset,
+    hasMore: nextOffset > offset && (page.hasMore ?? nextOffset < total),
+    // 从不完整的首页继续翻页，只能补上后续记录；从头重读成功才能清除错误。
+    error: page.status === "ok" ? previous?.error : page.message || t("会话读取失败"),
+  };
 }
 
 /** 传入 `agent` 时由外层页签决定显示哪个 Agent 的会话，不再显示本组件自己的筛选条。 */
-export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok = false }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
-  const [lists, setLists] = useState<Partial<Record<SessionAgent, AgentList>>>(memo.lists);
+export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok = false, reloadCodex = invalidateCodexSessions }: {
+  notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[]; showGrok?: boolean;
+  reloadCodex?: () => void | Promise<unknown>;
+}) {
+  const [lists, setLists] = useState<AgentLists>(memo.lists);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
   const agent = fixedAgent ?? ownAgent;
-  const [query, setQuery] = useState(memo.lists.codex?.query ?? "");
-  const codexQuery = query.trim();
+  const [query, setQuery] = useState(memo.query);
+  const searchQuery = query.trim();
   const [loading, setLoading] = useState<Set<SessionAgent>>(new Set());
   const [errors, setErrors] = useState<Partial<Record<SessionAgent, string>>>({});
   const setAgent = (next: SessionAgent | "all") => {
@@ -71,15 +76,8 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
   };
   const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents, showGrok), [hiddenAgents, showGrok]);
   const effectiveAgent: SessionAgent | "all" = !fixedAgent && agent !== "all" && !visibleSessionAgents.includes(agent) ? "all" : agent;
-  // 「全部」只读未隐藏 Agent 的会话。
   const wanted = useMemo(() => (effectiveAgent === "all" ? visibleSessionAgents : [effectiveAgent]), [effectiveAgent, visibleSessionAgents]);
   const requests = useRef(new Map<SessionAgent, Promise<AgentList>>());
-  // 撤销删除等异步操作结束后，只能按仍在显示的搜索词重新加载。
-  const currentQuery = useRef<string | null>(codexQuery);
-  useEffect(() => {
-    currentQuery.current = codexQuery;
-    return () => { currentQuery.current = null; };
-  }, [codexQuery]);
   useEffect(() => {
     const pending = requests.current;
     return () => pending.clear();
@@ -93,81 +91,86 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     });
   };
 
-  const load = async (agents: SessionAgent[]) => {
-    const searchQuery = currentQuery.current;
-    if (!agents.length || searchQuery === null) return;
+  const load = async (agents: SessionAgent[], append = false) => {
+    if (!agents.length) return;
     setLoading((old) => new Set([...old, ...agents]));
     await Promise.all(agents.map(async (item) => {
-      const request = loadAgentSessions(item, searchQuery);
+      const request = loadAgentSessions(item, searchQuery, append ? lists[item] : undefined);
       requests.current.set(item, request);
       try {
         const list = await request;
         if (requests.current.get(item) !== request) return;
-        memo.lists = { ...memo.lists, [item]: list };
-        setLists(memo.lists);
-        setErrors((old) => ({ ...old, [item]: undefined }));
+        // 部分数据库失败时仍展示可读结果。切换页签、重新进入或点击重试都会重读该来源。
+        memo.lists = { ...memo.lists, [item]: list.error ? undefined : list };
+        setLists((old) => ({ ...old, [item]: list }));
+        setErrors((old) => ({ ...old, [item]: list.error }));
       } catch (error) {
-        if (requests.current.get(item) === request) setErrors((old) => ({ ...old, [item]: errorText(error) || t("会话读取失败") }));
+        if (requests.current.get(item) !== request) return;
+        memo.lists = { ...memo.lists, [item]: undefined };
+        setErrors((old) => ({ ...old, [item]: errorText(error) || t("会话读取失败") }));
       } finally {
         if (requests.current.get(item) === request) finishLoading(item);
       }
     }));
   };
-  // 进入页签时只读还没读过的 Agent。
+
   useEffect(() => {
-    void load(wanted.filter((item) => item !== "codex" && !memo.lists[item] && !requests.current.has(item)));
+    const invalidate = () => {
+      finishLoading("codex");
+      setLists((old) => ({ ...old, codex: undefined }));
+      setErrors((old) => ({ ...old, codex: undefined }));
+      if (wanted.includes("codex")) void load(["codex"]);
+    };
+    return onCodexSessionsInvalidated(invalidate);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wanted]);
-  // Codex 的会话可能有上千条，搜索词停下来后交给后端在全部会话里搜。
-  const wantsCodex = wanted.includes("codex");
+  }, [wanted, searchQuery]);
   useEffect(() => {
-    if (!wantsCodex || memo.lists.codex?.query === codexQuery) return;
-    if (!codexQuery) {
-      void load(["codex"]);
+    const readMissing = () => void load(wanted.filter((item) => memo.lists[item]?.query !== searchQuery && !requests.current.has(item)));
+    if (!searchQuery) {
+      readMissing();
       return;
     }
-    const timer = setTimeout(() => void load(["codex"]), SEARCH_DEBOUNCE_MS);
+    const timer = setTimeout(readMissing, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [codexQuery, wantsCodex]);
+  }, [wanted, searchQuery]);
   const search = (value: string) => {
-    // 即使新词命中了缓存、不再发请求，也要废弃先前仍在途的结果。
-    if (value.trim() !== codexQuery) {
-      if (requests.current.has("codex")) finishLoading("codex");
-      if (errors.codex) setErrors((old) => ({ ...old, codex: undefined }));
+    if (value.trim() !== searchQuery) {
+      // 即使新词命中缓存，也要废弃前一次查询的在途结果。
+      requests.current.clear();
+      setLoading(new Set());
+      setErrors({});
+      setLists(memo.lists);
     }
+    memo.query = value;
     setQuery(value);
   };
 
-  const matched = useMemo(() => wanted
-    .flatMap((item) => lists[item]?.sessions ?? [])
-    .filter((session) => matchesSession(session, query))
-    .sort((left, right) => right.updatedAtMs - left.updatedAtMs), [wanted, lists, query]);
-  const shown = useMemo(() => matched.slice(0, SHOWN_LIMIT), [matched]);
-  // Codex 只读了前 SHOWN_LIMIT 条，它的总数用后端按同一搜索词数出来的。
-  const total = wanted.reduce((sum, item) => {
-    const list = lists[item];
-    if (!list) return sum;
-    const local = list.sessions.filter((session) => matchesSession(session, query)).length;
-    return sum + (item === "codex" && list.query === codexQuery ? Math.max(list.total, local) : local);
-  }, 0);
+  // 每个来源都在分页前完成搜索（Codex 还包括供应商），这里仅合并同一查询的页面。
+  const shown = useMemo(() => wanted
+    .flatMap((item) => lists[item]?.query === searchQuery ? lists[item].sessions : [])
+    .sort((left, right) => right.updatedAtMs - left.updatedAtMs), [wanted, lists, searchQuery]);
+  const total = wanted.reduce((sum, item) => sum + (lists[item]?.query === searchQuery ? lists[item].total : 0), 0);
   const now = Date.now();
   const failed = wanted.filter((item) => errors[item]);
-  const waitingForSearch = wantsCodex && lists.codex?.query !== codexQuery && !errors.codex;
+  const more = wanted.filter((item) => lists[item]?.query === searchQuery && lists[item].hasMore);
 
   const [deleting, setDeleting] = useState<string | null>(null);
-  // 刚删掉的 Codex 会话：页面上给一个「撤销」，按删除结果里的 token 从备份恢复。
-  const [undo, setUndo] = useState<{ title: string; token: string } | null>(null);
+  const undo = useSyncExternalStore(sessionUndo.subscribe, sessionUndo.current);
   const forget = (key: string) => {
-    for (const item of SESSION_AGENTS) {
-      const list = memo.lists[item];
-      if (!list) continue;
+    const item = key.split(":", 1)[0] as SessionAgent;
+    const withoutDeleted = (current: AgentLists) => {
+      const list = current[item];
+      if (!list) return current;
       const sessions = list.sessions.filter((session) => `${session.agent}:${session.id}` !== key);
-      if (sessions.length !== list.sessions.length) memo.lists = { ...memo.lists, [item]: { ...list, sessions, total: Math.max(0, list.total - 1) } };
-    }
-    setLists(memo.lists);
+      if (sessions.length === list.sessions.length) return current;
+      return { ...current, [item]: { ...list, sessions, total: list.total - 1, nextOffset: list.nextOffset - 1 } };
+    };
+    memo.lists = withoutDeleted(memo.lists);
+    setLists(withoutDeleted);
   };
   const remove = async (session: AgentSessionView) => {
+    if (session.agent === "codex" && (session.readOnly || !session.dbPath?.trim())) return;
     const title = session.title || t("（没有标题）");
     const confirmed = await appConfirm(
       session.agent === "codex"
@@ -182,47 +185,49 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     setDeleting(key);
     try {
       const result = session.agent === "codex"
-        ? await invoke<{ status: string; message: string; undo_token?: string | null }>("delete_local_session", { request: { sessionId: session.id, title: session.title } })
+        ? await invoke<{ status: string; message: string; undo_token?: string | null }>("delete_local_session", { request: { sessionId: session.id, title: session.title, dbPath: session.dbPath } })
         : await invoke<{ status: string; message: string; undo_token?: string | null }>("delete_agent_session", { agent: session.agent, id: session.id });
       // Codex 的删除结果里还有一层自己的 status（server_deleted / local_deleted），摊平后会盖掉外层的 ok。
       const done = sessionDeleteSucceeded(result.status);
-      await notify(done ? t("会话已删除") : t("删除失败"), result.message, done ? "ok" : "failed");
-      if (done) {
-        forget(key);
-        setUndo(result.undo_token ? { title, token: result.undo_token } : null);
+      if (session.agent === "codex") {
+        sessionUndo.remember(title, result.undo_token, done ? undefined : result.message || t("删除失败"));
       }
+      if (done) forget(key);
+      await notify(done ? t("会话已删除") : t("删除失败"), result.message, done ? "ok" : "failed");
     } catch (error) {
       await notify(t("删除失败"), String(error), "failed");
     } finally {
       setDeleting(null);
+      if (session.agent === "codex") await reloadCodex();
     }
   };
   const undoDelete = async () => {
-    if (!undo) return;
-    const current = undo;
-    setUndo(null);
+    if (!undo || !sessionUndo.begin(undo.token)) return;
+    let restored = false;
     try {
-      const result = await invoke<{ status: string; message: string }>("undo_delete_local_sessions", { token: current.token });
-      await notify(t("撤销删除"), result.message, result.status === "undone" ? "ok" : "failed");
-      await load(["codex"]);
+      const result = await invoke<{ status: string; message: string }>("undo_delete_local_sessions", { token: undo.token });
+      restored = result.status === "undone" || result.status === "ok";
+      if (restored) sessionUndo.dismiss(undo.token);
+      await notify(t("撤销删除"), result.message, restored ? "ok" : "failed");
     } catch (error) {
       await notify(t("撤销删除"), String(error), "failed");
+    } finally {
+      if (!restored) sessionUndo.retry(undo.token);
+      await reloadCodex();
     }
   };
   const { copied, failed: copyFailed, copy } = useCopyFeedback();
   const copyCommand = async (session: AgentSessionView) => {
-    const id = session.resumeId ?? session.id;
-    const command = session.agent === "codex" ? `codex resume ${id}` : `${session.agent} --resume ${id}`;
-    const text = session.cwd ? `cd ${JSON.stringify(session.cwd)} && ${command}` : command;
+    const text = sessionResumeCommand(session.agent, session.resumeId ?? session.id, session.cwd);
     if (!(await copy(`${session.agent}:${session.id}`, text))) await notify(t("复制失败"), t("剪贴板不可用"), "failed");
   };
 
   const filters: Array<{ id: SessionAgent | "all"; label: string; count?: number }> = [
-    { id: "all", label: t("全部"), count: visibleSessionAgents.every((item) => lists[item]) ? visibleSessionAgents.reduce((sum, item) => sum + (lists[item]?.total ?? 0), 0) : undefined },
+    { id: "all", label: t("全部"), count: visibleSessionAgents.every((item) => lists[item]?.query === searchQuery && !errors[item]) ? visibleSessionAgents.reduce((sum, item) => sum + (lists[item]?.total ?? 0), 0) : undefined },
     ...visibleSessionAgents.map((item) => ({
       id: item,
       label: item === "codex" ? "Codex" : item === "claude" ? "Claude Code" : "Grok",
-      count: lists[item]?.total,
+      count: lists[item]?.query === searchQuery && !errors[item] ? lists[item].total : undefined,
     })),
   ];
   // 按项目分节（最近用过的项目在前）；每节先露几条，其余点「再显示」。
@@ -237,7 +242,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
     return [...map.values()];
   }, [shown]);
   const preview = query.trim() ? Infinity : SESSION_GROUP_PREVIEW;
-  const busy = waitingForSearch || wanted.some((item) => loading.has(item) || (!lists[item] && !errors[item]));
+  const busy = wanted.some((item) => loading.has(item) || (lists[item]?.query !== searchQuery && !errors[item]));
   const refresh = () => void load(wanted);
 
   return (
@@ -262,7 +267,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
           <CxBanner
             tone="warn"
             icon={<TriangleAlert />}
-            title={failed.length === wanted.length ? t("会话读取失败") : t("部分会话读取失败")}
+            title={failed.length === wanted.length && !shown.length ? t("会话读取失败") : t("部分会话读取失败")}
             detail={failed.map((item) => `${agentName(item)}: ${errors[item]}`).join("\n")}
           >
             <button className="cx-secondary" disabled={busy} onClick={() => void load(failed)} type="button">{t("重试")}</button>
@@ -270,14 +275,15 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
         </div>
       ) : null}
       {undo ? (
-        <CxBanner tone="ok" icon={<Undo2 />} title={tf("已删除「{0}」", [undo.title])} detail={t("删除前已备份，可以撤销。")}>
-          <button className="cx-secondary" onClick={() => void undoDelete()} type="button">{t("撤销")}</button>
-          <button aria-label={t("关闭")} className="mg-icon-button" onClick={() => setUndo(null)} title={t("关闭")} type="button">
+        <CxBanner tone={undo.warning ? "warn" : "ok"} icon={<Undo2 />}
+          title={undo.warning ? undo.title : tf("已删除「{0}」", [undo.title])}
+          detail={undo.warning || t("删除前已备份，可以撤销。")}>
+          <button className="cx-secondary" disabled={undo.restoring} onClick={() => void undoDelete()} type="button">{t("撤销")}</button>
+          <button aria-label={t("关闭")} className="mg-icon-button" disabled={undo.restoring} onClick={() => sessionUndo.dismiss(undo.token)} title={t("关闭")} type="button">
             <X size={14} aria-hidden="true" />
           </button>
         </CxBanner>
       ) : null}
-      {!busy && total > shown.length && shown.length > 0 ? <p className="cx-session-limit" role="status">{tf("显示前 {0} 个，共 {1} 个；搜索可以找到其余会话。", [shown.length, total])}</p> : null}
       {groups.map((group) => {
         const expanded = openGroups.has(group.key);
         const visible = expanded ? group.sessions : group.sessions.slice(0, preview);
@@ -293,10 +299,11 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
                     key={key}
                     icon={<AgentIcon agent={session.agent} className="gw-session-agent" />}
                     title={title}
-                    badges={session.surface === "desktop" || session.archived ? (
+                    badges={session.surface === "desktop" || session.archived || session.readOnly ? (
                       <>
                         {session.surface === "desktop" ? <CxBadge title={t("Claude Desktop 里的会话")}>Desktop</CxBadge> : null}
                         {session.archived ? <CxBadge>{t("已归档")}</CxBadge> : null}
+                        {session.readOnly ? <CxBadge title={session.dbPath}>{t("只读")}</CxBadge> : null}
                       </>
                     ) : undefined}
                     tooltip={`${agentName(session.agent)} · ${session.cwd || t("（没有目录）")}`}
@@ -306,7 +313,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
                     copyFailed={copyFailed === key}
                     onCopy={() => void copyCommand(session)}
                     deleting={deleting === key}
-                    deleteDisabled={deleting !== null}
+                    deleteDisabled={deleting !== null || (session.agent === "codex" && (session.readOnly || !session.dbPath?.trim()))}
                     onDelete={() => void remove(session)}
                   />
                 );
@@ -320,6 +327,11 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
           </CxSection>
         );
       })}
+      {more.length ? (
+        <button className="cx-session-more" disabled={busy} onClick={() => void load(more, true)} type="button">
+          {tf("加载更多 · 已显示 {0} / {1}", [shown.length, total])}
+        </button>
+      ) : null}
       {!shown.length && !failed.length ? (
         <CxCard>
           {busy ? (
@@ -333,9 +345,4 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok
       ) : null}
     </div>
   );
-}
-
-/** 删除会话是否成功：外层 ok，或 Codex 删除结果摊平后留下的 server_deleted / local_deleted。 */
-export function sessionDeleteSucceeded(status: string | undefined): boolean {
-  return status === "ok" || status === "server_deleted" || status === "local_deleted";
 }

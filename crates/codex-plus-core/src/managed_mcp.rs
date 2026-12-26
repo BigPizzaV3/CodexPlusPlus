@@ -13,6 +13,8 @@ use fs2::FileExt;
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+use crate::relay_config::context_entry_enabled;
+
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 一个托管 MCP 服务的固定描述。
@@ -102,6 +104,7 @@ fn repoint_command(
         return Ok(None);
     };
     if server.get("url").is_some()
+        || !context_entry_enabled(server)
         || server.get("enabled").is_some_and(|value| value.as_bool() != Some(true))
         || !args_match(spec, server.get("args").and_then(Item::as_array), state_dir)
     {
@@ -178,6 +181,7 @@ fn commit_live(
     transform: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<InstallReceipt> {
     let home = validate_paths(home, executable, state_dir)?;
+    let _live = crate::relay_config::native_auth_write_guard(&home)?;
     let lock_path = home.join(spec.lock_file);
     reject_symlink(&lock_path)?;
     let lock = open_private_new_or_existing(&lock_path)?;
@@ -279,7 +283,10 @@ pub fn upsert_managed_context(
         args.push(path_text(state_dir)?);
         set_value_preserving_decor(server, "args", Value::Array(args));
     }
+    // 旧版 disabled = true 会在下次同步时让服务从 live 消失，重新接入时一并迁移。
+    let had_legacy_flag = server.remove("disabled").is_some();
     if new_entry
+        || had_legacy_flag
         || server
             .get("enabled")
             .is_some_and(|item| item.as_bool() != Some(true))
@@ -321,7 +328,9 @@ pub fn disable_managed_context(spec: &ManagedMcp, contents: &str) -> anyhow::Res
             .and_then(|args| args.get(0))
             .and_then(Value::as_str)
             == Some(flag);
-        if owned && server.get("enabled").and_then(Item::as_bool) != Some(false) {
+        if owned && (server.remove("disabled").is_some()
+            || server.get("enabled").and_then(Item::as_bool) != Some(false))
+        {
             set_value_preserving_decor(server, "enabled", Value::from(false));
             changed = true;
         }
@@ -340,9 +349,7 @@ pub fn disabled_in_context(spec: &ManagedMcp, contents: &str) -> bool {
         .flatten()
         .filter(|server| is_owned(spec, server))
         .and_then(Item::as_table_like)
-        .and_then(|server| server.get("enabled"))
-        .and_then(Item::as_bool)
-        == Some(false)
+        .is_some_and(|server| !context_entry_enabled(server))
 }
 
 pub(crate) fn set_value_preserving_decor(
@@ -482,15 +489,13 @@ fn status_from_document(
         .and_then(Item::as_table_like)
         .is_some_and(|server| {
             server.get("command").and_then(Item::as_str) == executable.to_str()
-                && server.get("enabled").and_then(Item::as_bool) != Some(false)
+                && context_entry_enabled(server)
                 && args_match(spec, server.get("args").and_then(Item::as_array), state_dir)
         });
     let disabled = entry
         .filter(|_| owned)
         .and_then(Item::as_table_like)
-        .and_then(|server| server.get("enabled"))
-        .and_then(Item::as_bool)
-        == Some(false);
+        .is_some_and(|server| !context_entry_enabled(server));
     let (status, message) = match (entry.is_some(), owned, current) {
         (_, true, false) if disabled => ("needs_update", "已取消接入，Codex 新对话不会加载这些工具"),
         (false, _, _) => ("missing", "尚未接入 Codex"),
@@ -549,14 +554,7 @@ fn backup_config(spec: &ManagedMcp, home: &Path, contents: &str) -> anyhow::Resu
     let directory = home.join(spec.backup_dir);
     reject_symlink(&directory)?;
     if !directory.exists() {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&directory)
+        crate::paths::create_private_dir(&directory)
             .context("无法创建 MCP 配置备份目录")?;
     }
     #[cfg(unix)]

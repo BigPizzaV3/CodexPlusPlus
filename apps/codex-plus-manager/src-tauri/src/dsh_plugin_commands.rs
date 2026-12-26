@@ -17,10 +17,18 @@ pub async fn dsh_plugins_request(action: String, payload: Option<Value>) -> Resu
         let entries = dsh_plugins::fetch_market_index(&url).await.map_err(|error| format!("{error:#}"))?;
         return Ok(json!({ "entries": entries }));
     }
-    tauri::async_runtime::spawn_blocking(move || handle(&action, payload.unwrap_or(Value::Null)))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("{error:#}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        handle(
+            &action,
+            payload.unwrap_or(Value::Null),
+            &codex_plus_core::paths::default_app_state_dir(),
+            &codex_plus_core::codex_home::default_codex_home_dir(),
+            &crate::commands::default_user_script_manager(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// Codex 拓展页「dsh 插件」分栏经桥接调用（`/extension-market/dsh`，payload 为 `{ action, payload }`），
@@ -31,13 +39,17 @@ pub(crate) async fn bridge_request(request: Value) -> anyhow::Result<Value> {
     dsh_plugins_request(action, payload).await.map_err(anyhow::Error::msg)
 }
 
-fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
-    let state_dir = codex_plus_core::paths::default_app_state_dir();
-    let plugins = DshPlugins::new(&state_dir);
+fn handle(
+    action: &str,
+    payload: Value,
+    state_dir: &Path,
+    home: &Path,
+    manager: &UserScriptManager,
+) -> anyhow::Result<Value> {
+    let plugins = DshPlugins::new(state_dir);
     let executable = std::env::current_exe().context("无法定位 Codex++ 程序")?;
-    let home = codex_plus_core::codex_home::default_codex_home_dir();
-    let manager = crate::commands::default_user_script_manager();
     let mut message = String::new();
+    let mut partial_failure = false;
     // 需要同步配套拓展包的插件 id。
     let mut companion: Option<String> = None;
     match action {
@@ -74,19 +86,23 @@ fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
             message = "已保存，新开 Codex 对话后生效。".to_string();
             companion = Some(id.to_string());
         }
-        "set_row_enabled" => {
+        "set_row_enabled" | "set_config" => {
             let id = text(&payload, "id")?;
-            plugins.set_row_enabled(id, text(&payload, "rowId")?, flag(&payload, "enabled")?)?;
-            plugins.reinspect(id, &Toolchain::detect())?;
-            message = "已保存，新开 Codex 对话后生效。".to_string();
-            companion = Some(id.to_string());
-        }
-        "set_config" => {
-            let id = text(&payload, "id")?;
-            let config = payload.get("config").cloned();
-            plugins.set_row_config(id, text(&payload, "rowId")?, config)?;
-            plugins.reinspect(id, &Toolchain::detect())?;
-            message = "配置已保存并重新分析。".to_string();
+            let row = text(&payload, "rowId")?;
+            if action == "set_row_enabled" {
+                plugins.set_row_enabled(id, row, flag(&payload, "enabled")?)?;
+            } else {
+                plugins.set_row_config(id, row, payload.get("config").cloned())?;
+            }
+            // 已保存的行设置不能当作请求失败丢弃。分析失败时仍同步失效后的报告，撤下旧映射。
+            message = match plugins.reinspect(id, &Toolchain::detect()) {
+                Ok(_) if action == "set_row_enabled" => "已保存，新开 Codex 对话后生效。".to_string(),
+                Ok(_) => "配置已保存并重新分析。".to_string(),
+                Err(error) => {
+                    partial_failure = true;
+                    format!("设置已保存，重新分析失败：{error:#}。请修复后在插件菜单中重试「重新分析」。")
+                }
+            };
             companion = Some(id.to_string());
         }
         "import_skills" => {
@@ -106,38 +122,44 @@ fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
             if !record.imported_skills.is_empty() {
                 message.push_str("它导入的 skill 保留在 Skills 页，需要时在那里停用。");
             }
-            match plugins.remove_companion(&manager, &record.id) {
+            match plugins.remove_companion(manager, &record.id) {
                 Ok(true) => {
-                    sync_hooks(&manager, &mut message);
+                    partial_failure = !sync_hooks(manager, &mut message);
                 }
                 Ok(false) => {}
-                Err(error) => message.push_str(&format!("配套拓展包未能移除：{error:#}")),
+                Err(error) => {
+                    partial_failure = true;
+                    message.push_str(&format!("配套拓展包未能移除：{error:#}"));
+                }
             }
         }
         "connect_codex" => {
             crate::agent_collaboration_commands::connect_codex(
                 &dsh_plugins::SPEC,
                 &SettingsStore::default(),
-                &home,
+                home,
                 &executable,
-                &state_dir,
+                state_dir,
             )?;
-            message = dsh_plugins::status(&home, &executable, &state_dir)?.message;
+            message = dsh_plugins::status(home, &executable, state_dir)?.message;
         }
         _ => bail!("不支持的 dsh 插件操作：{action}"),
     }
     if let Some(id) = companion {
-        match plugins.sync_companion(&manager, &id) {
+        match plugins.sync_companion(manager, &id) {
             Ok(status) => {
                 if action == "import" && !status.is_null() {
                     message.push_str(&companion_message(&status));
                 }
-                sync_hooks(&manager, &mut message);
+                partial_failure |= !sync_hooks(manager, &mut message);
             }
-            Err(error) => message.push_str(&format!("配套拓展包未能更新：{error:#}")),
+            Err(error) => {
+                partial_failure = true;
+                message.push_str(&format!("配套拓展包未能更新：{error:#}。请修复后重试「重新分析」。"));
+            }
         }
     }
-    snapshot(&plugins, &manager, &home, &executable, &state_dir, message)
+    snapshot(&plugins, manager, home, &executable, state_dir, message, partial_failure)
 }
 
 /// 导入时说明映射到了哪里。
@@ -157,13 +179,15 @@ fn companion_message(status: &Value) -> String {
 }
 
 /// 让 Codex 配置里的拓展钩子分发条目与启用中的拓展一致；新增条目时提醒用户去信任。
-fn sync_hooks(manager: &UserScriptManager, message: &mut String) {
+fn sync_hooks(manager: &UserScriptManager, message: &mut String) -> bool {
     let hooks = codex_plus_core::extension_hooks::sync_default(manager);
     if let Some(error) = hooks.get("error").and_then(Value::as_str) {
         message.push_str(&format!("Codex 钩子配置未能同步：{error}"));
+        return false;
     } else if hooks["added"].as_array().is_some_and(|added| !added.is_empty()) {
         message.push_str("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。");
     }
+    true
 }
 
 fn text<'a>(payload: &'a Value, key: &str) -> anyhow::Result<&'a str> {
@@ -196,7 +220,7 @@ fn import_skills(plugins: &DshPlugins, id: &str, report: &Value) -> anyhow::Resu
         };
         for (skill_id, path) in candidates {
             let result = manager
-                .import_from_local_directory(&skill_id, &path)
+                .replace_from_local_directory(&skill_id, &path)
                 .and_then(|_| manager.set_enabled(&skill_id, true));
             match result {
                 Ok(()) => imported.push(skill_id),
@@ -220,6 +244,7 @@ fn snapshot(
     executable: &Path,
     state_dir: &Path,
     message: String,
+    partial_failure: bool,
 ) -> anyhow::Result<Value> {
     let registry = plugins.load()?;
     let toolchain = Toolchain::detect();
@@ -247,9 +272,50 @@ fn snapshot(
     };
     Ok(json!({
         "message": message,
+        "partialFailure": partial_failure,
         "plugins": items,
         "integration": integration,
         "toolchain": toolchain,
         "pluginDir": plugins.root().to_string_lossy(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_settings_return_the_saved_snapshot_if_the_source_disappears() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = UserScriptManager::new(root.join("builtin"), root.join("user"), root.join("scripts.json"));
+        let plugins = DshPlugins::new(root);
+        let missing = root.join("moved");
+        let registry = json!({ "plugins": [{
+            "id": "example", "source": { "type": "local", "path": missing }, "root": missing,
+            "report": {
+                "bridge": { "hooks": ["Stop"] },
+                "rows": [{ "id": "r", "module": "example", "kind": "plugin", "mappings": ["Stop"] }]
+            }
+        }] });
+        std::fs::create_dir_all(plugins.root()).unwrap();
+        std::fs::write(plugins.registry_path(), registry.to_string()).unwrap();
+        plugins.sync_companion(&manager, "example").unwrap();
+        assert_eq!(manager.enabled_extension_hooks().unwrap().len(), 1);
+
+        let request = |action, payload| handle(action, payload, root, &root.join("codex"), &manager);
+        let result = request("set_config", json!({ "id": "example", "rowId": "r", "config": { "size": 5 } })).unwrap();
+        assert_eq!(result["partialFailure"], true);
+        assert!(result["message"].as_str().unwrap().contains("设置已保存，重新分析失败"));
+        assert_eq!(result["plugins"][0]["configs"]["r"]["size"], 5);
+        assert_eq!(result["plugins"][0]["report"]["stale"], true);
+        assert!(result["plugins"][0]["companion"].is_null());
+        assert!(manager.enabled_extension_hooks().unwrap().is_empty());
+
+        let result = request("set_row_enabled", json!({ "id": "example", "rowId": "r", "enabled": false })).unwrap();
+        assert_eq!(result["partialFailure"], true);
+        assert_eq!(result["plugins"][0]["disabledRows"], json!(["r"]));
+        assert_eq!(result["plugins"][0]["report"]["rows"][0]["status"], "disabled");
+        assert_eq!(request("snapshot", Value::Null).unwrap()["plugins"], result["plugins"]);
+    }
 }

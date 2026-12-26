@@ -4,7 +4,7 @@
   const codexPlusDictation = {
     phase: "idle", revision: 0, target: null, stream: null, recorder: null,
     chunks: [], blob: null, text: "", error: "", action: "insert", startedAt: 0,
-    controller: null, timer: null, status: null, statusAt: 0, statusPromise: null,
+    controller: null, timer: null, service: null, draft: null,
     nativeApi: null, nativeApiPromise: null, pendingSend: false,
   };
   const codexPlusDictationMaxBytes = 25 * 1024 * 1024;
@@ -84,6 +84,55 @@
     return view && !view.isDestroyed && view.dom === editor && view.state?.tr && typeof view.dispatch === "function" ? view : null;
   }
 
+  // 听写与 prompt 展开都可能延迟发送。input 连同撤销也算一次编辑，原生重绘则核对文档和正文。
+  function codexPlusWatchComposerDraft(editor) {
+    const owner = () => typeof codexPlusComposerTarget === "function" ? codexPlusComposerTarget(editor) : null;
+    const root = () => editor.closest?.('[data-codex-composer-root], [data-composer-surface-variant], form');
+    const view = () => editor.pmViewDesc?.view?.state;
+    const read = () => {
+      const doc = view()?.doc;
+      if (doc?.textBetween && doc.content) return doc.textBetween(0, doc.content.size, "\n");
+      return typeof editor.value === "string" ? editor.value : String(editor.innerText ?? editor.textContent ?? "");
+    };
+    const target = owner();
+    const scope = root();
+    const href = window.location.href;
+    const text = read();
+    const doc = view()?.doc;
+    const from = view()?.selection?.from ?? editor.selectionStart;
+    const to = view()?.selection?.to ?? editor.selectionEnd;
+    const sameOwner = (next) => href === window.location.href && scope === root()
+      && next?.root === target?.root && next?.threadId === target?.threadId && next?.hostId === target?.hostId;
+    let edited = false;
+    const onInput = () => { edited = true; };
+    editor.addEventListener?.("input", onInput, true);
+    return {
+      text,
+      target,
+      matches(current, checkCaret = false) {
+        if (edited || editor !== current || !editor.isConnected || !visibleElement(editor)
+            || doc !== view()?.doc || text !== read()) return false;
+        if (checkCaret && (from !== (view()?.selection?.from ?? editor.selectionStart)
+            || to !== (view()?.selection?.to ?? editor.selectionEnd))) return false;
+        return sameOwner(owner());
+      },
+      matchesInsertion(next, transcript) {
+        if (next.text === text || !sameOwner(next.target)) return false;
+        if (target?.threadId && !target.hostId) return false;
+        if (!target && typeof codexPlusComposerTarget === "function" && scope?.hasAttribute?.("data-codex-composer-root")) return false;
+        // 原生 append 在末尾追加，兼容事务替换选区。仅包含同一个词无法证明本次写入成功。
+        const inserted = (left, right) => ["", " ", "\n"].some((gap) => next.text === left + gap + transcript + right);
+        if (inserted(text, "")) return true;
+        if (!Number.isInteger(from) || !Number.isInteger(to)) return false;
+        if (doc?.textBetween && doc.content) {
+          return inserted(doc.textBetween(0, from, "\n"), doc.textBetween(to, doc.content.size, "\n"));
+        }
+        return inserted(text.slice(0, from), text.slice(to));
+      },
+      dispose() { editor.removeEventListener?.("input", onInput, true); },
+    };
+  }
+
   function codexPlusInsertDictation(editor, transcript, nativeApi = codexPlusDictation.nativeApi, composerId = codexPlusDictation.target?.composerId) {
     const text = String(transcript || "").trim();
     if (!text || !editor?.isConnected || editor.matches?.(':disabled, [readonly], [contenteditable="false"]')
@@ -146,6 +195,9 @@
 
   function cancelCodexPlusDictation() {
     ++codexPlusDictation.revision;
+    codexPlusDictation.draft?.dispose();
+    codexPlusDictation.draft = null;
+    codexPlusDictation.service = null;
     codexPlusDictation.controller?.abort();
     codexPlusDictation.controller = null;
     const recorder = codexPlusDictation.recorder;
@@ -157,17 +209,6 @@
     });
     Object.assign(codexPlusDictation, { phase: "idle", target: null, chunks: [], blob: null, text: "", error: "", pendingSend: false });
     renderCodexPlusDictation();
-  }
-
-  async function loadCodexPlusDictationStatus(force = false) {
-    if (codexPlusDictation.statusPromise) return codexPlusDictation.statusPromise;
-    if (!force && Date.now() - codexPlusDictation.statusAt < 5000) return codexPlusDictation.status;
-    codexPlusDictation.statusPromise = postJson("/dictation/status", {}).then((status) => {
-      codexPlusDictation.status = status;
-      codexPlusDictation.statusAt = Date.now();
-      return status;
-    }).finally(() => { codexPlusDictation.statusPromise = null; });
-    return codexPlusDictation.statusPromise;
   }
 
   async function startCodexPlusDictation(footer) {
@@ -186,23 +227,24 @@
     editor.dataset.codexPlusDictationTarget = id;
     Object.assign(codexPlusDictation, {
       phase: "requesting", target: { id, href: window.location.href },
-      error: "", text: "", chunks: [], blob: null, action: "insert",
+      error: "", text: "", chunks: [], blob: null, action: "insert", draft: codexPlusWatchComposerDraft(editor),
     });
     installCodexPlusDictation();
     try {
       const nativeApi = await loadCodexPlusDictationNativeApi();
       if (revision !== codexPlusDictation.revision) return;
-      if (!codexPlusDictationTargetEditor()) throw new Error("输入框或会话已变化，请返回目标会话后重录");
+      if (codexPlusDictationTargetEditor() !== editor) throw new Error("输入框或会话已变化，请返回目标会话后重录");
       editor.focus();
       const context = nativeApi?.context();
       if (context?.root?.contains(editor) && context.composerId) {
         codexPlusDictation.target.composerId = context.composerId;
         context.root.dataset.codexPlusDictationRoot = id;
       }
-      const status = await loadCodexPlusDictationStatus(true);
+      const status = await postJson("/dictation/status", {});
       if (revision !== codexPlusDictation.revision) return;
       if (!codexPlusDictationEnabled()) { cancelCodexPlusDictation(); return; }
-      if (!status?.enabled || !status?.configured || !status?.helperToken) throw new Error(status?.message || "请先在管理工具中配置并启用语音服务");
+      if (!status?.enabled || !status?.configured || !status?.helperToken || !status?.serviceRevision) throw new Error(status?.message || "请先在管理工具中配置并启用语音服务");
+      codexPlusDictation.service = { provider: status.provider, serviceRevision: status.serviceRevision, helperToken: status.helperToken };
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
       if (revision !== codexPlusDictation.revision) {
         stream.getTracks().forEach((track) => track.stop()); return;
@@ -271,33 +313,44 @@
     renderCodexPlusDictation();
   }
 
+  function retainCodexPlusDictationResult() {
+    codexPlusDictation.draft?.dispose();
+    Object.assign(codexPlusDictation, {
+      phase: "result", draft: null, blob: null, service: null, pendingSend: false,
+      error: "输入框或会话已变化，请复制识别结果到目标输入框",
+    });
+    renderCodexPlusDictation();
+  }
+
   async function finishCodexPlusDictation() {
     if (!codexPlusDictationEnabled()) { cancelCodexPlusDictation(); return; }
     const editor = codexPlusDictationTargetEditor();
-    if (!editor || !codexPlusInsertDictation(editor, codexPlusDictation.text)) {
-      codexPlusDictation.phase = "result";
-      codexPlusDictation.error = "输入框或会话已变化，请复制识别结果到目标输入框";
-      renderCodexPlusDictation(); return;
+    const before = codexPlusDictation.draft;
+    if (!editor || !before?.matches(editor, true)) return retainCodexPlusDictationResult();
+    before.dispose();
+    const revision = codexPlusDictation.revision;
+    const inserted = codexPlusInsertDictation(editor, codexPlusDictation.text);
+    if (revision !== codexPlusDictation.revision) return;
+    if (!inserted) return retainCodexPlusDictationResult();
+    if (codexPlusDictation.action !== "send") { cancelCodexPlusDictation(); return; }
+    const draft = codexPlusWatchComposerDraft(editor);
+    codexPlusDictation.draft = draft;
+    if (!before.matchesInsertion(draft, codexPlusDictation.text)) return retainCodexPlusDictationResult();
+    codexPlusDictation.pendingSend = true;
+    // 给原生状态一个渲染周期；只发送本次插入后确认过的草稿。
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (revision !== codexPlusDictation.revision) return;
+    if (!codexPlusDictationEnabled()) { cancelCodexPlusDictation(); return; }
+    const composerId = codexPlusDictation.target?.composerId;
+    const context = codexPlusDictation.nativeApi?.context();
+    if (!draft.matches(codexPlusDictationTargetEditor())
+        || (composerId && (context?.composerId !== composerId || !context.root?.contains(editor)))) {
+      return retainCodexPlusDictationResult();
     }
-    const send = codexPlusDictation.action === "send";
-    const target = { ...codexPlusDictation.target };
+    const button = codexPlusDictationSendButton(editor);
     cancelCodexPlusDictation();
-    if (send) {
-      const revision = codexPlusDictation.revision;
-      codexPlusDictation.pendingSend = true;
-      // 给原生状态一个渲染周期，再点击它自己的发送按钮；找不到时保留已插入的草稿。
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (revision !== codexPlusDictation.revision) return;
-      codexPlusDictation.pendingSend = false;
-      if (!codexPlusDictationEnabled() || window.location.href !== target.href) return;
-      const context = codexPlusDictation.nativeApi?.context();
-      const currentEditor = target.composerId && context?.composerId === target.composerId
-        ? codexPlusDictationEditor(context.root) : editor.isConnected && !target.composerId ? editor : null;
-      if (!currentEditor) return;
-      const button = codexPlusDictationSendButton(currentEditor);
-      if (button) button.click();
-      else showToast("识别结果已插入，请点击发送", null);
-    }
+    if (button) button.click();
+    else showToast("识别结果已插入，请点击发送", null);
   }
 
   async function codexPlusDictationAudioBase64(blob, signal) {
@@ -360,27 +413,35 @@
     renderCodexPlusDictation();
     let cancelRequest = null;
     try {
-      const status = await loadCodexPlusDictationStatus(true);
-      if (revision !== codexPlusDictation.revision) return;
-      if (!status?.enabled || !status?.configured || !status?.helperToken) throw new Error(status?.message || "语音服务尚未配置");
+      const service = codexPlusDictation.service;
+      if (!service?.serviceRevision) throw new Error("语音服务配置已变更，请确认后重录");
       const requestId = crypto.randomUUID();
       let requestStarted = false;
       cancelRequest = () => {
-        if (requestStarted) void postJson("/dictation/cancel", { requestId, helperToken: status.helperToken }).catch(() => {});
+        if (requestStarted) void postJson("/dictation/cancel", { requestId, helperToken: service.helperToken }).catch(() => {});
       };
       controller.signal.addEventListener("abort", cancelRequest, { once: true });
-      const uploadBlob = status.provider === "sensevoice"
+      const uploadBlob = service.provider === "sensevoice"
         ? await codexPlusDictationSenseVoiceWav(codexPlusDictation.blob, controller.signal)
         : codexPlusDictation.blob;
       const audioBase64 = await codexPlusDictationAudioBase64(uploadBlob, controller.signal);
       if (revision !== codexPlusDictation.revision || controller.signal.aborted) return;
+      const status = await postJson("/dictation/status", {});
+      if (revision !== codexPlusDictation.revision || controller.signal.aborted) return;
       if (!codexPlusDictationEnabled()) { cancelCodexPlusDictation(); return; }
+      // 换站时新服务可能还没填密钥。先废弃旧录音，避免继续显示“重试转写”。
+      if (typeof status?.enabled === "boolean" && (!status.enabled || status.serviceRevision !== service.serviceRevision
+          || status.provider !== service.provider || status.helperToken !== service.helperToken)) {
+        codexPlusDictation.blob = null;
+        throw new Error("语音服务配置已变更，请确认后重录");
+      }
+      if (status?.enabled !== true || !status.configured) throw new Error(status?.message || "语音服务尚未配置");
       const extension = uploadBlob.type.includes("wav") ? "wav" : uploadBlob.type.includes("mp4") ? "m4a" : "webm";
       requestStarted = true;
       // app:// 的 CSP 不允许 renderer 直接 fetch localhost；音频经既有特权桥接交给 Rust。
       const result = await postJson("/dictation/transcribe", {
         requestId, audioBase64, mimeType: uploadBlob.type || "audio/webm",
-        filename: `dictation.${extension}`, helperToken: status.helperToken,
+        filename: `dictation.${extension}`, helperToken: service.helperToken, serviceRevision: service.serviceRevision,
       });
       controller.signal.removeEventListener("abort", cancelRequest);
       cancelRequest = null;
@@ -448,7 +509,7 @@
       const active = state.phase !== "idle" && (root.dataset.dictationTarget === state.target?.id || root.dataset.floating === "true");
       const seconds = Math.floor((Date.now() - state.startedAt) / 1000);
       const recordingLabel = `● 录音 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-      const key = active ? `${state.phase}:${state.action}:${state.error}:${state.text}` : "idle";
+      const key = active ? `${state.phase}:${state.action}:${state.error}:${state.text}` : `mic:${state.phase}`;
       if (root.dataset.renderKey === key) {
         // 计时只改文本，不能每秒销毁按钮，否则键盘焦点和进行中的点击会丢失。
         if (active && state.phase === "recording") root.querySelector('[role="status"]').textContent = recordingLabel;
@@ -534,10 +595,32 @@
     return buttons.find((node) => {
       if (isExtensionUiNode(node) || !visibleElement(node)) return false;
       if (node.querySelector('canvas[data-mode]')) return true;
-      const label = `${node.getAttribute("aria-label") || ""} ${node.getAttribute("title") || ""}`.trim();
+      const label = `${node.getAttribute("aria-label") || ""} ${node.getAttribute("title") || ""} ${node.textContent || ""}`.trim();
       if (!label) return false;
-      return /^(?:dictate|start dictation|stop dictation|retry dictation|preparing dictation|transcribe and send|听写|口述|开始听写|停止听写|重试听写|语音听写|语音输入|正在准备听写|正在转写)(?:\s|[;；(（.…]|$)/i.test(label);
+      return /^(?:dictate|start dictation|stop dictation|stop and insert|stop and send|retry dictation|preparing dictation|transcribe and send|听写|口述|开始听写|停止听写|重试听写|语音听写|语音输入|正在准备听写|正在转写|转写并发送|停止并插入|停止并发送|聽寫|開始聽寫|停止聽寫|停止並插入|停止並傳送|轉寫並傳送)(?:\s|[;；(（.…]|$)/i.test(label);
     }) || null;
+  }
+
+  // 检测重复入口可以宽松，热键只能执行明确的开始或停止插入，不能代替用户发送。
+  function toggleCodexPlusNativeDictation(scope) {
+    const starts = [];
+    const stops = [];
+    let sending = false;
+    for (const button of scope.querySelectorAll("button")) {
+      if (isExtensionUiNode(button) || !visibleElement(button) || button.closest?.('[inert], [aria-hidden="true"]')) continue;
+      const labels = ["aria-label", "title"].map((key) => (button.getAttribute(key) || "").trim());
+      labels.push((button.textContent || "").trim());
+      if (labels.some((label) => /(?:transcribe|dictation|stop).*send|(?:转写|听写|停止).*发送|(?:轉寫|聽寫|停止).*傳送/i.test(label))) {
+        sending = true;
+        continue;
+      }
+      if (button.disabled || button.getAttribute("aria-disabled") === "true") continue;
+      const label = (labels.find(Boolean) || "").replace(/\s*[(（][^()（）]*[)）]$/, "").trim();
+      if (/^(?:stop dictation|stop and insert|停止听写|停止并插入|停止聽寫|停止並插入)$/i.test(label)) stops.push(button);
+      else if (/^(?:dictate|start dictation|听写|口述|开始听写|语音听写|语音输入|聽寫|開始聽寫)$/i.test(label)) starts.push(button);
+    }
+    if (stops.length === 1) stops[0].click();
+    else if (!stops.length && !sending && starts.length === 1) starts[0].click();
   }
 
   function installCodexPlusDictation() {
@@ -608,11 +691,15 @@
     }
   };
   window.__codexPlusDictationGlobalToggle = () => {
+    if (codexPlusDictation.phase === "requesting") { cancelCodexPlusDictation(); return; }
+    if (!codexPlusDictationEnabled()) {
+      if (codexPlusDictation.phase !== "idle") cancelCodexPlusDictation();
+      return;
+    }
     if (codexPlusDictation.phase === "idle" && codexPlusBackendSettings.chatgptCompatEnabled === true) {
       const editor = codexPlusDictationGlobalEditor();
       const scope = editor?.closest?.('[data-codex-composer-root], [data-composer-surface-variant], form');
-      const nativeButton = codexPlusNativeDictationButton(scope);
-      if (nativeButton && !nativeButton.disabled) { nativeButton.click(); return; }
+      if (codexPlusNativeDictationButton(scope)) { toggleCodexPlusNativeDictation(scope); return; }
     }
     if (codexPlusDictation.phase === "recording") stopCodexPlusDictation("insert");
     else if (codexPlusDictation.phase === "idle") void startCodexPlusDictation(null);

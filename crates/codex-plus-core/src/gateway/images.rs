@@ -199,8 +199,12 @@ pub fn targets(
                 model: (!option.vendor_picks).then(|| option.model.clone()),
             })
     };
-    let all = options(gateway);
+    let mut all = options(gateway);
     if wanted.is_empty() {
+        if let Some(binding) = gateway.binding(agent) {
+            let pool = super::route::binding_pool_relays(gateway, binding);
+            all.retain(|option| pool.iter().any(|relay| relay.id == option.provider_id));
+        }
         // ChatGPT 账号在前；其余每家只试一次（同一家换个模型多半也是同样的错）。
         let mut targets: Vec<ImageTarget> = all
             .iter()
@@ -235,21 +239,9 @@ pub fn targets(
     {
         return Ok(target(option).into_iter().collect());
     }
-    // 不在列表里的（名字认不出是生图模型，或那家已关闭 / 删除）：供应商还在且打开着就照样发。
-    let (provider_id, model) = wanted.split_once('/').unwrap_or(("", wanted));
-    match gateway
-        .providers
-        .iter()
-        .find(|provider| provider.enabled && provider.relay.id == provider_id)
-    {
-        Some(provider) => Ok(vec![ImageTarget {
-            relay: provider.relay.clone(),
-            model: (!is_chatgpt_account(&provider.relay)).then(|| model.to_string()),
-        }]),
-        None => Err(format!(
-            "生图模型 {wanted} 所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
-        )),
-    }
+    Err(format!(
+        "生图模型 {wanted} 已不可用或所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
+    ))
 }
 
 /// 请求里写的模型名：JSON 的 `model` 字段，或 multipart 里 `model` 那一段的值。
@@ -930,32 +922,50 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
     serde_json::to_vec(&value).unwrap_or(body)
 }
 
+/// 有些上游用 2xx 返回错误或空结果。保留原始错误体，不把这类结果当成成功的图片。
+fn image_response_error(value: &serde_json::Value) -> Option<String> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error.get("message").and_then(serde_json::Value::as_str)
+            .or_else(|| error.as_str())
+            .unwrap_or("上游返回生图错误");
+        return Some(message.chars().take(460).collect());
+    }
+    if value.get("data").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty) {
+        return Some("上游没有返回图片（data 为空）".into());
+    }
+    None
+}
+
 /// OpenAI Images API 兼容补齐（#3907）：Codex 内置 `image_gen` 解码器要求顶层整数 `created`（Unix 秒），
 /// 而 Grok Imagine 等上游的 2xx JSON 响应只返回 `data` / `usage`、缺少 `created` 或为 `null`。
 /// 仅对包含数组 `data` 的 JSON 对象生效；已有非 null `created` 或非 JSON 内容原样返回。
-pub fn ensure_openai_image_created(body: Vec<u8>) -> Vec<u8> {
+pub fn ensure_openai_image_created(mut body: Vec<u8>) -> Vec<u8> {
+    normalize_image_response(&mut body);
+    body
+}
+
+/// 生图正文可能含数十 MiB 的 base64。用一次解析完成业务判错和 created 兼容处理。
+pub(crate) fn normalize_image_response(body: &mut Vec<u8>) -> Option<String> {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    ensure_openai_image_created_at(body, now_secs)
+    normalize_image_response_at(body, now_secs)
 }
 
-fn ensure_openai_image_created_at(body: Vec<u8>, now_secs: u64) -> Vec<u8> {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    let Some(map) = value.as_object_mut() else {
-        return body;
-    };
-    if !map.get("data").is_some_and(serde_json::Value::is_array) {
-        return body;
+fn normalize_image_response_at(body: &mut Vec<u8>, now_secs: u64) -> Option<String> {
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if let Some(message) = image_response_error(&value) {
+        return Some(message);
     }
-    if !matches!(map.get("created"), None | Some(serde_json::Value::Null)) {
-        return body;
+    let map = value.as_object_mut()?;
+    if map.get("data").is_some_and(serde_json::Value::is_array)
+        && matches!(map.get("created"), None | Some(serde_json::Value::Null))
+    {
+        map.insert("created".to_string(), serde_json::Value::from(now_secs));
+        *body = serde_json::to_vec(&value).ok()?;
     }
-    map.insert("created".to_string(), serde_json::Value::from(now_secs));
-    serde_json::to_vec(&value).unwrap_or(body)
+    None
 }
 
 async fn read_capped_base64(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
@@ -1141,11 +1151,45 @@ mod tests {
                 .unwrap_err()
                 .contains("已删除或关闭")
         );
-        // 名字认不出，但供应商在：照样发给它。
+        // 旧绑定不得把未声明的模型发给同名重建的纯文本供应商。
         pick(&mut gateway, "ds/my-painter");
-        let picked = targets(&gateway, &codex, None).unwrap();
-        assert_eq!(picked[0].relay.id, "ds");
-        assert_eq!(picked[0].model.as_deref(), Some("my-painter"));
+        assert!(targets(&gateway, &codex, None).is_err());
+        pick(&mut gateway, "ds/gpt-image-1");
+        assert!(targets(&gateway, &codex, None).is_err());
+    }
+
+    #[test]
+    fn auto_respects_agent_pool_and_removed_explicit_choices_stay_disabled() {
+        let mut gateway = GatewaySettings {
+            providers: vec![provider("x", "gpt-image-1"), provider("y", "gpt-image-1")],
+            ..Default::default()
+        };
+        gateway.bindings.entry("grok".to_string()).or_default().pool_exclude.push("x".into());
+        let picked = targets(&gateway, &ToolId::Grok, None).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].relay.id, "y");
+        assert_eq!(targets(&gateway, &ToolId::Codex, None).unwrap()[0].relay.id, "x");
+        gateway.image_models.insert("grok".into(), "x/gpt-image-1".into());
+        gateway.image_models.insert("claude".into(), "y/gpt-image-1".into());
+        assert_eq!(targets(&gateway, &ToolId::Grok, None).unwrap()[0].relay.id, "x");
+        assert!(crate::gateway::apply::forget_provider_in(&mut gateway, "x"));
+        gateway.providers.push(provider("x", "gpt-image-1"));
+        assert_eq!(gateway.image_model_for(&ToolId::Grok), IMAGE_OFF);
+        assert!(targets(&gateway, &ToolId::Grok, None).is_err());
+        assert_eq!(gateway.image_model_for(&ToolId::Claude), "y/gpt-image-1");
+    }
+
+    #[test]
+    fn image_error_and_empty_results_never_get_a_created_timestamp() {
+        for value in [
+            serde_json::json!({"error":{"message":"mock busy"},"data":[{}]}),
+            serde_json::json!({"data":[]}),
+        ] {
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut answer = body.clone();
+            assert!(normalize_image_response_at(&mut answer, 123).is_some());
+            assert_eq!(answer, body);
+        }
     }
 
     #[test]
@@ -1660,6 +1704,10 @@ mod tests {
 
     #[test]
     fn ensure_openai_image_created_backfills_missing_or_null_only_for_image_payloads() {
+        fn ensure_openai_image_created_at(mut body: Vec<u8>, now_secs: u64) -> Vec<u8> {
+            normalize_image_response_at(&mut body, now_secs);
+            body
+        }
         let missing = br#"{"data":[{"b64_json":"QUJD"}],"usage":{"total_tokens":7}}"#.to_vec();
         let normalized = ensure_openai_image_created_at(missing, 1_760_000_000);
         let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();

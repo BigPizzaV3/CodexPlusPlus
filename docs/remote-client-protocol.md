@@ -153,7 +153,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 | `GET` | `/api/me` | `view` | 获取当前设备身份、角色、主机显示名、接入通道 |
 | `GET` | `/api/status` | `view` | 桌面/IPC/侧车状态诊断（`preferredBackend` 等） |
 | `GET` | `/api/changes` | `view` | 会话列表索引变更长轮询：`?since=<cursor>&idle=1` |
-| `GET` | `/api/threads` | `view` | 列会话/搜索：`?cursor=&query=&archived=true\|1`（每页最多 50 条）；可选 `?index=1&version=` |
+| `GET` | `/api/threads` | `view` | 列会话/搜索：`?cursor=&query=&archived=true\|1`（普通列表每页最多 50 条，搜索按标题和正文分别分页）；可选 `?index=1&version=` |
 | `POST` | `/api/threads` | `message` | 新建会话：`{ cwd, name?, text?, attachments? }` |
 | `GET` | `/api/threads/:id` | `view` | 读取会话视图（最近最多 40 轮）：`?sync=1&viewer=1` |
 | `GET` | `/api/threads/:id/earlier` | `view` | 向前分页读更早最多 40 轮：`?before=<turnId>[&cursor=<earlierCursor>]` |
@@ -264,6 +264,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 
 - `status` 来自后端 `thread.status.type`（常见 `"active"`、`"idle"`、`"notLoaded"` 等；判断运行态时网页端兼容 `"active" | "running" | "inProgress"`，但详情以单会话视图的 `runtime == "active"` 为准）。
 - `readState` 可能为 `null`（不支持或无回执时）。
+- 搜索会合并标题和正文两路命中，标题优先。保持原查询和归档范围，将 `nextCursor` 作为不透明字符串原样传给下一页，直到它为 `null`。合并多页时按会话 ID 去重。
 - 可选增量索引模式 `GET /api/threads?index=1[&version=<ver>][&cursor=<cur>][&query=][&archived=]`（`mobile_index.rs`）：返回 `{ threads, removed, base, version, pages, nextCursor, viewer }`，仅传变化行与移除 ID（若服务端缓存窗口已淘汰，会回退为全量或常规分页响应）。
 
 **`GET /api/changes?since=<cursor>&idle=1`**
@@ -271,7 +272,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 - 首次可不传 `since`，立即返回当前游标：`{ "ok": true, "data": { "changed": false, "cursor": "<epoch>:<serial>" } }`。
 - 后续传入上次的 `cursor`：若无变化则挂起等待（默认最多 `14s`，传 `idle=1` 最多 `40s`），有会话索引事件时立即返回 `changed: true` 与新 `cursor`。
 - 客户端请求超时应略大于服务端挂起上限（例如 `idle=1` 时设 `50s`，普通模式设 `20s`）。
-- `/api/changes` **只负责唤醒会话列表刷新**，不推送单会话流式正文。
+- 配对设备还会收到长轮询结束时的 `viewerRole`。即使 `changed` 为 `false`，客户端也应同步权限和操作入口。值为 `null` 表示设备授权已失效。旧服务缺少这个字段时，可通过 `GET /api/me` 刷新身份。
 
 ### 5.4 会话详情与历史分页
 
@@ -366,7 +367,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
 - 新版桌面开启历史分页时，每一页返回的 `earlierCursor` 都**严格绑定当前返回页最早一轮的 `turnId`**（`91-remote-events.js::codexPlusRemoteTurns`：`bound.before === before`）。
 - 因此下一次请求更早历史时，**`before` 必须传当前已加载历史里最早那一轮的 `turnId`（即上一页 `turns[0].turnId`）**，并把上一页返回的新 `earlierCursor` 原样作为 `cursor` 传回；切勿把更早之前那一页的旧 `before` 搭配新的 `earlierCursor`，否则服务端会拒绝（HTTP `400` `"历史游标与当前会话不匹配"`）。
 - `earlierCursor` 为 `null` 且 `truncatedTurns == 0` 时表示已到最早一页。
-- 不支持游标分页的旧路径不返回 `earlierCursor`，仅依赖 `before` 与 `truncatedTurns` 向前翻页。
+- 旧路径或按字节预算裁掉最早轮次的页面会省略 `earlierCursor`，此时按本页的 `before` 与 `truncatedTurns` 向前翻页。
 
 ### 5.5 WebSocket 实时订阅与游标续传
 
@@ -452,6 +453,7 @@ https://<ip>:<lan_port>/#pair=<8位配对码>&fp=<64位hex>[&net=<id>&ticket=<pr
   - 未传 `name` 且同时带 `text` 或 `attachments` 时，桌面端直接以首条消息摘要落盘并在桌面连接可用时异步尝试 Codex 原生标题生成。
   - 未传 `name` 且为空会话时，先以占位标题 `"远程会话"` 落盘以便空会话立刻出现在列表中；用户发出第一条消息后，桌面端会自动将其替换为首条消息摘要，并在桌面连接可用时异步尝试 Codex 原生标题生成（若用户在此前或生成期间已手动改名，绝不覆盖；已有旧 `"远程会话"` 不会被批量或被动改名）。标题变更后会同步反映到 `GET /api/threads`、`GET /api/threads/:id` 并唤醒 `GET /api/changes`。
 - 响应：`{ "ok": true, "data": { "threadId": "<uuid>" } }`。
+- 会话已创建、首条消息未确认时返回 HTTP `400` 和 `{ "ok": false, "error": "...", "data": { "threadId": "<uuid>", "firstMessage": "rejected" } }`。`rejected` 表示执行端明确拒绝，`unknown` 表示结果待核实。保留原草稿并打开该会话，核对后由用户决定是否通过下方消息接口补发。
 
 **`POST /api/threads/:id/messages`**（发送或运行中插话，`message`）
 

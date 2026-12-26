@@ -399,17 +399,15 @@ pub async fn preview_provider_meta(
     store: &GatewayStore,
     id: &str,
 ) -> anyhow::Result<MetaSyncPreview> {
-    let relay = store
-        .load()?
-        .provider(id)
-        .map(|provider| provider.relay.clone())
-        .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
-    let metas = upstream_model_metas(&relay).await?;
-    // 拉取期间可能有别的写入：按最新数据比较。
     let gateway = store.load()?;
     let provider = gateway
         .provider(id)
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
+    let metas = upstream_model_metas(&provider.relay).await?;
+    // 拉取期间可能有别的写入：按最新数据比较。
+    if store.load()?.provider(id) != Some(provider) {
+        bail!("供应商配置或模型列表已更新，本次获取的结果已失效，请重新获取");
+    }
     Ok(build_preview(provider, &metas, &builtin_meta(provider)))
 }
 
@@ -443,7 +441,7 @@ fn listed_slug(provider: &GatewayProvider, model: &str) -> Option<String> {
         .map(|item| slug(item))
 }
 
-fn with_provider<T>(
+pub(super) fn with_provider<T>(
     store: &GatewayStore,
     id: &str,
     change: impl FnOnce(&mut GatewayProvider) -> anyhow::Result<T>,
@@ -460,6 +458,65 @@ fn with_provider<T>(
         crate::gateway::codex_link::ensure_unlinked(provider)?;
         change(provider)
     })
+}
+
+/// 编辑器已经写入最终数值，这里只记来源，不能再用同步结果改写用户输入。
+pub(super) fn record_window_sources(provider: &mut GatewayProvider, picks: &[WindowPick]) {
+    let windows = provider
+        .model_windows
+        .iter()
+        .map(|(name, value)| (slug_key(name), *value))
+        .collect::<BTreeMap<_, _>>();
+    // 手动修改窗口后，预览需要对照上次同步值识别手动编辑。移除窗口才清掉这条记录。
+    provider.upstream_meta.windows.retain(|name, _| windows.contains_key(name));
+    for pick in picks {
+        let key = slug_key(&pick.model);
+        if meta::is_sane_window(pick.window)
+            && windows.get(&key) == Some(&pick.window)
+            && listed_slug(provider, &pick.model).is_some()
+        {
+            provider.upstream_meta.windows.insert(key, pick.window);
+        }
+    }
+}
+
+pub(super) fn record_reasoning_sources(provider: &mut GatewayProvider, picks: &[ReasoningPick]) {
+    let Some(map) = metadata_object(&provider.relay) else {
+        return;
+    };
+    let mut current = BTreeMap::new();
+    for (name, value) in &map {
+        let entry = value.as_object();
+        if reasoning_omitted(entry) {
+            continue;
+        }
+        if let Some((levels, default_level)) = custom_reasoning(entry) {
+            current.insert(
+                slug_key(name),
+                SyncedReasoning {
+                    levels,
+                    default_level,
+                },
+            );
+        }
+    }
+    provider
+        .upstream_meta
+        .reasoning
+        .retain(|name, value| current.get(name) == Some(value));
+    for pick in picks {
+        let key = slug_key(&pick.model);
+        let submitted = SyncedReasoning {
+            levels: meta::normalize_levels(&pick.levels),
+            default_level: pick.default_level.clone(),
+        };
+        if !submitted.levels.is_empty()
+            && current.get(&key) == Some(&submitted)
+            && listed_slug(provider, &pick.model).is_some()
+        {
+            provider.upstream_meta.reasoning.insert(key, submitted);
+        }
+    }
 }
 
 /// 写入用户勾选的窗口：按模型写进 `model_windows`（同名的旧记录一并替换），并记下是同步来的。

@@ -116,8 +116,7 @@
     let items;
     try {
       items = await result.value;
-    } catch (error) {
-      codexPlusMarkExtensionFailure(match.item.scriptKey, `inputTrigger.items: ${String(error?.stack || error?.message || error)}`);
+    } catch {
       return hideCodexPlusTriggerHints();
     }
     // 等候选期间用户又输入了：以最新一次为准。
@@ -228,10 +227,7 @@
         if (!item) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        const result = runCodexPlusExtensionCallback(item.scriptKey, `shortcut:${item.key}`, () => item.run({ event }));
-        if (result.ok && codexPlusIsThenable(result.value)) {
-          result.value.catch((error) => codexPlusMarkExtensionFailure(item.scriptKey, `shortcut:${item.key}: ${String(error?.stack || error?.message || error)}`));
-        }
+        runCodexPlusExtensionCallback(item.scriptKey, `shortcut:${item.key}`, () => item.run({ event }));
       };
       keyTarget.addEventListener("keydown", window.__codexPlusShortcutHandler, true);
     }

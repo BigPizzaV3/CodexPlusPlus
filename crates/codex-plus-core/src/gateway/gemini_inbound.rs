@@ -11,7 +11,7 @@
 //! 推理：历史里 `thought: true` 的文本转成只有摘要的 reasoning 项（与 Chat 入站同理：Chat 上游需要，
 //! 原生 Responses 上游会在管道里去掉）；`thoughtSignature` 对 OpenAI 系上游没有意义，丢弃。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::bail;
 use base64::Engine;
@@ -203,20 +203,49 @@ fn function_response_output(response: &Value) -> anyhow::Result<Value> {
 /// 函数调用与回答的配对状态（见模块文档）。
 #[derive(Default)]
 struct CallPairing {
-    /// 每个函数名已出现的调用次数，用来生成稳定的 call_id。
+    /// 计数使用清洗后的名称，先为整段历史的显式 ID 预留位置。
     counters: HashMap<String, usize>,
+    reserved: HashSet<String>,
+    issued: HashSet<String>,
     /// 还没回答的调用，按名字先进先出。
     pending: HashMap<String, VecDeque<String>>,
 }
 
 impl CallPairing {
+    fn new(contents: &[Value]) -> Self {
+        let reserved = contents
+            .iter()
+            .flat_map(parts_of)
+            .filter_map(|part| field(part, "functionCall", "function_call"))
+            .filter_map(|call| call["id"].as_str())
+            .map(str::to_string)
+            .collect();
+        Self {
+            reserved,
+            ..Self::default()
+        }
+    }
+
+    fn next_id(&mut self, name: &str, id: Option<&str>) -> String {
+        let stem = sanitize_name(name);
+        let counter = self.counters.entry(stem.clone()).or_default();
+        if let Some(id) = id.filter(|id| !id.trim().is_empty())
+            && self.issued.insert(id.to_string())
+        {
+            *counter += 1;
+            return id.to_string();
+        }
+        loop {
+            let candidate = format!("call_{stem}_{counter}");
+            *counter += 1;
+            if !self.reserved.contains(&candidate) && self.issued.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
     fn call(&mut self, name: &str, id: Option<&str>) -> String {
-        let counter = self.counters.entry(name.to_string()).or_default();
-        let call_id = match id.filter(|id| !id.trim().is_empty()) {
-            Some(id) => id.to_string(),
-            None => format!("call_{}_{counter}", sanitize_name(name)),
-        };
-        *counter += 1;
+        let call_id = self.next_id(name, id);
         self.pending
             .entry(name.to_string())
             .or_default()
@@ -237,15 +266,7 @@ impl CallPairing {
         if let Some(call_id) = queue.pop_front() {
             return call_id;
         }
-        match id {
-            Some(id) => id.to_string(),
-            None => {
-                let counter = self.counters.entry(name.to_string()).or_default();
-                let call_id = format!("call_{}_{counter}", sanitize_name(name));
-                *counter += 1;
-                call_id
-            }
-        }
+        self.next_id(name, id)
     }
 }
 
@@ -567,13 +588,13 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
         }
     }
     let mut input = Vec::new();
-    let mut pairing = CallPairing::default();
-    for content in object
+    let contents = object
         .get("contents")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    let mut pairing = CallPairing::new(contents);
+    for content in contents {
         convert_content(content, &mut pairing, &mut input)?;
     }
     body.insert("input".to_string(), Value::Array(input));
@@ -596,6 +617,22 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
     let config = field(request, "generationConfig", "generation_config")
         .cloned()
         .unwrap_or(Value::Null);
+    if let Some(modalities) = field(&config, "responseModalities", "response_modalities") {
+        let values = modalities.as_array()
+            .ok_or_else(|| anyhow::anyhow!("Gemini responseModalities 应为数组"))?;
+        let mut modes = Vec::new();
+        for value in values {
+            match value.as_str() {
+                Some("IMAGE") => modes.push("image"),
+                Some("TEXT") => modes.push("text"),
+                _ => bail!("本地服务仅支持 Gemini 的 IMAGE 和 TEXT 响应模式"),
+            }
+        }
+        // 仅 TEXT 为默认模式，避免对只接受标准 Responses 文本字段的目标新增参数。
+        if modes.contains(&"image") {
+            body.insert("modalities".to_string(), json!(modes));
+        }
+    }
     if let Some(count) = field(&config, "candidateCount", "candidate_count").and_then(Value::as_u64)
         && count > 1
     {
@@ -923,6 +960,35 @@ mod tests {
 
         // 同一段历史再转一次，生成的 id 不变。
         assert_eq!(gemini_to_responses("m", &request, false).unwrap(), body);
+    }
+
+    #[test]
+    fn generated_call_ids_avoid_normalized_and_later_explicit_collisions() {
+        for (first, second, explicit) in
+            [("a.b", "a_b", None), ("read", "list", Some("call_read_0"))]
+        {
+            let request = json!({"contents":[
+                {"role":"model","parts":[
+                    {"functionCall":{"name":first}},
+                    {"function_call":{"name":second,"id":explicit}}
+                ]},
+                {"role":"user","parts":[
+                    {"functionResponse":{"name":first,"response":{"output":"out_0"}}},
+                    {"functionResponse":{"name":second,"response":{"output":"out_1"}}}
+                ]}
+            ]});
+            let body = gemini_to_responses("m", &request, false).unwrap();
+            let items = &body["input"];
+            assert_ne!(items[0]["call_id"], items[1]["call_id"]);
+            if let Some(id) = explicit {
+                assert_eq!(items[1]["call_id"], id);
+            }
+            for index in 0..2 {
+                assert_eq!(items[index]["call_id"], items[index + 2]["call_id"]);
+                assert_eq!(items[index + 2]["output"], format!("out_{index}"));
+            }
+            assert_eq!(body, gemini_to_responses("m", &request, false).unwrap());
+        }
     }
 
     #[test]

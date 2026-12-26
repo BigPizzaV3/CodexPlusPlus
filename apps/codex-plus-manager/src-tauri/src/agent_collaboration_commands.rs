@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use codex_plus_core::agent_collaboration::{
-    CollaborationConfig, Store, TaskRequest, executor, integration, mcp, native_refresh,
+    CollaborationConfig, RolePreview, Store, TaskRequest, executor, integration, mcp, native_refresh,
 };
 use codex_plus_core::settings::SettingsStore;
 use serde_json::{Value, json};
@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 pub async fn agent_collaboration_request(
     action: String,
     payload: Option<Value>,
+    pinned_task_id: Option<String>,
+    role_preview: Option<RolePreview>,
 ) -> Result<Value, String> {
     if action == "discuss" {
         let turn = serde_json::from_value(payload.unwrap_or(Value::Null))
@@ -39,6 +41,7 @@ pub async fn agent_collaboration_request(
             let executable = std::env::current_exe().context("无法定位子 Agent MCP 程序")?;
             let home = codex_plus_core::codex_home::default_codex_home_dir();
             let state_dir = codex_plus_core::paths::default_app_state_dir();
+            let mut submitted_task_id = None;
             let task_id = match action.as_str() {
                 "snapshot" => None,
                 "refresh_codex" => {
@@ -65,10 +68,11 @@ pub async fn agent_collaboration_request(
                     let request: TaskRequest =
                         serde_json::from_value(payload).context("任务参数格式无效")?;
                     let task = if action == "submit_by_role" {
-                        store.submit_by_role(request)?
+                        store.submit_by_role_with_preview(request, role_preview)?
                     } else {
                         store.submit(request)?
                     };
+                    submitted_task_id = Some(task.id.clone());
                     // 待批准任务只写入记录，批准时才启动 CLI。
                     (!task.requires_approval).then_some(task.id)
                 }
@@ -123,7 +127,11 @@ pub async fn agent_collaboration_request(
                 }
                 _ => bail!("不支持的协作操作"),
             };
-            let mut snapshot = store.snapshot()?;
+            let pinned = submitted_task_id.as_deref().or(pinned_task_id.as_deref());
+            let mut snapshot = store.snapshot_with_task(pinned)?;
+            if let Some(id) = submitted_task_id {
+                snapshot["submittedTaskId"] = Value::String(id);
+            }
             snapshot["integration"] = registration_view(&home, &executable, &state_dir);
             let debug_ports = if refresh_requested {
                 codex_refresh_ports()

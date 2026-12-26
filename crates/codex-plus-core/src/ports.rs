@@ -10,11 +10,7 @@ pub const MANAGER_GUARD_PORT_BASE: u16 = 57319;
 /// Offset applied to guard port base to avoid conflicts in multi-user
 /// environments (Windows RDP, shared servers, etc.).
 ///
-/// Resolution order:
-/// 1. `CODEX_PLUS_GUARD_PORT` env var — exact port override
-/// 2. `CODEX_PLUS_GUARD_PORT_OFFSET` env var — explicit numeric offset
-/// 3. Windows: hash of `USERNAME` (mod 1000) for per-user isolation
-/// 4. Other platforms: 0 (backward-compatible default)
+/// 角色端口、通用端口、显式偏移都缺省时，Windows 按用户名隔离。
 fn guard_port_offset() -> u16 {
     // env var exact port takes priority (caller handles it via override functions below)
     #[cfg(windows)]
@@ -27,40 +23,27 @@ fn guard_port_offset() -> u16 {
     0
 }
 
-/// Effective launcher guard port (base + auto-offset, overridable via env var).
-pub fn launcher_guard_port() -> u16 {
-    if let Some(port) = std::env::var("CODEX_PLUS_GUARD_PORT")
-        .or_else(|_| std::env::var("CODEX_PLUS_LAUNCHER_GUARD_PORT"))
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-    {
-        return port;
-    }
-    if let Some(offset) = std::env::var("CODEX_PLUS_GUARD_PORT_OFFSET")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-    {
-        return LAUNCHER_GUARD_PORT_BASE + offset;
-    }
-    LAUNCHER_GUARD_PORT_BASE + guard_port_offset()
+fn guard_port(role_env: &str, base: u16) -> u16 {
+    let read = |name: &str| std::env::var(name).ok()?.trim().parse::<u16>().ok();
+    read(role_env)
+        .or_else(|| read("CODEX_PLUS_GUARD_PORT"))
+        .or_else(|| base.checked_add(read("CODEX_PLUS_GUARD_PORT_OFFSET")?))
+        .unwrap_or_else(|| base + guard_port_offset())
 }
 
-/// Effective manager guard port (base + auto-offset, overridable via env var).
+/// 保留通用覆盖作为 launcher 的端口。多开 worker 的专属值优先。
+pub fn launcher_guard_port() -> u16 {
+    guard_port("CODEX_PLUS_LAUNCHER_GUARD_PORT", LAUNCHER_GUARD_PORT_BASE)
+}
+
+/// 锁文件和监听地址都按端口区分。两个角色同时指定同一端口时，
+/// 管理器使用相邻端口，保持同角色互斥和原有锁文件布局。0 沿用无锁语义。
 pub fn manager_guard_port() -> u16 {
-    if let Some(port) = std::env::var("CODEX_PLUS_GUARD_PORT")
-        .or_else(|_| std::env::var("CODEX_PLUS_MANAGER_GUARD_PORT"))
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-    {
+    let port = guard_port("CODEX_PLUS_MANAGER_GUARD_PORT", MANAGER_GUARD_PORT_BASE);
+    if port == 0 || port != launcher_guard_port() {
         return port;
     }
-    if let Some(offset) = std::env::var("CODEX_PLUS_GUARD_PORT_OFFSET")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-    {
-        return MANAGER_GUARD_PORT_BASE + offset;
-    }
-    MANAGER_GUARD_PORT_BASE + guard_port_offset()
+    if port == 1 { 2 } else { port - 1 }
 }
 
 pub fn select_platform_loopback_port(requested: u16) -> u16 {
@@ -366,6 +349,32 @@ mod tests {
         let port = launcher_guard_port();
         unsafe { std::env::remove_var("CODEX_PLUS_GUARD_PORT") };
         assert_eq!(port, 9999);
+    }
+
+    #[test]
+    fn generic_guard_override_allows_manager_and_embedded_launcher() {
+        let _guard = guard_port_env_lock();
+        _clear_guard_port_env_vars();
+        let root = tempfile::tempdir().unwrap();
+        let busy = |_| Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+        for value in ["1", "50000", "65535"] {
+            unsafe { std::env::set_var("CODEX_PLUS_GUARD_PORT", value) };
+            let manager = manager_guard_port();
+            let launcher = launcher_guard_port();
+            assert_ne!(manager, launcher);
+            let _manager = acquire_resilient_loopback_port_guard_with(manager, root.path(), busy).unwrap();
+            let _launcher = acquire_resilient_loopback_port_guard_with(launcher, root.path(), busy).unwrap();
+            for port in [manager, launcher] {
+                assert!(acquire_resilient_loopback_port_guard_with(port, root.path(), busy).is_err());
+            }
+        }
+        unsafe {
+            std::env::set_var("CODEX_PLUS_LAUNCHER_GUARD_PORT", "40000");
+            std::env::set_var("CODEX_PLUS_MANAGER_GUARD_PORT", "40000");
+        }
+        assert_eq!(launcher_guard_port(), 40000);
+        assert_ne!(manager_guard_port(), launcher_guard_port());
+        _clear_guard_port_env_vars();
     }
 
     #[test]

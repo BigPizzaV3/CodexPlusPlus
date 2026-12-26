@@ -4,7 +4,9 @@ use codex_plus_core::extension_discovery::CommunityEntry;
 use codex_plus_core::extension_publish::Publisher;
 use codex_plus_core::script_market::parse_market_manifest;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -143,6 +145,7 @@ fn formats_utc_and_trims_large_diffs() {
 }
 
 /// 假 gh：账号 tester；市场仓库的写权限看 PUSH 文件；contents 接口读写本地文件。
+#[cfg(unix)]
 fn fake_gh(dir: &Path) -> std::path::PathBuf {
     let script = format!(
         r#"#!/bin/bash
@@ -176,7 +179,6 @@ exit 1
     );
     let path = dir.join("gh");
     fs::write(&path, script).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

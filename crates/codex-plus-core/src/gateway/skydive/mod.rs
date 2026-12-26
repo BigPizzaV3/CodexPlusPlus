@@ -477,7 +477,7 @@ pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus
     }
     let _op = bridge_op_lock().lock().await;
     let binding = checked(generation)?;
-    let (acceptor, watchdog_ready) = tokio::task::spawn_blocking(|| -> std::result::Result<_, &'static str> {
+    let (acceptor, probe) = tokio::task::spawn_blocking(|| -> std::result::Result<_, &'static str> {
         let cert_dir = cert::default_cert_dir();
         let bundle = cert::ensure_local_certs(&cert_dir).map_err(|_| "cert_generate_failed")?;
         if !cert::is_ca_trusted(&cert_dir) {
@@ -489,13 +489,13 @@ pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus
         let probe = route_watchdog::probe_watchdog(std::path::Path::new(
             route_watchdog::DEFAULT_SOCKET_PATH,
         ));
-        if probe.ready && !probe.proto_compatible {
-            return Err("watchdog_outdated");
-        }
-        Ok((acceptor, probe.ready))
+        Ok((acceptor, probe))
     })
     .await
     .map_err(|_| "cert_generate_failed")??;
+    if probe.ready && !probe.proto_compatible {
+        return Err("watchdog_outdated");
+    }
 
     // 若已有旧桥接实例，先优雅关闭并释放旧租约。
     if let Some(active) = stop_bridge_for_generation(None) {
@@ -511,7 +511,7 @@ pub async fn bridge_enable(generation: &str) -> std::result::Result<BridgeStatus
     .map_err(|_| "bridge_start_failed")?;
 
     #[cfg(unix)]
-    let lease = if watchdog_ready {
+    let lease = if probe.ready {
         let sock = std::path::Path::new(route_watchdog::DEFAULT_SOCKET_PATH);
         match route_watchdog::RouteLeaseGuard::acquire(sock, proxy.split_addr.port()).await {
             Ok(guard) => Some(Arc::new(guard)),

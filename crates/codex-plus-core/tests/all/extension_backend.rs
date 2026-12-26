@@ -163,7 +163,7 @@ export default ({ config, dataDir, emit }) => {
         assert_eq!(call(&manager, &key, "add", json!(null), Duration::from_secs(10), None).await.unwrap(), 2);
         stop_all(&manager).await;
 
-        // 实例级停止：最近调用方不是发 stop 的旧实例时不停（热重载时新实例已经拉起了后台）。
+        // 实例级停止：热重载时新实例已经拉起了后台，旧实例只能释放自己。
         assert_eq!(call(&manager, &key, "add", json!(null), Duration::from_secs(10), Some("old")).await.unwrap(), 2);
         assert_eq!(call(&manager, &key, "add", json!(null), Duration::from_secs(10), Some("new")).await.unwrap(), 4);
         assert!(!stop(&manager, &key, Some("old")).await, "旧实例的 stop 不能停掉新实例在用的后台");
@@ -179,6 +179,56 @@ export default ({ config, dataDir, emit }) => {
         manager.set_script_enabled(&key, false).unwrap();
         assert!(call(&manager, &key, "add", json!(null), Duration::from_secs(10), None).await.unwrap_err().to_string().contains("已停用"));
         assert_eq!(events(&manager, &key, 0, Duration::from_millis(50)).await["running"], false);
+    }).await;
+}
+
+#[tokio::test]
+async fn backend_waits_for_other_pages_and_in_flight_services_before_stopping() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let key = "user:leases";
+    let limit = Duration::from_secs(5);
+    write_package(&temp, "leases", json!({"backend":{"script":"backend/main.mjs","provides":["leaseProbe"]}}), &[(
+        "backend/main.mjs",
+        r#"export default ({ emit, provide }) => {
+  let finish;
+  const wait = () => new Promise(resolve => {
+    finish = resolve;
+    emit("entered");
+  });
+  provide("leaseProbe", { wait });
+  return { wait, ping: () => "pong", finish: () => finish("done") };
+};"#,
+    )]);
+    with_extension_backend_cleanup(&[&manager], async {
+        for service in [false, true] {
+            call(&manager, key, "ping", json!(null), limit, Some("a")).await.unwrap();
+            let other = manager.clone();
+            let waiting = tokio::spawn(async move {
+                if service {
+                    codex_plus_core::extension_backend::call_service(&other, &json!({"name":"leaseProbe","method":"wait"})).await
+                } else {
+                    call(&other, key, "wait", json!(null), limit, Some("a")).await
+                }
+            });
+            let event = events(&manager, key, 0, limit).await;
+            assert_eq!(event["events"][0]["event"], "entered");
+            if service {
+                assert!(!stop(&manager, key, Some("a")).await, "服务还在执行");
+            } else {
+                call(&manager, key, "ping", json!(null), limit, Some("b")).await.unwrap();
+                assert!(!stop(&manager, key, Some("b")).await, "后调用的页面不能停掉另一页的后台");
+            }
+            call(&manager, key, "finish", json!(null), limit, None).await.unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap(), "done");
+            if !service {
+                assert!(stop(&manager, key, Some("a")).await, "页面 a 主动释放后才停止");
+            }
+            assert_eq!(events(&manager, key, 0, Duration::ZERO).await["running"], false);
+        }
     }).await;
 }
 
@@ -550,4 +600,112 @@ fn schedules_are_validated() {
     assert!(error("user:no-backend").contains("需要同时声明 backend"));
     assert!(error("user:both").contains("二选一"));
     assert!(error("user:bad-time").contains("HH:MM"));
+}
+
+#[tokio::test]
+async fn manifest_id_routes_http_and_uninstall_stops_an_idle_panel_backend() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() { return }
+    use codex_plus_core::extension_backend::route_http_with;
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let manifest = json!({ "backend": { "script": "backend/main.mjs", "http": true } });
+    let files = [("backend/main.mjs", "export default () => ({ http: () => 'reply' });")];
+    write_package(&temp, "timer", manifest.clone(), &files);
+    fs::rename(temp.path().join("user/timer"), temp.path().join("user/codexpp-timer")).unwrap();
+    let key = "user:codexpp-timer";
+    let headers = "GET /ext/timer/hook HTTP/1.1\r\nHost: 127.0.0.1:57321\r\n";
+    with_extension_backend_cleanup(&[&manager], async {
+        let (status, _, body) = route_http_with(&manager, "GET", "/ext/timer/hook", headers, b"").await;
+        assert_eq!((status, body.as_slice()), (200, b"reply".as_slice()));
+        assert_eq!(route_http_with(&manager, "GET", "/ext/codexpp-timer/hook", headers, b"").await.0, 404);
+        write_package(&temp, "timer", manifest, &files);
+        assert_eq!(route_http_with(&manager, "GET", "/ext/timer/hook", headers, b"").await.0, 409);
+        assert_eq!(events(&manager, key, 0, Duration::ZERO).await["running"], true);
+        manager.delete_user_script_with_trash(key, &temp.path().join("trash")).unwrap();
+        assert_eq!(events(&manager, key, 0, Duration::ZERO).await["running"], false);
+    }).await;
+}
+
+#[tokio::test]
+async fn idle_exit_wakes_event_pollers_and_next_call_restarts_without_retry() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() { return }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "transient", json!({"backend": {"script": "backend/main.mjs"}}), &[
+        ("backend/main.mjs", "export default () => ({ ping() { setTimeout(() => process.exit(0), 80); return 'pong'; } });"),
+    ]);
+    let key = "user:transient";
+    with_extension_backend_cleanup(&[&manager], async {
+        assert_eq!(call(&manager, key, "ping", json!(null), Duration::from_secs(3), None).await.unwrap(), "pong");
+        let stopped = events(&manager, key, 0, Duration::from_secs(3)).await;
+        assert_eq!(stopped["running"], false);
+        assert_eq!(call(&manager, key, "ping", json!(null), Duration::from_secs(3), None).await.unwrap(), "pong");
+    }).await;
+}
+
+#[tokio::test]
+async fn schedules_skip_missed_days_and_claim_a_tick_before_awaiting_the_callback() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() { return }
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let peer = UserScriptManager::new(temp.path().join("builtin"), temp.path().join("user"), temp.path().join("peer.json"));
+    let key = "user:timer";
+    write_package(&temp, "timer", json!({
+        "backend": {"script": "backend/main.mjs"},
+        "schedules": [{"method":"digest","at":"09:00"}, {"method":"work","everyMinutes":60}]
+    }), &[("backend/main.mjs", r#"
+        import fs from "node:fs";
+        const now = new Date(2026, 9, 21, 11, 0).getTime();
+        Date.now = () => now;
+        let finishWork;
+        export default () => ({
+          now: () => now,
+          digest() { fs.appendFileSync("digests", "x"); },
+          async work() {
+            fs.appendFileSync("runs", "x");
+            await new Promise(resolve => { finishWork = resolve; });
+          },
+          finish() { finishWork(); return true; }
+        });
+    "#)]);
+    with_extension_backend_cleanup(&[&manager, &peer], async {
+        let wait = Duration::from_secs(5);
+        let now = call(&manager, key, "now", json!(null), wait, None).await.unwrap().as_u64().unwrap();
+        let data = temp.path().join("extension-data/timer");
+        let ledger = data.join(".schedules.json");
+        let state = json!({"digest||09:00":now-86_400_000, "work|60|": now-7_200_000});
+        fs::write(&ledger, state.to_string()).unwrap();
+        let mut daily = json!({"schedules":[{"method":"digest","at":"09:00"}], "startedAt":now});
+        assert_eq!(call(&manager, key, "__tick", daily.clone(), wait, None).await.unwrap()["ran"], json!([]));
+        assert!(!data.join("digests").exists());
+        daily["startedAt"] = json!(now - 8_000_000);
+        assert_eq!(call(&manager, key, "__tick", daily.clone(), wait, None).await.unwrap()["ran"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&peer, key, "__tick", daily.clone(), wait, None).await.unwrap()["ran"], json!([]));
+        assert_eq!(fs::read_to_string(data.join("digests")).unwrap(), "x");
+        let hourly = json!({"schedules":[{"method":"work","everyMinutes":60}]});
+        let error = call(&manager, key, "__tick", hourly.clone(), Duration::from_millis(100), None).await.unwrap_err();
+        assert!(error.to_string().contains("超时"));
+        // 宿主超时时 Node 可能还未收到请求。以回调已开始为准，再核对落盘和租约。
+        tokio::time::timeout(wait, async {
+            while !data.join("runs").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("定时回调没有开始");
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data.join(".schedules.lock"))
+            .unwrap();
+        let busy = fs2::FileExt::try_lock_exclusive(&contender).unwrap_err();
+        assert_eq!(busy.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(saved["work|60|"], now);
+        assert_eq!(call(&peer, key, "__tick", hourly.clone(), wait, None).await.unwrap()["ran"], json!([]));
+        assert_eq!(fs::read_to_string(data.join("runs")).unwrap(), "x");
+        assert_eq!(call(&manager, key, "finish", json!(null), wait, None).await.unwrap(), true);
+        manager.set_skip_next_start(true).unwrap();
+        assert!(manager.enabled_extension_schedules().unwrap().is_empty());
+        assert_eq!(call(&manager, key, "__tick", hourly, wait, None).await.unwrap()["ran"], json!([]));
+        assert!(manager.load_config().skip_next_start);
+    }).await;
 }

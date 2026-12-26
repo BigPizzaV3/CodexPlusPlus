@@ -181,6 +181,8 @@ function createHarness(options: {
     document: documentObj,
     codexPlusBackendSettings: backendSettings,
     codexPlusExtensionListeners: extensionListeners,
+    visibleElement: () => true,
+    codexPlusComposerTarget: () => null,
     postJson: options.postJson || (async () => ({
       status: "ok",
       skills: [
@@ -220,7 +222,14 @@ function createHarness(options: {
     backendSettings,
     setSelection(node: FakeNode | null, offset = 0) {
       activeSelection = node
-        ? { rangeCount: 1, isCollapsed: true, anchorNode: node, anchorOffset: offset }
+        ? {
+          rangeCount: 1, isCollapsed: true, anchorNode: node, anchorOffset: offset,
+          setBaseAndExtent(from: FakeNode, start: number, to: FakeNode, end: number) {
+            assert.equal(from, node);
+            assert.equal(to, node);
+            activeSelection.replacement = [start, end];
+          },
+        }
         : null;
     },
     dispatchDoc,
@@ -231,6 +240,51 @@ function createHarness(options: {
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("选择 Skills 时只替换生成候选的斜杠词，移动光标或换词后保留正文", async () => {
+  for (const stage of ["same", "moved", "repeated", "replaced", "redrawn"]) {
+    const h = createHarness();
+    const editor = createFakeElement("div", { contenteditable: "true" });
+    h.body.appendChild(editor);
+    const text = createTextNode("keep /p this /p", editor);
+    h.document.activeElement = editor;
+    h.setSelection(text, text.textContent.length);
+    h.dispatchDoc("input", { target: editor });
+    await flushAsync();
+    const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+    const button = bar.children.find((node: FakeNode) => node.tagName === "BUTTON");
+    if (stage === "moved") h.setSelection(text, 4);
+    if (stage === "repeated") h.setSelection(text, 7);
+    if (stage === "replaced") text.textContent = "keep /p this /r";
+    if (stage === "redrawn") h.setSelection(createTextNode(text.textContent, editor), text.textContent.length);
+    const before = text.textContent;
+    h.document.execCommand = (command: string, _ui: boolean, value: string) => {
+      assert.equal(command, "insertText");
+      const [start, end] = h.window.getSelection().replacement;
+      text.textContent = text.textContent.slice(0, start) + value + text.textContent.slice(end);
+      return true;
+    };
+    button.listeners.get("mousedown")[0]({ preventDefault() {} });
+    assert.equal(text.textContent, stage === "same" ? "keep /p this $pdf " : before, stage);
+    assert.equal(h.document.getElementById("codex-plus-slash-skills-bar"), null);
+  }
+});
+
+test("非聊天文本框的增强快捷键由原页面处理，内容不提交", async () => {
+  const routes: string[] = [];
+  const h = createHarness({ postJson: async (route) => { routes.push(route); } });
+  const field = createFakeElement("textarea");
+  h.body.appendChild(field);
+  h.document.activeElement = field;
+  let prevented = false;
+  h.dispatchWin("keydown", {
+    key: "e", ctrlKey: true, shiftKey: true, target: field,
+    preventDefault() { prevented = true; }, stopPropagation() {},
+  });
+  await flushAsync();
+  assert.equal(prevented, false);
+  assert.deepEqual(routes, []);
+});
 
 test("closing codexAppSlashSkillsBar blocks slash popup and hides an open bar immediately", async () => {
   const h = createHarness();

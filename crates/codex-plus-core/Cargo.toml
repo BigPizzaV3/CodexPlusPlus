@@ -29,6 +29,7 @@ http.workspace = true
 httpdate.workspace = true
 fs2.workspace = true
 md-5 = "0.10"
+regex = "1.12.3"
 reqwest.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite.workspace = true

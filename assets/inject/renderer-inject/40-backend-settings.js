@@ -1101,13 +1101,16 @@
   /** merge 为 true：只覆盖给出的项，其余已存的值保留。 */
   async function saveCodexPlusExtensionConfig(key, values, merge = false) {
     const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {}, merge });
-    if (!result || result.status !== "ok") throw new Error(result?.message || "拓展配置没有保存");
+    if (!result || (result.status !== "ok" && !(result.status === "warning" && result.sync_error))) {
+      throw new Error(result?.message || "拓展配置没有保存");
+    }
     codexPlusInventoryRequest = null;
     const config = result.config && typeof result.config === "object" ? result.config : {};
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
     if (local?.package) local.package.config = config;
     const applied = window.__codexPlusUserScripts?.updateConfig?.(key, config);
-    if (applied !== "applied") await reloadUserScriptsAfterChange();
+    if (applied !== "applied") await reloadUserScriptsAfterChange(result);
+    else if (result.sync_error) showToast(result.message, { type: "warn" });
     return config;
   }
 
@@ -1129,7 +1132,7 @@
     if (codexPlusExtensionsSelected?.kind === "installed" && codexPlusExtensionsSelected.key === key) {
       codexPlusExtensionsSelected = null;
     }
-    await reloadUserScriptsAfterChange();
+    await reloadUserScriptsAfterChange(result);
   }
 
   /** 启停用户脚本：写开关后热重载，页面里的实例才会真的卸下 / 装上。 */
@@ -1143,7 +1146,7 @@
         showToast(result?.message || "拓展开关没有保存", { type: "error" });
         return;
       }
-      await reloadUserScriptsAfterChange();
+      await reloadUserScriptsAfterChange(result);
     } finally {
       codexPlusPendingScriptToggles.delete(key);
     }
@@ -1156,7 +1159,7 @@
    * 打开的拓展也要等下次启动才装上。重载失败时仍刷新清单，开关状态至少准确。
    */
   let codexPlusPendingScriptReloads = 0;
-  async function reloadUserScriptsAfterChange() {
+  async function reloadUserScriptsAfterChange(change) {
     codexPlusPendingScriptReloads++;
     let result;
     try {
@@ -1167,10 +1170,12 @@
     codexPlusInventoryRequest = null;
     if (result?.scripts) {
       applyCodexPlusUserScripts(result);
+      if (result.sync_error) showToast(change?.sync_error ? change.message : result.message, { type: "warn" });
       return;
     }
-    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
-    else showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
+    const warning = change?.sync_error ? change.message + "\n" : "";
+    if (result?.status === "unknown") showToast(warning + result.message, { type: "warn" });
+    else showToast(warning + `拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
     await loadUserScripts("/user-scripts/list", {}, result?.status === "unknown");
   }
 
@@ -1433,7 +1438,13 @@
     if (permissions.managerData?.length) lines.push(`读取管理器数据：${list(permissions.managerData)}`);
     for (const route of permissions.routes || []) lines.push(`本地路由 ${route}`);
     if (permissions.preload?.length) lines.push(`页面最早期脚本 ${list(permissions.preload)}：在 Codex 自己的脚本之前运行`);
+    if (permissions.claudeButtons?.length) lines.push(codexPlusTf("Claude Code 按钮：{0}", [list(permissions.claudeButtons)]));
+    if (permissions.claudeTools?.length) lines.push(codexPlusTf("Claude Code 工具：{0}", [list(permissions.claudeTools)]));
+    if (permissions.claudeEvents?.length) lines.push(codexPlusTf("Claude Code 事件：{0}", [list(permissions.claudeEvents)]));
+    if (permissions.claudeMethods?.length) lines.push(codexPlusTf("Claude Desktop 页面可调用后台方法：{0}", [list(permissions.claudeMethods)]));
     if (permissions.renderer?.length) lines.push(`在 Codex 页面里运行脚本：${permissions.renderer.join("、")}`);
+    if (permissions.claudeRenderer?.length) lines.push(codexPlusTf("在 Claude Desktop 页面里运行脚本：{0}", [list(permissions.claudeRenderer)]));
+    if (permissions.claudeStyles?.length) lines.push(codexPlusTf("在 Claude Desktop 页面里加载样式：{0}", [list(permissions.claudeStyles)]));
     return lines;
   }
 
@@ -1516,7 +1527,7 @@
       codexPlusScriptMarket = codexPlusScriptMarketFromPayload(result);
       const installed = result.installed || {};
       const tips = [answer.value === "enable" ? `${name} 已安装并启用` : `${name} 已安装，尚未启用`];
-      if (installed.hooksError) tips.push(`Codex 钩子配置未能同步：${installed.hooksError}`);
+      if (installed.hooksError) tips.push(codexPlusTf("拓展资源同步未完成：{0}。修复后请热重载拓展重试。", [installed.hooksError]));
       else if (installed.hooksAdded) tips.push("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效");
       showToast(tips.join("。"), installed.hooksError ? { type: "warn" } : null);
       // 装好后热重载，拓展立刻跑起来（与启停流程一致）；重载会顺带刷新本地清单。
@@ -1698,9 +1709,7 @@
   let codexPlusAdsLoaded = false;
 
   function isCodexPlusAdExpired(ad) {
-    if (!ad.expires_at) return false;
-    const expiresAt = Date.parse(ad.expires_at);
-    return Number.isFinite(expiresAt) && expiresAt < Date.now();
+    return codexPlusProviderEditing.isAdExpired(ad.expires_at);
   }
 
   /**

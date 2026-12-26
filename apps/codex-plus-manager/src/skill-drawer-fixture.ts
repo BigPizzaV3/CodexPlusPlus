@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { skillAgentLabel, SkillBatchRegistry } from "./skill-agent-batch.ts";
+import { skillAgentLabel, skillAgents, skillCodexStatusError, SkillBatchRegistry } from "./skill-agent-batch.ts";
+import { skillBundleSelections } from "./skill-groups.ts";
 
 export type Element = { type: any; props: Record<string, any>; children: any[] };
 export const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -16,7 +17,7 @@ export function collect(node: any, result: Element[] = []): Element[] {
   return result;
 }
 
-const modules = ["SkillVersionPicker", "SkillDrawers", "SkillInPlaceUpdateDrawer", "SkillInstaller"].map(name => {
+const modules = ["SkillVersionPicker", "SkillDrawers", "SkillInPlaceUpdateDrawer", "SkillInstaller", "SkillBundleExportDrawer"].map(name => {
   const source = readFileSync(new URL(`./${name}.tsx`, import.meta.url), "utf8");
   return ts.transpileModule(source, {
     compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -43,14 +44,15 @@ export function drawerFixture(options: {
       slots[cursor++] = deps;
     },
     useRef: (current: any) => slots[cursor++] ??= { current },
+    useMemo: (run: () => unknown) => run(),
   };
   const components: Record<string, any> = {};
   const storage = new Map<string, string>();
   const imports: Record<string, any> = {
-    react, "./SkillVersionPicker": components, "./skill-agent-batch": { skillAgentLabel, skillBatchRegistry: new SkillBatchRegistry() },
+    react, "./SkillVersionPicker": components, "./skill-agent-batch": { skillAgentLabel, skillAgents, skillCodexStatusError, skillBatchRegistry: new SkillBatchRegistry() },
     "./ManagementPages": { ManagementDrawer: "ManagementDrawer", PageButton: "Button", SearchBox: "SearchBox" },
     "./hub-shared": { AgentGlyph: "AgentGlyph" }, "./SkillFileTimes": { SkillFileTimes: "SkillFileTimes" },
-    "./SkillBackupUsage": { SkillBackupUsage: "SkillBackupUsage" }, "./SkillListViewport": {}, "./skill-groups": {},
+    "./SkillBackupUsage": { SkillBackupUsage: "SkillBackupUsage" }, "./SkillListViewport": {}, "./skill-groups": { skillBundleSelections },
     "./skill-repository": {}, "./management-model": {}, "lucide-react": new Proxy({}, { get: (_, name) => name }),
     "./i18n": { t: (text: string) => text, tf: (text: string, args: any[]) => text.replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)])) },
     "./app-dialog": { appConfirm: options.confirm ?? (async () => true) },

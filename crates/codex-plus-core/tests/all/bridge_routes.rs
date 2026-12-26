@@ -372,6 +372,24 @@ async fn thread_goal_route_redacts_unexpected_errors_and_failed_values() {
 }
 
 #[tokio::test]
+async fn thread_usage_routes_refuse_explicit_remote_or_ambiguous_hosts() {
+    for (path, field) in [("/thread-usage-history", "history"), ("/thread-usage-live", "events")] {
+        for request in [
+            json!({"session_id": "s1", "host_id": "ssh:remote"}),
+            json!({"session_id": "s1", "hostId": "remote"}),
+            json!({"session_id": "s1", "hostId": "local", "host_id": "ssh:remote"}),
+            json!({"session_id": "s1", "hostId": null}),
+        ] {
+            let reply = handle_bridge_request(test_context(), path, request).await;
+            assert_eq!(reply["status"], "failed");
+            assert_eq!(reply[field], json!([]));
+        }
+        let request = json!({"session_id": "s1", "hostId": "local"});
+        assert_eq!(handle_bridge_request(test_context(), path, request).await["status"], "ok");
+    }
+}
+
+#[tokio::test]
 async fn thread_usage_live_route_returns_recent_token_events() {
     // 内置状态栏走的就是这条路由；它必须与 /thread-usage-history 分开，
     // 因为状态栏按秒级轮询，拿不动全量历史。
@@ -645,6 +663,15 @@ async fn whale_routes_only_work_while_an_extension_declares_them() {
     let result = handle_bridge_request(ctx.clone(), "/whale/session", json!({"session_id":"s1"})).await;
     assert_eq!(result["status"], "ok");
     assert_eq!(result["sessionId"], "s1");
+    for payload in [
+        json!({"session_id":"s1","hostId":"remote"}),
+        json!({"session_id":"s1","hostId":"local","host_id":"ssh:remote"}),
+    ] {
+        let result = handle_bridge_request(ctx.clone(), "/whale/session", payload).await;
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["complete"], false);
+        assert!(result["total"].is_null());
+    }
     let result = handle_bridge_request(ctx.clone(), "/whale/balance", json!({})).await;
     assert_eq!(result["status"], "unsupported");
     assert!(result["balances"].as_array().unwrap().is_empty());

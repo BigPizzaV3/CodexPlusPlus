@@ -114,17 +114,24 @@ fn main() {
         return;
     }
     // 卸载器在删除主程序前调用：config.toml 仍指向本机代理时恢复官方配置（issue #406）。
-    // 结果只写诊断日志，失败也以 0 退出，不能让卸载器卡住。
+    // Linux 的用户级卸载前检查需要明确的退出码。Windows 卸载器仍按原有约定尽力清理。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-uninstall-cleanup") {
         // 若此前异常退出遗留了 Skydive Tasks 隔离指向，卸载前恢复为官方目录。
         codex_plus_core::gateway::skydive::vault::recover_stale_relay_profile();
         // 先把走网关的 Agent（Codex / Claude Code / Grok）恢复成直连：卸载后网关不在了。
-        // 失败只记日志，万一 panic 也接住，不影响下面的清理。
-        let _ = std::panic::catch_unwind(codex_plus_manager_lib::restore_gateway_for_uninstall);
+        let restored = std::panic::catch_unwind(codex_plus_manager_lib::restore_gateway_for_uninstall);
+        if cfg!(target_os = "linux") && !matches!(restored, Ok(Ok(()))) {
+            eprintln!("恢复 Agent 直连失败，请检查 Codex++ 诊断日志，修复后再卸载。");
+            std::process::exit(1);
+        }
         let home = codex_plus_core::codex_home::default_codex_home_dir();
-        let detail = match codex_plus_core::relay_config::clear_managed_proxy_config_for_uninstall(
-            &home,
-        ) {
+        let result = codex_plus_core::relay_config::clear_managed_proxy_config_for_uninstall(&home);
+        #[cfg(target_os = "linux")]
+        let result = result.and_then(|changed| {
+            verify_uninstall_proxy_config(&home)?;
+            Ok(changed)
+        });
+        let detail = match &result {
             Ok(changed) => serde_json::json!({
                 "home": home.to_string_lossy(),
                 "changed": changed,
@@ -138,6 +145,13 @@ fn main() {
             "uninstall.proxy_config_cleanup",
             detail,
         );
+        if cfg!(target_os = "linux") {
+            if result.is_err() {
+                eprintln!("清理 Codex 本机代理配置失败，请检查 Codex++ 诊断日志，修复后再卸载。");
+                std::process::exit(1);
+            }
+            println!("当前用户的 Agent 直连恢复与 Codex 本机代理清理已完成。");
+        }
         return;
     }
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-agent-mcp") {
@@ -247,6 +261,22 @@ fn main() {
     codex_plus_manager_lib::run();
 }
 
+// 常驻代理检测会把读取或解析失败当作未启用，卸载前必须能确认配置可用。
+#[cfg(any(target_os = "linux", test))]
+fn verify_uninstall_proxy_config(home: &std::path::Path) -> anyhow::Result<()> {
+    let contents = match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // 解析错误可能带有原始配置行，诊断日志中只记录错误类型。
+    contents
+        .trim_start_matches('\u{feff}')
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("卸载前无法解析 Codex 配置文件"))?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn launched_from_legacy_manager_compat_bundle() -> bool {
     std::env::current_exe()
@@ -297,6 +327,21 @@ fn run_claude_extension_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{ClaudeExtensionOptions, claude_extension_options, should_skip_autostart};
+
+    #[test]
+    fn uninstall_distinguishes_absent_from_unreadable_or_broken_proxy_config() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        super::verify_uninstall_proxy_config(root.path()).unwrap();
+        std::fs::write(&config, "\u{feff}model = \"fixture\"\n").unwrap();
+        super::verify_uninstall_proxy_config(root.path()).unwrap();
+        std::fs::write(&config, "model = fixture-invalid\n").unwrap();
+        let error = super::verify_uninstall_proxy_config(root.path()).unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture-invalid"));
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert!(super::verify_uninstall_proxy_config(root.path()).is_err());
+    }
 
     #[test]
     fn claude_extension_mcp_rejects_unrecognized_or_relative_arguments() {

@@ -54,6 +54,7 @@ const sandboxSource = [
   declaration("codexPlusUsageText"),
   declaration("codexPlusUsageRate"),
   declaration("codexPlusUsageTurnCache"),
+  declaration("codexPlusUsagePutTurnUsage"),
   declaration("codexPlusUsageFinalTurnUsage"),
   declaration("codexPlusUsageMessageUsage"),
   declaration("codexPlusUsageSnapshot"),
@@ -712,7 +713,7 @@ test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 dat
 test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面", async () => {
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageTurnUsageCacheMs", "codexPlusUsageValidThreadId",
-      "codexPlusUsageFinalTurnUsage", "codexPlusUsageMessageUsage",
+      "codexPlusUsagePutTurnUsage", "codexPlusUsageFinalTurnUsage", "codexPlusUsageMessageUsage",
       "codexPlusUsageRememberTurnUsage",
       "codexPlusUsageRefreshTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshTurnUsage };",
@@ -772,7 +773,7 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
 test("完成轮次只补轻量尾部：最后一条 turn 记录生效且不延长完整历史缓存", async () => {
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
-      "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage", "codexPlusUsageMergeLiveTurnUsage",
+      "codexPlusUsagePutTurnUsage", "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage", "codexPlusUsageMergeLiveTurnUsage",
       "codexPlusUsageRenderTurnUsage", "codexPlusUsageRefreshLiveTurnUsage"].map(declaration),
     "return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshLiveTurnUsage };",
   ].join("\n");
@@ -831,6 +832,80 @@ test("完成轮次只补轻量尾部：最后一条 turn 记录生效且不延�
   assert.equal(runtime.state.turnUsageLiveInFlight.size, 0);
 });
 
+function turnUsageRequests() {
+  const row = new FakeActionRow("turn-1");
+  const document = {
+    documentElement: { lang: "en-US" },
+    getElementById: () => null,
+    querySelectorAll: (selector: string) => selector === ".turn-action-controls" ? [row] : row.querySelectorAll(selector),
+    createElement: () => new FakeTurnBadge(),
+  };
+  const pending: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+  const runtime = new Function("document", shardSource + `
+    return { state: codexPlusUsageState, host: codexPlusUsageHost, stop: stopCodexPlusUsageStatusLine,
+      refresh: codexPlusUsageRefresh, live: codexPlusUsageRefreshLiveTurnUsage, history: codexPlusUsageRefreshTurnUsage };
+  `)(document);
+  runtime.host.call = (route: string) => route === "/request-log/recent"
+    ? Promise.resolve({ status: "ok", entries: [] })
+    : new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  runtime.state.threadId = "thread-a-123";
+  runtime.state.running = true;
+  return { ...runtime, pending, badges: () => row.querySelectorAll("[data-codex-plus-turn-usage]").map((node) => node.textContent) };
+}
+
+test("停用后再启动，旧轮询、尾读和历史都不能写角标或清除新请求", async () => {
+  const ui = turnUsageRequests();
+  const id = ui.state.threadId;
+  const request = () => [ui.refresh(id), ui.live(id), ui.history(id)];
+  const old = request();
+  ui.stop();
+  ui.state.running = true;
+  const next = request();
+  const live = { status: "ok", events: [event(3, 10, { total_tokens: 300 })] };
+  const history = { status: "ok", history: [{ turn_id: "turn-1", usage: { totalTokens: 100 } }] };
+  ui.pending[0].resolve(live);
+  ui.pending[1].resolve(live);
+  ui.pending[2].resolve(history);
+  await Promise.all(old);
+  assert.deepEqual(ui.badges(), []);
+  assert.equal(ui.state.turnUsage.size, 0);
+  assert.equal(ui.state.inFlight, true);
+  assert.equal(ui.state.turnUsageLiveInFlight.get(id), next[1]);
+  assert.equal(ui.state.turnUsageInFlight.get(id), next[2]);
+  ui.pending[3].resolve(live);
+  ui.pending[4].resolve(live);
+  ui.pending[5].resolve(history);
+  await Promise.all(next);
+  assert.deepEqual(ui.badges(), ["300 tokens"]);
+  ui.stop();
+  assert.deepEqual(ui.badges(), []);
+});
+
+for (const status of ["ok", "failed", "reject"]) {
+  test(`历史返回 ${status} 时保留查询期间到达的较新角标`, async () => {
+    const ui = turnUsageRequests();
+    const id = ui.state.threadId;
+    const history = ui.history(id);
+    const live = ui.live(id);
+    ui.pending[1].resolve({ status: "ok", events: [
+      event(3, 10, { total_tokens: 300 }),
+      event(2, 10, { total_tokens: 200 }),
+    ] });
+    await live;
+    assert.deepEqual(ui.badges(), ["300 tokens"]);
+    if (status === "reject") ui.pending[0].reject(new Error("temporary"));
+    else ui.pending[0].resolve({ status, history: [
+      { turn_id: "turn-1", observed_at: event(1, 10).t, usage: { totalTokens: 100 } },
+      { turn_id: "turn-2", observed_at: event(1, 10).t, usage: { totalTokens: 50 } },
+    ] });
+    await history;
+    assert.equal(ui.state.turnUsage.get(id).byTurn.get("turn-1").usage.total, 300);
+    if (status === "ok") assert.equal(ui.state.turnUsage.get(id).byTurn.get("turn-2").usage.total, 50);
+    assert.deepEqual(ui.badges(), ["300 tokens"]);
+    ui.stop();
+  });
+}
+
 function lifecycle() {
   const node = { isConnected: true, previousElementSibling: null as unknown, dataset: {} as Record<string, string> };
   let current = { id: "thread-a-123", card: {} };
@@ -849,7 +924,7 @@ function lifecycle() {
       "codexPlusUsageHide", "codexPlusUsageShow", "codexPlusUsageSyncPlacement", "codexPlusUsageSlotHost", "codexPlusUsageNodePlaced",
       "codexPlusUsageDiagnosticLimit", "codexPlusUsageDiagnoseOnce", "codexPlusUsageNoteDataGaps",
       "codexPlusUsageRemember", "codexPlusUsageValidThreadId", "codexPlusUsageMessageUsage",
-      "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage",
+      "codexPlusUsagePutTurnUsage", "codexPlusUsageLiveTurnUsage", "codexPlusUsageRememberTurnUsage",
       "codexPlusUsageMergeLiveTurnUsage", "codexPlusUsageRefresh", "codexPlusUsageTick", "codexPlusUsageHost"].map(declaration),
     // main.js 装上时做的事：接上后端调用与诊断，标记为运行中。
     "codexPlusUsageHost.call = hostCall; codexPlusUsageHost.diagnose = hostDiagnose; codexPlusUsageState.running = true;",

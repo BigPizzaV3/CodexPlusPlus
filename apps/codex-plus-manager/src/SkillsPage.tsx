@@ -21,7 +21,7 @@ import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPendi
 import type { SkillInstallers } from "./SkillInstaller";
 import { SkillSourceMatchDrawer, type SourceSelection } from "./SkillSourceMatchDrawer";
 import { SkillDuplicatesDrawer } from "./SkillDuplicatesDrawer";
-import { SkillBundleExportDrawer } from "./SkillBundleExportDrawer";
+import { SkillBundleExportDrawer, type SkillBundleChoices } from "./SkillBundleExportDrawer";
 import { SkillInPlaceUpdateDrawer, type SkillUpdatePreview } from "./SkillInPlaceUpdateDrawer";
 import { SkillVersionPicker, type VersionTask } from "./SkillVersionPicker";
 import { ok, sourceLabel, SkillBackupsDrawer, SkillDetailDrawer, SkillRepoDrawer, type DetailTab, type Notify, type Repo, type RepoInspection, type Result, type Skill, type SkillBackup, type SkillBundleImportResult, type SkillMatchContext, type SkillPayload, type SourceApplyResult } from "./SkillDrawers";
@@ -110,7 +110,7 @@ function previewTarget(skill: Skill): SkillUpdateTarget {
 type SkillRowActions = {
   openDetails: (skill: Skill, locations?: boolean) => void;
   openRepo: (repoKey: string) => void;
-  copyImportLink: (repo: Repo, skillId: string) => Promise<void>;
+  copyImportLink: (repo: Repo, repoPath: string) => Promise<void>;
   setVersionTask: (task: VersionTask) => void;
   assignGroup: (skill: Skill, group: string) => void;
   install: (skill: Skill) => void;
@@ -136,6 +136,7 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, installer, con
   const needsSync = s.managedSourceStatus === "needs-sync";
   const syncCopiesHint = t(SYNC_COPIES_HINT);
   const statusError = skillCodexStatusError(s);
+  const repoPath = s.repoPath;
   const detail = conflict && s.locations?.length ? s.locations.map((location) => location.manifestPath).join(" · ") : s.description || t("暂无描述");
   // 共享原件由其他 Agent 共用，受控副本需通过重复预览处理。
   const canUninstall = s.installed && !s.bundled && !guarded && !s.locations?.some((location) => location.rootKind === "shared")
@@ -192,7 +193,7 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, installer, con
       <MenuItem onClick={() => actions.openDetails(s)}>{t("查看详情")}</MenuItem>
       <MenuItem disabled={!s.installed || s.bundled} onClick={() => actions.openDetails(s, true)}>{t("安装位置与来源")}</MenuItem>
       <MenuItem onClick={() => actions.openRepo(s.repoKey)}>{t("管理仓库")}</MenuItem>
-      {repo && !s.bundled && !conflict && <MenuItem onClick={() => void actions.copyImportLink(repo, s.id)}>{t("复制一键导入链接")}</MenuItem>}
+      {repo && repoPath && !s.bundled && !conflict && <MenuItem onClick={() => void actions.copyImportLink(repo, repoPath)}>{t("复制一键导入链接")}</MenuItem>}
       {needsSync && <MenuItem title={syncCopiesHint} disabled={busy} onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("同步工作副本")}</MenuItem>}
       {!needsSync && s.installed && !s.bundled && (guarded || s.managedSourceStatus === "different") && <MenuItem onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("解决冲突")}</MenuItem>}
       {!s.bundled && (!s.conflict || s.instanceKey) && customGroupNames.length ? <>
@@ -463,15 +464,42 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [assignmentsByIdentity, setAssignmentsByIdentity] = useState<Record<string, string>>(storedGroups.assignmentsByIdentity);
   const [groupOrder, setGroupOrder] = useState<string[]>(storedGroups.order);
   const [groupSortDirection, setGroupSortDirection] = useState<SkillGroupSortDirection | null>(storedGroups.sortDirection);
-  const [groupAliases] = useState<Record<string, string>>(storedGroups.aliases);
+  const [groupAliases, setGroupAliases] = useState<Record<string, string>>(storedGroups.aliases);
+  const persistedGroups = useRef(storedGroups);
   useEffect(() => {
+    const previous = persistedGroups.current;
+    if (previous.names === customGroupNames && previous.assignments === customGroupAssignments
+      && previous.assignmentsByIdentity === assignmentsByIdentity && previous.order === groupOrder
+      && previous.sortDirection === groupSortDirection) return;
     try {
       const stored = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
-      localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify({ ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection }));
+      const groups = { ...stored, names: customGroupNames, assignments: customGroupAssignments, assignmentsByIdentity, order: groupOrder, sortDirection: groupSortDirection };
+      localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify(groups));
+      persistedGroups.current = groups;
     } catch {
       // 受限 WebView / 存储配额满时忽略持久化失败，保留本次会话分组状态。
     }
   }, [customGroupNames, customGroupAssignments, assignmentsByIdentity, groupOrder, groupSortDirection]);
+  useEffect(() => {
+    const restore = (groups: typeof storedGroups) => {
+      persistedGroups.current = groups;
+      setCustomGroupNames(groups.names);
+      setCustomGroupAssignments(groups.assignments);
+      setAssignmentsByIdentity(groups.assignmentsByIdentity);
+      setGroupOrder(groups.order);
+      setGroupSortDirection(groups.sortDirection);
+      setGroupAliases(groups.aliases);
+    };
+    const unsubscribe = skillBatchRegistry.subscribeBundleGroups(restore);
+    // 首次渲染和订阅之间也可能有导入任务完成。
+    try {
+      const current = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+      if (JSON.stringify(current) !== JSON.stringify(storedGroups)) restore(current);
+    } catch {
+      // 受限 WebView 可以继续使用会话内的分组。
+    }
+    return unsubscribe;
+  }, []);
   const groupSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
@@ -733,9 +761,14 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     if (await run("import_local_skills", { path })) setTab("installed");
   };
   // 迁移包（#2852）：选中的分组连同 Skill 文件、分组、各 Agent 的启用状态导出成一个 zip。
-  const exportSkillBundle = async (selected: ReadonlySet<string>) => {
+  const exportSkillBundle = async (selected: ReadonlySet<string>, choices: SkillBundleChoices = new Map()) => {
     const request = skillBundleSelections(bundleGroups, selected);
+    request.skills = request.skills.filter(({ id }) => choices.get(id) !== null);
     if (!request.skills.length) return;
+    const versions = Object.fromEntries(request.skills.flatMap(({ id }) => {
+      const version = choices.get(id);
+      return version ? [[id, version]] : [];
+    }));
     let path: string | null;
     try {
       path = await saveDialog({ title: t("导出 Skill 迁移包"), defaultPath: "codex-plus-skills.zip", filters: [{ name: "ZIP", extensions: ["zip"] }] });
@@ -746,7 +779,9 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     if (!path) return;
     setBusy(true);
     try {
-      const result = await invoke<Result>("export_skill_bundle", { path, skills: request.skills, groups: request.groups });
+      const result = await invoke<Result>("export_skill_bundle", {
+        path, ...request, ...(Object.keys(versions).length && { versions }),
+      });
       await notify("Skills", result.message, ok(result) ? "ok" : "failed");
       if (ok(result)) setBundleExportOpen(false);
     } catch (error) {
@@ -768,29 +803,34 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     if (!path) return;
     setBusy(true);
     try {
-      const result = await skillBatchRegistry.run(async () => {
+      const { result, groupsSaved } = await skillBatchRegistry.run(async () => {
         try {
           const request = ++dataRequest.current;
           const response = await invoke<SkillBundleImportResult>("import_skill_bundle", { path });
           applyCurrentPayload(request, response);
-          return response;
+          const bundle = response.bundle;
+          if (!bundle?.skills.length) return { result: response, groupsSaved: null };
+          // 任务结束时页面可能已经卸载或重新打开。先合并最新布局并持久化，再通知当前页面。
+          if (!response.inventoryOk) return { result: response, groupsSaved: false };
+          try {
+            const current = readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY));
+            const groups = { ...current, ...applySkillBundleGroups(bundle, response.skills, current) };
+            localStorage.setItem(SKILL_GROUP_STORAGE_KEY, JSON.stringify(groups));
+            skillBatchRegistry.notifyBundleGroups(groups);
+            return { result: response, groupsSaved: true };
+          } catch {
+            return { result: response, groupsSaved: false };
+          }
         } finally { skillBatchRegistry.notifySettled(batchOwner.current); }
       });
-      const bundle = result.bundle;
-      if (bundle?.skills.length) {
-        // 三项各自只依赖自己的旧值，分开用函数式更新，不覆盖期间发生的其它分组改动。
-        const blank = { names: [], assignmentsByIdentity: {}, order: [] };
-        setCustomGroupNames((old) => applySkillBundleGroups(bundle, result.skills, { ...blank, names: old }).names);
-        setAssignmentsByIdentity((old) => applySkillBundleGroups(bundle, result.skills, { ...blank, assignmentsByIdentity: old }).assignmentsByIdentity);
-        setGroupOrder((old) => applySkillBundleGroups(bundle, result.skills, { ...blank, order: old }).order);
-        setTab("installed");
-      }
-      await notify("Skills", result.message, ok(result) ? "ok" : "failed");
+      if (mounted.current && groupsSaved !== null) setTab("installed");
+      const layoutMessage = groupsSaved === null ? "" : t(groupsSaved ? "已恢复分组和排序。" : "分组和排序保存失败，请重新导入迁移包。");
+      await notify("Skills", [result.message, layoutMessage].filter(Boolean).join("\n"), ok(result) && groupsSaved !== false ? "ok" : "failed");
     } catch (error) {
       await notify("Skills", String(error), "failed");
-      void reloadLocal();
+      if (mounted.current) void reloadLocal();
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
   const deleteRepo = async (repo: Repo) => { await run("delete_skill_repo", { key: skillRepoKey(repo) }); };
@@ -1000,10 +1040,10 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   rowActionImpl.current = {
     openDetails,
     openRepo,
-    copyImportLink: async ({ owner, name, branch, subdir }, skillId) => {
+    copyImportLink: async ({ owner, name, branch, subdir }, repoPath) => {
       try {
         const result = await invoke<{ url?: string }>("resource_import_request", {
-          action: "buildSkillLink", payload: { owner, name, branch, subdir, skillId },
+          action: "buildSkillLink", payload: { owner, name, branch, subdir, repoPath },
         });
         if (!result.url) throw new Error(t("无法生成 Skill 导入链接"));
         await navigator.clipboard.writeText(result.url);
@@ -1074,7 +1114,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         <MenuItem onClick={() => void importLocalSkills()} disabled={busy}>{t("从本地目录导入")}</MenuItem>
         <MenuItem onClick={() => void run("import_ccs_skills", {})} disabled={busy}>{t("从 cc-switch 导入")}</MenuItem>
         <MenuItem onClick={() => void importSkillBundle()} disabled={busy} title={t("导入另一台电脑导出的迁移包，恢复 Skill、分组和各 Agent 的启用状态")}>{t("导入迁移包")}</MenuItem>
-        <MenuItem onClick={() => setBundleExportOpen(true)} disabled={busy || !data} title={t("把分组里的 Skill 连同分组、各 Agent 的启用状态导出成一个 zip，便于换电脑")}>{t("导出迁移包")}</MenuItem>
+        <MenuItem onClick={() => setBundleExportOpen(true)} disabled={busy || !data?.inventoryOk || data.overviewOnly} title={t("把分组里的 Skill 连同分组、各 Agent 的启用状态导出成一个 zip，便于换电脑")}>{t("导出迁移包")}</MenuItem>
         <MenuItem onClick={() => setMatchTarget({})} disabled={busy || !data} title={t("为本地 Skill 找到对应的 GitHub 仓库来源")}>{t("匹配仓库")}</MenuItem>
         <MenuItem onClick={() => setDuplicatesOpen(true)} disabled={busy}>{t("预览重复副本")}</MenuItem>
         <MenuItem onClick={() => setBackupsOpen(true)} disabled={busy}>{t("查看 Skill 备份")}</MenuItem>
@@ -1215,7 +1255,9 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         && (!skill.repoPath || !skill.repoKey.includes("/"))).map((skill) => skill.id)}
       onClose={() => { setMatchTarget(null); backToDetail(); }} onAddRepo={saveRepo} onApply={applySourceMatches}/>}
     {duplicatesOpen && <SkillDuplicatesDrawer onClose={() => { setDuplicatesOpen(false); backToDetail(); }} onArchive={(previewId, id, kind) => run("archive_skill_duplicate", { previewId, id, kind })}/>}
-    {bundleExportOpen && <SkillBundleExportDrawer groups={bundleGroups} busy={busy} onClose={() => setBundleExportOpen(false)} onExport={(selected) => void exportSkillBundle(selected)}/>}
+    {bundleExportOpen && <SkillBundleExportDrawer groups={bundleGroups} skills={knownSkills} busy={busy}
+      onClose={() => setBundleExportOpen(false)} onReload={reloadLocal}
+      onExport={(selected, choices) => void exportSkillBundle(selected, choices)}/>}
     {backupsOpen && <SkillBackupsDrawer backups={data?.backups || []} busy={busy} onClose={() => setBackupsOpen(false)} onRestore={(backup) => void restoreBackup(backup)} onRestoreTo={openBackup("restore")} onDelete={(backup) => void deleteBackup(backup)} onExport={openBackup("export")}/>}
     {versionTask && <SkillVersionPicker task={versionTask} roots={{ ...(data?.codexSkillsDir && { codex: data.codexSkillsDir }), ...data?.agentSkillsDirs, ...(data?.sharedSkillsDir && { shared: data.sharedSkillsDir }) }} onClose={() => setVersionTask(current => current === versionTask ? null : current)} onRun={(action) => run("manage_skill_version", { action }, versionTask.id)}/>}
     {updateTarget && <SkillInPlaceUpdateDrawer id={updateTarget.id} repoKey={updateTarget.repoKey} localPath={updateTarget.localPath}

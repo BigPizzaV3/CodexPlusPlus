@@ -9,12 +9,13 @@ import {
   RotateCcw,
   Sparkles,
 } from "lucide-react";
+import { isAdExpired } from "./ads-cache";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
 import { providerEnabled, type UsageRange } from "./gateway-model";
 import { TodayStats } from "./TodayStats";
-import { t, tf } from "@/i18n";
-import { CxSection, CxStatusIcon } from "./cx-layout";
+import { intlLocale, t, tf } from "@/i18n";
+import { CxBanner, CxSection, CxStatusIcon } from "./cx-layout";
 import type { Actions, AdItem, AdsResult, AutoTakeoverResult, ToolEntry } from "./app-types";
 import { autoTakeoverView, enhancementPlatform, StatusBadge, ToggleVisual } from "./app-shared";
 import { type Route, type ToolId } from "./routes";
@@ -22,7 +23,7 @@ import { type Route, type ToolId } from "./routes";
 /// 置顶赞助位：只读广告源的 `top_ad/topAds`（`top_ad` 可以是单个对象或数组），过期的不显示。
 function featuredAds(ads: AdsResult | null): AdItem[] {
   const sourceAds = ads?.topAds?.length ? ads.topAds : ads?.topAd ? [ads.topAd] : [];
-  return sourceAds.filter((ad) => !isExpiredAd(ad));
+  return sourceAds.filter((ad) => !isAdExpired(ad.expires_at));
 }
 
 /// 首页：整个程序的落脚页。
@@ -64,7 +65,7 @@ export function HomeScreen({
 
   const topAds = featuredAds(ads);
   const topIdentities = new Set(topAds.map(adIdentity));
-  const adPool = (ads?.ads ?? []).filter((ad) => !isExpiredAd(ad) && !topIdentities.has(adIdentity(ad)));
+  const adPool = (ads?.ads ?? []).filter((ad) => !isAdExpired(ad.expires_at) && !topIdentities.has(adIdentity(ad)));
   // 大横幅只放置顶位（top_ad / topAds），没有置顶位就不显示；推荐池里的赞助商只进下面的列表。
   const heroes = topAds;
   const rest = adPool.filter((ad) => ad.type === "sponsor");
@@ -335,14 +336,25 @@ export function HomeScreen({
 
       <CxSection
         aside={(
-          <button className="home-service-link" onClick={() => onNavigate("gatewayUsage", "today")} type="button">
-            {t("用量明细")}
-            <ChevronRight aria-hidden="true" />
-          </button>
+          <span className="home-section-aside">
+            {usage.updatedAt !== null ? <span>{t("更新时间")} {new Date(usage.updatedAt).toLocaleTimeString(intlLocale())}</span> : null}
+            <button className="home-service-link" onClick={() => onNavigate("gatewayUsage", "today")} type="button">
+              {t("用量明细")}
+              <ChevronRight aria-hidden="true" />
+            </button>
+          </span>
         )}
         title={t("今日")}
       >
-        <TodayStats usage={usage} />
+        {usage.error ? (
+          <CxBanner tone="warn" title={usage.summary ? t("刷新失败，当前显示上次读取的用量。") : t("读取失败")}
+            detail={usage.error === t("读取失败") ? undefined : t(usage.error)}>
+            <button className="home-refresh-btn" disabled={usage.loading} onClick={() => void usage.retry()} type="button">
+              {usage.loading ? t("刷新中…") : t("重试")}
+            </button>
+          </CxBanner>
+        ) : null}
+        {usage.summary || !usage.error ? <TodayStats usage={usage.summary} /> : null}
       </CxSection>
 
       {heroes.length ? (
@@ -450,10 +462,4 @@ function adIdentity(ad: AdItem): string {
     }
   }
   return (ad.title || "").trim().toLowerCase();
-}
-
-function isExpiredAd(ad: AdItem) {
-  if (!ad.expires_at) return false;
-  const expiresAt = Date.parse(ad.expires_at);
-  return Number.isFinite(expiresAt) && expiresAt < Date.now();
 }

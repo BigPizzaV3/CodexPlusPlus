@@ -431,6 +431,10 @@ export type BuiltinExtension = {
 };
 
 export type UserScriptInventory = {
+  /** 读取失败时开关未知；之前成功读取的列表仅供查看。 */
+  error?: string;
+  /** 开关和配置已落盘，Codex 资源仍需重试同步。 */
+  sync_error?: string;
   enabled?: boolean;
   claude_enabled?: boolean;
   skip_next_start?: boolean;
@@ -497,6 +501,7 @@ type RequestLogAttemptDetail = {
 };
 
 export type RequestLogEntry = {
+  accountIdentity?: string;
   purpose?: "memoryExtract" | "memoryConsolidation" | "threadTitle" | "memory_extract" | "memory_consolidation" | "title" | null;
   route?: import("./gateway-model").RouteRecordView | null;
   locallyRejected?: boolean;
@@ -580,6 +585,7 @@ export type WeixinConnectStatusResult = CommandResult<{
 }>;
 
 export type WeixinQrResult = CommandResult<{
+  qrGeneration?: number;
   qrStatus: string;
   qrContent: string;
   qrSvg: string;
@@ -710,16 +716,16 @@ type CcsProviderImport = {
   sourceId: string;
   name: string;
   baseUrl: string;
-  apiKey: string;
+  hasKey: boolean;
   protocol: RelayProtocol;
-  configContents: string;
-  authContents: string;
 };
 
 export type CcsProvidersResult = CommandResult<{
   dbPath: string;
   configuredDbPath: string;
   fallbackReason?: string | null;
+  previewRevision: string;
+  skipped: number;
   providers: CcsProviderImport[];
   /** 已经导入过的条目（`sourceId`）；旧版后端没有这一项。 */
   imported?: string[];
@@ -945,6 +951,10 @@ export type UpdateResult = CommandResult<{
   updateAvailable?: boolean;
   /** 安装包已经在后台下好（「有可用更新时自动下载」），点「安装」直接安装。 */
   downloaded?: boolean;
+  /** 关闭并重建窗口后，继续等待后端正在下载的包。 */
+  downloading?: boolean;
+  /** 安装助手会在更新完成后重新启动 Codex++。 */
+  autoRestart?: boolean;
   installedPath?: string;
   progress?: number;
 }>;
@@ -1006,7 +1016,9 @@ export type ScriptMarketResult = CommandResult<{
 }>;
 export type Theme = "dark" | "light";
 
-export type AutoSaveOutcome = { status: "saved" } | { status: "invalid" | "failed"; message: string };
+export type AutoSaveOutcome =
+  | { status: "saved"; settings: BackendSettings; observed?: BackendSettings }
+  | { status: "invalid" | "failed"; message: string };
 
 export type Actions = {
   refreshCurrent: () => Promise<void>;
@@ -1026,7 +1038,7 @@ export type Actions = {
   checkUpdate: () => Promise<void>;
   performUpdate: () => Promise<void>;
   saveSettings: () => Promise<void>;
-  saveSettingsValue: (settings: BackendSettings, silent?: boolean) => Promise<BackendSettings | null>;
+  saveSettingsValue: (settings: BackendSettings, silent?: boolean, expectedRevision?: string) => Promise<BackendSettings | null>;
   autoSaveSettings: (settings: BackendSettings) => Promise<AutoSaveOutcome>;
   /// 乐观写入表单（不落盘）：拖拽排序松手时先让列表立即重排，落位动画才连贯。
   previewSettingsForm: (settings: BackendSettings) => void;
@@ -1050,9 +1062,8 @@ export type Actions = {
   refreshRelayEnvironment: (silent?: boolean) => Promise<RelayEnvironmentResult | null>;
   removeEnvConflicts: (names: string[]) => Promise<void>;
   refreshCcsProviders: (silent?: boolean) => Promise<CcsProvidersResult | null>;
-  /** `only` 是导入对话框里勾选的条目（`sourceId`）；不传就是全部。 */
-  importCcsProviders: (bindings?: Record<string, string>, only?: string[]) => Promise<void>;
-  importMagpieProviders: (ids: string[]) => Promise<void>;
+  importCcsProviders: (bindings: Record<string, string>, only: string[], previewRevision: string) => Promise<boolean>;
+  importMagpieProviders: (ids: string[]) => Promise<boolean>;
   refreshLiveContextEntries: () => Promise<LiveContextEntriesResult | null>;
   syncLiveContextEntries: (settings: BackendSettings, silent?: boolean) => Promise<LiveContextEntriesResult | null>;
   refreshAds: () => Promise<void>;

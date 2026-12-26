@@ -443,6 +443,48 @@ async fn helper_ws_pretty_unlabelled_completions_release_the_named_lane() {
 }
 
 #[tokio::test]
+async fn helper_ws_ignores_replayed_terminals_and_reuses_lane_after_done() {
+    if isolated("helper_ws_ignores_replayed_terminals_and_reuses_lane_after_done").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/responses"), &[]).await;
+    send(&mut ws, create("named")).await;
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut upstream = tokio_tungstenite::accept_async(socket).await.unwrap();
+    assert_eq!(next(&mut upstream).await["stream_id"], "named");
+    send(&mut upstream, completed("first", "named")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "first");
+
+    for (previous, id) in [("first", "second"), ("second", "third")] {
+        let mut request = create("named");
+        request["previous_response_id"] = json!(previous);
+        send(&mut ws, request).await;
+        assert_eq!(next(&mut upstream).await["previous_response_id"], previous);
+        send(&mut upstream, completed(previous, "")).await;
+        send(
+            &mut upstream,
+            json!({"type":"response.created","stream_id":"named","response":{"id":id}}),
+        )
+        .await;
+        send(&mut upstream, completed(previous, "named")).await;
+        send(&mut upstream, completed("unrelated", "named")).await;
+        let mut done = completed(id, "named");
+        done["type"] = json!("response.done");
+        send(&mut upstream, done).await;
+        assert_eq!(next(&mut ws).await["type"], "response.created");
+        let reply = next(&mut ws).await;
+        assert_eq!(reply["type"], "response.completed");
+        assert_eq!(reply["response"]["id"], id);
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+}
+
+#[tokio::test]
 async fn helper_ws_unlabelled_terminal_uses_response_id_or_fails_ambiguous_lanes() {
     if isolated("helper_ws_unlabelled_terminal_uses_response_id_or_fails_ambiguous_lanes").await {
         return;

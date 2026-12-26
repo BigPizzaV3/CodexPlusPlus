@@ -105,15 +105,18 @@ impl PriceCatalog {
             return None;
         }
         if let Some(host) = host_of(base_url) {
-            // 原厂官方接口在价格表里没写 api 地址，用固定对照补上。
-            let official = OFFICIAL_HOSTS.iter().find(|(official, _)| hosts_match(official, &host)).map(|(_, id)| *id);
-            let by_host = |provider: &&CatalogProvider| {
-                provider.host.as_deref().is_some_and(|api| hosts_match(api, &host)) || official == Some(provider.id.as_str())
-            };
-            for provider in self.providers.iter().filter(by_host) {
-                if let Some(found) = find_model(provider, &names) {
-                    return Some(to_match(provider, found));
-                }
+            // 先选同一主机，再按域名相差的层数择近。仅原厂未填 api 时使用固定对照。
+            let candidates = self.providers.iter().filter_map(|provider| {
+                let api = provider.host.as_deref().or_else(|| {
+                    OFFICIAL_HOSTS.iter()
+                        .find(|(_, id)| *id == provider.id)
+                        .map(|(host, _)| *host)
+                })?;
+                let distance = host_distance(api, &host)?;
+                Some((distance, provider, find_model(provider, &names)?))
+            });
+            if let Some((_, provider, found)) = candidates.min_by_key(|entry| entry.0) {
+                return Some(to_match(provider, found));
             }
         }
         let hint = vendor_hint(model);
@@ -218,15 +221,24 @@ fn vendor_hint(model: &str) -> Option<&'static str> {
 
 fn host_of(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    let without_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
-    let host = without_scheme.split(['/', '?', '#']).next()?.split('@').last()?.split(':').next()?.to_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let parsed = if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed)
+    } else {
+        reqwest::Url::parse(&format!("https://{trimmed}"))
+    }.ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
 }
 
-/// 主机名相同，或一方是另一方的子域（例如 api.example.com 与 example.com）。
-fn hosts_match(api: &str, host: &str) -> bool {
-    api == host || host.ends_with(&format!(".{api}")) || api.ends_with(&format!(".{host}"))
+fn host_distance(api: &str, host: &str) -> Option<usize> {
+    if api == host {
+        return Some(0);
+    }
+    if [api, host].iter().any(|name| name.starts_with('[') || name.parse::<std::net::Ipv4Addr>().is_ok()) {
+        return None;
+    }
+    let prefix = host.strip_suffix(api).or_else(|| api.strip_suffix(host))?;
+    prefix.ends_with('.').then(|| prefix.matches('.').count())
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +319,20 @@ mod tests {
     }
 
     #[test]
+    fn exact_price_hosts_win_over_parent_domains_and_other_ipv6_addresses() {
+        let prices = PriceCatalog::parse(r#"{
+            "a": {"api":"https://example.test", "models":{"m":{"cost":{"input":4,"output":7}}}},
+            "b": {"api":"https://sub.example.test/v1", "models":{"m":{"cost":{"input":0.1,"output":1}}}},
+            "x": {"api":"http://[2001:db8::4]:4900", "models":{"m":{"cost":{"input":3,"output":4}}}},
+            "y": {"api":"http://[2001:db8::5]:4900", "models":{"m":{"cost":{"input":6,"output":9}}}}
+        }"#).unwrap();
+        assert_eq!(prices.lookup("https://sub.example.test/v1", "m").unwrap().input, 0.1);
+        assert_eq!(prices.lookup("foo.sub.example.test:8443", "m").unwrap().provider_id, "b");
+        assert_eq!(prices.lookup("http://[2001:0db8::5]:4900/v1", "m").unwrap().input, 6.0);
+        assert_eq!(prices.lookup("http://[2001:db8::4]/", "m").unwrap().provider_id, "x");
+    }
+
+    #[test]
     fn host_match_wins_and_window_suffix_is_ignored() {
         let found = catalog().lookup("https://api.deepseek.com/v1", "deepseek-chat[128K]").unwrap();
         assert_eq!(found.provider_id, "deepseek");
@@ -369,6 +395,9 @@ mod tests {
         assert_eq!(strip_date("gpt-4o-2024-08-06"), "gpt-4o");
         assert_eq!(strip_date("glm-4.6"), "glm-4.6");
         assert_eq!(host_of("https://user@api.deepseek.com:443/v1").as_deref(), Some("api.deepseek.com"));
-        assert!(hosts_match("bigmodel.cn", "open.bigmodel.cn"));
+        assert_eq!(host_distance("bigmodel.cn", "open.bigmodel.cn"), Some(1));
+        assert_eq!(host_distance("bigmodel.cn", "notbigmodel.cn"), None);
+        assert_eq!(host_distance("[::1]", "[::1]"), Some(0));
+        assert_eq!(host_distance("127.0.0.1", "0.0.1"), None);
     }
 }

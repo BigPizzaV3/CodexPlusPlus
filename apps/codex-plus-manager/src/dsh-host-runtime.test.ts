@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { promisify } from "node:util";
 
 const hostModule = (file: string) => new URL(`../../../assets/dsh-host/${file}`, import.meta.url).href;
 const { createSettings } = await import(hostModule("settings-services.mjs"));
-const { createJobs, createSchedule } = await import(hostModule("services.mjs"));
+const { createJobs, createSchedule, createStorageDomain } = await import(hostModule("services.mjs"));
 const runNode = promisify(execFile);
 
 // Host 建共享服务时会预取工作区。即使从 Codex++ 中运行测试，也只使用临时目录和内存替身。
@@ -91,6 +92,66 @@ it("DSH 持锁进程意外退出后，下个进程可以回收遗留锁", async 
   assert.equal((await schedule.catalog())[0].prompt, "recovered");
 });
 
+it("DSH 领域在锁内合并全局值和各表，失败的替换不污染缓存或发送事件", async (t) => {
+  const dir = await fixture(t);
+  const events: unknown[] = [];
+  const spec = { name: "notes", tables: { items: {} }, global: { initial: 0 } };
+  const a = await createStorageDomain(dir, (event: unknown) => events.push(event)).open(spec);
+  const b = await createStorageDomain(dir).open({ ...spec, tables: { items: {}, other: {} } });
+  const items = a.table("items");
+  const table = b.table("items");
+  const blocked = { toJSON() { mkdirSync(join(dir, "storage", "notes.json")); return 1; } };
+  await assert.rejects(items.put("bad", blocked));
+  await assert.rejects(a.global.set(4));
+  assert.deepEqual(items.keys(), []);
+  assert.equal(a.global.get(), 0);
+  assert.deepEqual(events, []);
+  await rm(join(dir, "storage", "notes.json"), { recursive: true });
+  await items.put("one", 1);
+  await b.table("other").put("keep", 4);
+  await table.put("two", 2);
+  await a.global.set(7);
+  assert.equal(await table.update("one", (v: number) => v + 2), 3);
+  assert.deepEqual(items.entries(), [["one", 3], ["two", 2]]);
+  assert.equal(await items.delete("two"), true);
+  assert.equal(await table.delete("two"), false);
+  assert.equal(table.size, 1);
+  assert.equal(b.global.get(), 7);
+  const path = join(dir, "storage", "notes.json");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    version: 1, global: 7, tables: { items: { one: 3 }, other: { keep: 4 } },
+  });
+  await items.put("object", { count: 1 });
+  await assert.rejects(items.update("object", (value: { count: number }) => {
+    value.count++;
+    return { value, invalid: 1n };
+  }), TypeError);
+  await writeFile(path, "{");
+  await assert.rejects(items.put("failed", 5), SyntaxError);
+  assert.equal(await readFile(path, "utf8"), "{");
+  assert.deepEqual(items.entries(), [["one", 3], ["object", { count: 1 }]]);
+  assert.deepEqual(events, ["domain/changed", "domain/changed", "domain/changed"]);
+});
+
+it("DSH cron 完整校验字段，星期 7 在范围展开后映射到周日", async (t) => {
+  const schedule = createSchedule(await fixture(t));
+  const create = (expression: string) => schedule.create("s", { prompt: expression, cron: { expression, time_zone: "UTC" } });
+  for (const expression of ["0 9 * * 5-7", "0 9 * * 5,6,7", "0 9 * * 0-6/7", "0 9 * * 7", "0 9 * * 0"]) {
+    await create(expression);
+  }
+  for (const expression of ["62 27 * * *", "0 24 * * *", "0 1 0 * *", "0 1 1 13 *", "0 1 1 1 8", "* * * * 7-5",
+    "*,x * * * *", "*/0 * * * *", "* * */1.5 * *", "* * * * 1/2/3", "* * * * 0,", "* * * * */999"]) {
+    await assert.rejects(create(expression), { code: "SCHEDULE_INPUT" });
+  }
+  assert.equal((await schedule.catalog()).length, 5);
+  const counts = [];
+  for (let day = 1; day <= 7; day++) {
+    const fired = await schedule.tick(new Date(Date.UTC(2026, 10, day, 9)), () => {});
+    counts.push(fired.length);
+  }
+  assert.deepEqual(counts, [5, 0, 0, 0, 0, 2, 2]);
+});
+
 it("DSH 调度在交付前逐条领取，等待期间的删改和新增都保留", async (t) => {
   const dataDir = await fixture(t);
   const a = createSchedule(dataDir);
@@ -145,9 +206,11 @@ it("DSH 多进程并发修改同一目录，任务只交付一次，设置字段
   await schedule.create("s", { prompt: "due", at: "2020-01-01T00:00:00Z" });
   const worker = `
     const { createSettings } = await import(process.argv[1]);
-    const { createSchedule } = await import(process.argv[2]);
+    const { createSchedule, createStorageDomain } = await import(process.argv[2]);
     const settings = createSettings({ dataDir: ".", rowId: "demo", config: {} });
     const schedule = createSchedule(".");
+    const domain = await createStorageDomain(".").open({ name: "demo", tables: { counts: {} } });
+    const counts = domain.table("counts");
     const key = process.argv[3];
     let count = 0;
     await schedule.tick(new Date(), async () => {
@@ -162,6 +225,8 @@ it("DSH 多进程并发修改同一目录，任务只交付一次，设置字段
       if (error.code !== "SETTINGS_CONFLICT") throw error;
     }
     for (let i = 0; i < 5; i++) {
+      await counts.update("all", value => (value ?? 0) + 1);
+      await counts.put(key, i);
       await settings.update("demo", { [key]: i });
       await schedule.create("s", { prompt: key + i, every_seconds: 600 });
     }
@@ -178,7 +243,9 @@ it("DSH 多进程并发修改同一目录，任务只交付一次，设置字段
   assert.equal((await schedule.list({ sessionId: "s" })).length, 16);
   assert.deepEqual(JSON.parse(await readFile(join(root, "settings", "demo.json"), "utf8")),
     { value: { winner: winners[0].key, a: 4, b: 4, c: 4 }, revision: 17 });
-  assert.deepEqual((await readdir(root)).sort(), ["schedules.json", "settings"]);
+  assert.deepEqual(JSON.parse(await readFile(join(root, "storage", "demo.json"), "utf8")).tables.counts,
+    { all: 15, a: 4, b: 4, c: 4 });
+  assert.deepEqual((await readdir(root)).sort(), ["schedules.json", "settings", "storage"]);
   assert.deepEqual(await readdir(join(root, "settings")), ["demo.json"]);
 });
 
@@ -223,6 +290,167 @@ it("调度插件的后台任务结束或移除后，合并写不会重新生成�
   }
 });
 
+it("DSH 任务滚动输出用绝对字节游标，远端拒绝移除仍在运行或停止中的任务", async (t) => {
+  const dir = await fixture(t);
+  const jobs = createJobs(undefined, { dir });
+  const peer = createJobs(undefined, { dir });
+  let handle: any;
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const id = jobs.start({ outputLimitBytes: 4, run(job: any) { handle = job; return { done }; } });
+  handle.append("abcd");
+  const cursor = jobs.get(id).output.total;
+  handle.append("ef");
+  handle.updateProgress("step");
+  for (const service of [jobs, peer]) {
+    assert.deepEqual(service.get(id).output, { total: 6, earliest: 2 });
+    assert.deepEqual(service.readAt(id, cursor).chunks, [{ text: "ef" }]);
+    assert.equal(service.readAt(id, cursor).lossy, false);
+    assert.equal(service.readAt(id, 0).lossy, true);
+    assert.equal(service.read(id).lossy, true);
+    assert.deepEqual(service.read(id).chunks, [{ text: "cdef" }]);
+  }
+  handle.append("我好");
+  handle.updateProgress("next");
+  assert.deepEqual(peer.get(id).output, { total: 12, earliest: 9 });
+  assert.deepEqual(peer.readAt(id, 9).chunks, [{ text: "好" }]);
+  assert.throws(() => peer.remove(id), /请先停止/);
+  jobs.kill(id);
+  assert.throws(() => peer.remove(id), /请先停止/);
+  finish();
+  assert.equal((await jobs.wait(id, 1000)).status, "killed");
+  peer.remove(id);
+  handle.updateProgress("late");
+  assert.deepEqual(peer.list(), []);
+
+  const large = jobs.start({ run(job: any) { job.append("x".repeat(65540)); } });
+  await jobs.wait(large, 1000);
+  assert.deepEqual(jobs.get(large).output, { total: 65540, earliest: 0 });
+  assert.deepEqual(peer.get(large).output, { total: 65540, earliest: 4 });
+  assert.deepEqual(peer.readAt(large, 65537).chunks, [{ text: "xxx" }]);
+  assert.equal(peer.readAt(large, 3).lossy, true);
+
+  await writeFile(join(dir, "legacy.json"), JSON.stringify({
+    view: { id: "legacy", status: "completed" }, output: "原文", outputTotal: 4,
+  }));
+  assert.deepEqual(peer.get("legacy").output, { total: 4, earliest: 2 });
+  assert.deepEqual(peer.readAt("legacy", 3).chunks, [{ text: "文" }]);
+  assert.equal(peer.readAt("legacy", 1).lossy, true);
+});
+
+it("DSH 任务启动同步失败撤回进度快照，异步失败结束等待", async (t) => {
+  const dir = await fixture(t);
+  const jobs = createJobs(undefined, { dir });
+  assert.throws(() => jobs.start({ run(job: any) {
+    job.updateProgress("initializing");
+    job.append("test");
+    throw new Error("init");
+  } }), /init/);
+  assert.deepEqual(jobs.list(), []);
+  assert.deepEqual(await readdir(dir), []);
+  const id = jobs.start({ run: () => ({ done: Promise.reject(new Error("failed")) }) });
+  const job = await jobs.wait(id, 1000);
+  assert.equal(job.status, "failed");
+  assert.equal(job.detail, "failed");
+  assert.ok(job.finishedAt);
+});
+
+it("DSH 等待任务识别预取消，结束、超时和取消后释放监听器与定时器", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const jobs = createJobs();
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const id = jobs.start({ run: () => ({ done }) });
+  const cancelled = new AbortController();
+  cancelled.abort();
+  assert.equal((await jobs.wait(id, 1000, undefined, cancelled.signal)).status, "running");
+  assert.equal(getEventListeners(cancelled.signal, "abort").length, 0);
+  const controller = new AbortController();
+  const timed = jobs.wait(id, 10, undefined, controller.signal);
+  t.mock.timers.tick(10);
+  assert.equal((await timed).status, "running");
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  const aborted = jobs.wait(id, 1000, undefined, controller.signal);
+  controller.abort();
+  assert.equal((await aborted).status, "running");
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  const signal = new AbortController().signal;
+  const complete = jobs.wait(id, 1000, undefined, signal);
+  finish();
+  assert.equal((await complete).status, "completed");
+  await jobs.wait(id, 1000, undefined, signal);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
+it("DSH 各包按自己的作用域查找同名服务，依赖声明不会借用别的包的服务", async (t) => {
+  const root = await fixture(t);
+  const { Host } = await import(hostModule("host.mjs"));
+  const host = new Host();
+  t.after(() => host.dispose());
+  for (const name of ["first", "second"]) {
+    await loadPlugin(host, root, name, `
+      export function apply(ctx) {
+        ctx.set("store", { values: [], get() { return this.values } })
+        ctx.isolate("store", "scope").set("store", { name: "${name}" })
+        ctx.tools.register({ name: "${name}", execute(value) {
+          ctx.store.values.push(value)
+          return [ctx.get("store").values, ctx.isolate("store", "scope").store.name]
+        } })
+        ctx.typert.register({ invocations: [{ namespace: "${name}", method: "get", service: "store" }] })
+      }
+    `);
+  }
+  assert.deepEqual(host.tools.get("first").def.execute(1), [[1], "first"]);
+  assert.deepEqual(host.tools.get("second").def.execute(2), [[2], "second"]);
+  assert.deepEqual(await host.invokeTypert("first/get", {}), [1]);
+  const report = await loadPlugin(host, root, "consumer", 'export const inject = ["store"]; export function apply() {}');
+  assert.equal(report.rows[0].status, "incompatible");
+});
+
+it("DSH 分析在 ready 后收集映射和工具，常驻宿主等显式通知才执行 ready", async (t) => {
+  const root = await fixture(t);
+  const { Host } = await import(hostModule("host.mjs"));
+  const source = `
+    export function apply(ctx) {
+      let count = 0
+      ctx.on("ready", async () => {
+        await Promise.resolve()
+        count++
+        ctx.on("agent/turn-stopping", () => true)
+        ctx.tools.register({ name: "late", description: "late tool", execute: () => count })
+      })
+    }
+  `;
+  const dir = await writePlugin(root, "ready", source);
+  const inspect = new Host();
+  const runtime = new Host();
+  t.after(() => Promise.all([inspect.dispose(), runtime.dispose()]));
+  const report = await inspect.loadPackage(dir, "ready", { inspect: true });
+  assert.deepEqual(report.bridge.hooks, ["Stop"]);
+  assert.deepEqual(report.rows[0].mappings, ["Stop"]);
+  assert.deepEqual(report.rows[0].tools, [{ name: "late", description: "late tool" }]);
+  assert.equal(inspect.tools.get("late").def.execute(), 1);
+  await runtime.loadPackage(dir, "ready");
+  assert.ok(!runtime.tools.has("late"));
+  await runtime.emitReady();
+  assert.equal(runtime.tools.get("late").def.execute(), 1);
+});
+
+it("DSH 退出时单个同步异常不会跳过其他会话保存监听器", async (t) => {
+  const root = await fixture(t);
+  const { Host } = await import(hostModule("host.mjs"));
+  const host = new Host();
+  await loadPlugin(host, root, "bad-flush", 'export function apply(ctx) { ctx.on("session/flush", () => { throw Error("bad") }) }');
+  await loadPlugin(host, root, "good-flush", `
+    export const saved = []
+    export function apply(ctx) { ctx.on("session/flush", async session => { await Promise.resolve(); saved.push(session.id) }) }
+  `);
+  host.mirror.ensure("fixture");
+  await host.dispose();
+  const plugin = await import(pathToFileURL(join(root, "good-flush", "index.js")).href);
+  assert.deepEqual(plugin.saved, ["fixture"]);
+});
+
 it("DSH apply 抛错后按模块逆序回滚，已加载的其他模块仍可用", async (t) => {
   const root = await fixture(t);
   const { Host } = await import(hostModule("host.mjs"));
@@ -262,7 +490,8 @@ it("DSH apply 抛错后按模块逆序回滚，已加载的其他模块仍可用
   assert.equal((await host.executeTool({ name: "bad" })).isError, true);
   assert.deepEqual([...host.tools.keys()], ["ok"]);
   assert.equal(host.commands.size, 0);
-  assert.equal(host.findService("demo"), "ok");
+  assert.equal(host.findService("demo", { packageKey: "sibling" }), "ok");
+  assert.equal(host.findService("demo", { packageKey: "broken" }), undefined);
   assert.equal((await host.runRpc({ channel: "/demo", endpoint: "probe" })).value, "ok");
   assert.deepEqual(host.sharedServices().shellEnv.list(), []);
   assert.deepEqual([...host.loaderEntries.keys()], ["sibling/sibling"]);

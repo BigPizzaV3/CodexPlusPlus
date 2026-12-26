@@ -93,40 +93,21 @@ pub(crate) async fn ready_in(
     Value,
     reqwest::Client,
 )> {
-    let load = || -> anyhow::Result<_> {
-        let gateway = store.load()?;
-        // `id` 可以是 `<供应商 id>~<账号 id>`：一家里登录的其余账号。
-        let relay = gateway
-            .credential(id)
-            .ok_or_else(|| subscriptions::fail(404, format!("本地服务里没有供应商 {id}")))?;
-        let (item, credentials) = kind_of(&relay)
-            .ok_or_else(|| subscriptions::fail(400, format!("{id} 不是订阅供应商")))?;
-        let http = crate::http_client::proxied_client_for_relay("", &relay)?;
-        Ok((item, credentials, http))
-    };
-    let (item, credentials, http) = load()?;
+    let original = store.load()?.credential(id)
+        .ok_or_else(|| subscriptions::fail(404, format!("本地服务里没有供应商 {id}")))?;
     let lock = refresh_lock(id);
     let _guard = lock.lock().await;
-    // 等锁期间别的请求可能已经刷新过：重新读一次。
-    let (item, credentials, http) = match load() {
-        Ok(latest) => latest,
-        Err(_) => (item, credentials, http),
-    };
+    let relay = crate::gateway::accounts::latest_login(store, &original)?;
+    let (item, credentials) = kind_of(&relay)
+        .ok_or_else(|| subscriptions::fail(400, format!("{id} 不是订阅供应商")))?;
+    let http = crate::http_client::proxied_client_for_relay("", &relay)?;
     let Some(fresh) = item.refresh(&http, &credentials).await? else {
         return Ok((item, credentials, http));
     };
-    let result = store.update(|gateway| {
-        if let Some(latest) = gateway.credential(id) {
-            gateway.set_credential_auth(id, with_credentials(&latest.auth_contents, &fresh));
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "gateway.subscription_persist_failed",
-            json!({ "relayId": id, "kind": item.id(), "error": format!("{error:#}") }),
-        );
-    }
+    let expected = serde_json::from_str(&relay.auth_contents)?;
+    crate::gateway::accounts::persist_account_auth(store, &relay, &expected, item.id(), |stored| {
+        stored.auth_contents = with_credentials(&relay.auth_contents, &fresh);
+    })?;
     Ok((item, fresh, http))
 }
 

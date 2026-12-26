@@ -1,7 +1,7 @@
 r"""官方模型元数据同步：openai/codex 仓库 → assets/codex-models.json。
 
 流程：拉取官方开源仓库的 codex-rs/models-manager/models.json →
-与 assets/codex-models.json diff → 仅增量补入资产中不存在的 slug。
+与 assets/codex-models.json diff → 补入可见的新模型，标记此前隐藏、现已可见的模型。
 
 设计原则（与 AGENTS.md 一致）：
 - 静态资产是「官方现役 + 存量模型」的超集，本脚本只增不删；
@@ -30,9 +30,9 @@ SOURCE_URL = (
 )
 ASSET_PATH = Path(__file__).resolve().parent.parent / "assets" / "codex-models.json"
 
-# 官方 visibility 为 hide 的条目不补入：它们不进官方模型选择器
-# （内部预留位/后台模型/未发布实验），第三方中转也不会使用这些 slug。
-SKIP_SLUGS = {"gpt-reserve", "codex-auto-review", "gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"}
+
+def is_listed(model: dict) -> bool:
+    return str(model.get("visibility", "list")).strip().lower() == "list"
 
 
 def fetch_official_models() -> dict:
@@ -60,11 +60,11 @@ def main() -> int:
 
     official = fetch_official_models()
     asset_models = load_asset()
-    existing = {m["slug"] for m in asset_models}
+    existing = {m["slug"]: m for m in asset_models}
 
     additions = [
-        slug for slug in official
-        if slug not in existing and slug not in SKIP_SLUGS
+        slug for slug, model in official.items()
+        if is_listed(model) and (slug not in existing or not is_listed(existing[slug]))
     ]
 
     if not additions:
@@ -72,6 +72,10 @@ def main() -> int:
         return 0
 
     for slug in additions:
+        if slug in existing:
+            existing[slug]["visibility"] = "list"
+            print(f"恢复可见 {slug}")
+            continue
         entry = dict(official[slug])
         # comp_hash：服务端一致性标记，语义未公开，不带入静态资产
         entry.pop("comp_hash", None)

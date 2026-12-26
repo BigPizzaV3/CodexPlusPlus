@@ -1,6 +1,11 @@
 use super::*;
+use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::time::Instant;
+
+fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>> {
+    usage_tail::read_rollout_usage_tail(path, File::open(path)?)
+}
 
 fn usage(output: u64) -> Value {
     json!({"type":"event_msg","payload":{"type":"token_count","info":{
@@ -111,6 +116,29 @@ fn live_tail_eviction_preserves_independent_turns() -> anyhow::Result<()> {
     assert!(events[..14].iter().all(|event| event.get("turn_id").is_none()));
     assert!(events[14..].iter().all(|event| event["turn_id"] == "later"));
     assert_eq!(read_rollout_usage_tail(&path)?, events);
+    Ok(())
+}
+
+#[test]
+fn compressed_tail_uses_the_decompressed_window_and_propagates_truncation() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let plain = temp.path().join("plain.jsonl");
+    let compressed = temp.path().join("compressed.jsonl.zst");
+    let mut bytes = Vec::new();
+    writeln!(bytes, "{}", usage(10))?;
+    pad(&mut bytes, 8500)?;
+    writeln!(bytes, "{}", usage(20))?;
+    pad(&mut bytes, 600)?;
+    fs::write(&plain, &bytes)?;
+    let encoded = zstd::encode_all(bytes.as_slice(), 1)?;
+    fs::write(&compressed, &encoded)?;
+    let expected = read_rollout_usage_tail(&plain)?;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0]["output_tokens"], 20);
+    assert_eq!(read_rollout_usage_tail(&compressed)?, expected);
+    assert_eq!(read_rollout_usage_tail(&compressed)?, expected);
+    fs::write(&compressed, &encoded[..encoded.len() - 1])?;
+    assert!(read_rollout_usage_tail(&compressed).is_err());
     Ok(())
 }
 

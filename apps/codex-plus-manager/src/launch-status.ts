@@ -41,7 +41,7 @@ export function classifyCodexExitNotice(
   }
   const eventKey = terminalEventKey(latest);
   // 首次水合、非从运行态切入、或该终态事件已被处理过，均不再重复弹窗（#3823）。
-  if (prevStatus !== "running" || eventKey === handledTerminalKey) {
+  if (!SUCCESS_STATUSES.has(prevStatus ?? "") || eventKey === handledTerminalKey) {
     return { kind: "none", nextHandledTerminalKey: eventKey };
   }
   // 用户在侧栏主动停止，不算意外退出。

@@ -51,6 +51,8 @@ export type MultiLaunchResult = CommandResult<{
   /** 实例已在运行、本次没有重新写入供应商配置（需要「重启」才生效）。 */
   alreadyRunning?: boolean;
   instanceId?: string;
+  generation?: number;
+  startedAtMs?: number;
   profileId?: string;
   pid?: number;
   debugPort?: number;
@@ -211,7 +213,7 @@ export function providerSyncProgressMessage(result: CommandResult<ProviderSyncPa
 }
 
 export function syncMarketInstalledState(current: ScriptMarketResult | null, userScripts: UserScriptInventory): ScriptMarketResult | null {
-  if (!current) return current;
+  if (!current || userScripts.error) return current;
   const installed = new Map(
     (userScripts.scripts ?? [])
       .filter((script) => script.market_id)
@@ -272,8 +274,11 @@ export function settingsSectionsFor(sectionId: string): string[] {
   return entry?.sections ?? ["app-settings-general"];
 }
 
-export function contextEntriesWithLiveEntries(settings: BackendSettings, liveEntries: CodexContextEntries | null): CodexContextEntries {
-  const commonEntries = contextEntriesFromSettings(settings);
+export function contextEntriesWithLiveEntries(
+  settings: BackendSettings,
+  liveEntries: CodexContextEntries | null,
+  commonEntries = contextEntriesFromSettings(settings),
+): CodexContextEntries {
   if (!liveEntries) return commonEntries;
   const liveByKind: Record<ContextKind, Map<string, CodexContextEntry>> = {
     mcp: new Map(liveEntries.mcpServers.map((entry) => [entry.id, entry])),

@@ -6,11 +6,12 @@
 //! agent_message 等。这里一次整理干净，并记下工具改写（[`ToolAdaptation`]），
 //! 响应侧由 `responses_exec` / `responses_exec_sse` 按它还原成 Codex 认的形式。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
+use crate::protocol_proxy::{UnsupportedToolChoice, chat_function_name, chat_function_namespace};
 use crate::responses_exec::{
     TOOL_SEARCH_NAME, ToolAdaptation, adapt_request_for, flat_tool_name,
     tool_adaptation_without_custom_types,
@@ -74,8 +75,17 @@ pub(crate) fn with_conversation_header(
 
 /// 整理请求体，返回整理后的请求和响应还原需要的工具改写记录。
 pub(crate) fn shape_request(mut body: Value) -> Result<(Value, ToolAdaptation)> {
+    expand_search_history(&mut body)?;
+    let selected = restrict_tools(&mut body)?;
     let tool_search = tool_search_as_function(&mut body);
     let mut adaptation = tool_adaptation_without_custom_types(&body);
+    // 兼容旧请求中 functions 下的裸函数名，但显式选择时需要还原原命名空间。
+    for (flat, original) in selected {
+        if adaptation.custom.contains(&flat) || (tool_search && flat == TOOL_SEARCH_NAME) {
+            return Err(UnsupportedToolChoice("xAI 无法区分同名的工具和历史调用").into());
+        }
+        adaptation.namespaced.insert(flat, original);
+    }
     adaptation.tool_search = tool_search;
     let mut body = adapt_request_for(body, &adaptation)?;
     let dropped = tidy_tools(&mut body);
@@ -85,40 +95,50 @@ pub(crate) fn shape_request(mut body: Value) -> Result<(Value, ToolAdaptation)> 
             json!({ "toolTypes": dropped }),
         );
     }
-    tidy_tool_choice(&mut body);
+    tidy_tool_choice(&mut body)?;
     tidy_include(&mut body);
     tidy_input(&mut body);
     Ok((body, adaptation))
 }
 
-/// 客户端执行的 tool_search（Codex 自己检索 MCP / 子代理工具）xAI 不支持，改成同名 function；
-/// 历史里的检索调用和结果改成 function_call / function_call_output，检索到的工具补进 `tools`。
-/// 本轮没声明检索时历史照样要改写（工具检索完或压缩请求不带工具），只是不补工具。
-/// 返回本轮是否以 function 形式提供了检索。
+fn is_client_search(tool: &Value) -> bool {
+    tool["type"] == TOOL_SEARCH_NAME && tool["execution"] == "client"
+}
+
+/// 过滤后才改写声明，避免把普通的同名 function 误作客户端检索。
 fn tool_search_as_function(body: &mut Value) -> bool {
     let mut search = false;
     if let Some(Value::Array(tools)) = body.get_mut("tools") {
-        for tool in tools.iter_mut() {
-            if tool.get("type").and_then(Value::as_str) == Some(TOOL_SEARCH_NAME)
-                && tool.get("execution").and_then(Value::as_str) == Some("client")
-            {
-                let mut function = Map::new();
-                function.insert("type".to_string(), json!("function"));
-                function.insert("name".to_string(), json!(TOOL_SEARCH_NAME));
-                for key in ["description", "parameters"] {
-                    if let Some(value) = tool.get(key) {
-                        function.insert(key.to_string(), value.clone());
-                    }
+        for tool in tools.iter_mut().filter(|tool| is_client_search(tool)) {
+            let mut function = json!({"type":"function", "name":TOOL_SEARCH_NAME});
+            for key in ["description", "parameters"] {
+                if let Some(value) = tool.get(key) {
+                    function[key] = value.clone();
                 }
-                *tool = Value::Object(function);
-                search = true;
             }
+            *tool = function;
+            search = true;
         }
     }
+    if search && body["tool_choice"]["type"] == TOOL_SEARCH_NAME {
+        body["tool_choice"] = json!({"type":"function", "name":TOOL_SEARCH_NAME});
+    }
+    search
+}
+
+/// 补充声明也要经过同一次选择过滤，不能将未过滤的 additional_tools 留在历史中。
+fn expand_search_history(body: &mut Value) -> Result<()> {
+    let mut additional = Vec::new();
     let mut found = Vec::new();
     if let Some(Value::Array(items)) = body.get_mut("input") {
         for item in items.iter_mut() {
             match item.get("type").and_then(Value::as_str) {
+                Some("additional_tools") => {
+                    let tools = item["tools"]
+                        .as_array_mut()
+                        .ok_or(UnsupportedToolChoice("additional_tools 缺少工具列表"))?;
+                    additional.append(tools);
+                }
                 Some("tool_search_call") => {
                     let arguments = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     let arguments = match arguments {
@@ -150,13 +170,27 @@ fn tool_search_as_function(body: &mut Value) -> bool {
                 _ => {}
             }
         }
+        items.retain(|item| item["type"] != "additional_tools");
     }
-    if search && let Some(Value::Array(tools)) = body.get_mut("tools") {
+    if !additional.is_empty() {
+        if body["tools"].is_null() {
+            body["tools"] = json!([]);
+        }
+        let tools = body["tools"]
+            .as_array_mut()
+            .ok_or(UnsupportedToolChoice("xAI 工具声明必须是数组"))?;
+        for tool in additional {
+            add_tool(tools, tool);
+        }
+    }
+    if let Some(Value::Array(tools)) = body.get_mut("tools")
+        && tools.iter().any(is_client_search)
+    {
         for tool in found {
             add_tool(tools, tool);
         }
     }
-    search
+    Ok(())
 }
 
 /// 去掉检索到的工具及其 namespace 子工具上的 `defer_loading`。
@@ -237,14 +271,12 @@ fn add_tool(tools: &mut Vec<Value>, tool: Value) {
     }
 }
 
-fn tool_key(tool: &Value) -> String {
-    match tool.get("name").and_then(Value::as_str) {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!(
-            "#{}",
-            tool.get("type").and_then(Value::as_str).unwrap_or_default()
-        ),
-    }
+fn tool_key(tool: &Value) -> (&str, &str, &str) {
+    (
+        tool["type"].as_str().unwrap_or_default(),
+        chat_function_name(tool).unwrap_or_default(),
+        tool["server_label"].as_str().unwrap_or_default(),
+    )
 }
 
 /// 工具声明整理：去掉 xAI 不认的类型、web_search 的 `external_web_access`，
@@ -277,22 +309,116 @@ fn tidy_tools(body: &mut Value) -> Vec<String> {
     dropped
 }
 
-/// tool_choice 指向 xAI 不认的类型，或请求里已经没有工具时，整个去掉（否则 400）。
-fn tidy_tool_choice(body: &mut Value) {
-    let no_tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    let unsupported = body
-        .get("tool_choice")
-        .and_then(|choice| choice.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| !XAI_TOOL_TYPES.contains(&kind));
-    if (no_tools || unsupported)
-        && let Some(object) = body.as_object_mut()
-    {
-        object.remove("tool_choice");
+/// 先在原始声明上按类型、命名空间和函数名筛选，再由适配层展开名称。
+/// 同名的顶层函数不能代替调用方指定的命名空间子函数。
+fn restrict_tools(body: &mut Value) -> Result<BTreeMap<String, (String, String)>> {
+    let mut choice = body["tool_choice"].clone();
+    if !choice.is_object() {
+        return Ok(BTreeMap::new());
     }
+    let selectors = if choice["type"] == "allowed_tools" {
+        let allowed = choice.get("allowed_tools").unwrap_or(&choice);
+        let mode = crate::protocol_proxy::allowed_tool_mode(&choice)?;
+        body["tool_choice"] = json!(mode);
+        allowed["tools"]
+            .as_array()
+            .cloned()
+            .ok_or(UnsupportedToolChoice("allowed_tools 缺少工具列表"))?
+    } else {
+        if choice["type"] == "function" && choice.get("function").is_some() {
+            choice = json!({"type":"function", "name":chat_function_name(&choice),
+                "namespace":chat_function_namespace(&choice)});
+            body["tool_choice"] = choice.clone();
+        }
+        vec![choice]
+    };
+
+    let mut selected = BTreeMap::new();
+    let mut collision = false;
+    let mut matches = |tool: &Value, namespace: &str| {
+        let kind = tool["type"].as_str().unwrap_or_default();
+        let name = chat_function_name(tool);
+        let allowed = selectors.iter().any(|selector| {
+            selector["type"] == kind
+                && chat_function_namespace(selector) == namespace
+                && match kind {
+                    "function" | "custom" => {
+                        name.is_some_and(|n| !n.is_empty()) && name == chat_function_name(selector)
+                    }
+                    _ => ["name", "server_label"].iter().all(|key| {
+                        selector
+                            .get(*key)
+                            .is_none_or(|value| tool.get(*key) == Some(value))
+                    }),
+                }
+        });
+        if allowed && (matches!(kind, "function" | "custom") || is_client_search(tool)) {
+            let name = if is_client_search(tool) {
+                TOOL_SEARCH_NAME
+            } else {
+                name.unwrap_or_default()
+            };
+            let flat = if namespace.is_empty() {
+                name.to_owned()
+            } else {
+                flat_tool_name(namespace, name)
+            };
+            collision |= selected
+                .insert(flat, (namespace.to_owned(), name.to_owned()))
+                .is_some();
+        }
+        allowed
+    };
+    if let Some(Value::Array(tools)) = body.get_mut("tools") {
+        tools.retain_mut(|tool| {
+            if tool["type"] != "namespace" {
+                return matches(tool, "");
+            }
+            let Some(namespace) = tool["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                return false;
+            };
+            let Some(Value::Array(children)) = tool.get_mut("tools") else {
+                return false;
+            };
+            children.retain(|child| child["type"] == "function" && matches(child, &namespace));
+            !children.is_empty()
+        });
+    }
+    if collision {
+        return Err(UnsupportedToolChoice("xAI 工具选择展开后存在同名函数").into());
+    }
+    selected.retain(|_, (namespace, _)| !namespace.is_empty());
+    Ok(selected)
+}
+
+fn tidy_tool_choice(body: &mut Value) -> Result<()> {
+    let tools = body["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let choice = &body["tool_choice"];
+    if choice.is_object()
+        && !tools.iter().any(|tool| {
+            tool["type"] == choice["type"]
+                && chat_function_name(choice)
+                    .is_none_or(|name| chat_function_name(tool) == Some(name))
+        })
+    {
+        return Err(UnsupportedToolChoice("xAI 无法使用指定工具").into());
+    }
+    if tools.is_empty() {
+        if choice == "required" {
+            return Err(UnsupportedToolChoice("xAI 没有可用的必选工具").into());
+        }
+        if let Some(object) = body.as_object_mut() {
+            object.remove("tool_choice");
+        }
+    }
+    Ok(())
 }
 
 /// `include` 只保留 xAI 支持的 `reasoning.encrypted_content`（跨轮携带加密推理要用），
@@ -435,7 +561,7 @@ fn fold_object_root_in(root: &Value, schema: &mut Map<String, Value>, depth: usi
     if let Some(Value::Array(branches)) = schema.remove("allOf") {
         for branch in branches
             .iter()
-            .filter_map(|branch| resolve_ref(root, branch))
+            .filter_map(|branch| object_branch(root, branch, depth))
         {
             for (key, value) in branch
                 .get("properties")
@@ -462,15 +588,9 @@ fn fold_object_root_in(root: &Value, schema: &mut Map<String, Value>, depth: usi
             continue;
         };
         for branch in &list {
-            let Some(mut branch) = resolve_ref(root, branch) else {
+            let Some(branch) = object_branch(root, branch, depth) else {
                 continue;
             };
-            let nested = ["anyOf", "oneOf", "allOf"]
-                .iter()
-                .any(|key| branch.contains_key(*key));
-            if nested && depth < MAX_UNION_DEPTH {
-                fold_object_root_in(root, &mut branch, depth + 1);
-            }
             if branch.get("type").and_then(Value::as_str) != Some("object")
                 && !branch.contains_key("properties")
             {
@@ -540,6 +660,18 @@ fn fold_object_root_in(root: &Value, schema: &mut Map<String, Value>, depth: usi
 }
 
 /// 分支本身，或它的本地 `$ref` 指向根 `$defs` / `definitions` 里的定义。
+fn object_branch(root: &Value, branch: &Value, depth: usize) -> Option<Map<String, Value>> {
+    let mut schema = resolve_ref(root, branch)?;
+    if depth < MAX_UNION_DEPTH
+        && ["anyOf", "oneOf", "allOf"]
+            .iter()
+            .any(|key| schema.contains_key(*key))
+    {
+        fold_object_root_in(root, &mut schema, depth + 1);
+    }
+    Some(schema)
+}
+
 fn resolve_ref(root: &Value, branch: &Value) -> Option<Map<String, Value>> {
     let branch = branch.as_object()?;
     let Some(reference) = branch.get("$ref").and_then(Value::as_str) else {
@@ -558,7 +690,34 @@ fn drop_null_required(value: &mut Value) {
             if object.get("required").is_some_and(Value::is_null) {
                 object.remove("required");
             }
-            object.values_mut().for_each(drop_null_required);
+            // 只遍历子 schema；default、examples、const、enum 里的对象是业务数据。
+            for (key, child) in object {
+                match key.as_str() {
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" | "dependencies" => {
+                        if let Some(children) = child.as_object_mut() {
+                            children.values_mut().for_each(drop_null_required);
+                        }
+                    }
+                    "items"
+                    | "prefixItems"
+                    | "contains"
+                    | "additionalItems"
+                    | "unevaluatedItems"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "propertyNames"
+                    | "contentSchema"
+                    | "anyOf"
+                    | "oneOf"
+                    | "allOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else" => drop_null_required(child),
+                    _ => {}
+                }
+            }
         }
         Value::Array(items) => items.iter_mut().for_each(drop_null_required),
         _ => {}
@@ -569,6 +728,38 @@ fn drop_null_required(value: &mut Value) {
 mod tests {
     use super::*;
     use crate::responses_exec::adapt_response_for;
+
+    #[test]
+    fn nested_all_of_preserves_required_fields_and_literal_data() {
+        let literal = json!({"required":null, "type":"alpha"});
+        let (shaped, _) = shape_request(json!({"tools":[{
+            "type":"function", "name":"read", "parameters":{
+                "allOf":[{"$ref":"#/$defs/outer"}],
+                "$defs":{"outer":{"allOf":[{"type":"object","required":["path"],
+                    "properties":{"path":{"type":"string"},"opts":{
+                        "type":"object", "required":null,
+                        "properties":{"required":{"type":"string"}},
+                        "default":literal,"examples":[literal],"enum":[literal],"const":literal
+                    }}
+                }]}}
+            }
+        }]}))
+        .unwrap();
+        let schema = &shaped["tools"][0]["parameters"];
+        assert_eq!(schema["required"], json!(["path"]));
+        assert_eq!(schema["properties"]["path"]["type"], "string");
+        let opts = &schema["properties"]["opts"];
+        assert!(opts.get("required").is_none());
+        assert_eq!(opts["properties"]["required"]["type"], "string");
+        for value in [
+            &opts["default"],
+            &opts["examples"][0],
+            &opts["enum"][0],
+            &opts["const"],
+        ] {
+            assert_eq!(value, &literal);
+        }
+    }
 
     #[test]
     fn client_tool_search_becomes_a_function_and_its_history_too() {
@@ -661,6 +852,121 @@ mod tests {
     }
 
     #[test]
+    fn allowed_tools_are_filtered_before_flattening_and_keep_their_mode() {
+        let tools = json!([
+            {"type":"function","name":"read","parameters":{"properties":{"topPath":{}}}},
+            {"type":"function","name":"list"},
+            {"type":"namespace","name":"functions","tools":[
+                {"type":"function","name":"read","parameters":{"properties":{"path":{}}}}
+            ]}
+        ]);
+        for mode in ["auto", "required"] {
+            let (shaped, _) = shape_request(json!({"tools":tools,"tool_choice":{
+                "type":"allowed_tools","mode":mode,"tools":[{"type":"function","name":"read"}]
+            }}))
+            .unwrap();
+            assert_eq!(shaped["tool_choice"], mode);
+            assert_eq!(shaped["tools"].as_array().unwrap().len(), 1);
+            assert!(
+                shaped["tools"][0]["parameters"]["properties"]
+                    .get("topPath")
+                    .is_some()
+            );
+        }
+        let selected = json!({"type":"function","namespace":"functions","name":"read"});
+        let (shaped, adaptation) =
+            shape_request(json!({"tools":tools,"tool_choice":selected})).unwrap();
+        assert_eq!(
+            shaped["tool_choice"],
+            json!({"type":"function","name":"read"})
+        );
+        assert_eq!(shaped["tools"].as_array().unwrap().len(), 1);
+        assert!(
+            shaped["tools"][0]["parameters"]["properties"]
+                .get("path")
+                .is_some()
+        );
+        assert_eq!(
+            adaptation.namespaced["read"],
+            ("functions".into(), "read".into())
+        );
+        for choice in [
+            json!({"type":"custom","name":"missing"}),
+            json!({"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"missing"}]}),
+            json!({"type":"allowed_tools","mode":"auto","tools":[selected,{"type":"function","name":"read"}]}),
+        ] {
+            let err = shape_request(json!({"tools":tools,"tool_choice":choice}))
+                .err()
+                .unwrap();
+            assert!(err.is::<UnsupportedToolChoice>());
+        }
+    }
+
+    #[test]
+    fn xai_additional_tools_follow_the_same_allow_list() {
+        let (shaped, _) = shape_request(json!({
+            "tools":[{"type":"function","name":"read"}],
+            "input":[{"type":"additional_tools","tools":[
+                {"type":"namespace","name":"functions","tools":[
+                    {"type":"function","name":"read","parameters":{"properties":{"path":{}}}}
+                ]},
+                {"type":"function","name":"list"}
+            ]},{"role":"user","content":"inspect"}],
+            "tool_choice":{"type":"allowed_tools","mode":"required","tools":[
+                {"type":"function","namespace":"functions","name":"read"}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(
+            shaped["input"],
+            json!([{"role":"user","content":"inspect"}])
+        );
+        assert_eq!(shaped["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(shaped["tool_choice"], "required");
+        assert!(
+            shaped["tools"][0]["parameters"]["properties"]
+                .get("path")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn explicit_xai_selection_distinguishes_client_search_from_a_same_named_function() {
+        let tools = json!([
+            {"type":"tool_search","execution":"client","description":"client search"},
+            {"type":"function","name":"tool_search","description":"ordinary"},
+            {"type":"function","name":"list"}
+        ]);
+        for (choice, expected, client) in [
+            (json!({"type":"tool_search"}), "client search", true),
+            (
+                json!({"type":"function","function":{"name":"tool_search"}}),
+                "ordinary",
+                false,
+            ),
+        ] {
+            let (shaped, adaptation) =
+                shape_request(json!({"tools":tools,"tool_choice":choice})).unwrap();
+            assert_eq!(shaped["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(shaped["tools"][0]["description"], expected);
+            assert_eq!(
+                shaped["tool_choice"],
+                json!({"type":"function","name":"tool_search"})
+            );
+            assert_eq!(adaptation.tool_search, client);
+        }
+        let (shaped, adaptation) = shape_request(json!({"tools":tools,"tool_choice":{
+            "type":"allowed_tools","allowed_tools":{"mode":"required","tools":[
+                {"type":"function","function":{"name":"list"}}
+            ]}
+        }}))
+        .unwrap();
+        assert_eq!(shaped["tool_choice"], "required");
+        assert!(!adaptation.tool_search);
+        assert_eq!(shaped["tools"], json!([{"type":"function","name":"list"}]));
+    }
+
+    #[test]
     fn tools_and_history_are_tidied_for_xai() {
         let request = json!({
             "tools": [
@@ -680,7 +986,6 @@ mod tests {
                     "properties": {"q": {"type": "object", "required": null}}
                 }}
             ],
-            "tool_choice": {"type": "custom", "name": "apply_patch"},
             "input": [
                 {"type": "reasoning", "id": "rs_1", "content": null,
                  "encrypted_content": "sealed", "summary": []},
@@ -712,10 +1017,6 @@ mod tests {
             tools[2]["parameters"]["properties"]["q"]
                 .get("required")
                 .is_none()
-        );
-        assert!(
-            shaped.get("tool_choice").is_none(),
-            "不认的 tool_choice 类型去掉"
         );
 
         let input = shaped["input"].as_array().unwrap();

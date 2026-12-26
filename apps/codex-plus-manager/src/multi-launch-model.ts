@@ -1,4 +1,6 @@
 export type MultiLaunchLaunchResult = {
+  instanceId?: string;
+  generation?: number;
   status?: string;
   message?: string;
   finishedAtMs?: number;
@@ -14,7 +16,7 @@ export type MultiLaunchInstance = {
   profileName?: string;
   label?: string;
   isMain?: boolean;
-  pid?: number;
+  pid?: number | null;
   debugPort?: number;
   helperPort?: number;
   status: string;
@@ -41,6 +43,24 @@ export function multiLaunchInstanceStatus(instance: MultiLaunchInstance): string
 export function multiLaunchInstanceRunning(instance: MultiLaunchInstance): boolean {
   if (typeof instance.running === "boolean") return instance.running;
   return ["running", "running_degraded", "ready", "connected", "ok"].includes(multiLaunchInstanceStatus(instance));
+}
+
+/** 停止与重启都绑定点击时看到的 worker，不能只凭可复用的供应商实例 ID。 */
+export function multiLaunchInstanceRequest(instance: MultiLaunchInstance) {
+  const { instanceId, generation, startedAtMs, pid } = instance;
+  if (!instanceId.trim() || multiLaunchInstanceIsMain(instance)
+    || !Number.isSafeInteger(generation) || !Number.isSafeInteger(startedAtMs)
+    || (pid != null && !Number.isSafeInteger(pid))) return null;
+  return { instanceId, generation, startedAtMs, pid: pid ?? null };
+}
+
+export function multiLaunchOutcome(instance: MultiLaunchInstance, generation: number) {
+  const receipt = instance.launchResult;
+  if (instance.generation !== generation || receipt?.instanceId !== instance.instanceId
+    || receipt.generation !== generation) return "pending";
+  if (["failed", "cleanup_failed", "stopped"].includes(receipt.status ?? "")) return "failed";
+  if (multiLaunchInstanceRunning(instance) && ["ready", "ready_degraded"].includes(receipt.status ?? "")) return "ready";
+  return "pending";
 }
 
 /** 主实例和 worker 的恢复共用列表快照。只传比较字段，不能让客户端指定进程。 */

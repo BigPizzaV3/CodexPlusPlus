@@ -3,31 +3,17 @@
 //! 与 [`super::anthropic_outbound`] 同一套思路：代理已经把上游统一成 Responses SSE，这里只做
 //! 最后一跳，翻成 `chat.completion.chunk` 流。
 //!
-//! Chat 的增量块没有「块开始 / 块结束」的约束：文字、推理、多个工具调用的参数都可以交错输出，
-//! 工具调用只靠 `index` 区分，所以不需要像 Anthropic 那样暂存重放。要防的是：
-//! - 同一个工具调用只发一次头（id、name），参数只发一次，完成事件只补发还没发出的后缀；
-//! - 已经流式发过的文字 / 推理，完成事件里不再整段补发。
-//!
-//! 文件末尾的 [`ResponsesSseReader`] 等读取工具也供 [`super::gemini_outbound`] 复用。
+//! 正文、推理与拒答按内容段实时发送，终态快照只补齐后缀。
+//! 函数调用按出现顺序编号，参数和响应终态都通过校验后才交给客户端。
 
-use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::protocol_proxy::sse_framing::{append_utf8_safe, take_sse_block};
+use crate::protocol_proxy::sse_framing::{next_sse_boundary_bytes, responses_event_type, strip_sse_field};
 use crate::request_log::RequestUsage;
 
-#[derive(Debug, Clone, Default)]
-struct ToolState {
-    /// 发出头之后才分配，保证客户端看到的 index 从 0 起按出现顺序递增。
-    index: Option<u32>,
-    call_id: String,
-    name: String,
-    /// 已收到的参数；发出头之后它与已发出的内容一致，之前是缓冲。
-    arguments: String,
-    done: bool,
-}
+use super::responses_output::{FunctionCall, Part, ResponseOutput, TextKind};
 
 /// Responses SSE → Chat Completions SSE 的增量转换器。
 pub struct ResponsesSseToChatSse {
@@ -39,20 +25,7 @@ pub struct ResponsesSseToChatSse {
     started: bool,
     finished: bool,
     failed: bool,
-    tools: HashMap<String, ToolState>,
-    next_tool_index: u32,
-    /// call_id → 工具条目的 key。终止事件 output 数组里的项可能与流式阶段算出不同的 key
-    /// （上游缺 item_id 时流式回落 `#output_index`，而终止项有 `id`），按 call_id 找回原条目，
-    /// 避免整段重发参数并分配新 index。
-    tool_by_call_id: HashMap<String, String>,
-    /// 已经流式输出过的文字 / 推理的 item，完成时不再整段补发。
-    streamed_items: HashSet<String>,
-    /// 各已流式输出 item 的累计文本；key 对不上时按内容识别已发过，同样不补发。
-    streamed_texts: HashMap<String, String>,
-    /// 已经处理过完成事件的 item，防止重复。
-    completed_items: HashSet<String>,
-    /// 各推理 item 当前所在的摘要段（换段时补两个换行）。
-    summary_index: HashMap<String, u64>,
+    output: ResponseOutput,
     usage: Option<RequestUsage>,
     failure: Option<String>,
 }
@@ -69,13 +42,7 @@ impl ResponsesSseToChatSse {
             started: false,
             finished: false,
             failed: false,
-            tools: HashMap::new(),
-            next_tool_index: 0,
-            tool_by_call_id: HashMap::new(),
-            streamed_items: HashSet::new(),
-            streamed_texts: HashMap::new(),
-            completed_items: HashSet::new(),
-            summary_index: HashMap::new(),
+            output: ResponseOutput::default(),
             usage: None,
             failure: None,
         }
@@ -135,255 +102,57 @@ impl ResponsesSseToChatSse {
         if self.finished {
             return;
         }
-        match kind {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let key = item_key(event);
-                if delta.is_empty() || self.completed_items.contains(&key) {
-                    return;
-                }
-                self.streamed_items.insert(key.clone());
-                self.streamed_texts.entry(key).or_default().push_str(delta);
-                let field = if kind == "response.refusal.delta" {
-                    "refusal"
-                } else {
-                    "content"
-                };
-                self.push_delta(output, json!({ field: delta }));
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let key = item_key(event);
-                if delta.is_empty() || self.completed_items.contains(&key) {
-                    return;
-                }
-                let mut text = delta.to_string();
-                if let Some(current) = event.get("summary_index").and_then(Value::as_u64)
-                    && let Some(previous) = self.summary_index.insert(key.clone(), current)
-                    && previous != current
-                {
-                    text = format!("\n\n{text}");
-                }
-                self.streamed_items.insert(key.clone());
-                self.streamed_texts.entry(key.clone()).or_default().push_str(&text);
-                self.push_delta(output, json!({ "reasoning_content": text }));
-            }
-            "response.output_item.added" => {
-                let Some(item) = event.get("item") else {
-                    return;
-                };
-                if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                    return;
-                }
-                let key = item_key(event);
-                if self.tools.contains_key(&key) {
-                    // 重复的 added：同一个工具调用只认第一次。
-                    return;
-                }
-                let tool = ToolState {
-                    call_id: tool_call_id(item),
-                    name: str_field(item, "name"),
-                    ..ToolState::default()
-                };
-                self.tools.insert(key.clone(), tool);
-                let call_id = tool_call_id(item);
-                if !call_id.is_empty() {
-                    self.tool_by_call_id.insert(call_id, key.clone());
-                }
-                self.send_tool_header(&key, output);
-            }
-            "response.function_call_arguments.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if delta.is_empty() {
-                    return;
-                }
-                let key = item_key(event);
-                let tool = self.tools.entry(key).or_default();
-                if tool.done {
-                    // 已经收尾的工具调用，后到的增量丢弃，免得参数重复。
-                    return;
-                }
-                tool.arguments.push_str(delta);
-                if let Some(index) = tool.index {
-                    let chunk = json!({ "tool_calls": [{
-                        "index": index,
-                        "function": { "arguments": delta }
-                    }]});
-                    self.push_delta(output, chunk);
-                }
-            }
-            "response.output_item.done" => {
-                if let Some(item) = event.get("item") {
-                    let key = item_key(event);
-                    self.item_done(&key, item, output);
-                }
-            }
-            "response.completed" | "response.incomplete" => {
-                let response = event.get("response").cloned().unwrap_or(Value::Null);
-                if let Some(message) = response_failure(&response) {
-                    self.fail_into(output, "server_error", None, &message);
-                    return;
-                }
-                // 有的上游只在终止事件里给完整 output：补发还没处理过的项。
-                if let Some(items) = response.get("output").and_then(Value::as_array) {
-                    for (index, item) in items.iter().enumerate() {
-                        let key = output_item_key(item, index);
-                        self.item_done(&key, item, output);
-                    }
-                }
-                // 只见过增量、没见过完成事件的工具调用：用已收到的参数收尾。
-                let unfinished = self
-                    .tools
-                    .iter()
-                    .filter(|(_, tool)| !tool.done)
-                    .map(|(key, _)| key.clone())
-                    .collect::<Vec<_>>();
-                for key in unfinished {
-                    self.item_done(&key, &json!({ "type": "function_call" }), output);
-                }
-                self.finish_message(&response, output);
-            }
-            "response.failed" | "error" => {
-                let (message, code) = upstream_failure(event);
-                let error_type = if code.contains("rate_limit") {
-                    "rate_limit_error"
-                } else if code.contains("invalid") {
-                    "invalid_request_error"
-                } else {
-                    "server_error"
-                };
-                let code = (!code.is_empty()).then_some(code);
-                self.fail_into(output, error_type, code.as_deref(), &message);
-            }
-            _ => {}
-        }
-    }
-
-    fn item_done(&mut self, key: &str, item: &Value, output: &mut String) {
-        // 终止事件 output 数组里的 key 与流式阶段可能算出不同（上游缺 item_id 时流式回落
-        // `#output_index`，而终止项带 `id`），两种 key 都记入 completed_items，防止重发。
-        let original_key = key.to_string();
-        let mut key = original_key.clone();
-        if !self.completed_items.contains(&key)
-            && item.get("type").and_then(Value::as_str) == Some("function_call")
-        {
-            let call_id = tool_call_id(item);
-            if let Some(existing) = self
-                .tool_by_call_id
-                .get(&call_id)
-                .cloned()
-                .filter(|existing| existing != &key)
-            {
-                if self.completed_items.contains(&existing) {
-                    // 同一 call_id 的条目已经收尾：只标记这个 key，不再发任何内容。
-                    self.completed_items.insert(key);
-                    return;
-                }
-                key = existing;
-            }
-        }
-        if self.completed_items.contains(&key) {
+        if matches!(kind, "response.failed" | "error") {
+            let (message, code) = upstream_failure(event);
+            let error_type = if code.contains("rate_limit") {
+                "rate_limit_error"
+            } else if code.contains("invalid") {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            };
+            let code = (!code.is_empty()).then_some(code.as_str());
+            self.fail_into(output, error_type, code, &message);
             return;
         }
-        match item.get("type").and_then(Value::as_str) {
-            Some("message") => {
-                let text = message_text(item);
-                if !self.streamed_items.contains(&key)
-                    && !self.streamed_texts.values().any(|sent| *sent == text)
-                {
-                    if !text.is_empty() {
-                        self.push_delta(output, json!({ "content": text }));
-                    }
-                }
-            }
-            Some("reasoning") => {
-                let text = reasoning_text(item);
-                if !self.streamed_items.contains(&key)
-                    && !self.streamed_texts.values().any(|sent| *sent == text)
-                {
-                    if !text.is_empty() {
-                        self.push_delta(output, json!({ "reasoning_content": text }));
-                    }
-                }
-            }
-            Some("function_call") => {
-                let tool = self.tools.entry(key.to_string()).or_default();
-                if tool.done {
-                    return;
-                }
-                if tool.call_id.is_empty() {
-                    tool.call_id = tool_call_id(item);
-                }
-                if tool.name.is_empty() {
-                    tool.name = str_field(item, "name");
-                }
-                let full = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if tool.index.is_none() {
-                    // 头还没发：完整参数优先，随头一起整段发出。
-                    if !full.is_empty() {
-                        tool.arguments = full;
-                    }
-                    self.send_tool_header(&key, output);
-                } else {
-                    // 实时转发过的只补发多出来的后缀；对不上（上游改写了参数）时无法撤回，保持已发内容。
-                    let remainder = full
-                        .strip_prefix(tool.arguments.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !remainder.is_empty() {
-                        tool.arguments.push_str(&remainder);
-                        let index = tool.index.unwrap_or_default();
-                        let chunk = json!({ "tool_calls": [{
-                            "index": index,
-                            "function": { "arguments": remainder }
-                        }]});
-                        self.push_delta(output, chunk);
-                    }
-                }
-                if let Some(tool) = self.tools.get_mut(&key) {
-                    tool.done = true;
-                }
-            }
-            _ => {}
-        }
-        self.completed_items.insert(key);
-        self.completed_items.insert(original_key);
-    }
-
-    /// 发工具调用的头（index、id、name 与已缓冲的参数）；没有名字时先不发，等完成事件补齐。
-    fn send_tool_header(&mut self, key: &str, output: &mut String) {
-        let Some(tool) = self.tools.get_mut(key) else {
+        let response = &event["response"];
+        let terminal = matches!(kind, "response.completed" | "response.incomplete");
+        if terminal && let Some(message) = response_failure(response) {
+            self.fail_into(output, "server_error", None, &message);
             return;
+        }
+        let parts = match self.output.observe(kind, event) {
+            Ok(parts) => parts,
+            Err(message) => return self.fail_into(output, "server_error", None, message),
         };
-        if tool.index.is_some() || tool.name.is_empty() {
+        for part in parts {
+            if let Part::Text(delta) = part {
+                let field = match delta.kind {
+                    TextKind::Content => "content",
+                    TextKind::Refusal => "refusal",
+                    TextKind::Reasoning => "reasoning_content",
+                };
+                self.push_delta(output, json!({ (field): delta.text }));
+            }
+        }
+        if !terminal {
             return;
         }
-        let index = self.next_tool_index;
-        self.next_tool_index += 1;
-        tool.index = Some(index);
-        if tool.call_id.is_empty() {
-            tool.call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+        let calls = if incomplete_reason(response).is_some() {
+            Vec::new()
+        } else {
+            match self.output.take_calls(false) {
+                Ok(calls) => calls,
+                Err(message) => return self.fail_into(output, "server_error", None, message),
+            }
+        };
+        let has_calls = !calls.is_empty();
+        for (index, call) in calls.into_iter().enumerate() {
+            let mut tool = chat_tool_call(call);
+            tool["index"] = json!(index);
+            self.push_delta(output, json!({ "tool_calls": [tool] }));
         }
-        let chunk = json!({ "tool_calls": [{
-            "index": index,
-            "id": tool.call_id,
-            "type": "function",
-            "function": { "name": tool.name, "arguments": tool.arguments }
-        }]});
-        self.push_delta(output, chunk);
+        self.finish_message(response, has_calls, output);
     }
 
     fn ensure_started(&mut self, output: &mut String) {
@@ -416,10 +185,10 @@ impl ResponsesSseToChatSse {
         })
     }
 
-    fn finish_message(&mut self, response: &Value, output: &mut String) {
+    fn finish_message(&mut self, response: &Value, has_calls: bool, output: &mut String) {
         let usage = responses_usage(response.get("usage"));
         self.usage = Some(usage.request_usage(response));
-        let reason = finish_reason(response, self.next_tool_index > 0);
+        let reason = finish_reason(response, has_calls);
         self.ensure_started(output);
         let chunk = self.chunk(json!({}), Some(reason));
         push_data(output, &chunk);
@@ -468,7 +237,20 @@ fn finish_reason(response: &Value, has_tool_calls: bool) -> &'static str {
     }
 }
 
-/// 非流式：Responses JSON → `chat.completion`。
+fn chat_tool_call(call: FunctionCall) -> Value {
+    let id = if call.call_id.is_empty() {
+        format!("call_{}", uuid::Uuid::new_v4().simple())
+    } else {
+        call.call_id
+    };
+    json!({
+        "id": id,
+        "type": "function",
+        "function": { "name": call.name, "arguments": call.arguments }
+    })
+}
+
+/// 非流式：Responses JSON → Chat Completions。
 pub fn responses_json_to_chat(response: &Value, model: &str) -> Value {
     if let Some(message) = response_failure(response) {
         return chat_error_body(502, &message);
@@ -494,17 +276,11 @@ pub fn responses_json_to_chat(response: &Value, model: &str) -> Value {
                 text.push_str(&message_text_of(item, &["output_text", "text"]));
                 refusal.push_str(&message_text_of(item, &["refusal"]));
             }
-            Some("function_call") => {
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(arguments)) => arguments.clone(),
-                    Some(Value::Null) | None => "{}".to_string(),
-                    Some(other) => other.to_string(),
-                };
-                tool_calls.push(json!({
-                    "id": tool_call_id(item),
-                    "type": "function",
-                    "function": { "name": str_field(item, "name"), "arguments": arguments }
-                }));
+            Some("function_call") if incomplete_reason(response).is_none() => {
+                match FunctionCall::from_item(item) {
+                    Ok(call) => tool_calls.push(chat_tool_call(call)),
+                    Err(message) => return chat_error_body(502, message),
+                }
             }
             _ => {}
         }
@@ -687,103 +463,90 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
-fn str_field(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-// ---------------------------------------------------------------------------
-// 以下是读取 Responses SSE 的公共工具，gemini_outbound 也用。
-// ---------------------------------------------------------------------------
-
 /// Responses SSE 的增量读取：处理 UTF-8 多字节字符被切开、事件被切成多段，产出（类型，事件）。
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesSseReader {
-    buffer: String,
-    utf8_remainder: Vec<u8>,
+    buffer: Vec<u8>,
+    scanned: usize,
 }
 
 impl ResponsesSseReader {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<(String, Value)> {
-        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
+        self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(block) = take_sse_block(&mut self.buffer) {
-            events.extend(parse_sse_block(&block));
+        let mut start = 0;
+        let mut from = self.scanned;
+        while let Some(end) = next_sse_boundary_bytes(&self.buffer, from) {
+            events.extend(parse_sse_block(&self.buffer[start..end]));
+            start = end;
+            from = end;
         }
+        if start > 0 {
+            self.buffer.drain(..start);
+        }
+        // 保留可能跨块的 LF / CRLF 组合。多字节字符在完整分帧后再校验。
+        self.scanned = self.buffer.len().saturating_sub(2);
         events
     }
 
     /// 流结束：没有结尾空行的最后一块也解析掉。
     pub(crate) fn drain(&mut self) -> Vec<(String, Value)> {
-        let remainder = std::mem::take(&mut self.utf8_remainder);
-        if !remainder.is_empty() {
-            self.buffer.push_str(&String::from_utf8_lossy(&remainder));
-        }
+        self.scanned = 0;
         let rest = std::mem::take(&mut self.buffer);
-        if rest.trim().is_empty() {
-            return Vec::new();
-        }
         parse_sse_block(&rest).into_iter().collect()
     }
 }
 
-fn parse_sse_block(block: &str) -> Option<(String, Value)> {
+pub(super) fn parse_sse_block(block: &[u8]) -> Option<(String, Value)> {
+    let invalid_event = || (
+        "error".to_string(),
+        json!({"type":"error", "error":{
+            "code":"stream_error", "message":"Responses 上游返回无法解析的 SSE 数据事件"
+        }}),
+    );
+    let Ok(block) = std::str::from_utf8(block) else {
+        return block.split(|byte| *byte == b'\n')
+            .any(|line| line.starts_with(b"data:"))
+            .then(invalid_event);
+    };
+    let block = crate::protocol_proxy::split_joined_done(block, true)
+        .map_or(block, |(event, _)| event);
     let mut event_name = None;
     let mut data_lines = Vec::new();
     for line in block.lines() {
-        if let Some(value) = line.strip_prefix("event:") {
-            event_name = Some(value.trim().to_string());
-        } else if let Some(value) = line.strip_prefix("data:") {
-            data_lines.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+        if let Some(value) = strip_sse_field(line, "event") {
+            event_name = Some(value.trim());
+        } else if let Some(value) = strip_sse_field(line, "data") {
+            data_lines.push(value);
         }
     }
     let data = data_lines.join("\n");
     if data.trim().is_empty() || data.trim() == "[DONE]" {
         return None;
     }
-    let event = serde_json::from_str::<Value>(&data).ok()?;
-    let kind = event
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(event_name)
-        .unwrap_or_default();
+    let mut event = match serde_json::from_str::<Value>(&data) {
+        Ok(value) if value.is_object() => value,
+        _ if matches!(event_name, Some("ping" | "heartbeat" | "keepalive")) => {
+            return None;
+        }
+        _ => return Some(invalid_event()),
+    };
+    let raw_kind = event["type"].as_str().or(event_name).unwrap_or_default();
+    let kind = if matches!(raw_kind, "" | "message") && !event["error"].is_null() {
+        "error"
+    } else {
+        responses_event_type(raw_kind, event_name, event["response"]["status"].as_str())
+    }.to_string();
+    if kind == "response.incomplete"
+        && (event["response"].is_object() || event["response"].is_null())
+        && response_failure(&event["response"]).is_none()
+    {
+        event["response"]["status"] = json!("incomplete");
+    }
+    if event["type"] != kind {
+        event["type"] = json!(kind);
+    }
     Some((kind, event))
-}
-
-/// 流式事件所属 item 的标识：优先 item_id，其次 item.id，再次 output_index。
-pub(crate) fn item_key(event: &Value) -> String {
-    event
-        .get("item_id")
-        .and_then(Value::as_str)
-        .or_else(|| event.pointer("/item/id").and_then(Value::as_str))
-        .map(str::to_string)
-        .or_else(|| {
-            event
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|index| format!("#{index}"))
-        })
-        .unwrap_or_default()
-}
-
-/// 终止事件 output 数组里第 `index` 项的标识，与流式事件的 item 键保持同一套规则。
-pub(crate) fn output_item_key(item: &Value, index: usize) -> String {
-    item.get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("#{index}"))
-}
-
-pub(crate) fn tool_call_id(item: &Value) -> String {
-    item.get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// reasoning 项的可读文本：优先摘要，其次原始推理文本。

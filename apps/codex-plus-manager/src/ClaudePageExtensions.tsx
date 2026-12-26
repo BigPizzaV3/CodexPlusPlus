@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { BadgeCheck, Check, Download, ExternalLink, FolderOpen, Loader2, PackagePlus, Plus, RefreshCw, Settings, Star, Trash2 } from "lucide-react";
@@ -15,6 +15,11 @@ import { ExtensionConfigForm } from "./extension-config-form";
 import type { ClaudePageStatus } from "./extension-host-model";
 
 type Result<T> = T & { status: string; message: string };
+type ExtensionResult = Result<{
+  extensions?: PageExtension[];
+  pageStatus?: Record<string, ClaudePageStatus>;
+  downgrade?: { id: string; from: string; to: string };
+}>;
 
 const MARKET_REPO_URL = "https://github.com/BigPizzaV3/claude-mom-extensions";
 
@@ -52,26 +57,42 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
   children?: ReactNode;
 }) {
   const [installed, setInstalled] = useState<PageExtension[] | null>(null);
+  const [installedError, setInstalledError] = useState<string | null>(null);
+  const inventoryRequest = useRef(0);
   const [market, setMarket] = useState<PageMarketEntry[] | null>(marketMemo.entries);
   const [marketError, setMarketError] = useState<string | null>(null);
   const [marketLoading, setMarketLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const operationPending = useRef(false);
   const [marketSort, setMarketSort] = useState<PageMarketSort>("default");
   const [configOpen, setConfigOpen] = useState<string | null>(null);
-  const [detailInstalled, setDetailInstalled] = useState<PageExtension | null>(null);
+  const [detailInstalledId, setDetailInstalledId] = useState<string | null>(null);
   const [detailMarket, setDetailMarket] = useState<PageMarketEntry | null>(null);
 
-  const applyList = (result: Result<{ extensions?: PageExtension[]; pageStatus?: Record<string, ClaudePageStatus> }>) => {
-    if (Array.isArray(result.extensions)) setInstalled(result.extensions);
+  const applyList = (result: ExtensionResult) => {
+    if (result.status !== "ok" || !Array.isArray(result.extensions)) return false;
+    const list = result.extensions;
+    if (list.some(item => typeof item?.id !== "string" || !item.id.trim() || typeof item.version !== "string")) return false;
+    setInstalled(list);
+    setDetailInstalledId((id) => list.some((item) => item.id === id) ? id : null);
     if (result.pageStatus && typeof result.pageStatus === "object") onPageStatus(result.pageStatus);
+    return true;
   };
   const report = (result: Result<unknown>) => {
     void notify(t("页面扩展"), result.message, result.status === "ok" ? "ok" : "failed");
   };
 
   const loadInstalled = async () => {
-    try { applyList(await invoke<Result<{ extensions?: PageExtension[] }>>("claude_page_extensions")); }
-    catch (error) { void notify(t("页面扩展"), String(error), "failed"); }
+    const request = ++inventoryRequest.current;
+    setInstalled(null);
+    setInstalledError(null);
+    try {
+      const result = await invoke<ExtensionResult>("claude_page_extensions");
+      if (request !== inventoryRequest.current) return;
+      if (!applyList(result)) setInstalledError(result.status === "ok" ? t("读取失败") : result.message || t("读取失败"));
+    } catch (error) {
+      if (request === inventoryRequest.current) setInstalledError(String(error) || t("读取失败"));
+    }
   };
   const loadMarket = async () => {
     if (marketLoading) return;
@@ -88,26 +109,38 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
   useEffect(() => {
     void loadInstalled();
     if (!marketMemo.entries) void loadMarket();
+    return () => { inventoryRequest.current++; };
   }, []);
 
   /** 同一时间只做一件事：扩展目录的读改写在后端是串行的，前端也别并发点。 */
-  const run = async (key: string, task: () => Promise<Result<{ extensions?: PageExtension[] }>>, quiet = false) => {
-    if (busy) return;
+  const run = async (key: string, task: () => Promise<ExtensionResult | null>, quiet = false) => {
+    if (operationPending.current) return { status: "failed", message: t("正在执行其他操作，请稍候") };
+    operationPending.current = true;
     setBusy(key);
     try {
       const result = await task();
-      applyList(result);
+      if (!result) return null;
+      if (result.status === "ok" && !applyList(result)) await loadInstalled();
       if (!quiet || result.status !== "ok") report(result);
-    } catch (error) { void notify(t("页面扩展"), String(error), "failed"); }
-    finally { setBusy(null); }
+      return result;
+    } catch (error) {
+      const result = { status: "failed", message: String(error) || t("操作失败") };
+      report(result);
+      return result;
+    } finally {
+      operationPending.current = false;
+      setBusy(null);
+    }
   };
   const toggle = async (item: PageExtension) => {
-    // 带后台的拓展包：启用前说清楚它会在本机运行什么。
-    if (!item.enabled && item.capabilities?.includes("backend") && !(await appConfirm(
-      tf("「{0}」带后台进程：启用后，Claude 页面用到它时会以你的身份在本机运行包里的 Node 脚本，它能读写文件、联网。只启用自己写的或信得过的拓展。", [item.name]),
-      { title: t("启用带后台的拓展"), confirmText: t("启用") },
-    ))) return;
-    await run(`toggle:${item.id}`, () => invoke("claude_page_extension_enable", { id: item.id, enabled: !item.enabled }), true);
+    await run(`toggle:${item.id}`, async () => {
+      // 带后台的拓展包：启用前说清楚它会在本机运行什么。
+      if (!item.enabled && item.capabilities?.includes("backend") && !(await appConfirm(
+        tf("「{0}」带后台进程：启用后，Claude 页面用到它时会以你的身份在本机运行包里的 Node 脚本，它能读写文件、联网。只启用自己写的或信得过的拓展。", [item.name]),
+        { title: t("启用带后台的拓展"), confirmText: t("启用") },
+      ))) return null;
+      return invoke<ExtensionResult>("claude_page_extension_enable", { id: item.id, enabled: !item.enabled });
+    }, true);
   };
   const remove = async (item: PageExtension) => {
     if (!(await appConfirm(tf("删除「{0}」？扩展文件夹会一起删掉。", [item.name]), { title: t("删除扩展"), confirmText: t("删除"), danger: true }))) return;
@@ -119,14 +152,29 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
     await run("import", () => invoke("claude_page_extension_import", { path: picked }));
   };
   const install = async (entry: PageMarketEntry) => {
-    if (entry.source === "community" && !(await appConfirm(
-      tf("「{0}」是社区扩展，来自 {1}，没有经过审核。扩展的代码会在 Claude 页面里运行，能读到页面上的内容。确定安装？", [entry.name, entry.repo]),
-      { title: t("安装社区扩展"), confirmText: t("安装") },
-    ))) return;
-    await run(`install:${entry.id}`, () => invoke("claude_page_extension_install", { entry }));
+    if (!installed) return;
+    const action = marketAction(entry, installed);
+    if (action.kind !== "install" && action.kind !== "update") return;
+    await run(`install:${entry.id}`, async () => {
+      if (entry.source === "community" && !(await appConfirm(
+        tf("「{0}」是社区扩展，来自 {1}，没有经过审核。扩展的代码会在 Claude 页面里运行，能读到页面上的内容。确定安装？", [entry.name, entry.repo]),
+        { title: t("安装社区扩展"), confirmText: t("安装") },
+      ))) return null;
+      const result = await invoke<ExtensionResult>("claude_page_extension_install", { entry });
+      const downgrade = result.downgrade;
+      if (result.status !== "failed" || !downgrade || downgrade.id !== entry.id || downgrade.to !== entry.version) return result;
+      if (!(await appConfirm(result.message, { title: t("安装"), confirmText: t("安装"), danger: true }))) {
+        await loadInstalled();
+        return null;
+      }
+      const retried = await invoke<ExtensionResult>("claude_page_extension_install", { entry, confirmedDowngrade: downgrade });
+      if (retried.status === "failed" && retried.downgrade) await loadInstalled();
+      return retried;
+    });
   };
 
   const list = installed ?? [];
+  const detailInstalled = list.find((item) => item.id === detailInstalledId);
   const updates = market ? countUpdates(market, list) : 0;
   const shownInstalled = useMemo(
     () => list.filter((item) => matchesQuery(search, item.name, item.id, item.author, item.description)),
@@ -204,11 +252,11 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
           )}
           meta={[item.author, item.version ? `v${item.version}` : ""].filter(Boolean).join(" · ")}
           name={item.name}
-          onOpenDetail={() => setDetailInstalled(item)}
+          onOpenDetail={() => setDetailInstalledId(item.id)}
           onOpenUrl={onOpenUrl}
           primary={(
             <Switch
-              disabled={Boolean(item.error) && !item.enabled}
+              disabled={busy !== null || (Boolean(item.error) && !item.enabled)}
               label={tf("启用 {0}", [item.name])}
               on={item.enabled}
               onToggle={() => void toggle(item)}
@@ -221,9 +269,11 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
             fields={schema}
             onCancel={() => setConfigOpen(null)}
             onSave={async (values) => {
-              await run(`config:${item.id}`, () => invoke("claude_page_extension_config", { id: item.id, values }));
-              setConfigOpen(null);
+              const result = await run(`config:${item.id}`, () => invoke("claude_page_extension_config", { id: item.id, values }));
+              if (result?.status !== "ok") throw new Error(result?.message || t("操作失败"));
+              setConfigOpen((id) => id === item.id ? null : id);
             }}
+            saveDisabled={busy !== null}
             saveLabel={t("保存")}
             values={item.config ?? {}}
           /></div>
@@ -292,7 +342,7 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
     .sort((a, b) => Number(marketAction(b, list).kind === "update") - Number(marketAction(a, list).kind === "update"));
   const marketAvailable = shownMarket.filter((entry) => marketAction(entry, list).kind === "install");
 
-  const detailInfo: ExtensionDetailInfo | null = detailMarket ? (() => {
+  const detailInfo: ExtensionDetailInfo | null = detailMarket && installed ? (() => {
     const action = marketAction(detailMarket, list);
     const repoUrl = detailMarket.url || `https://github.com/${detailMarket.repo}`;
     return {
@@ -352,19 +402,19 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
       actions: (
         <>
           {schema.length ? (
-            <button className="cx-secondary" onClick={() => { const id = detailInstalled.id; setDetailInstalled(null); setConfigOpen(configOpen === id ? null : id); }} type="button">
+            <button className="cx-secondary" onClick={() => { const id = detailInstalled.id; setDetailInstalledId(null); setConfigOpen(configOpen === id ? null : id); }} type="button">
               <Settings aria-hidden="true" />{configOpen === detailInstalled.id ? t("收起设置") : t("设置")}
             </button>
           ) : null}
           {!detailInstalled.builtin ? (
-            <button className="cx-secondary plugin-market-uninstall" disabled={busy !== null} onClick={() => { const target = detailInstalled; setDetailInstalled(null); void remove(target); }} type="button">
+            <button className="cx-secondary plugin-market-uninstall" disabled={busy !== null} onClick={() => { const target = detailInstalled; setDetailInstalledId(null); void remove(target); }} type="button">
               <Trash2 aria-hidden="true" />{t("删除")}
             </button>
           ) : null}
           <button
             className="cx-primary"
             disabled={(Boolean(detailInstalled.error) && !detailInstalled.enabled) || busy !== null}
-            onClick={() => { const target = detailInstalled; setDetailInstalled(null); void toggle(target); }}
+            onClick={() => { const target = detailInstalled; setDetailInstalledId(null); void toggle(target); }}
             type="button"
           >
             {detailInstalled.enabled ? t("关闭该拓展") : t("启用该拓展")}
@@ -379,7 +429,7 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
       <div className="ext-market-head">
         <CxFilters
           items={[
-            { id: "installed" as const, label: t("已安装"), count: list.length + packageCount },
+            { id: "installed" as const, label: t("已安装"), count: installed ? list.length + packageCount : undefined },
             { id: "market" as const, label: updates ? tf("扩展市场 · {0} 个更新", [updates]) : t("扩展市场"), count: updates ? undefined : market?.length },
           ]}
           label={t("Claude 拓展")}
@@ -391,7 +441,7 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
                   <button
                     aria-label={t("导入扩展包")}
                     className="cx-icon-button"
-                    disabled={busy !== null}
+                    disabled={!installed || busy !== null}
                     onClick={() => void importPackage()}
                     title={t("导入扩展包（选 .zip 或 manifest.json / codexpp.json）")}
                     type="button"
@@ -434,10 +484,15 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
         />
         {children}
       </div>
-      {pane === "installed" ? (
-        installed === null ? (
-          <CxLoading label={t("正在读取页面扩展…")} />
-        ) : shownInstalled.length ? (
+      {installedError ? (
+        <div className="ext-market-empty" role="alert">
+          <span>{t("页面扩展")}：{installedError}</span>{" "}
+          <button className="cx-link" onClick={() => void loadInstalled()} type="button">{t("重试")}</button>
+        </div>
+      ) : installed === null ? (
+        <CxLoading label={t("正在读取页面扩展…")} />
+      ) : pane === "installed" ? (
+        shownInstalled.length ? (
           <section className="ext-market-shelf">
             <header className="ext-market-shelf-head">
               <h2>{t("页面扩展")} <span className="ext-market-shelf-count">{shownInstalled.length}</span></h2>
@@ -488,7 +543,7 @@ export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, o
       )}
       <ExtensionDetailDialog
         detail={detailInfo}
-        onClose={() => { setDetailInstalled(null); setDetailMarket(null); }}
+        onClose={() => { setDetailInstalledId(null); setDetailMarket(null); }}
       />
     </>
   );

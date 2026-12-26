@@ -114,13 +114,13 @@ impl PackageTransaction {
 }
 
 /// 临时目录本身不含清单，扫描器不会将候选包或备份识别成另一个拓展。
-pub(super) struct WriteStaging {
+pub(crate) struct WriteStaging {
     root: PathBuf,
-    pub(super) candidate: PathBuf,
+    pub(crate) candidate: PathBuf,
 }
 
 impl WriteStaging {
-    pub(super) fn new(root: &Path, existing: Option<&Path>) -> anyhow::Result<Self> {
+    pub(crate) fn new(root: &Path, existing: Option<&Path>) -> anyhow::Result<Self> {
         let root = root.join(format!(".codexpp-write-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         let staging = Self {
@@ -135,7 +135,7 @@ impl WriteStaging {
         Ok(staging)
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &self,
         target: &Path,
         replacing: bool,

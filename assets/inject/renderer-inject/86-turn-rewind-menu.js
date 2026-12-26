@@ -144,6 +144,20 @@
       sendFollowUpMessage: (id, options) => client.sendFollowUpMessage(id, options),
       interruptConversation: (id, reason, turnId) => client.interruptConversation(id, reason, turnId),
       sendRequest: (method, params) => client.sendRequest(method, params),
+      async acquireRewindDeferral(id) {
+        if (typeof client.getTurnCoordinator !== "function") return () => {};
+        const coordinator = await client.getTurnCoordinator();
+        try {
+          const deferral = await coordinator.deferAutomaticTurns(id);
+          return () => {
+            disposeTurnRewindRpc(deferral);
+            disposeTurnRewindRpc(coordinator);
+          };
+        } catch (error) {
+          disposeTurnRewindRpc(coordinator);
+          throw error;
+        }
+      },
       async applyRevertResponseToConversation({ conversationId, response, revertedTurns, retainedTurnId }) {
         if (conversationId !== threadId || response?.thread?.id !== threadId) throw Error("回退响应的会话不匹配。");
         const removed = new Set(revertedTurns.map((turn) => turn.turnId));
@@ -157,45 +171,37 @@
         if (state?.resumeState === "resumed" && await hasRefreshedHistory()) return;
         if (!state || state.threadRuntimeStatus?.type === "active") throw Error("桌面会话当前无法刷新。");
 
-        let coordinator, deferral;
-        try {
-          if (state.resumeState === "resumed" && await client.hasLocalHistorySubscription(conversationId)) {
-            coordinator = await client.getTurnCoordinator();
-            deferral = await coordinator.deferAutomaticTurns(conversationId);
-            const latest = await client.sendRequest("thread/turns/list", {
-              threadId: conversationId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
-            });
-            const current = await client.sendRequest("thread/read", { threadId: conversationId, includeTurns: false });
-            if (!Array.isArray(latest?.data) || (latest.data[0]?.id ?? null) !== retainedTurnId
-                || latest.data[0]?.status === "inProgress" || current?.thread?.id !== conversationId
-                || current.thread.status?.type !== "idle") {
-              throw Error("服务端会话已变化，无法刷新窗口。");
-            }
-            const stillOwnsHistory = await client.hasLocalHistorySubscription(conversationId);
-            const beforeReset = await client.getConversation(conversationId);
-            if (!stillOwnsHistory || beforeReset?.id !== conversationId || beforeReset.resumeState !== "resumed"
-                || beforeReset.threadRuntimeStatus?.type !== "idle"
-                || beforeReset.unconfirmedTurnSubmissions?.some((turn) => turn.terminal !== true)) {
-              throw Error("桌面会话当前无法刷新。");
-            }
-            // 活动视图重新订阅会合并旧轮次。清掉目标缓存后，现有视图订阅会收到新的历史。
-            await client.discardConversationFromCache(conversationId);
-            try {
-              await client.hydrateBackgroundThreads([conversationId], { includeTurns: true, refreshExisting: true });
-            } finally {
-              if (beforeReset.hasUnreadTurn) await client.markConversationAsUnread(conversationId).catch(() => {});
-            }
+        if (state.resumeState === "resumed" && await client.hasLocalHistorySubscription(conversationId)) {
+          const latest = await client.sendRequest("thread/turns/list", {
+            threadId: conversationId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+          });
+          const current = await client.sendRequest("thread/read", { threadId: conversationId, includeTurns: false });
+          if (!Array.isArray(latest?.data) || (latest.data[0]?.id ?? null) !== retainedTurnId
+              || latest.data[0]?.status === "inProgress" || current?.thread?.id !== conversationId
+              || current.thread.status?.type !== "idle") {
+            throw Error("服务端会话已变化，无法刷新窗口。");
           }
-          const deadline = Date.now() + 8000;
-          do {
-            if (await hasRefreshedHistory()) return;
-            await new Promise((resolve) => setTimeout(resolve, 200));
-          } while (Date.now() < deadline);
-          throw Error("桌面会话尚未同步回退后的历史。");
-        } finally {
-          disposeTurnRewindRpc(deferral);
-          disposeTurnRewindRpc(coordinator);
+          const stillOwnsHistory = await client.hasLocalHistorySubscription(conversationId);
+          const beforeReset = await client.getConversation(conversationId);
+          if (!stillOwnsHistory || beforeReset?.id !== conversationId || beforeReset.resumeState !== "resumed"
+              || beforeReset.threadRuntimeStatus?.type !== "idle"
+              || beforeReset.unconfirmedTurnSubmissions?.some((turn) => turn.terminal !== true)) {
+            throw Error("桌面会话当前无法刷新。");
+          }
+          // 活动视图重新订阅会合并旧轮次。清掉目标缓存后，现有视图订阅会收到新的历史。
+          await client.discardConversationFromCache(conversationId);
+          try {
+            await client.hydrateBackgroundThreads([conversationId], { includeTurns: true, refreshExisting: true });
+          } finally {
+            if (beforeReset.hasUnreadTurn) await client.markConversationAsUnread(conversationId).catch(() => {});
+          }
         }
+        const deadline = Date.now() + 8000;
+        do {
+          if (await hasRefreshedHistory()) return;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        } while (Date.now() < deadline);
+        throw Error("桌面会话尚未同步回退后的历史。");
       },
     };
   }

@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use crate::settings::RelayProfile;
 use crate::tools::ToolId;
 
-const STORE_FILE: &str = "gateway.json";
+pub(super) const STORE_FILE: &str = "gateway.json";
 /// 3：`auto_models` 默认改为开启；4：`restore_on_exit` 默认改为关闭（见 [`read_store`] 里的迁移）。
 const STORE_VERSION: u32 = 4;
 /// 客户端 token 前缀；日志里看到它就知道是网关签发的本地凭据，不是上游 Key。
@@ -630,6 +630,37 @@ pub struct ProviderPriceArchive {
 }
 
 impl ProviderPriceArchive {
+    /// 同一供应商删后重建可能复用短 id。按登录账号分别存档，短 id 为历史无身份的用量保留。
+    pub(super) fn remember(
+        archives: &mut BTreeMap<String, Self>,
+        provider: &GatewayProvider,
+        removed_account: Option<&str>,
+    ) {
+        let archive = Self {
+            price: provider.price.clone(),
+            model_prices: provider.model_prices.clone(),
+        };
+        let priced = archive.price.is_some() || !archive.model_prices.is_empty();
+        let id = &provider.relay.id;
+        let mut login = false;
+        for view in provider.relay.credential_views() {
+            if removed_account.is_some_and(|removed| removed != view.account_id) {
+                continue;
+            }
+            if let Some(identity) = super::credentials::account_fingerprint(&view) {
+                login = true;
+                let key = super::credentials::account_usage_key(id, &identity);
+                // 空存档也标记这个短 id 曾被登录账号占用，不能把旧行算到下一任账号名下。
+                archives.insert(key, archive.clone());
+            }
+        }
+        if login {
+            archives.entry(id.clone()).or_insert(archive);
+        } else if priced && removed_account.is_none() {
+            archives.insert(id.clone(), archive);
+        }
+    }
+
     /// 与 [`GatewayProvider::price_for`] 同一规则：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），
     /// 找不到用默认价。
     pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
@@ -1182,7 +1213,8 @@ pub struct GatewaySettings {
     /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
-    /// 已删除供应商的价格存档：键是供应商 id。供应商被删（账号退出登录、直连供应商没了、
+    /// 已删除供应商的价格存档：登录账号用供应商 id 和身份摘要，旧记录及普通供应商用短 id。
+    /// 供应商被删（账号退出登录、直连供应商没了、
     /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub forgotten_prices: BTreeMap<String, ProviderPriceArchive>,
@@ -1589,13 +1621,14 @@ thread_local! {
 }
 
 struct StoreGuard {
+    store: GatewayStore,
+    file: Option<crate::settings::SettingsFileLock>,
     providers: std::sync::MutexGuard<'static, ProviderSources>,
-    nested: bool,
 }
 
 impl Drop for StoreGuard {
     fn drop(&mut self) {
-        IN_STORE_OPERATION.set(self.nested);
+        IN_STORE_OPERATION.set(false);
     }
 }
 
@@ -1623,7 +1656,10 @@ impl StoreGuard {
         }
         *self.providers = sources;
         for provider in connected {
-            super::key_pool::register_provider(provider);
+            super::key_pool::register_provider_in(
+                provider,
+                Some((&self.store, settings.key_policy.disable_on_auth_error)),
+            );
         }
     }
 }
@@ -1800,11 +1836,17 @@ impl GatewayStore {
         if IN_STORE_OPERATION.get() {
             return read_store(&self.path).map(|(settings, _)| settings);
         }
-        let mut guard = self.lock();
-        let (settings, report) = read_store(&self.path)?;
-        if report.changed && self.path.is_file() {
-            write_store(&self.path, &settings)?;
-        }
+        let mut guard = self.lock_store(false)?;
+        let settings = if guard.file.is_some() {
+            let (settings, report) = read_store(&self.path)?;
+            if report.changed && self.path.is_file() {
+                write_store(&self.path, &settings)?;
+            }
+            settings
+        } else {
+            // 首次只读不创建目录。另一个进程此时可能开始写入，不在锁外重读或回写。
+            resolve_store(&self.path, GatewayBackup::default(), None)?.0
+        };
         guard.publish(&settings);
         if self.path == Self::default_path() {
             crate::gateway::capture::set_enabled(settings.body_capture);
@@ -1820,7 +1862,7 @@ impl GatewayStore {
         key_id: &str,
         disabled: bool,
     ) -> anyhow::Result<()> {
-        let mut guard = self.lock();
+        let mut guard = self.lock()?;
         let (settings, _) = read_store(&self.path).context("读取本地服务配置失败")?;
         guard.publish(&settings);
         let provider = settings
@@ -1846,49 +1888,100 @@ impl GatewayStore {
     }
 
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
-        let mut guard = self.lock();
+        let mut guard = self.lock()?;
         self.save_locked(&mut guard, settings)
     }
 
     /// 恢复到新设备时，要等 settings.json 提交后再解析本机直连引用。
     pub(crate) fn restore_backup(
         &self,
-        backup: GatewayBackup,
+        backup: Value,
         expected: Option<Vec<u8>>,
+        published: &crate::settings::BackendSettings,
     ) -> anyhow::Result<()> {
-        let mut guard = self.lock();
+        let mut guard = self.lock()?;
         let current = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.path.is_symlink() => None,
             Err(error) => return Err(error.into()),
         };
         anyhow::ensure!(current == expected, "备份后 gateway.json 已变更，请重新恢复");
-        let (settings, _) = resolve_store(&self.path, backup)?;
-        self.save_locked(&mut guard, &settings)
+        let local = parse_store(&self.path)?;
+        let replace_providers = backup.get("providers").is_some();
+        let mut backup = GatewayBackup::from_value(backup)?;
+        if !replace_providers {
+            backup.settings.providers = local.settings.providers.clone();
+            backup.snapshots = local.snapshots;
+        }
+        let (mut settings, _) = resolve_store(&self.path, backup, Some(&published.relay_profiles))?;
+        let previous = local.settings;
+        if let Some(reference) = crate::native_auth::selection_account_ref(published) {
+            let prior = previous.credential(reference);
+            let restored = settings.credential(reference);
+            anyhow::ensure!(
+                prior.zip(restored).is_some_and(|(prior, next)| {
+                    crate::native_auth::can_select_native_login(&next.auth_contents)
+                        && crate::native_auth::same_account(&prior.auth_contents, &next.auth_contents)
+                }),
+                "快照无法保留本机已选择的原生登录账号，请先更改登录选择再恢复网关"
+            );
+        }
+        for provider in &mut settings.providers {
+            let Some(prior) = previous.provider(&provider.relay.id) else {
+                continue;
+            };
+            for (key, generation) in &prior.extra {
+                let Some(slot) = crate::native_auth::projection_key_slot(key) else {
+                    continue;
+                };
+                let accounts = prior.relay.account_auth(slot).zip(provider.relay.account_auth(slot));
+                if accounts.is_some_and(|(old, new)| crate::native_auth::same_account(old, new)) {
+                    provider.extra.insert(key.clone(), generation.clone());
+                }
+            }
+        }
+        // 连接令牌、接入前的文件和本机授权与这台设备绑定，不能从别的设备恢复。
+        settings.bindings = previous.bindings;
+        settings.local_login_discovery = previous.local_login_discovery;
+        settings.body_capture = previous.body_capture;
+        settings.otlp = previous.otlp;
+        settings.restore_on_exit = previous.restore_on_exit;
+        settings.restored_at_exit = previous.restored_at_exit;
+        settings.lightweight_on_close = previous.lightweight_on_close;
+        settings.tray_panel = previous.tray_panel;
+        settings.redaction = previous.redaction;
+        write_store(&self.path, &settings)?;
+        self.publish_locked(&mut guard, &settings);
+        Ok(())
     }
 
     fn save_locked(&self, guard: &mut StoreGuard, settings: &GatewaySettings) -> anyhow::Result<()> {
         write_store(&self.path, settings)?;
         // 整份导入可能只有 auth / config，api_key 字段本身不序列化。登记实际能读回的凭据。
         let (stored, _) = read_store(&self.path)?;
-        guard.publish(&stored);
+        self.publish_locked(guard, &stored);
+        Ok(())
+    }
+
+    fn publish_locked(&self, guard: &mut StoreGuard, settings: &GatewaySettings) {
+        guard.publish(settings);
+        super::key_pool::notify_limits_changed();
         if self.path == Self::default_path() {
             crate::gateway::capture::set_enabled(settings.body_capture);
             crate::gateway::otlp::configure(&settings.otlp);
         }
-        Ok(())
     }
 
-    /// 带锁的读-改-写：同一进程里对同一个文件的 `update` 依次进行，后台任务（检查模型、
+    /// 带锁的读-改-写：不同进程对同一个文件的 `update` 依次进行，后台任务（检查模型、
     /// 刷新登录 token）与界面命令同时改时不会互相覆盖。`edit` 出错时不写盘；改完和读到的
     /// 一样时也不写盘。返回改后的状态与 `edit` 的返回值。
     ///
-    /// `edit` 里不能再调用这个 store 的 `save` / `update`（同一把锁，会死锁）。
+    /// `edit` 里可以读取已落盘的配置，嵌套写入会返回错误。
     pub fn update<T>(
         &self,
         edit: impl FnOnce(&mut GatewaySettings) -> anyhow::Result<T>,
     ) -> anyhow::Result<(GatewaySettings, T)> {
-        let mut guard = self.lock();
+        let mut guard = self.lock()?;
         let (before, report) = read_store(&self.path)?;
         // 先同步已经落盘的状态，包括来自其他进程的直连变更。编辑成功后才发布新凭据。
         guard.publish(&before);
@@ -1917,9 +2010,10 @@ impl GatewayStore {
         // 引用同步出的变化（新引用、转换、去掉）也要写回，哪怕这次编辑本身什么都没改。
         if settings != before || report.changed {
             write_store(&self.path, &settings)?;
-            if settings.providers != before.providers {
+            if settings.providers != before.providers || settings.key_policy != before.key_policy {
                 guard.publish(&settings);
             }
+            super::key_pool::notify_limits_changed();
         }
         if self.path == Self::default_path() {
             crate::gateway::capture::set_enabled(settings.body_capture);
@@ -1928,16 +2022,25 @@ impl GatewayStore {
         Ok((settings, value))
     }
 
-    /// 这个文件在进程内的写锁。按路径区分，测试里各自的临时文件互不阻塞。
-    fn lock(&self) -> StoreGuard {
+    /// 进程内按路径串行发布凭据，跨进程用稳定的旁路锁覆盖读取、引用同步和原子替换。
+    /// 云恢复先锁 settings 再锁 gateway，持锁时同步直连资料只能读 settings。
+    fn lock(&self) -> anyhow::Result<StoreGuard> {
+        self.lock_store(true)
+    }
+
+    fn lock_store(&self, create: bool) -> anyhow::Result<StoreGuard> {
+        anyhow::ensure!(!IN_STORE_OPERATION.get(), "不能在网关配置事务中再次写入网关配置");
         let providers = self
             .lock_cell()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        StoreGuard {
-            providers,
-            nested: IN_STORE_OPERATION.replace(true),
-        }
+        let file = if create || self.path.try_exists()? || self.path.with_extension("json.lock").try_exists()? {
+            Some(crate::settings::lock_json_file(&self.path).context("获取网关配置写锁失败")?)
+        } else {
+            None
+        };
+        IN_STORE_OPERATION.set(true);
+        Ok(StoreGuard { store: self.clone(), file, providers })
     }
 
     fn lock_cell(&self) -> &'static Mutex<ProviderSources> {
@@ -2006,12 +2109,13 @@ fn reconcile_credential_settings(before: &GatewaySettings, settings: &mut Gatewa
 /// 读 gateway.json，并按 settings.json 同步 Codex 直连供应商的引用（见 [`crate::gateway::codex_link::sync`]）。
 /// 读 gateway.json 只有这一个入口，所以路由、模型列表、Agent 配置、界面拿到的都是直连供应商的现值。
 fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
-    resolve_store(path, parse_store(path)?)
+    resolve_store(path, parse_store(path)?, None)
 }
 
 fn resolve_store(
     path: &Path,
     backup: GatewayBackup,
+    published: Option<&[RelayProfile]>,
 ) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
     let GatewayBackup { mut settings, snapshots } = backup;
     if READING_STORE.replace(true) {
@@ -2024,9 +2128,14 @@ fn resolve_store(
         }
     }
     let _reset = Reset;
-    let profiles = super::codex_link::codex_profiles_for(path);
+    let loaded;
+    let profiles = if let Some(profiles) = published {
+        Some(profiles)
+    } else {
+        loaded = super::codex_link::codex_profiles_for(path);
+        loaded.as_deref().map(Vec::as_slice)
+    };
     let mut report = profiles
-        .as_ref()
         .map(|profiles| super::codex_link::sync_with_snapshots(&mut settings, profiles, &snapshots))
         .unwrap_or_default();
     report.changed |= normalize_providers(&mut settings);
@@ -2171,7 +2280,7 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     }
     let mut text = serde_json::to_string_pretty(&value)?;
     text.push('\n');
-    crate::settings::atomic_write(path, text.as_bytes())
+    crate::settings::atomic_write_secret(path, text.as_bytes())
         .with_context(|| format!("无法写入 {}", path.display()))?;
     // 里面有本地 token：新建的文件只给本人读写。
     if !existed {
@@ -2718,6 +2827,49 @@ mod tests {
         settings.auto_models = false;
         store.save(&settings).unwrap();
         assert!(!store.load().unwrap().auto_models);
+    }
+
+    #[test]
+    fn gateway_updates_share_the_lock_across_processes() {
+        const CHILD: &str = "CODEX_PLUS_GATEWAY_LOCK_TEST_DIR";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.join("gateway.json.lock"))
+                .unwrap();
+            let error = fs2::FileExt::try_lock_exclusive(&lock).unwrap_err();
+            assert_eq!(error.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            fs::write(root.join("contended"), []).unwrap();
+            GatewayStore::at(root.join("gateway.json"))
+                .set_subscription_reset_priority(true)
+                .unwrap();
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&GatewaySettings::default()).unwrap();
+        let (_, mut child) = store.update(|gateway| {
+            assert!(store.load()?.tray_panel);
+            assert!(store.save(gateway).is_err());
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "gateway::store::tests::gateway_updates_share_the_lock_across_processes"])
+                .env(CHILD, temp.path())
+                .spawn()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !temp.path().join("contended").exists() {
+                assert!(child.try_wait()?.is_none() && std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            gateway.tray_panel = false;
+            Ok(child)
+        }).unwrap();
+        assert!(child.wait().unwrap().success());
+        let saved = store.load().unwrap();
+        assert!(!saved.tray_panel);
+        assert!(saved.bindings["codex"].subscription_reset_priority);
     }
 
     #[test]

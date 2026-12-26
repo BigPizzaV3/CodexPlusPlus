@@ -148,6 +148,10 @@ post_install() {
 post_upgrade() {
     post_install
 }
+
+pre_remove() {
+    /bin/sh /usr/lib/codex-plus-plus/pre-uninstall.sh
+}
 EOF
 
     local epoch_line=""
@@ -174,6 +178,7 @@ package() {
 
     # 前端产物随包安装，目录布局与 .deb 保持一致（/usr/lib/codex-plus-plus/dist）
     install -d "\$pkgdir/usr/lib/codex-plus-plus"
+    install -Dm644 "${SCRIPT_DIR}/pre-uninstall.sh" "\$pkgdir/usr/lib/codex-plus-plus/pre-uninstall.sh"
     cp -r "${PROJECT_DIR}/dist" "\$pkgdir/usr/lib/codex-plus-plus/dist"
 
     install -Dm644 "${PROJECT_DIR}/src-tauri/icons/icon.png" \
@@ -244,10 +249,12 @@ verify_package() {
     cp -f "$built" "$final"
 
     # 元数据：包名、版本、架构、依赖
-    pacman -Qip "$final" | sed -n '1,20p'
-    test "$(pacman -Qip "$final" | awk -F': ' '/^名字|^Name/ {print $2}')" = "$PACKAGE_NAME"
-    test "$(pacman -Qip "$final" | awk -F': ' '/^版本|^Version/ {print $2}')" = "${FULL_VER}"
-    test "$(pacman -Qip "$final" | awk -F': ' '/^架构|^Architecture/ {print $2}')" = "$ARCH"
+    local info
+    info="$(LC_ALL=C pacman -Qip "$final")"
+    sed -n '1,20p' <<<"$info"
+    test "$(awk -F': ' '/^Name/ {print $2}' <<<"$info")" = "$PACKAGE_NAME"
+    test "$(awk -F': ' '/^Version/ {print $2}' <<<"$info")" = "${FULL_VER}"
+    test "$(awk -F': ' '/^Architecture/ {print $2}' <<<"$info")" = "$ARCH"
 
     # 文件清单：必须恰好一个可执行文件，且带桌面项与图标
     local files
@@ -256,6 +263,7 @@ verify_package() {
     grep -qxF "/usr/share/applications/codex-plus-plus.desktop" <<<"$files"
     grep -qxF "/usr/share/icons/hicolor/512x512/apps/codex-plus-plus.png" <<<"$files"
     grep -qxF "/usr/lib/codex-plus-plus/dist/index.html" <<<"$files"
+    grep -qxF "/usr/lib/codex-plus-plus/pre-uninstall.sh" <<<"$files"
     if grep -qxF "/usr/bin/codex-plus-plus-manager" <<<"$files"; then
         echo "error: 包里多出了 codex-plus-plus-manager" >&2
         return 1
@@ -265,12 +273,10 @@ verify_package() {
     local extract
     extract="$(mktemp -d)"
     bsdtar -xf "$final" -C "$extract"
-    local ldd_log="$extract/ldd.log"
-    # 非 ELF/静态二进制时 ldd 会失败，这里只关心它报告的未解析依赖
-    LC_ALL=C ldd "$extract/usr/bin/codex-plus-plus" >"$ldd_log" 2>&1 || true
-    if grep -q "not found" "$ldd_log"; then
-        echo "error: 二进制存在未解析的动态库：" >&2
-        grep "not found" "$ldd_log" >&2
+    local libraries
+    if ! libraries="$(LC_ALL=C ldd "$extract/usr/bin/codex-plus-plus" 2>&1)" || [[ "$libraries" == *"not found"* ]]; then
+        echo "error: 二进制动态库检查失败：" >&2
+        printf '%s\n' "$libraries" >&2
         rm -rf "$extract"
         return 1
     fi
@@ -295,7 +301,7 @@ main() {
         local pkg_file="$OUT_DIR/${PACKAGE_NAME}-${FULL_VER}-${ARCH}.pkg.tar.zst"
         echo "包路径: $pkg_file"
         echo "安装命令: sudo pacman -U --noconfirm $pkg_file"
-        echo "卸载命令: sudo pacman -Rns $PACKAGE_NAME"
+        echo "卸载命令: codex-plus-plus --codex-plus-uninstall-cleanup && sudo pacman -Rns $PACKAGE_NAME"
     fi
 }
 

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +23,7 @@ use rcgen::{
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+#[cfg(target_os = "macos")]
 use sha1::Digest as _;
 use tokio_rustls::TlsAcceptor;
 
@@ -323,11 +325,9 @@ fn parse_private_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
 }
 
 pub fn build_tls_acceptor(leaf_cert_pem: &str, leaf_key_pem: &str) -> Result<TlsAcceptor> {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certs = parse_cert_chain_pem(leaf_cert_pem)?;
     let key = parse_private_key_pem(leaf_key_pem)?;
-    let mut config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(crate::tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("rustls 协议配置失败：{e}"))?
         .with_no_client_auth()
@@ -557,6 +557,7 @@ fn ca_sha1_hex(ca_path: &Path) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02X}")).collect())
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn classify_trust_stderr(stderr_raw: &str, default_err: &'static str) -> &'static str {
     let stderr = stderr_raw.to_ascii_lowercase();
     if stderr.contains("interaction is not allowed")
@@ -572,6 +573,7 @@ pub(crate) fn classify_trust_stderr(stderr_raw: &str, default_err: &'static str)
     default_err
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_security_sha1_hashes(output: &str) -> Vec<String> {
     let mut hashes = Vec::new();
     for line in output.lines() {

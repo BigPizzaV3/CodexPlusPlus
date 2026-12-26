@@ -3,6 +3,23 @@
 //! `protocol_proxy`、`anthropic_bridge` 等协议转换路径共用本模块，
 //! 避免各处重复实现边界扫描、多行 `data:` 替换或 UTF-8 残片处理。
 
+/// 兼容站可能使用 done，或只在事件名、响应状态之一标记截断。
+pub(crate) fn responses_event_type<'a>(
+    kind: &'a str,
+    event_name: Option<&str>,
+    status: Option<&str>,
+) -> &'a str {
+    match kind {
+        "response.completed" | "response.done"
+            if status == Some("incomplete") || event_name == Some("response.incomplete") =>
+        {
+            "response.incomplete"
+        }
+        "response.done" => "response.completed",
+        _ => kind,
+    }
+}
+
 /// 把任意网络字节片段安全追加到 UTF-8 字符串缓冲：
 /// 跨块截断的多字节字符暂存进 `remainder`，待下一块补齐；
 /// 真正非法的字节序列替换为 U+FFFD 后继续解码后续有效字节。
@@ -95,12 +112,29 @@ pub(crate) fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str>
 /// 用新的单行 JSON 替换 SSE 事件块里的 `data:` 字段，保留 `event:`/`id:` 等其它行与换行风格。
 /// 多行 `data:` 块在替换第一行后会跳过其余 `data:` 行，避免拼出非法 JSON。
 pub(crate) fn replace_sse_data_line(event_str: &str, new_data_json: &str) -> String {
+    replace_sse_fields(event_str, None, new_data_json)
+}
+
+/// 改写终态时同时更新事件名和正文，保留重连所需的 id、retry 以及其它行。
+pub(crate) fn replace_sse_fields(
+    event_str: &str,
+    new_event: Option<&str>,
+    new_data_json: &str,
+) -> String {
     let ends_crlf = event_str.ends_with("\r\n\r\n");
     let line_ending = if ends_crlf { "\r\n" } else { "\n" };
     let body = event_str.trim_end_matches(['\r', '\n']);
     let mut result = String::with_capacity(event_str.len() + new_data_json.len());
+    if let Some(name) = new_event {
+        result.push_str("event: ");
+        result.push_str(name);
+        result.push_str(line_ending);
+    }
     let mut data_replaced = false;
     for line in body.lines() {
+        if new_event.is_some() && strip_sse_field(line, "event").is_some() {
+            continue;
+        }
         if strip_sse_field(line, "data").is_some() {
             if !data_replaced {
                 let prefix = if line.starts_with("data: ") {

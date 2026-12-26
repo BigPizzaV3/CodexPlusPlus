@@ -273,6 +273,75 @@ fn snapshot_excludes_parent_turns_after_an_explicit_boundary() {
 }
 
 #[test]
+fn continued_side_chat_pins_the_effective_parent_prefix_and_current_archived_leaf() {
+    use rusqlite::Connection;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut input = fixture(home);
+    let parent = home.join(format!("sessions/rollout-{PARENT}.jsonl"));
+    let original = input["source_content"].as_str().unwrap().to_owned();
+    let tail = json!({"type":"event_msg","ordinal":7,"payload":{"type":"task_started","turn_id":"discarded"}});
+    fs::write(&parent, format!("{original}{tail}\n")).unwrap();
+    let leaf_id = "44444444-4444-4444-8444-444444444444";
+    let leaf = home.join(format!("archived_sessions/rollout-{leaf_id}.jsonl.zst"));
+    fs::create_dir_all(leaf.parent().unwrap()).unwrap();
+    let mut rows = original
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut row: Value = serde_json::from_str(&line
+                .replace("parent-", "current-")
+                .replace("Juniper", "Cedar")
+                .replace("10:00:00.000Z", "10:10:00.000Z")).unwrap();
+            // 原生旧版续接叶片从 0 重新编号，新会话需把有效历史连续排序。
+            row["ordinal"] = json!(index);
+            row
+        })
+        .collect::<Vec<_>>();
+    rows[0]["payload"]["history_base"] = json!({
+        "thread_id": PARENT, "end_ordinal_exclusive": 7, "end_byte_offset": original.len()
+    });
+    rows[0]["payload"]["cwd"] = json!("/new-project");
+    let content: String = rows.into_iter().map(|row| format!("{row}\n")).collect();
+    fs::write(&leaf, zstd::encode_all(content.as_bytes(), 1).unwrap()).unwrap();
+    fs::create_dir_all(home.join("sqlite")).unwrap();
+    for (name, path, time) in [
+        ("sqlite/codex-dev.db", parent.clone(), 10),
+        ("state_5.sqlite", home.join(format!("sessions/rollout-{leaf_id}.jsonl")), 20),
+    ] {
+        let db = Connection::open(home.join(name)).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,updated_at_ms INTEGER)").unwrap();
+        db.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", (PARENT, path.to_str().unwrap(), time)).unwrap();
+    }
+    let captured = source_snapshot(home, &json!({
+        "host_id":"local","source_id":PARENT,"latest_timestamp":true
+    })).unwrap();
+    assert_eq!(captured["latest_timestamp_ms"], 1_792_577_400_000_i64);
+    assert_eq!(captured["source_ref"]["parent_turn_id"], "current-turn");
+    assert!(save(home, &input).unwrap_err().to_string().contains("旧历史副本"));
+    input.as_object_mut().unwrap().remove("source_content");
+    input["source_ref"] = captured["source_ref"].clone();
+    let result = save(home, &input).unwrap();
+    assert_eq!(result["parent_turn_id"], "current-turn");
+    let rows = saved_rows(&result);
+    assert_eq!(rows.iter().filter(|row| row["type"] == "session_meta").count(), 1);
+    assert_eq!(rows[0]["payload"]["cwd"], "/new-project");
+    assert!(rows[0]["payload"].get("history_base").is_none());
+    let turns = rows.iter()
+        .filter(|row| row["payload"]["type"] == "task_started")
+        .map(|row| row["payload"]["turn_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(turns, ["parent-turn", "current-turn", "side-turn"]);
+    assert!(rows.iter().enumerate().all(|(i, row)| row["ordinal"] == i as u64));
+    input["save_id"] = json!("55555555-5555-4555-8555-555555555555");
+    fs::write(&parent, original.replace("Juniper", "Changed")).unwrap();
+    assert!(save(home, &input).unwrap_err().to_string().contains("改写或截断"));
+    fs::remove_file(&parent).unwrap();
+    assert!(source_snapshot(home, &json!({"host_id":"local","source_id":PARENT})).is_err());
+}
+
+#[test]
 fn large_local_save_uses_a_fixed_prefix_without_inheriting_the_sharing_limit() {
     use std::io::{Seek, SeekFrom, Write};
 

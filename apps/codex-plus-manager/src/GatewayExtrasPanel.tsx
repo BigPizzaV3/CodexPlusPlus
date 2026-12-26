@@ -821,7 +821,7 @@ export function GatewayExtrasPanel({ busy = false, notify, onChanged, requestOpt
               <div className="gw-extras-headers-head">
                 <div className="gw-extras-headers-title">
                   <span>{t("自定义请求头")}</span>
-                  <small>{t("敏感头已脱敏为 ********，保持不变将保留原凭据")}</small>
+                  <small>{t("同一地址可用 ******** 保留原凭据。更改地址后，请重新填写或删除已脱敏的请求头。")}</small>
                 </div>
                 <button
                   className="cx-secondary"

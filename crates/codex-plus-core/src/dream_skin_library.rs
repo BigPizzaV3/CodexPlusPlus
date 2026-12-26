@@ -466,6 +466,33 @@ pub fn create_dream_skin_theme_from_image(
     load_stored_dream_skin_theme(state_dir, &draft.config.id)
 }
 
+fn copy_theme_attachments(directory: &Path, staging: &Path, id: &str) -> anyhow::Result<()> {
+    if !directory.try_exists()? {
+        return Ok(());
+    }
+    reject_symlink(directory)?;
+    ensure_known_theme_directory(directory)?;
+    let root = directory.canonicalize()?;
+    for name in ["manifest.json", "theme.css", "LICENSE.txt"] {
+        let path = directory.join(name);
+        if !path.try_exists()? {
+            continue;
+        }
+        let bytes = read_snapshot_asset(&path, &root, THEME_CONFIG_LIMIT)?;
+        if name == "manifest.json" {
+            let manifest: crate::dream_skin_package::DreamSkinPackageManifest =
+                serde_json::from_slice(&bytes).context("本地主题包清单无效")?;
+            if manifest.theme_id != id || !directory.join("theme.css").is_file() {
+                bail!("本地主题包清单与主题不匹配或样式文件缺失");
+            }
+        } else if name == "theme.css" {
+            crate::dream_skin_package::validate_safe_css(std::str::from_utf8(&bytes)?)?;
+        }
+        crate::settings::atomic_write(&staging.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
 pub fn save_dream_skin_theme(
     state_dir: &Path,
     draft: &DreamSkinThemeDraft,
@@ -479,6 +506,7 @@ pub fn save_dream_skin_theme(
         .with_context(|| format!("failed to create {}", themes_dir.display()))?;
     reject_symlink(&themes_dir)?;
 
+    let target = themes_dir.join(&draft.config.id);
     let suffix = unique_suffix();
     let staging = themes_dir.join(format!(".stage-{}-{suffix}", draft.config.id));
     std::fs::create_dir(&staging).with_context(|| {
@@ -489,6 +517,7 @@ pub fn save_dream_skin_theme(
     })?;
 
     let staged = (|| -> anyhow::Result<()> {
+        copy_theme_attachments(&target, &staging, &draft.config.id)?;
         if draft.image_path.trim().is_empty() {
             let (mime, bytes) = crate::assets::dream_skin_default_image_at(state_dir);
             let filename = if mime == "image/jpeg" { "image.jpg" } else { "image.png" };
@@ -525,8 +554,10 @@ pub fn save_dream_skin_theme(
         return Err(error);
     }
 
-    let target = themes_dir.join(&draft.config.id);
-    replace_theme_directory(&staging, &target, &suffix)?;
+    if let Err(error) = replace_theme_directory(&staging, &target, &suffix) {
+        let _ = remove_known_theme_directory(&staging);
+        return Err(error);
+    }
     let stored = load_stored_dream_skin_theme(state_dir, &draft.config.id)?;
     Ok(summary_from_draft(&stored, false, false))
 }
@@ -656,15 +687,14 @@ pub fn save_dream_skin_theme_with_settings(
     draft: &DreamSkinThemeDraft,
     replace_builtin: bool,
 ) -> anyhow::Result<DreamSkinThemeSaveOutcome> {
+    let settings = store.load()?;
     let replacing_builtin = replace_builtin || draft.builtin || is_builtin_theme_id(&draft.config.id);
     if !replacing_builtin {
         let summary = save_dream_skin_theme(state_dir, draft)?;
-        let settings = store.load().unwrap_or_default();
         let library = list_dream_skin_themes(state_dir, &settings)?;
         return Ok(DreamSkinThemeSaveOutcome { summary, library });
     }
 
-    let settings = store.load().unwrap_or_default();
     let was_builtin_current = is_builtin_theme_current(&settings);
     let mut stored_draft = draft.clone();
     stored_draft.builtin = false;
@@ -704,7 +734,7 @@ pub fn rename_dream_skin_theme_with_settings(
     if trimmed_name.is_empty() {
         bail!("Dream Skin theme name is empty");
     }
-    let settings = store.load().unwrap_or_default();
+    let settings = store.load()?;
     if is_builtin_theme_id(id) {
         let was_builtin_current = is_builtin_theme_current(&settings);
         let new_id = allocate_stored_theme_id(state_dir, trimmed_name);
@@ -755,7 +785,7 @@ pub fn delete_dream_skin_theme_with_settings(
     id: &str,
 ) -> anyhow::Result<DreamSkinThemeLibrary> {
     let id = id.trim();
-    let settings = store.load().unwrap_or_default();
+    let settings = store.load()?;
     let skin_enabled = is_dream_skin_enabled(&settings);
 
     if is_builtin_theme_id(id) {
@@ -763,6 +793,7 @@ pub fn delete_dream_skin_theme_with_settings(
             bail!("current Dream Skin theme cannot be deleted");
         }
         let updated = store.update(json!({
+            "revision": settings.settings_revision,
             "codexAppDreamSkinBuiltinHidden": true,
         }))?;
         return list_dream_skin_themes(state_dir, &updated);
@@ -772,15 +803,20 @@ pub fn delete_dream_skin_theme_with_settings(
     if skin_enabled && is_current {
         bail!("current Dream Skin theme cannot be deleted");
     }
-    delete_dream_skin_theme(state_dir, id, None)?;
     let updated = if is_current {
-        // 皮肤未启用时删掉了上次选中的 stored 主题：将当前槽位回退到默认配置，避免残留 active-unsaved。
+        let mut next = settings;
+        next.codex_app_dream_skin_theme_config = DreamSkinThemeConfig::default();
+        next.codex_app_dream_skin_image_path.clear();
+        let write = store.write_lock()?;
+        next.settings_revision = write.save_with_prepared_commit(&next, |_| Ok(()), |_| {
+            delete_dream_skin_theme(state_dir, id, None)
+        })?;
         let _ = crate::dream_skin::clear_managed_dream_skin_image(state_dir);
-        store.update(json!({
-            "codexAppDreamSkinThemeConfig": serde_json::to_value(DreamSkinThemeConfig::default())?,
-            "codexAppDreamSkinImagePath": "",
-        }))?
+        next
     } else {
+        store.with_current_revision(&settings.settings_revision, || {
+            delete_dream_skin_theme(state_dir, id, None)
+        })?;
         settings
     };
     list_dream_skin_themes(state_dir, &updated)
@@ -801,11 +837,115 @@ pub fn prepare_dream_skin_activation(
     state_dir: &Path,
     draft: &DreamSkinThemeDraft,
 ) -> anyhow::Result<DreamSkinActivation> {
+    let prepared = PreparedActivation::stage(state_dir, draft)?;
+    prepared.publish()?;
+    Ok(prepared.activation.clone())
+}
+
+/// 设置写入成功后才替换整套托管资源，目录替换失败由设置事务恢复上一版本。
+pub fn activate_dream_skin_theme_with_settings(
+    state_dir: &Path,
+    store: &SettingsStore,
+    previous: &BackendSettings,
+    draft: &DreamSkinThemeDraft,
+) -> anyhow::Result<BackendSettings> {
+    let write = store.write_lock()?;
+    let prepared = PreparedActivation::stage(state_dir, draft)?;
+    let mut next = previous.clone();
+    next.codex_app_dream_skin_theme_config = prepared.activation.config.clone();
+    next.codex_app_dream_skin_image_path = prepared.activation.active_image_path.clone();
+    next.settings_revision = write.save_with_prepared_commit(&next, |_| Ok(()), |_| prepared.publish())?;
+    Ok(next)
+}
+
+struct PreparedActivation {
+    staging: PathBuf,
+    target: PathBuf,
+    activation: DreamSkinActivation,
+    _lock: crate::settings::SettingsFileLock,
+}
+
+impl PreparedActivation {
+    fn stage(state_dir: &Path, draft: &DreamSkinThemeDraft) -> anyhow::Result<Self> {
+        let root = state_dir.join("dream-skin");
+        std::fs::create_dir_all(&root)?;
+        reject_symlink(&root)?;
+        let lock = crate::settings::lock_json_file(&root.join("activation.json"))?;
+        let staging = root.join(format!(".activation-{}", unique_suffix()));
+        std::fs::create_dir(&staging)?;
+        let activation = match stage_activation(state_dir, draft, &staging) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = remove_activation_directory(&staging);
+                return Err(error);
+            }
+        };
+        Ok(Self { staging, target: root.join("theme"), activation, _lock: lock })
+    }
+
+    fn publish(&self) -> anyhow::Result<()> {
+        let backup = self.target.with_file_name(format!(".previous-{}", unique_suffix()));
+        let existing = self.target.try_exists()?;
+        if existing {
+            activation_files(&self.target)?;
+            std::fs::rename(&self.target, &backup)?;
+        }
+        if !self.activation.active_image_path.is_empty()
+            && let Err(error) = std::fs::rename(&self.staging, &self.target)
+        {
+            if existing {
+                std::fs::rename(&backup, &self.target)
+                    .with_context(|| format!("恢复原皮肤失败，文件保留在 {}", backup.display()))?;
+            }
+            return Err(error).context("替换托管皮肤目录失败");
+        }
+        if existing {
+            let _ = remove_activation_directory(&backup);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PreparedActivation {
+    fn drop(&mut self) {
+        let _ = remove_activation_directory(&self.staging);
+    }
+}
+
+fn activation_files(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    reject_symlink(directory)?;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file()
+            || !(crate::dream_skin::is_managed_image_name(&path)
+                || entry.file_name() == ".dream-skin-import.jpg")
+        {
+            bail!("未知的托管皮肤文件：{}", path.display());
+        }
+        files.push(path);
+    }
+    Ok(files)
+}
+
+fn remove_activation_directory(directory: &Path) -> anyhow::Result<()> {
+    for path in activation_files(directory)? {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::remove_dir(directory)?;
+    Ok(())
+}
+
+fn stage_activation(
+    state_dir: &Path,
+    draft: &DreamSkinThemeDraft,
+    staging: &Path,
+) -> anyhow::Result<DreamSkinActivation> {
     if draft.builtin {
         if draft.config != DreamSkinThemeConfig::default() || !draft.image_path.trim().is_empty() {
             bail!("invalid built-in Dream Skin theme draft");
         }
-        crate::dream_skin::clear_managed_dream_skin_image(state_dir)?;
         return Ok(DreamSkinActivation {
             config: draft.config.clone(),
             active_image_path: String::new(),
@@ -827,7 +967,6 @@ pub fn prepare_dream_skin_activation(
         if let Ok(stored) = load_stored_dream_skin_theme(state_dir, &draft.config.id) {
             PathBuf::from(stored.image_path)
         } else if draft.config == DreamSkinThemeConfig::default() {
-            crate::dream_skin::clear_managed_dream_skin_image(state_dir)?;
             return Ok(DreamSkinActivation {
                 config: draft.config.clone(),
                 active_image_path: String::new(),
@@ -847,26 +986,28 @@ pub fn prepare_dream_skin_activation(
         );
     };
     let active_image = if let Some(extension) = stored_theme_image_extension(state_dir, &source) {
-        std::fs::create_dir_all(&managed_dir)
-            .with_context(|| format!("failed to create {}", managed_dir.display()))?;
-        let destination = managed_dir.join(format!("current.{extension}"));
+        let destination = staging.join(format!("current.{extension}"));
         let bytes = if crate::dream_skin::video_mime(&extension).is_some() {
             crate::dream_skin::read_skin_video(&source, &extension)?
         } else {
-            std::fs::read(&source)
-                .with_context(|| format!("failed to read Dream Skin image {}", source.display()))?
+            let root = state_dir.join(THEMES_DIR).canonicalize()?;
+            let bytes = read_snapshot_asset(&source, &root, crate::dream_skin::DREAM_SKIN_PREPARED_LIMIT)?;
+            if bytes.is_empty() {
+                bail!("Dream Skin image is empty");
+            }
+            bytes
         };
         crate::settings::atomic_write(&destination, &bytes).with_context(|| {
             format!("failed to store Dream Skin image {}", destination.display())
         })?;
         destination
     } else {
-        crate::dream_skin::prepare_dream_skin_image_for_directory(&source, &managed_dir, "current")?
+        crate::dream_skin::prepare_dream_skin_image_for_directory(&source, staging, "current")?
     };
     let active_css = managed_dir.join("current.css");
     // 当前草稿引用的是 current 图片；重复应用不能因此丢掉已激活的 CSS。
     let source_css = if crate::dream_skin::is_managed_dream_skin_image(&source, state_dir) {
-        if active_css.exists() {
+        if active_css.try_exists()? || active_css.is_symlink() {
             Some(active_css.clone())
         } else {
             load_stored_dream_skin_theme(state_dir, &draft.config.id)
@@ -877,43 +1018,23 @@ pub fn prepare_dream_skin_activation(
         source.parent().map(|parent| parent.join("theme.css"))
     };
     if let Some(source_css) = source_css {
-        let metadata = std::fs::symlink_metadata(&source_css).ok();
-        if metadata.is_some_and(|item| {
-            item.file_type().is_file() && !item.file_type().is_symlink() && item.len() <= 262_144
-        }) {
-            let css = std::fs::read(&source_css).with_context(|| {
-                format!(
-                    "failed to read Dream Skin Safe CSS {}",
-                    source_css.display()
-                )
-            })?;
+        if source_css.try_exists()? || source_css.is_symlink() {
+            let root = source_css.parent().context("主题样式路径缺少父目录")?.canonicalize()?;
+            let css = read_snapshot_asset(&source_css, &root, THEME_CONFIG_LIMIT)?;
             crate::dream_skin_package::validate_safe_css(
                 std::str::from_utf8(&css).context("Dream Skin Safe CSS is not valid UTF-8")?,
             )?;
-            crate::settings::atomic_write(&active_css, &css)?;
-        } else {
-            let _ = std::fs::remove_file(&active_css);
-        }
-    } else {
-        let _ = std::fs::remove_file(&active_css);
-    }
-    for entry in std::fs::read_dir(&managed_dir)? {
-        let path = entry?.path();
-        let is_other_current = path != active_image
-            && path != active_css
-            && path.is_file()
-            && path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|name| name.starts_with("current."));
-        if is_other_current {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("failed to remove old image {}", path.display()))?;
+            crate::settings::atomic_write(&staging.join("current.css"), &css)?;
+        } else if source_css.with_file_name("manifest.json").is_file()
+            && stored_theme_image_extension(state_dir, &source).is_some()
+        {
+            bail!("主题包缺少 theme.css");
         }
     }
+    let file_name = active_image.file_name().context("缺少托管皮肤图片名称")?;
     Ok(DreamSkinActivation {
         config: draft.config.clone(),
-        active_image_path: active_image.to_string_lossy().into_owned(),
+        active_image_path: managed_dir.join(file_name).to_string_lossy().into_owned(),
     })
 }
 

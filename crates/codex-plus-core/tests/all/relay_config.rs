@@ -53,6 +53,22 @@ fn assert_managed_catalog_pointer(home: &std::path::Path, config: &str, filename
     assert!(path.is_file(), "catalog 文件必须已写入：{pointer}");
 }
 
+/// 同一供应商再次发布后，当前配置可能引用按内容生成的版本文件。
+fn active_managed_catalog(home: &std::path::Path, stem: &str) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let pointer = model_catalog_pointer(&config).expect("缺少受管模型目录指针");
+    let bytes = std::fs::read(&pointer).unwrap();
+    let original = format!("{stem}.json");
+    if std::path::Path::new(&pointer).ends_with(&original) {
+        assert_managed_catalog_pointer(home, &config, &original);
+    } else {
+        let version = format!("{stem}-context-{:x}.json", Sha256::digest(&bytes));
+        assert_managed_catalog_pointer(home, &config, &version);
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 /// 回归（issue #2147）：通用配置里混进「只有 `enabled_tools`、没有 `command`/`url`」
 /// 的残缺 MCP 条目时，合并后必须把它丢掉——codex 对缺传输方式的条目不是跳过，
 /// 而是拒载**整份** config.toml（`invalid transport`），用户表现是「编辑通用配置后
@@ -5530,6 +5546,27 @@ fn chatgpt_login(subject: &str, account: &str, generation: &str, last_refresh: &
 }
 
 #[test]
+fn official_login_refresh_compares_instants_and_keeps_live_on_ambiguous_dates() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    for (live, saved, expected) in [
+        ("2026-10-02T04:00:00Z", "2026-10-02T10:00:00+08:00", "live"),
+        ("2026-10-02T04:00:00.9Z", "2026-10-02T04:00:00Z", "live"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T12:00:00.0+08:00", "live"),
+        ("2026-10-02T04:00:00Z", "invalid", "live"),
+        ("", "2026-10-02T04:00:00Z", "live"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T03:00:00-02:00", "saved"),
+        ("2026-10-02T04:00:00Z", "2026-10-02T04:00:00.01Z", "saved"),
+    ] {
+        std::fs::write(&path, chatgpt_login("user", "workspace", "live", live)).unwrap();
+        let snapshot = chatgpt_login("user", "workspace", "saved", saved);
+        clear_relay_config_to_home_with_auth(temp.path(), Some(&snapshot)).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual["tokens"]["refresh_token"], format!("refresh-{expected}"));
+    }
+}
+
+#[test]
 fn clearing_injection_and_legacy_official_profiles_keep_the_newer_login() {
     let temp = tempfile::tempdir().unwrap();
     let auth_path = temp.path().join("auth.json");
@@ -6076,10 +6113,9 @@ experimental_bearer_token = "sk-new"
     profile.context_window = String::new();
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
-    let after = std::fs::read_to_string(&catalog_path).unwrap();
-    assert!(after.contains(r#""slug": "kimi-k3""#), "catalog 未随模型列表刷新：{after}");
-    let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-    assert!(config.contains("model_catalog_json"));
+    let after = active_managed_catalog(temp.path(), "relay-a");
+    assert!(after["models"].as_array().unwrap().iter().any(|model| model["slug"] == "kimi-k3"));
+    assert_eq!(std::fs::read_to_string(&catalog_path).unwrap(), before);
 }
 
 #[test]
@@ -6765,12 +6801,7 @@ base_url = "https://relay.example/v1"
     apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
 
     let read_model = || {
-        let config = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
-        assert_managed_catalog_pointer(temp.path(), &config, "relay-gpt61.json");
-        let catalog: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(temp.path().join("model-catalogs/relay-gpt61.json")).unwrap(),
-        )
-        .unwrap();
+        let catalog = active_managed_catalog(temp.path(), "relay-gpt61");
         assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
         catalog["models"][0].clone()
     };
@@ -6834,8 +6865,7 @@ requires_openai_auth = true
     ] {
         profile.model_metadata = metadata.into();
         apply_relay_profile_files_to_home_with_context(home.path(), &profile, "").unwrap();
-        let bytes = std::fs::read(home.path().join("model-catalogs/relay-fast.json")).unwrap();
-        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let catalog = active_managed_catalog(home.path(), "relay-fast");
         let model = &catalog["models"][0];
         assert_eq!(model["service_tiers"][0]["id"] == "priority", expected, "{metadata}");
         assert_eq!(model["additional_speed_tiers"][0] == "fast", expected, "{metadata}");
@@ -8431,8 +8461,7 @@ base_url = "https://api.agent.space/v1"
         ..profile
     };
     apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
-    let catalog: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let catalog = active_managed_catalog(temp.path(), "agent-space");
     for model in catalog["models"].as_array().unwrap() {
         assert_eq!(model["supports_search_tool"], true, "{}", model["slug"]);
     }
@@ -8490,8 +8519,7 @@ base_url = "https://apis.opengateway.ai/v1"
         ..profile
     };
     apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
-    let catalog: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    let catalog = active_managed_catalog(temp.path(), "opengateway-direct");
     for model in catalog["models"].as_array().unwrap() {
         assert_eq!(model["supports_image_detail_original"], true, "{model}");
     }
@@ -9602,6 +9630,57 @@ network_access = false
     )
     .unwrap();
     assert!(!out.contains("permissions"), "{out}");
+}
+
+#[test]
+fn inline_skill_rules_survive_live_sync_profile_merge_and_backfill() {
+    let tables = "[[skills.config]]\nname = 'manual'\nenabled = false\n";
+    let manual = "[skills]\nconfig = [{ name = 'manual', enabled = false }]\n";
+    let inline = "[skills]\nconfig = [{ name = 'managed', enabled = false }]\n";
+    let nested = "skills = { config = [{ name = 'managed', enabled = false }] }\n";
+    for (live, managed) in [(tables, inline), (inline, tables), (tables, nested), (nested, tables), (manual, inline), (nested, manual)] {
+        let synced = sync_live_config_context_entries(live, managed).unwrap();
+        let repeated = sync_live_config_context_entries(&synced, managed).unwrap();
+        let merged = merge_common_config_into_config(live, managed).unwrap();
+        for text in [&synced, &repeated, &merged] {
+            let doc: toml::Value = text.parse().unwrap();
+            let rules = doc["skills"]["config"].as_array().unwrap();
+            assert_eq!(rules.len(), 2, "{text}");
+            for name in ["manual", "managed"] {
+                assert!(rules.iter().any(|rule| rule["name"].as_str() == Some(name)
+                    && rule["enabled"].as_bool() == Some(false)), "{text}");
+            }
+        }
+        let stripped = strip_common_config_from_config(&merged, managed).unwrap();
+        let doc: toml::Value = stripped.parse().unwrap();
+        let original: toml::Value = live.parse().unwrap();
+        assert_eq!(doc["skills"]["config"], original["skills"]["config"]);
+    }
+}
+
+#[test]
+fn inline_skill_rules_keep_distinct_path_and_name_keys_and_unrecognized_entries() {
+    let live = r#"[skills]
+config = [
+    { name = 'manual', enabled = false, extra = 'keep' },
+    { path = 'manual', enabled = true },
+    { path = 'manual', name = 'other', enabled = true },
+    { other = 'keep' },
+]
+"#;
+    let managed = "[[skills.config]]\npath = 'manual'\nenabled = false\n";
+    let synced = sync_live_config_context_entries(live, managed).unwrap();
+    let repeated = sync_live_config_context_entries(&synced, managed).unwrap();
+    let doc: toml::Value = repeated.parse().unwrap();
+    let rules = doc["skills"]["config"].as_array().unwrap();
+    assert_eq!(rules.len(), 4, "{repeated}");
+    assert!(rules.iter().any(|rule| rule.get("name").and_then(toml::Value::as_str) == Some("manual")
+        && rule["enabled"].as_bool() == Some(false) && rule["extra"].as_str() == Some("keep")));
+    assert!(rules.iter().any(|rule| rule.get("path").and_then(toml::Value::as_str) == Some("manual")
+        && rule["enabled"].as_bool() == Some(false)));
+    assert!(rules.iter().any(|rule| rule.get("name").and_then(toml::Value::as_str) == Some("other")
+        && rule["path"].as_str() == Some("manual") && rule["enabled"].as_bool() == Some(true)));
+    assert!(rules.iter().any(|rule| rule.get("other").and_then(toml::Value::as_str) == Some("keep")));
 }
 
 /// 回归（#3115）：`[[skills.config]]` 是按 path / name 列条的数组，切换渠道时

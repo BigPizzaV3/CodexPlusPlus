@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, ensure};
 
@@ -34,11 +35,12 @@ pub enum GuardDeferReason {
 }
 
 #[derive(Debug)]
-#[must_use = "hold both locks through the final recheck and deletion"]
+#[must_use = "hold all locks through the final recheck and commit"]
 pub struct RetentionMaintenanceLock {
     // 字段按声明顺序释放；协调锁必须晚于线程锁。
-    _thread: Option<File>,
+    threads: HashMap<String, File>,
     _coordination: File,
+    directory: PathBuf,
 }
 
 #[cfg(unix)]
@@ -46,10 +48,10 @@ impl Drop for RetentionMaintenanceLock {
     fn drop(&mut self) {
         // flock 跟随打开文件描述，其他线程启动子进程时可能短暂持有副本。
         // 明确结束本次维护，仍先释放线程锁再释放协调锁。失败时由字段析构兜底。
-        if let Some(thread) = &self._thread
-            && thread.unlock().is_err()
-        {
-            return;
+        for thread in self.threads.values() {
+            if thread.unlock().is_err() {
+                return;
+            }
         }
         let _ = self._coordination.unlock();
     }
@@ -78,6 +80,70 @@ pub fn acquire_retention_maintenance_lock(
     codex_home: &Path,
     thread_id: &str,
 ) -> Result<RetentionMaintenanceLock, GuardDeferReason> {
+    let mut guard = acquire_coordination_lock(codex_home)?;
+    guard.lock_thread(thread_id)?;
+    Ok(guard)
+}
+
+/// 手动维护兼容尚无写锁协议的旧版。已有锁目录时，协议损坏或占用都必须延期。
+/// 同一批次只持有一把协调锁，可分别跳过正忙的会话。
+#[derive(Debug)]
+#[must_use = "hold all locks through the final recheck and commit"]
+pub struct SessionWriterLocks(Option<RetentionMaintenanceLock>);
+
+impl SessionWriterLocks {
+    pub fn acquire(home: &Path) -> Result<Self, GuardDeferReason> {
+        match fs::symlink_metadata(home.join(LOCK_DIRECTORY)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self(None)),
+            Err(error) => Err(GuardDeferReason::WriterProtocolUnverified(error.to_string())),
+            Ok(_) => Ok(Self(Some(acquire_coordination_lock(home)?))),
+        }
+    }
+
+    pub fn lock_thread(&mut self, thread_id: &str) -> Result<(), GuardDeferReason> {
+        if let Some(guard) = &mut self.0 {
+            guard.lock_thread(thread_id)?;
+        }
+        Ok(())
+    }
+}
+
+fn acquire_coordination_lock(home: &Path) -> Result<RetentionMaintenanceLock, GuardDeferReason> {
+    let coordination = open_coordination_file(home)?;
+    coordination
+        .try_lock()
+        .map_err(|err| GuardDeferReason::WriterLockBusy(format!("{COORDINATION_FILE}: {err}")))?;
+    Ok(RetentionMaintenanceLock {
+        threads: HashMap::new(),
+        _coordination: coordination,
+        directory: home.join(LOCK_DIRECTORY),
+    })
+}
+
+impl RetentionMaintenanceLock {
+    fn lock_thread(&mut self, thread_id: &str) -> Result<(), GuardDeferReason> {
+        if self.threads.contains_key(thread_id) {
+            return Ok(());
+        }
+        validate_thread_id(thread_id)?;
+        let path = self.directory.join(format!("{thread_id}.lock"));
+        match fs::symlink_metadata(&path) {
+            // 原生写入者要先拿协调锁才能创建线程锁。不存在时不用创建占位文件。
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(GuardDeferReason::WriterLockBusy(err.to_string())),
+            Ok(_) => {}
+        }
+        let thread = open_lock_file(&path)
+            .map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
+        thread
+            .try_lock()
+            .map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
+        self.threads.insert(thread_id.into(), thread);
+        Ok(())
+    }
+}
+
+fn validate_thread_id(thread_id: &str) -> Result<(), GuardDeferReason> {
     if thread_id.is_empty()
         || thread_id.len() > 128
         || !thread_id
@@ -91,35 +157,7 @@ pub fn acquire_retention_maintenance_lock(
         ));
     }
 
-    let coordination = open_coordination_file(codex_home)?;
-    coordination
-        .try_lock()
-        .map_err(|err| GuardDeferReason::WriterLockBusy(format!("{COORDINATION_FILE}: {err}")))?;
-
-    let mut guard = RetentionMaintenanceLock {
-        _thread: None,
-        _coordination: coordination,
-    };
-    let path = codex_home
-        .join(LOCK_DIRECTORY)
-        .join(format!("{thread_id}.lock"));
-    let probe = || -> io::Result<Option<File>> {
-        match fs::symlink_metadata(&path) {
-            // 原生写入者要先拿协调锁才能创建线程锁。不存在时不用创建占位文件。
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-            Ok(_) => {
-                let thread = open_lock_file(&path)?;
-                thread.try_lock().map_err(|err| match err {
-                    fs::TryLockError::WouldBlock => io::Error::from(ErrorKind::WouldBlock),
-                    fs::TryLockError::Error(err) => err,
-                })?;
-                Ok(Some(thread))
-            }
-        }
-    };
-    guard._thread = probe().map_err(|err| GuardDeferReason::WriterLockBusy(err.to_string()))?;
-    Ok(guard)
+    Ok(())
 }
 
 fn is_windows_device_name(name: &str) -> bool {
@@ -356,6 +394,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_writer_locks_keep_idle_threads_reserved_and_defer_busy_threads() {
+        let (_dir, home) = fixture();
+        SessionWriterLocks::acquire(&home)
+            .unwrap()
+            .lock_thread("old")
+            .unwrap();
+        let directory = native_lock_dir(&home);
+        let busy = File::create(directory.join("busy.lock")).unwrap();
+        busy.try_lock().unwrap();
+        let idle = File::create(directory.join("idle.lock")).unwrap();
+        let other = File::create(directory.join("other.lock")).unwrap();
+        let mut locks = SessionWriterLocks::acquire(&home).unwrap();
+        locks.lock_thread("idle").unwrap();
+        locks.lock_thread("idle").unwrap();
+        assert!(locks.lock_thread("busy").is_err());
+        locks.lock_thread("other").unwrap();
+        assert!(idle.try_lock().is_err());
+        assert!(other.try_lock().is_err());
+        assert!(SessionWriterLocks::acquire(&home).is_err());
+        drop(locks);
+        idle.try_lock().unwrap();
+        other.try_lock().unwrap();
+        fs::remove_file(directory.join(COORDINATION_FILE)).unwrap();
+        assert!(SessionWriterLocks::acquire(&home).is_err());
+    }
+
+    #[test]
     fn active_writer_vetoes_maintenance_when_coordination_is_free() {
         let (_dir, home) = fixture();
         let directory = native_lock_dir(&home);
@@ -429,7 +494,7 @@ mod tests {
         let guard = acquire_retention_maintenance_lock(&home, "thread-1").unwrap();
         // 模拟另一个线程创建子进程时短暂持有同一打开文件的副本。
         let inherited_coordination = guard._coordination.try_clone().unwrap();
-        let inherited_thread = guard._thread.as_ref().unwrap().try_clone().unwrap();
+        let inherited_thread = guard.threads["thread-1"].try_clone().unwrap();
         assert!(acquire_retention_maintenance_lock(&home, "thread-1").is_err());
         drop(guard);
         let next = acquire_retention_maintenance_lock(&home, "thread-1").unwrap();

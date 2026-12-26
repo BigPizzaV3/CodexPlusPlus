@@ -246,11 +246,7 @@ fn save_module_choice(store: &SettingsStore, directory: &Path, install: bool) ->
     if install {
         store.update(json!({ "codexAppDreamSkinInstalled": true }))?;
     } else {
-        store.update(json!({
-            "codexAppDreamSkinInstalled": false,
-            "codexAppDreamSkinEnabled": false,
-            "codexAppDreamSkinPaused": false,
-        }))?;
+        codex_plus_core::dream_skin::disable_dream_skin(store, true)?;
         // 只认校验通过的官方文件。用户主题和上传媒体不属于这个拓展。
         if sample::installed(directory).is_some() {
             sample::uninstall(directory)?;
@@ -262,11 +258,6 @@ fn save_module_choice(store: &SettingsStore, directory: &Path, install: bool) ->
 fn change_module(install: bool) -> anyhow::Result<Value> {
     let store = SettingsStore::default();
     let directory = codex_plus_core::paths::default_app_state_dir();
-    if !install {
-        let _ = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
-            false, &DreamSkinThemeConfig::default(),
-        )?;
-    }
     save_module_choice(&store, &directory, install)?;
     let message = if install {
         "皮肤拓展已安装。启用后才会改变外观。"

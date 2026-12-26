@@ -47,6 +47,15 @@ function marketScriptRepository(homepage: string) {
   return repo.toLowerCase() === "bigpizzav3/codexplusplusscriptmarket" ? "" : repo;
 }
 
+type FullAccessLockStatus = {
+  status: string;
+  message: string;
+  locked: boolean;
+  managed: boolean;
+  defaultPermissions?: string | null;
+  path: string;
+};
+
 /// 「启动急救」页：把所有能让 Codex 恢复启动 / 恢复正常显示的开关放在一处——
 /// 增强总开关（关掉后 Codex 不再注入，没法在 Codex 里再打开）、总开关关掉后仍生效的独立模式补丁、
 /// 本地拓展总开关与「下次启动跳过拓展」、恢复默认皮肤。其余内置拓展的开关、语音输入与下一步建议的
@@ -79,20 +88,12 @@ export function EnhanceScreen({
   const restartOriginal = useRef(new Map<string, unknown>());
   const [restartBusy, setRestartBusy] = useState(false);
   const [restoringSkin, setRestoringSkin] = useState(false);
-  const [fullAccessLock, setFullAccessLock] = useState<{ locked: boolean; managed: boolean; path: string; hasBackup: boolean; template: string } | null>(null);
+  const [fullAccessLock, setFullAccessLock] = useState<FullAccessLockStatus | null>(null);
   const [fullAccessBusy, setFullAccessBusy] = useState(false);
   useEffect(() => {
-    void invoke<{ status: string; locked?: boolean; managed?: boolean; path?: string; hasBackup?: boolean; template?: string }>("get_full_access_lock_status")
+    void invoke<FullAccessLockStatus>("get_full_access_lock_status")
       .then((res) => {
-        if (typeof res?.locked === "boolean") {
-          setFullAccessLock({
-            locked: res.locked,
-            managed: Boolean(res.managed),
-            path: res.path || "",
-            hasBackup: Boolean(res.hasBackup),
-            template: res.template || "",
-          });
-        }
+        if (typeof res?.locked === "boolean") setFullAccessLock(res);
       })
       .catch(() => {});
   }, []);
@@ -200,28 +201,39 @@ export function EnhanceScreen({
       </FeatureGroup>
       {/* 本地拓展的整体开关立即生效（不走设置表单的自动保存），和「万物皆拓展」页的三点菜单是同一份状态。 */}
       <CxSection className="cx-feature-group" id="enhance-group-extensions" title={t("本地拓展")}>
-        <CxCard className="cx-feature-card">
-          <FeatureToggle
-            checked={localEnabled}
-            detail={t("关掉后 Codex 不再注入任何本地拓展；各拓展的启停设置不会改变")}
-            disabled={!inventory}
-            onChange={(value) => void actions.setUserScriptsEnabled(value, "codex")}
-            title={t("启用本地拓展")}
-          />
-          <FeatureToggle
-            checked={skipNextStart}
-            detail={t("拓展导致黑屏或卡死时，下一次启动先跳过拓展；各拓展的启停设置不会改变")}
-            disabled={!inventory}
-            onChange={(value) => void actions.setUserScriptsSkipNextStart(value)}
-            title={t("下次启动跳过拓展")}
-          />
-        </CxCard>
+        {inventory?.error ? (
+          <CxBanner detail={inventory.error} icon={<PowerOff />} title={t("拓展配置读取失败，开关状态未知")} tone="warn">
+            <button className="cx-secondary" onClick={() => void actions.refreshUserScriptInventory()} type="button">{t("重试")}</button>
+          </CxBanner>
+        ) : (
+          <CxCard className="cx-feature-card">
+            <FeatureToggle
+              checked={localEnabled}
+              detail={t("关掉后 Codex 不再注入任何本地拓展；各拓展的启停设置不会改变")}
+              disabled={!inventory}
+              onChange={(value) => void actions.setUserScriptsEnabled(value, "codex")}
+              title={t("启用本地拓展")}
+            />
+            <FeatureToggle
+              checked={skipNextStart}
+              detail={t("拓展导致黑屏或卡死时，下一次启动先跳过拓展；各拓展的启停设置不会改变")}
+              disabled={!inventory}
+              onChange={(value) => void actions.setUserScriptsSkipNextStart(value)}
+              title={t("下次启动跳过拓展")}
+            />
+          </CxCard>
+        )}
       </CxSection>
       <CxSection className="cx-feature-group" id="enhance-group-permissions" title={t("主窗口权限策略")}>
         <CxCard className="cx-feature-card">
           <FeatureToggle
-            checked={Boolean(fullAccessLock?.locked)}
-            detail={tf("通过写入机器级策略文件 {0} 强制锁定「完全访问权限」，防止 Codex 重启或恢复会话时回退为「帮我批准」。会影响本机所有 Codex 实例，关闭时自动还原备份。", [fullAccessLock?.path || "requirements.toml"])}
+            checked={Boolean(fullAccessLock?.managed && fullAccessLock.locked)}
+            detail={[
+              fullAccessLock?.defaultPermissions && !fullAccessLock.managed
+                ? `${t("当前默认")} ${fullAccessLock.defaultPermissions}（${t("未接管")}）`
+                : "",
+              tf("通过写入机器级策略文件 {0} 强制锁定「完全访问权限」，防止 Codex 重启或恢复会话时回退为「帮我批准」。会影响本机所有 Codex 实例，关闭时自动还原备份。", [fullAccessLock?.path || "requirements.toml"]),
+            ].filter(Boolean).join(" · ")}
             disabled={fullAccessBusy || !fullAccessLock}
             onChange={(value) => {
               if (fullAccessBusy) return;
@@ -235,16 +247,8 @@ export function EnhanceScreen({
                 }
                 setFullAccessBusy(true);
                 try {
-                  const res = await invoke<{ status: string; message: string; locked?: boolean; managed?: boolean; path?: string; hasBackup?: boolean; template?: string }>("set_full_access_lock", { enabled: value });
-                  if (typeof res?.locked === "boolean") {
-                    setFullAccessLock({
-                      locked: res.locked,
-                      managed: Boolean(res.managed),
-                      path: res.path || "",
-                      hasBackup: Boolean(res.hasBackup),
-                      template: res.template || "",
-                    });
-                  }
+                  const res = await invoke<FullAccessLockStatus>("set_full_access_lock", { enabled: value });
+                  if (typeof res?.locked === "boolean") setFullAccessLock(res);
                   if (res?.status !== "ok") {
                     await actions.showMessage(t("锁定完全访问权限"), t(res?.message || "操作失败"), "failed");
                   }
@@ -435,8 +439,8 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
     [visibleMarketScripts, curatedSort],
   );
   const hasMarketUpdateTimes = marketScripts.some((script) => parseMarketTime(script.updatedAt) !== null);
-  const localEnabled = codexHost ? inventory?.enabled !== false : inventory?.claude_enabled === true;
-  const skipNextStart = Boolean(inventory?.skip_next_start);
+  const localEnabled = inventory?.error ? undefined : codexHost ? inventory?.enabled !== false : inventory?.claude_enabled === true;
+  const skipNextStart = inventory?.error ? undefined : Boolean(inventory?.skip_next_start);
   const localScripts = !query ? scripts : scripts.filter((script) => {
     const pkg = script.package;
     const listing = listings.get(script.key);
@@ -551,8 +555,8 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
         {/* 不常用的整体开关收进三点菜单；关着时页面顶部会有一条提示带「启用」。 */}
         <Menu label={t("更多操作")}>
           <MenuItem onClick={() => void refreshAllMarket()}>{t("刷新列表")}</MenuItem>
-          <MenuItem checked={localEnabled} disabled={!inventory} onClick={() => void actions.setUserScriptsEnabled(!localEnabled, host)}>{switchLabel}</MenuItem>
-          {codexHost ? <MenuItem checked={skipNextStart} disabled={!inventory} onClick={() => void actions.setUserScriptsSkipNextStart(!skipNextStart)}>{t("下次启动跳过拓展")}</MenuItem> : null}
+          <MenuItem checked={localEnabled} disabled={!inventory || !!inventory.error} onClick={() => void actions.setUserScriptsEnabled(!localEnabled, host)}>{switchLabel}</MenuItem>
+          {codexHost ? <MenuItem checked={skipNextStart} disabled={!inventory || !!inventory.error} onClick={() => void actions.setUserScriptsSkipNextStart(!skipNextStart)}>{t("下次启动跳过拓展")}</MenuItem> : null}
           {/* 这两个整体开关在「启动急救」页里也有一份（Codex 打不开时从那里一起处理）。 */}
           {codexHost ? <MenuItem onClick={onOpenRescue}>{t("打开启动急救")}</MenuItem> : null}
         </Menu>
@@ -603,8 +607,16 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
           <ExtensionsHero host={host} onHostChange={onHostChange} />
         </ClaudePageExtensions>
       )}
-      {/* 顶部最多一条状态提示：整体关闭优先，其次是「下次启动跳过」。 */}
-      {pane === "page" || (!codexHost && !scripts.length) ? null : inventory && !localEnabled ? (
+      {/* 读取和同步问题优先，恢复后再显示开关状态。 */}
+      {inventory?.error ? (
+        <CxBanner detail={inventory.error} icon={<PowerOff />} title={t("拓展配置读取失败，开关状态未知")} tone="warn">
+          <button className="cx-secondary" onClick={() => void actions.refreshUserScriptInventory()} type="button">{t("重试")}</button>
+        </CxBanner>
+      ) : codexHost && inventory?.sync_error ? (
+        <CxBanner detail={inventory.sync_error} icon={<PowerOff />} title={t("拓展资源同步未完成")} tone="warn">
+          <button className="cx-secondary" onClick={() => void actions.reloadUserScripts()} type="button">{t("热重载拓展")}</button>
+        </CxBanner>
+      ) : pane === "page" || (!codexHost && !scripts.length) ? null : inventory && !localEnabled ? (
         <CxBanner
           detail={codexHost ? t("拓展开着，但「启用本地拓展」整体开关关着，暂不注入") : t("打开后，Codex++ 拓展目录里适配 Claude 的拓展包才会进 Claude")}
           icon={<PowerOff />}
@@ -675,7 +687,7 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
             </CxSection>
           ) : null}
           {/* Claude 下空列表由页面扩展那部分说（两类都没有时它给出「浏览扩展市场」）。 */}
-          {codexHost && !localScripts.length && !(query && matchedBuiltins.length) ? (
+          {codexHost && !inventory?.error && !localScripts.length && !(query && matchedBuiltins.length) ? (
             <div className="ext-market-empty" role="status">
               <span>{query ? t("没有匹配的拓展。") : t("还没有本地拓展。")}</span>{" "}
               {query ? <button className="cx-link" onClick={() => setSearch("")} type="button">{t("清除搜索")}</button>
@@ -842,6 +854,7 @@ const RESTART_HINT = /重启 ?Codex|重新启动 ?Codex|下次启动 ?Codex|rest
 
 /// 本地脚本合并状态的文案与悬停说明。`claude` 是这个包在 Claude 里有哪两部分（见 claudeParts）。
 function localScriptStateLabel(state: LocalScriptState, host: ExtensionHost = "codex", claude = { page: false, mods: true }): { label: string; hint: string } {
+  if (state === "unknown") return { label: t("状态待确认"), hint: t("请检查实际效果") };
   if (host === "claude") {
     if (state === "off") return { label: t("已关闭"), hint: t("该拓展已在 Claude 中关闭") };
     if (state === "globalOff") return { label: t("整体已关闭"), hint: t("Claude 拓展整体开关已关闭") };
@@ -867,8 +880,6 @@ function localScriptStateLabel(state: LocalScriptState, host: ExtensionHost = "c
       return { label: t("加载中"), hint: t("正在 Codex 里加载") };
     case "failed":
       return { label: t("加载失败"), hint: t("拓展在 Codex 里运行出错") };
-    case "unknown":
-      return { label: t("状态待确认"), hint: t("请检查实际效果") };
     case "notLoaded":
       return { label: t("未加载"), hint: t("Codex 未运行或尚未热重载拓展") };
   }
@@ -1025,7 +1036,7 @@ function managerRouteLabel(id: string): string {
 /// 本地、市场已安装和我发布的同源包共享开关、设置、发布与本地操作。
 function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageStatus, actions, managerPageAvailable = false, overrideConflicts = [] }: {
   host: ExtensionHost; listing?: ExtensionListing; legacy?: ScriptMarketItem; source?: InstalledCardSource;
-  script: LocalExtension; globalEnabled: boolean; pageStatus?: ClaudePageStatus | null; actions: Actions;
+  script: LocalExtension; globalEnabled: boolean | undefined; pageStatus?: ClaudePageStatus | null; actions: Actions;
   /** 这个拓展的管理器页面当前可用（启用中、清单无误、总开关开着；和侧栏入口同一个判断）。 */
   managerPageAvailable?: boolean;
   /** 声明了顶替、但被先声明的拓展抢先的管理器页面：`by` 是抢先那个拓展的名字。 */
@@ -1041,7 +1052,7 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
       : script.package?.channel === "community" ? t("社区") : isPackage ? t("本机源码") : t("用户");
   // 拓展包是文件夹：后端整个移进废纸篓（可找回，#2919），单文件脚本直接删除。
   const canDelete = codexHost && script.source === "user";
-  const state = extensionStateForHost(script, host, globalEnabled, pageStatus);
+  const state = globalEnabled === undefined ? "unknown" : extensionStateForHost(script, host, globalEnabled, pageStatus);
   const { label, hint } = localScriptStateLabel(state, host, claude);
   const failure = codexHost ? script.error : pageStatus?.error;
   const stateHint = state === "failed" && failure ? `${hint}\n${failure}` : hint;
@@ -1060,7 +1071,7 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
   const [detailTab, setDetailTab] = useState<ExtensionDetailTab | null>(null);
   const [toggling, setToggling] = useState(false);
   const [preparing, setPreparing] = useState(false);
-  const busy = toggling || preparing || source?.busy;
+  const busy = globalEnabled === undefined || toggling || preparing || source?.busy;
   const toggle = async () => {
     setToggling(true);
     try {

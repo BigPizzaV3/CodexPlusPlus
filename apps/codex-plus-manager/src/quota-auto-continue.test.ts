@@ -867,7 +867,8 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
     codexPlusSettings: () => ({ quotaAutoContinue: true }),
     codexPlusL: (zh: string) => zh,
     codexPlusInjectionStillCurrent: () => true,
-    currentSessionRef: () => ({ session_id: "t-ui", title: "演示会话" }),
+    currentSessionRef: () => ({ session_id: "t-ui", host_id: "local", title: "演示会话" }),
+    sessionRefFromRow: (row: any) => row.ref,
   };
   const api = new Function("scope", `with (scope) {\n${source}\nreturn {
     controller: quotaAutoContinueController,
@@ -879,11 +880,22 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
 
   // 1. 缓存的菜单项在外部切换选中态后打勾同步刷新
   const menuContainer = makeNode("div");
-  const cleanup = api.renderRow({ container: menuContainer, session_id: "t-ui", title: "演示会话", close() {} });
+  const row = { isConnected: true, ref: { session_id: "t-ui", host_id: "local" } };
+  const cleanup = api.renderRow({ container: menuContainer, row, ...row.ref, title: "演示会话", close() {} });
   const menuButton = menuContainer.children[0];
   assert.equal(menuButton.getAttribute("aria-checked"), "false");
   api.controller.setSelected("t-ui", true, "演示会话");
   assert.equal(menuButton.getAttribute("aria-checked"), "true", "菜单元素缓存后外部改选中态也必须同步打勾");
+  row.ref.host_id = "remote";
+  menuButton.click();
+  assert.equal(api.controller.isSelected("t-ui"), true, "复用为同 ID 的远程行后不得改变本机勾选");
+  const remoteMenu = makeNode("div");
+  api.renderRow({ container: remoteMenu, row, ...row.ref });
+  assert.equal(remoteMenu.hidden, true);
+  row.ref = { host_id: "local", session_id: "another" };
+  menuButton.click();
+  assert.equal(api.controller.isSelected("t-ui"), true, "旧菜单不可改动原会话");
+  assert.equal(api.controller.isSelected("another"), false, "新会话需要重新打开菜单");
   cleanup();
 
   // 2. 浮标存在 81 浮标时自动抬高避免重叠，并携带 data-codex-plus-ext
@@ -894,6 +906,66 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
   assert.equal(chip.getAttribute("data-codex-plus-ext"), "quota-auto-continue");
   assert.equal(chip.style.display, "inline-flex");
   assert.equal(chip.style.bottom, "192px", "81 浮标显示时必须抬高避免重叠");
+  scope.currentSessionRef = () => ({ session_id: "t-ui", host_id: "remote" });
+  chip.querySelector("[data-codex-plus-quota-continue-action]").click();
+  api.renderChip();
+  assert.equal(api.controller.isSelected("t-ui"), true);
+  assert.equal(chip.style.display, "none");
+});
+
+test("额度查询期间改模型、切路由或恢复会话才确认模型时，重新查额并绑定发送模型", async () => {
+  for (const mode of ["changed", "resumed", "staleAfterResume", "rerouted", "available", "unstable",
+    "duringExecution", "duringHistory", "changedBeforeResume", "changedAfterResume"]) {
+    let model = mode === "resumed" ? "" : "model-a";
+    let loaded = !["resumed", "staleAfterResume", "changedBeforeResume", "changedAfterResume"].includes(mode);
+    const backend = { activeRelayId: "first" };
+    const checked: string[] = [];
+    const sent: string[] = [];
+    const failedAt = 1_750_000_000_000;
+    const client = {
+      getHostId: () => "local",
+      getThreadExecutionState: async () => {
+        if (checked.length && mode === "duringExecution") model = "model-b";
+        return {};
+      },
+      sendRequest: async (method: string, params: { model?: string }) => {
+        if (method === "thread/resume") {
+          loaded = true;
+          if (mode === "changedBeforeResume" || mode === "changedAfterResume") return { model: "model-a" };
+          if (mode !== "staleAfterResume") model = "model-b";
+          return { model: "model-b" };
+        }
+        if (method === "turn/start") sent.push(params.model || "");
+        return {};
+      },
+    };
+    const { quotaAutoContinueController: controller } = loadShardExports({
+      codexPlusSettings: () => ({ quotaAutoContinue: true }),
+      codexPlusBackendSettings: backend,
+      codexPlusAppServerClient: async () => client,
+      codexPlusRemoteConversation: async () => ({ hostId: "local", latestThreadSettings: { model } }),
+      codexPlusRemoteReadThread: async (_client: unknown, _id: string, includeTurns: boolean) => {
+        if (includeTurns && checked.length && ["duringHistory", "changedAfterResume"].includes(mode)) model = "model-b";
+        return {
+          id: "t1", status: { type: loaded ? "idle" : "notLoaded" }, updatedAt: failedAt,
+          turns: [{ id: "failed", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: failedAt }],
+        };
+      },
+      postJson: async (_route: string, payload: { model: string }) => {
+        checked.push(payload.model);
+        if (mode === "rerouted") backend.activeRelayId = "second";
+        else if (["changed", "available", "unstable", "changedBeforeResume"].includes(mode)) model = mode === "unstable" && checked.length > 1 ? "model-c" : "model-b";
+        const available = checked.length === 1 || mode === "available" || mode === "unstable";
+        return { status: "ok", source: "gateway", state: available ? "available" : "limited", observedAtMs: failedAt + 1 };
+      },
+    });
+    controller.setSelected("t1", true);
+    await controller.tick();
+    assert.deepEqual(checked, [mode === "resumed" ? "" : "model-a", mode === "rerouted" ? "model-a" : "model-b"], mode);
+    assert.deepEqual(sent, mode === "available" ? ["model-b"] : [], mode);
+    assert.deepEqual(controller.loadState().handledTurnIds, mode === "available" ? ["failed"] : [], mode);
+    assert.equal(controller.getEntry("t1").consecutiveAutoContinues, mode === "available" ? 1 : 0, mode);
+  }
 });
 
 const quotaError = { codexErrorInfo: "usageLimitExceeded" };

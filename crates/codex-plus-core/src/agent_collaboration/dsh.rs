@@ -43,13 +43,7 @@ pub(super) fn prepare_overlay(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("agent-collaboration-overlays");
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(&directory) {
+    match crate::paths::create_private_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => bail!("无法创建 DSH 任务配置目录"),

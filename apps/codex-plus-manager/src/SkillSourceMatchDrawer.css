@@ -34,5 +34,5 @@
 /* 迁移包导出：每个分组一行勾选，占满整行。 */
 .mg-source-row.mg-bundle-row { grid-template-columns:minmax(0, 1fr); padding:9px 0; }
 .mg-bundle-row label { cursor:pointer; }
-.mg-source-list.mg-bundle-list { margin-top:12px; }
+.mg-source-list.mg-bundle-list { margin-top:12px; overflow-wrap:anywhere; }
 @media (max-width:480px) { .mg-source-add { flex-wrap:wrap; } .mg-source-add input { flex-basis:100%; } .mg-source-row { grid-template-columns:minmax(0, 1fr); } }

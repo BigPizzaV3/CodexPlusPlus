@@ -22,12 +22,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isActiveCachedAd(value: unknown, today: string): value is AdItem {
-  if (!isRecord(value)) return false;
-  if (typeof value.title !== "string" || typeof value.url !== "string") return false;
-  const expiresAt = typeof value.expires_at === "string" ? value.expires_at.trim().slice(0, 10) : "";
-  if (expiresAt && expiresAt < today) return false;
-  return true;
+/** 日期型清单项保留到本地当天结束。带时间的值按其对应的时刻到期。 */
+export function isAdExpired(value: unknown, now: Date = new Date()): boolean {
+  const expires = typeof value === "string" ? value.trim() : "";
+  if (!expires) return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expires)) return expires < localDay(now);
+  const timestamp = Date.parse(expires);
+  return Number.isFinite(timestamp) && timestamp <= now.getTime();
+}
+
+function isActiveCachedAd(value: unknown, now: Date): value is AdItem {
+  return isRecord(value) && typeof value.title === "string" && typeof value.url === "string"
+    && !isAdExpired(value.expires_at, now);
 }
 
 /** 从本地存储读取上次成功拉取的推荐清单，按本地日期过滤已过期条目；无有效数据时返回 null。 */
@@ -47,10 +53,9 @@ export function loadCachedAds(storage: StorageLike | null = defaultStorage(), no
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const today = localDay(now);
-  const ads = Array.isArray(parsed.ads) ? parsed.ads.filter((item): item is AdItem => isActiveCachedAd(item, today)) : [];
-  const topAds = Array.isArray(parsed.topAds) ? parsed.topAds.filter((item): item is AdItem => isActiveCachedAd(item, today)) : [];
-  const topAd = isActiveCachedAd(parsed.topAd, today) ? parsed.topAd : topAds[0];
+  const ads = Array.isArray(parsed.ads) ? parsed.ads.filter((item): item is AdItem => isActiveCachedAd(item, now)) : [];
+  const topAds = Array.isArray(parsed.topAds) ? parsed.topAds.filter((item): item is AdItem => isActiveCachedAd(item, now)) : [];
+  const topAd = isActiveCachedAd(parsed.topAd, now) ? parsed.topAd : topAds[0];
   if (!ads.length && !topAds.length && !topAd) return null;
   return {
     status: "ok",

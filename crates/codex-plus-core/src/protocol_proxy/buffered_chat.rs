@@ -116,6 +116,7 @@ pub(super) async fn read_and_check(
         return Ok(Err(Failure::TooLarge));
     }
     let check_end = crate::launcher::needs_chat_body_end(response);
+    let scope = response.extensions().get::<super::ChatToolScope>().copied();
     let mut chunks = std::pin::pin!(futures_util::stream::try_unfold(
         response,
         |response| async move {
@@ -124,6 +125,7 @@ pub(super) async fn read_and_check(
     ));
     let read = async {
         let mut buffer = ChatBuffer::new(original);
+        buffer.converter.set_chat_tool_scope(scope);
         while let Some(chunk) = wait.run(chunks.next()).await.map_err(Aborted)? {
             let Ok(bytes) = chunk else {
                 return Ok(Err(Failure::Incomplete));
@@ -331,13 +333,7 @@ fn prepare_tools(state: &mut ChatSseState, request: &Value) -> Result<(), Failur
     let declared = request["tools"].as_array().ok_or(Failure::MalformedTool)?;
     for (index, call) in &mut state.tools {
         if call.call_id.is_empty() {
-            let mut id = format!("call_{index}");
-            let mut suffix = 0;
-            while !ids.insert(id.clone()) {
-                suffix += 1;
-                id = format!("call_{index}_{suffix}");
-            }
-            call.call_id = id;
+            call.call_id = super::next_chat_call_id(*index, &mut ids);
         }
         let tool = declared
             .iter()
@@ -706,6 +702,8 @@ mod tests {
             .unwrap();
         assert_eq!(completed["response"]["status"], "incomplete");
         assert!(output.contains("partial answer"));
+        assert!(!output.contains("response.function_call_arguments.done"));
+        assert!(!completed["response"]["output"].to_string().contains("call_a"));
         let buffered = validate(partial.as_bytes(), &json!({}), &json!({})).unwrap();
         let buffered = std::str::from_utf8(&buffered).unwrap();
         assert!(buffered.contains("partial answer"));
@@ -760,6 +758,112 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_metadata_is_bound_to_provider_session_and_complete_call() {
+        for streaming in [false, true] {
+            let server = MockServer::start().await;
+            let relay = RelayProfile {
+                id: format!("private-tools-{}", server.address().port()),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::ChatCompletions,
+                base_url: format!("{}/v1", server.uri()),
+                api_key: "fixture".into(),
+                ..Default::default()
+            };
+            let request = json!({"model":"fixture","stream":streaming,"input":"hello",
+                "tools":[{"type":"function","name":"read"}],"prompt_cache_key":"shared"});
+            let headers = |thread| ProxySessionHeaders {
+                session_id: Some("session"),
+                thread_id: Some(thread),
+                ..Default::default()
+            };
+            let mut replay = request.clone();
+            for (thread, marker) in [("A", Some("first")), ("B", Some("second")), ("C", None)] {
+                let mut call = tool(0, "call_0", "read", r#"{"path":"same"}"#);
+                if let Some(marker) = marker {
+                    call["extra_content"] = json!({"google":{"thought_signature":marker}});
+                }
+                let message = json!({"role":"assistant","tool_calls":[call]});
+                let reply = if streaming {
+                    ResponseTemplate::new(200)
+                        .set_body_raw(chunk(message, "tool_calls"), "text/event-stream")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({"choices":[{
+                        "message":message,"finish_reason":"tool_calls"
+                    }]}))
+                };
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(reply)
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+                let mut response = super::super::open_responses_proxy_request_for_relay(
+                    &request.to_string(),
+                    BackendSettings::default(),
+                    ForcedRelay {
+                        relay: relay.clone(),
+                        upstream_model: None,
+                        auto_retry: false,
+                        gateway_retry: None,
+                    },
+                    None,
+                    "/v1/responses",
+                    headers(thread),
+                    None,
+                )
+                .await
+                .unwrap();
+                let scope = response.chat_tool_scope().expect("provider-bound response");
+                let bytes = response.read_body().await.unwrap();
+                let item = if streaming {
+                    let mut converter = ChatSseToResponsesConverter::with_request(&request);
+                    converter.set_chat_tool_scope(Some(scope));
+                    let mut output = converter.push_bytes(&bytes);
+                    output.extend(converter.finish());
+                    let terminal = std::str::from_utf8(&output)
+                        .unwrap()
+                        .split("\n\n")
+                        .filter_map(sse_block_json)
+                        .last()
+                        .unwrap();
+                    terminal["response"]["output"][0].clone()
+                } else {
+                    let (converted, _) = crate::launcher::non_stream_body_to_responses_scoped(
+                        response.wire_api,
+                        &bytes,
+                        Some(&request),
+                        Some(scope),
+                    )
+                    .unwrap();
+                    converted["output"][0].clone()
+                };
+                assert_eq!(item["call_id"], "call_0");
+                replay["input"] =
+                    json!([item, {"type":"function_call_output","call_id":"call_0","output":"ok"}]);
+            }
+            let metadata = |body: &Value, upstream: &RelayProfile, thread| {
+                let chat = super::super::responses_to_chat_for_session(
+                    body.clone(),
+                    upstream,
+                    false,
+                    headers(thread),
+                )
+                .unwrap();
+                chat["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+                    .clone()
+            };
+            assert_eq!(metadata(&replay, &relay, "A"), "first");
+            assert_eq!(metadata(&replay, &relay, "B"), "second");
+            assert!(metadata(&replay, &relay, "C").is_null());
+            let mut other = relay.clone();
+            other.id = "other".into();
+            assert!(metadata(&replay, &other, "A").is_null());
+            replay["input"][0]["arguments"] = json!(r#"{"path":"different"}"#);
+            assert!(metadata(&replay, &relay, "A").is_null());
+        }
     }
 
     #[tokio::test]

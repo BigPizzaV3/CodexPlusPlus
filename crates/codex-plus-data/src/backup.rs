@@ -266,23 +266,50 @@ impl BackupStore {
         &self,
         current: Option<&str>,
     ) -> anyhow::Result<()> {
-        let protected = RetentionStateStore::protected_backup_tokens(&self.root)?;
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Ok(());
-        };
-        let mut manifests: Vec<(u64, String)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let file_type = entry.file_type().ok()?;
-                if !file_type.is_file() || file_type.is_symlink() {
-                    return None;
+        self.visit_expired(current, &mut |paths| {
+            let (manifest, blobs) = paths.split_first().expect("each backup has a manifest");
+            if fs::remove_file(manifest).is_ok() {
+                for blob in blobs {
+                    let _ = fs::remove_file(blob);
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let token = name.strip_suffix(".json")?;
-                let epoch = backup_token_epoch(token)?;
-                (Some(token) != current).then(|| (epoch, token.to_string()))
-            })
-            .collect();
+                if let Some(directory) = blobs.first().and_then(|blob| blob.parent()) {
+                    let _ = fs::remove_dir(directory);
+                }
+            }
+        })
+    }
+
+    /// 缓存扫描和确认清理都在备份写锁、恢复状态锁内重新枚举。第一项是清单，
+    /// 后续只含该清单登记的正文。调用方按整份快照决定是否清理。
+    pub fn visit_expired_backups(
+        root: &Path,
+        visit: &mut dyn FnMut(&[PathBuf]),
+    ) -> anyhow::Result<()> {
+        let store = Self::new(root);
+        let _writes = store.lock_writes()?;
+        store.visit_expired(None, visit)
+    }
+
+    fn visit_expired(
+        &self,
+        current: Option<&str>,
+        visit: &mut dyn FnMut(&[PathBuf]),
+    ) -> anyhow::Result<()> {
+        let _state = private_lock(&self.root.join("session-retention.lock"))?;
+        let protected = RetentionStateStore::protected_backup_tokens(&self.root)?;
+        let mut manifests = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(token) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            if let Some(epoch) = backup_token_epoch(token)
+                && Some(token) != current && entry.file_type()?.is_file()
+            {
+                manifests.push((epoch, token.to_owned()));
+            }
+        }
         if manifests.len() < RETAINED_BACKUP_MANIFESTS {
             return Ok(());
         }
@@ -290,17 +317,47 @@ impl BackupStore {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        manifests.sort_by(|left, right| right.0.cmp(&left.0));
+        manifests.sort_unstable_by(|left, right| right.cmp(left));
         // current 占用一个保留名额。
         for (epoch, token) in manifests.into_iter().skip(RETAINED_BACKUP_MANIFESTS - usize::from(current.is_some())) {
             if protected.contains(&token) || now.saturating_sub(epoch) < BACKUP_RETENTION_SECS {
                 continue;
             }
-            if fs::remove_file(self.path_for(&token)).is_ok() {
-                remove_backup_blob_directory(&self.root, &token);
+            if let Ok(paths) = self.backup_files(&token) {
+                visit(&paths);
             }
         }
         Ok(())
+    }
+
+    fn backup_files(&self, token: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let path = self.path_for(token);
+        checked_entry(&path, false)?.context("missing backup manifest")?;
+        let manifest = self.read_backup(token)?;
+        ensure!(
+            matches!(manifest["version"].as_u64(), Some(1 | 2))
+                && manifest["token"].as_str() == Some(token)
+                && manifest["session_id"].is_string()
+                && manifest["source_db"].is_string()
+                && manifest["tables"].is_object(),
+            "invalid backup manifest"
+        );
+        let mut paths = vec![path];
+        if let Some(files) = manifest["tables"].get("__files") {
+            let mut names = BTreeSet::new();
+            for file in files.as_array().context("invalid backup file list")? {
+                if file["content_b64"].is_string() && file.get("blob_ref").is_none() {
+                    continue;
+                }
+                let blob = self.blob_path(token, file)?;
+                let name = blob.file_name().and_then(|s| s.to_str()).context("missing blob name")?;
+                let id = name.strip_suffix(".blob").context("invalid blob name")?;
+                ensure!(id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && names.insert(name.to_owned()), "invalid or duplicate blob");
+                paths.push(self.root.join(format!("{token}.files")).join(name));
+            }
+        }
+        Ok(paths)
     }
 
     pub fn read_backup(&self, token: &str) -> anyhow::Result<Value> {
@@ -446,7 +503,13 @@ impl BackupStore {
     }
 
     /// 路径已迁移的归档、仅索引会话额外校验备份正文，不能只信任清单中的目标路径。
-    pub(crate) fn verify_rollout_blob(&self, token: &str, entry: &Value, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn verify_rollout_blob(
+        &self,
+        token: &str,
+        entry: &Value,
+        id: &str,
+        in_place_compression: bool,
+    ) -> anyhow::Result<()> {
         let file = File::open(self.blob_path(token, entry)?)?;
         let path = Path::new(entry["path"].as_str().context("missing rollout path")?);
         let header = if crate::rollout::compressed(path) {
@@ -454,7 +517,14 @@ impl BackupStore {
         } else {
             crate::rollout::header_from(std::io::BufReader::new(file))?
         };
-        ensure!(header.is_some_and(|meta| meta.id == id), "unverified backup rollout owner");
+        // 旧库可直接登记无头正文。只有登记位置的压缩替名能继承相同的归属依据。
+        let verified = match header {
+            Some(meta) => meta.id == id,
+            None => in_place_compression
+                && Uuid::parse_str(id).is_err()
+                && crate::rollout::physical_id(path).is_none(),
+        };
+        ensure!(verified, "unverified backup rollout owner");
         Ok(())
     }
 
@@ -675,25 +745,6 @@ pub(crate) fn backup_token_epoch(token: &str) -> Option<u64> {
     epoch.parse().ok()
 }
 
-/// 删除某份备份的 blob 目录。逐条删除、不递归到符号链接目标。
-fn remove_backup_blob_directory(root: &Path, token: &str) {
-    let directory = root.join(format!("{token}.files"));
-    let Ok(metadata) = fs::symlink_metadata(&directory) else {
-        return;
-    };
-    if !metadata.is_dir() || metadata_is_link(&metadata) {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(&directory) {
-        for entry in entries.filter_map(Result::ok) {
-            if entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    let _ = fs::remove_dir(&directory);
-}
-
 /// Includes manifest payloads and slack for atomic writes and SQLite journals.
 /// Each part contains its DB, tables (including index/sidebar), and rollout files.
 pub fn preflight_retention_disk_space(
@@ -860,9 +911,14 @@ mod tests {
         let old_epoch = now - BACKUP_RETENTION_SECS - 3600;
         let make = |epoch: u64, index: usize| {
             let token = format!("{epoch}-{index:032x}");
-            fs::write(store.path_for(&token), b"{}").unwrap();
+            let blob = format!("{token}.files/{index:032x}.blob");
+            let manifest = json!({
+                "version": 2, "token": token, "session_id": "fixture", "source_db": "fake.db",
+                "tables": {"__files": [{"blob_ref": blob}]}
+            });
+            fs::write(store.path_for(&token), manifest.to_string()).unwrap();
             fs::create_dir_all(root.join(format!("{token}.files"))).unwrap();
-            fs::write(root.join(format!("{token}.files")).join("a.blob"), b"x").unwrap();
+            fs::write(root.join(blob), b"x").unwrap();
             token
         };
         let stale: Vec<_> = (0..12).map(|index| make(old_epoch + index as u64, index)).collect();
@@ -957,7 +1013,10 @@ mod tests {
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - BACKUP_RETENTION_SECS - 100;
         let tokens = (0..16).map(|index| {
             let token = format!("{}-{index:032x}", epoch + index);
-            fs::write(store.path_for(&token), b"{}").unwrap();
+            let guard = store.lock_writes().unwrap();
+            store.publish_reserved(
+                &guard, &token, "test", Path::new("fake.db"), json!({}), &[],
+            ).unwrap();
             token
         }).collect::<Vec<_>>();
         fs::write(state.path(), b"{").unwrap();
@@ -975,6 +1034,12 @@ mod tests {
             }
             Ok(())
         }).unwrap();
+        let mut expired = Vec::new();
+        BackupStore::visit_expired_backups(&root, &mut |files| expired.extend_from_slice(files)).unwrap();
+        assert!(!expired.contains(&store.path_for(&tokens[0])));
+        assert!(!expired.contains(&store.path_for(&tokens[1])));
+        assert!(expired.contains(&store.path_for(&tokens[2])));
+        assert!(!expired.contains(&store.path_for(tokens.last().unwrap())));
         store.write_backup("test", Path::new("fake.db"), json!({})).unwrap();
         assert!(store.path_for(&tokens[0]).exists());
         assert!(store.path_for(&tokens[1]).exists());

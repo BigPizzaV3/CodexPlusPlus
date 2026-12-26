@@ -217,7 +217,7 @@ fn live_members(gateway: &GatewaySettings, agent: &ToolId, id: &str) -> HashSet<
     }) else {
         return HashSet::new();
     };
-    super::expand_group(&scoped, binding, &group, 0, &mut Vec::new(), false)
+    super::expand_group(&scoped, binding, &group, 0, &mut Vec::new(), super::GroupExpansion::default())
         .into_iter()
         .map(|(relay, model)| (relay.id, model))
         .collect()

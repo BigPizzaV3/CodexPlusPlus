@@ -71,25 +71,6 @@ pub fn request_process_close(process_id: u32) -> bool {
     unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
-/// 结束一个进程树。
-///
-/// `force = false` 时**只**走 `WM_CLOSE`（不调用 taskkill）：`taskkill /T` 对 GUI
-/// 应用无效，混在一起只会让「优雅退出」变成静默失败。`force = true` 才用
-/// `taskkill /F /T` 兜底。
-#[cfg(windows)]
-pub fn close_process_tree(process_id: u32, force: bool) -> bool {
-    if !force {
-        return request_process_close(process_id);
-    }
-    use std::os::windows::process::CommandExt;
-    // taskkill 是控制台程序，不加 CREATE_NO_WINDOW 会从 GUI 进程里闪出黑色终端。
-    let output = std::process::Command::new("taskkill")
-        .args(["/PID", process_id.to_string().as_str(), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    matches!(output, Ok(output) if output.status.success())
-}
-
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 

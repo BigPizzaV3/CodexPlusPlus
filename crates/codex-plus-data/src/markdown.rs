@@ -4,7 +4,6 @@ use codex_plus_core::models::{ExportResult, ExportStatus, SessionRef};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,7 +68,16 @@ pub fn export_markdown_in_home(
         if let Some(record) = record
             && let Some(raw) = record.rollout_path.as_ref().and_then(|path| path.to_str())
         {
-            match rollout::recorded_path(Some(home), raw) {
+            // 每条登记先找回同一个归档分片，再考虑无路径的旧式自动发现。
+            let path = rollout::recorded_path(Some(home), raw).and_then(|direct| {
+                if direct.is_some()
+                    || crate::provider_sync::load_thread_tombstones(home).contains(&thread_id)
+                {
+                    return Ok(direct);
+                }
+                rollout::discover(home, &thread_id, Some(Path::new(raw)))
+            });
+            match path {
                 Ok(Some(path)) => {
                     return export_file(
                         session,
@@ -80,7 +88,7 @@ pub fn export_markdown_in_home(
                         &references,
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => return failed(&thread_id, "未找到对应会话的当前分片"),
                 Err(err) => return failed(&thread_id, format!("读取 rollout 失败：{err}")),
             }
         }
@@ -120,18 +128,26 @@ fn export_file(
     references: &[PathBuf],
 ) -> ExportResult {
     let title = display_title(title.unwrap_or(&session.title));
-    let messages = match load_history(home, id, path, references) {
-        Ok(messages) if messages.is_empty() => return failed(id, "未找到可导出的用户或助手消息"),
-        Ok(messages) => messages,
+    let (messages, warning) = match load_history(home, id, path, references) {
+        Ok((messages, warning)) if messages.is_empty() => {
+            return failed(
+                id,
+                warning.unwrap_or_else(|| "未找到可导出的用户或助手消息".to_owned()),
+            );
+        }
+        Ok(history) => history,
         Err(err) => return failed(id, format!("读取 rollout 失败：{err}")),
     };
     let filename = build_filename(&title, id);
     ExportResult {
         status: ExportStatus::Exported,
         session_id: id.to_string(),
-        message: format!("已导出为 Markdown：{filename}"),
+        message: match &warning {
+            Some(reason) => format!("{reason}已导出可读取的部分：{filename}"),
+            None => format!("已导出为 Markdown：{filename}"),
+        },
         filename: Some(filename),
-        markdown: Some(render_markdown(&title, &messages)),
+        markdown: Some(render_markdown(&title, &messages, warning.as_deref())),
     }
 }
 
@@ -249,102 +265,56 @@ fn lookup_thread_record(db: &Connection, thread_id: &str) -> anyhow::Result<Thre
     Ok(ThreadLookup::Unsupported)
 }
 
-/// 沿同一逻辑会话的 history_base 逆向查找，再按时间顺序读各分片的有效前缀。
+/// 每个分片只读当前会话实际引用的前缀。缺少前序分片时保留可导出的部分并标注缺口。
 fn load_history(
     home: &Path,
     id: &str,
     current: &Path,
     references: &[PathBuf],
-) -> anyhow::Result<Vec<Message>> {
-    rollout::verify_recorded(current, id)?;
-    let mut segments = vec![(current.to_owned(), None, None)];
-    let mut visited = HashSet::from([current.to_owned()]);
-    let mut files = None;
-    while let Some(meta) = rollout::header(&segments.last().unwrap().0)? {
-        anyhow::ensure!(meta.id == id, "rollout belongs to another session");
-        let Some(base) = meta.history_base else { break };
-        let Ok(base) = uuid::Uuid::parse_str(&base) else {
-            break;
-        };
-        if files.is_none() {
-            files = Some(rollout::files(home)?);
-        }
-        let mut parent = None;
-        for path in files.as_ref().unwrap() {
-            if rollout::physical_id(path) != Some(base) || visited.contains(path) {
-                continue;
-            }
-            if rollout::header(path)?.is_some_and(|header| header.id == id) {
-                anyhow::ensure!(parent.is_none(), "ambiguous history base");
-                parent = Some(path.clone());
-            }
-        }
-        let Some(parent) = parent else { break };
-        visited.insert(parent.clone());
-        segments.push((parent, meta.end_ordinal, meta.end_byte));
-    }
-    let owners = rollout::recorded_owners_in(home, references.iter().cloned())?;
+) -> anyhow::Result<(Vec<Message>, Option<String>)> {
+    let history = rollout::resolve_history(home, id, current)?;
+    let owners = rollout::RegistrationIndex::load(references.iter().cloned())?;
     let mut messages = Vec::new();
-    for (path, ordinal, byte) in segments.into_iter().rev() {
-        if let Some(owner) = owners.get(&std::fs::canonicalize(&path)?) {
-            anyhow::ensure!(
-                matches!(owner, rollout::RolloutOwner::Known(owner) if owner == id),
-                "ambiguous rollout ownership"
-            );
-        }
-        messages.extend(load_messages(&path, id, ordinal, byte)?);
+    for segment in &history.segments {
+        owners.verify(home, id, &segment.path)?;
+        rollout::visit_segment(segment, id, |event| {
+            if let Some(message) = message_from_event(event) {
+                messages.push(message);
+            }
+            Ok(())
+        })?;
     }
-    Ok(messages)
+    let warning = history.missing_base.map(|base| {
+        let start = history.segments[0].start_ordinal;
+        let range = if start > 0 {
+            format!("，序号 {start} 之前的记录未导出")
+        } else {
+            "，更早的记录未导出".to_owned()
+        };
+        format!("历史不完整，缺少前序分片 {base}{range}。")
+    });
+    Ok((messages, warning))
 }
 
-fn load_messages(
-    path: &Path,
-    id: &str,
-    ordinal: Option<u64>,
-    byte: Option<u64>,
-) -> anyhow::Result<Vec<Message>> {
-    let mut messages = Vec::new();
-    let mut consumed = 0;
-    for (index, line) in rollout::reader(path)?.split(b'\n').enumerate() {
-        let line = line?;
-        consumed += line.len() as u64 + 1;
-        if ordinal.is_some_and(|limit| index as u64 >= limit)
-            || byte.is_some_and(|limit| consumed > limit)
-        {
-            break;
-        }
-        let raw = std::str::from_utf8(&line)?;
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let event: Value = serde_json::from_str(raw)?;
-        if let Some(owner) = rollout::session_meta_id(&event) {
-            anyhow::ensure!(owner == id, "rollout belongs to another session");
-        }
-        if event["type"] != "response_item" {
-            continue;
-        }
-        let payload = &event["payload"];
-        if payload.get("type") != Some(&Value::String("message".to_string())) {
-            continue;
-        }
-        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-        let speaker = match role {
-            "user" => "User",
-            "assistant" => "Assistant",
-            _ => continue,
-        };
-        let body = serialize_message_content(&payload["content"]);
-        if body.is_empty() {
-            continue;
-        }
-        messages.push(Message {
-            speaker,
-            timestamp: format_timestamp(event.get("timestamp")),
-            body,
-        });
+fn message_from_event(event: &Value) -> Option<Message> {
+    let payload = &event["payload"];
+    if event["type"] != "response_item" || payload["type"] != "message" {
+        return None;
     }
-    Ok(messages)
+    let speaker = match payload["role"].as_str()? {
+        "user" => "User",
+        "assistant" => "Assistant",
+        _ => return None,
+    };
+    let body = serialize_message_content(&payload["content"]);
+    if body.is_empty() {
+        return None;
+    }
+    Some(Message {
+        speaker,
+        timestamp: format_timestamp(event.get("timestamp")),
+        body,
+    })
 }
 
 fn serialize_message_content(content: &Value) -> String {
@@ -431,8 +401,12 @@ fn build_filename(title: &str, thread_id: &str) -> String {
     format!("{safe_title}-{}.md", safe_thread_id.trim())
 }
 
-fn render_markdown(title: &str, messages: &[Message]) -> String {
+fn render_markdown(title: &str, messages: &[Message], warning: Option<&str>) -> String {
     let mut lines = vec![format!("# {title}"), String::new()];
+    if let Some(warning) = warning {
+        lines.push(format!("> **{warning}**"));
+        lines.push(String::new());
+    }
     for message in messages {
         lines.push(format!("### {}", message.speaker));
         if let Some(timestamp) = &message.timestamp {

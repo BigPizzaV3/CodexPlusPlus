@@ -8,14 +8,16 @@
 //! - 请求走 `POST /gw/<agent>/v1/images/generations`：选上游、轮换 Key、尺寸规整、链接转图片都由网关完成，
 //!   用量也照常记进请求日志。这里只把结果落盘，返回文件路径和一张预览图。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use base64::Engine as _;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::deepseek_tools::{read_bounded_line, rpc_error, write_message};
 use crate::gateway::store::{GatewaySettings, GatewayStore};
@@ -368,7 +370,15 @@ pub async fn collect_images(response: &Value, download: &reqwest::Client) -> any
         } else {
             continue;
         };
-        let (mime, extension) = sniff_image(&bytes).context("本地服务返回的数据不是可识别的图片（PNG / JPEG / WebP / GIF）")?;
+        // 先校验整批图片，再进入保存和预览。仅有文件头的残片也能通过 sniff_image。
+        let (bytes, mime, extension) = tokio::task::spawn_blocking(move || {
+            let (mime, extension) = sniff_image(&bytes)
+                .filter(|(mime, _)| crate::vision::remote_image_media_type(&bytes) == Some(*mime))?;
+            Some((bytes, mime, extension))
+        })
+        .await
+        .context("校验生成的图片失败")?
+        .context("本地服务返回的数据不是可识别的图片或图片不完整（PNG / JPEG / WebP / GIF）")?;
         let revised_prompt = item
             .get("revised_prompt")
             .and_then(Value::as_str)
@@ -381,22 +391,33 @@ pub async fn collect_images(response: &Value, download: &reqwest::Client) -> any
     Ok(images)
 }
 
-/// 不覆盖已有文件：`<stem>.<ext>` 被占用时依次试 `<stem>-2.<ext>`、`-3`…
-fn create_unique(dir: &Path, stem: &str, extension: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+/// 先落盘到同目录的临时文件，再用硬链接发布完整图片，保留同名文件。
+fn create_unique(dir: &Path, stem: &str, image: &GeneratedImage, stop: &watch::Sender<bool>) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
-    for attempt in 1..=1000 {
-        let name = if attempt == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{attempt}.{extension}") };
-        let path = dir.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(bytes).with_context(|| format!("写入 {} 失败", path.display()))?;
-                return Ok(path);
+    let extension = image.extension;
+    let tmp = dir.join(format!(".codex-image-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&tmp).with_context(|| format!("在 {} 创建临时文件失败", dir.display()))?;
+    let result = (|| {
+        file.write_all(&image.bytes)
+            .and_then(|_| file.sync_all())
+            .with_context(|| format!("写入 {stem}.{extension} 失败"))?;
+        drop(file);
+        for attempt in 1..=1000 {
+            let name = if attempt == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{attempt}.{extension}") };
+            let path = dir.join(name);
+            // 发布与取消互斥，避免检查之后又在取消已生效时创建文件。
+            let cancelled = stop.borrow();
+            ensure!(!*cancelled, "生图已取消");
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).with_context(|| format!("创建 {} 失败", path.display())),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).with_context(|| format!("创建 {} 失败", path.display())),
         }
-    }
-    bail!("{} 里同名文件太多", dir.display())
+        bail!("{} 里同名文件太多", dir.display())
+    })();
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 fn timestamp_stem() -> String {
@@ -414,16 +435,32 @@ fn timestamp_stem() -> String {
 
 /// 把图片存进 `dir`，返回各自的路径。多张时文件名后加 `-1`、`-2`…
 pub fn save_images(images: &[GeneratedImage], dir: &Path, file_name: Option<&str>) -> anyhow::Result<Vec<PathBuf>> {
+    save_images_until_cancelled(images, dir, file_name, &watch::Sender::new(false))
+}
+
+fn save_images_until_cancelled(
+    images: &[GeneratedImage],
+    dir: &Path,
+    file_name: Option<&str>,
+    stop: &watch::Sender<bool>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    ensure!(!*stop.borrow(), "生图已取消");
     std::fs::create_dir_all(dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
     let stem = file_name.map(str::to_string).unwrap_or_else(timestamp_stem);
-    images
-        .iter()
-        .enumerate()
-        .map(|(index, image)| {
-            let stem = if images.len() > 1 { format!("{stem}-{}", index + 1) } else { stem.clone() };
-            create_unique(dir, &stem, image.extension, &image.bytes)
-        })
-        .collect()
+    let mut paths = Vec::with_capacity(images.len());
+    for (index, image) in images.iter().enumerate() {
+        ensure!(!*stop.borrow(), "生图已取消");
+        let stem = if images.len() > 1 { format!("{stem}-{}", index + 1) } else { stem.clone() };
+        match create_unique(dir, &stem, image, stop) {
+            Ok(path) => paths.push(path),
+            Err(error) if paths.is_empty() => return Err(error),
+            Err(error) => {
+                let saved = paths.iter().map(|path| format!("- {}", path.display())).collect::<Vec<_>>().join("\n");
+                return Err(error.context(format!("已保存以下图片：\n{saved}\n后续图片保存失败")));
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// 给 Agent 看的预览：小图原样，大的 PNG / JPEG 缩成 JPEG，缩不了又太大的不给。
@@ -481,8 +518,37 @@ enum EndpointSource {
     Fixed(GatewayEndpoint),
 }
 
+type ImageCalls = Arc<Mutex<HashMap<Value, watch::Sender<bool>>>>;
+
+struct PendingImageCall {
+    calls: ImageCalls,
+    id: Value,
+    stop: watch::Sender<bool>,
+}
+
+impl PendingImageCall {
+    // 已取消的 ID 可立即重用。旧调用退出时只移除自己的登记。
+    fn unregister(&self) -> bool {
+        let mut calls = self.calls.lock().unwrap_or_else(|error| error.into_inner());
+        if calls.get(&self.id).is_some_and(|stop| stop.same_channel(&self.stop)) {
+            calls.remove(&self.id);
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for PendingImageCall {
+    fn drop(&mut self) {
+        if self.unregister() {
+            self.stop.send_replace(true);
+        }
+    }
+}
+
 pub struct ImageMcpServer {
     source: EndpointSource,
+    calls: ImageCalls,
     /// 访问本地服务：不走系统代理。
     gateway_http: reqwest::Client,
     /// 下载上游只给了链接的图片：走系统代理。
@@ -504,6 +570,7 @@ impl ImageMcpServer {
         let download_http = crate::http_client::proxied_client_with_timeouts(user_agent, CONNECT_TIMEOUT, REQUEST_TIMEOUT)?;
         Ok(Self {
             source: EndpointSource::Gateway(agent),
+            calls: ImageCalls::default(),
             gateway_http,
             download_http,
             default_dir: default_output_dir(),
@@ -515,6 +582,7 @@ impl ImageMcpServer {
     pub fn with_endpoint(endpoint: GatewayEndpoint, http: reqwest::Client, default_dir: PathBuf) -> Self {
         Self {
             source: EndpointSource::Fixed(endpoint),
+            calls: ImageCalls::default(),
             gateway_http: http.clone(),
             download_http: http,
             cwd: default_dir.clone(),
@@ -585,7 +653,38 @@ impl ImageMcpServer {
         })]
     }
 
+    // 在分派到 Tokio 之前按输入顺序登记，否则紧随 tools/call 的取消可能先执行。
+    fn register_call(&self, request: &Value) -> Option<PendingImageCall> {
+        if request["jsonrpc"] != "2.0" {
+            return None;
+        }
+        if request["method"] == "notifications/cancelled" && request.get("id").is_none() {
+            let id = request.pointer("/params/requestId")?;
+            let stop = self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+            if let Some(stop) = stop {
+                stop.send_replace(true);
+            }
+            return None;
+        }
+        if request["method"] != "tools/call" {
+            return None;
+        }
+        let id = request.get("id")?.clone();
+        let mut calls = self.calls.lock().unwrap_or_else(|error| error.into_inner());
+        if calls.contains_key(&id) {
+            return None;
+        }
+        let stop = watch::Sender::new(false);
+        calls.insert(id.clone(), stop.clone());
+        Some(PendingImageCall { calls: self.calls.clone(), id, stop })
+    }
+
     pub async fn handle_request(&self, request: Value) -> Option<Value> {
+        let pending = self.register_call(&request);
+        self.respond(request, pending).await
+    }
+
+    async fn respond(&self, request: Value, pending: Option<PendingImageCall>) -> Option<Value> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(Value::Null, -32600, "请求必须是 JSON-RPC 对象"));
         };
@@ -616,11 +715,20 @@ impl ImageMcpServer {
             "ping" => json!({}),
             "tools/list" => json!({ "tools": self.tool_definitions() }),
             "tools/call" => {
+                let Some(call) = pending.as_ref() else {
+                    return Some(rpc_error(id, -32600, "请求 ID 正在使用中"));
+                };
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
                     return Some(rpc_error(id, -32602, "tools/call 缺少工具名"));
                 };
                 let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match self.call_tool(name, &arguments).await {
+                let mut cancelled = call.stop.subscribe();
+                let output = tokio::select! {
+                    biased;
+                    _ = cancelled.wait_for(|stop| *stop) => return None,
+                    result = self.call_tool_until_cancelled(name, &arguments, &call.stop) => result,
+                };
+                match output {
                     Ok(content) => json!({ "content": content, "isError": false }),
                     Err(error) => json!({ "content": [{ "type": "text", "text": format!("{error:#}") }], "isError": true }),
                 }
@@ -630,39 +738,61 @@ impl ImageMcpServer {
             "prompts/list" => json!({ "prompts": [] }),
             _ => return Some(rpc_error(id, -32601, "未实现的 MCP 方法")),
         };
-        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        if pending.as_ref().is_some_and(|call| !call.unregister()) {
+            return None;
+        }
+        Some(response)
     }
 
     /// 调一次工具，返回 MCP 的 content 数组：一段说明文字，后面每张图一个预览。
     pub async fn call_tool(&self, name: &str, arguments: &Value) -> anyhow::Result<Vec<Value>> {
+        self.call_tool_until_cancelled(name, arguments, &watch::Sender::new(false)).await
+    }
+
+    async fn call_tool_until_cancelled(
+        &self,
+        name: &str,
+        arguments: &Value,
+        stop: &watch::Sender<bool>,
+    ) -> anyhow::Result<Vec<Value>> {
         if name != TOOL_NAME {
             bail!("没有这个工具：{name}");
         }
         let args = parse_generate_args(arguments)?;
         let endpoint = self.endpoint()?;
         let response = self.request(&endpoint, &request_body(&args)).await?;
+        ensure!(!*stop.borrow(), "生图已取消");
         let images = collect_images(&response, &self.download_http).await?;
+        ensure!(!*stop.borrow(), "生图已取消");
         let dir = match &args.output_dir {
             Some(dir) if dir.is_absolute() => dir.clone(),
             Some(dir) => self.cwd.join(dir),
             None => self.effective_default_dir(),
         };
-        let paths = save_images(&images, &dir, args.file_name.as_deref())?;
-        let mut text = format!("已生成 {} 张图片，保存在：", images.len());
-        for path in &paths {
-            text.push_str(&format!("\n- {}", path.display()));
-        }
-        let revised: Vec<&str> = images.iter().filter_map(|image| image.revised_prompt.as_deref()).collect();
-        if let Some(first) = revised.first() {
-            text.push_str(&format!("\n模型改写后的提示词：{first}"));
-        }
-        let mut content = vec![json!({ "type": "text", "text": text })];
-        for image in &images {
-            if let Some((mime, data)) = preview(image) {
-                content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut previews = Vec::new();
+            for image in &images {
+                ensure!(!*stop.borrow(), "生图已取消");
+                if let Some((mime, data)) = preview(image) {
+                    previews.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+                }
             }
-        }
-        Ok(content)
+            let paths = save_images_until_cancelled(&images, &dir, args.file_name.as_deref(), &stop)?;
+            let mut text = format!("已生成 {} 张图片，保存在：", images.len());
+            for path in &paths {
+                text.push_str(&format!("\n- {}", path.display()));
+            }
+            if let Some(first) = images.iter().find_map(|image| image.revised_prompt.as_deref()) {
+                text.push_str(&format!("\n模型改写后的提示词：{first}"));
+            }
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            content.extend(previews);
+            Ok(content)
+        })
+        .await
+        .context("处理生成的图片失败")?
     }
 
     async fn request(&self, endpoint: &GatewayEndpoint, body: &Value) -> anyhow::Result<Value> {
@@ -721,15 +851,18 @@ pub async fn serve(server: ImageMcpServer) -> anyhow::Result<()> {
     });
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = receiver.recv().await {
+        let request = match line {
+            None => Err(rpc_error(Value::Null, -32600, "请求行超过 1 MiB 上限")),
+            Some(line) if line.iter().all(u8::is_ascii_whitespace) => continue,
+            Some(line) => serde_json::from_slice::<Value>(&line)
+                .map_err(|_| rpc_error(Value::Null, -32700, "JSON 解析失败")),
+        };
+        let pending = request.as_ref().ok().and_then(|request| server.register_call(request));
         let server = server.clone();
         tasks.spawn(async move {
-            let response = match line {
-                None => Some(rpc_error(Value::Null, -32600, "请求行超过 1 MiB 上限")),
-                Some(line) if line.iter().all(u8::is_ascii_whitespace) => None,
-                Some(line) => match serde_json::from_slice::<Value>(&line) {
-                    Ok(request) => server.handle_request(request).await,
-                    Err(_) => Some(rpc_error(Value::Null, -32700, "JSON 解析失败")),
-                },
+            let response = match request {
+                Ok(request) => server.respond(request, pending).await,
+                Err(error) => Some(error),
             };
             if let Some(response) = response {
                 write_message(&response);

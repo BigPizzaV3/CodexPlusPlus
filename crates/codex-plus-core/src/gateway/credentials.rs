@@ -44,7 +44,7 @@ fn identity_field(kind: &str) -> &'static str {
 
 /// 原生模型 ID 固定账号时只留身份摘要。同一账号正常刷新 token 后仍可用；
 /// 旧凭据缺少稳定身份时，凭据变化后需重新确认，避免同一槽位被新账号接管。
-pub(super) fn account_fingerprint(relay: &RelayProfile) -> Option<String> {
+pub fn account_fingerprint(relay: &RelayProfile) -> Option<String> {
     use sha2::{Digest, Sha256};
 
     let kind = login_kind(relay)?;
@@ -58,6 +58,17 @@ pub(super) fn account_fingerprint(relay: &RelayProfile) -> Option<String> {
     hash.update([0]);
     hash.update(identity.as_deref().unwrap_or(&relay.auth_contents).as_bytes());
     Some(format!("{:x}", hash.finalize()))
+}
+
+/// 槽位变化不改变账号的统计键。供应商前缀用于只清理这一家的读数和历史价格。
+pub(super) fn account_usage_key(provider_id: &str, identity: &str) -> String {
+    format!("{provider_id}{}identity:{identity}", crate::settings::ACCOUNT_REF_SEPARATOR)
+}
+
+pub(crate) fn usage_identity<'a>(provider_id: &str, key: &'a str) -> Option<&'a str> {
+    key.strip_prefix(provider_id)?
+        .strip_prefix(crate::settings::ACCOUNT_REF_SEPARATOR)?
+        .strip_prefix("identity:")
 }
 
 fn login_identity(kind: &str, contents: &str) -> Option<String> {
@@ -89,7 +100,7 @@ pub fn add_account(
     let Some(kind) = login_kind(login) else {
         bail!("这次登录没有拿到账号凭据");
     };
-    let (_, (message, account_id)) = store.update(|gateway| {
+    let (_, message) = store.update(|gateway| {
         let Some(provider) = gateway
             .providers
             .iter_mut()
@@ -103,7 +114,7 @@ pub fn add_account(
         }
         if same_login(&kind, &relay.auth_contents, &login.auth_contents) {
             relay.auth_contents = login.auth_contents.clone();
-            return Ok((format!("已更新「{}」的登录。", relay.name), String::new()));
+            return Ok(format!("已更新「{}」的登录。", relay.name));
         }
         if let Some(account) = relay
             .accounts
@@ -114,7 +125,7 @@ pub fn add_account(
             if !login.name.trim().is_empty() {
                 account.name = login.name.clone();
             }
-            return Ok((format!("已更新「{}」的登录。", account.name), String::new()));
+            return Ok(format!("已更新「{}」的登录。", account.name));
         }
         let number = (relay.accounts.len() + 2..)
             .find(|number| {
@@ -136,17 +147,8 @@ pub fn add_account(
         // 新账号可能用到早先删掉的同名账号的额度设置：清掉。
         provider.credentials.settings.remove(&id);
         let total = provider.relay.accounts.len() + 1;
-        Ok((
-            format!("已把「{}」加进「{}」，这家现在有 {total} 个账号。", login.name, provider.relay.name),
-            id,
-        ))
+        Ok(format!("已把「{}」加进「{}」，这家现在有 {total} 个账号。", login.name, provider.relay.name))
     })?;
-    if !account_id.is_empty() {
-        crate::gateway::quota::forget_credential(&format!(
-            "{provider_id}{}{account_id}",
-            crate::settings::ACCOUNT_REF_SEPARATOR
-        ));
-    }
     Ok(message)
 }
 
@@ -193,7 +195,7 @@ pub fn remove_account_if_current(
         && store.load()?.provider(provider_id).is_some_and(|p| login_kind(&p.relay).as_deref() == Some("chatgpt"));
     let _guard = is_native_store.then(crate::official_login::native_auth_selection_write_guard).transpose()?;
     let settings = is_native_store.then(|| crate::settings::SettingsStore::default().load()).transpose()?;
-    let (gateway, forgotten) = store.update(|gateway| {
+    let (gateway, ()) = store.update(|gateway| {
         let Some(provider) = gateway
             .providers
             .iter_mut()
@@ -215,9 +217,14 @@ pub fn remove_account_if_current(
             ensure_login_not_displaced(&provider.relay, credential_id, settings)?;
         }
         let primary = is_primary_credential(credential_id);
+        super::store::ProviderPriceArchive::remember(
+            &mut gateway.forgotten_prices,
+            provider,
+            Some(if primary { "" } else { credential_id }),
+        );
         // 主账号移除后第二个账号会接替它的槽位。跟随被提升的账号，保留被移除账号的失效记录。
         let promoted = primary.then(|| provider.relay.accounts[0].id.clone());
-        let forgotten = if primary {
+        if primary {
             if crate::official_login::is_lent_to_codex(&provider.relay) {
                 bail!("这个账号正借给 Codex 登录，先在 Codex 里换掉它再移除");
             }
@@ -262,11 +269,6 @@ pub fn remove_account_if_current(
             if let Some(slot) = order.iter_mut().find(|id| **id == next.id) {
                 *slot = primary_id;
             }
-            vec![
-                key_pool::PRIMARY_KEY_ID.to_string(),
-                key_pool::OFFICIAL_KEY_ID.to_string(),
-                next.id,
-            ]
         } else {
             let Some(position) = provider
                 .relay
@@ -280,8 +282,7 @@ pub fn remove_account_if_current(
             provider.extra.remove(&crate::native_auth::projection_key(credential_id));
             provider.credentials.settings.remove(credential_id);
             provider.credentials.order.retain(|id| id != credential_id);
-            vec![credential_id.to_string()]
-        };
+        }
         ensure_enabled_credential(provider);
         let primary_id = primary_credential_id(&provider.relay);
         for binding in gateway.bindings.values_mut() {
@@ -296,16 +297,8 @@ pub fn remove_account_if_current(
                 }
             }
         }
-        Ok(forgotten)
+        Ok(())
     })?;
-    for key_id in forgotten {
-        let reference = if is_primary_credential(&key_id) {
-            provider_id.to_string()
-        } else {
-            format!("{provider_id}{}{key_id}", crate::settings::ACCOUNT_REF_SEPARATOR)
-        };
-        crate::gateway::quota::forget_credential(&reference);
-    }
     Ok(gateway)
 }
 

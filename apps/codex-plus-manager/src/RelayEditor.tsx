@@ -16,7 +16,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
-import { mergeRelayProfileEdits } from "./settings-rebase";
+import { mergeRelayProfileEdits, rebaseSettingsEdits } from "./settings-rebase";
 import {
   Check,
   CheckCircle2,
@@ -48,8 +48,8 @@ import { selectedContextConfigToml, splitContextConfigText, stripContextEntriesF
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
 import { DIRECT_PROXY, isDirectProxy, parseKeyLimit, proxyAddressError, type GatewayPoolEntry, type GatewayResult } from "./gateway-model";
-import { getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
-import { EMPTY_PRICE_ROW, priceRowFromMatch, type PriceRow } from "./provider-form-model";
+import { getGatewayState, publishGatewayPayload, refreshGateway, subscribeGatewayState } from "./gateway-store";
+import { EMPTY_PRICE_ROW, applyPublicPrices, priceRowsWithCurrency, type PriceMatch, type PriceRow } from "./provider-form-model";
 import {
   gatewayProxyErrorFromState,
   gatewayProxyInputFromValue,
@@ -168,6 +168,12 @@ import {
   aggregateStrategyHelp,
   aggregateRelayProfileValidation,
   ensureTrailingNewline,
+  joinTomlSections,
+  setRootTomlIntKey,
+  tomlKeyAssignment,
+  tomlKeyPathName,
+  tomlSectionName,
+  tomlStructureMask,
   normalizeRelaySessionProvider,
   relaySessionProvider,
   normalizeAnthropicMaxTokens,
@@ -199,7 +205,6 @@ import {
   relayProfileTagTone,
   relayProtocolShortLabel,
   ToggleVisual,
-  tomlRootKeyFromLine,
   Toolbar,
 } from "./app-shared";
 
@@ -384,12 +389,32 @@ export function RelayProfileDetail({
   /** 打开时直接跳到的设置（「Codex 连接 → 高级」里点某个供应商的独立代理进来）。 */
   initialSection?: "proxy" | null;
   onBack: () => void;
-  onFormChange: (value: BackendSettings) => Promise<BackendSettings | null>;
+  onFormChange: (value: BackendSettings, expectedRevision?: string) => Promise<BackendSettings | null>;
   onSaved?: () => void;
   actions: Actions;
 }) {
   const detailBodyRef = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState<RelayProfile>(profile);
+  const [commonDraft, setCommonDraft] = useState<{
+    original: string;
+    contents: string;
+    context?: { original: string; contents: string };
+  } | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  const previewForm = commonDraft ? {
+    ...form,
+    relayCommonConfigContents: commonDraft.contents,
+    relayContextConfigContents: commonDraft.context?.contents ?? form.relayContextConfigContents,
+  } : form;
+  const editCommon = (contents: string, extractedContext = "") => {
+    if (savingDraft) return;
+    const original = commonDraft?.original ?? form.relayCommonConfigContents;
+    const context = extractedContext.trim() ? {
+      original: commonDraft?.context?.original ?? form.relayContextConfigContents,
+      contents: joinTomlSectionsRootFirst([previewForm.relayContextConfigContents, extractedContext]),
+    } : commonDraft?.context;
+    setCommonDraft(contents === original && !context ? null : { original, contents, context });
+  };
   const [modelWindowRows, setModelWindowRows] = useState<SortableModelWindowRow[]>(() =>
     modelWindowRowsFromProfile(profile.modelList, profile.modelWindows || "", profile.modelVlm, profile.modelAutoCompact)
       .map((row) => withModelRowSortId(row)),
@@ -484,14 +509,11 @@ export function RelayProfileDetail({
   const changePriceCurrency = (currency: string) => {
     gatewayTouchedRef.current.price = true;
     setPriceCurrency(currency);
+    setPriceRows(previous => priceRowsWithCurrency(previous, currency));
   };
-  const applyPriceMatches = (hits: Array<[string, Parameters<typeof priceRowFromMatch>[0]]>) => {
+  const applyPriceMatches = (hits: Array<[string, PriceMatch]>) => {
     gatewayTouchedRef.current.price = true;
-    setPriceRows((previous) => {
-      const next = { ...previous };
-      for (const [model, match] of hits) next[model] = priceRowFromMatch(match);
-      return next;
-    });
+    setPriceRows(previous => applyPublicPrices(previous, hits));
   };
   const changeGatewayProxyMode = (mode: GatewayProxyMode) => {
     gatewayTouchedRef.current.proxy = true;
@@ -571,6 +593,12 @@ export function RelayProfileDetail({
   const [doctorRunning, setDoctorRunning] = useState(false);
   const [testOpen, setTestOpen] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
+  const locked = savingDraft || extracting;
+  const editingLocked = useRef(locked);
+  editingLocked.current = locked;
+  const changeProfile = (profile: RelayProfile) => {
+    if (!editingLocked.current) setDraft(profile);
+  };
   const [aggregateMode, setAggregateMode] = useState<AggregateMode | null>(() => {
     if (!isAggregateRelayProfile(profile)) return null;
     if (!isNew) return profile.aggregate?.modelAggregationEnabled === true ? "model" : "provider";
@@ -667,16 +695,17 @@ export function RelayProfileDetail({
   // 不只比模型行；基线在载入 / 外部更新草稿时重设。
   const baselineDraftRef = useRef(loaded.snapshot);
   const currentDraftJson = useMemo(() => JSON.stringify(currentDraft), [currentDraft]);
-  const profileDraftChanged = currentDraftJson !== JSON.stringify(baselineDraftRef.current) || proxyChanged || promptPrefixChanged;
+  const profileDraftChanged = currentDraftJson !== JSON.stringify(baselineDraftRef.current) || proxyChanged || promptPrefixChanged || Boolean(commonDraft);
   const hasUnsavedChanges = pendingModelEdit || profileDraftChanged || gatewayPriceChanged || gatewayProxyChanged || limitsChanged;
   const lastLoadedId = useRef<string | null>(null);
   useEffect(() => {
-    if (lastLoadedId.current === profile.id && hasUnsavedChanges) return;
+    if (lastLoadedId.current === profile.id && (hasUnsavedChanges || locked)) return;
     lastLoadedId.current = profile.id;
     baselineDraftRef.current = loaded.snapshot;
+    setCommonDraft(null);
     setDraft(loaded.draft);
     setModelWindowRows(loaded.rows.map(row => withModelRowSortId(row)));
-  }, [profile.id, loaded.serialized, hasUnsavedChanges]);
+  }, [profile.id, loaded.serialized, hasUnsavedChanges, locked]);
 
   const mergedDraftForSave = (refreshProxy = false) => {
     const edited = draftWithModelRows(refreshProxy);
@@ -687,8 +716,38 @@ export function RelayProfileDetail({
     }
     return merged;
   };
+  const extractCommon = async () => {
+    if (locked) return;
+    const merged = mergedDraftForSave();
+    if (!merged) return;
+    setExtracting(true);
+    try {
+      const extracted = await actions.extractRelayCommonConfig(merged.configContents || "");
+      if (!extracted) return;
+      const split = splitContextConfigText(extracted.commonConfigContents || "");
+      if (!split.common.trim() && !split.context.trim()) {
+        await actions.showMessage(t("通用配置文件"), t("当前供应商 config.toml 里没有可提取的通用配置。"), "failed");
+        return;
+      }
+      // 提取只改草稿。保留编辑基线，确认保存时再合并最新账号和 Key。
+      editCommon(split.common, split.context);
+      setDraft(current => ({ ...current, configContents: extracted.profileConfigContents }));
+    } finally {
+      setExtracting(false);
+    }
+  };
+  const prepareCommonDraft = async (next: BackendSettings) => {
+    if (!commonDraft) return next;
+    // 独立模板页也用这个命令检查 TOML 并清理跟随旧模板的副本。只接受同一版本的结果。
+    const current = normalizeSettings(await invoke<BackendSettings>("read_relay_common_config", { draft: commonDraft.contents }));
+    if (current.revision !== form.revision || current.relayCommonConfigContents !== commonDraft.original
+      || (commonDraft.context && current.relayContextConfigContents !== commonDraft.context.original)) {
+      throw new Error(t("设置版本已变化，草稿无法保存。请重新打开编辑。"));
+    }
+    return rebaseSettingsEdits(next, form, current);
+  };
   const saveDraft = async () => {
-    if (savingDraft) return;
+    if (locked) return;
     // 配置有误不再静默 return：把原因弹出来（按钮也不再因此禁用，见头部那一行提示）。
     if (isNew && isAggregateRelayProfile(draft) && aggregateMode === null) {
       void actions.showMessage(t("保存供应商"), t("先选择聚合类型（模型聚合 / 故障转移）再保存。"), "failed");
@@ -702,14 +761,19 @@ export function RelayProfileDetail({
     // 代理决定这个供应商是否经本地代理转发：先按改后的代理重算配置文件，写入失败或取消时还原。
     const proxyConfiguredNow = Boolean(proxyUrl.trim()) || (savedProxy.configured && !savedProxy.url.trim());
     if (proxyChanged) setIndependentProxyConfigured(profile.id, proxyConfiguredNow);
+    const linkedProxy = proxyChanged && gatewayProxyChanged && poolEntry
+      ? { id: poolEntry.id, proxy: gatewayProxyValue, previousProxy: savedGatewayProxy, previousDirect: savedProxy.url }
+      : null;
     let proxySaved = !proxyChanged;
+    let writtenProxy: { profileId: string; url: string; configured: boolean } | undefined;
     try {
       const draftWithWindows = mergedDraftForSave(proxyChanged);
       if (!draftWithWindows) return;
       const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
-      const next = normalizeSettings(isNew
-        ? addRelayProfile(form, normalizedDraft)
-        : updateRelayProfile(form, profile.id, normalizedDraft));
+      let next = normalizeSettings(isNew
+        ? addRelayProfile(previewForm, normalizedDraft)
+        : updateRelayProfile(previewForm, profile.id, normalizedDraft));
+      if (commonDraft) next = await prepareCommonDraft(next);
       // 校验的是保存后的整份设置：别的供应商有问题也存不了，弹出原因并点名是哪一个，不再静默不动。
       const settingsValidationError = relaySettingsValidationForSave(next, normalizedDraft.id);
       if (settingsValidationError) {
@@ -727,19 +791,6 @@ export function RelayProfileDetail({
       if (requiresRestart && !(await appConfirm(t("此请求设置需要启动本地协议代理。保存后将立即重启 Codex，使设置安全生效。是否继续？"), { title: t("需要重启 Codex"), confirmText: t("保存并重启") }))) {
         return;
       }
-      // 代理、前缀稳定层单独存：先写它们，失败就停下，不留一半。
-      if (proxyChanged) {
-        const result = await invoke<{ status: string; message: string; proxyUrl?: string; configured?: boolean }>("set_relay_proxy", { profileId: normalizedDraft.id, proxyUrl });
-        if (result.status !== "ok") {
-          void actions.showMessage(t("供应商独立代理"), t(result.message), "failed");
-          return;
-        }
-        proxySaved = true;
-        const url = result.proxyUrl ?? proxyUrl.trim();
-        const configured = result.configured ?? Boolean(url);
-        setIndependentProxyConfigured(normalizedDraft.id, configured);
-        setSavedProxy({ url, configured });
-      }
       if (promptPrefixChanged) {
         const result = await invoke<{ status: string; message: string }>("set_relay_feature", { profileId: normalizedDraft.id, stabilizePromptPrefix: promptPrefix });
         if (result.status !== "ok") {
@@ -748,14 +799,14 @@ export function RelayProfileDetail({
         }
         setSavedPromptPrefix(promptPrefix);
       }
-      // 网关层的价格、限速、本地服务代理单独走网关命令，先落盘，失败则停下不留一半。
-      if (hasGatewayExtras && poolEntry && (gatewayPriceChanged || gatewayProxyChanged)) {
+      // 同时编辑两份代理时，由后端在一次操作中校验和保存。
+      if (hasGatewayExtras && poolEntry && (gatewayPriceChanged || (gatewayProxyChanged && !linkedProxy))) {
         const serializedPrice = gatewayPriceChanged ? serializePriceRows(priceRows, priceCurrency) : null;
         const result = await invoke<GatewayResult>("save_gateway_provider_extras", {
           id: poolEntry.id,
           price: serializedPrice ? serializedPrice.price : (poolEntry.price ?? null),
           modelPrices: serializedPrice ? serializedPrice.modelPrices : null,
-          proxy: gatewayProxyChanged ? gatewayProxyValue : (poolEntry.proxy ?? ""),
+          proxy: gatewayProxyChanged && !linkedProxy ? gatewayProxyValue : (poolEntry.proxy ?? ""),
         });
         if (result.status !== "ok") {
           void actions.showMessage(gatewayProxyChanged && !gatewayPriceChanged ? t("保存代理") : t("保存价格"), t(result.message), "failed");
@@ -763,9 +814,11 @@ export function RelayProfileDetail({
         }
         publishGatewayPayload(result);
         gatewayTouchedRef.current.price = false;
-        gatewayTouchedRef.current.proxy = false;
         setSavedPriceBaseline(JSON.stringify({ rows: priceRows, currency: priceCurrency }));
-        setSavedGatewayProxy(gatewayProxyChanged ? gatewayProxyValue : (poolEntry.proxy ?? ""));
+        if (!linkedProxy) {
+          gatewayTouchedRef.current.proxy = false;
+          setSavedGatewayProxy(gatewayProxyChanged ? gatewayProxyValue : (poolEntry.proxy ?? ""));
+        }
       }
       if (hasGatewayExtras && poolEntry && limitsChanged) {
         const result = await invoke<GatewayResult>("save_gateway_provider_limits", {
@@ -785,9 +838,31 @@ export function RelayProfileDetail({
         onSaved?.();
         return;
       }
-      const savedSettings = await onFormChange(next);
+      if (proxyChanged) {
+        const result = await invoke<{ status: string; message: string; proxyUrl?: string; configured?: boolean }>("set_relay_proxy", {
+          profileId: normalizedDraft.id, proxyUrl, linkedProxy, expectedProxy: savedProxy.url,
+        });
+        if (result.status !== "ok") {
+          void actions.showMessage(t("供应商独立代理"), t(result.message), "failed");
+          return;
+        }
+        const url = result.proxyUrl ?? proxyUrl.trim();
+        writtenProxy = { profileId: normalizedDraft.id, url, configured: result.configured ?? Boolean(url) };
+        setIndependentProxyConfigured(normalizedDraft.id, writtenProxy.configured);
+      }
+      const savedSettings = await onFormChange(next, commonDraft ? next.revision ?? "" : undefined);
       if (!savedSettings) return;
+      if (writtenProxy) {
+        proxySaved = true;
+        setSavedProxy({ url: writtenProxy.url, configured: writtenProxy.configured });
+        if (linkedProxy) {
+          gatewayTouchedRef.current.proxy = false;
+          setSavedGatewayProxy(gatewayProxyValue);
+          void refreshGateway();
+        }
+      }
       baselineDraftRef.current = normalizedDraft;
+      setCommonDraft(null);
       if (requiresRestart) {
         const restarted = await actions.restart(true);
         if (!restarted) return;
@@ -803,23 +878,46 @@ export function RelayProfileDetail({
     } catch (error) {
       void actions.showMessage(t("保存供应商"), errorText(error), "failed");
     } finally {
-      // 没写成代理（校验没过、取消重启、写入失败）：把按新代理算的状态还原。
+      if (!proxySaved && writtenProxy) {
+        try {
+          const result = await invoke<{ status: string; message: string }>("set_relay_proxy", {
+            profileId: writtenProxy.profileId,
+            proxyUrl: savedProxy.url,
+            expectedProxy: writtenProxy.url,
+            linkedProxy: linkedProxy && {
+              id: linkedProxy.id, proxy: savedGatewayProxy, previousProxy: gatewayProxyValue, previousDirect: writtenProxy.url,
+            },
+          });
+          if (result.status !== "ok") throw new Error(result.message);
+        } catch (error) {
+          void actions.showMessage(t("供应商独立代理"), errorText(error), "failed");
+        }
+        if (linkedProxy) void refreshGateway();
+      }
       if (!proxySaved) setIndependentProxyConfigured(profile.id, savedProxy.configured);
       setSavingDraft(false);
     }
   };
-  const switchDraft = () => {
-    if (isNew || blockingIssue) return;
+  const switchDraft = async () => {
+    if (isNew || locked || blockingIssue) return;
     const draftWithWindows = mergedDraftForSave();
     if (!draftWithWindows) return;
     const normalizedDraft = isAggregateRelayProfile(draftWithWindows) ? normalizeAggregateRelayProfile(draftWithWindows, form) : deriveRelayProfileFromFiles(draftWithWindows);
     const previousActiveRelayId = form.activeRelayId;
     const next = syncLegacyRelayFields({
-      ...form,
+      ...previewForm,
       relayProfiles: form.relayProfiles.map((item) => (item.id === profile.id ? normalizedDraft : item)),
       activeRelayId: profile.id,
     });
-    void actions.switchRelayProfile(next, previousActiveRelayId);
+    setSavingDraft(true);
+    try {
+      const prepared = commonDraft ? await prepareCommonDraft(next) : next;
+      if (await actions.switchRelayProfile(prepared, previousActiveRelayId)) setCommonDraft(null);
+    } catch (error) {
+      void actions.showMessage(t("供应商切换"), errorText(error), "failed");
+    } finally {
+      setSavingDraft(false);
+    }
   };
   const runProviderDoctor = async () => {
     setDoctorOpen(true);
@@ -859,8 +957,8 @@ export function RelayProfileDetail({
   const modalTitle = draft.name || (aggregateProfile ? t("未命名聚合供应商") : t("未命名供应商"));
   const titleId = useId();
   const { backdropProps, dialogProps, requestClose } = useModalShell<HTMLDivElement>({
-    onClose: onBack,
-    dirty: hasUnsavedChanges,
+    onClose: () => { if (!locked) onBack(); },
+    dirty: !locked && hasUnsavedChanges,
     labelledBy: titleId,
     active: !doctorOpen && !testOpen,
   });
@@ -873,7 +971,7 @@ export function RelayProfileDetail({
   return (
     <>
       {createPortal(
-        <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+        <div className="gw-modal-backdrop gw-portal" {...backdropProps} inert={locked}>
           <div
             {...dialogProps}
             className="pf-modal relay-edit-modal"
@@ -945,12 +1043,12 @@ export function RelayProfileDetail({
                 <RelayFileEditors
                   contextProfile={profile}
                   profile={draft}
-                  form={form}
+                  form={previewForm}
                   isActive={isActive}
                   profileId={profile.id}
-                  onFormChange={onFormChange}
-                  onProfileChange={setDraft}
-                  actions={actions}
+                  onCommonChange={editCommon}
+                  onExtract={extractCommon}
+                  onProfileChange={changeProfile}
                 />
               ) : (
                 <RelayProfileEditor
@@ -965,12 +1063,13 @@ export function RelayProfileDetail({
                   profile={draft}
                   form={form}
                   isNew={isNew}
+                  locked={locked}
                   proxy={{ value: proxyUrl, error: proxyError, onChange: changeProxyUrl }}
                   promptPrefix={{ value: promptPrefix, onChange: changePromptPrefix }}
-                  onProfileChange={setDraft}
+                  onProfileChange={changeProfile}
                   actions={actions}
                   modelWindowRows={modelWindowRows}
-                  setModelWindowRows={setModelWindowRows}
+                  setModelWindowRows={rows => { if (!editingLocked.current) setModelWindowRows(rows); }}
                   onPendingModelEditChange={setPendingModelEdit}
                   onPendingUpstreamModelsChange={setPendingUpstreamModels}
                   gatewayProviderId={poolEntry?.id}
@@ -998,7 +1097,7 @@ export function RelayProfileDetail({
                 ) : isNew || form.activeRelayId === CODEX_GATEWAY_RELAY_ID ? null : (
                   // 网关接管期间（从多开页进来编辑）不给「设为当前」：切走会绕过「断开并还原」（#2801）。
                   <Button
-                    disabled={actions.relaySwitching}
+                    disabled={locked || actions.relaySwitching}
                     onClick={switchDraft}
                     size="sm"
                     title={!form.relayProfilesEnabled ? t("供应商配置总开关已关闭，点击后按提示开启") : actions.relaySwitching ? t("供应商切换中") : undefined}
@@ -1017,7 +1116,7 @@ export function RelayProfileDetail({
               </Button>
               <Button
                 // 配置有误时也让人点：点一下把原因弹出来，比一个点不动的按钮清楚。
-                disabled={savingDraft}
+                disabled={locked}
                 onClick={() => void saveDraft()}
                 size="sm"
                 title={aggregateModeRequired ? t("先选择类型") : blockingIssue || t("保存")}
@@ -1161,12 +1260,13 @@ function RelayProfileEditor({
   profile,
   form,
   isNew = false,
+  locked = false,
   proxy,
   promptPrefix,
   onProfileChange,
   actions,
   modelWindowRows,
-  setModelWindowRows,
+  setModelWindowRows: changeModelWindowRows,
   onPendingModelEditChange,
   onPendingUpstreamModelsChange,
   gatewayProviderId,
@@ -1184,6 +1284,7 @@ function RelayProfileEditor({
   profile: RelayProfile;
   form: BackendSettings;
   isNew?: boolean;
+  locked?: boolean;
   /** 供应商独立代理：草稿的一部分，随「保存供应商」写入。 */
   proxy: { value: string; error: string | null; onChange: (value: string) => void };
   /** 前缀稳定层开关：同上。 */
@@ -1279,6 +1380,11 @@ function RelayProfileEditor({
   // 的 cancelled 通道），响应返回时代数不匹配即丢弃全部 setState——防止迟到
   // 响应把已取消的面板重新打开，或覆盖用户改名后的新查询结果。
   const builtinQuerySeqRef = useRef(0);
+  const setModelWindowRows = (rows: SortableModelWindowRow[]) => {
+    builtinQuerySeqRef.current++;
+    changeModelWindowRows(rows);
+  };
+  useEffect(() => () => { builtinQuerySeqRef.current++; }, [profile.id, modelWindowRows, activeImportDraft, locked]);
   const queryBuiltinCommand = async <T,>(command: string, args?: Record<string, unknown>): Promise<T | null> => {
     try { return await invoke<T>(command, args); } catch (error) {
       // 索引只影响行级标记与便利回填（失败是假阴性、不产错误数据），可诊断即可。
@@ -1329,7 +1435,8 @@ function RelayProfileEditor({
   const setMetadataImportPreview = (preview: ImportedModelMetadata | null) =>
     setActiveImportDraft((draft) => draft ? updateActiveImportDraft(draft, { preview }) : draft);
   useEffect(() => {
-    if (!metadataImportTarget || !activeImportSlug || activeImportSlug === builtinMatchSlug) return;
+    if (locked || !metadataImportTarget || !activeImportSlug || activeImportSlug === builtinMatchSlug) return;
+    const querySeq = ++builtinQuerySeqRef.current;
     let cancelled = false;
     void (async () => {
       let match: BuiltinModelMetadataMatch | null = null;
@@ -1338,12 +1445,12 @@ function RelayProfileEditor({
         // 迟到响应守卫：改名后旧查询一律丢弃（含错误态），否则旧 error 会把
         // 当前正确匹配的徽标误藏成回退/错误态（cancelled 只由 cleanup 置位，
         // cleanup 跑过必有新 run 接手，不存在「最后一次响应被误丢」）。
-        if (cancelled) return;
+        if (cancelled || querySeq !== builtinQuerySeqRef.current) return;
         const state = builtinMetadataQueryState(result);
         setBuiltinQueryState(state);
         match = state.status === "error" ? null : state.value;
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || querySeq !== builtinQuerySeqRef.current) return;
         const state = builtinMetadataQueryState(null, error);
         setBuiltinQueryState(state);
         setMetadataImportError(state.status === "error" ? state.error : "");
@@ -1360,14 +1467,15 @@ function RelayProfileEditor({
         setMetadataImportDocument(document);
         setMetadataImportError("");
         setMetadataImportPreview(preview.ok ? preview.value : null);
-        if (preview.ok && preview.value.contextWindow && !suffixWindowString(activeImportSlug)) {
+        if (preview.ok && preview.value.contextWindow && !suffixWindowString(activeImportSlug)
+          && !modelWindowRows[metadataImportTarget.index]?.window.trim()) {
           updateModelWindowRow(metadataImportTarget.index, { window: preview.value.contextWindow });
         }
       }
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeImportSlug, builtinMatchSlug, metadataImportTarget, importPrefillSource]);
+  }, [activeImportSlug, builtinMatchSlug, metadataImportTarget, importPrefillSource, modelWindowRows, locked]);
 
   const modelSlugOriginsRef = useRef(modelWindowRows.map((row) => row.model.trim()));
   useEffect(() => {
@@ -1708,8 +1816,8 @@ function RelayProfileEditor({
     modelSlugOriginsRef.current = resolved.origins;
     // 删到没有模型就保持空列表，不再补一行空行。
     setModelWindowRows(nextRows);
-    const slugStillPresent = nextRows.some((row) => row.model.trim() === removedSlug)
-      || resolved.origins.includes(removedSlug);
+    const slugStillPresent = nextRows.some((row) => modelMetadataKey(row.model) === modelMetadataKey(removedSlug))
+      || resolved.origins.some(origin => modelMetadataKey(origin) === modelMetadataKey(removedSlug));
     const nextMetadata = removedSlug && !slugStillPresent
       ? clearModelMetadataForSlug(resolved.modelMetadata, removedSlug)
       : resolved.modelMetadata;
@@ -1766,7 +1874,7 @@ function RelayProfileEditor({
     setCatalogBusy(false);
     return () => { catalogRequest.current++; };
   }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth,
-    lookupKey, lookupValue]);
+    lookupKey, lookupValue, profile.customHeaders]);
   const fetchCatalog = async () => {
     if (catalogBusy) return;
     const lookup = relayProfileForCatalog(profile, lookupKey);
@@ -1789,11 +1897,12 @@ function RelayProfileEditor({
     }
   };
   useEffect(() => {
-    onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker));
+    const current = modelWindowRows.map(row => row.model.trim()).filter(Boolean);
+    onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker, current));
     return () => {
       onPendingUpstreamModelsChange?.(null);
     };
-  }, [upstreamPicker, onPendingUpstreamModelsChange]);
+  }, [upstreamPicker, modelWindowRows, onPendingUpstreamModelsChange]);
   const [shownApiKeyIds, setShownApiKeyIds] = useState<Record<string, boolean>>({});
   const [showVlmApiKey, setShowVlmApiKey] = useState(false);
   const applyPickedModels = (models: string[]) => {
@@ -1807,6 +1916,9 @@ function RelayProfileEditor({
     }
     const base = kept.map(({ row }) => row);
     modelSlugOriginsRef.current = kept.map(({ index }) => modelSlugOriginsRef.current[index] || "");
+    if (kept.length !== modelWindowRows.length) {
+      commitModelMetadata(retainModelMetadataForSlugs(profile.modelMetadata, [...base.map(row => row.model), ...modelSlugOriginsRef.current]));
+    }
     const existing = new Set(base.map((row) => row.model.trim()));
     addModelWindowRows(
       models.filter((model) => !existing.has(model)).map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" })),
@@ -1873,6 +1985,7 @@ function RelayProfileEditor({
               <label className="pf-field">
                 <span>{t("名称")}</span>
                 <Input
+                  disabled={locked}
                   onChange={(event) => updateDraft({ name: event.currentTarget.value })}
                   value={profile.name}
                 />
@@ -2125,6 +2238,11 @@ function RelayProfileEditor({
                     }).then((ok) => {
                       if (!ok) return;
                       closeModelMetadataImport();
+                      catalogRequest.current++;
+                      setCatalogBusy(false);
+                      setUpstreamPicker(null);
+                      modelSlugOriginsRef.current = [];
+                      commitModelMetadata(retainModelMetadataForSlugs(profile.modelMetadata, []));
                       setModelWindowRows([]);
                     });
                   }}
@@ -2149,7 +2267,8 @@ function RelayProfileEditor({
               </div>
             ) : null}
             {upstreamPicker ? (
-              <ModelPicker onApply={(models) => applyPickedModels(models)} picker={upstreamPicker} setPicker={setUpstreamPicker} />
+              <ModelPicker currentModels={modelWindowRows.map(row => row.model.trim()).filter(Boolean)}
+                onApply={applyPickedModels} picker={upstreamPicker} setPicker={setUpstreamPicker} />
             ) : null}
             {modelWindowRows.length >= 12 ? (
               <Input
@@ -4012,18 +4131,18 @@ function RelayFileEditors({
   form,
   isActive,
   profileId,
-  onFormChange,
+  onCommonChange,
+  onExtract,
   onProfileChange,
-  actions,
 }: {
   contextProfile: RelayProfile;
   profile: RelayProfile;
   form: BackendSettings;
   isActive: boolean;
   profileId: string;
-  onFormChange: (value: BackendSettings) => void;
+  onCommonChange: (contents: string) => void;
+  onExtract: () => Promise<void>;
   onProfileChange: (value: RelayProfile) => void;
-  actions: Actions;
 }) {
   const [fileTab, setFileTab] = useState<"config-preview" | "common-config" | "auth-preview">("config-preview");
   const [revealSecrets, setRevealSecrets] = useState(false);
@@ -4074,28 +4193,7 @@ function RelayFileEditors({
         {fileTab === "common-config" ? (
           <button
             className="pf-action"
-            onClick={async () => {
-              const extracted = await actions.extractRelayCommonConfig(profile.configContents || "");
-              if (!extracted) return;
-              const split = splitContextConfigText(extracted.commonConfigContents || "");
-              if (!split.common.trim() && !split.context.trim()) {
-                await actions.showMessage(t("通用配置文件"), t("当前供应商 config.toml 里没有可提取的通用配置。"), "failed");
-                return;
-              }
-              const promotedProfile = {
-                ...profile,
-                configContents: extracted.profileConfigContents,
-              };
-              const next = syncLegacyRelayFields({
-                ...form,
-                relayCommonConfigContents: split.common,
-                relayContextConfigContents: joinTomlSectionsRootFirst([form.relayContextConfigContents || "", split.context]),
-                relayProfiles: form.relayProfiles.map((item) => (item.id === profileId ? promotedProfile : item)),
-              });
-              onFormChange(next);
-              onProfileChange(promotedProfile);
-              await actions.saveSettingsValue(next, false);
-            }}
+            onClick={onExtract}
             type="button"
           >
             <Download />
@@ -4117,7 +4215,8 @@ function RelayFileEditors({
             onValueChange={(value) => {
               const withoutCommon = stripCommonConfigTextFallback(
                 value,
-                relayCombinedCommonConfig(form),
+                profile.useCommonConfig === false ? "" : form.relayCommonConfigContents,
+                profile.configContents,
               );
               const configContents = stripContextEntriesFromConfig(withoutCommon, entries);
               onProfileChange(deriveRelayProfileFromFiles({
@@ -4135,7 +4234,7 @@ function RelayFileEditors({
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
             value={form.relayCommonConfigContents}
-            onValueChange={(value) => onFormChange({ ...form, relayCommonConfigContents: value })}
+            onValueChange={onCommonChange}
           />
         </>
       ) : (
@@ -4311,60 +4410,87 @@ function effectiveRelayConfigPreview(profile: RelayProfile, settings: BackendSet
   const entries = contextEntriesForProfile(settings, contextProfile);
   const isolatedConfig = stripContextEntriesFromConfig(profile.configContents, entries);
   const configWithLimits = applyContextLimitPreview(isolatedConfig, profile);
-  const profileAndCommon = mergeFeaturesTableForPreview(configWithLimits, settings.relayCommonConfigContents || "");
+  const profileAndCommon = profile.useCommonConfig === false
+    ? configWithLimits
+    : mergeCommonForPreview(configWithLimits, settings.relayCommonConfigContents || "");
   return joinTomlSectionsRootFirst([profileAndCommon, selectedContextConfigToml(entries)]);
 }
 
-function mergeFeaturesTableForPreview(profileConfig: string, commonConfig: string): string {
-  const profile = splitFeaturesTable(profileConfig);
-  const common = splitFeaturesTable(commonConfig);
-  if (!profile.body && !common.body) return joinTomlSectionsRootFirst([profileConfig, commonConfig]);
+type PreviewTable = { name: string; header: string; entries: { key: string; text: string }[] };
 
-  const profileKeys = new Set(tomlAssignmentKeys(profile.body));
-  const commonBody = common.body
-    .split(/\r?\n/)
-    .filter((line) => {
-      const key = tomlAssignmentKey(line);
-      return !key || !profileKeys.has(key);
-    })
-    .join("\n");
-  const mergedFeatures = ["[features]", commonBody, profile.body]
-    .filter((part) => part.trim())
-    .join("\n");
-  return joinTomlSectionsRootFirst([
-    profile.without,
-    common.without,
-    mergedFeatures,
-  ]);
-}
-
-function splitFeaturesTable(contents: string): { without: string; body: string } {
+// 保留原始赋值（包含数组和多行字符串的续行）。仅用规范化的表名与键名判定归属。
+function previewTables(contents: string): PreviewTable[] {
   const lines = contents.trim().split(/\r?\n/);
-  const start = lines.findIndex((line) => line.trim() === "[features]");
-  if (start < 0) return { without: contents, body: "" };
-  let end = lines.length;
-  for (let index = start + 1; index < lines.length; index += 1) {
-    if (/^\s*\[[^\]]+\]\s*$/.test(lines[index])) {
-      end = index;
-      break;
+  const structural = tomlStructureMask(lines);
+  let table: PreviewTable = { name: "", header: "", entries: [] };
+  const tables = [table];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const name = tomlSectionName(line);
+    if (name !== null) {
+      table = { name, header: line, entries: [] };
+      tables.push(table);
+      continue;
     }
+    const start = index;
+    while (index + 1 < lines.length && !structural[index + 1]) index++;
+    const assignment = tomlKeyAssignment(line);
+    const key = assignment ? tomlKeyPathName(assignment.path) : "";
+    table.entries.push({ key, text: lines.slice(start, index + 1).join("\n") });
   }
-  return {
-    without: [...lines.slice(0, start), ...lines.slice(end)].join("\n"),
-    body: lines.slice(start + 1, end).join("\n"),
-  };
+  return tables;
 }
 
-function tomlAssignmentKey(line: string): string | undefined {
-  return /^\s*([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1];
+function previewTableText(table: PreviewTable) {
+  return [table.header, ...table.entries.map(entry => entry.text)].join("\n").trim();
 }
 
-function tomlAssignmentKeys(contents: string): string[] {
-  return contents.split(/\r?\n/).map(tomlAssignmentKey).filter((key): key is string => Boolean(key));
+// TOML 不能同时用 features.x 和 [features] 定义同一张表。只转换模板一侧，保留私有原文。
+function commonPreviewTables(commonConfig: string, profile: PreviewTable[]) {
+  const tables = previewTables(commonConfig);
+  const root = tables[0];
+  const isFeature = (entry: { key: string }) => entry.key.startsWith("features.");
+  const index = tables.findIndex(table => table.name === "features");
+  if (index > 0 && profile[0].entries.some(isFeature)) {
+    const [features] = tables.splice(index, 1);
+    for (const { key, text } of features.entries) {
+      if (key) root.entries.push({ key: "features." + key, text: "features." + text.trimStart() });
+    }
+  } else if (root.entries.some(isFeature) && profile.some(table => table.name === "features")) {
+    const entries = root.entries.filter(isFeature).map(entry => {
+      const key = entry.key.slice("features.".length);
+      const assignment = tomlKeyAssignment(entry.text)!;
+      return { key, text: key + " =" + entry.text.slice(assignment.valueStart) };
+    });
+    root.entries = root.entries.filter(entry => !isFeature(entry));
+    tables.push({ name: "features", header: "[features]", entries });
+  }
+  return tables;
 }
 
-function relayCombinedCommonConfig(settings: BackendSettings): string {
-  return joinTomlSectionsRootFirst([settings.relayCommonConfigContents || "", settings.relayContextConfigContents || ""]);
+function isProfileGoals(table: string, key: string) {
+  return table === "features" && key === "goals" || !table && key === "features.goals";
+}
+
+function mergeCommonForPreview(profileConfig: string, commonConfig: string): string {
+  if (!commonConfig.trim()) return profileConfig;
+  const tables = previewTables(profileConfig);
+  for (const common of commonPreviewTables(commonConfig, tables)) {
+    const own = !common.name.startsWith("[]") && tables.find(table => table.name === common.name);
+    if (!own) {
+      tables.push(common);
+      continue;
+    }
+    // 与后端合并顺序一致，供应商显式设定的 features.goals 优先于模板。
+    const inherited = new Map(common.entries.filter(entry => entry.key).map(entry => [entry.key, entry]));
+    own.entries = own.entries.map(entry => {
+      const value = inherited.get(entry.key);
+      inherited.delete(entry.key);
+      return isProfileGoals(own.name, entry.key) ? entry : value ?? entry;
+    });
+    own.entries.push(...inherited.values());
+  }
+  return joinTomlSections(tables.map(previewTableText));
 }
 
 /** 直连供应商的独立代理：沿用系统代理（存空）/ 单独代理（存地址）/ 不使用代理（存 `direct`，#3297）。 */
@@ -4414,75 +4540,48 @@ export function DirectProxyField({ proxy }: { proxy: { value: string; error: str
   );
 }
 
-function stripCommonConfigTextFallback(configContents: string, commonConfig: string): string {
-  const anchors = commonConfigAnchors(commonConfig);
-  if (!anchors.rootKeys.size && !anchors.tableHeaders.size) return ensureTrailingNewline(configContents.trimEnd());
-
+function stripCommonConfigTextFallback(configContents: string, commonConfig: string, profileConfig: string): string {
+  if (!commonConfig.trim()) return ensureTrailingNewline(configContents.trimEnd());
+  const original = previewTables(profileConfig);
+  const inherited = commonPreviewTables(commonConfig, original);
   const kept: string[] = [];
-  let skippingTable = false;
-
-  for (const line of configContents.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
-      skippingTable = anchors.tableHeaders.has(trimmed);
-      if (skippingTable) continue;
-    }
-    if (skippingTable) continue;
-    const key = tomlRootKeyFromLine(trimmed);
-    if (key && anchors.rootKeys.has(key)) continue;
-    kept.push(line);
-  }
-
-  return ensureTrailingNewline(kept.join("\n").trimEnd());
-}
-
-function commonConfigAnchors(commonConfig: string): { rootKeys: Set<string>; tableHeaders: Set<string> } {
-  const rootKeys = new Set<string>();
-  const tableHeaders = new Set<string>();
-  let inRoot = true;
-
-  for (const line of commonConfig.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
-      inRoot = false;
-      tableHeaders.add(trimmed);
+  // 数组表由模板追加，从末尾逐块抵消，不能按同名表头整批剥离。
+  for (const table of previewTables(configContents).reverse()) {
+    if (table.name.startsWith("[]")) {
+      const block = previewTableText(table);
+      const index = inherited.findIndex(candidate => previewTableText(candidate) === block);
+      if (index < 0) kept.push(block);
+      else inherited.splice(index, 1);
       continue;
     }
-    if (inRoot) {
-      const key = tomlRootKeyFromLine(trimmed);
-      if (key) rootKeys.add(key);
+    const common = inherited.find(candidate => candidate.name === table.name);
+    if (common) {
+      const own = original.find(candidate => candidate.name === table.name);
+      const values = new Map(common.entries.map(entry => [entry.key, entry.text]));
+      const before = new Map(own?.entries.map(entry => [entry.key, entry]));
+      table.entries = table.entries.flatMap(entry => {
+        if (!entry.key) return !own && common.entries.some(item => item.text === entry.text) ? [] : [entry];
+        if (entry.text !== values.get(entry.key)) return [entry];
+        const previous = before.get(entry.key);
+        if (!previous) return [];
+        return [isProfileGoals(table.name, entry.key) ? entry : previous];
+      });
+      if (!own && !table.entries.some(entry => entry.text.trim())) continue;
     }
+    kept.push(previewTableText(table));
   }
-
-  return { rootKeys, tableHeaders };
+  return joinTomlSections(kept.reverse());
 }
 
 function applyContextLimitPreview(configContents: string, profile: RelayProfile): string {
-  const replacements: Array<[string, string]> = [
-    ["model_context_window", profile.contextWindow],
-    ["model_auto_compact_token_limit", profile.autoCompactLimit],
-  ];
-  let lines = configContents.split(/\r?\n/);
-
-  for (const [key, value] of replacements) {
-    const trimmed = value.trim();
-    if (!trimmed) continue;
-    let replaced = false;
-    lines = lines.map((line) => {
-      if (!replaced && new RegExp(`^\\s*${key}\\s*=`).test(line)) {
-        replaced = true;
-        return `${key} = ${trimmed}`;
-      }
-      return line;
-    });
-    if (!replaced) {
-      const firstTable = lines.findIndex((line) => /^\s*\[[^\]]+\]\s*$/.test(line));
-      const insertAt = firstTable >= 0 ? firstTable : lines.length;
-      lines.splice(insertAt, 0, `${key} = ${trimmed}`);
-    }
+  let preview = configContents;
+  if (profile.contextWindow.trim()) {
+    preview = setRootTomlIntKey(preview, "model_context_window", profile.contextWindow);
   }
-
-  return ensureTrailingNewline(lines.join("\n").trimEnd());
+  if (profile.autoCompactLimit.trim()) {
+    preview = setRootTomlIntKey(preview, "model_auto_compact_token_limit", profile.autoCompactLimit);
+  }
+  return ensureTrailingNewline(preview.trimEnd());
 }
 
 function relayProfileEditorStatus(profile: RelayProfile, form: BackendSettings, isNew: boolean) {

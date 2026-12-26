@@ -33,6 +33,14 @@ test("编辑弹窗「从上游获取」的勾选列表：已有的默认勾上�
   assert.equal(pendingPickerModels({ rows, selected: new Set() }), null);
 });
 
+test("打开获取面板后手工增删模型，只把勾选差异并入当前列表", () => {
+  const rows = pickerRows(["a", "b", "big[1M]"], ["a", "b", "new", "big", "small"]);
+  const selected = new Set(["b", "new", "small"]);
+  const current = ["manual", "small[1M]", "a", "big[1M]", "big"];
+  assert.deepEqual(pickerOutcome(rows, selected, current), { models: ["manual", "small[1M]", "big", "new"], added: 1, removed: 2 });
+  assert.deepEqual(pendingPickerModels({ rows, selected }, current), ["manual", "small[1M]", "big", "new"]);
+});
+
 test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全部加入", () => {
   const form = read("ProviderFormDialog.tsx");
   assert.doesNotMatch(form, /FETCHED_DIRECT_LIMIT/);
@@ -95,5 +103,5 @@ test("多 Key 同步仅查询选中凭据，不将其余 Key 的模型默认勾�
   const form = read("ProviderFormDialog.tsx");
   assert.match(form, /keyId: savedKeys.length \? pickedKey \|\| null : null/);
   assert.match(form, /label: item\.masked/);
-  assert.match(form, /latestSignature !== startedSignature \|\|/);
+  assert.match(form, /latest\.catalogSource !== current\.catalogSource \|\|/);
 });

@@ -4,7 +4,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod linux;
 pub mod macos;
 pub mod windows;
@@ -184,8 +184,18 @@ pub fn default_install_root() -> Option<PathBuf> {
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        crate::user_dirs::desktop_dir()
+        let dirs = crate::user_dirs::BaseDirs::new();
+        xdg_desktop_root(
+            crate::user_dirs::desktop_dir(),
+            dirs.as_ref().map(|dirs| dirs.home_dir()),
+        )
     }
+}
+
+#[cfg(any(all(test, unix), not(any(windows, target_os = "macos"))))]
+fn xdg_desktop_root(desktop: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf> {
+    // XDG_DESKTOP_DIR="$HOME/" 表示停用桌面。
+    desktop.filter(|path| path.is_absolute() && Some(path.as_path()) != home)
 }
 
 pub fn default_install_root_strategy() -> &'static str {
@@ -263,25 +273,37 @@ fn action_result(result: anyhow::Result<()>, success_message: &str) -> InstallAc
 }
 
 fn entrypoint_candidates(root: &Option<PathBuf>) -> Vec<PathBuf> {
-    let Some(root) = root else {
-        return Vec::new();
-    };
-    let name = APP_NAME;
-    if cfg!(windows) {
-        vec![root.join(format!("{name}.lnk"))]
-    } else if cfg!(target_os = "macos") {
-        vec![root.join(format!("{name}.app"))]
-    } else {
-        let mut list = vec![
-            root.join(format!("{name}.desktop")),
-            root.join("codex-plus-plus.desktop"),
-        ];
-        if let Some(base_dirs) = crate::user_dirs::BaseDirs::new() {
-            list.push(base_dirs.data_local_dir().join("applications/codex-plus-plus.desktop"));
-        }
-        list.push(PathBuf::from("/usr/share/applications/codex-plus-plus.desktop"));
-        list
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        let extension = if cfg!(windows) { "lnk" } else { "app" };
+        return root
+            .iter()
+            .map(|path| path.join(format!("{APP_NAME}.{extension}")))
+            .collect();
     }
+    // XDG 桌面可以停用；用户菜单和包管理器提供的系统菜单仍可独立存在。
+    let dirs = crate::user_dirs::BaseDirs::new();
+    xdg_entrypoint_candidates(
+        root.as_deref(),
+        dirs.as_ref().map(|dirs| dirs.data_local_dir()),
+        Path::new("/usr/share"),
+    )
+}
+
+fn xdg_entrypoint_candidates(
+    desktop: Option<&Path>,
+    data: Option<&Path>,
+    system: &Path,
+) -> Vec<PathBuf> {
+    let mut list = Vec::new();
+    if let Some(root) = desktop.filter(|path| path.is_absolute()) {
+        list.push(root.join(format!("{APP_NAME}.desktop")));
+        list.push(root.join("codex-plus-plus.desktop"));
+    }
+    if let Some(data) = data.filter(|path| path.is_absolute()) {
+        list.push(data.join("applications/codex-plus-plus.desktop"));
+    }
+    list.push(system.join("applications/codex-plus-plus.desktop"));
+    list
 }
 
 pub(crate) fn application_source(options: &InstallOptions) -> PathBuf {

@@ -155,11 +155,19 @@ fn test_module_lines(lines: &[&str]) -> Vec<bool> {
 
 /// 最近的 cfg 条件是否把 Windows 排除在外。
 fn nearest_cfg_excludes_windows(lines: &[&str], index: usize) -> bool {
-    let start = index.saturating_sub(CFG_LOOKBACK_LINES);
+    // 平台属性可能在较长的顶层函数前。只跟到当前函数签名，避免拿到上一个函数的属性。
+    let function = lines[..index].iter().rposition(|line| {
+        line.starts_with("fn ") || line.starts_with("pub fn ") || line.starts_with("pub(crate) fn ")
+    });
+    let start = index.saturating_sub(CFG_LOOKBACK_LINES).max(function.unwrap_or(0));
     let Some(cfg) = lines[start..=index]
         .iter()
         .rev()
         .find(|line| line.contains("cfg(") || line.contains("cfg!("))
+        .or_else(|| {
+            let attr = function?.checked_sub(1)?;
+            lines.get(attr).filter(|line| line.starts_with("#[cfg("))
+        })
     else {
         return false;
     };
@@ -311,4 +319,10 @@ fn cfg_detection_recognises_platform_gates() {
     assert!(!nearest_cfg_excludes_windows(&any_windows, 1));
     let ungated = ["fn probe() {", "Command::new(\"tasklist\")"];
     assert!(!nearest_cfg_excludes_windows(&ungated, 1));
+    let mut long_fn = vec!["#[cfg(target_os = \"linux\")]", "pub fn install() {"];
+    long_fn.extend(["    prepare();"; CFG_LOOKBACK_LINES]);
+    long_fn.push("    Command::new(\"xdg-mime\")");
+    assert!(nearest_cfg_excludes_windows(&long_fn, long_fn.len() - 1));
+    long_fn.extend(["}", "fn next() {", "    Command::new(\"tasklist\")"]);
+    assert!(!nearest_cfg_excludes_windows(&long_fn, long_fn.len() - 1));
 }

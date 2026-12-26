@@ -1378,7 +1378,7 @@ export function createCredentials(config, { dataDir, emit = () => {} } = {}) {
   }
 }
 
-/** ctx.storageDomain：每个领域一个 JSON 文件（插件数据目录下），表常驻内存。 */
+/** ctx.storageDomain：每个领域一个 JSON 文件。MCP 和桥接宿主共用同一份数据。 */
 export function createStorageDomain(dataDir, emit = () => {}) {
   const open = new Map()
   return {
@@ -1387,72 +1387,88 @@ export function createStorageDomain(dataDir, emit = () => {}) {
       if (!name) throw new DomainError('领域缺少 name', 'missing-key')
       if (open.has(name)) throw new DomainError(`领域 ${name} 已经打开`, 'already-open')
       const path = dataDir ? join(dataDir, 'storage', `${name.replace(/[^\w.-]/g, '_')}.json`) : undefined
-      let stored = {}
-      if (path && existsSync(path)) {
+      const initial = { version: spec.version ?? 1, global: spec.global?.initial, tables: {} }
+      let current = initial
+      const load = () => {
+        if (!path) return current
         try {
-          stored = JSON.parse(readFileSync(path, 'utf8'))
-        } catch {
-          stored = {}
+          const stored = JSON.parse(readFileSync(path, 'utf8'))
+          if (!stored?.tables || typeof stored.tables !== 'object' || Array.isArray(stored.tables)) {
+            throw new DomainError(`领域 ${name} 文件格式无效`, 'invalid-data')
+          }
+          return { ...initial, ...stored }
+        } catch (error) {
+          if (error.code === 'ENOENT') return initial
+          throw error
         }
       }
-      let closed = false
-      let globalValue = stored.global !== undefined ? stored.global : spec.global?.initial
-      const tables = new Map(Object.keys(spec.tables ?? {}).map((table) => [table, new Map(Object.entries(stored.tables?.[table] ?? {}))]))
-      const save = async () => {
-        if (!path) return
-        mkdirSync(dirname(path), { recursive: true })
-        const temp = `${path}.${process.pid}.tmp`
-        writeFileSync(temp, JSON.stringify({ version: spec.version ?? 1, global: globalValue, tables: Object.fromEntries([...tables].map(([key, map]) => [key, Object.fromEntries(map)])) }))
-        renameSync(temp, path)
+      current = load()
+      const read = () => {
+        // 读取异常时仍可访问最后一次成功的快照。写入必须另读候选值，防止 update 原地修改缓存。
+        try { current = load() } catch {}
+        return current
       }
+      let closed = false
       const live = () => {
         if (closed) throw new DomainError(`领域 ${name} 已关闭`, 'closed')
       }
+      const edit = (change) => withStateLock(path, () => {
+        live()
+        const next = { ...load(), version: initial.version }
+        if (change(next) === false) return false
+        if (path) writeState(path, next)
+        current = next
+        return true
+      })
       const keyOf = (key) => (typeof key === 'string' ? key : JSON.stringify(key))
       open.set(name, true)
       return {
         global: {
-          get: () => globalValue,
+          get: () => read().global,
           async set(value) {
-            live()
-            globalValue = value
-            await save()
+            await edit((next) => { next.global = value })
           },
         },
         table(tableName) {
           live()
-          const map = tables.get(tableName)
-          if (!map) throw new DomainError(`领域 ${name} 没有表 ${tableName}`, 'missing-key')
+          if (!Object.hasOwn(spec.tables ?? {}, tableName)) throw new DomainError(`领域 ${name} 没有表 ${tableName}`, 'missing-key')
+          const rows = (state) => Object.hasOwn(state.tables, tableName) ? state.tables[tableName] : {}
+          const changeTable = (change) => edit((next) => {
+            const table = new Map(Object.entries(rows(next)))
+            if (change(table) === false) return false
+            next.tables = { ...next.tables, [tableName]: Object.fromEntries(table) }
+          })
+          const put = async (key, update) => {
+            const id = keyOf(key)
+            let value
+            await changeTable((table) => {
+              value = update(table.get(id))
+              table.set(id, value)
+            })
+            emit('domain/changed', [{ domain: name, table: tableName, key: id, operation: 'put', value }])
+            return value
+          }
           return {
-            get: (key) => map.get(keyOf(key)),
-            entries: () => [...map.entries()],
-            keys: () => [...map.keys()],
+            get(key) {
+              const table = rows(read())
+              const id = keyOf(key)
+              return Object.hasOwn(table, id) ? table[id] : undefined
+            },
+            entries: () => Object.entries(rows(read())),
+            keys: () => Object.keys(rows(read())),
             get size() {
-              return map.size
+              return Object.keys(rows(read())).length
             },
             async put(key, value) {
-              live()
-              map.set(keyOf(key), value)
-              await save()
-              emit('domain/changed', [{ domain: name, table: tableName, key: keyOf(key), operation: 'put', value }])
+              await put(key, () => value)
             },
             async delete(key) {
-              live()
-              const removed = map.delete(keyOf(key))
-              if (removed) {
-                await save()
-                emit('domain/changed', [{ domain: name, table: tableName, key: keyOf(key), operation: 'delete' }])
-              }
+              const id = keyOf(key)
+              const removed = await changeTable((table) => table.delete(id))
+              if (removed) emit('domain/changed', [{ domain: name, table: tableName, key: id, operation: 'delete' }])
               return removed
             },
-            async update(key, update) {
-              live()
-              const next = update(map.get(keyOf(key)))
-              map.set(keyOf(key), next)
-              await save()
-              emit('domain/changed', [{ domain: name, table: tableName, key: keyOf(key), operation: 'put', value: next }])
-              return next
-            },
+            update: put,
           }
         },
         async close() {
@@ -1496,24 +1512,28 @@ function parseClock(text) {
   return { hour: Number(match[1]), minute: Number(match[2]) }
 }
 
-/** 五段 cron（分 时 日 月 星期），支持 * , - /。 */
-function cronField(spec, value, min, max) {
-  return String(spec).split(',').some((part) => {
-    const [range, stepText] = part.split('/')
-    const step = stepText ? Number(stepText) : 1
-    let [from, to] = range === '*' ? [min, max] : range.split('-').map(Number)
-    if (to === undefined) to = stepText ? max : from
-    if (!Number.isFinite(from) || !Number.isFinite(to) || !(step > 0)) throw new ScheduleInputError(`cron 字段不对：${part}`)
-    return value >= from && value <= to && (value - from) % step === 0
-  })
-}
-
-function cronMatches(expression, parts) {
+/** 五段 cron（分 时 日 月 星期），先完整校验并展开，再做匹配，避免短路跳过非法字段。 */
+function parseCron(expression) {
   const fields = String(expression).trim().split(/\s+/)
   if (fields.length !== 5) throw new ScheduleInputError('cron 要五段：分 时 日 月 星期')
-  const weekday = fields[4].replace(/\b7\b/g, '0')
-  return cronField(fields[0], parts.minute, 0, 59) && cronField(fields[1], parts.hour, 0, 23)
-    && cronField(fields[2], parts.day, 1, 31) && cronField(fields[3], parts.month, 1, 12) && cronField(weekday, parts.weekday, 0, 6)
+  const limits = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]]
+  return fields.map((field, index) => {
+    const [min, max] = limits[index]
+    const values = new Set()
+    for (const part of field.split(',')) {
+      const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(part)
+      if (!match || (match[1] === '*' && match[2])) throw new ScheduleInputError(`cron 字段不对：${part}`)
+      const from = match[1] === '*' ? min : Number(match[1])
+      const to = match[2] ? Number(match[2]) : (match[1] === '*' || match[3] ? max : from)
+      const step = Number(match[3] ?? 1)
+      if (from < min || to > max || from > to || step < 1 || step > max - min + 1) {
+        throw new ScheduleInputError(`cron 字段超出范围：${part}`)
+      }
+      // 星期范围允许 7 表示星期日；范围和步长计算完成后才归一化。
+      for (let value = from; value <= to; value += step) values.add(index === 4 && value === 7 ? 0 : value)
+    }
+    return values
+  })
 }
 
 /** 记录这一分钟是否该触发。lastFiredAt 防止同一分钟内触发两次。 */
@@ -1534,8 +1554,11 @@ export function scheduleDue(record, now = new Date()) {
       const parts = zonedParts(now, record.timeZone)
       return parts.hour === record.hour && parts.minute === record.minute && record.weekdays.includes(WEEKDAYS[parts.weekday])
     }
-    case 'cron':
-      return cronMatches(record.expression, zonedParts(now, record.timeZone))
+    case 'cron': {
+      const parts = zonedParts(now, record.timeZone)
+      const fields = parseCron(record.expression)
+      return [parts.minute, parts.hour, parts.day, parts.month, parts.weekday].every((value, index) => fields[index].has(value))
+    }
     default:
       return false
   }
@@ -1571,7 +1594,8 @@ function normalizeSchedule(input, now = Date.now()) {
     return { ...base, kind: 'weekly', ...parseClock(input.weekly.time), timeZone: input.weekly.time_zone, weekdays }
   }
   if (input?.cron) {
-    cronMatches(input.cron.expression, zonedParts(new Date(), input.cron.time_zone))
+    parseCron(input.cron.expression)
+    zonedParts(new Date(), input.cron.time_zone)
     return { ...base, kind: 'cron', expression: String(input.cron.expression), timeZone: input.cron.time_zone }
   }
   throw new ScheduleInputError('要给 after_seconds、at、every_seconds、daily、weekly、cron 之一')
@@ -1763,6 +1787,13 @@ const JOB_POLL_MS = 300
 /** 还没结束的状态：「正在停止」也不算结束。 */
 const jobActive = (status) => status === 'running' || status === 'stopping'
 
+/** 新任务的游标和容量都以 UTF-8 字节计。截断时跳过开头不完整的字符。 */
+function outputTail(bytes, limit) {
+  let start = Math.max(0, bytes.length - limit)
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+  return bytes.subarray(start)
+}
+
 /** 进程是否还在（任务快照里记着跑它的进程）。 */
 function processAlive(pid) {
   try {
@@ -1781,9 +1812,10 @@ function processAlive(pid) {
 export function createJobs(emit, { dir } = {}) {
   const jobs = new Map()
   const listeners = new Set()
-  const view = (job) => ({
+  const view = (job, output = job.output) => ({
     id: job.id, kind: job.kind, label: job.label, owner: job.owner, status: job.status, progress: job.progress,
-    detail: job.detail, startedAt: job.startedAt, finishedAt: job.finishedAt, output: { total: job.outputTotal ?? job.output.length, earliest: 0 },
+    detail: job.detail, startedAt: job.startedAt, finishedAt: job.finishedAt,
+    output: { total: job.outputTotal, earliest: job.outputTotal - output.length },
   })
   const snapshotPath = (id) => (dir ? join(dir, `${String(id).replace(/[^\w.-]/g, '_')}.json`) : undefined)
   const killPath = (id) => (dir ? join(dir, `${String(id).replace(/[^\w.-]/g, '_')}.kill`) : undefined)
@@ -1793,9 +1825,11 @@ export function createJobs(emit, { dir } = {}) {
     if (!path || !jobs.has(job.id)) return
     try {
       mkdirSync(dir, { recursive: true })
-      const temp = `${path}.${process.pid}.tmp`
-      writeFileSync(temp, JSON.stringify({ view: view(job), output: job.output.slice(-JOB_SNAPSHOT_OUTPUT), outputTotal: job.output.length, result: job.result ?? null, pid: process.pid }))
-      renameSync(temp, path)
+      const output = outputTail(job.output, JOB_SNAPSHOT_OUTPUT)
+      writeState(path, {
+        view: view(job, output), output: output.toString(), outputTotal: job.outputTotal,
+        outputUnit: 'utf8', result: job.result ?? null, pid: process.pid,
+      })
     } catch {}
   }
   // 输出追加很频繁：快照写入合并到 100ms 一次。
@@ -1809,6 +1843,7 @@ export function createJobs(emit, { dir } = {}) {
     writeTimers.set(job.id, timer)
   }
   const publish = (job) => {
+    if (!jobs.has(job.id)) return
     // 完整快照已包含之前追加的输出，取消排队的合并写，避免结束后又写回已移除的快照。
     clearTimeout(writeTimers.get(job.id))
     writeTimers.delete(job.id)
@@ -1824,6 +1859,10 @@ export function createJobs(emit, { dir } = {}) {
     if (!path || !existsSync(path)) return undefined
     try {
       const snapshot = JSON.parse(readFileSync(path, 'utf8'))
+      // 旧宿主的快照按 JS 字符串索引计数，沿用它的游标单位。
+      if (snapshot.outputUnit === 'utf8') snapshot.output = Buffer.from(snapshot.output)
+      const total = snapshot.outputTotal ?? snapshot.output.length
+      snapshot.view.output = { total, earliest: total - snapshot.output.length }
       if (jobActive(snapshot?.view?.status) && snapshot.pid !== process.pid && !processAlive(snapshot.pid)) {
         snapshot.view = { ...snapshot.view, status: 'failed', detail: '跑这个任务的进程已经退出' }
       }
@@ -1851,6 +1890,32 @@ export function createJobs(emit, { dir } = {}) {
     if (!snapshot) throw new Error(`没有后台任务 ${id}`)
     if (!allowed(snapshot.view?.owner, caller)) throw new Error(`后台任务 ${id} 不属于 ${caller}`)
     return { snapshot }
+  }
+  const readOutput = (id, caller, from) => {
+    const { local, snapshot } = find(id, caller)
+    const { output, result } = local ?? snapshot
+    const job = local ? view(local) : snapshot.view
+    const cursor = Number(from) || 0
+    const start = Math.max(0, Math.trunc(cursor) - job.output.earliest)
+    const tail = Buffer.isBuffer(output) ? outputTail(output, output.length - start) : output.slice(start)
+    const text = tail.toString()
+    const chunks = text || from !== undefined ? [{ text }] : []
+    const lossy = cursor < job.output.total - tail.length
+    const response = { chunks, lossy, job }
+    if (from === undefined) response.result = local ? result : result ?? undefined
+    return response
+  }
+  const discard = (id) => {
+    clearTimeout(writeTimers.get(id))
+    writeTimers.delete(id)
+    jobs.delete(id)
+    if (dir) {
+      for (const path of [snapshotPath(id), killPath(id)]) {
+        try { unlinkSync(path) } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+      }
+    }
   }
   // 别的进程发来的停止请求：本进程有任务在跑时每 300ms 看一次。
   let watcher
@@ -1880,38 +1945,69 @@ export function createJobs(emit, { dir } = {}) {
   const service = {
     start({ kind, label, owner, outputLimitBytes = 1024 * 1024, run } = {}) {
       if (typeof run !== 'function') throw new TypeError('jobs.start 需要 run(job)')
-      const job = { id: randomUUID(), kind: String(kind ?? 'job'), label: String(label ?? ''), owner, status: 'running', progress: undefined, detail: undefined, startedAt: Date.now(), finishedAt: undefined, output: '', result: undefined }
+      const limit = Math.max(0, Math.trunc(Number(outputLimitBytes)) || 0)
+      const job = {
+        id: randomUUID(), kind: String(kind ?? 'job'), label: String(label ?? ''), owner,
+        status: 'running', startedAt: Date.now(), output: Buffer.alloc(0), outputTotal: 0, waiters: new Set(),
+      }
       jobs.set(job.id, job)
-      const handle = run({
+      // 连续的小块输出复用写入空间；尾部空间用完才把有效内容移到新缓冲区，避免每追加一行都复制 1 MiB。
+      let buffer = job.output
+      let end = 0
+      const context = {
         id: job.id,
         append(text) {
-          job.output = `${job.output}${String(text ?? '')}`.slice(-outputLimitBytes)
+          if (!jobActive(job.status) || !jobs.has(job.id)) return
+          const bytes = Buffer.from(String(text ?? ''))
+          job.outputTotal += bytes.length
+          const added = outputTail(bytes, limit)
+          const kept = outputTail(job.output, Math.max(0, limit - bytes.length))
+          if (end + added.length > buffer.length) {
+            const capacity = Math.max(1024, kept.length + added.length, buffer.length * 2)
+            buffer = Buffer.alloc(Math.min(limit + Math.min(limit, JOB_SNAPSHOT_OUTPUT), capacity))
+            end = kept.copy(buffer)
+          }
+          const start = end - kept.length
+          end += added.copy(buffer, end)
+          job.output = buffer.subarray(start, end)
           scheduleWrite(job)
         },
         updateProgress(line) {
+          if (!jobActive(job.status) || !jobs.has(job.id)) return
           job.progress = String(line ?? '')
           publish(job)
         },
-      })
-      job.cancel = handle?.cancel
-      job.done = Promise.resolve(handle?.done).then((outcome) => {
-        if (job.status === 'stopping') job.status = 'killed'
-        else job.status = outcome?.status ?? 'completed'
-        job.detail = outcome?.detail
-        job.result = outcome?.result
-      }, (error) => {
-        job.status = 'failed'
-        job.detail = String(error?.message ?? error)
-      }).finally(() => {
+      }
+      const finish = (status, detail, result) => {
+        job.status = status
+        job.detail = detail
+        job.result = result
         job.finishedAt = Date.now()
+        for (const wake of job.waiters) wake()
         publish(job)
-      })
+      }
+      const fail = (error) => finish('failed', String(error?.message ?? error))
+      let done
+      try {
+        const handle = run(context)
+        job.cancel = handle?.cancel
+        done = handle?.done ?? handle
+      } catch (error) {
+        // run 可能在报告进度后才同步失败；调用方拿不到 id，连同已发布的快照一起回收。
+        fail(error)
+        discard(job.id)
+        throw error
+      }
+      Promise.resolve(done).then((outcome) => {
+        const status = job.status === 'stopping' ? 'killed' : outcome?.status ?? 'completed'
+        finish(status, outcome?.detail, outcome?.result)
+      }, fail)
       publish(job)
       watchKills()
       return job.id
     },
     list(caller) {
-      const local = [...jobs.values()].filter((job) => allowed(job.owner, caller)).map(view)
+      const local = [...jobs.values()].filter((job) => allowed(job.owner, caller)).map((job) => view(job))
       const remote = remoteIds().map(readSnapshot).filter((snapshot) => snapshot?.view && allowed(snapshot.view.owner, caller)).map((snapshot) => snapshot.view)
       return [...local, ...remote]
     },
@@ -1919,20 +2015,8 @@ export function createJobs(emit, { dir } = {}) {
       const found = find(id, caller)
       return found.local ? view(found.local) : found.snapshot.view
     },
-    read: (id, caller) => {
-      const found = find(id, caller)
-      if (found.local) return { chunks: found.local.output ? [{ text: found.local.output }] : [], lossy: false, result: found.local.result, job: view(found.local) }
-      const { snapshot } = found
-      return { chunks: snapshot.output ? [{ text: snapshot.output }] : [], lossy: snapshot.outputTotal > snapshot.output.length, result: snapshot.result ?? undefined, job: snapshot.view }
-    },
-    readAt(id, from, caller) {
-      const found = find(id, caller)
-      if (found.local) return { chunks: [{ text: found.local.output.slice(Number(from) || 0) }], lossy: false, job: view(found.local) }
-      const { snapshot } = found
-      const offset = snapshot.outputTotal - snapshot.output.length
-      const start = Math.max(0, (Number(from) || 0) - offset)
-      return { chunks: [{ text: snapshot.output.slice(start) }], lossy: (Number(from) || 0) < offset, job: snapshot.view }
-    },
+    read: (id, caller) => readOutput(id, caller),
+    readAt: (id, from, caller) => readOutput(id, caller, from ?? 0),
     kill(id, caller, reason) {
       const found = find(id, caller)
       if (found.local) {
@@ -1953,24 +2037,33 @@ export function createJobs(emit, { dir } = {}) {
     async wait(id, timeoutMs, caller, signal) {
       const found = find(id, caller)
       const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
-      if (found.local) {
-        await Promise.race([found.local.done, new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))), new Promise((resolve) => signal?.addEventListener?.('abort', resolve, { once: true }))])
-        return view(found.local)
-      }
       for (;;) {
-        const snapshot = readSnapshot(id) ?? found.snapshot
-        if (!jobActive(snapshot.view.status) || Date.now() >= deadline || signal?.aborted) return snapshot.view
-        await new Promise((resolve) => setTimeout(resolve, Math.min(JOB_POLL_MS, Math.max(0, deadline - Date.now()))))
+        const current = found.local ? view(found.local) : (readSnapshot(id) ?? found.snapshot).view
+        const remaining = deadline - Date.now()
+        if (!jobActive(current.status) || remaining <= 0 || signal?.aborted) return current
+        let wake, timer
+        try {
+          await new Promise((resolve) => {
+            wake = resolve
+            timer = setTimeout(wake, found.local ? remaining : Math.min(JOB_POLL_MS, remaining))
+            found.local?.waiters.add(wake)
+            signal?.addEventListener?.('abort', wake, { once: true })
+            if (signal?.aborted) wake()
+          })
+        } finally {
+          clearTimeout(timer)
+          found.local?.waiters.delete(wake)
+          signal?.removeEventListener?.('abort', wake)
+        }
+        if (found.local) return view(found.local)
       }
     },
     remove(id, caller) {
       const found = find(id, caller)
-      jobs.delete(id)
-      if (found.local || found.snapshot) {
-        try {
-          unlinkSync(snapshotPath(id))
-        } catch {}
+      if (found.snapshot && jobActive(found.snapshot.view.status)) {
+        throw new Error(`后台任务 ${id} 仍在其他宿主运行，请先停止并等待任务结束`)
       }
+      discard(id)
     },
     events: {
       subscribe(filter, listener) {

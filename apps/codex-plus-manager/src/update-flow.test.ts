@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
-import { UpdateNotifications } from "./update-notification.ts";
+import { UpdateNotifications, hasUpdateAsset, updateAssetKey } from "./update-notification.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const source = readAppSource();
@@ -17,7 +17,8 @@ function handler(name: string, dependencies: Record<string, unknown>): (...args:
   visit(file);
   assert.ok(expression, `missing ${name}`);
   const javascript = ts.transpileModule(`const handler = ${expression};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  return new Function(...Object.keys(dependencies), `${javascript}; return handler;`)(...Object.values(dependencies));
+  const scope = { hasUpdateAsset, updateAssetKey, ...dependencies };
+  return new Function(...Object.keys(scope), `${javascript}; return handler;`)(...Object.values(scope));
 }
 
 const release = {
@@ -166,7 +167,7 @@ test("installing the prompted release prevents duplicate downloads and preserves
   const result = new Promise((resolve) => { finish = resolve; });
   let unlistened = 0;
   const install = handler("performUpdate", {
-    releaseOf: handler("releaseOf", {}), updateDownloadPromise: { current: null },
+    releaseOf: handler("releaseOf", {}), updateDownloads: { current: new Map() },
     update: { ...release, latestVersion: "v1.12.0" }, updateInstallPending: pending,
     setUpdateInstallProgress: (state: unknown) => states.push(state), setUpdate: (state: unknown) => updates.push(state),
     t: (value: string) => value, stringifyError: String, showNotice: () => {},
@@ -201,7 +202,7 @@ test("a progress listener failure clears the installation lock and shows the err
   const pending = { current: false };
   const states: any[] = [];
   const install = handler("performUpdate", {
-    releaseOf: handler("releaseOf", {}), updateDownloadPromise: { current: null },
+    releaseOf: handler("releaseOf", {}), updateDownloads: { current: new Map() },
     update: release, updateInstallPending: pending, t: (value: string) => value, stringifyError: String,
     setUpdateInstallProgress: (state: unknown) => states.push(state), showNotice: () => {},
     window: { setTimeout: () => 1, clearTimeout: () => {} },
@@ -223,7 +224,7 @@ test("有可用更新时自动下载：只下载不安装，下好后标记已�
     releaseOf: handler("releaseOf", {}),
     updateNotifications: { current: notifications },
     ensureUpdatePreferences: async () => { throw new Error("preferences should already be loaded"); },
-    updateDownloadPending: { current: null }, updateInstallPending: { current: false }, updateDownloadPromise: { current: null },
+    visibleDownload: { current: null }, updateInstallPending: { current: false }, updateDownloads: { current: new Map() },
     setUpdateDownload: (value: unknown) => states.push(value),
     setUpdate: (updater: (current: unknown) => unknown) => { updateState = updater(updateState); },
     listen: async () => () => {},
@@ -231,6 +232,7 @@ test("有可用更新时自动下载：只下载不安装，下好后标记已�
     isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
   });
   const stable = { ...release, assetSha256: "b".repeat(64), checksumsUrl: "https://example.test/SHA256SUMS.txt" };
+  updateState = stable;
   await download(stable);
   // 只调用 download_update，不调用 perform_update（不安装）。
   assert.deepEqual(calls.map(([command]) => command), ["download_update"]);
@@ -254,13 +256,17 @@ test("有可用更新时自动下载：只下载不安装，下好后标记已�
     releaseOf: handler("releaseOf", {}),
     updateNotifications: { current: offNotifications },
     ensureUpdatePreferences: async () => { throw new Error("preferences should already be loaded"); },
-    updateDownloadPending: { current: null }, updateInstallPending: { current: false }, updateDownloadPromise: { current: null },
+    visibleDownload: { current: null }, updateInstallPending: { current: false }, updateDownloads: { current: new Map() },
     setUpdateDownload: () => {}, setUpdate: () => {}, listen: async () => () => {},
-    call: async (command: string) => { calls.push([command, null]); return { status: "ok" }; },
+    call: async (command: string, args: unknown) => { calls.push([command, args]); return { status: "ok" }; },
     isSuccessStatus: () => true, stringifyError: String,
   });
   await off(release);
   assert.equal(calls.length, 0);
+  // 关闭自动下载后重建窗口，只订阅已有任务，任务消失也不能自动重试。
+  await off({ ...release, downloading: true });
+  assert.equal(calls.length, 1);
+  assert.equal((calls[0][1] as any).waitOnly, true);
 });
 
 test("启动时设置未加载：后台下载先读偏好，关掉自动下载就不下载", async () => {
@@ -274,7 +280,7 @@ test("启动时设置未加载：后台下载先读偏好，关掉自动下载�
       loads++;
       notifications.setPreferences({ autoCheck: true, skippedVersion: "", autoDownload: false });
     },
-    updateDownloadPending: { current: null }, updateInstallPending: { current: false }, updateDownloadPromise: { current: null },
+    visibleDownload: { current: null }, updateInstallPending: { current: false }, updateDownloads: { current: new Map() },
     setUpdateDownload: () => {}, setUpdate: () => {}, listen: async () => () => {},
     call: async (command: string) => { calls.push(command); return { status: "ok" }; },
     isSuccessStatus: () => true, stringifyError: String,
@@ -282,6 +288,63 @@ test("启动时设置未加载：后台下载先读偏好，关掉自动下载�
   await download(release);
   assert.equal(loads, 1, "未读到偏好时先读一次设置");
   assert.equal(calls.length, 0, "关掉自动下载后启动检查不再下载");
+});
+
+test("跨通道下载按安装包隔离进度和等待任务，旧下载结束后仍复用新下载", async () => {
+  const beta = { ...release, latestVersion: "v1.12.0-beta.1", assetName: "beta.dmg", assetUrl: "https://example.test/beta.dmg", assetSha256: "b".repeat(64) };
+  const pending: Array<(value: unknown) => void> = [];
+  const listeners = new Set<(event: unknown) => void>();
+  const installs: string[] = [];
+  const states: any[] = [];
+  let current: any = beta;
+  const notifications = new UpdateNotifications();
+  notifications.setPreferences({ autoCheck: true, skippedVersion: "", autoDownload: true });
+  const deps = {
+    releaseOf: handler("releaseOf", {}), updateNotifications: { current: notifications },
+    visibleDownload: { current: null }, updateDownloads: { current: new Map() }, updateInstallPending: { current: false },
+    setUpdate: (value: any) => { current = typeof value === "function" ? value(current) : value; },
+    setUpdateDownload: (state: unknown) => states.push(state), setUpdateInstallProgress: () => {},
+    t: String, stringifyError: String, isSuccessStatus: (status: string) => status === "ok", showNotice: () => {},
+    window: { setTimeout: () => 1, clearTimeout: () => {} }, run: (task: () => unknown) => task(),
+    listen: async (name: string, fn: (event: unknown) => void) => {
+      if (name === "update-download-progress") listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    call: async (name: string, args: any) => {
+      if (name === "download_update") return new Promise((resolve) => pending.push(resolve));
+      assert.equal(name, "perform_update");
+      installs.push(args.release.version);
+      return { status: "ok", message: "ok" };
+    },
+  };
+  const download = handler("downloadUpdateInBackground", deps);
+  const install = handler("performUpdate", deps);
+  const old = download(release);
+  const fresh = download(beta);
+  await Promise.resolve();
+  assert.equal(pending.length, 2);
+  for (const candidate of [beta, release, { ...beta, assetName: "other.dmg" }, { ...beta, assetSha256: "c".repeat(64) }]) {
+    const payload = {
+      stage: "downloading", version: candidate.latestVersion, assetName: candidate.assetName,
+      assetSha256: "assetSha256" in candidate ? candidate.assetSha256 : null,
+      percent: candidate === beta ? 36 : 98,
+    };
+    for (const listener of listeners) listener({ payload });
+  }
+  pending[0]({ status: "ok" });
+  await old;
+  assert.deepEqual(states.at(-1), { version: beta.latestVersion, state: "downloading", percent: 36 });
+  assert.equal(current.downloaded, undefined);
+  const repeated = download(beta);
+  const installing = install(beta);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pending.length, 2, "Beta 的重复检查应复用原下载");
+  assert.deepEqual(installs, [], "安装必须等待 Beta 完成");
+  pending[1]({ status: "ok" });
+  await Promise.all([fresh, repeated, installing]);
+  assert.deepEqual(installs, [beta.latestVersion]);
+  assert.equal(deps.updateDownloads.current.size, 0);
+  assert.equal(listeners.size, 0);
 });
 
 test("downloadUpdateInBackground 只依据已加载的更新偏好，不再直接读设置草稿", () => {

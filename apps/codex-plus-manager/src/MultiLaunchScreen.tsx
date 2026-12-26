@@ -149,15 +149,18 @@ export function CodexMultiLaunchScreen({
             const status = multiLaunchInstanceStatus(instance);
             const running = multiLaunchInstanceRunning(instance);
             const mainInstance = multiLaunchInstanceIsMain(instance);
-            const canStop = multiLaunchInstanceCanStop(instance);
-            const canRestart = multiLaunchInstanceCanRestart(instance);
+            const launching = !!actions.multiLaunchPending && actions.multiLaunchPending === instance.profileId;
+            const canStop = !launching && multiLaunchInstanceCanStop(instance);
+            const profile = normalized.relayProfiles.find((item) => item.id === instance.profileId);
+            const supported = !!profile && multiLaunchSupported(profile);
+            const canRestart = !launching && multiLaunchInstanceCanRestart(instance) && supported;
             const pending = actionPending?.instanceId === instance.instanceId ? actionPending.action : null;
             const label = formatMultiLaunchInstanceLabel(instance, { main: t("主 Codex"), fallback: t("Codex 实例") });
             // 启动失败的原因必须让用户看得见：Windows 上多开曾经完全不吭声。
             const failure = multiLaunchInstanceFailure(instance);
             const detail = [
               instance.isMain ? t("主进程") : instance.instanceId,
-              typeof instance.pid === "number" ? `PID ${instance.pid}` : "",
+              running && typeof instance.pid === "number" ? `PID ${instance.pid}` : "",
               typeof instance.debugPort === "number" ? `CDP ${instance.debugPort}` : "",
               typeof instance.helperPort === "number" ? `API ${instance.helperPort}` : "",
               failure ? `${instance.launchResult?.status === "cleanup_failed" ? t("失败") : t("启动失败")}：${failure}` : "",
@@ -167,7 +170,11 @@ export function CodexMultiLaunchScreen({
             // and the button itself ignores pointer events.
             const restartTitle = mainInstance
               ? t("主 Codex 请使用顶部的「重启 Codex」。")
-              : t("重启此 Codex 实例；修改供应商或 Key 后重启才会生效");
+              : !profile
+                ? t("所在的供应商已删除或关闭")
+                : !supported
+                  ? t("仅支持单一 Responses 或 Chat Completions 供应商，且不能配置模型路由")
+                  : t("重启此 Codex 实例；修改供应商或 Key 后重启才会生效");
             const stopTitle = mainInstance
               ? t("主 Codex 请使用侧栏的「停止 Codex」。")
               : canStop
@@ -197,7 +204,7 @@ export function CodexMultiLaunchScreen({
                     <button
                       className="cx-secondary"
                       disabled={!canRestart || !!actionPending}
-                      onClick={() => void actions.restartMultiLaunchInstance(instance)}
+                      onClick={() => { if (canRestart && !actionPending) void actions.restartMultiLaunchInstance(instance); }}
                       style={(!canRestart || mainInstance) ? { pointerEvents: "none" } : undefined}
                       title={restartTitle}
                       type="button"
@@ -260,7 +267,7 @@ export function CodexMultiLaunchScreen({
                 >
                   <button
                     className="cx-secondary"
-                    disabled={unsupported || !!actions.multiLaunchPending}
+                    disabled={unsupported || !!actions.multiLaunchPending || !!actionPending}
                     onClick={() => void actions.launchMultiInstance(profile)}
                     title={aggregate
                       ? t("聚合供应商暂不支持独立多开")

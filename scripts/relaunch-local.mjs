@@ -12,11 +12,12 @@
 //   node scripts/relaunch-local.mjs                 # 构建前端 + cargo，替换固定 bundle，重启，清理旧构建
 //   node scripts/relaunch-local.mjs --skip-build    # 跳过构建，用现有 target/release 二进制重装并重启
 //   node scripts/relaunch-local.mjs --no-open       # 不自动启动（只替换 bundle）
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stopOldInstance } from "./local-build-processes.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = path.join(root, "dist");
@@ -61,11 +62,6 @@ function refreshBundleIcon(target) {
   writeFileSync(marker, `${digest}\n`);
   console.log(`已更新应用图标：${path.relative(root, icns)}`);
   return true;
-}
-
-function localBundleProcessPattern(bundle) {
-  // pgrep/pkill 使用扩展正则；Codex++.app 的加号必须按字面量匹配。
-  return `${bundle}/Contents/MacOS/`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const args = new Set(process.argv.slice(2));
@@ -173,70 +169,18 @@ run("codesign", codesignArgs);
 // 同一路径下还有各客户端（Claude Code 等）拉起的 MCP 服务与钩子进程，它们不属于管理器：
 // 一并结束会让开着的 Claude 会话里 codex-plus-cu / codex-plus-browser 断开、只能手动 /mcp 重连。
 // 这些进程继续跑旧二进制没有问题（替换 bundle 不影响已经在跑的进程），新会话会用上新二进制。
-const CLIENT_OWNED_FLAGS = [
-  "--codex-plus-cu-mcp",
-  "--codex-plus-browser-mcp",
-  "--codex-plus-agent-mcp",
-  "--codex-plus-dsh-mcp",
-  // 拓展 MCP（对话造拓展）与它改名前的旧参数：杀掉后 Codex 不会自动重连，当前对话的拓展工具报 Transport closed。
-  "--codex-plus-extension-mcp",
-  "--codex-plus-plugin-mcp",
-  "--codex-plus-claude-extension-mcp",
-  // 拓展钩子分发：Codex 每次工具调用前后短暂拉起，杀掉会让正在执行的钩子失败。
-  "--codex-plus-hook",
-  "--codex-plus-browser-turn-end",
-  "--codex-plus-cu-cli",
-];
-
-/** 固定实例里属于管理器的进程（排除客户端拉起的 MCP / 钩子进程）。 */
-const instancePids = () => {
-  let output = "";
-  try {
-    output = execFileSync("pgrep", ["-lf", localBundleProcessPattern(bundle)], { encoding: "utf8" });
-  } catch (error) {
-    if (error.status === 1) return []; // 没有匹配的进程
-    throw error;
-  }
-  return output
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .filter((line) => !CLIENT_OWNED_FLAGS.some((flag) => line.split(/\s+/).includes(flag)))
-    .map((line) => Number(line.split(/\s+/)[0]))
-    .filter((pid) => Number.isInteger(pid) && pid !== process.pid);
-};
-
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const stopOldInstance = () => {
-  const pids = instancePids();
-  for (const pid of pids) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // 已经退出
-    }
-  }
-  for (let attempt = 0; attempt < 25; attempt += 1) {
-    if (!pids.some(alive)) return;
-    execFileSync("sleep", ["0.2"]);
-  }
-  throw new Error("固定开发实例未退出，已停止替换，请先结束该实例后重试。");
-};
-stopOldInstance();
+stopOldInstance(bundleBinary);
 
 // 只换 .app，保留 bundle 目录下的 state / 日志，测试配置不丢。
 const previousBundle = path.join(bundleDir, ".Codex++.app.previous");
 rmSync(previousBundle, { recursive: true, force: true });
 renameSync(bundle, previousBundle);
-renameSync(stagingBundle, bundle);
+try {
+  renameSync(stagingBundle, bundle);
+} catch (error) {
+  renameSync(previousBundle, bundle);
+  throw error;
+}
 rmSync(previousBundle, { recursive: true, force: true });
 rmSync(stagingDir, { recursive: true, force: true });
 if (iconUpdated) {
@@ -259,7 +203,8 @@ if (!noOpen) {
   const launchEnv = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !/^(CLAUDE_CODE_|CLAUDECODE$|ANTHROPIC_|(HTTPS?|ALL|NO)_PROXY$)/i.test(name)),
   );
-  spawn("open", ["-n", bundle], { detached: true, stdio: "ignore", env: launchEnv }).unref();
+  // open 不带 -W，只等 LaunchServices 接受请求。启动失败就不要继续清理旧构建。
+  run("open", ["-n", bundle], { env: launchEnv });
 } else {
   console.log("4/4 已跳过启动（--no-open）");
 }

@@ -197,7 +197,7 @@ Codex 的负载转成 dsh 的事件参数：`tool_name` → `exec.name`（`Bash`
 
 | dsh 服务 / 事件 | 落点 | 差别 |
 |---|---|---|
-| `tools/post-execute` 改写结果（accept 带 content / value、block） | 钩子里记下决定（按调用 id 落盘），之后每次经 Codex++ 代理的请求在网关里把这条工具输出换掉；钩子没跑到的结果网关补跑一次 | 只对经代理的请求生效；Codex 界面里显示的仍是原结果 |
+| `tools/post-execute` 改写结果（accept 带 content / value、block） | 每个插件包按会话、轮次和调用 id 保存决定，包括原样放行。网关还原对应的结果改写，只给本轮漏过钩子的调用补跑一次 | 改写只作用于经代理的请求。缺少会话 id 时，决定只在本次请求内生效。旧版仅按调用 id 保存的决定无法确认归属，升级后跳过 |
 | `agent/pre-step` 按步触发 | 第一步由 UserPromptSubmit 钩子处理；工具调用之后的每一步由网关请求中间件（`gateway/step.mjs`）触发，可拒绝这一步、可追加消息；钩子之外 `agent.inject` 排下的上下文也在这里带上 | 只对经代理的请求生效 |
 | `llm/stream`、`agent/assistant-stream` | 网关响应流中间件（`gateway/response.mjs`）：上游 Responses 事件翻成 dsh 流式块交给常驻进程里的插件，插件改写的文字增量换回去，收尾事件里的完整文本一并改；只观察时原样放行 | 只翻文字、推理、工具调用参数与用量；改写时 `*.done` 收尾事件等插件产出完再发 |
 | `schedule` | 记录存在插件数据目录（MCP 进程与常驻进程共用），配套拓展包的后台每分钟 tick，到点经 Codex++ 在会话里发起一轮；支持 after / at / every / daily / weekly / cron 与时区 | Codex++ 没在运行时不触发，不补跑 |
@@ -309,7 +309,7 @@ Codex 的负载转成 dsh 的事件参数：`tool_name` → `exec.name`（`Bash`
 | `registerOptions.when` | 经 Codex++ 代理的每一步请求里按这一步的 agent 与模型判断，不满足就从请求的 `tools` 去掉（同 dsh 每步解析工具集）；MCP 调用时也判断一次 | MCP 进程里没有 agent（Codex 的 MCP 调用不带会话）；判断出错按可用处理；直连请求里模型仍看得到工具，调用时才被拒 |
 | `exec.deferContext` | 插件自己的工具：推迟的上下文并进这次工具结果（模型紧跟着结果看到）；代为执行 Codex 的工具时并进钩子的补充上下文 | |
 | `sessionQuery.observeSession` | 会话在本进程的镜像里时给 `source: 'live'` 的切面（带投影的当前值），否则从 Codex 会话记录读 `prepared` 切面；`cursor` 为最后一个事件的 seq | 与 dsh 一样是切面，之后的变化用 `session/event` / `sessionProjections.onChanged` 跟 |
-| `agent/pre-step` 删改用户原话 | UserPromptSubmit 钩子里记下「原话 → 插件给的消息」（落盘），经 Codex++ 代理的请求里每次都把那条用户消息换掉 | 官方直连的请求不经代理，原话照旧 |
+| `agent/pre-step` 删改用户原话 | UserPromptSubmit 钩子按会话和轮次保存改写。网关核对原文和消息 id，缺少 id 时核对输入前缀摘要和轮次。保留原 id 的正文编辑会保留附件 | 官方直连时保留原话。历史压缩后无法确认归属的记录，以及旧版仅按原文保存的记录，都会跳过 |
 
 第九期之后，Codex++ 自己这一侧也补齐了：Rust 侧生效的内置功能可被拓展顶替（新增 `preload` / `launch` 两个时机），网关的请求转换、鉴权头、官方整理、请求日志都可由拓展接管，管理器页面可由拓展贡献与顶替，见 `2026-10-30-codexpp-extension-system-design.md`「补齐剩余差距」。
 

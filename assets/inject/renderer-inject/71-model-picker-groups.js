@@ -82,8 +82,6 @@
     previewModelSlug: "",
     /** 推理档位面板上次渲染指纹，没变就不重建。 */
     reasoningSignature: "",
-    /** 用户在右侧推理面板点击后的即时覆盖值（关闭菜单清空）。 */
-    selectedEffortOverride: "",
     viewMode: codexPlusModelPickerPreviousView?.mode === "list" ? "list" : "icons",
     viewLoaded: false,
     collapsed: new Set(codexPlusModelPickerPreviousView?.collapsed || []),
@@ -1694,9 +1692,33 @@
     return "";
   }
 
-  function codexPlusModelPickerFindReasoningTrigger() {
-    if (typeof document === "undefined" || typeof document.querySelector !== "function") return null;
-    return document.querySelector('[data-composer-navigation-target="reasoning"]') || null;
+  function codexPlusModelPickerControlVisible(node) {
+    return !!node?.isConnected && !node.hidden
+      && !node.closest('[hidden], [inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-codex-inactive-chat-pane]')
+      && visibleElement(node)
+      && node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+
+  function codexPlusModelPickerFindReasoningTrigger(list) {
+    if (!list?.isConnected) return null;
+    const composer = "[data-codex-composer-root], [data-composer-surface-variant]";
+    let owner = list.closest(composer);
+    if (!owner) {
+      // 原生菜单通常挂在 portal 下，从弹层与打开按钮的关联反查所属输入框。
+      const menu = list.closest('[role="menu"]');
+      const labels = (menu?.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
+      const openers = labels.map((id) => document.getElementById(id)).filter(Boolean);
+      if (menu?.id) openers.push(...document.querySelectorAll(`[aria-controls~="${cssEscapeValue(menu.id)}"]`));
+      const owners = new Set(openers.map((opener) => opener.closest(composer)).filter(Boolean));
+      if (owners.size) {
+        if (owners.size > 1 || !openers.some(codexPlusModelPickerControlVisible)) return null;
+        [owner] = owners;
+      }
+    }
+    const scope = owner || list.closest('[data-app-shell-active-page="true"]') || document;
+    const triggers = [...scope.querySelectorAll('[data-composer-navigation-target="reasoning"]')]
+      .filter(codexPlusModelPickerControlVisible);
+    return triggers.length === 1 ? triggers[0] : null;
   }
 
   function codexPlusModelPickerReadFiberReasoningFrom(node) {
@@ -1744,19 +1766,22 @@
     };
     if (propsKey) inspectProps(node[propsKey]);
     let fiber = fiberKey ? node[fiberKey] : null;
+    if (fiber?.alternate) {
+      let root = fiber;
+      while (root.return) root = root.return;
+      if (root.stateNode?.current === root.alternate) fiber = fiber.alternate;
+    }
     for (let depth = 0; fiber && depth < 28 && (!result.effort || (!result.setter && !result.onSelectPower)); depth += 1) {
       inspectProps(fiber.memoizedProps);
-      inspectProps(fiber.pendingProps);
       fiber = fiber.return;
     }
     return result;
   }
 
-  function codexPlusModelPickerReadFiberReasoning(list) {
+  function codexPlusModelPickerReadFiberReasoning(list, trigger) {
     const pickerRoot = list?.closest?.("[data-model-picker-view]") || list;
     const first = codexPlusModelPickerReadFiberReasoningFrom(pickerRoot);
     if (first.effort && (first.onSelectPower || first.setter)) return first;
-    const trigger = codexPlusModelPickerFindReasoningTrigger();
     const second = codexPlusModelPickerReadFiberReasoningFrom(trigger);
     return {
       effort: first.effort || second.effort || "",
@@ -1818,38 +1843,24 @@
     return result;
   }
 
-  function codexPlusModelPickerActiveEffort(list, entry, efforts) {
-    const state = codexPlusModelPickerGroupsState;
+  function codexPlusModelPickerActiveEffort(fiber, trigger, efforts) {
     const allowed = new Set(efforts.map((item) => item.value));
-    const fresh = Date.now() - (state.selectedEffortOverrideAt || 0) < 1500;
-    if (fresh && state.selectedEffortOverride && allowed.has(state.selectedEffortOverride)) {
-      return state.selectedEffortOverride;
-    }
-    const fiber = codexPlusModelPickerReadFiberReasoning(list);
     if (fiber.effort && allowed.has(fiber.effort)) return fiber.effort;
-    const trigger = codexPlusModelPickerFindReasoningTrigger();
     const triggerAttr = codexPlusModelPickerNormalizeEffort(trigger?.getAttribute?.("data-selected-reasoning-effort"));
-    if (triggerAttr && allowed.has(triggerAttr)) return triggerAttr;
-    try {
-      if (typeof codexPlusModelMetadata === "function" && entry?.slug) {
-        const def = codexPlusModelPickerNormalizeEffort(codexPlusModelMetadata(entry.slug)?.defaultReasoningEffort);
-        if (def && allowed.has(def)) return def;
-      }
-    } catch {}
-    if (allowed.has("medium")) return "medium";
-    return efforts[0]?.value || "";
+    return allowed.has(triggerAttr) ? triggerAttr : "";
   }
 
   function codexPlusModelPickerApplyEffort(list, effort) {
     const state = codexPlusModelPickerGroupsState;
-    state.selectedEffortOverride = effort;
-    state.selectedEffortOverrideAt = Date.now();
-    const fiber = codexPlusModelPickerReadFiberReasoning(list);
+    if (state.disposed || (state.activeList && state.activeList !== list) || !codexPlusModelPickerControlVisible(list)) return;
+    const trigger = codexPlusModelPickerFindReasoningTrigger(list);
+    const fiber = codexPlusModelPickerReadFiberReasoning(list, trigger);
     // 新版 Codex 合并弹窗通过 powerSelections + onSelectPower(selection) 切换推理强度。
     if (typeof fiber.onSelectPower === "function" && Array.isArray(fiber.powerSelections)) {
       const match = fiber.powerSelections.find(
         (item) => codexPlusModelPickerNormalizeEffort(item?.reasoningEffort) === effort,
       );
+      if (match?.isLocked) return;
       if (match) {
         try {
           fiber.onSelectPower(match);
@@ -1863,18 +1874,27 @@
         return;
       } catch {}
     }
-    const trigger = codexPlusModelPickerFindReasoningTrigger();
-    if (!trigger || typeof trigger.click !== "function") return;
+    if (!trigger || trigger.matches(':disabled, [aria-disabled="true"]') || typeof trigger.click !== "function") return;
     // 合并弹窗里的触发器本身就是当前这个菜单，不能点它导致把菜单关掉。
     if (trigger.getAttribute?.("aria-expanded") === "true") return;
+    const visibleMenus = () => [...document.querySelectorAll('[role="menu"]')].filter(codexPlusModelPickerControlVisible);
+    const existing = new Set(visibleMenus());
     trigger.click();
     let tries = 0;
     const pick = () => {
       tries += 1;
-      for (const menu of document.querySelectorAll('[role="menu"]')) {
-        if (menu.contains(list)) continue;
-        for (const item of menu.querySelectorAll('[role="menuitemradio"]')) {
-          if (codexPlusModelPickerNormalizeEffort(item.textContent) === effort) {
+      if (state.disposed || !codexPlusModelPickerControlVisible(trigger)) return;
+      const controlled = trigger.getAttribute("aria-controls");
+      const menus = visibleMenus().filter((menu) => {
+        if (menu.contains(list)) return false;
+        if (controlled) return !!menu.id && controlled.split(/\s+/).includes(menu.id);
+        const label = menu.getAttribute("aria-labelledby");
+        return label ? !!trigger.id && label.split(/\s+/).includes(trigger.id) : !existing.has(menu);
+      });
+      if (menus.length === 1) {
+        for (const item of menus[0].querySelectorAll('[role="menuitemradio"]')) {
+          if (codexPlusModelPickerNormalizeEffort(item.textContent) === effort
+              && !item.matches(':disabled, [aria-disabled="true"]') && codexPlusModelPickerControlVisible(item)) {
             item.click();
             return;
           }
@@ -1901,8 +1921,8 @@
       || allEntries.find((entry) => !entry.row.classList?.contains?.("codex-plus-model-group-collapsed"))
       || allEntries[0]
       || null;
-    const trigger = codexPlusModelPickerFindReasoningTrigger();
-    const fiber = codexPlusModelPickerReadFiberReasoning(list);
+    const trigger = codexPlusModelPickerFindReasoningTrigger(list);
+    const fiber = codexPlusModelPickerReadFiberReasoning(list, trigger);
     // 有原生档位时照滑杆显示（当前所选模型）；悬停预览只在拿不到原生数据时生效。
     const native = fiber.onSelectPower ? codexPlusModelPickerNativeEfforts(fiber) : null;
     const efforts = native ? native.efforts : codexPlusModelPickerEffortsFor(target);
@@ -1912,7 +1932,7 @@
       state.reasoningSignature = "";
       return;
     }
-    const activeEffort = codexPlusModelPickerActiveEffort(list, target, efforts);
+    const activeEffort = codexPlusModelPickerActiveEffort(fiber, trigger, efforts);
     const modelName = native?.modelName || target?.name || target?.label || "";
     const signature = JSON.stringify([modelName, activeEffort, efforts.map((item) => [item.value, item.label, !!item.locked])]);
     let pane = shell.querySelector(":scope > .codex-plus-model-reasoning");
@@ -2437,7 +2457,6 @@
     codexPlusModelPickerGroupsState.searchQuery = "";
     codexPlusModelPickerGroupsState.previewModelSlug = "";
     codexPlusModelPickerGroupsState.reasoningSignature = "";
-    codexPlusModelPickerGroupsState.selectedEffortOverride = "";
     codexPlusModelPickerGroupsState.signature = "";
     codexPlusModelPickerGroupsState.recentsSignature = "";
     codexPlusModelPickerGroupsState.patchedLists.delete(list);

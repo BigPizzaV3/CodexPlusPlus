@@ -1,4 +1,6 @@
 //! 仅修复可从 rollout 交叉验证的原生用户消息投影，不发送消息或修改原始记录。
+mod history;
+
 use crate::rollout::{self, RolloutOwner};
 use crate::session_index_scan::{Candidate, ScanResult, scan_reader};
 use anyhow::{Context, bail};
@@ -240,15 +242,17 @@ fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
     Ok(reader.stamp(&metadata))
 }
 
-fn scan_source(path: &Path) -> anyhow::Result<(ScanResult, String)> {
+fn scan_source(path: &Path, segment: Option<&rollout::Segment>) -> anyhow::Result<(ScanResult, String)> {
     let metadata = source_metadata_stamp(path)?;
     let mut reader = SourceReader::open(path)?;
     let scanned = if rollout::compressed(path) {
         let decoder = zstd::stream::read::Decoder::new(&mut reader)?;
-        scan_reader(BufReader::with_capacity(64 * 1024, decoder))?
+        scan_reader(BufReader::with_capacity(64 * 1024, decoder), segment)?
     } else {
-        scan_reader(BufReader::with_capacity(64 * 1024, &mut reader))?
+        scan_reader(BufReader::with_capacity(64 * 1024, &mut reader), segment)?
     };
+    // 候选只来自当前继承的前缀；并发复核仍使用整个原始文件（含压缩数据）的指纹。
+    std::io::copy(&mut reader, &mut std::io::sink())?;
     if source_metadata_stamp(path)? != metadata {
         bail!("文件扫描期间仍在写入，将在下次检查");
     }
@@ -905,7 +909,28 @@ fn inspect_with_source(
                 && b.started_at <= b.completed_at
                 && matches!(b.status.as_str(), "completed" | "failed" | "interrupted")
             {
-                let conflicting: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM thread_turns WHERE turn_id=?2 OR (thread_id=?1 AND rollout_ordinal=?3)) OR EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND (turn_id=?2 OR rollout_ordinal=?4 OR item_id=?5))",params![c.thread,c.turn,b.start_ordinal,position,c.projection.as_ref().map(|(id,_)|id)],|r|r.get(0))?;
+                let can_restore: bool = db.query_row(
+                    "SELECT COUNT(*)=6 FROM pragma_table_info('thread_turns')
+                     WHERE name IN ('rollout_ordinal','rollout_end_ordinal','started_at',
+                                    'completed_at','duration_ms','error_json')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !can_restore {
+                    return Ok(action);
+                }
+                let conflicting: bool = db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM thread_turns WHERE turn_id=?2 OR
+                             (thread_id=?1 AND rollout_ordinal<=?4
+                              AND COALESCE(rollout_end_ordinal, rollout_ordinal)>=?3)
+                     ) OR EXISTS(
+                         SELECT 1 FROM thread_items WHERE thread_id=?1
+                             AND (turn_id=?2 OR rollout_ordinal BETWEEN ?3 AND ?4 OR item_id=?5)
+                     )",
+                    params![c.thread, c.turn, b.start_ordinal, b.end_ordinal, c.projection.as_ref().map(|(id, _)| id)],
+                    |row| row.get(0),
+                )?;
                 if !conflicting {
                     return Ok(Action::RestoreTurn);
                 }
@@ -1005,7 +1030,8 @@ fn repair_session_index_observed(
     let files = rollout::files(&home)?;
     let tombstones = crate::provider_sync::load_thread_tombstones(&home);
     let mut candidates = Vec::new();
-    let owners = rollout::recorded_owners(&home)?;
+    let mut pending_observations = Vec::new();
+    let mut history = history::RepairHistory::load(&home, &files, &mut pending_observations)?;
     let mut turn_owners: HashMap<String, HashSet<String>> = HashMap::new();
     {
         let mut stmt = db.prepare("SELECT thread_id,turn_id FROM thread_turns")?;
@@ -1016,9 +1042,8 @@ fn repair_session_index_observed(
     }
     let mut source_times: HashMap<(String, String, i64), i64> = HashMap::new();
     let mut source_fingerprints = HashMap::<PathBuf, String>::new();
-    let mut thread_sources = HashMap::<String, HashSet<PathBuf>>::new();
+    let mut thread_sources = history.thread_sources();
     let mut verified_sources = HashSet::new();
-    let mut pending_observations = Vec::new();
     let cache_tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let live = files.iter().map(|path| path.to_string_lossy()).collect::<HashSet<_>>();
     let cached_paths = cache_tx.prepare("SELECT path FROM files")?
@@ -1031,8 +1056,18 @@ fn repair_session_index_observed(
     }
     for path in files {
         report.scanned_files += 1;
+        if history.excluded.contains(&path) {
+            cache_tx.execute("DELETE FROM files WHERE path = ?1", [path.to_string_lossy().as_ref()])?;
+            continue;
+        }
+        let segment = history.segments.get(&path);
+        let owner = history.owners.get(&path).cloned().unwrap_or(RolloutOwner::Absent);
         let result: anyhow::Result<ScanResult> = (|| {
             let metadata = source_metadata_stamp(&path)?;
+            // 子片可能改变父片的有效区间，即使父片本身字节完全相同也不能复用旧候选。
+            let range = segment.map(|part| format!(
+                "history:{}:{:?}:{:?}:", part.start_ordinal, part.end_ordinal, part.end_byte
+            )).unwrap_or_default();
             let key = path.to_string_lossy();
             let cached: Option<(String, String)> = cache_tx
                 .query_row(
@@ -1041,42 +1076,54 @@ fn repair_session_index_observed(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            if let Some((stamp, raw)) = cached
+            if let Some((cached_stamp, raw)) = cached
+                && let Some(stamp) = cached_stamp.strip_prefix(&range)
                 && stamp.starts_with(&metadata)
                 && source_fingerprint(&path)? == stamp
                 && let Ok(items) = serde_json::from_str::<ScanResult>(&raw)
             {
                 report.cached_files += 1;
-                source_fingerprints.insert(path.clone(), stamp);
+                source_fingerprints.insert(path.clone(), stamp.to_owned());
                 return Ok(items);
             }
-            let (items, stamp) = scan_source(&path)?;
+            let (items, stamp) = scan_source(&path, segment)?;
             cache_tx.execute(
                 "INSERT OR REPLACE INTO files VALUES(?1,?2,?3)",
-                params![key, stamp, serde_json::to_string(&items)?],
+                params![key, format!("{range}{stamp}"), serde_json::to_string(&items)?],
             )?;
             source_fingerprints.insert(path.clone(), stamp);
             Ok(items)
         })();
+        let chain_owner = match &owner {
+            RolloutOwner::Known(id) if segment.is_some() => Some(id.clone()),
+            _ => None,
+        };
+        if result.is_err() && let Some(id) = &chain_owner {
+            history.blocked.insert(id.clone());
+        }
         match result {
             Ok(scanned) => {
                 for message in scanned.issues {
                     issue(&mut report, format!("{}：{message}", path.display()));
                 }
                 let mut items = scanned.candidates;
-                let owner = fs::canonicalize(&path)
-                    .ok()
-                    .map(|p| owners.get(&p).cloned().unwrap_or(RolloutOwner::Absent))
-                    .unwrap_or(RolloutOwner::Absent);
                 // 目录表可能仅指向当前分片而保留父任务 ID，原生完成事件证据优先。
                 // 如证据仍指向别的 owner，整文件保留待核查，禁止重复补到目录 owner。
                 let owner = match resolve_owner(&db, &path, &items, owner, &turn_owners) {
                     Ok(owner) => owner,
                     Err(error) => {
+                        if let Some(id) = &chain_owner {
+                            history.blocked.insert(id.clone());
+                        }
                         issue(&mut report, format!("{}：{error}", path.display()));
                         continue;
                     }
                 };
+                if let Some(id) = &chain_owner && owner.as_ref() != Some(id) {
+                    history.blocked.insert(id.clone());
+                    issue(&mut report, format!("{}：续接分片与原生轮次归属不符", path.display()));
+                    continue;
+                }
                 if owner.as_ref().is_some_and(|id| tombstones.contains(id))
                     || items.iter().any(|item| tombstones.contains(&item.thread))
                 {
@@ -1144,6 +1191,7 @@ fn repair_session_index_observed(
             Err(error) => issue(&mut report, format!("{}：{}", path.display(), error)),
         }
     }
+    candidates.retain(|item| !history.blocked.contains(&item.thread));
     // 同目标优先保留已有原生投影；尚未恢复时才选择最早分片。
     candidates = deduplicate_goals(&db, candidates)?;
     candidates
@@ -1177,20 +1225,21 @@ fn repair_session_index_observed(
             _ => pending.push(c),
         }
     }
+    let mut write_threads = HashSet::new();
     if !pending.is_empty() {
         pending.append(&mut waiting);
         pending
             .sort_by(|a, b| (&a.thread, &a.turn, a.ordinal).cmp(&(&b.thread, &b.turn, b.ordinal)));
-        let write_threads: HashSet<_> = pending.iter().map(|candidate| &candidate.thread).collect();
+        write_threads.extend(pending.iter().map(|candidate| candidate.thread.clone()));
         let write_sources: HashSet<_> = write_threads
             .iter()
-            .filter_map(|thread| thread_sources.get(*thread))
+            .filter_map(|thread| thread_sources.get(thread))
             .flatten()
             .cloned()
             .collect();
         source_fingerprints.retain(|path, _| write_sources.contains(path));
         observe(RepairStage::Scanned);
-        let changed = changed_sources(&source_fingerprints);
+        let changed = history.changed(&home, &write_threads, &source_fingerprints)?;
         if !changed.is_empty() {
             abort_for_sources(
                 &mut report,
@@ -1208,7 +1257,7 @@ fn repair_session_index_observed(
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let before_tx_report = report.clone();
         observe(RepairStage::Locked);
-        let changed = changed_sources(&source_fingerprints);
+        let changed = history.changed(&home, &write_threads, &source_fingerprints)?;
         if changed.is_empty() {
             for c in pending {
                 // 获取写锁后重新核验，避免扫描与写入之间原生进程已补齐消息。
@@ -1238,7 +1287,7 @@ fn repair_session_index_observed(
                 }
             }
             observe(RepairStage::Applied);
-            let changed_after_apply = changed_sources(&source_fingerprints);
+            let changed_after_apply = history.changed(&home, &write_threads, &source_fingerprints)?;
             if changed_after_apply.is_empty() {
                 tx.commit()?;
             } else {

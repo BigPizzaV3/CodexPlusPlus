@@ -538,9 +538,17 @@ interface CodexPlusSession {
   gitBranch: string;
 }
 
-/** 会话事件日志里的一条。 */
-interface CodexPlusSessionEvent {
-  type: "turn/start" | "user/message" | "assistant/message" | "assistant/reasoning" | "tool/call" | "tool/result";
+/** rollout 的原始用量字段，旧事件可能只记录了总数。 */
+interface CodexPlusSessionTokenUsage {
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+  reasoning_output_tokens?: number;
+  total_tokens?: number;
+}
+
+/** 会话事件日志里的一条。既有的可选字段允许在判断 type 前读取。 */
+type CodexPlusSessionEvent = {
   seq: number;
   time: string;
   data: {
@@ -553,7 +561,22 @@ interface CodexPlusSessionEvent {
     input?: string;
     output?: string;
   };
-}
+} & (
+  | { type: "turn/start" }
+  | { type: "user/message" }
+  | { type: "assistant/message" }
+  | { type: "assistant/reasoning" }
+  | { type: "tool/call" }
+  | { type: "tool/result" }
+  | { type: "turn/complete"; data: { durationMs: number | null; lastMessage: string } }
+  | { type: "turn/aborted"; data: { reason: string | null } }
+  | { type: "token/usage"; data: {
+      total: CodexPlusSessionTokenUsage | null;
+      last: CodexPlusSessionTokenUsage | null;
+      contextWindow: number | null;
+    } }
+  | { type: "session/compacted" }
+);
 
 /** 内置的只读会话查询服务（inject: ["sessionQuery"]；后台与模型工具的上下文里也有）。 */
 interface CodexPlusSessionQuery {
@@ -571,8 +594,12 @@ interface CodexPlusSessionQuery {
   readEventsSince(query: { sessionId: string; seq: number; limit?: number }): Promise<CodexPlusSessionEvent[]>;
   /** 把事件日志折叠成状态。 */
   project<S>(id: string, reducer: { init?: S | (() => S); apply(state: S, event: CodexPlusSessionEvent): S | undefined }): Promise<S>;
-  /** 订阅新事件（默认从当前末尾开始），返回撤销函数。 */
-  observeSession(id: string, handler: (event: CodexPlusSessionEvent) => void, options?: { intervalMs?: number; fromSeq?: number }): CodexPlusDispose;
+  /** 订阅新事件（默认从当前末尾开始），日志截短或替换后可通过 onReset 得知续读位置。 */
+  observeSession(id: string, handler: (event: CodexPlusSessionEvent) => void, options?: {
+    intervalMs?: number;
+    fromSeq?: number;
+    onReset?: (reset: { sessionId: string; fromSeq: number; nextSeq: number }) => void;
+  }): CodexPlusDispose;
   /** 订阅全部会话的新事件，返回撤销函数。后台里可另给 onStatus。 */
   observeAll(handler: (event: CodexPlusSessionEvent, meta: { sessionId: string }) => void, options?: { intervalMs?: number; onStatus?: (status: CodexPlusAgentStatus) => void }): CodexPlusDispose;
 }

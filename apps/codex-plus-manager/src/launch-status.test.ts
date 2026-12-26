@@ -64,6 +64,14 @@ test("launch status surfaces current background failures", () => {
   );
 });
 
+test("降级运行后进程意外退出也提示一次", () => {
+  const stopped = { status: "stopped", started_at_ms: 102, message: "stopped" };
+  const first = classifyCodexExitNotice("running_degraded", stopped, null, null);
+  assert.equal(first.kind, "unexpected_stop");
+  assert.equal(classifyCodexExitNotice("running_degraded", stopped, null, first.nextHandledTerminalKey).kind, "none");
+  assert.equal(classifyCodexExitNotice("running_degraded", { ...stopped, phase: "user_stopped" }, null, null).kind, "none");
+});
+
 test("codex auto-update handover does not trigger unexpected stop notice (#3823)", () => {
   // 场景 1：launcher 已识别退出码 0 + 新版本 Codex 运行并写入 phase = updated_handover
   const handover = classifyCodexExitNotice(

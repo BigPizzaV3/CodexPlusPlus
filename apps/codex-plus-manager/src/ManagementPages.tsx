@@ -232,7 +232,8 @@ type McpEditorResult = {
 type McpEditorState = { row?: McpRow; results?: Record<string, McpEditorResult> };
 
 /** Codex 走公共配置；其它 Agent 由后端根据注册的配置路径转换格式并在写前备份。 */
-export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
+export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers, mcpImportRevision }: {
+  mcpImportRevision?: number;
   imageSettingsRequested?: boolean; onImageRequestHandled?: () => void;
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string, options?: McpSaveOptions) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
@@ -293,7 +294,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
     setAgentErrors(errors);
     setAgentsLoading(false);
   };
-  useEffect(() => { void loadAgents(remoteAgents); }, [remoteAgents]);
+  useEffect(() => { void loadAgents(remoteAgents); }, [remoteAgents, mcpImportRevision]);
   const writable = agents.filter(id => id === "codex" || (!agentsLoading && remoteAgents.includes(id)
     && agentConfigs[id]?.configPath === managementAgents.find(agent => agent.id === id)?.mcp));
   const unavailable = (id: string) => !writable.includes(id) ? agentErrors[id] || (remoteAgents.includes(id)
@@ -367,11 +368,11 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
     }
     const result = await invoke<Result & { config?: AgentMcpConfig; backupPath?: string }>("save_agent_mcp", {
       agent, id, tomlBody: body, configPath: agentConfigs[agent].configPath,
-      enabled: options?.enabled, toggleOnly: options?.toggleOnly,
+      enabled: options?.enabled, toggleOnly: options?.toggleOnly, createOnly: options?.createOnly,
     });
-    if (!succeeded(result)) { await notify("MCP", result.message, "failed"); return false; }
     const config = result.config;
     if (config) setAgentConfigs((old) => ({ ...old, [agent]: config }));
+    if (!succeeded(result)) { await notify("MCP", result.message, "failed"); return false; }
     return true;
   };
   const toggle = (row: McpRow, agent: McpAgentId) => {
@@ -386,8 +387,15 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
     }
     void write(() => writeAgent(agent, row.id, entry.tomlBody, { enabled: !entry.enabled, toggleOnly: true }));
   };
-  const saveEditor = (id: string, body: string, targets: McpAgentId[]) => write(async () => {
+  const saveEditor = (id: string, body: string, targets: McpAgentId[], newEnabled?: boolean) => write(async () => {
     if (!editor || !targets.length) return false;
+    const edited = editedEnabledState(editor.row?.body, body);
+    const initialEnabled = newEnabled ?? edited ?? true;
+    if (!editor.row && !initialEnabled && targets.includes("claude")) {
+      await notify("Claude Code", t("跳过停用项，保留本机配置"), "unsupported");
+      targets = targets.filter(agent => agent !== "claude");
+      if (!targets.length) return false;
+    }
     // 只复用这个弹窗中、同一目标和同一份草稿的写入结果。改过内容仍须走同名检查。
     const targetPath = (agent: McpAgentId) => managementAgents.find(item => item.id === agent)?.mcp;
     const previousResult = (agent: McpAgentId) => {
@@ -403,17 +411,19 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
         }
       }
     }
-    const edited = editedEnabledState(editor.row?.body, body);
     for (const agent of targets) {
       const prior = previousResult(agent);
       if (prior?.state === "saved") continue;
-      // 编辑同名服务时各自保留启停状态。Codex 允许在 TOML 里显式修改启停（#3115）。
+      // 新建时各目标都遵循表体的启停设置。编辑已有服务器时保留各自的开关（#3115）。
       const previous = editor.row?.byAgent[agent];
-      const enabled = agent === "codex" && edited !== undefined ? edited : previous?.enabled ?? true;
+      const enabled = !editor.row
+        ? initialEnabled
+        : agent === "codex" && edited !== undefined ? edited : previous?.enabled ?? true;
       const result: McpEditorResult = prior ? { ...prior } : { id, body, path: targetPath(agent), state: "failed" };
       try {
         const saved = await writeAgent(agent, id, body, {
           enabled,
+          createOnly: !editor.row,
           retrySyncContents: prior?.retrySyncContents,
           onSyncFailed: (contents) => {
             result.state = "syncFailed";
@@ -655,7 +665,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
         const body = copyTarget.row.byAgent[source]!.tomlBody;
         const incompatible = managementAgents.find(item => item.id === copyTarget.agent)?.localOnly && /^url\s*=/m.test(body);
         return <Action key={source} disabled={busy || incompatible} title={incompatible ? t("仅支持本地命令") : undefined} onClick={() => void write(async () => {
-          const saved = await writeAgent(copyTarget.agent, copyTarget.row.id, body, { enabled: true });
+          const saved = await writeAgent(copyTarget.agent, copyTarget.row.id, body, { enabled: true, createOnly: true });
           if (saved) setCopyTarget(null);
           return saved;
         })}>{agentLabel(source)}</Action>;
@@ -925,17 +935,20 @@ type Pair = { key: string; value: string };
 type McpForm = { transport: "stdio" | "http"; command: string; args: string[]; env: Pair[]; cwd: string; url: string; httpHeaders: Pair[]; bearerToken: string; startupTimeoutSec: string; enabled: boolean; extraToml: string };
 const emptyMcp = (): McpForm => ({ transport: "stdio", command: "", args: [], env: [], cwd: "", url: "", httpHeaders: [], bearerToken: "", startupTimeoutSec: "", enabled: true, extraToml: "" });
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) { return <label className="mg-field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>; }
-function PairEditor({ label, pairs, onChange }: { label: string; pairs: Pair[]; onChange: (pairs: Pair[]) => void }) {
-  return <section className="mg-field"><div className="mg-field-heading"><span>{label}</span><IconAction label={t("添加字段")} onClick={() => onChange([...pairs, { key: "", value: "" }])}><Plus size={15} /></IconAction></div>{pairs.map((pair, index) => <div className="mg-pair" key={index}><input aria-label={`${label} ${t("键名")} ${index + 1}`} placeholder="KEY" value={pair.key} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, key: e.target.value } : p))} /><input aria-label={`${label} ${t("值")} ${index + 1}`} placeholder={t("值")} value={pair.value} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, value: e.target.value } : p))} /><IconAction label={t("移除字段")} onClick={() => onChange(pairs.filter((_, i) => i !== index))}><X size={14} /></IconAction></div>)}</section>;
+function PairEditor({ label, pairs, disabled, onChange }: { label: string; pairs: Pair[]; disabled: boolean; onChange: (pairs: Pair[]) => void }) {
+  return <section className="mg-field"><div className="mg-field-heading"><span>{label}</span><IconAction disabled={disabled} label={t("添加字段")} onClick={() => onChange([...pairs, { key: "", value: "" }])}><Plus size={15} /></IconAction></div>{pairs.map((pair, index) => <div className="mg-pair" key={index}><input disabled={disabled} aria-label={`${label} ${t("键名")} ${index + 1}`} placeholder="KEY" value={pair.key} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, key: e.target.value } : p))} /><input disabled={disabled} aria-label={`${label} ${t("值")} ${index + 1}`} placeholder={t("值")} value={pair.value} onChange={(e) => onChange(pairs.map((p, i) => i === index ? { ...p, value: e.target.value } : p))} /><IconAction disabled={disabled} label={t("移除字段")} onClick={() => onChange(pairs.filter((_, i) => i !== index))}><X size={14} /></IconAction></div>)}</section>;
 }
 /** `present` 为 null 表示新建：可勾选写入哪些 Agent；编辑时只同步到已有这台服务器的可见 Agent。 */
-function McpEditor({ entry, kind, present, hiddenAffected = [], agents, localOnly = [], results, onClose, onSave, notify, busy }: { entry?: ContextEntry; kind: "mcp" | "plugin"; present: McpAgentId[] | null; hiddenAffected?: McpAgentId[]; agents: McpAgentId[]; localOnly?: string[]; results?: McpEditorState["results"]; onClose: () => void; onSave: (id: string, body: string, targets: McpAgentId[]) => Promise<boolean>; notify: Notify; busy: boolean }) {
+function McpEditor({ entry, kind, present, hiddenAffected = [], agents, localOnly = [], results, onClose, onSave, notify, busy }: { entry?: ContextEntry; kind: "mcp" | "plugin"; present: McpAgentId[] | null; hiddenAffected?: McpAgentId[]; agents: McpAgentId[]; localOnly?: string[]; results?: McpEditorState["results"]; onClose: () => void; onSave: (id: string, body: string, targets: McpAgentId[], newEnabled?: boolean) => Promise<boolean>; notify: Notify; busy: boolean }) {
   const [id, setId] = useState(entry?.id || ""); const [form, setForm] = useState<McpForm>(emptyMcp);
   const [selected, setSelected] = useState<McpAgentId[]>(() => agents.slice(0, 1));
   const targets = present ?? agents.filter(agent => selected.includes(agent));
   const [body, setBody] = useState(entry?.tomlBody || ""); const [mode, setMode] = useState<"form" | "toml">(kind === "plugin" ? "toml" : "form");
   const [showToken, setShowToken] = useState(false);
   const [error, setError] = useState(""); const [loading, setLoading] = useState(Boolean(entry && kind === "mcp")); const [saving, setSaving] = useState(false);
+  const [converting, setConverting] = useState(false);
+  const operation = useRef(false);
+  const editLocked = busy || loading || saving || converting;
   const loadBody = async (value: string) => {
     const result = await invoke<Result & { form: McpForm }>("parse_mcp_entry", { tomlBody: value });
     if (!succeeded(result) || !result.form) throw new Error(result.message || t("无法解析这个 MCP 配置")); setForm(result.form); setBody(value);
@@ -946,7 +959,13 @@ function McpEditor({ entry, kind, present, hiddenAffected = [], agents, localOnl
   const commandSequence = useRef(0);
   useEffect(() => { commandSequence.current++; setCommandCheck(null); setCheckingCommand(false); }, [form]);
   useEffect(() => () => { commandSequence.current++; }, []);
-  const update = (patch: Partial<McpForm>) => { commandSequence.current++; setCheckingCommand(false); setCommandCheck(null); setForm((old) => ({ ...old, ...patch })); };
+  const update = (patch: Partial<McpForm>) => {
+    if (operation.current || editLocked) return;
+    commandSequence.current++;
+    setCheckingCommand(false);
+    setCommandCheck(null);
+    setForm((old) => ({ ...old, ...patch }));
+  };
   const checkCommand = async () => {
     const sequence = ++commandSequence.current; setCheckingCommand(true); setCommandCheck(null);
     try {
@@ -957,15 +976,18 @@ function McpEditor({ entry, kind, present, hiddenAffected = [], agents, localOnl
     finally { if (sequence === commandSequence.current) setCheckingCommand(false); }
   };
   const switchMode = async (next: "form" | "toml") => {
-    if (next === mode) return;
+    if (next === mode || editLocked || operation.current) return;
+    operation.current = true;
+    setConverting(true);
     try {
       if (next === "form") await loadBody(body);
       else { const result = await invoke<Result & { tomlBody: string }>("build_mcp_entry", { form }); if (!succeeded(result)) throw new Error(result.message); setBody(result.tomlBody); }
       setMode(next); setError("");
     } catch (e) { setError(String(e)); }
+    finally { operation.current = false; setConverting(false); }
   };
   const save = async () => {
-    if (saving || busy || loading || !targets.length) return;
+    if (editLocked || operation.current || !targets.length) return;
     if (mode === "form") {
       if (form.transport === "stdio" && !form.command.trim()) {
         setError(t("请填写启动命令。"));
@@ -976,46 +998,47 @@ function McpEditor({ entry, kind, present, hiddenAffected = [], agents, localOnl
         return;
       }
     }
+    operation.current = true;
     setSaving(true); setError("");
     try {
       let next = body;
       if (mode === "form") { const result = await invoke<Result & { tomlBody: string }>("build_mcp_entry", { form }); if (!succeeded(result)) throw new Error(result.message); next = result.tomlBody; }
       const limited = targets.filter(agent => localOnly.includes(agent));
-      if (limited.length) {
-        let transport = form.transport;
-        if (mode === "toml") {
-          const result = await invoke<Result & { form: McpForm }>("parse_mcp_entry", { tomlBody: next });
-          if (!succeeded(result)) throw new Error(result.message);
-          transport = result.form.transport;
-        }
-        if (transport === "http") {
-          setError(`${limited.map(agentLabel).join(t("、"))}: ${t("仅支持本地命令")}`);
-          return;
-        }
+      // 新建时由后端解析根级开关，保留带转义的键及旧版 disabled 的语义。
+      let parsed = form;
+      if (kind === "mcp" && mode === "toml" && (!entry || limited.length)) {
+        const result = await invoke<Result & { form: McpForm }>("parse_mcp_entry", { tomlBody: next });
+        if (!succeeded(result) || !result.form) throw new Error(result.message);
+        parsed = result.form;
       }
-      await onSave(id.trim(), next, targets);
-    } catch (e) { setError(String(e)); await notify("MCP", String(e), "failed"); } finally { setSaving(false); }
+      if (limited.length && parsed.transport === "http") {
+        setError(`${limited.map(agentLabel).join(t("、"))}: ${t("仅支持本地命令")}`);
+        return;
+      }
+      await onSave(id.trim(), next, targets, entry ? undefined : parsed.enabled);
+    } catch (e) { setError(String(e)); await notify("MCP", String(e), "failed"); }
+    finally { operation.current = false; setSaving(false); }
   };
-  return <ManagementDrawer modal="form" closeDisabled={saving || busy} dismissOnBackdrop={false} title={entry ? t("编辑 MCP 服务器") : t("添加 MCP 服务器")} onClose={() => { if (!saving) onClose(); }} footer={<><Action onClick={onClose} disabled={saving || busy}>{t("取消")}</Action><Action primary disabled={!id.trim() || !targets.length || saving || busy || loading} onClick={() => void save()}>{saving || busy ? t("保存中…") : t("保存")}</Action></>}>
-    <div className="mg-mcp-head"><Field label={t("服务器 ID")} hint={t("唯一标识，添加后不可更改。") }><input data-autofocus="" value={id} disabled={Boolean(entry)} onChange={(e) => setId(e.target.value)} placeholder="context7" /></Field>
-      {kind === "mcp" && <div aria-label={t("编辑模式")} className="mg-tabs" onKeyDown={onTabListKeyDown} role="tablist"><button aria-selected={mode === "form"} data-active={mode === "form"} disabled={loading || saving} onClick={() => void switchMode("form")} role="tab" tabIndex={mode === "form" ? 0 : -1} type="button">{t("表单")}</button><button aria-selected={mode === "toml"} data-active={mode === "toml"} disabled={loading || saving} onClick={() => void switchMode("toml")} role="tab" tabIndex={mode === "toml" ? 0 : -1} type="button">TOML</button></div>}</div>
-    {loading ? <p role="status">{t("正在读取配置…")}</p> : mode === "toml" ? <Field label={t("配置内容")} hint={t("保留自定义字段，保存时由 Codex 配置解析器校验。") }><textarea className="mg-code" value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} rows={16} /></Field> : <>
-      <div className="mg-mcp-row mg-mcp-transport"><section className="mg-field"><span>{t("传输类型")}</span><AppSelect ariaLabel={t("传输类型")} onChange={(next) => update({ transport: next })} options={[{ value: "stdio", label: "stdio" }, { value: "http", label: "HTTP / SSE" }] as { value: McpForm["transport"]; label: string }[]} value={form.transport} /></section>
-        {form.transport === "stdio" ? <Field label={t("启动命令")}><div className="mg-input-action"><input required value={form.command} onChange={(e) => update({ command: e.target.value })} placeholder="npx" /><Action disabled={checkingCommand || saving || busy || !form.command.trim()} onClick={() => void checkCommand()}>{checkingCommand ? t("正在检查…") : t("检查启动路径")}</Action></div></Field> : <Field label="URL"><input required value={form.url} onChange={(e) => update({ url: e.target.value })} placeholder="https://example.com/mcp" /></Field>}</div>
+  return <ManagementDrawer modal="form" closeDisabled={editLocked} dismissOnBackdrop={false} title={entry ? t("编辑 MCP 服务器") : t("添加 MCP 服务器")} onClose={() => { if (!editLocked) onClose(); }} footer={<><Action onClick={onClose} disabled={editLocked}>{t("取消")}</Action><Action primary disabled={!id.trim() || !targets.length || editLocked} onClick={() => void save()}>{saving || busy ? t("保存中…") : t("保存")}</Action></>}>
+    <div className="mg-mcp-head"><Field label={t("服务器 ID")} hint={t("唯一标识，添加后不可更改。") }><input data-autofocus="" value={id} disabled={editLocked || Boolean(entry)} onChange={(e) => setId(e.target.value)} placeholder="context7" /></Field>
+      {kind === "mcp" && <div aria-label={t("编辑模式")} className="mg-tabs" onKeyDown={onTabListKeyDown} role="tablist"><button aria-selected={mode === "form"} data-active={mode === "form"} disabled={editLocked} onClick={() => void switchMode("form")} role="tab" tabIndex={mode === "form" ? 0 : -1} type="button">{t("表单")}</button><button aria-selected={mode === "toml"} data-active={mode === "toml"} disabled={editLocked} onClick={() => void switchMode("toml")} role="tab" tabIndex={mode === "toml" ? 0 : -1} type="button">TOML</button></div>}</div>
+    {loading ? <p role="status">{t("正在读取配置…")}</p> : mode === "toml" ? <Field label={t("配置内容")} hint={t("保留自定义字段，保存时由 Codex 配置解析器校验。") }><textarea disabled={editLocked} className="mg-code" value={body} onChange={(e) => { if (!operation.current && !editLocked) setBody(e.target.value); }} spellCheck={false} rows={16} /></Field> : <>
+      <div className="mg-mcp-row mg-mcp-transport"><section className="mg-field"><span>{t("传输类型")}</span><AppSelect disabled={editLocked} ariaLabel={t("传输类型")} onChange={(next) => update({ transport: next })} options={[{ value: "stdio", label: "stdio" }, { value: "http", label: "HTTP / SSE" }] as { value: McpForm["transport"]; label: string }[]} value={form.transport} /></section>
+        {form.transport === "stdio" ? <Field label={t("启动命令")}><div className="mg-input-action"><input disabled={editLocked} required value={form.command} onChange={(e) => update({ command: e.target.value })} placeholder="npx" /><Action disabled={checkingCommand || editLocked || !form.command.trim()} onClick={() => void checkCommand()}>{checkingCommand ? t("正在检查…") : t("检查启动路径")}</Action></div></Field> : <Field label="URL"><input disabled={editLocked} required value={form.url} onChange={(e) => update({ url: e.target.value })} placeholder="https://example.com/mcp" /></Field>}</div>
       {form.transport === "stdio" ? <>
-        {commandCheck && <div role="status" className="mg-notice"><p>{t(commandCheck.message)}</p>{commandCheck.replacementCommand && <><code>{commandCheck.replacementCommand}</code><Action onClick={() => update({ command: commandCheck.replacementCommand! })}>{t("将新入口放入草稿")}</Action><small>{t("检查不会重启 MCP；确认草稿后再保存。")}</small></>}</div>}
-        <Field label={t("命令参数")} hint={t("每行一个参数。") }><textarea className="mg-code" rows={3} value={form.args.join("\n")} onChange={(e) => update({ args: e.target.value.split("\n") })} placeholder={'-y\n@upstash/context7-mcp'} /></Field>
-        <PairEditor label={t("环境变量")} pairs={form.env} onChange={(env) => update({ env })} />
-        <div className="mg-mcp-row"><Field label={t("工作目录")}><input value={form.cwd} onChange={(e) => update({ cwd: e.target.value })} placeholder={t("可选")} /></Field><Field label={t("启动超时（秒）")}><input inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
+        {commandCheck && <div role="status" className="mg-notice"><p>{t(commandCheck.message)}</p>{commandCheck.replacementCommand && <><code>{commandCheck.replacementCommand}</code><Action disabled={editLocked} onClick={() => update({ command: commandCheck.replacementCommand! })}>{t("将新入口放入草稿")}</Action><small>{t("检查不会重启 MCP；确认草稿后再保存。")}</small></>}</div>}
+        <Field label={t("命令参数")} hint={t("每行一个参数。") }><textarea disabled={editLocked} className="mg-code" rows={3} value={form.args.join("\n")} onChange={(e) => update({ args: e.target.value === "" ? [] : e.target.value.split("\n") })} placeholder={'-y\n@upstash/context7-mcp'} /></Field>
+        <PairEditor disabled={editLocked} label={t("环境变量")} pairs={form.env} onChange={(env) => update({ env })} />
+        <div className="mg-mcp-row"><Field label={t("工作目录")}><input disabled={editLocked} value={form.cwd} onChange={(e) => update({ cwd: e.target.value })} placeholder={t("可选")} /></Field><Field label={t("启动超时（秒）")}><input disabled={editLocked} inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
       </> : <>
-        <PairEditor label="HTTP Headers" pairs={form.httpHeaders} onChange={(httpHeaders) => update({ httpHeaders })} />
-        <div className="mg-mcp-row"><Field label="Bearer Token"><div className="mg-input-action"><input type={showToken ? "text" : "password"} value={form.bearerToken} onChange={(e) => update({ bearerToken: e.target.value })} /><IconAction label={showToken ? t("隐藏 Token") : t("显示 Token")} onClick={() => setShowToken((old) => !old)}>{showToken ? <EyeOff size={15} /> : <Eye size={15} />}</IconAction></div></Field><Field label={t("启动超时（秒）")}><input inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
+        <PairEditor disabled={editLocked} label="HTTP Headers" pairs={form.httpHeaders} onChange={(httpHeaders) => update({ httpHeaders })} />
+        <div className="mg-mcp-row"><Field label="Bearer Token"><div className="mg-input-action"><input disabled={editLocked} type={showToken ? "text" : "password"} value={form.bearerToken} onChange={(e) => update({ bearerToken: e.target.value })} /><IconAction disabled={editLocked} label={showToken ? t("隐藏 Token") : t("显示 Token")} onClick={() => setShowToken((old) => !old)}>{showToken ? <EyeOff size={15} /> : <Eye size={15} />}</IconAction></div></Field><Field label={t("启动超时（秒）")}><input disabled={editLocked} inputMode="decimal" value={form.startupTimeoutSec} onChange={(e) => update({ startupTimeoutSec: e.target.value })} placeholder={t("默认")} /></Field></div>
       </>}
-      {form.extraToml && <details><summary>{t("其他配置字段")}</summary><textarea className="mg-code" value={form.extraToml} onChange={(e) => update({ extraToml: e.target.value })} rows={5} /></details>}
+      {form.extraToml && <details><summary>{t("其他配置字段")}</summary><textarea disabled={editLocked} className="mg-code" value={form.extraToml} onChange={(e) => update({ extraToml: e.target.value })} rows={5} /></details>}
     </>}
     <div className="mg-write-to"><span>{t("保存目标")}</span>
       {present ? <strong>{present.map(agentLabel).join(t("、")) || t("没有可显示的 Agent")}</strong> : <div className="mg-target-list">{agents.map((agent) => <label className="mg-check-line" key={agent}>
-        <input type="checkbox" disabled={busy || saving} checked={targets.includes(agent)} onChange={(event) => {
+        <input type="checkbox" disabled={editLocked} checked={targets.includes(agent)} onChange={(event) => {
           const checked = event.currentTarget.checked;
           setSelected(old => checked ? [...old, agent] : old.filter(item => item !== agent));
         }} /><AgentGlyph agent={agent} />{agentLabel(agent)}{localOnly.includes(agent) && <small>{t("仅支持本地命令")}</small>}

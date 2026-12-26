@@ -100,6 +100,22 @@ test("successful installation updates only its source and ID, preserving same-na
   assert.equal(catalogs.full?.plugins[0].installed, false);
 });
 
+test("search follows the actual installation key through migration and uninstall", () => {
+  const legacy = plugin("notes-v2", {
+    name: "notes", installed: true, marketplaceName: "full", installedConfigKey: "notes@public",
+  });
+  const variant = plugin("other", { name: "notes", installed: true, marketplaceName: "different" });
+  const initial = catalog("full", [legacy, variant]);
+  assert.deepEqual(filterMarketPlugins(initial.plugins, "notes@public", "installed"), [legacy]);
+  const updated = applyPluginInstallation({ full: initial }, "full", { ...legacy, installedConfigKey: "notes@full" });
+  assert.deepEqual(filterMarketPlugins(updated.full!.plugins, "notes@public", "installed"), []);
+  assert.deepEqual(filterMarketPlugins(updated.full!.plugins, "notes@full", "installed"), [updated.full!.plugins[0]]);
+  const removed = applyPluginInstallation(updated, "full", { ...legacy, installed: false, uninstallPending: true });
+  assert.equal(removed.full!.plugins[0].installedConfigKey, undefined);
+  assert.equal(removed.full!.plugins[0].uninstallPending, false);
+  assert.deepEqual(filterMarketPlugins(removed.full!.plugins, "notes@different", "installed"), [variant]);
+});
+
 test("installation status updates keep catalog metadata and ignore unknown IDs", () => {
   const entry = plugin("existing", { version: "2.0", tags: ["search"], updateAvailable: true });
   const catalogs = { public: catalog("public", [entry]) };

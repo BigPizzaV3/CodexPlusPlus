@@ -12,6 +12,7 @@ import { remoteControlRequest, type RemoteControlStatus } from "./RemoteControlP
 import { Menu, MenuItem } from "./ManagementPages";
 import { usePopoverLayer } from "./use-popover-layer";
 import { displayWeixinWorkDir } from "./weixin-work-dir-display";
+import { isWeixinQrPending } from "./use-weixin";
 import { t, tf } from "@/i18n";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
 import type { BackendSettings, LocalSession, WeixinConnectStatusResult, WeixinQrResult } from "./app-types";
@@ -264,6 +265,7 @@ export function WeixinConnectScreen({
   form,
   status,
   qr,
+  qrLoading,
   sessions,
   onFormChange,
   autoSave,
@@ -279,10 +281,11 @@ export function WeixinConnectScreen({
   form: BackendSettings;
   status: WeixinConnectStatusResult | null;
   qr: WeixinQrResult | null;
+  qrLoading: boolean;
   sessions: LocalSession[];
   onFormChange: Dispatch<SetStateAction<BackendSettings>>;
   autoSave: ReactNode;
-  onQrLogin: () => void;
+  onQrLogin: () => Promise<void>;
   onStart: () => void;
   onStop: () => void;
   onChooseWorkDir: () => void;
@@ -359,19 +362,14 @@ export function WeixinConnectScreen({
   const remoteControlRunning = remoteControlStatus?.running ?? null;
   const [focusPending, setFocusPending] = useState(false);
   const [focusError, setFocusError] = useState("");
-  const [qrLoading, setQrLoading] = useState(false);
   const [qrDismissed, setQrDismissed] = useState(false);
   useEffect(() => {
     setQrDismissed(false);
-    setQrLoading(false);
-  }, [qr?.qrContent, qr?.qrStatus]);
+  }, [qr?.qrGeneration, qr?.qrContent]);
   const triggerQrLogin = () => {
     if (qrLoading) return;
-    setQrLoading(true);
     setQrDismissed(false);
-    void Promise.resolve(onQrLogin()).finally(() => {
-      window.setTimeout(() => setQrLoading(false), 600);
-    });
+    void onQrLogin();
   };
 
   useEffect(() => {
@@ -584,8 +582,10 @@ export function WeixinConnectScreen({
         </div>
       </CxCard>
 
-      {qr && !qrDismissed && (qr.qrContent || qr.qrStatus === "expired" || qr.qrStatus === "error") ? (() => {
-        const qrState = qr.qrStatus === "scaned" || qr.qrStatus === "expired" || qr.qrStatus === "error" ? qr.qrStatus : "wait";
+      {qr && !qrDismissed && qr.qrStatus !== "confirmed" ? (() => {
+        const qrState = qr.qrStatus === "expired" ? "expired"
+          : !isWeixinQrPending(qr) ? "error"
+            : qr.qrStatus === "scaned" ? "scaned" : "wait";
         const qrTitle = qrState === "scaned"
           ? t("已扫码，请在手机上确认")
           : qrState === "expired"
@@ -655,7 +655,7 @@ export function WeixinConnectScreen({
                 ) : (
                   <p>{qr.qrSvg ? t("使用手机微信扫描左侧二维码完成登录，或打开下方登录链接。") : t("在手机微信中打开登录链接，或复制到可生成二维码的设备完成确认。")}</p>
                 )}
-                {qr.qrContent ? <div className="weixin-qr-content">{qr.qrContent}</div> : null}
+                {qr.qrContent && qrState !== "error" && qrState !== "expired" ? <div className="weixin-qr-content">{qr.qrContent}</div> : null}
                 <div className="weixin-qr-actions">
                   {qrState === "expired" || qrState === "error" ? (
                     <button className="cx-primary" disabled={qrLoading} onClick={triggerQrLogin} type="button">

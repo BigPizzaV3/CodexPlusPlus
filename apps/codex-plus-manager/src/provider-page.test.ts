@@ -742,14 +742,14 @@ describe("供应商页的网关页签（44 分片）", () => {
       },
     });
     page.applyList(listResult());
-    await page.switchChatgpt("chatgpt-1", "工作");
+    await page.switchChatgpt("chatgpt-1", "工作", "initial-generation");
     const commit = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
     const official = commit.payload.relayProfiles.find((profile: any) => profile.name === "OpenAI Official");
     assert.equal(official.relayMode, "official");
     assert.equal(official.officialMixApiKey, false);
     assert.equal(commit.payload.activate, official.id);
     const identity = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity")!;
-    assert.deepEqual(identity.payload.args, { kind: "account", accountRef: "chatgpt-1" });
+    assert.deepEqual(identity.payload.args, { kind: "account", accountRef: "chatgpt-1", accountRevision: "initial-generation" });
     assert.ok(page.calls.indexOf(commit) < page.calls.indexOf(identity), "先切供应商再设登录身份");
     assert.match(page.state.status, /官方直连.*重启 Codex 后生效/);
   });
@@ -927,7 +927,7 @@ describe("供应商页的网关页签（44 分片）", () => {
   });
 
   it("「Codex 登录身份」和管理器同一个选择：纯 API 下有「解锁更多入口」开关，官方登录下打不开", async () => {
-    const login = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
+    const login = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作", accountRevision: "first" }], actualLabel: "", drift: null };
     const page = loadPage({ postJson: (path, payload) => (payload?.command === "set_codex_login_identity" ? { ...login, localLogin: true } : listResult()) });
     page.gw.login = { ...login, localLoginBlockedReason: "当前用的是官方登录" };
     const blocked = page.login();
@@ -944,7 +944,7 @@ describe("供应商页的网关页签（44 分片）", () => {
     await page.loginChoose("local");
     await page.loginChoose("account:chatgpt-1");
     const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
-    assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1" }]);
+    assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1", accountRevision: "first" }]);
     assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
   });
 

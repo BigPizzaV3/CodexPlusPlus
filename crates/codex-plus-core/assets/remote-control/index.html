@@ -1127,7 +1127,14 @@
     });
     const payload = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));
     if (response.status === 401) unauthorized(payload.error);
-    if (!payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    if (!payload.ok) {
+      const error = new Error(payload.error || `HTTP ${response.status}`);
+      if (path === "/threads" && payload.data?.threadId) {
+        error.threadId = payload.data.threadId;
+        error.firstMessage = payload.data.firstMessage;
+      }
+      throw error;
+    }
     return payload.data;
   }
 
@@ -1236,6 +1243,24 @@
     m.onRole();
   }
 
+  function updateViewerRole(role) {
+    if (state.me?.kind !== "device" || role === state.me.role) return;
+    if (role === null) return unauthorized("这台设备已被移除");
+    if (!["view", "message", "full"].includes(role)) return;
+    state.me.role = role;
+    if (!can("message")) cancelOfflineSend("权限已变化，已取消待发并保留草稿");
+    closeMenu();
+    $("mSheetMask")?.remove();
+    // 回答按钮和审批卡片也会随权限改变，不能复用旧角色渲染的节点。
+    desktopNodes = new WeakMap();
+    chatNodes = new WeakMap();
+    applyRole();
+    if (!$("autoMask").hidden) renderAutomations();
+    if (!can("full") && styleNow() === "mirror") return $("mirrorBack").click();
+    renderThreads();
+    if (state.view) applyView(state.view);
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -1266,7 +1291,8 @@
   // 两种样式共用检索范围、分页和一个事件监听。切换范围时让旧请求失效。
   let nextCursor = null, loadedPages = 1, listRequest, searchTimer, refreshPending = false;
   let changeCursor, changeRequest, changeTimer, fallback = false;
-  const listActive = () => state.me && navigator.onLine !== false && !document.hidden && $("gate").hidden && styleNow() !== "mirror";
+  const changesActive = () => state.me && navigator.onLine !== false && !document.hidden && $("gate").hidden;
+  const listActive = () => changesActive() && styleNow() !== "mirror";
   function setScope(value, archived) {
     $("cxSearch").value = $("mSearch").value = value;
     const query = value.trim();
@@ -1300,7 +1326,7 @@
   }
 
   async function watchChanges() {
-    if (changeRequest || !listActive()) return;
+    if (changeRequest || !changesActive()) return;
     clearTimeout(changeTimer);
     changeTimer = null;
     const request = changeRequest = new AbortController();
@@ -1308,21 +1334,29 @@
     try {
       const since = changeCursor == null ? "" : `?since=${encodeURIComponent(changeCursor)}`;
       const data = await api("GET", `/changes${since}`, undefined, request.signal);
-      if (!listActive() || request.signal.aborted) return;
+      if (!changesActive() || request.signal.aborted) return;
       if (typeof data?.cursor !== "string") throw new Error("缺少事件游标");
+      let role = data.viewerRole;
+      if (role === undefined && data.changed && state.me?.kind === "device") {
+        // 兼容没有 viewerRole 的旧服务。切换网络或退到后台时同一信号也取消身份刷新。
+        const me = await api("GET", "/me", undefined, request.signal);
+        if (!changesActive() || request.signal.aborted || me.id !== state.me.id) return;
+        role = me.role;
+      }
+      updateViewerRole(role);
       changeCursor = data.cursor;
       fallback = false;
-      if (data.changed) await loadThreads();
+      if (data.changed && listActive()) await loadThreads();
     } catch (error) {
-      if (request !== changeRequest || !listActive()) return;
+      if (request !== changeRequest || !changesActive()) return;
       if (!fallback) toast(`会话变化监听失败，暂时定时刷新：${error.message}`);
       fallback = true;
     } finally {
       clearTimeout(timeout);
       if (request === changeRequest) {
         changeRequest = null;
-        if (listActive()) changeTimer = setTimeout(() => {
-          if (fallback) loadThreads();
+        if (changesActive()) changeTimer = setTimeout(() => {
+          if (fallback && listActive()) loadThreads();
           watchChanges();
         }, fallback ? 30000 : 200);
       }
@@ -1501,7 +1535,7 @@
 
   // 两种布局共用同一份草稿。已有会话按线程 ID 隔离，新聊天按项目目录隔离。
   const savedDrafts = new Map();
-  const emptyDraft = () => ({ text: "", revision: 0, pending: [], sending: false });
+  const emptyDraft = () => ({ text: "", revision: 0, pending: [], sending: false, createdThreadId: null });
   const draftKey = () => state.current || `new:${state.draftCwd}`;
   let activeDraft = emptyDraft(), draftNavigation = 0;
 
@@ -1528,8 +1562,18 @@
     const key = draftKey();
     if (previous !== key) {
       if (activeDraft.text || activeDraft.pending.length || activeDraft.sending) savedDrafts.set(previous, activeDraft);
-      activeDraft = savedDrafts.get(key) || emptyDraft();
-      savedDrafts.delete(key);
+      // 首发失败后，自动切换或从列表打开已创建的会话都带上同一份项目草稿和附件。
+      let savedKey = key;
+      if (id && !savedDrafts.has(key)) {
+        for (const [projectKey, draft] of savedDrafts) {
+          if (draft.createdThreadId !== id) continue;
+          savedKey = projectKey;
+          break;
+        }
+      }
+      activeDraft = savedDrafts.get(savedKey) || emptyDraft();
+      savedDrafts.delete(savedKey);
+      if (id) activeDraft.createdThreadId = null;
     }
     renderDraft();
   }
@@ -1566,6 +1610,11 @@
       el("h2", "", state.draftCwd ? `在「${cwdName(state.draftCwd)}」里开始` : "开始构建"),
       el("p", "", state.draftCwd ? "优先使用电脑上的 Codex，桌面不可用时在后台运行，不切换当前窗口。" : "先在输入框下方选一个项目文件夹。"),
     );
+    if (activeDraft.createdThreadId) {
+      const check = el("button", "load-earlier", "会话已创建，查看首条消息");
+      check.onclick = () => selectThread(activeDraft.createdThreadId);
+      hello.append(check);
+    }
     log.replaceChildren(hello);
     $("requests").replaceChildren();
     renderControls();
@@ -1581,7 +1630,7 @@
     closeSocket();
     socketFailures = 0;
     olderTurns = [];
-    historyCursor = undefined;
+    historyPage = undefined;
     historyRequest = null;
     $("cxMore").hidden = true;
     const generation = connectionGeneration;
@@ -1894,22 +1943,23 @@
   }
 
   // 旧页不参与实时窗口的序号与前缀校验。原生游标为 null 表示已到最早一页。
-  let olderTurns = [], historyRequest = null, historyCursor;
+  let olderTurns = [], historyRequest = null, historyPage;
   const visibleTurns = view => olderTurns.concat(view.turns || []);
   function mergeHistory(previous, view) {
     if (!previous || previous === view) return;
     if (previous.threadId !== view.threadId) {
       olderTurns = [];
-      historyCursor = undefined;
-    } else if (historyCursor !== undefined || "earlierCursor" in previous || "earlierCursor" in view) {
+      historyPage = undefined;
+    } else if (historyPage || "earlierCursor" in previous || "earlierCursor" in view) {
       // 实时窗口前移或扩展时，按新窗口第一轮的 ID 接回之前的连续前缀。
       const first = view.turns?.[0]?.turnId;
       if (first && first === previous.turns?.[0]?.turnId) return;
       const loaded = visibleTurns(previous);
       const overlap = first ? loaded.findIndex(turn => turn.turnId === first) : -1;
+      const remaining = (previous.truncatedTurns || 0) - olderTurns.length;
       olderTurns = overlap > 0 ? loaded.slice(0, overlap) : [];
-      if (!olderTurns.length) historyCursor = undefined;
-      else if (historyCursor === undefined) historyCursor = previous.earlierCursor || null;
+      if (!olderTurns.length) historyPage = undefined;
+      else if (!historyPage) historyPage = { earlierCursor: previous.earlierCursor, truncatedTurns: remaining };
     } else if (olderTurns.length) {
       const shift = (view.truncatedTurns || 0) - (previous.truncatedTurns || 0);
       const anchor = previous.turns?.[shift]?.turnId;
@@ -1918,9 +1968,9 @@
     }
   }
   function earlierButton(view, log) {
-    const cursor = historyCursor === undefined ? view.earlierCursor : historyCursor;
-    const remaining = (view.truncatedTurns || 0) - olderTurns.length;
-    if (!cursor && (historyCursor !== undefined || "earlierCursor" in view || remaining <= 0)) return [];
+    const cursor = (historyPage || view).earlierCursor;
+    const remaining = historyPage?.truncatedTurns ?? ((view.truncatedTurns || 0) - olderTurns.length);
+    if (cursor === null || (!cursor && remaining <= 0)) return [];
     const before = (olderTurns[0] || view.turns[0])?.turnId;
     const label = cursor ? "查看更早的消息" : `查看更早的消息（还有 ${remaining} 轮）`;
     const button = el("button", "load-earlier", historyRequest ? "加载中…" : label);
@@ -1940,11 +1990,12 @@
           const prefix = page.turns.filter(t => t.turnId && !ids.has(t.turnId) && ids.add(t.turnId));
           if (page.earlierCursor === cursor) throw new Error("历史游标未更新，请重新打开会话");
           olderTurns = prefix.concat(olderTurns);
-          historyCursor = page.earlierCursor || null;
         } else {
           if (page.truncatedTurns + page.turns.length !== remaining || !page.turns.length) throw new Error("历史已变化，请重新打开会话");
           olderTurns = page.turns.concat(olderTurns);
         }
+        // 游标页可能被字节预算裁剪，下一页只能用新锚点和这一页返回的剩余轮数。
+        if (cursor || historyPage) historyPage = { earlierCursor: page.earlierCursor, truncatedTurns: page.truncatedTurns };
         historyRequest = null;
         applyView(state.view);
         log.scrollTop = top + log.scrollHeight - height;
@@ -1961,8 +2012,8 @@
   }
 
   // 复用未改变的轮次及其 DOM，流式输出时保留历史消息的选区、图片和展开状态。
-  let desktopNodes = new WeakMap();
-  const chatNodes = new WeakMap(), timeNodes = new WeakMap();
+  let desktopNodes = new WeakMap(), chatNodes = new WeakMap();
+  const timeNodes = new WeakMap();
   function patchLog(log, nodes) {
     const keep = new Set(nodes);
     for (const child of Array.from(log.childNodes)) if (!keep.has(child)) child.remove();
@@ -2966,7 +3017,7 @@
   }
 
   async function changeSettings(change, confirmText) {
-    if (!state.current || state.applying) return false;
+    if (!can("full") || !state.current || state.applying) return false;
     if (confirmText && !confirm(confirmText)) { renderControls(); return false; }
     const target = state.current;
     state.applying = true;
@@ -3449,6 +3500,7 @@
     const params = request.params || {};
     const actions = el("div", "actions");
     const respond = async (body) => {
+      if (!can("full")) return;
       for (const b of actions.querySelectorAll("button")) b.disabled = true;
       state.stickNext = true;
       try {
@@ -3724,6 +3776,7 @@
   function send() { return sendMessage("input"); }
 
   async function sendMessage(inputId) {
+    if (!can("message")) return;
     const draft = activeDraft;
     const target = state.current;
     if (draft.sending || (!target && inputId === "mInput")) return;
@@ -3745,7 +3798,8 @@
     try {
       let sentTo = target;
       if (target) await api("POST", `/threads/${target}/messages`, { text, attachments });
-      else sentTo = await createAndSend(text, attachments);
+      else sentTo = await createAndSend(draft, text, attachments);
+      draft.createdThreadId = null;
       // 只确认本次提交的文字版本和附件对象，包括用户已切走的草稿。
       if (draft.revision === revision) draft.text = "";
       removeAttachments(draft, entries);
@@ -3758,7 +3812,11 @@
       // 后台会话的推送从发消息起就有，直接连。
       if (state.current === sentTo && !state.socket && !state.poller) connectSocket(sentTo);
     } catch (error) {
-      toast(error.message);
+      if (!target && draft.createdThreadId) {
+        void loadThreads();
+        if (navigation === draftNavigation && activeDraft === draft) void selectThread(draft.createdThreadId);
+        toast(firstMessageNotice(error));
+      } else toast(error.message);
     } finally {
       draft.sending = false;
       if (activeDraft === draft) renderDraft();
@@ -3767,14 +3825,30 @@
   }
 
   /** 新聊天的第一句话：先建会话再发（带附件时分两步，附件走发消息接口）。 */
-  async function createAndSend(text, attachments) {
-    const cwd = state.draftCwd;
-    const data = await api("POST", "/threads", { cwd, text: attachments.length ? undefined : text || undefined });
-    if (attachments.length) await api("POST", `/threads/${data.threadId}/messages`, { text, attachments });
-    return data.threadId;
+  async function createAndSend(draft, text, attachments) {
+    if (!draft.createdThreadId) {
+      const cwd = state.draftCwd;
+      try {
+        const data = await api("POST", "/threads", { cwd, text: attachments.length ? undefined : text || undefined });
+        if (!attachments.length) return data.threadId;
+        draft.createdThreadId = data.threadId;
+      } catch (error) {
+        draft.createdThreadId = error.threadId;
+        throw error;
+      }
+    }
+    if (!can("message")) throw new Error("这台设备只能查看");
+    const id = draft.createdThreadId;
+    await api("POST", `/threads/${id}/messages`, { text, attachments });
+    return id;
+  }
+
+  function firstMessageNotice(error) {
+    return error.firstMessage === "rejected" ? error.message : `请先核对会话再重试：${error.message}`;
   }
 
   async function interrupt() {
+    if (!can("message")) return;
     try { await api("POST", `/threads/${state.current}/interrupt`); } catch (error) { toast(error.message); }
   }
 
@@ -4485,6 +4559,7 @@
     }
 
     async function addPending(original) {
+      if (!can("message")) return;
       cancelOfflineSend("已添加附件，取消待发");
       const draft = activeDraft;
       if (draft.pending.length >= 9) return toast("一次最多带 9 个附件");
@@ -4497,6 +4572,7 @@
       try {
         const file = await shrinkImage(original);
         if (!draft.pending.includes(entry)) return;
+        if (!can("message")) throw new Error("这台设备只能查看");
         const data = await upload(file, (ratio) => {
           entry.progress = ratio;
           if (visible()) renderAttach();
@@ -4639,6 +4715,7 @@
       const params = request.params || {};
       const foot = el("div", "m-card-foot");
       const respond = async (body) => {
+        if (!can("full")) return;
         for (const button of card.querySelectorAll("button")) button.disabled = true;
         ui.stick = true;
         try {
@@ -5191,8 +5268,10 @@
         const form = el("div", "form");
         const create = el("button", "primary-btn", "创建");
         create.onclick = async () => {
+          if (!can("message") || create.disabled) return;
           if (!cwd) return toast("先选一个项目或文件夹");
           const submitted = revision, navigation = draftNavigation;
+          const submittedCwd = cwd, submittedText = text.value;
           create.disabled = true;
           try {
             const data = await api("POST", "/threads", { cwd, name: name.value.trim() || undefined, text: text.value.trim() || undefined });
@@ -5201,7 +5280,17 @@
             closeSheet();
             openChat(data.threadId, ui.screen === "project" ? "project" : "list");
           } catch (error) {
-            toast(error.message);
+            if (!error.threadId) return toast(error.message);
+            const current = body.isConnected && navigation === draftNavigation && submittedCwd === cwd;
+            if (state.current !== error.threadId && !savedDrafts.has(error.threadId)) {
+              savedDrafts.set(error.threadId, { ...emptyDraft(), text: current ? text.value : submittedText });
+            }
+            void loadThreads();
+            if (current) {
+              closeSheet();
+              openChat(error.threadId, ui.screen === "project" ? "project" : "list");
+            }
+            toast(firstMessageNotice(error));
           } finally {
             create.disabled = false;
           }
@@ -5547,6 +5636,7 @@
     }
 
     async function jjSend() {
+      if (!can("message")) return;
       const text = $("mBotInput").value.trim();
       if (!text) {
         if (jj.summary?.thinking) api("POST", "/jiajia/interrupt").catch((error) => toast(error.message));
@@ -5951,6 +6041,7 @@
       if (next === "mirror") {
         closeSocket();
         stopChanges();
+        watchChanges();
         mirror.start();
         return;
       }
@@ -6043,6 +6134,7 @@
       onView() { if (isChat()) renderChat(); },
       onDraft() { autosize(); renderAttach(); },
       onRole() {
+        ui.requestCards.clear();
         $("mHostName").textContent = state.me?.host || "远程控制";
         $("mMe").textContent = firstChar(state.me?.host || "C");
         $("mMe").title = state.me?.host || "";
@@ -6340,7 +6432,7 @@
   }
 
   function renderAutomations() {
-    if (autoState.editing) return renderAutomationForm();
+    if (autoState.editing && can("full")) return renderAutomationForm();
     const body = $("autoBody");
     $("autoTitle").textContent = "定时会话";
     $("autoRefresh").hidden = false;
@@ -6494,7 +6586,7 @@
     }
     // 上次停在桌面镜像：有权限就接着连，否则退回自绘界面。
     if (document.documentElement.dataset.style === "mirror") {
-      if (can("full")) mirror.start();
+      if (can("full")) { watchChanges(); mirror.start(); }
       else m.setStyle(narrow ? "chat" : "codex");
     }
   }

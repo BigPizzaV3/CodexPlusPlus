@@ -1,9 +1,11 @@
 use std::io::{Cursor, Write};
 
 use codex_plus_core::dream_skin_library::{
-    DreamSkinThemeDraft, load_stored_dream_skin_theme, prepare_dream_skin_activation,
-    save_validated_dream_skin_package,
+    DreamSkinThemeDraft, activate_dream_skin_theme_with_settings, load_stored_dream_skin_theme,
+    prepare_dream_skin_activation, rename_dream_skin_theme_with_settings,
+    save_dream_skin_theme_with_settings, save_validated_dream_skin_package,
 };
+use codex_plus_core::settings::SettingsStore;
 use codex_plus_core::dream_skin_package::{
     DREAM_SKIN_PACKAGE_CLIENT_VERSION, compile_safe_css, validate_and_read_package,
 };
@@ -320,6 +322,77 @@ fn installed_package_preserves_and_activates_safe_css() {
         std::fs::read(temp.path().join("dream-skin/theme/current.css")).unwrap(),
         css
     );
+}
+
+#[test]
+fn editing_an_installed_theme_keeps_its_package_attachments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = SettingsStore::new(root.join("settings.json"));
+    let css = br#"[data-ds-part="message"] { border-color: #44aa88; }"#;
+    let package = validate_and_read_package(&package_bytes("macos", css, None), "macos").unwrap();
+    save_validated_dream_skin_package(root, &package).unwrap();
+    let directory = root.join("dream-skin/themes/community.theme");
+    std::fs::write(directory.join("LICENSE.txt"), b"MIT").unwrap();
+    let attachments = || {
+        ["manifest.json", "theme.css", "LICENSE.txt"]
+            .map(|name| std::fs::read(directory.join(name)).unwrap())
+    };
+    let original = attachments();
+
+    rename_dream_skin_theme_with_settings(root, &store, "community.theme", "Renamed").unwrap();
+    assert_eq!(attachments(), original);
+    let mut draft = load_stored_dream_skin_theme(root, "community.theme").unwrap();
+    assert_eq!(draft.config.name, "Renamed");
+    draft.config.tagline = "Updated".into();
+    save_dream_skin_theme_with_settings(root, &store, &draft, false).unwrap();
+    assert_eq!(attachments(), original);
+    let saved = load_stored_dream_skin_theme(root, "community.theme").unwrap();
+    assert_eq!(saved.config.tagline, "Updated");
+    prepare_dream_skin_activation(root, &saved).unwrap();
+    assert_eq!(std::fs::read(root.join("dream-skin/theme/current.css")).unwrap(), css);
+}
+
+#[test]
+fn failed_activation_preserves_the_old_image_css_and_settings_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = SettingsStore::new(root.join("settings.json"));
+    let css = br#"[data-ds-part="message"] { border-color: #44aa88; }"#;
+    let package = validate_and_read_package(&package_bytes("macos", css, None), "macos").unwrap();
+    save_validated_dream_skin_package(root, &package).unwrap();
+    let draft = load_stored_dream_skin_theme(root, "community.theme").unwrap();
+    let source_css = root.join("dream-skin/themes/community.theme/theme.css");
+    let active = root.join("dream-skin/theme");
+    std::fs::create_dir_all(&active).unwrap();
+    std::fs::write(active.join("current.png"), b"old image").unwrap();
+    std::fs::write(active.join("current.css"), b"old css").unwrap();
+    let stale = store.load().unwrap();
+    store.save(&stale).unwrap();
+    let current = store.load().unwrap();
+    let before = std::fs::read(root.join("settings.json")).unwrap();
+    let verify = || {
+        assert_eq!(std::fs::read(active.join("current.png")).unwrap(), b"old image");
+        assert_eq!(std::fs::read(active.join("current.css")).unwrap(), b"old css");
+        assert_eq!(std::fs::read(root.join("settings.json")).unwrap(), before);
+    };
+
+    std::fs::write(&source_css, "incomplete {").unwrap();
+    assert!(activate_dream_skin_theme_with_settings(root, &store, &current, &draft).is_err());
+    verify();
+    std::fs::write(&source_css, css).unwrap();
+    assert!(activate_dream_skin_theme_with_settings(root, &store, &stale, &draft).is_err());
+    verify();
+    std::fs::write(active.join("keep.txt"), b"unmanaged").unwrap();
+    assert!(activate_dream_skin_theme_with_settings(root, &store, &current, &draft).is_err());
+    verify();
+    std::fs::remove_file(active.join("keep.txt")).unwrap();
+    let saved = activate_dream_skin_theme_with_settings(root, &store, &current, &draft).unwrap();
+    assert_eq!(saved.settings_revision, store.load().unwrap().settings_revision);
+    assert_eq!(saved.codex_app_dream_skin_theme_config.id, "community.theme");
+    assert_eq!(std::fs::read(active.join("current.css")).unwrap(), css);
+    assert_eq!(std::fs::read(&saved.codex_app_dream_skin_image_path).unwrap(),
+               std::fs::read(&draft.image_path).unwrap());
 }
 
 #[test]

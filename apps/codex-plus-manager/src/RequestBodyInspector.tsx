@@ -67,6 +67,7 @@ export type RequestBodyInspectorPoolItem = {
 
 export type RequestBodyInspectorProps = {
   requestId: string;
+  refreshKey?: string;
   pool?: RequestBodyInspectorPoolItem[];
   onReplayed?: () => void;
 };
@@ -461,6 +462,7 @@ function initialDraftFromCapture(capture: RequestBodyCapture | null): string {
 
 export function RequestBodyInspector({
   requestId,
+  refreshKey,
   pool,
   onReplayed,
 }: RequestBodyInspectorProps) {
@@ -487,6 +489,9 @@ export function RequestBodyInspector({
   const [bodyDraft, setBodyDraft] = useState("");
   const [initialBodyText, setInitialBodyText] = useState("");
   const activeRequest = useRef<string | null>(null);
+  const loadedRequest = useRef<string | null>(null);
+  const draftReady = useRef(false);
+  const targetReady = useRef(false);
   const [replayState, setReplayState] = useState<"idle" | "confirming" | "sending">("idle");
   const replaying = replayState !== "idle";
   const [replayError, setReplayError] = useState("");
@@ -495,16 +500,22 @@ export function RequestBodyInspector({
   useEffect(() => {
     let cancelled = false;
     activeRequest.current = requestId;
-    setReplayState("idle");
-    setActiveTab("inbound");
-    setShowBody(false);
-    copyAttempt.current++;
-    setCopyResult(null);
-    setReplayMode("gateway");
-    setLoading(true);
-    setLoadError("");
-    setReplayError("");
-    setReplayResult(null);
+    if (loadedRequest.current !== requestId) {
+      loadedRequest.current = requestId;
+      draftReady.current = false;
+      targetReady.current = false;
+      setCapture(null);
+      setReplayState("idle");
+      setActiveTab("inbound");
+      setShowBody(false);
+      copyAttempt.current++;
+      setCopyResult(null);
+      setReplayMode("gateway");
+      setLoading(true);
+      setLoadError("");
+      setReplayError("");
+      setReplayResult(null);
+    }
 
     invoke<GetCaptureResponse>("request_inspect_request", {
       action: "getCapture",
@@ -513,11 +524,20 @@ export function RequestBodyInspector({
       .then((res) => {
         if (cancelled) return;
         const next = res?.capture ?? null;
+        if (next && next.id !== requestId) return;
+        setLoadError("");
         setCapture(next);
-        // 仅在加载记录时初始化，供应商池轮询不能改写用户选定的目标。
-        setSelectedRelayId(next?.relayId || "");
-        setSelectedModelOption(next?.upstreamModel || next?.model || CUSTOM_MODEL_VALUE);
-        setCustomModel("");
+        // 分片追加、请求结束或手动刷新只更新快照，保留重放草稿、目标和当前页签。
+        if (!next) return;
+        // 入站阶段尚未选出上游，收到首次路由后再补齐。用户已选的对照站优先。
+        if (!targetReady.current) {
+          targetReady.current = Boolean(next.relayId);
+          setSelectedRelayId(next.relayId || "");
+          setSelectedModelOption(next.upstreamModel || next.model || CUSTOM_MODEL_VALUE);
+          setCustomModel("");
+        }
+        if (draftReady.current) return;
+        draftReady.current = true;
         const draft = initialDraftFromCapture(next);
         setBodyDraft(draft);
         setInitialBodyText(draft);
@@ -535,7 +555,7 @@ export function RequestBodyInspector({
       cancelled = true;
       activeRequest.current = null;
     };
-  }, [requestId]);
+  }, [requestId, refreshKey]);
 
   const copyText = useCallback(async (key: string, text: string) => {
     if (!text) return;
@@ -690,6 +710,7 @@ export function RequestBodyInspector({
   );
 
   const handleProviderChange = (relayId: string) => {
+    targetReady.current = true;
     setSelectedRelayId(relayId);
     const provider = (pool ?? []).find((item) => item.id === relayId);
     if (!provider) return;
@@ -758,7 +779,7 @@ export function RequestBodyInspector({
     event.stopPropagation();
   };
 
-  if (loading) {
+  if (loading || (capture && capture.id !== requestId)) {
     return (
       <div aria-busy="true" className="rbi-root rbi-empty" onClick={stopBubble}>
         <Loader2 aria-hidden="true" className="rbi-spin h-3.5 w-3.5" />
@@ -1136,7 +1157,7 @@ export function RequestBodyInspector({
                   ) : (
                     <input
                       className="rbi-input"
-                      onChange={(event) => setSelectedRelayId(event.target.value)}
+                      onChange={(event) => handleProviderChange(event.target.value)}
                       placeholder={t("输入供应商 ID")}
                       type="text"
                       value={maskRequestText(selectedRelayId)}
@@ -1160,7 +1181,7 @@ export function RequestBodyInspector({
                     {customSelected ? (
                       <input
                         className="rbi-input"
-                        onChange={(event) => { setSelectedModelOption(CUSTOM_MODEL_VALUE); setCustomModel(event.target.value); }}
+                        onChange={(event) => { targetReady.current = true; setSelectedModelOption(CUSTOM_MODEL_VALUE); setCustomModel(event.target.value); }}
                         placeholder={maskRequestText(capture.upstreamModel || t("上游模型"))}
                         type="text"
                         value={maskRequestText(modelInput)}

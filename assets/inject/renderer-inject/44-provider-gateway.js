@@ -80,6 +80,7 @@
       const previous = codexPlusGatewaySelected();
       const draft = state.dirty && state.draft !== submittedDraft ? state.draft : null;
       state.payload = result;
+      codexPlusProviderEditingApi.syncProviderBalancePool(result.pool);
       state.signature = codexPlusGatewaySignature(result);
       if (state.isNew) return;
       const ids = codexPlusGatewayVisibleEntries().map((entry) => entry.id);
@@ -108,7 +109,7 @@
         const status = payload?.health ? codexPlusGatewayModel.memberStatus(payload, entry.id, now) : null;
         return [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
           entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
-          entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
+          entry.account, entry.accountRevision, entry.plan, entry.balanceApi, entry.balanceRevision, entry.activeKeyId, entry.keyCount,
           api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
             quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
           status ? [status.state, status.text, status.args] : null];
@@ -809,6 +810,10 @@
     const args = value.startsWith("account:")
       ? { kind: "account", accountRef: value.slice("account:".length) }
       : { kind: value === "local" || value === "api" ? value : "none", accountRef: null };
+    if (args.kind === "account") {
+      const account = state.login?.accounts?.find(item => item.id === args.accountRef);
+      if (account?.accountRevision) args.accountRevision = account.accountRevision;
+    }
     state.loginBusy = true;
     state.loginRestartError = "";
     renderCodexPlusProviderPage();
@@ -926,10 +931,14 @@
     if (state.loginBusy || state.loginRestarting || document.hidden) return;
     void codexPlusGatewayCall("get_native_auth_state").then((result) => {
       if (result?.status !== "ok" || state.loginBusy || state.loginRestarting) return;
-      const pick = (login) => JSON.stringify([login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint, login?.drift, login?.restartBlockedReason, login?.actualLabel, (login?.accounts || []).map((account) => account.id)]);
+      // 菜单打开时保留列表和账号版本的同一份快照，防止主账号晋升后沿用旧菜单项。
+      if (document.querySelector(".codex-plus-provider-menu-popover")) return;
+      const pick = (login) => JSON.stringify([
+        login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint,
+        login?.drift, login?.restartBlockedReason, login?.actualLabel, login?.accounts,
+      ]);
       if (pick(result) === pick(state.login)) return;
       codexPlusLoginIdentityApplyState(result, { initializeBaseline: true });
-      if (document.querySelector(".codex-plus-provider-menu-popover")) return;
       renderCodexPlusProviderPage();
     });
   }

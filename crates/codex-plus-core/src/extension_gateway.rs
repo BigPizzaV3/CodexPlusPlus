@@ -5,11 +5,12 @@
 //! 拿到的是 Responses 请求体的副本，返回新对象即替换、返回 null 即不改；任何出错、超时
 //! 都保留原请求，绝不能挡住发往模型的请求。官方直连（不经 Codex++ 代理）的请求不经过这里。
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::user_scripts::{ExtensionGatewayMiddleware, UserScriptManager};
+use crate::user_scripts::{ExtensionGatewayMiddleware, GatewaySnapshot, UserScriptManager};
 
 mod open_limit;
 
@@ -96,7 +97,7 @@ mod request_policy_tests {
             ]
         });
         let summary = request_summary(Some(&request));
-        let reply = json!({"id":"fixed","choices":[{"message":{"role":"assistant","content":null,
+        let reply = json!({"id":"fixed","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
             "tool_calls":[{"id":"call_1","type":"function","function":{"name":"mcp__memory__search","arguments":"{}"}}]
         }}]});
         let before = chat_completion_to_response_with_request(reply.clone(), &request).unwrap();
@@ -254,24 +255,57 @@ for (const item of input.middlewares) {
 process.stdout.write(JSON.stringify({ body, changed, errors, rejected, headers, authHeaders, requestLimits }));
 "#;
 
-/// 启用中的中间件清单缓存。每次模型请求都要查一遍，扫目录、读清单不能每次都做；
-/// 3 秒足够让拓展启停后很快生效。
+/// 文件系统上的外部变更最多缓存三秒。开关和重载通过 invalidate_gateway_cache 立即生效。
 const MIDDLEWARE_CACHE_TTL: Duration = Duration::from_secs(3);
 type MiddlewareList = Vec<(String, ExtensionGatewayMiddleware)>;
-static MIDDLEWARE_CACHE: std::sync::Mutex<Option<(std::time::Instant, MiddlewareList)>> = std::sync::Mutex::new(None);
 
-fn cached_middlewares() -> MiddlewareList {
-    let mut cache = MIDDLEWARE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, list)) = cache.as_ref() {
-        if at.elapsed() < MIDDLEWARE_CACHE_TTL {
-            return list.clone();
-        }
+#[derive(Default)]
+struct GatewayCache {
+    generation: u64,
+    current: Option<(Instant, Arc<GatewaySnapshot>)>,
+}
+
+static GATEWAY_CACHE: std::sync::LazyLock<Mutex<GatewayCache>> = std::sync::LazyLock::new(Default::default);
+
+tokio::task_local! {
+    static REQUEST_GATEWAY: Arc<GatewaySnapshot>;
+}
+
+pub(crate) fn invalidate_gateway_cache() {
+    let mut cache = GATEWAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.current = None;
+}
+
+fn gateway_snapshot() -> Arc<GatewaySnapshot> {
+    if let Ok(snapshot) = REQUEST_GATEWAY.try_with(Arc::clone) {
+        return snapshot;
     }
-    let list = crate::user_scripts::default_user_script_manager()
-        .enabled_gateway_middlewares()
-        .unwrap_or_default();
-    *cache = Some((std::time::Instant::now(), list.clone()));
-    list
+    let generation = {
+        let cache = GATEWAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, snapshot)) = &cache.current
+            && at.elapsed() < MIDDLEWARE_CACHE_TTL
+        {
+            return snapshot.clone();
+        }
+        cache.generation
+    };
+    // 读配置会拿管理器的锁，避免与保存配置时的清缓存反向加锁。
+    let manager = crate::user_scripts::default_user_script_manager();
+    let snapshot = Arc::new(manager.gateway_snapshot().unwrap_or_default());
+    let mut cache = GATEWAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if generation == cache.generation {
+        cache.current = Some((Instant::now(), snapshot.clone()));
+    }
+    snapshot
+}
+
+/// 一条请求的选路、内置转换、各阶段中间件及重试始终使用同一份声明。
+pub(crate) async fn with_gateway_snapshot<F: std::future::Future>(future: F) -> F::Output {
+    if internal_llm() || REQUEST_GATEWAY.try_with(|_| ()).is_ok() {
+        return future.await;
+    }
+    REQUEST_GATEWAY.scope(gateway_snapshot(), future).await
 }
 
 /// 某一段（`request` / `upstream`）的中间件，按 `order` 稳定排序（相同时保持拓展顺序）。
@@ -284,8 +318,6 @@ fn stage_middlewares(list: &[(String, ExtensionGatewayMiddleware)], stage: &str)
     picked.sort_by_key(|(_, item)| item.order);
     picked
 }
-
-static REPLACES_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = std::sync::Mutex::new(None);
 
 tokio::task_local! {
     /// 在这个 future 里固定「被关掉的内置环节」清单，不再读启用中的拓展（测试用；生产路径不设）。
@@ -313,19 +345,13 @@ const UPSTREAM_STAGE_SEGMENTS: &[&str] = &["builtin:auth-headers", "builtin:requ
 /// 网关这一层（内层）不再跑拓展。所以内层里靠 upstream 段接手的环节一律按「没被关掉」处理，由 Codex++ 自己做：
 /// 否则没有任何一方带鉴权头、做协议转换，请求会不带凭据发给真实上游，全部 401。
 pub fn builtin_replaced(segment: &str) -> bool {
-    if already_applied() && UPSTREAM_STAGE_SEGMENTS.contains(&segment) {
+    if internal_llm() || (already_applied() && UPSTREAM_STAGE_SEGMENTS.contains(&segment)) {
         return false;
     }
     if let Ok(replaced) = REPLACED_OVERRIDE.try_with(|list| list.iter().any(|name| name == segment)) {
         return replaced;
     }
-    let mut cache = REPLACES_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let fresh = cache.as_ref().is_some_and(|(at, _)| at.elapsed() < MIDDLEWARE_CACHE_TTL);
-    if !fresh {
-        let list = crate::user_scripts::default_user_script_manager().enabled_gateway_replaces().unwrap_or_default();
-        *cache = Some((std::time::Instant::now(), list));
-    }
-    cache.as_ref().is_some_and(|(_, list)| list.iter().any(|(_, name)| name == segment))
+    gateway_snapshot().replaces.iter().any(|(_, name)| name == segment)
 }
 
 /// Codex++ 自己的启动器把请求转给本机网关时带上的请求头：说明拓展中间件已在外层跑过。
@@ -343,13 +369,9 @@ struct CodexResponsePlan {
     port: u16,
 }
 
-static RESPONSE_PASSTHROUGH_GRANTS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::OnceLock::new();
-
-fn response_passthrough_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    RESPONSE_PASSTHROUGH_GRANTS.get_or_init(Default::default)
-}
+// 只有本进程签发、一次性消费的凭据才能把拓展内部调用的标记带到内层。
+static RESPONSE_PASSTHROUGH_GRANTS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, bool>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl CodexResponsePlan {
     fn new(middlewares: Option<MiddlewareList>) -> Self {
@@ -361,9 +383,9 @@ impl CodexResponsePlan {
 
     fn forwarding_token(&self) -> Option<String> {
         self.middlewares.as_ref().filter(|list| list.is_empty())?;
-        let mut grants = response_passthrough_grants().lock().ok()?;
+        let mut grants = RESPONSE_PASSTHROUGH_GRANTS.lock().ok()?;
         let mut current = self.token.borrow_mut();
-        if let Some(token) = current.as_ref().filter(|token| grants.contains(*token)) {
+        if let Some(token) = current.as_ref().filter(|token| grants.contains_key(*token)) {
             return Some(token.clone());
         }
         if grants.len() >= 1024 {
@@ -371,7 +393,7 @@ impl CodexResponsePlan {
         }
         // 内层消费后，外层的下一次发送取得新凭据；同一凭据不能授权两个内层请求。
         let token = uuid::Uuid::new_v4().to_string();
-        grants.insert(token.clone());
+        grants.insert(token.clone(), internal_llm());
         *current = Some(token.clone());
         Some(token)
     }
@@ -380,7 +402,7 @@ impl CodexResponsePlan {
 impl Drop for CodexResponsePlan {
     fn drop(&mut self) {
         if let Some(token) = self.token.get_mut().as_ref()
-            && let Ok(mut grants) = response_passthrough_grants().lock()
+            && let Ok(mut grants) = RESPONSE_PASSTHROUGH_GRANTS.lock()
         {
             grants.remove(token);
         }
@@ -390,8 +412,10 @@ impl Drop for CodexResponsePlan {
 /// 只给启动器转 Codex 网关的这一跳签发凭据；快照同时约束外层实际执行的响应链。
 pub(crate) async fn with_codex_response_plan<F: std::future::Future>(future: F) -> F::Output {
     let manager = crate::user_scripts::default_user_script_manager();
-    let middlewares = checked_response_middlewares(&manager).ok();
-    CODEX_RESPONSE_PLAN.scope(CodexResponsePlan::new(middlewares), future).await
+    let checked = checked_gateway_snapshot(&manager).ok();
+    let plan = CodexResponsePlan::new(checked.as_ref().map(|snapshot| snapshot.response.clone()));
+    let snapshot = Arc::new(checked.unwrap_or_default());
+    REQUEST_GATEWAY.scope(snapshot, CODEX_RESPONSE_PLAN.scope(plan, future)).await
 }
 
 #[cfg(test)]
@@ -448,34 +472,56 @@ fn response_config_stamp(manager: &UserScriptManager) -> anyhow::Result<Option<V
     }
 }
 
-fn checked_response_middlewares(manager: &UserScriptManager) -> anyhow::Result<MiddlewareList> {
+fn checked_gateway_snapshot(manager: &UserScriptManager) -> anyhow::Result<GatewaySnapshot> {
     let before = response_config_stamp(manager)?;
-    let middlewares = manager.enabled_gateway_response_middlewares()?;
+    let snapshot = manager.gateway_snapshot()?;
     anyhow::ensure!(
         before == response_config_stamp(manager)?,
         "response middleware configuration changed while reading"
     );
-    Ok(middlewares)
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+fn checked_response_middlewares(manager: &UserScriptManager) -> anyhow::Result<MiddlewareList> {
+    Ok(checked_gateway_snapshot(manager)?.response)
 }
 
 /// 请求头本身不构成证明：必须是当前进程尚未消费、外层请求仍持有的随机凭据。
-pub(crate) fn claim_response_passthrough(method: &str, path: &str, headers: &str) -> bool {
+fn claim_forwarding_grant(method: &str, path: &str, headers: &str) -> Option<bool> {
     if method != "POST" || !headers_mark_applied(headers)
         || !crate::gateway::server::split_gateway_path(path).is_some_and(|(agent, tail)| {
             agent == crate::tools::ToolId::Codex && tail == "/responses"
         })
     {
-        return false;
+        return None;
     }
     let mut values = headers.lines().skip(1).filter_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim().eq_ignore_ascii_case(RESPONSE_PASSTHROUGH_HEADER).then_some(value.trim())
     });
-    let Some(token) = values.next() else { return false };
+    let token = values.next()?;
     if values.next().is_some() {
-        return false;
+        return None;
     }
-    response_passthrough_grants().lock().is_ok_and(|mut grants| grants.remove(token))
+    RESPONSE_PASSTHROUGH_GRANTS.lock().ok()?.remove(token)
+}
+
+#[cfg(test)]
+pub(crate) fn claim_response_passthrough(method: &str, path: &str, headers: &str) -> bool {
+    claim_forwarding_grant(method, path, headers).is_some()
+}
+
+pub(crate) async fn with_inbound_gateway<F: std::future::Future>(
+    method: &str,
+    path: &str,
+    headers: &str,
+    future: F,
+) -> F::Output {
+    let grant = claim_forwarding_grant(method, path, headers);
+    let request = EXTENSIONS_ALREADY_APPLIED.scope(headers_mark_applied(headers), with_gateway_snapshot(future));
+    let request = INTERNAL_LLM.scope(grant == Some(true), request);
+    VERIFIED_RESPONSE_PASSTHROUGH.scope(grant.is_some(), request).await
 }
 
 pub(crate) fn final_response_path_verified(codex: bool) -> bool {
@@ -486,10 +532,21 @@ pub(crate) fn final_response_path_verified(codex: bool) -> bool {
 tokio::task_local! {
     /// 当前请求的拓展中间件已在上一跳（启动器）跑过：本层的请求、响应中间件都跳过，避免同一条流改写两遍。
     pub static EXTENSIONS_ALREADY_APPLIED: bool;
+    static INTERNAL_LLM: bool;
+}
+
+/// 拓展自己调模型时，所有阶段及内置环节接管都要跳过，包含只在内层网关运行的 route。
+pub(crate) async fn with_internal_llm<F: std::future::Future>(future: F) -> F::Output {
+    let plan = CodexResponsePlan::new(Some(Vec::new()));
+    INTERNAL_LLM.scope(true, CODEX_RESPONSE_PLAN.scope(plan, future)).await
+}
+
+fn internal_llm() -> bool {
+    INTERNAL_LLM.try_with(|internal| *internal).unwrap_or(false)
 }
 
 fn already_applied() -> bool {
-    EXTENSIONS_ALREADY_APPLIED.try_with(|applied| *applied).unwrap_or(false)
+    internal_llm() || EXTENSIONS_ALREADY_APPLIED.try_with(|applied| *applied).unwrap_or(false)
 }
 
 tokio::task_local! {
@@ -498,7 +555,7 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
-    /// 当前请求所属的 Codex 会话（请求体里的 prompt_cache_key）：失败中间件据此告诉拓展是哪个会话出错。
+    /// 当前请求所属的会话：优先客户端会话头，缺失时取请求体里的 prompt_cache_key。
     pub static REQUEST_SESSION: std::cell::RefCell<String>;
 }
 
@@ -568,14 +625,12 @@ fn replacing_extensions(segment: &str) -> Option<Vec<String>> {
     if let Ok(replaced) = REPLACED_OVERRIDE.try_with(|list| list.iter().any(|name| name == segment)) {
         return replaced.then(Vec::new);
     }
-    builtin_replaced(segment).then(|| {
-        REPLACES_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|(_, list)| list.iter().filter(|(_, name)| name == segment).map(|(id, _)| id.clone()).collect())
-            .unwrap_or_default()
-    })
+    let snapshot = gateway_snapshot();
+    let owners = snapshot.replaces.iter()
+        .filter(|(_, name)| name == segment)
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    (!owners.is_empty()).then_some(owners)
 }
 
 /// 原始请求头里是否带了「已跑过拓展中间件」的标记。
@@ -608,8 +663,9 @@ pub(crate) async fn apply_request_with_limits(
         return Ok(PreparedRequest::default());
     }
     let manager = crate::user_scripts::default_user_script_manager();
-    let needs_snapshot = apply_tool_pipeline(&manager, &cached_post_execute(), request).await;
-    let middlewares = stage_middlewares(&cached_middlewares(), "request");
+    let snapshot = gateway_snapshot();
+    let needs_snapshot = apply_tool_pipeline(&manager, &snapshot.post_execute, request).await;
+    let middlewares = stage_middlewares(&snapshot.request, "request");
     if middlewares.is_empty() {
         return Ok(PreparedRequest { needs_snapshot, ..Default::default() });
     }
@@ -620,9 +676,9 @@ pub(crate) async fn apply_request_with_limits(
 }
 
 pub async fn apply_request_with(manager: &UserScriptManager, request: &mut Value, request_path: &str) -> Result<(), String> {
-    let post_execute = manager.enabled_tool_post_execute().unwrap_or_default();
-    apply_tool_pipeline(manager, &post_execute, request).await;
-    let middlewares = stage_middlewares(&manager.enabled_gateway_middlewares().unwrap_or_default(), "request");
+    let snapshot = manager.gateway_snapshot().unwrap_or_default();
+    apply_tool_pipeline(manager, &snapshot.post_execute, request).await;
+    let middlewares = stage_middlewares(&snapshot.request, "request");
     if middlewares.is_empty() {
         return Ok(());
     }
@@ -635,7 +691,7 @@ pub async fn apply_upstream_request(body: &mut Value, request_path: &str, contex
     if already_applied() {
         return Ok(());
     }
-    let middlewares = stage_middlewares(&cached_middlewares(), "upstream");
+    let middlewares = stage_middlewares(&gateway_snapshot().request, "upstream");
     if middlewares.is_empty() {
         return Ok(());
     }
@@ -648,10 +704,10 @@ pub async fn apply_upstream_request(body: &mut Value, request_path: &str, contex
 /// 没有中间件、出错或结果里一个认得的都没有时返回 `None`（照原顺序）。
 pub async fn route_order(candidates: &[Value], context: Value) -> Option<Vec<String>> {
     // 不看「上一跳已跑过」的标记：候选只在真正挑上游的那一跳出现（启动器转给网关时那一跳只有网关一个候选）。
-    if candidates.len() < 2 {
+    if internal_llm() || candidates.len() < 2 {
         return None;
     }
-    let middlewares = stage_middlewares(&cached_middlewares(), "route");
+    let middlewares = stage_middlewares(&gateway_snapshot().request, "route");
     route_order_with(&middlewares, candidates, context).await
 }
 
@@ -682,14 +738,13 @@ async fn route_order_with(middlewares: &[(String, ExtensionGatewayMiddleware)], 
 }
 
 pub async fn apply_upstream_request_with(manager: &UserScriptManager, body: &mut Value, request_path: &str, context: Value) -> Result<(), String> {
-    let middlewares = stage_middlewares(&manager.enabled_gateway_middlewares().unwrap_or_default(), "upstream");
+    let snapshot = manager.gateway_snapshot().unwrap_or_default();
+    let middlewares = stage_middlewares(&snapshot.request, "upstream");
     if middlewares.is_empty() {
         return Ok(());
     }
     // 鉴权凭据只交给这个清单里关掉了 builtin:auth-headers 的拓展。
-    let owners: Vec<String> = manager
-        .enabled_gateway_replaces()
-        .unwrap_or_default()
+    let owners: Vec<String> = snapshot.replaces
         .into_iter()
         .filter(|(_, name)| name == "builtin:auth-headers")
         .map(|(id, _)| id)
@@ -764,25 +819,10 @@ for (const item of input.items) {
 process.stdout.write(JSON.stringify({ results, errors }));
 "#;
 
-static POST_EXECUTE_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<(String, crate::user_scripts::ExtensionHook)>)>> = std::sync::Mutex::new(None);
 /// 改写结果缓存：键 → 改写后的输出（None 表示不改）。条目上限防止无限增长。
 static POST_EXECUTE_RESULTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<Value>>>> =
     std::sync::LazyLock::new(Default::default);
 const POST_EXECUTE_RESULT_LIMIT: usize = 4096;
-
-fn cached_post_execute() -> Vec<(String, crate::user_scripts::ExtensionHook)> {
-    let mut cache = POST_EXECUTE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, list)) = cache.as_ref() {
-        if at.elapsed() < MIDDLEWARE_CACHE_TTL {
-            return list.clone();
-        }
-    }
-    let list = crate::user_scripts::default_user_script_manager()
-        .enabled_tool_post_execute()
-        .unwrap_or_default();
-    *cache = Some((std::time::Instant::now(), list.clone()));
-    list
-}
 
 fn is_tool_output(item: &Value) -> bool {
     matches!(item.get("type").and_then(Value::as_str), Some("function_call_output" | "custom_tool_call_output"))
@@ -809,6 +849,10 @@ async fn apply_tool_pipeline(
     post_execute: &[(String, crate::user_scripts::ExtensionHook)],
     request: &mut Value,
 ) -> bool {
+    use std::hash::{Hash, Hasher};
+    let session = request_session();
+    let prompt_key = request.get("prompt_cache_key").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let known_session = !session.trim().is_empty() || !prompt_key.trim().is_empty();
     let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) else {
         return false;
     };
@@ -826,81 +870,80 @@ async fn apply_tool_pipeline(
     if post_execute.is_empty() {
         return changed;
     }
-    // 结果改写：调用 id → (工具名, 参数)。
-    let calls = input
-        .iter()
-        .filter(|item| matches!(item.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call")))
-        .filter_map(|item| {
-            let call_id = item.get("call_id")?.as_str()?.to_string();
-            let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            let arguments = item.get("arguments").or_else(|| item.get("input")).cloned().unwrap_or(Value::Null);
-            Some((call_id, (name, arguments)))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    let signature = post_execute
-        .iter()
-        .map(|(id, hook)| format!("{id}:{}:{}:{}", hook.script.display(), hook.matcher, hook.config))
-        .collect::<Vec<_>>()
-        .join("|");
-    let key_of = |call_id: &str, output: &Value| {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        signature.hash(&mut hasher);
-        call_id.hash(&mut hasher);
-        output.to_string().hash(&mut hasher);
-        format!("{:x}", hasher.finish())
-    };
+    let mut signature = std::collections::hash_map::DefaultHasher::new();
+    for (id, hook) in post_execute {
+        let modified = std::fs::metadata(&hook.script).and_then(|meta| meta.modified()).ok();
+        (id, &hook.script, modified, &hook.matcher, &hook.config).hash(&mut signature);
+    }
+    // 一段历史也可能复用 call_id。按出现顺序配对，后面的同名调用不能覆盖前面的参数。
+    let mut calls = std::collections::HashMap::new();
     let mut pending = Vec::new();
-    for item in input.iter().filter(|item| is_tool_output(item)) {
+    let mut pending_keys = Vec::new();
+    for (index, item) in input.iter_mut().enumerate() {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-        let output = item.get("output").unwrap_or(&Value::Null);
-        let key = key_of(call_id, output);
-        let known = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&key);
-        if !known {
-            let (name, arguments) = calls.get(call_id).cloned().unwrap_or_default();
-            pending.push(json!({ "key": key, "callId": call_id, "name": name, "input": arguments, "output": output }));
+        if matches!(item.get("type").and_then(Value::as_str), Some("function_call" | "custom_tool_call")) {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let arguments = item.get("arguments").or_else(|| item.get("input")).cloned().unwrap_or(Value::Null);
+            calls.entry(call_id.to_owned()).or_insert_with(std::collections::VecDeque::new).push_back((name, arguments));
+            continue;
         }
-    }
-    if !pending.is_empty() {
-        match run_post_execute(post_execute, &pending).await {
-            Ok(reply) => {
-                for error in reply["errors"].as_array().into_iter().flatten() {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "extension_gateway.post_execute_failed",
-                        json!({ "extension": error.get("id"), "error": error.get("error") }),
-                    );
-                }
-                let mut cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if cache.len() > POST_EXECUTE_RESULT_LIMIT {
-                    cache.clear();
-                }
-                for (key, value) in reply["results"].as_object().into_iter().flatten() {
-                    cache.insert(key.clone(), (!value.is_null()).then(|| value.clone()));
-                }
-            }
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "extension_gateway.post_execute_failed",
-                    json!({ "error": format!("{error:#}") }),
-                );
-                // 整条链超时 / 失败：这批输出记成「不改」，免得之后每个请求都再等一遍。
-                let mut cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                for item in &pending {
-                    if let Some(key) = item["key"].as_str() {
-                        cache.insert(key.to_string(), None);
-                    }
-                }
-                return changed;
-            }
+        if !is_tool_output(item) {
+            continue;
         }
-    }
-    let cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for item in input.iter_mut().filter(|item| is_tool_output(item)) {
-        let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let (name, arguments) = calls.get_mut(call_id).and_then(|queue| queue.pop_front()).unwrap_or_default();
         let output = item.get("output").unwrap_or(&Value::Null);
-        if let Some(Some(next)) = cache.get(&key_of(&call_id, output)) {
-            item["output"] = next.clone();
+        // 缺会话或调用归属时只使用本次结果。参数只在缓存键中规范化，仍按原格式交给拓展。
+        let cache_key = (known_session && !call_id.trim().is_empty() && !name.trim().is_empty()).then(|| {
+            let parsed = arguments.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let mut hasher = signature.clone();
+            (&session, &prompt_key, call_id, &name, parsed.as_ref().unwrap_or(&arguments), output).hash(&mut hasher);
+            format!("{:x}", hasher.finish())
+        });
+        let cached = cache_key.as_ref().and_then(|key| {
+            POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key).cloned()
+        });
+        if let Some(next) = cached {
+            if let Some(next) = next {
+                item["output"] = next;
+                changed = true;
+            }
+            continue;
+        }
+        pending.push(json!({ "key": index, "callId": call_id, "name": name, "input": arguments, "output": output }));
+        pending_keys.push((index, cache_key));
+    }
+    if pending.is_empty() {
+        return changed;
+    }
+    let reply = match run_post_execute(post_execute, &pending).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            // 整条链超时 / 失败也按「不改」记录，避免之后每个请求都再等一遍。
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "extension_gateway.post_execute_failed",
+                json!({ "error": format!("{error:#}") }),
+            );
+            Value::Null
+        }
+    };
+    for error in reply["errors"].as_array().into_iter().flatten() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "extension_gateway.post_execute_failed",
+            json!({ "extension": error.get("id"), "error": error.get("error") }),
+        );
+    }
+    let mut cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (index, key) in pending_keys {
+        let value = &reply["results"][index.to_string()];
+        if !value.is_null() {
+            input[index]["output"] = value.clone();
             changed = true;
+        }
+        if let Some(key) = key {
+            if cache.len() >= POST_EXECUTE_RESULT_LIMIT {
+                cache.clear();
+            }
+            cache.insert(key, (!value.is_null()).then(|| value.clone()));
         }
     }
     changed
@@ -954,25 +997,10 @@ for (const item of input.middlewares) {
 process.stdout.write(JSON.stringify({ decision, errors }));
 "#;
 
-static ERROR_CACHE: std::sync::Mutex<Option<(std::time::Instant, MiddlewareList)>> = std::sync::Mutex::new(None);
 /// 交给拓展的错误响应体最多多少字节。
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 /// 拓展要求的重试间隔上限。
 const RETRY_DELAY_LIMIT: Duration = Duration::from_secs(10);
-
-fn cached_error_middlewares() -> MiddlewareList {
-    let mut cache = ERROR_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, list)) = cache.as_ref() {
-        if at.elapsed() < MIDDLEWARE_CACHE_TTL {
-            return list.clone();
-        }
-    }
-    let list = crate::user_scripts::default_user_script_manager()
-        .enabled_gateway_error_middlewares()
-        .unwrap_or_default();
-    *cache = Some((std::time::Instant::now(), list.clone()));
-    list
-}
 
 /// 失败中间件的决定：等多久重发；`model` 非空时换这个模型重发（降级）。
 #[derive(Debug, Clone, PartialEq)]
@@ -991,8 +1019,7 @@ pub async fn decide_retry(
     if already_applied() {
         return None;
     }
-    let middlewares = cached_error_middlewares();
-    decide_retry_with(&middlewares, response, request_path, attempt).await
+    decide_retry_with(&gateway_snapshot().error, response, request_path, attempt).await
 }
 
 pub async fn decide_retry_with(
@@ -1201,7 +1228,7 @@ function createSession(rid) {
   const queue = [];
   let wake = null;
   let closed = false;
-  const session = { rid, outputs: [], pending: null, done: false, failed: null };
+  const session = { rid, outputs: [], pending: null, done: false, failed: null, controller: new AbortController() };
   // 链路要下一个源事件而队列已空：这就是一个事件处理完的边界，把攒下的输出交回去。
   const idle = () => {
     if (session.pending !== null) {
@@ -1243,7 +1270,7 @@ async function start(message) {
       return inner();
     };
     next = () => {
-      const result = fn({ ...message.context, extension: item.id, config: item.config ?? {} }, guarded);
+      const result = fn({ ...message.context, extension: item.id, config: item.config ?? {}, signal: session.controller.signal }, guarded);
       if (!result || typeof result[Symbol.asyncIterator] !== "function") {
         if (result && typeof result[Symbol.iterator] === "function") return (async function* () { yield* result; })();
         throw new Error(`${item.id}：中间件必须返回异步可迭代对象`);
@@ -1279,6 +1306,7 @@ async function start(message) {
         session.pending = message.id;
         if (message.op === "event") session.push(message.event); else session.close();
       } else if (message.op === "abort") {
+        session?.controller.abort();
         session?.close();
         sessions.delete(message.rid);
       }
@@ -1319,22 +1347,6 @@ impl Drop for ResponseWorker {
 
 static RESPONSE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static RESPONSE_WORKER: tokio::sync::Mutex<Option<(String, std::sync::Arc<ResponseWorker>)>> = tokio::sync::Mutex::const_new(None);
-static RESPONSE_CACHE: std::sync::Mutex<Option<(std::time::Instant, MiddlewareList)>> = std::sync::Mutex::new(None);
-
-fn cached_response_middlewares() -> MiddlewareList {
-    let mut cache = RESPONSE_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, list)) = cache.as_ref() {
-        if at.elapsed() < MIDDLEWARE_CACHE_TTL {
-            return list.clone();
-        }
-    }
-    let list = crate::user_scripts::default_user_script_manager()
-        .enabled_gateway_response_middlewares()
-        .unwrap_or_default();
-    *cache = Some((std::time::Instant::now(), list.clone()));
-    list
-}
-
 /// 中间件清单的指纹：脚本、修改时间、配置任一变化都要换一个工作进程（模块缓存在进程里）。
 fn response_fingerprint(middlewares: &[(String, ExtensionGatewayMiddleware)]) -> String {
     middlewares
@@ -1561,7 +1573,7 @@ impl ResponseFilter {
             .try_with(|plan| plan.middlewares.clone())
             .ok()
             .flatten()
-            .unwrap_or_else(cached_response_middlewares);
+            .unwrap_or_else(|| gateway_snapshot().response.clone());
         if middlewares.is_empty() {
             return None;
         }

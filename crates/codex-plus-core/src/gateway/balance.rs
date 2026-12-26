@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::gateway::store::GatewaySettings;
+use crate::gateway::store::{GatewayProvider, GatewaySettings};
 use crate::settings::RelayProfile;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -16,6 +16,7 @@ pub struct ProviderBalance {
     pub provider_id: String,
     pub provider: String,
     pub base_url: String,
+    pub balance_revision: String,
     pub amount: Option<f64>,
     pub currency: String,
     pub error: Option<String>,
@@ -114,6 +115,32 @@ pub fn has_balance_api(relay: &RelayProfile) -> bool {
     balance_api(relay).is_some()
 }
 
+/// 短 id 可以复用，打码后的 Key 也可能相同。界面只拿到进程内的版本号，
+/// 用它核对供应商列表和查询结果是否来自同一地址、账号和授权。
+pub fn balance_revision(provider: &GatewayProvider) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let relay = &provider.relay;
+    let access = provider
+        .newapi_access
+        .as_ref()
+        .map(|access| (&access.user_id, &access.token));
+    let revision = STATE.get_or_init(RandomState::new).hash_one((
+        &relay.id,
+        &provider.source,
+        &provider.linked_codex_relay,
+        relay.base_url.trim(),
+        relay.upstream_base_url.trim(),
+        &relay.gateway_proxy,
+        &relay.active_api_key_id,
+        relay.api_key.trim(),
+        crate::relay_config::relay_profile_api_key(relay),
+        crate::gateway::credentials::account_fingerprint(relay),
+        access,
+    ));
+    format!("{revision:016x}")
+}
+
 /// 查池里所有打开的供应商的余额：有余额接口的厂商和识别出的中转站（托盘、「用量」页、卡片共用）。
 /// 并发请求，每个最多等 10 秒；不是中转站、也没有余额接口的不列出。
 pub async fn fetch_balances(gateway: &GatewaySettings) -> Vec<ProviderBalance> {
@@ -122,18 +149,19 @@ pub async fn fetch_balances(gateway: &GatewaySettings) -> Vec<ProviderBalance> {
         .iter()
         .filter(|provider| provider.enabled)
         .map(|provider| {
+            let revision = balance_revision(provider);
             let relay = provider.relay.clone();
             let access = provider.newapi_access.clone();
             tokio::spawn(async move {
                 match balance_api(&relay) {
-                    Some(api) => Some(vendor_balance(&relay, api).await),
+                    Some(api) => Some(vendor_balance(&relay, api, revision).await),
                     None => {
                         let probe = crate::relay_billing::probe_relay_billing_with_access(
                             &relay,
                             access.as_ref(),
                         )
                         .await;
-                        relay_balance(&relay, &probe)
+                        relay_balance(&relay, &probe, revision)
                     }
                 }
             })
@@ -148,12 +176,13 @@ pub async fn fetch_balances(gateway: &GatewaySettings) -> Vec<ProviderBalance> {
     balances
 }
 
-async fn vendor_balance(relay: &RelayProfile, api: BalanceApi) -> ProviderBalance {
+async fn vendor_balance(relay: &RelayProfile, api: BalanceApi, revision: String) -> ProviderBalance {
     let result = fetch_one(relay, api).await;
     ProviderBalance {
         provider_id: relay.id.clone(),
         provider: relay.name.clone(),
         base_url: relay.base_url.clone(),
+        balance_revision: revision,
         amount: result.as_ref().ok().map(|(amount, _)| *amount),
         currency: result
             .as_ref()
@@ -168,6 +197,7 @@ async fn vendor_balance(relay: &RelayProfile, api: BalanceApi) -> ProviderBalanc
 fn relay_balance(
     relay: &RelayProfile,
     probe: &crate::relay_billing::RelayBillingProbe,
+    revision: String,
 ) -> Option<ProviderBalance> {
     probe.platform.as_ref()?;
     let usage = probe.usage.as_ref()?;
@@ -183,6 +213,7 @@ fn relay_balance(
         provider_id: relay.id.clone(),
         provider: relay.name.clone(),
         base_url: relay.base_url.clone(),
+        balance_revision: revision,
         amount,
         currency: usage.unit.clone(),
         error,
@@ -236,6 +267,29 @@ mod tests {
             base_url: base_url.to_string(),
             ..RelayProfile::default()
         }
+    }
+
+    #[test]
+    fn balance_revision_tracks_address_and_authorization_without_exposing_them() {
+        let mut provider = GatewayProvider::new(relay("https://first.invalid"), "custom");
+        provider.relay.api_key = "fixture-first-value".into();
+        let initial = balance_revision(&provider);
+        assert_eq!(initial, balance_revision(&provider));
+        assert!(!initial.contains("fixture"));
+        provider.relay.api_key = "fixture-other-value".into();
+        let rotated = balance_revision(&provider);
+        assert_ne!(initial, rotated);
+        provider.relay.base_url = "https://second.invalid".into();
+        let moved = balance_revision(&provider);
+        assert_ne!(rotated, moved);
+        provider.newapi_access = Some(crate::relay_billing::NewApiAccess {
+            token: "fixture-token".into(),
+            user_id: "one".into(),
+        });
+        let configured = balance_revision(&provider);
+        assert_ne!(moved, configured);
+        provider.newapi_access.as_mut().unwrap().user_id = "two".into();
+        assert_ne!(configured, balance_revision(&provider));
     }
 
     #[test]
@@ -320,13 +374,16 @@ mod tests {
             name: "jojo".to_string(),
             ..relay("https://relay.example/v1")
         };
-        let wallet = relay_balance(&provider, &relay_probe("wallet", Some(12.5))).unwrap();
+        let balance = |probe: &crate::relay_billing::RelayBillingProbe| {
+            relay_balance(&provider, probe, "test".to_string())
+        };
+        let wallet = balance(&relay_probe("wallet", Some(12.5))).unwrap();
         assert_eq!(wallet.amount, Some(12.5));
         assert_eq!(wallet.currency, "USD");
         assert_eq!(wallet.error, None);
 
         // Key 不限额度、没配访问令牌：列出但没有金额，提示去配令牌。
-        let unlimited = relay_balance(&provider, &relay_probe("unlimited", None)).unwrap();
+        let unlimited = balance(&relay_probe("unlimited", None)).unwrap();
         assert_eq!(unlimited.amount, None);
         assert_eq!(unlimited.error, None);
         assert!(unlimited.note.unwrap().contains("访问令牌"));
@@ -337,7 +394,7 @@ mod tests {
             configured: true,
             error: Some("HTTP 401：令牌无效".to_string()),
         });
-        let failed = relay_balance(&provider, &failed).unwrap();
+        let failed = balance(&failed).unwrap();
         assert_eq!(failed.error.as_deref(), Some("HTTP 401：令牌无效"));
         assert_eq!(failed.note, None);
 
@@ -346,7 +403,7 @@ mod tests {
             crate::relay_billing::RelayBillingOutcome::NotRelay,
             String::new(),
         );
-        assert!(relay_balance(&provider, &unrecognized).is_none());
+        assert!(balance(&unrecognized).is_none());
     }
 
     #[tokio::test]
@@ -407,6 +464,10 @@ mod tests {
 
         assert_eq!(balances.len(), 1, "{balances:?}");
         assert_eq!(balances[0].provider_id, "relay-a");
+        assert_eq!(
+            balances[0].balance_revision,
+            balance_revision(&gateway.providers[0])
+        );
         assert_eq!(balances[0].amount, Some(8.0));
         assert_eq!(balances[0].currency, "USD");
     }

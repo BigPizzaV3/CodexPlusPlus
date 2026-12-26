@@ -41,6 +41,7 @@ test("拓展页面只取启用中、清单无误的；先声明的拓展优先�
   assert.equal(overrides.gatewayUsage.key, "user:a");
   assert.equal(overrides.hub.key, "user:b");
   assert.deepEqual(managerExtensionPages({ ...inventory, enabled: false }), [], "用户脚本总开关关着时没有拓展页面");
+  assert.deepEqual(managerExtensionPages({ ...inventory, error: "读取失败" }), [], "不能从上次有效清单重新启用拓展面板");
 });
 
 test("管理器页面可用与否只看清单错误：拓展在 Codex 页面里运行出错不让它的页面消失", () => {

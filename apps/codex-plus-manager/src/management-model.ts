@@ -1,6 +1,6 @@
 export type ManagedSession = {
   id: string; title: string; cwd: string; modelProvider: string; archived: boolean;
-  updatedAtMs: number | null; rolloutPath: string; dbPath: string;
+  updatedAtMs: number | null; rolloutPath: string; dbPath: string; readOnly?: boolean;
   source?: string | null; originator?: string | null; sourceGroupKey?: string | null;
 };
 /** 会话页的筛选：搜索词在后端全部会话里匹配；archived 为 null 表示归档和未归档都看。 */
@@ -111,6 +111,25 @@ export function matchesManagementQuery(values: string[], query: string): boolean
   const text = values.join(" ").toLocaleLowerCase();
   return terms.every((term) => text.includes(term));
 }
+
+/** 与 gateway::sessions 的终端恢复命令一致。目录是字面量，不能让 shell 展开变量或通配符。 */
+export function sessionResumeCommand(
+  agent: "codex" | "claude" | "grok",
+  id: string,
+  cwd: string,
+  windows = typeof navigator !== "undefined" && /^Win/i.test(navigator.platform),
+): string {
+  const quote = (value: string) => windows
+    ? `'${value.replaceAll("'", "''")}'`
+    : `'${value.replaceAll("'", "'\\''")}'`;
+  const argument = /^[A-Za-z0-9_-]+$/.test(id) ? id : quote(id);
+  const command = agent === "codex" ? `codex resume ${argument}` : `${agent} --resume ${argument}`;
+  if (!cwd) return command;
+  return windows
+    ? `if (Set-Location -LiteralPath ${quote(cwd)} -PassThru) { ${command} }`
+    : `cd -- ${quote(cwd)} && ${command}`;
+}
+
 /**
  * 项目路径的分组 / 展示形式：统一分隔符、去掉末尾斜杠，保留大小写与空格。
  * Windows 上 Codex 记录的 cwd 可能带长路径前缀（`\\?\C:\...`、`\\?\UNC\srv\share`），

@@ -126,30 +126,43 @@ fn quote_windows_shell_arg(raw: &str) -> anyhow::Result<String> {
     Ok(format!("\"{raw}\""))
 }
 
-/// 命令里状态目录那段前缀。卸载时按前缀匹配，换过路径的旧条目也能认出来。
-fn hook_command_prefix() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = quote_shell_arg(&exe).ok()?;
-    Some(format!("{exe} {TURN_END_FLAG}"))
+/// 只识别生成器写出的单个路径参数，保留用户在托管命令前后拼接的其它操作。
+fn hook_path_arg(arg: &str) -> Option<&str> {
+    if let Some(path) = arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return path.split(r"'\''").all(|part| !part.contains('\'')).then_some(path);
+    }
+    if let Some(path) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return (!path.contains('"')).then_some(path);
+    }
+    (!arg.is_empty() && !arg.contains(char::is_whitespace) && !arg.contains(['\'', '"', ';', '&', '|', '<', '>']))
+        .then_some(arg)
 }
 
-fn is_our_hook_command(existing: &str, command: &str, prefix: Option<&str>) -> bool {
+fn is_our_hook_command(existing: &str, command: &str) -> bool {
     if existing == command {
         return true;
     }
-    if let Some(prefix) = prefix {
-        if existing == prefix
-            || existing
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        {
-            return true;
-        }
+    // 搬移前的二进制和旧版双引号格式也要识别，但不能只凭第三方命令中的一个同名参数。
+    let Some((exe, rest)) = existing.trim().split_once(TURN_END_FLAG) else {
+        return false;
+    };
+    if !exe.ends_with(char::is_whitespace)
+        || (!rest.is_empty()
+            && (!rest.starts_with(char::is_whitespace) || hook_path_arg(rest.trim()).is_none()))
+    {
+        return false;
     }
-    // 兼容二进制或 state 目录搬移、以及旧版双引号格式残留的 Codex++ 回合钩子。
-    existing
-        .split_whitespace()
-        .any(|token| token == TURN_END_FLAG)
+    if command.split_once(TURN_END_FLAG).is_some_and(|(current, _)| current == exe) {
+        return true;
+    }
+    let Some(path) = hook_path_arg(exe.trim()) else {
+        return false;
+    };
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "codexplusplus" | "codex-plus-plus" | "codex++"
+    )
 }
 
 /// `~/.claude/settings.json`。允许用 `CLAUDE_CONFIG_DIR` 覆盖（Claude Code 自己认这个变量）。
@@ -159,14 +172,7 @@ pub fn claude_settings_path() -> PathBuf {
             return PathBuf::from(dir).join("settings.json");
         }
     }
-    home_dir().join(".claude").join("settings.json")
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("/"))
+    crate::computer_use::home_dir().join(".claude").join("settings.json")
 }
 
 /// `~/.config/devin/config.json`：Devin 的用户级 hooks 放在这个文件的 `hooks` 键下，
@@ -207,27 +213,7 @@ pub fn install_at(path: &Path) -> anyhow::Result<HookReceipt> {
 
 /// 把钩子写进指定文件的指定事件：Devin 的 config.json 只装 `DEVIN_EVENTS`。
 pub fn install_events_at(path: &Path, events: &[&str]) -> anyhow::Result<HookReceipt> {
-    let path = path.to_path_buf();
-    let command = hook_command()?;
-    let mut document = read_settings(&path)?;
-    let backup = backup_settings(&path)?;
-    let mut installed = Vec::new();
-    let mut changed = false;
-    for event in events {
-        if upsert_hook(&mut document, event, &command)? {
-            changed = true;
-        }
-        installed.push(event.to_string());
-    }
-    if changed {
-        write_settings(&path, &document)?;
-    }
-    Ok(HookReceipt {
-        changed,
-        path: path.display().to_string(),
-        backup,
-        events: installed,
-    })
+    update_events(path, events, true)
 }
 
 /// 移除我们装的钩子；别人的钩子不动。
@@ -237,33 +223,56 @@ pub fn uninstall() -> anyhow::Result<HookReceipt> {
 
 /// 从指定的 settings.json 移除我们的钩子。
 pub fn uninstall_at(path: &Path) -> anyhow::Result<HookReceipt> {
-    let path = path.to_path_buf();
-    if !path.is_file() {
+    // 卸载始终按 Claude 的全集扫一遍，Devin 缺少的事件保持原样。
+    update_events(path, &CLAUDE_EVENTS, false)
+}
+
+fn update_events(path: &Path, events: &[&str], install: bool) -> anyhow::Result<HookReceipt> {
+    if !install && !path.try_exists()? {
         return Ok(HookReceipt {
-            changed: false,
             path: path.display().to_string(),
-            backup: None,
-            events: Vec::new(),
+            ..HookReceipt::default()
         });
     }
     let command = hook_command()?;
-    let mut document = read_settings(&path)?;
-    let backup = backup_settings(&path)?;
-    let mut changed = false;
-    // 卸载始终按 Claude 的全集扫一遍：对 Devin 的文件同样适用，没有的事件 remove_hook 直接返回 false。
-    for event in CLAUDE_EVENTS {
-        if remove_hook(&mut document, event, &command) {
-            changed = true;
+    let target = crate::settings::resolve_symlink_target(path).unwrap_or_else(|| path.to_path_buf());
+    let _lock = crate::settings::lock_json_file(&target)?;
+    let before = crate::computer_use::read_text(&target)?;
+    let mut document = Value::Object(crate::computer_use::parse_json_object(
+        before.as_deref().unwrap_or_default(), path,
+    )?);
+    if let Some(hooks) = document.get("hooks").filter(|value| !value.is_null()) {
+        anyhow::ensure!(hooks.is_object(), "{} 的 hooks 不是对象，未做任何改动", path.display());
+        for event in events {
+            if let Some(list) = hooks.get(*event) {
+                anyhow::ensure!(list.is_array(), "{} 的 hooks.{event} 不是数组，未做任何改动", path.display());
+            }
         }
     }
-    if changed {
-        write_settings(&path, &document)?;
+    let mut changed = false;
+    for event in events {
+        changed |= if install {
+            upsert_hook(&mut document, event, &command)?
+        } else {
+            remove_hook(&mut document, event, &command)
+        };
     }
+    let backup = if changed {
+        let text = format!("{}\n", serde_json::to_string_pretty(&document)?);
+        crate::computer_use::write_with_backup(&target, before.as_deref(), &text)?
+            .map(|copy| copy.display().to_string())
+    } else {
+        None
+    };
     Ok(HookReceipt {
         changed,
         path: path.display().to_string(),
         backup,
-        events: Vec::new(),
+        events: if install {
+            events.iter().map(|event| event.to_string()).collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -279,39 +288,8 @@ pub fn is_installed() -> bool {
 }
 
 fn read_settings(path: &Path) -> anyhow::Result<Value> {
-    if !path.is_file() {
-        return Ok(json!({}));
-    }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("读取 {} 失败", path.display()))?;
-    if text.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_str(&text).with_context(|| format!("{} 不是合法 JSON，未做任何改动", path.display()))
-}
-
-fn backup_settings(path: &Path) -> anyhow::Result<Option<String>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let backup = path.with_extension("json.codex-plus-backup");
-    std::fs::copy(path, &backup)
-        .with_context(|| format!("备份 {} 失败", path.display()))?;
-    Ok(Some(backup.display().to_string()))
-}
-
-fn write_settings(path: &Path, document: &Value) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建 {} 失败", parent.display()))?;
-    }
-    let text = serde_json::to_string_pretty(document)?;
-    let temporary = path.with_extension("json.codex-plus-tmp");
-    std::fs::write(&temporary, format!("{text}\n"))
-        .with_context(|| format!("写入 {} 失败", temporary.display()))?;
-    std::fs::rename(&temporary, path)
-        .with_context(|| format!("替换 {} 失败", path.display()))?;
-    Ok(())
+    let text = crate::computer_use::read_text(path)?.unwrap_or_default();
+    Ok(Value::Object(crate::computer_use::parse_json_object(&text, path)?))
 }
 
 /// 每个事件下的钩子条目长这样：
@@ -342,35 +320,23 @@ fn has_hook(document: &Value, event: &str, command: &str) -> bool {
 }
 
 fn upsert_hook(document: &mut Value, event: &str, command: &str) -> anyhow::Result<bool> {
-    if has_hook(document, event, command) {
-        return Ok(false);
-    }
     let root = document
         .as_object_mut()
         .context("settings.json 顶层不是对象，未做任何改动")?;
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !hooks.is_object() {
+    if hooks.is_null() {
         // `hooks: null` 是常见值（用户没配过钩子），直接换成对象。
         *hooks = Value::Object(serde_json::Map::new());
     }
-    let hooks = hooks.as_object_mut().expect("刚确认过是对象");
+    let hooks = hooks.as_object_mut().context("hooks 不是对象，未做任何改动")?;
     let list = hooks
         .entry(event)
         .or_insert_with(|| Value::Array(Vec::new()));
-    if !list.is_array() {
-        return Err(anyhow::anyhow!("hooks.{event} 不是数组，未做任何改动"));
-    }
-    let list = list.as_array_mut().expect("刚确认过是数组");
-    list.push(json!({
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "timeout": 5
-        }]
-    }));
-    Ok(true)
+    let list = list.as_array_mut()
+        .with_context(|| format!("hooks.{event} 不是数组，未做任何改动"))?;
+    Ok(reconcile_commands(list, command, true))
 }
 
 fn remove_hook(document: &mut Value, event: &str, command: &str) -> bool {
@@ -383,27 +349,51 @@ fn remove_hook(document: &mut Value, event: &str, command: &str) -> bool {
     let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
         return false;
     };
-    let prefix = hook_command_prefix();
-    let before = list.len();
+    let removed = reconcile_commands(list, command, false);
+    if removed && list.is_empty() {
+        hooks.remove(event);
+    }
+    removed
+}
+
+/// 更新第一条托管命令并去重，保留混合分组的其他命令、matcher 和原有自定义字段。
+fn reconcile_commands(list: &mut Vec<Value>, command: &str, install: bool) -> bool {
+    let mut kept = false;
+    let mut changed = false;
     list.retain_mut(|entry| {
         let Some(child) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
             return true;
         };
-        child.retain(|hook| {
-            !hook
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|existing| is_our_hook_command(existing, command, prefix.as_deref()))
+        let before = child.len();
+        child.retain_mut(|hook| {
+            let Some(existing) = hook.get("command").and_then(Value::as_str) else {
+                return true;
+            };
+            if hook.get("type").is_some_and(|kind| kind != "command")
+                || !is_our_hook_command(existing, command)
+            {
+                return true;
+            }
+            if !install || kept {
+                changed = true;
+                return false;
+            }
+            if existing != command {
+                hook["command"] = json!(command);
+                changed = true;
+            }
+            kept = true;
+            true
         });
-        // 整条被我们清空的记录一并删掉，别留空壳。
-        !child.is_empty()
+        before == 0 || !child.is_empty()
     });
-    let removed = list.len() != before;
-    let empty = list.is_empty();
-    if empty {
-        hooks.remove(event);
+    if install && !kept {
+        list.push(json!({
+            "hooks": [{ "type": "command", "command": command, "timeout": 5 }]
+        }));
+        changed = true;
     }
-    removed
+    changed
 }
 
 /// 钩子入口：把一次回合结束追加进 spool。
@@ -558,6 +548,63 @@ mod tests {
     }
 
     #[test]
+    fn mixed_groups_replace_moved_commands_and_remove_only_managed_hooks_on_disk() {
+        let _guard = crate::paths::settings_path_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let manual = json!({"type":"command", "command":"report-flags --codex-plus-browser-turn-end daily"});
+        let old = json!({"type":"command", "command":"'/old/CodexPlusPlus' --codex-plus-browser-turn-end '/state'", "timeout":12});
+        let group = json!({"matcher":"*", "hooks":[manual, old]});
+        let original = json!({"hooks": {
+            "Stop": [group, {"hooks":[old]}, {"hooks":[]}],
+            "SubagentStop": [group],
+        }});
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let installed = install_at(&path).unwrap();
+        let first_backup = installed.backup.unwrap();
+        assert!(installed.changed);
+        let disk = read_settings(&path).unwrap();
+        assert_eq!(disk["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        for event in CLAUDE_EVENTS {
+            let entry = &disk["hooks"][event][0];
+            assert_eq!(entry["matcher"], "*");
+            assert_eq!(entry["hooks"][0], manual);
+            assert_eq!(entry["hooks"][1]["command"], hook_command().unwrap());
+            assert_eq!(entry["hooks"][1]["timeout"], 12);
+        }
+        let repeated = install_at(&path).unwrap();
+        assert!(!repeated.changed);
+        assert!(repeated.backup.is_none());
+        let removed = uninstall_at(&path).unwrap();
+        assert!(removed.changed);
+        assert_ne!(removed.backup.unwrap(), first_backup);
+        assert_eq!(std::fs::read(&first_backup).unwrap(), bytes);
+        let disk = read_settings(&path).unwrap();
+        for event in CLAUDE_EVENTS {
+            assert_eq!(disk["hooks"][event][0], json!({"matcher":"*", "hooks":[manual]}));
+        }
+        assert_eq!(disk["hooks"]["Stop"][1], json!({"hooks":[]}));
+        assert!(!uninstall_at(&path).unwrap().changed);
+    }
+
+    #[test]
+    fn unknown_hook_shapes_remain_intact_without_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for hooks in [json!([{"command":"manual"}]), json!("custom"), json!({"SubagentStop": false})] {
+            let bytes = serde_json::to_vec(&json!({"hooks":hooks})).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(install_at(&path).is_err());
+            assert!(uninstall_at(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().contains("backup")
+        }));
+    }
+
+    #[test]
     fn devin_events_only_install_stop() {
         // 两次安装生成的命令都包含状态目录，不能让并行用例在中间切换它。
         let _guard = crate::paths::settings_path_test_guard();
@@ -635,5 +682,25 @@ mod tests {
         let entries = document["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["hooks"][0]["command"], "echo keep-me");
+    }
+
+    #[test]
+    fn migration_only_matches_a_standalone_turn_end_command() {
+        let command = "'/current/renamed' --codex-plus-browser-turn-end '/state'";
+        for managed in [
+            "'/current/renamed' --codex-plus-browser-turn-end '/old state'",
+            r"'/old/path/CodexPlusPlus' --codex-plus-browser-turn-end '/user'\''s state'",
+            r#""C:\old\Codex++.exe" --codex-plus-browser-turn-end "C:\old state""#,
+        ] {
+            assert!(is_our_hook_command(managed, command), "{managed}");
+        }
+        for other in [
+            "'/current/renamed' --codex-plus-browser-turn-end '/old' && echo custom",
+            "echo '/old/CodexPlusPlus' --codex-plus-browser-turn-end '/old'",
+            "other --codex-plus-browser-turn-end '/old'",
+            "'/old/CodexPlusPlus' --codex-plus-browser-turn-end '/old' 'custom'",
+        ] {
+            assert!(!is_our_hook_command(other, command), "{other}");
+        }
     }
 }

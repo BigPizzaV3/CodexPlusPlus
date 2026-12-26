@@ -106,11 +106,11 @@ test("供应商编辑弹窗、窗口弹窗与宿主都已接通最大输出 toke
 
   const providers = read("GatewayProviders.tsx");
   assert.match(providers, /maxOutputTokens: withUnlistedMaxOutputTokens\(editingEntry, formWindows, maxOutputTokens\)/);
-  assert.match(providers, /"save_gateway_provider_windows", \{ id: entry\.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens \}/);
+  assert.match(providers, /"save_gateway_provider_windows", \{\s*id: entry\.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens, synced, original: providerWindowSnapshot\(entry\)/);
 
   const host = read("CodexPoolEditHost.tsx");
   assert.match(host, /maxOutputTokens: withUnlistedMaxOutputTokens\(entry, formWindows, maxOutputTokens\)/);
-  assert.match(host, /"save_gateway_provider_windows", \{ id: entry\.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens \}/);
+  assert.match(host, /"save_gateway_provider_windows", \{\s*id: entry\.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens, synced, original: providerWindowSnapshot\(entry\)/);
 
   const plainKeys = [
     "最大输出 tokens",

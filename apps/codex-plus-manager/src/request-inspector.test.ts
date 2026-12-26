@@ -15,6 +15,7 @@ test("开启抓包先说明正文、内存上限和清除时机，取消不写�
   const writes: boolean[] = [];
   const ui = gatewayUI(async (command, args) => {
     assert.equal(command, "request_inspect_request");
+    if (args.action === "status") return { status: "ok", enabled: writes.at(-1) ?? false };
     assert.equal(args.action, "setEnabled");
     writes.push(args.payload.enabled);
     return { status: "ok", enabled: args.payload.enabled };
@@ -41,6 +42,64 @@ test("开启抓包先说明正文、内存上限和清除时机，取消不写�
   assert.equal(ui.mount(ui.AppDialogHost)(), null);
 });
 
+test("抓包写入跨页共享，旧状态回执无法盖回，手动刷新读取实际开关", async () => {
+  let enabled = false;
+  let finishWrite!: () => void;
+  let finishRead!: (result: object) => void;
+  let first = true;
+  const ui = gatewayUI(async (command, args) => {
+    if (command === "load_request_logs") return { status: "ok", entries: [] };
+    assert.equal(command, "request_inspect_request");
+    if (args.action === "setEnabled") {
+      await new Promise<void>(resolve => { finishWrite = resolve; });
+      enabled = args.payload.enabled;
+    } else if (first) {
+      first = false;
+      return new Promise<object>(resolve => { finishRead = resolve; });
+    }
+    return { status: "ok", enabled };
+  });
+  const firstView = ui.mount(ui.RequestLogScreen);
+  const toggle = (view: () => unknown) => find(view(), p => p.label === "报文抓包").props;
+  find(firstView(), p => p.label === "自动刷新").props.onToggle();
+  action(firstView(), "刷新").onClick();
+  toggle(firstView).onToggle();
+  action(dialog(ui), "开启抓包").onClick();
+  await settle();
+  const second = ui.mount(ui.RequestLogScreen);
+  assert.equal(toggle(second).disabled, true);
+  finishWrite();
+  await settle();
+  assert.equal(toggle(second).on, true);
+  assert.equal(toggle(second).disabled, false);
+  finishRead({ status: "ok", enabled: false });
+  await settle();
+  assert.equal(toggle(second).on, true);
+  enabled = false;
+  find(second(), p => p.label === "自动刷新").props.onToggle();
+  action(second(), "刷新").onClick();
+  await settle();
+  assert.equal(toggle(second).on, false);
+});
+
+test("未知模型下钻只查缺少模型的记录，移除标签后恢复全部模型", async () => {
+  const requests: Array<{ model: string | null; modelUnknown: boolean }> = [];
+  const ui = gatewayUI(async (command, args) => {
+    if (command === "load_request_logs") requests.push(args);
+    return { status: "ok", enabled: false, entries: [] };
+  });
+  const render = ui.mount(ui.RequestLogScreen, { initialFocus: { model: "" } });
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+  action(render(), "模型：未知").onClick();
+  action(render(), "刷新").onClick();
+  await settle();
+  assert.deepEqual(requests.map(({ model, modelUnknown }) => [model, modelUnknown]), [
+    [null, true], [null, false],
+  ]);
+});
+
 const pool = [
   { id: "a", name: "原站", models: ["model-a"] },
   { id: "b", name: "对照站", models: ["model-b"] },
@@ -51,6 +110,81 @@ const capture = {
   model: "alias", upstreamModel: "model-a", inboundRequest: body('{"model":"alias","input":"history-fixture"}'),
   outboundRequest: body('{"model":"model-a","input":"history-fixture"}'),
 };
+
+test("展开项运行中和结束后均可刷新，迟到的旧分片不覆盖终态或重放草稿", async () => {
+  const reads: Array<(result: object) => void> = [];
+  let effect!: import("react").EffectCallback;
+  const ui = gatewayUI(async (command, args) => {
+    assert.equal(command, "request_inspect_request");
+    assert.equal(args.action, "getCapture");
+    return new Promise<object>(resolve => reads.push(resolve));
+  }, { useEffect: next => { effect = next; } });
+  const props = { requestId: capture.id, pool, refreshKey: "running:1" };
+  const render = ui.mount(ui.RequestBodyInspector, props);
+  let cleanup: ReturnType<typeof effect> = undefined;
+  const refresh = (version: string) => {
+    props.refreshKey = version;
+    render();
+    cleanup?.();
+    cleanup = effect();
+  };
+  refresh("running:1");
+  reads[0]({ capture: { ...capture, relayId: "", upstreamModel: "" } });
+  await settle();
+  action(render(), "一键重放").onClick();
+  const draft = () => find(render(), p => p["aria-label"] === "重放请求体 JSON").props;
+  const edited = '{"input":"edited"}';
+  draft().onChange({ target: { value: edited } });
+  action(render(), "直连指定供应商对比").onClick();
+  const provider = () => find(render(), p => p.ariaLabel === "选择目标供应商").props;
+  refresh("running:2");
+  reads[1]({ capture });
+  await settle();
+  assert.equal(provider().value, "a");
+  provider().onChange("b");
+  refresh("running:3");
+  refresh("finished:4");
+  reads[3]({ capture: { ...capture, downstreamResponse: body("final-response") } });
+  await settle();
+  reads[2]({ capture: { ...capture, downstreamResponse: body("old-response") } });
+  await settle();
+  assert.equal(draft().value, edited);
+  assert.equal(provider().value, "b");
+  action(render(), "下游响应").onClick();
+  action(render(), "查看正文").onClick();
+  assert.match(text(render()), /final-response/);
+  assert.doesNotMatch(text(render()), /old-response/);
+  props.requestId = "another";
+  assert.doesNotMatch(text(render()), /final-response/);
+});
+
+test("日志刷新仅向已展开的详情传递新的抓包版本", async () => {
+  let state = "running";
+  const ui = gatewayUI(async (command) => {
+    if (command === "request_inspect_request") return { status: "ok", enabled: true };
+    return { status: "ok", entries: [{ ...capture, state }, { ...capture, id: "other", state }] };
+  });
+  const render = ui.mount(ui.RequestLogScreen);
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  const refresh = async () => {
+    action(render(), "刷新").onClick();
+    await settle();
+  };
+  const row = (id = capture.id) => find(render(), p => p.entry?.id === id);
+  await refresh();
+  row().props.onToggle(capture.id);
+  const key = () => {
+    const expanded = ui.mount((row().type as any).type, row().props)();
+    return find(expanded, p => p.requestId === capture.id).props.refreshKey;
+  };
+  const initial = key();
+  await refresh();
+  assert.notEqual(key(), initial);
+  state = "finished";
+  await refresh();
+  assert.match(key(), /^finished:/);
+  assert.equal(row("other").props.captureRevision, 0);
+});
 
 async function inspector(patch: Record<string, unknown> = {}) {
   const calls: any[] = [];

@@ -12,13 +12,14 @@ use anyhow::Context;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
-use crate::relay_rotation::{RotationContext, RotationEvent};
+use crate::relay_rotation::{RotationAttempt, RotationContext, RotationPlan};
 use crate::settings::{RelayProtocol, SettingsStore};
 
 pub(crate) mod buffered_chat;
 pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
+pub(crate) mod response_encoding;
 pub(crate) mod sse_framing;
 mod sse_repair;
 
@@ -29,61 +30,124 @@ use sse_framing::{
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
-/// 工具调用上需要跨 turn 原样带回的供应商附带数据，按 `call_id` 索引。
-///
-/// Gemini 3 系在 functionCall 上要求回传 `thought_signature`（OpenAI 兼容层放在
-/// tool_call 的 `extra_content.google.thought_signature`），缺失时整轮 400
-/// （issue #332 / #1012）。这类字段由上游产生、本仓不理解其语义，因此不硬编码
-/// 任何字段名，而是把整个 `extra_content` 原样记住，下一轮构造请求时挂回对应
-/// tool_call。只做透传，解析失败/无该字段时行为与改动前完全一致。
-///
-/// 键是 call_id：上游保证同一次调用内唯一，跨 turn 也由客户端原样回传。
-fn tool_call_extra_content_cache() -> &'static Mutex<ExtraContentCache> {
-    static CACHE: OnceLock<Mutex<ExtraContentCache>> = OnceLock::new();
-    // 缓存上限：一次会话里同时活跃的工具调用远小于此数；超出后按插入序淘汰最旧的，
-    // 避免长时间运行时无界增长。
-    CACHE.get_or_init(|| Mutex::new(ExtraContentCache::new(256)))
-}
+/// 不透明的供应商元数据只能回放到原会话的原调用。作用域只保留摘要，
+/// 通过 reqwest 的本地 extensions 交给响应转换器，不写入请求体或转发头。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChatToolScope(Option<[u8; 32]>);
 
-#[derive(Debug)]
-struct ExtraContentCache {
-    entries: BTreeMap<String, Value>,
-    order: VecDeque<String>,
-    capacity: usize,
-}
+impl ChatToolScope {
+    fn for_relay(
+        request: &Value,
+        relay: &crate::settings::RelayProfile,
+        headers: ProxySessionHeaders<'_>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
 
-impl ExtraContentCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            order: VecDeque::new(),
-            capacity,
+        let session = [
+            headers.session_id,
+            headers.thread_id,
+            headers.opencode_session,
+            request["prompt_cache_key"].as_str(),
+        ];
+        if !session.iter().flatten().any(|id| !id.trim().is_empty()) {
+            return Self::default();
+        }
+        let provider = crate::foreign_reasoning::memory_scope(&relay.id, Some(&relay.api_key));
+        let identity = json!([provider, relay.base_url, session]);
+        Self(Some(Sha256::digest(identity.to_string()).into()))
+    }
+
+    /// 独立协议转换没有 HTTP 头，仅在调用方提供会话键时使用独立的缓存空间。
+    fn standalone(request: &Value) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let Some(session) = request["prompt_cache_key"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return Self::default();
+        };
+        let identity = json!(["standalone", request["model"], session]);
+        Self(Some(Sha256::digest(identity.to_string()).into()))
+    }
+
+    fn key(self, id: &str, name: &str, arguments: &str) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let mut digest = Sha256::new();
+        digest.update(self.0?);
+        digest.update(json!([id, name]).to_string());
+        if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+            digest.update(canonical_json_string(&value));
+        } else {
+            digest.update(arguments);
+        }
+        Some(digest.finalize().into())
+    }
+
+    fn remember(self, call: &mut ToolCallState) {
+        let Some(key) = self.key(&call.call_id, &call.name, &call.arguments) else {
+            return;
+        };
+        if let Ok(mut cache) = tool_call_extra_content_cache().lock() {
+            cache.remember(key, call.pending_extra_content.take());
         }
     }
 
-    fn remember(&mut self, call_id: &str, extra_content: Value) {
-        if call_id.is_empty() {
+    fn restore(self, messages: &mut [Value]) {
+        if self.0.is_none() {
             return;
         }
-        if self
-            .entries
-            .insert(call_id.to_string(), extra_content)
-            .is_none()
-        {
-            self.order.push_back(call_id.to_string());
-        }
-        while self.order.len() > self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                // 只有仍是最旧那一条时才删，避免把刚更新过的键误删。
-                if !self.order.contains(&oldest) {
-                    self.entries.remove(&oldest);
+        for message in messages {
+            let Some(Value::Array(calls)) = message.get_mut("tool_calls") else {
+                continue;
+            };
+            for call in calls {
+                let function = &call["function"];
+                let (Some(id), Some(name), Some(args)) = (
+                    call["id"].as_str(),
+                    function["name"].as_str(),
+                    function["arguments"].as_str(),
+                ) else {
+                    continue;
+                };
+                if let Some(key) = self.key(id, name, args)
+                    && let Ok(cache) = tool_call_extra_content_cache().lock()
+                    && let Some(extra) = cache.entries.get(&key)
+                {
+                    call["extra_content"] = extra.clone();
                 }
             }
         }
     }
+}
 
-    fn recall(&self, call_id: &str) -> Option<Value> {
-        self.entries.get(call_id).cloned()
+fn tool_call_extra_content_cache() -> &'static Mutex<ExtraContentCache> {
+    static CACHE: OnceLock<Mutex<ExtraContentCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ExtraContentCache::default()))
+}
+
+#[derive(Default)]
+struct ExtraContentCache {
+    entries: BTreeMap<[u8; 32], Value>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl ExtraContentCache {
+    fn remember(&mut self, key: [u8; 32], extra: Option<Value>) {
+        // 同会话复用 ID、名称和参数但本次没有附加数据时，不能复用旧签名。
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|old| old != &key);
+        }
+        if let Some(extra) = extra {
+            if self.order.len() >= 256
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key);
+            self.entries.insert(key, extra);
+        }
     }
 }
 
@@ -108,23 +172,6 @@ fn tool_call_extra_content(tool_call: &Value) -> Option<Value> {
     None
 }
 
-/// 记住本次上游返回的工具调用附带数据（按 call_id）。
-fn remember_tool_call_extra_content(call_id: &str, tool_call: &Value) {
-    let Some(extra) = tool_call_extra_content(tool_call) else {
-        return;
-    };
-    if let Ok(mut cache) = tool_call_extra_content_cache().lock() {
-        cache.remember(call_id, extra);
-    }
-}
-
-/// 取回该 call_id 之前记住的附带数据，用于下一轮请求回传。
-fn recall_tool_call_extra_content(call_id: &str) -> Option<Value> {
-    tool_call_extra_content_cache()
-        .lock()
-        .ok()
-        .and_then(|cache| cache.recall(call_id))
-}
 
 const PROTOCOL_PROXY_PORT_FILE: &str = "protocol-proxy-port";
 const PROTOCOL_PROXY_PORT_HISTORY_FILE: &str = "protocol-proxy-port-history";
@@ -1069,8 +1116,8 @@ fn untyped_stream_error(data: &Value) -> bool {
 
 fn explicit_responses_terminal(data: &Value) -> bool {
     match data["type"].as_str() {
-        Some("response.completed") => {
-            data.pointer("/response/status").is_none_or(|s| s == "completed")
+        Some("response.completed" | "response.done") => {
+            data.pointer("/response/status").is_none_or(|s| s == "completed" || s == "incomplete")
                 && data.pointer("/response/error").is_none_or(Value::is_null)
                 && data.get("error").is_none_or(Value::is_null)
         }
@@ -1106,7 +1153,7 @@ pub(crate) fn split_joined_done(block: &str, responses: bool) -> Option<(&str, &
 
 /// 部分上游在最后一个 data 行后直接正常结束 HTTP。只给完整 JSON 中明确的
 /// Responses 终态补分隔符，不能仅凭 event 行、[DONE]、残缺 JSON 或 EOF 判成功。
-fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
     if tail.is_empty() || tail.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
         return None;
     }
@@ -2299,6 +2346,7 @@ enum ChatReasoningStyle {
 
 #[derive(Debug, Clone, Default)]
 struct CodexToolContext {
+    extra_scope: ChatToolScope,
     custom_tools: BTreeMap<String, CodexCustomToolSpec>,
     function_tools: BTreeMap<String, CodexFunctionToolSpec>,
     has_custom_tools: bool,
@@ -2317,6 +2365,24 @@ struct CodexCustomToolSpec {
 struct CodexFunctionToolSpec {
     namespace: String,
     name: String,
+    required: Vec<String>,
+}
+
+impl CodexFunctionToolSpec {
+    fn new(tool: &Value, namespace: &str, name: &str) -> Self {
+        let required = tool.get("function").unwrap_or(tool)["parameters"]["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        Self {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            required,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2430,21 +2496,85 @@ impl UnsupportedNativeWebSearch {
 #[error("{0}")]
 pub(crate) struct UnsupportedToolChoice(pub(crate) &'static str);
 
-/// 两种允许列表只在外层包装和函数名位置上有区别，统一成模式和投影后的函数名。
-pub(crate) fn allowed_functions(choice: &Value) -> anyhow::Result<Option<(&str, Vec<String>)>> {
+/// Responses Lite 的增量工具声明和顶层列表共同决定当前可用工具。
+pub(crate) fn response_tool_declarations(
+    object: &Map<String, Value>,
+) -> impl Iterator<Item = &Value> {
+    let top = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let additional = object
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "additional_tools")
+        .filter_map(|item| item["tools"].as_array())
+        .flatten();
+    top.chain(additional)
+}
+
+/// 删除不支持的声明后同步收窄选择器。强制条件无法满足时由调用方停止派发。
+pub(crate) fn filter_tool_choice(
+    choice: &mut Value,
+    has_tools: bool,
+    removed: impl Fn(&Value) -> bool,
+) -> anyhow::Result<()> {
+    if choice["type"] == "allowed_tools" {
+        let required = allowed_tool_mode(choice)? == "required";
+        let allowed = if choice.get("allowed_tools").is_some() {
+            &mut choice["allowed_tools"]
+        } else {
+            &mut *choice
+        };
+        let entries = allowed
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .ok_or(UnsupportedToolChoice("allowed_tools 缺少工具列表"))?;
+        if has_tools && entries.iter().any(|entry| !removed(entry)) {
+            entries.retain(|entry| !removed(entry));
+        } else if required {
+            return Err(UnsupportedToolChoice("过滤后没有可用的必选工具").into());
+        } else {
+            *choice = json!("none");
+        }
+    } else if removed(choice) || (!has_tools && (choice == "required" || choice.is_object())) {
+        return Err(UnsupportedToolChoice("目标上游无法使用指定的工具").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn allowed_tool_mode(choice: &Value) -> anyhow::Result<&str> {
+    match choice
+        .pointer("/allowed_tools/mode")
+        .or_else(|| choice.get("mode"))
+    {
+        None => Ok("auto"),
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "required") => Ok(mode),
+        _ => Err(UnsupportedToolChoice("不支持的 allowed_tools.mode").into()),
+    }
+}
+
+/// 兼容两种允许列表外层包装，在展开名称前保留类型与命名空间。
+pub(crate) fn allowed_tool_selectors(choice: &Value) -> anyhow::Result<Option<(&str, &[Value])>> {
     if choice["type"] != "allowed_tools" {
         return Ok(None);
     }
     let allowed = choice.get("allowed_tools").unwrap_or(choice);
-    let mode = match allowed.get("mode") {
-        None => "auto",
-        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "required") => mode.as_str(),
-        _ => return Err(UnsupportedToolChoice("不支持的 allowed_tools.mode").into()),
-    };
+    let mode = allowed_tool_mode(choice)?;
     let tools = allowed["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
         .ok_or(UnsupportedToolChoice("allowed_tools 需要非空的工具列表"))?;
+    Ok(Some((mode, tools)))
+}
+
+pub(crate) fn allowed_functions(choice: &Value) -> anyhow::Result<Option<(&str, Vec<String>)>> {
+    let Some((mode, tools)) = allowed_tool_selectors(choice)? else {
+        return Ok(None);
+    };
     let mut names = Vec::new();
     for tool in tools {
         let name = chat_function_name(tool)
@@ -2587,69 +2717,114 @@ pub(crate) fn validate_converted_attachments(
     Ok(())
 }
 
+/// Chat、Anthropic 和 Gemini 没有等价的 computer_call_output 对象。
+/// 按历史位置保留动作、调用 ID 和可见截图，避免产生孤立的工具结果。
+pub(crate) fn project_computer_screenshots(body: &mut Value) -> anyhow::Result<()> {
+    let Some(input) = body.get_mut("input") else {
+        return Ok(());
+    };
+    let items = match input {
+        Value::Array(items) => items.as_mut_slice(),
+        item => std::slice::from_mut(item),
+    };
+    for item in items {
+        let id = item["call_id"].as_str().unwrap_or_default();
+        match item["type"].as_str() {
+            Some("computer_call") => {
+                let action = item.get("action").or_else(|| item.get("actions"));
+                let text = action.map(Value::to_string).unwrap_or_default();
+                *item = json!({"type":"message","role":"assistant",
+                    "content":format!("[computer_call {id}] {text}")});
+            }
+            Some("computer_call_output") => {
+                let output = &item["output"];
+                let url = output["image_url"]
+                    .as_str()
+                    .or_else(|| output.pointer("/image_url/url").and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let valid = if url.starts_with("data:") {
+                    crate::vision::parse_image_data_url_parts(url)
+                        .is_some_and(|(mime, _)| mime.starts_with("image/"))
+                } else {
+                    reqwest::Url::parse(url)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                };
+                if output["type"] != "computer_screenshot" || !valid {
+                    return Err(crate::vision::VlmPreprocessError::ImageFormatRejected(
+                        "computer_call_output 需要可跨协议转发的 computer_screenshot.image_url"
+                            .into(),
+                    )
+                    .into());
+                }
+                *item = json!({"type":"message","role":"user","content":[
+                    {"type":"input_text","text":format!("[computer_call_output {id}]")},
+                    {"type":"input_image","image_url":url}
+                ]});
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn is_native_search(tool: &Value) -> bool {
+    matches!(
+        tool["type"].as_str(),
+        Some("web_search" | "web_search_preview")
+    )
+}
+
 fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
-    let choice = body.get("tool_choice");
-    if choice
-        .and_then(|choice| choice.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "web_search" | "web_search_preview"))
+    let choice = &body["tool_choice"];
+    if is_native_search(choice) {
+        return Err(UnsupportedNativeWebSearch.into());
+    }
+    if !request_has_native_web_search(body) {
+        return Ok(());
+    }
+    // 旧版把托管搜索写作同名函数。检查所有声明，包括仅出现在 additional_tools 中的客户端函数。
+    let target = chat_function_name(choice).filter(|name| {
+        chat_function_namespace(choice).is_empty()
+            && matches!(*name, "web_search" | "web_search_preview")
+    });
+    if (choice == "required" || target.is_some())
+        && !body
+            .as_object()
+            .into_iter()
+            .flat_map(response_tool_declarations)
+            .any(|tool| {
+                !is_native_search(tool)
+                    && target.is_none_or(|name| {
+                        tool["type"] == choice["type"] && chat_function_name(tool) == Some(name)
+                    })
+            })
     {
         return Err(UnsupportedNativeWebSearch.into());
     }
-    let required = choice.and_then(Value::as_str) == Some("required");
-    let choice_search_name = choice
-        .filter(|value| chat_function_namespace(value).is_empty())
-        .and_then(chat_function_name)
-        .filter(|name| matches!(*name, "web_search" | "web_search_preview"))
-        .map(str::to_string);
-    let mut clear_dangling_choice = false;
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        let before = tools.len();
-        // 同名 function/custom 和命名空间工具由客户端执行，必须保留。
-        tools.retain(|tool| {
-            !matches!(
-                tool.get("type").and_then(Value::as_str),
-                Some("web_search" | "web_search_preview")
-            )
-        });
-        if before != tools.len() && required && tools.is_empty() {
-            return Err(UnsupportedNativeWebSearch.into());
-        }
-        // 若 tool_choice 指向被剔除的 web_search 函数，同步清除以免悬空引用（#3408）。
-        if before != tools.len() {
-            if let Some(target_name) = choice_search_name.as_deref() {
-                if !tools
-                    .iter()
-                    .any(|tool| chat_function_name(tool) == Some(target_name))
-                {
-                    clear_dangling_choice = true;
-                }
-            }
-        }
+        tools.retain(|tool| !is_native_search(tool));
     }
-    if clear_dangling_choice {
-        if let Some(object) = body.as_object_mut() {
-            object.remove("tool_choice");
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input
+            .iter_mut()
+            .filter(|item| item["type"] == "additional_tools")
+        {
+            if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+                tools.retain(|tool| !is_native_search(tool));
+            }
         }
     }
     Ok(())
 }
 
 fn request_has_native_web_search(body: &Value) -> bool {
-    body.get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                matches!(
-                    tool.get("type").and_then(Value::as_str),
-                    Some("web_search" | "web_search_preview")
-                )
-            })
-        })
-        || matches!(
-            body.pointer("/tool_choice/type").and_then(Value::as_str),
-            Some("web_search" | "web_search_preview")
-        )
+    is_native_search(&body["tool_choice"])
+        || body
+            .as_object()
+            .into_iter()
+            .flat_map(response_tool_declarations)
+            .any(is_native_search)
 }
 
 pub fn responses_to_chat_completions(body: Value) -> anyhow::Result<Value> {
@@ -2660,7 +2835,8 @@ pub fn responses_to_chat_completions_with_options(
     body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
-    responses_to_chat_completions_with_context(body, standard, false, false, false, false)
+    let scope = ChatToolScope::standalone(&body);
+    responses_to_chat_completions_with_context(body, standard, false, false, false, false, scope)
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
@@ -2678,6 +2854,16 @@ pub fn responses_to_chat_completions_for_relay_with_web_search(
     relay: &crate::settings::RelayProfile,
     execute_web_search: bool,
 ) -> anyhow::Result<Value> {
+    responses_to_chat_for_session(body, relay, execute_web_search, ProxySessionHeaders::default())
+}
+
+fn responses_to_chat_for_session(
+    body: Value,
+    relay: &crate::settings::RelayProfile,
+    execute_web_search: bool,
+    headers: ProxySessionHeaders<'_>,
+) -> anyhow::Result<Value> {
+    let scope = ChatToolScope::for_relay(&body, relay, headers);
     let is_copilot =
         crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("copilot");
     responses_to_chat_completions_with_context(
@@ -2687,6 +2873,7 @@ pub fn responses_to_chat_completions_for_relay_with_web_search(
         upstream_needs_bare_base64_images(relay),
         is_copilot,
         execute_web_search,
+        scope,
     )
 }
 
@@ -2704,11 +2891,13 @@ fn web_search_execution_enabled(
         && !is_responses_compact_proxy_path(request_path)
 }
 
+#[cfg(test)]
 pub(crate) fn responses_to_chat_completions_with_web_search(
     body: Value,
     standard: bool,
     execute_web_search: bool,
 ) -> anyhow::Result<Value> {
+    let scope = ChatToolScope::standalone(&body);
     responses_to_chat_completions_with_context(
         body,
         standard,
@@ -2716,6 +2905,7 @@ pub(crate) fn responses_to_chat_completions_with_web_search(
         false,
         false,
         execute_web_search,
+        scope,
     )
 }
 
@@ -2728,11 +2918,13 @@ fn responses_to_chat_completions_with_context(
     bare_base64_images: bool,
     copilot_chat: bool,
     execute_web_search: bool,
+    scope: ChatToolScope,
 ) -> anyhow::Result<Value> {
     if !execute_web_search {
         remove_unsupported_native_search(&mut body)?;
     }
     validate_converted_attachments(&body, RelayProtocol::ChatCompletions)?;
+    project_computer_screenshots(&mut body)?;
     expand_local_compaction_history(&mut body);
     // #3106：剩下的是原生上游签发的加密压缩项，Chat 协议无法表达，换成占位说明，其余历史照常转换。
     // 代理入口已按候选决定过是切换还是降级（见 open_responses_proxy_request_once），这里兜底。
@@ -2759,6 +2951,7 @@ fn responses_to_chat_completions_with_context(
     if let Some(input) = body.get("input") {
         append_responses_input(input, &mut messages)?;
     }
+    scope.restore(&mut messages);
     // 必须在 enforce_tool_call_pairing 之前：配对一旦被错误摘除就无法恢复。
     relocate_interleaved_non_tool_messages(&mut messages);
     enforce_tool_call_pairing(&mut messages);
@@ -2839,6 +3032,9 @@ fn responses_to_chat_completions_with_context(
     // tool context（模型调用回来时才能还原 namespace），再用既有 namespace 链路展开
     // 成 mcp__<server>__<tool>，否则上游只看到命名空间外壳，调不到内层工具。
     let has_chat_tools = !converted.is_empty();
+    if !has_chat_tools && (body["tool_choice"] == "required" || body["tool_choice"].is_object()) {
+        return Err(UnsupportedToolChoice("工具约束在转换后缺少可用的函数声明").into());
+    }
     if has_chat_tools
         && body["tool_choice"] == "none"
         && !(body["parallel_tool_calls"] == false && is_inline_compaction_request(&body))
@@ -2873,6 +3069,9 @@ fn responses_to_chat_completions_with_context(
                 responses_tool_choice_to_chat(value, &tool_context, execute_web_search)
             })
         {
+            if tool_choice.is_object() && !matches!(tool_choice["type"].as_str(), Some("function" | "allowed_tools")) {
+                return Err(UnsupportedToolChoice("Chat 无法表达指定的工具约束").into());
+            }
             if tool_choice["type"] == "function"
                 && !tools.iter().any(|tool| {
                     chat_function_name(tool)
@@ -2895,9 +3094,6 @@ fn responses_to_chat_completions_with_context(
         }
     }
     if body["tool_choice"]["type"] == "allowed_tools" {
-        if !has_chat_tools {
-            return Err(UnsupportedToolChoice("allowed_tools 缺少可用的 Chat 函数声明").into());
-        }
         restrict_chat_tools(&mut result)?;
     }
 
@@ -3360,34 +3556,44 @@ fn stabilize_chat_prompt_prefix(body: &mut Value) {
 }
 
 pub fn chat_completion_to_response(body: Value) -> anyhow::Result<Value> {
-    chat_completion_to_response_with_context(
-        body,
-        &CodexToolContext::default(),
-        None,
-        message_phase_fill_enabled(),
-    )
+    chat_completion_to_response_scoped(body, None, None)
 }
 
 pub fn chat_completion_to_response_with_request(
     body: Value,
     original_request: &Value,
 ) -> anyhow::Result<Value> {
-    let context = chat_tool_projection(original_request, false).context;
+    chat_completion_to_response_scoped(body, Some(original_request), None)
+}
+
+pub(crate) fn chat_completion_to_response_scoped(
+    body: Value,
+    original_request: Option<&Value>,
+    scope: Option<ChatToolScope>,
+) -> anyhow::Result<Value> {
+    let mut context = original_request
+        .map(|request| chat_tool_projection(request, false).context)
+        .unwrap_or_default();
+    if let Some(scope) = scope {
+        context.extra_scope = scope;
+    }
     chat_completion_to_response_with_context(
         body,
         &context,
-        Some(original_request),
+        original_request,
         message_phase_fill_enabled(),
     )
 }
 
 /// 服务端 Web Search 编排已经执行搜索调用，反向转换时必须把原生工具
 /// 保留在 tool context 中，才能还原成 Codex 认识的 `web_search_call`。
-pub(crate) fn chat_completion_to_response_with_web_search_request(
+fn chat_completion_to_response_with_web_search_request(
     body: Value,
     original_request: &Value,
+    scope: ChatToolScope,
 ) -> anyhow::Result<Value> {
-    let context = chat_tool_projection(original_request, true).context;
+    let mut context = chat_tool_projection(original_request, true).context;
+    context.extra_scope = scope;
     chat_completion_to_response_with_context(
         body,
         &context,
@@ -3418,8 +3624,16 @@ fn chat_completion_to_response_with_context(
     if let Some(reasoning) = chat_reasoning_to_response_output_item(message, &response_id) {
         output.push(reasoning);
     }
-    let tool_items = chat_tool_calls_to_response_output_items(message, tool_context);
-    if let Some(message) = chat_message_to_response_output_item(message, &response_id) {
+    let tool_items = chat_tool_calls_to_response_output_items(
+        message,
+        choice["finish_reason"].as_str(),
+        tool_context,
+    )?;
+    for message in chat_message_to_response_output_items(message, &response_id) {
+        if message["type"] == "image_generation_call" {
+            output.push(message);
+            continue;
+        }
         let items = inline_reasoning::split_message(&message, output.len() as u64)
             .unwrap_or_else(|| vec![message]);
         for mut item in items {
@@ -3514,6 +3728,7 @@ pub struct UpstreamProxyResponse {
 /// launcher 继续执行 Web Search 所需的请求上下文；不包含客户端鉴权头。
 #[derive(Debug, Clone)]
 pub(crate) struct WebSearchExecutionContext {
+    pub(crate) rotation: RotationAttempt,
     pub(crate) relay: crate::settings::RelayProfile,
     pub(crate) endpoint: String,
     pub(crate) chat_request: Value,
@@ -3687,6 +3902,14 @@ impl UpstreamProxyResponse {
         Ok(bytes)
     }
 
+    pub(crate) fn chat_tool_scope(&self) -> Option<ChatToolScope> {
+        self.response
+            .as_ref()?
+            .extensions()
+            .get::<ChatToolScope>()
+            .copied()
+    }
+
     pub fn take_response(&mut self) -> anyhow::Result<reqwest::Response> {
         self.response.take().context("缺少上游响应")
     }
@@ -3723,6 +3946,7 @@ fn configured_model_header_timeout() -> ConfiguredHeaderTimeout {
     resolve_configured_header_timeout(configured)
 }
 
+#[cfg(test)]
 fn resolve_response_header_timeout(configured: Option<u64>, is_stream: bool) -> Option<Duration> {
     match resolve_configured_header_timeout(configured) {
         ConfiguredHeaderTimeout::Disabled => None,
@@ -3984,6 +4208,7 @@ pub struct ChatSseToResponsesConverter {
 
 /// 原生 Responses 只旁路观察终止事件，不改写任何响应字节，也不保存诊断正文。
 /// 只保留每个事件的有限前缀，避免图片等大 payload 令诊断缓冲无界增长。
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct NativeResponsesSseObserver {
     event_prefix: Vec<u8>,
@@ -4027,6 +4252,7 @@ fn sse_data_type_from_prefix(data: &str) -> Option<String> {
     event_type
 }
 
+#[cfg(test)]
 impl NativeResponsesSseObserver {
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
         for byte in bytes {
@@ -4057,8 +4283,18 @@ impl NativeResponsesSseObserver {
             .collect::<Vec<_>>()
             .join("\n");
         let event_type = sse_data_type_from_prefix(&data);
-        match event_type.as_deref().or(event_name.map(str::trim)) {
-            Some("response.completed") => self.completed = true,
+        let kind = event_type.as_deref().or(event_name.map(str::trim));
+        match kind {
+            Some("response.completed" | "response.done") => {
+                if event_name.map(str::trim) == Some("response.incomplete")
+                    || (!self.event_too_large && serde_json::from_str::<Value>(&data)
+                        .is_ok_and(|value| value["response"]["status"] == "incomplete"))
+                {
+                    self.failure = Some("原生 Responses 上游返回 response.incomplete");
+                } else {
+                    self.completed = true;
+                }
+            }
             Some("response.failed") => {
                 self.failure = Some("原生 Responses 上游返回 response.failed")
             }
@@ -4522,6 +4758,36 @@ pub fn wrap_non_stream_response_as_compaction(
     upstream_body: &[u8],
     model: &str,
 ) -> anyhow::Result<Vec<u8>> {
+    Ok(wrap_compaction_json(upstream_body, model)?.payload)
+}
+
+/// 在转成 Chat 结构前校验原协议的停止原因，避免归一化时丢失失败或截断信号。
+pub(crate) fn non_stream_compaction_outcome(
+    wire: UpstreamWireApi,
+    upstream_body: &[u8],
+    model: &str,
+) -> CompactionSseOutcome {
+    let convert = || -> anyhow::Result<CompactionSseOutcome> {
+        if matches!(wire, UpstreamWireApi::AnthropicMessages | UpstreamWireApi::Gemini) {
+            validate_compaction_json_completion(&serde_json::from_slice(upstream_body)?, wire)?;
+            let chat = crate::anthropic_bridge::normalize_non_stream_body_for_compaction(
+                wire, upstream_body,
+            )?;
+            return wrap_compaction_json(&chat, model);
+        }
+        wrap_compaction_json(upstream_body, model)
+    };
+    convert().unwrap_or_else(|error| {
+        let mut converter = CompactionSseConverter::new(model);
+        converter.fail(error.to_string(), Some("compaction_incomplete".to_string()));
+        converter.finish_with_outcome()
+    })
+}
+
+fn wrap_compaction_json(
+    upstream_body: &[u8],
+    model: &str,
+) -> anyhow::Result<CompactionSseOutcome> {
     let upstream_json: Value = serde_json::from_slice(upstream_body)?;
     let mut converter = CompactionSseConverter::new(model);
     let wire = if upstream_json.get("choices").is_some() { UpstreamWireApi::ChatCompletions } else { UpstreamWireApi::Responses };
@@ -4534,7 +4800,7 @@ pub fn wrap_non_stream_response_as_compaction(
                 .to_string(),
             None,
         );
-        return Ok(converter.finish());
+        return Ok(converter.finish_with_outcome());
     }
     let responses_text = extract_summary_text_from_responses(&upstream_json);
     let text = if responses_text.is_empty() {
@@ -4547,15 +4813,15 @@ pub fn wrap_non_stream_response_as_compaction(
             "上游返回了空摘要，无法完成压缩".to_string(),
             Some("compaction_empty_summary".to_string()),
         );
-        return Ok(converter.finish());
+        return Ok(converter.finish_with_outcome());
     }
     if validate_compaction_json_completion(&upstream_json, wire).is_err() {
         converter.fail("上游压缩摘要未正常完成".to_string(), Some("compaction_incomplete".to_string()));
-        return Ok(converter.finish());
+        return Ok(converter.finish_with_outcome());
     }
     converter.completed = true;
     converter.push_summary_text(&text);
-    Ok(converter.finish())
+    Ok(converter.finish_with_outcome())
 }
 
 pub(crate) fn validate_compaction_json_completion(
@@ -4633,8 +4899,19 @@ fn extract_summary_text_from_chat(response: &Value) -> String {
         .to_string()
 }
 
+/// 请求的 stream 只表示客户端期望的编码。上游可能忽略它，预读与解码须使用实际 MIME。
+pub(crate) fn upstream_is_stream(content_type: &str, requested: bool) -> bool {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    match mime.to_ascii_lowercase().as_str() {
+        "text/event-stream" => true,
+        "application/json" | "text/json" => false,
+        other if other.ends_with("+json") => false,
+        _ => requested,
+    }
+}
+
 fn response_body_is_stream(content_type: &str, body: &[u8]) -> bool {
-    if content_type.contains("text/event-stream") {
+    if upstream_is_stream(content_type, false) {
         return true;
     }
     let trimmed = body
@@ -4871,10 +5148,23 @@ fn sse_block_type(block: &str) -> Option<String> {
         #[serde(rename = "type")]
         name: Option<String>,
         error: Option<serde::de::IgnoredAny>,
+        response: Option<ResponseStatus>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ResponseStatus {
+        status: Option<String>,
     }
     // 只反序列化顶层类型，不为完成事件中回显的长消息、图片等再次构建整棵 JSON。
     let data = data_parts.join("\n");
     if let Ok(event) = serde_json::from_str::<EventType>(data.trim()) {
+        if let Some(name) = event.name.as_deref().filter(|name| !name.is_empty()).or(event_name.as_deref())
+            && matches!(name, "response.completed" | "response.done")
+        {
+            let status = event.response.as_ref().and_then(|r| r.status.as_deref());
+            return Some(
+                sse_framing::responses_event_type(name, event_name.as_deref(), status).to_string(),
+            );
+        }
         if let Some(name) = event.name.filter(|name| !name.is_empty()) {
             return Some(name);
         }
@@ -5272,6 +5562,12 @@ impl ChatSseToResponsesConverter {
         }
     }
 
+    pub(crate) fn set_chat_tool_scope(&mut self, scope: Option<ChatToolScope>) {
+        if let Some(scope) = scope {
+            self.state.tool_context.extra_scope = scope;
+        }
+    }
+
     pub(crate) fn saw_done(&self) -> bool {
         self.saw_done
     }
@@ -5554,7 +5850,15 @@ impl ChatSseToResponsesConverter {
         if data.trim() == "[DONE]" {
             self.saw_done = true;
             if self.defer_completion {
+                // 搜索编排会在最终收尾前执行搜索、发布客户端工具；缓冲模式另有更严格的校验。
+                if !self.state.hold_tools && !self.state.prepare_tools_into(output) {
+                    self.failed = true;
+                }
                 return;
+            }
+            // 兼容只用显式 [DONE] 结束的普通 Chat 流。工具身份和参数仍需逐项通过完整性校验。
+            if self.state.finish_reason.is_none() && !self.state.tools.is_empty() {
+                self.state.finish_reason = Some("tool_calls".to_owned());
             }
             // 兼容省略 finish_reason 的正文流，但单独的 usage + [DONE] 没有回答。
             if self.state.finish_reason.is_none()
@@ -5721,7 +6025,7 @@ pub async fn open_responses_proxy_request_for_path_with_session_headers(
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     open_responses_proxy_request_with_settings_and_user_agent(
         body,
         settings,
@@ -5745,7 +6049,7 @@ pub async fn open_responses_proxy_request_for_path_with_session_headers_and_live
     session_headers: ProxySessionHeaders<'_>,
     live_request_id: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     open_responses_proxy_request_with_settings_and_user_agent(
         body,
         settings,
@@ -5890,7 +6194,7 @@ pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
         _ = crate::request_log::wait_cancelled(live_request_id), if !gateway_attempt => {
             anyhow::bail!("请求已在请求日志中手动取消");
         }
-        result = open => result,
+        result = crate::extension_gateway::with_gateway_snapshot(open) => result,
     }
 }
 
@@ -5908,7 +6212,13 @@ async fn open_responses_proxy_request_with_extensions(
     // 拓展的网关请求中间件：在 Codex++ 自己的转换之前改写原始 Responses 请求，每个请求只跑一次
     // （失败重试不再重跑）。没有拓展声明时零开销。
     let mut request_json: Value = serde_json::from_str(body)?;
-    if let Some(session) = request_json.get("prompt_cache_key").and_then(Value::as_str) {
+    let session = [
+        session_headers.thread_id,
+        session_headers.session_id,
+        session_headers.opencode_session,
+        request_json.get("prompt_cache_key").and_then(Value::as_str),
+    ].into_iter().flatten().find(|id| !id.trim().is_empty());
+    if let Some(session) = session {
         crate::extension_gateway::set_request_session(session);
     }
     let prepared = match crate::extension_gateway::apply_request_with_limits(&mut request_json, request_path).await {
@@ -6176,9 +6486,10 @@ async fn open_responses_proxy_request_once(
     }
     let model = (!source_model.trim().is_empty()).then(|| source_model.clone());
     let context = RotationContext {
-        conversation_id: conversation_id_from_responses_request(&request_json),
+        conversation_id: conversation_id_from_responses_request(&request_json, session_headers),
         model,
     };
+    let mut rotation_plan = RotationPlan::default();
     let (relay, relays) = if let Some(forced) = &forced {
         (forced.relay.clone(), vec![forced.relay.clone()])
     } else if let Some(binding) = &aggregate_model {
@@ -6190,7 +6501,8 @@ async fn open_responses_proxy_request_once(
             .cloned().ok_or(crate::responses_websocket::ContinuationLost("WS 续接的原供应商已移除，请使用完整上下文开始新响应"))?;
         (relay.clone(), vec![relay])
     } else {
-        let relay = crate::relay_rotation::select_relay_for_request(&settings, context)?;
+        let (relay, plan) = crate::relay_rotation::select_for_dispatch(&settings, context)?;
+        rotation_plan = plan;
         let mut relays = vec![relay.clone()];
         // 拓展用 gateway.replaces 关掉了内置轮换的失败切换：只用选中的这一个。
         if !crate::extension_gateway::builtin_replaced("builtin:relay-rotation") {
@@ -6203,7 +6515,7 @@ async fn open_responses_proxy_request_once(
             .iter()
             .map(|item| json!({ "id": item.id, "name": item.name, "protocol": item.protocol }))
             .collect();
-        let route_context = json!({ "model": source_model, "conversationId": conversation_id_from_responses_request(&request_json) });
+        let route_context = json!({ "model": source_model, "conversationId": conversation_id_from_responses_request(&request_json, session_headers) });
         if let Some(order) = crate::extension_gateway::route_order(&candidates, route_context).await {
             relays = order
                 .iter()
@@ -6273,7 +6585,7 @@ async fn open_responses_proxy_request_once(
     // 上游不收推理项的明文 content、已清空后重发过（#2917）：每个请求只重发这一次，不占上面两项的预算。
     let mut reasoning_content_retried = false;
     // 上游明确拒收别家签发的压缩检查点、已生成文字交接后重发过（#3533）：每个请求最多一次。
-    let mut foreign_compaction_handoff_retried = false;
+    let mut handoff_retry: Option<HandoffRetry> = None;
     // #3745：只对本次请求中明确拒收重复 namespace 的候选合并历史，换候选恢复原始分布。
     let mut merge_namespaces_for = None;
     // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
@@ -6297,6 +6609,7 @@ async fn open_responses_proxy_request_once(
         let attempt = candidate_index;
         candidate_index += 1;
         let relay = relays[attempt].clone();
+        let rotation = rotation_plan.attempt(&relay.id);
         let retrying_chat = chat_replay.is_some();
         let is_stream = is_stream && !retrying_chat;
         // 工具拒收重发：直接用上一次实际发出的请求体，不再过中间件和兼容改写，免得改写两遍。
@@ -6335,7 +6648,7 @@ async fn open_responses_proxy_request_once(
                         }),
                     );
                     if !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                     }
                     if has_more_candidates {
                         continue;
@@ -6507,7 +6820,7 @@ async fn open_responses_proxy_request_once(
                         && !strict_aggregate_model
                         && error.is::<NativeCompactionUnsupported>()
                     {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                         continue;
                     }
                     return native_compaction_unsupported_result(error);
@@ -6580,20 +6893,26 @@ async fn open_responses_proxy_request_once(
             )
             && let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(&upstream_body)
         {
-            let state_dir = crate::paths::default_app_state_dir();
-            let scope_clone = foreign_scope.clone();
-            let thread_clone = thread_id.clone();
-            let cached = tokio::task::spawn_blocking(move || {
-                crate::foreign_compaction_handoff::cached_handoff_for_scope(
-                    &state_dir,
-                    &scope_clone,
-                    &thread_clone,
-                    &digest,
-                )
-            })
-            .await
-            .ok()
-            .flatten();
+            let cached = if let Some(retry) = handoff_retry.as_ref().filter(|retry| {
+                retry.scope == foreign_scope && retry.thread_id == thread_id && retry.digest == digest
+            }) {
+                Some(retry.summary.clone())
+            } else {
+                let state_dir = crate::paths::default_app_state_dir();
+                let scope_clone = foreign_scope.clone();
+                let thread_clone = thread_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::foreign_compaction_handoff::cached_handoff_for_scope(
+                        &state_dir,
+                        &scope_clone,
+                        &thread_clone,
+                        &digest,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            };
             if let Some(summary) = cached {
                 let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
                     &mut upstream_body,
@@ -6764,12 +7083,12 @@ async fn open_responses_proxy_request_once(
             }
             let (websocket, response, status_code) = match prepared {
                 Ok(crate::responses_websocket::PreparedUpstream::Websocket(mut ready)) => {
-                    if !strict_aggregate_model { ready.rotation = Some(settings.clone()); }
+                    if !strict_aggregate_model { ready.rotation = Some(rotation); }
                     (Some(ready), None, 101)
                 }
                 Ok(crate::responses_websocket::PreparedUpstream::Rejected(response)) => {
                     let status = response.status().as_u16();
-                    if !strict_aggregate_model { crate::relay_rotation::record_relay_request_failure(&settings); }
+                    if !strict_aggregate_model { rotation.failure(); }
                     if has_more_candidates && matches!(status, 401 | 403 | 429 | 500..=599) {
                         retry_reasons.push(format!("WS handshake {status}"));
                         continue;
@@ -6779,7 +7098,7 @@ async fn open_responses_proxy_request_once(
                 }
                 Err(error) if error.is::<crate::responses_websocket::Unsupported>() || error.is::<crate::responses_websocket::RequiresHttp>() || error.is::<crate::responses_websocket::ContinuationLost>() => return Err(error),
                 Err(error) => {
-                    if !strict_aggregate_model { crate::relay_rotation::record_relay_request_failure(&settings); }
+                    if !strict_aggregate_model { rotation.failure(); }
                     if has_more_candidates {
                         retry_reasons.push("WS handshake transport failure".into());
                         continue;
@@ -6878,7 +7197,7 @@ async fn open_responses_proxy_request_once(
                     }),
                 );
                 if !strict_aggregate_model {
-                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    rotation.failure();
                 }
                 if has_more_candidates {
                     continue;
@@ -6956,7 +7275,7 @@ async fn open_responses_proxy_request_once(
                                 crate::responses_exec_transport::evict(key);
                             }
                             if !strict_aggregate_model {
-                                crate::relay_rotation::record_relay_request_failure(&settings);
+                                rotation.failure();
                             }
                             if has_more_candidates {
                                 continue;
@@ -7061,7 +7380,7 @@ async fn open_responses_proxy_request_once(
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
         // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
         let foreign_compaction_possible = !via_gateway
-            && !foreign_compaction_handoff_retried
+            && handoff_retry.is_none()
             && wire_api == UpstreamWireApi::Responses
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
@@ -7141,7 +7460,7 @@ async fn open_responses_proxy_request_once(
                                 official_credential.as_ref(),
                                 "http_status",
                                 is_stream,
-                                &mut foreign_compaction_handoff_retried,
+                                &mut handoff_retry,
                                 &mut retry_reasons,
                                 &foreign_scope,
                             )
@@ -7179,7 +7498,7 @@ async fn open_responses_proxy_request_once(
                         crate::responses_exec_transport::evict(key);
                     }
                     if !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                     }
                     if has_more_candidates {
                         continue;
@@ -7232,7 +7551,7 @@ async fn open_responses_proxy_request_once(
                         crate::responses_exec_transport::evict(key);
                     }
                     if !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                     }
                     if has_more_candidates {
                         continue;
@@ -7294,7 +7613,7 @@ async fn open_responses_proxy_request_once(
 
             if success && upstream_has_terminal_failure(&probed, &content_type) {
                 if !strict_aggregate_model {
-                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    rotation.failure();
                 }
                 let probed = if stream_response && String::from_utf8_lossy(&probed)
                     .replace("\r\n", "\n").split("\n\n").any(|block|
@@ -7325,12 +7644,6 @@ async fn open_responses_proxy_request_once(
             if success && stream_response {
                 match upstream_compaction_item_count(&probed, &content_type) {
                     Some(1) => {
-                        if !strict_aggregate_model {
-                            crate::relay_rotation::record_relay_request_event(
-                                &settings,
-                                RotationEvent::Success,
-                            );
-                        }
                         return Ok(UpstreamProxyResponse {
                             web_search_context: None,
                             status_code,
@@ -7351,7 +7664,7 @@ async fn open_responses_proxy_request_once(
                     }
                     None => {
                         if !strict_aggregate_model {
-                            crate::relay_rotation::record_relay_request_failure(&settings);
+                            rotation.failure();
                         }
                         return Ok(UpstreamProxyResponse {
                             web_search_context: None,
@@ -7376,12 +7689,6 @@ async fn open_responses_proxy_request_once(
             } else if success
                 && upstream_compaction_item_count(&probed, &content_type) == Some(1)
             {
-                if !strict_aggregate_model {
-                    crate::relay_rotation::record_relay_request_event(
-                        &settings,
-                        RotationEvent::Success,
-                    );
-                }
                 if !is_stream {
                     return Ok(UpstreamProxyResponse {
                         web_search_context: None,
@@ -7423,7 +7730,7 @@ async fn open_responses_proxy_request_once(
             }
             if !success && !compaction_input_rejected(status_code, &probed) {
                 if !strict_aggregate_model {
-                    crate::relay_rotation::record_relay_request_failure(&settings);
+                    rotation.failure();
                 }
                 if has_more_candidates {
                     continue;
@@ -7473,7 +7780,7 @@ async fn open_responses_proxy_request_once(
                         && !strict_aggregate_model
                         && error.is::<NativeCompactionUnsupported>()
                     {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                         continue;
                     }
                     return native_compaction_unsupported_result(error);
@@ -7514,7 +7821,7 @@ async fn open_responses_proxy_request_once(
                         }),
                     );
                     if !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
+                        rotation.failure();
                     }
                     if has_more_candidates {
                         continue;
@@ -7540,6 +7847,10 @@ async fn open_responses_proxy_request_once(
 
         let mut checked_chat_body = None;
         let mut skip_chat_http_retry = retrying_chat;
+        if wire_api == UpstreamWireApi::ChatCompletions {
+            let scope = ChatToolScope::for_relay(&request_json, &relay, session_headers);
+            upstream.extensions_mut().insert(scope);
+        }
         if let Some(wait) = chat_wait && !upstream.status().is_success() {
             upstream = buffered_chat::read_error_response(upstream, wait).await?;
         } else if let Some(wait) = chat_wait {
@@ -7607,17 +7918,10 @@ async fn open_responses_proxy_request_once(
         {
             crate::responses_exec_transport::evict(key);
         }
-        if !strict_aggregate_model && (!exec_adapted || !(200..300).contains(&status_code)) {
-            crate::relay_rotation::record_relay_request_event(
-                &settings,
-                if (200..300).contains(&status_code) {
-                    RotationEvent::Success
-                } else {
-                    RotationEvent::Failure
-                },
-            );
-        }
         if !(200..300).contains(&status_code) {
+            if !strict_aggregate_model {
+                rotation.failure();
+            }
             let mut owner_conflict = false;
             if status_code == 409 {
                 let (body, rebuilt) =
@@ -7816,7 +8120,7 @@ async fn open_responses_proxy_request_once(
         // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
         // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
         let foreign_compaction_stream_watch = !via_gateway
-            && !foreign_compaction_handoff_retried
+            && handoff_retry.is_none()
             && wire_api == UpstreamWireApi::Responses
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_stream_watch = foreign_reasoning_handled
@@ -7827,8 +8131,9 @@ async fn open_responses_proxy_request_once(
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
         // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
         let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
+        let stream_response = upstream_is_stream(&content_type, is_stream);
         let mut stream_prefix = Vec::new();
-        if is_stream
+        if stream_response
             && (200..300).contains(&status_code)
             && wire_api == UpstreamWireApi::Responses
             && !is_compaction_request
@@ -7896,7 +8201,7 @@ async fn open_responses_proxy_request_once(
                             official_credential.as_ref(),
                             "buffered_stream",
                             is_stream,
-                            &mut foreign_compaction_handoff_retried,
+                            &mut handoff_retry,
                             &mut retry_reasons,
                             &foreign_scope,
                         )
@@ -7936,7 +8241,7 @@ async fn open_responses_proxy_request_once(
                             AUDIO_RETRY_REASON.to_string()
                         } else {
                             if !strict_aggregate_model {
-                                crate::relay_rotation::record_relay_request_failure(&settings);
+                                rotation.failure();
                             }
                             if has_more_candidates {
                                 continue;
@@ -7998,7 +8303,7 @@ async fn open_responses_proxy_request_once(
                     }
                 }
             }
-        } else if is_stream
+        } else if stream_response
             && (200..300).contains(&status_code)
             && wire_api == UpstreamWireApi::Responses
             && !is_compaction_request
@@ -8082,7 +8387,7 @@ async fn open_responses_proxy_request_once(
                             official_credential.as_ref(),
                             "stream",
                             is_stream,
-                            &mut foreign_compaction_handoff_retried,
+                            &mut handoff_retry,
                             &mut retry_reasons,
                             &foreign_scope,
                         )
@@ -8133,7 +8438,7 @@ async fn open_responses_proxy_request_once(
                             AUDIO_RETRY_REASON.to_string()
                         } else {
                             if !strict_aggregate_model {
-                                crate::relay_rotation::record_relay_request_failure(&settings);
+                                rotation.failure();
                             }
                             if has_more_candidates {
                                 continue;
@@ -8174,13 +8479,12 @@ async fn open_responses_proxy_request_once(
                     }
                 }
             }
-        } else if is_stream
+        } else if stream_response
             && (200..300).contains(&status_code)
             && wire_api == UpstreamWireApi::ChatCompletions
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && !content_type.to_ascii_lowercase().contains("application/json")
             && (auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
                 || has_more_candidates
                 || gateway_has_more)
@@ -8221,7 +8525,7 @@ async fn open_responses_proxy_request_once(
                     );
                     if retryable {
                         if !strict_aggregate_model {
-                            crate::relay_rotation::record_relay_request_failure(&settings);
+                            rotation.failure();
                         }
                         if has_more_candidates {
                             continue;
@@ -8286,14 +8590,8 @@ async fn open_responses_proxy_request_once(
         // 请求了 SSE 的兼容上游也可能返回 JSON 摘要；让调用方选择 JSON 包装器。
         request_trace.attempts = request_attempt as u32;
         fill_retry_trace(&mut request_trace, &retry_reasons, foreign_compaction_dropped);
-        let json_compaction = is_compaction_request
-            && content_type
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
         let live_web_search = web_search_execution
-            && is_stream
-            && content_type.contains("text/event-stream")
+            && stream_response
             && request_wants_stream(&request_json);
         if live_web_search {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -8325,6 +8623,7 @@ async fn open_responses_proxy_request_once(
             // 马上要 return：直接移交请求体，不再整份 clone（#3362）。
             return Ok(UpstreamProxyResponse {
                 web_search_context: Some(Box::new(WebSearchExecutionContext {
+                    rotation,
                     relay: relay.clone(),
                     endpoint: endpoint.clone(),
                     chat_request: upstream_body,
@@ -8354,8 +8653,7 @@ async fn open_responses_proxy_request_once(
             let upstream = UpstreamProxyResponse {
                 web_search_context: None,
                 status_code,
-                is_stream: (is_stream && !json_compaction)
-                    || content_type.contains("text/event-stream"),
+                is_stream: stream_response,
                 content_type,
                 wire_api,
                 upstream_reasoning_included,
@@ -8366,7 +8664,7 @@ async fn open_responses_proxy_request_once(
                 request_trace: Some(request_trace),
                 exec_adapted,
                 exec_outcome: (exec_adapted && (200..300).contains(&status_code)).then(|| {
-                    crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, &settings)
+                    crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, rotation)
                 }),
                 websocket: None,
                 response: Some(upstream),
@@ -8379,6 +8677,7 @@ async fn open_responses_proxy_request_once(
                 upstream_body,
                 &request_json,
                 &settings,
+                rotation,
                 original_user_agent,
                 beta_features,
                 session_headers,
@@ -8389,8 +8688,7 @@ async fn open_responses_proxy_request_once(
         return Ok(UpstreamProxyResponse {
             web_search_context: None,
             status_code,
-            is_stream: (is_stream && !json_compaction)
-                || content_type.contains("text/event-stream"),
+            is_stream: stream_response,
             content_type,
             wire_api,
             compaction: is_compaction_request,
@@ -8401,7 +8699,7 @@ async fn open_responses_proxy_request_once(
             request_trace: Some(request_trace),
             exec_adapted,
             exec_outcome: (exec_adapted && (200..300).contains(&status_code)).then(|| {
-                crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, &settings)
+                crate::responses_exec_transport::ExecOutcome::new(key, adapted_tools, rotation)
             }),
             websocket: None,
             response: Some(upstream),
@@ -8531,9 +8829,17 @@ enum HistoryRejection {
     ForeignCompaction,
 }
 
+/// 仅在当前请求的原候选重试时使用，回退的可见历史不能作为跨轮摘要。
+struct HandoffRetry {
+    scope: String,
+    thread_id: String,
+    digest: String,
+    summary: String,
+}
+
 /// 上游明确拒收外来压缩检查点（#3533）：按 `(thread_id, digest)` 粒度加锁，
 /// 从本机可见 rollout 读取历史并生成文字交接（摘要请求失败时回退为可见历史交接），
-/// 按 `scope` 写入缓存后由调用方重发当前候选一次。
+/// 仅将完整的摘要按 `scope` 写入缓存，调用方重发当前候选一次。
 #[allow(clippy::too_many_arguments)]
 async fn prepare_foreign_compaction_handoff(
     relay: &crate::settings::RelayProfile,
@@ -8546,7 +8852,7 @@ async fn prepare_foreign_compaction_handoff(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     stage: &str,
     is_stream: bool,
-    retried: &mut bool,
+    retry: &mut Option<HandoffRetry>,
     retry_reasons: &mut Vec<String>,
     scope: &str,
 ) -> bool {
@@ -8652,27 +8958,31 @@ async fn prepare_foreign_compaction_handoff(
         }
     };
 
-    let state_for_save = state_dir.clone();
-    let scope_for_save = scope.to_string();
-    let thread_for_save = thread_id.clone();
-    let digest_for_save = digest.clone();
-    let summary_for_save = summary.clone();
-    let save_ok = tokio::task::spawn_blocking(move || {
-        crate::foreign_compaction_handoff::remember_handoff(
-            &state_for_save,
-            &scope_for_save,
-            &thread_for_save,
-            &digest_for_save,
-            &summary_for_save,
-        )
-    })
-    .await
-    .is_ok_and(|result| result.is_ok());
-    if !save_ok {
-        return false;
-    }
-
-    *retried = true;
+    let cached = if !used_fallback {
+        let scope_for_save = scope.to_string();
+        let thread_for_save = thread_id.clone();
+        let digest_for_save = digest.clone();
+        let summary_for_save = summary.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::foreign_compaction_handoff::remember_handoff(
+                &state_dir,
+                &scope_for_save,
+                &thread_for_save,
+                &digest_for_save,
+                &summary_for_save,
+            )
+        })
+        .await
+        .is_ok_and(|result| result.is_ok())
+    } else {
+        false
+    };
+    *retry = Some(HandoffRetry {
+        scope: scope.to_string(),
+        thread_id,
+        digest,
+        summary,
+    });
     retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "protocol_proxy.foreign_compaction_handoff_retry",
@@ -8682,6 +8992,7 @@ async fn prepare_foreign_compaction_handoff(
             "stage": stage,
             "stream": is_stream,
             "fallback": used_fallback,
+            "cached": cached,
         }),
     );
     true
@@ -8944,7 +9255,7 @@ fn aggregate_upstream_model_override(
 pub async fn open_models_proxy_request(
     original_user_agent: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     let relay = crate::relay_rotation::select_relay_for_probe(&settings)?;
     validate_upstream(&relay)?;
 
@@ -9012,7 +9323,7 @@ pub async fn open_audio_transcriptions_proxy_request(
     content_type: &str,
     original_user_agent: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     let relay = crate::relay_rotation::select_relay_for_probe(&settings)?;
     validate_upstream(&relay)?;
     if crate::official_login::member_uses_official_login_transport(&relay) {
@@ -9140,7 +9451,7 @@ async fn open_image_proxy_request(
     original_user_agent: Option<&str>,
     endpoint_kind: ImageProxyEndpoint,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     let relay = crate::relay_rotation::select_relay_for_probe(&settings)?;
     open_image_request_with_relay(&relay, body, content_type, original_user_agent, endpoint_kind).await
 }
@@ -9390,7 +9701,7 @@ pub(crate) async fn send_web_search_followup_request(
     {
         Ok(response) => response,
         Err(error) => {
-            crate::relay_rotation::record_relay_request_failure(&context.settings);
+            context.rotation.failure();
             return Err(error);
         }
     };
@@ -9401,14 +9712,9 @@ pub(crate) async fn send_web_search_followup_request(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    crate::relay_rotation::record_relay_request_event(
-        &context.settings,
-        if (200..300).contains(&status_code) {
-            RotationEvent::Success
-        } else {
-            RotationEvent::Failure
-        },
-    );
+    if !(200..300).contains(&status_code) {
+        context.rotation.failure();
+    }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "web_search.followup_response",
         json!({
@@ -9442,7 +9748,7 @@ pub async fn open_chat_completions_proxy_request(
     body: &str,
     original_user_agent: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_for_proxy().await?;
     let relay = settings.active_relay_profile();
     if relay.protocol != RelayProtocol::ChatCompletions {
         anyhow::bail!("当前中转未启用 Chat Completions 协议代理");
@@ -9894,6 +10200,13 @@ async fn upstream_request_parts_with_meta(
     // 由拓展转成上游协议（端点仍按供应商协议选；响应仍由 Codex++ 按上游协议转回 Responses）。
     let request_conversion =
         !crate::extension_gateway::builtin_replaced("builtin:request-conversion");
+    if request_conversion && relay.protocol != RelayProtocol::Gemini
+        && request_json["modalities"].as_array().is_some_and(|modes| modes.iter().any(|m| m == "image"))
+    {
+        return Err(crate::vision::VlmPreprocessError::ImageFormatRejected(
+            "该上游无法保留 Gemini 的 IMAGE 响应模式，请选择支持图片输出的 Gemini 上游".into(),
+        ).into());
+    }
     // 在原始 input 上只执行一次图片策略。Gemini 转换会移走 model 和 input，
     // Chat / Anthropic 会丢失文件引用，智谱 Chat 还会把 data URL 改成裸 base64。
     let image_mode = crate::vision::image_handling_mode(model, &relay.model_vlm);
@@ -9929,10 +10242,11 @@ async fn upstream_request_parts_with_meta(
     let mut body = match relay.protocol {
         _ if !request_conversion => request_json,
         RelayProtocol::Responses => request_json,
-        RelayProtocol::ChatCompletions => responses_to_chat_completions_for_relay_with_web_search(
+        RelayProtocol::ChatCompletions => responses_to_chat_for_session(
             request_json,
             relay,
             web_search_execution,
+            session_headers,
         )?,
         // Responses → Chat → Anthropic：第一跳复用上面同一份实现，第二跳在桥接模块里。
         // 剥掉模型名里的 `[1m]` 后通过 `requested_context_1m` 保留 1M 上下文信号，供协议层补 beta 头。
@@ -10349,6 +10663,7 @@ pub(crate) async fn execute_web_search_round(
     chat_request: Value,
     original_request: &Value,
     settings: &crate::settings::BackendSettings,
+    rotation: RotationAttempt,
     original_user_agent: Option<&str>,
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
@@ -10421,6 +10736,7 @@ pub(crate) async fn execute_web_search_round(
             &first_content_type,
             first_is_stream,
             original_request,
+            ChatToolScope::for_relay(original_request, &relay, session_headers),
         );
     }
 
@@ -10434,6 +10750,7 @@ pub(crate) async fn execute_web_search_round(
         chat_request,
         original_request,
         settings,
+        rotation,
         original_user_agent,
         beta_features,
         session_headers,
@@ -10452,17 +10769,25 @@ async fn non_stream_web_search_orchestration(
     mut current_chat_request: Value,
     original_request: &Value,
     settings: &crate::settings::BackendSettings,
+    rotation: RotationAttempt,
     original_user_agent: Option<&str>,
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
     search_endpoint: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let max_rounds = usize::from(settings.web_search.max_rounds);
+    let scope = ChatToolScope::for_relay(original_request, &relay, session_headers);
     let mut search_round = 1usize;
     let mut accumulated_search_outputs = Vec::new();
     let mut prior_output_items = Vec::new();
 
     loop {
+        // 先校验整轮调用。混合回复中的普通函数残缺时，服务端搜索也不能抢先执行。
+        let round_response = chat_completion_to_response_with_web_search_request(
+            chat_json_from_parsed(&current_response),
+            original_request,
+            scope,
+        )?;
         let search_outputs = match wait.run(crate::web_search::execute_web_search_calls_at(
             &settings.web_search,
             &current_search_calls,
@@ -10476,14 +10801,13 @@ async fn non_stream_web_search_orchestration(
                 let failed_outputs =
                     failed_non_stream_web_search_outputs(&current_search_calls, &message);
                 prior_output_items.extend(web_search_round_output_items(
-                    &current_response,
-                    original_request,
+                    round_response,
                     "failed",
                     Some(json!({
                         "code": "web_search_provider_failed",
                         "message": message
                     })),
-                )?);
+                ));
                 if current_has_client_tool {
                     if let Some(usage) = current_response.usage.as_ref() {
                         crate::context_usage::record_usage(
@@ -10494,6 +10818,7 @@ async fn non_stream_web_search_orchestration(
                     }
                     return non_stream_web_search_response(
                         original_request,
+                        scope,
                         prior_output_items,
                         None,
                         &accumulated_search_outputs,
@@ -10508,7 +10833,7 @@ async fn non_stream_web_search_orchestration(
                     &current_chat_request,
                     &current_response,
                     &failed_outputs,
-                    settings,
+                    rotation,
                     crate::web_search::WebSearchFollowupNotice::ProviderFailed {
                         search_round,
                         reason: message,
@@ -10520,6 +10845,7 @@ async fn non_stream_web_search_orchestration(
                 .await?;
                 return non_stream_web_search_response(
                     original_request,
+                    scope,
                     prior_output_items,
                     summary.as_ref(),
                     &accumulated_search_outputs,
@@ -10529,12 +10855,7 @@ async fn non_stream_web_search_orchestration(
             }
         };
 
-        prior_output_items.extend(web_search_round_output_items(
-            &current_response,
-            original_request,
-            "completed",
-            None,
-        )?);
+        prior_output_items.extend(web_search_round_output_items(round_response, "completed", None));
         accumulated_search_outputs.extend(search_outputs.iter().cloned());
 
         if current_has_client_tool {
@@ -10547,6 +10868,7 @@ async fn non_stream_web_search_orchestration(
             }
             return non_stream_web_search_response(
                 original_request,
+                scope,
                 prior_output_items,
                 None,
                 &accumulated_search_outputs,
@@ -10587,6 +10909,7 @@ async fn non_stream_web_search_orchestration(
                     );
                     return non_stream_web_search_response(
                         original_request,
+                        scope,
                         prior_output_items,
                         None,
                         &accumulated_search_outputs,
@@ -10622,7 +10945,7 @@ async fn non_stream_web_search_orchestration(
         {
             Ok(response) => response,
             Err(error) => {
-                crate::relay_rotation::record_relay_request_failure(settings);
+                rotation.failure();
                 let error_kind = if error_chain(&error).contains("未返回响应头") {
                     "header_timeout"
                 } else {
@@ -10636,7 +10959,7 @@ async fn non_stream_web_search_orchestration(
                     &current_chat_request,
                     &current_response,
                     &search_outputs,
-                    settings,
+                    rotation,
                     crate::web_search::WebSearchFollowupNotice::UpstreamFailed {
                         reason,
                     },
@@ -10647,6 +10970,7 @@ async fn non_stream_web_search_orchestration(
                 .await?;
                 return non_stream_web_search_response(
                     original_request,
+                    scope,
                     prior_output_items,
                     summary.as_ref(),
                     &accumulated_search_outputs,
@@ -10662,15 +10986,8 @@ async fn non_stream_web_search_orchestration(
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_string();
-        crate::relay_rotation::record_relay_request_event(
-            settings,
-            if (200..300).contains(&status_code) {
-                RotationEvent::Success
-            } else {
-                RotationEvent::Failure
-            },
-        );
         if !(200..300).contains(&status_code) {
+            rotation.failure();
             let upstream_message = format!("HTTP {status_code}");
             let summary = Box::pin(send_non_stream_web_search_summary(
                 wait,
@@ -10679,7 +10996,7 @@ async fn non_stream_web_search_orchestration(
                 &current_chat_request,
                 &current_response,
                 &search_outputs,
-                settings,
+                rotation,
                 crate::web_search::WebSearchFollowupNotice::UpstreamFailed {
                     reason: format!("status {status_code}: {upstream_message}"),
                 },
@@ -10690,6 +11007,7 @@ async fn non_stream_web_search_orchestration(
             .await?;
             return non_stream_web_search_response(
                 original_request,
+                scope,
                 prior_output_items,
                 summary.as_ref(),
                 &accumulated_search_outputs,
@@ -10719,6 +11037,7 @@ async fn non_stream_web_search_orchestration(
                 );
                 return non_stream_web_search_response(
                     original_request,
+                    scope,
                     prior_output_items,
                     None,
                     &accumulated_search_outputs,
@@ -10742,6 +11061,7 @@ async fn non_stream_web_search_orchestration(
                 );
                 return non_stream_web_search_response(
                     original_request,
+                    scope,
                     prior_output_items,
                     None,
                     &accumulated_search_outputs,
@@ -10769,6 +11089,7 @@ async fn non_stream_web_search_orchestration(
                     );
                     return non_stream_web_search_response(
                         original_request,
+                        scope,
                         prior_output_items,
                         None,
                         &accumulated_search_outputs,
@@ -10781,6 +11102,7 @@ async fn non_stream_web_search_orchestration(
         if next_search_calls.is_empty() {
             return non_stream_web_search_response(
                 original_request,
+                scope,
                 prior_output_items,
                 Some(&parsed),
                 &accumulated_search_outputs,
@@ -10794,15 +11116,19 @@ async fn non_stream_web_search_orchestration(
                 format!("本次用户请求内 web_search 已达上限（{max_rounds}/{max_rounds}），该次调用未执行。");
             let failed_outputs =
                 failed_non_stream_web_search_outputs(&next_search_calls, &message);
-            prior_output_items.extend(web_search_round_output_items(
-                &parsed,
+            let over_limit = chat_completion_to_response_with_web_search_request(
+                chat_json_from_parsed(&parsed),
                 original_request,
+                scope,
+            )?;
+            prior_output_items.extend(web_search_round_output_items(
+                over_limit,
                 "failed",
                 Some(json!({
                     "code": "web_search_round_limit",
                     "message": message
                 })),
-            )?);
+            ));
             let summary = Box::pin(send_non_stream_web_search_summary(
                 wait,
                 &relay,
@@ -10810,7 +11136,7 @@ async fn non_stream_web_search_orchestration(
                 &followup_request,
                 &parsed,
                 &failed_outputs,
-                settings,
+                rotation,
                 crate::web_search::WebSearchFollowupNotice::Exhausted {
                     completed_rounds: search_round,
                     max_rounds,
@@ -10822,6 +11148,7 @@ async fn non_stream_web_search_orchestration(
             .await?;
             return non_stream_web_search_response(
                 original_request,
+                scope,
                 prior_output_items,
                 summary.as_ref(),
                 &accumulated_search_outputs,
@@ -10870,19 +11197,14 @@ fn failed_non_stream_web_search_outputs(
 }
 
 fn web_search_round_output_items(
-    parsed: &crate::web_search::ParsedChatResponse,
-    original_request: &Value,
+    mut response: Value,
     search_status: &str,
     error: Option<Value>,
-) -> anyhow::Result<Vec<Value>> {
-    let response = chat_completion_to_response_with_web_search_request(
-        chat_json_from_parsed(parsed),
-        original_request,
-    )?;
+) -> Vec<Value> {
     let mut output = response
-        .get("output")
-        .and_then(Value::as_array)
-        .cloned()
+        .get_mut("output")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
     for item in &mut output {
         if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
@@ -10893,7 +11215,7 @@ fn web_search_round_output_items(
             item["error"] = error.clone();
         }
     }
-    Ok(output)
+    output
 }
 
 async fn send_non_stream_web_search_summary(
@@ -10903,7 +11225,7 @@ async fn send_non_stream_web_search_summary(
     chat_request: &Value,
     parsed: &crate::web_search::ParsedChatResponse,
     outputs: &[crate::web_search::WebSearchToolOutput],
-    settings: &crate::settings::BackendSettings,
+    rotation: RotationAttempt,
     notice: crate::web_search::WebSearchFollowupNotice,
     original_user_agent: Option<&str>,
     beta_features: Option<&str>,
@@ -10956,7 +11278,7 @@ async fn send_non_stream_web_search_summary(
     {
         Ok(response) => response,
         Err(error) => {
-            crate::relay_rotation::record_relay_request_failure(settings);
+            rotation.failure();
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "web_search.non_stream_summary_fallback",
                 serde_json::json!({
@@ -10975,15 +11297,8 @@ async fn send_non_stream_web_search_summary(
         .unwrap_or("")
         .to_string();
     let response_is_success = (200..300).contains(&status_code);
-    crate::relay_rotation::record_relay_request_event(
-        settings,
-        if response_is_success {
-            RotationEvent::Success
-        } else {
-            RotationEvent::Failure
-        },
-    );
     if !response_is_success {
+        rotation.failure();
         let message = format!("上游返回 HTTP {status_code}");
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "web_search.non_stream_summary_fallback",
@@ -11068,6 +11383,7 @@ async fn send_non_stream_web_search_summary(
 
 fn non_stream_web_search_response(
     original_request: &Value,
+    scope: ChatToolScope,
     prior_output_items: Vec<Value>,
     summary: Option<&crate::web_search::ParsedChatResponse>,
     accumulated_search_outputs: &[crate::web_search::WebSearchToolOutput],
@@ -11075,9 +11391,10 @@ fn non_stream_web_search_response(
     fallback_response_id: &str,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let mut response = match summary {
-        Some(summary) => chat_completion_to_response_with_request(
+        Some(summary) => chat_completion_to_response_scoped(
             chat_json_from_parsed(summary),
-            original_request,
+            Some(original_request),
+            Some(scope),
         )?,
         None => json!({
             "id": response_id_from_chat_id(Some(fallback_response_id)),
@@ -11149,10 +11466,14 @@ fn converted_chat_response(
     content_type: &str,
     is_stream: bool,
     original_request: &Value,
+    scope: ChatToolScope,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let target_stream = request_wants_stream(original_request);
     if is_stream && target_stream {
-        let text = String::from_utf8_lossy(body);
+        let mut converter = ChatSseToResponsesConverter::with_request(original_request);
+        converter.set_chat_tool_scope(Some(scope));
+        let mut converted = converter.push_bytes(body);
+        converted.extend(converter.finish());
         return Ok(UpstreamProxyResponse {
             web_search_context: None,
             status_code: 200,
@@ -11162,9 +11483,7 @@ fn converted_chat_response(
             upstream_reasoning_included: false,
             compaction: false,
             native_compaction_passthrough: false,
-            buffered_body: Some(
-                chat_sse_to_responses_sse_with_request(&text, original_request).into_bytes(),
-            ),
+            buffered_body: Some(converted),
             stream_prefix: Vec::new(),
             request_trace: None,
             exec_adapted: false,
@@ -11175,9 +11494,10 @@ fn converted_chat_response(
     }
 
     let parsed = crate::web_search::parse_chat_response(body, content_type)?;
-    let response_json = chat_completion_to_response_with_request(
+    let response_json = chat_completion_to_response_scoped(
         chat_json_from_parsed(&parsed),
-        original_request,
+        Some(original_request),
+        Some(scope),
     )?;
     if target_stream {
         Ok(UpstreamProxyResponse {
@@ -11218,7 +11538,7 @@ fn converted_chat_response(
     }
 }
 
-fn request_wants_stream(request: &Value) -> bool {
+pub(crate) fn request_wants_stream(request: &Value) -> bool {
     request
         .get("stream")
         .and_then(Value::as_bool)
@@ -11583,6 +11903,7 @@ async fn send_payload_attempt(
 /// - 已经用过 Zstd（或已知不支持）：只有压小了图才重发一次。
 ///
 /// 连同最初的 413，同一候选最多 3 次上游请求。发送失败一律交回原 413。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover_payload_too_large(
     relay: &crate::settings::RelayProfile,
@@ -12075,6 +12396,7 @@ fn with_client_identity_headers(
     builder
 }
 
+#[cfg(test)]
 fn upstream_request_builder(
     client: reqwest::Client,
     endpoint: &str,
@@ -12207,16 +12529,38 @@ fn with_client_session_headers(
     builder
 }
 
-fn conversation_id_from_responses_request(body: &Value) -> Option<String> {
-    for key in ["conversation", "conversation_id", "previous_response_id"] {
-        if let Some(value) = body.get(key).and_then(Value::as_str) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+pub(crate) fn client_conversation_id(
+    body: &Value,
+    headers: ProxySessionHeaders<'_>,
+) -> Option<String> {
+    [
+        headers.opencode_session,
+        headers.session_id,
+        headers.thread_id,
+        body["prompt_cache_key"].as_str(),
+        body["conversation"].as_str(),
+        body["conversation"]["id"].as_str(),
+        body["conversation_id"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+    .map(str::to_owned)
+}
+
+fn conversation_id_from_responses_request(
+    body: &Value,
+    headers: ProxySessionHeaders<'_>,
+) -> Option<String> {
+    // WS 已登记的续接优先走 pinned_relay。逐轮变化的响应 ID 仅作缺少会话标识时的兜底。
+    client_conversation_id(body, headers).or_else(|| {
+        body["previous_response_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn effective_user_agent(configured_user_agent: &str, original_user_agent: Option<&str>) -> String {
@@ -12239,6 +12583,7 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
     let upstream_content_type = upstream.content_type.clone();
     let is_stream = upstream.is_stream;
     let wire_api = upstream.wire_api;
+    let chat_tool_scope = upstream.chat_tool_scope();
     let upstream_body = upstream.read_body().await?;
 
     if !(200..300).contains(&status_code) {
@@ -12274,14 +12619,10 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
             .and_then(Value::as_str)
             .unwrap_or("");
         if !is_stream {
-            let body = crate::anthropic_bridge::normalize_non_stream_body_for_compaction(
-                wire_api,
-                &upstream_body,
-            )?;
             return Ok(ProxyHttpResponse {
                 status: "200 OK".to_string(),
                 content_type: "text/event-stream; charset=utf-8".to_string(),
-                body: wrap_non_stream_response_as_compaction(&body, model)?,
+                body: non_stream_compaction_outcome(wire_api, &upstream_body, model).payload,
             });
         }
         let mut converter = CompactionSseConverter::new(model);
@@ -12311,6 +12652,27 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
             status: "200 OK".to_string(),
             content_type: "text/event-stream; charset=utf-8".to_string(),
             body: converter.finish(),
+        });
+    }
+
+    let wants_stream = request_wants_stream(&request_json);
+    if is_stream != wants_stream {
+        let (response, _) = upstream.decoded_response(
+            &upstream_body, Some(&request_json), chat_tool_scope,
+        )?;
+        if let Some(outcome) = upstream.exec_outcome.as_mut() {
+            outcome.finish(response["status"] == "completed"
+                && crate::gateway::chat_outbound::response_failure(&response).is_none());
+        }
+        let (content_type, body) = if wants_stream {
+            ("text/event-stream; charset=utf-8", response_encoding::replay_response(&response))
+        } else {
+            ("application/json; charset=utf-8", serde_json::to_vec(&response)?)
+        };
+        return Ok(ProxyHttpResponse {
+            status: "200 OK".to_string(),
+            content_type: content_type.to_string(),
+            body,
         });
     }
 
@@ -12413,16 +12775,19 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
     }
 
     if is_stream {
-        let text = String::from_utf8_lossy(&upstream_body);
+        let mut converter = ChatSseToResponsesConverter::with_request(&request_json);
+        converter.set_chat_tool_scope(chat_tool_scope);
+        let mut body = converter.push_bytes(&upstream_body);
+        body.extend(converter.finish());
         return Ok(ProxyHttpResponse {
             status: "200 OK".to_string(),
             content_type: "text/event-stream; charset=utf-8".to_string(),
-            body: chat_sse_to_responses_sse_with_request(&text, &request_json).into_bytes(),
+            body,
         });
     }
 
     let chat_json: Value = serde_json::from_slice(&upstream_body)?;
-    let response_json = chat_completion_to_response_with_request(chat_json, &request_json)?;
+    let response_json = chat_completion_to_response_scoped(chat_json, Some(&request_json), chat_tool_scope)?;
     Ok(ProxyHttpResponse {
         status: "200 OK".to_string(),
         content_type: "application/json; charset=utf-8".to_string(),
@@ -12760,7 +13125,7 @@ struct ReasoningItemState {
 type InlineThinkState = inline_reasoning::Prefix;
 
 #[derive(Debug, Default)]
-struct ToolCallState {
+pub(crate) struct ToolCallState {
     output_index: Option<u32>,
     item_id: String,
     call_id: String,
@@ -12934,6 +13299,19 @@ impl ChatSseState {
                     for part in parts {
                         if let Some(thought) = chat_content_part_thought_text(part) {
                             self.push_reasoning_delta_into(&thought, output);
+                        } else if let Some(image) = chat_generated_image(part) {
+                            self.flush_inline_think_at_boundary_into(output);
+                            self.finalize_reasoning_into(output);
+                            self.finalize_text_into(output);
+                            let index = self.next_output_index();
+                            push_sse(output, "response.output_item.added", json!({
+                                "type":"response.output_item.added", "output_index":index,
+                                "item":{"type":"image_generation_call", "id":image["id"], "status":"in_progress"}
+                            }));
+                            push_sse(output, "response.output_item.done", json!({
+                                "type":"response.output_item.done", "output_index":index, "item":image
+                            }));
+                            self.output_items.push((index, image));
                         } else if let Some(text) = part.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
@@ -12954,21 +13332,18 @@ impl ChatSseState {
                 }
             }
 
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array)
-                && !tool_calls.is_empty()
-            {
-                self.flush_inline_think_at_boundary_into(output);
-                self.finalize_reasoning_into(output);
-                for (position, tool_call) in tool_calls.iter().enumerate() {
-                    self.push_tool_call_delta_into(tool_call, position, output);
+            match chat_call_deltas(delta) {
+                Some(calls) if !calls.is_empty() => {
+                    self.flush_inline_think_at_boundary_into(output);
+                    self.finalize_reasoning_into(output);
+                    for (position, call) in calls.iter().enumerate() {
+                        self.push_tool_call_delta_into(call, position, calls.len(), output);
+                    }
+                    // 遇到工具后的正文属于新的消息，不能复用已结束的文本项或推理项。
+                    self.finalize_text_into(output);
                 }
-                // 遇到工具后的正文属于新的消息，不能复用已结束的文本项或推理项。
-                self.finalize_text_into(output);
-            } else if self.hold_tools
-                && let Some(function) = delta.get("function_call").filter(|value| value.is_object())
-            {
-                let call = json!({"id": function["id"], "function": function});
-                self.push_tool_call_delta_into(&call, 0, output);
+                Some(_) => {}
+                None => self.conflicting_tool_fragments = true,
             }
         }
 
@@ -13164,136 +13539,73 @@ impl ChatSseState {
         );
     }
 
-    fn push_tool_call_delta_into(&mut self, tool_call: &Value, position: usize, output: &mut String) {
-        let fallback = if self.hold_tools { position } else { 0 };
-        let chat_index = tool_call.get("index").and_then(Value::as_u64)
-            .map(|index| index as usize).unwrap_or(fallback);
-        let id_delta = tool_call
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let function = tool_call.get("function").unwrap_or(&Value::Null);
-        let name_delta = function
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let args_delta = match function.get("arguments") {
-            Some(Value::String(text)) => text.clone(),
-            Some(value) if self.hold_tools && !value.is_null() => value.to_string(),
-            _ => String::new(),
+    fn push_tool_call_delta_into(
+        &mut self,
+        tool_call: &Value,
+        position: usize,
+        count: usize,
+        output: &mut String,
+    ) {
+        let Some((index, arguments)) =
+            ToolCallState::merge_fragment(&mut self.tools, tool_call, position, count)
+        else {
+            self.conflicting_tool_fragments = true;
+            return;
         };
+        let state = &self.tools[&index];
+        if self.hold_tools || state.call_id.is_empty() || state.name.is_empty() {
+            return;
+        }
+        if let Some(assigned) = state.output_index {
+            if !arguments.is_empty() {
+                push_tool_call_delta_sse(output, state, assigned, &arguments, &self.tool_context);
+            }
+        } else {
+            self.start_tool_into(index, output);
+        }
+    }
 
-        let mut should_add = false;
-        let mut output_index = None;
-        let mut item_id = String::new();
-        let mut pending_arguments = String::new();
+    /// 等身份完整再发 added，先到达的参数在此一次性补发。
+    fn start_tool_into(&mut self, index: usize, output: &mut String) {
+        let assigned = self.next_output_index();
+        let state = self.tools.get_mut(&index).expect("tool state exists");
+        state.added = true;
+        state.output_index = Some(assigned);
+        state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
+        let added = tool_call_added_item(state, assigned, &self.tool_context);
+        push_sse(output, "response.output_item.added", added);
+        if !state.arguments.is_empty() {
+            push_tool_call_delta_sse(
+                output,
+                state,
+                assigned,
+                &state.arguments,
+                &self.tool_context,
+            );
+        }
+    }
 
+    fn prepare_tools_into(&mut self, output: &mut String) -> bool {
+        // 与整段缓冲一致：达到长度上限时仍可交付已经生成的正文，截断的工具不能落成可执行项。
+        if self.finish_reason.as_deref() == Some("length") && !self.text.text.trim().is_empty() {
+            self.tools.clear();
+        }
+        if !self.conflicting_tool_fragments
+            && prepare_chat_calls(
+                &mut self.tools,
+                self.finish_reason.as_deref(),
+                &self.tool_context,
+            )
         {
-            let state = self.tools.entry(chat_index).or_default();
-            // 同一个 index 的不同工具不能拼成一个可执行调用。空值和相同的重发片段仍可继续。
-            if self.hold_tools && (
-                id_delta.as_ref().is_some_and(|id| !id.trim().is_empty() && !state.call_id.is_empty() && id != &state.call_id)
-                || name_delta.as_ref().is_some_and(|name| !name.is_empty() && !state.name.is_empty() && name != &state.name)
-            ) {
-                self.conflicting_tool_fragments = true;
-                return;
-            }
-            if state.call_id.is_empty()
-                && let Some(id) = id_delta.as_deref().filter(|id| !id.trim().is_empty())
-            {
-                // Some providers repeat a streamed tool call with an empty id.
-                // The first non-empty id is the stable identity for this call.
-                state.call_id = id.to_string();
-            }
-            // 流式场景下 thought_signature/extra_content 通常随首个分片到达，
-            // 此时 call_id 已就位；按 call_id 记住，供下一轮回传（issue #332/#1012）。
-            if self.hold_tools {
-                if let Some(extra) = tool_call_extra_content(tool_call) {
-                    state.pending_extra_content = Some(extra);
-                }
-            } else if !state.call_id.is_empty() {
-                remember_tool_call_extra_content(&state.call_id, tool_call);
-            }
-            if let Some(name) = name_delta {
-                if !name.is_empty() {
-                    state.name = name;
-                }
-            }
-            if !args_delta.is_empty() {
-                state.arguments.push_str(&args_delta);
-            }
-            if self.hold_tools {
-                return;
-            }
-
-            // Custom tool output items must use the `ctc_` ID namespace. Some
-            // Chat Completions providers send the call ID before the function
-            // name, so wait for the name when the request includes custom tools
-            // instead of emitting a provisional `function_call` with an `fc_`
-            // ID that cannot later be replayed as a `custom_tool_call`.
-            let waiting_for_custom_tool_name =
-                self.tool_context.has_custom_tools && state.name.is_empty();
-            if !state.added
-                && (!state.call_id.is_empty() || !state.name.is_empty())
-                && !waiting_for_custom_tool_name
-            {
-                should_add = true;
-                pending_arguments = state.arguments.clone();
-            } else if state.added {
-                output_index = state.output_index;
-                item_id = state.item_id.clone();
-            }
+            return true;
         }
-
-        if should_add {
-            let assigned = self.next_output_index();
-            let state = self.tools.get_mut(&chat_index).expect("tool state exists");
-            state.added = true;
-            if state.call_id.is_empty() {
-                state.call_id = format!("call_{chat_index}");
-            }
-            if state.name.is_empty() {
-                state.name = "unknown_tool".to_string();
-            }
-            state.output_index = Some(assigned);
-            state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
-            let added_item = tool_call_added_item(state, assigned, &self.tool_context);
-            push_sse(output, "response.output_item.added", added_item);
-            if !pending_arguments.is_empty() {
-                push_tool_call_delta_sse(
-                    output,
-                    state,
-                    assigned,
-                    &pending_arguments,
-                    &self.tool_context,
-                );
-            }
-        } else if !args_delta.is_empty() {
-            if let Some(output_index) = output_index {
-                let state = ToolCallState {
-                    output_index: Some(output_index),
-                    item_id,
-                    name: self
-                        .tools
-                        .get(&chat_index)
-                        .map(|state| state.name.clone())
-                        .unwrap_or_default(),
-                    call_id: self
-                        .tools
-                        .get(&chat_index)
-                        .map(|state| state.call_id.clone())
-                        .unwrap_or_default(),
-                    ..ToolCallState::default()
-                };
-                push_tool_call_delta_sse(
-                    output,
-                    &state,
-                    output_index,
-                    &args_delta,
-                    &self.tool_context,
-                );
-            }
-        }
+        self.tools.clear();
+        self.failed_into(
+            output,
+            "Chat 上游工具身份冲突、参数不完整或调用未正常结束".into(),
+            Some("invalid_upstream_tool_call".into()),
+        );
+        false
     }
 
     /// 返回实际写出的终态是否为失败，供转换器和请求日志共用。
@@ -13305,7 +13617,10 @@ impl ChatSseState {
         self.flush_inline_think_at_boundary_into(output);
         self.finalize_reasoning_into(output);
         self.finalize_text_into(output);
-        self.finalize_tools_into(output);
+        if !self.prepare_tools_into(output) {
+            return true;
+        }
+        self.complete_streamed_tool_calls_into(output, "completed");
 
         if self
             .output_items
@@ -13646,95 +13961,26 @@ impl ChatSseState {
         );
     }
 
-    fn finalize_tools_into(&mut self, output: &mut String) {
-        let keys: Vec<usize> = self.tools.keys().copied().collect();
-        for key in keys {
-            if self.tools.get(&key).map(|state| state.done).unwrap_or(true) {
-                continue;
-            }
-            if self
-                .tools
-                .get(&key)
-                .map(|state| !state.added && !state.done)
-                .unwrap_or(false)
-            {
-                let assigned = self.next_output_index();
-                let state = self.tools.get_mut(&key).expect("tool state exists");
-                state.added = true;
-                if state.call_id.is_empty() {
-                    state.call_id = format!("call_{key}");
-                }
-                if state.name.is_empty() {
-                    state.name = "unknown_tool".to_string();
-                }
-                state.output_index = Some(assigned);
-                state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
-                let added_item = tool_call_added_item(state, assigned, &self.tool_context);
-                push_sse(output, "response.output_item.added", added_item);
-                if self.hold_tools {
-                    if let Some(extra) = state.pending_extra_content.take()
-                        && let Ok(mut cache) = tool_call_extra_content_cache().lock()
-                    {
-                        cache.remember(&state.call_id, extra);
-                    }
-                    push_tool_call_delta_sse(output, state, assigned, &state.arguments, &self.tool_context);
-                }
-            }
-
-            let state = self.tools.get_mut(&key).expect("tool state exists");
-            let output_index = state.output_index.unwrap_or(0);
-            let item = tool_call_done_item(state, &self.tool_context);
-            state.done = true;
-            self.output_items.push((output_index, item.clone()));
-            if !state.final_input_event_sent {
-                push_tool_call_done_sse(output, state, output_index, &self.tool_context);
-                state.final_input_event_sent = true;
-            }
-            push_sse(
-                output,
-                "response.output_item.done",
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": output_index,
-                    "item": item
-                }),
-            );
-        }
-    }
-
     fn complete_streamed_tool_calls_into(&mut self, output: &mut String, status: &str) {
         self.ensure_response_started_into(output);
         let keys: Vec<usize> = self.tools.keys().copied().collect();
         for key in keys {
-            if self.tools.get(&key).map(|state| state.done).unwrap_or(true) {
+            let state = &self.tools[&key];
+            if state.done || (!state.added && status == "failed") {
                 continue;
             }
-            if self
-                .tools
-                .get(&key)
-                .map(|state| !state.added && !state.done)
-                .unwrap_or(false)
-            {
-                let assigned = self.next_output_index();
-                let state = self.tools.get_mut(&key).expect("tool state exists");
-                state.added = true;
-                if state.call_id.is_empty() {
-                    state.call_id = format!("call_{key}");
-                }
-                if state.name.is_empty() {
-                    state.name = "unknown_tool".to_string();
-                }
-                state.output_index = Some(assigned);
-                state.item_id = tool_call_item_id(&state.call_id, &state.name, &self.tool_context);
-                let added_item = tool_call_added_item(state, assigned, &self.tool_context);
-                push_sse(output, "response.output_item.added", added_item);
+            if !state.added {
+                self.start_tool_into(key, output);
             }
 
             let state = self.tools.get_mut(&key).expect("tool state exists");
             let output_index = state.output_index.unwrap_or(0);
-            if !state.final_input_event_sent {
-                push_tool_call_done_sse(output, state, output_index, &self.tool_context);
-                state.final_input_event_sent = true;
+            if status != "failed" {
+                self.tool_context.extra_scope.remember(state);
+                if !state.final_input_event_sent {
+                    push_tool_call_done_sse(output, state, output_index, &self.tool_context);
+                    state.final_input_event_sent = true;
+                }
             }
             let item = if status == "failed" {
                 tool_call_failed_item(state, &self.tool_context)
@@ -13806,16 +14052,7 @@ impl ChatSseState {
             let tool_calls = self
                 .tools
                 .values()
-                .map(|state| {
-                    json!({
-                        "id": state.call_id,
-                        "type": "function",
-                        "function": {
-                            "name": state.name,
-                            "arguments": state.arguments
-                        }
-                    })
-                })
+                .map(ToolCallState::as_chat_call)
                 .collect::<Vec<_>>();
             message["tool_calls"] = json!(tool_calls);
         }
@@ -13936,6 +14173,7 @@ pub(crate) fn http_status_line(status: u16) -> String {
         403 => "403 Forbidden".to_string(),
         404 => "404 Not Found".to_string(),
         429 => "429 Too Many Requests".to_string(),
+        499 => "499 Client Closed Request".to_string(),
         500 => "500 Internal Server Error".to_string(),
         502 => "502 Bad Gateway".to_string(),
         503 => "503 Service Unavailable".to_string(),
@@ -14600,13 +14838,6 @@ fn append_responses_item(
                     "arguments": responses_arguments_to_chat(item.get("arguments").unwrap_or(&json!({})))
                 }
             }));
-            // 把上一轮上游附带的透传数据挂回（Gemini thought_signature 等）。
-            // 缺失时保持原样，不影响其它供应商。
-            if let Some(extra) = recall_tool_call_extra_content(call_id) {
-                if let Some(last) = pending_tool_calls.last_mut() {
-                    last["extra_content"] = extra;
-                }
-            }
         }
         Some("function_call_output" | "custom_tool_call_output") => {
             let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
@@ -15629,7 +15860,7 @@ pub(crate) fn encrypted_content_value_is_opaque(value: &str) -> bool {
     printable * 5 < decoded.len() * 3
 }
 
-fn responses_history_function_name(item: &Value) -> String {
+pub(crate) fn responses_history_function_name(item: &Value) -> String {
     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
     let namespace = item.get("namespace").and_then(Value::as_str).unwrap_or("");
     if name.is_empty() {
@@ -15683,17 +15914,10 @@ fn build_codex_tool_context(
                 context.has_custom_tools = true;
             }
             "function" => {
-                if let Some(name) = tool
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                {
+                if let Some(name) = chat_function_name(tool).filter(|v| !v.is_empty()) {
                     context.function_tools.insert(
                         name.to_string(),
-                        CodexFunctionToolSpec {
-                            name: name.to_string(),
-                            namespace: String::new(),
-                        },
+                        CodexFunctionToolSpec::new(tool, "", name),
                     );
                 }
             }
@@ -15758,28 +15982,28 @@ fn add_namespace_tools_to_context(context: &mut CodexToolContext, namespace_tool
             continue;
         };
         let flat = flatten_namespace_tool_name(namespace, name);
-        if namespace.is_empty() {
-            context.function_tools.insert(
-                flat,
-                CodexFunctionToolSpec {
-                    namespace: namespace.to_string(),
-                    name: name.to_string(),
-                },
-            );
-        } else if context
-            .function_tools
-            .get(&flat)
-            .is_none_or(|spec| !spec.namespace.is_empty())
+        if namespace.is_empty()
+            || context
+                .function_tools
+                .get(&flat)
+                .is_none_or(|spec| !spec.namespace.is_empty())
         {
-            context.function_tools.insert(
-                flat,
-                CodexFunctionToolSpec {
-                    namespace: namespace.to_string(),
-                    name: name.to_string(),
-                },
-            );
-            context.has_namespace_tools = true;
+            context
+                .function_tools
+                .insert(flat, CodexFunctionToolSpec::new(child, namespace, name));
+            context.has_namespace_tools |= !namespace.is_empty();
         }
+    }
+}
+
+fn custom_proxy_tool(tool: &Value, name: &str) -> Value {
+    let description = tool["description"].as_str().unwrap_or_default();
+    if !tool.is_string()
+        && detect_codex_custom_tool_kind(tool, name) == CodexCustomToolKind::ApplyPatch
+    {
+        custom_proxy_tool_with_original_definition(tool, name, description)
+    } else {
+        generic_custom_proxy_tool(name, description)
     }
 }
 
@@ -15811,19 +16035,7 @@ fn responses_tools_to_chat_tools(
                     .and_then(Value::as_str)
                     .filter(|v| !v.is_empty())
                     .unwrap_or(tool_type);
-                let description = tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if detect_codex_custom_tool_kind(tool, name) == CodexCustomToolKind::ApplyPatch {
-                    converted.push(custom_proxy_tool_with_original_definition(
-                        tool,
-                        name,
-                        description,
-                    ));
-                } else {
-                    converted.push(generic_custom_proxy_tool(name, description));
-                }
+                converted.push(custom_proxy_tool(tool, name));
             }
             "namespace" => converted.extend(namespace_tool_to_chat_tools(tool, context)),
             // tool_search 透传为 chat 的 function 工具，名字保持 tool_search，
@@ -16592,14 +16804,13 @@ struct ChatToolProjection {
     context: CodexToolContext,
 }
 
-fn chat_tool_projection(body: &Value, execute_web_search: bool) -> ChatToolProjection {
+fn response_tool_definitions(body: &Value, execute_web_search: bool) -> Vec<Value> {
     let mut namespaces = collect_tool_search_output_namespaces(body, execute_web_search);
     let mut projected = Vec::new();
     for tool in body
-        .get("tools")
-        .and_then(Value::as_array)
+        .as_object()
         .into_iter()
-        .flatten()
+        .flat_map(response_tool_declarations)
     {
         match tool.get("type").and_then(Value::as_str) {
             Some("web_search" | "web_search_preview") if execute_web_search => {
@@ -16612,13 +16823,76 @@ fn chat_tool_projection(body: &Value, execute_web_search: bool) -> ChatToolProje
     }
     // 顶层当前定义最后合并，优先于所有历史定义；同名 namespace 新 children 不丢。
     projected.extend(namespaces);
-    let value = json!(projected);
+    projected
+}
+
+/// Gemini 能直接接收 JSON Schema，保留原始 parameters，只共用工具身份和自由文本代理。
+pub(crate) fn gemini_function_tools(body: &Value) -> anyhow::Result<Vec<Value>> {
+    let mut functions = Vec::new();
+    for tool in response_tool_definitions(body, false) {
+        match tool["type"].as_str() {
+            Some("function" | "tool_search") => functions.push(tool),
+            _ if tool.is_string() || tool["type"] == "custom" => {
+                let name = tool
+                    .as_str()
+                    .or_else(|| tool["name"].as_str())
+                    .unwrap_or_default();
+                let mut proxy = custom_proxy_tool(&tool, name);
+                let mut function = proxy["function"].take();
+                function["type"] = json!("custom");
+                functions.push(function);
+            }
+            Some("namespace") => {
+                let namespace = tool["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or(UnsupportedToolChoice("Gemini 工具缺少命名空间名称"))?;
+                let children = tool["tools"]
+                    .as_array()
+                    .ok_or(UnsupportedToolChoice("Gemini 命名空间缺少工具列表"))?;
+                for child in children {
+                    let name = child["name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty() && child["type"] == "function")
+                        .ok_or(UnsupportedToolChoice("Gemini 只能展开命名空间下的具名函数"))?;
+                    let mut function = child.clone();
+                    function["namespace"] = json!(namespace);
+                    function["name"] = json!(name);
+                    function["description"] = json!(combine_namespace_description(
+                        tool["description"].as_str().unwrap_or_default(),
+                        child["description"].as_str().unwrap_or_default(),
+                    ));
+                    functions.push(function);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut names = BTreeSet::new();
+    for function in &mut functions {
+        if function["type"] == "tool_search" && function["name"].is_null() {
+            function["name"] = json!("tool_search");
+        }
+        let name = function["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(UnsupportedToolChoice("Gemini 函数缺少名称"))?;
+        let namespace = chat_function_namespace(function);
+        if !names.insert(flatten_namespace_tool_name(namespace, name)) {
+            return Err(UnsupportedToolChoice("Gemini 不能区分展开后同名的工具").into());
+        }
+    }
+    Ok(functions)
+}
+
+fn chat_tool_projection(body: &Value, execute_web_search: bool) -> ChatToolProjection {
+    let value = Value::Array(response_tool_definitions(body, execute_web_search));
     let mut context = build_codex_tool_context(Some(&value), execute_web_search);
+    context.extra_scope = ChatToolScope::standalone(body);
     for tool in body
-        .get("tools")
-        .and_then(Value::as_array)
+        .as_object()
         .into_iter()
-        .flatten()
+        .flat_map(response_tool_declarations)
     {
         if !execute_web_search
             && matches!(
@@ -16689,13 +16963,13 @@ pub(crate) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String
 }
 
 // Responses 的扁平定义和已经是 Chat 形态的 function 都会进入转换链路。
-fn chat_function_name(tool: &Value) -> Option<&str> {
+pub(crate) fn chat_function_name(tool: &Value) -> Option<&str> {
     tool.get("name")
         .and_then(Value::as_str)
         .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
 }
 
-fn chat_function_namespace(tool: &Value) -> &str {
+pub(crate) fn chat_function_namespace(tool: &Value) -> &str {
     tool.get("namespace")
         .and_then(Value::as_str)
         .or_else(|| tool.pointer("/function/namespace").and_then(Value::as_str))
@@ -16797,8 +17071,39 @@ fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) ->
     }))
 }
 
-fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
+fn chat_generated_image(part: &Value) -> Option<Value> {
+    if part["type"] != "image_url" {
+        return None;
+    }
+    let url = part
+        .pointer("/image_url/url")
+        .or_else(|| part.get("image_url"))?
+        .as_str()?;
+    let (mime, data) = crate::vision::parse_image_data_url_parts(url)?;
+    let format = mime.strip_prefix("image/")?;
+    Some(json!({
+        "type":"image_generation_call",
+        "id":format!("ig_{}", uuid::Uuid::new_v4().simple()),
+        "status":"completed", "output_format":format, "result":data
+    }))
+}
+
+fn chat_message_to_response_output_items(message: &Value, response_id: &str) -> Vec<Value> {
+    let mut items = Vec::new();
     let mut content = Vec::new();
+    let flush_text = |items: &mut Vec<Value>, content: &mut Vec<Value>| {
+        if content.is_empty() {
+            return;
+        }
+        let mut id = format!("msg_{}", response_id_body(response_id));
+        if !items.is_empty() {
+            id.push_str(&format!("_{}", items.len()));
+        }
+        items.push(json!({
+            "id":id, "type":"message", "status":"completed", "role":"assistant",
+            "content":std::mem::take(content)
+        }));
+    };
     if let Some(text) = message.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             content.push(json!({ "type": "output_text", "text": text, "annotations": [] }));
@@ -16806,6 +17111,11 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
     } else if let Some(parts) = message.get("content").and_then(Value::as_array) {
         for part in parts {
             if chat_content_part_is_thought(part) {
+                continue;
+            }
+            if let Some(image) = chat_generated_image(part) {
+                flush_text(&mut items, &mut content);
+                items.push(image);
                 continue;
             }
             match part.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -16835,77 +17145,211 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
         }
     }
 
-    if content.is_empty() {
-        return None;
+    flush_text(&mut items, &mut content);
+    items
+}
+
+/// 普通 Chat、缓冲模式及服务端搜索使用同一组现代/旧版分片。
+pub(crate) fn chat_call_deltas(delta: &Value) -> Option<std::borrow::Cow<'_, [Value]>> {
+    use std::borrow::Cow;
+    let function = &delta["function_call"];
+    match &delta["tool_calls"] {
+        Value::Array(calls) if !calls.is_empty() => {
+            function.is_null().then_some(Cow::Borrowed(calls))
+        }
+        Value::Null | Value::Array(_) if function.is_null() => Some(Cow::Borrowed(&[])),
+        Value::Null | Value::Array(_) => Some(Cow::Owned(vec![
+            json!({"id":function["id"],"function":function}),
+        ])),
+        _ => None,
+    }
+}
+
+struct ChatToolFragment<'a> {
+    index: Option<usize>,
+    id: &'a str,
+    name: &'a str,
+    arguments: std::borrow::Cow<'a, str>,
+}
+
+impl<'a> ChatToolFragment<'a> {
+    fn parse(call: &'a Value) -> Option<Self> {
+        let function = &call["function"];
+        if !call.is_object() || !(function.is_null() || function.is_object()) {
+            return None;
+        }
+        let optional_string = |value: &'a Value| {
+            if value.is_null() {
+                Some("")
+            } else {
+                value.as_str()
+            }
+        };
+        let index = match &call["index"] {
+            Value::Null => None,
+            value => Some(usize::try_from(value.as_u64()?).ok()?),
+        };
+        let arguments = match &function["arguments"] {
+            Value::Null => "".into(),
+            Value::String(text) => text.as_str().into(),
+            object @ Value::Object(_) => object.to_string().into(),
+            _ => return None,
+        };
+        Some(Self {
+            index,
+            id: optional_string(&call["id"])?.trim(),
+            name: optional_string(&function["name"])?.trim(),
+            arguments,
+        })
+    }
+}
+
+impl ToolCallState {
+    pub(crate) fn merge_fragment<'a>(
+        calls: &mut BTreeMap<usize, Self>,
+        raw: &'a Value,
+        position: usize,
+        count: usize,
+    ) -> Option<(usize, std::borrow::Cow<'a, str>)> {
+        let fragment = ChatToolFragment::parse(raw)?;
+        let known = calls.iter().find_map(|(&index, call)| {
+            (!fragment.id.is_empty() && call.call_id == fragment.id).then_some(index)
+        });
+        let index = match (fragment.index, known) {
+            (Some(explicit), Some(existing)) if explicit != existing => return None,
+            (Some(index), _) | (_, Some(index)) => index,
+            (None, None) if count == 1 && !calls.is_empty() => {
+                if !fragment.id.is_empty() && calls.values().all(|call| !call.call_id.is_empty()) {
+                    // 分别在不同帧中首次出现的独立 ID。
+                    calls.last_key_value()?.0.checked_add(1)?
+                } else if calls.len() == 1 {
+                    *calls.first_key_value()?.0
+                } else {
+                    // 多个并行调用后，无法定位单个无索引的参数片段。
+                    return None;
+                }
+            }
+            (None, None) => position,
+        };
+        let state = calls.entry(index).or_default();
+        if !state.append_fragment(&fragment) {
+            return None;
+        }
+        if let Some(extra) = tool_call_extra_content(raw) {
+            state.pending_extra_content = Some(extra);
+        }
+        Some((index, fragment.arguments))
     }
 
-    Some(json!({
-        "id": format!("msg_{}", response_id_body(response_id)),
-        "type": "message",
-        "status": "completed",
-        "role": "assistant",
-        "content": content
-    }))
+    pub(crate) fn as_chat_call(&self) -> Value {
+        let mut call = json!({
+            "id": self.call_id,
+            "type": "function",
+            "function": {"name": self.name, "arguments": self.arguments}
+        });
+        if let Some(extra) = &self.pending_extra_content {
+            call["extra_content"] = extra.clone();
+        }
+        call
+    }
+
+    fn append_fragment(&mut self, fragment: &ChatToolFragment<'_>) -> bool {
+        if (!fragment.id.is_empty() && !self.call_id.is_empty() && fragment.id != self.call_id)
+            || (!fragment.name.is_empty() && !self.name.is_empty() && fragment.name != self.name)
+        {
+            return false;
+        }
+        if self.call_id.is_empty() {
+            self.call_id.push_str(fragment.id);
+        }
+        if self.name.is_empty() {
+            self.name.push_str(fragment.name);
+        }
+        self.arguments.push_str(&fragment.arguments);
+        true
+    }
+}
+
+/// 只在完整终态补缺失的 ID。普通函数参数必须是完整 JSON 对象，不能用自由文本兜底包装。
+fn prepare_chat_calls(
+    calls: &mut BTreeMap<usize, ToolCallState>,
+    finish: Option<&str>,
+    context: &CodexToolContext,
+) -> bool {
+    if calls.is_empty() || calls.values().all(|call| call.done) {
+        return true;
+    }
+    if !matches!(finish, Some("stop" | "tool_calls" | "function_call")) {
+        return false;
+    }
+    let mut ids = BTreeSet::new();
+    for call in calls.values() {
+        if call.name.is_empty() || (!call.call_id.is_empty() && !ids.insert(call.call_id.clone())) {
+            return false;
+        }
+    }
+    for (index, call) in calls {
+        if call.call_id.is_empty() {
+            call.call_id = next_chat_call_id(*index, &mut ids);
+        }
+        if context.is_custom_tool_proxy(&call.name) {
+            // tool_search 由客户端按专属 item 处理，保留旧版自由文本检索词的封装。
+            if context.is_tool_search_proxy(&call.name) {
+                call.arguments = normalize_chat_tool_arguments_string(&call.arguments);
+            }
+            continue;
+        }
+        if call.arguments.trim().is_empty() {
+            call.arguments = "{}".to_string();
+        }
+        let Ok(Value::Object(arguments)) = serde_json::from_str(&call.arguments) else {
+            return false;
+        };
+        if let Some(spec) = context.function_tools.get(&call.name)
+            && spec.required.iter().any(|key| !arguments.contains_key(key))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn next_chat_call_id(index: usize, ids: &mut BTreeSet<String>) -> String {
+    let mut id = format!("call_{index}");
+    let mut suffix = 0;
+    while !ids.insert(id.clone()) {
+        suffix += 1;
+        id = format!("call_{index}_{suffix}");
+    }
+    id
 }
 
 fn chat_tool_calls_to_response_output_items(
     message: &Value,
+    finish: Option<&str>,
     tool_context: &CodexToolContext,
-) -> Vec<Value> {
-    let mut output = Vec::new();
-    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for (index, tool_call) in tool_calls.iter().enumerate() {
-            output.push(chat_tool_call_to_response_item(
-                tool_call,
-                index,
-                tool_context,
-            ));
-        }
-    } else if let Some(function_call) = message.get("function_call") {
-        output.push(chat_legacy_function_call_to_response_item(
-            function_call,
-            tool_context,
-        ));
+) -> anyhow::Result<Vec<Value>> {
+    let calls = chat_call_deltas(message)
+        .ok_or_else(|| anyhow::anyhow!("invalid_upstream_tool_call: Chat 工具列表格式错误"))?;
+    let mut states = BTreeMap::new();
+    for (index, call) in calls.iter().enumerate() {
+        let fragment = ChatToolFragment::parse(call)
+            .ok_or_else(|| anyhow::anyhow!("invalid_upstream_tool_call: Chat 工具格式错误"))?;
+        let mut state = ToolCallState::default();
+        state.append_fragment(&fragment);
+        states.insert(index, state);
     }
-    output
-}
-
-fn chat_tool_call_to_response_item(
-    tool_call: &Value,
-    index: usize,
-    tool_context: &CodexToolContext,
-) -> Value {
-    let call_id = tool_call
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("call_{index}"));
-    let function = tool_call.get("function").unwrap_or(&Value::Null);
-    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-    let arguments = responses_arguments_to_chat(function.get("arguments").unwrap_or(&json!({})));
-    // 记住供应商在本轮工具调用上附带的透传数据（Gemini thought_signature 等），
-    // 下一轮构造请求时挂回，否则整轮 400（issue #332 / #1012）。
-    remember_tool_call_extra_content(&call_id, tool_call);
-    response_tool_call_item(&call_id, name, &arguments, tool_context)
-}
-
-fn chat_legacy_function_call_to_response_item(
-    function_call: &Value,
-    tool_context: &CodexToolContext,
-) -> Value {
-    let call_id = function_call
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("call_0");
-    let name = function_call
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let arguments =
-        responses_arguments_to_chat(function_call.get("arguments").unwrap_or(&json!({})));
-    response_tool_call_item(call_id, name, &arguments, tool_context)
+    anyhow::ensure!(
+        prepare_chat_calls(&mut states, finish, tool_context),
+        "invalid_upstream_tool_call: Chat 上游工具身份冲突、参数不完整或调用未正常结束"
+    );
+    let mut output = Vec::with_capacity(states.len());
+    for (index, mut state) in states {
+        state.pending_extra_content = tool_call_extra_content(&calls[index]);
+        tool_context.extra_scope.remember(&mut state);
+        output.push(tool_call_done_item(&state, tool_context));
+    }
+    Ok(output)
 }
 
 fn tool_call_added_item(
@@ -17885,7 +18329,7 @@ fn tool_output_content(output: &Value) -> Value {
     Value::Array(chat_parts)
 }
 
-fn build_custom_tool_call_history(name: &str, input: &Value) -> (String, String) {
+pub(crate) fn build_custom_tool_call_history(name: &str, input: &Value) -> (String, String) {
     let input = response_output_text(input);
     let name = legacy_apply_patch_proxy_name(name).unwrap_or(name);
     (name.to_string(), json!({ "input": input }).to_string())
@@ -18660,6 +19104,28 @@ pub(crate) mod response_compatibility_tests {
     }
 
     #[test]
+    fn chat_rejects_required_hosted_tools_after_projection() {
+        let image = json!({"type":"image_generation"});
+        let function = json!({"type":"function","name":"read","parameters":{"type":"object"}});
+        for (tools, choice) in [
+            (json!([image]), json!("required")),
+            (json!([image]), image.clone()),
+            (json!([image, function]), image.clone()),
+            (
+                json!([image, function]),
+                json!({"type":"allowed_tools","mode":"required","tools":[image]}),
+            ),
+        ] {
+            let request = json!({"model":"m", "input":"test", "tools":tools, "tool_choice":choice});
+            assert!(
+                responses_to_chat_completions(request)
+                    .unwrap_err()
+                    .is::<UnsupportedToolChoice>()
+            );
+        }
+    }
+
+    #[test]
     fn chat_search_filter_preserves_client_tools_and_rejects_forced_native_search() {
         let native = json!({"type":"web_search"});
         for client in [
@@ -18687,7 +19153,7 @@ pub(crate) mod response_compatibility_tests {
     }
 
     #[test]
-    fn nested_search_choice_is_removed_only_when_its_target_disappears() {
+    fn nested_search_choice_is_rejected_only_when_its_target_disappears() {
         let mut body = json!({
             "tools":[{"type":"web_search"},{"type":"function","name":"exec_command"}],
             "tool_choice":{"type":"function","function":{"name":"web_search"}}
@@ -18699,8 +19165,17 @@ pub(crate) mod response_compatibility_tests {
             {"type":"function","name":"web_search"}
         ]});
         namespaced["tool_choice"]["function"]["namespace"] = json!("local");
-        remove_unsupported_native_search(&mut body).unwrap();
-        assert!(body.get("tool_choice").is_none());
+        let mut incremental = body.clone();
+        incremental["input"] = json!([{"type":"additional_tools","tools":[
+            {"type":"function","name":"web_search"}, {"type":"web_search"}
+        ]}]);
+        remove_unsupported_native_search(&mut incremental).unwrap();
+        assert_eq!(
+            incremental["input"][0]["tools"],
+            json!([{"type":"function","name":"web_search"}])
+        );
+        let error = remove_unsupported_native_search(&mut body).unwrap_err();
+        assert!(error.is::<UnsupportedNativeWebSearch>());
         for mut request in [client, namespaced] {
             let choice = request["tool_choice"].clone();
             remove_unsupported_native_search(&mut request).unwrap();
@@ -18865,6 +19340,239 @@ pub(crate) mod response_compatibility_tests {
             br#"{"error":{"message":"context length exceeded","type":"invalid_request_error"}}"#,
         );
         assert_eq!(message, "context length exceeded");
+    }
+
+    #[test]
+    fn split_chat_tools_publish_only_after_both_identity_fields_arrive() {
+        for (first, second) in [
+            (
+                json!({"index":0,"id":"call_read","function":{"arguments":"{\"path\":"}}),
+                json!({"index":0,"function":{"name":"read","arguments":"\"a\"}"}}),
+            ),
+            (
+                json!({"index":0,"function":{"name":"read","arguments":"{\"path\":"}}),
+                json!({"index":0,"id":"call_read","function":{"arguments":"\"a\"}"}}),
+            ),
+        ] {
+            let request = json!({"tools":[{"type":"function","name":"read"}]});
+            let mut converter = ChatSseToResponsesConverter::with_request(&request);
+            let first = json!({"choices":[{"delta":{"tool_calls":[first]}}]});
+            let bytes = converter.push_bytes(format!("data: {first}\n\n").as_bytes());
+            assert!(
+                !std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .contains("output_item.added")
+            );
+            let second =
+                json!({"choices":[{"delta":{"tool_calls":[second]},"finish_reason":"tool_calls"}]});
+            let bytes =
+                converter.push_bytes(format!("data: {second}\n\ndata: [DONE]\n\n").as_bytes());
+            let events: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .split("\n\n")
+                .filter_map(sse_block_json)
+                .collect();
+            let mut identities = Vec::new();
+            for event in &events {
+                if let Some(item) = event.get("item") {
+                    identities.push((&item["name"], &item["call_id"]));
+                }
+            }
+            assert_eq!(identities.len(), 2);
+            assert!(
+                identities
+                    .iter()
+                    .all(|(name, id)| **name == "read" && **id == "call_read")
+            );
+            let fragments: String = events
+                .iter()
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            assert_eq!(fragments, r#"{"path":"a"}"#);
+        }
+    }
+
+    #[test]
+    fn chat_legacy_and_parallel_unindexed_calls_preserve_arguments() {
+        let first = json!({"choices":[{"delta":{"function_call":{"name":"read","arguments":"{\"path\":"}}}]});
+        let second = json!({"choices":[{"delta":{"function_call":{"arguments":"\"a\"}"}},"finish_reason":"function_call"}]});
+        let events = chat_sse_to_responses_sse(&format!(
+            "data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"
+        ));
+        let terminal = events
+            .split("\n\n")
+            .filter_map(sse_block_json)
+            .last()
+            .unwrap();
+        assert_eq!(terminal["response"]["output"][0]["name"], "read");
+        assert_eq!(
+            terminal["response"]["output"][0]["arguments"],
+            r#"{"path":"a"}"#
+        );
+
+        let calls = json!([
+            {"id":"a","function":{"name":"read","arguments":{"path":"a"}}},
+            {"id":"b","function":{"name":"list","arguments":"{\"path\":\"b\"}"}}
+        ]);
+        let chunk =
+            json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let events = chat_sse_to_responses_sse(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+        let terminal = events
+            .split("\n\n")
+            .filter_map(sse_block_json)
+            .last()
+            .unwrap();
+        let items = terminal["response"]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["arguments"], r#"{"path":"a"}"#);
+        assert_eq!(items[1]["call_id"], "b");
+        assert_eq!(items[1]["name"], "list");
+    }
+
+    #[test]
+    fn chat_legacy_tool_requires_a_terminal_and_complete_arguments() {
+        let message = json!({"function_call":{"name":"read","arguments":"{}"}});
+        let raw = json!({"choices":[{"message":message}]});
+        assert!(chat_completion_to_response(raw).is_err());
+        let chunk = json!({"choices":[{"delta":message}]});
+        let stream = format!("data: {chunk}\n\n");
+        let truncated = chat_sse_to_responses_sse(&stream);
+        assert!(truncated.contains("response.failed"));
+        assert!(!truncated.contains("response.function_call_arguments.done"));
+        let completed = chat_sse_to_responses_sse(&format!("{stream}data: [DONE]\n\n"));
+        assert!(completed.contains("response.function_call_arguments.done"));
+        assert!(completed.contains("response.completed"));
+    }
+
+    #[test]
+    fn invalid_chat_function_arguments_and_conflicting_fragments_are_never_completed() {
+        for (reason, arguments) in [
+            ("tool_calls", json!("{\"path\":")),
+            ("tool_calls", json!("[]")),
+            ("tool_calls", json!(false)),
+            ("length", json!("{}")),
+            ("content_filter", json!("{}")),
+        ] {
+            let message = json!({"tool_calls":[{"id":"read1","function":{"name":"read","arguments":arguments}}]});
+            let raw = json!({"choices":[{"message":message,"finish_reason":reason}]});
+            assert!(
+                chat_completion_to_response(raw)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid_upstream_tool_call")
+            );
+            let chunk = json!({"choices":[{"delta":message,"finish_reason":reason}]});
+            let events = chat_sse_to_responses_sse(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+            assert!(events.contains("response.failed"));
+            assert!(!events.contains("response.output_item.done"));
+        }
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"a","function":{"name":"read","arguments":"{}"}},
+            {"index":0,"id":"b","function":{"name":"list","arguments":"{}"}}
+        ]},"finish_reason":"tool_calls"}]});
+        let events = chat_sse_to_responses_sse(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+        assert!(events.contains("response.failed"));
+        assert!(!events.contains("response.output_item.done"));
+    }
+
+    #[test]
+    fn invalid_chat_function_missing_required_arguments_is_not_a_no_arg_call() {
+        let request = json!({"tools":[
+            {"type":"function","name":"read","parameters":{"type":"object","required":["path"]}},
+            {"type":"function","name":"ping","parameters":{"type":"object"}}
+        ]});
+        for arguments in [json!(""), json!({}), json!({"other":"test"})] {
+            let message =
+                json!({"tool_calls":[{"id":"r","function":{"name":"read","arguments":arguments}}]});
+            let raw = json!({"choices":[{"message":message,"finish_reason":"tool_calls"}]});
+            assert!(chat_completion_to_response_with_request(raw, &request).is_err());
+            let chunk = json!({"choices":[{"delta":message,"finish_reason":"tool_calls"}]});
+            let events = chat_sse_to_responses_sse_with_request(
+                &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                &request,
+            );
+            assert!(events.contains("invalid_upstream_tool_call"));
+            assert!(!events.contains("response.output_item.done"));
+        }
+        let raw = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+            {"id":"p","function":{"name":"ping","arguments":""}}
+        ]}}]});
+        let response = chat_completion_to_response_with_request(raw, &request).unwrap();
+        assert_eq!(response["output"][0]["arguments"], "{}");
+    }
+
+    #[test]
+    fn invalid_chat_function_stops_mixed_web_search_before_execution() {
+        let request = json!({"tools":[{"type":"web_search"},{"type":"function","name":"read"}]});
+        let mut converter = ChatSseToResponsesConverter::with_web_search_orchestration(&request);
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[
+            {"id":"search","function":{"name":"web_search","arguments":{"query":"news"}}},
+            {"id":"read","function":{"name":"read","arguments":"{\"path\":"}}
+        ]},"finish_reason":"tool_calls"}]});
+        let events = converter.push_bytes(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes());
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(converter.has_failed());
+        assert!(events.contains("response.failed"));
+        assert!(!events.contains("response.function_call_arguments.done"));
+        assert!(!events.contains("response.output_item.done"));
+        assert!(
+            converter
+                .parsed_chat_response()
+                .message
+                .get("tool_calls")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chat_metadata_without_session_is_not_replayed() {
+        let request = json!({"model":"fixture","tools":[{"type":"function","name":"read"}]});
+        let raw = json!({"model":"fixture","choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+            "id":"call_0","function":{"name":"read","arguments":"{}"},"extra_content":{"tag":"private"}
+        }]}}]});
+        let response = chat_completion_to_response_with_request(raw, &request).unwrap();
+        let mut replay = request;
+        replay["input"] = json!([response["output"][0],{"type":"function_call_output","call_id":"call_0","output":"ok"}]);
+        let chat = responses_to_chat_completions(replay).unwrap();
+        let call = &chat["messages"][0]["tool_calls"][0];
+        assert_eq!(call["id"], "call_0");
+        assert!(call.get("extra_content").is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_chat_function_blocks_non_stream_search_before_dispatch() {
+        let search = wiremock::MockServer::start().await;
+        let upstream = buffered_non_stream_chat_response(
+            "mixed",
+            json!({"role":"assistant","tool_calls":[
+                {"id":"search","function":{"name":"web_search","arguments":{"query":"news"}}},
+                {"id":"read","function":{"name":"read","arguments":"{\"path\":"}}
+            ]}),
+            "tool_calls",
+        );
+        let request = json!({"tools":[{"type":"web_search"},{"type":"function","name":"read"}]});
+        let endpoint = search.uri();
+        let result = execute_web_search_round(
+            None,
+            upstream,
+            Default::default(),
+            endpoint.clone(),
+            json!({}),
+            &request,
+            &non_stream_web_search_settings(1),
+            Default::default(),
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            Some(&endpoint),
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .is_some_and(|error| error.to_string().contains("invalid_upstream_tool_call"))
+        );
+        assert!(search.received_requests().await.unwrap().is_empty());
     }
 
     #[test]
@@ -19528,6 +20236,7 @@ pub(crate) mod response_compatibility_tests {
                 "tools": [{ "type": "web_search" }]
             }),
             &non_stream_web_search_settings(3),
+            Default::default(),
             None,
             None,
             ProxySessionHeaders::default(),
@@ -19655,6 +20364,7 @@ pub(crate) mod response_compatibility_tests {
                 "tools": [{ "type": "web_search" }]
             }),
             &non_stream_web_search_settings(3),
+            Default::default(),
             None,
             None,
             ProxySessionHeaders::default(),
@@ -19772,6 +20482,7 @@ pub(crate) mod response_compatibility_tests {
                 "tools": [{ "type": "web_search" }]
             }),
             &non_stream_web_search_settings(1),
+            Default::default(),
             None,
             None,
             ProxySessionHeaders::default(),
@@ -19873,6 +20584,7 @@ pub(crate) mod response_compatibility_tests {
                 "tools": [{ "type": "web_search" }]
             }),
             &non_stream_web_search_settings(2),
+            Default::default(),
             None,
             None,
             ProxySessionHeaders::default(),
@@ -20025,6 +20737,7 @@ pub(crate) mod response_compatibility_tests {
             chat_request,
             &original_request,
             &settings,
+            Default::default(),
             None,
             None,
             ProxySessionHeaders::default(),
@@ -20191,6 +20904,36 @@ pub(crate) mod response_compatibility_tests {
             false,
         );
         assert_eq!(out["thinking"]["type"], "enabled", "{out}");
+    }
+
+    #[test]
+    fn computer_screenshots_survive_chat_anthropic_and_gemini_conversion() {
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let url = format!("data:image/png;base64,{data}");
+        let request = json!({"model":"m","input":[
+            {"type":"message","role":"user","content":"inspect"},
+            {"type":"computer_call","call_id":"screen1","action":{"type":"screenshot"}},
+            {"type":"computer_call_output","call_id":"screen1",
+                "output":{"type":"computer_screenshot","image_url":url}},
+            {"type":"message","role":"user","content":"after"}
+        ]});
+        let chat = responses_to_chat_completions(request.clone()).unwrap();
+        let anthropic = crate::anthropic_bridge::responses_to_anthropic_messages(
+            request.clone(),
+            &Default::default(),
+        )
+        .unwrap();
+        let gemini = crate::gemini_bridge::responses_to_gemini_request(request).unwrap();
+        for out in [chat, anthropic, gemini] {
+            let text = out.to_string();
+            assert!(text.find("inspect").unwrap() < text.find("screen1").unwrap());
+            assert!(text.find("screen1").unwrap() < text.find(data).unwrap());
+            assert!(text.find(data).unwrap() < text.find("after").unwrap());
+            assert_eq!(text.matches(data).count(), 1);
+        }
+        let invalid = json!({"input":{"type":"computer_call_output",
+            "output":{"type":"computer_screenshot","image_url":" "}}});
+        assert!(responses_to_chat_completions(invalid).is_err());
     }
 
     #[test]
@@ -22583,6 +23326,60 @@ fn response_message_item_text(item: &Value) -> String {
         .collect()
 }
 
+/// 摘要与视觉转述共用。兼容省略 status 的完整 JSON，但不从失败、拒绝或推理项取正文。
+pub(crate) fn completed_response_text(response: &Value) -> Option<String> {
+    if !response["error"].is_null()
+        || !response["refusal"].is_null()
+        || !response["incomplete_details"].is_null()
+        || response
+            .get("status")
+            .is_some_and(|status| status != "completed")
+        || matches!(
+            response["type"].as_str(),
+            Some(
+                "error"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+            )
+        )
+    {
+        return None;
+    }
+    let mut texts = Vec::new();
+    for item in response["output"].as_array().into_iter().flatten() {
+        if item["type"] != "message" || item.get("role").is_some_and(|role| role != "assistant") {
+            continue;
+        }
+        if item
+            .get("status")
+            .is_some_and(|status| status != "completed")
+            || item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+        {
+            return None;
+        }
+        if item["phase"] != "commentary" {
+            let text = response_message_item_text(item);
+            if !text.trim().is_empty() {
+                texts.push(text);
+            }
+        }
+    }
+    if !texts.is_empty() {
+        Some(texts.join("\n"))
+    } else if response["output"].as_array().is_none_or(Vec::is_empty) {
+        response["output_text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
 /// 判断 item 是否为助手消息。
 fn is_assistant_message_item(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("message")
@@ -22973,7 +23770,7 @@ impl ResponsesSseTransformer {
 
     fn observe_event_type(&mut self, event_type: &str) {
         match event_type {
-            "response.completed" => {
+            "response.completed" | "response.done" => {
                 self.completed = true;
                 self.final_response_usage = None;
             }
@@ -23118,17 +23915,12 @@ impl ResponsesSseTransformer {
             let patched = replace_sse_data_line(event_str, &typed.to_string());
             return self.process_event_inner(patched.as_bytes(), normalize);
         }
-        let event_type_owned = data_json
-            .get("type")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or(sse_event_name);
-        let event_type = match event_type_owned.as_deref() {
+        let event_type = match data_json["type"].as_str().or(sse_event_name.as_deref()) {
             None | Some("" | "message") if untyped_stream_error(&data_json) => "error",
             other => other.unwrap_or_default(),
         };
         // 有的中转用 completed 包装业务失败。原生透传和跨协议转换必须观察到同一终态。
-        if event_type == "response.completed"
+        if matches!(event_type, "response.completed" | "response.done")
             && let Some(message) =
                 crate::gateway::chat_outbound::response_failure(&data_json["response"])
         {
@@ -23138,7 +23930,30 @@ impl ResponsesSseTransformer {
             if !failed["response"]["error"].is_object() {
                 failed["response"]["error"] = json!({"message": message});
             }
-            let frame = format!("event: response.failed\ndata: {failed}\n\n");
+            let frame = sse_framing::replace_sse_fields(
+                event_str, Some("response.failed"), &failed.to_string(),
+            );
+            return self.process_event_inner(frame.as_bytes(), normalize);
+        }
+        let kind = sse_framing::responses_event_type(
+            event_type, sse_event_name.as_deref(), data_json["response"]["status"].as_str(),
+        );
+        // 原生 incomplete 事件本身足以指示截断。省略 status 时保留原字节，
+        // 各出站转换器只在内部补状态；别名或显式冲突才需要改写交付的事件。
+        let conflicting_status = kind == "response.incomplete"
+            && data_json.pointer("/response/status").is_some_and(|s| s != "incomplete");
+        let conflicting_name = kind == "response.incomplete"
+            && matches!(sse_event_name.as_deref(), Some("response.completed" | "response.done"));
+        if !self.phase_only && data_json.is_object()
+            && (kind != event_type || conflicting_status || conflicting_name)
+        {
+            let kind = kind.to_string();
+            let mut typed = data_json;
+            typed["type"] = json!(kind);
+            if kind == "response.incomplete" && typed["response"].is_object() {
+                typed["response"]["status"] = json!("incomplete");
+            }
+            let frame = sse_framing::replace_sse_fields(event_str, Some(&kind), &typed.to_string());
             return self.process_event_inner(frame.as_bytes(), normalize);
         }
         if self.strip_backend_events && is_backend_private_event(event_type) {
@@ -23268,7 +24083,7 @@ fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-fn extract_sse_data(event_str: &str) -> Option<String> {
+pub(crate) fn extract_sse_data(event_str: &str) -> Option<String> {
     let mut parts = Vec::new();
     for line in event_str.lines() {
         if let Some(rest) = line.strip_prefix("data:") {
@@ -24659,6 +25474,23 @@ mod image_policy_tests {
                 "{out}"
             );
             assert!(!crate::gateway::route::request_has_images(&out), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_image_content_and_tool_output_are_stripped_before_each_bridge() {
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,c2luZ2xl"});
+        for protocol in BRIDGES.into_iter().chain([RelayProtocol::Responses]) {
+            let input = json!([
+                {"role":"user","content":image},
+                {"type":"function_call","name":"inspect","call_id":"screen","arguments":"{}"},
+                {"type":"function_call_output","call_id":"screen","output":image}
+            ]);
+            let out = convert(protocol, "strip", input, "", "").await.unwrap();
+            let text = out.to_string();
+            assert_eq!(text.matches("[图片已省略]").count(), 2, "{protocol:?}");
+            assert!(!text.contains("c2luZ2xl"));
+            assert!(!crate::gateway::route::request_has_images(&out));
         }
     }
 

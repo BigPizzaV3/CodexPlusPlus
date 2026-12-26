@@ -404,7 +404,7 @@ fn settings_path_for(gateway_path: &Path) -> PathBuf {
     gateway_path.with_file_name("settings.json")
 }
 
-type CachedProfiles = (PathBuf, Vec<u8>, Arc<Vec<RelayProfile>>);
+type CachedProfiles = (PathBuf, String, Arc<Vec<RelayProfile>>);
 static PROFILES: Mutex<Option<CachedProfiles>> = Mutex::new(None);
 
 thread_local! {
@@ -418,15 +418,13 @@ pub(crate) fn codex_profiles_for(gateway_path: &Path) -> Option<Arc<Vec<RelayPro
         return None;
     }
     let path = settings_path_for(gateway_path);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return None,
-    };
+    let store = crate::settings::SettingsStore::new(path.clone());
+    let contents = store.published_contents(false).ok()??;
     {
         let cache = PROFILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((cached_path, cached_bytes, profiles)) = cache.as_ref()
+        if let Some((cached_path, cached_contents, profiles)) = cache.as_ref()
             && cached_path == &path
-            && cached_bytes == &bytes
+            && cached_contents == &contents
         {
             return Some(profiles.clone());
         }
@@ -439,9 +437,9 @@ pub(crate) fn codex_profiles_for(gateway_path: &Path) -> Option<Arc<Vec<RelayPro
     }
     LOADING.with(|loading| loading.set(true));
     let _reset = Reset;
-    let settings = crate::settings::SettingsStore::new(path.clone()).load().ok()?;
+    let settings = store.parse_and_normalize(&contents).ok()?;
     let profiles = Arc::new(settings.relay_profiles);
     *PROFILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        Some((path, bytes, profiles.clone()));
+        Some((path, contents, profiles.clone()));
     Some(profiles)
 }

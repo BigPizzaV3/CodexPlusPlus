@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -72,10 +73,45 @@ pub fn codex_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
     codex_session_db_paths_in_home(&sqlite_home)
 }
 
+/// 会话列表、正文读取和扩展查询都用毫秒比较各库中的同一条记录。
+pub fn thread_updated_at_expression(columns: &std::collections::HashSet<String>) -> &'static str {
+    if columns.contains("updated_at_ms") && columns.contains("updated_at") {
+        "COALESCE(updated_at_ms, updated_at * 1000)"
+    } else if columns.contains("updated_at_ms") {
+        "updated_at_ms"
+    } else if columns.contains("updated_at") {
+        "updated_at * 1000"
+    } else if columns.contains("created_at_ms") {
+        "created_at_ms"
+    } else {
+        "NULL"
+    }
+}
+
 /// 全量探测还包括用户副本和其他配置目录，只允许修改当前会话目录中的原生库。
 pub fn retention_writable_db_paths(home: &Path) -> anyhow::Result<[PathBuf; 3]> {
     let root = fs::canonicalize(resolve_sqlite_home_home_or_default(home))?;
     Ok(native_session_db_paths(&root))
+}
+
+/// 将已经过受管路径筛选的副本挂到一个连接上，由调用方用同一事务更新和校验。
+/// 返回的库名与输入路径一一对应，只有内部生成的名称会拼进 SQL。
+pub fn open_joined_session_dbs(paths: &[PathBuf]) -> anyhow::Result<(Connection, Vec<String>)> {
+    let first = paths.first().context("未找到会话库")?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(first, flags)?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let mut schemas = vec![String::from("main")];
+    for (index, path) in paths.iter().enumerate().skip(1) {
+        ensure!(fs::symlink_metadata(path)?.is_file(), "无效的会话库路径");
+        let schema = format!("session_db_{index}");
+        db.execute(
+            &format!("ATTACH DATABASE ?1 AS {schema}"),
+            [path.to_str().context("无法识别会话库路径")?],
+        )?;
+        schemas.push(schema);
+    }
+    Ok((db, schemas))
 }
 
 fn native_session_db_paths(root: &Path) -> [PathBuf; 3] {
@@ -88,12 +124,18 @@ fn native_session_db_paths(root: &Path) -> [PathBuf; 3] {
 
 /// 会话列表允许发现独立副本。写入只认当前 SQLite 根目录下的原生文件，保留原有优先顺序。
 pub fn writable_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
+    writable_session_db_paths_for_candidates(home, &codex_session_db_paths_from_home(home))
+}
+
+/// 已持有列表读快照时直接核对这些来源，避免重新打开目录里的全部数据库。
+pub fn writable_session_db_paths_for_candidates(home: &Path, candidates: &[PathBuf]) -> Vec<PathBuf> {
     let root = resolve_sqlite_home_home_or_default(home);
     let native = native_session_db_paths(&root);
-    codex_session_db_paths_in_home(&root)
-        .into_iter()
+    candidates
+        .iter()
         .filter(|path| native.contains(path) && !path.is_symlink())
         .filter(|path| path.parent() == Some(&root) || !root.join("sqlite").is_symlink())
+        .cloned()
         .collect()
 }
 
@@ -195,7 +237,8 @@ pub fn checked_session_db_paths_from_home(home: &Path) -> anyhow::Result<Vec<Pat
                 db.busy_timeout(std::time::Duration::ZERO)?;
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
-                     AND name IN ('threads', 'automation_runs', 'inbox_items'))",
+                     AND name IN ('threads', 'automation_runs', 'inbox_items', \
+                                  'thread_spawn_edges', 'thread_turns', 'thread_items'))",
                     [],
                     |row| row.get(0),
                 )
@@ -281,10 +324,7 @@ fn legacy_state_db_path(home: &Path) -> PathBuf {
     home.join("state_5.sqlite")
 }
 
-/// 全选时不能把未能探测的数据库当成空库，否则会错误报告整组读取成功。
-pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    use anyhow::Context;
-    let home = resolve_sqlite_home_home_or_default(home);
+fn sqlite_dir_candidates(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     match fs::read_dir(home.join("sqlite")) {
         Ok(entries) => {
@@ -293,30 +333,79 @@ pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf
                 if !is_sqlite_candidate(&path) || !path.metadata()?.is_file() {
                     continue;
                 }
-                let has_sessions = Connection::open_with_flags(
-                    &path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .and_then(|db| {
-                    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-                    db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
-                         AND name IN ('threads', 'automation_runs', 'inbox_items'))",
-                        [],
-                        |row| row.get::<_, bool>(0),
-                    )
-                })
-                .with_context(|| format!("无法检查会话数据库 {}", path.display()))?;
-                if has_sessions {
-                    paths.push(path);
-                }
+                paths.push(path);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     sort_sqlite_candidates(&mut paths);
+    Ok(paths)
+}
+
+/// 索引清理需检查所有潜在引用表。只枚举候选文件，由读取方逐库检查并传播错误。
+pub fn thread_reference_db_candidates(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let home = resolve_sqlite_home_home_or_default(home);
+    let mut paths = sqlite_dir_candidates(&home)?;
     paths.push(legacy_state_db_path(&home));
+    Ok(paths)
+}
+
+/// 全选时不能把未能探测的数据库当成空库，否则会错误报告整组读取成功。
+pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let home = resolve_sqlite_home_home_or_default(home);
+    let mut paths = Vec::new();
+    for path in sqlite_dir_candidates(&home)? {
+        let has_sessions = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|db| {
+                db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                     AND name IN ('threads', 'automation_runs', 'inbox_items'))",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .with_context(|| format!("无法检查会话数据库 {}", path.display()))?;
+        if has_sessions {
+            paths.push(path);
+        }
+    }
+    paths.push(legacy_state_db_path(&home));
+    Ok(paths)
+}
+
+/// 远控收尾只有确认全部受管库后才能出队。沿用可写库范围，拒绝把探测失败当成缺表。
+pub fn checked_provider_sync_db_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let root = resolve_sqlite_home_home_or_default(home);
+    let sqlite = root.join("sqlite");
+    if let Some(meta) = checked_metadata(&sqlite)? {
+        ensure!(meta.is_dir(), "invalid SQLite directory");
+    }
+    let legacy_catalog = sqlite.join("codex.db");
+    let mut paths = Vec::new();
+    for path in native_session_db_paths(&root)
+        .into_iter()
+        .chain([legacy_catalog.clone()])
+    {
+        let Some(meta) = checked_metadata(&path)? else {
+            continue;
+        };
+        ensure!(meta.is_file(), "invalid SQLite file");
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        let (threads, catalog): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'),
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog')",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if (threads || catalog) && !(path == legacy_catalog && threads) {
+            paths.push(path);
+        }
+    }
     Ok(paths)
 }
 
@@ -531,11 +620,12 @@ pub fn latest_unarchived_goal_thread_model(home: &Path) -> Option<String> {
 /// 扫描 codex session 数据库中的 threads 表，把 model 字段里带合法后缀的
 /// 记录改写为剥离后缀的 slug，使 codex 模型选择器不再显示带后缀的历史项。
 pub fn sanitize_thread_model_suffixes(home: &Path) -> anyhow::Result<SanitizeModelSuffixResult> {
+    sanitize_thread_model_suffixes_at(&model_cleanup_root(home)?)
+}
+
+fn sanitize_thread_model_suffixes_at(root: &Path) -> anyhow::Result<SanitizeModelSuffixResult> {
     let mut result = SanitizeModelSuffixResult::default();
-    for db_path in writable_session_db_paths_from_home(home) {
-        if !db_path.exists() {
-            continue;
-        }
+    for db_path in model_maintenance_db_paths(root)? {
         let (scanned, updated) = sanitize_thread_model_suffixes_in_db(&db_path)?;
         result.scanned += scanned;
         result.updated += updated;
@@ -563,14 +653,16 @@ pub fn backfill_thread_models_to_default(
     if previous_model.is_empty() || new_model.is_empty() || previous_model == new_model {
         return Ok(0);
     }
-    let mut updated = 0;
-    for db_path in writable_session_db_paths_from_home(home) {
-        if !db_path.exists() {
-            continue;
-        }
-        updated += backfill_thread_models_in_db(&db_path, previous_model, new_model)?;
-    }
-    Ok(updated)
+    let config = crate::gateway::restore::read_optional(&home.join("config.toml"))?;
+    let config = crate::gateway::restore::toml_value(config.as_deref())?;
+    let pending = PendingThreadModelMigration {
+        from: vec![previous_model.to_owned()],
+        to: new_model.to_owned(),
+    };
+    Ok(migrate_thread_models(home, &config, &pending)?
+        .iter()
+        .map(|db| db.rows.len())
+        .sum())
 }
 
 /// 待迁移记录放在 codex home 下，与受管 catalog 同级；只由 Codex++ 读写。
@@ -636,7 +728,7 @@ pub(crate) fn record_pending_thread_model_migration_change(
     Ok(Some(crate::relay_config::RelayFileChange {
         path,
         before,
-        written,
+        written: Some(written),
     }))
 }
 
@@ -651,61 +743,281 @@ pub fn peek_pending_thread_model_migration_to(home: &Path) -> Option<String> {
     (!to.is_empty()).then_some(to)
 }
 
-/// 启动 Codex 之前消费待迁移记录。`enabled` 为 false 时只丢弃记录，
-/// 避免用户之后打开开关时把很早以前的切换翻出来执行。返回回填的会话数。
+// 只记录迁移命中的会话。启动阶段不能持有 SQLite 写事务，失败时按库身份、会话 ID
+// 和本次写入的模型做条件恢复；不反向更新其它原本就使用新模型的会话。
+struct MigratedDatabase {
+    path: PathBuf,
+    identity: (u64, u64),
+    rows: Vec<(rusqlite::types::Value, String)>,
+}
+
+struct StagedMigration {
+    pending: Vec<u8>,
+    target: String,
+    databases: Vec<MigratedDatabase>,
+}
+
+// 管理器在调用线程同步等待内嵌 launcher 的另一条线程。以规范化的 home 关联同一轮启动，
+// 仅最外层负责提交或回滚；不跨线程持有配置锁或数据库连接。
+static LAUNCH_MIGRATIONS: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, Option<StagedMigration>>>> =
+    LazyLock::new(Mutex::default);
+
+#[must_use]
+pub struct ThreadModelMigrationGuard {
+    home: Option<PathBuf>,
+}
+
+impl ThreadModelMigrationGuard {
+    pub fn begin(home: &Path) -> anyhow::Result<Self> {
+        if !pending_thread_model_migration_path(home).try_exists()? {
+            return Ok(Self { home: None });
+        }
+        let home = home.canonicalize()?;
+        let mut launches = LAUNCH_MIGRATIONS.lock().unwrap_or_else(|error| error.into_inner());
+        if launches.contains_key(&home) {
+            return Ok(Self { home: None });
+        }
+        launches.insert(home.clone(), None);
+        Ok(Self { home: Some(home) })
+    }
+
+    pub fn commit(mut self) -> anyhow::Result<()> {
+        self.finish(true)
+    }
+
+    pub fn rollback(mut self) -> anyhow::Result<()> {
+        self.finish(false)
+    }
+
+    fn finish(&mut self, success: bool) -> anyhow::Result<()> {
+        let Some(home) = self.home.take() else {
+            return Ok(());
+        };
+        let guard = crate::relay_config::native_auth_write_guard(&home);
+        let staged = LAUNCH_MIGRATIONS.lock().unwrap_or_else(|error| error.into_inner())
+            .remove(&home)
+            .flatten();
+        let Some(staged) = staged else {
+            return Ok(());
+        };
+        let _guard = guard?;
+        if success {
+            consume_unchanged_pending(&pending_thread_model_migration_path(&home), &staged.pending)
+        } else {
+            restore_migrated_threads(&staged)
+        }
+    }
+}
+
+impl Drop for ThreadModelMigrationGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish(false) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.thread_model_rollback_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+fn consume_unchanged_pending(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    match fs::read(path) {
+        Ok(current) if current == bytes => fs::remove_file(path)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// 启动前回填会话；由启动事务在就绪后消费记录。直接调用时保留立即消费语义。
 pub fn apply_pending_thread_model_migration(home: &Path, enabled: bool) -> anyhow::Result<usize> {
-    let path = pending_thread_model_migration_path(home);
-    if !path.try_exists()? {
+    if !pending_thread_model_migration_path(home).try_exists()? {
         return Ok(0);
     }
     let _guard = crate::relay_config::native_auth_write_guard(home)?;
+    let home = home.canonicalize()?;
+    let path = pending_thread_model_migration_path(&home);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     };
-    let pending = serde_json::from_slice::<PendingThreadModelMigration>(&bytes);
-    let mut updated = 0;
-    if let (true, Ok(pending)) = (enabled, &pending) {
+    if LAUNCH_MIGRATIONS.lock().unwrap_or_else(|error| error.into_inner())
+        .get(&home).is_some_and(Option::is_some)
+    {
+        return Ok(0);
+    }
+    let mut staged = StagedMigration {
+        pending: bytes,
+        target: String::new(),
+        databases: Vec::new(),
+    };
+    if enabled {
+        let pending = serde_json::from_slice::<PendingThreadModelMigration>(&staged.pending)
+            .context("无法读取会话模型迁移记录")?;
         // 兼容旧版本回滚后遗留的记录。只有 live 仍以该目标为默认模型才迁移会话。
         let config = crate::gateway::restore::read_optional(&home.join("config.toml"))?;
         let config = crate::gateway::restore::toml_value(config.as_deref())?;
         let model = config.get("model").and_then(|value| value.as_str());
-        if model.map(str::trim) == Some(pending.to.trim()) {
-            for previous_model in &pending.from {
-                updated += backfill_thread_models_to_default(home, previous_model, &pending.to)?;
-            }
+        if model.map(str::trim) == Some(pending.to.trim()) && !pending.to.trim().is_empty() {
+            staged.databases = migrate_thread_models(&home, &config, &pending)?;
+            staged.target = pending.to.trim().to_owned();
         }
     }
-    // 回填失败时上面已经返回，记录保留到下次重试。保留外部写入者刚发布的新记录。
-    if fs::read(&path)? == bytes {
-        fs::remove_file(&path)?;
+    let updated = staged.databases.iter().map(|db| db.rows.len()).sum();
+    let mut launches = LAUNCH_MIGRATIONS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(slot) = launches.get_mut(&home) {
+        *slot = Some(staged);
+    } else {
+        drop(launches);
+        consume_unchanged_pending(&path, &staged.pending)?;
     }
     Ok(updated)
 }
 
-fn backfill_thread_models_in_db(
-    db_path: &Path,
-    previous_model: &str,
-    new_model: &str,
-) -> anyhow::Result<usize> {
-    let mut conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-    // schema 不匹配时安静跳过，与 sanitize_thread_model_suffixes_in_db 一致。
-    if !connection_has_table(&conn, "threads") || !connection_has_column(&conn, "threads", "model")
-    {
-        return Ok(0);
+fn model_cleanup_root(home: &Path) -> anyhow::Result<PathBuf> {
+    let config = crate::gateway::restore::read_optional(&home.join("config.toml"))?;
+    let config = crate::gateway::restore::toml_value(config.as_deref())?;
+    let (root, _) = model_maintenance_root(home, &config, std::env::var_os("CODEX_SQLITE_HOME"))?;
+    Ok(root)
+}
+
+// 启动前的后缀清理、日志清理和迁移必须指向同一目录，不能回退到 CODEX_HOME 的旧库。
+fn model_maintenance_root(
+    home: &Path,
+    config: &serde_json::Value,
+    override_path: Option<OsString>,
+) -> anyhow::Result<(PathBuf, bool)> {
+    let explicit = match override_path.filter(|path| !path.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => config
+            .get("sqlite_home")
+            .map(|value| {
+                let path = value.as_str().context("无效的 sqlite_home")?;
+                ensure!(!path.trim().is_empty(), "无效的 sqlite_home");
+                Ok::<_, anyhow::Error>(home.join(path))
+            })
+            .transpose()?,
+    };
+    let root = explicit.as_deref().unwrap_or(home).canonicalize()?;
+    ensure!(root.is_dir(), "无法访问会话数据库目录");
+    Ok((root, explicit.is_some()))
+}
+
+fn model_maintenance_db_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if let Some(metadata) = checked_metadata(&root.join("sqlite"))? {
+        ensure!(metadata.is_dir(), "无法访问会话数据库子目录");
     }
-    let tx = conn.transaction()?;
-    let updated = tx.execute(
-        "UPDATE threads SET model = ?1 WHERE model = ?2",
-        [new_model, previous_model],
-    )?;
+    let mut paths = Vec::new();
+    for path in native_session_db_paths(root) {
+        let Some(metadata) = checked_metadata(&path)? else {
+            continue;
+        };
+        ensure!(metadata.is_file() && metadata.len() > 0, "无效的会话数据库");
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// 显式目录离线、变空或不可读时保留记录，等待下次启动重试。
+fn migration_db_paths(
+    home: &Path,
+    config: &serde_json::Value,
+    override_path: Option<OsString>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let (root, explicit) = model_maintenance_root(home, config, override_path)?;
+    let paths = model_maintenance_db_paths(&root)?;
+    ensure!(!explicit || !paths.is_empty(), "指定目录下的会话数据库暂不可用");
+    Ok(paths)
+}
+
+fn migration_file_identity(path: &Path) -> anyhow::Result<(u64, u64)> {
+    // Unix 上在事务中打开再关闭同一路径会释放进程的 SQLite 文件锁。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = checked_metadata(path)?.context("会话数据库已移除")?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(opened_file_identity(&fs::File::open(path)?)?)
+    }
+}
+
+fn migrate_thread_models(
+    home: &Path,
+    config: &serde_json::Value,
+    pending: &PendingThreadModelMigration,
+) -> anyhow::Result<Vec<MigratedDatabase>> {
+    let paths = migration_db_paths(home, config, std::env::var_os("CODEX_SQLITE_HOME"))?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut db, schemas) = open_joined_session_dbs(&paths)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut changed = Vec::new();
+    let target = pending.to.trim();
+    for (path, schema) in paths.into_iter().zip(schemas) {
+        // 缺表或缺列可以跳过；忙锁、损坏、权限等错误必须传播，整个事务回滚。
+        let has_model: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads', ?1) WHERE name='model')",
+            [&schema],
+            |row| row.get(0),
+        )?;
+        if !has_model {
+            continue;
+        }
+        let mut rows = Vec::new();
+        let mut update = tx.prepare(&format!(
+            "UPDATE {schema}.threads SET model = ?1 WHERE model = ?2 RETURNING id"
+        ))?;
+        for source in &pending.from {
+            let source = source.trim();
+            if source.is_empty() || source == target {
+                continue;
+            }
+            let ids = update.query_map([target, source], |row| row.get(0))?;
+            for id in ids {
+                let id = id?;
+                ensure!(id != rusqlite::types::Value::Null, "缺少会话 ID，无法安全迁移");
+                rows.push((id, source.to_owned()));
+            }
+        }
+        if !rows.is_empty() {
+            changed.push(MigratedDatabase {
+                identity: migration_file_identity(&path)?,
+                path,
+                rows,
+            });
+        }
+    }
     tx.commit()?;
-    Ok(updated)
+    Ok(changed)
+}
+
+fn restore_migrated_threads(staged: &StagedMigration) -> anyhow::Result<()> {
+    if staged.databases.is_empty() {
+        return Ok(());
+    }
+    let paths = staged.databases.iter().map(|db| db.path.clone()).collect::<Vec<_>>();
+    let (mut db, schemas) = open_joined_session_dbs(&paths)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (saved, schema) in staged.databases.iter().zip(schemas) {
+        ensure!(
+            migration_file_identity(&saved.path)? == saved.identity,
+            "会话数据库已被替换，无法恢复模型"
+        );
+        let mut update = tx.prepare(&format!(
+            "UPDATE {schema}.threads SET model = ?1 WHERE id = ?2 AND model = ?3"
+        ))?;
+        for (id, previous) in &saved.rows {
+            update.execute(rusqlite::params![previous, id, staged.target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 同时清理 threads.model 与 logs_2.sqlite 中残留的带后缀模型名。
@@ -713,8 +1025,9 @@ fn backfill_thread_models_in_db(
 pub fn sanitize_historical_model_suffixes(
     home: &Path,
 ) -> anyhow::Result<SanitizeModelSuffixResult> {
-    let result = sanitize_thread_model_suffixes(home)?;
-    if let Err(error) = sanitize_logs_model_suffixes(home) {
+    let root = model_cleanup_root(home)?;
+    let result = sanitize_thread_model_suffixes_at(&root)?;
+    if let Err(error) = sanitize_logs_model_suffixes(&root) {
         // 日志清理失败不应阻断启动流程，仅记录诊断日志。
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "codex_sqlite.sanitize_logs_model_suffixes_failed",
@@ -784,12 +1097,16 @@ const LOG_SANITIZE_BATCH_SIZE: i64 = 500;
 /// 每次启动都要把命中行整段读进内存，且没有任何「上次已清理」的记忆。
 /// 现在先做一次 COUNT 预检（干净机器上通常是 0，直接返回、连事务都不开），
 /// 命中时再按 rowid 分批读、逐批写。
-fn sanitize_logs_model_suffixes(home: &Path) -> anyhow::Result<()> {
-    let db_path = codex_logs_db_path_from_home(home);
-    if !db_path.exists() {
+fn sanitize_logs_model_suffixes(root: &Path) -> anyhow::Result<()> {
+    let db_path = root.join("logs_2.sqlite");
+    let Some(metadata) = checked_metadata(&db_path)? else {
         return Ok(());
-    }
-    let mut conn = Connection::open(&db_path)?;
+    };
+    ensure!(metadata.is_file(), "无效的日志数据库");
+    let mut conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     let has_table = conn
         .query_row(
@@ -934,6 +1251,27 @@ mod tests {
             None => unsafe { std::env::remove_var("CODEX_SQLITE_HOME") },
         }
         result
+    }
+
+    #[test]
+    fn migration_never_falls_back_from_an_explicit_offline_environment_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let external = home.join("external");
+        let offline = home.join("offline");
+        let config = serde_json::json!({"sqlite_home": home});
+        std::fs::create_dir(&external).unwrap();
+        for path in [home, &external] {
+            rusqlite::Connection::open(path.join("state_5.sqlite")).unwrap()
+                .execute_batch("CREATE TABLE threads (id INTEGER PRIMARY KEY, model TEXT)").unwrap();
+        }
+        let discover = || super::migration_db_paths(home, &config, Some(external.clone().into()));
+        let expected = external.join("state_5.sqlite").canonicalize().unwrap();
+        assert_eq!(discover().unwrap(), [expected.clone()]);
+        std::fs::rename(&external, &offline).unwrap();
+        assert!(discover().is_err());
+        std::fs::rename(offline, &external).unwrap();
+        assert_eq!(discover().unwrap(), [expected]);
     }
 
     #[test]

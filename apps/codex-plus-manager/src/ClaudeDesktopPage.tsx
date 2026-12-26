@@ -93,7 +93,8 @@ export function ClaudeLocalizationScreen(
     finally { if (mounted.current) setDeliveryBusy(false); }
   };
   const [status, setStatus] = useState<CommandResult<ClaudeLocalizationStatus> | null>(claudeLocalizationMemo.status);
-  const [busy, setBusy] = useState<string | null>(null);
+  const resumedPreparation = useRef(claudeLocalizationMemo.preparing).current;
+  const [busy, setBusy] = useState<string | null>(resumedPreparation ? "prepare" : null);
   const [error, setError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<ClaudeSettingsTab>("providers");
@@ -110,7 +111,7 @@ export function ClaudeLocalizationScreen(
   /** 制作增强版时宿主推送的阶段进度（0-100）。 */
   const [progress, setProgress] = useState<{ percent: number; message: string } | null>(null);
   const mounted = useRef(true);
-  const pending = useRef(false);
+  const pending = useRef(Boolean(resumedPreparation));
   const statusGeneration = useRef(0);
   const [bashTimeoutDraft, setBashTimeoutDraft] = useState<ClaudeBashTimeoutSettings | null>(
     claudeLocalizationMemo.status?.status === "ok"
@@ -159,6 +160,21 @@ export function ClaudeLocalizationScreen(
     }
     else setError(result.message);
   };
+  // 同一次制作可能跨越多次换页。重新挂载时继续等待原请求，让新页面也收到最终的重建判断。
+  useEffect(() => {
+    if (!resumedPreparation) return;
+    let cancelled = false;
+    void resumedPreparation.then(
+      (result) => { if (!cancelled) accept(result); },
+      (cause) => { if (!cancelled) setError(stringifyError(cause)); },
+    ).finally(() => {
+      if (cancelled) return;
+      pending.current = false;
+      setBusy(null);
+      setProgress(null);
+    });
+    return () => { cancelled = true; };
+  }, [resumedPreparation]);
   const acceptLocal = (result: CommandResult<ClaudeLocalStatus>) => {
     if (result.status === "ok") {
       claudeLocalMemo.status = result;
@@ -345,7 +361,7 @@ export function ClaudeLocalizationScreen(
       .catch(() => undefined);
   }, []);
   const act = async (action: "prepare" | "launch" | "restore" | "check") => {
-    if (pending.current || localPending.current) return false;
+    if (pending.current || localPending.current || claudeLocalizationMemo.preparing) return false;
     pending.current = true;
     statusGeneration.current++;
     setBusy(action); setError(null);
@@ -366,17 +382,22 @@ export function ClaudeLocalizationScreen(
     if (action === "prepare") setProgress({ percent: 0, message: t("准备开始…") });
     let succeeded = false;
     try {
-      const result = await invoke<CommandResult<ClaudeLocalizationStatus>>("claude_localization_action", { action });
+      const request = invoke<CommandResult<ClaudeLocalizationStatus>>("claude_localization_action", { action });
+      if (action === "prepare") claudeLocalizationMemo.preparing = request;
+      const result = await request;
       // 失败响应里的 data 是空对象：直接覆盖状态会让下面的渲染读到不存在的字段
       // （曾经就是这样整页白屏的），所以只有成功时才更新状态。
       if (launching && result.status !== "ok") clearLaunchNotice();
       accept(result);
-      succeeded = result.status === "ok";
+      succeeded = result.status === "ok" && (action !== "prepare" || (result.prepared && !result.needsRebuild));
     } catch (cause) { if (mounted.current) { if (launching) clearLaunchNotice(); setError(stringifyError(cause)); } }
     finally {
       pending.current = false;
       if (mounted.current) setBusy(null);
-      if (action === "prepare") setTimeout(() => { if (mounted.current) setProgress(null); }, 1500);
+      if (action === "prepare") {
+        delete claudeLocalizationMemo.preparing;
+        if (mounted.current) setTimeout(() => { if (mounted.current) setProgress(null); }, 1500);
+      }
     }
     return succeeded;
   };

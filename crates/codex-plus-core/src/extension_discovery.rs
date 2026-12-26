@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::user_scripts::package::{PackageTransaction, lock_file};
+use crate::user_scripts::package::{PackageTransaction, WriteStaging, entry_exists, lock_file};
 use crate::user_scripts::{
     EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, EXTENSION_README_MAX_BYTES, UserScriptManager, extension_package_key,
     validate_extension_id,
@@ -157,11 +157,11 @@ pub struct CommunityEntry {
     pub screenshots: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
-    /// 整数表示拓展 API 版本，字符串表示 Codex++ 的 semver 范围。
+    /// 整数表示拓展 API 版本，字符串表示 Codex++ 的 semver 范围，null 表示待下载时确认。
     pub engine: Value,
     /// 本机拓展 API 或 Codex++ 版本满足 `engines.codexpp`。
     pub compatible: bool,
-    /// 默认分支清单声明的能力；实际安装版本的权限在 prepare 时重新读。
+    /// 列表清单声明的能力；实际安装版本的权限在 prepare 时重新读。
     pub permissions: Value,
 }
 
@@ -257,6 +257,7 @@ pub fn manifest_permissions(manifest: &Value) -> Value {
         other => strings(other),
     };
     let manager = manifest.get("manager");
+    let claude = &manifest["claudeDesktop"];
     let pipeline_steps = ["preExecute", "execute", "postExecute"]
         .iter()
         .map(|stage| count(pipeline.and_then(|pipeline| pipeline.get(*stage))))
@@ -293,6 +294,12 @@ pub fn manifest_permissions(manifest: &Value) -> Value {
         "routes": strings(manifest.get("permissions").and_then(|permissions| permissions.get("routes"))),
         "preload": preload,
         "renderer": strings(manifest.get("renderer")),
+        "claudeRenderer": strings(claude.get("renderer")),
+        "claudeStyles": strings(claude.get("styles")),
+        "claudeMethods": strings(claude.get("methods")),
+        "claudeButtons": names(claude.get("buttons")),
+        "claudeTools": names(claude.get("tools")),
+        "claudeEvents": claude["events"].as_object().map(|events| events.keys().collect::<Vec<_>>()).unwrap_or_default(),
     })
 }
 
@@ -534,7 +541,7 @@ pub async fn search(endpoints: &Endpoints) -> anyhow::Result<(Vec<CommunityEntry
     let reads = futures_util::stream::iter(repos.into_iter().map(|repo| {
         let client = client.clone();
         async move {
-            let result = read_default_manifest(&client, endpoints, &repo).await;
+            let result = listing_entry(&client, endpoints, &repo).await;
             (repo, result)
         }
     }))
@@ -546,12 +553,9 @@ pub async fn search(endpoints: &Endpoints) -> anyhow::Result<(Vec<CommunityEntry
     let mut seen = BTreeSet::new();
     for (repo, result) in reads {
         match result {
-            Ok(Some(manifest)) => {
-                // 清单不合格的仓库不是可装的拓展，静默跳过。
-                if let Ok(entry) = community_entry(&repo, &endpoints.raw, &manifest) {
-                    if seen.insert(entry.repo.clone()) {
-                        entries.push(entry);
-                    }
+            Ok(Some(entry)) => {
+                if seen.insert(entry.repo.clone()) {
+                    entries.push(entry);
                 }
             }
             Ok(None) => {}
@@ -559,6 +563,41 @@ pub async fn search(endpoints: &Endpoints) -> anyhow::Result<(Vec<CommunityEntry
         }
     }
     Ok((entries, problems))
+}
+
+/// 默认分支可能在开发下一版。只在它会挡住安装时查询所选版本，避免列表耗尽匿名 API 配额。
+async fn listing_entry(
+    client: &reqwest::Client,
+    endpoints: &Endpoints,
+    repo: &SearchRepo,
+) -> anyhow::Result<Option<CommunityEntry>> {
+    let Some(manifest) = read_default_manifest(client, endpoints, repo).await? else { return Ok(None) };
+    let Ok(mut entry) = community_entry(repo, &endpoints.raw, &manifest) else { return Ok(None) };
+    if entry.compatible {
+        return Ok(Some(entry));
+    }
+    if let Ok(version) = resolve_version(client, endpoints, &repo.repo, &entry.id, &repo.default_branch).await {
+        if version.from_default_branch {
+            return Ok(Some(entry));
+        }
+        let pinned = SearchRepo { default_branch: version.sha, ..repo.clone() };
+        if let Ok(Some(manifest)) = read_default_manifest(client, endpoints, &pinned).await
+            && let Ok(mut selected) = community_entry(&pinned, &endpoints.raw, &manifest)
+            && selected.id == entry.id
+        {
+            selected.default_branch = repo.default_branch.clone();
+            // 有附件时安装的是作者上传的 ZIP，标签源码不能替附件判定不兼容。
+            if !selected.compatible && version.asset.is_some() {
+                selected.engine = Value::Null;
+                selected.compatible = true;
+            }
+            return Ok(Some(selected));
+        }
+    }
+    // 版本暂时查不到时仍可点击安装，prepare 会按下载到的包严格校验。
+    entry.engine = Value::Null;
+    entry.compatible = true;
+    Ok(Some(entry))
 }
 
 /// 默认分支上的 codexpp.json；仓库没有这个文件时为 None。
@@ -802,6 +841,8 @@ struct DiscoveryCache {
     fetched_at: u64,
     entries: Vec<CommunityEntry>,
     #[serde(default)]
+    release_aware: bool,
+    #[serde(default)]
     problems: Vec<String>,
 }
 
@@ -817,20 +858,52 @@ impl CommunityStore {
     }
 
     pub fn load_state(&self) -> CommunityState {
-        self.read_state().unwrap_or_default()
+        self.state_for_display().0
     }
 
     fn lock_state(&self) -> anyhow::Result<std::fs::File> {
         lock_file(&self.config_dir.join("extension_community.lock"))
     }
 
-    fn read_state(&self) -> anyhow::Result<CommunityState> {
+    fn read_state_document(&self) -> anyhow::Result<serde_json::Map<String, Value>> {
         let path = self.config_dir.join(STATE_FILE);
         match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("社区拓展安装记录损坏，未覆盖"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CommunityState::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
             Err(error) => Err(error).context("无法读取社区拓展安装记录"),
         }
+    }
+
+    fn read_state(&self) -> anyhow::Result<CommunityState> {
+        serde_json::from_value(Value::Object(self.read_state_document()?)).context("社区拓展安装记录损坏，未覆盖")
+    }
+
+    // 展示时逐条读取，损坏的安装记录不能把用户明确关闭的社区搜索重新打开。
+    fn state_for_display(&self) -> (CommunityState, Vec<String>) {
+        let mut state = CommunityState { enabled: false, ..Default::default() };
+        let mut problems = Vec::new();
+        let mut document = match self.read_state_document() {
+            Ok(document) => document,
+            Err(error) => return (state, vec![error.to_string()]),
+        };
+        match document.get("enabled") {
+            None => state.enabled = true,
+            Some(Value::Bool(enabled)) => state.enabled = *enabled,
+            Some(_) => problems.push("社区拓展开关无效，已暂停搜索".into()),
+        }
+        match document.remove("installs") {
+            None => {}
+            Some(Value::Object(records)) => {
+                for (id, value) in records {
+                    match serde_json::from_value(value) {
+                        Ok(record) if validate_extension_id(&id).is_ok() => { state.installs.insert(id, record); }
+                        _ => problems.push(format!("社区拓展 {id} 的安装记录损坏")),
+                    }
+                }
+            }
+            Some(_) => problems.push("社区拓展安装记录格式无效".into()),
+        }
+        (state, problems)
     }
 
     pub(crate) fn source_repo(&self, id: &str, manifest: &Value) -> Option<String> {
@@ -844,8 +917,8 @@ impl CommunityStore {
     }
 
     // 只改变展示用副本。保留原安装渠道，不能因此解除官方/精选包的替换保护。
-    fn observed_state(&self, manager: &UserScriptManager) -> CommunityState {
-        let mut state = self.load_state();
+    fn observed_state(&self, manager: &UserScriptManager) -> (CommunityState, Vec<String>) {
+        let (mut state, problems) = self.state_for_display();
         for (id, record) in &mut state.installs {
             if let Some(expected) = &record.package_digest {
                 let root = manager.user_dir().join(id);
@@ -857,14 +930,14 @@ impl CommunityStore {
                 }
             }
         }
-        state
+        (state, problems)
     }
 
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
         let _guard = self.lock_state()?;
-        let mut state = self.read_state()?;
-        state.enabled = enabled;
-        self.save_state(&state)
+        let mut document = self.read_state_document()?;
+        document.insert("enabled".into(), json!(enabled));
+        crate::settings::atomic_write(&self.config_dir.join(STATE_FILE), &serde_json::to_vec_pretty(&document)?)
     }
 
     pub(crate) fn forget_install(&self, id: &str) -> anyhow::Result<()> {
@@ -878,7 +951,13 @@ impl CommunityStore {
 
     fn load_cache(&self) -> Option<DiscoveryCache> {
         let bytes = std::fs::read(self.config_dir.join(CACHE_FILE)).ok()?;
-        let mut cache = serde_json::from_slice(&bytes).ok()?;
+        let mut cache: DiscoveryCache = serde_json::from_slice(&bytes).ok()?;
+        if !cache.release_aware {
+            for entry in cache.entries.iter_mut().filter(|entry| !entry.compatible) {
+                entry.engine = Value::Null;
+                entry.compatible = true;
+            }
+        }
         self.apply_publications(&mut cache);
         Some(cache)
     }
@@ -950,11 +1029,11 @@ impl CommunityStore {
         force: bool,
         filter: &CuratedFilter,
     ) -> Value {
-        let state = self.observed_state(manager);
+        let (state, state_problems) = self.observed_state(manager);
         if !state.enabled {
             return json!({
-                "enabled": false, "entries": [], "fetchedAt": 0, "stale": false, "problems": [],
-                "message": "社区拓展已关闭",
+                "enabled": false, "entries": [], "fetchedAt": 0, "stale": false, "problems": state_problems,
+                "message": if state_problems.is_empty() { "社区拓展已关闭".to_owned() } else { state_problems.join("；") },
             });
         }
         let cached = self.load_cache();
@@ -967,7 +1046,7 @@ impl CommunityStore {
         } else {
             match search(endpoints).await {
                 Ok((entries, problems)) => {
-                    let mut cache = DiscoveryCache { fetched_at: now, entries, problems };
+                    let mut cache = DiscoveryCache { fetched_at: now, entries, problems, release_aware: true };
                     self.apply_publications(&mut cache);
                     if let Err(error) = self.save_cache(&cache) {
                         cache.problems.push(format!("无法保存社区拓展缓存：{error:#}"));
@@ -997,12 +1076,15 @@ impl CommunityStore {
                 item
             })
             .collect::<Vec<_>>();
+        let mut problems = cache.problems;
+        problems.extend_from_slice(&state_problems);
+        let message = std::iter::once(message).chain(state_problems).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("；");
         json!({
             "enabled": true,
             "entries": entries,
             "fetchedAt": cache.fetched_at,
             "stale": stale,
-            "problems": cache.problems,
+            "problems": problems,
             "message": message,
         })
     }
@@ -1024,19 +1106,6 @@ impl CommunityStore {
             Some(entry) => entry,
             None => fetch_entry(&client, endpoints, repo).await?,
         };
-        if !entry.compatible {
-            if let Some(range) = entry.engine.as_str() {
-                bail!(
-                    "这个拓展需要 Codex++ {range}，当前版本为 {}",
-                    crate::extension_semver::codexpp_version()
-                );
-            }
-            bail!(
-                "这个拓展需要拓展 API v{}，当前 Codex++ 提供 v{}，请先升级 Codex++",
-                entry.engine,
-                EXTENSION_API_VERSION
-            );
-        }
         let resolved = resolve_version(&client, endpoints, repo, &entry.id, &entry.default_branch).await?;
         let bytes = download(&client, endpoints, repo, &resolved).await?;
         self.stage(manager, repo, &entry.id, &resolved, &bytes, CHANNEL_COMMUNITY)
@@ -1161,6 +1230,20 @@ impl CommunityStore {
         let digest = package_digest(&candidate, false)?;
         let manifest = validate_staged(&staging, &id)?;
         let mut config = manager.load_config_for_update()?;
+        let previous_permissions = installed_permissions(manager, &id);
+        // 只信任旧包的来源。旧发布包可能仅有本地清单，清单和原安装记录冲突时不继承。
+        let existing = state.installs.get(&id);
+        let same_source = local.is_some() && existing.is_none_or(|record| record.repo.eq_ignore_ascii_case(&repo))
+            && matching_install(manager, &id, &repo, existing).is_some();
+        if !same_source {
+            config.configs.remove(&key);
+            config.claude_scripts.remove(&key);
+        }
+        let had_claude = ["claudeRenderer", "claudeStyles", "claudeMethods", "claudeButtons", "claudeTools", "claudeEvents"]
+            .iter().any(|field| previous_permissions[field].as_array().is_some_and(|items| !items.is_empty()));
+        if manifest.get("claudeDesktop").is_some() && (!same_source || !had_claude) {
+            config.claude_scripts.entry(key.clone()).or_insert(enable);
+        }
         config.scripts.insert(key.clone(), enable);
         let backup = local.as_ref().map(|_| {
             self.config_dir.join(BACKUP_DIR).join(format!("{id}-{}", uuid::Uuid::new_v4()))
@@ -1189,16 +1272,10 @@ impl CommunityStore {
         crate::extension_backend::invalidate_scan_cache();
         crate::extension_backend::stop_disabled(manager, &config);
         let _ = std::fs::remove_dir_all(&staging);
-        // 装上后要不要同步 Codex 配置（调用方看 `hooks` 这一项决定）。不只是清单里的 hooks：工具管线的
-        // preExecute / execute 也是经钩子分发的，MCP 服务器、Skills、子 Agent、全局指令、提示词、dsh 插件
-        // 同样要写进 Codex 配置才生效。以前只看 hooks，只带这些的包要等下次启停拓展才同步。
-        let permissions = package_permissions(&manifest, &target);
-        let listed = |key: &str| permissions[key].as_array().is_some_and(|items| !items.is_empty());
-        let has_hooks = listed("hooks")
-            || permissions["toolPipeline"].as_u64().unwrap_or(0) > 0
-            || ["mcpServers", "skills", "agents", "prompts"].iter().any(|key| listed(key))
-            || permissions["instructions"] == true
-            || permissions["dsh"].is_string();
+        // 调用方按 hooks 决定是否同步。新版移除最后一项声明时也要撤销旧资源。
+        let has_hooks = (local.is_some() && previous_permissions.is_null())
+            || needs_codex_sync(&previous_permissions)
+            || needs_codex_sync(&package_permissions(&manifest, &target));
         Ok(json!({
             "id": id,
             "key": key,
@@ -1288,7 +1365,7 @@ impl CommunityStore {
         };
         let resolved = resolve_version(&client, endpoints, repo, &entry.id, &entry.default_branch).await?;
         let bytes = download(&client, endpoints, repo, &resolved).await?;
-        let token = format!("remix-{}-{}", entry.id, now_millis());
+        let token = format!("remix-{}-{}", entry.id, uuid::Uuid::new_v4());
         let staging = self.staging_dir().join(&token);
         let staged_dir = staging.join("user").join(&entry.id);
         let result = (|| -> anyhow::Result<Value> {
@@ -1380,6 +1457,14 @@ fn installed_permissions(manager: &UserScriptManager, id: &str) -> Value {
         .map_or(Value::Null, |manifest| package_permissions(&manifest, &directory))
 }
 
+fn needs_codex_sync(permissions: &Value) -> bool {
+    ["hooks", "mcpServers", "skills", "agents", "prompts"].iter()
+        .any(|key| permissions[key].as_array().is_some_and(|items| !items.is_empty()))
+        || permissions["toolPipeline"].as_u64().unwrap_or(0) > 0
+        || permissions["instructions"] == true
+        || permissions["dsh"].is_string()
+}
+
 /// 本机已有同 id 目录但无法按正常包计算摘要（如含软链、超文件/体积上限、损坏为非目录）时的占位标记。
 /// 既不会与 64 位十六进制 SHA-256 碰撞，也不会阻断用户确认替换、先备份再重装恢复。
 const UNREADABLE_LOCAL_DIGEST: &str = "unreadable";
@@ -1440,6 +1525,7 @@ pub struct PinnedPackage {
 pub fn installed_records(store: &CommunityStore, manager: &UserScriptManager) -> BTreeMap<String, InstallRecord> {
     store
         .observed_state(manager)
+        .0
         .installs
         .into_iter()
         .filter(|(id, _)| manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE).is_file())
@@ -1509,7 +1595,9 @@ pub fn pick_latest_tag<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<S
         .collect::<Vec<_>>();
     let stable = parsed.iter().filter(|(version, _)| version.3.is_none()).max_by(|a, b| a.0.cmp(&b.0));
     stable
-        .or_else(|| parsed.iter().max_by(|a, b| a.0.cmp(&b.0)))
+        .or_else(|| parsed.iter().max_by(|a, b| {
+            crate::update::compare_version_tags(a.1, b.1).unwrap_or(std::cmp::Ordering::Equal)
+        }))
         .map(|(_, name)| name.to_string())
 }
 
@@ -1687,6 +1775,14 @@ pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::
             bail!("拓展包解开后超过 {} MiB", PACKAGE_MAX_BYTES / 1024 / 1024);
         }
         std::fs::write(&target, contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 只还原普通文件的执行位，不能把归档的特殊位和额外写权限带入安装目录。
+            let executable = file.unix_mode().unwrap_or_default() & 0o111;
+            let mode = target.metadata()?.permissions().mode() & 0o666 | executable;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+        }
     }
     let raw: Value = serde_json::from_slice(&std::fs::read(dest.join(EXTENSION_MANIFEST_FILE))?)
         .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法的 JSON"))?;
@@ -1699,37 +1795,15 @@ pub fn extract_package(bytes: &[u8], expected_id: &str, dest: &Path) -> anyhow::
 
 /// 用拓展加载器校验暂存的包（`staging/user/<id>/`），返回它的清单。
 fn validate_staged(staging: &Path, id: &str) -> anyhow::Result<Value> {
-    let manager = UserScriptManager::new(
-        staging.join("builtin"),
-        staging.join("user"),
-        staging.join("user_scripts.json"),
-    );
-    let inventory = manager.inventory()?;
-    let key = extension_package_key(id);
-    let item = inventory
-        .get("scripts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|item| item.get("key").and_then(Value::as_str) == Some(key.as_str()))
-        .context("拓展加载器没有认出这个包")?;
-    if let Some(error) = item.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()) {
-        bail!("拓展包校验失败：{error}");
-    }
-    Ok(serde_json::from_slice(&std::fs::read(staging.join("user").join(id).join(EXTENSION_MANIFEST_FILE))?)?)
+    let package = staging.join("user").join(id);
+    crate::user_scripts::validate_extension_package(&package, id)?;
+    Ok(serde_json::from_slice(&std::fs::read(package.join(EXTENSION_MANIFEST_FILE))?)?)
 }
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
-fn now_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
         .unwrap_or(0)
 }
 
@@ -1752,7 +1826,7 @@ fn next_remix_id(user_dir: &Path, source_id: &str) -> anyhow::Result<String> {
         }
         let candidate = format!("{prefix}{suffix}");
         validate_extension_id(&candidate)?;
-        if std::fs::symlink_metadata(user_dir.join(&candidate)).is_err() {
+        if !entry_exists(&user_dir.join(&candidate))? {
             return Ok(candidate);
         }
     }
@@ -1760,11 +1834,12 @@ fn next_remix_id(user_dir: &Path, source_id: &str) -> anyhow::Result<String> {
 }
 
 /// 复制拓展目录（跳过 `.git` / `.DS_Store`，拒绝软链逃逸，受文件数与总大小上限约束）。
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
+        anyhow::ensure!(std::fs::symlink_metadata(&from)?.is_dir(), "{} 不是普通目录", from.display());
         std::fs::create_dir_all(&to)?;
         for entry in std::fs::read_dir(&from)? {
             let entry = entry?;
@@ -1791,6 +1866,8 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
                     bail!("拓展包超过 {} MiB 上限", PACKAGE_MAX_BYTES / 1024 / 1024);
                 }
                 std::fs::copy(&from_path, &to_path)?;
+            } else {
+                bail!("{} 不是普通文件", from_path.display());
             }
         }
     }
@@ -1828,18 +1905,18 @@ fn create_remix_from_dir(
     source_repo: Option<&str>,
     idea: Option<&str>,
 ) -> anyhow::Result<Value> {
+    let _scripts = manager.lock_for_update()?;
+    let mut config = manager.load_config_for_update()?;
     std::fs::create_dir_all(manager.user_dir())?;
     let new_id = next_remix_id(manager.user_dir(), source_id)?;
     let target_dir = manager.user_dir().join(&new_id);
-    if let Err(error) = copy_dir_no_symlinks(source_dir, &target_dir) {
-        let _ = std::fs::remove_dir_all(&target_dir);
-        return Err(error);
-    }
-    let manifest_path = target_dir.join(EXTENSION_MANIFEST_FILE);
+    let staging = WriteStaging::new(manager.user_dir(), None)?;
+    copy_dir_no_symlinks(source_dir, &staging.candidate)?;
+    let manifest_path = staging.candidate.join(EXTENSION_MANIFEST_FILE);
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)
         .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法 JSON"))?;
+    anyhow::ensure!(manifest["id"] == source_id, "二创前源拓展已变化，请重新选择");
     let Some(map) = manifest.as_object_mut() else {
-        let _ = std::fs::remove_dir_all(&target_dir);
         bail!("{EXTENSION_MANIFEST_FILE} 顶层必须是对象");
     };
     let source_name = map
@@ -1865,7 +1942,11 @@ fn create_remix_from_dir(
     crate::settings::atomic_write(&manifest_path, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
     // 二创草稿默认保持关闭，避免和原拓展同时注入冲突，等 AI 改造完后再启用。
     let key = extension_package_key(&new_id);
-    manager.set_script_enabled(&key, false)?;
+    config.configs.remove(&key);
+    config.scripts.insert(key.clone(), false);
+    config.claude_scripts.insert(key.clone(), false);
+    staging.publish(&target_dir, false, |transaction| transaction.write_json(manager.config_path(), &config))?;
+    crate::extension_backend::invalidate_scan_cache();
     let prompt = build_remix_prompt(&new_id, &new_name, &source_name, source_repo, idea);
     Ok(json!({
         "id": new_id,

@@ -189,6 +189,37 @@ pub(super) fn official_usage_key(relay: &RelayProfile) -> Option<String> {
     crate::native_auth::account_scope(&relay.auth_contents).map(|scope| format!("chatgpt:{scope}"))
 }
 
+/// 登录账号按身份保存，供应商或账号的短引用只供兼容查询。晋升不丢失窗口或切换到原主账号的读数。
+pub(super) fn local_usage_key(relay: &RelayProfile) -> String {
+    super::credentials::account_fingerprint(relay)
+        .map(|identity| super::credentials::account_usage_key(&relay.id, &identity))
+        .unwrap_or_else(|| relay.credential_ref())
+}
+
+/// 在有序发布账号的同时重建引用。迟到的刷新只能写它自己的身份，不改当前短引用。
+pub(super) fn sync_accounts<'a>(
+    relay_id: &str,
+    accounts: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    let prefix = format!("{relay_id}{}", crate::settings::ACCOUNT_REF_SEPARATOR);
+    let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.accounts.retain(|id, _| id != relay_id && !id.starts_with(&prefix));
+    for (id, key) in accounts {
+        let reference = match id {
+            super::key_pool::PRIMARY_KEY_ID | super::key_pool::OFFICIAL_KEY_ID => relay_id.to_string(),
+            _ => format!("{prefix}{id}"),
+        };
+        if reference != key {
+            cache.readings.remove(&reference);
+            cache.accounts.insert(reference, key.to_string());
+        }
+    }
+    let active = cache.accounts.values().filter(|key| key.starts_with(&prefix))
+        .cloned().collect::<std::collections::HashSet<_>>();
+    cache.readings.retain(|id, _| !id.starts_with(&prefix) || active.contains(id));
+    cache.copilot_students.retain(|id, _| !id.starts_with(&prefix) || active.contains(id));
+}
+
 /// Share the vendor's allowance, never rotating OAuth tokens, across aliases and login sessions.
 pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     if quota.windows.is_empty() && !quota.windows_complete {
@@ -199,7 +230,15 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     let observed_at_ms = quota.updated_at_ms;
     if !crate::official_login::member_uses_official_login_transport(relay) {
         // 中转站的读数来自某一个 Key 的响应头，说明不了其他 Key，不能据此解除冷却。
-        record(&credential, quota);
+        let key = local_usage_key(relay);
+        let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if key != credential {
+            cache.accounts.entry(credential).or_insert_with(|| key.clone());
+        }
+        if insert_reading(&mut cache, key, quota) {
+            drop(cache);
+            super::key_pool::notify_limits_changed();
+        }
         return;
     }
     let Some(key) = official_usage_key(relay) else {
@@ -209,7 +248,7 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     };
     let keys_to_clear: Vec<(String, String)> = {
         let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.accounts.insert(credential.clone(), key.clone());
+        cache.accounts.entry(credential.clone()).or_insert_with(|| key.clone());
         cache.readings.remove(&credential);
         if insert_reading(&mut cache, key.clone(), quota)
             && cache
@@ -251,7 +290,7 @@ pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: O
     let resets_at_ms = now.saturating_add(cooldown_ms);
     let credential = relay.credential_ref();
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(credential.clone(), key.clone());
+    cache.accounts.entry(credential.clone()).or_insert_with(|| key.clone());
     cache.readings.remove(&credential);
     let mut entry = cache.readings.get(&key).cloned().unwrap_or_default();
     entry.updated_at_ms = entry.updated_at_ms.max(now);
@@ -271,11 +310,11 @@ pub(crate) fn record_official_limit_reached(relay: &RelayProfile, reset_after: O
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
     let credential = relay.credential_ref();
     if !crate::official_login::member_uses_official_login_transport(relay) {
-        return get(&credential);
+        return get(&local_usage_key(relay));
     }
     let key = official_usage_key(relay)?;
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(credential, key.clone());
+    cache.accounts.entry(credential).or_insert_with(|| key.clone());
     cache.readings.get(&key).cloned()
 }
 
@@ -438,7 +477,8 @@ impl std::error::Error for SubscriptionBlocked {}
 
 #[derive(Default)]
 pub struct DispatchGate {
-    subscription_only: bool,
+    // 最严格的回退限制随整次尝试保留，外层压缩重发也必须遵守。
+    restriction: Option<SubscriptionLimitAction>,
 }
 
 impl DispatchGate {
@@ -454,20 +494,17 @@ impl DispatchGate {
     ) -> Result<super::key_pool::KeyOrder, SubscriptionBlocked> {
         let defaults = super::store::ProviderCredentials::default();
         let credentials = gateway.provider(&relay.id).map_or(&defaults, |provider| &provider.credentials);
-        let mut keys = super::key_pool::eligible_credentials(relay, model, credentials, now, purpose);
+        let mut keys = super::key_pool::matching_credentials(relay, model, credentials, now, purpose);
         let mut blocked: Option<SubscriptionBlocked> = None;
-        let mut allowed = |candidate: &super::key_pool::KeyCandidate| {
+        keys.retain(|candidate| {
             if let Err(error) = self.decision_for(gateway, &candidate.relay, purpose) {
                 if blocked.as_ref().is_none_or(|old| action_rank(&error.action) < action_rank(&old.action)) {
                     blocked = Some(error);
                 }
                 return false;
             }
-            true
-        };
-        keys.available.retain(&mut allowed);
-        keys.waiting.retain(|item| allowed(&item.candidate));
-        keys.soonest = keys.waiting.iter().map(|item| item.remaining).min();
+            super::key_pool::within_usage_limit(credentials, candidate)
+        });
         if keys.is_empty() && let Some(error) = blocked {
             self.allow_fallback(error.action);
             return Err(error);
@@ -476,15 +513,27 @@ impl DispatchGate {
     }
 
     pub(super) fn permits_transport(&self, relay: &RelayProfile) -> bool {
-        !self.subscription_only || crate::official_login::member_uses_official_login_transport(relay)
+        match self.restriction {
+            Some(SubscriptionLimitAction::Stop) => false,
+            Some(SubscriptionLimitAction::NextPermitted) => {
+                crate::official_login::member_uses_official_login_transport(relay)
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn permits_api_fallback(&self) -> bool {
+        self.restriction.is_none()
     }
 
     /// 对本次请求立即生效。返回 false 时应把当前失败原样交还客户端。
     pub(super) fn allow_fallback(&mut self, action: SubscriptionLimitAction) -> bool {
-        if action == SubscriptionLimitAction::NextPermitted {
-            self.subscription_only = true;
+        if action != SubscriptionLimitAction::ApiFallback
+            && self.restriction.is_none_or(|old| action_rank(&action) < action_rank(&old))
+        {
+            self.restriction = Some(action);
         }
-        action != SubscriptionLimitAction::Stop
+        self.restriction != Some(SubscriptionLimitAction::Stop)
     }
 
     /// 当前请求自身已明确报额度耗尽，立即遵守回退设置。普通和自动审批的耗尽记录仍各自独立。
@@ -502,9 +551,11 @@ impl DispatchGate {
             return false;
         }
         // 等待响应时用户可能刚收紧回退策略。配置读失败时保留当前上游错误，避免继续计费。
-        GatewayStore::default().load().is_ok_and(|latest| {
-            shared_policy(&latest, relay).is_none_or(|policy| self.allow_fallback(policy.on_limit))
-        })
+        let store = super::key_pool::registered_store(&relay.id).unwrap_or_default();
+        let Ok(latest) = store.load() else {
+            return self.allow_fallback(SubscriptionLimitAction::Stop);
+        };
+        shared_policy(&latest, relay).is_none_or(|policy| self.allow_fallback(policy.on_limit))
     }
 
     pub fn check(
@@ -545,7 +596,7 @@ impl DispatchGate {
     }
 }
 
-fn action_rank(action: &SubscriptionLimitAction) -> u8 {
+pub(super) fn action_rank(action: &SubscriptionLimitAction) -> u8 {
     match action {
         SubscriptionLimitAction::Stop => 0,
         SubscriptionLimitAction::NextPermitted => 1,
@@ -1133,7 +1184,12 @@ fn refresh_key(relay: &RelayProfile) -> String {
     if !relay.official_account_ref.trim().is_empty() && relay.account_id.is_empty() {
         return format!("credential:{}", relay.official_account_ref.trim());
     }
-    format!("credential:{}", relay.credential_ref())
+    let reference = if crate::official_login::member_uses_official_login_transport(relay) {
+        relay.credential_ref()
+    } else {
+        local_usage_key(relay)
+    };
+    format!("credential:{reference}")
 }
 
 fn refresh_flight(relay: &RelayProfile) -> Arc<RefreshFlight> {

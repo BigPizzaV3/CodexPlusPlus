@@ -114,7 +114,7 @@ fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately(
     let mut manifest = good_manifest();
     manifest["version"] = json!("not-versioned");
     manifest["screenshots"] = json!(["", "assets/demo.png"]);
-    write_package(root, "notes", manifest.clone(), &[("assets/demo.png", "demo"), ("main.js", "// ok")]);
+    write_package(root, "notes", manifest.clone(), &[("assets/demo.png", "demo"), ("main.js", "// ok"), ("hooks/guard.mjs", "// ok")]);
     let directory = manager.user_dir().join("notes");
     let original = fs::read(directory.join("codexpp.json")).unwrap();
     let checked = check_draft(&manager, root, "notes").unwrap();
@@ -124,7 +124,7 @@ fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately(
     assert_eq!(checked.version, "not-versioned");
     assert!(check(&manager, root, "notes").unwrap().errors.join("").contains("版本号"));
     assert_eq!(fs::read(directory.join("codexpp.json")).unwrap(), original);
-    assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 4);
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
 
     manifest["preview"] = json!("./assets/cover.png");
@@ -157,7 +157,7 @@ fn invalid_or_stale_drafts_fail_before_accessing_github() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let manager = manager(root);
-    write_package(root, "notes", good_manifest(), &[("main.js", "// ok")]);
+    write_package(root, "notes", good_manifest(), &[("main.js", "// ok"), ("hooks/guard.mjs", "// ok")]);
     let original = fs::read(manager.user_dir().join("notes/codexpp.json")).unwrap();
     let publisher = Publisher {
         gh: root.join("unused-gh"), git: root.join("unused-git"), config_dir: root.to_owned(),
@@ -179,6 +179,41 @@ fn invalid_or_stale_drafts_fail_before_accessing_github() {
     assert!(result["error"].as_str().unwrap().contains("本地版本已变更"), "{result}");
     assert_eq!(fs::read(manager.user_dir().join("notes/codexpp.json")).unwrap(), original);
     assert!(!root.join("extension_publish.json").exists());
+
+    let mut missing = good_manifest();
+    missing["backend"] = json!({"script": "missing.mjs"});
+    write_package(root, "notes", missing, &[]);
+    options.base_version = "1.0.0".into();
+    assert!(check_draft(&manager, root, "notes").unwrap().errors.join("").contains("missing.mjs"));
+    let result = publisher.publish(&manager, "notes", &options);
+    assert!(result["error"].as_str().unwrap().contains("missing.mjs"), "{result}");
+    assert_eq!(result["steps"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn packaged_mcp_command_keeps_executable_bits_through_installation() {
+    use std::os::unix::fs::PermissionsExt;
+    use codex_plus_core::extension_discovery::extract_package;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    let mut manifest = good_manifest();
+    manifest["mcpServers"] = json!({ "example": { "command": "${extensionDir}/bin/example" } });
+    write_package(root, "notes", manifest, &[
+        ("main.js", "// ok"), ("hooks/guard.mjs", "// ok"), ("bin/example", "#!/bin/sh\nexit 0\n")
+    ]);
+    let source = manager.user_dir().join("notes");
+    assert!(check(&manager, root, "notes").unwrap().errors.join("").contains("执行权限"));
+    fs::set_permissions(source.join("bin/example"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(check(&manager, root, "notes").unwrap().errors.is_empty());
+    let archive = root.join("pkg.zip");
+    build_archive(&source, &archive).unwrap();
+    let target = root.join("installed");
+    extract_package(&fs::read(archive).unwrap(), "notes", &target).unwrap();
+    assert_eq!(target.join("main.js").metadata().unwrap().permissions().mode() & 0o111, 0);
+    assert_eq!(target.join("bin/example").metadata().unwrap().permissions().mode() & 0o111, 0o111);
+    assert!(std::process::Command::new(target.join("bin/example")).status().unwrap().success());
 }
 
 #[test]
@@ -214,7 +249,9 @@ case "$1 $2" in
   "repo create") mkdir -p "$REMOTES/$3.git" && git init -q --bare --initial-branch=main "$REMOTES/$3.git" && exit 0;;
   "release create")
     [ -f "$4" ] || exit 1
+    cp "$4" "$REMOTES/$(basename "$4")" || exit 1
     echo "$3" >> "$REMOTES/releases"; exit $?;;
+  "release download") cp "$REMOTES/$7" "$9/$7"; exit $?;;
   "repo edit") [ ! -f "$REMOTES/fail-topic" ]; exit $?;;
   "auth git-credential") exit 0;;
 esac
@@ -256,9 +293,14 @@ if "%~1 %~2"=="repo create" (
   exit /b
 )
 if "%~1 %~2"=="release create" if exist "%~4" (
+  copy /Y "%~4" "%REMOTES%\%~nx4" >nul || exit /b 1
   echo release create %~3 %~nx4 >> "%LOG%"
   >>"%REMOTES%\releases" echo %~3
   exit /b 0
+)
+if "%~1 %~2"=="release download" (
+  copy /Y "%REMOTES%\%~7" "%~9\%~7" >nul
+  exit /b
 )
 if "%~1 %~2"=="repo edit" (
   echo repo edit %~3 %~4 %~5 >> "%LOG%"
@@ -315,21 +357,63 @@ fn publishes_end_to_end_against_a_local_remote() {
     assert_eq!(fs::read(&file).unwrap(), initial);
     options.published_repo = None;
 
+    let entry = manager.user_dir().join("word-count/main.js");
+    let editing = root.join("saving.js");
+    let race = publisher.publish_with_progress(&manager, "word-count", &options, &|event| {
+        if event.step == "检查仓库与版本" && event.state == "ok" {
+            fs::rename(&entry, &editing).unwrap();
+        }
+    });
+    assert!(race["error"].as_str().unwrap().contains("本地文件已变更"), "{race:#}");
+    assert!(!remotes.join("tester/codexpp-word-count.git").exists());
+    fs::rename(editing, &entry).unwrap();
+
+    fs::write(remotes.join("fail-topic"), "").unwrap();
     let first = publisher.publish_with_progress(&manager, "word-count", &options, &|event| {
         if event.step == "发布前检查" && event.state == "running" {
             let duplicate = publisher.publish(&manager, "word-count", &options);
             assert!(duplicate["error"].as_str().unwrap().contains("无法锁定发布目录"), "{duplicate:#}");
         }
-        if event.step == "添加 topic" && event.state == "ok" {
+        if event.step == "添加 topic" && event.state == "error" {
             assert_eq!(fs::read(&file).unwrap(), initial);
             assert!(!manager.user_dir().join("word-count/README.md").exists());
             assert!(!manager.user_dir().join("word-count/LICENSE").exists());
         }
     });
-    assert_eq!(first["ok"], true, "{first:#}");
-    assert_eq!(first["repo"], "tester/codexpp-word-count");
+    assert_eq!(first["ok"], false, "{first:#}");
+    assert_eq!(first["steps"].as_array().unwrap().last().unwrap()["step"], "添加 topic");
     let steps = first["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
     assert!(steps.contains(&"创建仓库") && steps.contains(&"推送") && steps.contains(&"创建 release") && steps.contains(&"添加 topic"), "{steps:?}");
+    fs::remove_file(remotes.join("fail-topic")).unwrap();
+
+    // 同版本的远端归档、标签提交、本次待发内容必须同时吻合，才有资格补做剩余步骤。
+    let remote_zip = remotes.join("word-count-v1.0.0.zip");
+    let original_zip = fs::read(&remote_zip).unwrap();
+    fs::write(&remote_zip, b"changed").unwrap();
+    let mismatch = publisher.publish(&manager, "word-count", &options);
+    assert!(mismatch["error"].as_str().unwrap().contains("远端 v1.0.0 的归档"), "{mismatch:#}");
+    fs::write(&remote_zip, original_zip).unwrap();
+    let initial_script = fs::read(&entry).unwrap();
+    fs::write(&entry, "// changed").unwrap();
+    let changed = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(changed["errorCode"], "version_taken", "{changed:#}");
+    fs::write(&entry, initial_script).unwrap();
+    // topic 已补齐，但最后的社区记录写入失败。生成的文件、本地清单和发布记录都应回滚。
+    fs::write(root.join("extension_community.json"), "{broken").unwrap();
+    let partial = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(partial["steps"].as_array().unwrap().last().unwrap()["step"], "同步本地拓展", "{partial:#}");
+    assert_eq!(partial["ok"], false, "{partial:#}");
+    assert_eq!(fs::read(&file).unwrap(), initial);
+    assert!(!manager.user_dir().join("word-count/README.md").exists());
+    assert!(!manager.user_dir().join("word-count/LICENSE").exists());
+    assert!(!root.join("extension_publish.json").exists());
+    fs::remove_file(root.join("extension_community.json")).unwrap();
+    let resumed = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(resumed["ok"], true, "{resumed:#}");
+    assert_eq!(resumed["repo"], "tester/codexpp-word-count");
+    let steps = resumed["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(steps.contains(&"同步本地拓展") && !steps.contains(&"推送") && !steps.contains(&"创建 release") && !steps.contains(&"添加 topic"), "{steps:?}");
+    assert_eq!(fs::read_to_string(&log).unwrap().matches("release create v1.0.0").count(), 1);
     let bare = remotes.join("tester/codexpp-word-count.git");
     let show = |spec: &str| {
         let output = std::process::Command::new("git").args(["--git-dir", &bare.to_string_lossy(), "show", spec]).output().unwrap();
@@ -369,7 +453,6 @@ fn publishes_end_to_end_against_a_local_remote() {
 
     // 模拟已推送标签但未创建 Release。内容变更必须拒绝，恢复原包后允许续发。
     fs::write(remotes.join("releases"), "").unwrap();
-    let entry = manager.user_dir().join("word-count/main.js");
     let before = fs::read(&entry).unwrap();
     fs::write(&entry, "changed()").unwrap();
     let changed = publisher.publish(&manager, "word-count", &options);

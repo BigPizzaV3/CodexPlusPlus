@@ -33,6 +33,27 @@ fn local_source(path: &Path) -> PluginSource {
     }
 }
 
+fn write_local_plugin(root: &Path, name: &str, source: &str) -> PluginSource {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("package.json"), json!({
+        "name": name, "version": "1.0.0", "type": "module", "main": "index.js"
+    }).to_string()).unwrap();
+    std::fs::write(root.join("index.js"), source).unwrap();
+    local_source(root)
+}
+
+fn with_extension(root: &Path, source: &str) -> (DshPlugins, codex_plus_core::user_scripts::UserScriptManager) {
+    let manager = codex_plus_core::user_scripts::UserScriptManager::new(
+        root.join("builtin"), root.join("user"), root.join("scripts.json"),
+    );
+    let extension = manager.user_dir().join("kit");
+    write_local_plugin(&extension.join("dsh"), "notes", source);
+    std::fs::write(extension.join("codexpp.json"), json!({
+        "id": "kit", "version": "1.0.0", "dsh": "dsh"
+    }).to_string()).unwrap();
+    (DshPlugins::new(root), manager)
+}
+
 fn row<'a>(report: &'a Value, id: &str) -> &'a Value {
     report["rows"]
         .as_array()
@@ -130,6 +151,183 @@ fn dsh_plugin_id_from_package_name_is_filesystem_safe() {
     );
     assert_eq!(dsh_plugins::plugin_id_from_name("Greet Tools"), "greet-tools");
     assert_eq!(dsh_plugins::plugin_id_from_name("../.."), "plugin");
+}
+
+#[test]
+fn dsh_import_distinguishes_sources_and_extension_owners_despite_id_collisions() {
+    use std::fs;
+
+    let Some(tools) = toolchain() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = "export function apply(ctx) { ctx.on('agent/pre-step', () => {}) }";
+    let (plugins, manager) = with_extension(root, source);
+    let scoped = write_local_plugin(&root.join("scoped"), "@demo/notes", source);
+    let plain = write_local_plugin(&root.join("plain"), "demo__notes", source);
+    let a = plugins.import(&scoped, &tools).unwrap();
+    plugins.set_row_config(&a.id, &a.name, Some(json!({"size": 3}))).unwrap();
+    plugins.set_enabled(&a.id, false).unwrap();
+    plugins.set_imported_skills(&a.id, vec!["skill".into()]).unwrap();
+    let b = plugins.import(&plain, &tools).unwrap();
+    assert_ne!(a.id, b.id);
+    assert!(b.enabled && b.configs.is_empty() && b.imported_skills.is_empty());
+    let other = write_local_plugin(&root.join("other"), "demo__notes", source);
+    assert_ne!(plugins.import(&other, &tools).unwrap().id, b.id);
+    let data = plugins.root().join("data").join(&a.id);
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("sample"), "original").unwrap();
+    plugins.remove(&a.id).unwrap();
+    assert_eq!(plugins.import(&plain, &tools).unwrap().id, b.id);
+    let fresh = write_local_plugin(&root.join("fresh"), "@demo/notes", source);
+    assert_ne!(plugins.import(&fresh, &tools).unwrap().id, a.id);
+    assert_eq!(plugins.import(&scoped, &tools).unwrap().id, a.id);
+    assert_eq!(fs::read_to_string(data.join("sample")).unwrap(), "original");
+
+    let manual = write_local_plugin(&root.join("manual"), "ext-kit", source);
+    let id = plugins.import(&manual, &tools).unwrap().id;
+    plugins.set_row_config(&id, "ext-kit", Some(json!({"keep": true}))).unwrap();
+    let result = plugins.sync_extension_plugins(&manager, &tools).unwrap();
+    assert_eq!(result["errors"], json!([]));
+    let owned = plugins.load().unwrap().plugins.into_iter().find(|p| p.owner.as_deref() == Some("user:kit")).unwrap();
+    assert_ne!(owned.id, id);
+    assert!(owned.configs.is_empty());
+    assert!(plugins.set_enabled(&owned.id, false).unwrap_err().to_string().contains("user:kit"));
+    assert!(plugins.remove(&owned.id).unwrap_err().to_string().contains("user:kit"));
+    assert_eq!(plugins.sync_extension_plugins(&manager, &tools).unwrap()["changed"], json!([]));
+    fs::rename(manager.user_dir().join("kit"), root.join("removed")).unwrap();
+    assert_eq!(plugins.sync_extension_plugins(&manager, &tools).unwrap()["changed"], json!([owned.id]));
+    let kept = plugins.load().unwrap().plugins.into_iter().find(|p| p.id == id).unwrap();
+    assert!(kept.owner.is_none());
+    assert_eq!(kept.configs["ext-kit"], json!({"keep": true}));
+}
+
+#[test]
+fn dsh_owned_companion_retries_and_refreshes_ready_hooks_and_dependencies() {
+    use std::fs;
+
+    let Some(tools) = toolchain() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (plugins, manager) = with_extension(root, r#"
+        import { event } from "./lib/events.mjs";
+        export function apply(ctx) {
+          ctx.on("ready", async () => {
+            await Promise.resolve()
+            ctx.on(event, () => true)
+          })
+        }
+    "#);
+    let package = manager.user_dir().join("kit/dsh");
+    fs::create_dir(package.join("lib")).unwrap();
+    let dependency = package.join("lib/events.mjs");
+    fs::write(&dependency, "export const event = 'agent/pre-step'").unwrap();
+    let companion = manager.user_dir().join("dsh-ext-kit");
+    fs::create_dir(&companion).unwrap();
+    fs::write(companion.join("codexpp.json"), r#"{"id":"dsh-ext-kit","renderer":["main.js"]}"#).unwrap();
+    fs::write(companion.join("main.js"), "// unrelated").unwrap();
+    let sync = || plugins.sync_extension_plugins(&manager, &tools).unwrap();
+    assert_eq!(sync()["errors"].as_array().unwrap().len(), 1);
+    assert!(plugins.load().unwrap().plugins[0].owner_fingerprint.is_none());
+    fs::rename(&companion, root.join("moved")).unwrap();
+    assert_eq!(sync()["changed"], json!(["ext-kit"]));
+    assert!(companion.join("dsh-bridge.json").is_file());
+    let manifest = || serde_json::from_slice::<Value>(&fs::read(companion.join("codexpp.json")).unwrap()).unwrap();
+    assert!(manifest()["hooks"]["UserPromptSubmit"].is_array());
+    assert_eq!(manager.enabled_extension_hooks().unwrap().len(), 1);
+    assert_eq!(sync()["changed"], json!([]));
+    let mut legacy = manifest();
+    legacy.as_object_mut().unwrap().remove("renderer");
+    fs::write(companion.join("codexpp.json"), legacy.to_string()).unwrap();
+    assert_eq!(sync()["changed"], json!([]));
+    fs::remove_file(companion.join("hooks/dsh.mjs")).unwrap();
+    assert_eq!(sync()["changed"], json!(["ext-kit"]));
+    assert!(companion.join("hooks/dsh.mjs").is_file());
+    let mut incomplete = manifest();
+    incomplete.as_object_mut().unwrap().remove("hooks");
+    fs::write(companion.join("codexpp.json"), incomplete.to_string()).unwrap();
+    assert_eq!(sync()["changed"], json!(["ext-kit"]));
+    assert!(manifest()["hooks"]["UserPromptSubmit"].is_array());
+    fs::write(dependency, "export const event = 'agent/turn-stopping'").unwrap();
+    assert_eq!(sync()["changed"], json!(["ext-kit"]));
+    assert!(manifest()["hooks"]["Stop"].is_array());
+    assert!(manifest()["hooks"]["UserPromptSubmit"].is_null());
+    fs::write(package.join("index.js"), "export function apply(ctx) { ctx.on('tools/post-execute', () => {}) }").unwrap();
+    assert_eq!(sync()["changed"], json!(["ext-kit"]));
+    assert!(manifest()["hooks"]["PostToolUse"].is_array());
+    assert_eq!(sync()["changed"], json!([]));
+}
+
+#[test]
+fn dsh_invalid_extension_manifest_preserves_row_settings_until_repair() {
+    use std::fs;
+
+    let Some(tools) = toolchain() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let (plugins, manager) = with_extension(temp.path(), "export function apply(ctx) { ctx.on('agent/pre-step', () => {}) }");
+    let sync = || plugins.sync_extension_plugins(&manager, &tools).unwrap();
+    let record = || plugins.load().unwrap().plugins.remove(0);
+    assert_eq!(sync()["errors"], json!([]));
+    plugins.set_row_config("ext-kit", "notes", Some(json!({"size": 4}))).unwrap();
+    plugins.set_row_enabled("ext-kit", "notes", false).unwrap();
+    plugins.reinspect("ext-kit", &tools).unwrap();
+    plugins.sync_companion(&manager, "ext-kit").unwrap();
+    let manifest = manager.user_dir().join("kit/codexpp.json");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, "{").unwrap();
+    assert_eq!(sync()["errors"].as_array().unwrap().len(), 1);
+    assert!(!record().enabled);
+    fs::write(manifest, original).unwrap();
+    let package = manager.user_dir().join("kit/dsh/package.json");
+    fs::rename(&package, temp.path().join("missing")).unwrap();
+    assert_eq!(sync()["errors"].as_array().unwrap().len(), 1);
+    fs::rename(temp.path().join("missing"), package).unwrap();
+    assert_eq!(sync()["errors"], json!([]));
+    let repaired = record();
+    assert!(repaired.enabled);
+    assert_eq!(repaired.configs["notes"], json!({"size": 4}));
+    assert_eq!(repaired.disabled_rows, ["notes"]);
+    assert!(manager.enabled_extension_hooks().unwrap().is_empty());
+}
+
+#[test]
+fn dsh_failed_reinspection_keeps_saved_rows_and_retires_obsolete_companion() {
+    use std::fs;
+
+    let Some(tools) = toolchain() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let (plugins, manager) = with_extension(temp.path(), "export function apply() {}");
+    let root = temp.path().join("local");
+    let source = write_local_plugin(&root, "manual", r#"
+        export function apply(ctx) {
+            ctx.on("agent/pre-step", () => {})
+            ctx.tools.register({ name: "notes", execute() {} })
+        }
+    "#);
+    let id = plugins.import(&source, &tools).unwrap().id;
+    plugins.sync_companion(&manager, &id).unwrap();
+    assert_eq!(manager.enabled_extension_hooks().unwrap().len(), 1);
+    fs::rename(&root, temp.path().join("moved")).unwrap();
+    plugins.set_row_config(&id, &id, Some(json!({"size": 5}))).unwrap();
+    assert!(plugins.reinspect(&id, &tools).is_err());
+    let pending = plugins.load().unwrap().plugins.remove(0);
+    assert_eq!(pending.report["stale"], true);
+    assert_eq!(pending.report["rows"][0]["status"], "pending");
+    assert_eq!(pending.configs[&id], json!({"size": 5}));
+    assert_eq!(dsh_plugins::report_tool_count(&pending.report), 0);
+    plugins.sync_companion(&manager, &id).unwrap();
+    assert!(manager.enabled_extension_hooks().unwrap().is_empty());
+    plugins.set_row_enabled(&id, &id, false).unwrap();
+    assert!(plugins.reinspect(&id, &tools).is_err());
+    let pending = plugins.load().unwrap().plugins.remove(0);
+    assert_eq!(pending.disabled_rows, [id.clone()]);
+    assert_eq!(row(&pending.report, &id)["status"], "disabled");
+    fs::rename(temp.path().join("moved"), root).unwrap();
+    plugins.set_row_enabled(&id, &id, true).unwrap();
+    let repaired = plugins.reinspect(&id, &tools).unwrap();
+    assert!(repaired.report["stale"].is_null());
+    assert_eq!(dsh_plugins::report_tool_count(&repaired.report), 1);
+    plugins.sync_companion(&manager, &id).unwrap();
+    assert_eq!(manager.enabled_extension_hooks().unwrap().len(), 1);
 }
 
 #[test]
@@ -875,6 +1073,7 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
     assert!(manifest["hooks"]["PreToolUse"].is_array() && manifest["hooks"]["Stop"].is_array(), "{manifest}");
     assert!(manifest["gateway"]["request"].is_array(), "{manifest}");
     assert_eq!(manifest["renderer"], json!([]), "只有钩子与网关，不往页面注入脚本");
+    assert!(!scripts.path().join("user/dsh-dsh-policy-demo/renderer.js").exists());
     let hooks = manager.enabled_extension_hooks().unwrap();
     assert_eq!(hooks.len(), 4, "四个事件各一条钩子");
 
@@ -1097,6 +1296,21 @@ fn dsh_client_plugin_gets_renderer_glue_and_routed_fetch() {
 
     plugins.set_enabled(&record.id, false).unwrap();
     plugins.sync_companion(&manager, &record.id).unwrap();
+}
+
+/// 经真实的常驻进程和本地 socket 验证钩子与网关之间的状态交接、响应迭代和跨包事件。
+#[test]
+fn dsh_bridge_scopes_rewrites_and_closes_streams() {
+    let Some(toolchain) = toolchain() else { return };
+    let state = tempfile::tempdir().unwrap();
+    let output = Command::new(toolchain.node.as_ref().unwrap())
+        .current_dir(state.path())
+        .env_remove("CODEX_PLUS_HOST_EXE")
+        .arg(fixture("bridge-regression.mjs"))
+        .arg(host_source("bridge.mjs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// llm/stream 改写回复流（文字增量与收尾里的完整文本都换成插件的）、agent/assistant-stream 观察到每一帧。
@@ -1815,6 +2029,13 @@ fn dsh_npm_import_uses_custom_registry_for_pack_and_install() {
     // 注册表里记着 registry，重新导入 / 更新时沿用。
     let saved = plugins.load().unwrap();
     assert!(matches!(&saved.plugins[0].source, PluginSource::Npm { registry: Some(registry), .. } if registry == "https://npm.acme.dev/"));
+
+    // 假 npm 对所有来源返回同一份 package.json。不同查找名应分开，更新同一包的版本应复用登记。
+    let import = |spec| plugins.import(&dsh_plugins::parse_source(spec).unwrap(), &toolchain).unwrap();
+    let scoped = import("@demo/notes#registry:https://npm.acme.dev/");
+    assert_ne!(scoped.id, record.id);
+    assert_eq!(import("@demo/notes@2#registry:https://npm.acme.dev/").id, scoped.id);
+    assert_ne!(import("@demo/notes#registry:https://other.invalid/").id, scoped.id);
 }
 
 /// 插件间事件跨包：dsh-bus-a 的命令在它的常驻进程里 emit / serial / waterfall / parallel / bail，只有监听器的 dsh-bus-b

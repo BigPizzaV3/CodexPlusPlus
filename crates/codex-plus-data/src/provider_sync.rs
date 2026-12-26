@@ -1,7 +1,8 @@
 use crate::rollout;
 use crate::storage::{has_table, json_to_sql_value, select_dicts};
 pub use crate::sync_journal::ProviderSyncDatabaseOutcome;
-use crate::sync_journal::{Snapshot as SqliteSnapshot, SyncJournal};
+use crate::sync_journal::{JournalRollout, Snapshot as SqliteSnapshot, SyncJournal};
+use codex_plus_core::session_retention_guard::SessionWriterLocks;
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, ToSql, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
@@ -310,7 +311,10 @@ pub fn recover_provider_sync_from_backup(
     }
     let path = backup.join("recovery-journal.json");
     let mut journal = SyncJournal::load_for_recovery(&path, home, &provider_sync_db_paths(home))?;
-    let errors = journal.rollback();
+    let errors = match journal.lock_recovery_threads(home) {
+        Ok(_writers) => journal.rollback(),
+        Err(error) => vec![format!("会话正被写入或锁不可用，已延期恢复：{error:#}")],
+    };
     Ok(ProviderSyncRecoveryReport {
         completed: errors.is_empty(),
         recovery_journal_path: path,
@@ -429,43 +433,10 @@ pub struct ProviderSyncTargetList {
     pub targets: Vec<ProviderSyncTargetOption>,
 }
 
-#[derive(Debug, Clone)]
-struct SessionChange {
-    path: PathBuf,
-    original_text: String,
-    next_text: String,
-    original_session_meta_lines: Vec<String>,
-    rewrite_needed: bool,
-    original_mtime: Option<SystemTime>,
-}
-
-#[derive(Debug, Default)]
-struct RolloutRewrite {
-    next_text: String,
-    rewrite_needed: bool,
-    thread_id: Option<String>,
-    providers: Vec<String>,
-    original_session_meta_lines: Vec<String>,
-    session_meta_count: usize,
-}
-
-#[derive(Debug, Default)]
-struct SessionChanges {
-    changes: Vec<SessionChange>,
-    skipped_locked_rollout_files: Vec<PathBuf>,
-    encrypted_content_counts: HashMap<String, usize>,
-}
-
 #[derive(Debug, Default)]
 struct ProviderSyncThreadKinds {
     subagent_thread_ids: HashSet<String>,
     explicit_user_thread_ids: HashSet<String>,
-}
-
-#[derive(Debug, Default)]
-struct AppliedSessionChanges {
-    changes: Vec<SessionChange>,
-    skipped_locked_rollout_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,6 +445,7 @@ struct BulkSessionRewritePlan {
     original_sha256: String,
     original_mtime: Option<SystemTime>,
     original_session_meta_lines: Vec<String>,
+    history_offset: Option<u64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -481,11 +453,14 @@ struct BulkSessionScan {
     source_threads: HashMap<PathBuf, String>,
     source_stamps: HashMap<PathBuf, (u64, Option<SystemTime>)>,
     rewrite_plans: Vec<BulkSessionRewritePlan>,
+    history_parents: HashMap<PathBuf, Vec<uuid::Uuid>>,
+    history_candidates: HashMap<PathBuf, BulkSessionRewritePlan>,
+    skipped_threads: HashSet<String>,
     skipped_locked_rollout_files: Vec<PathBuf>,
     encrypted_content_counts: HashMap<String, usize>,
     subagent_thread_ids: HashSet<String>,
     thread_ids_with_user_events: HashSet<String>,
-    cwd_by_thread_id: HashMap<String, String>,
+    cwd_by_path: HashMap<PathBuf, String>,
     total_rollout_files: usize,
     /// issue #982：扫描中顺手统计的「已带 session_meta 且 model_provider 已是目标、
     /// 本来就不需要改写」的文件数。用来把「没有会话文件」和「会话文件都已在目标供应商上」
@@ -493,15 +468,9 @@ struct BulkSessionScan {
     rollout_files_already_on_target: usize,
 }
 
-#[derive(Debug, Clone)]
-struct AppliedBulkSessionRewrite {
-    plan: BulkSessionRewritePlan,
-    rewritten_sha256: String,
-}
-
 #[derive(Debug, Default)]
 struct AppliedBulkSessionRewrites {
-    changes: Vec<AppliedBulkSessionRewrite>,
+    changes: HashMap<PathBuf, String>,
     skipped_locked_rollout_files: Vec<PathBuf>,
 }
 
@@ -510,13 +479,6 @@ struct AppliedBulkSessionRewrites {
 struct SessionMetaBackupEntry<'a> {
     path: String,
     original_session_meta_lines: &'a [String],
-}
-
-#[derive(Debug, Clone)]
-struct SessionIndexPlan {
-    path: PathBuf,
-    original_bytes: Vec<u8>,
-    original_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -604,11 +566,18 @@ impl CatalogRepairPlan {
     }
 }
 
-enum RemoteControlRolloutLookup {
-    Ready(PathBuf),
-    Archived,
-    UnsupportedProvider,
-    Missing,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteRegistration {
+    provider: String,
+    archived: bool,
+    rollout_path: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RemoteControlScope {
+    paths: Vec<PathBuf>,
+    active: HashMap<PathBuf, RemoteRegistration>,
+    ignored: HashMap<PathBuf, RemoteRegistration>,
 }
 
 impl SqliteUpdateCounts {
@@ -668,7 +637,7 @@ pub fn prepare_thread_provider(
     }
 
     let _guard = try_acquire_provider_sync_lifecycle_guard(Some(home))?;
-    resolve_or_block_recovery_journals_for_thread_prepare(home, thread_id)?;
+    let _writers = resolve_or_block_recovery_journals_for_thread_prepare(home, thread_id)?;
     let config_path = home.join("config.toml");
     let snapshot = resolve_provider_sync_target_snapshot(&config_path, Some(target_provider))
         .map_err(anyhow::Error::msg)?;
@@ -995,13 +964,7 @@ pub fn run_remote_control_session_catalog_recovery_for_thread_with_target(
     if let Some(blocked) = pending_recovery_result(&home, target_provider) {
         return blocked;
     }
-    let thread_ids = HashSet::from([thread_id.to_string()]);
-    let recovery = run_remote_control_catalog_recovery_for_threads(
-        &home,
-        &provider_sync_db_paths(&home),
-        target_provider,
-        &thread_ids,
-    );
+    let recovery = run_remote_control_catalog_recovery(&home, thread_id, target_provider);
     recovery.unwrap_or_else(|error| {
         result(
             ProviderSyncStatus::Skipped,
@@ -1056,98 +1019,29 @@ pub fn run_remote_control_session_finalization_for_thread_with_target(
         return blocked;
     }
     let recovery = (|| -> anyhow::Result<ProviderSyncResult> {
-        let sqlite_paths = provider_sync_db_paths(&home);
-        let rollout_path = match remote_control_rollout_for_thread(
-            &home,
-            &sqlite_paths,
-            thread_id,
-            target_provider,
-        )? {
-            RemoteControlRolloutLookup::Ready(path) => path,
-            RemoteControlRolloutLookup::Archived => {
-                return Ok(result(
-                    ProviderSyncStatus::Synced,
-                    "Remote Control session finalization ignored an archived thread",
-                    target_provider,
-                    None,
-                    0,
-                    0,
-                ));
-            }
-            RemoteControlRolloutLookup::UnsupportedProvider => {
-                return Ok(result(
-                    ProviderSyncStatus::Synced,
-                    "Remote Control session finalization ignored a thread owned by another provider",
-                    target_provider,
-                    None,
-                    0,
-                    0,
-                ));
-            }
-            RemoteControlRolloutLookup::Missing => {
-                return Ok(result(
-                    ProviderSyncStatus::Skipped,
-                    "Remote Control session finalization deferred until the thread rollout is available",
-                    target_provider,
-                    None,
-                    0,
-                    0,
-                ));
-            }
-        };
-        let collected = collect_session_change_for_path(
-            &rollout_path,
-            target_provider,
-            DEFAULT_PROVIDER,
-            thread_id,
-        )?;
-        let rewrite_changes = collected
-            .changes
-            .iter()
-            .filter(|change| change.rewrite_needed)
-            .cloned()
-            .collect::<Vec<_>>();
-        let backup_dir = create_backup(&home, target_provider, &rewrite_changes)?;
-        let applied = apply_session_changes(&rewrite_changes)?;
-        if !rollout_file_matches_provider(&rollout_path, thread_id, target_provider)? {
-            let mut deferred = result(
-                ProviderSyncStatus::Skipped,
-                "Remote Control session finalization deferred for a changed or locked rollout",
-                target_provider,
-                Some(backup_dir),
-                applied.changes.len(),
-                0,
+        let mut writers = SessionWriterLocks::acquire(&home)?;
+        writers.lock_thread(thread_id)?;
+        let scope = RemoteControlScope::load(&home, thread_id, target_provider)?;
+        if scope.active.is_empty() {
+            anyhow::ensure!(
+                !scope.ignored.is_empty(),
+                "waiting for the registered thread"
             );
-            deferred.skipped_locked_rollout_files = applied.skipped_locked_rollout_files;
-            return Ok(deferred);
+            let reason = if scope.ignored.values().all(|row| row.archived) {
+                "Remote Control session finalization ignored an archived thread"
+            } else {
+                "Remote Control session finalization ignored a thread owned by another provider"
+            };
+            return Ok(result(
+                ProviderSyncStatus::Synced,
+                reason,
+                target_provider,
+                None,
+                0,
+                0,
+            ));
         }
-        let thread_ids = HashSet::from([thread_id.to_string()]);
-        let catalog_repairs = repair_missing_local_thread_catalog_rows_for_threads(
-            &home,
-            &sqlite_paths,
-            target_provider,
-            &thread_ids,
-        )?;
-        let mut sqlite_updates = apply_remote_control_recovery_sqlite_updates(
-            &sqlite_paths,
-            target_provider,
-            &thread_ids,
-        )?;
-        sqlite_updates.catalog_insert_rows = catalog_repairs.inserted_rows;
-        sqlite_updates.catalog_remove_rows = catalog_repairs.removed_rows;
-        prune_backups(&home)?;
-        let mut synced = result(
-            ProviderSyncStatus::Synced,
-            "Remote Control session finalization complete",
-            target_provider,
-            Some(backup_dir),
-            applied.changes.len(),
-            sqlite_updates.total(),
-        );
-        synced.sqlite_provider_rows_updated = sqlite_updates.provider_rows;
-        synced.sqlite_catalog_rows_inserted = sqlite_updates.catalog_insert_rows;
-        synced.sqlite_catalog_rows_removed = sqlite_updates.catalog_remove_rows;
-        Ok(synced)
+        finalize_remote_rollout(&home, thread_id, target_provider, scope)
     })();
     recovery.unwrap_or_else(|error| {
         result(
@@ -1161,18 +1055,161 @@ pub fn run_remote_control_session_finalization_for_thread_with_target(
     })
 }
 
-fn run_remote_control_catalog_recovery_for_threads(
+fn finalize_remote_rollout(
     home: &Path,
-    sqlite_paths: &[PathBuf],
-    target_provider: &str,
-    requested_thread_ids: &HashSet<String>,
+    thread_id: &str,
+    target: &str,
+    scope: RemoteControlScope,
 ) -> anyhow::Result<ProviderSyncResult> {
-    let thread_ids = remote_control_catalog_recovery_thread_ids(
-        sqlite_paths,
-        target_provider,
-        requested_thread_ids,
-    )?;
-    if thread_ids.is_empty() {
+    let path = scope.active_rollout(home)?;
+    let (plan, rewrite) = scan_remote_rollout(home, &path, thread_id, target)?;
+    let mut expected = scope.clone();
+    for row in expected.active.values_mut() {
+        row.provider = target.to_owned();
+    }
+    let thread_ids = HashSet::from([thread_id.to_owned()]);
+    let aligned = || -> anyhow::Result<bool> {
+        let current = RemoteControlScope::load(home, thread_id, target)?;
+        Ok(current == expected
+            && current.active_rollout(home)? == path
+            && remote_catalog_aligned(home, &current.paths, target, thread_id)?)
+    };
+    if !rewrite && aligned()? && rollout_hash(&path)? == plan.original_sha256 {
+        return Ok(result(
+            ProviderSyncStatus::Synced,
+            "Remote Control session finalization already complete",
+            target,
+            None,
+            0,
+            0,
+        ));
+    }
+    let intent = plan_rollout_journal(&plan, target)?.ok_or_else(|| {
+        anyhow::anyhow!("rollout changed while preparing remote control recovery")
+    })?;
+    let expected_hash = intent.after_sha256.clone();
+    let mut snapshots = Vec::new();
+    for db_path in &scope.paths {
+        snapshots.push((
+            db_path.clone(),
+            SqliteSnapshot::capture(&open_sqlite_read_only(db_path)?)?,
+        ));
+    }
+    let plans = if rewrite {
+        std::slice::from_ref(&plan)
+    } else {
+        &[]
+    };
+    let backup = create_bulk_backup(home, target, plans, &scope.paths)?;
+    let mut journal = SyncJournal::new(&backup)?;
+    for (db_path, snapshot) in snapshots {
+        journal.expect_database(db_path, snapshot);
+    }
+    let mut file_changed = false;
+    let applied = (|| -> anyhow::Result<SqliteUpdateCounts> {
+        anyhow::ensure!(
+            RemoteControlScope::load(home, thread_id, target)? == scope
+                && scope.active_rollout(home)? == path,
+            "remote control registration changed during backup"
+        );
+        if rewrite {
+            let plans = journal.prepare_rollouts(vec![intent])?;
+            if !rewrite_bulk_session_plan(&plans[0], target)? {
+                file_changed = true;
+                journal.mark_rollouts_applied(&[])?;
+                anyhow::bail!("remote control rollout changed during backup");
+            }
+            restore_file_mtime(&path, plan.original_mtime);
+            journal.mark_rollouts_applied(std::slice::from_ref(&path))?;
+        }
+        if rollout_hash(&path)? != expected_hash {
+            file_changed = true;
+            anyhow::bail!("remote control rollout changed before updating indexes");
+        }
+        let repairs = repair_missing_local_thread_catalog_rows_filtered(
+            home,
+            &scope.paths,
+            target,
+            Some(&thread_ids),
+            &HashSet::new(),
+            false,
+            Some(&mut journal),
+        )?;
+        let mut counts =
+            apply_remote_control_recovery_sqlite_updates(&scope, target, thread_id, &mut journal)?;
+        counts.catalog_insert_rows = repairs.inserted_rows;
+        counts.catalog_remove_rows = repairs.removed_rows;
+        anyhow::ensure!(
+            aligned()?,
+            "remote control databases did not reach the planned state"
+        );
+        if rollout_hash(&path)? != expected_hash {
+            file_changed = true;
+            anyhow::bail!("remote control rollout changed before commit");
+        }
+        journal.complete()?;
+        Ok(counts)
+    })();
+    let mut outcome = match applied {
+        Ok(counts) => {
+            let mut synced = result(
+                ProviderSyncStatus::Synced,
+                "Remote Control session finalization complete",
+                target,
+                Some(backup),
+                usize::from(rewrite),
+                counts.total(),
+            );
+            synced.sqlite_provider_rows_updated = counts.provider_rows;
+            synced.sqlite_catalog_rows_inserted = counts.catalog_insert_rows;
+            synced.sqlite_catalog_rows_removed = counts.catalog_remove_rows;
+            if let Err(error) = prune_backups(home) {
+                synced
+                    .recovery_errors
+                    .push(format!("backup retention warning: {error:#}"));
+            }
+            synced
+        }
+        Err(error) => {
+            let errors = journal.rollback();
+            let status = if errors.is_empty() {
+                ProviderSyncStatus::Skipped
+            } else {
+                ProviderSyncStatus::PartialFailure
+            };
+            let mut deferred = result(
+                status,
+                format!("Remote Control session finalization deferred: {error:#}"),
+                target,
+                Some(backup),
+                journal.remaining_rollouts(),
+                journal
+                    .outcomes()
+                    .iter()
+                    .map(|outcome| outcome.remaining_rows)
+                    .sum(),
+            );
+            if file_changed || is_locked_anyhow_error(&error) {
+                deferred.skipped_locked_rollout_files.push(path);
+            }
+            deferred.recovery_errors = errors;
+            deferred
+        }
+    };
+    outcome.recovery_journal_path = Some(journal.path().to_owned());
+    outcome.database_outcomes = journal.outcomes();
+    Ok(outcome)
+}
+
+fn run_remote_control_catalog_recovery(
+    home: &Path,
+    thread_id: &str,
+    target_provider: &str,
+) -> anyhow::Result<ProviderSyncResult> {
+    let scope = RemoteControlScope::load(home, thread_id, target_provider)?;
+    if scope.active.is_empty()
+        || remote_catalog_aligned(home, &scope.paths, target_provider, thread_id)?
+    {
         return Ok(result(
             ProviderSyncStatus::Synced,
             "Remote Control session catalog already up to date",
@@ -1183,14 +1220,30 @@ fn run_remote_control_catalog_recovery_for_threads(
         ));
     }
 
+    if scope.active.len() > 1 || !scope.ignored.is_empty() {
+        scope.active_rollout(home)?;
+    }
     let catalog_repairs = repair_missing_local_thread_catalog_rows_for_threads(
         home,
-        sqlite_paths,
+        &scope.paths,
         target_provider,
-        &thread_ids,
+        &HashSet::from([thread_id.to_owned()]),
     )?;
-    let provider_rows =
-        apply_remote_control_catalog_updates(sqlite_paths, target_provider, &thread_ids)?;
+    let mut provider_rows = 0;
+    for path in &scope.paths {
+        let mut db = open_sqlite_read_write(path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            remote_registration(&tx, thread_id)?.as_ref() == scope.active.get(path),
+            "remote control registration changed before catalog update"
+        );
+        provider_rows += update_remote_catalog(&tx, target_provider, thread_id)?;
+        tx.commit()?;
+    }
+    anyhow::ensure!(
+        remote_catalog_aligned(home, &scope.paths, target_provider, thread_id)?,
+        "remote control catalog did not reach the planned state"
+    );
     let mut synced = result(
         ProviderSyncStatus::Synced,
         "Remote Control session catalog recovery complete",
@@ -1330,13 +1383,21 @@ where
                 ProviderSyncAudit::default()
             }
         };
-        let scan = scan_bulk_session_rewrites(
+        let mut scan = scan_bulk_session_rewrites(
             &home,
             &target_provider,
             &thread_kinds.subagent_thread_ids,
             &thread_kinds.explicit_user_thread_ids,
             &mut report_progress,
         )?;
+        let mut writer_locks = SessionWriterLocks::acquire(&home)?;
+        let mut cwd_by_thread_id = plan_bulk_sessions(
+            &home,
+            &target_provider,
+            &mut scan,
+            &databases,
+            &mut writer_locks,
+        );
         let BulkSessionScan {
             source_threads,
             source_stamps,
@@ -1345,9 +1406,10 @@ where
             encrypted_content_counts,
             subagent_thread_ids: scanned_subagent_thread_ids,
             thread_ids_with_user_events,
-            cwd_by_thread_id: scanned_cwd_by_thread_id,
+            mut skipped_threads,
             total_rollout_files,
             rollout_files_already_on_target: scanned_already_on_target,
+            ..
         } = scan;
         // issue #982：扫描已经逐个读过这些文件，这里直接复用其结果，不再二次读盘。
         let mut repair_audit = repair_audit;
@@ -1368,7 +1430,6 @@ where
         );
         let projectless_thread_ids =
             load_projectless_thread_ids(&home.join(".codex-global-state.json"))?;
-        let mut cwd_by_thread_id = scanned_cwd_by_thread_id;
         cwd_by_thread_id.retain(|thread_id, _| !projectless_thread_ids.contains(thread_id));
         let sqlite_update_count = count_sqlite_updates_for_paths(
             &sqlite_paths,
@@ -1437,7 +1498,7 @@ where
             0,
             scanned_skipped_rollout_files.len(),
         );
-        let backup_dir = create_bulk_backup(&home, &target_provider, &rewrite_plans)?;
+        let backup_dir = create_bulk_backup(&home, &target_provider, &rewrite_plans, &sqlite_paths)?;
         failure_result = Some(result(
             ProviderSyncStatus::Failed,
             "Provider sync failed after backup",
@@ -1446,12 +1507,10 @@ where
             0,
             0,
         ));
-        let mut journal = SyncJournal::new(&backup_dir)?;
-        failure_result.as_mut().unwrap().recovery_journal_path = Some(journal.path().to_path_buf());
         // 变动线程整轮排除，包括同一逻辑会话的其他分片、侧栏修复和主表补建。
-        let mut skipped_threads = HashSet::new();
         let locked = scanned_skipped_rollout_files.iter().collect::<HashSet<_>>();
         let original_paths = databases.keys().cloned().collect::<HashSet<_>>();
+        let mut snapshots = Vec::with_capacity(databases.len());
         for (path, original) in databases {
             let current = SqliteSnapshot::capture(&open_sqlite_read_only(&path)?)?;
             skipped_threads.extend(original.changed_threads(&current));
@@ -1459,13 +1518,15 @@ where
                 // 被占用的续接文件无法读头。物理 UUID 不一定是需要跳过的逻辑 ID。
                 for (id, raw) in current.registered_rollouts() {
                     if rollout_path_candidates(&home, raw).iter().any(|path| {
-                        locked.contains(path) || locked.contains(&path.with_extension("jsonl.zst"))
+                        locked.contains(path)
+                            || rollout::alternate_compression_path(path)
+                                .is_some_and(|alternate| locked.contains(&alternate))
                     }) {
                         skipped_threads.insert(id.to_owned());
                     }
                 }
             }
-            journal.expect_database(path, current);
+            snapshots.push((path, current));
         }
         let source_changed = |path: &Path| {
             source_stamps.get(path) != fs::metadata(path).ok()
@@ -1487,42 +1548,20 @@ where
             }
         }
         let mut rollout_journal = Vec::new();
-        let mut eligible_rewrite_plans = Vec::new();
         for plan in &rewrite_plans {
             if source_threads.get(&plan.path).is_some_and(|id| skipped_threads.contains(id)) {
                 continue;
             }
-            let mut writer = HashingWriter::new(std::io::sink());
-            // 规划之后才被独占打开的 rollout（Windows 共享冲突）与重写阶段一样跳过，
-            // 不能让一个被锁的文件把整次同步打成失败。
-            let (before, before_bytes) = match stream_rewrite_rollout_session_meta_providers_with_len(
-                &plan.path,
-                &target_provider,
-                &mut writer,
-            ) {
-                Ok(summary) => summary,
+            // 规划之后才被独占打开的 rollout 与重写阶段一样按逻辑会话延期。
+            match plan_rollout_journal(plan, &target_provider) {
+                Ok(Some(entry)) => {
+                    rollout_journal.push(entry);
+                }
+                Ok(None) => scanned_skipped_rollout_files.push(plan.path.clone()),
                 Err(error) if is_locked_io_error(&error) => {
                     scanned_skipped_rollout_files.push(plan.path.clone());
-                    continue;
                 }
                 Err(error) => return Err(error.into()),
-            };
-            if before == plan.original_sha256 {
-                rollout_journal.push(crate::sync_journal::JournalRollout {
-                    path: plan.path.clone(),
-                    recovery_path: None,
-                    before_sha256: before,
-                    after_sha256: writer.sha256_hex(),
-                    before_bytes: Some(before_bytes),
-                    after_bytes: Some(writer.bytes_written()),
-                    original_meta_lines: plan.original_session_meta_lines.clone(),
-                    original_mtime: plan.original_mtime,
-                    applied: None,
-                    restored: false,
-                });
-                eligible_rewrite_plans.push(plan.clone());
-            } else {
-                scanned_skipped_rollout_files.push(plan.path.clone());
             }
         }
         for path in &scanned_skipped_rollout_files {
@@ -1530,60 +1569,40 @@ where
                 skipped_threads.insert(id.clone());
             }
         }
-        eligible_rewrite_plans.retain(|plan| {
-            !source_threads.get(&plan.path).is_some_and(|id| skipped_threads.contains(id))
-        });
         rollout_journal.retain(|entry| {
             !source_threads.get(&entry.path).is_some_and(|id| skipped_threads.contains(id))
         });
         scanned_skipped_rollout_files.sort();
         scanned_skipped_rollout_files.dedup();
-        journal.prepare_rollouts(rollout_journal)?;
-        let applied = match apply_bulk_session_rewrite_plans(
-            &eligible_rewrite_plans,
+        // 只读复核失败尚未产生会话变更，不应留下阻塞后续维护的空恢复作业。
+        let mut journal = SyncJournal::new(&backup_dir)?;
+        failure_result.as_mut().unwrap().recovery_journal_path = Some(journal.path().to_path_buf());
+        for (path, snapshot) in snapshots {
+            journal.expect_database(path, snapshot);
+        }
+        let eligible_rewrite_plans = journal.prepare_rollouts(rollout_journal)?;
+        let (mut applied, rewrite_result) = apply_bulk_session_rewrite_plans(
+            eligible_rewrite_plans,
+            &source_threads,
             &target_provider,
             total_rollout_files,
             scanned_skipped_rollout_files.len(),
             &mut report_progress,
-        ) {
-            Ok(applied) => applied,
-            Err(error) => {
-                let recovery_errors = journal.rollback();
-                let mut failed = result(
-                    if recovery_errors.is_empty() {
-                        ProviderSyncStatus::Failed
-                    } else {
-                        ProviderSyncStatus::PartialFailure
-                    },
-                    format!("Provider sync rollout rewrite failed: {error:#}"),
-                    &target_provider,
-                    Some(backup_dir.clone()),
-                    journal.remaining_rollouts(),
-                    0,
-                );
-                failed.recovery_journal_path = Some(journal.path().to_path_buf());
-                failed.recovery_errors = recovery_errors;
-                failure_result = Some(failed);
-                return Err(error);
-            }
-        };
-        report_provider_sync_progress(
-            &mut report_progress,
-            ProviderSyncProgressPhase::UpdatingIndexes,
-            total_rollout_files,
-            total_rollout_files,
-            rewrite_plans.len(),
-            applied.changes.len(),
-            scanned_skipped_rollout_files.len() + applied.skipped_locked_rollout_files.len(),
         );
         let apply_result = (|| -> anyhow::Result<(SqliteUpdateCounts, usize)> {
-            journal.mark_rollouts_applied(
-                &applied
-                    .changes
-                    .iter()
-                    .map(|change| change.plan.path.clone())
-                    .collect::<Vec<_>>(),
-            )?;
+            // 失败时同样只补偿确实替换过的分片，避免将未写入的外部变更误判为恢复冲突。
+            let recorded = journal.mark_rollouts_applied(applied.changes.keys());
+            rewrite_result?;
+            recorded?;
+            report_provider_sync_progress(
+                &mut report_progress,
+                ProviderSyncProgressPhase::UpdatingIndexes,
+                total_rollout_files,
+                total_rollout_files,
+                rewrite_plans.len(),
+                applied.changes.len(),
+                scanned_skipped_rollout_files.len() + applied.skipped_locked_rollout_files.len(),
+            );
             for path in &applied.skipped_locked_rollout_files {
                 if let Some(id) = source_threads.get(path) {
                     skipped_threads.insert(id.clone());
@@ -1592,16 +1611,33 @@ where
             let current_paths = provider_sync_db_paths(&home).into_iter()
                 .filter(|path| path.is_file()).collect::<HashSet<_>>();
             anyhow::ensure!(current_paths == original_paths, "SQLite databases changed during sync");
-            let rewritten = applied.changes.iter().map(|change| &change.plan.path).collect::<HashSet<_>>();
+            defer_new_rollouts(
+                &home,
+                &source_stamps,
+                &source_threads,
+                &mut skipped_threads,
+                &mut scanned_skipped_rollout_files,
+            )?;
             for (path, id) in &source_threads {
-                if !rewritten.contains(path) && source_changed(path) {
+                if !applied.changes.contains_key(path) && source_changed(path) {
                     skipped_threads.insert(id.clone());
-                    scanned_skipped_rollout_files.push(path.clone());
                 }
             }
-            for change in &applied.changes {
+            // 同一逻辑会话可能已有部分分片完成替换。先按日志恢复，再让其他会话提交。
+            let skipped_paths = source_threads.iter()
+                .filter(|(_, id)| skipped_threads.contains(*id))
+                .map(|(path, _)| path.clone())
+                .collect::<HashSet<_>>();
+            if applied.changes.keys().any(|path| skipped_paths.contains(path)) {
+                journal.restore_skipped_rollouts(&skipped_paths)?;
+                applied.changes.retain(|path, _| !skipped_paths.contains(path));
+            }
+            scanned_skipped_rollout_files.extend(skipped_paths);
+            scanned_skipped_rollout_files.sort();
+            scanned_skipped_rollout_files.dedup();
+            for (path, expected) in &applied.changes {
                 anyhow::ensure!(
-                    rollout_hash(&change.plan.path)? == change.rewritten_sha256,
+                    rollout_hash(path)? == *expected,
                     "rollout changed before updating indexes"
                 );
             }
@@ -2774,6 +2810,9 @@ fn parse_session_meta_record(line: &str) -> Option<Value> {
 struct BulkRolloutFacts {
     session_meta_count: usize,
     thread_id: Option<String>,
+    conflicting_ids: HashSet<String>,
+    history_parents: Vec<uuid::Uuid>,
+    unsafe_metadata: bool,
     cwd: Option<String>,
     providers: Vec<String>,
     original_session_meta_lines: Vec<String>,
@@ -2792,6 +2831,7 @@ fn scan_bulk_rollout(
     let mut facts = BulkRolloutFacts::default();
     let mut line = String::new();
     let mut hasher = hash_source.then(Sha256::new);
+    let mut seen_record = false;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -2809,6 +2849,8 @@ fn scan_bulk_rollout(
         if record_line.trim().is_empty() {
             continue;
         }
+        let is_header = !seen_record;
+        seen_record = true;
         let Some(record) = parse_record(record_line) else {
             continue;
         };
@@ -2822,8 +2864,28 @@ fn scan_bulk_rollout(
         facts
             .original_session_meta_lines
             .push(record_line.to_string());
-        if facts.thread_id.is_none() {
-            facts.thread_id = rollout::session_meta_id(&record).map(str::to_owned);
+        if let Some(id) = rollout::session_meta_id(&record) {
+            if facts.thread_id.as_ref().is_some_and(|first| id != first) {
+                facts.conflicting_ids.insert(id.to_owned());
+            } else {
+                facts.thread_id.get_or_insert_with(|| id.to_owned());
+            }
+        } else {
+            // 缺少身份的元数据既不能匹配原生写锁，也无法通过恢复日志的身份核验。
+            facts.unsafe_metadata = true;
+        }
+        if let Some(base) = payload.get("history_base").filter(|base| !base.is_null()) {
+            let parent = base["thread_id"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            facts.unsafe_metadata |= !is_header
+                || facts.thread_id.is_none()
+                || parent.is_none()
+                || (base["end_byte_offset"].is_null() && base["end_ordinal_exclusive"].is_null())
+                || (!base["end_byte_offset"].is_null() && !base["end_byte_offset"].is_u64())
+                || (!base["end_ordinal_exclusive"].is_null()
+                    && !base["end_ordinal_exclusive"].is_u64());
+            facts.history_parents.extend(parent);
         }
         if facts.cwd.is_none() {
             facts.cwd = payload
@@ -2911,31 +2973,55 @@ fn scan_bulk_session_rewrites_with_parser(
         };
 
         let metadata = file.metadata()?;
-        scan.source_stamps.insert(path.clone(), (metadata.len(), metadata.modified().ok()));
+        scan.source_stamps
+            .insert(path.clone(), (metadata.len(), metadata.modified().ok()));
         let (facts, original_sha256) = if rollout::compressed(path) {
             let mut reader = BufReader::new(zstd::stream::read::Decoder::new(file)?);
             scan_bulk_rollout(&mut reader, target_provider, &parse_record, true)?
         } else {
             let mut reader = BufReader::with_capacity(64 * 1024, file);
             let (facts, mut original_sha256) = scan_bulk_rollout(
-                &mut reader, target_provider, &parse_record, hash_all_sources,
+                &mut reader,
+                target_provider,
+                &parse_record,
+                hash_all_sources,
             )?;
-            if facts.rewrite_needed && original_sha256.is_none()
+            if (facts.rewrite_needed || !facts.history_parents.is_empty())
+                && original_sha256.is_none()
                 && !facts.rollout_marks_non_root_agent
                 && facts.thread_id.as_ref().is_none_or(|id| {
                     explicit_user_thread_ids.contains(id) || !excluded_thread_ids.contains(id)
                 })
             {
                 original_sha256 = Some(hash_bulk_rollout_plan(
-                    &mut reader, target_provider, &parse_record, &facts,
+                    &mut reader,
+                    target_provider,
+                    &parse_record,
+                    &facts,
                 )?);
             }
             (facts, original_sha256)
         };
         if let Some(id) = &facts.thread_id {
             scan.source_threads.insert(path.clone(), id.clone());
+            if facts.unsafe_metadata || !facts.conflicting_ids.is_empty() {
+                scan.skipped_threads.insert(id.clone());
+            }
         }
-        let is_explicit_user = facts.thread_id.as_ref()
+        if facts.unsafe_metadata && facts.thread_id.is_none() {
+            if let Some(id) = rollout::physical_id(path) {
+                scan.skipped_threads.insert(id.to_string());
+            }
+            scan.skipped_locked_rollout_files.push(path.clone());
+        }
+        if !facts.history_parents.is_empty() {
+            scan.history_parents
+                .insert(path.clone(), facts.history_parents.clone());
+        }
+        scan.skipped_threads.extend(facts.conflicting_ids);
+        let is_explicit_user = facts
+            .thread_id
+            .as_ref()
             .is_some_and(|id| explicit_user_thread_ids.contains(id));
         let BulkRolloutFacts {
             session_meta_count,
@@ -2947,6 +3033,7 @@ fn scan_bulk_session_rewrites_with_parser(
             rollout_marks_non_root_agent,
             has_user_event,
             has_encrypted_content,
+            ..
         } = facts;
 
         if session_meta_count > 0 {
@@ -2972,16 +3059,18 @@ fn scan_bulk_session_rewrites_with_parser(
                         scan.thread_ids_with_user_events.insert(thread_id.clone());
                     }
                 }
-                if let (Some(thread_id), Some(cwd)) = (thread_id.as_ref(), cwd) {
-                    scan.cwd_by_thread_id.insert(thread_id.clone(), cwd);
+                if let Some(cwd) = cwd {
+                    scan.cwd_by_path.insert(path.clone(), cwd);
                 }
                 if has_encrypted_content {
                     for provider in providers {
                         *scan.encrypted_content_counts.entry(provider).or_insert(0) += 1;
                     }
                 }
-                if rewrite_needed {
-                    scan.rewrite_plans.push(BulkSessionRewritePlan {
+                if !facts.unsafe_metadata
+                    && (rewrite_needed || scan.history_parents.contains_key(path))
+                {
+                    let plan = BulkSessionRewritePlan {
                         path: path.clone(),
                         original_sha256: original_sha256
                             .ok_or_else(|| anyhow::anyhow!("Missing rollout source hash"))?,
@@ -2989,7 +3078,13 @@ fn scan_bulk_session_rewrites_with_parser(
                             .and_then(|metadata| metadata.modified())
                             .ok(),
                         original_session_meta_lines,
-                    });
+                        history_offset: None,
+                    };
+                    if rewrite_needed {
+                        scan.rewrite_plans.push(plan);
+                    } else {
+                        scan.history_candidates.insert(path.clone(), plan);
+                    }
                 }
             }
         }
@@ -3001,6 +3096,170 @@ fn scan_bulk_session_rewrites_with_parser(
         );
     }
     Ok(scan)
+}
+
+fn plan_bulk_sessions(
+    home: &Path,
+    target: &str,
+    scan: &mut BulkSessionScan,
+    databases: &HashMap<PathBuf, SqliteSnapshot>,
+    locks: &mut SessionWriterLocks,
+) -> HashMap<String, String> {
+    let mut registered = HashMap::<&str, Vec<PathBuf>>::new();
+    for snapshot in databases.values() {
+        for id in snapshot.thread_ids() {
+            if locks.lock_thread(id).is_err() {
+                scan.skipped_threads.insert(id.to_owned());
+            }
+        }
+        for (id, raw) in snapshot.registered_rollouts() {
+            registered
+                .entry(id)
+                .or_default()
+                .extend(rollout_path_candidates(home, raw));
+        }
+    }
+    let mut groups = HashMap::<&str, Vec<PathBuf>>::new();
+    for (path, id) in &scan.source_threads {
+        groups.entry(id).or_default().push(path.clone());
+    }
+    let mut parents = HashMap::<uuid::Uuid, Vec<&PathBuf>>::new();
+    for (child, bases) in &scan.history_parents {
+        for base in bases {
+            parents.entry(*base).or_default().push(child);
+        }
+    }
+    // 跨会话引用（分叉）不能只改父片；外部子片可能未纳入本次同步。
+    for (path, id) in &scan.source_threads {
+        if let Some(children) = rollout::physical_id(path).and_then(|key| parents.get(&key)) {
+            for child in children {
+                let owner = scan.source_threads.get(*child);
+                if owner != Some(id) {
+                    scan.skipped_threads.insert(id.clone());
+                    scan.skipped_threads.extend(owner.cloned());
+                }
+            }
+        }
+    }
+    let mut cwd = HashMap::new();
+    let mut offsets = HashMap::new();
+    let changing = scan
+        .rewrite_plans
+        .iter()
+        .map(|plan| plan.path.as_path())
+        .collect::<HashSet<_>>();
+    for (id, paths) in groups {
+        if scan.skipped_threads.contains(id) || locks.lock_thread(id).is_err() {
+            scan.skipped_threads.insert(id.to_owned());
+            continue;
+        }
+        let has_history = paths
+            .iter()
+            .any(|path| scan.history_parents.contains_key(path));
+        if has_history && paths.iter().any(|path| changing.contains(path.as_path())) {
+            let planned = crate::rollout_rewrite::plan_history_offsets(&paths, id, |path, line| {
+                if changing.contains(path) {
+                    rewrite_provider_line(line, target)
+                } else {
+                    None
+                }
+            });
+            match planned {
+                Ok(changes)
+                    if changes.keys().all(|path| {
+                        changing.contains(path.as_path())
+                            || scan.history_candidates.contains_key(path)
+                    }) =>
+                {
+                    offsets.extend(changes)
+                }
+                _ => {
+                    scan.skipped_threads.insert(id.to_owned());
+                    continue;
+                }
+            }
+        }
+        // 登记的叶片优先。多个登记副本互相矛盾时保留数据库 cwd，禁止依赖遍历顺序。
+        let leaves = paths.iter().filter(|path| {
+            !rollout::physical_id(path).is_some_and(|physical| parents.contains_key(&physical))
+        });
+        let mut candidates = leaves.filter(|path| {
+            registered.get(id).is_none_or(|raw| {
+                raw.iter().any(|recorded| {
+                    recorded == *path
+                        || rollout::alternate_compression_path(recorded).as_ref() == Some(*path)
+                        || rollout::physical_id(recorded)
+                            .is_some_and(|key| rollout::physical_id(path) == Some(key))
+                })
+            })
+        });
+        if let Some(leaf) = candidates.next()
+            && candidates.next().is_none()
+            && let Some(value) = scan.cwd_by_path.get(leaf)
+        {
+            cwd.insert(id.to_owned(), value.clone());
+        }
+    }
+    let skipped = |path: &Path| {
+        scan.source_threads
+            .get(path)
+            .is_some_and(|id| scan.skipped_threads.contains(id))
+    };
+    for path in scan.source_threads.keys().filter(|path| skipped(path)) {
+        scan.skipped_locked_rollout_files.push(path.clone());
+    }
+    scan.rewrite_plans.retain_mut(|plan| {
+        if skipped(&plan.path) {
+            return false;
+        }
+        plan.history_offset = offsets.remove(&plan.path);
+        true
+    });
+    for (path, offset) in offsets {
+        if let Some(mut plan) = scan.history_candidates.remove(&path) {
+            plan.history_offset = Some(offset);
+            scan.rewrite_plans.push(plan);
+        }
+    }
+    scan.rewrite_plans.sort_by(|a, b| a.path.cmp(&b.path));
+    scan.skipped_locked_rollout_files.sort();
+    scan.skipped_locked_rollout_files.dedup();
+    cwd
+}
+
+/// 扫描和取得协调锁之间可能已产生新分页。只读新增文件的头，连同被引用的父片一起延期。
+fn defer_new_rollouts(
+    home: &Path,
+    stamps: &HashMap<PathBuf, (u64, Option<SystemTime>)>,
+    threads: &HashMap<PathBuf, String>,
+    skipped: &mut HashSet<String>,
+    skipped_files: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut parents = HashSet::new();
+    let mut added = Vec::new();
+    for path in rollout_files(home)? {
+        if stamps.contains_key(&path) || skipped_files.binary_search(&path).is_ok() {
+            continue;
+        }
+        if let Some(meta) = rollout::header(&path)? {
+            skipped.insert(meta.id);
+            if let Some(parent) = meta.history_base {
+                parents.insert(uuid::Uuid::parse_str(&parent)?);
+            }
+        } else if let Some(physical) = rollout::physical_id(&path) {
+            skipped.insert(physical.to_string());
+        }
+        added.push(path);
+    }
+    if !parents.is_empty() {
+        for (path, id) in threads {
+            if rollout::physical_id(path).is_some_and(|key| parents.contains(&key)) {
+                skipped.insert(id.clone());
+            }
+        }
+    }
+    skipped_files.extend(added);
+    Ok(())
 }
 
 fn report_scan_progress(
@@ -3025,114 +3284,127 @@ fn report_scan_progress(
     }
 }
 
-fn remote_control_rollout_for_thread(
-    home: &Path,
-    paths: &[PathBuf],
+fn remote_registration(
+    db: &Connection,
     thread_id: &str,
-    target_provider: &str,
-) -> anyhow::Result<RemoteControlRolloutLookup> {
-    let mut archived_seen = false;
-    let mut unsupported_seen = false;
-    let mut candidate_seen = false;
+) -> anyhow::Result<Option<RemoteRegistration>> {
+    let columns = table_columns(db, "threads")?;
+    if !columns.contains("id") {
+        return Ok(None);
+    }
+    let provider = if columns.contains("model_provider") {
+        "COALESCE(model_provider, '')"
+    } else {
+        "''"
+    };
+    let archived = if columns.contains("archived") {
+        "COALESCE(archived, 0)"
+    } else {
+        "0"
+    };
+    let rollout = if columns.contains("rollout_path") {
+        "COALESCE(rollout_path, '')"
+    } else {
+        "''"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT {provider}, {archived}, {rollout} FROM threads WHERE id = ?1"
+    ))?;
+    let mut rows = stmt.query([thread_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let registration = RemoteRegistration {
+        provider: row.get(0)?,
+        archived: row.get(1)?,
+        rollout_path: row.get(2)?,
+    };
+    anyhow::ensure!(
+        rows.next()?.is_none(),
+        "multiple rows for remote control thread"
+    );
+    Ok(Some(registration))
+}
 
-    for path in paths {
-        if !path.exists() {
-            continue;
+impl RemoteControlScope {
+    fn load(home: &Path, thread_id: &str, target: &str) -> anyhow::Result<Self> {
+        let mut scope = Self::default();
+        for path in codex_plus_core::codex_sqlite::checked_provider_sync_db_paths(home)? {
+            let db = open_sqlite_read_only(&path)?;
+            if let Some(row) = remote_registration(&db, thread_id)? {
+                if row.archived || (row.provider != DEFAULT_PROVIDER && row.provider != target) {
+                    scope.ignored.insert(path, row);
+                    continue;
+                }
+                scope.active.insert(path.clone(), row);
+            } else if !table_columns(&db, "local_thread_catalog")?.contains("thread_id") {
+                continue;
+            }
+            // 独立的本机目录仍可投影当前会话。含归档或其他供应商副本的库整库排除。
+            scope.paths.push(path);
         }
-        let db = open_sqlite_read_only(path)?;
-        let columns = table_columns(&db, "threads")?;
-        if !columns.contains("id") {
-            continue;
-        }
-        let provider_expr = if columns.contains("model_provider") {
-            "COALESCE(model_provider, '')"
-        } else {
-            "''"
-        };
-        let archived_expr = if columns.contains("archived") {
-            "COALESCE(archived, 0)"
-        } else {
-            "0"
-        };
-        let rollout_expr = if columns.contains("rollout_path") {
-            "COALESCE(rollout_path, '')"
-        } else {
-            "''"
-        };
-        let sql = format!(
-            "SELECT {provider_expr}, {archived_expr}, {rollout_expr} FROM threads WHERE id = ?1"
-        );
-        let mut stmt = db.prepare(&sql)?;
-        let rows = stmt.query_map([thread_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (provider, archived, rollout_path) = row?;
-            candidate_seen = true;
-            if archived != 0 {
-                archived_seen = true;
-                continue;
-            }
-            if !provider.is_empty() && provider != DEFAULT_PROVIDER && provider != target_provider {
-                unsupported_seen = true;
-                continue;
-            }
-            let Some(rollout_path) = resolve_active_rollout_path(home, &rollout_path) else {
-                continue;
-            };
-            let Some((rollout_thread_id, providers)) =
-                rollout_provider_state_for_path(&rollout_path)?
-            else {
-                continue;
-            };
-            if rollout_thread_id != thread_id {
-                continue;
-            }
-            if providers.is_empty()
-                || providers
-                    .iter()
-                    .any(|provider| provider != DEFAULT_PROVIDER && provider != target_provider)
-            {
-                unsupported_seen = true;
-                continue;
-            }
-            return Ok(RemoteControlRolloutLookup::Ready(rollout_path));
-        }
+        Ok(scope)
     }
 
-    if archived_seen && !unsupported_seen {
-        Ok(RemoteControlRolloutLookup::Archived)
-    } else if unsupported_seen {
-        Ok(RemoteControlRolloutLookup::UnsupportedProvider)
-    } else if candidate_seen {
-        Ok(RemoteControlRolloutLookup::Missing)
-    } else {
-        Ok(RemoteControlRolloutLookup::Missing)
+    fn active_rollout(&self, home: &Path) -> anyhow::Result<PathBuf> {
+        let mut active = HashSet::new();
+        for row in self.active.values() {
+            let path = resolve_active_rollout_path(home, &row.rollout_path)?
+                .ok_or_else(|| anyhow::anyhow!("waiting for the recorded rollout"))?;
+            active.insert(path);
+        }
+        anyhow::ensure!(
+            active.len() == 1,
+            "ambiguous active remote control rollouts"
+        );
+        let path = active.into_iter().next().unwrap();
+        for row in self.ignored.values() {
+            anyhow::ensure!(
+                resolve_active_rollout_path(home, &row.rollout_path)?.as_ref() != Some(&path),
+                "active rollout is shared by a different registration"
+            );
+        }
+        Ok(path)
     }
 }
 
-fn resolve_active_rollout_path(home: &Path, value: &str) -> Option<PathBuf> {
-    let raw = value.trim();
-    if raw.is_empty() {
-        return None;
+fn resolve_active_rollout_path(home: &Path, raw: &str) -> anyhow::Result<Option<PathBuf>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
     }
-    let sessions_root = fs::canonicalize(home.join("sessions")).ok()?;
-    // issue #1424：WSL 智能体环境下 codex 写进 threads.rollout_path 的是 WSL 视角
-    // 路径（/mnt/c/...），Windows 侧进程按原样读不到；删除链路早已做视角互转（#162），
-    // 会话修复这里也要回退一次，否则 WSL 下找不到 rollout 直接判定会话不可修复。
-    for candidate in rollout_path_candidates(home, raw) {
-        let Some(canonical) = fs::canonicalize(&candidate).ok() else {
-            continue;
-        };
-        if canonical.starts_with(&sessions_root) {
-            return Some(canonical);
+    let root = fs::canonicalize(home)?.join("sessions");
+    anyhow::ensure!(
+        fs::symlink_metadata(&root)?.is_dir(),
+        "invalid sessions directory"
+    );
+    let mut found = None;
+    for recorded in rollout_path_candidates(home, raw) {
+        let alternate = rollout::alternate_compression_path(&recorded);
+        for candidate in std::iter::once(recorded).chain(alternate) {
+            if !rollout::is_rollout(&candidate)
+                || !candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("rollout-"))
+            {
+                continue;
+            }
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => anyhow::ensure!(meta.is_file(), "invalid remote control rollout"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let canonical = fs::canonicalize(&candidate)?;
+            if canonical.starts_with(&root) {
+                anyhow::ensure!(
+                    found.as_ref().is_none_or(|previous| previous == &canonical),
+                    "ambiguous remote control rollout path"
+                );
+                found = Some(canonical);
+            }
         }
     }
-    None
+    Ok(found)
 }
 
 /// 按「原样」再「另一种视角」的顺序给出 rollout 路径候选（issue #1424）。
@@ -3173,145 +3445,78 @@ fn rollout_view_is_absolute(view: &str) -> bool {
     drive_prefixed || normalized.starts_with("/") || Path::new(view).is_absolute()
 }
 
-fn rollout_provider_state_for_path(
-    path: &Path,
-) -> anyhow::Result<Option<(String, HashSet<String>)>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if is_locked_io_error(&error) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(rollout_thread_provider_state(&text))
-}
-
-fn collect_session_change_for_path(
-    path: &Path,
-    target_provider: &str,
-    source_provider: &str,
-    thread_id: &str,
-) -> anyhow::Result<SessionChanges> {
-    let mut collected = SessionChanges::default();
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if is_locked_io_error(&error) => {
-            collected
-                .skipped_locked_rollout_files
-                .push(path.to_path_buf());
-            return Ok(collected);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let rewrite = rewrite_rollout_session_meta_providers_for_threads(
-        &text,
-        target_provider,
-        source_provider,
-        &HashSet::from([thread_id.to_string()]),
-    )?;
-    if rewrite.session_meta_count == 0 || rewrite.thread_id.as_deref() != Some(thread_id) {
-        return Ok(collected);
-    }
-    if text.contains("encrypted_content") {
-        for provider in &rewrite.providers {
-            *collected
-                .encrypted_content_counts
-                .entry(provider.clone())
-                .or_insert(0) += 1;
-        }
-    }
-    let original_mtime = fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
-    collected.changes.push(SessionChange {
-        path: path.to_path_buf(),
-        original_text: text,
-        next_text: rewrite.next_text,
-        original_session_meta_lines: rewrite.original_session_meta_lines,
-        rewrite_needed: rewrite.rewrite_needed,
-        original_mtime,
-    });
-    Ok(collected)
-}
-
-fn rollout_file_matches_provider(
+/// 目标供应商的首行不能证明正文完整。旧版曾在写入中途截断文件，因此重试也校验每一行。
+fn scan_remote_rollout(
+    home: &Path,
     path: &Path,
     thread_id: &str,
-    target_provider: &str,
-) -> anyhow::Result<bool> {
-    let Some((rollout_thread_id, providers)) = rollout_provider_state_for_path(path)? else {
-        return Ok(false);
-    };
-    Ok(rollout_thread_id == thread_id
-        && !providers.is_empty()
-        && providers.iter().all(|provider| provider == target_provider))
-}
-
-fn rewrite_rollout_session_meta_providers_for_threads(
-    text: &str,
-    target_provider: &str,
-    source_provider: &str,
-    thread_ids: &HashSet<String>,
-) -> anyhow::Result<RolloutRewrite> {
-    let rollout_thread_id = text.lines().find_map(|line| {
-        let record = serde_json::from_str::<Value>(line).ok()?;
-        if record.get("type").and_then(Value::as_str) != Some("session_meta") {
-            return None;
+    target: &str,
+) -> anyhow::Result<(BulkSessionRewritePlan, bool)> {
+    let mut input = rollout::reader(path)?;
+    let mut digest = Sha256::new();
+    let mut line = String::new();
+    let mut original_session_meta_lines = Vec::new();
+    let mut rewrite = false;
+    let mut has_body = false;
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
         }
-        record
-            .get("payload")?
-            .get("id")?
-            .as_str()
-            .map(ToString::to_string)
-    });
-    if rollout_thread_id
-        .as_ref()
-        .is_none_or(|thread_id| !thread_ids.contains(thread_id))
-    {
-        return Ok(RolloutRewrite {
-            next_text: text.to_string(),
-            ..RolloutRewrite::default()
-        });
+        digest.update(line.as_bytes());
+        let (record, _) = split_line_ending(&line);
+        if record.trim().is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(record)
+            .map_err(|_| anyhow::anyhow!("incomplete remote control rollout record"))?;
+        anyhow::ensure!(row.is_object(), "invalid remote control rollout record");
+        if row["type"] != "session_meta" {
+            anyhow::ensure!(
+                !original_session_meta_lines.is_empty(),
+                "missing rollout header"
+            );
+            has_body = true;
+            continue;
+        }
+        anyhow::ensure!(
+            rollout::session_meta_id(&row) == Some(thread_id),
+            "rollout identity mismatch"
+        );
+        let provider = row["payload"]["model_provider"].as_str();
+        anyhow::ensure!(
+            provider == Some(DEFAULT_PROVIDER) || provider == Some(target),
+            "remote control rollout has a conflicting provider"
+        );
+        rewrite |= provider != Some(target);
+        original_session_meta_lines.push(record.to_owned());
     }
-
-    let mut rewrite = RolloutRewrite {
-        thread_id: rollout_thread_id,
-        ..RolloutRewrite::default()
-    };
-    for segment in text.split_inclusive('\n') {
-        let (line, line_ending) = split_line_ending(segment);
-        let mut next_line = line.to_string();
-        if !line.trim().is_empty() {
-            if let Ok(mut record) = serde_json::from_str::<Value>(line) {
-                if record.get("type").and_then(Value::as_str) == Some("session_meta") {
-                    let Some(payload) = record.get_mut("payload").and_then(Value::as_object_mut)
-                    else {
-                        rewrite.next_text.push_str(&next_line);
-                        rewrite.next_text.push_str(line_ending);
-                        continue;
-                    };
-                    rewrite.session_meta_count += 1;
-                    rewrite.original_session_meta_lines.push(line.to_string());
-                    let provider = payload
-                        .get("model_provider")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                    rewrite
-                        .providers
-                        .push(provider.clone().unwrap_or_else(|| "(missing)".to_string()));
-                    if provider
-                        .as_deref()
-                        .is_none_or(|provider| provider == source_provider)
-                    {
-                        payload.insert("model_provider".to_string(), json!(target_provider));
-                        next_line = serde_json::to_string(&record)?;
-                        rewrite.rewrite_needed = true;
-                    }
-                }
+    anyhow::ensure!(has_body, "waiting for the remote control rollout body");
+    // 单会话收尾只获授权修改登记文件，不能使另一个续接分片的字节边界失效。
+    if rewrite && let Some(physical) = rollout::physical_id(path) {
+        for other in rollout::files(home)? {
+            if let Some(meta) = rollout::header(&other)?
+                && meta.end_byte.is_some()
+                && meta
+                    .history_base
+                    .as_deref()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    == Some(physical)
+            {
+                anyhow::bail!("remote control rollout is referenced by a history segment");
             }
         }
-        rewrite.next_text.push_str(&next_line);
-        rewrite.next_text.push_str(line_ending);
     }
-    Ok(rewrite)
+    Ok((
+        BulkSessionRewritePlan {
+            path: path.to_owned(),
+            original_sha256: format!("{:x}", digest.finalize()),
+            original_mtime: fs::metadata(path)?.modified().ok(),
+            original_session_meta_lines,
+            history_offset: None,
+        },
+        rewrite,
+    ))
 }
 
 fn rollout_files(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -3321,10 +3526,7 @@ fn rollout_files(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn collect_live_thread_ids(
-    home: &Path,
-    sqlite_paths: &[PathBuf],
-) -> anyhow::Result<HashSet<String>> {
+fn collect_live_thread_ids(home: &Path) -> anyhow::Result<HashSet<String>> {
     let mut ids = HashSet::new();
     for path in rollout::files(home)? {
         if let Some(id) = path
@@ -3350,8 +3552,8 @@ fn collect_live_thread_ids(
             }
         }
     }
-    for path in sqlite_paths {
-        ids.extend(sqlite_thread_ids(path)?);
+    for path in codex_plus_core::codex_sqlite::thread_reference_db_candidates(home)? {
+        ids.extend(sqlite_thread_ids(&path)?);
     }
     let history = codex_plus_core::codex_sqlite::codex_thread_history_db_path_from_home(home);
     ids.extend(sqlite_thread_ids(&history)?);
@@ -3488,7 +3690,7 @@ fn plan_session_index_cleanup(
     }))
 }
 
-fn known_session_index_candidate(line: &str) -> Option<SessionIndexCleanupCandidate> {
+pub(crate) fn known_session_index_candidate(line: &str) -> Option<SessionIndexCleanupCandidate> {
     let record = serde_json::from_str::<Value>(line).ok()?;
     let object = record.as_object()?;
     if object.len() != 3
@@ -3515,35 +3717,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn filtered_session_index_text(
-    plan: &SessionIndexPlan,
-    selected_ids: &HashSet<String>,
-) -> (String, usize) {
-    let mut next_text = String::with_capacity(plan.original_text.len());
-    let mut removed_entries = 0;
-    for segment in plan.original_text.split_inclusive('\n') {
-        let (line, line_ending) = split_line_ending(segment);
-        let remove = known_session_index_candidate(line)
-            .is_some_and(|candidate| selected_ids.contains(&candidate.id));
-        if remove {
-            removed_entries += 1;
-        } else {
-            next_text.push_str(line);
-            next_text.push_str(line_ending);
-        }
-    }
-    (next_text, removed_entries)
-}
-
 pub fn preview_session_index_cleanup(
     codex_home: Option<&Path>,
 ) -> anyhow::Result<SessionIndexCleanupPreview> {
     let home = codex_home
         .map(Path::to_path_buf)
         .unwrap_or_else(default_codex_home_dir);
-    let sqlite_paths =
-        codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(&home);
-    let live_thread_ids = collect_live_thread_ids(&home, &sqlite_paths)?;
+    let live_thread_ids = collect_live_thread_ids(&home)?;
     let plan = plan_session_index_cleanup(&home.join("session_index.jsonl"), &live_thread_ids)?;
     Ok(match plan {
         Some(plan) => SessionIndexCleanupPreview {
@@ -3572,9 +3752,7 @@ pub fn apply_session_index_cleanup(
     let lock_dir = home.join("tmp/provider-sync.lock");
     let _lock_guard = acquire_lock(&lock_dir).map_err(|error| cleanup_apply_error(error, None))?;
     let result = (|| {
-        let sqlite_paths =
-            codex_plus_core::codex_sqlite::codex_thread_reference_db_paths_from_home(&home);
-        let live_thread_ids = collect_live_thread_ids(&home, &sqlite_paths)
+        let live_thread_ids = collect_live_thread_ids(&home)
             .map_err(|error| cleanup_apply_error(error, None))?;
         let plan = plan_session_index_cleanup(&home.join("session_index.jsonl"), &live_thread_ids)
             .map_err(|error| cleanup_apply_error(error, None))?
@@ -3656,6 +3834,18 @@ pub fn apply_session_index_cleanup(
     result
 }
 
+// 单线程删除与撤销均按名称索引的实际读取格式匹配，保留旧版行、扩展字段和追加顺序。
+// 无主索引清理和无人值守的自动清理仍只接受已知的严格格式。
+fn local_index_entry_matches(line: &str, thread_id: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|row| {
+        row["id"].as_str().is_some_and(|id| thread_key_matches(id.trim(), thread_id))
+            && row["thread_name"].is_string()
+            && ["host_id", "hostId"].iter().all(|key| {
+                row.get(*key).is_none_or(|host| host.is_null() || host == "local")
+            })
+    })
+}
+
 /// Return the `session_index.jsonl` lines (without trailing newline) that
 /// reference `thread_id`. Used by the delete flow to keep a backup of the
 /// entries it is about to remove.
@@ -3671,7 +3861,7 @@ pub fn session_index_lines_for_thread(
     let mut lines = Vec::new();
     for segment in text.split_inclusive('\n') {
         let (line, _) = split_line_ending(segment);
-        if known_session_index_candidate(line).is_some_and(|candidate| candidate.id == thread_id) {
+        if local_index_entry_matches(line, thread_id) {
             lines.push(line.to_string());
         }
     }
@@ -3707,28 +3897,34 @@ fn remove_session_index_entries(
     if !path.exists() {
         return Ok(0);
     }
-    let original_bytes = fs::read(&path)?;
-    let original_text = String::from_utf8(original_bytes.clone())?;
-    if let Some(expected) = expected {
-        let actual = original_text.split_inclusive('\n').map(|segment| split_line_ending(segment).0)
-            .filter(|line| known_session_index_candidate(line).is_some_and(|row| row.id == thread_id));
-        anyhow::ensure!(actual.eq(expected.iter().filter_map(Value::as_str)),
-            "session_index.jsonl changed before cleanup");
+    let original = fs::read_to_string(&path)?;
+    let mut next_text = String::with_capacity(original.len());
+    let mut removed_entries = 0;
+    for segment in original.split_inclusive('\n') {
+        let (line, _) = split_line_ending(segment);
+        if !local_index_entry_matches(line, thread_id) {
+            next_text.push_str(segment);
+            continue;
+        }
+        if let Some(lines) = expected {
+            anyhow::ensure!(
+                lines.get(removed_entries).and_then(Value::as_str) == Some(line),
+                "session_index.jsonl changed before cleanup"
+            );
+        }
+        removed_entries += 1;
     }
-    let plan = SessionIndexPlan {
-        path,
-        original_bytes,
-        original_text,
-    };
-    let selected_ids = HashSet::from([thread_id.to_string()]);
-    let (next_text, removed_entries) = filtered_session_index_text(&plan, &selected_ids);
+    anyhow::ensure!(
+        expected.is_none_or(|lines| lines.len() == removed_entries),
+        "session_index.jsonl changed before cleanup"
+    );
     if removed_entries == 0 {
         return Ok(0);
     }
-    if fs::read(&plan.path)? != plan.original_bytes {
+    if fs::read(&path)? != original.as_bytes() {
         return Ok(0);
     }
-    codex_plus_core::settings::atomic_write(&plan.path, next_text.as_bytes())?;
+    codex_plus_core::settings::atomic_write(&path, next_text.as_bytes())?;
     Ok(removed_entries)
 }
 
@@ -3756,6 +3952,7 @@ pub fn snapshot_thread_sidebar_references(
     let catalog = snapshot_thread_from_catalog_dbs(codex_home, thread_id)?;
     Ok(json!({
         "thread_id": thread_id,
+        "project_maps_included": true,
         "global_state": global_state,
         "catalog": catalog,
     }))
@@ -3813,21 +4010,23 @@ pub(crate) fn local_catalog_scope(
         return Ok("");
     }
     let hosts = table_columns(db, "local_thread_catalog_hosts")?;
+    Ok(local_catalog_host_filter(&hosts))
+}
+
+pub(crate) fn local_catalog_host_filter(hosts: &HashSet<String>) -> &'static str {
     if hosts.is_empty() {
-        return Ok(" AND host_id COLLATE BINARY = 'local'");
+        return " AND host_id COLLATE BINARY = 'local'";
     }
     if !hosts.contains("host_id") {
-        return Ok(" AND 0");
+        return " AND 0";
     }
     if hosts.contains("host_kind") {
-        Ok(
-            " AND host_id COLLATE BINARY IN (SELECT host_id FROM local_thread_catalog_hosts
+        " AND host_id COLLATE BINARY IN (SELECT host_id FROM local_thread_catalog_hosts
             WHERE trim(host_id) <> '' GROUP BY host_id COLLATE BINARY
-            HAVING count(*) = 1 AND lower(host_kind) = 'local')",
-        )
+            HAVING count(*) = 1 AND lower(host_kind) = 'local')"
     } else {
-        Ok(" AND host_id COLLATE BINARY = 'local' AND
-            (SELECT count(*) FROM local_thread_catalog_hosts WHERE host_id COLLATE BINARY = 'local') = 1")
+        " AND host_id COLLATE BINARY = 'local' AND
+            (SELECT count(*) FROM local_thread_catalog_hosts WHERE host_id COLLATE BINARY = 'local') = 1"
     }
 }
 
@@ -3919,14 +4118,19 @@ pub(crate) fn snapshot_local_retention_sidebar(
                 check_key(id.as_str().ok_or_else(|| anyhow::anyhow!("invalid projectless thread ID"))?)?;
             }
         }
-        for name in ["thread-projectless-output-directories", "thread-workspace-root-hints",
-            "thread-writable-roots", "electron-persisted-atom-state"] {
-            if let Some(value) = root.get(name) {
-                for key in value.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar map"))?.keys() {
-                    check_key(key)?;
-                }
+        for (name, value) in root {
+            if name != "electron-persisted-atom-state" && !sidebar_thread_map(name, true) {
+                continue;
+            }
+            for key in value.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar map"))?.keys() {
+                check_key(key)?;
             }
         }
+        anyhow::ensure!(
+            local_sidebar_owner(root, thread_id)
+                && local_sidebar_owner(root, &format!("local:{thread_id}")),
+            "sidebar_host_unverified"
+        );
     }
     let mut catalog = Vec::new();
     for path in paths {
@@ -4137,25 +4341,45 @@ fn snapshot_thread_from_global_state(codex_home: &Path, thread_id: &str) -> anyh
         return Ok(json!({}));
     }
     let value: Value = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(thread_global_entries(&value, thread_id))
+    Ok(thread_global_entries(&value, thread_id, true))
 }
 
-fn thread_global_entries(value: &Value, thread_id: &str) -> Value {
+fn sidebar_thread_map(key: &str, include_project_maps: bool) -> bool {
+    use crate::session_relocate::{THREAD_PATH_MAPS, is_thread_path_map};
+    if key == "thread-writable-roots" || THREAD_PATH_MAPS.contains(&key) {
+        return true;
+    }
+    include_project_maps
+        && (matches!(key, "thread-project-assignments" | "thread-project-membership-host-ids")
+            || is_thread_path_map(key, &THREAD_PATH_MAPS))
+}
+
+fn local_sidebar_owner(root: &Map<String, Value>, id: &str) -> bool {
+    root.get("thread-project-membership-host-ids")
+        .and_then(|hosts| hosts.get(id))
+        .is_none_or(|host| host == "local")
+        && root.get("thread-project-assignments")
+            .and_then(|projects| projects.get(id))
+            .and_then(|project| project.get("projectKind"))
+            .is_none_or(|kind| kind == "local")
+}
+
+fn thread_global_entries(value: &Value, thread_id: &str, include_project_maps: bool) -> Value {
     let Some(root) = value.as_object() else {
         return json!({});
     };
     // 有显式远端归属时，裸 ID 表示远端投影，本机只认带 local: 前缀的条目。
-    let bare_local = root
-        .get("thread-project-membership-host-ids")
-        .and_then(|hosts| hosts.get(thread_id))
-        .is_none_or(|host| host == "local");
+    let bare_local = local_sidebar_owner(root, thread_id);
+    let local_id = format!("local:{thread_id}");
+    let prefixed_local = local_sidebar_owner(root, &local_id);
+    let matches = |key: &str| {
+        (bare_local && key == thread_id) || (prefixed_local && key == local_id)
+    };
     let mut snapshot = Map::new();
     if let Some(ids) = root.get("projectless-thread-ids").and_then(Value::as_array) {
         let values = ids
             .iter()
-            .filter(|value| {
-                thread_value_matches(value, thread_id) && (bare_local || *value != thread_id)
-            })
+            .filter(|value| value.as_str().is_some_and(matches))
             .cloned()
             .collect::<Vec<_>>();
         if !values.is_empty() {
@@ -4163,17 +4387,11 @@ fn thread_global_entries(value: &Value, thread_id: &str) -> Value {
         }
     }
     let mut maps = Map::new();
-    for key in [
-        "thread-projectless-output-directories",
-        "thread-workspace-root-hints",
-        "thread-writable-roots",
-    ] {
-        if let Some(map) = root.get(key).and_then(Value::as_object) {
+    for (key, values) in root {
+        if sidebar_thread_map(key, include_project_maps) && let Some(map) = values.as_object() {
             let entries = map
                 .iter()
-                .filter(|(key, _)| {
-                    thread_key_matches(key, thread_id) && (bare_local || key.as_str() != thread_id)
-                })
+                .filter(|(key, _)| matches(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<Map<_, _>>();
             if !entries.is_empty() {
@@ -4192,7 +4410,7 @@ fn thread_global_entries(value: &Value, thread_id: &str) -> Value {
             .iter()
             .filter(|(key, _)| {
                 sidebar_atom_key_matches(key, thread_id)
-                    && (bare_local || !key.ends_with(&format!(":{thread_id}")))
+                    && if key.ends_with(&format!(":{thread_id}")) { bare_local } else { prefixed_local }
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<Map<_, _>>();
@@ -4242,7 +4460,9 @@ fn restore_thread_to_global_state(
         .map(serde_json::from_slice::<Value>)
         .transpose()?
         .unwrap_or_else(|| json!({}));
-    let before = thread_global_entries(&state, thread_id);
+    // 旧备份从未清理项目映射，撤销时保留当时留在文件中的条目。
+    let include_project_maps = snapshot["project_maps_included"] == true || snapshot["local_only"] == true;
+    let before = thread_global_entries(&state, thread_id, include_project_maps);
     let root = state
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("invalid global sidebar state"))?;
@@ -4278,7 +4498,7 @@ fn restore_thread_to_global_state(
     }
     if snapshot["local_only"] != true {
         anyhow::ensure!(
-            &thread_global_entries(&state, thread_id) == global,
+            &thread_global_entries(&state, thread_id, include_project_maps) == global,
             "sidebar restore conflict"
         );
     }
@@ -4410,12 +4630,6 @@ fn sidebar_catalog_db_paths(codex_home: &Path) -> anyhow::Result<HashSet<PathBuf
             .filter_map(|path| fs::canonicalize(path).ok())
             .collect(),
     )
-}
-
-fn thread_value_matches(value: &Value, thread_id: &str) -> bool {
-    value
-        .as_str()
-        .is_some_and(|value| value == thread_id || value == format!("local:{thread_id}"))
 }
 
 fn thread_key_matches(key: &str, thread_id: &str) -> bool {
@@ -4554,7 +4768,7 @@ fn remove_thread_from_global_state(
     };
     let mut state: Value = serde_json::from_slice(&original_bytes)?;
     anyhow::ensure!(
-        &thread_global_entries(&state, thread_id) == expected,
+        &thread_global_entries(&state, thread_id, true) == expected,
         "sidebar changed before cleanup"
     );
     let Some(root) = state.as_object_mut() else {
@@ -4729,14 +4943,10 @@ fn plan_session_index_restore(
     let original_text = String::from_utf8(original.clone().unwrap_or_default())?;
     let mut existing_ids = HashSet::new();
     let mut previous = Vec::new();
-    // 旧清单的行可能缺少 updated_at，仍按其 JSON id 核验，避免重试时重复追加。
-    let for_thread = |line: &str, id: &str| {
-        serde_json::from_str::<Value>(line).is_ok_and(|row| thread_value_matches(&row["id"], id))
-    };
     for segment in original_text.split_inclusive('\n') {
         let (line, _) = split_line_ending(segment);
         if let Some(id) = thread_id {
-            if for_thread(line, id) {
+            if local_index_entry_matches(line, id) {
                 previous.push(line);
             }
         } else if let Some(candidate) = known_session_index_candidate(line) {
@@ -4745,7 +4955,7 @@ fn plan_session_index_restore(
     }
     if let Some(id) = thread_id {
         anyhow::ensure!(
-            lines.iter().all(|line| for_thread(line, id)),
+            lines.iter().all(|line| local_index_entry_matches(line, id)),
             "invalid session index backup"
         );
         if !previous.is_empty() {
@@ -4768,7 +4978,9 @@ fn plan_session_index_restore(
     // 否则恢复出来的会话会被重建路径一直挡在列表外——撤销看起来没生效。
     let mut restored_ids = HashSet::new();
     for line in lines {
-        if let Some(candidate) = known_session_index_candidate(line) {
+        if let Some(id) = thread_id {
+            restored_ids.insert(id.to_owned());
+        } else if let Some(candidate) = known_session_index_candidate(line) {
             if existing_ids.contains(&candidate.id) {
                 continue;
             }
@@ -4982,32 +5194,16 @@ fn build_encrypted_content_warning(
     ))
 }
 
-fn create_backup(
-    home: &Path,
-    target_provider: &str,
-    changes: &[SessionChange],
-) -> anyhow::Result<PathBuf> {
-    create_backup_with_session_meta_lines(
-        home,
-        target_provider,
-        changes.len(),
-        changes.iter().map(|change| {
-            (
-                change.path.as_path(),
-                change.original_session_meta_lines.as_slice(),
-            )
-        }),
-    )
-}
-
 fn create_bulk_backup(
     home: &Path,
     target_provider: &str,
     rewrite_plans: &[BulkSessionRewritePlan],
+    sqlite_paths: &[PathBuf],
 ) -> anyhow::Result<PathBuf> {
     create_backup_with_session_meta_lines(
         home,
         target_provider,
+        sqlite_paths,
         rewrite_plans.len(),
         rewrite_plans.iter().map(|plan| {
             (
@@ -5021,6 +5217,7 @@ fn create_bulk_backup(
 fn create_backup_with_session_meta_lines<'a>(
     home: &Path,
     target_provider: &str,
+    sqlite_paths: &[PathBuf],
     changed_session_files: usize,
     entries: impl IntoIterator<Item = (&'a Path, &'a [String])>,
 ) -> anyhow::Result<PathBuf> {
@@ -5049,13 +5246,13 @@ fn create_backup_with_session_meta_lines<'a>(
     let db_dir = backup_dir.join("db");
     let mut db_files = Vec::new();
     let mut db_sources = Vec::new();
-    for db_path in provider_sync_db_paths(home) {
-        if !db_path.exists() {
+    for db_path in sqlite_paths {
+        if !db_path.try_exists()? {
             continue;
         }
-        let relative = sqlite_backup_relative_path(home, &db_path)?;
+        let relative = sqlite_backup_relative_path(home, db_path)?;
         let target = db_dir.join(&relative);
-        backup_sqlite_database(&db_path, &db_dir, &relative)?;
+        backup_sqlite_database(db_path, &db_dir, &relative)?;
         db_files.push(relative.to_string_lossy().replace('\\', "/"));
         db_sources.push(json!({
             "sourcePath": db_path,
@@ -5243,12 +5440,13 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 fn apply_bulk_session_rewrite_plans(
-    rewrite_plans: &[BulkSessionRewritePlan],
+    rewrite_plans: &[JournalRollout],
+    source_threads: &HashMap<PathBuf, String>,
     target_provider: &str,
     total_rollout_files: usize,
     scanned_skipped_rollout_files: usize,
     report_progress: &mut dyn FnMut(ProviderSyncProgress),
-) -> anyhow::Result<AppliedBulkSessionRewrites> {
+) -> (AppliedBulkSessionRewrites, anyhow::Result<()>) {
     let mut applied = AppliedBulkSessionRewrites::default();
     report_provider_sync_progress(
         report_progress,
@@ -5260,38 +5458,30 @@ fn apply_bulk_session_rewrite_plans(
         scanned_skipped_rollout_files,
     );
 
+    let mut skipped_threads = HashSet::<&String>::new();
     for (index, plan) in rewrite_plans.iter().enumerate() {
-        match rewrite_bulk_session_plan(plan, target_provider) {
-            Ok(Some(rewritten_sha256)) => {
+        let id = source_threads.get(&plan.path);
+        let rewrite = if id.is_some_and(|id| skipped_threads.contains(id)) {
+            Ok(false)
+        } else {
+            rewrite_bulk_session_plan(plan, target_provider)
+        };
+        match rewrite {
+            Ok(true) => {
                 restore_file_mtime(&plan.path, plan.original_mtime);
-                applied.changes.push(AppliedBulkSessionRewrite {
-                    plan: plan.clone(),
-                    rewritten_sha256,
-                });
+                applied
+                    .changes
+                    .insert(plan.path.clone(), plan.after_sha256.clone());
             }
-            Ok(None) => applied.skipped_locked_rollout_files.push(plan.path.clone()),
-            Err(error) if is_locked_anyhow_error(&error) => {
+            Ok(false) => {
+                skipped_threads.extend(id);
                 applied.skipped_locked_rollout_files.push(plan.path.clone());
             }
-            Err(error) => {
-                if !applied.changes.is_empty() {
-                    report_provider_sync_progress(
-                        report_progress,
-                        ProviderSyncProgressPhase::RollingBack,
-                        total_rollout_files,
-                        total_rollout_files,
-                        rewrite_plans.len(),
-                        applied.changes.len(),
-                        scanned_skipped_rollout_files + applied.skipped_locked_rollout_files.len(),
-                    );
-                }
-                if let Err(restore_error) = restore_bulk_session_rewrites(&applied.changes) {
-                    return Err(anyhow::anyhow!(
-                        "{error}; rollout rollback failed: {restore_error}"
-                    ));
-                }
-                return Err(error);
+            Err(error) if is_locked_anyhow_error(&error) => {
+                skipped_threads.extend(id);
+                applied.skipped_locked_rollout_files.push(plan.path.clone());
             }
+            Err(error) => return (applied, Err(error)),
         }
         report_bulk_rewrite_progress(
             report_progress,
@@ -5302,7 +5492,7 @@ fn apply_bulk_session_rewrite_plans(
             scanned_skipped_rollout_files + applied.skipped_locked_rollout_files.len(),
         );
     }
-    Ok(applied)
+    (applied, Ok(()))
 }
 
 fn report_bulk_rewrite_progress(
@@ -5349,50 +5539,92 @@ pub(crate) fn write_rollout_stream<T>(
     }
 }
 
-fn rewrite_bulk_session_plan(
-    plan: &BulkSessionRewritePlan,
-    target_provider: &str,
-) -> anyhow::Result<Option<String>> {
-    if rollout_hash(&plan.path)? != plan.original_sha256 {
-        return Ok(None);
+fn rewrite_bulk_session_plan(plan: &JournalRollout, target_provider: &str) -> anyhow::Result<bool> {
+    if !fs::symlink_metadata(&plan.path)?.is_file()
+        || rollout_hash(&plan.path)? != plan.before_sha256
+    {
+        return Ok(false);
     }
 
-    let mut rewritten_sha256 = None;
     let write_result = codex_plus_core::settings::atomic_write_with(&plan.path, |file| {
-        let (source_sha256, digest) = write_rollout_stream(&plan.path, file, |output| {
+        let source_sha256 = write_rollout_stream(&plan.path, file, |output| {
             let mut writer = HashingWriter::new(BufWriter::new(output));
-            let source = stream_rewrite_rollout_session_meta_providers(
-                &plan.path, target_provider, &mut writer,
+            let (source, bytes) = stream_rewrite_rollout_session_meta_providers(
+                &plan.path,
+                target_provider,
+                plan.history_offset,
+                &mut writer,
             )?;
             writer.flush()?;
-            Ok((source, writer.sha256_hex()))
+            if source != plan.before_sha256 || Some(bytes) != plan.before_bytes {
+                return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+            }
+            if writer.sha256_hex() != plan.after_sha256
+                || Some(writer.bytes_written()) != plan.after_bytes
+            {
+                return Err(std::io::Error::other(
+                    "rollout rewrite differs from the journal",
+                ));
+            }
+            Ok(source)
         })?;
-        if source_sha256 != plan.original_sha256 || rollout_hash(&plan.path)? != plan.original_sha256
+        if !fs::symlink_metadata(&plan.path)?.is_file()
+            || rollout_hash(&plan.path)? != source_sha256
         {
             return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
         }
-        rewritten_sha256 = Some(digest);
         Ok(())
     });
     match write_result {
-        Ok(()) => Ok(rewritten_sha256),
-        Err(error) if error_chain_contains(&error, BULK_SESSION_SOURCE_CHANGED_ERROR) => Ok(None),
+        Ok(()) => Ok(true),
+        Err(error) if error_chain_contains(&error, BULK_SESSION_SOURCE_CHANGED_ERROR) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn rewrite_provider_line(line: &str, target: &str) -> Option<String> {
+    let mut record = parse_session_meta_record(line)?;
+    let payload = record.get_mut("payload")?.as_object_mut()?;
+    if payload.get("model_provider").and_then(Value::as_str) == Some(target) {
+        return None;
+    }
+    payload.insert("model_provider".to_owned(), json!(target));
+    Some(record.to_string())
+}
+
+fn plan_rollout_journal(
+    plan: &BulkSessionRewritePlan,
+    target_provider: &str,
+) -> std::io::Result<Option<JournalRollout>> {
+    let mut writer = HashingWriter::new(std::io::sink());
+    let (before, before_bytes) = stream_rewrite_rollout_session_meta_providers(
+        &plan.path,
+        target_provider,
+        plan.history_offset,
+        &mut writer,
+    )?;
+    if before != plan.original_sha256 {
+        return Ok(None);
+    }
+    Ok(Some(JournalRollout {
+        path: plan.path.clone(),
+        recovery_path: None,
+        before_sha256: before,
+        after_sha256: writer.sha256_hex(),
+        before_bytes: Some(before_bytes),
+        after_bytes: Some(writer.bytes_written()),
+        history_offset: plan.history_offset,
+        original_meta_lines: plan.original_session_meta_lines.clone(),
+        original_mtime: plan.original_mtime,
+        applied: None,
+        restored: false,
+    }))
 }
 
 fn stream_rewrite_rollout_session_meta_providers<W: Write>(
     path: &Path,
     target_provider: &str,
-    writer: &mut W,
-) -> std::io::Result<String> {
-    stream_rewrite_rollout_session_meta_providers_with_len(path, target_provider, writer)
-        .map(|(sha256, _)| sha256)
-}
-
-fn stream_rewrite_rollout_session_meta_providers_with_len<W: Write>(
-    path: &Path,
-    target_provider: &str,
+    history_offset: Option<u64>,
     writer: &mut W,
 ) -> std::io::Result<(String, u64)> {
     let mut reader = rollout::reader(path)?;
@@ -5407,71 +5639,18 @@ fn stream_rewrite_rollout_session_meta_providers_with_len<W: Write>(
         hasher.update(line.as_bytes());
         total_bytes += line.len() as u64;
         let (record_line, line_ending) = split_line_ending(&line);
-        let mut rewritten = false;
-        if !record_line.trim().is_empty()
-            && let Ok(mut record) = serde_json::from_str::<Value>(record_line)
-            && record.get("type").and_then(Value::as_str) == Some("session_meta")
-            && let Some(payload) = record.get_mut("payload").and_then(Value::as_object_mut)
-            && payload.get("model_provider").and_then(Value::as_str) != Some(target_provider)
-        {
-            payload.insert("model_provider".to_string(), json!(target_provider));
-            serde_json::to_writer(&mut *writer, &record).map_err(std::io::Error::other)?;
+        if let Some(rewritten) = crate::rollout_rewrite::rewrite_line(
+            record_line,
+            rewrite_provider_line(record_line, target_provider),
+            history_offset,
+        ) {
+            writer.write_all(rewritten.as_bytes())?;
             writer.write_all(line_ending.as_bytes())?;
-            rewritten = true;
-        }
-        if !rewritten {
+        } else {
             writer.write_all(line.as_bytes())?;
         }
     }
     Ok((format!("{:x}", hasher.finalize()), total_bytes))
-}
-
-fn restore_bulk_session_rewrites(changes: &[AppliedBulkSessionRewrite]) -> anyhow::Result<()> {
-    let mut restore_errors = Vec::new();
-    for change in changes.iter().rev() {
-        if let Err(error) = restore_bulk_session_rewrite(change) {
-            restore_errors.push(format!("{}: {error:#}", change.plan.path.display()));
-        }
-    }
-    if !restore_errors.is_empty() {
-        return Err(anyhow::anyhow!(
-            "failed to restore {} rollout file(s): {}",
-            restore_errors.len(),
-            restore_errors.join("; ")
-        ));
-    }
-    Ok(())
-}
-
-fn restore_bulk_session_rewrite(change: &AppliedBulkSessionRewrite) -> anyhow::Result<()> {
-    if rollout_hash(&change.plan.path)? != change.rewritten_sha256 {
-        return Err(anyhow::anyhow!(
-            "rollout changed before rollback: {}",
-            change.plan.path.display()
-        ));
-    }
-
-    codex_plus_core::settings::atomic_write_with(&change.plan.path, |file| {
-        let (source_sha256, digest) = write_rollout_stream(&change.plan.path, file, |output| {
-            let mut writer = HashingWriter::new(BufWriter::new(output));
-            let source = stream_restore_rollout_session_meta_lines(
-                rollout::reader(&change.plan.path)?, &change.plan.original_session_meta_lines, &mut writer,
-            )?;
-            writer.flush()?;
-            Ok((source, writer.sha256_hex()))
-        })?;
-        if source_sha256 != change.rewritten_sha256
-            || rollout_hash(&change.plan.path)? != change.rewritten_sha256
-        {
-            return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
-        }
-        if digest != change.plan.original_sha256 {
-            return Err(std::io::Error::other("rollout rollback hash mismatch"));
-        }
-        Ok(())
-    })?;
-    restore_file_mtime(&change.plan.path, change.plan.original_mtime);
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5522,18 +5701,8 @@ fn is_valid_session_meta_line(record_line: &str) -> bool {
 fn parse_valid_session_meta_with_id(line: &str) -> anyhow::Result<(Value, String)> {
     let value: Value =
         serde_json::from_str(line).map_err(|_| anyhow::anyhow!("原始会话元数据不是有效 JSON"))?;
-    let id = (value.get("type").and_then(Value::as_str) == Some("session_meta"))
-        .then(|| {
-            value
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|payload| payload.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        })
-        .flatten()
+    let id = rollout::session_meta_id(&value)
+        .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("原始会话元数据缺少有效的 session_meta 或会话身份 id"))?;
     Ok((value, id))
 }
@@ -5557,9 +5726,10 @@ fn validate_original_meta_lines(original_meta_lines: &[String]) -> anyhow::Resul
     Ok(thread_id.unwrap())
 }
 
-fn verify_session_meta_pair_matches_except_provider(
+fn verify_session_meta_rewrite(
     original_line: &str,
     current_line: &str,
+    history_offset: Option<u64>,
 ) -> anyhow::Result<()> {
     let (mut original, original_id) = parse_valid_session_meta_with_id(original_line)?;
     let (mut current, current_id) = parse_valid_session_meta_with_id(current_line)?;
@@ -5573,9 +5743,14 @@ fn verify_session_meta_pair_matches_except_provider(
     if let Some(payload) = current.get_mut("payload").and_then(Value::as_object_mut) {
         payload.remove("model_provider");
     }
+    if let Some(offset) = history_offset
+        && original["payload"]["history_base"]["end_byte_offset"].is_u64()
+    {
+        original["payload"]["history_base"]["end_byte_offset"] = offset.into();
+    }
     anyhow::ensure!(
         original == current,
-        "会话元数据除 model_provider 外存在额外差异，已保留原文件"
+        "会话元数据与计划中的供应商和历史截止点变更不符，已保留原文件"
     );
     Ok(())
 }
@@ -5676,9 +5851,10 @@ fn analyze_recovery_rollout_stream<R: BufRead>(
                         before_meta_exact = false;
                     }
                     if after_meta_error.is_none()
-                        && let Err(error) = verify_session_meta_pair_matches_except_provider(
+                        && let Err(error) = verify_session_meta_rewrite(
                             original_line,
                             record_line,
+                            change.history_offset,
                         )
                     {
                         after_meta_error = Some(error.to_string());
@@ -5795,7 +5971,7 @@ fn analyze_recovery_rollout_stream<R: BufRead>(
 
 fn inspect_recovery_rollout_inner(
     change: &crate::sync_journal::JournalRollout,
-) -> anyhow::Result<(PathBuf, bool, RolloutRecoveryAction, Option<SystemTime>)> {
+) -> anyhow::Result<(PathBuf, RolloutRecoveryAction, Option<SystemTime>)> {
     let path = change.recovery_path.as_deref().unwrap_or(&change.path);
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -5809,14 +5985,15 @@ fn inspect_recovery_rollout_inner(
     })?;
     anyhow::ensure!(metadata.is_file(), "journal rollout is not a regular file");
     let current_mtime = metadata.modified().ok();
-    let is_zst = path.extension().is_some_and(|extension| extension == "zst");
-    let action = if is_zst {
-        let reader = zstd::stream::read::Decoder::new(File::open(path)?)?;
-        analyze_recovery_rollout_stream(BufReader::new(reader), change)?
-    } else {
-        analyze_recovery_rollout_stream(BufReader::new(File::open(path)?), change)?
-    };
-    Ok((path.to_path_buf(), is_zst, action, current_mtime))
+    if path.parent() != change.path.parent() && !change.path.try_exists()? {
+        let id = validate_original_meta_lines(&change.original_meta_lines)?;
+        anyhow::ensure!(
+            rollout::header(path)?.is_some_and(|meta| meta.id == id),
+            "归档分片与恢复记录中的会话身份不符"
+        );
+    }
+    let action = analyze_recovery_rollout_stream(rollout::reader(path)?, change)?;
+    Ok((path.to_path_buf(), action, current_mtime))
 }
 
 pub(crate) fn inspect_recovery_rollout(
@@ -5838,7 +6015,7 @@ fn restore_recovery_rollout_with_hook<F>(
 where
     F: FnMut() -> std::io::Result<()>,
 {
-    let (path, is_zst, action, current_mtime) = inspect_recovery_rollout_inner(change)?;
+    let (path, action, current_mtime) = inspect_recovery_rollout_inner(change)?;
     let (expected_current_sha256, prefix_bytes, restore_original_mtime) = match action {
         RolloutRecoveryAction::ExactBefore { .. }
         | RolloutRecoveryAction::BeforeWithAppend { .. } => return Ok(()),
@@ -5852,36 +6029,11 @@ where
         } => (current_sha256, prefix_bytes, false),
     };
 
-    if is_zst {
-        let decoded_hash =
-            || sha256_reader(zstd::stream::read::Decoder::new(File::open(&path)?)?);
-        codex_plus_core::settings::atomic_write_with(&path, |file| {
-            let reader = zstd::stream::read::Decoder::new(File::open(&path)?)?;
-            let mut encoder = zstd::stream::write::Encoder::new(file, 0)?;
+    codex_plus_core::settings::atomic_write_with(&path, |file| {
+        let source = write_rollout_stream(&path, file, |output| {
+            let mut writer = BufWriter::new(output);
             let source = stream_restore_rollout_prefix_and_copy_suffix(
-                BufReader::new(reader),
-                prefix_bytes,
-                &change.original_meta_lines,
-                &change.before_sha256,
-                change.before_bytes,
-                &mut encoder,
-            )?;
-            encoder.finish()?;
-            before_commit_check()?;
-            if source != expected_current_sha256
-                || decoded_hash()? != expected_current_sha256
-                || (change.path != path && change.path.try_exists()?)
-                || !fs::symlink_metadata(&path)?.is_file()
-            {
-                return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
-            }
-            Ok(())
-        })?;
-    } else {
-        codex_plus_core::settings::atomic_write_with(&path, |file| {
-            let mut writer = BufWriter::new(file);
-            let source = stream_restore_rollout_prefix_and_copy_suffix(
-                BufReader::new(File::open(&path)?),
+                rollout::reader(&path)?,
                 prefix_bytes,
                 &change.original_meta_lines,
                 &change.before_sha256,
@@ -5889,16 +6041,20 @@ where
                 &mut writer,
             )?;
             writer.flush()?;
-            before_commit_check()?;
-            if source != expected_current_sha256
-                || sha256_file(&path)? != expected_current_sha256
-                || !fs::symlink_metadata(&path)?.is_file()
-            {
-                return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
-            }
-            Ok(())
+            Ok(source)
         })?;
-    }
+        before_commit_check()?;
+        if source != expected_current_sha256
+            || rollout_hash(&path)? != expected_current_sha256
+            || !fs::symlink_metadata(&path)?.is_file()
+            || (change.path != path
+                && change.path.try_exists()?
+                && fs::canonicalize(&change.path)? != fs::canonicalize(&path)?)
+        {
+            return Err(std::io::Error::other(BULK_SESSION_SOURCE_CHANGED_ERROR));
+        }
+        Ok(())
+    })?;
 
     if restore_original_mtime {
         restore_file_mtime(&path, change.original_mtime);
@@ -5988,53 +6144,6 @@ fn stream_restore_rollout_prefix_and_copy_suffix<W: Write>(
     }
 
     Ok(format!("{:x}", source_hasher.finalize()))
-}
-
-fn stream_restore_rollout_session_meta_lines<W: Write>(
-    mut reader: impl BufRead,
-    original_session_meta_lines: &[String],
-    writer: &mut W,
-) -> std::io::Result<String> {
-    let mut line = String::new();
-    let mut hasher = Sha256::new();
-    let mut originals = original_session_meta_lines.iter();
-    let mut restored_session_meta_lines = 0usize;
-
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        hasher.update(line.as_bytes());
-        let (record_line, line_ending) = split_line_ending(&line);
-        let valid_session_meta = !record_line.trim().is_empty()
-            && serde_json::from_str::<Value>(record_line)
-                .ok()
-                .is_some_and(|record| {
-                    record.get("type").and_then(Value::as_str) == Some("session_meta")
-                        && record.get("payload").and_then(Value::as_object).is_some()
-                });
-        if valid_session_meta {
-            let Some(original_line) = originals.next() else {
-                return Err(std::io::Error::other(
-                    "rollout session metadata count changed before rollback",
-                ));
-            };
-            writer.write_all(original_line.as_bytes())?;
-            writer.write_all(line_ending.as_bytes())?;
-            restored_session_meta_lines += 1;
-        } else {
-            writer.write_all(line.as_bytes())?;
-        }
-    }
-    if originals.next().is_some()
-        || restored_session_meta_lines != original_session_meta_lines.len()
-    {
-        return Err(std::io::Error::other(
-            "rollout session metadata count changed before rollback",
-        ));
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -6173,75 +6282,6 @@ fn copy_file_with_sha256(source: &Path, destination: &Path) -> std::io::Result<S
     }
     writer.flush()?;
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn apply_session_changes(changes: &[SessionChange]) -> anyhow::Result<AppliedSessionChanges> {
-    let mut applied = AppliedSessionChanges::default();
-    for change in changes {
-        match replace_session_text_if_unchanged(
-            &change.path,
-            &change.original_text,
-            &change.next_text,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                applied
-                    .skipped_locked_rollout_files
-                    .push(change.path.clone());
-                continue;
-            }
-            Err(error) if is_locked_io_error(&error) => {
-                applied
-                    .skipped_locked_rollout_files
-                    .push(change.path.clone());
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        restore_file_mtime(&change.path, change.original_mtime);
-        applied.changes.push(change.clone());
-    }
-    Ok(applied)
-}
-
-fn replace_session_text_if_unchanged(
-    path: &Path,
-    expected_text: &str,
-    next_text: &str,
-) -> std::io::Result<bool> {
-    let mut file = open_session_file_for_update(path)?;
-    file.try_lock()?;
-    let mut current_text = String::new();
-    file.read_to_string(&mut current_text)?;
-    if current_text != expected_text {
-        return Ok(false);
-    }
-
-    file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(next_text.as_bytes())?;
-    file.flush()?;
-
-    file.seek(SeekFrom::Start(0))?;
-    let mut persisted_text = String::new();
-    file.read_to_string(&mut persisted_text)?;
-    if persisted_text != next_text {
-        return Err(std::io::Error::other(
-            "rollout changed while provider metadata was being written",
-        ));
-    }
-    Ok(true)
-}
-
-fn open_session_file_for_update(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0);
-    }
-    options.open(path)
 }
 
 fn restore_file_mtime(path: &Path, mtime: Option<SystemTime>) {
@@ -6403,112 +6443,6 @@ fn subagent_filter(db: &Connection, id_expr: &str) -> anyhow::Result<String> {
     }
 }
 
-fn remote_control_catalog_recovery_thread_ids(
-    paths: &[PathBuf],
-    target_provider: &str,
-    requested_thread_ids: &HashSet<String>,
-) -> anyhow::Result<HashSet<String>> {
-    let mut known_thread_ids = HashSet::new();
-    let mut ready_thread_ids = HashSet::new();
-    let mut has_local_catalog = false;
-    for path in paths {
-        if !path.exists() {
-            continue;
-        }
-        let db = open_sqlite_read_only(path)?;
-        let thread_columns = table_columns(&db, "threads")?;
-        if thread_columns.contains("id") {
-            let mut stmt = db.prepare("SELECT id FROM threads WHERE COALESCE(id, '') <> ''")?;
-            for item in stmt.query_map([], |row| row.get::<_, String>(0))? {
-                let thread_id = item?;
-                if requested_thread_ids.contains(&thread_id) {
-                    known_thread_ids.insert(thread_id);
-                }
-            }
-        }
-
-        let catalog_columns = table_columns(&db, "local_thread_catalog")?;
-        if !catalog_columns.contains("thread_id") {
-            continue;
-        }
-        let Some(host_id) = local_catalog_host_id(&db)? else {
-            continue;
-        };
-        has_local_catalog = true;
-        let provider_expr = if catalog_columns.contains("model_provider") {
-            "COALESCE(model_provider, '')"
-        } else {
-            "''"
-        };
-        let missing_expr = if catalog_columns.contains("missing_candidate") {
-            "COALESCE(missing_candidate, 0)"
-        } else {
-            "0"
-        };
-        let host_filter = if catalog_columns.contains("host_id") {
-            " AND host_id COLLATE BINARY = ?1"
-        } else {
-            " AND ?1 = ?1"
-        };
-        let sql = format!(
-            "SELECT thread_id, {provider_expr}, {missing_expr} FROM local_thread_catalog WHERE COALESCE(thread_id, '') <> ''{host_filter}"
-        );
-        let mut stmt = db.prepare(&sql)?;
-        for item in stmt.query_map([host_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })? {
-            let (thread_id, provider, missing_candidate) = item?;
-            if requested_thread_ids.contains(&thread_id)
-                && provider == target_provider
-                && missing_candidate == 0
-            {
-                ready_thread_ids.insert(thread_id);
-            }
-        }
-    }
-    if !has_local_catalog {
-        return Ok(HashSet::new());
-    }
-    known_thread_ids.retain(|thread_id| !ready_thread_ids.contains(thread_id));
-    Ok(known_thread_ids)
-}
-
-fn rollout_thread_provider_state(text: &str) -> Option<(String, HashSet<String>)> {
-    let mut thread_id = None;
-    let mut providers = HashSet::new();
-    for segment in text.split_inclusive('\n') {
-        let (line, _) = split_line_ending(segment);
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if record.get("type").and_then(Value::as_str) != Some("session_meta") {
-            continue;
-        }
-        let Some(payload) = record.get("payload").and_then(Value::as_object) else {
-            continue;
-        };
-        if thread_id.is_none() {
-            thread_id = payload
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .map(ToString::to_string);
-        }
-        providers.insert(
-            payload
-                .get("model_provider")
-                .and_then(Value::as_str)
-                .unwrap_or("(missing)")
-                .to_string(),
-        );
-    }
-    thread_id.map(|thread_id| (thread_id, providers))
-}
-
 fn provider_update_thread_ids(
     db: &Connection,
     table: &str,
@@ -6516,7 +6450,11 @@ fn provider_update_thread_ids(
     target_provider: &str,
     excluded_thread_ids: &HashSet<String>,
 ) -> anyhow::Result<Vec<String>> {
-    let scope = if table == "local_thread_catalog" { local_catalog_scope(db, &table_columns(db, table)?)? } else { "" };
+    let scope = if table == "local_thread_catalog" {
+        local_catalog_scope(db, &table_columns(db, table)?)?
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT DISTINCT {id_column} FROM {table} WHERE COALESCE({id_column}, '') <> '' AND COALESCE(model_provider, '') <> ?1{scope}"
     );
@@ -6532,27 +6470,23 @@ fn provider_update_thread_ids(
 }
 
 fn count_sqlite_updates(
-    path: &Path,
+    db: &Connection,
     target_provider: &str,
     user_event_thread_ids: &HashSet<String>,
     cwd_by_thread_id: &HashMap<String, String>,
     excluded_thread_ids: &HashSet<String>,
 ) -> anyhow::Result<usize> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let db = open_sqlite_read_only(path)?;
-    let columns = table_columns(&db, "threads")?;
-    let catalog_columns = table_columns(&db, "local_thread_catalog")?;
+    let columns = table_columns(db, "threads")?;
+    let catalog_columns = table_columns(db, "local_thread_catalog")?;
     let mut total = 0;
     if columns.contains("id") && columns.contains("model_provider") {
         total +=
-            provider_update_thread_ids(&db, "threads", "id", target_provider, excluded_thread_ids)?
+            provider_update_thread_ids(db, "threads", "id", target_provider, excluded_thread_ids)?
                 .len();
     }
     if catalog_columns.contains("thread_id") && catalog_columns.contains("model_provider") {
         total += provider_update_thread_ids(
-            &db,
+            db,
             "local_thread_catalog",
             "thread_id",
             target_provider,
@@ -6596,8 +6530,11 @@ fn count_sqlite_updates_for_paths(
 ) -> anyhow::Result<usize> {
     let mut total = 0;
     for path in paths {
+        if !path.try_exists()? {
+            continue;
+        }
         total += count_sqlite_updates(
-            path,
+            &open_sqlite_read_only(path)?,
             target_provider,
             user_event_thread_ids,
             cwd_by_thread_id,
@@ -6605,6 +6542,46 @@ fn count_sqlite_updates_for_paths(
         )?;
     }
     Ok(total)
+}
+
+/// 原生库可安装兼容触发器。RAISE(IGNORE) 和 AFTER 触发器改回旧值都不视为成功。
+fn checked_thread_update(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    value: &dyn ToSql,
+    thread_id: &str,
+    scope: &str,
+) -> anyhow::Result<usize> {
+    let id = if table == "threads" {
+        "id"
+    } else {
+        "thread_id"
+    };
+    let filter = format!("{id} = ?2{scope}");
+    let differs = format!("{column} COLLATE BINARY IS NOT ?1");
+    let mut inspect = db.prepare_cached(&format!(
+        "SELECT COUNT(*), COUNT(CASE WHEN {differs} THEN 1 END) FROM {table} WHERE {filter}"
+    ))?;
+    let mut counts = || {
+        inspect.query_row((value, thread_id), |row| {
+            Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
+        })
+    };
+    let (total, expected) = counts()?;
+    if expected == 0 {
+        return Ok(0);
+    }
+    let affected = db
+        .prepare_cached(&format!(
+            "UPDATE {table} SET {column} = ?1 WHERE {filter} AND {differs}"
+        ))?
+        .execute((value, thread_id))?;
+    anyhow::ensure!(
+        affected == expected && counts()? == (total, 0),
+        "SQLite did not apply the planned {table}.{column} update"
+    );
+    Ok(affected)
 }
 
 fn apply_sqlite_update(
@@ -6621,7 +6598,7 @@ fn apply_sqlite_update(
     let mut db = open_sqlite_read_write(path)?;
     let columns = table_columns(&db, "threads")?;
     let catalog_columns = table_columns(&db, "local_thread_catalog")?;
-    if !columns.contains("model_provider") && !catalog_columns.contains("model_provider") {
+    if !columns.contains("id") && !catalog_columns.contains("thread_id") {
         return Ok(SqliteUpdateCounts::default());
     }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -6630,14 +6607,19 @@ fn apply_sqlite_update(
     } else {
         None
     };
+    let initial_changes = tx.total_changes();
     let mut counts = SqliteUpdateCounts::default();
     if columns.contains("id") && columns.contains("model_provider") {
         for thread_id in
             provider_update_thread_ids(&tx, "threads", "id", target_provider, excluded_thread_ids)?
         {
-            counts.provider_rows += tx.execute(
-                "UPDATE threads SET model_provider = ?1 WHERE id = ?2 AND COALESCE(model_provider, '') <> ?1",
-                (target_provider, thread_id),
+            counts.provider_rows += checked_thread_update(
+                &tx,
+                "threads",
+                "model_provider",
+                &target_provider,
+                &thread_id,
+                "",
             )?;
         }
     }
@@ -6650,9 +6632,13 @@ fn apply_sqlite_update(
             target_provider,
             excluded_thread_ids,
         )? {
-            counts.provider_rows += tx.execute(
-                &format!("UPDATE local_thread_catalog SET model_provider = ?1 WHERE thread_id = ?2 AND COALESCE(model_provider, '') <> ?1{scope}"),
-                (target_provider, thread_id),
+            counts.provider_rows += checked_thread_update(
+                &tx,
+                "local_thread_catalog",
+                "model_provider",
+                &target_provider,
+                &thread_id,
+                scope,
             )?;
         }
     }
@@ -6661,10 +6647,8 @@ fn apply_sqlite_update(
             if excluded_thread_ids.contains(thread_id) {
                 continue;
             }
-            counts.user_event_rows += tx.execute(
-                "UPDATE threads SET has_user_event = 1 WHERE id = ?1 AND COALESCE(has_user_event, 0) <> 1",
-                [thread_id],
-            )?;
+            counts.user_event_rows +=
+                checked_thread_update(&tx, "threads", "has_user_event", &1, thread_id, "")?;
         }
     }
     if columns.contains("cwd") {
@@ -6672,11 +6656,21 @@ fn apply_sqlite_update(
             if excluded_thread_ids.contains(thread_id) {
                 continue;
             }
-            counts.cwd_rows += tx.execute(
-                "UPDATE threads SET cwd = ?1 WHERE id = ?2 AND COALESCE(cwd, '') <> ?1",
-                (cwd, thread_id),
-            )?;
+            counts.cwd_rows += checked_thread_update(&tx, "threads", "cwd", cwd, thread_id, "")?;
         }
+    }
+    // 后续列的触发器也可能把早先确认过的供应商改回去。仅在发生额外写入时重查整批目标。
+    if tx.total_changes() - initial_changes > counts.total() as u64 {
+        anyhow::ensure!(
+            count_sqlite_updates(
+                &tx,
+                target_provider,
+                user_event_thread_ids,
+                cwd_by_thread_id,
+                excluded_thread_ids,
+            )? == 0,
+            "SQLite triggers reverted a planned thread update"
+        );
     }
     if let Some(journal) = journal {
         journal.commit(tx, before.unwrap(), path)?;
@@ -6708,119 +6702,97 @@ fn apply_sqlite_update_for_paths(
     Ok(total)
 }
 
-fn apply_remote_control_recovery_sqlite_updates(
+fn remote_catalog_aligned(
+    home: &Path,
     paths: &[PathBuf],
-    target_provider: &str,
-    thread_ids: &HashSet<String>,
-) -> anyhow::Result<SqliteUpdateCounts> {
-    let mut counts = SqliteUpdateCounts::default();
+    target: &str,
+    thread_id: &str,
+) -> anyhow::Result<bool> {
+    let ids = HashSet::from([thread_id.to_owned()]);
+    let plan = collect_catalog_repair_plan(home, paths, target, Some(&ids))?;
     for path in paths {
-        if !path.exists() {
-            continue;
-        }
-        let mut db = open_sqlite_read_write(path)?;
-        let thread_columns = table_columns(&db, "threads")?;
-        let catalog_columns = table_columns(&db, "local_thread_catalog")?;
-        let local_host_id = if catalog_columns.contains("thread_id") {
-            local_catalog_host_id(&db)?
-        } else {
-            None
-        };
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if thread_columns.contains("id") && thread_columns.contains("model_provider") {
-            for thread_id in thread_ids {
-                counts.provider_rows += tx.execute(
-                    "UPDATE threads SET model_provider = ?1 WHERE id = ?2 AND model_provider = ?3",
-                    (target_provider, thread_id, DEFAULT_PROVIDER),
-                )?;
-            }
-        }
-        if catalog_columns.contains("thread_id")
-            && catalog_columns.contains("model_provider")
-            && local_host_id.is_some()
-        {
-            let host_id = local_host_id.as_deref().unwrap_or("local");
-            let host_filter = if catalog_columns.contains("host_id") {
-                " AND host_id COLLATE BINARY = ?3"
-            } else {
-                " AND ?3 = ?3"
-            };
-            for thread_id in thread_ids {
-                let sql = format!(
-                    "UPDATE local_thread_catalog SET model_provider = ?1 WHERE thread_id = ?2{host_filter} AND model_provider = ?4"
-                );
-                counts.provider_rows += tx.execute(
-                    &sql,
-                    (target_provider, thread_id, host_id, DEFAULT_PROVIDER),
-                )?;
-                if catalog_columns.contains("missing_candidate") {
-                    let sql = format!(
-                        "UPDATE local_thread_catalog SET missing_candidate = 0 WHERE thread_id = ?1{} AND COALESCE(missing_candidate, 0) <> 0",
-                        if catalog_columns.contains("host_id") {
-                            " AND host_id COLLATE BINARY = ?2"
-                        } else {
-                            " AND ?2 = ?2"
-                        }
-                    );
-                    tx.execute(&sql, (thread_id, host_id))?;
-                }
-            }
-        }
-        tx.commit()?;
-    }
-    Ok(counts)
-}
-
-fn apply_remote_control_catalog_updates(
-    paths: &[PathBuf],
-    target_provider: &str,
-    thread_ids: &HashSet<String>,
-) -> anyhow::Result<usize> {
-    let mut total = 0;
-    for path in paths {
-        if !path.exists() {
-            continue;
-        }
-        let mut db = open_sqlite_read_write(path)?;
+        let db = open_sqlite_read_only(path)?;
         let columns = table_columns(&db, "local_thread_catalog")?;
         if !columns.contains("thread_id") || !columns.contains("model_provider") {
             continue;
         }
-        let Some(host_id) = local_catalog_host_id(&db)? else {
-            continue;
-        };
-        let host_filter = if columns.contains("host_id") {
-            " AND host_id COLLATE BINARY = ?3"
+        let scope = local_catalog_scope(&db, &columns)?;
+        let missing = if columns.contains("missing_candidate") {
+            " OR COALESCE(missing_candidate, 0) <> 0"
         } else {
-            " AND ?3 = ?3"
+            ""
         };
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for thread_id in thread_ids {
-            let sql = format!(
-                "UPDATE local_thread_catalog SET model_provider = ?1{} WHERE thread_id = ?2{} AND COALESCE(model_provider, '') <> ?1",
-                if columns.contains("missing_candidate") {
-                    ", missing_candidate = 0"
-                } else {
-                    ""
-                },
-                host_filter
-            );
-            total += tx.execute(&sql, (target_provider, thread_id, &host_id))?;
-            if columns.contains("missing_candidate") {
-                let sql = format!(
-                    "UPDATE local_thread_catalog SET missing_candidate = 0 WHERE thread_id = ?1{} AND COALESCE(missing_candidate, 0) <> 0",
-                    if columns.contains("host_id") {
-                        " AND host_id COLLATE BINARY = ?2"
-                    } else {
-                        " AND ?2 = ?2"
-                    }
-                );
-                tx.execute(&sql, (thread_id, &host_id))?;
-            }
+        let (total, mismatched): (usize, usize) = db.query_row(
+            &format!("SELECT COUNT(*), COUNT(CASE WHEN model_provider COLLATE BINARY IS NOT ?1{missing} THEN 1 END)
+                      FROM local_thread_catalog WHERE thread_id = ?2{scope}"),
+            (target, thread_id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if mismatched > 0
+            || (total == 0
+                && catalog_supports_repair(&columns)
+                && plan.threads.contains_key(thread_id)
+                && local_catalog_host_id(&db)?.is_some())
+        {
+            return Ok(false);
         }
-        tx.commit()?;
     }
-    Ok(total)
+    Ok(true)
+}
+
+fn apply_remote_control_recovery_sqlite_updates(
+    scope: &RemoteControlScope,
+    target: &str,
+    thread_id: &str,
+    journal: &mut SyncJournal,
+) -> anyhow::Result<SqliteUpdateCounts> {
+    let mut counts = SqliteUpdateCounts::default();
+    for path in &scope.paths {
+        let mut db = open_sqlite_read_write(path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = SqliteSnapshot::capture(&tx)?;
+        // 在同一写事务中核对归档状态、原供应商和登记路径。只处理已验证的正文及其本机目录。
+        let registration = remote_registration(&tx, thread_id)?;
+        anyhow::ensure!(
+            registration.as_ref() == scope.active.get(path),
+            "remote control thread registration changed"
+        );
+        if registration.is_some() {
+            counts.provider_rows +=
+                checked_thread_update(&tx, "threads", "model_provider", &target, thread_id, "")?;
+        }
+        counts.provider_rows += update_remote_catalog(&tx, target, thread_id)?;
+        journal.commit(tx, before, path)?;
+    }
+    Ok(counts)
+}
+
+fn update_remote_catalog(db: &Connection, target: &str, thread_id: &str) -> anyhow::Result<usize> {
+    let columns = table_columns(db, "local_thread_catalog")?;
+    if !columns.contains("thread_id") || !columns.contains("model_provider") {
+        return Ok(0);
+    }
+    let host = local_catalog_scope(db, &columns)?;
+    // 切换配置期间目录可能已经被另一供应商投影。以本次入队目标和已核对的主表为准。
+    let changed = checked_thread_update(
+        db,
+        "local_thread_catalog",
+        "model_provider",
+        &target,
+        thread_id,
+        host,
+    )?;
+    if columns.contains("missing_candidate") {
+        checked_thread_update(
+            db,
+            "local_thread_catalog",
+            "missing_candidate",
+            &0,
+            thread_id,
+            host,
+        )?;
+    }
+    Ok(changed)
 }
 
 fn count_local_thread_catalog_repairs(
@@ -7815,6 +7787,14 @@ fn pending_recovery_result(home: &Path, target_provider: &str) -> Option<Provide
     Some(blocked)
 }
 
+/// 取得生命周期锁后、改变正文或索引前检查。进程退出会释放锁，但未提交的日志仍依赖原件。
+pub(crate) fn ensure_no_pending_recovery(home: &Path) -> anyhow::Result<()> {
+    if let Some(path) = pending_recovery_journal(home) {
+        return Err(pending_recovery_error(&path));
+    }
+    Ok(())
+}
+
 fn pending_recovery_error(path: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "Provider sync recovery is pending: {}。请在 Codex++ 管理器的会话维护中点击「恢复未完成修复」，完成后重试当前会话。",
@@ -7837,11 +7817,11 @@ fn thread_rollout_recovery_blocked_error(path: &Path, reason: &anyhow::Error) ->
 fn resolve_or_block_recovery_journals_for_thread_prepare(
     home: &Path,
     thread_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<SessionWriterLocks>> {
     let root = home.join("backups_state/provider-sync");
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(pending_recovery_error(&root)),
     };
 
@@ -7911,6 +7891,14 @@ fn resolve_or_block_recovery_journals_for_thread_prepare(
         candidates.push((journal_path, loaded));
     }
 
+    let Some((first_path, _)) = candidates.first() else {
+        return Ok(None);
+    };
+    let mut writers = SessionWriterLocks::acquire(home)
+        .map_err(|error| thread_rollout_recovery_blocked_error(first_path, &error.into()))?;
+    writers
+        .lock_thread(thread_id)
+        .map_err(|error| thread_rollout_recovery_blocked_error(first_path, &error.into()))?;
     // 先完成全部只读安全分析；任一候选存在冲突即中止，不提前改写其他文件。
     for (journal_path, journal) in &candidates {
         journal
@@ -7922,7 +7910,7 @@ fn resolve_or_block_recovery_journals_for_thread_prepare(
             .resolve_thread_rollouts_for_prepare(thread_id)
             .map_err(|error| thread_rollout_recovery_blocked_error(&journal_path, &error))?;
     }
-    Ok(())
+    Ok(Some(writers))
 }
 
 /// 返回未完成/无法确认安全的恢复位置；namespace 本身不可读时返回该目录供诊断。
@@ -8651,17 +8639,21 @@ mod rollback_tests {
         let original_sha256 = sha256_file(&rollout).unwrap();
         fs::write(&rollout, &rewritten).unwrap();
         let rewritten_sha256 = sha256_file(&rollout).unwrap();
-        let change = AppliedBulkSessionRewrite {
-            plan: BulkSessionRewritePlan {
-                path: rollout.clone(),
-                original_sha256,
-                original_mtime: None,
-                original_session_meta_lines: vec![incorrect_meta.to_string()],
-            },
-            rewritten_sha256,
+        let change = JournalRollout {
+            path: rollout.clone(),
+            recovery_path: None,
+            before_sha256: original_sha256,
+            after_sha256: rewritten_sha256,
+            before_bytes: None,
+            after_bytes: None,
+            original_mtime: None,
+            original_meta_lines: vec![incorrect_meta.to_string()],
+            history_offset: None,
+            applied: Some(true),
+            restored: false,
         };
 
-        let error = restore_bulk_session_rewrite(&change).unwrap_err();
+        let error = restore_recovery_rollout(&change).unwrap_err();
 
         assert!(
             error
@@ -8710,6 +8702,7 @@ mod rollback_tests {
                 after_sha256: q_sha.clone(),
                 before_bytes: Some(p_text.len() as u64),
                 after_bytes: Some(q_text.len() as u64),
+                history_offset: None,
                 original_meta_lines: vec![meta_before.to_string()],
                 original_mtime: None,
                 applied: None,
@@ -9663,8 +9656,8 @@ mod deleted_thread_tombstone_tests {
               cwd, source_kind, source_detail, model_provider, git_branch,
               observation_sequence, missing_candidate, thread_source)
              VALUES ('local', ?1, ?1, 100.0, 200.0, 'C:/workspace', 'vscode', ?2,
-                     'custom', 'main', 1, 0, 'user')",
-            rusqlite::params![thread_id, ""],
+                     ?3, 'main', 1, 0, 'user')",
+            rusqlite::params![thread_id, "", provider],
         )
         .unwrap();
     }

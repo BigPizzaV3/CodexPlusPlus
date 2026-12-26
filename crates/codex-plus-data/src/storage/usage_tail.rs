@@ -5,6 +5,7 @@ use super::{
 };
 use codex_plus_core::rollout_read_cache::{RolloutReadCache, change_stamp};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Seek, SeekFrom};
@@ -52,10 +53,28 @@ fn read_window(file: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>
     Ok(bytes)
 }
 
-pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>> {
+/// Zstd 不能按解压后的字节偏移 seek。只解压一次，滑动保留上限窗口和前一个分隔字节。
+fn compressed_tail(file: &mut File, len: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    file.rewind()?;
+    let mut reader = zstd::stream::read::Decoder::new(file.take(len))?;
+    let mut bytes = VecDeque::new();
+    let mut total = 0;
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok((bytes.into(), total));
+        }
+        let excess = (bytes.len() + n).saturating_sub(USAGE_TAIL_MAX_BYTES as usize + 1);
+        bytes.drain(..excess);
+        bytes.extend(&chunk[..n]);
+        total += n as u64;
+    }
+}
+
+pub(super) fn read_rollout_usage_tail(path: &Path, mut file: File) -> anyhow::Result<Vec<Value>> {
     let slot = SLOTS.slot(path);
     let mut recent = slot.lock().unwrap_or_else(|err| err.into_inner());
-    let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let len = metadata.len();
     let stamp = Stamp::read(&file, &metadata);
@@ -70,12 +89,24 @@ pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>>
         }
     }
     *recent = None;
+    let decoded = if crate::rollout::compressed(path) {
+        Some(compressed_tail(&mut file, len)?)
+    } else {
+        None
+    };
+    let decoded_len = decoded.as_ref().map_or(len, |(_, total)| *total);
     let mut window = USAGE_TAIL_INITIAL_BYTES;
     loop {
-        let start = len.saturating_sub(window);
+        let start = decoded_len.saturating_sub(window);
         // 多看一个分隔字节：窗口正好从完整行开始时，只丢弃前面的换行。
-        let bytes = read_window(&mut file, start.saturating_sub(1), len)?;
-        let events = parse_rollout_usage_window(&bytes, start, USAGE_TAIL_EVENT_LIMIT);
+        let raw;
+        let bytes = if let Some((tail, _)) = &decoded {
+            &tail[tail.len().saturating_sub(window as usize + 1)..]
+        } else {
+            raw = read_window(&mut file, start.saturating_sub(1), len)?;
+            raw.as_slice()
+        };
+        let events = parse_rollout_usage_window(bytes, start, USAGE_TAIL_EVENT_LIMIT);
         // 至少两条事件和真实轮次边界才能计算输出吞吐。累计量不能代替轮次。
         let latest_turn_known = events
             .last()
@@ -87,10 +118,16 @@ pub(super) fn read_rollout_usage_tail(path: &Path) -> anyhow::Result<Vec<Value>>
                     event[*key].as_str().is_none_or(|text| text.len() <= 256)
                 }))
             {
+                let checksum = if decoded.is_some() {
+                    let tail = read_window(&mut file, len.saturating_sub(PROBE as u64), len)?;
+                    HASHER.hash_one(&tail[..])
+                } else {
+                    HASHER.hash_one(&bytes[bytes.len().saturating_sub(PROBE)..])
+                };
                 *recent = Some(Recent {
                     stamp,
                     saved: Instant::now(),
-                    checksum: HASHER.hash_one(&bytes[bytes.len().saturating_sub(PROBE)..]),
+                    checksum,
                     events: events.clone(),
                 });
             }

@@ -127,19 +127,26 @@
       .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error(r.status)); })
       .then(function (data) {
         var all = data.releases || [];
-        if (all.length) {
-          var latest = "v" + all[0].version;
-          document.querySelectorAll("[data-site-version]").forEach(function (el) { el.textContent = latest; });
+        // 老版 releases.json 只有摘要列表，按版本后缀排除预发布。
+        var latest = data.latest;
+        if (latest === undefined) {
+          var stable = all.find(function (rel) { return !rel.prerelease && !String(rel.version).split("+")[0].includes("-"); });
+          latest = stable && stable.version;
         }
+        document.querySelectorAll("[data-site-version]").forEach(function (el) {
+          el.hidden = !latest;
+          el.textContent = latest ? "v" + latest : "";
+        });
         if (!list) return;
         var rels = all.slice(0, 3);
         if (!rels.length) return;
         list.textContent = "";
-        rels.forEach(function (rel, idx) {
+        rels.forEach(function (rel) {
           var version = String(rel && rel.version != null ? rel.version : "");
           var date = String(rel && rel.date != null ? rel.date : "");
+          var isLatest = version === latest && !rel.prerelease;
           var article = document.createElement("article");
-          article.className = "rel-card" + (idx === 0 ? " latest" : "");
+          article.className = "rel-card" + (isLatest ? " latest" : "");
 
           var head = document.createElement("div");
           head.className = "rel-head";
@@ -154,7 +161,7 @@
           dateEl.textContent = date;
           head.appendChild(dateEl);
 
-          if (idx === 0) {
+          if (isLatest) {
             var badge = document.createElement("span");
             badge.className = "rel-new";
             badge.textContent = EN ? "Latest" : "最新";
@@ -293,7 +300,8 @@
       topBox.innerHTML = "";
       grid.innerHTML = "";
       c.top.slice(0, 1).forEach(function (ad) { topBox.appendChild(cardEl(ad, true)); });
-      c.ads.forEach(function (ad) { grid.appendChild(cardEl(ad, false)); });
+      // 只有首个有效置顶占用横幅，其余已去重的置顶项排在网格前面。
+      c.top.slice(1).concat(c.ads).forEach(function (ad) { grid.appendChild(cardEl(ad, false)); });
       status.textContent = c.top.length + c.ads.length ? "" : (EN ? "No active sponsors." : "暂无有效赞助商。");
     }
 
@@ -304,11 +312,11 @@
       return fetch(urls[idx] + "?v=" + Date.now(), {
         cache: "no-store", credentials: "omit", signal: controller.signal
       }).then(function (r) {
-        clearTimeout(timer);
         if (!r.ok) throw new Error(String(r.status));
         return r.json();
-      }).catch(function () {
+      }).finally(function () {
         clearTimeout(timer);
+      }).catch(function () {
         return tryFetch(urls, idx + 1);
       });
     }

@@ -137,6 +137,7 @@ fn task_roles_follow_work_type_and_can_be_selected_explicitly() {
 
 #[test]
 fn role_preview_requires_an_enabled_matching_target_and_approval() {
+    use codex_plus_core::agent_collaboration::RolePreview;
     use codex_plus_core::gateway::store::AgentRole;
 
     let temp = tempfile::tempdir().unwrap();
@@ -153,10 +154,26 @@ fn role_preview_requires_an_enabled_matching_target_and_approval() {
     let mut preview = request(&temp, "claude");
     assert!(store.submit_by_role(preview.clone()).is_err());
     preview.role = Some(AgentRole::Worker);
-    let task = store.submit_by_role(preview.clone()).unwrap();
+    let agent = config.agents.iter_mut().find(|a| a.id == "claude").unwrap();
+    let expected = RolePreview {
+        role: AgentRole::Worker,
+        agent: agent.clone(),
+        path: std::env::current_exe().unwrap().canonicalize().unwrap(),
+    };
+    let mut wrong_path = expected.clone();
+    wrong_path.path = temp.path().join("different-cli");
+    assert!(store.submit_by_role_with_preview(preview.clone(), Some(wrong_path)).is_err());
+    let task = store.submit_by_role_with_preview(preview.clone(), Some(expected.clone())).unwrap();
     assert!(task.requires_approval && task.role_mapped);
     assert_eq!(task.status, "awaiting_approval");
     assert!(!store.claim(&task.id).unwrap());
+
+    agent.model = "changed-after-preview".into();
+    store.save_config(config.clone()).unwrap();
+    let error = store
+        .submit_by_role_with_preview(preview.clone(), Some(expected))
+        .unwrap_err();
+    assert!(error.to_string().contains("已变化"));
 
     config.role_agents.insert("worker".into(), "deepseek".into());
     store.save_config(config).unwrap();
@@ -500,6 +517,8 @@ fn recent_history_does_not_hide_an_older_active_task() {
     enable(&store, &["codex", "claude"]);
     let active = store.submit(request(&temp, "codex")).unwrap();
     store.claim(&active.id).unwrap();
+    let parent = store.submit(request(&temp, "claude")).unwrap();
+    store.finish(&parent.id, "completed", "done", "", "native-1").unwrap();
     for _ in 0..55 {
         let task = store.submit(request(&temp, "claude")).unwrap();
         store.claim(&task.id).unwrap();
@@ -514,6 +533,16 @@ fn recent_history_does_not_hide_an_older_active_task() {
             .iter()
             .any(|task| task["id"] == active.id && task["status"] == "running")
     );
+    assert!(!tasks.iter().any(|task| task["id"] == parent.id));
+    let pinned = store.snapshot_with_task(Some(&parent.id)).unwrap();
+    assert_eq!(pinned["tasks"][50]["id"], parent.id);
+    let mut follow_up = request(&temp, "claude");
+    follow_up.continue_task_id = Some(parent.id.clone());
+    assert_eq!(store.submit(follow_up.clone()).unwrap().session_id, "native-1");
+    store.delete_tasks(std::slice::from_ref(&parent.id)).unwrap();
+    let pinned = store.snapshot_with_task(Some(&parent.id)).unwrap();
+    assert_eq!(pinned["tasks"].as_array().unwrap().len(), 50);
+    assert!(store.submit(follow_up).is_err());
 }
 
 #[test]

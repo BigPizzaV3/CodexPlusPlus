@@ -143,12 +143,116 @@ base_url = "https://b.example/v1"
 }
 
 #[test]
+fn failed_switch_restores_catalog_and_gate_until_successful_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "[features]\nmulti_agent_v2 = true\n").unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    let mut profile = pure_profile("a", "https://a.example/v1", "fixture-a");
+    profile.model_list = "original-one\noriginal-two".into();
+    profile.context_window = "200000".into();
+    profile.multi_agent = "v1".into();
+    let initial = BackendSettings {
+        active_relay_id: "a".into(),
+        relay_profiles: vec![profile],
+        ..BackendSettings::default()
+    };
+    switch_current_relay_profile(&store, &home, initial, "").unwrap();
+    let catalog = home.join("model-catalogs/a.json");
+    let gate = home.join("model-catalogs/multi-agent-gate.json");
+    let paths = [home.join("config.toml"), home.join("auth.json"), catalog.clone(), gate.clone()];
+    let snapshot = || paths.each_ref().map(|path| std::fs::read(path).unwrap());
+    let original = snapshot();
+    assert!(std::str::from_utf8(&original[2]).unwrap().contains("original-one"));
+
+    let mut next = store.load().unwrap();
+    let mut draft = pure_profile("a", "https://a.example/v1", "");
+    draft.auth_contents = "{}".into();
+    draft.model_list = "edited-one\nedited-two".into();
+    draft.context_window = "300000".into();
+    draft.multi_agent = "v2".into();
+    next.relay_profiles[0] = draft;
+    let error = switch_current_relay_profile(&store, &home, next.clone(), "a").unwrap_err();
+    assert!(error.to_string().contains("纯 API 配置写入后未检测到完整"));
+    assert!(snapshot() == original);
+    assert_eq!(std::fs::read_dir(home.join("model-catalogs")).unwrap().count(), 2);
+
+    next.relay_profiles[0].auth_contents = r#"{"OPENAI_API_KEY":"fixture-b"}"#.into();
+    switch_current_relay_profile(&store, &home, next, "a").unwrap();
+    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let config = config.parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(config["features"]["multi_agent_v2"].as_bool(), Some(true));
+    assert!(!gate.exists());
+    let active = std::path::Path::new(config["model_catalog_json"].as_str().unwrap());
+    assert_ne!(active, catalog);
+    assert_eq!(std::fs::read(&catalog).unwrap(), original[2]);
+    assert!(std::fs::read_to_string(active).unwrap().contains("edited-one"));
+}
+
+#[test]
+fn catalog_rollback_protects_external_config_and_catalog_edits() {
+    use codex_plus_core::relay_config::apply_relay_profile_with_preservation;
+
+    for edit_config in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config_path = home.join("config.toml");
+        let mut profile = pure_profile("a", "https://a.example/v1", "fixture");
+        profile.context_window = "200000".into();
+        profile.model_list = "original-one\noriginal-two".into();
+        apply_relay_profile_with_preservation(home, &profile, "", 57321, false).unwrap();
+        let original = std::fs::read_to_string(&config_path).unwrap();
+        profile.model_list = "edited-one\nedited-two".into();
+        let applied = apply_relay_profile_with_preservation(home, &profile, "", 57321, false).unwrap();
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        let doc = config.parse::<toml_edit::DocumentMut>().unwrap();
+        let active = std::path::Path::new(doc["model_catalog_json"].as_str().unwrap());
+        assert!(std::fs::read_to_string(active).unwrap().contains("edited-one"));
+        if edit_config {
+            let newer = format!("# 外部改动\n{config}");
+            std::fs::write(&config_path, &newer).unwrap();
+            assert!(applied.rollback_live().is_err());
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), newer);
+            assert!(std::fs::read_to_string(active).unwrap().contains("edited-one"));
+        } else {
+            let newer = r#"{"models":[{"slug":"external"}]}"#;
+            std::fs::write(active, newer).unwrap();
+            assert!(applied.rollback_live().is_err());
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(active).unwrap(), newer);
+        }
+    }
+}
+
+fn wait_for_pending_switch<T>(
+    root: &std::path::Path,
+    worker: &std::thread::ScopedJoinHandle<'_, T>,
+) -> bool {
+    use std::time::{Duration, Instant};
+
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("settings.json.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !worker.is_finished() && Instant::now() < deadline {
+        match fs2::FileExt::try_lock_shared(&settings_lock) {
+            Ok(()) => fs2::FileExt::unlock(&settings_lock).unwrap(),
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => return true,
+            Err(error) => panic!("settings lock: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
 fn switch_failure_preserves_writes_made_before_the_lock_and_prior_migration() {
     use codex_plus_core::codex_sqlite::{
         peek_pending_thread_model_migration_to, record_pending_thread_model_migration,
     };
-    use std::time::{Duration, Instant};
-
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("codex");
     std::fs::create_dir(&home).unwrap();
@@ -186,18 +290,12 @@ fn switch_failure_preserves_writes_made_before_the_lock_and_prior_migration() {
     fs2::FileExt::lock_exclusive(&lock).unwrap();
     let observed = std::thread::scope(|scope| {
         let worker = scope.spawn(|| switch_current_relay_profile(&store, &home, next, "a"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut observed = false;
-        while !worker.is_finished() && Instant::now() < deadline {
-            if store.load().is_ok_and(|settings| settings.active_relay_id == "b") {
-                observed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let observed = wait_for_pending_switch(temp.path(), &worker);
+        let pending = store.load().unwrap();
         let config_result = std::fs::write(home.join("config.toml"), &edited_config);
         let auth_result = std::fs::write(home.join("auth.json"), edited_auth);
         drop(lock);
+        assert_eq!(pending.active_relay_id, "a");
         config_result.unwrap();
         auth_result.unwrap();
         let error = worker.join().unwrap().unwrap_err();
@@ -222,6 +320,54 @@ fn switch_failure_preserves_writes_made_before_the_lock_and_prior_migration() {
         peek_pending_thread_model_migration_to(&home).as_deref(),
         Some("model-a")
     );
+}
+
+#[test]
+fn switch_backfills_edits_made_while_waiting_for_the_live_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    let old = pure_profile("a", "https://a.example/v1", "fixture-a");
+    let target = pure_profile("b", "https://b.example/v1", "fixture-b");
+    std::fs::write(home.join("config.toml"), &old.config_contents).unwrap();
+    std::fs::write(home.join("auth.json"), &old.auth_contents).unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    store
+        .save(&BackendSettings {
+            active_relay_id: "a".into(),
+            relay_profiles: vec![old.clone(), target],
+            relay_preserve_nonprovider_settings: false,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    let mut next = store.load().unwrap();
+    next.active_relay_id = "b".into();
+    let live_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join(".codex-plus-config.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&live_lock).unwrap();
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| switch_relay_profile_in_home(&store, &home, next, "a"));
+        let waiting = wait_for_pending_switch(temp.path(), &worker);
+        let pending = store.load().unwrap();
+        let edited = format!("model = 'concurrent-a'\n{}", old.config_contents);
+        std::fs::write(home.join("config.toml"), edited).unwrap();
+        drop(live_lock);
+        assert!(waiting);
+        assert_eq!(pending.active_relay_id, "a");
+        worker.join().unwrap().unwrap()
+    });
+    let mut back = store.load().unwrap();
+    assert_eq!(back, result.settings);
+    assert_eq!(back.active_relay_id, "b");
+    back.active_relay_id = "a".into();
+    switch_relay_profile_in_home(&store, &home, back, "b").unwrap();
+    let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert_eq!(config.parse::<toml_edit::DocumentMut>().unwrap()["model"].as_str(), Some("concurrent-a"));
 }
 
 #[test]
@@ -1048,7 +1194,10 @@ fn switch_restores_profiles_filtered_out_of_request() {
     let original = BackendSettings {
         active_relay_id: "deepseek".to_string(),
         relay_profiles: vec![
-            pure_profile("deepseek", "https://deepseek.example/v1", "sk-deepseek"),
+            RelayProfile {
+                model_list: "deepseek-chat".to_string(),
+                ..pure_profile("deepseek", "https://deepseek.example/v1", "sk-deepseek")
+            },
             pure_profile("openai", "https://openai.example/v1", "sk-openai"),
             aggregate_profile.clone(),
         ],

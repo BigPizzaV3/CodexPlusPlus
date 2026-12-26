@@ -42,7 +42,9 @@ pub async fn run_runner(node: &Path, runner: &str, input: &Value, limit: Duratio
 /// 按名字调用后台服务的 `service(name)`、以及处理回复的 `handleHostReply(message)`。运行器在 import
 /// 之后放一行 `/*HOST_CLIENT*/`，由 [`with_host_client`] 替换成这段代码。
 pub const HOST_CLIENT_JS: &str = r#"
-const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const write = (value, done) => process.stdout.write(JSON.stringify(value) + "\n", done);
+// 管道写入可能分多次完成，尤其是较长的工具结果。
+const finish = (value) => write({ final: value }, () => process.exit(0));
 // 向 Codex++ 发起宿主调用（例如只读会话查询），回复按 hostReply 对应。
 const hostPending = new Map();
 let hostSeq = 0;
@@ -58,7 +60,33 @@ const service = (name) => new Proxy({}, {
 });
 const withId = (method) => (id, options) => host("sessionQuery", method, { id, options: options ?? {} });
 const readSession = (id) => host("sessionQuery", "readSession", { id });
+const listEvents = withId("listEvents");
 const readEventsSince = (query) => host("sessionQuery", "readEventsSince", query ?? {});
+// 与页面订阅使用相同的起点。只从尾部回补能确认在订阅后写入的事件。
+const sessionCursorFromTail = async (id, since, current, previous) => {
+  const tail = await listEvents(id, { fromEnd: true, limit: 1, withCursor: true });
+  let page = Array.isArray(tail) ? tail : tail?.events;
+  if (!Array.isArray(page)) throw new Error("invalid event tail");
+  const end = page.length ? page[0].seq + 1 : 0;
+  if (previous && end >= previous.next) return previous;
+  let next = end;
+  while (next > 0 && current()) {
+    for (let i = page.length - 1; i >= 0; i--) {
+      const event = page[i];
+      if (event.seq !== next - 1) throw new Error("event sequence changed");
+      if (!(Date.parse(event.time) >= since)) break;
+      next--;
+    }
+    if (!next || next !== page[0].seq) break;
+    const limit = Math.min(next, 32);
+    page = await listEvents(id, { offset: next - limit, limit });
+    if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+  }
+  return { next, end, anchor: next === end ? tail.anchor : undefined };
+};
+const notifySessionSubscriber = (handler, ...args) => {
+  try { Promise.resolve(handler(...args)).catch(() => {}); } catch {}
+};
 // 把会话事件日志折叠成状态；apply(state, event) 返回 undefined 视为不变。
 const project = async (id, { init, apply } = {}) => {
   if (typeof apply !== "function") throw new Error("project 需要 apply(state, event)");
@@ -72,7 +100,7 @@ const sessionQuery = Object.freeze({
   filterSessions: (filters) => host("sessionQuery", "filterSessions", filters ?? {}),
   readSession,
   readTitle: (id) => host("sessionQuery", "readTitle", { id }),
-  listEvents: withId("listEvents"),
+  listEvents,
   filterEvents: withId("filterEvents"),
   readEvent: (query) => host("sessionQuery", "readEvent", query ?? {}),
   readEventsSince,
@@ -80,24 +108,45 @@ const sessionQuery = Object.freeze({
   // 订阅会话新事件（默认从当前末尾开始，每 intervalMs 增量读一次），返回撤销函数。
   observeSession(id, handler, options = {}) {
     let stopped = false;
-    let next = Number.isFinite(options.fromSeq) ? Number(options.fromSeq) : null;
+    let cursor = Number.isFinite(options.fromSeq) ? { next: Number(options.fromSeq), explicit: true } : null;
+    let since = Date.now();
     let timer = null;
     const interval = Math.max(500, Number(options.intervalMs) || 2000);
+    const current = () => !stopped;
     const tick = async () => {
       if (stopped) return;
+      let delay = interval;
       try {
-        if (next === null) {
-          const tail = await host("sessionQuery", "listEvents", { id, options: { fromEnd: true, limit: 1 } });
-          next = tail.length ? tail[0].seq + 1 : 0;
+        if (!cursor) {
+          cursor = await sessionCursorFromTail(id, Infinity, current);
         } else {
-          for (const event of await readEventsSince({ sessionId: id, seq: next, limit: 200 })) {
-            if (stopped) return;
-            next = event.seq + 1;
-            try { handler(event); } catch {}
+          const page = await readEventsSince({ sessionId: id, seq: cursor.next, limit: 200, withCursor: true, anchor: cursor.anchor });
+          if (stopped) return;
+          const events = Array.isArray(page) ? page : page.events;
+          const checkTail = Array.isArray(page) ? !events.length && cursor.next > 0 : page.tail < cursor.next;
+          if (!cursor.explicit && (page.reset || checkTail)) {
+            const previous = cursor;
+            cursor = await sessionCursorFromTail(id, since, current, page.reset ? null : previous);
+            if (cursor !== previous && !stopped) {
+              if (cursor.next < cursor.end) delay = 0;
+              if (typeof options.onReset === "function") {
+                notifySessionSubscriber(options.onReset, { sessionId: id, fromSeq: previous.next, nextSeq: cursor.next });
+              }
+            }
+          } else {
+            for (const event of events) {
+              if (stopped) return;
+              cursor.next = event.seq + 1;
+              const time = Date.parse(event.time);
+              if (Number.isFinite(time)) since = Math.max(since, time + 1);
+              notifySessionSubscriber(handler, event);
+            }
+            if (events.length || page.tail >= cursor.next) cursor.explicit = false;
+            cursor.anchor = page.anchor;
           }
         }
       } catch {}
-      if (!stopped) timer = setTimeout(tick, interval);
+      if (!stopped) timer = setTimeout(tick, delay);
     };
     void tick();
     return () => { stopped = true; clearTimeout(timer); };
@@ -106,7 +155,7 @@ const sessionQuery = Object.freeze({
   // 已有事件不重放，订阅之后新建的会话从头发。返回撤销函数。
   observeAll(handler, options = {}) {
     let stopped = false;
-    let primed = false;
+    const subscribedAt = Date.now();
     let timer = null;
     const cursors = new Map();
     const interval = Math.max(500, Number(options.intervalMs) || 2000);
@@ -119,15 +168,18 @@ const sessionQuery = Object.freeze({
           if (stopped) return;
           let cursor = cursors.get(session.id);
           if (!cursor) {
-            cursor = { updatedAt: null, next: primed ? 0 : null };
+            const created = Number.isFinite(session.createdAt) && session.createdAt * 1000 >= subscribedAt;
+            cursor = { updatedAt: null, next: created ? 0 : null };
             cursors.set(session.id, cursor);
           }
           if (cursor.next === null) {
-            const tail = await host("sessionQuery", "listEvents", { id: session.id, options: { fromEnd: true, limit: 1 } }).catch(() => null);
-            if (!Array.isArray(tail)) continue;
-            cursor.next = tail.length ? tail[0].seq + 1 : 0;
-            cursor.updatedAt = session.updatedAt;
-            continue;
+            const tail = await sessionCursorFromTail(session.id, subscribedAt, () => !stopped).catch(() => null);
+            if (!tail || stopped) continue;
+            cursor.next = tail.next;
+            if (tail.next === tail.end) {
+              cursor.updatedAt = session.updatedAt;
+              continue;
+            }
           }
           if (index >= 3 && cursor.updatedAt != null && cursor.updatedAt === session.updatedAt) continue;
           // 失败或刚好读满一页都需要续读，不能因 updatedAt 没变跳过后续事件。
@@ -137,15 +189,14 @@ const sessionQuery = Object.freeze({
           for (const event of page) {
             if (stopped) return;
             cursor.next = event.seq + 1;
-            try { handler(event, { sessionId: session.id }); } catch {}
+            notifySessionSubscriber(handler, event, { sessionId: session.id });
             const status = statusOf(event);
-            if (status && typeof options.onStatus === "function") {
-              try { options.onStatus({ sessionId: session.id, status, turn: event.data?.turn, reason: event.data?.reason ?? null }); } catch {}
+            if (!stopped && status && typeof options.onStatus === "function") {
+              notifySessionSubscriber(options.onStatus, { sessionId: session.id, status, turn: event.data?.turn, reason: event.data?.reason ?? null });
             }
           }
           if (page.length < 200) cursor.updatedAt = session.updatedAt;
         }
-        primed = true;
       } catch {}
       if (!stopped) timer = setTimeout(tick, interval);
     };
@@ -235,7 +286,7 @@ pub async fn run_runner_with_host(
                 return anyhow::Ok(result.clone());
             }
         }
-        anyhow::bail!("拓展脚本运行器没有给出结果")
+        anyhow::bail!("拓展脚本运行器提前关闭了输出，没有给出完整结果")
     };
     let result = tokio::time::timeout(limit, run).await.context("拓展脚本整体超时")?;
     let _ = child.kill().await;

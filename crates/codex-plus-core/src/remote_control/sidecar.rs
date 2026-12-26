@@ -8,10 +8,10 @@
 //! 所以侧车以 `thread_unload_delay_secs=0` 启动，跑完一轮就 `thread/unsubscribe` 并等它卸载；
 //! `thread/read` / `thread/list` 不会占锁（P0 实测）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -40,11 +40,25 @@ impl std::error::Error for RpcFailure {}
 pub struct Sidecar {
     child: std::sync::Mutex<Option<Child>>,
     stdin: Mutex<ChildStdin>,
-    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     /// 所有服务端推来的消息（通知 + 审批等请求）。后台执行方在这里认领自己会话的消息。
     events: broadcast::Sender<Value>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    /// 分发器与进程同寿命，避免重启时把新会话挂到旧进程的事件流。
+    pub(super) headless: OnceLock<Arc<super::headless::Hub>>,
+}
+
+/// 写入失败、超时和上层取消都要清掉等待项。正常回执由读取任务取走。
+struct PendingCall<'a> {
+    sidecar: &'a Sidecar,
+    id: u64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.sidecar.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
 }
 
 impl Sidecar {
@@ -68,10 +82,11 @@ impl Sidecar {
         let sidecar = Arc::new(Self {
             child: std::sync::Mutex::new(Some(child)),
             stdin: Mutex::new(stdin),
-            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pending: std::sync::Mutex::new(HashMap::new()),
             events: broadcast::channel(1024).0,
             next_id: AtomicU64::new(1),
             alive: Arc::new(AtomicBool::new(true)),
+            headless: OnceLock::new(),
         });
         tokio::spawn(read_loop(BufReader::new(stdout), Arc::downgrade(&sidecar)));
         sidecar
@@ -131,19 +146,12 @@ impl Sidecar {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, sender);
-        let line = format!("{}\n", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
-        {
-            let mut stdin = self.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await?;
-        }
+        let _pending = PendingCall { sidecar: self, id };
+        self.write_line(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
         let message = match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
             Ok(Ok(message)) => message,
             Ok(Err(_)) => bail!("侧车 app-server 已退出"),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                bail!("侧车 {method} 超时");
-            }
+            Err(_) => bail!("侧车 {method} 超时"),
         };
         if let Some(error) = message.get("error") {
             let text = error.get("message").and_then(Value::as_str).unwrap_or("未知错误");
@@ -202,16 +210,34 @@ impl Sidecar {
     }
 
     pub async fn is_loaded(&self, thread_id: &str) -> anyhow::Result<bool> {
-        let loaded = self.call("thread/loaded/list", json!({})).await?;
-        Ok(loaded
-            .get("data")
-            .and_then(Value::as_array)
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(thread_id))))
+        let mut cursor = Value::Null;
+        let mut seen = HashSet::new();
+        loop {
+            let loaded = self.call("thread/loaded/list", json!({ "cursor": cursor })).await?;
+            let ids = loaded["data"].as_array().context("无法确认侧车已加载的会话")?;
+            anyhow::ensure!(ids.iter().all(Value::is_string), "已加载会话列表格式错误");
+            if ids.iter().any(|id| id.as_str() == Some(thread_id)) {
+                return Ok(true);
+            }
+            let next = &loaded["nextCursor"];
+            if next.is_null() {
+                return Ok(false);
+            }
+            let token = next.as_str().filter(|s| !s.is_empty()).context("已加载会话分页异常")?;
+            anyhow::ensure!(seen.insert(token.to_owned()) && !ids.is_empty(), "已加载会话分页异常");
+            cursor = next.clone();
+        }
     }
 
     /// 放掉写锁：unsubscribe 后等会话卸载。
     pub async fn release(&self, thread_id: &str) -> anyhow::Result<()> {
-        self.call("thread/unsubscribe", json!({ "threadId": thread_id })).await?;
+        if let Err(error) = self.call("thread/unsubscribe", json!({ "threadId": thread_id })).await {
+            // 上次退订可能已生效，只是确认消息丢了。只有明确不在加载列表里才能算成功。
+            if matches!(self.is_loaded(thread_id).await, Ok(false)) {
+                return Ok(());
+            }
+            return Err(error);
+        }
         for _ in 0..50 {
             if !self.is_loaded(thread_id).await? {
                 return Ok(());
@@ -240,8 +266,15 @@ impl Sidecar {
             self.release(&thread_id).await.context("原生 Codex 未确认新会话的项目归属，且无法释放会话")?;
             bail!("原生 Codex 未确认新会话的项目归属");
         }
-        self.call("thread/name/set", json!({ "threadId": thread_id, "name": name })).await?;
-        self.release(&thread_id).await?;
+        let named = self.call("thread/name/set", json!({ "threadId": thread_id, "name": name })).await;
+        let released = self.release(&thread_id).await;
+        if let Err(error) = named {
+            return Err(match released {
+                Ok(()) => error,
+                Err(release) => error.context(format!("新会话命名失败，释放会话也失败：{release}")),
+            });
+        }
+        released?;
         Ok(thread_id)
     }
 
@@ -283,6 +316,11 @@ async fn read_loop(stdout: BufReader<tokio::process::ChildStdout>, sidecar: std:
     if let Some(sidecar) = sidecar.upgrade() {
         sidecar.alive.store(false, Ordering::SeqCst);
         sidecar.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(hub) = sidecar.headless.get() {
+            for session in hub.drain().await {
+                session.invalidate();
+            }
+        }
     }
 }
 

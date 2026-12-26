@@ -467,6 +467,18 @@ fn action_allowed(role: Role, method: &str, segments: &[&str], body: &[u8]) -> b
     serde_json::from_slice::<Value>(body).is_ok_and(|value| value["action"] == allowed)
 }
 
+#[derive(Debug)]
+struct InitialMessageFailed {
+    thread_id: String,
+    reason: String,
+}
+
+impl std::fmt::Display for InitialMessageFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "会话已创建，首条消息未确认：{}", self.reason)
+    }
+}
+
 pub(super) async fn dispatch_authorized(request: &HttpRequest, segments: &[&str], context: &ServerContext, principal: &Principal) -> (u16, Value) {
     // 多个操作共用同一路径时，再按正文限制写权限。HTTP 和 QUIC 都必须经过这里。
     if !action_allowed(principal.role(), &request.method, segments, &request.body) {
@@ -474,7 +486,14 @@ pub(super) async fn dispatch_authorized(request: &HttpRequest, segments: &[&str]
     }
     let (status, body) = match route(request, segments, context, principal).await {
         Ok(value) => (200, json!({ "ok": true, "data": value })),
-        Err(error) => (400, json!({ "ok": false, "error": error.to_string() })),
+        Err(error) => {
+            let mut body = json!({ "ok": false, "error": error.to_string() });
+            if let Some(created) = error.downcast_ref::<InitialMessageFailed>() {
+                let outcome = if error.is::<super::sidecar::RpcFailure>() { "rejected" } else { "unknown" };
+                body["data"] = json!({ "threadId": created.thread_id, "firstMessage": outcome });
+            }
+            (400, body)
+        }
     };
     if request.method == "POST" {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -588,7 +607,12 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("GET", ["changes"]) => {
             // 手机可延长空闲长轮询；有事件仍立即返回，旧客户端保持原来的超时。
             let idle = request.query.get("idle").is_some_and(|v| v == "1");
-            Ok(service.changes.wait(service, request.query.get("since").map(String::as_str), idle).await)
+            let mut changes = service.changes.wait(service, request.query.get("since").map(String::as_str), idle).await;
+            // 认证快照来自长轮询开始时，唤醒后重新读取这台设备的权限。
+            if let Principal::Device { id, .. } = principal {
+                changes["viewerRole"] = json!(devices::current_role(id));
+            }
+            Ok(changes)
         }
         ("GET", ["automations"]) => service.automations_list().await,
         ("POST", ["automations"]) => service.automations_mutate(&json_body(request)?).await,
@@ -628,7 +652,10 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
                 .create_thread_with_options(&cwd, explicit_name, &text, &attachments)
                 .await?;
             if !text.is_empty() || !attachments.is_empty() {
-                service.send_with(&thread_id, &text, &attachments).await?;
+                if let Err(error) = service.send_with(&thread_id, &text, &attachments).await {
+                    let reason = error.to_string();
+                    return Err(error.context(InitialMessageFailed { thread_id, reason }));
+                }
             }
             Ok(json!({ "threadId": thread_id }))
         }
@@ -763,7 +790,7 @@ where
     let (mut updates, alive_reason) = match &source {
         StreamSource::Native(stream) => (stream.subscribe(), "桌面连接已变化"),
         StreamSource::Desktop(follower) => (follower.subscribe(), "桌面不再持有这个会话"),
-        StreamSource::Background(session) => (session.subscribe(), "会话已转到桌面"),
+        StreamSource::Background(session) => (session.subscribe(), "后台会话连接已变化"),
     };
     let current_view = || async {
         match &source {
@@ -791,7 +818,10 @@ where
     };
     match current_view().await {
         Some(view) => socket.send(frame(&mut sync, view)).await?,
-        None => return Ok(()),
+        None => {
+            socket.send(send(json!({ "type": "closed", "reason": alive_reason, "reconnect": true }))).await?;
+            return Ok(());
+        }
     }
     let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
     let mut ping_interval = tokio::time::interval_at(tokio::time::Instant::now() + WS_PING_INTERVAL, WS_PING_INTERVAL);
@@ -820,6 +850,11 @@ where
             _ = revalidate.tick() => {
                 if !still_authorized(&principal, Role::View) {
                     let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+                    break;
+                }
+                // ACK 在途时会暂停消费更新，仍需及时通知旧后台来源失效。
+                if matches!(&source, StreamSource::Background(session) if !session.is_alive()) {
+                    let _ = socket.send(send(json!({ "type": "closed", "reason": alive_reason, "reconnect": true }))).await;
                     break;
                 }
                 if sync.as_ref().is_some_and(|s| s.stalled()) {

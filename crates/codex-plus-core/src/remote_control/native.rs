@@ -44,7 +44,9 @@ impl Desktop {
     pub async fn earlier(&self, id: &str, before: &str, cursor: Option<&str>) -> anyhow::Result<Option<Value>> {
         let Some(page) = self.call("view", json!({"threadId":id,"before":before,"cursor":cursor,"limit":VIEW_TURN_LIMIT})).await? else { return Ok(None) };
         let turns = page["turns"].as_array().context("桌面历史页缺少轮次")?;
-        Ok(Some(json!({"truncatedTurns":page["truncatedTurns"],"earlierCursor":page["earlierCursor"],"turns":turns.iter().map(history_turn).collect::<Vec<_>>()})))
+        let mut result = json!({"truncatedTurns":page["truncatedTurns"],"turns":turns.iter().map(history_turn).collect::<Vec<_>>()});
+        copy_earlier_cursor(&page, &mut result);
+        Ok(Some(result))
     }
 }
 
@@ -122,6 +124,15 @@ fn decode(response: &Value) -> anyhow::Result<Option<Value>> {
     Ok(Some(value.take()))
 }
 
+/// 缺少游标表示按首轮 ID 翻页，显式 null 才表示原生分页已读完。
+fn copy_earlier_cursor(source: &Value, target: &mut Value) {
+    if let Some(cursor) = source.get("earlierCursor") {
+        target["earlierCursor"] = cursor.clone();
+    } else if let Some(object) = target.as_object_mut() {
+        object.remove("earlierCursor");
+    }
+}
+
 pub(super) fn view(id: &str, state: &Value) -> anyhow::Result<Value> {
     ensure!(state["threadId"] == id && state["turns"].is_array(), "桌面返回的会话不匹配");
     let mut result = build_view(id, state, None);
@@ -129,13 +140,12 @@ pub(super) fn view(id: &str, state: &Value) -> anyhow::Result<Value> {
     result["readState"] = super::operations::receipt(&state["readState"]);
     let extra_dropped = result["truncatedTurns"].as_u64().unwrap_or(0);
     if extra_dropped > 0 {
+        // 裁剪后首轮已变化，省略错位的游标，让客户端按当前首轮 ID 翻页。
         let base = state["truncatedTurns"].as_u64().unwrap_or(0);
         result["truncatedTurns"] = json!(base + extra_dropped);
-        // Rust 字节预算裁掉了较早轮次，原来的 earlierCursor 已与新首轮错位，清掉以回退锚点翻页。
-        result["earlierCursor"] = Value::Null;
     } else {
         result["truncatedTurns"] = state["truncatedTurns"].clone();
-        result["earlierCursor"] = state["earlierCursor"].clone();
+        copy_earlier_cursor(state, &mut result);
     }
     Ok(result)
 }
@@ -148,7 +158,8 @@ fn merge_tail(previous: &Value, next: &mut Value) -> bool {
     if tail["turnId"].is_null() || tail["turnId"] != old["turnId"] { return false; }
     *old = tail;
     next["turns"] = Value::Array(turns);
-    for key in ["truncatedTurns", "earlierCursor", "readState"] { next[key] = previous[key].clone(); }
+    for key in ["truncatedTurns", "readState"] { next[key] = previous[key].clone(); }
+    copy_earlier_cursor(previous, next);
     if next["title"].as_str().unwrap_or_default().is_empty() { next["title"] = previous["title"].clone(); }
     true
 }
@@ -194,10 +205,7 @@ async fn run_native_poll_loop<F, Fut>(
             result = poll_view(params) => result,
         };
         let state = match result {
-            Ok(Some(state)) => {
-                transient_errors = 0;
-                state
-            }
+            Ok(Some(state)) => state,
             // 页面明确返回 unavailable: true（重注入/切换目标）时立即关闭，让客户端重连。
             Ok(None) => break,
             // 瞬态 CDP 抖动/单次超时做有限次退避重试，避免局域网长连接偶发断流（#3898）。
@@ -257,6 +265,8 @@ async fn run_native_poll_loop<F, Fut>(
                 }
             }
         }
+        // 尾部跨轮次时还必须成功补齐全量历史，才能重置连续失败计数。
+        transient_errors = 0;
         {
             let mut last = target.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_ref() != Some(&next) {
@@ -342,13 +352,51 @@ mod tests {
         assert!(view("other", &state).is_err());
         let first = view("t", &state).unwrap();
         assert_eq!(first["desktopManaged"], true);
-        let mut next = json!({"turns":[{"turnId":"b","items":[{"text":"新内容"}]}]});
+        assert!(first.get("earlierCursor").is_none());
+        let mut next = json!({"earlierCursor":null,"turns":[{"turnId":"b","items":[{"text":"新内容"}]}]});
         assert!(merge_tail(&first, &mut next));
         assert_eq!(next["turns"][0], first["turns"][0]);
         assert_eq!(next["turns"][1]["items"][0]["text"], "新内容");
         assert_eq!(next["truncatedTurns"], 7);
+        assert!(next.get("earlierCursor").is_none());
         assert!(!merge_tail(&first, &mut json!({"turns":[{"turnId":"c"}]})));
         assert!(!merge_tail(&first, &mut json!({"turns":[]})));
+    }
+
+    #[test]
+    fn earlier_cursor_distinguishes_end_from_anchor_fallback_after_clipping() {
+        let mut state = json!({"threadId":"t","turns":[{"turnId":"a"}],"truncatedTurns":0,"earlierCursor":null});
+        assert_eq!(view("t", &state).unwrap().get("earlierCursor"), Some(&Value::Null));
+        state["earlierCursor"] = json!("bound-to-a");
+        assert_eq!(view("t", &state).unwrap()["earlierCursor"], "bound-to-a");
+        state["turns"] = json!((0..=VIEW_TURN_LIMIT).map(|i| json!({"turnId":i.to_string()})).collect::<Vec<_>>());
+        let clipped = view("t", &state).unwrap();
+        assert_eq!(clipped["truncatedTurns"], 1);
+        assert!(clipped.get("earlierCursor").is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_turn_tail_does_not_reset_failed_full_snapshot_retries() {
+        let active = |id: &str| json!({
+            "threadId":"t", "threadRuntimeStatus":{"type":"active"}, "tailOnly":true,
+            "turns":[{"turnId":id,"status":"inProgress","items":[]}],
+        });
+        let target = Arc::new(Mutex::new(Some(view("t", &active("old")).unwrap())));
+        let (changed, _rx) = watch::channel(0);
+        let mut failures = 0;
+        const RETRIES: &[Duration] = &[Duration::ZERO; 3];
+        run_native_poll_loop("t".into(), target.clone(), changed, Duration::ZERO, RETRIES, |params| {
+            let result = if params["wait"] == true {
+                Ok(Some(active("next")))
+            } else {
+                failures += 1;
+                assert!(failures <= RETRIES.len() + 1);
+                Err(anyhow::anyhow!("full read failed"))
+            };
+            std::future::ready(result)
+        }).await;
+        assert_eq!(failures, RETRIES.len() + 1);
+        assert!(target.lock().unwrap().is_none());
     }
 
     #[tokio::test]

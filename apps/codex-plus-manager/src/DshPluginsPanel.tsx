@@ -12,7 +12,7 @@ import { Menu, MenuItem } from "./ManagementPages";
 import "./DshPluginsPanel.css";
 
 // 与 crates/codex-plus-core/src/dsh_plugins.rs 的 PluginRecord / 宿主报告对应。
-type RowStatus = "compatible" | "partial" | "incompatible" | "error" | "disabled" | "skills";
+type RowStatus = "compatible" | "partial" | "incompatible" | "error" | "disabled" | "skills" | "pending";
 type ReportRow = {
   id: string;
   module: string;
@@ -27,6 +27,7 @@ type ReportRow = {
   configSchema?: SchemasteryJson;
 };
 type Report = {
+  stale?: boolean;
   kind?: string;
   title?: string;
   description?: string;
@@ -43,6 +44,7 @@ type DshPlugin = {
   source: PluginSource;
   root: string;
   managed: boolean;
+  owner?: string;
   enabled: boolean;
   disabledRows: string[];
   configs: Record<string, unknown>;
@@ -71,6 +73,7 @@ type DshPlugin = {
 };
 type Snapshot = {
   message: string;
+  partialFailure?: boolean;
   plugins: DshPlugin[];
   integration: { status: string; registered: boolean; message: string; configPath?: string };
   toolchain: { node?: string | null; npm?: string | null; git?: string | null };
@@ -84,6 +87,7 @@ const STATUS_LABEL: Record<RowStatus, () => string> = {
   error: () => t("加载失败"),
   disabled: () => t("已停用"),
   skills: () => t("按 skill 导入"),
+  pending: () => t("待重新分析"),
 };
 
 function sourceText(source: PluginSource): string {
@@ -110,13 +114,18 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [indexUrl, setIndexUrl] = useState("");
-  const [market, setMarket] = useState<MarketEntry[] | null>(null);
+  const [market, setMarket] = useState<{ url: string; entries: MarketEntry[] } | null>(null);
+  const entries = market?.url === indexUrl.trim() ? market.entries : [];
 
   const browseIndex = async () => {
+    const url = indexUrl.trim();
+    if (!url || busy !== null) return;
+    setMarket(null);
+    setNotice(null);
     setBusy("browse");
     try {
-      const result = await invoke<{ entries: MarketEntry[] }>("dsh_plugins_request", { action: "browse_index", payload: { url: indexUrl.trim() } });
-      setMarket(result.entries);
+      const result = await invoke<{ entries: MarketEntry[] }>("dsh_plugins_request", { action: "browse_index", payload: { url } });
+      setMarket({ url, entries: result.entries });
       if (!result.entries.length) setNotice({ tone: "ok", text: t("索引里没有能导入的插件。") });
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
@@ -130,9 +139,13 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
     try {
       const next = await request(action, payload);
       setSnapshot(next);
-      if (next.message) setNotice({ tone: "ok", text: next.message });
+      if (next.message) setNotice({ tone: next.partialFailure ? "error" : "ok", text: next.message });
       return true;
     } catch (error) {
+      if (action === "set_row_enabled" || action === "set_config") {
+        // 连接中断时写入可能已经完成，以下一次读取到的登记为准。
+        await request("snapshot").then(setSnapshot, () => {});
+      }
       setNotice({ tone: "error", text: String(error) });
       return false;
     } finally {
@@ -141,14 +154,17 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
   }, []);
 
   useEffect(() => {
-    void request("snapshot").then(setSnapshot, (error) => setNotice({ tone: "error", text: String(error) }));
+    void request("snapshot").then(
+      (initial) => setSnapshot((current) => current ?? initial),
+      (error) => setNotice({ tone: "error", text: String(error) }),
+    );
   }, []);
 
   const importSource = async (value: string) => {
     const trimmed = value.trim();
     if (!trimmed) return;
     const confirmed = await appConfirm(
-      t("导入时会在本机运行插件代码来列出它的工具，插件以你的用户权限运行、没有沙箱。只导入你信任的插件。继续吗？"),
+      `${tf("来源：{0}", [trimmed])}\n\n${t("导入时会在本机运行插件代码来列出它的工具，插件以你的用户权限运行、没有沙箱。只导入你信任的插件。继续吗？")}`,
       { title: t("导入 dsh 插件"), confirmText: t("导入") },
     );
     if (!confirmed) return;
@@ -225,13 +241,16 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
           </div>
           {snapshot && !snapshot.toolchain.npm ? <div className="dsh-plugins-hint">{t("未找到 npm：只能导入本地目录，或不需要额外依赖的 git 仓库。")}</div> : null}
           {/* 从 dsh 插件索引挑：不常用，收进折叠区。 */}
-          <details className="dsh-index" open={Boolean(market?.length) || undefined}>
+          <details className="dsh-index">
             <summary>{t("从 dsh 插件索引导入")}</summary>
             <div className="dsh-plugins-import">
               <Input
                 aria-label={t("dsh 插件索引地址")}
                 disabled={busy !== null}
-                onChange={(event) => setIndexUrl(event.currentTarget.value)}
+                onChange={(event) => {
+                  setIndexUrl(event.currentTarget.value);
+                  setMarket(null);
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && indexUrl.trim()) void browseIndex();
                 }}
@@ -243,9 +262,9 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
                 {t("浏览索引")}
               </button>
             </div>
-            {market?.length ? (
+            {entries.length ? (
               <ul className="dsh-plugin-tools dsh-plugins-market">
-                {market.map((entry) => (
+                {entries.map((entry) => (
                   <li key={`${entry.name}@${entry.version}`}>
                     <code>{entry.title}{entry.version ? ` ${entry.version}` : ""}</code>
                     <span title={entry.description || undefined}>{entry.description}{entry.note ? `（${entry.note}）` : ""}</span>
@@ -322,6 +341,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
   };
 
   const skillCount = report.skills?.length ?? 0;
+  const detail = plugin.owner ? tf("请在拓展「{0}」中管理启停和移除", [plugin.owner]) : report.description || sourceText(plugin.source);
   const problems = rows.filter((row) => row.status === "incompatible" || row.status === "error").length + (report.diagnostics?.length ?? 0);
   return (
     <>
@@ -330,26 +350,28 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
           <>
             {plugin.version ? <CxBadge>v{plugin.version}</CxBadge> : null}
             {report.kind === "bundle" ? <CxBadge>{t("组合包")}</CxBadge> : null}
-            <CxBadge>{tf("{0} 个工具", [plugin.toolCount])}</CxBadge>
+            {report.stale ? <CxBadge tone="warn">{t("待重新分析")}</CxBadge> : <CxBadge>{tf("{0} 个工具", [plugin.toolCount])}</CxBadge>}
             {skillCount > 0 ? <CxBadge>{tf("{0} 个 skill", [skillCount])}</CxBadge> : null}
             {problems ? <CxBadge tone="warn">{tf("{0} 项不兼容", [problems])}</CxBadge> : null}
           </>
         }
-        detail={<span title={[report.description, sourceText(plugin.source)].filter(Boolean).join("\n")}>{report.description || sourceText(plugin.source)}</span>}
+        detail={<span title={[report.description, sourceText(plugin.source)].filter(Boolean).join("\n")}>{detail}</span>}
         icon={<CxStatusIcon tone={plugin.enabled ? "ok" : "off"}><Plug /></CxStatusIcon>}
         muted={!plugin.enabled}
         onClick={() => setOpen((value) => !value)}
         selected={open}
         title={report.title || plugin.name}
       >
-        <span className="dsh-plugin-switch" title={t("停用后 Codex 里不再提供这个插件的工具")}>
-          <Switch
-            disabled={busy !== null}
-            label={t("启用插件")}
-            on={plugin.enabled}
-            onToggle={() => void onRun(key("toggle"), "set_enabled", { id: plugin.id, enabled: !plugin.enabled })}
-          />
-        </span>
+        {!plugin.owner ? (
+          <span className="dsh-plugin-switch" title={t("停用后 Codex 里不再提供这个插件的工具")}>
+            <Switch
+              disabled={busy !== null}
+              label={t("启用插件")}
+              on={plugin.enabled}
+              onToggle={() => void onRun(key("toggle"), "set_enabled", { id: plugin.id, enabled: !plugin.enabled })}
+            />
+          </span>
+        ) : null}
         <Menu label={tf("{0} 的更多操作", [plugin.name])}>
           <MenuItem disabled={busy !== null} onClick={() => void onRun(key("reinspect"), "reinspect", { id: plugin.id })}>{t("重新分析（改了本地源码或配置后）")}</MenuItem>
           {skillCount > 0 ? (
@@ -358,7 +380,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
             </MenuItem>
           ) : null}
           {plugin.mcpJson ? <MenuItem onClick={() => void copyMcp()}>{t("复制 MCP JSON")}</MenuItem> : null}
-          <MenuItem danger disabled={busy !== null} onClick={() => void remove()}>{t("移除")}</MenuItem>
+          {!plugin.owner ? <MenuItem danger disabled={busy !== null} onClick={() => void remove()}>{t("移除")}</MenuItem> : null}
         </Menu>
         <ChevronDown aria-hidden className="dsh-plugin-chevron" data-open={open || undefined} size={16} />
       </CxRow>
@@ -416,13 +438,17 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                       <ExtensionConfigForm
                         fields={schemasteryFields(row.configSchema)}
                         onCancel={() => setEditing(null)}
+                        onEditJson={(values) => {
+                          setDraft(JSON.stringify(values, null, 2));
+                          setRawJson(true);
+                        }}
                         onSave={async (values) => {
                           if (await onRun(key("config"), "set_config", { id: plugin.id, rowId: row.id, config: values })) setEditing(null);
                         }}
+                        saveDisabled={busy !== null}
                         saveLabel={t("保存并重新分析")}
                         values={(plugin.configs[row.id] as Record<string, unknown> | undefined) ?? {}}
                       />
-                      <button className="cx-secondary" onClick={() => setRawJson(true)} type="button">{t("改用 JSON 编辑")}</button>
                     </div>
                   ) : null}
                   {editing === row.id && rawJson ? (

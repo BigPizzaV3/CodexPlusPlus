@@ -37,6 +37,8 @@ enum Mode {
     Secret,
     /// 在 [`SECRET_TABLES`] 里：全部打码。
     Table,
+    /// 供应商的有序请求头只公开明确的展示字段。
+    CustomHeaders,
 }
 
 /// 把要放进诊断报告的 JSON 脱敏。结构和非凭据字段原样保留。
@@ -55,16 +57,22 @@ fn redact(value: Value, mode: Mode) -> Value {
 }
 
 fn redact_object(object: Map<String, Value>, mode: Mode) -> Map<String, Value> {
-    // `{ key, value }` 形状的一行（自定义请求头）：名字留着，值按名字判断。
+    // 自定义认证头没有固定名字。保留头名方便排查，未知头的值一律遮盖。
     if let (Some(Value::String(key)), Some(Value::String(_))) = (object.get("key"), object.get("value")) {
         let value_mode = match mode {
+            Mode::CustomHeaders if key.trim().eq_ignore_ascii_case("x-title") => Mode::Plain,
+            Mode::CustomHeaders => Mode::Secret,
             Mode::Plain if has_secret_word(&normalized(key)) => Mode::Secret,
             mode => mode,
         };
         return object
             .into_iter()
             .map(|(name, value)| {
-                let value = if name == "value" { redact(value, value_mode) } else { value };
+                let value = match name.as_str() {
+                    "key" => value,
+                    "value" => redact(value, value_mode),
+                    _ => redact(value, child_mode(mode, &normalized(&name))),
+                };
                 (name, value)
             })
             .collect();
@@ -83,8 +91,10 @@ fn redact_object(object: Map<String, Value>, mode: Mode) -> Map<String, Value> {
 }
 
 fn child_mode(parent: Mode, key: &str) -> Mode {
-    if parent == Mode::Table || SECRET_TABLES.contains(&key) {
+    if matches!(parent, Mode::Table | Mode::CustomHeaders) || SECRET_TABLES.contains(&key) {
         Mode::Table
+    } else if key == "customheaders" {
+        Mode::CustomHeaders
     } else if PLAIN_SUFFIXES.iter().any(|suffix| key.ends_with(suffix)) {
         Mode::Plain
     } else if parent == Mode::Secret || has_secret_word(key) {

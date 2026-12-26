@@ -1,16 +1,13 @@
 //! #3858：同一个 rollout 的读取串行，其他会话各自进行。追加只解析上次完整换行后的内容。
 //! 文件身份、长度、时间和抽样不再符合追加特征时重新解析，绝不沿用另一份文件的进度。
-use super::parse_rollout_line;
-use crate::rollout_read_cache::{RolloutReadCache, change_stamp};
+use super::parse_rollout_event;
+use crate::rollout_history::{self, Segment};
+use crate::rollout_read_cache::{RolloutReadCache, RolloutStamp, prefix_signature};
 use anyhow::{Context, ensure};
 use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
-use std::hash::Hasher;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::time::SystemTime;
 
 static CACHE: LazyLock<RolloutReadCache<CachedEvents, 64>> = LazyLock::new(Default::default);
 // #3362：20 个长会话的订阅首刷就可能留下数百 MiB。按解析后的事件估算缓存占用，
@@ -44,10 +41,9 @@ struct Checkpoint {
 }
 
 struct CachedEvents {
-    identity: (u64, u64),
-    len: u64,
-    modified: SystemTime,
-    changed: Option<i128>,
+    id: String,
+    ancestors: Vec<(Segment, RolloutStamp)>,
+    stamp: RolloutStamp,
     anchors: u64,
     checkpoint: Checkpoint,
     first_seq: usize,
@@ -57,126 +53,149 @@ struct CachedEvents {
     events: Arc<Vec<Value>>,
 }
 
-// 只保存片段的校验值，不另存原始会话内容。小文件覆盖全文，长文件校验头、中、尾。
-// 同一文件原地截短又长过旧长度时，单看文件身份和长度不足以判断。
-fn anchors(file: &mut File, len: u64) -> std::io::Result<u64> {
-    const WINDOW: u64 = 4096;
-    let mut bytes = [0u8; WINDOW as usize];
-    let mut hash = DefaultHasher::new();
-    let last = len.saturating_sub(WINDOW);
-    for offset in [0, last / 2, last] {
-        let slice = &mut bytes[..len.min(WINDOW) as usize];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(slice)?;
-        hash.write(slice);
-        if last == 0 {
-            break;
-        }
-    }
-    Ok(hash.finish())
-}
-
 #[cfg(test)]
 thread_local! {
     static PARSED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+struct EventBuffer {
+    first_seq: usize,
+    required_from: usize,
+    turn: String,
+    events: Vec<Value>,
+}
+
+impl EventBuffer {
+    fn accept(&mut self, event: &Value) {
+        // 即使只读尾部，也要跨分片确定 turn 和绝对 seq。分批释放请求范围之外的旧事件。
+        if self.events.len() >= 2 * TAIL_PAGE && self.required_from.saturating_sub(self.first_seq) >= TAIL_PAGE {
+            self.events.drain(..TAIL_PAGE);
+            self.first_seq += TAIL_PAGE;
+        }
+        parse_rollout_event(event, self.first_seq, &mut self.turn, &mut self.events);
+    }
+
+    fn checkpoint(&self, offset: u64) -> Checkpoint {
+        Checkpoint { offset, next_seq: self.first_seq + self.events.len(), turn: self.turn.clone() }
+    }
+}
+
 fn read_delta(
     file: &mut File,
     len: u64,
-    start: Checkpoint,
+    id: &str,
+    segments: &[Segment],
+    append: Option<Checkpoint>,
     required_from: usize,
 ) -> anyhow::Result<(Checkpoint, usize, Vec<Value>)> {
+    let (leaf, parents) = segments.split_last().context("会话缺少当前分片")?;
+    let rebuild = append.is_none();
+    let start = append.unwrap_or_default();
+    let mut buffer = EventBuffer {
+        first_seq: start.next_seq,
+        required_from,
+        turn: start.turn,
+        events: Vec::new(),
+    };
+    if rebuild {
+        for parent in parents {
+            rollout_history::visit_segment(parent, id, |event| {
+                buffer.accept(event);
+                Ok(())
+            })?;
+        }
+    }
     file.seek(SeekFrom::Start(start.offset))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file.take(len - start.offset));
+    let compressed = rollout_history::compressed(&leaf.path);
+    let source = file.take(len - start.offset);
+    let input: Box<dyn Read + '_> = if compressed {
+        Box::new(zstd::stream::read::Decoder::new(source)?)
+    } else {
+        Box::new(source)
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, input);
+    if leaf.has_inherited_snapshot {
+        rollout_history::visit_segment_lines(leaf, id, reader, |event, _| {
+            buffer.accept(event);
+            Ok(())
+        })?;
+        return Ok((buffer.checkpoint(len), buffer.first_seq, buffer.events));
+    }
     let mut line = Vec::new();
     let mut position = start.offset;
-    let mut turn = start.turn;
-    let mut delta = Vec::new();
-    let mut first_seq = start.next_seq;
-    while position < len {
-        // 首次只读尾部也要从头确定 turn 和绝对 seq。分批释放不在请求范围内的旧事件，
-        // 保留最近两页订阅回补数据，不能一次把整份会话驻留在内存里再截短。
-        if delta.len() >= 2 * TAIL_PAGE && required_from.saturating_sub(first_seq) >= TAIL_PAGE {
-            delta.drain(..TAIL_PAGE);
-            first_seq += TAIL_PAGE;
-        }
+    while compressed || position < len {
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
+        if compressed && read == 0 {
+            break;
+        }
         ensure!(read > 0, "读取会话时文件已截短");
         #[cfg(test)]
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + read as u64));
-        if line.last() != Some(&b'\n') {
-            // 保持原有无末尾换行也能读出完整 JSON 的行为，但不提交这一行的解析位置。
-            // 接着写入时从行首重读，连同 turn 和 seq 一起回滚，避免重复和漏计。
-            let checkpoint = Checkpoint {
-                offset: position,
-                next_seq: first_seq + delta.len(),
-                turn: turn.clone(),
-            };
-            match std::str::from_utf8(&line) {
-                Ok(text) => parse_rollout_line(text, first_seq, &mut turn, &mut delta),
-                Err(error) if error.error_len().is_none() => {}
-                Err(error) => return Err(error.into()),
+        // 无换行的完整 JSON 仍可见，但下次追加从这一行和此前的 turn、seq 重新开始。
+        let pending = (line.last() != Some(&b'\n')).then(|| buffer.checkpoint(position));
+        match std::str::from_utf8(&line) {
+            Ok(text) => {
+                if let Ok(event) = serde_json::from_str::<Value>(text) {
+                    if let Some(owner) = rollout_history::session_meta_id(&event) {
+                        ensure!(owner == id, "rollout belongs to another session");
+                    }
+                    buffer.accept(&event);
+                }
             }
-            return Ok((checkpoint, first_seq, delta));
+            Err(error) if pending.is_some() && error.error_len().is_none() => {}
+            Err(error) => return Err(error.into()),
         }
-        parse_rollout_line(std::str::from_utf8(&line)?, first_seq, &mut turn, &mut delta);
+        if let Some(checkpoint) = pending {
+            return Ok((checkpoint, buffer.first_seq, buffer.events));
+        }
         position += read as u64;
     }
-    let checkpoint = Checkpoint {
-        offset: position,
-        next_seq: first_seq + delta.len(),
-        turn,
-    };
-    Ok((checkpoint, first_seq, delta))
+    Ok((buffer.checkpoint(position), buffer.first_seq, buffer.events))
 }
 
-pub(super) fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
-    Ok(cached_rollout_window(path, 0)?.1)
-}
-
-/// 没有类型过滤的末条查询只需要尾部，完整快照仍然可直接复用。
-pub(super) fn cached_rollout_tail(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
-    Ok(cached_rollout_window(path, usize::MAX)?.1)
+fn ancestor_stamps(parents: &[Segment]) -> std::io::Result<Vec<(Segment, RolloutStamp)>> {
+    parents.iter().map(|parent| {
+        let file = File::open(&parent.path)?;
+        Ok((parent.clone(), RolloutStamp::read(&file)?))
+    }).collect()
 }
 
 /// 返回缓存起始序号和事件。要求更早的序号时从原文重建，不能把缓存首项当成 seq 0。
-pub(super) fn cached_rollout_window(
-    path: &Path,
+pub(super) fn history_window(
+    mut file: File,
+    id: &str,
+    segments: &[Segment],
     required_from: usize,
 ) -> anyhow::Result<(usize, Arc<Vec<Value>>)> {
+    let (leaf, parents) = segments.split_last().context("会话缺少当前分片")?;
+    let path = &leaf.path;
     let slot = CACHE.reader(path);
     let mut cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = File::open(path).with_context(|| format!("无法读取 rollout {}", path.display()))?;
-    let metadata = file.metadata()?;
-    let len = metadata.len();
-    let (Ok(identity), Ok(modified)) = (
-        crate::codex_sqlite::opened_file_identity(&file),
-        metadata.modified(),
-    ) else {
+    let (Ok(stamp), Ok(ancestors)) = (RolloutStamp::read(&file), ancestor_stamps(parents)) else {
         // 文件系统无法提供可靠标识时也要能读，宁可不复用。
         *cached = None;
         CACHE.account(&slot, 0, CACHE_BUDGET);
-        let (_, first, events) = read_delta(&mut file, len, Checkpoint::default(), required_from)?;
+        let len = file.metadata()?.len();
+        let (_, first, events) = read_delta(&mut file, len, id, segments, None, required_from)?;
         return Ok((first, Arc::new(events)));
     };
-    let changed = change_stamp(&file, &metadata);
+    let len = stamp.len;
     let mut append = None;
     let mut keep_full = required_from == 0;
     if let Some(old) = cached.as_mut().filter(|old| {
-        old.identity == identity && old.first_seq <= required_from
+        old.id == id && old.ancestors == ancestors && old.stamp.identity == stamp.identity
+            && old.first_seq <= required_from
     }) {
-        if old.len == len
-            && old.modified == modified
-            && old.changed == changed
-            && anchors(&mut file, len)? == old.anchors
-        {
+        if old.stamp == stamp && prefix_signature(&mut file, len)? == old.anchors {
             old.keep_full |= keep_full;
             CACHE.account(&slot, old.weight, CACHE_BUDGET);
             return Ok((old.first_seq, Arc::clone(&old.events)));
         }
-        if old.len < len && old.modified <= modified && anchors(&mut file, old.len)? == old.anchors {
+        if !rollout_history::compressed(path) && !leaf.has_inherited_snapshot
+            && old.stamp.len < len && old.stamp.modified <= stamp.modified
+            && prefix_signature(&mut file, old.stamp.len)? == old.anchors
+        {
             keep_full |= old.keep_full;
             append = Some(old.checkpoint.clone());
         }
@@ -184,15 +203,12 @@ pub(super) fn cached_rollout_window(
     let base = append.as_ref().map(|checkpoint| checkpoint.next_seq);
     let trim_before = if keep_full { 0 } else { required_from };
     let (checkpoint, mut first_seq, delta) = read_delta(
-        &mut file, len, append.unwrap_or_default(), trim_before,
+        &mut file, len, id, segments, append, trim_before,
     )?;
-    let signature = anchors(&mut file, len)?;
-    let after = file.metadata()?;
+    let signature = prefix_signature(&mut file, len)?;
+    let after = RolloutStamp::read(&file)?;
     ensure!(
-        after.len() > len
-            || (after.len() == len
-                && after.modified()? == modified
-                && change_stamp(&file, &after) == changed),
+        (after.len > len || after == stamp) && ancestor_stamps(parents)? == ancestors,
         "读取会话时文件已被改写"
     );
     // 上述读取全部成功后才发布。并行查询仍持有旧快照时由 Arc 保留它的完整内容。
@@ -224,10 +240,9 @@ pub(super) fn cached_rollout_window(
         Arc::new(delta)
     };
     *cached = Some(CachedEvents {
-        identity,
-        len,
-        modified,
-        changed,
+        id: id.to_owned(),
+        ancestors,
+        stamp,
         anchors: signature,
         checkpoint,
         first_seq,
@@ -244,6 +259,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+    use std::path::Path;
+
+    fn cached_rollout_window(path: &Path, required_from: usize) -> anyhow::Result<(usize, Arc<Vec<Value>>)> {
+        let history = rollout_history::HistoryIndex::default().resolve("test", path)?;
+        history_window(File::open(path)?, "test", &history.segments, required_from)
+    }
+
+    fn cached_rollout_events(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
+        Ok(cached_rollout_window(path, 0)?.1)
+    }
+
+    fn cached_rollout_tail(path: &Path) -> anyhow::Result<Arc<Vec<Value>>> {
+        Ok(cached_rollout_window(path, usize::MAX)?.1)
+    }
 
     fn turn(id: &str) -> String {
         json!({"type":"turn_context","payload":{"turn_id":id}}).to_string()

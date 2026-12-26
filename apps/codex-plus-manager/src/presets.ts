@@ -7,6 +7,8 @@
  * 去掉了 cc-switch 原始的商业合作标记（isPartner、partnerPromotionKey）。
  */
 
+import { isAdExpired } from "./ads-cache.ts";
+
 export type PresetCategory = "official" | "aggregator" | "third_party" | "cn_official";
 
 export type RelayProtocol = "responses" | "chatCompletions";
@@ -229,12 +231,6 @@ export const PRESETS: ProviderPreset[] = [
 /** 推荐清单（ads.json 归一后的 load_ads 结果）里与赞助商预设有关的部分。 */
 export type SponsorAdsPayload = { ads?: unknown[]; topAds?: unknown[] } | null | undefined;
 
-/** 本地日期（YYYY-MM-DD），与到期日按天比较。 */
-function localDay(now: Date): string {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -247,10 +243,9 @@ function isWebUrl(value: string): boolean {
   return /^https?:\/\/[^\s/]\S*$/i.test(value);
 }
 
-function sponsorPreset(ad: unknown, today: string): ProviderPreset | null {
+function sponsorPreset(ad: unknown, now: Date): ProviderPreset | null {
   if (!isRecord(ad) || ad.type !== "sponsor" || !isRecord(ad.preset)) return null;
-  const expiresAt = text(ad.expires_at).slice(0, 10);
-  if (expiresAt && expiresAt < today) return null;
+  if (isAdExpired(ad.expires_at, now)) return null;
   const preset = ad.preset;
   const id = text(preset.id);
   const name = text(preset.name);
@@ -275,14 +270,13 @@ function sponsorPreset(ad: unknown, today: string): ProviderPreset | null {
 
 /**
  * 赞助商预设不内置：只来自远端推荐清单里赞助位的 `preset` 字段，按清单顺序（置顶位在前），
- * 过了 `expires_at`（当天仍显示）就不再出现。清单没拉到时没有赞助商预设。
+ * 过了 `expires_at` 就不再出现，纯日期保留至本地当天结束。清单没拉到时没有赞助商预设。
  */
 export function sponsorPresets(payload: SponsorAdsPayload, now: Date = new Date()): ProviderPreset[] {
-  const today = localDay(now);
   const seen = new Set<string>();
   const presets: ProviderPreset[] = [];
   for (const ad of [...(payload?.topAds ?? []), ...(payload?.ads ?? [])]) {
-    const preset = sponsorPreset(ad, today);
+    const preset = sponsorPreset(ad, now);
     if (!preset || seen.has(preset.id)) continue;
     seen.add(preset.id);
     presets.push(preset);

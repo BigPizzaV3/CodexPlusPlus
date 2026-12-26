@@ -25,8 +25,8 @@ pub struct LocalSkillVersion {
     pub(super) default_unified: bool,
     can_separate: bool,
     pub(super) baseline: bool,
-    repo_key: String,
-    repo_path: String,
+    pub(super) repo_key: String,
+    pub(super) repo_path: String,
     comparison_error: Option<String>,
     pub(super) linked: bool,
     pub(super) managed: bool,
@@ -653,7 +653,7 @@ fn publish_local_version(source: &Path, directory: &Path, id: &str) -> anyhow::R
     anyhow::ensure!(!directory.starts_with(&source), "目标不能位于原版本内");
     let target = directory.join(id);
     anyhow::ensure!(!target.try_exists()?, "目标已存在，未覆盖：{}", target.display());
-    let staging = directory.join(format!(".staging-{id}-{}", uuid::Uuid::new_v4()));
+    let staging = directory.join(skill_staging_name("staging", id));
     std::fs::create_dir(&staging)?;
     let result = (|| -> anyhow::Result<()> {
         let mut total_bytes = 0_u64;

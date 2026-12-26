@@ -5,7 +5,7 @@
  * Magpie 有两种导入方式，二选一：复制它的供应商（逐条勾），或者把 Magpie 本身当作一个上游（请求经它转发，只有一条）。
  * 外观和共享供应商的「导入」（GatewayProviders 的 ImportDialog）是同一套弹窗和条目样式。
  */
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -44,7 +44,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
   const titleId = useId();
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const [magpie, setMagpie] = useState<MagpieProvidersResult | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   // null：还没手动切过，跟着数据走（哪个来源有东西可导就停在哪个）。
   const [chosenSource, setChosenSource] = useState<ThirdPartySource | null>(null);
@@ -82,12 +82,26 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
   }, []);
 
   const items = useMemo(() => thirdPartyItems(ccsProviders, magpie), [ccsProviders, magpie]);
+  const previewRevision = ccsProviders?.previewRevision ?? "";
+  const previousPreview = useRef(previewRevision);
+  useEffect(() => {
+    if (previousPreview.current && previousPreview.current !== previewRevision) {
+      setCcsBindings({});
+      setPickedOverride(current => {
+        const next = new Set(current ?? defaultPicked(items));
+        for (const key of next) if (key.startsWith("ccswitch:")) next.delete(key);
+        return next;
+      });
+    }
+    previousPreview.current = previewRevision;
+  }, [items, previewRevision]);
   const source = chosenSource ?? initialSource(items);
   const picked = pickedOverride ?? defaultPicked(items);
   const magpieMode = chosenMagpieMode ?? defaultMagpieMode(items);
   const plan = importPlan(items, picked, magpieMode);
   // 路径改了还没应用时，cc-switch 那一栏的列表是旧的，不算进这次导入。
-  const ccsChosen = ccsPathDirty ? [] : plan.ccswitch;
+  const ccsUnavailable = ccsPathDirty || !previewRevision || ccsProviders?.configuredDbPath !== form.ccsDbPath.trim();
+  const ccsChosen = ccsUnavailable ? [] : plan.ccswitch;
   const total = ccsChosen.length + plan.magpie.length;
   const shown = items.filter((item) => item.source === source);
   const upstreamItem = shown.find((item) => item.upstream) ?? null;
@@ -148,8 +162,11 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
     try {
       // 只带上勾着的那几条的「关联已有」选择。
       const bindings = Object.fromEntries(ccsChosen.filter((id) => ccsBindings[id]).map((id) => [id, ccsBindings[id]]));
-      if (ccsChosen.length) await actions.importCcsProviders(bindings, ccsChosen);
-      if (plan.magpie.length) await actions.importMagpieProviders(plan.magpie);
+      if (ccsChosen.length && !await actions.importCcsProviders(bindings, ccsChosen, previewRevision)) return;
+      if (plan.magpie.length && !await actions.importMagpieProviders(plan.magpie)) {
+        await loadMagpie();
+        return;
+      }
       onClose();
     } finally {
       setImporting(false);
@@ -171,14 +188,15 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
   const renderRow = (item: ThirdPartyItem) => {
     const key = itemKey(item);
     // 「当作上游」那一条不靠勾选：选了这种方式就是导它。
-    const on = !item.imported && (item.upstream || picked.has(key));
+    const unavailable = item.source === "ccswitch" && ccsUnavailable;
+    const on = !unavailable && !item.imported && (item.upstream || picked.has(key));
     return (
       // 一行里除了勾选还有「导入为」下拉，所以勾选是行里的一个按钮，不是整行一个按钮。
       <div className="gw-import-item tpi-row" data-on={on} key={key}>
         <button
           aria-pressed={on}
           className="tpi-pick"
-          disabled={busy || item.imported || item.upstream || (item.source === "ccswitch" && ccsPathDirty)}
+          disabled={busy || item.imported || item.upstream || unavailable}
           onClick={() => toggle(item)}
           type="button"
         >
@@ -216,7 +234,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
         <header>
           <strong id={titleId}>{t("从第三方导入")}</strong>
           {pending.length ? (
-            <button className="gw-text-button" disabled={busy} onClick={toggleAll} type="button">
+            <button className="gw-text-button" disabled={busy || (source === "ccswitch" && ccsUnavailable)} onClick={toggleAll} type="button">
               {allPicked ? t("全不选") : t("全选未导入的")}
             </button>
           ) : null}
@@ -238,22 +256,26 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
               <div className="tpi-path">
                 <Input
                   aria-label={t("cc-switch 数据库路径")}
+                  disabled={busy}
                   onChange={(event) => setCcsDbPathDraft(event.currentTarget.value)}
                   placeholder={t("默认 ~/.cc-switch/cc-switch.db")}
                   value={ccsDbPathDraft}
                 />
-                <button className="cx-secondary" disabled={ccsPathSaving} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
+                <button className="cx-secondary" disabled={busy} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
                   <FolderOpen className="h-3.5 w-3.5" />
                   {t("选择")}
                 </button>
                 {ccsPathDirty ? (
-                  <button className="gw-text-button strong" disabled={ccsPathSaving} onClick={() => void saveCcsDbPath()} type="button">
+                  <button className="gw-text-button strong" disabled={busy} onClick={() => void saveCcsDbPath()} type="button">
                     {ccsPathSaving ? t("应用中") : t("应用")}
                   </button>
                 ) : null}
               </div>
               {ccsPathDirty ? <small className="tpi-warning">{t("路径已修改，点「应用」读取新数据库后再导入。")}</small> : null}
               {ccsProviders?.fallbackReason ? <small className="tpi-warning">{ccsProviders.fallbackReason}</small> : null}
+              {ccsProviders?.skipped ? (
+                <small className="tpi-warning">{tf("已跳过 {0} 项配置。请在 cc-switch 中检查当前供应商和地址。", [ccsProviders.skipped])}</small>
+              ) : null}
               {ccsProviders && isSuccessStatus(ccsProviders.status) ? (
                 <small className="tpi-meta" title={ccsProviders.dbPath}>{t("实际来源")}：{homePath(ccsProviders.dbPath)}</small>
               ) : null}

@@ -95,6 +95,18 @@ test("本地推荐缓存：保存成功清单，读取时自动过滤已过期�
   assert.equal(storage.getItem(ADS_CACHE_STORAGE_KEY), null);
 });
 
+test("带时区的推荐在指定时刻同时从缓存和供应商预设过期", () => {
+  const storage = memoryStorage();
+  const ads = sampleAds("2026-12-20T16:30:00+08:00");
+  saveCachedAds(ads, storage);
+  const before = new Date("2026-12-20T08:29:59.999Z");
+  const expired = new Date("2026-12-20T08:30:00Z");
+  assert.ok(loadCachedAds(storage, before));
+  assert.ok(sponsorPresets(ads, before).length);
+  assert.equal(loadCachedAds(storage, expired), null);
+  assert.deepEqual(sponsorPresets(ads, expired), []);
+});
+
 test("赞助商预设缺失 apiKeyUrl 时回落到 websiteUrl", () => {
   const presets = sponsorPresets({
     ads: [

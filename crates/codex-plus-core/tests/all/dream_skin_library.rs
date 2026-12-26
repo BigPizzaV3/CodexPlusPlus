@@ -268,6 +268,26 @@ fn delete_rejects_builtin_current_and_unknown_files() {
 }
 
 #[test]
+fn unreadable_settings_block_deletion_of_the_active_theme() {
+    let temp = tempfile::tempdir().unwrap();
+    let draft = stored_test_draft(temp.path(), "selected", "Selected");
+    save_dream_skin_theme(temp.path(), &draft).unwrap();
+    let path = temp.path().join("settings.json");
+    let store = SettingsStore::new(path.clone());
+    let mut settings = store.load().unwrap();
+    settings.codex_app_dream_skin_enabled = true;
+    settings.codex_app_dream_skin_theme_config = draft.config.clone();
+    store.save(&settings).unwrap();
+    assert!(delete_dream_skin_theme_with_settings(temp.path(), &store, "selected").is_err());
+    std::fs::write(&path, b"{").unwrap();
+    assert!(delete_dream_skin_theme_with_settings(temp.path(), &store, "selected").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    let stored = load_stored_dream_skin_theme(temp.path(), "selected").unwrap();
+    assert_eq!(stored.config.name, "Selected");
+    assert!(Path::new(&stored.image_path).is_file());
+}
+
+#[test]
 fn prepare_activation_does_not_replace_current_image_on_failure() {
     let temp = tempfile::tempdir().unwrap();
     let active_dir = temp.path().join("dream-skin/theme");

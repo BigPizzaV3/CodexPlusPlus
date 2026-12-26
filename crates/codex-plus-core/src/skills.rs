@@ -38,7 +38,7 @@ mod snapshots;
 mod local_versions;
 pub use local_versions::LocalSkillVersion;
 mod bundle;
-pub use bundle::{SkillBundleExport, SkillBundleImport, SkillBundleSelection, SkillBundleSkill};
+pub use bundle::{SkillBundleExport, SkillBundleImport, SkillBundleSelection, SkillBundleSkill, SkillBundleVersionChoice};
 
 /// 在锁外检查过的 Agent 副本；提交只核验路径身份与代次，不再重读内容。
 struct AgentCopiesSnapshot {
@@ -92,6 +92,21 @@ impl SkillRepo {
         } else {
             format!("{base}:{}", self.subdir)
         }
+    }
+
+    /// 分享的是接收端从当前仓库发现的 ID；本地旧安装可保留原目录名。
+    pub fn skill_id_for_path(&self, repo_path: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            !repo_path.is_empty() && (repo_path == "." || is_safe_repo_subdir(repo_path)),
+            "Skill 来源路径无效"
+        );
+        let manifest = skill_manifest_path(repo_path);
+        let tree = serde_json::json!({ "tree": [{ "type": "blob", "path": manifest }] });
+        parse_skills_from_tree(self, &tree)
+            .into_iter()
+            .find(|skill| skill.repo_path == repo_path)
+            .map(|skill| skill.id)
+            .context("无法在所选仓库子目录内识别 Skill 来源路径")
     }
 }
 
@@ -2451,16 +2466,51 @@ impl SkillsManager {
         id: &str,
         external_dir: &Path,
     ) -> anyhow::Result<SkillsState> {
-        self.import_directory_with_source(id, external_dir, "cc-switch")
+        self.import_directory_with_source(id, external_dir, "cc-switch", false)
     }
 
-    /// 用户在管理器里选择的本地目录导入（#511）。与 cc-switch 导入同一套流程，来源记为本地导入。
+    /// 本地导入默认停用。已有同名安装时不能换掉正在被其他 Agent 链接的受控源。
     pub fn import_from_local_directory(
         &self,
         id: &str,
         external_dir: &Path,
     ) -> anyhow::Result<SkillsState> {
-        self.import_directory_with_source(id, external_dir, LOCAL_IMPORT_REPO_KEY)
+        self.import_directory_with_source(id, external_dir, LOCAL_IMPORT_REPO_KEY, true)
+    }
+
+    /// DSH 的重新导入会备份并替换同名目录，随后由调用方启用。
+    pub fn replace_from_local_directory(
+        &self,
+        id: &str,
+        external_dir: &Path,
+    ) -> anyhow::Result<SkillsState> {
+        self.import_directory_with_source(id, external_dir, LOCAL_IMPORT_REPO_KEY, false)
+    }
+
+    fn ensure_local_import_available(&self, id: &str, state: &SkillsState) -> anyhow::Result<()> {
+        let mut roots = vec![("Codex++", self.source_dir.clone()), ("Codex", self.linked_dir())];
+        if let Some(shared) = self.shared_skills_dir() {
+            roots.push(("共享目录", shared.to_path_buf()));
+        }
+        roots.extend(self.agent_dirs.iter().map(|(agent, dir)| (agent.as_str(), dir.clone())));
+        let mut occupied = Vec::new();
+        for (agent, root) in roots {
+            // 失效的软链也算占用，否则发布受控源可能让旧入口意外生效。
+            match std::fs::symlink_metadata(root.join(id)) {
+                Ok(_) => occupied.push(agent),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("检查 {agent} 的 Skill 目录失败")),
+            }
+        }
+        if occupied.is_empty() && (state.installed.contains_key(id) || state.instance_records.contains_key(id)) {
+            occupied.push("安装记录");
+        }
+        anyhow::ensure!(
+            occupied.is_empty(),
+            "已跳过同名 Skill（{}）。请给新版本的目录改名后再导入",
+            occupied.join("、")
+        );
+        Ok(())
     }
 
     fn import_directory_with_source(
@@ -2468,6 +2518,7 @@ impl SkillsManager {
         id: &str,
         external_dir: &Path,
         repo_key: &str,
+        require_empty: bool,
     ) -> anyhow::Result<SkillsState> {
         validate_skill_id(id)?;
         if repo_key == LOCAL_IMPORT_REPO_KEY {
@@ -2486,13 +2537,17 @@ impl SkillsManager {
         }
         let generation = {
             let coordination = skills_coordination();
-            self.ensure_skill_name_not_aliased(id, &self.load_state_checked_unlocked()?)?;
+            let state = self.load_state_checked_unlocked()?;
+            self.ensure_skill_name_not_aliased(id, &state)?;
+            if require_empty {
+                self.ensure_local_import_available(id, &state)?;
+            }
             let scope = self.coordination_scope();
             let generation = coordination.skill_generation(&scope, id);
             (scope, generation)
         };
         let (staging, installed) = self.stage_directory_import(id, external_dir, repo_key)?;
-        let result = self.commit_staged_import_if_unchanged(&staging, installed, generation);
+        let result = self.commit_staged_import_if_unchanged(&staging, installed, generation, require_empty);
         result.map_err(|error| retain_staging_context(error, &staging))
     }
 
@@ -2501,6 +2556,7 @@ impl SkillsManager {
         staging: &Path,
         installed: InstalledSkill,
         generation: (CoordinationScope, u64),
+        require_empty: bool,
     ) -> anyhow::Result<SkillsState> {
         let mut coordination = skills_coordination();
         if !coordination_scope_is_current(&generation.0, &self.coordination_scope())
@@ -2508,7 +2564,7 @@ impl SkillsManager {
         {
             anyhow::bail!("导入期间 Skill 已改变，请重新导入");
         }
-        self.commit_staged_skill_unlocked(staging, installed, false, true, None, false, None, &mut coordination)
+        self.commit_staged_skill_unlocked(staging, installed, false, true, None, require_empty, None, &mut coordination)
     }
 
     fn stage_directory_import(
@@ -2526,7 +2582,7 @@ impl SkillsManager {
         if self.source_dir.canonicalize()?.starts_with(external_dir.canonicalize()?) {
             anyhow::bail!("导入目录不能包含受控源目录");
         }
-        let staging = self.source_dir.join(format!(".import-{id}-{}", uuid::Uuid::new_v4()));
+        let staging = self.source_dir.join(skill_staging_name("import", id));
         std::fs::create_dir(&staging)
             .with_context(|| format!("创建 Skill 暂存目录失败：{}", staging.display()))?;
         if let Err(error) = copy_dir_all(external_dir, &staging) {
@@ -2603,6 +2659,10 @@ impl SkillsManager {
         let destination = self.source_dir.join(&id);
         let mut state = self.load_state_checked_unlocked()?;
         self.ensure_skill_name_not_aliased(&id, &state)?;
+        // 从外部目录收编现有安装时，原件本身就是合法的同名入口。
+        if require_empty && adopted_from.is_none() && installed.repo_key == LOCAL_IMPORT_REPO_KEY {
+            self.ensure_local_import_available(&id, &state)?;
+        }
         let new_install = !state.installed.contains_key(&id);
         let identity_changed = replace_identity || state.installed.get(&id) != Some(&installed);
         state.installed.insert(id.clone(), installed);
@@ -2977,6 +3037,8 @@ impl SkillsManager {
                 || expected.content_hash != skill.content_hash) {
                 anyhow::bail!("Skill 路径或版本与下载的 ZIP 不匹配");
             }
+            // 安装记录保留 legacy ID，目录缓存和分享链接使用接收端能安装的稳定 ID。
+            let catalog_id = guard.repo_snapshot.skill_id_for_path(&skill.repo_path)?;
             // 目录内容扫描不占用操作锁；非受控的跨进程写入仍不能与最后替换原子同步。
             let current = self.skill_content_snapshot(&guard.id)?;
             if current.source != guard.contents.source
@@ -3004,12 +3066,8 @@ impl SkillsManager {
                 update_owner: "manager".into(),
                 ..Default::default()
             }, enabled, true, Some(&agent_snapshot), guard.install_only, None, &mut coordination)?;
-            // 安装记录保留 legacy ID，返回给目录缓存的必须是可用于新安装的稳定 ID。
             let mut catalog_skill = skill;
-            let manifest = skill_manifest_path(&catalog_skill.repo_path);
-            catalog_skill.id = parse_skills_from_tree(&guard.repo_snapshot,
-                &serde_json::json!({ "tree": [{ "type": "blob", "path": manifest }] }))
-                .into_iter().next().context("已安装 Skill 的目录身份缺失")?.id;
+            catalog_skill.id = catalog_id;
             Ok(catalog_skill)
         })();
         result.map_err(|error| retain_staging_context(error, &staging))
@@ -4448,9 +4506,15 @@ impl SkillsManager {
     }
 
     fn staging_dir(&self, id: &str) -> PathBuf {
-        self.source_dir
-            .join(format!(".staging-{id}-{}", uuid::Uuid::new_v4()))
+        self.source_dir.join(skill_staging_name("staging", id))
     }
+}
+
+// 目录 ID 携带摘要，可能已经占满单个文件名的长度。暂存目录只靠 UUID 也能区分。
+fn skill_staging_name(kind: &str, id: &str) -> String {
+    let nonce = uuid::Uuid::new_v4();
+    let name = format!(".{kind}-{id}-{nonce}");
+    if name.len() > 255 { format!(".{kind}-{nonce}") } else { name }
 }
 
 /// `owner/repo@branch:subdir` 形式的仓库 key 解析回结构体。
@@ -5802,7 +5866,7 @@ fn skill_directory_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
     if !metadata.is_dir() {
         anyhow::bail!("Skill 内容不是可安全检查的实体目录：{}", path.display());
     }
-    fn hash_directory(dir: &Path, hasher: &mut Sha256, root: bool) -> anyhow::Result<()> {
+    fn hash_directory(dir: &Path, hasher: &mut Sha256, root: bool, buffer: &mut [u8]) -> anyhow::Result<()> {
         let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
@@ -5818,7 +5882,7 @@ fn skill_directory_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
             hasher.update(name.as_bytes());
             if metadata.is_dir() {
                 hasher.update(b"D");
-                hash_directory(&path, hasher, false)?;
+                hash_directory(&path, hasher, false, buffer)?;
                 hasher.update(b"E");
             } else if metadata.is_file() {
                 hasher.update(b"F");
@@ -5829,10 +5893,9 @@ fn skill_directory_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
                 }
                 hasher.update(metadata.len().to_le_bytes());
                 let mut file = std::fs::File::open(&path)?;
-                let mut buffer = [0u8; 64 * 1024];
                 let mut bytes_read = 0u64;
                 loop {
-                    let count = file.read(&mut buffer)?;
+                    let count = file.read(buffer)?;
                     if count == 0 { break; }
                     bytes_read += count as u64;
                     hasher.update(&buffer[..count]);
@@ -5858,7 +5921,8 @@ fn skill_directory_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
         Ok(())
     }
     let mut hasher = Sha256::new();
-    hash_directory(path, &mut hasher, true)?;
+    // 递归层共享读缓冲区，避免在可导入的 32 层目录上每层占用 64 KiB 栈空间。
+    hash_directory(path, &mut hasher, true, &mut [0; 64 * 1024])?;
     Ok(Some(hasher.finalize().into()))
 }
 
@@ -5996,6 +6060,7 @@ fn move_skill_to_backup(source: &Path, target: &Path) -> anyhow::Result<()> {
 }
 
 /// 软链优先，在同目录暂存后以不覆盖现有目录的方式发布。
+#[cfg(test)]
 fn link_or_copy(source: &Path, link: &Path) -> anyhow::Result<SkillPathIdentity> {
     let mut published = None;
     match link_or_copy_tracked(source, link, &mut published) {
@@ -8654,6 +8719,86 @@ mod tests {
     }
 
     #[test]
+    fn local_import_skips_an_existing_skill_and_preserves_each_agent_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        let original = temp.path().join("v1/alpha");
+        write_skill(&original, "current");
+        manager.import_from_local_directory("alpha", &original).unwrap();
+        for agent in ["codex", "claude"] {
+            manager.set_enabled_for(agent, "alpha", true).unwrap();
+        }
+        let state = manager.load_state();
+        let bulk = temp.path().join("v2");
+        write_skill(&bulk.join("alpha"), "replacement");
+        write_skill(&bulk.join("beta"), "new");
+        let mut candidates = local_skill_import_candidates(&bulk).unwrap().into_iter();
+        let (id, path) = candidates.next().unwrap();
+        let error = manager.import_from_local_directory(&id, &path).unwrap_err().to_string();
+        assert!(error.contains("同名") && error.contains("Codex") && error.contains("claude"), "{error}");
+        assert_eq!(manager.load_state(), state);
+        assert!(manager.try_list_backups().unwrap().is_empty());
+        for root in [manager.source_dir.clone(), manager.linked_dir(), manager.agent_dir("claude").unwrap()] {
+            assert_eq!(std::fs::read_to_string(root.join("alpha/SKILL.md")).unwrap(), "current");
+        }
+        let (id, path) = candidates.next().unwrap();
+        manager.import_from_local_directory(&id, &path).unwrap();
+        assert!(entry(&manager.local_inventory(), "beta").agents.is_empty());
+    }
+
+    #[test]
+    fn local_import_rechecks_independent_agent_entries_after_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        let original = temp.path().join("incoming/alpha");
+        write_skill(&original, "incoming");
+        let scope = manager.coordination_scope();
+        let generation = (scope.clone(), skills_coordination().skill_generation(&scope, "alpha"));
+        let (staging, imported) = manager.stage_directory_import("alpha", &original, LOCAL_IMPORT_REPO_KEY).unwrap();
+        let independent = manager.agent_dir("claude").unwrap().join("alpha");
+        write_skill(&independent, "other");
+        let error = manager.commit_staged_import_if_unchanged(&staging, imported, generation, true).unwrap_err();
+        assert!(error.to_string().contains("claude"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(independent.join("SKILL.md")).unwrap(), "other");
+        assert!(!manager.source_dir.join("alpha").exists());
+        assert!(!manager.load_state().installed.contains_key("alpha"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_import_does_not_reactivate_a_broken_agent_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        let original = temp.path().join("incoming/alpha");
+        write_skill(&original, "incoming");
+        let agent = manager.agent_dir("claude").unwrap();
+        std::fs::create_dir_all(&agent).unwrap();
+        let target = manager.source_dir.join("alpha");
+        let link = agent.join("alpha");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = manager.import_from_local_directory("alpha", &original).unwrap_err();
+        assert!(error.to_string().contains("claude"), "{error:#}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn local_import_with_explicit_replacement_keeps_the_previous_source_in_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager(&temp);
+        let incoming = temp.path().join("incoming/alpha");
+        write_skill(&incoming, "first");
+        manager.replace_from_local_directory("alpha", &incoming).unwrap();
+        write_skill(&incoming, "second");
+        manager.replace_from_local_directory("alpha", &incoming).unwrap();
+        assert_eq!(std::fs::read_to_string(manager.source_dir.join("alpha/SKILL.md")).unwrap(), "second");
+        let backups = manager.try_list_backups().unwrap();
+        assert_eq!(backups.len(), 1);
+        let backup = manager.backups_dir.join(&backups[0].id);
+        assert_eq!(std::fs::read_to_string(backup.join("SKILL.md")).unwrap(), "first");
+    }
+
+    #[test]
     fn saved_repository_toggle_is_local_but_identity_changes_need_validation() {
         let temp = tempfile::tempdir().unwrap();
         let manager = manager(&temp);
@@ -8883,7 +9028,7 @@ mod tests {
 
         let updated = repo_zip(&[("kit-main/alpha/SKILL.md", "updated")]);
         second.install_from_zip(&sample_skill("alpha", "alpha", "two"), &updated).unwrap();
-        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert_eq!(std::fs::read_to_string(first.source_dir.join("alpha/SKILL.md")).unwrap(), "updated");
         assert_eq!(first.load_state().installed["alpha"].content_hash, "two");
     }
@@ -8904,7 +9049,7 @@ mod tests {
         let (staging, imported) = first.stage_directory_import(&id, &first_external, LOCAL_IMPORT_REPO_KEY).unwrap();
 
         second.import_from_directory(&id, &second_external).unwrap();
-        first.commit_staged_import_if_unchanged(&staging, imported, generation).unwrap();
+        first.commit_staged_import_if_unchanged(&staging, imported, generation, true).unwrap();
         assert_eq!(std::fs::read_to_string(first.source_dir.join(&id).join(SKILL_MANIFEST_FILE)).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second.source_dir.join(&id).join(SKILL_MANIFEST_FILE)).unwrap(), "second");
     }
@@ -8950,7 +9095,7 @@ mod tests {
         let (staging, imported) = first.stage_directory_import(&id, &first_external, LOCAL_IMPORT_REPO_KEY).unwrap();
 
         second.import_from_directory(&id, &second_external).unwrap();
-        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert_eq!(std::fs::read_to_string(first.source_dir.join(&id).join(SKILL_MANIFEST_FILE)).unwrap(), "second");
     }
 
@@ -9157,7 +9302,7 @@ mod tests {
         write_skill(&beta, "updated beta");
         manager.import_from_directory("beta", &beta).unwrap();
 
-        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert!(agent_dir.join("beta/SKILL.md").is_file());
     }
 
@@ -9178,7 +9323,7 @@ mod tests {
         let (staging, imported) = manager.stage_directory_import("alpha", &alpha, LOCAL_IMPORT_REPO_KEY).unwrap();
         manager.set_enabled_for("nested", "beta", true).unwrap();
 
-        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert!(agent_dir.join("beta/SKILL.md").is_file());
     }
 
@@ -9199,7 +9344,7 @@ mod tests {
         let (staging, imported) = manager.stage_directory_import("alpha", &alpha, LOCAL_IMPORT_REPO_KEY).unwrap();
         manager.set_enabled_for("nested", "alpha", false).unwrap();
 
-        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(manager.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert_eq!(std::fs::read_to_string(manager.source_dir.join("alpha/SKILL.md")).unwrap(), "alpha");
     }
 
@@ -9220,7 +9365,7 @@ mod tests {
         let (staging, imported) = first.stage_directory_import("alpha", &first_external, LOCAL_IMPORT_REPO_KEY).unwrap();
         second.set_enabled_for("shared", "alpha", true).unwrap();
 
-        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert_eq!(std::fs::read_to_string(first.source_dir.join("alpha/SKILL.md")).unwrap(), "second");
     }
 
@@ -9244,7 +9389,7 @@ mod tests {
         let (staging, imported) = first.stage_directory_import("alpha", &first_external, LOCAL_IMPORT_REPO_KEY).unwrap();
 
         second.import_from_directory("beta", &second_external).unwrap();
-        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation).is_err());
+        assert!(first.commit_staged_import_if_unchanged(&staging, imported, generation, true).is_err());
         assert_eq!(std::fs::read_to_string(second.source_dir.join("beta/SKILL.md")).unwrap(), "second");
     }
 
@@ -9794,6 +9939,15 @@ mod tests {
         assert_eq!(matched.len(), 1, "同一 Skill 不应出现重复条目");
         assert!(matched[0].installed);
         assert_eq!(matched[0].id, skill.id);
+
+        let shared_id = renamed.skill_id_for_path(&matched[0].repo_path).unwrap();
+        assert_ne!(shared_id, matched[0].id);
+        let recipient_dir = tempfile::tempdir().unwrap();
+        let recipient = self::manager(&recipient_dir);
+        recipient.upsert_repo(renamed.clone()).unwrap();
+        let guard = recipient.capture_download_guard(&shared_id, &renamed.key(), true).unwrap();
+        let received = recipient.install_downloaded_zip(&zip, &guard).unwrap();
+        assert_eq!(received.repo_path, skill.repo_path);
 
         // 迁移后更新守卫放行，真实更新流程走通。
         let newer_zip = repo_zip(&[("kit-main/alpha/SKILL.md", "alpha v2")]);
@@ -11580,6 +11734,36 @@ mod tests {
         second.repo_key = "another/kit@main".into();
         let entries = manager.merge_entries(&[first, second]);
         assert_eq!(entries.iter().filter(|s| s.id == "alpha").count(), 2);
+    }
+
+    #[test]
+    fn long_skill_directory_round_trips_through_a_share_link_and_zip_install() {
+        use crate::resource_import_link::{ResourceImportRequest, build_skill_import_url, parse_resource_import_url};
+        for length in [35, 189] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = manager(&temp);
+            let repo = guarded_repo(&source);
+            let path = "a".repeat(length);
+            let archive = repo_zip(&[(&format!("kit-main/{path}/SKILL.md"), "shared")]);
+            let id = repo.skill_id_for_path(&path).unwrap();
+            assert_eq!(id.len(), length + 66);
+            let url = build_skill_import_url(&repo.owner, &repo.name, &repo.branch, None, Some(&id));
+            let ResourceImportRequest::Skill(received) = parse_resource_import_url(&url).unwrap() else {
+                panic!("expected Skill");
+            };
+            let guard = source.capture_download_guard(received.skill_id.as_deref().unwrap(), &repo.key(), true).unwrap();
+            let installed = source.install_downloaded_zip(&archive, &guard).unwrap();
+            assert_eq!(installed.id, id);
+            assert_eq!(installed.repo_path, path);
+            let bundle = temp.path().join("skills.zip");
+            let selected = SkillBundleSelection { id: id.clone(), group: String::new() };
+            source.export_skill_bundle(&[selected], &[], &bundle).unwrap();
+            let recipient = tempfile::tempdir().unwrap();
+            let target = manager(&recipient);
+            let imported = target.import_skill_bundle(&bundle).unwrap();
+            assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+            assert_eq!(std::fs::read_to_string(target.linked_dir().join(id).join(SKILL_MANIFEST_FILE)).unwrap(), "shared");
+        }
     }
 
     #[test]

@@ -62,6 +62,14 @@ GITHUB_PERSONAL_ACCESS_TOKEN = "{MCP_SECRET}"
                 key: "X-Title".to_string(),
                 value: "Codex++".to_string(),
             },
+            RelayHeaderKeyValue {
+                key: "X-Auth".to_string(),
+                value: "fixture-auth-custom".to_string(),
+            },
+            RelayHeaderKeyValue {
+                key: "X-Project".to_string(),
+                value: "fixture-project-private".to_string(),
+            },
         ],
         ..RelayProfile::default()
     };
@@ -93,6 +101,9 @@ GITHUB_PERSONAL_ACCESS_TOKEN = "{MCP_SECRET}"
     assert_eq!(config["mcp_servers"]["github"]["command"], "npx");
     assert_eq!(profile["customHeaders"][0]["key"], "Authorization");
     assert_eq!(profile["customHeaders"][1]["value"], "Codex++");
+    assert_eq!(profile["customHeaders"][2]["key"], "X-Auth");
+    assert!(!text.contains("fixture-auth-custom"));
+    assert!(!text.contains("fixture-project-private"));
     assert_eq!(report["activeRelayId"], "relay-a");
 }
 

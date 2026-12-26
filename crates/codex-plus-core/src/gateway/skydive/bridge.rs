@@ -582,7 +582,7 @@ async fn bind_dual_stack_split(
 }
 
 /// 启动内置按进程分流 Split-TLS 代理及（可选）本机 SOCKS5 / HTTP CONNECT 双协议代理。
-pub async fn spawn_bridge_proxy(
+pub(super) async fn spawn_bridge_proxy(
     config: BridgeProxyConfig,
     tls_acceptor: TlsAcceptor,
     binding: Arc<Binding>,

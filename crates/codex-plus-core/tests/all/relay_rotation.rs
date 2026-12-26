@@ -7,13 +7,10 @@ use codex_plus_core::settings::{
     AggregateRelayMember, AggregateRelayProfile, AggregateRelayRoute, AggregateRelayStrategy,
     BackendSettings, RelayMode, RelayProfile, RelaySessionProvider,
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 fn global_selector_test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::common::global_state_lock()
 }
 
 fn profile(id: &str) -> RelayProfile {
@@ -428,6 +425,32 @@ fn record_relay_request_failure_advances_global_failover_selector() {
 
     assert_eq!(first.id, "relay-a");
     assert_eq!(second.id, "relay-b");
+}
+
+#[test]
+fn a_late_failure_cannot_advance_a_new_selection_or_skip_a_healthy_member() {
+    let _guard = global_selector_test_lock();
+    let mut current = settings(AggregateRelayStrategy::Failover);
+    current.aggregate_relay_profiles[0].name = "late failure".into();
+    let select = |value: &BackendSettings| {
+        select_relay_for_request(value, RotationContext::default()).unwrap().id
+    };
+    let old = current.clone();
+    assert_eq!(select(&old), "relay-a");
+    current.settings_revision = "changed".into();
+    assert_eq!(select_relay_for_probe(&current).unwrap().id, "relay-a");
+    record_relay_request_failure(&old);
+    assert_eq!(select(&current), "relay-a");
+    assert_eq!(select(&current), "relay-a");
+    record_relay_request_failure(&current);
+    record_relay_request_failure(&current);
+    assert_eq!(select_relay_for_probe(&current).unwrap().id, "relay-b");
+
+    let mut other = current.clone();
+    other.aggregate_relay_profiles[0].name = "next group".into();
+    assert_eq!(select(&other), "relay-a");
+    record_relay_request_failure(&current);
+    assert_eq!(select_relay_for_probe(&other).unwrap().id, "relay-a");
 }
 
 #[test]

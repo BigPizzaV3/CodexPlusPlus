@@ -97,6 +97,31 @@ fn disabled_fast_path_records_nothing() {
 }
 
 #[test]
+fn clearing_logs_keeps_captures_until_file_removal_succeeds() {
+    use codex_plus_core::request_log::{clear_request_logs, set_request_log_path_for_tests};
+    struct ResetPath;
+    impl Drop for ResetPath {
+        fn drop(&mut self) {
+            set_request_log_path_for_tests(None);
+        }
+    }
+    let _guard = CaptureStateGuard::new(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    std::fs::create_dir(&path).unwrap();
+    let _reset = ResetPath;
+    set_request_log_path_for_tests(Some(path.clone()));
+    capture::begin_capture("keep", "codex", "POST", "/v1/responses", "model", false, &[], b"{}");
+    assert!(clear_request_logs().is_err());
+    assert!(capture::has_capture("keep"));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, b"{}\n").unwrap();
+    clear_request_logs().unwrap();
+    assert!(!path.exists());
+    assert!(!capture::has_capture("keep"));
+}
+
+#[test]
 fn ring_buffer_evicts_oldest_beyond_max_captures() {
     let _guard = CaptureStateGuard::new(true);
     let extra = 15;

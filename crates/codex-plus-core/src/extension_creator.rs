@@ -366,7 +366,7 @@ fn tool_definitions() -> Value {
                     "preview": {"type": "string", "description": "封面预览图（包内相对路径如 assets/preview.png 或 GitHub 图片地址）"},
                     "screenshots": {"type": "array", "items": {"type": "string"}, "description": "多张效果截图路径数组（最多 6 张）"},
                     "routes": {"type": "array", "items": {"type": "string"}, "description": "拓展需要通过 ctx.call 调用的后端路由，只能从指南列出的可用路由里选；不需要就省略"},
-                    "renderer": {"type": ["array", "string"], "items": {"type": "string"}, "description": "按顺序执行的页面入口文件；省略时若 files 里有 renderer.js 就用它，只声明 hooks 的拓展可以没有页面入口"},
+                    "renderer": {"type": ["array", "string"], "items": {"type": "string"}, "description": "按顺序执行的页面入口文件。省略时若 files 里有 renderer.js 就用它，纯技能、管理器面板、钩子等拓展可以省略页面入口"},
                     "hooks": {"type": "object", "description": "Codex 钩子声明，例如 {\"PreToolUse\": [{\"matcher\": \"^Bash$\", \"script\": \"hooks/guard.mjs\", \"timeout\": 30}]}；写法见指南「Codex 钩子」"},
                     "toolPipeline": {"type": "object", "description": "工具管道声明，例如 {\"preExecute\": [{\"matcher\": \"^Bash$\", \"script\": \"tools/pre.mjs\"}], \"execute\": [...], \"postExecute\": [...]}：preExecute 改参数或拦截，execute 代为执行，postExecute 改写工具结果。写法见指南「工具管道」"},
                     "providers": {"type": "array", "description": "模型供应商，例如 [{\"id\": \"myrelay\", \"protocol\": \"chat\", \"baseUrl\": \"https://…/v1\", \"apiKey\": {\"config\": \"apiKey\"}, \"models\": [\"m1\"]}]：并入 Codex++ 本地服务共享供应商，模型名是 <id>/<模型>。写法见指南「模型供应商」"},
@@ -1003,12 +1003,11 @@ lines.on("line", async (line) => {
     if (typeof fn !== "function") throw new Error(`${input.script} 没有默认导出函数`);
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`超时（${input.timeoutMs / 1000} 秒）`)), input.timeoutMs); });
     const result = await Promise.race([Promise.resolve(fn(input.args ?? {}, { extension: input.extension, tool: input.tool, config: input.config ?? {}, sessionQuery, sessions, service, llm, ui })), timeout]);
-    write({ final: { result: result === undefined ? null : result } });
+    finish({ result: result === undefined ? null : result });
   } catch (error) {
-    write({ final: { error: String(error?.stack || error?.message || error) } });
+    finish({ error: String(error?.stack || error?.message || error) });
   } finally {
     clearTimeout(timer);
-    process.exit(0);
   }
 });
 "#;

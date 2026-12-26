@@ -42,8 +42,7 @@ struct ModelSource {
 
 #[derive(Debug, Default)]
 struct CodexConfig {
-    root: HashMap<String, String>,
-    profiles: HashMap<String, HashMap<String, String>>,
+    effective: HashMap<String, String>,
     model_providers: HashMap<String, HashMap<String, String>>,
     effective_model: String,
 }
@@ -162,13 +161,8 @@ fn live_gateway_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Val
 // 只有配置显式选中的独立 API 才能使官方额度提示与发送路径分离。
 // 目录可能是缓存、唯一候选或已停用的旧供应商，不能凭其 ID 推断实际路径。
 fn external_api_provider(text: &str) -> Option<String> {
-    let config = toml::from_str::<toml::Value>(text).ok()?;
-    let profile = match config.get("profile") {
-        Some(name) => Some(config.get("profiles")?.get(name.as_str()?)?.as_table()?),
-        None => None,
-    };
-    let id = profile.and_then(|p| p.get("model_provider"))
-        .or_else(|| config.get("model_provider"))?.as_str()?;
+    let config = effective_config(text).ok()?;
+    let id = config.get("model_provider")?.as_str()?;
     if id.trim().is_empty() || matches!(id.to_ascii_lowercase().as_str(),
         "openai" | "codex_plus_managed" | "codex-plus-gateway") {
         return None;
@@ -631,52 +625,45 @@ fn relay_profile_model_catalog_value(home: &Path, profile: &RelayProfile) -> Val
     })
 }
 
+/// 先解析整份 TOML，再按启用的 profile 覆盖根表。多行指令中的示例不是配置项。
+pub(crate) fn effective_config(contents: &str) -> anyhow::Result<toml::Table> {
+    let text = contents.trim_start_matches('\u{feff}');
+    let mut root = toml::from_str::<toml::Table>(text).map_err(|error| {
+        crate::gateway::restore::toml_syntax_error("config.toml", text, error.span())
+    })?;
+    if let Some(name) = root.get("profile") {
+        let name = name.as_str().context("profile 必须是字符串")?;
+        let active = root
+            .get("profiles")
+            .and_then(|profiles| profiles.get(name))
+            .and_then(toml::Value::as_table)
+            .context("找不到启用的 profile")?
+            .clone();
+        root.extend(active);
+    }
+    Ok(root)
+}
+
 /// 只报告实际配置中显式声明的模型，并考虑当前启用的 profile。
 pub(crate) fn effective_config_model(contents: &str) -> String {
-    let Ok(config) = contents.parse::<toml::Value>() else {
-        return String::new();
-    };
-    let Some(root) = config.as_table() else {
-        return String::new();
-    };
-    let profile = match root.get("profile") {
-        Some(profile) => {
-            let Some(profile) = profile.as_str() else {
-                return String::new();
-            };
-            let Some(profile) = root
-                .get("profiles")
-                .and_then(toml::Value::as_table)
-                .and_then(|profiles| profiles.get(profile))
-                .and_then(toml::Value::as_table)
-            else {
-                return String::new();
-            };
-            Some(profile)
-        }
-        None => None,
-    };
-    profile
-        .and_then(|profile| profile.get("model"))
-        .or_else(|| root.get("model"))
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
+    effective_config(contents)
+        .ok()
+        .and_then(|config| config.get("model")?.as_str().map(str::trim).map(str::to_owned))
         .unwrap_or_default()
-        .to_string()
 }
 
 pub fn codex_model_provider_for_relay_profile(home: &Path, profile: &RelayProfile) -> String {
     let profile_config = parse_codex_config(&profile.config_contents);
-    let profile_provider = string_value(profile_config.root.get("model_provider"));
+    let profile_provider = string_value(profile_config.effective.get("model_provider"));
     if !profile_provider.is_empty() {
         return profile_provider;
     }
 
-    let (live_config, _, error) = load_codex_config(&home.join("config.toml"));
+    let (_, effective, error) = load_codex_config(&home.join("config.toml"));
     if error.is_some() {
         return String::new();
     }
-    string_value(live_config.root.get("model_provider"))
+    string_value(effective.get("model_provider"))
 }
 
 fn relay_profile_model_ids(profile: &RelayProfile) -> Vec<String> {
@@ -1003,107 +990,46 @@ fn load_codex_config(path: &Path) -> (CodexConfig, HashMap<String, String>, Opti
             );
         }
     };
-    let config = parse_codex_config(&contents);
-    let mut effective = config.root.clone();
-    if let Some(profile) = config.root.get("profile") {
-        if let Some(profile_values) = config.profiles.get(profile) {
-            effective.extend(profile_values.clone());
-        }
-    }
+    let mut config = parse_codex_config(&contents);
+    let effective = std::mem::take(&mut config.effective);
     (config, effective, None)
 }
 
 fn parse_codex_config(contents: &str) -> CodexConfig {
-    let mut config = CodexConfig {
-        effective_model: effective_config_model(contents),
-        ..CodexConfig::default()
-    };
-    let mut section = ConfigSection::Root;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = ConfigSection::from_header(trimmed.trim_matches(&['[', ']'][..]));
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().to_string();
-        let value = unquote_toml_string(value);
-        match &section {
-            ConfigSection::Root => {
-                config.root.insert(key, value);
-            }
-            ConfigSection::Profile(name) => {
-                config
-                    .profiles
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(key, value);
-            }
-            ConfigSection::ModelProvider(name) => {
-                config
-                    .model_providers
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(key, value);
-            }
-            ConfigSection::Other => {}
-        }
+    fn strings(table: &toml::Table) -> HashMap<String, String> {
+        table.iter()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+            .collect()
     }
-    config
-}
 
-#[derive(Debug, Clone)]
-enum ConfigSection {
-    Root,
-    Profile(String),
-    ModelProvider(String),
-    Other,
-}
-
-impl ConfigSection {
-    fn from_header(header: &str) -> Self {
-        fn single_segment_name(rest: &str) -> Option<String> {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some(inner) = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .filter(|s| !s.contains('"'))
-            {
-                return (!inner.is_empty()).then(|| inner.to_string());
-            }
-            if let Some(inner) = trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .filter(|s| !s.contains('\''))
-            {
-                return (!inner.is_empty()).then(|| inner.to_string());
-            }
-            // 带子表路径（如 `[model_providers.deepseek.http_headers]`）的不再误判为新的 provider。
-            if trimmed.contains('.') {
-                return None;
-            }
-            Some(trimmed.to_string())
+    let Ok(table) = effective_config(contents) else {
+        // 配置尚未写完或 profile 缺失时，仍允许浏览文件开头明确指定的本地目录。
+        // 不从损坏的配置猜测供应商、凭据或活动模型。
+        let text = contents.trim_start_matches('\u{feff}');
+        let first = text.lines().map(str::trim).find(|line| {
+            !line.is_empty() && !line.starts_with('#')
+        });
+        let mut config = CodexConfig::default();
+        if let Some(line) = first
+            && let Ok(prefix) = toml::from_str::<toml::Table>(line)
+            && let Some(path) = prefix.get("model_catalog_json").and_then(toml::Value::as_str)
+        {
+            config.effective.insert("model_catalog_json".into(), path.into());
         }
-
-        if let Some(rest) = header.strip_prefix("profiles.") {
-            return single_segment_name(rest)
-                .map(Self::Profile)
-                .unwrap_or(Self::Other);
-        }
-        if let Some(rest) = header.strip_prefix("model_providers.") {
-            return single_segment_name(rest)
-                .map(Self::ModelProvider)
-                .unwrap_or(Self::Other);
-        }
-        Self::Other
+        return config;
+    };
+    let effective = strings(&table);
+    let model_providers = table
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, provider)| Some((name.clone(), strings(provider.as_table()?))))
+        .collect();
+    CodexConfig {
+        effective_model: string_value(effective.get("model")),
+        effective,
+        model_providers,
     }
 }
 
@@ -1552,19 +1478,25 @@ fn responses_api_status(status: &str, endpoint: &str, message: &str) -> Value {
 pub async fn fetch_relay_profile_model_ids(
     profile: &RelayProfile,
 ) -> anyhow::Result<(Vec<String>, String)> {
+    let (models, endpoint, _) = fetch_relay_profile_models(profile).await?;
+    Ok((models, endpoint))
+}
+
+/// 编辑器还会传入未保存的草稿。只返回这次请求的结果，写入模型能力由网关校验供应商版本后完成。
+pub(crate) async fn fetch_relay_profile_models(
+    profile: &RelayProfile,
+) -> anyhow::Result<(Vec<String>, String, Option<Value>)> {
     // 官方登录 profile 没有 Base URL：带账号 OAuth 凭据读官方模型目录，
     // 「从上游获取」按钮对官方账号同样可用（issue 讨论场景：聚合成员要填模型列表）。
     if crate::official_login::member_uses_official_login_transport(profile) {
-        return fetch_official_login_model_ids(profile).await;
+        let (models, endpoint) = fetch_official_login_model_ids(profile).await?;
+        return Ok((models, endpoint, None));
     }
     let source = relay_profile_model_source(profile)?;
     let endpoint = models_endpoint(&source.base_url);
-    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
+    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, profile)?;
     let (models, status, payload) =
         fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
-    if let Some(payload) = payload.as_ref() {
-        remember_upstream_modalities(profile, payload);
-    }
     if models.is_empty() {
         let message = status
             .get("message")
@@ -1572,7 +1504,7 @@ pub async fn fetch_relay_profile_model_ids(
             .unwrap_or("上游没有返回可用模型");
         anyhow::bail!("{message}");
     }
-    Ok((models, endpoint))
+    Ok((models, endpoint, payload))
 }
 
 /// 拉供应商的 `/models`，返回整个响应体（模型名之外还有上游给的上下文窗口、思考等级等元数据，#2807）。
@@ -1582,20 +1514,10 @@ pub async fn fetch_relay_profile_models_payload(profile: &RelayProfile) -> anyho
     if crate::official_login::member_uses_official_login_transport(profile) {
         anyhow::bail!("官方登录供应商的模型目录由官方提供，不需要从上游同步");
     }
-    let source = relay_profile_model_source(profile)?;
-    let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, profile)?;
-    let (models, status, payload) =
-        fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
-    match payload {
-        Some(payload) if !models.is_empty() => Ok(payload),
-        _ => {
-            let message = status
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("上游没有返回可用模型");
-            anyhow::bail!("{message}");
-        }
-    }
+    fetch_relay_profile_models(profile)
+        .await?
+        .2
+        .ok_or_else(|| anyhow::anyhow!("上游没有返回可用模型"))
 }
 
 /// 供应商拉模型列表用的来源（地址、Key、自定义请求头、协议）。官方登录供应商缺凭据、地址为空时报错。
@@ -1876,37 +1798,6 @@ pub fn payload_model_modalities(
     modalities
 }
 
-/// 把这次拉到的模态记进对应的网关供应商（`provider_page` / 管理器「从上游获取」都会走到这里）。
-/// 没有同名供应商、或者上游没给模态时什么都不写。
-fn remember_upstream_modalities(profile: &RelayProfile, payload: &Value) {
-    let modalities = payload_model_modalities(payload);
-    if modalities.is_empty() {
-        return;
-    }
-    let store = crate::gateway::store::GatewayStore::default();
-    // 只是普通供应商（没有同名的网关供应商）时不建/不碰 gateway.json。
-    let Ok(existing) = store.load() else {
-        return;
-    };
-    if !existing
-        .providers
-        .iter()
-        .any(|provider| provider.relay.id == profile.id)
-    {
-        return;
-    }
-    let _ = store.update(|gateway| {
-        if let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == profile.id)
-        {
-            provider.upstream_meta.modalities = modalities.clone();
-        }
-        Ok(())
-    });
-}
-
 fn parse_model_payload(
     payload: &Value,
     protocol: Option<crate::settings::RelayProtocol>,
@@ -2155,25 +2046,6 @@ fn string_value(value: Option<&String>) -> String {
     value
         .map(|value| value.trim().to_string())
         .unwrap_or_default()
-}
-
-fn unquote_toml_string(value: &str) -> String {
-    let value = value.trim();
-    if let Ok(parsed) = toml::from_str::<toml::Value>(&format!("value = {value}")) {
-        if let Some(value) = parsed.get("value").and_then(toml::Value::as_str) {
-            return value.to_string();
-        }
-    }
-    value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            value
-                .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(value)
-        .to_string()
 }
 
 #[cfg(test)]

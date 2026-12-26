@@ -2,7 +2,8 @@ use base64::Engine as _;
 use codex_plus_core::mcp_config::{McpTransport, parse_mcp_toml_body};
 use codex_plus_core::resource_import_link::{
     McpImportConfirmation, PendingResourceImportChanged, ResourceImportRequest, build_mcp_import_url,
-    build_prompt_import_url, build_skill_import_url, dismiss_pending_resource_import_matching_at,
+    build_prompt_import_url, build_skill_import_url, commit_pending_resource_import_at,
+    dismiss_pending_resource_import_matching_at,
     is_resource_import_url, load_pending_resource_import_with_fingerprint_at,
     parse_resource_import_url, save_pending_resource_import_at,
     take_pending_resource_import_matching_at,
@@ -188,6 +189,27 @@ fn parses_mcp_config_b64_and_rejects_invalid_url_schemes() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn mcp_explicit_sse_is_previewed_and_duplicate_trimmed_ids_are_rejected() {
+    let link = |config: &str| {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(config);
+        format!("codexplusplus://v1/import/mcp?configB64={encoded}")
+    };
+    let valid = link(r#"{"mcpServers":{"events":{"url":"https://example.invalid/events","type":"sse"}}}"#);
+    let ResourceImportRequest::Mcp(mcp) = parse_resource_import_url(&valid).unwrap() else {
+        panic!("expected MCP");
+    };
+    let item = &mcp.items[0];
+    assert_eq!(item.transport, "sse");
+    assert!(item.warnings.is_empty());
+    let details = item.details().unwrap();
+    assert!(details.skip_reason("claude").is_none());
+    assert!(details.skip_reason("codex").unwrap().contains("SSE"));
+    assert!(details.skip_reason("grok").unwrap().contains("SSE"));
+    let duplicate = link(r#"{"mcpServers":{" one ":{"command":"a"},"one":{"command":"b"}}}"#);
+    assert!(parse_resource_import_url(&duplicate).unwrap_err().to_string().contains("重名"));
 }
 
 #[test]
@@ -502,6 +524,25 @@ fn parses_skill_url_rejects_traversal_and_roundtrips() {
 }
 
 #[test]
+fn skill_links_allow_long_catalog_ids_and_keep_repository_limits() {
+    let repo = codex_plus_core::skills::parse_repo_key("owner/kit@main").unwrap();
+    for path in [".".to_string(), "a".repeat(35), "b".repeat(189)] {
+        let id = repo.skill_id_for_path(&path).unwrap();
+        let url = build_skill_import_url("owner", "kit", "main", None, Some(&id));
+        let ResourceImportRequest::Skill(payload) = parse_resource_import_url(&url).unwrap() else {
+            panic!("expected Skill request");
+        };
+        assert_eq!(payload.skill_id.as_deref(), Some(id.as_str()));
+    }
+    for url in [
+        build_skill_import_url("owner", &"a".repeat(101), "main", None, None),
+        build_skill_import_url("owner", "kit", "main", None, Some(&"b".repeat(256))),
+    ] {
+        assert!(parse_resource_import_url(&url).is_err());
+    }
+}
+
+#[test]
 fn parses_prompt_content_and_b64_and_roundtrips() {
     let plain = parse_resource_import_url(
         "codexplusplus://v1/import/prompt?name=PR%20Review&description=Check%20diff&content=Please%20review%20carefully&tags=review,git,review&agents=codex,gemini,unknown",
@@ -560,6 +601,107 @@ fn parses_prompt_content_and_b64_and_roundtrips() {
     assert_eq!(roundtripped.content, body);
     assert_eq!(roundtripped.tags, vec!["review", "security"]);
     assert_eq!(roundtripped.target_agents, vec!["codex", "claude", "opencode"]);
+}
+
+#[test]
+fn prompt_and_skill_confirmation_keep_the_same_request_until_the_initial_save_succeeds() {
+    use codex_plus_core::prompt_presets::{PromptPresetInput, upsert_preset_at};
+    use codex_plus_core::skills::{SkillsManager, parse_repo_key};
+
+    for link in [
+        "codexplusplus://v1/import/prompt?name=fixture&content=hello",
+        "codexplusplus://v1/import/skill?repo=example/fixture",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pending = root.join("pending.json");
+        let state = root.join("state.json");
+        let request = parse_resource_import_url(link).unwrap();
+        save_pending_resource_import_at(&pending, &request).unwrap();
+        let read = || {
+            load_pending_resource_import_with_fingerprint_at(&pending)
+                .unwrap()
+                .unwrap()
+        };
+        let fingerprint = read().fingerprint;
+        let save = || -> anyhow::Result<()> {
+            match &request {
+                ResourceImportRequest::Prompt(prompt) => {
+                    upsert_preset_at(
+                        &state,
+                        PromptPresetInput {
+                            id: None,
+                            name: prompt.name.clone(),
+                            content: prompt.content.clone(),
+                            description: String::new(),
+                            tags: Vec::new(),
+                        },
+                    )?;
+                }
+                ResourceImportRequest::Skill(_) => {
+                    let manager = SkillsManager::new(
+                        root.join("sources"),
+                        root.join("backups"),
+                        &state,
+                        root.join("codex"),
+                    );
+                    manager.upsert_repo(parse_repo_key("example/fixture@main").unwrap())?;
+                }
+                ResourceImportRequest::Mcp(_) => unreachable!(),
+            }
+            Ok(())
+        };
+        std::fs::write(&state, "{").unwrap();
+        assert!(commit_pending_resource_import_at(&pending, &fingerprint, save).is_err());
+        assert_eq!(read().fingerprint, fingerprint);
+        std::fs::remove_file(&state).unwrap();
+        commit_pending_resource_import_at(&pending, &fingerprint, save).unwrap();
+        assert!(std::fs::read_to_string(&state).unwrap().contains("fixture"));
+        assert!(!pending.exists());
+        assert!(
+            commit_pending_resource_import_at(&pending, &fingerprint, || -> anyhow::Result<()> {
+                panic!("已经完成的请求不能再次写入")
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn concurrent_prompt_confirmations_save_only_once() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://v1/import/prompt?name=fixture&content=hello")
+            .unwrap();
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fingerprint = load_pending_resource_import_with_fingerprint_at(&path)
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    let start = Barrier::new(2);
+    let saves = AtomicUsize::new(0);
+    let confirm = || {
+        start.wait();
+        commit_pending_resource_import_at(&path, &fingerprint, || {
+            saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(confirm);
+        let results = [confirm(), other.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let error = results.into_iter().find_map(Result::err).unwrap();
+        assert!(error.is::<PendingResourceImportChanged>());
+    });
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
+    assert!(!path.exists());
 }
 
 #[test]

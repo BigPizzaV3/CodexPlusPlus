@@ -213,6 +213,29 @@ impl RouteRecorder {
         self.record.cooling_ms = Some(wait_ms);
     }
 
+    /// HTTP 响应头只表明上游已接通；正文、流终态和下游写入全部完成后再结算。
+    pub(crate) fn finish_delivery(mut self, entry: &crate::request_log::RequestLogEntry) {
+        if let Some(step) = self.record.steps.last_mut().filter(|step| step.outcome == "answered") {
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            if let Some(attempt) = &mut step.attempt_ms {
+                *attempt += elapsed.saturating_sub(step.elapsed_ms);
+            }
+            step.elapsed_ms = elapsed;
+            if !entry.success {
+                step.outcome = "failed".into();
+                step.failure = Some(match (entry.status_code, entry.stream) {
+                    (499, _) => "cancelled",
+                    (_, true) => "stream_interrupted",
+                    _ => "response_error",
+                }.into());
+                if entry.status_code != 0 {
+                    step.status = Some(entry.status_code);
+                }
+            }
+        }
+        self.finish(entry.success);
+    }
+
     /// 写入该 Agent 的最近一次记录并累加计数。`answered` 为 false 表示 Agent 收到了错误。
     pub fn finish(mut self, answered: bool) {
         self.record.result = if answered {

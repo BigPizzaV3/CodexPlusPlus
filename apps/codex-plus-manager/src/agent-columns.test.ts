@@ -430,6 +430,7 @@ test("MCP 新建切换 TOML 后仍可选目标，后续不可见的 Agent 不参
   draw(["claude", "codex"]);
   assert.deepEqual(checkboxes().map(node => node.props.checked), [true, false]);
   button("保存").onClick();
+  await tick();
   assert.deepEqual(saved, ["claude"]);
 });
 
@@ -550,6 +551,200 @@ test("Codex 开关提交原始表体和独立启停值，新建后同步失败�
   assert.equal(await save(), true);
   assert.equal(options[2].retrySyncContents, "persisted");
   assert.deepEqual(writes, ["claude"]);
+});
+
+test("MCP 表单清空参数时提交空数组，保留有意填写的末行空实参", async () => {
+  for (const [input, expected] of [["", []], ["one\n", ["one", ""]]] as const) {
+    const submitted: string[][] = [];
+    const { render, button, nodes } = fixture(undefined, undefined, (command, args) => {
+      if (command === "build_mcp_entry") submitted.push([...args.form.args]);
+    });
+    const draw = () => render("McpEditor", {
+      kind: "mcp", agents: ["codex"], present: null, busy: false, onSave: async () => true,
+    });
+    const args = () => nodes.find(node => node.type === "textarea" && node.props.rows === 3)!.props;
+    draw();
+    nodes.find(n => n.props.placeholder === "context7")!.props.onChange({ target: { value: "demo" } });
+    nodes.find(n => n.props.placeholder === "npx")!.props.onChange({ target: { value: "fixture" } });
+    args().onChange({ target: { value: "old" } });
+    draw();
+    args().onChange({ target: { value: input } });
+    draw();
+    button("保存").onClick();
+    await tick();
+    assert.deepEqual(submitted, [expected]);
+  }
+});
+
+test("MCP 表单与 TOML 转换和保存期间锁定编辑、切换、关闭和目标选择", async () => {
+  let convert!: (value: object) => void;
+  let save!: (value: boolean) => void;
+  let builds = 0;
+  const submitted: string[] = [];
+  const { render, button, nodes } = fixture(undefined, undefined, (command) => {
+    if (command === "build_mcp_entry") {
+      builds++;
+      return new Promise(resolve => { convert = resolve; });
+    }
+  });
+  const draw = () => render("McpEditor", {
+    kind: "mcp", agents: ["codex", "claude"], present: null, busy: false,
+    onSave: (_id: string, body: string) => {
+      submitted.push(body);
+      return new Promise(resolve => { save = resolve; });
+    },
+  });
+  const checkLocked = () => {
+    const fields = nodes.filter(n => ["input", "textarea", "PairEditor"].includes(n.type) || n.props.role === "tab");
+    assert.ok(fields.length >= 5 && fields.every(n => n.props.disabled));
+    assert.equal(button("取消").disabled, true);
+    assert.equal(nodes.find(n => n.type === "ManagementDrawer")!.props.closeDisabled, true);
+  };
+  draw();
+  nodes.find(n => n.props.placeholder === "context7")!.props.onChange({ target: { value: "demo" } });
+  nodes.find(n => n.props.placeholder === "npx")!.props.onChange({ target: { value: "old" } });
+  draw();
+  const command = nodes.find(n => n.props.placeholder === "npx")!.props;
+  const tab = button("TOML");
+  tab.onClick();
+  tab.onClick();
+  command.onChange({ target: { value: "late" } });
+  draw();
+  checkLocked();
+  assert.equal(button("保存").disabled, true);
+  assert.equal(nodes.find(n => n.props.placeholder === "npx")!.props.value, "old");
+  assert.equal(builds, 1);
+  convert({ status: "ok", tomlBody: "command = 'old'" });
+  await tick();
+  draw();
+  const submit = button("保存");
+  assert.equal(submit.disabled, false);
+  const editor = nodes.find(n => n.type === "textarea")!.props;
+  submit.onClick();
+  submit.onClick();
+  editor.onChange({ target: { value: "late" } });
+  await tick();
+  draw();
+  checkLocked();
+  assert.equal(button("保存中…").disabled, true);
+  assert.deepEqual(submitted, ["command = 'old'"]);
+  save(false);
+  await tick();
+  draw();
+  assert.equal(button("保存").disabled, false);
+  assert.equal(nodes.find(n => n.type === "textarea")!.props.value, "command = 'old'");
+});
+
+test("手写 TOML 新建时采用后端解析的根级开关", async () => {
+  const body = 'command = "fixture"\n"en\\u0061bled" = false';
+  const saves: boolean[] = [];
+  const { render, nodes, button } = fixture(undefined, undefined, (command, args) => {
+    if (command === "parse_mcp_entry") {
+      assert.equal(args.tomlBody, body);
+      return { status: "ok", form: { transport: "stdio", enabled: false } };
+    }
+  });
+  const draw = () => render("McpEditor", {
+    kind: "mcp", agents: ["codex"], present: null, busy: false,
+    onSave: (_id: string, _body: string, _targets: string[], enabled: boolean) => saves.push(enabled),
+  });
+  draw();
+  nodes.find(n => n.props.placeholder === "context7")!.props.onChange({ target: { value: "demo" } });
+  button("TOML").onClick();
+  await tick();
+  draw();
+  nodes.find(n => n.props.rows === 16)!.props.onChange({ target: { value: body } });
+  draw();
+  button("保存").onClick();
+  await tick();
+  assert.deepEqual(saves, [false]);
+});
+
+test("新建停用的 MCP 在 Codex 和 OpenCode 保持停用，跳过 Claude 并提交仅新建标志", async () => {
+  const writes: Array<[string, boolean, boolean]> = [];
+  const notices: string[] = [];
+  const { render, nodes, button } = fixture(undefined, undefined, (command, args) => {
+    if (command === "save_agent_mcp") {
+      writes.push([args.agent, args.enabled, args.createOnly]);
+      return { status: "ok" };
+    }
+  });
+  const draw = () => render("McpPage", {
+    entries: [], managementAgents: catalog, connected: [],
+    onSave: async (_kind: string, _id: string, _body: string, options: any) => {
+      writes.push(["codex", options.enabled, options.createOnly]);
+      return true;
+    },
+    notify: async (_title: string, message: string) => { notices.push(message); },
+  });
+  draw();
+  await tick();
+  draw();
+  button("添加服务器").onClick();
+  draw();
+  const editor = nodes.find(n => n.type === "McpEditor")!.props;
+  assert.equal(await editor.onSave("new", "command='local'\nenabled = false", ["claude", "codex", "opencode"]), true);
+  assert.deepEqual(writes, [["codex", false, true], ["opencode", false, true]]);
+  assert.ok(notices.some(message => message.includes("跳过停用项")));
+});
+
+test("Claude 启用失败时按回执中的当前原生配置刷新开关", async () => {
+  const config = (enabled: boolean) => ({
+    configPath: "claude.json", entries: [{ id: "paused", enabled, tomlBody: "command='fixture'" }],
+  });
+  const { render, nodes } = fixture(undefined, undefined, (command, args) => {
+    if (args.agent !== "claude") return;
+    if (command === "load_agent_mcp") return { status: "ok", config: config(false) };
+    if (command === "save_agent_mcp") {
+      assert.equal(args.enabled, true);
+      return { status: "failed", message: "cleanup failed", config: config(true) };
+    }
+  });
+  const draw = () => render("McpPage", {
+    entries: [], managementAgents: catalog, connected: [], notify: async () => {},
+  });
+  const toggle = () => nodes.find(n => n.type === "AgentToggle" && n.props.agent === "claude" && n.props.name === "paused")!.props;
+  draw();
+  await tick();
+  draw();
+  assert.equal(toggle().enabled, false);
+  toggle().onToggle();
+  await tick();
+  draw();
+  assert.equal(toggle().enabled, true);
+});
+
+test("一键导入通知使当前 MCP 页重读原生配置，拦截与新导入项重名的新建", async () => {
+  let loads = 0;
+  const notices: string[] = [];
+  const { render, nodes, button, writes } = fixture(undefined, undefined, (command, args) => {
+    if (command === "load_agent_mcp" && args.agent === "claude") {
+      loads++;
+      return { status: "ok", config: {
+        configPath: "claude.json",
+        entries: loads === 1 ? [] : [{ id: "added", enabled: true, tomlBody: "command = 'actual'" }],
+      } };
+    }
+  });
+  const draw = (mcpImportRevision: number) => render("McpPage", {
+    entries: [], managementAgents: catalog, connected: [], mcpImportRevision,
+    notify: async (_title: string, message: string) => { notices.push(message); },
+  });
+  draw(0);
+  await tick();
+  draw(0);
+  assert.equal(loads, 1);
+  draw(1);
+  await tick();
+  draw(1);
+  assert.equal(loads, 2);
+  assert.ok(nodes.some(n => n.type === "CxRow" && n.props.title === "added"));
+  button("添加服务器").onClick();
+  draw(1);
+  const editor = nodes.find(n => n.type === "McpEditor")!.props;
+  assert.equal(await editor.onSave("added", "command = 'replacement'", ["claude"]), false);
+  assert.ok(notices.some(message => message.includes("同名服务器")));
+  assert.deepEqual(writes, []);
 });
 
 test("MCP 预览返回时已改输入则失效，晚到的成功、失败及旧确认回调都不能提交", async () => {

@@ -74,6 +74,287 @@ fn deepseek_input() -> ProviderInput {
 }
 
 #[test]
+fn provider_edit_rebases_untouched_models_and_prices_and_rejects_conflicting_changes() {
+    use codex_plus_core::gateway::apply::update_provider_checked;
+    use codex_plus_core::gateway::model_sync::set_provider_models;
+    use codex_plus_core::gateway::store::ProviderPrice;
+
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let id = store.load().unwrap().providers[0].relay.id.clone();
+    let original = ProviderInput {
+        keys: vec![],
+        ..deepseek_input()
+    };
+    let price = ProviderPrice {
+        currency: "CNY".into(),
+        input: 10.0,
+        output: 20.0,
+        fast_multiplier: Some(2.0),
+        ..Default::default()
+    };
+    let latest = vec!["parallel".into(), "deepseek-v4-pro".into()];
+    set_provider_models(store, &id, &latest, Some("parallel")).unwrap();
+    store
+        .update(|gateway| {
+            gateway.providers[0].price = Some(price.clone());
+            Ok(())
+        })
+        .unwrap();
+    let renamed = ProviderInput {
+        name: "Renamed".into(),
+        ..original.clone()
+    };
+    update_provider_checked(store, &id, &renamed, Some(&original)).unwrap();
+    let saved = store.load().unwrap();
+    let provider = saved.provider(&id).unwrap();
+    assert_eq!(provider.relay.name, "Renamed");
+    assert_eq!(provider.price.as_ref(), Some(&price));
+    assert_eq!(
+        codex_plus_core::gateway::route::relay_models(&provider.relay),
+        latest
+    );
+    assert_eq!(
+        codex_plus_core::relay_config::relay_profile_model(&provider.relay),
+        "parallel"
+    );
+
+    let stale = ProviderInput {
+        name: "Stale".into(),
+        model_list: "deepseek-v4-pro".into(),
+        ..original.clone()
+    };
+    assert!(update_provider_checked(store, &id, &stale, Some(&original)).is_err());
+    assert_eq!(
+        store.load().unwrap().provider(&id).unwrap().relay.name,
+        "Renamed"
+    );
+}
+
+#[test]
+fn provider_edit_rejects_keys_headers_and_models_from_a_previous_upstream() {
+    use codex_plus_core::gateway::apply::update_provider_checked;
+
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let id = store.load().unwrap().providers[0].relay.id.clone();
+    let original = ProviderInput {
+        keys: vec![],
+        ..deepseek_input()
+    };
+    let moved = ProviderInput {
+        base_url: "https://second.invalid/v1".into(),
+        ..original.clone()
+    };
+    update_provider(store, &id, &moved).unwrap();
+    let renamed = ProviderInput {
+        name: "Renamed".into(),
+        ..original.clone()
+    };
+    update_provider_checked(store, &id, &renamed, Some(&original)).unwrap();
+    for stale in [
+        deepseek_input(),
+        ProviderInput {
+            custom_headers: Some(vec![]),
+            ..original.clone()
+        },
+        ProviderInput {
+            model_list: "deepseek-v4-pro".into(),
+            ..original.clone()
+        },
+    ] {
+        let error = update_provider_checked(store, &id, &stale, Some(&original)).unwrap_err();
+        assert!(error.to_string().contains("版本已变化"));
+    }
+    let saved = store.load().unwrap();
+    let provider = saved.provider(&id).unwrap();
+    assert_eq!(provider.relay.base_url, moved.base_url);
+    assert_eq!(provider.relay.name, renamed.name);
+    assert_eq!(provider.relay.model_list, original.model_list);
+}
+
+#[test]
+fn provider_edit_only_prunes_data_for_the_last_variant_of_a_removed_model() {
+    use codex_plus_core::gateway::store::{ProviderPrice, SyncedReasoning};
+
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let id = store.load().unwrap().providers[0].relay.id.clone();
+    let removed = "deepseek-v4-flash";
+    store
+        .update(|gateway| {
+            let p = &mut gateway.providers[0];
+            p.model_windows.insert(removed.into(), 32_000);
+            p.model_windows.insert("deepseek-v4-pro".into(), 64_000);
+            p.model_max_output_tokens.insert(removed.into(), 8192);
+            p.auto_compact.models.insert(removed.into(), 75.0);
+            p.model_prices.insert(
+                removed.into(),
+                ProviderPrice {
+                    input: 1.0,
+                    ..Default::default()
+                },
+            );
+            p.relay.model_metadata = json!({ (removed): { "display_name": "Flash" } }).to_string();
+            p.relay
+                .model_protocols
+                .insert(removed.into(), RelayProtocol::Responses);
+            p.upstream_meta.windows.insert(removed.into(), 32_000);
+            let reasoning = SyncedReasoning {
+                levels: vec!["high".into()],
+                default_level: None,
+            };
+            p.upstream_meta
+                .reasoning
+                .insert(removed.into(), reasoning.clone());
+            p.upstream_reasoning = Some([(removed.into(), reasoning)].into());
+            Ok(())
+        })
+        .unwrap();
+    let mut edit = deepseek_input();
+    edit.model_list = format!("deepseek-v4-pro\n{removed}[1M]");
+    update_provider(store, &id, &edit).unwrap();
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .provider(&id)
+            .unwrap()
+            .model_prices
+            .contains_key(removed)
+    );
+    edit.model_list = "deepseek-v4-pro".into();
+    update_provider(store, &id, &edit).unwrap();
+    update_provider(store, &id, &deepseek_input()).unwrap();
+    let saved = store.load().unwrap();
+    let provider = saved.provider(&id).unwrap();
+    assert_eq!(provider.model_windows.get("deepseek-v4-pro"), Some(&64_000));
+    assert!(!provider.model_windows.contains_key(removed));
+    assert!(!provider.model_max_output_tokens.contains_key(removed));
+    assert!(!provider.auto_compact.models.contains_key(removed));
+    assert!(!provider.model_prices.contains_key(removed));
+    assert!(!provider.relay.model_metadata.contains(removed));
+    assert!(!provider.relay.model_protocols.contains_key(removed));
+    assert!(!provider.upstream_meta.windows.contains_key(removed));
+    assert!(!provider.upstream_meta.reasoning.contains_key(removed));
+    assert!(
+        !provider
+            .upstream_reasoning
+            .as_ref()
+            .is_some_and(|saved| saved.contains_key(removed))
+    );
+}
+
+#[test]
+fn provider_edit_merges_window_columns_and_rejects_conflicts_atomically() {
+    use codex_plus_core::gateway::apply::{
+        ProviderWindowEdit, ProviderWindowSnapshot, save_provider_window_edit,
+    };
+    use codex_plus_core::gateway::meta_sync::WindowPick;
+    use codex_plus_core::gateway::store::{ProviderAutoCompact, ProviderMaxOutputTokens};
+
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let id = store.load().unwrap().providers[0].relay.id.clone();
+    let model = "deepseek-v4-pro";
+    let original = || ProviderWindowSnapshot {
+        models: vec![model.into()],
+        windows: [(model.into(), 10_000)].into(),
+        ..Default::default()
+    };
+    let live = [(model.into(), 20_000), ("parallel".into(), 30_000)].into();
+    set_provider_windows(store, &id, live, Some(40_000)).unwrap();
+    let edit = ProviderWindowEdit {
+        windows: Some(original().windows),
+        auto_compact: Some(ProviderAutoCompact {
+            models: [(model.into(), 80.0)].into(),
+            fallback: None,
+        }),
+        max_output_tokens: Some(ProviderMaxOutputTokens::default()),
+        original: Some(original()),
+        synced: vec![WindowPick {
+            model: model.into(),
+            window: 10_000,
+        }],
+        ..Default::default()
+    };
+    save_provider_window_edit(store, &id, edit).unwrap();
+    let saved = store.load().unwrap();
+    let provider = saved.provider(&id).unwrap();
+    assert_eq!(provider.model_windows[model], 20_000);
+    assert_eq!(provider.model_windows["parallel"], 30_000);
+    assert_eq!(provider.context_window, Some(40_000));
+    assert_eq!(provider.auto_compact.models[model], 80.0);
+    assert!(provider.upstream_meta.windows.is_empty());
+
+    let conflict = ProviderWindowEdit {
+        windows: Some([(model.into(), 42_000)].into()),
+        auto_compact: Some(ProviderAutoCompact {
+            models: [(model.into(), 85.0)].into(),
+            fallback: None,
+        }),
+        original: Some(ProviderWindowSnapshot {
+            windows: provider.model_windows.clone(),
+            ..original()
+        }),
+        ..Default::default()
+    };
+    assert!(save_provider_window_edit(store, &id, conflict).is_err());
+    let saved = store.load().unwrap();
+    assert_eq!(saved.provider(&id).unwrap().model_windows[model], 20_000);
+    assert_eq!(
+        saved.provider(&id).unwrap().auto_compact.models[model],
+        80.0
+    );
+}
+
+#[test]
+fn provider_edit_sync_marks_only_the_final_reasoning_and_never_replaces_manual_default() {
+    use codex_plus_core::gateway::apply::save_provider_metadata_edit;
+    use codex_plus_core::gateway::meta_sync::ReasoningPick;
+
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let id = store.load().unwrap().providers[0].relay.id.clone();
+    let model = "deepseek-v4-pro";
+    let synced = [ReasoningPick {
+        model: model.into(),
+        levels: vec!["low".into(), "high".into()],
+        default_level: Some("high".into()),
+    }];
+    let mut original = String::new();
+    for desired in [Some("high"), Some("low"), None] {
+        let mut entry =
+            json!({ "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}] });
+        if let Some(default) = desired {
+            entry["default_reasoning_level"] = json!(default);
+        }
+        let metadata = json!({ (model): entry }).to_string();
+        save_provider_metadata_edit(store, &id, &metadata, Some(&original), &synced).unwrap();
+        let saved = store.load().unwrap();
+        let provider = saved.provider(&id).unwrap();
+        let actual: Value = serde_json::from_str(&provider.relay.model_metadata).unwrap();
+        assert_eq!(actual[model]["default_reasoning_level"].as_str(), desired);
+        assert_eq!(
+            provider.upstream_meta.reasoning.contains_key(model),
+            desired == Some("high")
+        );
+        original = provider.relay.model_metadata.clone();
+    }
+    assert!(save_provider_metadata_edit(store, &id, "", Some("{}"), &[]).is_err());
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .provider(&id)
+            .unwrap()
+            .relay
+            .model_metadata,
+        original
+    );
+}
+
+#[test]
 fn local_compaction_provider_option_is_opt_in_and_survives_older_editors() {
     let fixture = fixture(57428);
     let store = &fixture.ctx.gateway;
@@ -3054,6 +3335,13 @@ fn disabled_pool_account_login_is_stripped_from_codex_auth() {
     enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
     assert_eq!(read_auth()["tokens"]["account_id"], "acc-pool", "已借出");
 
+    let mut rotated = read_auth();
+    rotated["tokens"]["access_token"] = json!("at-2");
+    rotated["tokens"]["refresh_token"] = json!("rt-2");
+    rotated["last_refresh"] = json!("2026-11-18T13:15:00Z");
+    rotated["desktop_extra"] = json!({"keep": true});
+    std::fs::write(&auth_path, rotated.to_string()).unwrap();
+
     // 用户在共享供应商里停用了这个账号。
     ctx.gateway
         .update(|gateway| {
@@ -3073,11 +3361,21 @@ fn disabled_pool_account_login_is_stripped_from_codex_auth() {
     assert!(auth.get("tokens").is_none(), "停用账号的登录被清掉");
     assert!(auth.get("auth_mode").is_none());
     assert!(auth.get("last_refresh").is_none());
-    // 网关那份不受影响：凭据还在供应商快照里。
+    assert_eq!(auth["desktop_extra"], rotated["desktop_extra"]);
+    // 先收回桌面上的整套凭据，再清理借出标记。再次启用不能把旧代次借回去。
     let pool = ctx.gateway.load().unwrap();
-    let pool_auth: Value =
-        serde_json::from_str(&pool.provider(&pool_id).unwrap().relay.auth_contents).unwrap();
-    assert_eq!(pool_auth["tokens"]["account_id"], "acc-pool");
+    let relay = &pool.provider(&pool_id).unwrap().relay;
+    assert!(!codex_plus_core::official_login::is_lent_to_codex(relay));
+    let pool_auth: Value = serde_json::from_str(&relay.auth_contents).unwrap();
+    assert_eq!(pool_auth["tokens"], rotated["tokens"]);
+    assert_eq!(pool_auth["last_refresh"], rotated["last_refresh"]);
+    assert!(pool_auth.get("desktop_extra").is_none());
+
+    set_provider_enabled(&ctx.gateway, &pool_id, true).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(read_auth()["tokens"], rotated["tokens"]);
+    assert_eq!(read_auth()["last_refresh"], rotated["last_refresh"]);
+    assert_eq!(read_auth()["desktop_extra"], rotated["desktop_extra"]);
 }
 /// 解析出的代理就是它（不退回系统代理或进程级代理），建 client 时关掉所有代理。
 #[test]
@@ -4216,8 +4514,9 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
             .map(|member| (member.model, member.weight))
             .collect::<Vec<_>>()
     };
-    add("a");
-    add("b");
+    // 凭据注册表在进程内共享，避免其他用例删除同名供应商时干扰权重计数。
+    add("weight-fixture-a");
+    add("weight-fixture-b");
     store
         .update(|gateway| {
             let binding = gateway
@@ -4232,8 +4531,8 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 1),
-            ("b/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 1),
         ]
     );
 
@@ -4241,15 +4540,15 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
     let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
         "mode": "weighted",
         "sticky": "off",
-        "memberWeights": { "a/weighted-auto-fixture": 3 }
+        "memberWeights": { "weight-fixture-a/weighted-auto-fixture": 3 }
     }))
     .unwrap();
     let gateway = save_auto_group_settings(store, model, &patch).unwrap();
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 3),
-            ("b/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 3),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 1),
         ]
     );
     let active = active_auto_group(&gateway, model).unwrap();
@@ -4260,8 +4559,8 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
             .map(|member| (member.model.as_str(), member.weight))
             .collect::<Vec<_>>(),
         [
-            ("a/weighted-auto-fixture", 3),
-            ("b/weighted-auto-fixture", 1),
+            ("weight-fixture-a/weighted-auto-fixture", 3),
+            ("weight-fixture-b/weighted-auto-fixture", 1),
         ]
     );
     let a_first = (0..8)
@@ -4273,54 +4572,54 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
                 .id
                 .clone()
         })
-        .filter(|id| id == "a")
+        .filter(|id| id == "weight-fixture-a")
         .count();
     assert_eq!(a_first, 6, "自动组按权重 3:1，8 次里应有 6 次先试 a");
 
     // 单独修改 b 的权重时保留 a 的权重；停用再启用 a 同样保留。
     let patch_b: AutoGroupSettingsInput = serde_json::from_value(json!({
-        "memberWeights": { "b/weighted-auto-fixture": 2 }
+        "memberWeights": { "weight-fixture-b/weighted-auto-fixture": 2 }
     }))
     .unwrap();
     save_auto_group_settings(store, model, &patch_b).unwrap();
-    set_provider_enabled(store, "a", false).unwrap();
-    set_provider_enabled(store, "a", true).unwrap();
+    set_provider_enabled(store, "weight-fixture-a", false).unwrap();
+    set_provider_enabled(store, "weight-fixture-a", true).unwrap();
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 3),
-            ("b/weighted-auto-fixture".into(), 2),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 3),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 2),
         ]
     );
 
     // 把 a 改回默认权重 1，仅清除 a 的自定义项并保留 b。
     let reset_a: AutoGroupSettingsInput = serde_json::from_value(json!({
-        "memberWeights": { "a/weighted-auto-fixture": 1 }
+        "memberWeights": { "weight-fixture-a/weighted-auto-fixture": 1 }
     }))
     .unwrap();
     save_auto_group_settings(store, model, &reset_a).unwrap();
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 1),
-            ("b/weighted-auto-fixture".into(), 2),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 2),
         ]
     );
 
     // 删除供应商 b 后清除旧权重，重新添加同名供应商回到默认权重 1。
-    delete_provider(store, "b").unwrap();
-    add("b");
+    delete_provider(store, "weight-fixture-b").unwrap();
+    add("weight-fixture-b");
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 1),
-            ("b/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 1),
         ]
     );
 
     // 恢复默认后清空自定义权重并移除默认记录。
     let patch_a4: AutoGroupSettingsInput = serde_json::from_value(json!({
-        "memberWeights": { "a/weighted-auto-fixture": 4 }
+        "memberWeights": { "weight-fixture-a/weighted-auto-fixture": 4 }
     }))
     .unwrap();
     save_auto_group_settings(store, model, &patch_a4).unwrap();
@@ -4330,8 +4629,8 @@ fn auto_group_member_weights_save_route_preserve_and_reset() {
     assert_eq!(
         weights(),
         [
-            ("a/weighted-auto-fixture".into(), 1),
-            ("b/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-a/weighted-auto-fixture".into(), 1),
+            ("weight-fixture-b/weighted-auto-fixture".into(), 1),
         ]
     );
 }
@@ -5381,6 +5680,10 @@ fn gateway_catalog_refresh_follows_model_sync_and_pool_changes() {
         .iter()
         .find(|entry| entry["slug"] == "synced-model")
         .unwrap();
+    assert_eq!(
+        codex_plus_core::model_catalog::gateway_catalog_path(&ctx.codex_home),
+        Some(ctx.codex_home.join("model-catalogs/codex-plus-gateway.json"))
+    );
     assert_eq!(synced["codex_plus_group_id"], second);
     assert_eq!(synced["default_reasoning_level"], "low");
     assert_eq!(synced["context_window"], 96_000);

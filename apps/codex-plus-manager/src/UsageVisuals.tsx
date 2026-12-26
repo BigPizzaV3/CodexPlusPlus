@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "
 import { ArrowRight, X } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { CxEmpty } from "./cx-layout";
-import { agentName, groupDisplayName, maskAccountName, prettyModelName, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
+import { agentName, groupDisplayName, prettyModelName, usageProviderLabel, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
 import { getLanguage, intlLocale, t, tf } from "./i18n";
 import { openRequestLog, requestLogAgent, type RequestLogFocus } from "./UsageTabs";
 import {
@@ -53,7 +53,7 @@ export function UsageVisuals({ summary, range, failed, payload }: {
     const maps: Record<UsageDimension, Map<string, string>> = { agent: new Map(), providerId: new Map(), model: new Map() };
     for (const row of rows) {
       maps.agent.set(row.agent, row.agent ? agentName(row.agent) : t("未知"));
-      maps.providerId.set(row.providerId, row.providerId ? maskAccountName(row.provider || row.providerId) : t("未知"));
+      maps.providerId.set(row.providerId, row.providerId ? usageProviderLabel(row.providerId, row.provider) : t("未知"));
       maps.model.set(row.model, row.model ? groupDisplayName(payload, row.model) ?? prettyModelName(row.model) : t("未知模型"));
     }
     return maps;
@@ -86,7 +86,7 @@ export function UsageVisuals({ summary, range, failed, payload }: {
           {USAGE_DIMENSIONS.map(dimension => {
             const key = filters[dimension];
             const choices = [...names[dimension]].sort((a, b) => a[1].localeCompare(b[1]));
-            if (key !== undefined && !names[dimension].has(key)) choices.push([key, (dimension === "providerId" ? maskAccountName(key) : key) || t("未知")]);
+            if (key !== undefined && !names[dimension].has(key)) choices.push([key, (dimension === "providerId" ? usageProviderLabel(key) : key) || t("未知")]);
             return <AppSelect key={dimension} size="sm" className="usage-visual-filter" ariaLabel={labels[dimension]}
               value={key === undefined ? ALL : `:${key}`}
               options={[{ value: ALL, label: allLabels[dimension] }, ...choices.map(([value, label]) => ({ value: `:${value}`, label }))]}

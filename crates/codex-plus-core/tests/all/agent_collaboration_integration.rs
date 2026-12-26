@@ -68,6 +68,34 @@ fn explicit_install_preserves_other_configuration_and_is_idempotent_with_private
 }
 
 #[test]
+fn reconnecting_legacy_disabled_mcp_survives_context_sync() {
+    use codex_plus_core::{managed_mcp, relay_config};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join("state");
+    let path = home.path().join("config.toml");
+    let initial = integration::upsert_managed_context("", &executable(), &state).unwrap();
+    for flag in ["disabled = true", "enabled = true\ndisabled = true"] {
+        let legacy = initial.replace("enabled = true", flag);
+        std::fs::write(&path, &legacy).unwrap();
+        let status = integration::status(home.path(), &executable(), &state).unwrap();
+        assert!(status.disabled && !status.registered);
+        assert!(managed_mcp::disabled_in_context(&integration::SPEC, &legacy));
+        let managed = integration::upsert_managed_context(&legacy, &executable(), &state).unwrap();
+        let receipt = integration::install(home.path(), &executable(), &state).unwrap();
+        assert!(receipt.status.registered && !receipt.status.disabled);
+        let live = std::fs::read_to_string(&path).unwrap();
+        let synced = relay_config::sync_live_config_context_entries(&live, &managed).unwrap();
+        for text in [managed, live, synced] {
+            let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+            let server = &doc["mcp_servers"][integration::SERVER_ID];
+            assert_eq!(server["enabled"].as_bool(), Some(true));
+            assert!(server.get("disabled").is_none());
+        }
+    }
+}
+
+#[test]
 fn existing_owned_server_updates_only_its_launch_fields_and_keeps_user_options() {
     let home = tempfile::tempdir().unwrap();
     let state = home.path().join("state");

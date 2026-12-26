@@ -139,12 +139,24 @@ async function fetchReleaseDownloads(repo) {
 
 async function main() {
   const repos = [];
+  const seen = new Set();
+  let expected;
   for (let page = 1; page <= 10; page += 1) {
     const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(`topic:${TOPIC} archived:false fork:false`)}&sort=stars&order=desc&per_page=100&page=${page}`;
     const data = await fetchJson(url);
-    const items = (data.items || []).filter((item) => !item.archived && !item.fork);
-    repos.push(...items);
-    if ((data.items || []).length < 100 || page * 100 >= (data.total_count || 0)) break;
+    expected ??= data.total_count;
+    if (data.incomplete_results !== false || !Number.isSafeInteger(expected) || expected < 0
+        || expected > 1000 || data.total_count !== expected || !Array.isArray(data.items)
+        || data.items.length !== Math.min(100, expected - seen.size)) {
+      throw new Error(`仓库搜索第 ${page} 页不完整或总数变化，已保留原索引，请重试。`);
+    }
+    for (const item of data.items) {
+      const name = item.full_name?.toLowerCase();
+      if (!name || seen.has(name)) throw new Error("仓库搜索分页缺失或重复，已保留原索引，请重试。");
+      seen.add(name);
+      if (!item.archived && !item.fork) repos.push(item);
+    }
+    if (seen.size === expected) break;
   }
 
   const entries = [];

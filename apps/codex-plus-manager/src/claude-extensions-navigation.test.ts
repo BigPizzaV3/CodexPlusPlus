@@ -399,6 +399,31 @@ test("总开关读取和写入当前宿主，不复用另一个宿主的设置",
   }
 });
 
+test("清单读取失败时两个宿主都显示错误和重试，禁用整体与单项开关", () => {
+  for (const host of ["codex", "claude"] as const) {
+    const h = extensionHarness();
+    const props = extensionScreenProps(h, host);
+    const inventory = { ...props.settings.user_scripts, error: "模拟读取错误" };
+    const nodes = elements(h.render("UserScriptsScreen", { ...props, settings: { user_scripts: inventory } }));
+    const control = nodes.find((node) => node.type === "MenuItem" && elementText(node).startsWith("启用"));
+    assert.equal(control?.props.disabled, true);
+    assert.equal(control?.props.checked, undefined);
+    const banner = nodes.find((node) => node.type === "CxBanner" && node.props.detail === inventory.error);
+    assert.ok(banner);
+    const retry = elements(banner.props.children).find((node) => node.type === "button");
+    assert.ok(retry);
+    retry.props.onClick();
+    assert.deepEqual(h.calls, [["refreshUserScriptInventory"]]);
+    const row = elements(h.render("ScriptRow", {
+      host, script: inventory.scripts[1], globalEnabled: undefined, actions: h.actions,
+    }));
+    assert.equal(row.find((node) => node.type === "input")?.props.disabled, true);
+    const state = row.find((node) => node.props["data-state"] === "unknown");
+    assert.ok(state);
+    assert.equal(elementText(state), "状态待确认");
+  }
+});
+
 test("Claude 行不显示 Codex 加载失败，单项开关带 Claude 宿主", () => {
   const h = extensionHarness();
   const script = {
@@ -507,6 +532,7 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
   };
   const context = vm.createContext({
     t: (value: string) => value,
+    inventorySequence: { current: 0 },
     settingsRef: { current: { settings: { revision: 7, theme: "saved-theme", relayProfiles: draft.relayProfiles } } },
     normalizeSettings: (value: unknown) => value,
     rebaseSettingsReceipt,
@@ -532,7 +558,7 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
     refreshUserScriptInventory: async () => { events.push("refresh"); },
     showResultNotice: () => { events.push("notice"); },
   });
-  const actionNames = ["setUserScriptsEnabled", "setUserScriptEnabled"];
+  const actionNames = ["extensionChangeSaved", "setUserScriptsEnabled", "setUserScriptEnabled"];
   vm.runInContext(transpile([
     functionSource("isSuccessStatus"),
     functionSource("syncMarketInstalledState"),

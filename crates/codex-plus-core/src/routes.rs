@@ -181,9 +181,25 @@ fn finish_script_change(
     result: anyhow::Result<crate::user_scripts::UserScriptConfig>,
     sync: impl FnOnce(&UserScriptManager) -> Value,
 ) -> anyhow::Result<Value> {
-    sync(manager);
+    let report = sync(manager);
     result?;
-    manager.inventory()
+    crate::user_scripts::notify_user_scripts_changed(false);
+    Ok(script_sync_response(manager.inventory()?, &report, "拓展变更已保存"))
+}
+
+fn script_sync_response(mut result: Value, report: &Value, action: &str) -> Value {
+    if let Some(error) = report["error"].as_str() {
+        result["status"] = json!("warning");
+        result["sync_error"] = json!(error);
+        result["error"] = json!(error);
+        result["message"] = json!(format!("{action}，资源同步未完成：{error}。修复后请热重载拓展重试。"));
+    }
+    result
+}
+
+fn saved_extension_config(manager: &UserScriptManager, config: Value) -> Value {
+    let report = crate::extension_hooks::sync_default(manager);
+    script_sync_response(json!({"status": "ok", "config": config}), &report, "拓展配置已保存")
 }
 
 #[async_trait]
@@ -200,8 +216,8 @@ pub trait BridgeRuntimeService: Send + Sync {
     }
     async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
         let manager = self.user_script_manager()?;
-        manager.set_global_enabled(enabled)?;
-        manager.inventory()
+        let result = manager.set_global_enabled(enabled);
+        finish_script_change(manager, result, crate::extension_hooks::sync_default)
     }
     async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
         let manager = self.user_script_manager()?;
@@ -215,14 +231,16 @@ pub trait BridgeRuntimeService: Send + Sync {
     }
     /// 保存一个拓展包的配置（Codex 里「拓展」详情页的设置面板用），回 `{status, config}`，config 是生效配置。
     async fn set_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.user_script_manager()?.set_extension_config(&key, &values)?;
-        Ok(json!({ "status": "ok", "config": config }))
+        let manager = self.user_script_manager()?;
+        let config = manager.set_extension_config(&key, &values)?;
+        Ok(saved_extension_config(manager, config))
     }
     /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
     /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
     async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.user_script_manager()?.update_extension_config(&key, &values)?;
-        Ok(json!({ "status": "ok", "config": config }))
+        let manager = self.user_script_manager()?;
+        let config = manager.update_extension_config(&key, &values)?;
+        Ok(saved_extension_config(manager, config))
     }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
     async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
@@ -571,6 +589,7 @@ pub async fn handle_bridge_request(
             let mut status = crate::dictation::public_status(&effective);
             if effective.enabled {
                 status["helperToken"] = json!(crate::dictation::helper_token());
+                status["serviceRevision"] = json!(crate::dictation::service_revision(&effective));
             }
             status
         }),
@@ -975,24 +994,26 @@ pub async fn handle_bridge_request(
         "/session-index/report" => ctx.data.session_index_repair_report().await,
         "/export-markdown" => {
             let session = session_from_payload(&payload);
-            // 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
-            if (payload.get("host_id").is_some() || payload.get("hostId").is_some())
-                && session.host_id.as_deref() != Some("local")
-            {
+            if !local_session_scope(&payload, &session) {
                 Err(anyhow::anyhow!("本地导出仅支持本机会话"))
             } else {
                 result_value(ctx.data.export_markdown(session).await)
             }
         }
-        "/thread-usage-history" => {
-            ctx.data
-                .thread_usage_history(session_from_payload(&payload))
-                .await
-        }
-        "/thread-usage-live" => {
-            ctx.data
-                .thread_usage_live(session_from_payload(&payload))
-                .await
+        "/thread-usage-history" | "/thread-usage-live" => {
+            let session = session_from_payload(&payload);
+            let live = path == "/thread-usage-live";
+            if !local_session_scope(&payload, &session) {
+                let field = if live { "events" } else { "history" };
+                Ok(json!({
+                    "status": "failed", "session_id": session.session_id,
+                    "message": "本地用量仅支持本机会话", (field): []
+                }))
+            } else if live {
+                ctx.data.thread_usage_live(session).await
+            } else {
+                ctx.data.thread_usage_history(session).await
+            }
         }
         "/usage/archive" => match ctx.settings.get_settings().await {
             Ok(settings) if settings.usage_history_enabled => {
@@ -1099,7 +1120,16 @@ pub async fn handle_bridge_request(
                 if ctx.settings.extension_route_declared(path)
                     && crate::whale_full::history_enabled(&ctx.settings.whale_ledger_path()) =>
             {
-                ctx.data.whale_session(session_from_payload(&payload)).await
+                let session = session_from_payload(&payload);
+                if local_session_scope(&payload, &session) {
+                    ctx.data.whale_session(session).await
+                } else {
+                    Ok(json!({
+                        "status":"unavailable", "complete":false, "sessionId":session.session_id,
+                        "message":"本地用量仅支持本机会话", "total":null, "today":null,
+                        "lastTurn":null, "model":null, "rateLimits":[]
+                    }))
+                }
             }
             Ok(_) => Ok(json!({"status": "disabled"})),
             Err(_) => Ok(json!({"status": "unavailable", "message": "无法读取挂件设置"})),
@@ -1268,8 +1298,7 @@ impl CoreSettingsService {
 #[async_trait]
 impl BridgeSettingsService for CoreSettingsService {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.load()).await?
+        self.store.clone().load_for_proxy().await
     }
 
     async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
@@ -1401,13 +1430,16 @@ impl BridgeRuntimeService for CoreRuntimeService {
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
         let user_scripts = self.user_script_manager()?;
+        let report = crate::extension_hooks::sync_default(user_scripts);
         let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
-        if let Some(evaluator) = &self.user_script_evaluator {
+        let result = if let Some(evaluator) = &self.user_script_evaluator {
             let bundle = user_scripts.build_reload_bundle()?;
             evaluator(websocket_url, &bundle)?;
-            return user_scripts.inventory();
-        }
-        crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await
+            user_scripts.inventory()?
+        } else {
+            crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await?
+        };
+        Ok(script_sync_response(result, &report, "拓展页面已重载"))
     }
 
     async fn cdp_targets(&self) -> anyhow::Result<Value> {
@@ -2481,6 +2513,12 @@ fn thread_goal_result_value(result: anyhow::Result<Value>) -> Value {
     }
 }
 
+// 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
+fn local_session_scope(payload: &Value, session: &SessionRef) -> bool {
+    session.host_id.as_deref() == Some("local")
+        || (payload.get("host_id").is_none() && payload.get("hostId").is_none())
+}
+
 fn session_from_payload(payload: &Value) -> SessionRef {
     let parse_host = |value: &Value| {
         value
@@ -2521,7 +2559,7 @@ pub fn devtools_url(debug_port: u16, target_id: &str) -> String {
 }
 
 #[test]
-fn failed_config_save_after_removal_still_clears_owned_hooks() {
+fn unreadable_config_preserves_package_until_removal_can_clear_owned_hooks() {
     use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -2541,9 +2579,17 @@ fn failed_config_save_after_removal_still_clears_owned_hooks() {
     assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
     fs::create_dir(&config).unwrap(); // 目录不能作为配置文件读写。
     let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
-    assert!(!package.exists());
+    assert!(package.join("codexpp.json").is_file());
+    assert!(!root.join("trash/demo").exists());
+    fs::remove_dir(&config).unwrap();
     let err = finish_script_change(&manager, result, sync).unwrap_err();
     assert!(err.to_string().contains("读取拓展配置"), "{err}");
+    assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
+
+    let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
+    finish_script_change(&manager, result, sync).unwrap();
+    assert!(!package.exists());
+    assert!(root.join("trash/demo/codexpp.json").is_file());
     assert!(!text().contains(crate::extension_hooks::HOOK_FLAG));
 }
 
@@ -2656,6 +2702,70 @@ mod dictation_bridge_route_tests {
             assert!(result["message"].as_str().unwrap().contains("未授权"));
         }
     }
+
+    #[tokio::test]
+    async fn switching_services_discards_old_credentials_and_rejects_in_flight_audio() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let first = MockServer::start().await;
+        let next = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "text": "local" })))
+            .mount(&next)
+            .await;
+        store
+            .update(json!({
+                "enhancementsEnabled": true,
+                "dictation": { "enabled": true, "baseUrl": first.uri(), "apiKey": "fixture-voice" },
+                "codexAppStepwiseEnabled": true,
+                "codexAppStepwiseBaseUrl": first.uri(),
+                "codexAppStepwiseModel": "fixture",
+                "codexAppStepwiseApiKey": "fixture-suggestions"
+            }))
+            .unwrap();
+        let ctx = BridgeContext::with_test_settings(store, dir.path().to_owned());
+        let before = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
+        assert!(before["serviceRevision"].is_string());
+        let settings = handle_bridge_request(
+            ctx.clone(),
+            "/settings/set",
+            json!({ "dictation": { "provider": "api", "baseUrl": next.uri() } }),
+        )
+        .await;
+        assert_eq!(settings["dictation"]["apiKeyConfigured"], false);
+        let settings = handle_bridge_request(
+            ctx.clone(),
+            "/settings/set",
+            json!({ "codexAppStepwiseBaseUrl": next.uri() }),
+        )
+        .await;
+        assert_eq!(settings["codexAppStepwiseApiKeyConfigured"], false);
+        assert_eq!(settings["codexAppStepwiseApiKeyEnv"], "");
+
+        let payload = |status: &Value| {
+            json!({
+                "helperToken": status["helperToken"], "serviceRevision": status["serviceRevision"],
+                "requestId": uuid::Uuid::new_v4().to_string(), "audioBase64": "AA==",
+                "mimeType": "audio/webm"
+            })
+        };
+        let stale =
+            handle_bridge_request(ctx.clone(), "/dictation/transcribe", payload(&before)).await;
+        assert_eq!(stale["status"], "failed");
+        assert!(stale["message"].as_str().unwrap().contains("重录"));
+        let test = handle_bridge_request(ctx.clone(), "/stepwise/test", json!({})).await;
+        assert_eq!(test["status"], "failed");
+        assert!(next.received_requests().await.unwrap().is_empty());
+        let after = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
+        assert_ne!(before["serviceRevision"], after["serviceRevision"]);
+        let result = handle_bridge_request(ctx, "/dictation/transcribe", payload(&after)).await;
+        assert_eq!(result["text"], "local");
+        let calls = next.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].headers.contains_key("authorization"));
+    }
 }
 
 #[cfg(test)]
@@ -2692,6 +2802,7 @@ mod dictation_disabled_route_tests {
         let status = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
         assert_eq!(status["enabled"], false);
         assert!(status.get("helperToken").is_none());
+        assert!(status.get("serviceRevision").is_none());
         let response = handle_bridge_request(ctx, "/dictation/transcribe", json!({
             "requestId": uuid::Uuid::new_v4().to_string(), "helperToken": crate::dictation::helper_token(), "audioBase64": "AA==", "mimeType": "audio/wav"
         })).await;

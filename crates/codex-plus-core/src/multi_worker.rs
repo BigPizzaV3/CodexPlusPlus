@@ -408,7 +408,7 @@ fn parse_linux_process_arguments(content: &[u8]) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_arguments(pid: u32) -> anyhow::Result<Vec<String>> {
+pub(crate) fn linux_process_arguments(pid: u32) -> anyhow::Result<Vec<String>> {
     let content = std::fs::read(format!("/proc/{pid}/cmdline"))?;
     Ok(parse_linux_process_arguments(&content))
 }
@@ -831,7 +831,7 @@ fn parse_linux_process_lifetime(stat: &str) -> std::io::Result<(u64, bool)> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_lifetime(pid: u32) -> anyhow::Result<Option<(u64, bool)>> {
+pub(crate) fn linux_process_lifetime(pid: u32) -> anyhow::Result<Option<(u64, bool)>> {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => Ok(Some(parse_linux_process_lifetime(&stat)?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

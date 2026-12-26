@@ -5,7 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
 import { t } from "./i18n";
 import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
-import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
+import { loginChoiceAvailable, loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, type LoginChoice, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
 import { maskAccountName } from "./gateway-model";
@@ -62,16 +62,22 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
   onImportAuthJson?: () => void;
   /** 有这两项才显示「解锁更多入口」的「编辑资料」。 */
   form?: BackendSettings;
-  onSave?: (next: BackendSettings) => void;
+  onSave?: (next: BackendSettings) => Promise<BackendSettings | null>;
 }) {
   const { state, setState, loading, error, setError, reload } = useSavedAuthAccounts();
-  const [chosen, setChosen] = useState<string | null>(null);
+  const [chosen, setChosen] = useState<LoginChoice | null>(null);
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const current = state ? nativeAuthSelection(state) : "";
-  const value = chosen ?? current;
+  const invalid = Boolean(chosen && state && !loginChoiceAvailable(chosen, state));
+  const value = invalid ? current : chosen?.value ?? current;
   // 下拉里选了别的账号但还没写入。
-  const pending = chosen !== null && chosen !== current;
+  const pending = value !== current;
+  useEffect(() => {
+    if (!chosen || saving) return;
+    if (invalid) setError(t("已选账号不可用"));
+    if (invalid || chosen.value === current) setChosen(null);
+  }, [chosen, current, invalid, saving, setError]);
   // 「解锁更多入口」只属于已经生效的纯 API；还没点「应用」时不能提前改。
   const pureApi = value === "none" && !pending;
   const localProjectAvailable = !pending && value.startsWith("account:")
@@ -114,11 +120,12 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
     setSaving(true);
     setError("");
     try {
-      const result = await invoke<NativeAuthResult>("set_codex_login_identity", loginIdentityArgs(target));
+      const result = await invoke<NativeAuthResult>("set_codex_login_identity", loginIdentityArgs(target, state.accounts));
       if (result.status !== "ok") throw new Error(result.message);
       setState(result);
       setChosen(null);
     } catch (failure) {
+      setChosen(null);
       await reload();
       setError(String(failure));
     } finally {
@@ -140,18 +147,17 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
       setRestarting(false);
     }
   };
-  // 提示一次只显示一条，放进卡片里，不再在卡片外面散成几行：未应用的选择 > 错误 > 配置不一致 > 不能重启的原因 > 解锁更多入口要从 Codex++ 启动 > 需要重启。
-  const notice: { text: string; tone: "error" | "muted"; role?: "alert" | "status" } | null = pending
-    ? {
+  // 失败原因优先，避免用「待应用」提示遮住失效的账号选择。
+  const notice: { text: string; tone: "error" | "muted"; role?: "alert" | "status" } | null = error
+    ? { text: error, tone: "error", role: "alert" }
+    : pending ? {
       text: value.startsWith("current:")
         ? t("点击「应用」将把当前 ChatGPT 登录保存到本机账号库，保留中转 Key 和模型选择。重启 Codex 后生效。")
         : t("选择还没生效，点「应用」后才会写入 Codex 的登录凭证。"),
       tone: "muted",
       role: "status",
     }
-    : error
-      ? { text: error, tone: "error", role: "alert" }
-      : state?.drift
+    : state?.drift
         ? { text: t(state.drift), tone: "error", role: "status" }
         : state?.restartBlockedReason
           ? { text: t(state.restartBlockedReason), tone: "muted", role: "status" }
@@ -176,7 +182,11 @@ export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }:
           ariaLabel={t("Codex 当前登录")}
           disabled={!state || busy}
           id="native-auth-account"
-          onChange={setChosen}
+          onChange={(next) => {
+            setError("");
+            const { accountRevision } = loginIdentityArgs(next, state?.accounts);
+            setChosen(next && next !== current ? { value: next, accountRevision } : null);
+          }}
           size="sm"
           options={[
             ...(!current ? [{ value: "", label: state?.actualLabel ? t(state.actualLabel) : t("尚未指定") }] : []),

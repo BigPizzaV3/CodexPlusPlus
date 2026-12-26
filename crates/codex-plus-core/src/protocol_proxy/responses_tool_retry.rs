@@ -5,7 +5,7 @@
 //! 没法按供应商一刀切关掉，所以：
 //!
 //! 1. 第一次被拒：把实际发出的请求体原样再发一次，换一条上游大概率就过了；
-//! 2. 第二次还被拒：去掉 `image_gen` 命名空间再发一次，这一轮没有生图工具，但对话能继续；
+//! 2. 第二次还被拒：在不违反工具约束时去掉 `image_gen` 命名空间再发一次；
 //! 3. 都不行：按原来的逻辑把失败交还给客户端。
 //!
 //! 同类的 `tools.defer_loading` 拒收只原样重发一次。只在还没向客户端写出任何内容时重试。
@@ -136,45 +136,59 @@ fn selects_image_namespace(choice: &Value) -> bool {
         return true;
     }
     match choice.get("type").and_then(Value::as_str) {
-        Some("function" | "custom") => match choice.get("namespace").and_then(Value::as_str) {
-            Some(namespace) => namespace == IMAGE_NAMESPACE,
-            None => choice.get("name").and_then(Value::as_str) == Some(IMAGE_TOOL),
+        Some("function" | "custom") => match super::chat_function_namespace(choice) {
+            "" => super::chat_function_name(choice) == Some(IMAGE_TOOL),
+            namespace => namespace == IMAGE_NAMESPACE,
         },
         _ => false,
     }
 }
 
 /// 去掉 `tools` 里的 `image_gen` 命名空间，并同步清理指向它的 `tool_choice`；
-/// `tools` 清空时连 `tool_choice` 一起删。没有可去的返回 `false`。
+/// 强制条件无法满足时保留原请求，让上层将拒绝原因交还客户端。
 fn strip_image_namespace(body: &mut Value) -> bool {
     let Some(object) = body.as_object_mut() else {
         return false;
     };
-    let Some(Value::Array(tools)) = object.get_mut("tools") else {
-        return false;
-    };
-    let before = tools.len();
-    tools.retain(|tool| !is_image_namespace(tool));
-    if tools.len() == before {
+    if !super::response_tool_declarations(object).any(is_image_namespace) {
         return false;
     }
-    if tools.is_empty() {
+    let has_tools = super::response_tool_declarations(object).any(|tool| !is_image_namespace(tool));
+    if let Some(choice) = object.get_mut("tool_choice")
+        && super::filter_tool_choice(choice, has_tools, selects_image_namespace).is_err()
+    {
+        return false;
+    }
+    let disabled = object
+        .get("tool_choice")
+        .is_some_and(|choice| choice == "none");
+    if let Some(Value::Array(items)) = object.get_mut("input") {
+        items.retain_mut(|item| {
+            if item["type"] != "additional_tools" {
+                return true;
+            }
+            if disabled {
+                return false;
+            }
+            if let Some(tools) = item["tools"].as_array_mut() {
+                tools.retain(|tool| !is_image_namespace(tool));
+                return !tools.is_empty();
+            }
+            true
+        });
+    }
+    if !has_tools || disabled {
         object.remove("tools");
-        object.remove("tool_choice");
-        return true;
-    }
-    if let Some(choice) = object.get_mut("tool_choice") {
-        let remove_choice = if choice.get("type").and_then(Value::as_str) == Some("allowed_tools")
-            && let Some(Value::Array(allowed)) = choice.get_mut("tools")
+        if object
+            .get("tool_choice")
+            .is_some_and(|choice| choice == "auto")
         {
-            let before = allowed.len();
-            allowed.retain(|tool| !selects_image_namespace(tool));
-            before != 0 && allowed.is_empty()
-        } else {
-            selects_image_namespace(choice)
-        };
-        if remove_choice {
             object.remove("tool_choice");
+        }
+    } else if let Some(Value::Array(tools)) = object.get_mut("tools") {
+        tools.retain(|tool| !is_image_namespace(tool));
+        if tools.is_empty() {
+            object.remove("tools");
         }
     }
     true
@@ -288,10 +302,63 @@ mod tests {
             "tools": [{"type": "function", "name": "shell"}, {"type": "namespace", "name": "image_gen"}],
             "tool_choice": {"type": "function", "name": "image_gen.imagegen"}
         });
-        assert!(strip_image_namespace(&mut pinned));
-        assert!(pinned.get("tool_choice").is_none());
+        let original = pinned.clone();
+        assert!(!strip_image_namespace(&mut pinned));
+        assert_eq!(pinned, original);
 
         let mut none = json!({"tools": [{"type": "function", "name": "shell"}]});
         assert!(!strip_image_namespace(&mut none));
+    }
+
+    #[test]
+    fn additional_tool_declarations_do_not_reopen_a_disabled_allow_list() {
+        let mut request = body();
+        request["input"] = json!([
+            {"type":"message","role":"user","content":"hi"},
+            {"type":"additional_tools","tools":request["tools"]}
+        ]);
+        request.as_object_mut().unwrap().remove("tools");
+        request["tool_choice"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let mut required = request.clone();
+        required["tool_choice"]["mode"] = json!("required");
+        let original = required.clone();
+        assert!(!strip_image_namespace(&mut required));
+        assert_eq!(required, original);
+        assert!(strip_image_namespace(&mut request));
+        assert_eq!(request["tool_choice"], "none");
+        assert_eq!(request["input"].as_array().unwrap().len(), 1);
+        assert_eq!(request["input"][0]["type"], "message");
+    }
+
+    #[test]
+    fn stripping_never_expands_the_allowed_set() {
+        let image = json!({"type":"function","namespace":"image_gen","name":"imagegen"});
+        for choice in [
+            image.clone(),
+            json!({"type":"allowed_tools","mode":"required","tools":[image]}),
+            json!({"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[image]}}),
+            json!({"type":"allowed_tools","mode":"auto","tools":[image]}),
+        ] {
+            let mut request = body();
+            request["tool_choice"] = choice.clone();
+            let mut retry = ResponsesToolRetry::default();
+            retry.begin_attempt(0);
+            reject(&mut retry, &mut request, IMAGE_REJECTED);
+            let mut replay = retry.begin_attempt(0).unwrap();
+            let action = reject(&mut retry, &mut replay, IMAGE_REJECTED);
+            if choice["mode"] == "auto" {
+                assert_eq!(action, Some(ToolRetryAction::StripImageGen));
+                let stripped = retry.begin_attempt(0).unwrap();
+                assert_eq!(stripped["tool_choice"], "none");
+                assert!(stripped.get("tools").is_none());
+            } else {
+                assert!(action.is_none());
+                assert_eq!(replay["tool_choice"], choice);
+                assert!(retry.begin_attempt(0).is_none());
+            }
+        }
     }
 }

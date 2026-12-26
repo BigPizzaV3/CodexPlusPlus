@@ -2,6 +2,7 @@
   const sideChatSaveState = window.__codexPlusSideChatSaveState
     || (window.__codexPlusSideChatSaveState = { entries: new Map(), manager: null, resolving: null, scanning: false });
   const sideChatSaveSelector = '[data-codex-plus-ext="side-chat-save"]';
+  const sideChatSaveActions = new WeakMap();
   registerCodexPlusExtensionSelector(sideChatSaveSelector);
   document.querySelectorAll(sideChatSaveSelector).forEach(button => button.remove());
 
@@ -44,7 +45,7 @@
       ...exchange,
       send: () => sendCodexSideChatNativeRequest(exchange, exchange.method, exchange.params, exchange.send),
     }));
-    codexPlusAlignWith(ctx, refreshSideChatSaveButtons, { scan: "deferred" });
+    codexPlusAlignWith(ctx, refreshSideChatSaveButtons, { scan: "deferred", settings: true });
   }
 
   // client 只用到 hostId（中间件传的是 exchange 本身）。
@@ -97,14 +98,19 @@
     return record.status === "inProgress" || record.status === "in_progress";
   }
 
-  function sideChatSaveReady(conversation) {
+  function sideChatSaveReady(conversation, boundary) {
     if (conversation?.ephemeral !== true || conversation.sideConversation !== true || conversation.hostId !== "local") {
       throw Error("目前只支持保存本地临时旁支");
     }
-    const turns = sideChatTurns(conversation);
-    if (!turns.length) throw Error("旁支还没有可保存的对话");
+    const history = sideChatTurns(conversation);
+    if (!history.length) throw Error("旁支还没有可保存的对话");
+    if (boundary?.some((id, index) => history[index]?.turnId !== id)) {
+      throw Error("旁支历史尚未完整加载，暂不能保存");
+    }
+    // 预约之后可能已经发了下一轮。只等待、导出预约时的前缀，审批归属不明时继续等待。
+    const turns = boundary ? history.slice(0, boundary.length) : history;
     return {
-      active: conversation.threadRuntimeStatus?.type === "active" || !!conversation.requests?.length
+      active: (history.length === turns.length && conversation.threadRuntimeStatus?.type === "active") || !!conversation.requests?.length
         || turns.some(turn => sideChatRunning(turn) || turn.items.some(sideChatRunning)),
       turns: turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items })),
     };
@@ -281,7 +287,12 @@
     // 旧版大小限制导致的采集失败，可以按旧旁支的时间校验重新读取。
     if (/^(会话文件超过分享大小限制|主会话历史超过 16 MiB 上限)$/.test(entry.error || "")) delete entry.error;
     if (entry.error) throw Error(entry.error);
-    if (entry.source) return entry.source;
+    if (entry.source) {
+      if (conversation.forkedFromId && conversation.forkedFromId !== entry.source.source_id) {
+        throw Error("主会话与创建旁支时的来源不符，原旁支已保留");
+      }
+      return entry.source;
+    }
     // 安装功能之前已存在的旁支，只在父历史没有后续变化时恢复。
     if (!conversation.forkedFromId || !Number.isFinite(conversation.createdAt)) {
       throw Error("这条旁支没有创建时的主历史副本，请开启功能后新建旁支");
@@ -297,9 +308,15 @@
     return source;
   }
 
-  function verifySavedSideChat(thread, expectedId, turns) {
+  function verifySavedSideChat(thread, expectedId, turns, parentTurnId) {
     if (thread?.id !== expectedId || thread.ephemeral !== false || !thread.path) {
       throw Error("新会话恢复校验失败，原旁支已保留");
+    }
+    if (parentTurnId) {
+      const first = thread.turns?.findIndex(value => value.id === turns[0]?.turnId);
+      if (!(first > 0) || thread.turns[first - 1]?.id !== parentTurnId) {
+        throw Error("新会话缺少分叉前的主会话历史，原旁支已保留");
+      }
     }
     for (const turn of turns) {
       const actual = thread.turns?.find(value => value.id === turn.turnId);
@@ -326,12 +343,49 @@
     }
   }
 
-  async function openSavedSideChat(id) {
-    const module = await loadOptionalCodexAppModule("app-shared-");
-    const dispatcher = codexServiceTierDispatcherFromModule(module);
-    if (typeof dispatcher?.dispatchHostMessage !== "function") return false;
-    await dispatcher.dispatchHostMessage({ type: "navigate-to-route", path: `/local/${id}` });
-    return true;
+  function sideChatActiveThread() {
+    const ref = typeof currentSessionRef === "function" ? currentSessionRef() : null;
+    if (ref?.host_id && ref.host_id !== "local") return "";
+    const path = window.location?.pathname || window.location?.href?.replace(/^[^/]+\/\/[^/]+/, "");
+    const route = path?.match(/^\/local\/([a-zA-Z0-9_-]+)(?:[/?#]|$)/)?.[1];
+    if (route && ref?.session_id && route !== ref.session_id) return "";
+    const id = route || (ref?.host_id === "local" ? ref.session_id : "");
+    // 路由可能先于主输入框更新。此时不能据新地址关闭仍在原页上的旁支标签。
+    for (const marker of document.querySelectorAll("[data-above-composer-conversation-id]")) {
+      const root = marker.closest?.("[data-codex-composer-root]");
+      if (!root?.getBoundingClientRect?.().width || root.closest(
+        '[data-tab-id^="sidechat:"],[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],[hidden],[inert],[aria-hidden=true]')) continue;
+      const mounted = marker.getAttribute("data-above-composer-conversation-id");
+      if (mounted && mounted !== id && mounted !== `local:${id}`) return "";
+    }
+    return id;
+  }
+
+  async function openSavedSideChat(id, stillHere) {
+    try {
+      if (!stillHere()) return false;
+      const row = document.querySelector?.(`[data-app-action-sidebar-thread-id="local:${id}"]`);
+      const open = row?.querySelector('button[data-interactive-row-button="true"]');
+      const ref = open?.offsetWidth ? sessionRefFromRow(row) : null;
+      if (ref?.host_id === "local" && ref.session_id === id && !open.disabled
+          && !open.closest?.('[inert],[aria-hidden=true],[data-app-shell-active-page=false],[aria-disabled=true]')) {
+        open.click();
+      } else {
+        const module = await loadOptionalCodexAppModule("app-shared-");
+        const dispatcher = codexServiceTierDispatcherFromModule(module);
+        if (typeof dispatcher?.dispatchHostMessage !== "function" || !stillHere()) return false;
+        const result = dispatcher.dispatchHostMessage({ type: "navigate-to-route", path: `/local/${id}` });
+        Promise.resolve(result).catch(() => {});
+      }
+      // 部分版本仍暴露旧 dispatcher，但已经不再响应这条消息。
+      for (const delay of [0, 100, 250, 500, 1000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        const current = sideChatActiveThread();
+        if (current === id) return true;
+        if (current && !stillHere()) return false;
+      }
+    } catch {}
+    return false;
   }
 
   async function assignSavedSideChat(manager, id, assignment) {
@@ -407,60 +461,89 @@
     return numbered(base, highest + 1);
   }
 
-  async function saveSideChat(id) {
+  function cancelPendingSideChatSave(entry) {
+    if (entry.operation?.submitted) return;
+    entry.operation = null;
+    entry.waiting = false;
+    entry.busy = false;
+  }
+
+  async function saveSideChat(id, originTab, displayed) {
     let entry = sideChatSaveState.entries.get(id);
     if (!entry) { entry = {}; sideChatSaveState.entries.set(id, entry); }
     if (entry.waiting) {
-      entry.waiting = false;
+      cancelPendingSideChatSave(entry);
       showToast("已取消自动保存，原旁支未改动");
       refreshSideChatSaveButtons();
       return;
     }
     if (entry.busy) return;
+    const origin = sideChatActiveThread();
+    const href = window.location?.href;
+    const operation = { submitted: false };
+    entry.operation = operation;
+    const current = () => entry.operation === operation && sideChatSaveState.entries.get(id) === entry
+      && sideChatSaveEnabled() && (!originTab || (originTab.isConnected !== false
+        && originTab.getAttribute("data-tab-id") === `sidechat:${id}`));
     entry.busy = true;
     refreshSideChatSaveButtons();
     try {
       if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
       const manager = await sideChatManager();
+      if (!current()) return;
       // 旧版 manager 同步返回；26.1201 的 RPC 适配器返回 Promise，统一 await。
       let conversation = await manager.getConversation(id);
-      let snapshot = sideChatSaveReady(conversation);
-      const deferred = snapshot.active;
+      if (!current() || conversation?.id !== id) return;
+      let snapshot = sideChatSaveReady(conversation, displayed?.turnIds);
+      const boundary = displayed?.turnIds || snapshot.turns.map(turn => turn.turnId);
+      const deferred = displayed?.active || snapshot.active;
       if (deferred) {
-        const turnIds = snapshot.turns.map(turn => turn.turnId);
+        if (snapshot.active && !conversation.requests?.length
+          && !snapshot.turns.some(turn => sideChatRunning(turn) || turn.items.some(sideChatRunning))) {
+          throw Error("尚未确认旁支本轮的消息，请稍后重试");
+        }
         entry.waiting = true;
         showToast("本轮结束后将自动保存，请保留旁支标签");
         refreshSideChatSaveButtons();
         // 原生 RPC 不一定转发完成事件。只在用户预约后等候，不采集或写入半轮消息。
         while (snapshot.active) {
           await new Promise(resolve => setTimeout(resolve, 1500));
-          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
-          if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
+          if (!current()) return;
           conversation = await manager.getConversation(id);
-          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
-          snapshot = sideChatSaveReady(conversation);
+          if (!current() || conversation?.id !== id) return;
+          snapshot = sideChatSaveReady(conversation, boundary);
         }
-        if (turnIds.some((turnId, index) => snapshot.turns[index]?.turnId !== turnId)) {
-          throw Error("旁支历史尚未完整加载，暂不能保存");
-        }
-        entry.waiting = false;
-        refreshSideChatSaveButtons();
       }
       const fingerprint = JSON.stringify(snapshot.turns);
       const turns = JSON.parse(fingerprint);
       const source = await sideChatSavedSource(conversation, entry);
+      if (!current()) return;
       const assignment = await manager.getThreadProjectAssignment(source.source_id);
+      if (!current()) return;
+      let prepared;
       if (entry.fingerprint !== fingerprint) {
         // 初始化全部成功后再提交本次保存缓存，避免 randomUUID 或标题拉取失败后重试跳过初始化。
         const saveId = crypto.randomUUID();
         const savedAt = new Date().toISOString();
         const savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
           await manager.getRecentConversations());
-        entry.fingerprint = fingerprint;
-        entry.saveId = saveId;
-        entry.savedAt = savedAt;
-        entry.written = null;
-        entry.savedName = savedName;
+        if (!current()) return;
+        prepared = { fingerprint, saveId, savedAt, savedName, written: null };
+      }
+      const latest = await manager.getConversation(id);
+      if (!current() || latest?.id !== id) return;
+      const checked = sideChatSaveReady(latest, boundary);
+      if (checked.active || JSON.stringify(checked.turns) !== fingerprint || latest.forkedFromId !== conversation.forkedFromId) {
+        throw Error("旁支历史已变化，请重新确认保存");
+      }
+      if (prepared) Object.assign(entry, prepared);
+      // 取消入口一直保留到最后一次异步读取结束，提交前同步切入不可取消状态。
+      operation.submitted = true;
+      entry.waiting = false;
+      for (const tab of sideChatTabs()) {
+        if (tab.getAttribute("data-tab-id") !== `sidechat:${id}`) continue;
+        const button = tab.querySelector(sideChatSaveSelector);
+        if (button?.dataset?.codexSideChatId === id) renderSideChatSaveButton(button, entry, latest);
       }
       if (!entry.written) {
         const result = await postJson("/side-chat/save", {
@@ -476,7 +559,7 @@
         ...(conversation.latestModel ? { model: conversation.latestModel } : {}),
       });
       const read = await manager.sendRequest("thread/read", { threadId: target.session_id, includeTurns: true });
-      verifySavedSideChat(read.thread, target.session_id, turns);
+      verifySavedSideChat(read.thread, target.session_id, turns, target.parent_turn_id);
       await assignSavedSideChat(manager, target.session_id, assignment);
       const savedName = entry.savedName;
       if (savedName) await manager.setThreadTitle(target.session_id, savedName);
@@ -484,36 +567,86 @@
       else await refreshRecentConversationsForHost();
       // 自动保存不抢焦点；保存期间新来的消息或审批也不能随标签一起关闭。
       const unchanged = async () => {
-        const current = await manager.getConversation(id);
-        if (!current) return false;
-        const latest = sideChatSaveReady(current);
-        return !latest.active && JSON.stringify(latest.turns) === fingerprint;
+        try {
+          const conversation = await manager.getConversation(id);
+          if (conversation?.id !== id || !current()) return false;
+          const latest = sideChatSaveReady(conversation);
+          return !latest.active && JSON.stringify(latest.turns) === fingerprint;
+        } catch { return false; }
       };
-      const opened = !deferred && await unchanged() && await openSavedSideChat(target.session_id);
+      const stillHere = () => current() && (origin === id || origin === source.source_id)
+        && window.location?.href === href && sideChatActiveThread() === origin;
+      const opened = !deferred && stillHere() && await unchanged() && await openSavedSideChat(target.session_id, stillHere);
       // 26.1201 起旁支标签属于主会话页面，打开新会话后标签已不在 DOM 里，这里找不到也就不关：
       // 原旁支留在主会话里，由用户自己关（原生关闭会先弹「将被删除」确认）。
-      if (opened && await unchanged()) {
+      if (opened && await unchanged() && sideChatActiveThread() === target.session_id) {
         const tab = sideChatTabs().find(tab => tab.getAttribute("data-tab-id") === `sidechat:${id}`);
-        const close = [...tab?.querySelectorAll('button[aria-label]') || []]
-          .find(button => /^(关闭|Close)/i.test(button.getAttribute("aria-label")));
-        close?.click();
+        tab?.querySelector(':scope > [data-app-shell-tab-close-button]')?.click?.();
       }
-      showToast(`已保存为普通会话${savedName ? `「${savedName}」` : ""}${opened ? "" : "，可从聊天列表打开"}`);
+      const message = `已保存为普通会话${savedName ? `「${savedName}」` : ""}${opened ? "" : "，可从聊天列表打开"}`;
+      if (!deferred && !opened) {
+        showToast(message, { actionLabel: "打开", onAction: async () => {
+          const from = sideChatActiveThread();
+          const here = window.location?.href;
+          const samePage = () => window.location?.href === here && sideChatActiveThread() === from;
+          if (!await openSavedSideChat(target.session_id, samePage)) throw Error("请从聊天列表打开已保存的会话");
+        } });
+      } else {
+        showToast(message);
+      }
     } catch (error) {
-      showToast(error.message || "保存失败，原旁支已保留");
+      if (entry.operation === operation) showToast(error.message || "保存失败，原旁支已保留");
     } finally {
-      entry.waiting = false;
-      entry.busy = false;
-      refreshSideChatSaveButtons();
+      if (entry.operation === operation) {
+        entry.operation = null;
+        entry.waiting = false;
+        entry.busy = false;
+        refreshSideChatSaveButtons();
+      }
     }
+  }
+
+  function renderSideChatSaveButton(button, entry, conversation) {
+    const waiting = entry?.waiting === true;
+    const busy = entry?.busy === true && !waiting;
+    let reason = busy ? "正在保存…" : "保存为普通会话";
+    try {
+      if (waiting) {
+        reason = "取消本轮结束后的自动保存";
+        sideChatSaveActions.set(button, { cancel: entry.operation });
+      } else if (!busy) {
+        const snapshot = sideChatSaveReady(conversation);
+        sideChatSaveActions.set(button, { active: snapshot.active, turnIds: snapshot.turns.map(turn => turn.turnId) });
+        if (snapshot.active) reason = "本轮结束后自动保存为普通会话";
+      }
+      button.disabled = busy;
+    } catch (error) { button.disabled = true; reason = error.message; }
+    const label = waiting ? "取消保存" : busy ? "保存中" : "保存";
+    if (button.textContent !== label) {
+      button.textContent = label;
+      if (busy) {
+        const spinner = document.createElement("span");
+        spinner.className = "codex-plus-side-chat-save-spinner";
+        spinner.setAttribute("aria-hidden", "true");
+        button.appendChild(spinner);
+      }
+    }
+    if (button.getAttribute("aria-busy") !== String(busy)) button.setAttribute("aria-busy", String(busy));
+    if (button.getAttribute("aria-label") !== reason) button.setAttribute("aria-label", reason);
+    button.removeAttribute("title");
+    if (button.dataset.codexActionLabel !== reason) button.dataset.codexActionLabel = reason;
   }
 
   function refreshSideChatSaveButtons() {
     const tabs = sideChatTabs();
     if (!sideChatSaveEnabled()) {
-      for (const entry of sideChatSaveState.entries.values()) entry.waiting = false;
+      for (const entry of sideChatSaveState.entries.values()) cancelPendingSideChatSave(entry);
       document.querySelectorAll(sideChatSaveSelector).forEach(button => button.remove());
       return;
+    }
+    for (const button of document.querySelectorAll(sideChatSaveSelector)) {
+      const tab = button.closest?.("[data-tab-id]");
+      if (tab && tab.getAttribute("data-tab-id") !== `sidechat:${button.dataset.codexSideChatId}`) button.remove();
     }
     if (!tabs.length) return;
     if (sideChatSaveState.scanning) {
@@ -532,10 +665,16 @@
       sideChatSaveState.lastScanRpc = manager.rpc === true;
       if (!sideChatSaveEnabled()) return;
       for (const tab of sideChatTabs()) {
-        const id = tab.getAttribute("data-tab-id").slice(9);
+        const tabId = tab.getAttribute("data-tab-id");
+        if (!tabId?.startsWith("sidechat:")) continue;
+        const id = tabId.slice(9);
         let conversation = null;
         try { conversation = await manager.getConversation(id); } catch {}
-        if (conversation?.sideConversation !== true || conversation.hostId !== "local") continue;
+        if (!sideChatSaveEnabled() || tab.isConnected === false || tab.getAttribute("data-tab-id") !== tabId) continue;
+        if (conversation?.id !== id || conversation.sideConversation !== true || conversation.hostId !== "local") {
+          tab.querySelector(sideChatSaveSelector)?.remove();
+          continue;
+        }
         if (manager.rpc && conversation.ephemeral === true) captureSideChatSource(conversation);
         let button = tab.querySelector(sideChatSaveSelector);
         if (!button) {
@@ -547,33 +686,21 @@
           // 原生关闭按钮绝对定位在右侧并使用 z-30，必须留出它的点击区域。
           button.style.cssText = "-webkit-app-region:no-drag;cursor:pointer;min-width:32px;position:relative;z-index:40;margin-inline-end:28px";
           installActionButtonEvents(tab, button, event => {
-            event.preventDefault(); event.stopPropagation(); void saveSideChat(id);
+            event.preventDefault();
+            event.stopPropagation();
+            const currentId = tab.getAttribute("data-tab-id");
+            if (button.disabled || !sideChatSaveEnabled() || tab.isConnected === false || tab.querySelector(sideChatSaveSelector) !== button
+                || currentId !== `sidechat:${button.dataset.codexSideChatId}`) return;
+            const action = sideChatSaveActions.get(button);
+            const entry = sideChatSaveState.entries.get(currentId.slice(9));
+            if (!action || action.cancel !== (entry?.waiting ? entry.operation : undefined)) return;
+            button.disabled = true;
+            void saveSideChat(currentId.slice(9), tab, action);
           });
           tab.insertBefore(button, tab.lastElementChild);
         }
-        const entry = sideChatSaveState.entries.get(id);
-        const waiting = entry?.waiting === true;
-        const busy = entry?.busy === true && !waiting;
-        let reason = busy ? "正在保存…" : "保存为普通会话";
-        try {
-          if (waiting) reason = "取消本轮结束后的自动保存";
-          else if (!busy && sideChatSaveReady(conversation).active) reason = "本轮结束后自动保存为普通会话";
-          button.disabled = busy;
-        } catch (error) { button.disabled = true; reason = error.message; }
-        const label = waiting ? "取消保存" : busy ? "保存中" : "保存";
-        if (button.textContent !== label) {
-          button.textContent = label;
-          if (busy) {
-            const spinner = document.createElement("span");
-            spinner.className = "codex-plus-side-chat-save-spinner";
-            spinner.setAttribute("aria-hidden", "true");
-            button.appendChild(spinner);
-          }
-        }
-        if (button.getAttribute("aria-busy") !== String(busy)) button.setAttribute("aria-busy", String(busy));
-        if (button.getAttribute("aria-label") !== reason) button.setAttribute("aria-label", reason);
-        button.removeAttribute("title");
-        if (button.dataset.codexActionLabel !== reason) button.dataset.codexActionLabel = reason;
+        button.dataset.codexSideChatId = id;
+        renderSideChatSaveButton(button, sideChatSaveState.entries.get(id), conversation);
       }
     }).catch(() => {}).finally(() => {
       sideChatSaveState.scanning = false;

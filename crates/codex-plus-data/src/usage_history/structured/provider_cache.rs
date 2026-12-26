@@ -329,6 +329,7 @@ impl ProviderCache {
     }
 
     // 确认碰撞后保留拆分身份；分段暂缺或重启不能恢复旧的无轮次 ID。
+    #[cfg(test)]
     pub(super) fn event_collisions(
         &mut self,
         observed: &HashMap<[u8; 32], i64>,

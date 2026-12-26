@@ -77,7 +77,7 @@ function useRowBilling(entry: GatewayPoolEntry | null, profile: RelayProfile | n
       linked ? "probe_gateway_provider_billing" : "probe_relay_billing",
       linked ? { id: entry?.id } : { profile },
     ));
-  const balances = useProviderBalance(entry?.id ?? "", Boolean(entry?.balanceApi && entry.enabled !== false));
+  const balances = useProviderBalance(entry, Boolean(entry?.balanceApi && entry.enabled !== false));
   return { billing, balances };
 }
 
@@ -91,7 +91,7 @@ export function ProviderBillingRefresh({ entry, profile }: { entry: GatewayPoolE
 }
 
 function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null; keys: number }) {
-  const { billing: { probe, failure }, balances: { balance, failed } } = useRowBilling(entry, profile);
+  const { billing: { probe, failure }, balances: { balance, failed, at } } = useRowBilling(entry, profile);
   const parts = probe ? relayBillingParts(probe) : [];
   const access = probe ? newApiAccessHint(probe) : null;
   const balanceAmount = typeof balance?.amount === "number" && Number.isFinite(balance.amount) ? balance.amount : null;
@@ -103,7 +103,7 @@ function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry 
       {showKeyCount ? <KeyCount count={keys} /> : null}
       {parts.map(({ text, tone }) => <span data-tone={tone} key={text}>{text}</span>)}
       {balanceAmount !== null && balance
-        ? <span data-tone={failed ? "warning" : balanceAmount <= 0 ? "danger" : undefined} title={failed ? t("余额刷新失败，当前显示上次读取的余额。") : undefined}>
+        ? <span data-tone={failed ? "warning" : balanceAmount <= 0 ? "danger" : undefined} title={failed ? `${t("余额刷新失败，当前显示上次读取的余额。")} ${new Date(at).toLocaleString()}` : undefined}>
             {failed ? tf("上次余额 {0}", [formatRelayAmount(balanceAmount, balance.currency)]) : tf("余额 {0}", [formatRelayAmount(balanceAmount, balance.currency)])}
           </span>
         : balanceError ? <span data-tone="warning" title={t(balanceError)}>{t("余额查询失败")}</span> : null}

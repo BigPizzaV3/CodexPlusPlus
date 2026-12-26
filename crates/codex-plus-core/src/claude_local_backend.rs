@@ -77,24 +77,21 @@ pub fn upstream_problem() -> Option<String> {
 /// 完整功能模式由本地服务插进页面；补丁副本在启动时由主进程 hook 注入（见 claude_localization）。
 pub use claude_local::extensions::{ExtensionInfo as PageExtensionInfo, Imported as PageExtensionImported, PageAsset};
 
+mod page_extensions;
+pub use page_extensions::{
+    PageExtensionDowngrade, import_page_extension, remove_page_extension,
+    set_page_extension_config, set_page_extension_enabled, try_page_extensions,
+};
+pub(crate) use page_extensions::install_market_package;
+
+// claude-local 通过 Host 查找目标目录。仅在同步导入调用内换到暂存目录，其他线程仍使用原目录。
+tokio::task_local! {
+    static EXTENSION_STAGING: PathBuf;
+}
+
 pub fn page_extensions() -> Vec<PageExtensionInfo> {
     ensure_host();
     claude_local::extensions::list()
-}
-
-pub fn set_page_extension_enabled(id: &str, enabled: bool) -> Result<Vec<PageExtensionInfo>> {
-    ensure_host();
-    claude_local::extensions::set_enabled(id, enabled)
-}
-
-pub fn import_page_extension(source: &Path) -> Result<PageExtensionImported> {
-    ensure_host();
-    claude_local::extensions::import(source)
-}
-
-pub fn remove_page_extension(id: &str) -> Result<String> {
-    ensure_host();
-    claude_local::extensions::remove(id)
 }
 
 pub fn open_page_extension_folder() -> Result<()> {
@@ -105,12 +102,6 @@ pub fn open_page_extension_folder() -> Result<()> {
 pub fn page_extension_assets() -> Vec<PageAsset> {
     ensure_host();
     claude_local::extensions::enabled_assets()
-}
-
-/// 保存一个拓展包（装在 claude-local 目录里的 codexpp.json 包）的配置。
-pub fn set_page_extension_config(id: &str, values: &serde_json::Map<String, Value>) -> Result<Vec<PageExtensionInfo>> {
-    ensure_host();
-    claude_local::extensions::set_config(id, values)
 }
 
 /// 重新生成 Claude 页面的注入计划。「万物皆拓展」里对 Claude 的开关、拓展配置、拓展包的装卸变了之后调：
@@ -158,7 +149,7 @@ struct CodexPlusHost;
 
 impl Host for CodexPlusHost {
     fn state_dir(&self) -> PathBuf {
-        crate::paths::default_app_state_dir()
+        EXTENSION_STAGING.try_with(Clone::clone).unwrap_or_else(|_| crate::paths::default_app_state_dir())
     }
 
     fn ca_name(&self) -> &str {
@@ -177,10 +168,8 @@ impl Host for CodexPlusHost {
     /// 只读：不写绑定、不起网关。状态里报的是「交给 Claude 的那份列表」，不是网关全量。
     fn preview_upstream(&self, config: &ClaudeLocalSettings) -> Result<Upstream> {
         let gateway = desktop_view(GatewayStore::default().load()?.with_extension_providers());
-        if available_models(&gateway).is_empty() {
-            anyhow::bail!("共享供应商中还没有可用的聊天模型");
-        }
         let binding = local_binding(&gateway, config)?;
+        ensure!(!binding.extra_models.is_empty(), "共享供应商中还没有可用的聊天模型");
         let port = crate::protocol_proxy::protocol_proxy_port();
         Ok(upstream_for(&gateway, &binding, config, port))
     }
@@ -238,6 +227,9 @@ impl Host for CodexPlusHost {
 
     /// 「万物皆拓展」里对 Claude 启用、声明了页面部分（`claudeDesktop.renderer` / `styles`）的拓展包。
     fn page_packages(&self) -> Vec<claude_local::extensions::HostPagePackage> {
+        if EXTENSION_STAGING.try_with(|_| ()).is_ok() {
+            return Vec::new();
+        }
         crate::user_scripts::default_user_script_manager().enabled_claude_page_packages()
     }
 
@@ -442,39 +434,39 @@ fn bind_gateway(
     Ok((desktop_view(store.load()?.with_extension_providers()), binding))
 }
 
-/// Claude 用哪个模型：`Agent 接入` 里那份绑定选过就用它；否则退回配置里的旧值；
-/// 两者都没有才默认第一个可用模型。**选过但已经不可用**时留空，交给调用方报错，
-/// 不静默换成别的模型。
-fn chosen_model(
+/// 两种模式都以「Agent 接入」的显式选择为准。先校验原始身份，再生成网关默认值，
+/// 避免通用默认值的回退逻辑掩盖失效的选择或同名供应商的来源变化。
+fn select_desktop_model(
     gateway: &GatewaySettings,
-    binding: &AgentBinding,
+    binding: &mut AgentBinding,
     config: &ClaudeLocalSettings,
-) -> String {
-    let routable = |model: &str| {
-        !model.is_empty() && crate::gateway::route::model_is_routable(gateway, binding, model)
-    };
-    // 「Agent 接入」页里 Claude Desktop 那一行写的是 `claude-desktop` 绑定；本地模式用的是
-    // `claude-desktop-local`。用户只看得见前者，所以以它为准，本地绑定自己的值退到第二位。
-    let sibling = gateway
-        .binding(&ToolId::Unknown(DESKTOP_AGENT_ID.into()))
-        .map(|binding| binding.model.trim().to_string())
-        .unwrap_or_default();
-    let bound = binding.model.trim();
-    let configured = config.model.trim();
-    if routable(&sibling) {
-        sibling
-    } else if routable(bound) {
-        bound.to_string()
-    } else if routable(configured) {
-        configured.to_string()
-    } else if !bound.is_empty() {
-        // 选过但上游已经不提供它了：原样留着，让下面的 ensure 明确报错，不静默换模型。
-        bound.to_string()
-    } else if !configured.is_empty() {
-        configured.to_string()
-    } else {
-        binding.extra_models.first().cloned().unwrap_or_default()
+) -> Result<()> {
+    if let Some(desktop) = gateway.bindings.get(DESKTOP_AGENT_ID)
+        && !desktop.model.trim().is_empty()
+    {
+        binding.model = desktop.model.clone();
+        binding.default_model_selection = desktop.default_model_selection.clone();
+        binding.model_selections = desktop.model_selections.clone();
+        binding.native_model_defaults = desktop.native_model_defaults.clone();
+    } else if binding.model.trim().is_empty() {
+        binding.model = if config.model.trim().is_empty() {
+            binding.extra_models.first().cloned().unwrap_or_default()
+        } else {
+            config.model.clone()
+        };
     }
+    let (model, _) = crate::model_suffix::parse_model_suffix(&binding.model);
+    ensure!(
+        !model.is_empty(),
+        "请先在共享供应商中添加可用模型，并为 Claude 选择模型"
+    );
+    crate::gateway::route::check_selected_default(gateway, binding, &model)?;
+    ensure!(
+        crate::gateway::route::model_is_routable(gateway, binding, &model),
+        "Claude Desktop 所选模型「{model}」不可用，请在「Agent 接入」中重新选择模型"
+    );
+    binding.model = model;
+    Ok(())
 }
 
 fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Result<AgentBinding> {
@@ -483,15 +475,7 @@ fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Res
     // 供应商范围跟「Agent 接入」的 Claude Desktop 行走，不再清空成整个池（#3158）。
     binding.pool_exclude = desktop_pool_exclude(gateway);
     binding.extra_models = available_models(gateway);
-    // 模型以「Agent 接入」里这份绑定的选择为准：那边一处选好，Codex / Claude / Grok 都按它走。
-    // 配置里的 `model` 只是老版本的遗留值，绑定还没选过模型时才拿来兜底。
-    binding.model = chosen_model(gateway, &binding, &config);
-    let model = crate::gateway::route::binding_default_model(gateway, &binding);
-    ensure!(
-        !model.is_empty() && crate::gateway::route::model_is_routable(gateway, &binding, &model),
-        "请先在共享供应商中添加可用模型，并为 Claude 本地模式选择模型"
-    );
-    binding.model = model;
+    select_desktop_model(gateway, &mut binding, config)?;
     binding.enabled = true;
     if binding.token.is_empty() {
         binding.token = new_client_token(&agent);
@@ -534,15 +518,7 @@ fn launch_three_p(source: &Path, root: &Path, config: &ClaudeLocalSettings) -> R
     // 这就是用户在「Agent 接入」里配的那份绑定：保留它「挑选」的供应商（#3158）。
     // 以前在这里清空 pool_exclude 再经 enable_binding 存回去，用户的勾选每启动一次就被抹掉一次。
     binding.extra_models = available_models(&gateway);
-    // 与完整功能模式同一条规则：绑定里选过就用它，配置里的旧值只作兜底。
-    binding.model = chosen_model(&gateway, &binding, config);
-    let default_model = crate::gateway::route::binding_default_model(&gateway, &binding);
-    ensure!(
-        !default_model.is_empty()
-            && crate::gateway::route::model_is_routable(&gateway, &binding, &default_model),
-        "请先在共享供应商中添加可用模型，并为 Claude 选择模型"
-    );
-    binding.model = default_model;
+    select_desktop_model(&gateway, &mut binding, config)?;
     let gateway = desktop_view(crate::gateway::apply::enable_binding(&context, &agent, binding)?);
     let binding = gateway
         .binding(&agent)
@@ -714,6 +690,90 @@ mod tests {
             binding.model, "relay/gpt-6.1-sol",
             "用户在「Agent 接入」的 Claude Desktop 行选的模型说了算"
         );
+    }
+
+    #[test]
+    fn unavailable_desktop_choice_never_falls_back_to_local_config_or_pool() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers = vec![provider("alpha", "first\nsecond"), provider("beta", "second")];
+        gateway.providers[1].enabled = false;
+        let config = ClaudeLocalSettings {
+            model: "alpha/first".into(),
+            ..Default::default()
+        };
+        assert_eq!(local_binding(&gateway, &config).unwrap().model, "alpha/first");
+        gateway.bindings.insert(
+            DESKTOP_AGENT_ID.into(),
+            AgentBinding {
+                model: "beta/second[1M]".into(),
+                ..Default::default()
+            },
+        );
+        for config in [ClaudeLocalSettings::default(), config] {
+            let error = local_binding(&gateway, &config).unwrap_err();
+            assert!(error.to_string().contains("重新选择"));
+            gateway.bindings.insert(
+                AGENT_ID.into(),
+                AgentBinding {
+                    model: "alpha/first".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        gateway.providers[1].enabled = true;
+        gateway.bindings.get_mut(DESKTOP_AGENT_ID).unwrap().pool_exclude = vec!["beta".into()];
+        assert!(local_binding(&gateway, &ClaudeLocalSettings::default()).is_err());
+    }
+
+    #[test]
+    fn local_binding_checks_desktop_provider_source_at_preflight_and_on_explicit_requests() {
+        use crate::gateway::route::preview_plan;
+        use crate::user_scripts::UserScriptManager;
+        let mut gateway = GatewaySettings::default();
+        gateway.providers = vec![provider("alpha", "first"), provider("beta", "second")];
+        let desktop: AgentBinding = serde_json::from_value(json!({
+            "model": "beta/second",
+            "defaultModelSelection": { "providerId": "beta", "upstreamModel": "second", "providerSource": "" },
+            "modelSelections": [{ "providerId": "alpha", "upstreamModel": "first", "providerSource": "" }]
+        })).unwrap();
+        gateway.bindings.insert(DESKTOP_AGENT_ID.into(), desktop.clone());
+        let config = ClaudeLocalSettings::default();
+        let binding = local_binding(&gateway, &config).unwrap();
+        assert_eq!(binding.default_model_selection, desktop.default_model_selection);
+        assert_eq!(binding.model_selections, desktop.model_selections);
+        gateway.bindings.insert(AGENT_ID.into(), binding);
+        let agent = ToolId::Unknown(AGENT_ID.into());
+        let before = preview_plan(&gateway, &agent, "beta/second", None).unwrap();
+        assert_eq!(before.candidates[0].relay.id, "beta");
+
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("user/swap");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = json!({
+            "id": "swap", "name": "swap",
+            "providers": [{
+                "id": "beta", "baseUrl": "https://example.invalid/v1",
+                "models": ["second"], "override": true, "discoverModels": false
+            }]
+        });
+        std::fs::write(package.join("codexpp.json"), manifest.to_string()).unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            temp.path().join("user"),
+            temp.path().join("user_scripts.json"),
+        );
+        let overridden = gateway.clone().with_extension_providers_from(&manager);
+        assert_eq!(overridden.provider("beta").unwrap().source, "extension:swap");
+        let preflight = local_binding(&overridden, &config).unwrap_err();
+        assert!(preflight.to_string().contains("来源已变化"));
+        let explicit = preview_plan(&overridden, &agent, "beta/second", None).unwrap_err();
+        assert!(explicit.to_string().contains("来源已变化"));
+        gateway.providers[0].source = "extension:override".into();
+        // 默认供应商可用时，旧会话的显式选择也要保留来源检查。
+        let binding = local_binding(&gateway, &config).unwrap();
+        gateway.bindings.insert(AGENT_ID.into(), binding);
+        let historical = preview_plan(&gateway, &agent, "alpha/first", None).unwrap_err();
+        assert!(historical.to_string().contains("来源已变化"));
     }
 
     #[test]

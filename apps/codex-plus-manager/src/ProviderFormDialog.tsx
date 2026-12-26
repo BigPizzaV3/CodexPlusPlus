@@ -83,7 +83,7 @@ export function ProviderFormDialog({
 }: {
   form: ProviderFormState;
   busy: string | null;
-  onSubmit: (draft: ProviderDraft) => void;
+  onSubmit: (draft: ProviderDraft, original?: ProviderDraft) => void;
   onCancel: () => void;
   /** 新添加时显示「给哪些 Agent 用」，编辑时传「给这些 Agent 用」的开关行。 */
   agentPicks?: ReactNode;
@@ -117,11 +117,12 @@ export function ProviderFormDialog({
     const initial = providerDraftFromPreset(preset);
     return !preset && defaultProtocol ? { ...initial, protocol: defaultProtocol } : initial;
   });
+  const originalDraft = useRef(form.mode === "edit" ? { ...draft, model: form.entry.defaultModel ?? draft.model } : undefined);
   // 价格在共享供应商的详情里按模型编辑；新添加时按公开价格表给每个模型悄悄填上（查不到的不填）。
   const autoPrice = useRef(!editing && !hasPrice(draft));
   const [fetching, setFetching] = useState(false);
   const [fetchNote, setFetchNote] = useState<{ tone: "ok" | "error" | "muted"; text: string } | null>(null);
-  const [picker, setPicker] = useState<PickerState | null>(null);
+  const [fetchedPicker, setPicker] = useState<PickerState | null>(null);
   const [pickerAutoFocus, setPickerAutoFocus] = useState(true);
   const [modelInput, setModelInput] = useState("");
   const [attempted, setAttempted] = useState(false);
@@ -133,13 +134,6 @@ export function ProviderFormDialog({
   const [keyRowIds, setKeyRowIds] = useState<string[]>(() => draftKeys(draft).map(() => makeKeyRowId()));
   const [shownKeyRows, setShownKeyRows] = useState<Record<string, boolean>>({});
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
-  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
-  const pendingPicked = pendingPickerModels(picker);
-  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
-  const submitChosenModel = defaultModel(submitDraft);
-  const validation = subscriptionEditing
-    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
-    : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
   const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
@@ -157,6 +151,16 @@ export function ProviderFormDialog({
   const firstKey = !savedKeys.length && pickedKey
     ? keys[resolvedKeyRowIds.indexOf(pickedKey)].trim()
     : keys.map((key) => key.trim()).find(Boolean) ?? "";
+  const catalogSource = JSON.stringify([draft.protocol, draft.baseUrl.trim(), pickedKey, firstKey, draft.customHeaders]);
+  const fetchedSource = useRef<string | null>(null);
+  const picker = fetchedSource.current === catalogSource ? fetchedPicker : null;
+  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
+  const pendingPicked = pendingPickerModels(picker, models);
+  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
+  const submitChosenModel = defaultModel(submitDraft);
+  const validation = subscriptionEditing
+    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
+    : validateProviderDraft(submitDraft, editing);
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
   const showCompactionReuse = draft.protocol === "responses" && !(form.mode === "edit" && form.entry.account);
   const compatEnabledCount =
@@ -179,9 +183,12 @@ export function ProviderFormDialog({
   useEffect(() => {
     const nextMaxOutput = windowsEntry?.maxOutputTokens ?? null;
     if (nextMaxOutput === syncedEntryMaxOutputRef.current) return;
+    const previousText = String(syncedEntryMaxOutputRef.current || "");
     syncedEntryMaxOutputRef.current = nextMaxOutput;
     const text = nextMaxOutput ? String(nextMaxOutput) : "";
+    if (originalDraft.current) originalDraft.current.maxOutputTokens = text;
     setDraft((previous) => {
+      if (previous.maxOutputTokens !== previousText) return previous;
       const updated = { ...previous, maxOutputTokens: text };
       if (JSON.stringify({ ...previous, modelPrices: undefined }) === initialDraftRef.current) {
         initialDraftRef.current = JSON.stringify({ ...updated, modelPrices: undefined });
@@ -203,8 +210,14 @@ export function ProviderFormDialog({
   const fetchSeqRef = useRef(0);
   const manualFetchedRef = useRef(false);
   const lastAutoFetchRef = useRef<string | null>(null);
-  const latestRef = useRef({ draft, models, firstKey, picker });
-  latestRef.current = { draft, models, firstKey, picker };
+  const latestRef = useRef({ draft, models, firstKey, picker, catalogSource });
+  latestRef.current = { draft, models, firstKey, picker, catalogSource };
+  useEffect(() => {
+    setPicker(null);
+    setFetchNote(null);
+    setFetching(false);
+    return () => { fetchSeqRef.current++; };
+  }, [catalogSource]);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -225,7 +238,9 @@ export function ProviderFormDialog({
 
   const lookupPrices = async (list: string[], baseUrl: string) => {
     const found = await lookupPublicPrices(baseUrl, list);
-    if (!autoPrice.current) return;
+    const current = latestRef.current;
+    if (!mountedRef.current || !autoPrice.current || current.draft.baseUrl.trim() !== baseUrl
+      || current.models.join("\n") !== list.join("\n")) return;
     const modelPrices = Object.fromEntries(Object.entries(found).map(([model, match]) => [model, priceFromMatch(match)]));
     setDraft((previous) => ({ ...previous, modelPrices }));
   };
@@ -243,7 +258,6 @@ export function ProviderFormDialog({
     if (source === "manual") manualFetchedRef.current = true;
     const seq = ++fetchSeqRef.current;
     const current = latestRef.current;
-    const startedSignature = `${current.draft.protocol}\0${current.draft.baseUrl.trim()}\0${current.firstKey}`;
     setFetching(true);
     if (source === "manual") setFetchNote(null);
     try {
@@ -258,10 +272,10 @@ export function ProviderFormDialog({
       });
       if (!mountedRef.current || seq !== fetchSeqRef.current) return;
       const latest = latestRef.current;
-      const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
-      if (latestSignature !== startedSignature || (source === "auto" && latest.picker !== null)) return;
+      if (latest.catalogSource !== current.catalogSource || (source === "auto" && latest.picker !== null)) return;
       const fetched = result.models ?? [];
       if (result.status !== "ok" || !fetched.length) {
+        setPicker(null);
         setFetchNote(
           source === "auto"
             ? { tone: "muted", text: tf("未自动获取到模型：{0}（可手动添加或点右上角重试）", [result.message]) }
@@ -274,18 +288,17 @@ export function ProviderFormDialog({
         const rows = pickerRows(models, fetched);
         const previous = latest.picker;
         const selected = previous
-          ? refreshSyncSelection(previous.rows.map((row) => row.model), previous.selected, rows.map((row) => row.model), new Set(models))
+          ? refreshSyncSelection(previous.rows.filter(row => row.inList !== previous.selected.has(row.model)).map(row => row.model),
+            previous.selected, rows.map(row => row.model), new Set(models))
           : new Set(models);
+        fetchedSource.current = current.catalogSource;
         setPicker({ rows, selected, query: previous?.query ?? "", fetched: fetched.length });
         if (source === "auto") setFetchNote(null);
       }
     } catch (error) {
       if (!mountedRef.current || seq !== fetchSeqRef.current) return;
-      if (source === "auto") {
-        const latest = latestRef.current;
-        const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
-        if (latestSignature !== startedSignature) return;
-      }
+      if (latestRef.current.catalogSource !== current.catalogSource) return;
+      setPicker(null);
       setFetchNote(
         source === "auto"
           ? { tone: "muted", text: tf("未自动获取到模型：{0}（可手动添加或点右上角重试）", [String(error)]) }
@@ -353,7 +366,16 @@ export function ProviderFormDialog({
               setDraft(submitDraft);
               setPicker(null);
             }
-            onSubmit({ ...submitDraft, model: submitChosenModel });
+            const original = originalDraft.current;
+            const current = form.mode === "edit" ? windowsEntry ?? form.entry : undefined;
+            const next = { ...submitDraft, model: submitChosenModel };
+            if (original && current && next.modelList === original.modelList && next.model === defaultModel(original)) {
+              // 没动模型时沿用当前目录；提交后端后还会在写锁内再取一次。
+              const models = { modelList: current.models.join("\n"), model: current.defaultModel ?? current.models[0] ?? "" };
+              onSubmit({ ...next, ...models }, { ...original, ...models });
+            } else {
+              onSubmit(next, original);
+            }
           }
         }}
       >
@@ -540,6 +562,7 @@ export function ProviderFormDialog({
             {picker ? (
               <ModelPicker
                 autoFocusSearch={pickerAutoFocus}
+                currentModels={models}
                 onApply={(chosen, added, removed) => {
                   setDraft((previous) => withModels(previous, chosen));
                   setPicker(null);
@@ -753,18 +776,20 @@ export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: str
  * 再列上游新增的（默认不勾）。可搜索，「全选 / 全不选」只作用于搜索结果里的新增模型。 */
 export function ModelPicker({
   picker,
+  currentModels,
   setPicker,
   onApply,
   autoFocusSearch = true,
 }: {
   picker: PickerState;
+  currentModels?: string[];
   setPicker: (next: PickerState | null) => void;
   onApply: (models: string[], added: number, removed: number) => void;
   autoFocusSearch?: boolean;
 }) {
   const visible = useMemo(() => filterModels(picker.rows, picker.query, (row) => row.model), [picker.rows, picker.query]);
   const visibleNew = visible.filter((row) => !row.inList).map((row) => row.model);
-  const outcome = pickerOutcome(picker.rows, picker.selected);
+  const outcome = pickerOutcome(picker.rows, picker.selected, currentModels);
   // 勾选列表也是一层：Esc 只收起它，不关掉整个表单。
   useEscapeLayer(true, () => setPicker(null));
   const searchInput = useRef<HTMLInputElement>(null);

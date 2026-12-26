@@ -4,7 +4,8 @@
 
 use codex_plus_core::gateway::apply::{
     ApplyContext, ProviderInput, create_provider, disable_binding, enable_binding, reapply_enabled,
-    reapply_if_port_changed, refresh_enabled, restore_all_for_exit, sync_codex_identity,
+    reapply_if_port_changed, refresh_enabled, restore_all_for_exit, restore_for_update,
+    sync_codex_identity,
 };
 use codex_plus_core::gateway::store::{AgentBinding, GatewayStore};
 use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
@@ -222,6 +223,71 @@ fn update_restore_ignores_the_exit_switch() {
     restore_all_for_exit(ctx, &BackendSettings::default(), true).unwrap();
     assert_eq!(read(&path), GROK_HAND_WRITTEN, "更新前照样还原");
     assert!(ctx.gateway.load().unwrap().restored_at_exit);
+}
+
+#[test]
+fn failed_update_preparation_reconnects_the_agents_already_restored() {
+    let fixture = fixture(57451);
+    let ctx = &fixture.ctx;
+    enable_binding(ctx, &ToolId::Claude, binding()).unwrap();
+    enable_binding(ctx, &ToolId::Grok, binding()).unwrap();
+    // Claude 先切回直连，随后 Grok 因缺少存档和直连供应商而失败。
+    std::fs::remove_file(grok_stash_path(ctx)).unwrap();
+    let error = restore_for_update(ctx).err().expect("必须中止更新");
+    assert!(format!("{error:#}").contains("grok"), "{error:#}");
+    assert!(read(&ctx.claude.claude_home.join("settings.json")).contains("/gw/claude"));
+    assert!(read(&ctx.grok_home.join("config.toml")).contains("/gw/grok"));
+    assert!(!ctx.gateway.load().unwrap().restored_at_exit);
+    assert!(binding_enabled(ctx, &ToolId::Claude));
+    assert!(binding_enabled(ctx, &ToolId::Grok));
+}
+
+#[test]
+fn update_preparation_propagates_store_errors_and_can_undo_a_failed_launch() {
+    let fixture = fixture(57452);
+    let ctx = &fixture.ctx;
+    let path = ctx.grok_home.join("config.toml");
+    std::fs::write(&path, GROK_HAND_WRITTEN).unwrap();
+    enable_binding(ctx, &ToolId::Grok, binding()).unwrap();
+    let restore = restore_for_update(ctx).unwrap();
+    assert_eq!(read(&path), GROK_HAND_WRITTEN);
+    restore.undo().unwrap();
+    assert!(read(&path).contains("/gw/grok"));
+    assert!(!ctx.gateway.load().unwrap().restored_at_exit);
+
+    std::fs::write(fixture._temp.path().join("state/settings.json"), "{").unwrap();
+    let error = restore_for_update(ctx)
+        .err()
+        .expect("直连设置损坏时应停止更新");
+    assert!(error.to_string().contains("读取直连设置失败"));
+    assert!(read(&path).contains("/gw/grok"));
+
+    std::fs::write(&ctx.gateway.path, "{").unwrap();
+    let error = restore_for_update(ctx)
+        .err()
+        .expect("网关配置损坏时应停止更新");
+    assert!(error.to_string().contains("读取本地服务配置失败"));
+    assert!(read(&path).contains("/gw/grok"));
+}
+
+#[test]
+fn cancelled_update_keeps_an_already_restored_binding_direct() {
+    let fixture = fixture(57453);
+    let ctx = &fixture.ctx;
+    let path = ctx.grok_home.join("config.toml");
+    std::fs::write(&path, GROK_HAND_WRITTEN).unwrap();
+    enable_binding(ctx, &ToolId::Grok, binding()).unwrap();
+    restore_all_for_exit(ctx, &BackendSettings::default(), true).unwrap();
+    let original = ctx.gateway.load().unwrap();
+
+    restore_for_update(ctx).unwrap().undo().unwrap();
+    assert_eq!(read(&path), GROK_HAND_WRITTEN);
+    let after = ctx.gateway.load().unwrap();
+    assert!(after.restored_at_exit);
+    assert_eq!(
+        after.binding(&ToolId::Grok),
+        original.binding(&ToolId::Grok)
+    );
 }
 
 /// Claude Code 接入前的配置与某个已存的供应商一样、但没有当前供应商：

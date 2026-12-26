@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
 
-use crate::user_scripts::UserScriptManager;
+use crate::user_scripts::{ExtensionHttpTarget, UserScriptManager};
 
 /// 每个后台保留的未取走事件上限，超出时丢最旧的。
 const EVENT_QUEUE_LIMIT: usize = 200;
@@ -31,6 +31,7 @@ pub const MAX_EVENT_WAIT: Duration = Duration::from_secs(20);
 /// 运行器：第一行读初始化参数，import 后台脚本并调用默认导出拿到方法表，之后逐行处理请求。
 const RUNNER: &str = r#"
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
 import readline from "node:readline";
 import fs from "node:fs";
 const lines = readline.createInterface({ input: process.stdin });
@@ -84,26 +85,49 @@ lines.on("line", async (line) => {
     if (method === "__tick") {
       const statePath = `${dataDir}/.schedules.json`;
       let state = {};
-      try { state = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch {}
+      try {
+        state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("定时任务记录格式无效");
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      // 宿主在整个 tick 期间持有跨进程锁。调用前原子登记，超时或重启后也不会再领取同一轮。
+      const save = (key, stamp) => {
+        state[key] = stamp;
+        const temp = `${statePath}.${randomUUID()}.tmp`;
+        const fd = fs.openSync(temp, "wx", 0o600);
+        try {
+          try {
+            fs.writeFileSync(fd, JSON.stringify(state));
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+          fs.renameSync(temp, statePath);
+        } catch (error) {
+          try { fs.unlinkSync(temp); } catch {}
+          throw error;
+        }
+      };
       const now = Date.now();
+      const started = Math.floor((params.startedAt ?? now) / 60000) * 60000;
       const ran = [];
       for (const schedule of params?.schedules ?? []) {
         const key = `${schedule.method}|${schedule.everyMinutes ?? ""}|${schedule.at ?? ""}`;
         const last = Number(state[key]) || 0;
         let due = false;
         if (schedule.everyMinutes) {
-          if (!last) state[key] = now;
+          if (!last) save(key, now);
           // 调度本身每 60 秒一次，会有几毫秒到几秒的抖动：留 5 秒余量，免得「每分钟」变成每两分钟。
           else due = now - last >= schedule.everyMinutes * 60000 - 5000;
         } else if (schedule.at) {
           const [hour, minute] = schedule.at.split(":").map(Number);
           const target = new Date(now);
           target.setHours(hour, minute, 0, 0);
-          due = now >= target.getTime() && last < target.getTime() && now - target.getTime() < 6 * 3600000;
-          if (!last && !due) state[key] = now;
+          due = target.getTime() >= started && now >= target.getTime() && last < target.getTime();
         }
         if (!due) continue;
-        state[key] = now;
+        save(key, now);
         const fn = methods?.[schedule.method];
         try {
           if (typeof fn !== "function") throw new Error(`后台没有方法 ${schedule.method}`);
@@ -113,7 +137,6 @@ lines.on("line", async (line) => {
           ran.push({ method: schedule.method, error: String(error?.stack || error?.message || error) });
         }
       }
-      try { fs.writeFileSync(statePath, JSON.stringify(state)); } catch {}
       write({ id, result: { ran } });
       return;
     }
@@ -153,6 +176,49 @@ impl Drop for PendingRequest {
     }
 }
 
+/// 页面实例一直持有到卸载；跨扩展服务和定时任务只在调用期间持有。
+/// 启动登记转入运行表时连同租约一起移交，避免就绪通知和写入请求之间被停掉。
+#[derive(Default)]
+struct BackendUsers {
+    generation: Arc<()>,
+    instances: HashSet<String>,
+    calls: usize,
+    anonymous_calls: usize,
+    stop_when_idle: bool,
+}
+
+impl BackendUsers {
+    fn acquire(&mut self, slot: &str, instance: Option<&str>) -> BackendCall {
+        self.calls += 1;
+        if let Some(instance) = instance {
+            self.instances.insert(instance.to_owned());
+            self.stop_when_idle = false;
+        } else {
+            self.anonymous_calls += 1;
+        }
+        BackendCall { slot: slot.to_owned(), generation: self.generation.clone(), anonymous: instance.is_none() }
+    }
+}
+
+struct BackendCall {
+    slot: String,
+    generation: Arc<()>,
+    anonymous: bool,
+}
+
+impl Drop for BackendCall {
+    fn drop(&mut self) {
+        backends().update_users(&self.slot, |users| {
+            if Arc::ptr_eq(&self.generation, &users.generation) {
+                users.calls -= 1;
+                if self.anonymous {
+                    users.anonymous_calls -= 1;
+                }
+            }
+        });
+    }
+}
+
 struct Backend {
     runtime_id: tokio::runtime::Id,
     /// 与读取任务共享：宿主调用的回复也从这里写回后台。
@@ -163,9 +229,15 @@ struct Backend {
     next_id: u64,
     /// 启动时的脚本、配置指纹；变了说明拓展被改过，要重起。
     fingerprint: String,
-    /// 最近一次调用来自哪个页面实例；旧实例卸载时发来的 stop 只在它仍是最近调用方时生效。
-    instance: Option<String>,
-    _child: tokio::process::Child,
+    users: BackendUsers,
+    child: tokio::process::Child,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Backend {
+    fn is_running(&mut self) -> bool {
+        !self.reader.is_finished() && matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,7 +251,7 @@ const BACKEND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct StartingBackend {
     runtime_id: tokio::runtime::Id,
-    instance: Option<String>,
+    users: BackendUsers,
     /// 每次启动独占一个通道。停止时移除唯一的发送端，同时取消启动方和等待者。
     ready: watch::Sender<Option<BackendInput>>,
 }
@@ -191,10 +263,28 @@ struct Backends {
 }
 
 impl Backends {
-    fn stop_where(&mut self, matches: impl Fn(&str, tokio::runtime::Id, Option<&str>) -> bool) -> bool {
+    fn update_users(&mut self, slot: &str, update: impl FnOnce(&mut BackendUsers)) -> bool {
+        if let Some(backend) = self.running.get_mut(slot) {
+            update(&mut backend.users);
+            if backend.users.stop_when_idle && backend.users.calls == 0 {
+                self.running.remove(slot);
+                return true;
+            }
+        } else if let Some(starting) = self.starting.get_mut(slot) {
+            update(&mut starting.users);
+            // 所有发起启动的页面均已卸载时，沿用取消启动的语义，仍有服务调用在等则继续。
+            if starting.users.stop_when_idle && starting.users.anonymous_calls == 0 {
+                self.starting.remove(slot);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stop_where(&mut self, matches: impl Fn(&str, tokio::runtime::Id) -> bool) -> bool {
         let before = self.running.len() + self.starting.len();
-        self.running.retain(|key, backend| !matches(key, backend.runtime_id, backend.instance.as_deref()));
-        self.starting.retain(|key, backend| !matches(key, backend.runtime_id, backend.instance.as_deref()));
+        self.running.retain(|key, backend| !matches(key, backend.runtime_id));
+        self.starting.retain(|key, backend| !matches(key, backend.runtime_id));
         before != self.running.len() + self.starting.len()
     }
 }
@@ -230,7 +320,7 @@ pub async fn stop_current_runtime_backends() -> RuntimeBackendShutdown {
     let shutdown = RuntimeBackendShutdown(id);
     // Windows child stdout reads can keep the runtime's blocking pool alive.
     // Drop (and kill) its children before waiting for that pool to shut down.
-    backends().stop_where(|_, runtime_id, _| runtime_id == id);
+    backends().stop_where(|_, runtime_id| runtime_id == id);
     shutdown
 }
 
@@ -294,6 +384,7 @@ fn fingerprint(script: &std::path::Path, config: &Value) -> String {
 
 async fn spawn(
     manager: &UserScriptManager,
+    slot: &str,
     (extension, script, config): (String, PathBuf, Value),
     host: BackendHost,
     data_override: Option<PathBuf>,
@@ -342,7 +433,8 @@ async fn spawn(
     let events: Arc<Mutex<VecDeque<(u64, Value)>>> = Arc::default();
     let notify = Arc::new(Notify::new());
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
-    {
+    let reader = {
+        let slot = slot.to_string();
         let pending = pending.clone();
         let events = events.clone();
         let notify = notify.clone();
@@ -402,12 +494,14 @@ async fn spawn(
                     }
                 }
             }
-            // 进程退出：让还在等的调用立即失败，而不是等到超时。
+            // 旧后台可能在新一代就绪后才关闭输出，只移除自己的登记并唤醒长轮询。
+            remove_current_backend(&slot, &host_stdin);
+            notify.notify_waiters();
             for (_, sender) in pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
                 let _ = sender.send(Err("拓展后台已退出".to_string()));
             }
-        });
-    }
+        })
+    };
     match tokio::time::timeout(Duration::from_secs(15), ready_rx).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(fatal))) => anyhow::bail!("拓展后台启动失败：{fatal}"),
@@ -422,8 +516,9 @@ async fn spawn(
         notify,
         next_id: 1,
         fingerprint,
-        instance: None,
-        _child: child,
+        users: BackendUsers::default(),
+        child,
+        reader,
     })
 }
 
@@ -660,6 +755,7 @@ fn backend_services(manager: &UserScriptManager) -> anyhow::Result<Vec<(String, 
 
 /// 清掉扫描缓存（热重载、启停拓展后立即生效用）。
 pub fn invalidate_scan_cache() {
+    crate::extension_gateway::invalidate_gateway_cache();
     BACKEND_SCAN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -754,41 +850,42 @@ async fn ensure_started(
     source: &BackendSource,
     method: &str,
     instance: Option<&str>,
-) -> anyhow::Result<BackendInput> {
+) -> anyhow::Result<(BackendInput, BackendCall)> {
     let host = source.host();
     let slot = host_slot(manager, key, host);
+    // Claude 由宿主管理整组进程，不按页面实例发送 stop。
+    let instance = instance.filter(|_| host == BackendHost::Codex);
     let runtime_id = tokio::runtime::Handle::current().id();
-    let (mut ready, starter) = {
+    let (mut ready, starter, lease) = {
         let mut table = backends();
         ensure_runtime_accepting_backends(runtime_id)?;
         if let Some(backend) = table.running.get_mut(&slot) {
-            if backend.fingerprint == wanted {
-                if let Some(instance) = instance {
-                    backend.instance = Some(instance.to_owned());
-                }
-                return Ok(backend.stdin.clone());
+            if backend.fingerprint == wanted && backend.is_running() {
+                let lease = backend.users.acquire(&slot, instance);
+                return Ok((backend.stdin.clone(), lease));
             }
             table.running.remove(&slot);
         }
         if let Some(starting) = table.starting.get_mut(&slot) {
-            if let Some(instance) = instance {
-                starting.instance = Some(instance.to_owned());
-            }
-            (starting.ready.subscribe(), false)
+            let lease = starting.users.acquire(&slot, instance);
+            (starting.ready.subscribe(), false, lease)
         } else {
             let (sender, receiver) = watch::channel(None);
+            let mut users = BackendUsers::default();
+            let lease = users.acquire(&slot, instance);
             table.starting.insert(slot.clone(), StartingBackend {
                 runtime_id,
-                instance: instance.map(str::to_owned),
+                users,
                 ready: sender,
             });
-            (receiver, true)
+            (receiver, true, lease)
         }
     };
     if !starter {
         tokio::time::timeout(Duration::from_secs(15), ready.changed())
             .await.context("拓展后台启动超时")?.context("拓展后台启动已取消")?;
-        return ready.borrow().clone().context("拓展后台启动已取消");
+        let stdin = ready.borrow().clone().context("拓展后台启动已取消")?;
+        return Ok((stdin, lease));
     }
 
     let mut guard = StartingGuard { key: &slot, ready };
@@ -800,7 +897,7 @@ async fn ensure_started(
     let mut backend = tokio::select! {
         biased;
         _ = guard.ready.changed() => anyhow::bail!("拓展后台启动已取消"),
-        result = spawn(manager, declared, host, data_override) => result?,
+        result = spawn(manager, &slot, declared, host, data_override) => result?,
     };
     let (current_id, script, config) = source.current(manager, key, method)?;
     anyhow::ensure!(
@@ -810,12 +907,13 @@ async fn ensure_started(
     let mut table = backends();
     ensure_runtime_accepting_backends(runtime_id)?;
     anyhow::ensure!(guard.is_current(&table), "拓展后台启动已取消");
+    anyhow::ensure!(backend.is_running(), "拓展后台启动后立即退出");
     let starting = table.starting.remove(&slot).expect("已核对启动登记");
-    backend.instance = starting.instance;
+    backend.users = starting.users;
     let stdin = backend.stdin.clone();
     table.running.insert(slot.clone(), backend);
     let _ = starting.ready.send(Some(stdin.clone()));
-    Ok(stdin)
+    Ok((stdin, lease))
 }
 
 /// 调用一个拓展后台的方法；后台没起就先起。后台退出过、或拓展改过的会被重新拉起，
@@ -828,8 +926,48 @@ pub async fn call(
     timeout: Duration,
     instance: Option<&str>,
 ) -> anyhow::Result<Value> {
+    if method == "__tick" {
+        return call_schedules(manager, key, params, timeout).await;
+    }
     let declared = declared_backend(manager, key);
     call_declared(manager, key, method, params, timeout, instance, BackendSource::Codex, declared).await
+}
+
+/// 同一个拓展的日程共用一份进度。调用方等到超时也要让锁跟随实际调用，直到收到回复或后台退出。
+async fn call_schedules(
+    manager: &UserScriptManager,
+    key: &str,
+    params: Value,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    if manager.load_config().extensions_skipped() {
+        return Ok(json!({ "ran": [] }));
+    }
+    let declared = manager.enabled_extension_backend(key)?;
+    let data = data_dir(manager, &declared.0, BackendHost::Codex);
+    std::fs::create_dir_all(&data)?;
+    let Some(lock) = crate::settings::try_lock_exclusive_file(&data.join(".schedules.lock"))? else {
+        return Ok(json!({ "ran": [] }));
+    };
+    let manager = manager.clone();
+    let key = key.to_owned();
+    let task = tokio::spawn(async move {
+        let _lease = lock;
+        call_declared(
+            &manager,
+            &key,
+            "__tick",
+            params,
+            Duration::MAX,
+            None,
+            BackendSource::Codex,
+            Ok(declared),
+        )
+        .await
+    });
+    tokio::time::timeout(timeout, task)
+        .await
+        .context("调用 __tick 超时")??
 }
 
 /// Claude Mods 只调用清单显式声明的方法，后台进程、状态目录和宿主权限均与 Codex 分开。
@@ -896,12 +1034,12 @@ async fn call_declared(
         Ok(declared) => declared,
         Err(error) => {
             let slot = host_slot(manager, key, host);
-            backends().stop_where(|key, _, _| key == slot);
+            backends().stop_where(|key, _| key == slot);
             return Err(error);
         }
     };
     let wanted = fingerprint(&declared.1, &declared.2);
-    let stdin = ensure_started(manager, key, declared, &wanted, &source, method, instance).await?;
+    let (stdin, _lease) = ensure_started(manager, key, declared, &wanted, &source, method, instance).await?;
     let key = &host_slot(manager, key, host);
     let (_pending, request, receiver) = {
         let mut table = backends();
@@ -978,21 +1116,24 @@ pub(crate) async fn claude_events(manager: &UserScriptManager, key: &str, since:
 /// 只留 `keep` 里的 Claude Desktop 后台（拓展被停用、删除之后调）。
 pub(crate) async fn retain_claude(manager: &UserScriptManager, keep: &std::collections::BTreeSet<String>) {
     let prefix = format!("claudeDesktop\u{0}{}", slot_prefix(manager));
-    backends().stop_where(|slot, _, _| slot.strip_prefix(&prefix).is_some_and(|key| !keep.contains(key)));
+    backends().stop_where(|slot, _| slot.strip_prefix(&prefix).is_some_and(|key| !keep.contains(key)));
 }
 
 async fn events_in(key: &str, since: u64, wait: Duration) -> Value {
     let wait = wait.min(MAX_EVENT_WAIT);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let (queue, notify) = {
-            let table = backends();
-            let Some(backend) = table.running.get(key) else {
+        let (queue, notified) = {
+            let mut table = backends();
+            let Some(backend) = table.running.get_mut(key) else {
                 return json!({ "events": [], "next": since, "running": false });
             };
-            (backend.events.clone(), backend.notify.clone())
+            if !backend.is_running() {
+                table.running.remove(key);
+                return json!({ "events": [], "next": since, "running": false });
+            }
+            (backend.events.clone(), backend.notify.clone().notified_owned())
         };
-        let notified = notify.notified();
         let ready = queue
             .lock()
             .await
@@ -1020,37 +1161,94 @@ async fn latest_seq(manager: &UserScriptManager, key: &str) -> Option<u64> {
 /// 停掉这个拓展目录的全部后台（页面加载、热重载拓展时调用）。进程随 Child 释放被杀掉。
 pub async fn stop_all(manager: &UserScriptManager) {
     let prefix = slot_prefix(manager);
-    backends().stop_where(|slot, _, _| slot.starts_with(&prefix));
+    backends().stop_where(|slot, _| slot.starts_with(&prefix));
 }
 
 /// Claude MCP 断开时只停止它托管的后台，不影响 Codex 页面的后台。
 pub async fn stop_all_claude(manager: &UserScriptManager) {
     let prefix = format!("claudeDesktop\u{0}{}", slot_prefix(manager));
-    backends().stop_where(|slot, _, _| slot.starts_with(&prefix));
+    backends().stop_where(|slot, _| slot.starts_with(&prefix));
 }
 
 pub(crate) async fn stop_claude(manager: &UserScriptManager, key: &str) {
     let target = host_slot(manager, key, BackendHost::ClaudeDesktop);
-    backends().stop_where(|slot, _, _| slot == target);
+    backends().stop_where(|slot, _| slot == target);
 }
 
-/// 停掉一个拓展的后台。给了 `instance` 时，只在最近一次调用也来自它时才停：
-/// 热重载时旧实例的 stop 可能晚于新实例的首次调用到达，不能把新后台停了。返回是否停掉。
+/// 释放指定页面实例，最后一个使用者离开后等在途调用结束再停。省略实例时立即停止。
+/// 返回本次是否直接停掉后台，延迟停止时返回 false。
 pub async fn stop(manager: &UserScriptManager, key: &str, instance: Option<&str>) -> bool {
     let target = slot(manager, key);
-    backends().stop_where(|slot, _, last| slot == target && (last.is_none() || instance.is_none() || last == instance))
+    let Some(instance) = instance else {
+        return backends().stop_where(|slot, _| slot == target);
+    };
+    backends().update_users(&target, |users| {
+        if users.instances.remove(instance) && users.instances.is_empty() {
+            users.stop_when_idle = true;
+        }
+    })
 }
 
 /// 本进程保存开关时可立即撤销启动中的后台。跨进程的变更还会由启动方在就绪后复核。
 pub(crate) fn stop_disabled(manager: &UserScriptManager, config: &crate::user_scripts::UserScriptConfig) {
     let codex = slot_prefix(manager);
     let claude = format!("claudeDesktop\u{0}{codex}");
-    backends().stop_where(|slot, _, _| {
+    backends().stop_where(|slot, _| {
         if let Some(key) = slot.strip_prefix(&codex) {
             return !config.enabled || config.scripts.get(key) == Some(&false);
         }
         slot.strip_prefix(&claude).is_some_and(|key| config.claude_scripts.get(key) == Some(&false))
     });
+}
+
+/// 卸载会同时清掉两个宿主的单项开关。先撤销该包的启动登记，在全局锁外等待子进程退出。
+pub(crate) fn stop_uninstalled(manager: &UserScriptManager, key: &str) -> anyhow::Result<()> {
+    stop_slots([slot(manager, key), host_slot(manager, key, BackendHost::ClaudeDesktop)])
+}
+
+/// 共享目录的更改也可能来自另一个进程；清掉扫描缓存后核对本进程仍在运行或启动的后台。
+pub(crate) fn reconcile(manager: &UserScriptManager) -> anyhow::Result<()> {
+    invalidate_scan_cache();
+    let codex = slot_prefix(manager);
+    let claude = format!("claudeDesktop\u{0}{codex}");
+    let slots = {
+        let table = backends();
+        table.running.keys().chain(table.starting.keys())
+            .filter(|slot| slot.starts_with(&codex) || slot.starts_with(&claude))
+            .cloned().collect::<Vec<_>>()
+    };
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let (enabled, claude_enabled) = manager.active_backend_keys()?;
+    stop_slots(slots.into_iter().filter(|slot| {
+        if let Some(key) = slot.strip_prefix(&codex) {
+            return !enabled.contains(key);
+        }
+        // Claude Local 自己管理的包与 Codex++ 扩展目录独立。
+        slot.strip_prefix(&claude).is_some_and(|key| key.starts_with("user:") && !claude_enabled.contains(key))
+    }))
+}
+
+fn stop_slots(targets: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
+    let removed = {
+        let mut table = backends();
+        targets.into_iter().filter_map(|target| {
+            table.starting.remove(&target);
+            table.running.remove(&target)
+        }).collect::<Vec<_>>()
+    };
+    for mut backend in removed {
+        if backend.child.try_wait()?.is_none() {
+            backend.child.start_kill().context("无法停止拓展后台")?;
+            let deadline = std::time::Instant::now() + BACKEND_WRITE_TIMEOUT;
+            while backend.child.try_wait()?.is_none() {
+                anyhow::ensure!(std::time::Instant::now() < deadline, "等待拓展后台退出超时");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 拓展的 HTTP 路由：`/ext/<拓展 id>/<路径>?<查询>` 交给该拓展后台导出的 `http(request)`。
@@ -1082,10 +1280,12 @@ pub async fn route_http_with(manager: &UserScriptManager, method: &str, raw_path
     if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
         return fail(404, "not found".into());
     }
-    let key = crate::user_scripts::extension_package_key(id);
-    if !manager.extension_backend_http(&key) {
-        return fail(404, format!("extension {id} does not serve HTTP"));
-    }
+    let key = match manager.extension_http_target(id) {
+        Ok(ExtensionHttpTarget::Key(key)) => key,
+        Ok(ExtensionHttpTarget::Missing) => return fail(404, format!("extension {id} does not serve HTTP")),
+        Ok(ExtensionHttpTarget::Conflict) => return fail(409, format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展")),
+        Err(error) => return fail(500, error.to_string()),
+    };
     let headers = raw_headers
         .lines()
         .skip(1)
@@ -1184,10 +1384,12 @@ pub async fn route_upgrade_with(
     if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
         return refuse(stream, "404 Not Found", "not found").await;
     }
-    let key = crate::user_scripts::extension_package_key(id);
-    if !manager.extension_backend_http(&key) {
-        return refuse(stream, "404 Not Found", &format!("extension {id} does not serve HTTP")).await;
-    }
+    let key = match manager.extension_http_target(id) {
+        Ok(ExtensionHttpTarget::Key(key)) => key,
+        Ok(ExtensionHttpTarget::Missing) => return refuse(stream, "404 Not Found", &format!("extension {id} does not serve HTTP")).await,
+        Ok(ExtensionHttpTarget::Conflict) => return refuse(stream, "409 Conflict", &format!("多个已启用的拓展使用清单 id {id}，请停用重复的拓展")).await,
+        Err(error) => return refuse(stream, "500 Internal Server Error", &error.to_string()).await,
+    };
     let headers = raw_headers
         .lines()
         .skip(1)
@@ -1301,7 +1503,11 @@ pub fn start_scheduler() {
     if scheduler.as_ref().is_some_and(|task| !task.is_finished()) {
         return;
     }
-    *scheduler = Some(handle.spawn(async {
+    // 跳过拓展时只保留休眠计时器，热重载恢复后从恢复时起算，不补跑跳过期间的日程。
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let skipped = crate::user_scripts::default_user_script_manager().load_config().extensions_skipped();
+    let mut active_since = (!skipped).then(now);
+    *scheduler = Some(handle.spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -1313,12 +1519,18 @@ pub fn start_scheduler() {
             })
             .await
             .unwrap_or_default();
+            if schedules.is_empty() {
+                active_since = None;
+                continue;
+            }
+            let started_at = *active_since.get_or_insert_with(now);
             let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
             for (key, schedule) in schedules {
                 grouped.entry(key).or_default().push(serde_json::to_value(schedule).unwrap_or(Value::Null));
             }
             for (key, list) in grouped {
-                match call(&manager, &key, "__tick", json!({ "schedules": list }), Duration::from_secs(55), None).await {
+                let params = json!({ "schedules": list, "startedAt": started_at });
+                match call_schedules(&manager, &key, params, Duration::from_secs(55)).await {
                     Ok(result) => {
                         for failure in result["ran"].as_array().into_iter().flatten().filter(|item| item.get("error").is_some()) {
                             let _ = crate::diagnostic_log::append_diagnostic_log(

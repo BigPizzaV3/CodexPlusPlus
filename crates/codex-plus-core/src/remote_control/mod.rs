@@ -125,10 +125,19 @@ pub fn state_path() -> PathBuf {
 }
 
 pub fn load_state_from(path: &std::path::Path) -> RemoteControlState {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    try_load_state_from(path).unwrap_or_default()
+}
+
+/// 只有首次使用才能从默认值开始写入。读取失败或新版本字段无法解析时保留原文件。
+fn try_load_state_from(path: &std::path::Path) -> anyhow::Result<RemoteControlState> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RemoteControlState::default()),
+        Err(error) => return Err(error).context("无法读取远程控制状态文件"),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!("无法解析远程控制状态文件（第 {} 行，第 {} 列）", error.line(), error.column())
+    })
 }
 
 /// 桌面镜像要 Codex 在后台、被别的窗口挡住时照常出画面。Chromium 默认会：
@@ -158,16 +167,7 @@ pub fn with_mirror_launch_args(mut args: Vec<String>) -> Vec<String> {
 }
 
 pub fn save_state_to(path: &std::path::Path, state: &RemoteControlState) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::settings::atomic_write(path, &serde_json::to_vec_pretty(state)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::settings::atomic_write_secret(path, &serde_json::to_vec_pretty(state)?)
 }
 
 /// 读改写状态文件（串行化，设备表与开关可能同时在改）。
@@ -175,9 +175,12 @@ pub fn update_state<R>(change: impl FnOnce(&mut RemoteControlState) -> R) -> any
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = state_path();
-    let mut state = load_state_from(&path);
+    let original = try_load_state_from(&path)?;
+    let mut state = original.clone();
     let result = change(&mut state);
-    save_state_to(&path, &state)?;
+    if state != original {
+        save_state_to(&path, &state)?;
+    }
     Ok((state, result))
 }
 
@@ -699,8 +702,12 @@ pub fn start_from_saved_state() {
         }
     }) {
         Ok((state, ())) => state,
-        Err(_) => load_state_from(&state_path()),
+        Err(error) => {
+            set_last_error(Some(error.to_string()));
+            return;
+        }
     };
+    set_last_error(None);
     if !state.enabled {
         return;
     }
@@ -960,12 +967,18 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
 /// 服务由管理器进程托管：管理器启动时标记。Codex 页面经 bridge 调用时，若 bridge 跑在别的进程
 /// （没有管理器），就不能在那里起服务——否则和管理器抢端口、开关状态两边对不上。
 static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BRIDGE_CHANGED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 pub fn mark_hosted_by_this_process() {
     HOSTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Codex 页面（`46-remote-control-page.js`）的 bridge 路由 `/remote-control`：`{ action, ...args }`。
+/// 只通知管理器重新读取，不在跨窗口事件中携带令牌、地址或设备数据。
+pub fn on_bridge_change(listener: impl Fn() + Send + Sync + 'static) {
+    let _ = BRIDGE_CHANGED.set(Box::new(listener));
+}
+
+/// Codex 页面（`45-remote-control-page.js`）的 bridge 路由 `/remote-control`：`{ action, ...args }`。
 /// 不在拓展路由白名单里：能开关服务、发配对码、移除设备。
 pub fn bridge_route(payload: &Value) -> anyhow::Result<Value> {
     if !HOSTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -977,6 +990,9 @@ pub fn bridge_route(payload: &Value) -> anyhow::Result<Value> {
         "请在管理器里设置跨网与外出连接"
     );
     let mut value = dispatch(action, payload)?;
+    if action != "status" && let Some(notify) = BRIDGE_CHANGED.get() {
+        notify();
+    }
     if let Some(object) = value.as_object_mut() {
         object.insert("status".into(), json!("ok"));
     }
@@ -1013,11 +1029,14 @@ fn render_qr_svg(content: &str) -> Option<String> {
 }
 
 pub fn status() -> Value {
-    let mut state = load_state_from(&state_path());
+    let (mut state, state_error) = match try_load_state_from(&state_path()) {
+        Ok(state) => (state, None),
+        Err(error) => (RemoteControlState::default(), Some(error.to_string())),
+    };
     let running = running_port();
     state.port = running.unwrap_or(state.port);
     let lan_port = running_lan_port();
-    let last_error = last_error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let last_error = state_error.or_else(|| last_error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone());
     let lan_error = lan_error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let addresses = lan_port.map(lan_addresses).unwrap_or_default();
     let fingerprint = lan_port.and_then(|_| tls::load_from(&tls::tls_path())).map(|cert| cert.fingerprint());

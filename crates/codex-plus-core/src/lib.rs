@@ -121,6 +121,7 @@ pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
 pub(crate) mod rollout_file;
+pub mod rollout_history;
 pub mod rollout_read_cache;
 pub mod routes;
 pub mod script_market;
@@ -178,6 +179,13 @@ pub(crate) mod xai_responses;
 mod windows_integration;
 #[cfg(windows)]
 mod windows_taskbar;
+
+// 与工作区 rustls、iroh 和 tokio-rustls 所选的后端保持一致。
+pub(crate) fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[expect(deprecated, reason = "锁定的 rustls 0.23 对 ring 仅提供此构造入口")]
+    let provider = rustls::crypto::ring::default_provider();
+    std::sync::Arc::new(provider)
+}
 
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {

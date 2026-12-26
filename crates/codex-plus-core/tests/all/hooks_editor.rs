@@ -1,5 +1,7 @@
+#[cfg(unix)]
+use codex_plus_core::hooks_editor::test_run;
 use codex_plus_core::hooks_editor::{
-    config_defines_hooks, configured_projects, content_version, list_files, test_run, validate_hooks_document,
+    config_defines_hooks, configured_projects, content_version, list_files, validate_hooks_document,
     write_file,
 };
 use serde_json::{Value, json};
@@ -169,6 +171,87 @@ async fn test_run_feeds_stdin_and_reports_exit_code() {
     assert_eq!(result["timedOut"], false);
     assert_eq!(result["stdout"], "{\"hook_event_name\":\"Stop\"}");
     assert_eq!(result["stderr"].as_str().unwrap().trim(), home.to_string_lossy());
+}
+
+#[test]
+fn concurrent_saves_share_one_version_across_user_and_project_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join(".codex");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = home.join("hooks.json");
+    let original = json!({"hooks":{}, "note":"x".repeat(96 * 1024)}).to_string();
+    std::fs::write(&path, &original).unwrap();
+    let version = content_version(Some(original.as_bytes()));
+    let barrier = std::sync::Barrier::new(2);
+    let write = |scope: &str| {
+        let text = json!({"hooks":{}, "writtenBy":scope}).to_string();
+        let payload = json!({
+            "scope": scope, "root": temp.path(), "text": text, "expectedVersion": version,
+        });
+        barrier.wait();
+        write_file(&home, &payload).map(|_| text)
+    };
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| write("user"));
+        let second = scope.spawn(|| write("project"));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let saved = results.iter().find_map(|result| result.as_ref().ok()).unwrap();
+    assert_eq!(&std::fs::read_to_string(path).unwrap(), saved);
+    let conflict = results.iter().find_map(|result| result.as_ref().err()).unwrap();
+    assert!(conflict.to_string().contains("别处被修改"));
+}
+
+#[cfg(unix)]
+#[test]
+fn first_save_through_a_link_uses_the_destination_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let alias = home.join("hooks.json");
+    let destination = temp.path().join("hooks.json");
+    std::os::unix::fs::symlink("../hooks.json", &alias).unwrap();
+    let payload = json!({"scope":"user", "expectedVersion":"", "text":"{}"});
+    write_file(&home, &payload).unwrap();
+    assert!(alias.is_symlink());
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "{}");
+    assert!(destination.with_extension("json.lock").exists());
+    assert!(!alias.with_extension("json.lock").exists());
+    assert!(write_file(temp.path(), &payload).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_run_timeout_includes_large_stdin_and_stops_the_whole_wrapper_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = test_run(temp.path(), &json!({
+        "cwd": temp.path(),
+        "command": "/bin/sh -c 'sleep 2; echo late > marker' & wait",
+        "stdin": "x".repeat(384 * 1024),
+        "timeoutSec": 1,
+    })).await.unwrap();
+    assert_eq!(result["timedOut"], true);
+    assert!(result["exitCode"].is_null());
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert!(!temp.path().join("marker").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_run_drains_both_large_outputs_while_feeding_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = test_run(temp.path(), &json!({
+        "cwd": temp.path(),
+        "command": "head -c 393216 /dev/zero; head -c 393216 /dev/zero >&2; cat >/dev/null",
+        "stdin": "x".repeat(384 * 1024),
+        "timeoutSec": 5,
+    })).await.unwrap();
+    assert_eq!(result["timedOut"], false);
+    assert_eq!(result["exitCode"], 0);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["stdout"].as_str().unwrap().len(), 64 * 1024);
+    assert_eq!(result["stderr"].as_str().unwrap().len(), 64 * 1024);
 }
 
 #[cfg(unix)]

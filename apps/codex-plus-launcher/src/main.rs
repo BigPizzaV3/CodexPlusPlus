@@ -1265,7 +1265,7 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
     )
-    .await;
+    .await?;
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,
@@ -1520,9 +1520,9 @@ impl LaunchHooks for LauncherHooks {
                     .find(|profile| profile.id == request.profile_id);
                 if remote_control_recovery_is_superseded_by_openai(&settings, &request) {
                     let completion_error =
-                        codex_plus_core::remote_control_recovery::complete_pending_remote_control_recovery(
+                        codex_plus_core::remote_control_recovery::complete_matching_remote_control_recovery(
                             None,
-                            &request.thread_id,
+                            &request,
                         )
                         .err()
                         .map(|error| error.to_string());
@@ -1600,11 +1600,13 @@ impl LaunchHooks for LauncherHooks {
                     &request.thread_id,
                     &request.target_provider,
                 );
-                let completed = result.status == codex_plus_data::ProviderSyncStatus::Synced;
+                let completed = result.status == codex_plus_data::ProviderSyncStatus::Synced
+                    && result.target_provider == request.target_provider
+                    && result.skipped_locked_rollout_files.is_empty();
                 let completion_error = if completed {
-                    codex_plus_core::remote_control_recovery::complete_pending_remote_control_recovery(
+                    codex_plus_core::remote_control_recovery::complete_matching_remote_control_recovery(
                         None,
-                        &request.thread_id,
+                        &request,
                     )
                     .err()
                     .map(|error| error.to_string())
@@ -2116,9 +2118,15 @@ impl BridgeDataService for LauncherDataService {
                 .unwrap_or_default()
                 .as_secs() as i64,
         };
-        codex_plus_core::remote_control_recovery::enqueue_pending_remote_control_recovery(
-            None, request,
+        let queued = codex_plus_core::remote_control_recovery::enqueue_pending_remote_control_recovery(
+            None, request.clone(),
         )?;
+        if !queued.same_target(&request) {
+            return Ok(json!({
+                "status": "skipped",
+                "message": "Remote Control session recovery is already queued for a different relay profile or configuration"
+            }));
+        }
         tokio::task::spawn_blocking(move || {
             serde_json::to_value(
                 codex_plus_data::run_remote_control_session_catalog_recovery_for_thread_with_target(
@@ -3687,6 +3695,73 @@ mod tests {
             true,
             &[42]
         ));
+    }
+
+    #[tokio::test]
+    async fn remote_control_conflicting_profile_skips_catalog_write() {
+        use codex_plus_core::remote_control_recovery::{
+            PendingRemoteControlRecovery, enqueue_pending_remote_control_recovery,
+            load_pending_remote_control_recoveries,
+        };
+        use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, SettingsStore};
+
+        // 正常入口使用默认设置和会话目录，在独立测试进程中隔离这些路径。
+        const CHILD: &str = "CODEX_PLUS_TEST_RECOVERY_CONFLICT";
+        if std::env::var_os(CHILD).is_none() {
+            let fixture = tempfile::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(codex_plus_core::windows_create_no_window());
+            }
+            let output = command
+                .args(["--exact", "tests::remote_control_conflicting_profile_skips_catalog_write"])
+                .env(CHILD, "1")
+                .env("CODEX_PLUS_STATE_DIR", fixture.path().join("state"))
+                .env("CODEX_HOME", fixture.path().join("codex"))
+                .env("CODEX_SQLITE_HOME", fixture.path().join("codex"))
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(fixture.path().join("codex/state_5.sqlite").is_file());
+            return;
+        }
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("state_5.sqlite");
+        std::fs::File::create_new(&path).unwrap();
+        let (db, _) = codex_plus_core::codex_sqlite::open_joined_session_dbs(&[path]).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, created_at INTEGER);
+             INSERT INTO threads VALUES ('mobile', 'openai', unixepoch());
+             CREATE TABLE local_thread_catalog (thread_id TEXT PRIMARY KEY, model_provider TEXT);
+             INSERT INTO local_thread_catalog VALUES ('mobile', 'provider-a');",
+        ).unwrap();
+        let first = enqueue_pending_remote_control_recovery(None, PendingRemoteControlRecovery {
+            thread_id: "mobile".into(),
+            profile_id: "relay-a".into(),
+            target_provider: "provider-a".into(),
+            config_generation: "first".into(),
+            created_at: 1,
+        }).unwrap();
+        SettingsStore::default().save(&BackendSettings {
+            relay_profiles_enabled: true,
+            active_relay_id: "relay-b".into(),
+            relay_profiles: vec![RelayProfile {
+                id: "relay-b".into(),
+                relay_mode: RelayMode::Official,
+                official_mix_api_key: true,
+                config_contents: "model_provider = \"provider-b\"\n".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }).unwrap();
+        let result = LauncherDataService::default().recover_remote_control_session("mobile".into()).await.unwrap();
+        assert_eq!(result["status"], "skipped", "{result}");
+        assert!(result["message"].as_str().is_some_and(|message| message.contains("already queued")), "{result}");
+        assert_eq!(load_pending_remote_control_recoveries(None).unwrap(), [first]);
+        let provider: String = db.query_row("SELECT model_provider FROM local_thread_catalog", [], |row| row.get(0)).unwrap();
+        assert_eq!(provider, "provider-a");
     }
 
     #[test]

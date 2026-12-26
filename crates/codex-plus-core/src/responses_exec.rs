@@ -697,6 +697,7 @@ fn adapt_request_history(request: &mut Value, names: &BTreeSet<String>) -> Resul
     remap_item_references(items, &original_ids)
 }
 
+#[cfg(test)]
 pub(crate) fn adapt_response(response: Value) -> Result<Value> {
     adapt_response_for(response, &ToolAdaptation::exec())
 }
@@ -797,6 +798,10 @@ fn restore_custom_response(mut response: Value, names: &BTreeSet<String>) -> Res
     for item in items.iter_mut() {
         match item.get("type").and_then(Value::as_str) {
             Some("function_call") if adapted_name(item, "function_call") => {
+                ensure!(
+                    item.get("status").is_none_or(|status| status == "completed"),
+                    "adapted function_call did not complete successfully"
+                );
                 let arguments = item
                     .get("arguments")
                     .and_then(Value::as_str)

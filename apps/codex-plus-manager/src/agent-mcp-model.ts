@@ -8,6 +8,7 @@ export type McpAgentId = string;
 export type McpSaveOptions = {
   enabled: boolean;
   toggleOnly?: boolean;
+  createOnly?: boolean;
   /** Codex 已保存到公共配置，但同步 live 失败时，重试只做同步。 */
   retrySyncContents?: string;
   onSyncFailed?: (contents: string) => void;

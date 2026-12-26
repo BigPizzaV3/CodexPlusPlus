@@ -43,6 +43,7 @@ function fixture() {
   const calls: string[] = [];
   const commands: string[] = [];
   const copied: string[] = [];
+  let enhancements = 0;
   let onAction: (() => Promise<void>) | undefined;
   let confirm!: (answer: { value: string }) => void;
   let subscribe!: (handle: { [Symbol.dispose](): void }) => void;
@@ -74,7 +75,7 @@ function fixture() {
     clearTimeout: (fn: () => void) => timers.delete(fn),
     codexPlusAppServerClient: async () => client,
     showToast: (_text: string, options?: { onAction?: () => Promise<void> }) => { onAction = options?.onAction; },
-    postJson: () => new Promise(resolve => { deliver = resolve; }),
+    postJson: () => new Promise(resolve => { enhancements++; deliver = resolve; }),
     navigator: { clipboard: { writeText: async (text: string) => { copied.push(text); } } },
   });
   vm.runInContext(code, context);
@@ -92,6 +93,7 @@ function fixture() {
     subscribed: () => subscribe({ [Symbol.dispose]() { released++; } }),
     released: () => released,
     enhance: () => context.codexPlusEnhanceCurrentComposerPrompt(b.editor),
+    enhancements: () => enhancements,
     deliver: () => deliver({ status: "ok", enhanced: "增强文本" }),
     copy: () => onAction?.(),
   };
@@ -149,6 +151,18 @@ test("提示词增强保留原会话、焦点和原文时正常回填", async ()
   assert.equal(f.b.editor.inputCount, 1);
   assert.equal(f.a.editor.inputCount, 0);
   assert.deepEqual(f.copied, []);
+});
+
+test("提示词增强请求前确认会话和主机", async () => {
+  for (const step of ["host", "thread", "focus", "detached"]) {
+    const f = fixture();
+    if (step === "host") f.b.root.host = "";
+    if (step === "thread") f.b.marker.id = "";
+    if (step === "focus") f.document.activeElement = f.a.editor;
+    if (step === "detached") f.b.editor.isConnected = false;
+    await f.enhance();
+    assert.equal(f.enhancements(), 0, step);
+  }
 });
 
 test("提示词增强回填前检查原文、焦点、输入框和会话，过期结果可选择复制", async () => {

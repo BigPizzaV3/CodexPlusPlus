@@ -1412,6 +1412,18 @@ pub async fn install_bridge(
         check_install_evaluation(response, 5)?;
 
         for script in new_document_scripts {
+            // 单个 preload 的语法错误只登记该拓展的报错脚本，避免回滚整个桥接和其余拓展。
+            let fallback = crate::extension_launch::preload_parse_failure(script);
+            let script = if let Some(failure) = fallback.as_ref() {
+                let compiled = session.send_command(
+                    next_message_id(),
+                    "Runtime.compileScript",
+                    json!({ "expression": script, "sourceURL": "codex-plus-preload.js", "persistScript": false }),
+                ).await?;
+                if compiled.pointer("/result/exceptionDetails").is_some() { failure } else { script }
+            } else {
+                script
+            };
             let message_id = next_message_id();
             let response = session
                 .send_command(

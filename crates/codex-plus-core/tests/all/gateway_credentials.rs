@@ -378,6 +378,74 @@ fn removing_the_first_account_promotes_the_next_with_its_settings() {
 }
 
 #[test]
+fn promoted_account_keeps_limits_cooldowns_and_only_its_own_late_results() {
+    use key_pool::{FailureClass, KeyLimitState, KeyLimits};
+    use std::time::Duration;
+
+    let id = "cred-promoted-limits";
+    let relay = copilot_relay(id, &["alice", "bob"]);
+    let (_dir, store) = store_with(vec![GatewayProvider::new(relay, "login:copilot")]);
+    let before = key_pool::expand_keys(&store.load().unwrap().providers[0].relay);
+    let now = Instant::now();
+    let limits = KeyLimits { concurrency: Some(1), rpm: Some(1) };
+    let held = key_pool::try_acquire(&before[1].key, limits, now).unwrap();
+    let rate_limit = FailureClass::RateLimited { retry_after: Some(Duration::from_secs(120)) };
+    key_pool::record_failure(&before[1].key, "gpt-a", &rate_limit, now);
+
+    let saved = credentials::remove_account(&store, id, "primary").unwrap();
+    let key = &key_pool::expand_keys(&saved.providers[0].relay)[0].key;
+    for old in &before {
+        assert_eq!(key_pool::retry_blocked(&old.key, "gpt-a", now), Some("key_removed"));
+    }
+    let concurrency = KeyLimits { rpm: None, ..limits };
+    assert_eq!(key_pool::limit_state(key, concurrency, now), KeyLimitState::Full { retry_in: None });
+    drop(held);
+    assert_eq!(key_pool::limit_state(key, concurrency, now), KeyLimitState::Free);
+    assert!(matches!(key_pool::limit_state(key, limits, now), KeyLimitState::Full { retry_in: Some(_) }));
+    assert_eq!(key_pool::retry_blocked(key, "gpt-a", now), Some("cooling"));
+    key_pool::record_failure(&before[0].key, "gpt-b", &rate_limit, now);
+    assert_eq!(key_pool::retry_blocked(key, "gpt-b", now), None);
+    key_pool::record_failure(&before[1].key, "gpt-b", &rate_limit, now);
+    assert_eq!(key_pool::retry_blocked(key, "gpt-b", now), Some("cooling"));
+    assert_eq!(key_pool::retry_blocked(key, "gpt-b", now + Duration::from_secs(121)), None);
+}
+
+#[test]
+fn promotion_retains_the_account_quota_and_rejects_late_former_primary_readings() {
+    let id = "cred-promoted-quota";
+    let mut provider = GatewayProvider::new(copilot_relay(id, &["alice", "bob"]), "login:copilot");
+    provider.credentials.settings.insert("account-2".into(), CredentialSettings {
+        used_percent_limit: Some(70),
+        ..Default::default()
+    });
+    let (_dir, store) = store_with(vec![provider]);
+    let before = store.load().unwrap().providers[0].relay.credential_views();
+    let reading = |used_percent, updated_at_ms| ProviderQuota {
+        updated_at_ms,
+        windows_complete: true,
+        windows: vec![QuotaWindow {
+            window_minutes: Some(60),
+            resets_at_ms: Some(u64::MAX),
+            used_percent,
+            observed_at_ms: None,
+        }],
+        ..Default::default()
+    };
+    quota::record_for_relay(&before[0], reading(10.0, 1));
+    quota::record_for_relay(&before[1], reading(90.0, 1));
+    let saved = credentials::remove_account(&store, id, "primary").unwrap();
+    let current = &saved.providers[0];
+    let key = &key_pool::expand_keys(&current.relay)[0].key;
+    quota::record_for_relay(&before[0], reading(5.0, 2));
+    assert_eq!(quota::used_percent_for_relay(&current.relay), Some(90.0));
+    assert_eq!(quota::get(id).unwrap().windows[0].used_percent, 90.0);
+    assert_eq!(key_pool::retry_blocked(key, "gpt-a", Instant::now()), Some("credential_quota"));
+    assert!(order(&current.relay, "gpt-a", &current.credentials, None).is_empty());
+    quota::record_for_relay(&before[1], reading(35.0, 3));
+    assert_eq!(key_pool::retry_blocked(key, "gpt-a", Instant::now()), None);
+}
+
+#[test]
 fn promotion_preserves_the_new_accounts_label_and_rejects_the_old_dialog() {
     let id = "cred-promoted-dialog";
     let mut provider = GatewayProvider::new(copilot_relay(id, &["alice", "bob", "carol"]), "login:copilot");

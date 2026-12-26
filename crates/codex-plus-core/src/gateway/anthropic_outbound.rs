@@ -16,7 +16,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::{Value, json};
 
 use crate::gateway::anthropic_inbound::encode_signature;
-use crate::protocol_proxy::sse_framing::{append_utf8_safe, take_sse_block};
+use super::chat_outbound::ResponsesSseReader;
+use super::responses_output::{
+    INVALID_TOOL_INPUT, ItemKeys, OutputText, TextDelta, TextKind, parse_tool_input, tool_arguments,
+    tool_unfinished,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockKind {
@@ -29,11 +33,9 @@ enum BlockKind {
 struct OpenBlock {
     index: u32,
     kind: BlockKind,
-    item_key: String,
+    item_key: usize,
     /// 工具块已经发出去的参数（完成时只补发多出来的后缀）。
     sent_arguments: String,
-    /// 思考块当前所在的摘要段（换段时补两个换行）。
-    summary_index: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,8 +47,9 @@ struct PendingTool {
 
 /// Responses SSE → Anthropic SSE 的增量转换器。
 pub struct ResponsesSseToAnthropicSse {
-    buffer: String,
-    utf8_remainder: Vec<u8>,
+    reader: ResponsesSseReader,
+    keys: ItemKeys,
+    text: OutputText,
     model: String,
     message_id: String,
     input_tokens_estimate: u64,
@@ -56,13 +59,13 @@ pub struct ResponsesSseToAnthropicSse {
     next_index: u32,
     open: Option<OpenBlock>,
     /// 没能实时转发、等完成时补发的工具调用（键是 Responses item 标识）。
-    pending_tools: HashMap<String, PendingTool>,
+    pending_tools: HashMap<usize, PendingTool>,
     /// 已经整块发出过的项。工具保留解析后的参数，用于核对后续完成快照。
-    completed_items: HashMap<String, Option<Value>>,
+    completed_items: HashMap<usize, Option<Value>>,
     /// 已经开过 tool_use 块的 item，同一个工具调用绝不再开第二块。
-    opened_tools: HashSet<String>,
+    opened_tools: HashSet<usize>,
     /// 工具块实时转发期间暂存的其它项事件，工具块关闭后按原顺序重放。
-    deferred: VecDeque<Value>,
+    deferred: VecDeque<(usize, Value)>,
     emitted_tool_use: bool,
     usage: Option<crate::request_log::RequestUsage>,
     failure: Option<String>,
@@ -72,8 +75,9 @@ impl ResponsesSseToAnthropicSse {
     /// `model` 是回给客户端的模型名（用客户端请求里的原名，避免 Claude Code 认不出来）。
     pub fn new(model: &str, input_tokens_estimate: u64) -> Self {
         Self {
-            buffer: String::new(),
-            utf8_remainder: Vec::new(),
+            reader: ResponsesSseReader::default(),
+            keys: ItemKeys::default(),
+            text: OutputText::default(),
             model: model.to_string(),
             message_id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             input_tokens_estimate,
@@ -109,10 +113,9 @@ impl ResponsesSseToAnthropicSse {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
-        while let Some(block) = take_sse_block(&mut self.buffer) {
-            self.handle_block(&block, &mut output);
+        for (kind, event) in self.reader.push(bytes) {
+            self.dispatch(&kind, event, &mut output);
         }
         output.into_bytes()
     }
@@ -120,9 +123,8 @@ impl ResponsesSseToAnthropicSse {
     /// 流结束：没见到终止事件就补一个错误事件，客户端才知道这一轮没完成。
     pub fn finish(&mut self) -> Vec<u8> {
         let mut output = String::new();
-        if !self.buffer.trim().is_empty() {
-            let rest = std::mem::take(&mut self.buffer);
-            self.handle_block(&rest, &mut output);
+        for (kind, event) in self.reader.drain() {
+            self.dispatch(&kind, event, &mut output);
         }
         if !self.finished {
             self.fail_into(&mut output, "api_error", crate::launcher::STREAM_CUT_MESSAGE);
@@ -139,65 +141,27 @@ impl ResponsesSseToAnthropicSse {
         output.into_bytes()
     }
 
-    fn handle_block(&mut self, block: &str, output: &mut String) {
+    fn dispatch(&mut self, kind: &str, event: Value, output: &mut String) {
         if self.finished {
             return;
         }
-        let mut event_name = None;
-        let mut data_lines = Vec::new();
-        for line in block.lines() {
-            if let Some(value) = line.strip_prefix("event:") {
-                event_name = Some(value.trim().to_string());
-            } else if let Some(value) = line.strip_prefix("data:") {
-                data_lines.push(value.strip_prefix(' ').unwrap_or(value).to_string());
-            }
-        }
-        let data = data_lines.join("\n");
-        if data.trim().is_empty() || data.trim() == "[DONE]" {
-            return;
-        }
-        let Ok(event) = serde_json::from_str::<Value>(&data) else {
-            return;
-        };
-        let kind = event
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or(event_name)
-            .unwrap_or_default();
         self.ensure_started(output);
-        if self.should_defer(&kind, &event) {
-            self.deferred.push_back(with_type(event, &kind));
+        let key = self.keys.event(&event);
+        if self.open_tool_key().is_some_and(|open| open != key)
+            && !matches!(kind, "response.completed" | "response.incomplete" | "response.failed" | "error")
+        {
+            self.deferred.push_back((key, event));
             return;
         }
-        self.handle_event(&kind, event, output);
+        self.handle_event(kind, key, &event, output);
         self.flush_deferred(output);
     }
 
-    /// 当前有工具块在实时转发、而这条事件属于别的项时，先暂存，免得把工具块打断。
-    fn should_defer(&self, kind: &str, event: &Value) -> bool {
-        let Some(open_key) = self.open_tool_key() else {
-            return false;
-        };
-        matches!(
-            kind,
-            "response.output_text.delta"
-                | "response.refusal.delta"
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning_text.delta"
-                | "response.output_item.added"
-                | "response.function_call_arguments.delta"
-                | "response.function_call_arguments.done"
-                | "response.output_item.done"
-        ) && item_key(event) != open_key
-    }
-
-    /// 当前正在实时转发的工具块的 item 键。
-    fn open_tool_key(&self) -> Option<String> {
+    fn open_tool_key(&self) -> Option<usize> {
         self.open
             .as_ref()
             .filter(|open| open.kind == BlockKind::Tool)
-            .map(|open| open.item_key.clone())
+            .map(|open| open.item_key)
     }
 
     /// 重放暂存的事件：有工具块打开时只取属于它的事件，直到它关闭；没有时按顺序取队首。
@@ -205,26 +169,18 @@ impl ResponsesSseToAnthropicSse {
         while !self.finished {
             let next = match self.open_tool_key() {
                 Some(key) => {
-                    let position = self
-                        .deferred
-                        .iter()
-                        .position(|event| item_key(event) == key);
-                    match position {
-                        Some(position) => self.deferred.remove(position),
-                        None => break,
-                    }
+                    let Some(position) = self.deferred.iter().position(|(other, _)| *other == key)
+                    else {
+                        break;
+                    };
+                    self.deferred.remove(position)
                 }
                 None => self.deferred.pop_front(),
             };
-            let Some(event) = next else {
+            let Some((key, event)) = next else {
                 break;
             };
-            let kind = event
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            self.handle_event(&kind, event, output);
+            self.handle_event(event["type"].as_str().unwrap_or_default(), key, &event, output);
         }
     }
 
@@ -239,12 +195,12 @@ impl ResponsesSseToAnthropicSse {
                         items
                             .iter()
                             .enumerate()
-                            .find(|(index, item)| output_item_key(item, *index) == key)
+                            .find(|(index, item)| self.keys.snapshot(item, *index) == key)
                     })
-                    .map(|(_, item)| item.clone());
+                    .map(|(_, item)| item);
                 match item {
                     Some(item) if item["type"] == "function_call" => {
-                        self.item_done(&key, &item, output);
+                        self.item_done(key, item, output);
                     }
                     Some(_) => {
                         self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
@@ -270,66 +226,18 @@ impl ResponsesSseToAnthropicSse {
         }
     }
 
-    fn handle_event(&mut self, kind: &str, event: Value, output: &mut String) {
+    fn handle_event(&mut self, kind: &str, key: usize, event: &Value, output: &mut String) {
+        match self.text.event(key, kind, event) {
+            Ok(Some(delta)) => return self.emit_text(key, delta, output),
+            Err(message) => return self.fail_into(output, "api_error", message),
+            Ok(None) => {}
+        }
         match kind {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if delta.is_empty() {
-                    return;
-                }
-                let key = item_key(&event);
-                self.open_block(BlockKind::Text, &key, None, output);
-                push_event(
-                    output,
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": self.open.as_ref().map(|block| block.index).unwrap_or(0),
-                        "delta": { "type": "text_delta", "text": delta }
-                    }),
-                );
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if delta.is_empty() {
-                    return;
-                }
-                let key = item_key(&event);
-                let summary_index = event.get("summary_index").and_then(Value::as_u64);
-                self.open_block(BlockKind::Thinking, &key, None, output);
-                let mut text = delta.to_string();
-                if let Some(open) = self.open.as_mut() {
-                    if let (Some(previous), Some(current)) = (open.summary_index, summary_index)
-                        && previous != current
-                    {
-                        text = format!("\n\n{text}");
-                    }
-                    if summary_index.is_some() {
-                        open.summary_index = summary_index;
-                    }
-                }
-                push_event(
-                    output,
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": self.open.as_ref().map(|block| block.index).unwrap_or(0),
-                        "delta": { "type": "thinking_delta", "thinking": text }
-                    }),
-                );
-            }
             "response.output_item.added" => {
-                let item = event.get("item").cloned().unwrap_or(Value::Null);
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    let key = item_key(&event);
+                let item = &event["item"];
+                if item["type"] == "function_call" {
                     let tool = PendingTool {
-                        call_id: tool_call_id(&item),
+                        call_id: tool_call_id(item),
                         name: item
                             .get("name")
                             .and_then(Value::as_str)
@@ -341,7 +249,7 @@ impl ResponsesSseToAnthropicSse {
                     if self.opened_tools.contains(&key) {
                         // 重复的 added：这个工具已经开过块了。
                     } else if self.open.is_none() {
-                        self.start_tool_block(&key, &tool, output);
+                        self.start_tool_block(key, &tool, output);
                     } else {
                         self.pending_tools.insert(key, tool);
                     }
@@ -355,7 +263,6 @@ impl ResponsesSseToAnthropicSse {
                 if delta.is_empty() {
                     return;
                 }
-                let key = item_key(&event);
                 if let Some(open) = self.open.as_mut()
                     && open.kind == BlockKind::Tool
                     && open.item_key == key
@@ -382,7 +289,6 @@ impl ResponsesSseToAnthropicSse {
                 }
             }
             "response.function_call_arguments.done" => {
-                let key = item_key(&event);
                 // 有些上游只在参数终帧补齐末尾，不再发送完整的 output_item.done。
                 if self.opened_tools.contains(&key)
                     || self
@@ -391,49 +297,37 @@ impl ResponsesSseToAnthropicSse {
                         .is_some_and(|tool| !tool.name.is_empty())
                 {
                     let item = json!({"type":"function_call","arguments":event["arguments"]});
-                    self.item_done(&key, &item, output);
+                    self.item_done(key, &item, output);
                 }
             }
             "response.output_item.done" => {
-                let item = event.get("item").cloned().unwrap_or(Value::Null);
-                let key = item_key(&event);
-                self.item_done(&key, &item, output);
+                self.item_done(key, &event["item"], output);
             }
             "response.completed" | "response.incomplete" => {
-                let mut response = event
-                    .get("response")
-                    .filter(|response| response.is_object())
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if let Some(message) = super::chat_outbound::response_failure(&response) {
+                let response = &event["response"];
+                if let Some(message) = super::chat_outbound::response_failure(response) {
                     self.fail_into(output, "api_error", &message);
                     return;
                 }
-                if kind == "response.incomplete" {
-                    response["status"] = json!("incomplete");
-                }
-                let incomplete = incomplete_tool_response(&response);
+                let incomplete = incomplete_tool_response(response);
                 if incomplete && (self.emitted_tool_use || !self.pending_tools.is_empty()) {
                     self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
                     return;
                 }
-                self.drain_deferred(&response, output);
+                self.drain_deferred(response, output);
                 if self.finished {
                     return;
                 }
-                // 有的上游只在终止事件里给完整 output：补发还没见过的项。
+                // 即使已经发送过增量，也要用完整快照核对前缀并补齐剩余内容。
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
-                        let key = output_item_key(item, index);
-                        let tool = item["type"] == "function_call";
-                        if tool && incomplete {
+                        if item["type"] == "function_call" && incomplete {
                             continue;
                         }
-                        if tool || !self.has_seen(&key) {
-                            self.item_done(&key, item, output);
-                            if self.finished {
-                                return;
-                            }
+                        let key = self.keys.snapshot(item, index);
+                        self.item_done(key, item, output);
+                        if self.finished {
+                            return;
                         }
                     }
                 }
@@ -442,10 +336,10 @@ impl ResponsesSseToAnthropicSse {
                     return;
                 }
                 self.close_open(output);
-                self.finish_message(&response, output);
+                self.finish_message(response, output);
             }
             "response.failed" | "error" => {
-                let (message, code) = super::chat_outbound::upstream_failure(&event);
+                let (message, code) = super::chat_outbound::upstream_failure(event);
                 let error_type = if code.contains("overload") || code.contains("capacity") {
                     "overloaded_error"
                 } else if code.contains("rate_limit") {
@@ -460,13 +354,55 @@ impl ResponsesSseToAnthropicSse {
         }
     }
 
-    fn has_seen(&self, key: &str) -> bool {
-        self.open.as_ref().is_some_and(|open| open.item_key == key)
-            || self.pending_tools.contains_key(key)
+    fn emit_text(&mut self, key: usize, delta: TextDelta, output: &mut String) {
+        let (kind, data) = if delta.kind == TextKind::Reasoning {
+            (BlockKind::Thinking, json!({"type": "thinking_delta", "thinking": delta.text}))
+        } else {
+            (BlockKind::Text, json!({"type": "text_delta", "text": delta.text}))
+        };
+        self.open_block(kind, key, None, output);
+        push_event(
+            output,
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": self.open.as_ref().map(|block| block.index).unwrap_or(0),
+                "delta": data
+            }),
+        );
     }
 
-    fn item_done(&mut self, key: &str, item: &Value, output: &mut String) {
-        if let Some(previous) = self.completed_items.get(key) {
+    fn item_done(&mut self, key: usize, item: &Value, output: &mut String) {
+        if matches!(item["type"].as_str(), Some("message" | "reasoning")) {
+            let deltas = match self.text.snapshot(key, item) {
+                Ok(deltas) => deltas,
+                Err(message) => return self.fail_into(output, "api_error", message),
+            };
+            for delta in deltas {
+                self.emit_text(key, delta, output);
+            }
+            let encrypted = item["encrypted_content"].as_str().filter(|s| !s.trim().is_empty());
+            if item["type"] == "reasoning" && encrypted.is_some() && !self.completed_items.contains_key(&key) {
+                self.open_block(BlockKind::Thinking, key, None, output);
+            }
+            if let Some(open) = self.open.as_ref().filter(|open| open.item_key == key) {
+                if open.kind == BlockKind::Thinking {
+                    push_event(
+                        output,
+                        "content_block_delta",
+                        json!({
+                            "type": "content_block_delta",
+                            "index": open.index,
+                            "delta": { "type": "signature_delta", "signature": encode_signature(encrypted) }
+                        }),
+                    );
+                }
+                self.close_open(output);
+            }
+            self.completed_items.insert(key, None);
+            return;
+        }
+        if let Some(previous) = self.completed_items.get(&key) {
             // 参数终帧、工具终帧和响应终帧可能都带快照，已发出的参数不能再被后续快照修正。
             if tool_unfinished(item)
                 || (item["type"] == "function_call"
@@ -479,73 +415,6 @@ impl ResponsesSseToAnthropicSse {
         }
         let mut completed_input = None;
         match item.get("type").and_then(Value::as_str) {
-            Some("reasoning") => {
-                let encrypted = item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty());
-                let is_open = self
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.kind == BlockKind::Thinking && open.item_key == key);
-                if !is_open {
-                    // 没有流式增量（或已经被别的块打断）：有内容才整块补发。
-                    let text = reasoning_text(item);
-                    if text.is_empty() && encrypted.is_none() {
-                        self.completed_items.insert(key.to_string(), None);
-                        return;
-                    }
-                    self.open_block(BlockKind::Thinking, key, None, output);
-                    if !text.is_empty() {
-                        let index = self.open.as_ref().map(|block| block.index).unwrap_or(0);
-                        push_event(
-                            output,
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": index,
-                                "delta": { "type": "thinking_delta", "thinking": text }
-                            }),
-                        );
-                    }
-                }
-                let index = self.open.as_ref().map(|block| block.index).unwrap_or(0);
-                push_event(
-                    output,
-                    "content_block_delta",
-                    json!({
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": { "type": "signature_delta", "signature": encode_signature(encrypted) }
-                    }),
-                );
-                self.close_open(output);
-            }
-            Some("message") => {
-                let is_open = self
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.kind == BlockKind::Text && open.item_key == key);
-                if is_open {
-                    self.close_open(output);
-                } else {
-                    let text = message_text(item);
-                    if !text.is_empty() {
-                        self.open_block(BlockKind::Text, key, None, output);
-                        let index = self.open.as_ref().map(|block| block.index).unwrap_or(0);
-                        push_event(
-                            output,
-                            "content_block_delta",
-                            json!({
-                                "type": "content_block_delta",
-                                "index": index,
-                                "delta": { "type": "text_delta", "text": text }
-                            }),
-                        );
-                        self.close_open(output);
-                    }
-                }
-            }
             Some("function_call") => {
                 if tool_unfinished(item) {
                     self.fail_into(output, "api_error", INVALID_TOOL_INPUT);
@@ -592,11 +461,11 @@ impl ResponsesSseToAnthropicSse {
                         );
                     }
                     self.close_open(output);
-                } else if self.opened_tools.contains(key) {
+                } else if self.opened_tools.contains(&key) {
                     // 这个工具已经开过块（并已关闭），不能用同一个 id 再开一块。
-                    self.pending_tools.remove(key);
+                    self.pending_tools.remove(&key);
                 } else {
-                    let mut tool = self.pending_tools.remove(key).unwrap_or_default();
+                    let mut tool = self.pending_tools.remove(&key).unwrap_or_default();
                     if tool.call_id.is_empty() {
                         tool.call_id = tool_call_id(item);
                     }
@@ -634,8 +503,7 @@ impl ResponsesSseToAnthropicSse {
             }
             _ => {}
         }
-        self.completed_items
-            .insert(key.to_string(), completed_input);
+        self.completed_items.insert(key, completed_input);
     }
 
     fn ensure_started(&mut self, output: &mut String) {
@@ -671,7 +539,7 @@ impl ResponsesSseToAnthropicSse {
     fn open_block(
         &mut self,
         kind: BlockKind,
-        key: &str,
+        key: usize,
         tool: Option<&PendingTool>,
         output: &mut String,
     ) {
@@ -711,14 +579,13 @@ impl ResponsesSseToAnthropicSse {
         self.open = Some(OpenBlock {
             index,
             kind,
-            item_key: key.to_string(),
+            item_key: key,
             sent_arguments: String::new(),
-            summary_index: None,
         });
     }
 
-    fn start_tool_block(&mut self, key: &str, tool: &PendingTool, output: &mut String) {
-        self.opened_tools.insert(key.to_string());
+    fn start_tool_block(&mut self, key: usize, tool: &PendingTool, output: &mut String) {
+        self.opened_tools.insert(key);
         self.open_block(BlockKind::Tool, key, Some(tool), output);
     }
 
@@ -793,34 +660,11 @@ fn anthropic_usage(usage: Option<&Value>) -> AnthropicUsage {
     }
 }
 
-const INVALID_TOOL_INPUT: &str = "上游工具调用未完成或参数不是完整的 JSON 对象";
-
-fn tool_unfinished(item: &Value) -> bool {
-    item["type"] == "function_call"
-        && item["status"]
-            .as_str()
-            .is_some_and(|status| status != "completed")
-}
-
 fn incomplete_tool_response(response: &Value) -> bool {
     response["status"] == "incomplete"
         || response["output"]
             .as_array()
             .is_some_and(|items| items.iter().any(tool_unfinished))
-}
-
-fn tool_arguments(item: &Value) -> String {
-    match &item["arguments"] {
-        Value::String(text) => text.clone(),
-        value @ Value::Object(_) => value.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn parse_tool_input(arguments: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(arguments)
-        .ok()
-        .filter(Value::is_object)
 }
 
 fn stop_reason(response: &Value, has_tool_use: bool) -> &'static str {
@@ -831,39 +675,6 @@ fn stop_reason(response: &Value, has_tool_use: bool) -> &'static str {
         return "tool_use";
     }
     "end_turn"
-}
-
-fn item_key(event: &Value) -> String {
-    event
-        .get("item_id")
-        .and_then(Value::as_str)
-        .or_else(|| event.pointer("/item/id").and_then(Value::as_str))
-        .map(str::to_string)
-        .or_else(|| {
-            event
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(|index| format!("#{index}"))
-        })
-        .unwrap_or_default()
-}
-
-/// 终止事件 output 数组里第 `index` 项的标识，与流式事件的 item 键保持同一套规则。
-fn output_item_key(item: &Value, index: usize) -> String {
-    item.get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("#{index}"))
-}
-
-/// 暂存事件时把类型写进 data，重放时不用再依赖 SSE 的 event 行。
-fn with_type(mut event: Value, kind: &str) -> Value {
-    if event.get("type").and_then(Value::as_str).is_none()
-        && let Some(object) = event.as_object_mut()
-    {
-        object.insert("type".to_string(), json!(kind));
-    }
-    event
 }
 
 fn tool_call_id(item: &Value) -> String {
@@ -1010,6 +821,7 @@ pub fn anthropic_message_to_sse(message: &Value) -> Vec<u8> {
     let mut start = message.clone();
     start["content"] = json!([]);
     start["stop_reason"] = Value::Null;
+    start["stop_sequence"] = Value::Null;
     push_event(
         &mut output,
         "message_start",
@@ -1023,26 +835,28 @@ pub fn anthropic_message_to_sse(message: &Value) -> Vec<u8> {
         .iter()
         .enumerate()
     {
-        let (empty, delta) = match block.get("type").and_then(Value::as_str) {
-            Some("thinking") => (
-                json!({ "type": "thinking", "thinking": "", "signature": "" }),
+        let mut empty = block.clone();
+        let delta = match block.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                empty["thinking"] = json!("");
+                empty["signature"] = json!("");
                 vec![
                     json!({ "type": "thinking_delta", "thinking": block.get("thinking").cloned().unwrap_or(json!("")) }),
                     json!({ "type": "signature_delta", "signature": block.get("signature").cloned().unwrap_or(json!("")) }),
-                ],
-            ),
-            Some("tool_use") => (
-                json!({ "type": "tool_use", "id": block.get("id").cloned().unwrap_or(json!("")), "name": block.get("name").cloned().unwrap_or(json!("")), "input": {} }),
+                ]
+            }
+            Some("tool_use" | "server_tool_use") => {
+                empty["input"] = json!({});
                 vec![
                     json!({ "type": "input_json_delta", "partial_json": block.get("input").map(Value::to_string).unwrap_or_else(|| "{}".to_string()) }),
-                ],
-            ),
-            _ => (
-                json!({ "type": "text", "text": "" }),
-                vec![
-                    json!({ "type": "text_delta", "text": block.get("text").cloned().unwrap_or(json!("")) }),
-                ],
-            ),
+                ]
+            }
+            _ if block["text"].is_string() => {
+                empty["text"] = json!("");
+                vec![json!({ "type": "text_delta", "text": block["text"] })]
+            }
+            // 原生 redacted_thinking、服务端工具结果等完整内容块保持原样。
+            _ => Vec::new(),
         };
         push_event(
             &mut output,
@@ -1067,7 +881,7 @@ pub fn anthropic_message_to_sse(message: &Value) -> Vec<u8> {
         "message_delta",
         json!({
             "type": "message_delta",
-            "delta": { "stop_reason": message.get("stop_reason").cloned().unwrap_or(json!("end_turn")), "stop_sequence": null },
+            "delta": { "stop_reason": message.get("stop_reason").cloned().unwrap_or(json!("end_turn")), "stop_sequence": message["stop_sequence"] },
             "usage": message.get("usage").cloned().unwrap_or(json!({}))
         }),
     );
@@ -1077,6 +891,100 @@ pub fn anthropic_message_to_sse(message: &Value) -> Vec<u8> {
         json!({ "type": "message_stop" }),
     );
     output.into_bytes()
+}
+
+/// 原生 Messages 上游忽略 stream:false 时直接聚合内容块，保留原始 ID、签名和用量字段。
+pub(super) fn anthropic_message_from_sse(body: &[u8]) -> anyhow::Result<Value> {
+    use anyhow::{Context, ensure};
+
+    let mut rest = std::str::from_utf8(body)?;
+    let mut message = Value::Null;
+    let mut open = None;
+    let mut input = String::new();
+    let mut stopped = false;
+    while !rest.is_empty() {
+        let (size, separator) = crate::protocol_proxy::sse_framing::next_sse_boundary(rest)
+            .unwrap_or((rest.len(), 0));
+        let block = &rest[..size];
+        rest = &rest[size + separator..];
+        let Some((kind, mut event)) = crate::anthropic_bridge::parse_anthropic_event(block)? else {
+            continue;
+        };
+        let index = event["index"].as_u64();
+        match kind.as_str() {
+            "message_start" => {
+                ensure!(message.is_null(), "上游重复开始 Messages 响应");
+                message = event["message"].take();
+                ensure!(message.is_object(), "上游缺少 Messages 消息");
+                if message["content"].is_null() {
+                    message["content"] = json!([]);
+                }
+            }
+            "content_block_start" => {
+                let parts = message["content"].as_array_mut().context("上游缺少 message_start")?;
+                ensure!(open.is_none() && index == Some(parts.len() as u64), "上游内容块顺序错误");
+                ensure!(event["content_block"].is_object(), "上游内容块损坏");
+                open = index;
+                parts.push(event["content_block"].take());
+            }
+            "content_block_delta" | "content_block_stop" => {
+                ensure!(open.is_some() && open == index, "上游内容块未开始");
+                let part = message["content"].as_array_mut().and_then(|parts| parts.last_mut())
+                    .context("上游缺少内容块")?;
+                if kind == "content_block_stop" {
+                    if !input.is_empty() {
+                        part["input"] = parse_tool_input(&input).context(INVALID_TOOL_INPUT)?;
+                        input.clear();
+                    }
+                    open = None;
+                    continue;
+                }
+                let delta = &event["delta"];
+                let field = match delta["type"].as_str() {
+                    Some("text_delta") => "text",
+                    Some("thinking_delta") => "thinking",
+                    Some("signature_delta") => "signature",
+                    Some("input_json_delta") => {
+                        input.push_str(delta["partial_json"].as_str().context(INVALID_TOOL_INPUT)?);
+                        continue;
+                    }
+                    Some("citations_delta") => {
+                        if part["citations"].is_null() {
+                            part["citations"] = json!([]);
+                        }
+                        part["citations"].as_array_mut().context("上游引用格式错误")?
+                            .push(delta["citation"].clone());
+                        continue;
+                    }
+                    _ => anyhow::bail!("上游返回无法聚合的内容增量"),
+                };
+                if part[field].is_null() {
+                    part[field] = json!("");
+                }
+                let Value::String(text) = &mut part[field] else {
+                    anyhow::bail!("上游内容块字段损坏");
+                };
+                text.push_str(delta[field].as_str().context("上游内容增量格式错误")?);
+            }
+            "message_delta" => {
+                let fields = message.as_object_mut().context("上游缺少 message_start")?;
+                if let Some(delta) = event["delta"].as_object() {
+                    fields.extend(delta.clone());
+                }
+                if let Some(usage) = event["usage"].as_object() {
+                    if message["usage"].is_null() {
+                        message["usage"] = json!({});
+                    }
+                    message["usage"].as_object_mut().context("上游用量格式错误")?.extend(usage.clone());
+                }
+            }
+            "message_stop" => stopped = true,
+            "error" => anyhow::bail!("{}", super::chat_outbound::upstream_failure(&event).0),
+            _ => {}
+        }
+    }
+    ensure!(stopped && message.is_object() && open.is_none(), "上游 Messages 响应未完整结束");
+    Ok(message)
 }
 
 /// HTTP 状态码 → Anthropic 错误类型。
@@ -1686,7 +1594,8 @@ mod tests {
             }),
             "m",
         );
-        let events = parse(&anthropic_message_to_sse(&message));
+        let stream = anthropic_message_to_sse(&message);
+        let events = parse(&stream);
         let kinds = events
             .iter()
             .map(|event| event["type"].as_str().unwrap().to_string())
@@ -1696,6 +1605,23 @@ mod tests {
         assert_eq!(events[2]["delta"]["text"], "hi");
         assert_eq!(events[5]["delta"]["partial_json"], "{\"f\":1}");
         assert_eq!(events[7]["delta"]["stop_reason"], "tool_use");
+        assert_eq!(anthropic_message_from_sse(&stream).unwrap(), message);
+        let text = std::str::from_utf8(&stream).unwrap();
+        let (truncated, _) = text.rsplit_once("event: message_stop").unwrap();
+        assert!(anthropic_message_from_sse(truncated.as_bytes()).is_err());
+        let broken = text.replacen("data: {", "data: {broken", 1);
+        assert!(anthropic_message_from_sse(broken.as_bytes()).is_err());
+
+        let mut signed = message;
+        signed["content"] = json!([
+            {"type":"thinking","thinking":"思考","signature":"fixture"},
+            {"type":"redacted_thinking","data":"fixture"},
+            {"type":"text","text":"摘要","citations":[{"type":"fixture"}]}
+        ]);
+        signed["stop_reason"] = json!("stop_sequence");
+        signed["stop_sequence"] = json!("fixture_stop");
+        let bytes = anthropic_message_to_sse(&signed);
+        assert_eq!(anthropic_message_from_sse(bytes.trim_ascii_end()).unwrap(), signed);
     }
 
     #[test]

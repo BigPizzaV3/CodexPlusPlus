@@ -40,8 +40,9 @@
    */
   function codexPlusWarnRetiredExchange(scriptKey) {
     if (!scriptKey || String(scriptKey).startsWith("builtin:") || typeof codexRspackRuntime !== "function") return;
+    const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
     void Promise.resolve().then(() => codexRspackRuntime()).then((runtime) => {
-      if (!runtime) return;
+      if (!runtime || script !== window.__codexPlusUserScripts?.scripts?.[scriptKey]) return;
       codexPlusMarkExtensionFailure(scriptKey,
         "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（请求不经过页面），请改用 codex/request");
     }).catch(() => {});
@@ -172,7 +173,7 @@
   }
 
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
-  function codexPlusSessionQueryService() {
+  function codexPlusSessionQueryService(scriptKey = "builtin:sessionQuery") {
     const invoke = (method, params) => {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
@@ -197,13 +198,14 @@
     };
     const withId = (method) => (id, options) => invoke(method, { id, options: options ?? {} });
     const readSession = (id) => invoke("readSession", { id });
+    const listEvents = withId("listEvents");
     const readEventsSince = (query) => invoke("readEventsSince", query ?? {});
     return Object.freeze({
       listSessions: (options) => invoke("listSessions", options ?? {}),
       filterSessions: (filters) => invoke("filterSessions", filters ?? {}),
       readSession,
       readTitle: (id) => invoke("readTitle", { id }),
-      listEvents: withId("listEvents"),
+      listEvents,
       filterEvents: withId("filterEvents"),
       readEvent: (query) => invoke("readEvent", query ?? {}),
       readEventsSince,
@@ -220,14 +222,10 @@
         }
         return state;
       },
-      /**
-       * 订阅会话的新事件：按 intervalMs（默认 2 秒）增量读取，handler(event) 逐条收到。
-       * 默认从当前末尾开始（不回放历史），fromSeq 指定起点。返回撤销函数。
-       */
       /** 订阅全部会话的新事件：handler(event, { sessionId })，返回撤销函数。等同 ctx.on("session/event")。 */
       observeAll(handler) {
         if (typeof handler !== "function") throw new Error("observeAll 需要 handler(event, { sessionId })");
-        const listener = { handler, scriptKey: "builtin:sessionQuery" };
+        const listener = { handler, scriptKey };
         if (!codexPlusExtensionListeners.has("session/event")) codexPlusExtensionListeners.set("session/event", new Set());
         codexPlusExtensionListeners.get("session/event").add(listener);
         codexPlusEnsureSessionWatcher();
@@ -238,34 +236,51 @@
           codexPlusStopUnusedSessionWatcher();
         };
       },
+      /** 默认从末尾开始；显式 fromSeq 在首次读到该位置前不因日志较短而回退。 */
       observeSession(id, handler, options = {}) {
         if (typeof handler !== "function") throw new Error("observeSession 需要 handler(event)");
         let stopped = false;
-        let next = Number.isFinite(options.fromSeq) ? Number(options.fromSeq) : null;
+        let cursor = Number.isFinite(options.fromSeq) ? { next: Number(options.fromSeq), explicit: true } : null;
+        let since = Date.now();
         let timer = null;
         const interval = Math.max(500, Number(options.intervalMs) || 2000);
+        const current = () => !stopped && codexPlusInjectionStillCurrent();
         const tick = async () => {
-          // 重新注入后旧实例的订阅循环必须停：它只认自己闭包里的 stopped，
-          // 没人会替它置位，不停就是每次注入多一条永久轮询。
-          if (!stopped && !codexPlusInjectionStillCurrent()) {
-            stopped = true;
-            clearTimeout(timer);
-          }
-          if (stopped) return;
+          if (!current()) return;
+          let delay = interval;
           try {
-            if (next === null) {
-              const tail = await invoke("listEvents", { id, options: { fromEnd: true, limit: 1 } });
-              next = tail.length ? tail[0].seq + 1 : 0;
+            if (!cursor) {
+              cursor = await codexPlusSessionCursorFromTail(listEvents, id, Infinity, current);
             } else {
-              const events = await readEventsSince({ sessionId: id, seq: next, limit: 200 });
-              for (const event of events) {
-                if (stopped) return;
-                next = event.seq + 1;
-                try { handler(event); } catch {}
+              const page = await readEventsSince({ sessionId: id, seq: cursor.next, limit: 200, withCursor: true, anchor: cursor.anchor });
+              if (!current()) return;
+              // 旧宿主仅返回数组，空页时再查尾部；新宿主同一次读取就能核对序号和前一条事件。
+              const events = Array.isArray(page) ? page : page.events;
+              const checkTail = Array.isArray(page) ? !events.length && cursor.next > 0 : page.tail < cursor.next;
+              if (!cursor.explicit && (page.reset || checkTail)) {
+                const previous = cursor;
+                cursor = await codexPlusSessionCursorFromTail(listEvents, id, since, current, page.reset ? null : previous);
+                if (cursor !== previous && current()) {
+                  if (cursor.next < cursor.end) delay = 0;
+                  if (typeof options.onReset === "function") {
+                    const reset = { sessionId: id, fromSeq: previous.next, nextSeq: cursor.next };
+                    runCodexPlusExtensionCallback(scriptKey, "observeSession.onReset", () => options.onReset(reset));
+                  }
+                }
+              } else {
+                for (const event of events) {
+                  if (!current()) return;
+                  cursor.next = event.seq + 1;
+                  const time = Date.parse(event.time);
+                  if (Number.isFinite(time)) since = Math.max(since, time + 1);
+                  runCodexPlusExtensionCallback(scriptKey, "observeSession", () => handler(event));
+                }
+                if (events.length || page.tail >= cursor.next) cursor.explicit = false;
+                cursor.anchor = page.anchor;
               }
             }
           } catch {}
-          if (!stopped) timer = setTimeout(tick, interval);
+          if (current()) timer = setTimeout(tick, delay);
         };
         void tick();
         return () => {
@@ -712,17 +727,19 @@
    * ctx.effect 也不会留下监听和会话轮询。返回的撤销函数照旧可以提前调，重复调无害。
    * 只认 Codex++ 自己提供的 sessionQuery / locale；其它拓展 ctx.provide 的服务原样交出去。
    */
-  function codexPlusScopeServiceToInstance(name, entry, track) {
+  function codexPlusScopeServiceToInstance(name, entry, track, scriptKey) {
     let methods = null;
     if (entry.owner === "builtin" && name === "sessionQuery") methods = ["observeAll", "observeSession"];
     else if (entry.owner === "builtin" && name === "locale") methods = ["register"];
     if (!methods || !entry.value || typeof entry.value !== "object") return entry.value;
     // 服务对象是冻结的：按属性描述符抄一份（current 这类 getter 原样保留），只换掉订阅方法。
-    const descriptors = Object.getOwnPropertyDescriptors(entry.value);
+    // 订阅回调的错误归使用服务的脚本，查询仍共享内核缓存。
+    const service = name === "sessionQuery" ? codexPlusSessionQueryService(scriptKey) : entry.value;
+    const descriptors = Object.getOwnPropertyDescriptors(service);
     for (const method of methods) {
-      const subscribe = entry.value[method];
+      const subscribe = service[method];
       if (typeof subscribe !== "function") continue;
-      descriptors[method] = { ...descriptors[method], value: (...args) => track(subscribe.apply(entry.value, args)) };
+      descriptors[method] = { ...descriptors[method], value: (...args) => track(subscribe.apply(service, args)) };
     }
     return Object.freeze(Object.defineProperties({}, descriptors));
   }
@@ -942,32 +959,16 @@
     const stillCurrent = codexPlusInjectionStillCurrent;
     const query = codexPlusSessionQueryService();
     const cursors = new Map();
-    // callId → { name, arguments }：tools/result 要带上调用时的工具名与参数。
+    // 跨会话的 callId 可以重复，按会话配对。
     const calls = new Map();
-    // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
-    let initial = null;
+    // 旧会话被新消息推入最近 20 条时，仍需从同一个订阅边界预热。
+    const initial = new Map();
     const subscribedAt = Date.now();
     const cursorFromTail = async (id, updatedAt, previous) => {
-      let page = await query.listEvents(id, { fromEnd: true, limit: 1 });
-      if (!Array.isArray(page)) throw new Error("invalid event tail");
-      const end = page.length ? page[0].seq + 1 : 0;
-      if (previous && end >= previous.next) return previous;
       const since = previous?.since ?? subscribedAt;
-      let next = end;
-      // 分批预热或重试期间可能已写入新事件。仅在尾部时间可确认时向前找订阅边界。
-      // 用正向绝对偏移分页，读取期间继续追加也不会推动已读页的位置。
-      while (next > 0 && !stopped && stillCurrent()) {
-        for (let i = page.length - 1; i >= 0; i--) {
-          const event = page[i];
-          if (event.seq !== next - 1) throw new Error("event sequence changed");
-          if (!(Date.parse(event.time) >= since)) break;
-          next--;
-        }
-        if (!next || next !== page[0].seq) break;
-        const limit = Math.min(next, 32);
-        page = await query.listEvents(id, { offset: next - limit, limit });
-        if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
-      }
+      const tail = await codexPlusSessionCursorFromTail(query.listEvents, id, since, () => !stopped && stillCurrent(), previous);
+      if (tail === previous) return previous;
+      const { next, end } = tail;
       return next === end ? { updatedAt, next, since, checkedAt: Date.now() } : { updatedAt: null, next, since };
     };
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
@@ -1001,21 +1002,23 @@
         if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
           lastListAt = Date.now();
-          if (!initial) initial = new Map((cachedSessions || []).map((session) => [session.id, 0]));
+          for (const session of cachedSessions || []) {
+            if (cursors.has(session.id) || initial.has(session.id)) continue;
+            if (!Number.isFinite(session.createdAt) || session.createdAt * 1000 < subscribedAt) initial.set(session.id, 0);
+          }
         }
         round += 1;
-        // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
-        // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
+        // 后台会话只有在两次更新时间均可用且相同时才跳过，旧库可能没有更新时间。
         const activeId = codexPlusCurrentSessionId();
         // 活跃会话优先。其余旧会话每拍只建立一个游标，避免首次加载连读二十份长日志。
         const sessions = cachedSessions || [];
-        const ordered = scheduler && initial?.size && activeId
+        const ordered = scheduler && initial.size && activeId
           ? [...sessions].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId))
           : sessions;
         for (const session of ordered) {
           if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
-          if (!cursor && initial?.has(session.id)) {
+          if (!cursor && initial.has(session.id)) {
             if (Date.now() < initial.get(session.id)) continue;
             if (scheduler && warmed) {
               deferred = true;
@@ -1039,8 +1042,8 @@
             cursors.set(session.id, cursor);
           }
           const isActive = Boolean(activeId) && session.id === activeId;
-          if (!isActive && cursor.updatedAt === session.updatedAt) continue;
-          if (scheduler && initial?.size && cursor.checkedAt != null
+          if (!isActive && cursor.updatedAt != null && cursor.updatedAt === session.updatedAt) continue;
+          if (scheduler && initial.size && cursor.checkedAt != null
               && Date.now() - cursor.checkedAt < 1500) continue;
           let events;
           try {
@@ -1050,6 +1053,7 @@
             if (!events?.length && cursor.next > 0 && cursor.updatedAt != null && cursor.updatedAt !== session.updatedAt) {
               const reset = await cursorFromTail(session.id, session.updatedAt, cursor);
               if (reset !== cursor) {
+                codexPlusClearSessionCalls(calls, session.id);
                 cursor = reset;
                 cursors.set(session.id, cursor);
                 if (cursor.checkedAt == null) events = await read();
@@ -1064,6 +1068,7 @@
           cursor.checkedAt = Date.now();
           cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
+            if (stopped || !stillCurrent()) return stop();
             if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
             const time = Date.parse(event.time);
@@ -1088,6 +1093,35 @@
     codexPlusSessionWatcher = job || setTimeout(tick, 0);
   }
 
+  /** 从末尾按绝对序号向前寻找订阅边界。预热期间继续追加不会推动已读页的位置。 */
+  async function codexPlusSessionCursorFromTail(listEvents, id, since, current, previous) {
+    const tail = await listEvents(id, { fromEnd: true, limit: 1, withCursor: true });
+    let page = Array.isArray(tail) ? tail : tail?.events;
+    if (!Array.isArray(page)) throw new Error("invalid event tail");
+    const end = page.length ? page[0].seq + 1 : 0;
+    if (previous && end >= previous.next) return previous;
+    let next = end;
+    while (next > 0 && current()) {
+      for (let i = page.length - 1; i >= 0; i--) {
+        const event = page[i];
+        if (event.seq !== next - 1) throw new Error("event sequence changed");
+        if (!(Date.parse(event.time) >= since)) break;
+        next--;
+      }
+      if (!next || next !== page[0].seq) break;
+      const limit = Math.min(next, 32);
+      page = await listEvents(id, { offset: next - limit, limit });
+      if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+    }
+    return { next, end, anchor: next === end ? tail.anchor : undefined };
+  }
+
+  function codexPlusClearSessionCalls(calls, sessionId) {
+    for (const [key, call] of calls) {
+      if (call.sessionId === sessionId) calls.delete(key);
+    }
+  }
+
   /** 页面通知里的 agent 描述：只有会话 id，不能往会话里插话。 */
   function codexPlusAgentDescriptor(sessionId) {
     return Object.freeze({ id: sessionId, session: Object.freeze({ id: sessionId }) });
@@ -1095,13 +1129,18 @@
 
   /** 会话事件 → tools/result、agent/error 通知。calls 记着工具调用，工具结果到了再配对。 */
   function codexPlusEmitSessionNotices(sessionId, event, calls) {
+    const callId = event.data?.callId;
+    const key = typeof callId === "string" && callId.trim() ? JSON.stringify([sessionId, callId]) : null;
     if (event.type === "tool/call") {
-      calls.set(event.data?.callId, { name: event.data?.name ?? "", arguments: event.data?.input ?? "" });
+      if (!key) return;
+      calls.set(key, { sessionId, name: event.data?.name ?? "", arguments: event.data?.input ?? "" });
       if (calls.size > 500) calls.delete(calls.keys().next().value);
       return;
     }
-    if (event.type === "tool/result" && codexPlusExtensionListeners.get("tools/result")?.size) {
-      const call = calls.get(event.data?.callId) || {};
+    if (event.type === "tool/result") {
+      const call = calls.get(key) || {};
+      calls.delete(key);
+      if (!codexPlusExtensionListeners.get("tools/result")?.size) return;
       let parsed = call.arguments;
       try { parsed = typeof call.arguments === "string" ? JSON.parse(call.arguments) : call.arguments; } catch {}
       const agent = codexPlusAgentDescriptor(sessionId);
@@ -1111,6 +1150,7 @@
       ]);
       return;
     }
+    if (event.type === "turn/complete" || event.type === "turn/aborted") codexPlusClearSessionCalls(calls, sessionId);
     if (event.type === "turn/aborted") {
       codexPlusEmitExtensionEvent("agent/error", [{ agent: codexPlusAgentDescriptor(sessionId), turn: event.data?.turn, error: new Error(String(event.data?.reason ?? "aborted")) }]);
     }
@@ -1130,6 +1170,7 @@
     const listeners = codexPlusExtensionListeners.get(event);
     if (!listeners) return;
     for (const listener of [...listeners]) {
+      if (!listeners.has(listener)) continue;
       runCodexPlusExtensionCallback(listener.scriptKey, `on:${event}`, () => listener.handler(...args));
     }
   }
@@ -1162,10 +1203,7 @@
       const outcome = runCodexPlusExtensionCallback(item.scriptKey, `intercept:${name}`, () => item.handler(current, next));
       if (!outcome.ok) return recover();
       if (codexPlusIsThenable(outcome.value)) {
-        return Promise.resolve(outcome.value).then(settle, (error) => {
-          codexPlusMarkExtensionFailure(item.scriptKey, `intercept:${name}: ${String(error?.stack || error?.message || error)}`);
-          return recover();
-        });
+        return Promise.resolve(outcome.value).then(settle, recover);
       }
       return settle(outcome.value);
     };
@@ -1324,6 +1362,7 @@
     }
     const fiber = codexPlusCreateExtensionFiber({ apply, scriptKey, instance, extensionId, inject, required });
     if (reloadable) runtime.registerCleanup(() => fiber.dispose());
+    fiber.check();
     return fiber;
   }
 
@@ -1350,6 +1389,13 @@
     // apply 抛错那一次的依赖 token 串。依赖没变就不重试：apply 里先 provide 再抛错时，provide 和回滚时的
     // 撤销各触发一次复查，照旧重试会同步地一直 apply 到栈溢出。提供方重载或消失后回来（token 变了）再试。
     let failedTokens = null;
+    const fail = (error) => {
+      if (fiber.state === "disposed") return;
+      fiber.state = "failed";
+      failedTokens = tokens;
+      codexPlusMarkExtensionFailure(scriptKey, `${extensionId}: ${String(error?.stack || error?.message || error)}`);
+      retire();
+    };
     const fiber = {
       id: extensionId,
       scriptKey,
@@ -1388,12 +1434,9 @@
           failedTokens = null;
           fiber.state = "active";
           try {
-            // 同步 apply 抛错时还来不及给 fiber.ctx 赋值，回滚也要经过同一条清理链。
-            fiber.ctx = codexPlusInstantiateExtension({ apply, scriptKey, instance, extensionId, inject, fiber, rollback: retire });
+            codexPlusInstantiateExtension({ apply, scriptKey, instance, extensionId, inject, fiber, fail });
           } catch (error) {
-            fiber.state = "failed";
-            failedTokens = tokens;
-            codexPlusMarkExtensionFailure(scriptKey, `${extensionId}: ${String(error?.stack || error?.message || error)}`);
+            fail(error);
           }
         }
       },
@@ -1406,14 +1449,13 @@
       },
     };
     codexPlusServiceFibers.add(fiber);
-    fiber.check();
     return fiber;
   }
 
   /** 创建并应用一个拓展实例。inject 里的服务挂到 ctx 上；fiber 是它所属的生命周期句柄（可无）。 */
   function codexPlusInstantiateExtension({
     apply, scriptKey, instance, extensionId, inject = [], fiber = null,
-    packageManifest = codexPlusExtensionManifest(scriptKey), rollback = (ctx) => ctx.dispose(),
+    packageManifest = codexPlusExtensionManifest(scriptKey), fail,
   }) {
     // 依赖恢复时重新取包配置，避免 fiber 带回 onConfigUpdate 之前的快照。
     const manifest = instance
@@ -1421,6 +1463,11 @@
       : packageManifest;
     const disposers = [];
     const pendingDisposals = new Set();
+    const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
+    const reportError = (error) => {
+      if (script !== window.__codexPlusUserScripts?.scripts?.[scriptKey]) return;
+      codexPlusMarkExtensionFailure(scriptKey, `${extensionId}: ${String(error?.stack || error?.message || error)}`);
+    };
     let disposed = false;
     let disposal;
 
@@ -1431,14 +1478,15 @@
       const entry = () => {
         if (!active) return;
         active = false;
-        const result = dispose();
-        if (!codexPlusIsThenable(result)) return;
-        const pending = Promise.resolve(result).catch((error) => ctx.fail(error)).finally(() => pendingDisposals.delete(pending));
+        // 迟到的清理仍要执行，但错误只归创建资源的原脚本。回调层负责上报，这里只等清理完成。
+        const { value } = runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, dispose, script);
+        if (!codexPlusIsThenable(value)) return;
+        const pending = Promise.resolve(value).catch(() => {}).finally(() => pendingDisposals.delete(pending));
         pendingDisposals.add(pending);
         return pending;
       };
       if (disposed) {
-        runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, entry);
+        entry();
         return () => {};
       }
       disposers.push(entry);
@@ -1457,7 +1505,7 @@
       if (!entry) return undefined;
       const cached = scopedServices.get(name);
       if (cached?.token === entry.token) return cached.value;
-      const value = codexPlusScopeServiceToInstance(name, entry, track);
+      const value = codexPlusScopeServiceToInstance(name, entry, track, scriptKey);
       if (value !== entry.value) scopedServices.set(name, { token: entry.token, value });
       return value;
     };
@@ -1502,6 +1550,7 @@
     };
     const info = { id: extensionId, scriptKey };
     const readyHandlers = new Set();
+    const domListeners = new WeakMap();
     let applied = false;
     const locale = Object.freeze({
       /** 当前语言 id（取 Codex 页面的 lang，如 zh-CN）。 */
@@ -1510,6 +1559,7 @@
       },
       /** register(ns, { zh: {...}, en: {...} }) 或 register(ns, "zh", {...})；随实例卸载撤销。 */
       register(ns, langOrDicts, dict) {
+        if (disposed) return () => {};
         const space = String(ns || extensionId);
         if (typeof langOrDicts === "string") return track(codexPlusRegisterLocale(space, langOrDicts, dict));
         const disposers = Object.entries(langOrDicts || {}).map(([lang, value]) => codexPlusRegisterLocale(space, lang, value));
@@ -1542,7 +1592,7 @@
     };
     codexPlusBackendLeases.set(leaseKey, lease);
     lease.owners += 1;
-    let backendPolling = false;
+    let backendPoll = null;
     let backendReleased = false;
     const stopBackendIfUnused = () => {
       if (lease.owners || lease.pending || codexPlusBackendLeases.get(leaseKey) !== lease) return;
@@ -1562,22 +1612,28 @@
       return result;
     };
     const pollBackendEvents = async () => {
-      if (backendPolling) return;
-      backendPolling = true;
+      if (backendPoll || disposed) return;
+      const poll = Symbol("backendPoll");
+      backendPoll = poll;
+      const current = () => !disposed && backendPoll === poll;
       // 首次订阅从队尾开始：后台已在跑时，订阅前的旧事件不重放给这个页面实例。
       let since = "latest";
       try {
-        while (!disposed && backendHandlers.size) {
+        while (current()) {
           let result;
           try {
             result = await backendBridge("/extensions/backend/events", { since, waitMs: since === "latest" ? 0 : 20000 });
           } catch {
+            if (!current()) return;
             await new Promise((resolve) => setTimeout(resolve, 2000));
             continue;
           }
+          if (!current()) return;
           for (const item of result.events || []) {
             for (const name of [item.event, "*"]) {
               for (const handler of [...(backendHandlers.get(name) || [])]) {
+                if (!current()) return;
+                if (!backendHandlers.get(name)?.has(handler)) continue;
                 runCodexPlusExtensionCallback(scriptKey, `backend.on:${item.event}`, () => handler(item.payload, { event: item.event }));
               }
             }
@@ -1587,7 +1643,7 @@
           if (!result.running) await new Promise((resolve) => setTimeout(resolve, 3000));
         }
       } finally {
-        backendPolling = false;
+        if (backendPoll === poll) backendPoll = null;
       }
     };
     // 调模型：经 Codex++ 协议代理用当前供应商（不跑拓展网关中间件）。
@@ -1613,6 +1669,7 @@
       },
       on(event, handler) {
         if (typeof handler !== "function") throw new Error("后台事件处理器必须是函数");
+        if (disposed) return () => {};
         const name = String(event);
         if (!backendHandlers.has(name)) backendHandlers.set(name, new Set());
         backendHandlers.get(name).add(handler);
@@ -1621,6 +1678,8 @@
           const set = backendHandlers.get(name);
           set?.delete(handler);
           if (set && !set.size) backendHandlers.delete(name);
+          // 旧长轮询可能还在桥上等待。重订从新的 latest 开始。
+          if (!backendHandlers.size) backendPoll = null;
         });
       },
     };
@@ -1677,6 +1736,7 @@
 
       /** 提供一个服务（扁平命名空间，重名抛错）；随实例卸载撤销，依赖它的拓展随之卸载。 */
       provide(name, value) {
+        if (disposed) return () => {};
         return track(codexPlusProvideService(String(name), value, scriptKey || extensionId));
       },
       /** 取一个服务，不存在时返回 undefined（可选依赖用这个；必需依赖请在 inject 里声明）。 */
@@ -1690,6 +1750,7 @@
           apply, scriptKey, instance, extensionId, inject: codexPlusNormalizeInject(deps), required: codexPlusRequiredInject(deps),
         });
         track(() => child.dispose());
+        child.check();
         return child;
       },
 
@@ -1786,14 +1847,16 @@
         if (typeof handler !== "function") throw new Error("事件处理器必须是函数");
         // ready / dispose 只属于本实例（同 Cordis）：ready 在 apply（含异步部分）完成后触发，dispose 随卸载。
         if (event === "ready") {
-          if (applied) {
-            queueMicrotask(() => !disposed && runCodexPlusExtensionCallback(scriptKey, `${extensionId}.ready`, handler));
-            return () => {};
-          }
-          readyHandlers.add(handler);
-          return track(() => readyHandlers.delete(handler));
+          if (disposed) return () => {};
+          const notify = () => {
+            if (!disposed && readyHandlers.delete(notify)) runCodexPlusExtensionCallback(scriptKey, `${extensionId}.ready`, handler);
+          };
+          readyHandlers.add(notify);
+          if (applied) queueMicrotask(notify);
+          return () => readyHandlers.delete(notify);
         }
-        if (event === "dispose") return track(() => runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, handler).value);
+        if (event === "dispose") return track(handler);
+        if (disposed) return () => {};
         const listener = { handler, scriptKey };
         if (!codexPlusExtensionListeners.has(event)) codexPlusExtensionListeners.set(event, new Set());
         codexPlusExtensionListeners.get(event).add(listener);
@@ -1834,21 +1897,34 @@
 
       listen(target, type, handler, listenOptions) {
         if (!target || typeof target.addEventListener !== "function") throw new Error("listen 的目标必须支持 addEventListener");
-        target.addEventListener(type, handler, listenOptions);
-        return track(() => target.removeEventListener(type, handler, listenOptions));
+        if (disposed || handler == null) return () => {};
+        // 复用同一个包装函数，让 EventTarget 仍按 handler 和 capture 去重。
+        let listener = domListeners.get(handler);
+        if (!listener) {
+          listener = function (event) {
+            if (disposed) return;
+            runCodexPlusExtensionCallback(scriptKey, `${extensionId}.listen:${event?.type || type}`, () =>
+              typeof handler === "function" ? handler.call(this, event) : handler.handleEvent(event));
+          };
+          domListeners.set(handler, listener);
+        }
+        target.addEventListener(type, listener, listenOptions);
+        return track(() => target.removeEventListener(type, listener, listenOptions));
       },
       setTimeout(handler, delay, ...args) {
+        if (disposed) return () => {};
         let timer = null;
         const revoke = track(() => window.clearTimeout(timer));
         timer = window.setTimeout(() => {
           revoke();
-          runCodexPlusExtensionCallback(scriptKey, `${extensionId}.setTimeout`, () => handler(...args));
+          if (!disposed) runCodexPlusExtensionCallback(scriptKey, `${extensionId}.setTimeout`, () => handler(...args));
         }, delay);
         return revoke;
       },
       setInterval(handler, delay, ...args) {
+        if (disposed) return () => {};
         const timer = window.setInterval(() => {
-          runCodexPlusExtensionCallback(scriptKey, `${extensionId}.setInterval`, () => handler(...args));
+          if (!disposed) runCodexPlusExtensionCallback(scriptKey, `${extensionId}.setInterval`, () => handler(...args));
         }, delay);
         return track(() => window.clearInterval(timer));
       },
@@ -1884,16 +1960,15 @@
         return runCodexPlusExtensionCallback(scriptKey, `${extensionId}.toast`, () => showToast(String(message ?? ""), toastOptions || {}));
       },
       fail(error) {
-        codexPlusMarkExtensionFailure(scriptKey, `${extensionId}: ${String(error?.stack || error?.message || error)}`);
+        if (!disposed) reportError(error);
       },
 
       /** 卸载：按注册逆序撤销，单项撤销抛错只记录、不中断其余撤销。 */
       dispose() {
         if (disposed) return disposal;
         disposed = true;
-        for (const entry of disposers.splice(0).reverse()) {
-          runCodexPlusExtensionCallback(scriptKey, `${extensionId}.dispose`, entry);
-        }
+        readyHandlers.clear();
+        for (const entry of disposers.splice(0).reverse()) entry();
         codexPlusExtensionInstances.delete(ctx);
         codexPlusEmitExtensionEvent("extension/dispose", [info]);
         if (typeof scheduleCodexPlusExtensionsChanged === "function") scheduleCodexPlusExtensionsChanged();
@@ -1919,27 +1994,33 @@
       if (Object.prototype.hasOwnProperty.call(ctx, name)) continue;
       Object.defineProperty(ctx, name, { enumerable: true, get: () => serviceFor(name) });
     }
-    if (fiber) Object.defineProperty(ctx, "fiber", { value: fiber });
+    if (fiber) {
+      // apply 可能同步触发卸载；先绑定上下文，失败和卸载都走同一条清理链。
+      fiber.ctx = ctx;
+      Object.defineProperty(ctx, "fiber", { value: fiber });
+    }
     codexPlusExtensionInstances.add(ctx);
 
     let result;
     try {
       result = apply(ctx);
     } catch (error) {
-      rollback(ctx);
+      if (!fiber) ctx.dispose();
       throw error;
     }
     // apply 完成（异步 apply 等它 resolve）后才算应用好：发 extension/apply，再调本实例的 ready 监听器。
     const settle = () => {
       if (disposed) return;
       applied = true;
+      const pendingReady = [...readyHandlers];
       codexPlusEmitExtensionEvent("extension/apply", [info]);
       if (typeof scheduleCodexPlusExtensionsChanged === "function") scheduleCodexPlusExtensionsChanged();
-      for (const handler of [...readyHandlers]) runCodexPlusExtensionCallback(scriptKey, `${extensionId}.ready`, handler);
-      readyHandlers.clear();
+      for (const notify of pendingReady) notify();
     };
     if (codexPlusIsThenable(result)) {
       Promise.resolve(result).then(settle, (error) => {
+        if (disposed || (fiber && fiber.ctx !== ctx)) return;
+        if (fiber) return fail(error);
         ctx.fail(error);
         ctx.dispose();
       });

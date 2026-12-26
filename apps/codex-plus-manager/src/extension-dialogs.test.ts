@@ -41,7 +41,7 @@ test("社区拓展不能替换已装的官方 / 精选版本时，安装确认�
 
 test("社区和精选重装保留同源拓展现有开关，首次安装默认启用", () => {
   for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx"]) {
-    assert.match(read(file), /<InstallDialog initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
+    assert.match(read(file), /<InstallDialog key=\{prepared\.token\} initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
   }
   const dialog = functionSource(read("./CommunityExtensionsPanel.tsx"), "InstallDialog");
   assert.match(dialog, /initialEnabled = true/);

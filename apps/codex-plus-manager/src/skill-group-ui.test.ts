@@ -9,9 +9,10 @@ import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPendi
 import { orderAgentColumns, defaultColumns, type ManagementAgent } from "./agent-columns.ts";
 import { drawerFixture } from "./skill-drawer-fixture.ts";
 import { hasSkillUpdate, mergeScopedSkill, mergeSkillCatalog, skillAttention, skillUpdateRoute } from "./skill-catalog.ts";
+import type { Skill } from "./SkillDrawers";
 
 type Element = { type: any; props: Record<string, any>; children: any[] };
-type FixtureSkill = { id: string; name: string; description: string; repoKey: string; installed: boolean; enabled: boolean; bundled: boolean; updateAvailable: boolean; agents: string[]; managed: boolean; originalDir?: string | null; managedSourceDir?: string | null; updateOwner?: string; instanceKey?: string; conflict?: string | null; conflictKind?: "independent" | "equal-independent" | "managed-modified" | null; safeDisableAgents?: string[]; safeToggleAgents?: string[]; locations?: Array<{ manifestPath: string; rootKind: string; managed: boolean; enabled: boolean; statusError?: string | null; originalPath?: string | null; associationPath?: string | null; selectable?: boolean }>; displayInstances?: FixtureSkill[] };
+type FixtureSkill = Omit<Skill, "displayInstances"> & { agents: string[]; managed: boolean; displayInstances?: FixtureSkill[] };
 type FixtureRepo = { owner: string; name: string; branch: string; subdir: string; enabled: boolean };
 type FixtureBackup = { id: string; skillId: string; name: string; backedUpAt: string; backupPath?: string | null; restorePath?: string | null; purpose?: string | null; restoreBlockedReason?: string | null; deleteWarning?: string | null };
 type FixtureServer = { status: string; message: string; skills: FixtureSkill[]; inventoryOk: boolean; repos: FixtureRepo[]; repositorySkills: FixtureSkill[]; repoCounts: Record<string, number>; repoErrors: string[]; skillsDir: string; codexSkillsDir: string; agentSkillsDirs?: Record<string, string>; backups: FixtureBackup[]; backupsOk: boolean };
@@ -164,11 +165,12 @@ test("working copy sync actions and enabling another Agent require a version cho
 type FixtureCache = { value: FixtureServer | null; localStartedAt: number; catalogStartedAt: number;
   localPending: Promise<FixtureServer> | null; catalogPending: Promise<FixtureServer> | null; mounted: number };
 
-function createHarness(saved = "{}", shared?: { server: FixtureServer; registry: SkillBatchRegistry; cache?: FixtureCache }, pageProps?: { hiddenAgents?: readonly string[]; showGrok?: boolean; connected?: readonly string[] }) {
+function createHarness(saved = "{}", shared?: { server: FixtureServer; registry: SkillBatchRegistry; cache?: FixtureCache; storage?: Map<string, string> }, pageProps?: { hiddenAgents?: readonly string[]; showGrok?: boolean; connected?: readonly string[] }) {
   const slots: any[] = [];
   const effects: Array<() => void> = [];
   const cleanups = new Map<number, () => void>();
-  const storage = new Map([["codex-plus-plus.skill-groups.v1", saved]]);
+  const storage = shared?.storage ?? new Map([["codex-plus-plus.skill-groups.v1", saved]]);
+  const clipboard: string[] = [];
   const prompts: Array<string | null> = [];
   const calls: string[] = [];
   const requests: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -191,6 +193,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   const context: Record<string, any> = {
     exports: {}, jsx: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }), fragment: "fragment",
     window: new EventTarget(), AgentColumnScroll: "AgentColumnScroll",
+    navigator: { clipboard: { writeText: async (value: string) => { clipboard.push(value); } } },
     useAgentColumns: (_page: string, columns: ManagementAgent[], connected: string[] = []) => ({ columns: orderAgentColumns(columns.map(agent => agent.id), defaultColumns, connected) }),
     useState: (initial: any) => {
       const index = cursor++;
@@ -337,7 +340,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   const paint = () => { const pending = [...frames.values()]; frames.clear(); pending.forEach(run => run()); };
   const flushTransitions = () => transitions.splice(0).forEach(run => run());
   const focus = () => context.window.dispatchEvent(new Event("focus"));
-  return { render, flushEffects, unmount, find, group, groupHead, groupButton, groupSelect, rowElements, sort, order, selectTab, activeTab, search, drag, savedState, prompts, storage, server, registry, cache, calls, requests, notices, hooks, paint, flushTransitions, focus };
+  return { render, flushEffects, unmount, find, group, groupHead, groupButton, groupSelect, rowElements, sort, order, selectTab, activeTab, search, drag, savedState, prompts, storage, clipboard, server, registry, cache, calls, requests, notices, hooks, paint, flushTransitions, focus };
 }
 
 test("installed inventory commits before discovery starts even when transition renders are delayed", async () => {
@@ -2393,6 +2396,76 @@ test("renaming a group to a legacy prefix-like name preserves other legacy assig
   assert.deepEqual(ui.group("custom:Foo").props.group.items.map((item: FixtureSkill) => item.id), ["zeta"]);
 });
 
+test("a legacy skill shares its current repository and source path instead of its installation id", async () => {
+  const ui = createHarness();
+  const repo = { owner: "owner", name: "repo", branch: "next", subdir: "skills", enabled: true };
+  const key = skillRepoKey(repo);
+  const installed = { ...skill("old-short-id", key), repoPath: "skills/current" };
+  ui.server.repos = [repo];
+  ui.server.skills = [installed];
+  ui.hooks.mutation = async () => ({ url: "codex-plus-plus://sample" });
+  ui.render(); await tick(); ui.render();
+  ui.rowElements("repo:owner/repo", key, installed.id).find((node) => node.children.includes("复制一键导入链接"))!.props.onClick();
+  await tick();
+  const request = ui.requests.find((item) => item.command === "resource_import_request");
+  assert.deepEqual(structuredClone(request?.args), {
+    action: "buildSkillLink", payload: { owner: "owner", name: "repo", branch: "next", subdir: "skills", repoPath: "skills/current" },
+  });
+  assert.deepEqual(ui.clipboard, ["codex-plus-plus://sample"]);
+  ui.unmount();
+});
+
+test("migration export asks which files to share between agents and skips unknown states with a reload action", async () => {
+  const ui = createHarness();
+  const alpha = { ...skill("alpha", ""), agents: ["codex"], conflictKind: "different-copies" as const };
+  const beta: FixtureSkill = { ...skill("beta", ""), managedSourceStatus: "different", agents: ["claude"] };
+  const unknown = { ...skill("unknown", ""), locations: [{ rootKind: "codex", manifestPath: "unknown/SKILL.md",
+    enabled: false, managed: false, statusError: "bad rule" }] };
+  ui.server.skills = [alpha, { ...alpha, agents: ["claude"] }, beta, unknown];
+  ui.render(); await tick(); ui.render();
+  ui.find((node) => node.type === "MenuItem" && node.children.includes("导出迁移包")).props.onClick(); ui.render();
+  const props = ui.find((node) => node.type === "SkillBundleExportDrawer").props;
+  const drawer = drawerFixture();
+  const render = () => drawer.render("SkillBundleExportDrawer", props);
+  const submit = () => render().find((node) => node.props.className === "cx-primary")!;
+  assert.equal(submit().props.disabled, true);
+  const pickers = render().filter((node) => node.type === drawer.components.BundleVersionPicker);
+  assert.deepEqual(pickers.map((node) => node.props.id), ["alpha", "beta"]);
+  assert.ok(render().some(node => node.props.role === "alert" && node.children.length));
+  assert.ok(render().some(node => node.children.includes("bad rule")));
+  const choices = await drawerFixture({ versions: [
+    { root: "codex", revision: "old", path: "codex/alpha" },
+    { root: "claude", revision: "current", path: "claude/alpha" },
+  ] }).mount("BundleVersionPicker", pickers[0].props);
+  assert.ok(choices.some((node) => node.children.includes("导入后，Codex, Claude Code 将使用所选版本。")));
+  choices.filter((node) => node.props.type === "radio")[1].props.onChange();
+  assert.equal(submit().props.disabled, true);
+  const unavailable = await drawerFixture({ versions: [
+    { root: "source", revision: null, path: "source/beta", comparisonError: "包含符号链接" },
+  ] }).mount("BundleVersionPicker", pickers[1].props);
+  assert.ok(unavailable.some(node => node.children.includes("包含符号链接")));
+  assert.equal(render().find(node => node.props.id === "beta")!.props.choice, null);
+  assert.equal(submit().props.disabled, false);
+  ui.hooks.pick = "/tmp/export.zip";
+  ui.hooks.mutation = async () => ({ status: "failed", message: "changed" });
+  submit().props.onClick(); await tick();
+  const request = ui.requests.find((item) => item.command === "export_skill_bundle");
+  assert.deepEqual(structuredClone(request?.args), { path: "/tmp/export.zip", skills: [{ id: "alpha", group: "" }], groups: [],
+    versions: { alpha: { root: "claude", revision: "current", agents: ["codex", "claude"] } } });
+  render().find(node => node.children.includes("全不选"))!.props.onClick();
+  render().find(node => node.children.includes("全选"))!.props.onClick();
+  assert.equal(submit().props.disabled, true, "重新勾选分组时不能提交之前的版本选择");
+  pickers[0].props.onSelect({ root: "claude", revision: "current", agents: ["codex", "claude"] });
+  pickers[1].props.onSelect(null);
+  assert.equal(submit().props.disabled, false);
+  const reads = ui.calls.length;
+  render().find(node => node.children.includes("重新读取"))!.props.onClick();
+  await tick();
+  assert.ok(ui.calls.slice(reads).includes("list_installed_skills"));
+  assert.equal(submit().props.disabled, true);
+  ui.unmount();
+});
+
 test("migration package (#2852): export sends the selected groups, import restores groups from the returned manifest", async () => {
   const ui = createHarness(JSON.stringify({ names: ["Work"], assignmentsByIdentity: { [skillIdentityKey({ repoKey: "z/repo@main", id: "zeta" })]: "custom:Work" } }));
   ui.render(); await tick(); ui.render();
@@ -2429,6 +2502,62 @@ test("migration package (#2852): export sends the selected groups, import restor
   assert.deepEqual(ui.group("custom:Moved").props.group.items.map((item: FixtureSkill) => item.id), ["beta"]);
   assert.deepEqual(ui.group("custom:Work").props.group.items.map((item: FixtureSkill) => item.id), ["zeta"]);
   assert.equal(ui.notices.at(-1)?.status, "ok");
+  ui.unmount();
+});
+
+test("the import task persists the latest layout when the skills page closes or reopens before completion", async () => {
+  for (const timing of ["after", "before", "during first render"]) {
+    const first = createHarness();
+    first.render(); await tick(); first.render();
+    let finish!: (value: unknown) => void;
+    first.hooks.pick = "/tmp/incoming.zip";
+    first.hooks.mutation = () => new Promise(resolve => { finish = resolve; });
+    first.find(node => node.type === "MenuItem" && node.children.includes("导入迁移包")).props.onClick();
+    await tick(); first.unmount();
+    const key = "codex-plus-plus.skill-groups.v1";
+    first.storage.set(key, JSON.stringify({ names: ["Existing"], order: ["custom:Existing"], assignments: { zeta: "Existing" },
+      aliases: { "repo:a/repo": "Repo" }, future: "keep" }));
+    const reopen = () => createHarness("{}", first);
+    const reopened = timing === "after" ? null : reopen();
+    if (reopened && timing === "before") { reopened.render(); await tick(); reopened.render(); }
+    if (timing === "during first render") reopened!.render(false);
+    first.server.skills.push(skill("beta", "local"));
+    finish({ ...structuredClone(first.server), status: "failed", message: "已导入 1 个 Skill，另有 1 项失败。",
+      bundle: { groups: ["custom:Moved"], skills: [{ id: "beta", group: "custom:Moved" }] } });
+    await tick(); await tick();
+    const saved = first.savedState();
+    assert.deepEqual(saved.names, ["Existing", "Moved"]);
+    assert.deepEqual(saved.order, ["custom:Existing", "custom:Moved"]);
+    assert.equal(saved.assignmentsByIdentity[skillIdentityKey(skill("beta", "local"))], "custom:Moved");
+    assert.deepEqual(saved.assignments, { zeta: "Existing" });
+    assert.deepEqual(saved.aliases, { "repo:a/repo": "Repo" });
+    assert.equal(saved.future, "keep");
+    assert.equal(first.notices.at(-1)?.status, "failed");
+    assert.match(first.notices.at(-1)!.message, /已导入 1 个 Skill.*\n已恢复分组和排序/);
+    const current = reopened ?? reopen();
+    if (timing === "during first render") { current.flushEffects(); await tick(); }
+    current.render(); await tick(); current.render();
+    assert.deepEqual(current.group("custom:Moved").props.group.items.map((item: FixtureSkill) => item.id), ["beta"]);
+    assert.deepEqual(current.savedState().order, saved.order);
+    current.unmount();
+  }
+});
+
+test("migration import reports layout persistence failure alongside an otherwise successful installation", async () => {
+  const ui = createHarness();
+  ui.render(); await tick(); ui.render();
+  ui.hooks.pick = "/tmp/incoming.zip";
+  ui.hooks.mutation = async () => {
+    ui.server.skills.push(skill("beta", "local"));
+    return { ...structuredClone(ui.server), message: "已导入 1 个 Skill。",
+      bundle: { groups: ["custom:Moved"], skills: [{ id: "beta", group: "custom:Moved" }] } };
+  };
+  ui.storage.set = () => { throw new Error("quota"); };
+  ui.find(node => node.type === "MenuItem" && node.children.includes("导入迁移包")).props.onClick();
+  await tick(); await tick(); ui.render();
+  assert.equal(ui.notices.at(-1)?.status, "failed");
+  assert.match(ui.notices.at(-1)!.message, /已导入 1 个 Skill。\n分组和排序保存失败/);
+  assert.ok(ui.group("user").props.group.items.some((item: FixtureSkill) => item.id === "beta"));
   ui.unmount();
 });
 

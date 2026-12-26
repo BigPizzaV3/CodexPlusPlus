@@ -57,6 +57,21 @@ pub struct SkillBundleSelection {
     pub group: String,
 }
 
+/// v1 包每个 ID 只有一份文件。多版本时校验用户选中的内容和确认过的启用范围。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillBundleVersionChoice {
+    pub root: String,
+    pub revision: String,
+    pub agents: BTreeSet<String>,
+}
+
+struct BundleEntry {
+    path: PathBuf,
+    archived: String,
+    metadata: std::fs::Metadata,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillBundleExport {
@@ -86,21 +101,48 @@ impl SkillsManager {
         groups: &[String],
         destination: &Path,
     ) -> anyhow::Result<SkillBundleExport> {
+        self.export_skill_bundle_with_versions(selections, groups, destination, &BTreeMap::new())
+    }
+
+    pub fn export_skill_bundle_with_versions(
+        &self,
+        selections: &[SkillBundleSelection],
+        groups: &[String],
+        destination: &Path,
+        versions: &BTreeMap<String, SkillBundleVersionChoice>,
+    ) -> anyhow::Result<SkillBundleExport> {
         anyhow::ensure!(!selections.is_empty(), "没有选择要导出的 Skill");
         let inventory = self.try_local_inventory()?;
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .context("迁移包的保存位置无效")?
+            .canonicalize()
+            .context("无法确认迁移包的保存位置")?;
+        let destination = parent.join(destination.file_name().context("迁移包的保存位置无效")?);
+        self.check_bundle_destination(&inventory, selections, &parent, &destination)?;
         let mut outcome = SkillBundleExport::default();
         let mut skills = Vec::new();
-        let mut sources = Vec::new();
+        let mut files = Vec::new();
+        let mut total_bytes = 0_u64;
         let mut seen = BTreeSet::new();
         for selection in selections {
             let id = selection.id.trim();
             if !seen.insert(id.to_string()) {
                 continue;
             }
-            match self.bundle_skill(&inventory, id, &selection.group) {
-                Ok((skill, source)) => {
+            match self.bundle_skill(&inventory, id, &selection.group, versions.get(id)) {
+                Ok((skill, entries)) => {
+                    let mut skill_bytes = 0_u64;
+                    for file in entries.iter().filter(|entry| entry.metadata.is_file()) {
+                        skill_bytes = skill_bytes.saturating_add(file.metadata.len());
+                        total_bytes = total_bytes.saturating_add(file.metadata.len());
+                        anyhow::ensure!(skill_bytes <= MAX_SKILL_COPY_BYTES && total_bytes <= REPO_ZIP_UNPACKED_LIMIT_BYTES,
+                            "迁移包解压后超过上限（{} MiB），请移除大文件或分批导出：{}",
+                            REPO_ZIP_UNPACKED_LIMIT_BYTES / (1024 * 1024), file.archived);
+                    }
                     skills.push(skill);
-                    sources.push(source);
+                    files.extend(entries);
                 }
                 Err(error) => outcome.errors.push(format!("{id}：{error:#}")),
             }
@@ -123,23 +165,21 @@ impl SkillsManager {
             skills,
         };
 
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .context("迁移包的保存位置无效")?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        anyhow::ensure!(manifest_bytes.len() as u64 <= SKILL_BUNDLE_MANIFEST_LIMIT_BYTES,
+            "迁移包的清单过大，请分批导出");
         let staging = parent.join(format!(".codex-plus-skill-bundle-{}", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create_new(&staging)
+            .with_context(|| format!("创建 {} 失败", staging.display()))?;
         let written = (|| -> anyhow::Result<()> {
-            let file = std::fs::File::create_new(&staging)
-                .with_context(|| format!("创建 {} 失败", staging.display()))?;
             let mut writer = zip::ZipWriter::new(std::io::BufWriter::new(file));
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             writer.start_file(SKILL_BUNDLE_MANIFEST_FILE, options)?;
-            writer.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-            for (skill, source) in manifest.skills.iter().zip(&sources) {
-                let prefix = format!("{SKILL_BUNDLE_SKILLS_DIR}/{}", skill.id);
-                write_bundle_dir(&mut writer, source, &prefix, true)
-                    .with_context(|| format!("打包 Skill {} 失败", skill.id))?;
+            writer.write_all(&manifest_bytes)?;
+            for entry in files {
+                write_bundle_entry(&mut writer, &entry)
+                    .with_context(|| format!("打包 {} 失败", entry.archived))?;
             }
             writer.finish()?.flush()?;
             Ok(())
@@ -148,7 +188,7 @@ impl SkillsManager {
             let _ = std::fs::remove_file(&staging);
             return Err(error);
         }
-        if let Err(error) = std::fs::rename(&staging, destination) {
+        if let Err(error) = std::fs::rename(&staging, &destination) {
             let _ = std::fs::remove_file(&staging);
             return Err(error).with_context(|| format!("写入 {} 失败", destination.display()));
         }
@@ -156,50 +196,105 @@ impl SkillsManager {
         Ok(outcome)
     }
 
-    /// 一个待导出的 Skill：清单条目和它的文件所在目录。
+    /// 检查所有选中项的实际目录，包括其他 Agent 的独立安装及指向源目录的链接。
+    fn check_bundle_destination(
+        &self,
+        inventory: &[SkillEntry],
+        selections: &[SkillBundleSelection],
+        parent: &Path,
+        destination: &Path,
+    ) -> anyhow::Result<()> {
+        if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+            anyhow::ensure!(!metadata_is_link(&metadata), "迁移包的保存位置不能是符号链接");
+        }
+        let parent = coordination_path(parent).context("无法确认迁移包的保存位置")?;
+        let ids = selections.iter().map(|selection| selection.id.trim()).collect::<BTreeSet<_>>();
+        let mut paths = BTreeSet::new();
+        for entry in inventory.iter().filter(|entry| entry.installed && !entry.bundled && ids.contains(entry.id.as_str())) {
+            paths.extend(entry.managed_source_dir.iter().cloned());
+            for location in &entry.locations {
+                paths.insert(self.version_root(&location.root_kind)?.join(&entry.id));
+            }
+        }
+        for path in paths {
+            let source = path.canonicalize()
+                .with_context(|| format!("无法确认 Skill 目录：{}", path.display()))?;
+            let identity = skill_path_identity(&source)?;
+            anyhow::ensure!(
+                !coordination_path_starts_with(&parent.normalized, &source)
+                    && !parent.ancestors.iter().any(|(ancestor, _)| *ancestor == identity),
+                "请将迁移包保存到选中的 Skill 目录之外：{}", path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// 先逐项确认要写入的文件，再把成功的 Skill 加入清单。
     fn bundle_skill(
         &self,
         inventory: &[SkillEntry],
         id: &str,
         group: &str,
-    ) -> anyhow::Result<(SkillBundleSkill, PathBuf)> {
+        choice: Option<&SkillBundleVersionChoice>,
+    ) -> anyhow::Result<(SkillBundleSkill, Vec<BundleEntry>)> {
         validate_skill_id(id)?;
+        anyhow::ensure!(!id.starts_with('.'), "非法的 skill id：{id}");
         let entries: Vec<&SkillEntry> = inventory
             .iter()
             .filter(|entry| entry.id == id && entry.installed && !entry.bundled)
             .collect();
         anyhow::ensure!(!entries.is_empty(), "未安装");
-        anyhow::ensure!(
-            entries.iter().all(|entry| entry.conflict.is_none()
-                || entry.conflict_kind.as_deref() == Some("equal-independent")),
-            "各安装位置的内容不同，请先解决冲突"
-        );
-        let mut roots = vec![self.source_dir.clone(), self.linked_dir()];
-        roots.extend(self.shared_skills_dir().map(Path::to_path_buf));
-        roots.extend(self.agent_dirs.iter().map(|(_, dir)| dir.clone()));
-        let source = roots
-            .into_iter()
-            .map(|root| root.join(id))
-            .find(|dir| dir.join(SKILL_MANIFEST_FILE).is_file())
-            .context("找不到 Skill 的文件")?
-            .canonicalize()?;
+        if let Some(error) = entries.iter().flat_map(|entry| &entry.locations)
+            .find_map(|location| location.status_error.as_ref())
+        {
+            anyhow::bail!("Codex 状态未知，请检查启用规则后重新读取：{error}");
+        }
         // 按固定顺序列出：Codex 在前，其余按 Agent 目录的登记顺序。
-        let agents = std::iter::once("codex")
+        let agents: Vec<String> = std::iter::once("codex")
             .chain(self.agent_dirs.iter().map(|(agent, _)| agent.as_str()))
             .filter(|agent| entries.iter().any(|entry| entry.agents.iter().any(|item| item == agent)))
             .map(str::to_string)
             .collect();
         let first = entries[0];
+        let (source, name, repo_key, repo_path) = if let Some(choice) = choice {
+            let version = self.local_version(id, &choice.root)?;
+            anyhow::ensure!(version.revision.as_deref() == Some(choice.revision.as_str())
+                && agents.iter().cloned().collect::<BTreeSet<_>>() == choice.agents,
+                "所选版本或启用状态已改变，请重新读取并选择");
+            let (name, _) = read_skill_manifest(&version.path.join(SKILL_MANIFEST_FILE), id);
+            (version.path, name, version.repo_key, version.repo_path)
+        } else {
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry.conflict_kind.as_deref() == Some("different-copies")
+                    || entry.conflict.is_some() && entry.conflict_kind.as_deref() != Some("equal-independent")
+                    || matches!(entry.managed_source_status.as_deref(), Some("different" | "needs-sync" | "unknown"))
+            }) {
+                let reason = entry.managed_source_error.as_deref().or(entry.conflict.as_deref())
+                    .unwrap_or("各安装位置的内容或来源不同");
+                anyhow::bail!("{reason}，请选择要导出的版本");
+            }
+            let source = match &first.managed_source_dir {
+                Some(path) => path.clone(),
+                None => self.version_root(&first.locations.first().context("找不到 Skill 的文件")?.root_kind)?.join(id),
+            };
+            (source, first.name.clone(), first.repo_key.clone(), first.repo_path.clone())
+        };
+        let source = source.canonicalize()?;
+        let mut files = Vec::new();
+        collect_bundle_dir(&source, &format!("{SKILL_BUNDLE_SKILLS_DIR}/{id}"), 0, &mut files)?;
+        let manifest_path = source.join(SKILL_MANIFEST_FILE);
+        anyhow::ensure!(files.iter().any(|file| file.metadata.is_file() && file.path == manifest_path),
+            "找不到 Skill 的 SKILL.md");
         Ok((
             SkillBundleSkill {
                 id: id.to_string(),
-                name: first.name.clone(),
+                name,
                 group: group.trim().to_string(),
                 agents,
-                repo_key: first.repo_key.clone(),
-                repo_path: first.repo_path.clone(),
+                repo_key,
+                repo_path,
             },
-            source,
+            files,
         ))
     }
 
@@ -271,23 +366,26 @@ fn is_left_out_of_bundles(name: &str) -> bool {
         && !TEMPLATE_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
 }
 
-/// 把一个 Skill 目录写进 zip 的 `prefix/` 下。符号链接不打包（导入端也不接受），遇到就报错。
-fn write_bundle_dir<W: Write + Seek>(
-    writer: &mut zip::ZipWriter<W>,
+/// 按导入时的规则逐项预检。枚举结束后只写这份清单，避免把临时文件或后来加入的内容写进包。
+fn collect_bundle_dir(
     directory: &Path,
     prefix: &str,
-    root: bool,
+    depth: usize,
+    files: &mut Vec<BundleEntry>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(depth <= MAX_SKILL_COPY_DEPTH,
+        "Skill 目录嵌套层级超过上限（{MAX_SKILL_COPY_DEPTH}）：{}", directory.display());
+    let metadata = std::fs::symlink_metadata(directory)?;
+    anyhow::ensure!(metadata.is_dir() && !metadata_is_link(&metadata), "目录已改变：{}", directory.display());
+    files.push(BundleEntry { path: directory.to_path_buf(), archived: format!("{prefix}/"), metadata });
     let mut entries = std::fs::read_dir(directory)
         .with_context(|| format!("读取目录失败：{}", directory.display()))?
         .collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
-    let directory_options = zip::write::SimpleFileOptions::default();
-    writer.add_directory(format!("{prefix}/"), directory_options)?;
     for entry in entries {
         let name = entry.file_name();
         // 副本标记只属于那一份副本，不跟着走。
-        if root && name == MANAGED_COPY_MARKER {
+        if depth == 0 && name == MANAGED_COPY_MARKER {
             continue;
         }
         let name = name
@@ -296,26 +394,55 @@ fn write_bundle_dir<W: Write + Seek>(
         if is_left_out_of_bundles(name) {
             continue;
         }
+        anyhow::ensure!(!name.contains('\\'), "迁移包包含不安全路径：{name}");
+        #[cfg(windows)]
+        validate_windows_name(name)?;
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         anyhow::ensure!(!metadata_is_link(&metadata), "包含符号链接：{}", path.display());
         let archived = format!("{prefix}/{name}");
         if metadata.is_dir() {
-            write_bundle_dir(writer, &path, &archived, false)?;
+            collect_bundle_dir(&path, &archived, depth + 1, files)?;
             continue;
         }
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        #[cfg(unix)]
-        let options = {
-            use std::os::unix::fs::PermissionsExt;
-            options.unix_permissions(metadata.permissions().mode() & 0o777)
-        };
-        writer.start_file(archived, options)?;
-        let mut file = std::fs::File::open(&path)
-            .with_context(|| format!("读取 {} 失败", path.display()))?;
-        std::io::copy(&mut file, writer)?;
+        anyhow::ensure!(metadata.is_file(), "包含特殊文件：{}", path.display());
+        files.push(BundleEntry { path, archived, metadata });
     }
+    Ok(())
+}
+
+fn write_bundle_entry<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    entry: &BundleEntry,
+) -> anyhow::Result<()> {
+    let path = &entry.path;
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(!metadata_is_link(&metadata) && path.canonicalize()? == *path
+        && metadata.file_type() == entry.metadata.file_type(), "打包期间路径已改变：{}", path.display());
+    if metadata.is_dir() {
+        writer.add_directory(&entry.archived, zip::write::SimpleFileOptions::default())?;
+        return Ok(());
+    }
+    let expected = entry.metadata.len();
+    let file = std::fs::File::open(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let current = file.metadata()?;
+    anyhow::ensure!(current.is_file() && current.len() == expected && current.modified().ok() == entry.metadata.modified().ok(),
+        "打包期间文件已改变：{}", path.display());
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    #[cfg(unix)]
+    let options = {
+        use std::os::unix::fs::PermissionsExt;
+        options.unix_permissions(current.permissions().mode() & 0o777)
+    };
+    writer.start_file(&entry.archived, options)?;
+    let copied = std::io::copy(&mut file.take(expected + 1), writer)?;
+    let after = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        copied == expected && after.is_file() && !metadata_is_link(&after)
+            && after.len() == expected && after.modified().ok() == current.modified().ok(),
+        "打包期间文件已改变：{}", path.display()
+    );
     Ok(())
 }
 
@@ -541,6 +668,162 @@ mod tests {
         assert!(entry(&inventory, "alpha").agents.contains(&"claude".to_string()));
     }
 
+    #[test]
+    fn export_requires_a_current_version_and_agent_choice_for_different_copies() {
+        for old_managed_source in [false, true] {
+            let old = tempfile::tempdir().unwrap();
+            let source = manager(old.path());
+            let original = if old_managed_source {
+                let external = old.path().join("external/alpha");
+                write_skill(&external, "Old");
+                source.import_from_local_directory("alpha", &external).unwrap();
+                source.source_dir().join("alpha")
+            } else {
+                let path = source.linked_dir().join("alpha");
+                write_skill(&path, "Old");
+                path
+            };
+            let claude = old.path().join("claude-skills/alpha");
+            write_skill(&claude, "Current");
+            let selected = [selection("alpha", "custom:Workflow")];
+            let package = old.path().join("skills.zip");
+            let error = source.export_skill_bundle(&selected, &[], &package).unwrap_err();
+            assert!(format!("{error:#}").contains("选择要导出的版本"), "{error:#}");
+            assert!(!package.exists());
+
+            let revision = source.local_versions("alpha").unwrap().into_iter()
+                .find(|version| version.root == "claude").unwrap().revision.unwrap();
+            let mut choice = SkillBundleVersionChoice { root: "claude".into(), revision, agents: BTreeSet::new() };
+            let export = |choice: &SkillBundleVersionChoice| {
+                source.export_skill_bundle_with_versions(&selected, &[], &package,
+                    &BTreeMap::from([("alpha".into(), choice.clone())]))
+            };
+            assert!(export(&choice).is_err(), "启用范围变了需要重新确认");
+            choice.agents.insert("claude".into());
+            if !old_managed_source {
+                choice.agents.insert("codex".into());
+            }
+            assert_eq!(export(&choice).unwrap().exported, ["alpha"]);
+            let new = tempfile::tempdir().unwrap();
+            let target = manager(new.path());
+            let imported = target.import_skill_bundle(&package).unwrap();
+            assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+            assert_eq!(imported.skills[0].name, "Current");
+            assert_eq!(imported.skills[0].agents.iter().cloned().collect::<BTreeSet<_>>(), choice.agents);
+            let chosen = std::fs::read(claude.join(SKILL_MANIFEST_FILE)).unwrap();
+            for agent in &choice.agents {
+                let path = target.version_root(agent).unwrap().join("alpha/SKILL.md");
+                assert_eq!(std::fs::read(path).unwrap(), chosen);
+            }
+            assert!(std::fs::read_to_string(original.join(SKILL_MANIFEST_FILE)).unwrap().contains("Old"));
+            write_skill(&claude, "LateEdit");
+            assert!(export(&choice).is_err(), "内容改变后旧选择失效");
+        }
+    }
+
+    #[test]
+    fn export_skips_unknown_codex_state_until_rules_can_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = manager(temp.path());
+        write_skill(&source.linked_dir().join("alpha"), "Alpha");
+        write_skill(&source.linked_dir().join("beta"), "Beta");
+        let config = temp.path().join("codex-home/config.toml");
+        std::fs::write(&config, "[[skills.config]]\npath='skills/alpha/SKILL.md'\nenabled='invalid'\n").unwrap();
+        let package = temp.path().join("skills.zip");
+        let selected = [selection("alpha", ""), selection("beta", "")];
+        let error = source.export_skill_bundle(&selected[..1], &[], &package).unwrap_err();
+        assert!(format!("{error:#}").contains("Codex 状态未知"), "{error:#}");
+        assert!(!package.exists());
+        let outcome = source.export_skill_bundle(&selected, &[], &package).unwrap();
+        assert_eq!(outcome.exported, ["beta"]);
+        assert!(outcome.errors[0].contains("alpha：Codex 状态未知"));
+        std::fs::write(&config, "[[skills.config]]\npath='skills/alpha/SKILL.md'\nenabled=false\n").unwrap();
+        assert_eq!(source.export_skill_bundle(&selected, &[], &package).unwrap().exported, ["alpha", "beta"]);
+        let target = manager(&temp.path().join("target"));
+        let imported = target.import_skill_bundle(&package).unwrap();
+        assert!(imported.skills[0].agents.is_empty());
+        assert_eq!(imported.skills[1].agents, ["codex"]);
+    }
+
+    #[test]
+    fn export_rejects_oversize_files_combined_sizes_and_manifest_before_replacing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = manager(temp.path());
+        let package = temp.path().join("existing.zip");
+        std::fs::write(&package, "previous").unwrap();
+        let alpha = source.linked_dir().join("alpha");
+        let beta = source.linked_dir().join("beta");
+        write_skill(&alpha, "Alpha");
+        write_skill(&beta, "Beta");
+        let large = std::fs::File::create(alpha.join("large")).unwrap();
+        let second = std::fs::File::create(beta.join("large")).unwrap();
+        let selected = [selection("alpha", ""), selection("beta", "")];
+        large.set_len(REPO_ZIP_UNPACKED_LIMIT_BYTES + 1).unwrap();
+        let error = source.export_skill_bundle(&selected[..1], &[], &package).unwrap_err().to_string();
+        assert!(error.contains("256 MiB") && error.contains("alpha/large"), "{error}");
+        large.set_len(REPO_ZIP_UNPACKED_LIMIT_BYTES / 2).unwrap();
+        second.set_len(REPO_ZIP_UNPACKED_LIMIT_BYTES / 2).unwrap();
+        let error = source.export_skill_bundle(&selected, &[], &package).unwrap_err().to_string();
+        assert!(error.contains("256 MiB") && error.contains("beta/large"), "{error}");
+        large.set_len(0).unwrap();
+        let group = "x".repeat(SKILL_BUNDLE_MANIFEST_LIMIT_BYTES as usize);
+        let error = source.export_skill_bundle(&[selection("alpha", &group)], &[], &package).unwrap_err();
+        assert!(format!("{error:#}").contains("清单过大"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&package).unwrap(), "previous");
+    }
+
+    #[test]
+    fn export_rejects_destination_inside_any_selected_directory_or_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = manager(temp.path());
+        let alpha = source.linked_dir().join("alpha");
+        write_skill(&alpha, "Alpha");
+        write_skill(&temp.path().join("claude-skills/beta"), "Beta");
+        let selected = [selection("beta", ""), selection("alpha", "")];
+        let dir = alpha.join("scripts");
+        let package = dir.join("previous.zip");
+        let export = |path: &Path| source.export_skill_bundle(&selected, &[], path);
+        assert!(export(&package).is_err());
+        assert!(!package.exists());
+        std::fs::write(&package, "previous").unwrap();
+        assert!(export(&package).is_err());
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&dir, &alias).unwrap();
+            assert!(export(&alias.join("previous.zip")).is_err());
+            let file_alias = temp.path().join("alias.zip");
+            std::os::unix::fs::symlink(&package, &file_alias).unwrap();
+            assert!(export(&file_alias).is_err());
+            assert_eq!(std::fs::read_link(&file_alias).unwrap(), package);
+        }
+        assert_eq!(std::fs::read_to_string(&package).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn export_keeps_the_importable_depth_and_reports_excessive_nesting_per_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = manager(temp.path());
+        for (id, depth) in [("valid", MAX_SKILL_COPY_DEPTH), ("deep", MAX_SKILL_COPY_DEPTH + 1)] {
+            let mut directory = source.linked_dir().join(id);
+            write_skill(&directory, id);
+            for _ in 0..depth {
+                directory.push("nested");
+            }
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("data"), id).unwrap();
+        }
+        let package = temp.path().join("skills.zip");
+        let selected = [selection("deep", ""), selection("valid", "")];
+        let exported = source.export_skill_bundle(&selected, &[], &package).unwrap();
+        assert_eq!(exported.exported, ["valid"]);
+        assert!(exported.errors[0].contains("deep") && exported.errors[0].contains("嵌套层级"));
+        let imported = manager(&temp.path().join("target")).import_skill_bundle(&package).unwrap();
+        assert_eq!(imported.imported, ["valid"]);
+        assert!(imported.errors.is_empty(), "{:?}", imported.errors);
+    }
+
     /// #2852：密钥文件、版本库、依赖和缓存目录、日志不进迁移包。
     #[test]
     fn export_leaves_out_secrets_caches_and_logs() {
@@ -599,12 +882,30 @@ mod tests {
         let manager = manager(temp.path());
         write_skill(&temp.path().join("external").join("alpha"), "Alpha");
         manager.import_from_local_directory("alpha", &temp.path().join("external").join("alpha")).unwrap();
-        std::os::unix::fs::symlink("/etc/hosts", manager.source_dir().join("alpha").join("link")).unwrap();
+        std::os::unix::fs::symlink("SKILL.md", manager.source_dir().join("alpha").join("link")).unwrap();
         let package = temp.path().join("skills.zip");
         let error = manager.export_skill_bundle(&[selection("alpha", "")], &[], &package).unwrap_err();
         assert!(format!("{error:#}").contains("符号链接"), "{error:#}");
         assert!(!package.exists(), "失败时不留下半个包");
         assert!(manager.export_skill_bundle(&[], &[], &package).is_err());
+
+        write_skill(&manager.linked_dir().join("beta"), "Beta");
+        let selected = [selection("alpha", "custom:Work"), selection("beta", "custom:Work")];
+        let exported = manager.export_skill_bundle(&selected, &["custom:Work".into()], &package).unwrap();
+        assert_eq!(exported.exported, ["beta"]);
+        assert_eq!(exported.errors.len(), 1);
+        assert!(exported.errors[0].contains("alpha") && exported.errors[0].contains("符号链接"));
+        let target = self::manager(&temp.path().join("target"));
+        let imported = target.import_skill_bundle(&package).unwrap();
+        assert_eq!(imported.groups, ["custom:Work"]);
+        assert_eq!(imported.imported, ["beta"]);
+        assert!(imported.errors.is_empty());
+
+        // 已启用的受控源在库存阶段就会发现软链错误，报告也应保留具体原因。
+        std::os::unix::fs::symlink(manager.source_dir().join("alpha"), manager.linked_dir().join("alpha")).unwrap();
+        let exported = manager.export_skill_bundle(&selected, &[], &package).unwrap();
+        assert_eq!(exported.exported, ["beta"]);
+        assert!(exported.errors[0].contains("符号链接"), "{:?}", exported.errors);
     }
 
     #[test]

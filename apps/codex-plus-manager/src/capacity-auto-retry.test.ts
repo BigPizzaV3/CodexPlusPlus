@@ -171,7 +171,7 @@ function createElement(tag: string): FakeElement {
 
 type HarnessSettings = Record<string, boolean | number>;
 
-function createHarness(settings: HarnessSettings) {
+function createHarness(settings: HarnessSettings, ref?: { session_id: string; host_id: string }) {
   const body = createElement("body");
   const main = createElement("main");
   body.appendChild(main);
@@ -203,6 +203,7 @@ function createHarness(settings: HarnessSettings) {
   };
 
   const window = {
+    location: { href: "app://-/local/first" },
     setTimeout(handler: () => void, delay?: number) {
       timerSeq += 1;
       timers.set(timerSeq, { handler, at: now + Math.max(0, Number(delay) || 0) });
@@ -235,6 +236,7 @@ function createHarness(settings: HarnessSettings) {
     "codexPlusSettings",
     "setCodexPlusSetting",
     "showToast",
+    "currentSessionRef",
     `${preludeConstants()}\n${shardSource}\nreturn {
       tick: capacityAutoRetryTick,
       sync: syncCodexPlusCapacityAutoRetry,
@@ -245,10 +247,11 @@ function createHarness(settings: HarnessSettings) {
       waitMs: capacityAutoRetryWaitMs,
     };`,
   );
-  const api = factory(document, window, window.setTimeout, window.clearTimeout, DateStub, codexPlusSettings, setCodexPlusSetting, showToast);
+  const api = factory(document, window, window.setTimeout, window.clearTimeout, DateStub, codexPlusSettings, setCodexPlusSetting, showToast, () => ref);
 
   return {
     api,
+    window,
     body,
     main,
     settings,
@@ -373,6 +376,63 @@ test("按钮在重试途中被禁用时不点", () => {
   button.disabled = false;
   harness.advance(2500);
   assert.equal(button.clickCount, 1, "按钮恢复后继续点");
+});
+
+test("仅点击前台可操作的容量重试，切换会话时独立保留暂停和次数", () => {
+  const h = createHarness(baseSettings({ capacityAutoRetryMaxAttempts: 1 }));
+  const a = addCapacityBanner(h);
+  const b = addCapacityBanner(h);
+  b.aside.setAttribute("data-app-shell-active-page", "false");
+  h.api.tick();
+  assert.deepEqual([a.button.clickCount, b.button.clickCount], [1, 0]);
+  const chip = h.body.querySelector("#codex-plus-capacity-auto-retry") ?? h.body.children.find(node => node.id === "codex-plus-capacity-auto-retry");
+  assert.ok(chip);
+  chip.querySelector("[data-codex-plus-capacity-retry-stop]")!.click();
+  assert.equal(h.api.state.userPaused, true);
+  a.aside.setAttribute("aria-hidden", "true");
+  b.aside.removeAttribute("data-app-shell-active-page");
+  h.window.location.href = "app://-/local/second";
+  b.button.setAttribute("aria-disabled", "true");
+  h.api.tick();
+  assert.equal(h.api.state.userPaused, false);
+  assert.equal(h.api.state.attempts, 0);
+  b.button.removeAttribute("aria-disabled");
+  h.api.tick();
+  h.api.tick();
+  assert.equal(h.api.state.exhausted, true);
+  assert.deepEqual([a.button.clickCount, b.button.clickCount], [1, 1]);
+  h.window.location.href = "app://-/local/first";
+  a.aside.removeAttribute("aria-hidden");
+  b.aside.setAttribute("data-codex-inactive-chat-pane", "");
+  h.api.tick();
+  assert.equal(h.api.state.userPaused, true);
+  assert.equal(h.api.state.exhausted, false);
+  assert.equal(h.api.state.attempts, 1);
+  assert.deepEqual([a.button.clickCount, b.button.clickCount], [1, 1]);
+});
+
+test("输入框主机或会话与前台选择冲突时保留重试机会", () => {
+  const ref = { session_id: "first", host_id: "local" };
+  const h = createHarness(baseSettings({ capacityAutoRetryMaxAttempts: 1 }), ref);
+  const { button } = addCapacityBanner(h);
+  const marker = createElement("div");
+  h.main.appendChild(marker);
+  marker.setAttribute("data-above-composer-conversation-id", "ssh:fixture:first");
+  h.api.tick();
+  marker.setAttribute("data-above-composer-conversation-id", "local:second");
+  h.api.tick();
+  marker.setAttribute("data-above-composer-conversation-id", "first");
+  marker.setAttribute("data-above-composer-host-id", "ssh:fixture");
+  h.api.tick();
+  assert.equal(button.clickCount, 0);
+  assert.equal(h.api.state.attempts, 0);
+  marker.setAttribute("data-above-composer-host-id", "local");
+  h.api.tick();
+  assert.equal(button.clickCount, 1);
+  ref.host_id = "ssh:fixture";
+  marker.setAttribute("data-above-composer-host-id", "ssh:fixture");
+  h.api.tick();
+  assert.equal(button.clickCount, 2);
 });
 
 test("横幅消失后计数复位、浮标隐藏", () => {

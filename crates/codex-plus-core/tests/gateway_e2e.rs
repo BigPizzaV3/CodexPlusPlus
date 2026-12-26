@@ -2031,14 +2031,12 @@ fn gateway_end_to_end() {
         assert_eq!(body["model"], "glm-5.3");
     }
     // 本地代理这一跳不另记日志：只有网关那一条（带 agent）。
-    let mut codex_entries = Vec::new();
     for _ in 0..50 {
-        codex_entries = codex_plus_core::request_log::read_request_logs(100)
+        if codex_plus_core::request_log::read_request_logs(100)
             .unwrap_or_default()
             .into_iter()
-            .filter(|entry| entry.thread_id.as_deref() == Some("codex-session-1"))
-            .collect::<Vec<_>>();
-        if !codex_entries.is_empty() {
+            .any(|entry| entry.thread_id.as_deref() == Some("codex-session-1"))
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

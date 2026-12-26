@@ -224,7 +224,7 @@ export function CodexProviderList({
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
-  onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
+  onSwitchChatgptDirect?: (accountRef: string, accountName: string, accountRevision?: string) => void;
   onAdd: () => void;
   /** 空态里一键恢复显示其他 Agent 的供应商。 */
   onShowOtherAgents?: () => void;
@@ -499,7 +499,7 @@ export function CodexProviderList({
             <button
               className="cx-secondary"
               disabled={switching}
-              onClick={() => onSwitchChatgptDirect?.(entry.id, entry.name)}
+              onClick={() => onSwitchChatgptDirect?.(entry.id, entry.name, entry.accountRevision)}
               title={t("把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务")}
               type="button"
             >

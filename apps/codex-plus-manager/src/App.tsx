@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Languages, Moon, Rocket, Sun, AppWindow } from "lucide-react";
 import { loadCachedAds, saveCachedAds } from "./ads-cache";
@@ -9,11 +9,10 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { Button } from "@/components/ui/button";
 import { rebaseSettingsEdits, rebaseSettingsReceipt } from "./settings-rebase";
 import { contextEntriesByKind } from "./context-config-text";
-import { type TrayRequest, type TrayResult } from "./tray-panel-model";
+import { TRAY_LANGUAGE_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
-import { SessionsView } from "./AgentSessions";
 import { agentModels, bindingFromDraft, connectedAgents, draftFromBinding, maskAccountName, payloadForAgent, validateDraft, type GatewayPayload, type GatewayResult, type UsageRange } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
@@ -36,7 +35,6 @@ import "./ToolPages.css";
 import { BACKEND_SETTINGS_CHANGED_EVENT } from "./settings-events";
 import { McpPage } from "./ManagementPages";
 import { useSkillInstallers } from "./SkillInstaller";
-import { ProjectSessionPage } from "./ProjectSessionPage";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
 import { classifyCodexExitNotice } from "./launch-status";
 import { subscribeLanguage, getLanguage, t, tf, setLanguage } from "@/i18n";
@@ -133,8 +131,10 @@ import { useContextEntries } from "./use-context-entries";
 import { useWindowTheme } from "./use-window-theme";
 import { type ToolsResult, type RemoveEnvConflictsResult, type InstallResult, type StartupResult, MANAGER_NAVIGATION_EVENT, PENDING_IMPORT_CHANGED_EVENT, FOCUS_REFRESH_MIN_INTERVAL_MS, codexRunningPollMs, sameClaudeRunState, settingsSectionsFor, contextEntriesWithLiveEntries, serializedBackendSettings, initialPreviewRoute, loadInitialRoute, initialSettingsFocus } from "./app-support";
 
-// 不常用的页面按需加载（首页、侧栏、Codex 连接 / 多开 / 会话 / MCP 等常用页仍随主界面一起加载）。
+// 首页和侧栏随主界面加载，会话、网关等页面按需加载。
 const GatewayPage = lazyNamed(() => import("./GatewayPage"), "GatewayPage");
+const ProjectSessionPage = lazyNamed(() => import("./ProjectSessionPage"), "ProjectSessionPage");
+const SessionsView = lazyNamed(() => import("./AgentSessions"), "SessionsView");
 const ClaudeProviders = lazyNamed(() => import("./ClaudeProviders"), "ClaudeProviders");
 const HubOverview = lazyNamed(() => import("./HubOverview"), "HubOverview");
 const SkillsPage = lazyNamed(() => import("./SkillsPage"), "SkillsPage");
@@ -192,9 +192,12 @@ export function App() {
     if (dirtyPage.current === "savingPrompt") return false;
     return appConfirm(t("有未保存的修改，确定放弃吗？"), { title: t("放弃修改"), confirmText: t("放弃"), danger: true });
   }, []);
-  const setRoute = useCallback(async (next: Route) => {
+  const navigationSequence = useRef(0);
+  const latestToolSwitch = useRef(0);
+  const setRoute = useCallback(async (next: Route, navigation = ++navigationSequence.current) => {
     if (next === dirtyPage.current) return false;
     if (dirtyPage.current && !(await confirmDiscard())) return false;
+    if (navigation !== navigationSequence.current) return false;
     dirtyPage.current = null;
     setRelayCommonOpen(false);
     if (next !== "gatewayUsage") setInitialUsageRange(undefined);
@@ -356,7 +359,7 @@ export function App() {
     ].includes(command);
     const writeSeq = writesSettings ? ++settingsRequestSeqRef.current : null;
     let result: T = await invoke<T>(command, command === "save_settings"
-      ? { ...args, expectedRevision: snapshot?.revision || "" }
+      ? { ...args, expectedRevision: args?.expectedRevision ?? snapshot?.revision ?? "" }
       : args);
     const response = result as { message?: string };
     if (command === "save_settings" && response?.message?.includes("settings_revision_conflict")) {
@@ -431,6 +434,7 @@ export function App() {
   /// 不触发任何供应商配置写入 —— 切工具 ≠ 切供应商。
   /// 传了 `destination` 就在切换成功后直接落到那一页（侧栏点 Agent 或它的子页面时用）。
   const switchTool = async (toolId: ToolId, destination?: Route) => {
+    const navigation = ++navigationSequence.current;
     if (toolId === activeTool) {
       if (destination) await navigate(destination, { fromSwitch: true });
       // 通用页面占据整个右侧，点击当前 Agent 也要能回到它的工作区。
@@ -445,9 +449,10 @@ export function App() {
     // ⌘K 可从编辑器跨 Agent 跳转。在写入 activeTool 前确认，写入失败仍保留原页草稿。
     const draft = dirtyPage.current;
     if (draft && !(await confirmDiscard())) return;
+    if (navigation !== navigationSequence.current) return;
+    latestToolSwitch.current = navigation;
     const previousTool = activeTool;
     const previousRoute = route;
-    const previousSettingsForm = settingsForm;
     setActiveTool(toolId);
     const next = { ...settingsForm, activeTool: toolId };
     setSettingsForm(next);
@@ -456,13 +461,17 @@ export function App() {
     const currentRoute = routes.find((candidate) => candidate.id === route);
     if (!pageVisibleForTool(currentRoute, toolId)) {
       dirtyPage.current = null;
-      setRoute(agentHomeRoute[toolId] ?? "relay");
+      void setRoute(agentHomeRoute[toolId] ?? "relay", navigation);
     }
     const result = await run(() => call<SettingsResult>("set_active_tool", { toolId }));
+    if (latestToolSwitch.current !== navigation) return;
     if (result && isSuccessStatus(result.status)) {
       // 后端只写 activeTool。已确认放弃的页面草稿丢弃，其余等待自动保存的偏好要保留。
       const before = draft || !settings ? next : { ...settings.settings, activeTool: toolId };
       acceptSavedSettings(result, before);
+      setActiveTool(toolId);
+      // 等待写入时可能已进入别的页面。保留工具选择，但不能再跳走或丢弃新页草稿。
+      if (navigation !== navigationSequence.current) return;
       // 先保存 Agent 选择，再离开通用页；失败时保留原页面与布局。
       if (draft && draft === dirtyPage.current) dirtyPage.current = null;
       if (destination) await navigate(destination, { fromSwitch: true });
@@ -470,8 +479,8 @@ export function App() {
     } else {
       // 写盘失败就同时回滚侧栏与右侧路由，并提示失败原因，避免左右状态不一致（#3930）。
       setActiveTool(previousTool);
-      setRoute(previousRoute);
-      setSettingsForm(previousSettingsForm);
+      if (navigation === navigationSequence.current) void setRoute(previousRoute, navigation);
+      setSettingsForm((current) => current.activeTool === toolId ? { ...current, activeTool: previousTool } : current);
       if (result) showResultNotice(t("工具列表"), result, { silentSuccess: true });
       void refreshSettings(true);
     }
@@ -481,6 +490,9 @@ export function App() {
     const requestSequence = ++overviewRequestSequence.current;
     const result = await run(() => call<OverviewResult>("load_overview"));
     if (result && requestSequence === overviewRequestSequence.current) {
+      if (!silent) showResultNotice(t("概览已检查"), result, { silentSuccess: true });
+      // 后台读取失败也会带一份空概览，不能让它清掉上次已确认的运行状态。
+      if (result.status !== "ok") return null;
       // 崩溃检测：进程从运行状态变为停止/失败时区分自动更新交接、用户停止与真正崩溃（#3823）。
       const prev = prevLaunchStatusRef.current;
       const current = result.latest_launch?.status;
@@ -504,8 +516,9 @@ export function App() {
       }
       prevLaunchStatusRef.current = current ?? null;
       setOverview(result);
-      if (!silent) showResultNotice(t("概览已检查"), result, { silentSuccess: true });
+      return result;
     }
+    return null;
   };
 
   // 后端独立写入的开关以新值为准；其他字段按上次加载的完整基线保留本地改动。
@@ -551,11 +564,17 @@ export function App() {
 
   const refreshSettings = async (silent = false) => {
     const requestSeq = ++settingsRequestSeqRef.current;
+    const previous = normalizeSettings(settingsRef.current?.settings ?? settingsForm);
     const result = await run(() => call<SettingsResult>("load_settings"));
     if (result && requestSeq === settingsRequestSeqRef.current) {
+      if (!isSuccessStatus(result.status) && settingsRef.current) {
+        showResultNotice(t("设置读取失败"), result);
+        return null;
+      }
       setSettings(result);
       const normalized = normalizeSettings(result.settings);
-      setSettingsForm(normalized);
+      // 切页后输入框已经可以编辑，读取期间的本地改动还没到防抖保存时间。
+      setSettingsForm(current => rebaseSettingsEdits(normalizeSettings(current), previous, normalized));
       // 侧栏聚焦的工具以后端存的为准，避免刷新后跳回 codex。
       setActiveTool(visibleActiveTool(normalized.activeTool));
       setLaunchForm((current) => ({
@@ -713,8 +732,7 @@ export function App() {
         loads.push(refreshLiveContextEntries(true));
         break;
       case "weixin":
-        // 微信页从最近的会话里挑，读第一页。
-        loads.push(refreshWeixinStatus(true), refreshLocalSessions(true));
+        loads.push(refreshWeixinStatus(true), refreshRecentWeixinSessions());
         break;
       case "userScripts":
       case "claudeExtensions":
@@ -995,15 +1013,14 @@ export function App() {
   }, [route, recoveryRefreshRequest]);
 
   useEffect(() => {
-    if (getLanguage() !== "zh") {
-      void invoke("update_tray_labels", {
-        showLabel: t("显示主窗口"),
-        windowsLabel: t("Codex 窗口"),
-        quitLabel: t("退出程序"),
-        windowTitle: "Codex++",
-      });
-    }
-  }, []);
+    void emit(TRAY_LANGUAGE_EVENT, language).catch(() => {});
+    void invoke("update_tray_labels", {
+      showLabel: t("显示主窗口"),
+      windowsLabel: t("Codex 窗口"),
+      quitLabel: t("退出程序"),
+      windowTitle: "Codex++",
+    }).catch(() => {});
+  }, [language]);
 
   // 网页导入 / 一键换肤链接存下后后端发事件（macOS「打开 URL」）；Windows 由新进程存好后唤起本窗口，
   // 窗口获得焦点时后端发导航事件（见上面的监听），两种情况都在这里读一次，不再定时轮询磁盘。
@@ -1053,15 +1070,20 @@ export function App() {
   }, []);
 
   // 网关、注入页和历史会话修复都可能在后台更新设置。按最新版本合并当前草稿。
-  const syncExternalSettings = async () => {
+  const syncExternalSettings = async (reportFailure = false) => {
     const requestSeq = ++settingsRequestSeqRef.current;
     let result: SettingsResult;
     try {
       result = await call<SettingsResult>("load_settings");
-    } catch {
+    } catch (error) {
+      if (reportFailure) throw error;
       return;
     }
-    if (requestSeq !== settingsRequestSeqRef.current || !isSuccessStatus(result.status)) return;
+    if (requestSeq !== settingsRequestSeqRef.current) return;
+    if (!isSuccessStatus(result.status)) {
+      if (reportFailure) throw new Error(result.message);
+      return;
+    }
     const previous = settingsRef.current?.settings;
     const latest = normalizeSettings(result.settings);
     setSettings(result);
@@ -1115,7 +1137,7 @@ export function App() {
     stopCodex,
     launchPending,
     dreamSkinRestartPending,
-  } = useLaunch({ showNotice, refreshOverview, run, call, setOverview });
+  } = useLaunch({ showNotice, refreshOverview, run, call });
   const {
     refreshMultiLaunchInstances,
     launchMultiInstance,
@@ -1131,6 +1153,9 @@ export function App() {
   const {
     localSessionsRef,
     refreshLocalSessions,
+    refreshChangedSessions,
+    recentWeixinSessions,
+    refreshRecentWeixinSessions,
     selectSessionIndexCleanupCandidates,
     listProjectSessions,
     deleteLocalSession,
@@ -1166,7 +1191,7 @@ export function App() {
     call,
     settingsForm,
     showNotice,
-    refreshLocalSessions,
+    refreshLocalSessions: refreshChangedSessions,
     selectSessionIndexCleanupCandidates,
     syncExternalSettings,
     routeRef,
@@ -1223,6 +1248,7 @@ export function App() {
     dismissPendingProviderImport,
     pendingResourceImport,
     resourceImportBusy,
+    mcpImportRevision,
     confirmPendingResourceImport,
     dismissPendingResourceImport,
   } = useProviderImports({
@@ -1293,6 +1319,7 @@ export function App() {
     refreshWeixinStatus,
     weixinStatus,
     weixinQr,
+    weixinQrLoading,
     beginWeixinQrLogin,
     startWeixinConnect,
     stopWeixinConnect,
@@ -1342,7 +1369,14 @@ export function App() {
     previewMcpServersJson,
     importMcpServersJson,
     liveContextEntries,
-  } = useContextEntries({ run, call, showResultNotice, acceptSavedSettings, settingsRequestSeqRef, syncExternalSettings });
+    commonContextEntries,
+  } = useContextEntries({
+    run, call, showResultNotice, acceptSavedSettings, settingsRequestSeqRef, syncExternalSettings,
+    commonConfig: route === "context" || route === "pluginMarket" ? settingsForm.relayContextConfigContents : undefined,
+  });
+  useEffect(() => {
+    if (mcpImportRevision) void refreshLiveContextEntries(true);
+  }, [mcpImportRevision]);
   const { setThemePreference, theme, themePreference } = useWindowTheme({ trayRequestsInFlight, trayRequestHandlerRef, releaseMainWindowWhenHidden });
 
   // 页面拿到的操作：方法引用整个生命周期不变、调用时总读最新 state（以前是依赖列表很长的 useMemo，
@@ -1739,7 +1773,7 @@ export function App() {
     }
   };
   /** 直连模式下点击某个 ChatGPT 账号的「使用」：必要时先自动断开本地服务，再切到官方直连并写入该账号登录态。 */
-  const switchChatgptDirect = async (accountRef: string, accountName: string) => {
+  const switchChatgptDirect = async (accountRef: string, accountName: string, accountRevision?: string) => {
     if (codexConnecting || relaySwitching) return;
     setCodexConnecting(true);
     try {
@@ -1848,7 +1882,7 @@ export function App() {
         );
         if (!switched) return;
       }
-      const identityRes = await invoke<NativeAuthResult>("set_codex_login_identity", { kind: "account", accountRef });
+      const identityRes = await invoke<NativeAuthResult>("set_codex_login_identity", { kind: "account", accountRef, accountRevision });
       if (identityRes.status !== "ok") {
         await showNotice(t("切换供应商"), identityRes.message, "failed");
         return;
@@ -1944,13 +1978,13 @@ export function App() {
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // MCP 页的条目：设置里的条目叠上 live config.toml 的启停状态。只在两者变化时重算，免得每次渲染都给 McpPage 一个新数组。
   const mcpPageEntries = useMemo(() => {
-    const entries = contextEntriesWithLiveEntries(settingsForm, liveContextEntries);
+    const entries = contextEntriesWithLiveEntries(settingsForm, liveContextEntries, commonContextEntries);
     return contextEntriesByKind(entries, "mcp");
-  }, [settingsForm, liveContextEntries]);
+  }, [settingsForm, liveContextEntries, commonContextEntries]);
   // 「Codex 插件」页「本机配置」：config.toml 里的 [plugins.*] 条目（原来在 MCP 页的「管理插件配置」里）。
   const pluginConfigEntries = useMemo(
-    () => contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "plugin"),
-    [settingsForm, liveContextEntries],
+    () => contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries, commonContextEntries), "plugin"),
+    [settingsForm, liveContextEntries, commonContextEntries],
   );
   const hiddenSidebarAgents = useMemo(
     () => normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents),
@@ -2292,7 +2326,7 @@ export function App() {
                 setLegacyDisconnectOpen(true);
               }}
               onSwitchDirectFromGateway={(profileId) => void switchDirectFromGateway(profileId)}
-              onSwitchChatgptDirect={(accountRef, accountName) => void switchChatgptDirect(accountRef, accountName)}
+              onSwitchChatgptDirect={switchChatgptDirect}
               advancedOpen={relayAdvancedOpen}
               connection={(
                 <LegacyRelayGatewayHint
@@ -2363,7 +2397,7 @@ export function App() {
             <div className="mg-page gateway-page">
               <div className="mg-content gw-content">
                 {sessionTab === "chatgpt" ? <ChatGptHistory key={historyScope} openUrl={openExternalUrl} /> : (
-                  <SessionsView agent={sessionTab} hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} />
+                  <SessionsView agent={sessionTab} hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} reloadCodex={refreshChangedSessions} />
                 )}
               </div>
             </div>
@@ -2373,7 +2407,11 @@ export function App() {
               sessions={localSessions}
               readError={sessionReadError}
               initialFilter={localSessionFilter.current}
-              onRefresh={(offset, filter) => actions.refreshLocalSessions(false, offset ?? 0, filter)}
+              onRefresh={(offset, filter) => {
+                // 手动刷新和撤销自动清理也会改变「全部」里的数据。翻页和筛选则只读本页。
+                if (offset === undefined && !filter) return refreshChangedSessions();
+                return actions.refreshLocalSessions(false, offset ?? 0, filter);
+              }}
               onFilterChange={updateLocalSessionFilter}
               onDelete={actions.deleteLocalSession}
               onDeleteMany={actions.deleteLocalSessions}
@@ -2397,7 +2435,7 @@ export function App() {
               }}
               onRelocated={async (message, ok) => {
                 showNotice(t("移动会话"), message, ok ? "ok" : "failed");
-                await actions.refreshLocalSessions(true, localSessions?.offset ?? 0);
+                await refreshChangedSessions();
               }}
               repairPanel={<SessionRepairPanel dirty={settingsDirty} form={settingsForm} providerSyncProgress={providerSyncProgress}
                 sessionIndexRepairActive={sessionIndexRepairActive} sessionIndexRepairReport={sessionIndexRepairReport}
@@ -2407,6 +2445,7 @@ export function App() {
           ) : null}
           {route === "context" ? (
             <McpPage
+              mcpImportRevision={mcpImportRevision}
               imageSettingsRequested={imageSettingsRequested}
               onImageRequestHandled={() => setImageSettingsRequested(false)}
               entries={mcpPageEntries}
@@ -2428,10 +2467,11 @@ export function App() {
               form={settingsForm}
               status={weixinStatus}
               qr={weixinQr}
-              sessions={localSessions?.sessions ?? []}
+              qrLoading={weixinQrLoading}
+              sessions={recentWeixinSessions}
               onFormChange={setSettingsForm}
               autoSave={<SettingsAutoSave dirty={settingsDirty} form={settingsForm} actions={actions} />}
-              onQrLogin={() => void beginWeixinQrLogin()}
+              onQrLogin={beginWeixinQrLogin}
               onStart={() => void startWeixinConnect()}
               onStop={() => void stopWeixinConnect()}
               onChooseWorkDir={() => void chooseWeixinPath("workDir")}
@@ -2458,9 +2498,16 @@ export function App() {
           {route === "pluginMarket" ? (
             <PluginMarketScreen
               configEntries={pluginConfigEntries}
-              onInstalledChanged={() => void actions.refreshLiveContextEntries()}
+              onInstalledChanged={async () => {
+                const [common, live] = await Promise.allSettled([
+                  syncExternalSettings(true), actions.refreshLiveContextEntries(),
+                ]);
+                if (common.status === "rejected" || live.status === "rejected" || !isSuccessStatus(live.value?.status)) {
+                  throw new Error(t("插件配置刷新失败，请重试。"));
+                }
+              }}
               onOpenExtensions={() => void navigate("userScripts")}
-              onSaveConfig={(id, body) => actions.applyContextEntry(settingsForm, "plugin", id, body)}
+              onSaveConfig={(id, body, options) => actions.applyContextEntry(settingsForm, "plugin", id, body, options)}
             />
           ) : null}
           {route === "home" ? (
@@ -2698,6 +2745,7 @@ export function App() {
       {pendingExtensionPrepared ? (
         <Suspense fallback={null}>
           <CommunityInstallDialog
+            key={pendingExtensionPrepared.token}
             initialEnabled={settings?.user_scripts?.scripts?.find((script) =>
               script.key === `user:${pendingExtensionPrepared.id}` &&
               script.package?.repo?.toLowerCase() === pendingExtensionPrepared.repo.toLowerCase()

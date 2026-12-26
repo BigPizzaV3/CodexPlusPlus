@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gateway::store::{GatewayBackup, GatewayStore};
-use crate::settings::{BackendSettings, SettingsStore, atomic_write};
+use crate::settings::{BackendSettings, SettingsStore, atomic_write_secret, lock_json_file};
 
 use super::config::{self, CloudSyncConfig, CloudSyncScope};
 
@@ -41,7 +41,14 @@ const DEVICE_LOCAL_KEYS: &[&str] = &[
     "usageExecutionDetailEnabled",
     "usageHistoryStorageMiB",
     "usageHistoryPreciseDays",
+    "nativeAuthSelection",
+    "chatgptCompatRestore",
+    "_weixinOutboundRevision",
 ];
+
+fn device_local(key: &str) -> bool {
+    DEVICE_LOCAL_KEYS.contains(&key) || key.starts_with("weixinConnect")
+}
 
 const GATEWAY_FILE: &str = "gateway.json";
 const RELAY_PROXIES_FILE: &str = "relay-proxies.json";
@@ -104,6 +111,31 @@ pub struct CloudSyncBundle {
     pub resource_links: Vec<String>,
 }
 
+impl CloudSyncBundle {
+    pub(super) fn has_content(&self) -> bool {
+        self.settings.is_some() || self.gateway.is_some() || self.relay_proxies.is_some()
+            || self.relay_features.is_some() || self.prompt_presets.is_some() || !self.resource_links.is_empty()
+    }
+
+    pub(super) fn missing_selected(
+        &self,
+        scope: &CloudSyncScope,
+        previous: Option<&Self>,
+    ) -> Vec<&'static str> {
+        [
+            ("settings.json", scope.include_settings, &self.settings, previous.map(|old| &old.settings)),
+            (GATEWAY_FILE, scope.include_gateway, &self.gateway, previous.map(|old| &old.gateway)),
+            (RELAY_PROXIES_FILE, scope.include_relay_sidecars, &self.relay_proxies, previous.map(|old| &old.relay_proxies)),
+            (RELAY_FEATURES_FILE, scope.include_relay_sidecars, &self.relay_features, previous.map(|old| &old.relay_features)),
+            (PROMPT_PRESETS_FILE, scope.include_prompt_presets, &self.prompt_presets, previous.map(|old| &old.prompt_presets)),
+        ].into_iter()
+            .filter_map(|(name, selected, local, old)| {
+                (selected && local.is_none() && old.is_none_or(Option::is_some)).then_some(name)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSyncPreview {
@@ -147,12 +179,112 @@ fn read_optional_json(path: &Path, label: &str) -> anyhow::Result<Option<Value>>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("读取 {label} 失败：{}", path.display())),
     };
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let value: Value = serde_json::from_str(&text)
+    let text = if label == PROMPT_PRESETS_FILE { text.trim_start_matches('\u{feff}') } else { &text };
+    ensure!(!text.trim().is_empty(), "{label} 文件为空，已停止同步");
+    let value: Value = serde_json::from_str(text)
         .with_context(|| format!("解析 {label} 失败：{}", path.display()))?;
     Ok(Some(value))
+}
+
+fn check_sync_paths(state_dir: &Path, settings_path: &Path) -> anyhow::Result<()> {
+    let mut paths = vec![
+        state_dir.join(RESTORE_LOCK_FILE),
+        settings_path.with_extension("json.publish.lock"),
+    ];
+    for path in [
+        settings_path.to_owned(),
+        config::config_path_in(state_dir),
+        state_dir.join(RELAY_PROXIES_FILE),
+        state_dir.join(RELAY_FEATURES_FILE),
+        state_dir.join(PROMPT_PRESETS_FILE),
+        state_dir.join(GATEWAY_FILE),
+    ] {
+        paths.push(path.with_extension("json.lock"));
+        paths.push(path);
+    }
+    crate::settings::ensure_distinct_files(&paths)
+}
+
+// 同时读取多个文件的锁序与本机编辑一致。网关在最后，由恢复时的 GatewayStore 自行加锁。
+fn lock_sidecars(
+    state_dir: &Path,
+    scope: &CloudSyncScope,
+) -> anyhow::Result<Vec<crate::settings::SettingsFileLock>> {
+    let mut locks = Vec::new();
+    if scope.include_relay_sidecars {
+        locks.push(lock_json_file(&state_dir.join(RELAY_PROXIES_FILE))?);
+        locks.push(lock_json_file(&state_dir.join(RELAY_FEATURES_FILE))?);
+    }
+    if scope.include_prompt_presets {
+        locks.push(lock_json_file(&state_dir.join(PROMPT_PRESETS_FILE))?);
+    }
+    Ok(locks)
+}
+
+fn ensure_current_settings_path(state_dir: &Path, settings_path: &Path) -> anyhow::Result<()> {
+    if state_dir == crate::paths::default_app_state_dir() {
+        ensure!(settings_path == crate::paths::default_settings_path(), "云同步期间设置路径已改变，请重新加载");
+    }
+    Ok(())
+}
+
+fn validate_settings(value: &Value) -> anyhow::Result<()> {
+    let object = value.as_object().context("settings.json 应为配置对象")?;
+    let known = serde_json::to_value(BackendSettings::default())?;
+    ensure!(
+        object.keys().any(|key| known.get(key).is_some() || DEVICE_LOCAL_KEYS.contains(&key.as_str())
+            || MACHINE_LOCAL_SETTINGS_KEYS.contains(&key.as_str()) || key == "codexAppWhaleWidgetEnabled"),
+        "settings.json 缺少可识别的 Codex++ 设置，已停止同步"
+    );
+    if let Some(profiles) = object.get("relayProfiles") {
+        let profiles = profiles.as_array().context("settings.json 供应商列表格式无效")?;
+        check_provider_ids(profiles, "/id", "settings.json")?;
+    }
+    Ok(())
+}
+
+fn check_provider_ids(providers: &[Value], pointer: &str, label: &str) -> anyhow::Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    for provider in providers {
+        let id = provider.pointer(pointer).and_then(Value::as_str).unwrap_or("").trim();
+        ensure!(!id.is_empty() && ids.insert(id), "{label} 供应商 ID 为空或重复，已停止同步");
+    }
+    Ok(())
+}
+
+fn validate_sidecars(proxies: Option<&Value>, features: Option<&Value>) -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+    if let Some(proxies) = proxies {
+        BTreeMap::<String, String>::deserialize(proxies)
+            .context("relay-proxies.json 格式无效，已停止同步")?;
+    }
+    if let Some(features) = features {
+        BTreeMap::<String, BTreeMap<String, bool>>::deserialize(features)
+            .context("relay-features.json 格式无效，已停止同步")?;
+    }
+    Ok(())
+}
+
+fn portable_gateway(mut value: Value) -> anyhow::Result<Value> {
+    let object = value.as_object_mut().context("gateway.json 应为配置对象")?;
+    ensure!(
+        ["providers", "groups", "agentGroups", "autoGroups", "autoModels", "imageModel", "imageModels"]
+            .iter().any(|key| object.contains_key(*key)),
+        "gateway.json 缺少可识别的供应商或模型配置，已停止同步"
+    );
+    for key in [
+        "bindings", "localLoginDiscovery", "bodyCapture", "otlp", "restoreOnExit", "restoredAtExit",
+        "lightweightOnClose", "trayPanel", "redaction",
+    ] {
+        object.remove(key);
+    }
+    if let Some(providers) = object.get_mut("providers").and_then(Value::as_array_mut) {
+        check_provider_ids(providers, "/relay/id", GATEWAY_FILE)?;
+        for provider in providers.iter_mut().filter_map(Value::as_object_mut) {
+            provider.retain(|key, _| crate::native_auth::projection_key_slot(key).is_none());
+        }
+    }
+    Ok(value)
 }
 
 /// 从指定状态目录与 settings 路径采集需要同步的数据包。
@@ -163,14 +295,22 @@ pub fn collect_bundle_at(
     device_name: &str,
     scope: &CloudSyncScope,
 ) -> anyhow::Result<CloudSyncBundle> {
+    let _sync = acquire_restore_lock(state_dir)?;
+    check_sync_paths(state_dir, settings_path)?;
+    let _sidecars = lock_sidecars(state_dir, scope)?;
+    let _settings = scope.include_settings.then(|| lock_json_file(settings_path)).transpose()?;
+    if scope.include_settings {
+        ensure_current_settings_path(state_dir, settings_path)?;
+    }
+    let _gateway = scope.include_gateway.then(|| lock_json_file(&state_dir.join(GATEWAY_FILE))).transpose()?;
+
     let settings = if scope.include_settings {
         let mut value = read_optional_json(settings_path, "settings.json")?;
-        if let Some(Value::Object(map)) = value.as_mut() {
-            // 剥离瞬态版本字段，避免误导远端合并或条件保存检查。
-            map.remove("settingsRevision");
-            map.remove("revision");
-            for &key in DEVICE_LOCAL_KEYS {
-                map.remove(key);
+        if let Some(settings) = value.as_mut() {
+            validate_settings(settings)?;
+            BackendSettings::deserialize(&*settings).context("本机 settings.json 格式无效，已停止同步")?;
+            if let Some(map) = settings.as_object_mut() {
+                map.retain(|key, _| !device_local(key) && key != "settingsRevision" && key != "revision");
             }
         }
         value
@@ -179,22 +319,28 @@ pub fn collect_bundle_at(
     };
 
     let gateway = if scope.include_gateway {
-        read_optional_json(&state_dir.join(GATEWAY_FILE), GATEWAY_FILE)?
+        let value = read_optional_json(&state_dir.join(GATEWAY_FILE), GATEWAY_FILE)?
+            .map(portable_gateway).transpose()?;
+        if let Some(gateway) = &value {
+            GatewayBackup::from_value(gateway.clone()).context("本机 gateway.json 格式无效，已停止同步")?;
+        }
+        value
     } else {
         None
     };
 
     let (relay_proxies, relay_features) = if scope.include_relay_sidecars {
-        (
-            read_optional_json(&state_dir.join(RELAY_PROXIES_FILE), RELAY_PROXIES_FILE)?,
-            read_optional_json(&state_dir.join(RELAY_FEATURES_FILE), RELAY_FEATURES_FILE)?,
-        )
+        let proxies = read_optional_json(&state_dir.join(RELAY_PROXIES_FILE), RELAY_PROXIES_FILE)?;
+        let features = read_optional_json(&state_dir.join(RELAY_FEATURES_FILE), RELAY_FEATURES_FILE)?;
+        validate_sidecars(proxies.as_ref(), features.as_ref())?;
+        (proxies, features)
     } else {
         (None, None)
     };
 
     let prompt_presets = if scope.include_prompt_presets {
         read_optional_json(&state_dir.join(PROMPT_PRESETS_FILE), PROMPT_PRESETS_FILE)?
+            .as_ref().map(prepare_prompt_presets).transpose()?
     } else {
         None
     };
@@ -321,9 +467,6 @@ fn create_backup_dir(state_dir: &Path) -> anyhow::Result<PathBuf> {
     );
     let base_name = format!("cloud-sync-before-restore-{stamp}");
     fs::create_dir_all(&backups_root)?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     for suffix in 0..=100 {
         let name = if suffix == 0 {
             base_name.clone()
@@ -331,7 +474,7 @@ fn create_backup_dir(state_dir: &Path) -> anyhow::Result<PathBuf> {
             format!("{base_name}-{suffix}")
         };
         let candidate = backups_root.join(name);
-        match builder.create(&candidate) {
+        match crate::paths::create_private_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err).context("创建恢复前备份目录失败"),
@@ -342,7 +485,7 @@ fn create_backup_dir(state_dir: &Path) -> anyhow::Result<PathBuf> {
 
 fn backup_file_if_exists(src: &Path, dst: &Path) -> anyhow::Result<()> {
     if src.try_exists()? && src.is_file() {
-        fs::copy(src, dst).with_context(|| format!("恢复前备份 {} 失败", src.display()))?;
+        atomic_write_secret(dst, &fs::read(src)?).with_context(|| format!("恢复前备份 {} 失败", src.display()))?;
     }
     Ok(())
 }
@@ -354,36 +497,6 @@ fn current_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     }
     ensure!(path.is_file(), "恢复路径不是普通文件：{}", path.display());
     Ok(Some(fs::read(path)?))
-}
-
-// 自定义设置路径可能通过 ..、目录链接或硬链接与另一份配置重合。
-// 锁文件也要一并核对，否则同一次恢复可能在第二次加锁时永久等待自己。
-fn check_restore_paths(paths: &[PathBuf]) -> anyhow::Result<()> {
-    let mut existing = std::collections::HashSet::new();
-    let mut missing = std::collections::HashSet::new();
-    for path in paths {
-        // 目录不能与普通文件共用锁。沿用发布阶段的类型校验和失败备份流程。
-        if path.is_dir() {
-            continue;
-        }
-        let unique = if path.try_exists()? {
-            ensure!(path.is_file(), "恢复路径不是普通文件：{}", path.display());
-            let file = fs::File::open(path)?;
-            existing.insert(crate::codex_sqlite::opened_file_identity(&file)?)
-        } else {
-            ensure!(!path.is_symlink(), "无法恢复到失效的链接：{}", path.display());
-            let parent = path.parent().context("恢复路径缺少父目录")?;
-            if !parent.try_exists()? {
-                continue;
-            }
-            let name = path.file_name().context("恢复路径缺少文件名")?;
-            #[cfg(any(windows, target_os = "macos"))]
-            let name = name.to_ascii_lowercase();
-            missing.insert(fs::canonicalize(parent)?.join(name))
-        };
-        ensure!(unique, "本机配置文件或写锁路径冲突：{}", path.display());
-    }
-    Ok(())
 }
 
 struct WrittenFile {
@@ -400,7 +513,7 @@ impl WrittenFile {
         }
         ensure!(current.as_ref() == Some(&self.written), "文件已有其他修改，未覆盖新数据");
         if let Some(original) = &self.before {
-            atomic_write(&self.path, original)?;
+            atomic_write_secret(&self.path, original)?;
         } else {
             // 仅移走本次新建且内容未变的文件，不删除用户文件。
             let name = self.path.file_name().context("恢复文件名无效")?;
@@ -445,6 +558,9 @@ fn prepare_prompt_presets(remote: &Value) -> anyhow::Result<Value> {
         object.insert("presets".into(), items);
     }
     ensure!(store.get("presets").is_some_and(Value::is_array), "云端预设库缺少预设列表");
+    if let Some(object) = store.as_object_mut() {
+        object.remove("activeByAgent");
+    }
     crate::prompt_presets::PromptPresetsStore::deserialize(&store)
         .context("云端 prompt-presets.json 格式无效，已中止恢复")?;
     Ok(store)
@@ -465,7 +581,7 @@ pub(super) fn restore_at(
     settings_path: &Path,
     bundle: &CloudSyncBundle,
     scope: &CloudSyncScope,
-    sync_record: Option<&CloudSyncConfig>,
+    sync_record: Option<(config::SyncRecord, &CloudSyncConfig)>,
 ) -> anyhow::Result<ApplyBundleReport> {
     ensure!(
         bundle.schema == BUNDLE_SCHEMA_VERSION,
@@ -476,59 +592,58 @@ pub(super) fn restore_at(
     // 跨进程串行化整个恢复流程（含备份与 include_settings == false 恢复），防止并发恢复/推送互相覆盖。
     let _restore_lock = acquire_restore_lock(state_dir)?;
 
-    // 在修改任何本地文件之前，先校验将要写入的结构，避免部分恢复。
-    let store = SettingsStore::new(settings_path.to_path_buf());
-    let prepared_settings = if scope.include_settings {
-        if let Some(remote_settings) = &bundle.settings {
-            let revision = store.revision()?;
-            ensure!(revision != "missing" || !settings_path.is_symlink(), "本机设置链接已失效");
-            let mut merged = remote_settings.clone();
-            if let Value::Object(remote_obj) = &mut merged {
-                remote_obj.remove("settingsRevision");
-                remote_obj.remove("revision");
-                let local = read_optional_json(settings_path, "settings.json")?;
-                let paths = if scope.preserve_local_paths { MACHINE_LOCAL_SETTINGS_KEYS } else { &[] };
-                for &key in DEVICE_LOCAL_KEYS.iter().chain(paths) {
-                    if let Some(value) = local.as_ref().and_then(|settings| settings.get(key)) {
-                        remote_obj.insert(key.to_string(), value.clone());
-                    } else {
-                        remote_obj.remove(key);
+    check_sync_paths(state_dir, settings_path)?;
+    let _record_lock = sync_record.as_ref()
+        .map(|_| lock_json_file(&config::config_path_in(state_dir))).transpose()?;
+    let _sidecar_locks = lock_sidecars(state_dir, scope)?;
+    let store = SettingsStore::new(settings_path.to_owned());
+    let write = store.write_lock()?;
+    ensure_current_settings_path(state_dir, settings_path)?;
+    let local = if (scope.include_settings && bundle.settings.is_some())
+        || (scope.include_gateway && bundle.gateway.is_some())
+    {
+        Some(store.load().context("读取本机设置失败，已中止恢复")?)
+    } else {
+        None
+    };
+    let prepared_settings = match (&bundle.settings, &local) {
+        (Some(remote), Some(local)) if scope.include_settings => {
+            validate_settings(remote)?;
+            let mut merged = remote.as_object().context("云端配置格式无效")?.clone();
+            merged.remove("settingsRevision");
+            merged.remove("revision");
+            let preserve = |key: &str| device_local(key)
+                || (scope.preserve_local_paths && MACHINE_LOCAL_SETTINGS_KEYS.contains(&key));
+            merged.retain(|key, _| !preserve(key));
+            // 兼容只写出局部偏好的早期快照，不能让缺省字段清空目标机供应商。
+            let sparse = !merged.contains_key("relayProfiles") && !merged.contains_key("relayBaseUrl");
+            if let Some(Value::Object(current)) = read_optional_json(settings_path, "settings.json")? {
+                for (key, value) in current {
+                    if preserve(&key) || sparse {
+                        merged.entry(key).or_insert(value);
                     }
                 }
             }
-            let mut parsed: BackendSettings = serde_json::from_value(merged)
+            let mut parsed: BackendSettings = serde_json::from_value(Value::Object(merged))
                 .context("云端 settings.json 格式无效，已中止恢复")?;
-            parsed.settings_revision = revision;
+            parsed.settings_revision = local.settings_revision.clone();
+            crate::connect::outbound::validate_settings_change(local, &parsed)?;
             Some(parsed)
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
 
     let prepared_gateway = if scope.include_gateway {
-        if let Some(remote_gateway) = &bundle.gateway {
-            let gw = GatewayBackup::from_value(remote_gateway.clone())
-                .context("云端 gateway.json 格式无效，已中止恢复")?;
-            Some(gw)
-        } else {
-            None
-        }
+        bundle.gateway.clone().map(portable_gateway).transpose()?
     } else {
         None
     };
+    if let Some(gateway) = &prepared_gateway {
+        GatewayBackup::from_value(gateway.clone()).context("云端 gateway.json 格式无效，已中止恢复")?;
+    }
 
     if scope.include_relay_sidecars {
-        use std::collections::BTreeMap;
-        if let Some(proxies) = &bundle.relay_proxies {
-            BTreeMap::<String, String>::deserialize(proxies)
-                .context("云端 relay-proxies.json 格式无效，已中止恢复")?;
-        }
-        if let Some(features) = &bundle.relay_features {
-            BTreeMap::<String, BTreeMap<String, bool>>::deserialize(features)
-                .context("云端 relay-features.json 格式无效，已中止恢复")?;
-        }
+        validate_sidecars(bundle.relay_proxies.as_ref(), bundle.relay_features.as_ref())?;
     }
     let prepared_presets = bundle.prompt_presets.as_ref()
         .filter(|_| scope.include_prompt_presets)
@@ -547,29 +662,6 @@ pub(super) fn restore_at(
         Some((name, state_dir.join(name), value))
     })
     .collect();
-    // 单独恢复预设或代理时也要保护本机设置文件。
-    let mut paths = vec![settings_path.to_path_buf(), state_dir.join(RESTORE_LOCK_FILE)];
-    if prepared_settings.is_some() {
-        if let Some(parent) = settings_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        paths.push(settings_path.with_extension("json.lock"));
-    }
-    if prepared_gateway.is_some() {
-        paths.push(state_dir.join(GATEWAY_FILE));
-    }
-    if sync_record.is_some() {
-        paths.push(config::config_path_in(state_dir));
-    }
-    for (_, path, _) in &sidecars {
-        paths.push(path.with_extension("json.lock"));
-        paths.push(path.clone());
-    }
-    check_restore_paths(&paths)?;
-    let mut locks = Vec::new();
-    for (_, path, _) in &sidecars {
-        locks.push(crate::settings::lock_json_file(path)?);
-    }
     let backup_dir = create_backup_dir(state_dir)?;
     backup_file_if_exists(settings_path, &backup_dir.join("settings.json"))?;
     for name in [GATEWAY_FILE, RELAY_PROXIES_FILE, RELAY_FEATURES_FILE, PROMPT_PRESETS_FILE] {
@@ -586,29 +678,30 @@ pub(super) fn restore_at(
             ensure!(current_bytes(&path)? == before, "备份后 {name} 已变更，请重新恢复");
             let mut bytes = serde_json::to_vec_pretty(value)?;
             bytes.push(b'\n');
-            atomic_write(&path, &bytes).with_context(|| format!("写入 {name} 失败"))?;
+            atomic_write_secret(&path, &bytes).with_context(|| format!("写入 {name} 失败"))?;
             written.push(WrittenFile { path, before, written: bytes });
             restored_items.push(name.to_string());
         }
-        if let Some(record) = sync_record {
+        if let Some((baseline, record)) = sync_record {
             let path = config::config_path_in(state_dir);
-            let before = current_bytes(&path)?;
             let bytes = config::config_bytes(record)?;
-            config::write_config_bytes(&path, &bytes)?;
+            let before = baseline.write_locked(&path, &bytes)?;
             written.push(WrittenFile { path, before, written: bytes });
         }
         if let Some(gateway) = prepared_gateway {
             let before = current_bytes(&backup_dir.join(GATEWAY_FILE))?;
+            // 持有设置发布锁时，网关的常规非阻塞读取看不到刚写出的直连配置。
+            let published = store.load().context("读取恢复后的供应商配置失败")?;
             GatewayStore::at(state_dir.join(GATEWAY_FILE))
-                .restore_backup(gateway, before)
+                .restore_backup(gateway, before, &published)
                 .context("写入恢复后的 gateway.json 失败")?;
             restored_items.push(GATEWAY_FILE.to_string());
         }
         Ok(())
     };
     let result = if let Some(settings) = prepared_settings {
-        store
-            .save_with_commit(&settings, |_| publish_with_rollback(&backup_dir, publish))
+        write
+            .save_with_prepared_commit(&settings, |_| Ok(()), |_| publish_with_rollback(&backup_dir, publish))
             .map(|_| ())
     } else {
         publish_with_rollback(&backup_dir, publish)

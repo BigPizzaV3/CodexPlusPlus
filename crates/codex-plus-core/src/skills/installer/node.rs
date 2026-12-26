@@ -48,10 +48,9 @@ pub(super) fn node_config(
     let entry = server_entry(server)
         .context("未识别到本地 Node 入口")?
         .to_owned();
-    let enabled = server
-        .get("enabled")
-        .and_then(Item::as_bool)
-        .unwrap_or(true);
+    let enabled = crate::relay_config::context_entry_enabled(
+        server.as_table_like().context("MCP 配置不是表")?,
+    );
     Ok((doc, entry, enabled))
 }
 

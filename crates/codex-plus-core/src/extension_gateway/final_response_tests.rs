@@ -284,6 +284,62 @@ async fn cancellation_revokes_unconsumed_grant() {
 }
 
 #[tokio::test]
+async fn internal_model_request_skips_takeovers_only_with_a_live_forwarding_grant() {
+    with_replaced_segments(&["builtin:gateway-failover"], async {
+        assert!(builtin_replaced("builtin:gateway-failover"));
+        with_internal_llm(async {
+            assert!(internal_llm());
+            assert!(already_applied());
+            assert!(!builtin_replaced("builtin:gateway-failover"));
+            let headers = forwarded_headers();
+            with_inbound_gateway("POST", CODEX_PATH, &headers, async {
+                assert!(internal_llm());
+                assert!(!builtin_replaced("builtin:gateway-failover"));
+            }).await;
+            with_inbound_gateway("POST", CODEX_PATH, &headers, async {
+                assert!(!internal_llm(), "凭据只能在本机内层请求使用一次");
+                assert!(builtin_replaced("builtin:gateway-failover"));
+            }).await;
+        }).await;
+        assert!(!internal_llm());
+    }).await;
+}
+
+#[tokio::test]
+async fn disabling_an_adapter_keeps_the_inflight_request_and_conversion_on_one_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = UserScriptManager::new(
+        root.path().join("builtin"),
+        root.path().join("user"),
+        root.path().join("scripts.json"),
+    );
+    let package = manager.user_dir().join("adapter");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("convert.mjs"), "export default body => ({messages:[body.input]});").unwrap();
+    std::fs::write(
+        package.join("codexpp.json"),
+        json!({
+            "id":"adapter", "name":"fixture",
+            "gateway":{
+                "request":[{"script":"convert.mjs", "stage":"upstream"}],
+                "replaces":["builtin:request-conversion"]
+            }
+        }).to_string(),
+    ).unwrap();
+    let snapshot = Arc::new(manager.gateway_snapshot().unwrap());
+    REQUEST_GATEWAY.scope(snapshot, async {
+        manager.set_script_enabled("user:adapter", false).unwrap();
+        with_gateway_snapshot(async {
+            assert!(builtin_replaced("builtin:request-conversion"));
+            assert_eq!(stage_middlewares(&gateway_snapshot().request, "upstream").len(), 1);
+        }).await;
+    }).await;
+    let next = manager.gateway_snapshot().unwrap();
+    assert!(next.replaces.is_empty());
+    assert!(next.request.is_empty());
+}
+
+#[tokio::test]
 async fn empty_snapshot_pins_actual_filter_even_if_configuration_changes() {
     let root = tempfile::tempdir().unwrap();
     let manager = UserScriptManager::new(

@@ -258,6 +258,7 @@ fn claim(owners: &mut HashMap<String, Option<String>>, id: &str, owner: &str) {
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(super) fn supplement(&mut self, settings: &Path, snapshot: &mut Snapshot) {
         self.apply_document(read_document(settings), snapshot);
     }

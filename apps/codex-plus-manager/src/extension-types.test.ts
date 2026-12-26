@@ -108,6 +108,33 @@ describe("拓展公开类型契约", () => {
     compileUsage(`
       const api = window.codexPlus;
       declare const ctx: CodexPlusExtensionContext;
+      declare const sessions: CodexPlusSessionQuery;
+      sessions.observeAll((event) => {
+        const preview: string | undefined = event.data.text;
+        if (event.type === "turn/complete") {
+          const duration: number | null = event.data.durationMs;
+          const message: string = event.data.lastMessage;
+        }
+        if (event.type === "turn/aborted") {
+          const reason: string | null = event.data.reason;
+          // @ts-expect-error 被中止的轮次没有完成耗时。
+          event.data.durationMs;
+        }
+      });
+      sessions.observeSession("a", (event) => {
+        if (event.type === "token/usage") {
+          const total: number | undefined = event.data.total?.total_tokens;
+          const last: number | undefined = event.data.last?.input_tokens;
+          const contextWindow: number | null = event.data.contextWindow;
+        }
+      });
+      void sessions.readEventsSince({ sessionId: "a", seq: 1 }).then((events) => {
+        for (const event of events) {
+          if (event.type === "session/compacted") {
+            const turn: string = event.data.turn;
+          }
+        }
+      });
       ${runtimeRoutes().map((route) => `void api.call(${JSON.stringify(route)}); void ctx.call(${JSON.stringify(route)});`).join("\n")}
       const prices: Promise<CodexPlusProviderPrices> = api.call<CodexPlusProviderPrices>("/provider-prices/public");
       const instancePrices: Promise<CodexPlusProviderPrices> = ctx.call<CodexPlusProviderPrices>("/provider-prices/public");

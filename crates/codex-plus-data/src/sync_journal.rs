@@ -61,6 +61,21 @@ fn quote(name: &str) -> String {
 }
 
 impl Snapshot {
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &str> {
+        [("threads", "id"), ("local_thread_catalog", "thread_id")]
+            .into_iter()
+            .flat_map(|(table, column)| {
+                self.0
+                    .get(table)
+                    .into_iter()
+                    .flat_map(|rows| rows.values())
+                    .filter_map(move |row| match row.values.get(column)? {
+                        Cell::Text(id) => Some(id.as_str()),
+                        _ => None,
+                    })
+            })
+    }
+
     pub(crate) fn registered_rollouts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .get("threads")
@@ -188,6 +203,8 @@ pub(crate) struct JournalRollout {
     pub before_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_offset: Option<u64>,
     pub original_meta_lines: Vec<String>,
     pub original_mtime: Option<std::time::SystemTime>,
     pub applied: Option<bool>,
@@ -236,14 +253,53 @@ fn rollout_meta_thread_id(rollout: &JournalRollout) -> Option<String> {
 
 fn managed_session_roots(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let home = std::fs::canonicalize(home)?;
-    Ok(["sessions", "archived_sessions"]
-        .iter()
-        .filter_map(|name| std::fs::canonicalize(home.join(name)).ok())
-        .filter(|root| root.parent() == Some(home.as_path()))
-        .collect())
+    let mut roots = Vec::new();
+    for name in ["sessions", "archived_sessions"] {
+        let root = home.join(name);
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() => roots.push(root),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => roots.push(root),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(roots)
 }
 
 impl SyncJournal {
+    /// 显式恢复需要在第一项补偿前取得全部相关写锁；回退本轮失败时沿用正在持有的锁。
+    pub(crate) fn lock_recovery_threads(
+        &self,
+        home: &Path,
+    ) -> anyhow::Result<codex_plus_core::session_retention_guard::SessionWriterLocks> {
+        let mut locks = codex_plus_core::session_retention_guard::SessionWriterLocks::acquire(home)?;
+        for rollout in &self.rollouts {
+            if !rollout.restored && rollout.applied != Some(false) {
+                let id = rollout_meta_thread_id(rollout).unwrap_or_default();
+                locks.lock_thread(&id)?;
+            }
+        }
+        for change in self.entries.iter().flat_map(|entry| &entry.changes) {
+            if change.restored {
+                continue;
+            }
+            let column = match change.table.as_str() {
+                "threads" => "id",
+                "local_thread_catalog" => "thread_id",
+                _ => continue,
+            };
+            for row in std::iter::once(&change.keys)
+                .chain(&change.before)
+                .chain(&change.after)
+            {
+                if let Some(Cell::Text(id)) = row.get(column) {
+                    locks.lock_thread(id)?;
+                }
+            }
+        }
+        Ok(locks)
+    }
+
     pub(crate) fn permits_thread_prepare(&self, thread_id: &str) -> bool {
         // 只放行能确认范围的会话文件作业；不要让续接写入干扰待补偿的数据库或全局状态。
         matches!(self.state.as_str(), "prepared" | "partial_failure")
@@ -288,6 +344,7 @@ impl SyncJournal {
             anyhow::bail!("journal cannot be resolved per-thread");
         }
         let roots = managed_session_roots(home)?;
+        let mut resolved = std::collections::HashSet::new();
         for rollout in &mut journal.rollouts {
             if rollout.restored
                 || rollout.applied == Some(false)
@@ -295,7 +352,9 @@ impl SyncJournal {
             {
                 continue;
             }
-            rollout.recovery_path = Some(recovery_rollout_path(&rollout.path, &roots)?);
+            let path = recovery_rollout_path(&rollout.path, &roots)?;
+            anyhow::ensure!(resolved.insert(path.clone()), "duplicate journal rollout path");
+            rollout.recovery_path = Some(path);
         }
         journal.path = path.to_path_buf();
         Ok(journal)
@@ -420,18 +479,16 @@ impl SyncJournal {
                 }
             }
         }
-        let roots = ["sessions", "archived_sessions"]
-            .iter()
-            .filter_map(|name| std::fs::canonicalize(home.join(name)).ok())
-            .filter(|root| root.parent() == Some(home.as_path()))
-            .collect::<Vec<_>>();
+        let roots = managed_session_roots(&home)?;
+        let mut resolved = std::collections::HashSet::new();
         let mut invalid = Vec::new();
         for rollout in &mut journal.rollouts {
             if rollout.restored || rollout.applied == Some(false) {
                 continue;
             }
             match recovery_rollout_path(&rollout.path, &roots) {
-                Ok(path) => rollout.recovery_path = Some(path),
+                Ok(path) if resolved.insert(path.clone()) => rollout.recovery_path = Some(path),
+                Ok(path) => invalid.push(format!("duplicate journal rollout path: {}", path.display())),
                 Err(error) => invalid.push(format!("{}: {error:#}", rollout.path.display())),
             }
         }
@@ -527,13 +584,36 @@ impl SyncJournal {
         self.state = "complete".into();
         self.persist()
     }
-    pub(crate) fn prepare_rollouts(&mut self, rollouts: Vec<JournalRollout>) -> anyhow::Result<()> {
+    pub(crate) fn prepare_rollouts(
+        &mut self,
+        rollouts: Vec<JournalRollout>,
+    ) -> anyhow::Result<&[JournalRollout]> {
         self.rollouts = rollouts;
-        self.persist()
+        self.persist()?;
+        Ok(&self.rollouts)
     }
-    pub(crate) fn mark_rollouts_applied(&mut self, applied: &[PathBuf]) -> anyhow::Result<()> {
+    pub(crate) fn mark_rollouts_applied<'a>(
+        &mut self,
+        applied: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> anyhow::Result<()> {
+        let applied = applied
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         for rollout in &mut self.rollouts {
             rollout.applied = Some(applied.contains(&rollout.path));
+        }
+        self.persist()
+    }
+
+    pub(crate) fn restore_skipped_rollouts(
+        &mut self,
+        paths: &std::collections::HashSet<PathBuf>,
+    ) -> anyhow::Result<()> {
+        for rollout in self.rollouts.iter_mut().rev() {
+            if paths.contains(&rollout.path) && rollout.applied == Some(true) && !rollout.restored {
+                crate::provider_sync::restore_recovery_rollout(rollout)?;
+                rollout.restored = true;
+            }
         }
         self.persist()
     }
@@ -702,7 +782,27 @@ fn recovery_rollout_path(path: &Path, roots: &[PathBuf]) -> anyhow::Result<PathB
         .and_then(|name| name.to_str())
         .filter(|name| name.starts_with("rollout-") && crate::rollout::is_rollout(path))
         .ok_or_else(|| anyhow::anyhow!("unsupported journal rollout filename"))?;
-    let parent = std::fs::canonicalize(path.parent().unwrap())?;
+    // 归档时旧的日期目录也可能已经被移除。只允许补全已确认的受管根下的普通路径分量。
+    let parent = path.parent().unwrap();
+    let mut ancestor = parent;
+    let parent = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(existing) => {
+                let missing = parent.strip_prefix(ancestor)?;
+                anyhow::ensure!(
+                    missing
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                    "unsafe journal rollout directory"
+                );
+                break existing.join(missing);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     anyhow::ensure!(
         roots.iter().any(|root| parent.starts_with(root)),
         "journal rollout is outside managed session directories"
@@ -710,9 +810,13 @@ fn recovery_rollout_path(path: &Path, roots: &[PathBuf]) -> anyhow::Result<PathB
     let original = parent.join(name);
     let alternate = crate::rollout::alternate_compression_path(&original)
         .ok_or_else(|| anyhow::anyhow!("unsupported journal rollout filename"))?;
+    let mut found = None;
     for candidate in [&original, &alternate] {
         match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) if metadata.is_file() => return Ok(candidate.to_owned()),
+            Ok(metadata) if metadata.is_file() => {
+                anyhow::ensure!(found.is_none(), "ambiguous journal rollout compression");
+                found = Some(candidate.to_owned());
+            }
             Ok(_) => anyhow::bail!(
                 "journal rollout is not a regular file: {}",
                 candidate.display()
@@ -721,7 +825,29 @@ fn recovery_rollout_path(path: &Path, roots: &[PathBuf]) -> anyhow::Result<PathB
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(original)
+    if let Some(path) = found {
+        return Ok(path);
+    }
+    // 只在已验证的根内找同名、同物理分片，保留压缩格式。实际写入前还要在写锁下
+    // 复核会话身份、未压缩内容的前后镜像哈希和追加边界，不能按逻辑 ID 猜测当前叶片。
+    for root in roots {
+        let mut files = Vec::new();
+        crate::rollout::collect_files(root, &mut files)?;
+        for file in files {
+            if file.file_name() != original.file_name() && file.file_name() != alternate.file_name()
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                std::fs::canonicalize(&file)?.starts_with(root),
+                "archived journal rollout escapes managed session directories"
+            );
+            if found.replace(file).is_some() {
+                anyhow::bail!("ambiguous archived journal rollout");
+            }
+        }
+    }
+    Ok(found.unwrap_or(original))
 }
 
 fn where_clause(keys: &Row) -> (String, Vec<Value>) {

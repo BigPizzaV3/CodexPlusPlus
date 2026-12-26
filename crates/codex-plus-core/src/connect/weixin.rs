@@ -416,7 +416,7 @@ impl WeixinClient {
             bail!("微信回复缺少 context_token");
         }
         for chunk in chunk_text(text, MAX_REPLY_CHARS) {
-            self.send_text(to_user_id, &chunk, context_token).await?;
+            self.send_text(to_user_id, &chunk, context_token, &Uuid::new_v4().to_string()).await?;
             *text = &text[chunk.len()..];
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -530,17 +530,18 @@ impl WeixinClient {
         Ok(bytes)
     }
 
-    async fn send_text(
+    pub(super) async fn send_text(
         &self,
         to_user_id: &str,
         text: &str,
         context_token: &str,
+        client_id: &str,
     ) -> anyhow::Result<()> {
         let request_body = json!({
             "msg": {
                 "from_user_id": "",
                 "to_user_id": to_user_id,
-                "client_id": Uuid::new_v4().to_string(),
+                "client_id": client_id,
                 "message_type": 2,
                 "message_state": 2,
                 "item_list": [{

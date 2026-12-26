@@ -434,6 +434,244 @@ async fn replacing_a_queued_key_wakes_the_waiter_and_never_sends_old_credentials
 }
 
 #[tokio::test]
+async fn late_http_success_keeps_a_newer_rate_limit_or_auth_failure() {
+    use codex_plus_core::gateway::pipeline::GatewayUpstream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    for (status, expected) in [(429, "cooling"), (401, "key_disabled")] {
+        let upstream = MockServer::start().await;
+        let first = AtomicBool::new(true);
+        let received = Arc::new(tokio::sync::Notify::new());
+        let signal = received.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                if first.swap(false, Ordering::SeqCst) {
+                    signal.notify_one();
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(50))
+                        .set_body_json(json!({
+                            "id":"late","object":"chat.completion","model":"limited-model",
+                            "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+                        }))
+                } else {
+                    ResponseTemplate::new(status)
+                        .insert_header("retry-after", "120")
+                        .set_body_json(json!({"error":{"message":"rejected"}}))
+                }
+            })
+            .mount(&upstream)
+            .await;
+        let id = format!("kl-late-{status}");
+        let mut gateway = gateway(vec![provider(&id, &upstream.uri(), &["a"], KeyLimits::default())]);
+        gateway.key_policy.disable_on_auth_error = true;
+        let route = plan(&gateway, None);
+        let key = &route.candidates[0].key;
+        let slow = send(&route, None, Duration::from_secs(1));
+        tokio::pin!(slow);
+        // 第一条收到响应前暂停轮询，保证另一条请求先结算失败。
+        tokio::select! {
+            biased;
+            _ = received.notified() => {}
+            _ = &mut slow => panic!("第一条请求应先抵达上游"),
+        }
+        let failed = send(&route, None, Duration::from_secs(1)).await.unwrap();
+        assert!(matches!(failed.upstream, GatewayUpstream::Pipeline(r) if r.status_code == status));
+        let blocked = || key_pool::retry_blocked(key, "limited-model", Instant::now());
+        assert_eq!(blocked(), Some(expected));
+        let late = slow.await.unwrap();
+        assert!(matches!(late.upstream, GatewayUpstream::Pipeline(r) if r.status_code == 200));
+        assert_eq!(blocked(), Some(expected));
+        assert!(plan(&gateway, None).candidates.is_empty());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn in_flight_auth_failures_follow_the_sent_login_and_the_latest_policy() {
+    use codex_plus_core::gateway::store::GatewayStore;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    // 上游收到请求后再编辑，确保旧计划和已发送的凭据确实早于这次配置变更。
+    for (id, relogin, disable, expected) in [
+        ("kl-auth-valid", false, true, Some("key_disabled")),
+        ("kl-auth-policy", false, false, Some("cooling")),
+        ("kl-auth-relogin", true, true, None),
+    ] {
+        let upstream = MockServer::start().await;
+        let base_url = upstream.uri();
+        let mut source = provider(id, &base_url, &["a"], KeyLimits::default());
+        source.relay.upstream_base_url = base_url.clone();
+        source.proxy = "direct".into();
+        if relogin {
+            source.source = "login:copilot".into();
+            source.relay.api_keys.clear();
+            source.relay.active_api_key_id.clear();
+            source.relay.api_key.clear();
+            source.relay.auth_contents = json!({
+                "codex_plus_account": "copilot", "login": "fixture",
+                "copilot_token": "fixture-old", "expires_at_ms": u64::MAX / 2,
+                "api_base": base_url,
+            }).to_string();
+        }
+        let mut settings = gateway(vec![source]);
+        settings.key_policy.disable_on_auth_error = true;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(dir.path().join("gateway.json"));
+        store.save(&settings).unwrap();
+        let edit = store.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                edit.update(|settings| {
+                    if relogin {
+                        let mut auth: serde_json::Value =
+                            serde_json::from_str(&settings.providers[0].relay.auth_contents)?;
+                        auth["copilot_token"] = json!("fixture-new");
+                        assert!(settings.set_credential_auth(id, auth.to_string()));
+                    }
+                    settings.key_policy.disable_on_auth_error = disable;
+                    Ok(())
+                }).unwrap();
+                ResponseTemplate::new(401).set_body_json(json!({"error":{"code":"invalid_api_key"}}))
+            })
+            .mount(&upstream)
+            .await;
+        let before = plan(&store.load().unwrap(), None);
+        let outcome = send(&before, None, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(outcome.trace.attempts, 1);
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        let current = store.load().unwrap();
+        let key = &key_pool::expand_keys(&current.providers[0].relay)[0].key;
+        assert_eq!(key_pool::retry_blocked(key, "limited-model", Instant::now()), expected, "{id}");
+        if relogin {
+            assert_eq!(plan(&current, None).candidates.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_request_cannot_use_a_disconnected_agent_or_an_excluded_provider() {
+    use codex_plus_core::gateway::store::GatewayStore;
+
+    for disconnect in [true, false] {
+        let (base, seen) = mock_upstream().await;
+        let id = format!("kl-agent-edit-{disconnect}");
+        let mut source = provider(&id, &base, &["a"], limits(None, Some(1)));
+        source.relay.upstream_base_url = base;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(dir.path().join("gateway.json"));
+        store.save(&gateway(vec![source])).unwrap();
+        let old = plan(&store.load().unwrap(), None);
+        let first = &old.candidates[0];
+        let held = key_pool::try_acquire(&first.key, first.limits, Instant::now()).unwrap();
+        let pending = send(&old, None, Duration::from_secs(10));
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut pending).await.is_err());
+        store.update(|gateway| {
+            let binding = gateway.bindings.get_mut("claude").unwrap();
+            if disconnect {
+                binding.enabled = false;
+            } else {
+                binding.pool_exclude.push(id.clone());
+            }
+            Ok(())
+        }).unwrap();
+        drop(held);
+        assert!(tokio::time::timeout(Duration::from_secs(2), pending).await.unwrap().is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sticky_waiter_rechecks_preceding_subscription_policy_and_readings_before_using_api() {
+    use crate::common::OfficialLoopback;
+    use codex_plus_core::gateway::quota::{ProviderQuota, QuotaWindow, SubscriptionBlocked, record_for_relay};
+    use codex_plus_core::gateway::store::{GatewayGroup, GatewayStore, GroupMember, GroupMode, SubscriptionLimitAction as Action};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let official = wiremock::MockServer::start().await;
+    let fixture = OfficialLoopback::new(&official.uri());
+    for change_quota in [false, true] {
+        for action in [Action::Stop, Action::NextPermitted, Action::ApiFallback] {
+            let id = format!("kl-queue-{change_quota}-{action:?}").to_lowercase();
+            let sub_id = format!("{id}-sub");
+            let api_id = format!("{id}-api");
+            let (base, seen) = mock_upstream().await;
+            let mut sub = fixture.provider(&sub_id, "gpt-6.1-sol", action);
+            sub.key_concurrency = Some(1);
+            sub.subscription_policy.as_mut().unwrap().default_used_percent_limit = Some(75);
+            let mut api = provider(&api_id, &base, &["a"], limits(None, Some(1)));
+            api.relay.upstream_base_url = base;
+            let mut settings = gateway(vec![sub, api]);
+            settings.groups.push(GatewayGroup {
+                id: id.clone(),
+                name: id.clone(),
+                mode: GroupMode::InOrder,
+                members: vec![
+                    GroupMember { model: format!("{sub_id}/gpt-6.1-sol"), weight: 1 },
+                    GroupMember { model: format!("{api_id}/limited-model"), weight: 1 },
+                ],
+                ..Default::default()
+            });
+            let model = format!("group/{id}");
+            settings.bindings.get_mut("claude").unwrap().model.clone_from(&model);
+            let dir = tempfile::tempdir().unwrap();
+            let store = GatewayStore::at(dir.path().join("gateway.json"));
+            store.save(&settings).unwrap();
+            let settings = store.load().unwrap();
+            let resolve = || route::resolve_plan(&settings, &ToolId::Claude, &model, Some(&id)).unwrap();
+            let first = resolve();
+            assert_eq!(first.candidates[0].relay.id, sub_id);
+            route::remember_answer(&first, &first.candidates[1]);
+            let sticky = resolve();
+            assert_eq!(sticky.candidates[0].relay.id, api_id);
+            let hold = |index: usize| {
+                let candidate = &sticky.candidates[index];
+                key_pool::try_acquire(&candidate.key, candidate.limits, Instant::now()).unwrap()
+            };
+            let api_slot = hold(0);
+            let sub_slot = hold(1);
+            let pending = send(&sticky, Some(&id), Duration::from_secs(10));
+            tokio::pin!(pending);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut pending).await.is_err());
+            if change_quota {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                record_for_relay(&settings.provider(&sub_id).unwrap().relay, ProviderQuota {
+                    updated_at_ms: now,
+                    windows_complete: true,
+                    official_allowed: Some(true),
+                    windows: vec![QuotaWindow {
+                        window_minutes: Some(300),
+                        used_percent: 90.0,
+                        resets_at_ms: Some(now + 600_000),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            } else {
+                store.update(|gateway| {
+                    gateway.providers[0].subscription_policy.as_mut().unwrap()
+                        .default_used_percent_limit = Some(0);
+                    Ok(())
+                }).unwrap();
+            }
+            drop(api_slot);
+            let result = tokio::time::timeout(Duration::from_secs(2), pending).await.unwrap();
+            drop(sub_slot);
+            let allowed = action == Action::ApiFallback;
+            assert_eq!(seen.lock().unwrap().len(), usize::from(allowed), "{id}");
+            assert!(official.received_requests().await.unwrap().is_empty());
+            if allowed {
+                assert_eq!(result.unwrap().trace.relay_id, api_id);
+            } else {
+                let error = result.err().expect("应在发送前拦截");
+                assert_eq!(error.downcast_ref::<SubscriptionBlocked>().unwrap().action, action);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn saving_a_model_restriction_wakes_the_queue_and_blocks_the_old_plan() {
     use codex_plus_core::gateway::credentials::set_credential_settings;
     use codex_plus_core::gateway::store::{CredentialSettings, GatewayStore};

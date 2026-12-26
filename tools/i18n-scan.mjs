@@ -340,6 +340,10 @@ export function collectUsedKeys() {
     if (item.descriptionWhenEnhancementsOn) usedPlain.add(item.descriptionWhenEnhancementsOn);
     for (const option of item.options ?? []) usedPlain.add(option.label);
   }
+  for (const item of [...(catalog.builtins ?? []), ...(catalog.dataSettings ?? [])]) {
+    usedPlain.add(item.title);
+    usedPlain.add(item.description);
+  }
 
   return { usedPlain, usedTemplate, unresolvedArguments };
 }

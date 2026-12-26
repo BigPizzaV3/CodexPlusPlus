@@ -94,8 +94,9 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
         return;
       }
       search("");
-    } catch {
-      setError(zip ? t("无法读取 ZIP。请选择 ChatGPT 原始导出包，或解压后分批读取对话 JSON。")
+    } catch (reason) {
+      setError(reason === "index_too_large" ? t("索引最多包含 50000 条会话，大小上限为 16 MiB。请分批导入并分别保存。")
+        : zip ? t("无法读取 ZIP。请选择 ChatGPT 原始导出包，或解压后分批读取对话 JSON。")
         : t("无法识别对话文件，请选择 ChatGPT 导出的 conversations.json 或分卷文件。"));
     } finally {
       setLoading(false);
@@ -107,8 +108,9 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
     try {
       const written = await invoke<boolean>("save_chatgpt_index", { rows: chatHistorySnapshot(rows) });
       setSaved(written && currentChatHistory() === rows);
-    } catch {
-      setError(t("索引保存失败。请使用新的 JSON 文件名，并检查磁盘空间和写入权限。"));
+    } catch (reason) {
+      setError(reason === "index_too_large" ? t("索引最多包含 50000 条会话，大小上限为 16 MiB。请移除部分条目后再保存。")
+        : t("索引保存失败。请使用新的 JSON 文件名，并检查磁盘空间和写入权限。"));
     } finally {
       setLoading(false);
     }

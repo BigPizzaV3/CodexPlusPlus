@@ -3,6 +3,7 @@ export type MarketFilter = "all" | "installed" | "updates";
 
 export type MarketPlugin = {
   id: string;
+  source?: MarketSource;
   name: string;
   displayName: string;
   description: string;
@@ -23,6 +24,10 @@ export type MarketPlugin = {
   shortDescription?: string;
   iconUrl?: string;
   iconUrlDark?: string;
+  marketplaceName?: string;
+  /** 旧公开库映射到完整库后，实际安装的市场名可能与目录项不同。 */
+  installedConfigKey?: string;
+  uninstallPending?: boolean;
   installed: boolean;
   installedVersion: string;
   updateAvailable: boolean;
@@ -35,6 +40,8 @@ export type MarketResult = {
   repository: string;
   total: number;
   plugins: MarketPlugin[];
+  /** 未能唯一归入当前目录的本地安装，只在「已安装」里显示。 */
+  additionalInstalled?: MarketPlugin[];
   cached?: boolean;
   /** 索引的快照日期：目录是缓存仓库的快照，不是官方实时目录。 */
   updatedAt?: string;
@@ -109,6 +116,11 @@ export function pluginMarketConnector(plugin: MarketPlugin): MarketConnector {
 
 export type MarketCatalogs = Partial<Record<MarketSource, MarketResult>>;
 
+export function marketPluginConfigKey(plugin: MarketPlugin): string {
+  if (plugin.installed && plugin.installedConfigKey) return plugin.installedConfigKey;
+  return plugin.marketplaceName ? `${plugin.name}@${plugin.marketplaceName}` : "";
+}
+
 export function isPluginMarketSuccess(status: string): boolean {
   return status === "ok" || status === "success" || status === "warning";
 }
@@ -123,7 +135,7 @@ export function filterMarketPlugins(plugins: MarketPlugin[], query: string, filt
   return plugins.filter((plugin) => {
     if (filter === "installed" && !plugin.installed) return false;
     if (filter === "updates" && !plugin.updateAvailable) return false;
-    const text = [plugin.name, plugin.displayName, plugin.description, plugin.shortDescription ?? "", plugin.author, ...plugin.tags].join(" ").toLocaleLowerCase();
+    const text = [marketPluginConfigKey(plugin), plugin.name, plugin.displayName, plugin.description, plugin.shortDescription ?? "", plugin.author, ...plugin.tags].join(" ").toLocaleLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }
@@ -149,6 +161,9 @@ export function applyPluginInstallation(catalogs: MarketCatalogs, source: Market
       plugins: catalog.plugins.map((plugin) => plugin.id === installed.id ? {
         ...plugin,
         installed: installed.installed,
+        marketplaceName: installed.marketplaceName ?? plugin.marketplaceName,
+        installedConfigKey: installed.installed ? installed.installedConfigKey : undefined,
+        uninstallPending: installed.installed && installed.uninstallPending,
         installedVersion: installed.installedVersion,
         updateAvailable: installed.updateAvailable,
       } : plugin),

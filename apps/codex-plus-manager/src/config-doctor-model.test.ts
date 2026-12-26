@@ -19,6 +19,7 @@ import {
   OLLAMA_DOCS_URL,
   ollamaDocsUrl,
   presetFields,
+  sameDoctorEndpoint,
   savedPayload,
   sortFindings,
   sourceLabel,
@@ -26,6 +27,7 @@ import {
   summarize,
   summaryLine,
   summaryTotal,
+  updateDoctorEndpoint,
   type AiReport,
   type DoctorPreset,
   type DoctorSettings,
@@ -117,6 +119,18 @@ test("配置体检：保存带上来源，Key 留空不覆盖已存的 Key", () 
   assert.equal(savedPayload({ enabled: false, source: "custom", baseUrl: "", model: "", apiKey: " sk-1 " }).apiKey, "sk-1");
   const draft = draftFromSettings(settings({ hasKey: true, apiKeyMasked: "sk-••••1234", source: "local" }));
   assert.deepEqual(draft, { enabled: false, source: "local", baseUrl: "https://api.example.com/v1", model: "free-model", apiKey: "" });
+});
+
+test("配置体检：切换地址清空已输入的 Key，保存区分沿用与清除并校验版本", () => {
+  const draft = { ...draftFromSettings(settings({ hasKey: true }), "v1"), apiKey: "fixture" };
+  assert.equal(updateDoctorEndpoint(draft, draft.baseUrl + "/").apiKey, "fixture");
+  assert.equal(sameDoctorEndpoint(draft.baseUrl, draft.baseUrl.toUpperCase()), false);
+  const next = updateDoctorEndpoint(draft, "https://other.test/v1");
+  assert.equal(next.apiKey, "");
+  assert.equal(savedPayload(next).expectedRevision, "v1");
+  assert.equal("apiKey" in savedPayload(next), false);
+  assert.equal(savedPayload({ ...next, clearApiKey: true }).apiKey, "");
+  assert.equal(savedPayload({ ...next, apiKey: "second" }).apiKey, "second");
 });
 
 test("配置体检：来源三选一默认复用当前供应商，标签与说明来自后端整句", () => {
@@ -216,7 +230,7 @@ test("配置体检：面板按契约调用命令，本地体检不带 useAi，AI
   const panel = read("./ConfigDoctorPanel.tsx");
   assert.match(panel, /invoke<DoctorState>\("config_doctor_request", \{ action: "status" \}\)/, "进入时拉 status");
   assert.match(panel, /action: "save", payload: savedPayload\(target\)/);
-  assert.match(panel, /action: "run", payload: useAi \? \{ useAi: true \} : \{\}/, "本地体检不传 useAi");
+  assert.match(panel, /action: "run",\s*payload: useAi \? \{ useAi: true, expectedRevision: state\?\.revision \} : \{\}/, "AI 体检携带版本，本地体检不传 useAi");
   assert.match(panel, /id="app-settings-doctor"/, "卡片 id 必须以 app-settings- 开头，设置页才显示");
   assert.ok(!/safety|policy/i.test(panel));
 });

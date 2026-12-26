@@ -76,14 +76,16 @@ pub async fn speak(turn: DiscussionTurn) -> anyhow::Result<String> {
     let agent = ToolId::Codex;
     ensure!(available_models()?.contains(&turn.model), "请选择本地服务中已接入 Codex 的模型");
     tokio::time::timeout(Duration::from_secs(300), async {
+        let mut redaction = None;
         let (mut response, _slot) = server::open_responses_for_agent(
-            &agent, "/responses", &body.to_string(), None, Default::default(), None, None,
+            &agent, "/responses", &body.to_string(), None, Default::default(), None, None, &mut redaction,
         ).await.map_err(|_| anyhow::anyhow!("无法连接模型，请检查本地服务和供应商设置"))?;
         ensure!((200..300).contains(&response.status_code), "本轮请求失败，HTTP {}", response.status_code);
         let bytes = response.read_body().await.context("读取讨论回答失败")?;
         let (json, _) = crate::launcher::non_stream_body_to_responses(response.wire_api, &bytes, Some(&body))
             .map_err(|_| anyhow::anyhow!("无法解析模型回答"))?;
-        answer(&json)
+        let text = answer(&json)?;
+        Ok(if let Some(session) = redaction { session.restore_text(&text) } else { text })
     }).await.context("本轮讨论超过 5 分钟")?
 }
 

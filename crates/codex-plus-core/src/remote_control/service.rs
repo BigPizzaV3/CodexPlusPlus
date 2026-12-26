@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -119,7 +120,6 @@ pub struct RemoteService {
     ipc: Mutex<Option<Arc<IpcConnection>>>,
     sidecar: Mutex<Option<Arc<Sidecar>>>,
     followers: Mutex<HashMap<String, Arc<Follower>>>,
-    headless: Mutex<Option<Arc<Hub>>>,
     /// 每个会话消息中实际引用过的本地图片路径白名单（防止任意磁盘读取）。
     thread_images: std::sync::Mutex<HashMap<String, ThreadImages>>,
     /// 未显式传名的新会话，待首条消息落地后生成标题（不触碰旧会话与显式/手动标题）。
@@ -139,7 +139,6 @@ impl RemoteService {
             ipc: Mutex::new(None),
             sidecar: Mutex::new(None),
             followers: Mutex::new(HashMap::new()),
-            headless: Mutex::new(None),
             thread_images: std::sync::Mutex::new(HashMap::new()),
             auto_title_pending: std::sync::Mutex::new(HashMap::new()),
             projects: Mutex::new(None),
@@ -296,43 +295,37 @@ impl RemoteService {
         let sidecar = Sidecar::start(&cli, &self.config.codex_home).await?;
         self.changes.sidecar(sidecar.events());
         *slot = Some(sidecar.clone());
-        // 换了进程：之前的后台会话都不在它上面了。
-        self.headless.lock().await.take();
         Ok(sidecar)
-    }
-
-    /// 后台执行的分发器（和只读侧车用同一个 app-server 进程）。
-    async fn headless(&self) -> anyhow::Result<Arc<Hub>> {
-        let sidecar = self.sidecar().await?;
-        let mut slot = self.headless.lock().await;
-        if let Some(hub) = slot.as_ref() {
-            return Ok(hub.clone());
-        }
-        let hub = Hub::new(&sidecar);
-        *slot = Some(hub.clone());
-        Ok(hub)
     }
 
     /// 已有的后台会话（不新建）。
     async fn headless_session(&self, thread_id: &str) -> Option<Arc<HeadlessSession>> {
-        let hub = self.headless.lock().await.clone()?;
+        let hub = self.sidecar.lock().await.as_ref()?.headless.get()?.clone();
         hub.get(thread_id).await.filter(|session| session.is_alive())
     }
 
     /// 取（或建）一个后台会话。新建只读历史、不拿锁；开一轮时才拿。
     pub async fn ensure_headless(&self, thread_id: &str) -> anyhow::Result<Arc<HeadlessSession>> {
-        let hub = self.headless().await?;
+        let sidecar = self.sidecar().await?;
+        let hub = Hub::new(&sidecar);
         if let Some(session) = hub.get(thread_id).await.filter(|session| session.is_alive()) {
             return Ok(session);
         }
-        let sidecar = self.sidecar().await?;
         let thread = sidecar.read_thread(thread_id).await?;
-        if thread.is_null() {
-            bail!("找不到这个会话");
-        }
+        anyhow::ensure!(thread["id"] == thread_id, "找不到这个会话");
         let session = HeadlessSession::new(&sidecar, &thread)?;
-        hub.insert(session.clone()).await;
+        let session = hub.insert(session).await;
+        anyhow::ensure!(session.is_alive(), "后台执行进程已退出");
         Ok(session)
+    }
+
+    /// 返回视图前刷新已放锁的共享会话。首次创建本身就读过历史。
+    async fn headless_for_view(&self, thread_id: &str) -> anyhow::Result<Arc<HeadlessSession>> {
+        if let Some(session) = self.headless_session(thread_id).await {
+            session.refresh_if_idle().await?;
+            return Ok(session);
+        }
+        self.ensure_headless(thread_id).await
     }
 
     /// 新版直接订阅桌面；断线后由客户端重连，重新选择来源。
@@ -346,7 +339,7 @@ impl RemoteService {
         if let Some(follower) = self.follower(thread_id).await? {
             return Ok(StreamSource::Desktop(follower));
         }
-        Ok(StreamSource::Background(self.ensure_headless(thread_id).await?))
+        Ok(StreamSource::Background(self.headless_for_view(thread_id).await?))
     }
 
     /// Codex 桌面的调试端口（桌面镜像用）。
@@ -417,24 +410,63 @@ impl RemoteService {
         self.find_threads(cursor, "", false).await
     }
 
+    async fn thread_page(&self, cursor: Option<&str>, term: &str, archived: bool, titles: bool) -> anyhow::Result<Value> {
+        let mut params = json!({"cursor":cursor,"archived":archived,"limit":50});
+        if !term.is_empty() {
+            params["searchTerm"] = json!(term);
+        }
+        let mut desktop_params = params.clone();
+        if titles {
+            desktop_params["titleSearch"] = json!(true);
+        }
+        let method = if term.is_empty() || titles { "thread/list" } else { "thread/search" };
+        let result = match self.desktop_call("list", desktop_params).await? {
+            Some(result) => result,
+            None => self.sidecar().await?.call(method, params).await?,
+        };
+        anyhow::ensure!(result["data"].is_array(), "原生会话列表格式错误");
+        Ok(result)
+    }
+
     pub(super) async fn find_threads(&self, cursor: Option<&str>, query: &str, archived: bool) -> anyhow::Result<Value> {
+        const SEARCH_PREFIX: &str = "rc-search-v1.";
         let term = query.trim();
         anyhow::ensure!(term.len() <= 4096, "搜索内容过长");
-        let mut params = json!({"cursor":cursor,"archived":archived,"limit":50});
-        let method = if term.is_empty() { "thread/list" } else {
-            params["searchTerm"] = json!(term);
-            "thread/search"
+        let cursor = cursor.filter(|s| !s.is_empty());
+        // 标题和正文各有独立的原生游标。旧版裸游标只代表正文，已耗尽的一侧不能从头再查。
+        let (title_cursor, text_cursor): (Option<String>, Option<String>) = match cursor
+            .filter(|_| !term.is_empty())
+            .and_then(|s| s.strip_prefix(SEARCH_PREFIX))
+        {
+            Some(value) => {
+                let bytes = URL_SAFE_NO_PAD.decode(value).context("无效的搜索游标")?;
+                serde_json::from_slice(&bytes).context("无效的搜索游标")?
+            }
+            None => (None, cursor.map(str::to_owned)),
         };
-        let result = match self.desktop_call("list", params.clone()).await? {
-            Some(result) => result,
-            None => self.sidecar().await?.call(method, params.clone()).await?,
+        let text = if cursor.is_none() || text_cursor.is_some() {
+            Some(self.thread_page(text_cursor.as_deref(), term, archived, false).await?)
+        } else {
+            None
+        };
+        let titles = if !term.is_empty() && (cursor.is_none() || title_cursor.is_some()) {
+            match self.thread_page(title_cursor.as_deref(), term, archived, true).await {
+                Ok(page) => Some(page),
+                // 旧执行端可能不支持标题搜索，首屏仍可展示正文。
+                Err(_) if cursor.is_none() => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
         };
         // 会话所属的项目只用来分组和显示名字。桌面端记的归属每次都读：桌面上挪了会话，下一页就能跟上。
         let catalog = self.catalog().await;
         let assigned = super::projects::assigned_roots(&self.config.codex_home);
         let row_json = |result: &Value, row: &Value, content_hit: bool| {
             let thread = if content_hit { row.get("thread")? } else { row };
-            if thread["ephemeral"] == true { return None; }
+            if thread["ephemeral"] == true || thread["archived"].as_bool().is_some_and(|value| value != archived) {
+                return None;
+            }
             let id = thread["id"].as_str()?;
             Some(json!({
                 "id":id,
@@ -451,29 +483,27 @@ impl RemoteService {
             }))
         };
         let mut threads = Vec::new();
-        // 原生全文搜索只匹配正文；第一页再按标题查一次，标题命中的排在前面。标题查询失败不影响正文结果。
-        if !term.is_empty() && cursor.is_none() {
-            let mut title_params = params.clone();
-            title_params["titleSearch"] = json!(true);
-            let title_hits = match self.desktop_call("list", title_params).await {
-                Ok(Some(found)) => Some(found),
-                Ok(None) => match self.sidecar().await {
-                    Ok(sidecar) => sidecar.call("thread/list", params.clone()).await.ok(),
-                    Err(_) => None,
-                },
-                Err(_) => None,
-            };
-            if let Some(found) = title_hits {
-                threads.extend(found["data"].as_array().into_iter().flatten().filter_map(|row| row_json(&found, row, false)));
+        let mut seen = HashSet::new();
+        for (page, content_hit) in [(&titles, false), (&text, !term.is_empty())] {
+            let Some(page) = page else { continue };
+            for row in page["data"].as_array().into_iter().flatten() {
+                if let Some(item) = row_json(page, row, content_hit) {
+                    if seen.insert(item["id"].as_str().unwrap_or_default().to_owned()) { threads.push(item); }
+                }
             }
         }
-        let mut seen: std::collections::HashSet<String> = threads.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
-        for row in result["data"].as_array().context("原生会话列表格式错误")? {
-            if let Some(item) = row_json(&result, row, !term.is_empty()) {
-                if seen.insert(item["id"].as_str().unwrap_or_default().to_owned()) { threads.push(item); }
-            }
-        }
-        Ok(json!({ "threads": threads, "nextCursor": result.get("nextCursor") }))
+        let next = |page: &Option<Value>, before: Option<&str>| {
+            page.as_ref()?["nextCursor"].as_str().filter(|s| !s.is_empty() && Some(*s) != before).map(str::to_owned)
+        };
+        let title_next = next(&titles, title_cursor.as_deref());
+        let text_next = next(&text, text_cursor.as_deref());
+        let next_cursor = if title_next.is_some() || (!term.is_empty() && text_next.as_deref().is_some_and(|s| s.starts_with(SEARCH_PREFIX))) {
+            let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(title_next, text_next))?);
+            Some(format!("{SEARCH_PREFIX}{encoded}"))
+        } else {
+            text_next
+        };
+        Ok(json!({ "threads": threads, "nextCursor": next_cursor }))
     }
 
     /// 已在跟随且仍有效的会话；否则尝试跟随（不会让桌面打开它）。
@@ -511,6 +541,7 @@ impl RemoteService {
         }
         if let Some(session) = self.headless_session(thread_id).await {
             if session.owns_work().await {
+                session.refresh_if_idle().await?;
                 return session.earlier(before).await;
             }
         }
@@ -538,6 +569,7 @@ impl RemoteService {
         // 后台正在跑（或刚跑完还没放锁）时用它的实时视图；否则读磁盘上的历史。
         if let Some(session) = self.headless_session(thread_id).await {
             if session.owns_work().await {
+                session.refresh_if_idle().await?;
                 return Ok(session.view().await);
             }
         }
@@ -588,12 +620,10 @@ impl RemoteService {
 
     async fn release_background(&self, thread_id: &str) -> anyhow::Result<()> {
         if let Some(session) = self.headless_session(thread_id).await {
-            if session.is_running().await {
-                bail!("这个会话正在后台运行，等它跑完再在桌面打开");
-            }
-            session.stop().await;
-            if let Some(hub) = self.headless.lock().await.clone() {
-                hub.remove(thread_id).await;
+            session.stop().await?;
+            let hub = self.sidecar.lock().await.as_ref().and_then(|sidecar| sidecar.headless.get().cloned());
+            if let Some(hub) = hub {
+                hub.remove_if_current(&session).await;
             }
         }
         Ok(())
@@ -716,7 +746,7 @@ impl RemoteService {
             if let Some(value) = desktop.call("send", json!({ "threadId": thread_id, "input": input })).await? {
                 // 先前后台已放锁，但手机可能仍订阅着旧来源。通知其重新连接。
                 if let Some(session) = self.headless_session(thread_id).await {
-                    if !session.owns_work().await { session.stop().await; }
+                    if !session.owns_work().await { let _ = session.stop().await; }
                 }
                 self.maybe_apply_auto_title(thread_id, text, attachments).await;
                 return Ok(value);
@@ -732,11 +762,7 @@ impl RemoteService {
             return Ok(value);
         }
         let session = self.ensure_headless(thread_id).await?;
-        let value = if session.is_running().await {
-            json!({ "kind": "steer", "result": session.steer(input).await? })
-        } else {
-            json!({ "kind": "start", "background": true, "result": session.start_turn(input).await? })
-        };
+        let value = session.send(input).await?;
         self.maybe_apply_auto_title(thread_id, text, attachments).await;
         Ok(value)
     }
@@ -784,7 +810,7 @@ impl RemoteService {
         let follower = match self.follower(thread_id).await? {
             Some(follower) => follower,
             None if change.collaboration_mode.as_deref().is_none_or(headless_supports) => {
-                let session = self.ensure_headless(thread_id).await?;
+                let session = self.headless_for_view(thread_id).await?;
                 session.apply_settings(&change).await?;
                 return Ok(session.view().await);
             }
@@ -880,12 +906,14 @@ impl RemoteService {
         for (_, follower) in self.followers.lock().await.drain() {
             follower.stop().await;
         }
-        if let Some(hub) = self.headless.lock().await.take() {
-            for session in hub.drain().await {
-                session.stop().await;
-            }
-        }
         if let Some(sidecar) = self.sidecar.lock().await.take() {
+            if let Some(hub) = sidecar.headless.get() {
+                for session in hub.drain().await {
+                    if session.stop().await.is_err() {
+                        session.invalidate();
+                    }
+                }
+            }
             sidecar.shutdown();
         }
         self.ipc.lock().await.take();

@@ -111,6 +111,25 @@ command = "other"
     (temp, manager, entry, skill)
 }
 
+#[test]
+fn legacy_disabled_flag_matches_mcp_list_and_invalidates_installer_preview() {
+    let (_temp, manager, _, _) = rea_fixture();
+    let config = manager.codex_home.join("config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let mut revisions = Vec::new();
+    for disabled in [true, false] {
+        let text = original.replace("enabled = false", &format!("disabled = {disabled}"));
+        fs::write(&config, &text).unwrap();
+        let info = manager.skill_installer(REA, None).unwrap();
+        let entries = crate::relay_config::list_context_entries_from_common_config(&text).unwrap();
+        let server = entries.mcp_servers.iter().find(|entry| entry.id == "rea").unwrap();
+        assert_eq!(info.enabled, !disabled);
+        assert_eq!(info.enabled, server.enabled);
+        revisions.push(info.revision);
+    }
+    assert_ne!(revisions[0], revisions[1]);
+}
+
 fn scoped_package(root: &Path, version: &str) -> (PathBuf, PathBuf) {
     let modules = root.join(version).join("node_modules");
     let package = modules.join("@sample/docs-server");

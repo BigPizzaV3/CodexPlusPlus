@@ -2,18 +2,17 @@
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate};
 use crate::rollout::{self, RolloutOwner};
+use crate::whale_usage::UsageStream;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, Metadata, ReadDir};
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, ReadDir};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const READ_BUDGET: u64 = 8 * 1024 * 1024;
 const FILE_READ_BUDGET: u64 = 512 * 1024;
-const MAX_LINE: usize = 256 * 1024;
 const MAX_FILES: usize = 4096;
 const MAX_RECORDS: usize = 20_000;
 const MAX_TOTAL_RECORDS: usize = 100_000;
@@ -51,11 +50,11 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct Tokens {
-    input_tokens: u64,
-    cached_input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
+pub(crate) struct Tokens {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
     reasoning_output_tokens: Option<u64>,
 }
 impl Tokens {
@@ -68,7 +67,7 @@ impl Tokens {
             reasoning_output_tokens: None,
         }
     }
-    fn parse(value: &Value) -> Option<Self> {
+    pub(crate) fn parse(value: &Value) -> Option<Self> {
         let mut tokens = Self::new(
             value["input_tokens"].as_u64()?,
             value["cached_input_tokens"].as_u64().unwrap_or(0),
@@ -95,7 +94,7 @@ impl Tokens {
         );
         self.reasoning_output_tokens = reasoning;
     }
-    fn delta(self, before: Self) -> Self {
+    pub(crate) fn delta(self, before: Self) -> Self {
         let mut tokens = Self::new(
             self.input_tokens.saturating_sub(before.input_tokens),
             self.cached_input_tokens
@@ -446,7 +445,7 @@ impl HistoryIndex {
             self.last_scan = Some(Instant::now());
         }
         // 续接文件可早于主表登记出现。补查归属时保留已有目录扫描进度。
-        if refresh_files || self.files.values().any(|file| !file.verified && file.session.is_some()) {
+        if refresh_files || self.files.values().any(|file| file.unreadable) {
             match rollout::recorded_owners(home) {
                 Ok(owners) => {
                     self.owners = owners;
@@ -508,43 +507,42 @@ impl HistoryIndex {
         }
         // 已删除的会话应从统计移除。无法访问的文件保留未知标记，避免把错误当成零。
         self.files.retain(|path, _| !matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
-        let paths: Vec<_> = self.files.keys().cloned().collect();
+        let mut paths: Vec<_> = self.files.keys().cloned().collect();
         if paths.is_empty() {
             return;
         }
+        // 登记的是逻辑会话的当前片。先从它验证祖先，以免把中间片的物理 UUID 当成独立会话。
+        paths.sort_by_key(|path| !self.owners.contains_key(path));
+        let layout = rollout::HistoryIndex::new(paths.iter().cloned());
+        let mut covered = self.covered_paths();
         let mut budget = READ_BUDGET;
         let start = self.next_file;
         for step in 0..paths.len() {
             let position = (start + step) % paths.len();
-            let file = self.files.get_mut(&paths[position]).unwrap();
-            let compressed = rollout::compressed(&paths[position]);
-            let allowed = if compressed { budget } else { budget.min(FILE_READ_BUDGET) };
-            let valid = fs::canonicalize(&paths[position]).ok().is_some_and(|path| {
-                path == paths[position] && self.roots.iter().any(|root| path.starts_with(root))
-            }) && fs::symlink_metadata(&paths[position])
-                .ok()
-                .is_some_and(|meta| meta.file_type().is_file());
-            if !valid {
-                file.unreadable = true;
+            let path = &paths[position];
+            if covered.contains(path) {
                 continue;
             }
-            let expected_id = match self.owners.get(&paths[position]) {
+            let file = self.files.get_mut(path).unwrap();
+            let expected_id = match self.owners.get(path) {
                 Some(RolloutOwner::Known(id)) => crate::whale_usage::normalize_session_id(id),
                 Some(RolloutOwner::Ambiguous) => None,
-                _ => rollout_id(&paths[position]),
+                _ => rollout_id(path),
             };
-            if file.expected_id != expected_id {
-                *file = FileIndex::new();
-            }
-            match file.read(&paths[position], allowed, expected_id) {
-                Ok(consumed) => budget = budget.saturating_sub(consumed),
+            let result = expected_id.as_deref().ok_or_else(|| anyhow::anyhow!("会话归属不明"))
+                .and_then(|id| file.read(path, id, &layout, &self.owners, budget));
+            match result {
+                Ok(consumed) => {
+                    budget = budget.saturating_sub(consumed);
+                    covered.extend(file.stream.parents().map(Path::to_owned));
+                }
                 Err(_) => {
+                    *file = FileIndex::new();
                     file.unreadable = true;
-                    file.decoder = None;
                 }
             }
             // 只保留一个跨查询的解压器，下一次从尚未读完的分片继续。
-            if file.decoder.is_some() {
+            if file.stream.decoding() {
                 self.next_file = position;
                 break;
             }
@@ -572,19 +570,24 @@ impl HistoryIndex {
             }
         }
     }
+    fn covered_paths(&self) -> HashSet<PathBuf> {
+        self.files.values()
+            .flat_map(|file| file.stream.parents().map(Path::to_owned))
+            .collect()
+    }
+
     fn response(&self, query: &Query, today: NaiveDate, now: i64) -> Value {
-        // 原件与归档副本按物理分片去重，同一会话的不同续接段都参与轮次汇总。
+        // 父片已按有效前缀计入叶片。原件与归档副本再按物理分片去重。
+        let covered = self.covered_paths();
         let mut effective = BTreeMap::<String, &FileIndex>::new();
-        for (path, file) in self.files.iter().filter(|(_, f)| f.verified) {
+        for (path, file) in self.files.iter().filter(|(path, f)| f.verified && !covered.contains(*path)) {
             // 老文件名可能没有 UUID。只有主表也登记了该逻辑会话，才会通过 verified。
             let id = rollout_id(path).unwrap_or_else(|| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 format!("{}:{}", file.session.as_deref().unwrap_or(""), name.trim_end_matches(".zst"))
             });
-            if effective.get(&id).is_none_or(|old| {
-                file.modified > old.modified
-                    || file.modified == old.modified && file.offset > old.offset
-            }) {
+            let revision = |file: &FileIndex| file.stream.leaf_stamp().map(|stamp| (stamp.modified, stamp.len));
+            if effective.get(&id).is_none_or(|old| revision(file) > revision(old)) {
                 effective.insert(id, file);
             }
         }
@@ -597,14 +600,17 @@ impl HistoryIndex {
         let mut indexed = 0;
         let mut incomplete_records = false;
         let mut archived_records = 0;
-        for file in self.files.values() {
-            if file.catching_up || file.unreadable || !file.verified {
+        for (path, file) in &self.files {
+            if covered.contains(path) {
+                indexed += 1;
+                continue;
+            }
+            if file.stream.catching_up || file.unreadable || !file.verified {
                 pending += 1;
             } else {
                 indexed += 1;
             }
-            incomplete_records |=
-                file.truncated || file.invalid_usage || file.pending.len() > 0 || file.skipping;
+            incomplete_records |= file.stream.incomplete || file.stream.has_pending_line();
             if effective
                 .iter()
                 .any(|candidate| std::ptr::eq(*candidate, file))
@@ -911,27 +917,15 @@ impl HistoryIndex {
 
 struct FileIndex {
     session: Option<String>,
-    expected_id: Option<String>,
     verified: bool,
-    previous: Option<Tokens>,
+    stream: UsageStream,
     current_model: Option<String>,
     current_turn: Option<String>,
     records: VecDeque<Record>,
     archived_all: BTreeMap<String, Archived>,
     archived_days: BTreeMap<(NaiveDate, String), Archived>,
     undated_archived: usize,
-    offset: u64,
-    compressed_bytes: Option<u64>,
-    decoder: Option<zstd::stream::read::Decoder<'static, std::io::BufReader<File>>>,
-    pending: Vec<u8>,
-    skipping: bool,
-    identity: Option<(u64, u64)>,
-    created: Option<SystemTime>,
-    modified: Option<SystemTime>,
-    catching_up: bool,
-    truncated: bool,
     unreadable: bool,
-    invalid_usage: bool,
     rate_limits: Vec<Value>,
     limits_observed: i64,
     plan_type: Option<String>,
@@ -940,115 +934,44 @@ impl FileIndex {
     fn new() -> Self {
         Self {
             session: None,
-            expected_id: None,
             verified: false,
-            previous: None,
+            stream: UsageStream::default(),
             current_model: None,
             current_turn: None,
             records: VecDeque::new(),
             archived_all: BTreeMap::new(),
             archived_days: BTreeMap::new(),
             undated_archived: 0,
-            offset: 0,
-            compressed_bytes: None,
-            decoder: None,
-            pending: Vec::new(),
-            skipping: false,
-            identity: None,
-            created: None,
-            modified: None,
-            catching_up: true,
-            truncated: false,
             unreadable: false,
-            invalid_usage: false,
             rate_limits: Vec::new(),
             limits_observed: i64::MIN,
             plan_type: None,
         }
     }
-    fn read(&mut self, path: &Path, budget: u64, expected_id: Option<String>) -> std::io::Result<u64> {
-        let before = fs::symlink_metadata(path)?;
-        if !before.file_type().is_file() || fs::canonicalize(path)? != path {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "rollout path changed",
-            ));
-        }
-        let mut file = File::open(path)?;
-        let meta = file.metadata()?;
-        if file_identity(&meta) != file_identity(&before) || fs::canonicalize(path)? != path {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "rollout identity changed",
-            ));
-        }
-        let identity = file_identity(&meta);
-        let created = meta.created().ok();
-        let modified = meta.modified().ok();
-        let compressed = rollout::compressed(path);
-        let content_changed = if compressed {
-            self.compressed_bytes != Some(meta.len()) || self.modified != modified || self.unreadable
-        } else {
-            meta.len() < self.offset || meta.len() == self.offset && self.modified != modified
-        };
-        if content_changed
-            || self.offset > 0
-                && (self.identity != identity || self.created != created)
-        {
+
+    fn read(
+        &mut self,
+        path: &Path,
+        id: &str,
+        layout: &rollout::HistoryIndex,
+        owners: &HashMap<PathBuf, RolloutOwner>,
+        budget: u64,
+    ) -> anyhow::Result<u64> {
+        let mut stream = std::mem::take(&mut self.stream);
+        if stream.prepare(id, path, || layout.resolve(id, path))? {
             *self = Self::new();
+            self.session = Some(id.to_owned());
         }
-        self.expected_id = expected_id;
-        self.identity = identity;
-        self.created = created;
-        self.modified = modified;
-        self.unreadable = false;
-        let mut bytes = Vec::new();
-        if compressed {
-            self.compressed_bytes = Some(meta.len());
-            if self.catching_up {
-                if self.decoder.is_none() {
-                    self.decoder = Some(zstd::stream::read::Decoder::new(file)?);
-                }
-                self.decoder.as_mut().unwrap().take(budget).read_to_end(&mut bytes)?;
-                self.catching_up = bytes.len() as u64 == budget;
-                if !self.catching_up {
-                    self.decoder = None;
-                }
-            }
-        } else {
-            file.seek(SeekFrom::Start(self.offset))?;
-            file.take(budget).read_to_end(&mut bytes)?;
-            self.catching_up = self.offset + (bytes.len() as u64) < meta.len();
-        }
-        self.offset += bytes.len() as u64;
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if !self.skipping {
-                if self.pending.len() + part.len() <= MAX_LINE {
-                    self.pending.extend_from_slice(part);
-                } else {
-                    self.pending.clear();
-                    self.skipping = true;
-                    self.invalid_usage = true;
-                }
-            }
-            if part.last() == Some(&b'\n') {
-                if !self.skipping {
-                    let line = std::mem::take(&mut self.pending);
-                    self.accept(&line);
-                }
-                self.pending.clear();
-                self.skipping = false;
+        for parent in stream.parents() {
+            if let Some(owner) = owners.get(parent) {
+                anyhow::ensure!(matches!(owner, RolloutOwner::Known(actual) if actual == id), "前序分片归属冲突");
             }
         }
-        // 压缩流到达完整帧末尾后，最后一条 JSON 不一定带换行。
-        if compressed && !self.catching_up && !self.pending.is_empty()
-            && serde_json::from_slice::<Value>(&self.pending).is_ok()
-        {
-            let line = std::mem::take(&mut self.pending);
-            self.accept(&line);
-        }
-        // 追平前不按年龄归档：同一历史轮次可能跨越两次读取预算。
-        if !self.catching_up {
+        let allowed = if stream.compressed() { budget } else { budget.min(FILE_READ_BUDGET) };
+        let consumed = stream.read(allowed, |event, delta| self.accept(event, delta))?;
+        self.stream = stream;
+        // 追平前不按年龄归档：同一历史轮次可能跨越两次读取预算或多个物理分片。
+        if !self.stream.catching_up {
             let cutoff = Local::now().date_naive() - ChronoDuration::days(89);
             let mut retained = VecDeque::new();
             while let Some(record) = self.records.pop_front() {
@@ -1061,9 +984,8 @@ impl FileIndex {
             self.records = retained;
         }
         let daily_cutoff = Local::now().date_naive() - ChronoDuration::days(364);
-        self.archived_days
-            .retain(|(day, _), _| *day >= daily_cutoff);
-        Ok(bytes.len() as u64)
+        self.archived_days.retain(|(day, _), _| *day >= daily_cutoff);
+        Ok(consumed)
     }
     fn archive_record(&mut self, record: Record) {
         let model = record.model.clone().unwrap_or_default();
@@ -1082,18 +1004,12 @@ impl FileIndex {
             self.undated_archived += 1;
         }
     }
-    fn accept(&mut self, line: &[u8]) {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            return;
-        };
+    fn accept(&mut self, event: &Value, delta: Option<Tokens>) {
         let kind = event["type"].as_str().unwrap_or("");
         let payload = &event["payload"];
         if kind == "session_meta" {
-            if self.session.is_none() {
-                self.session = rollout::session_meta_id(&event)
-                    .and_then(crate::whale_usage::normalize_session_id);
-                self.verified = self.session.is_some() && self.session == self.expected_id;
-            }
+            self.verified = rollout::session_meta_id(event)
+                .and_then(crate::whale_usage::normalize_session_id) == self.session;
             return;
         }
         if !self.verified {
@@ -1214,20 +1130,9 @@ impl FileIndex {
                     .map(str::to_owned);
             }
         }
-        let Some(next) = Tokens::parse(&payload["info"]["total_token_usage"]) else {
+        let Some(delta) = delta else {
             return;
         };
-        let delta = match self.previous {
-            Some(before)
-                if next.input_tokens < before.input_tokens
-                    || next.output_tokens < before.output_tokens =>
-            {
-                Tokens::parse(&payload["info"]["last_token_usage"]).unwrap_or(next)
-            }
-            Some(before) => next.delta(before),
-            None => next,
-        };
-        self.previous = Some(next);
         if delta.total_tokens == 0 && self.records.back().is_some_and(|r| r.usage.is_some()) {
             return;
         }
@@ -1312,16 +1217,6 @@ fn parse_limits(value: &Value, observed: Option<i64>) -> Vec<Value> {
         })
         .collect()
 }
-#[cfg(unix)]
-fn file_identity(meta: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
-}
-#[cfg(not(unix))]
-fn file_identity(_: &Metadata) -> Option<(u64, u64)> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,6 +1268,143 @@ mod tests {
             now.to_rfc3339(),
             (now - ChronoDuration::days(2)).to_rfc3339(),
         )
+    }
+
+    fn segment(time: &str, turn: &str, total: u64, last: u64, base: Option<(&str, u64, usize)>) -> String {
+        let mut header = json!({"type":"session_meta","payload":{"id":A}});
+        if let Some((id, end, bytes)) = base {
+            header["payload"]["history_base"] = json!({
+                "thread_id":id, "end_ordinal_exclusive":end, "end_byte_offset":bytes
+            });
+        }
+        let mut usage = tokens(time, total, 0, 0);
+        usage["payload"]["info"]["last_token_usage"] =
+            json!({"input_tokens":last,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0});
+        format!("{header}\r\n{}\r\n{usage}\r\n", context(time, "model", turn))
+    }
+
+    fn register(f: &Fixture, leaf: &Path) -> crate::SQLiteStorageAdapter {
+        let db_path = f.temp.path().join("state_5.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)").unwrap();
+        let relative = leaf.strip_prefix(f.temp.path()).unwrap();
+        db.execute("INSERT INTO threads VALUES (?1, ?2)", [A, relative.to_str().unwrap()]).unwrap();
+        crate::SQLiteStorageAdapter::new(&db_path, crate::BackupStore::new(f.temp.path().join("backups")))
+            .with_codex_home(f.temp.path())
+    }
+
+    fn summary(adapter: &crate::SQLiteStorageAdapter) -> Value {
+        let session = codex_plus_core::models::SessionRef::new(A, "test").unwrap();
+        crate::whale_usage::session_summary(adapter, &session)
+    }
+
+    #[test]
+    fn verified_prefixes_share_a_baseline_across_days_turns_and_counter_resets() {
+        const C: &str = "019a11b9-193d-7c32-a71e-ae11fd3be781";
+        for (compressed, reset, third, same_turn) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (false, false, false, true),
+        ] {
+            let f = Fixture::new();
+            let (now, old) = times();
+            let dir = f.temp.path().join("sessions");
+            fs::create_dir_all(&dir).unwrap();
+            let write = |physical: &str, text: &str| {
+                let path = dir.join(format!("rollout-{physical}.jsonl"));
+                if compressed {
+                    fs::write(path.with_extension("jsonl.zst"), zstd::encode_all(text.as_bytes(), 1).unwrap()).unwrap();
+                } else {
+                    fs::write(&path, text).unwrap();
+                }
+                path
+            };
+            let first = segment(if same_turn { &now } else { &old }, "one", 100, 100, None);
+            write(A, &format!("{first}{}\n", tokens(&now, 999, 0, 0)));
+            let second = segment(&now, if same_turn { "one" } else { "two" },
+                if reset { 40 } else { 140 }, 40, Some((A, 3, first.len())));
+            let mut leaf = write(B, &second);
+            if third {
+                let last = segment(&now, "three", if reset { 30 } else { 170 }, 30, Some((B, 6, second.len())));
+                leaf = write(C, &last);
+            }
+            let adapter = register(&f, &leaf);
+            for _ in 0..2 {
+                let report = f.query(json!({}));
+                let single = summary(&adapter);
+                assert_eq!(report["complete"], true, "{report}");
+                assert_eq!(single["status"], "ok", "{single}");
+                let total = if third { 170 } else { 140 };
+                let today = if same_turn { total } else { total - 100 };
+                assert_eq!(report["periods"]["all"]["usage"]["totalTokens"], total);
+                assert_eq!(report["periods"]["today"]["usage"]["totalTokens"], today);
+                assert_eq!(single["total"]["totalTokens"], total);
+                assert_eq!(single["today"]["totalTokens"], today);
+                assert_eq!(single["lastTurn"]["usage"]["totalTokens"], if third { 30 } else { today });
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_parent_records_preserve_the_original_byte_and_ordinal_boundaries() {
+        for compressed in [false, true] {
+            let fixture = Fixture::new();
+            let (now, old) = times();
+            let parent = fixture.write(A, &[]);
+            let mut first = segment(&old, "one", 100, 100, None);
+            let message = json!({"type":"response_item","payload":{"type":"message","text":"x".repeat(300_000)}});
+            first.push_str(&format!("{message}\r\n"));
+            let full = format!("{first}{}\n", tokens(&now, 888, 0, 0));
+            if compressed {
+                fs::write(parent.with_extension("jsonl.zst"), zstd::encode_all(full.as_bytes(), 1).unwrap()).unwrap();
+                fs::remove_file(parent).unwrap();
+            } else {
+                fs::write(parent, full).unwrap();
+            }
+            let leaf = fixture.write(B, &[]);
+            fs::write(&leaf, segment(&now, "two", 140, 40, Some((A, 4, first.len())))).unwrap();
+            let adapter = register(&fixture, &leaf);
+            let report = fixture.query(json!({}));
+            assert_eq!(report["complete"], true, "{report}");
+            assert_eq!(report["periods"]["all"]["usage"]["totalTokens"], 140);
+            assert_eq!(summary(&adapter)["today"]["totalTokens"], 40);
+        }
+    }
+
+    #[test]
+    fn missing_or_inconsistent_usage_ancestors_cannot_yield_complete_totals() {
+        let f = Fixture::new();
+        let (now, old) = times();
+        let first = segment(&old, "one", 100, 100, None);
+        let parent = f.write(A, &[]);
+        fs::write(&parent, &first).unwrap();
+        let leaf = f.write(B, &[]);
+        let adapter = register(&f, &leaf);
+        let check_partial = || {
+            assert_eq!(f.query(json!({}))["complete"], false);
+            let single = summary(&adapter);
+            assert_eq!(single["complete"], false);
+            assert!(single["total"].is_null());
+        };
+        fs::write(&leaf, segment(&now, "two", 140, 40, Some((A, 3, first.len() - 2)))).unwrap();
+        check_partial();
+        fs::write(&leaf, segment(&now, "two", 40, 11, Some((A, 3, first.len())))).unwrap();
+        check_partial();
+        fs::write(&leaf, segment(&now, "two", 140, 40, Some((A, 3, first.len())))).unwrap();
+        assert_eq!(f.query(json!({}))["complete"], true);
+        assert_eq!(summary(&adapter)["today"]["totalTokens"], 40);
+        let db = rusqlite::Connection::open(f.temp.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        // 已缓存的祖先随后被另一会话登记，只改变 WAL 也必须重新核对。
+        assert_eq!(summary(&adapter)["today"]["totalTokens"], 40);
+        db.execute("INSERT INTO threads VALUES (?1, ?2)", [B, parent.to_str().unwrap()]).unwrap();
+        assert!(summary(&adapter)["total"].is_null());
+        db.execute("DELETE FROM threads WHERE id=?1", [B]).unwrap();
+        assert_eq!(summary(&adapter)["today"]["totalTokens"], 40);
+        fs::remove_file(parent).unwrap();
+        check_partial();
     }
 
     #[test]

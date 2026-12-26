@@ -740,6 +740,217 @@ fn manual_delete_rejects_shared_or_misowned_rollouts_even_in_another_database() 
 }
 
 #[test]
+fn manual_delete_and_undo_defer_to_a_native_writer_and_preserve_its_append() {
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let db = home.join("state_5.sqlite");
+    let rollout = home.join("rollout-t.jsonl");
+    fs::write(&rollout, b"before\n").unwrap();
+    database(&db, &rollout);
+    let locks = home.join("thread-writer-locks");
+    fs::create_dir(&locks).unwrap();
+    fs::File::create(locks.join(".coordination.lock")).unwrap();
+    let lock = fs::File::create(locks.join("t.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+        .with_codex_home(home);
+    let request = SessionRef::new("local:t", "fixture").unwrap();
+    let blocked = adapter.delete_local(&request);
+    assert_eq!(blocked.status, DeleteStatus::Failed);
+    assert!(
+        blocked.message.contains("writer lock"),
+        "{}",
+        blocked.message
+    );
+    assert!(blocked.undo_token.is_none());
+    assert_eq!(count(&db), 1);
+    writer.write_all(b"after\n").unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    lock.unlock().unwrap();
+    assert_eq!(fs::read(&rollout).unwrap(), b"before\nafter\n");
+
+    let deleted = adapter.delete_local(&request);
+    assert_eq!(
+        deleted.status,
+        DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+    let token = deleted.undo_token.unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(adapter.undo(&token).status, DeleteStatus::Failed);
+    assert_eq!(count(&db), 0);
+    assert!(!rollout.exists());
+    lock.unlock().unwrap();
+    assert_eq!(adapter.undo(&token).status, DeleteStatus::Undone);
+    assert_eq!(fs::read(&rollout).unwrap(), b"before\nafter\n");
+}
+
+#[test]
+fn explicit_managed_delete_checks_stale_shared_references_after_archive_or_compression() {
+    for compressed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let db = home.join("state_5.sqlite");
+        let copy = home.join("sqlite/extra.db");
+        fs::create_dir(home.join("sqlite")).unwrap();
+        fs::create_dir(home.join("archived_sessions")).unwrap();
+        let name = "rollout-2026-12-26T00-00-00-019e1f2a-aaaa-7bbb-8ccc-0123456789ab.jsonl";
+        let old = home.join("sessions").join(name);
+        let mut archived = home.join("archived_sessions").join(name);
+        let body = json!({"type":"session_meta","payload":{"id":"t"}}).to_string();
+        let bytes = if compressed {
+            archived.set_extension("jsonl.zst");
+            zstd::encode_all(body.as_bytes(), 1).unwrap()
+        } else {
+            body.into_bytes()
+        };
+        fs::write(&archived, &bytes).unwrap();
+        database(&db, &archived);
+        database(&copy, &old);
+        let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+            .with_codex_home(home);
+        let refused = adapter.delete_local(&session());
+        assert_eq!(refused.status, DeleteStatus::Failed, "{}", refused.message);
+        assert!(
+            refused.message.contains("referenced"),
+            "{}",
+            refused.message
+        );
+        assert_eq!((count(&db), count(&copy)), (1, 1));
+        assert_eq!(fs::read(&archived).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn headerless_legacy_rollout_compression_alias_roundtrips_with_the_same_token() {
+    for compressed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let db = home.join("state_5.sqlite");
+        let plain = home.join("rollout-legacy.jsonl");
+        let zst = home.join("rollout-legacy.jsonl.zst");
+        let body = br#"{"type":"response_item","payload":{"type":"message"}}"#;
+        let (recorded, actual, bytes) = if compressed {
+            (&plain, &zst, zstd::encode_all(&body[..], 1).unwrap())
+        } else {
+            (&zst, &plain, body.to_vec())
+        };
+        database(&db, recorded);
+        fs::write(actual, &bytes).unwrap();
+        let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+            .with_codex_home(home);
+        let deleted = adapter.delete_local(&session());
+        assert_eq!(
+            deleted.status,
+            DeleteStatus::LocalDeleted,
+            "{}",
+            deleted.message
+        );
+        assert!(!actual.exists());
+        for _ in 0..2 {
+            let undo = adapter.undo(deleted.undo_token.as_deref().unwrap());
+            assert_eq!(undo.status, DeleteStatus::Undone, "{}", undo.message);
+            assert_eq!(fs::read(actual).unwrap(), bytes);
+            assert!(!recorded.exists());
+            assert_eq!(thread_row(&db).2, recorded.to_string_lossy());
+        }
+    }
+}
+
+#[test]
+fn automation_and_inbox_share_one_undo_with_mixed_split_or_absent_primary_rows() {
+    for mode in [
+        "mixed",
+        "split",
+        "automation-only",
+        "inbox-only",
+        "mixed-empty",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let main = home.join("state_5.sqlite");
+        let rollout = home.join("sessions/rollout-t.jsonl");
+        fs::create_dir(home.join("sessions")).unwrap();
+        fs::create_dir(home.join("sqlite")).unwrap();
+        let body = json!({"type":"session_meta","payload":{"id":"t"}}).to_string();
+        fs::write(&rollout, &body).unwrap();
+        database(&main, &rollout);
+        let has_thread = matches!(mode, "mixed" | "split" | "inbox-only");
+        if !has_thread {
+            Connection::open(&main)
+                .unwrap()
+                .execute("DELETE FROM threads", [])
+                .unwrap();
+        }
+        let secondary = if mode.starts_with("mixed") {
+            main.clone()
+        } else {
+            home.join("sqlite/codex-dev.db")
+        };
+        let db = Connection::open(&secondary).unwrap();
+        if mode != "inbox-only" {
+            let parent = if mode == "mixed" {
+                "REFERENCES threads(id)"
+            } else {
+                ""
+            };
+            db.execute_batch(&format!(
+                "CREATE TABLE automation_runs(thread_id TEXT PRIMARY KEY {parent}, thread_title TEXT);
+                 INSERT INTO automation_runs VALUES ('t','Auto');
+                 CREATE TABLE inbox_items(thread_id TEXT REFERENCES automation_runs(thread_id));"
+            )).unwrap();
+        } else {
+            db.execute_batch("CREATE TABLE inbox_items(thread_id TEXT)")
+                .unwrap();
+        }
+        db.execute("INSERT INTO inbox_items VALUES ('t')", [])
+            .unwrap();
+        let paths = codex_plus_core::codex_sqlite::writable_session_db_paths_from_home(home);
+        let store = BackupStore::new(home.join("backups"));
+        let deleted = delete_local_from_paths(paths.clone(), store.clone(), &session(), Some(home));
+        assert_eq!(
+            deleted.status,
+            DeleteStatus::LocalDeleted,
+            "{mode}: {}",
+            deleted.message
+        );
+        let rows = |table: &str| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count(&main), 0);
+        assert!(!rollout.exists(), "{mode}");
+        assert_eq!(rows("inbox_items"), 0);
+        if mode != "inbox-only" {
+            assert_eq!(rows("automation_runs"), 0);
+        }
+        let adapter = SQLiteStorageAdapter::new(&main, store)
+            .with_allowed_db_paths(paths)
+            .with_codex_home(home);
+        let undo = adapter.undo(deleted.undo_token.as_deref().unwrap());
+        assert_eq!(
+            undo.status,
+            DeleteStatus::Undone,
+            "{mode}: {}",
+            undo.message
+        );
+        assert_eq!(fs::read_to_string(&rollout).unwrap(), body);
+        assert_eq!(count(&main), i64::from(has_thread));
+        assert_eq!(rows("inbox_items"), 1);
+        if mode != "inbox-only" {
+            assert_eq!(rows("automation_runs"), 1);
+        }
+    }
+}
+
+#[test]
 fn archived_rollout_and_native_paging_are_deleted_and_restored_without_scanned_cache() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path();
@@ -806,6 +1017,298 @@ fn archived_rollout_and_native_paging_are_deleted_and_restored_without_scanned_c
             .unwrap(),
         2
     );
+}
+
+#[test]
+fn native_history_failure_is_retryable_before_primary_deletion_even_without_sidebar() {
+    for failure in ["trigger", "foreign-key"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let db = home.join("state_5.sqlite");
+        let rollout = home.join("rollout-t.jsonl");
+        database(&db, &rollout);
+        fs::write(&rollout, "original").unwrap();
+        let history = Connection::open(home.join("thread_history_1.sqlite")).unwrap();
+        history.execute_batch(
+            "CREATE TABLE thread_turns(thread_id TEXT PRIMARY KEY, turn_id TEXT);
+             CREATE TABLE thread_items(thread_id TEXT REFERENCES thread_turns(thread_id), item_json TEXT);
+             INSERT INTO thread_turns VALUES ('t','turn');
+             INSERT INTO thread_items VALUES ('t','body');",
+        ).unwrap();
+        let (block, unblock) = if failure == "trigger" {
+            (
+                "CREATE TRIGGER hold BEFORE DELETE ON thread_items BEGIN SELECT RAISE(ABORT,'busy'); END;",
+                "DROP TRIGGER hold",
+            )
+        } else {
+            (
+                "CREATE TABLE hold(thread_id TEXT REFERENCES thread_turns(thread_id));
+                 INSERT INTO hold VALUES ('t')",
+                "DROP TABLE hold",
+            )
+        };
+        history.execute_batch(block).unwrap();
+        let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+            .with_codex_home(home);
+        let failed = adapter.delete_local(&session());
+        assert_eq!(failed.status, DeleteStatus::Failed, "{}", failed.message);
+        assert!(failed.undo_token.is_none());
+        assert_eq!(count(&db), 1);
+        assert!(rollout.exists());
+        let items = || {
+            history
+                .query_row("SELECT count(*) FROM thread_items", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(items(), 1);
+        history.execute_batch(unblock).unwrap();
+        let retried = adapter.delete_local(&session());
+        assert_eq!(
+            retried.status,
+            DeleteStatus::LocalDeleted,
+            "{}",
+            retried.message
+        );
+        assert_eq!(count(&db), 0);
+        assert_eq!(items(), 0);
+        assert!(!rollout.exists());
+
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE threads ADD COLUMN recency_at INTEGER;
+             ALTER TABLE threads ADD COLUMN history_mode TEXT NOT NULL DEFAULT 'legacy';",
+            )
+            .unwrap();
+        history
+            .execute_batch("ALTER TABLE thread_items ADD COLUMN next_id TEXT")
+            .unwrap();
+        let token = retried.undo_token.unwrap();
+        for _ in 0..2 {
+            let undo = adapter.undo(&token);
+            assert_eq!(undo.status, DeleteStatus::Undone, "{}", undo.message);
+            assert_eq!(items(), 1);
+            assert_eq!(fs::read_to_string(&rollout).unwrap(), "original");
+            let current = Connection::open(&db).unwrap();
+            let restored: bool = current
+                .query_row(
+                    "SELECT recency_at IS NULL AND history_mode='legacy' FROM threads WHERE id='t'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(restored);
+        }
+        history
+            .execute("UPDATE thread_items SET item_json='newer'", [])
+            .unwrap();
+        assert_eq!(adapter.undo(&token).status, DeleteStatus::Failed);
+        let body: String = history
+            .query_row("SELECT item_json FROM thread_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(body, "newer");
+    }
+}
+
+#[test]
+fn missing_recorded_leaf_never_substitutes_a_different_physical_history_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let db = home.join("state_5.sqlite");
+    let early = home.join("sessions/rollout-019e1f2a-bbbb-7bbb-8ccc-0123456789ab.jsonl");
+    let leaf = home.join("sessions/rollout-019e1f2a-cccc-7bbb-8ccc-0123456789ab.jsonl");
+    fs::create_dir(home.join("sessions")).unwrap();
+    let first = json!({"type":"session_meta","payload":{"id":"t"}}).to_string();
+    fs::write(&early, &first).unwrap();
+    database(&db, &leaf);
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+        .with_codex_home(home);
+    let deleted = adapter.delete_local(&session());
+    assert_eq!(
+        deleted.status,
+        DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+    assert_eq!(fs::read_to_string(&early).unwrap(), first);
+    let undone = adapter.undo(deleted.undo_token.as_deref().unwrap());
+    assert_eq!(undone.status, DeleteStatus::Undone, "{}", undone.message);
+    assert_eq!(thread_row(&db).2, leaf.to_string_lossy());
+    assert!(!leaf.exists());
+}
+
+#[test]
+fn long_rollout_headers_protect_history_bases_in_plain_and_compressed_forks() {
+    let parent_id = "019e1f2a-aaaa-7bbb-8ccc-0123456789ab";
+    let child_id = "019e1f2a-bbbb-7bbb-8ccc-0123456789ab";
+    for (length, compressed) in [
+        (1_050_000, false),
+        (1_050_000, true),
+        (16 * 1024 * 1024, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let db = home.join("state_5.sqlite");
+        fs::create_dir(home.join("sessions")).unwrap();
+        let parent = home.join(format!("sessions/rollout-{parent_id}.jsonl"));
+        fs::write(
+            &parent,
+            json!({"type":"session_meta","payload":{"id":parent_id}}).to_string(),
+        )
+        .unwrap();
+        let mut child = home.join(format!("sessions/rollout-{child_id}.jsonl"));
+        let header = json!({"type":"session_meta","payload":{
+            "id":child_id, "base_instructions":{"text":"x".repeat(length)},
+            "history_base":{"thread_id":parent_id,"end_ordinal_exclusive":2}
+        }})
+        .to_string();
+        if compressed {
+            child.set_extension("jsonl.zst");
+            fs::write(&child, zstd::encode_all(header.as_bytes(), 1).unwrap()).unwrap();
+        } else {
+            fs::write(&child, header).unwrap();
+        }
+        let main = Connection::open(&db).unwrap();
+        main.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT)",
+        )
+        .unwrap();
+        for (id, path) in [(parent_id, &parent), (child_id, &child)] {
+            main.execute(
+                "INSERT INTO threads VALUES (?1,'test',?2)",
+                [id, path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+            .with_codex_home(home);
+        let refused = adapter.delete_local(&SessionRef::new(parent_id, "test").unwrap());
+        assert_eq!(refused.status, DeleteStatus::Failed, "{}", refused.message);
+        assert!(refused.undo_token.is_none());
+        assert_eq!(count(&db), 2);
+        assert!(parent.exists() && child.exists());
+    }
+}
+
+#[test]
+fn mixed_name_index_lines_delete_and_restore_in_append_order_and_reject_new_names() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let db = home.join("state_5.sqlite");
+    let rollout = home.join("rollout-t.jsonl");
+    database(&db, &rollout);
+    fs::write(&rollout, "original").unwrap();
+    let index = home.join("session_index.jsonl");
+    let kept = concat!(
+        "{\"id\":\"ssh:t\",\"thread_name\":\"remote\"}\r\n",
+        "{\"id\":\"t\",\"host_id\":\"remote\",\"thread_name\":\"remote\"}\n",
+        "{\"id\":\"other\",\"thread_name\":\"other\"}\n",
+        "not-json\n",
+    );
+    let local = concat!(
+        "{\"id\":\"t\",\"thread_name\":\"first\",\"updated_at\":\"2026-01-01\"}\n",
+        "{\"id\":\"t\",\"thread_name\":\"old format\"}\n",
+        "{\"id\":\"t\",\"thread_name\":\"old format\"}\n",
+        "{\"id\":\"local:t\",\"thread_name\":\"local alias\"}\n",
+        "{\"id\":\"t\",\"thread_name\":\"latest\",\"updated_at\":\"2026-01-02\",\"extra\":true}\n",
+    );
+    let original = format!("{kept}{local}");
+    fs::write(&index, &original).unwrap();
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+        .with_codex_home(home);
+    let deleted = adapter.delete_local(&session());
+    assert_eq!(
+        deleted.status,
+        DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+    assert_eq!(fs::read_to_string(&index).unwrap(), kept);
+    let token = deleted.undo_token.unwrap();
+    fs::write(
+        &index,
+        format!("{kept}{{\"id\":\"local:t\",\"thread_name\":\"changed\"}}\n"),
+    )
+    .unwrap();
+    assert_eq!(adapter.undo(&token).status, DeleteStatus::Failed);
+    assert_eq!(count(&db), 0);
+    assert!(!rollout.exists());
+    fs::write(&index, kept).unwrap();
+    for _ in 0..2 {
+        let undo = adapter.undo(&token);
+        assert_eq!(undo.status, DeleteStatus::Undone, "{}", undo.message);
+        assert_eq!(fs::read_to_string(&index).unwrap(), original);
+    }
+}
+
+#[test]
+fn project_and_owner_maps_follow_only_local_references_through_delete_and_undo() {
+    for owner in ["local", "remote", "assignment-only-remote"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let db = home.join("state_5.sqlite");
+        let rollout = home.join("rollout-t.jsonl");
+        database(&db, &rollout);
+        fs::write(&rollout, "original").unwrap();
+        let state = home.join(".codex-global-state.json");
+        let kind = if owner == "local" { "local" } else { "remote" };
+        let mut original = json!({
+            "thread-project-membership-host-ids":{"t":kind,"local:t":"local"},
+            "thread-project-assignments":{
+                "t":{"projectKind":kind,"projectId":"p"},
+                "local:t":{"projectKind":"local","projectId":"p"}
+            },
+            "thread-workspace-root-hints":{"t":"/old","local:t":"/here","other":"/other"},
+            "electron-owner-value:thread-workspace-root-hints:owner":{
+                "t":"/old","local:t":"/here","ssh:t":"/ssh"
+            },
+            "electron-owner-value:thread-projectless-output-directories:owner":{"t":"/old","local:t":"/here"}
+        });
+        if owner == "assignment-only-remote" {
+            original["thread-project-membership-host-ids"]
+                .as_object_mut()
+                .unwrap()
+                .remove("t");
+        }
+        fs::write(&state, original.to_string()).unwrap();
+        let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.join("backups")))
+            .with_codex_home(home);
+        let deleted = adapter.delete_local(&session());
+        assert_eq!(
+            deleted.status,
+            DeleteStatus::LocalDeleted,
+            "{}",
+            deleted.message
+        );
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&state).unwrap()).unwrap();
+        let mut remaining = original.clone();
+        for value in remaining.as_object_mut().unwrap().values_mut() {
+            let map = value.as_object_mut().unwrap();
+            map.remove("local:t");
+            if owner == "local" {
+                map.remove("t");
+            }
+        }
+        assert_eq!(read(), remaining);
+        let token = deleted.undo_token.unwrap();
+        if owner == "local" {
+            let mut changed = remaining.clone();
+            changed["thread-project-membership-host-ids"]["t"] = json!("new-remote");
+            fs::write(&state, changed.to_string()).unwrap();
+            assert_eq!(adapter.undo(&token).status, DeleteStatus::Failed);
+            assert_eq!(read(), changed);
+            assert_eq!(count(&db), 0);
+            fs::write(&state, remaining.to_string()).unwrap();
+        }
+        for _ in 0..2 {
+            let undo = adapter.undo(&token);
+            assert_eq!(undo.status, DeleteStatus::Undone, "{}", undo.message);
+            assert_eq!(read(), original);
+        }
+    }
 }
 
 #[test]

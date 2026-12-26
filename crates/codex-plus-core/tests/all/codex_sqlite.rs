@@ -496,6 +496,107 @@ fn stale_pending_migration_cannot_move_threads_after_a_rollback_or_manual_edit()
 }
 
 #[test]
+fn pending_migration_retries_busy_native_databases_as_one_transaction() {
+    let _guard = super::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    std::fs::create_dir(home.join("sqlite")).unwrap();
+    std::fs::write(home.join("config.toml"), "model = 'new'\n").unwrap();
+    let primary = Connection::open(home.join("state_5.sqlite")).unwrap();
+    let nested = Connection::open(home.join("sqlite/codex-dev.db")).unwrap();
+    for db in [&primary, &nested] {
+        create_threads_table(db);
+        db.execute_batch("INSERT INTO threads (id, model) VALUES ('first','old')").unwrap();
+    }
+    let model = |db: &Connection| {
+        db.query_row("SELECT model FROM threads", [], |row| row.get::<_, String>(0)).unwrap()
+    };
+    for locked in [&primary, &nested] {
+        for db in [&primary, &nested] {
+            db.execute_batch("UPDATE threads SET model='old'").unwrap();
+        }
+        record_pending_thread_model_migration(home, "old", "new").unwrap();
+        locked.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE").unwrap();
+        assert!(apply_pending_thread_model_migration(home, true).is_err());
+        locked.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(model(&primary), "old");
+        assert_eq!(model(&nested), "old");
+        assert_eq!(
+            codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).as_deref(),
+            Some("new")
+        );
+        assert_eq!(apply_pending_thread_model_migration(home, true).unwrap(), 2);
+        assert_eq!(model(&primary), "new");
+        assert_eq!(model(&nested), "new");
+    }
+}
+
+#[test]
+fn pending_migration_waits_for_the_explicit_database_instead_of_editing_an_old_copy() {
+    let _guard = super::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let target = home.join("external");
+    std::fs::write(
+        home.join("config.toml"),
+        format!("model = 'new'\nsqlite_home = '{}'\n", target.display()),
+    ).unwrap();
+    let open = |root: &std::path::Path| {
+        let db = Connection::open(root.join("state_5.sqlite")).unwrap();
+        create_threads_table(&db);
+        db.execute_batch("INSERT INTO threads (id, model) VALUES ('first','old')").unwrap();
+        db
+    };
+    let model = |db: &Connection| {
+        db.query_row("SELECT model FROM threads", [], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let legacy = open(home);
+    record_pending_thread_model_migration(home, "old", "new").unwrap();
+    assert!(apply_pending_thread_model_migration(home, true).is_err());
+    assert!(!target.exists());
+    std::fs::create_dir(&target).unwrap();
+    assert!(apply_pending_thread_model_migration(home, true).is_err());
+    let active = open(&target);
+    assert_eq!(apply_pending_thread_model_migration(home, true).unwrap(), 1);
+    assert_eq!(model(&legacy), "old");
+    assert_eq!(model(&active), "new");
+}
+
+#[test]
+fn launch_cleanup_does_not_use_the_old_database_when_the_configured_root_is_offline() {
+    let _guard = super::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let external = home.join("external");
+    std::fs::write(home.join("config.toml"), "sqlite_home = 'external'\n").unwrap();
+    let create = |root: &std::path::Path| {
+        let threads = Connection::open(root.join("state_5.sqlite")).unwrap();
+        create_threads_table(&threads);
+        threads.execute_batch("INSERT INTO threads (id, model) VALUES ('one','sample[1M]')").unwrap();
+        let logs = Connection::open(root.join("logs_2.sqlite")).unwrap();
+        logs.execute_batch(
+            "CREATE TABLE logs (feedback_log_body TEXT);
+             INSERT INTO logs VALUES ('sample[1M]');",
+        ).unwrap();
+        (threads, logs)
+    };
+    let check = |db: &(Connection, Connection), expected: &str| {
+        let model: String = db.0.query_row("SELECT model FROM threads", [], |row| row.get(0)).unwrap();
+        let log: String = db.1.query_row("SELECT feedback_log_body FROM logs", [], |row| row.get(0)).unwrap();
+        assert_eq!(model, expected);
+        assert_eq!(log, expected);
+    };
+    let legacy = create(home);
+    assert!(sanitize_historical_model_suffixes(home).is_err());
+    check(&legacy, "sample[1M]");
+    std::fs::create_dir(&external).unwrap();
+    let active = create(&external);
+    assert_eq!(sanitize_historical_model_suffixes(home).unwrap().updated, 1);
+    check(&active, "sample");
+    check(&legacy, "sample[1M]");
+}
+
+#[test]
 fn pending_migration_waits_for_a_readable_default_model() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

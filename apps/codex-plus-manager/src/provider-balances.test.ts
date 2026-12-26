@@ -3,13 +3,16 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   PROVIDER_BALANCE_TTL_MS,
+  balancesForPool,
   cachedProviderBalances,
   loadProviderBalances,
   providerBalanceFor,
   providerBalancesFresh,
   resetProviderBalancesForTest,
   subscribeProviderBalances,
+  syncProviderBalancePool,
 } from "./provider-balances.ts";
+import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
 const deepseek = { providerId: "deepseek", provider: "DeepSeek", baseUrl: "https://api.deepseek.com", amount: 14.6, currency: "CNY", error: null };
 
@@ -68,6 +71,106 @@ test("首次读取失败不会缓存成成功的空列表，再次进入用量�
   assert.ok(!cachedProviderBalances().failed);
 });
 
+test("首页网关与余额并行时共用一次查询，渲染时再核对卡片和用量页的身份", async () => {
+  resetProviderBalancesForTest();
+  const current = entry(deepseek.providerId, { baseUrl: deepseek.baseUrl, balanceRevision: "current" });
+  const result = { ...deepseek, balanceRevision: "current" };
+  const first = loadProviderBalances(async () => ({ balances: [result] }));
+  syncProviderBalancePool([current]);
+  assert.equal(loadProviderBalances(() => assert.fail("并行初次加载复用在途查询")), first);
+  const balances = await first;
+  assert.deepEqual(balancesForPool(balances, [current]), [result]);
+  assert.deepEqual(balancesForPool(balances, []), []);
+  assert.equal(providerBalanceFor(balances, current.id, current), result);
+  for (const replacement of [
+    { ...current, balanceRevision: "changed" },
+    { ...current, baseUrl: "https://other.invalid" },
+  ]) {
+    assert.equal(providerBalanceFor(balances, current.id, replacement), null);
+    assert.deepEqual(balancesForPool(balances, [replacement]), []);
+  }
+});
+
+test("删除再建、同地址更换凭据和停用立即作废余额，过期回执不能覆盖新请求", async () => {
+  resetProviderBalancesForTest();
+  const old = entry(deepseek.providerId, { baseUrl: deepseek.baseUrl, balanceRevision: "one" });
+  const current = { ...old, balanceRevision: "two" };
+  syncProviderBalancePool([old]);
+  const previous = { ...deepseek, balanceRevision: "one" };
+  await loadProviderBalances(async () => ({ balances: [previous] }));
+  let finishOld!: (value: { balances: typeof previous[] }) => void;
+  const late = new Promise<{ balances: typeof previous[] }>(resolve => { finishOld = resolve; });
+  const first = loadProviderBalances(() => late, { force: true });
+  syncProviderBalancePool([current]);
+  assert.equal(cachedProviderBalances().balances, null);
+  let finishNew!: (value: { balances: typeof previous[] }) => void;
+  const next = new Promise<{ balances: typeof previous[] }>(resolve => { finishNew = resolve; });
+  const second = loadProviderBalances(() => next, { maxAge: null });
+  finishOld({ balances: [previous] });
+  await first;
+  assert.equal(cachedProviderBalances().balances, null);
+  assert.equal(loadProviderBalances(() => assert.fail("复用进行中的新请求")), second);
+  const changed = { ...previous, balanceRevision: "two", amount: 9 };
+  finishNew({ balances: [changed] });
+  assert.deepEqual(await second, [changed]);
+  syncProviderBalancePool([{ ...current, models: ["other-model"] }]);
+  await loadProviderBalances(() => assert.fail("模型列表变化不影响余额"));
+  syncProviderBalancePool([]);
+  assert.equal(cachedProviderBalances().balances, null);
+  syncProviderBalancePool([current]);
+  assert.deepEqual(await loadProviderBalances(async () => ({ balances: [changed] })), [changed]);
+  syncProviderBalancePool([{ ...current, enabled: false }]);
+  assert.equal(cachedProviderBalances().balances, null);
+});
+
+test("旧版地址变化不复用短 ID，跨版本回执保留同批其他供应商的成功读数与时间", async () => {
+  resetProviderBalancesForTest();
+  const old = entry(deepseek.providerId, { baseUrl: deepseek.baseUrl });
+  const other = entry("other", { balanceRevision: "other" });
+  const otherBalance = { ...deepseek, providerId: other.id, baseUrl: other.baseUrl, balanceRevision: "other" };
+  syncProviderBalancePool([old, other]);
+  await loadProviderBalances(async () => ({ balances: [deepseek, otherBalance] }));
+  const at = cachedProviderBalances().at;
+  syncProviderBalancePool([{ ...old, baseUrl: "https://new.invalid" }, other]);
+  assert.deepEqual(cachedProviderBalances().balances, [otherBalance]);
+  const values = await loadProviderBalances(async () => ({ balances: [deepseek] }), { maxAge: null });
+  assert.deepEqual(values, [otherBalance]);
+  assert.equal(cachedProviderBalances().failed, true);
+  assert.equal(cachedProviderBalances().at, at);
+});
+
+test("用量页配置读取失败时保留金额、成功时间和刷新入口，恢复空结果后仍可查询", async () => {
+  const replies = [
+    { status: "ok", balances: [{ ...deepseek, balanceRevision: "one" }] },
+    { status: "failed", balances: [] },
+    { status: "ok", balances: [] },
+  ];
+  const ui = gatewayUI(async command => {
+    if (command === "load_gateway_usage") return { status: "ok", totals: { calls: 0 }, byAgent: [], byProvider: [], byModel: [] };
+    assert.equal(command, "load_gateway_balances");
+    return replies.shift();
+  });
+  ui.publishGatewayPayload(gatewayData(entry(deepseek.providerId, {
+    balanceApi: true, balanceRevision: "one", baseUrl: deepseek.baseUrl,
+  })));
+  const page = ui.mount(ui.GatewayPage, { tab: "usage" })();
+  const usage = ui.mount(find(page, p => p.run && "payload" in p));
+  const refresh = async (label: string) => {
+    action(usage(), label).onClick();
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  await refresh("刷新");
+  assert.match(text(usage()), /14\.6/);
+  await refresh("刷新余额");
+  const warning = find(usage(), p => p.tone === "warn" && text(p.title).includes("余额刷新失败"));
+  assert.ok(warning.props.detail);
+  assert.match(text(usage()), /14\.6/);
+  await refresh("重试");
+  assert.ok(!nodes(usage()).some(n => n.props.title === deepseek.provider));
+  assert.ok(action(usage(), "刷新余额"));
+  assert.deepEqual(replies, []);
+});
+
 test("厂商余额：按供应商 id 取，缓存新鲜度按时间算", () => {
   assert.equal(providerBalanceFor([deepseek], "deepseek"), deepseek);
   assert.equal(providerBalanceFor([deepseek], "kimi"), null);
@@ -85,11 +188,11 @@ const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "u
 const commands = readFileSync(new URL("../src-tauri/src/gateway_commands.rs", import.meta.url), "utf8");
 
 test("DeepSeek 等厂商的卡片余额和「用量」页共用一份查询，样式与中转站余额一致", () => {
-  assert.match(providers, /useProviderBalance\(entry\.id, enabled && Boolean\(entry\.balanceApi\)\)/);
+  assert.match(providers, /useProviderBalance\(entry, enabled && Boolean\(entry\.balanceApi\)\)/);
   // 余额只在名字下面那一行显示一次（ProviderRowReadings），右边只留刷新入口。
   assert.doesNotMatch(providers, /ProviderBalancePoolBadge|RelayBillingPoolBadge|RelayBillingPoolLabel/);
   assert.match(providers, /if \(entry\.balanceApi\) vendorBalance\.refresh\(\);/);
-  assert.match(readFileSync(new URL("./ProviderRowReadings.tsx", import.meta.url), "utf8"), /useProviderBalance\(entry\?\.id \?\? "", /);
+  assert.match(readFileSync(new URL("./ProviderRowReadings.tsx", import.meta.url), "utf8"), /useProviderBalance\(entry, /);
   // 卡片和「用量」页都走共享缓存，不各自直接调后端。
   assert.match(billingLine, /loadProviderBalances\(\(\) => invoke<[^>]+>\("load_gateway_balances"\), \{ force \}\)/);
   assert.match(usage, /loadProviderBalances\(\r?\n?\s*\(\) => invoke<[^>]+>\("load_gateway_balances"\),\r?\n?\s*\{ force, maxAge: null \},/);

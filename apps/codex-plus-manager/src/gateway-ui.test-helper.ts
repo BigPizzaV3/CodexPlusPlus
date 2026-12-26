@@ -8,7 +8,8 @@ import type { GatewayPayload, GatewayPoolEntry } from "./gateway-model.ts";
 const require = createRequire(import.meta.url);
 const bundle = buildSync({
   stdin: { resolveDir: import.meta.dirname, contents: `
-    export { ProvidersView, ProviderAdder, useAccountLogin } from './GatewayProviders';
+    export { ProvidersView, ProviderAdder, PasteAuthJsonDialog, useAccountLogin } from './GatewayProviders';
+    export { LocalAccountProfile } from './ChatgptCompatSection';
     export { ProviderRowReadings, providerRowSubtitle } from './ProviderRowReadings';
     export { ProviderCredentialsHost } from './ProviderCredentialsHost';
     export { ProviderCredentialsDialog } from './ProviderCredentialsDialog';
@@ -23,7 +24,13 @@ const bundle = buildSync({
     export { useContextEntries } from './use-context-entries';
     export { useRelayActions } from './use-relay-actions';
     export { useSessionSync } from './use-session-sync';
+    export { useSessionManagement } from './use-session-management';
+    export { useMultiLaunch } from './use-multi-launch';
+    export { SessionsView } from './AgentSessions';
+    export { useTodayUsage } from './hub-shared';
     export { useAutoTakeover } from './use-auto-takeover';
+    export { useWeixin } from './use-weixin';
+    export { WeixinConnectScreen } from './WeixinPage';
     export { useUpdates } from './use-updates';
     export { ProviderGatewayProxyFields } from './ProviderExtrasDialog';
     export { onOpenRequestLog } from './UsageTabs';
@@ -32,10 +39,13 @@ const bundle = buildSync({
     export { refreshGateway } from './gateway-store';
     export { RelayScreen } from './RelayScreen';
     export { ClaudeProviders } from './ClaudeProviders';
+    export { ClaudePageExtensions } from './ClaudePageExtensions';
+    export { EnhanceScreen } from './ExtensionsPage';
     export { HubOverview } from './HubOverview';
     export { GatewayPage } from './GatewayPage';
     export { AppDialogHost } from './app-dialog';
-    export { healthItems, defaultSettings, normalizeSettings, CODEX_GATEWAY_RELAY_ID } from './app-shared';
+    export { DshPluginsPanel } from './DshPluginsPanel';
+    export { healthItems, defaultSettings, normalizeSettings, SettingsAutoSave, CODEX_GATEWAY_RELAY_ID } from './app-shared';
     export { removeRelayProfile, relayProfileDeleteIssue, duplicateRelayProfile, reorderRelayProfiles, createRelayProfile } from './relay-profile-editing';
     export { SortableRows } from './SortableRows';
     export { MaintenanceScreen, GlobalSettingsScreen, AgentSettingsScreen, SharedServiceSettings } from './SettingsScreens';

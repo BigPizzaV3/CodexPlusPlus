@@ -123,8 +123,8 @@ impl OutboundPolicy {
         policy
     }
 
-    fn apply_settings(&self, settings: &BackendSettings, outbound_revision: &str) {
-        let Some(binding) = &self.0.settings else { return; };
+    fn apply_settings(&self, settings: &BackendSettings, outbound_revision: &str) -> bool {
+        let Some(binding) = &self.0.settings else { return false; };
         let same_account = binding.account == account_identity(
             &settings.weixin_connect_account_id,
             &settings.weixin_connect_token,
@@ -141,12 +141,42 @@ impl OutboundPolicy {
             owner.filter(|_| connected),
             Some(outbound_revision),
         );
+        connected
+    }
+
+    /// 入站过滤和附件回传读取同一份已提交的账号快照。写事务进行时沿用上次快照。
+    pub(super) fn refresh_contacts(&self, config: &mut super::WeixinConnectConfig) -> anyhow::Result<()> {
+        if let Some(binding) = &self.0.settings
+            && let Some((settings, revision)) = binding.store.try_load_committed()?
+        {
+            anyhow::ensure!(self.apply_settings(&settings, &revision), "微信连接账号已变更或连接已关闭");
+            config.allow_from = settings.weixin_connect_allow_from;
+            config.linked_user_id = settings.weixin_connect_linked_user_id;
+            config.allow_outbound_attachments = settings.weixin_connect_allow_outbound_attachments;
+            config.outbound_scope = settings.weixin_connect_outbound_scope;
+        }
+        Ok(())
+    }
+
+    pub(super) fn owner_allowed(&self, peer: &str) -> bool {
+        if self.0.settings.is_none() {
+            return true;
+        }
+        let state = self.0.state.borrow();
+        !self.stopped() && state.desktop_owner.as_deref() == Some(peer)
+            && super::is_allowed_peer(&state.peers, peer, peer)
+    }
+
+    pub(super) fn refresh_owner_allowed(&self, peer: &str) -> bool {
+        self.refresh().is_ok() && self.owner_allowed(peer)
     }
 
     fn refresh(&self) -> anyhow::Result<()> {
         if let Some(binding) = &self.0.settings {
             match binding.store.try_load_committed() {
-                Ok(Some((settings, revision))) => self.apply_settings(&settings, &revision),
+                Ok(Some((settings, revision))) => {
+                    self.apply_settings(&settings, &revision);
+                }
                 Ok(None) => {} // 写事务尚未提交，保留上一个已提交的授权。
                 Err(error) => {
                     self.set(false, "", "");
@@ -1382,6 +1412,29 @@ mod tests {
         assert!(permit.check().is_err());
         assert!(fixture.policy.permit("peer").is_err());
         assert!(rebound.permit("peer").is_err());
+    }
+
+    #[test]
+    fn committed_contacts_revoke_the_old_owner_and_attachment_permit_together() {
+        let fixture = SettingsFixture::new();
+        // 扫码写入绑定人，随后允许名单由设置页独立修改。
+        let mut settings = fixture.store.load().unwrap();
+        settings.weixin_connect_linked_user_id = "peer".into();
+        fixture.store.save(&settings).unwrap();
+        let mut config = fixture.config.clone();
+        let old = fixture.policy.permit("peer").unwrap();
+        assert!(fixture.policy.owner_allowed("peer"));
+        fixture.store.update(json!({"weixinConnectAllowFrom": "other"})).unwrap();
+        fixture.policy.refresh_contacts(&mut config).unwrap();
+        assert_eq!(config.allow_from, "other");
+        assert_eq!(config.linked_user_id, "peer");
+        assert!(!fixture.policy.owner_allowed("peer"));
+        assert!(!fixture.policy.owner_allowed("other"));
+        assert!(old.check().is_err());
+        assert!(fixture.policy.permit("other").is_ok());
+        fixture.store.update(json!({"weixinConnectAccountId": "replacement"})).unwrap();
+        assert!(fixture.policy.refresh_contacts(&mut config).is_err());
+        assert!(fixture.policy.permit("other").is_err());
     }
 
     #[test]

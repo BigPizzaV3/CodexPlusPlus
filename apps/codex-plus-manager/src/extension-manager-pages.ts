@@ -50,8 +50,8 @@ export function scriptManifestError(script: { error?: string; manifestError?: st
  * 启用中、清单无误的拓展页面。用户脚本总开关关着时没有（和页面侧拓展一样）。
  * 侧栏入口、⌘K、顶替和本地拓展行的「打开面板」都以这一份为准。
  */
-export function managerExtensionPages(inventory: { enabled?: boolean; scripts?: ManagerPageScript[] } | null | undefined): ManagerExtensionPage[] {
-  if (!inventory || inventory.enabled === false) return [];
+export function managerExtensionPages(inventory: { enabled?: boolean; error?: string; scripts?: ManagerPageScript[] } | null | undefined): ManagerExtensionPage[] {
+  if (!inventory || inventory.error || inventory.enabled === false) return [];
   return (inventory.scripts ?? [])
     .filter((script) => script.enabled && !scriptManifestError(script) && script.package?.managerPage)
     .map((script) => {
@@ -169,7 +169,7 @@ function stringParam(value: unknown): string | undefined {
 }
 
 type RuntimeScript = { key: string; enabled: boolean; status: string; error: string; manifestError?: string };
-type RuntimeInventory = { enabled?: boolean; scripts?: RuntimeScript[] };
+type RuntimeInventory = { enabled?: boolean; scripts?: RuntimeScript[]; error?: string };
 
 /** 后端只扫磁盘、没有问 Codex 页面时，启用且清单无误的拓展的兜底状态。 */
 const FALLBACK_SCRIPT_STATUS = "not_loaded";
@@ -185,6 +185,9 @@ const FALLBACK_SCRIPT_STATUS = "not_loaded";
  * 没有要沿用的就原样返回 `next`（引用不变）。带运行状态的清单不要经过这里。
  */
 export function keepUserScriptRuntime<T extends RuntimeInventory | null | undefined>(previous: RuntimeInventory | null | undefined, next: T): T {
+  if (next?.error) {
+    return { ...next, ...previous, enabled: undefined, claude_enabled: undefined, skip_next_start: undefined, error: next.error };
+  }
   if (!next?.scripts?.length || !previous?.scripts?.length) return next;
   const known = new Map(previous.scripts.map((script) => [script.key, script]));
   let changed = false;

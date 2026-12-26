@@ -4,12 +4,14 @@
 //! 链接到达时只落盘成待确认安装请求，绝不静默安装；管理器界面读到后跳转到拓展页、
 //! 走标准的 `prepare` / `preparePackage` 校验流程并弹出完整权限确认框。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::user_scripts::validate_extension_id;
+use crate::user_scripts::package::lock_file;
 
 pub const EXTENSION_INSTALL_URL_V1: &str = "codexplusplus://v1/extension/install";
 pub const EXTENSION_INSTALL_URL_SHORT: &str = "codexplusplus://extension/install";
@@ -116,14 +118,44 @@ pub fn pending_file_path_in(state_dir: &Path) -> PathBuf {
     state_dir.join(PENDING_FILE_NAME)
 }
 
+fn read_pending_links(path: &Path) -> anyhow::Result<VecDeque<ExtensionInstallLink>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(VecDeque::new()),
+        Err(error) => return Err(error).context("无法读取待确认拓展安装链接"),
+    };
+    // 旧版只保存一条。单条仍用原格式，连续唤起时才写成队列。
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pending {
+        Queue(VecDeque<ExtensionInstallLink>),
+        Single(ExtensionInstallLink),
+    }
+    Ok(match serde_json::from_slice(&bytes).context("待确认拓展安装链接内容无效")? {
+        Pending::Queue(links) => links,
+        Pending::Single(link) => VecDeque::from([link]),
+    })
+}
+
+fn write_pending_links(path: &Path, links: &VecDeque<ExtensionInstallLink>) -> anyhow::Result<()> {
+    let bytes = match links.len() {
+        0 => return std::fs::remove_file(path).context("无法移除待确认拓展安装链接，请稍后重试"),
+        1 => serde_json::to_vec_pretty(&links[0])?,
+        _ => serde_json::to_vec_pretty(links)?,
+    };
+    crate::settings::atomic_write(path, &bytes)
+}
+
 pub fn save_pending_extension_install_in(
     state_dir: &Path,
     raw_url: &str,
 ) -> anyhow::Result<ExtensionInstallLink> {
     let link = parse_extension_install_url(raw_url)?;
-    std::fs::create_dir_all(state_dir)?;
-    let bytes = serde_json::to_vec_pretty(&link)?;
-    crate::settings::atomic_write(&pending_file_path_in(state_dir), &bytes)?;
+    let _guard = lock_file(&state_dir.join("pending-extension-install.lock"))?;
+    let path = pending_file_path_in(state_dir);
+    let mut links = read_pending_links(&path)?;
+    links.push_back(link.clone());
+    write_pending_links(&path, &links)?;
     Ok(link)
 }
 
@@ -131,14 +163,16 @@ pub fn take_pending_extension_install_in(
     state_dir: &Path,
 ) -> anyhow::Result<Option<ExtensionInstallLink>> {
     let path = pending_file_path_in(state_dir);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("无法读取待确认拓展安装链接"),
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let _guard = lock_file(&state_dir.join("pending-extension-install.lock"))?;
+    let mut links = read_pending_links(&path)?;
+    let Some(link) = links.pop_front() else {
+        return Ok(None);
     };
-    let _ = std::fs::remove_file(&path);
-    let link: ExtensionInstallLink =
-        serde_json::from_slice(&bytes).context("待确认拓展安装链接内容无效")?;
+    // 只有成功移除队首后才交付给调用方。失败时原请求仍在，可重试。
+    write_pending_links(&path, &links)?;
     if !link.repo.is_empty() {
         validate_repo_slug(&link.repo)?;
     }
@@ -191,6 +225,44 @@ mod tests {
         assert!(parse_extension_install_url("codexplusplus://v1/extension/install").is_err());
         assert!(parse_extension_install_url("codexplusplus://v1/extension/install?repo=../evil").is_err());
         assert!(parse_extension_install_url("codexplusplus://v1/extension/install?id=../bad").is_err());
+    }
+
+    #[test]
+    fn queued_links_are_claimed_in_order_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["first", "second", "third"] {
+            save_pending_extension_install_in(dir.path(), &format!("{EXTENSION_INSTALL_URL_V1}?id={id}")).unwrap();
+        }
+        assert_eq!(take_pending_extension_install_in(dir.path()).unwrap().unwrap().id, "first");
+        let mut claims: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                take_pending_extension_install_in(dir.path()).unwrap().map(|link| link.id)
+            })).collect();
+            workers.into_iter().filter_map(|worker| worker.join().unwrap()).collect()
+        });
+        claims.sort();
+        assert_eq!(claims, ["second", "third"]);
+        assert!(!pending_file_path_in(dir.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_removal_does_not_deliver_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let link = save_pending_extension_install_in(dir.path(), &format!("{EXTENSION_INSTALL_URL_V1}?id=retry")).unwrap();
+        let original = std::fs::metadata(dir.path()).unwrap().permissions();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let attempt = take_pending_extension_install_in(dir.path());
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        // root 可在只读目录成功移除；两种情况下都只能交付一次。
+        let retry = take_pending_extension_install_in(dir.path()).unwrap();
+        if attempt.is_err() {
+            assert_eq!(retry, Some(link));
+        } else {
+            assert_eq!(attempt.unwrap(), Some(link));
+            assert!(retry.is_none());
+        }
     }
 
     #[test]

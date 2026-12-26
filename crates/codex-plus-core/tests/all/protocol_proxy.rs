@@ -2244,10 +2244,23 @@ fn terminal_tool_choice_keeps_flat_and_nested_function_names() {
 
 #[test]
 fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
+    for choice in [
+        json!({"type":"required"}),
+        json!({"type":"function","name":"lookup"}),
+    ] {
+        assert!(
+            responses_to_chat_completions(json!({
+                "model": "gpt-5.4",
+                "tool_choice": choice,
+                "input": "hi"
+            }))
+            .is_err()
+        );
+    }
     let non_reasoning = responses_to_chat_completions(json!({
         "model": "gpt-4o",
         "reasoning": { "effort": "high" },
-        "tool_choice": { "type": "required" },
+        "tool_choice": "auto",
         "input": "hi"
     }))
     .unwrap();
@@ -2257,7 +2270,7 @@ fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
     let reasoning = responses_to_chat_completions(json!({
         "model": "gpt-5.4",
         "reasoning": { "effort": "high" },
-        "tool_choice": { "type": "function", "name": "lookup" },
+        "tool_choice": "auto",
         "input": "hi"
     }))
     .unwrap();
@@ -3463,8 +3476,8 @@ fn responses_request_normalizes_empty_assistant_messages_for_chat_upstream() {
 }
 
 #[test]
-fn responses_request_drops_tool_controls_when_no_chat_tools_survive() {
-    let converted = responses_to_chat_completions(json!({
+fn responses_request_preserves_constraints_when_no_chat_tools_survive() {
+    let mut request = json!({
         "model": "gpt-5-mini",
         "input": "hi",
         "tools": [
@@ -3472,9 +3485,10 @@ fn responses_request_drops_tool_controls_when_no_chat_tools_survive() {
         ],
         "tool_choice": { "type": "required" },
         "parallel_tool_calls": true
-    }))
-    .unwrap();
-
+    });
+    assert!(responses_to_chat_completions(request.clone()).is_err());
+    request["tool_choice"] = json!("auto");
+    let converted = responses_to_chat_completions(request).unwrap();
     assert!(converted.get("tools").is_none());
     assert!(converted.get("tool_choice").is_none());
     assert!(converted.get("parallel_tool_calls").is_none());
@@ -4751,24 +4765,28 @@ fn chat_completion_response_maps_reasoning_tool_calls_and_usage_details() {
 #[test]
 fn gemini_thought_signature_is_carried_back_across_turns() {
     // 第一轮：上游在 tool_call 上带了 extra_content
-    let converted = chat_completion_to_response(json!({
-        "id": "chatcmpl_sig",
-        "created": 123,
-        "model": "gemini-3.5-flash",
-        "choices": [{
-            "finish_reason": "tool_calls",
-            "message": {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "call_sig",
-                    "type": "function",
-                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}" },
-                    "extra_content": { "google": { "thought_signature": "SIG-ABC" } }
-                }]
-            }
-        }]
-    }))
+    let request = json!({"model":"gemini-3.5-flash", "prompt_cache_key":"signature-session"});
+    let converted = chat_completion_to_response_with_request(
+        json!({
+            "id": "chatcmpl_sig",
+            "created": 123,
+            "model": "gemini-3.5-flash",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_sig",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}" },
+                        "extra_content": { "google": { "thought_signature": "SIG-ABC" } }
+                    }]
+                }
+            }]
+        }),
+        &request,
+    )
     .unwrap();
 
     let call_id = converted["output"][0]["call_id"]
@@ -4779,6 +4797,7 @@ fn gemini_thought_signature_is_carried_back_across_turns() {
     // 第二轮：客户端把这个 function_call 作为历史带回来
     let replayed = responses_to_chat_completions(json!({
         "model": "gemini-3.5-flash",
+        "prompt_cache_key": request["prompt_cache_key"],
         "input": [
             { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "天气" }] },
             {
@@ -5711,6 +5730,82 @@ async fn upstream_connect_failures_are_retried_before_reporting_502() {
     // 两次退避合计 550ms，证明不是一次失败就立刻返回。
     assert!(started.elapsed() >= Duration::from_millis(500));
     server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_primary_failures_only_advance_failover_once() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let _lock = settings_path_test_lock();
+    let primary = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let backup = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"resp_b","object":"response"})))
+        .expect(3)
+        .mount(&backup)
+        .await;
+    let mut settings = aggregate_proxy_settings(
+        "concurrent-primary",
+        format!("http://{}/v1", primary.local_addr().unwrap()),
+        format!("{}/v1", backup.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+    let request = || async {
+        let mut response = open_responses_proxy_request_with_settings(
+            r#"{"model":"test","input":"hello","stream":false}"#,
+            settings.clone(),
+        ).await.unwrap();
+        response.read_body().await.unwrap();
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.request_trace.unwrap().relay_id, "proxy-concurrent-primary-b");
+    };
+    let reject_both = async {
+        let (mut first, _) = primary.accept().await.unwrap();
+        read_http_request(&mut first).await;
+        let (mut second, _) = primary.accept().await.unwrap();
+        read_http_request(&mut second).await;
+        let rejected = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        first.write_all(rejected).await.unwrap();
+        second.write_all(rejected).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request(), request(), reject_both);
+        request().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn conversation_rotation_prefers_the_client_session_to_changing_response_ids() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let _lock = settings_path_test_lock();
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    for (server, count) in [(&first, 3u64), (&second, 1)] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"resp","object":"response"})))
+            .expect(count)
+            .mount(server)
+            .await;
+    }
+    let mut settings = aggregate_proxy_settings(
+        "sticky-session",
+        format!("{}/v1", first.uri()),
+        format!("{}/v1", second.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::ConversationRoundRobin;
+    for (turn, session) in ["stable", "stable", "another", "stable"].into_iter().enumerate() {
+        let body = json!({"model":"test", "input":"hello", "stream":false,
+            "previous_response_id": format!("resp_{turn}")});
+        let mut response = open_responses_proxy_request_with_settings_for_path_and_session_headers(
+            &body.to_string(),
+            settings.clone(),
+            "/responses",
+            None,
+            ProxySessionHeaders { session_id: Some(session), ..Default::default() },
+        ).await.unwrap();
+        response.read_body().await.unwrap();
+        let expected = if session == "stable" { "proxy-sticky-session-a" } else { "proxy-sticky-session-b" };
+        assert_eq!(response.request_trace.unwrap().relay_id, expected);
+    }
 }
 
 #[tokio::test]
@@ -11081,29 +11176,32 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
     );
     let plan = route::resolve_plan(&gw, &ToolId::Claude, "claude-sonnet-4.5", None).unwrap();
 
-    let outcome = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body,
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: None,
-                thread_id: None,
-                opencode_session: None,
-                client_identity: &[],
-            },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
+    let request = |responses_body| GatewayRequest {
+        responses_body,
+        anthropic: None,
+        user_agent: None,
+        session_headers: ProxySessionHeaders::default(),
+        live_request_id: None,
+        auto_retry: false,
+        is_stream: false,
+        upstream_path: "/responses",
+        client: None,
+        queue_timeout: Duration::from_secs(5),
+    };
+    let settings = BackendSettings::default();
+    assert_eq!(responses_body["tool_choice"]["type"], "web_search");
+    let error = pipeline::open(&settings, &plan, request(responses_body))
+        .await
+        .err()
+        .expect("强制托管搜索不能被改为普通文件工具调用");
+    assert!(format!("{error:#}").contains("unsupported_native_web_search"));
+    assert!(captured.lock().await.is_none());
+
+    // 自动选择允许移除不支持的托管声明，继续验证 Copilot 的线上请求形状。
+    let mut automatic = anthropic_req;
+    automatic["tool_choice"] = json!({"type":"auto"});
+    let responses_body = anthropic_to_responses(&automatic).unwrap();
+    let outcome = pipeline::open(&settings, &plan, request(responses_body)).await.unwrap();
 
     // 3) 断言真实 HTTP 返回 200
     let response = match outcome.upstream {
@@ -11140,7 +11238,7 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
     assert!(wire_body.get("thinking").is_none(), "{wire_body}");
     assert!(wire_body.get("enable_thinking").is_none(), "{wire_body}");
     assert!(wire_body.get("reasoning_split").is_none(), "{wire_body}");
-    assert!(wire_body.get("tool_choice").is_none(), "悬空的 web_search tool_choice 应被移除：{wire_body}");
+    assert!(wire_body.get("tool_choice").is_none(), "自动选择应省略隐式 auto");
     let func = &wire_body["tools"][0]["function"];
     assert!(func.get("description").is_none(), "null description 不应下发：{func}");
     assert!(func.get("strict").is_none(), "不应下发 strict: false：{func}");
@@ -11235,13 +11333,14 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         std::env::set_var("CODEX_PLUS_STATE_DIR", &state_dir);
     }
 
-    // 1) 启动本地 mock Responses 上游（支持多请求：拒收 400 -> 摘要 200 -> 交接重试 200 -> 缓存命中 200）
+    // 1) 启动本地 mock Responses 上游（第一次摘要截断，第二次成功，第三轮命中缓存）
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_server = Arc::clone(&seen_bodies);
     let server = tokio::spawn(async move {
-        for _ in 0..5 {
+        let mut summaries = 0;
+        for _ in 0..7 {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
@@ -11296,13 +11395,14 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
                     .to_string(),
                 )
             } else if is_summary_req {
+                summaries += 1;
                 (
                     "HTTP/1.1 200 OK",
                     json!({
                         "id": "resp_summary",
                         "object": "response",
-                        "status": "completed",
-                        "output_text": "HANDOFF_FROM_MOCK_UPSTREAM"
+                        "status": if summaries == 1 { "incomplete" } else { "completed" },
+                        "output_text": if summaries == 1 { "cut here" } else { "HANDOFF_FROM_MOCK_UPSTREAM" }
                     })
                     .to_string(),
                 )
@@ -11388,88 +11488,59 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         ]
     });
 
-    // 2) 第一次请求：上游 400 -> 读 rollout 发摘要 -> 自动替换为文字交接重试成功（共 3 次上游交互）
-    let outcome = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body: request_body.clone(),
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: Some(thread_id),
-                thread_id: Some(thread_id),
-                opencode_session: None,
-                client_identity: &[],
+    let settings = BackendSettings::default();
+    for turn in 1..=3 {
+        let outcome = pipeline::open(
+            &settings,
+            &plan,
+            GatewayRequest {
+                responses_body: request_body.clone(),
+                anthropic: None,
+                user_agent: None,
+                session_headers: ProxySessionHeaders {
+                    session_id: Some(thread_id),
+                    thread_id: Some(thread_id),
+                    opencode_session: None,
+                    client_identity: &[],
+                },
+                live_request_id: None,
+                auto_retry: false,
+                is_stream: false,
+                upstream_path: "/responses",
+                client: None,
+                queue_timeout: Duration::from_secs(5),
             },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
-    let resp = match outcome.upstream {
-        GatewayUpstream::Pipeline(resp) => resp,
-        _ => panic!("期望走 Pipeline"),
-    };
-    assert_eq!(resp.status_code, 200);
-    let bytes = resp.response.unwrap().bytes().await.unwrap();
-    let payload: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
-
-    {
+        )
+        .await
+        .unwrap();
+        let resp = match outcome.upstream {
+            GatewayUpstream::Pipeline(resp) => resp,
+            _ => panic!("期望走 Pipeline"),
+        };
+        assert_eq!(resp.status_code, 200);
+        let bytes = resp.response.unwrap().bytes().await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
         let bodies = seen_bodies.lock().await;
-        assert_eq!(bodies.len(), 3, "应经历 400 拒收 -> 摘要请求 -> 交接重试");
-        assert!(
-            bodies[1]["input"].to_string().contains("GOAL_MARKER"),
-            "摘要请求应携带 rollout 可见历史"
-        );
-        assert!(
-            bodies[2]["input"]
-                .to_string()
-                .contains("HANDOFF_FROM_MOCK_UPSTREAM"),
-            "重试请求应使用生成的文字交接替换压缩检查点"
-        );
+        let retry = bodies.last().unwrap()["input"].to_string();
+        assert!(!retry.contains("cut here"));
+        match turn {
+            1 => {
+                assert_eq!(bodies.len(), 3, "拒收后使用本地可见历史重试");
+                assert!(bodies[1]["input"].to_string().contains("GOAL_MARKER"));
+                assert!(retry.contains("GOAL_MARKER"));
+            }
+            2 => {
+                assert_eq!(bodies.len(), 6, "截断摘要及临时回退不能跨轮复用");
+                assert!(bodies[4]["input"].to_string().contains("GOAL_MARKER"));
+                assert!(retry.contains("HANDOFF_FROM_MOCK_UPSTREAM"));
+            }
+            _ => {
+                assert_eq!(bodies.len(), 7, "完整摘要应命中同一拒收 scope 的缓存");
+                assert!(retry.contains("HANDOFF_FROM_MOCK_UPSTREAM"));
+            }
+        }
     }
-
-    // 3) 第二次发给同一拒收 scope：直接命中缓存，不先挨 400（只增加 1 次请求）
-    let outcome2 = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body: request_body.clone(),
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: Some(thread_id),
-                thread_id: Some(thread_id),
-                opencode_session: None,
-                client_identity: &[],
-            },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
-    let resp2 = match outcome2.upstream {
-        GatewayUpstream::Pipeline(resp) => resp,
-        _ => panic!("期望走 Pipeline"),
-    };
-    assert_eq!(resp2.status_code, 200);
-    assert_eq!(
-        seen_bodies.lock().await.len(),
-        4,
-        "同一拒收 scope 后续请求应直接命中缓存，只发 1 次请求"
-    );
 
     server.abort();
 }

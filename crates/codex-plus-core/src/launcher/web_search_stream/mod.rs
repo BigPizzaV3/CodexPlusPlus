@@ -66,6 +66,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
     let mut converter = crate::protocol_proxy::ChatSseToResponsesConverter::with_web_search_orchestration(
         &context.original_request,
     );
+    converter.set_chat_tool_scope(upstream.chat_tool_scope());
     let first_prefix = std::mem::take(&mut upstream.stream_prefix);
     let result = Box::pin(forward_web_search_after_headers(
         &mut stream, &mut converter, context, session_headers, &first_prefix, upstream.take_response()?,
@@ -516,6 +517,9 @@ async fn forward_web_search_after_headers(
             };
             let output = converter.push_parsed_chat_response(&parsed);
             stream.send(&output).await?;
+            if converter.has_failed() {
+                return Ok(Some("二段响应的工具调用无效".to_string()));
+            }
         }
 
         current_parsed = converter.parsed_chat_response();

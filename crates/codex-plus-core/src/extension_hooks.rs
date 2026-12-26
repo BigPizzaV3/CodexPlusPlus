@@ -5,8 +5,8 @@
 //! `CodexPlusPlus --codex-plus-hook <事件>`，超时固定 120 秒。用户在 Codex 里信任一次后，
 //! 拓展增删改都不必重新信任；哪些拓展在跑由 Codex++ 的拓展开关决定。
 //!
-//! 分发时只起一个 Node 进程：它按各拓展的 matcher 过滤、并发调用命中的钩子脚本（各自超时），
-//! 把结果交回这里，按 Codex 的协议合并成一个输出。任何拓展出错都只记日志，不挡 Codex。
+//! 分发时由 Node 按 matcher 过滤、并发执行普通钩子，Rust 按 Codex 协议合并决定。
+//! 只有前置检查通过才另起代执行阶段，使用已经改写的参数，并在第一个拓展接管后停止。
 
 use std::path::Path;
 use std::time::Duration;
@@ -16,6 +16,22 @@ use serde_json::{Map, Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
 use crate::user_scripts::{EXTENSION_HOOK_EVENTS, ExtensionHook, UserScriptManager};
+
+mod sync_hosts;
+
+// 启动同步可能早于管理器界面挂载，后续读取清单时仍能看到上次未解决的问题。
+static SYNC_ERROR: std::sync::Mutex<Option<(std::path::PathBuf, String)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn sync_error(manager: &UserScriptManager) -> Option<String> {
+    SYNC_ERROR.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .filter(|(path, _)| path == manager.config_path())
+        .map(|(_, error)| error.clone())
+}
+
+fn remember_sync_result(manager: &UserScriptManager, report: &Value) {
+    *SYNC_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = report["error"].as_str()
+        .map(|error| (manager.config_path().to_owned(), error.to_owned()));
+}
 
 /// 写进 Codex 配置的分发命令参数；也是识别「本工具条目」的标记。
 pub const HOOK_FLAG: &str = "--codex-plus-hook";
@@ -38,11 +54,19 @@ lines.on("line", async (line) => {
   if (handleHostReply(message)) return;
   if (started) return;
   started = true;
-  const results = await runHooks(message);
-  write({ final: results });
-  process.exit(0);
+  if (message.hooks[0]?.adapter !== "execute") {
+    finish(await Promise.all(message.hooks.map(hook => runHook(message, hook))));
+    return;
+  }
+  const results = [];
+  for (const hook of message.hooks) {
+    const result = await runHook(message, hook);
+    results.push(result);
+    if (result.executed !== undefined || result.executionFailed) break;
+  }
+  finish(results);
 });
-const runHooks = (input) => Promise.all(input.hooks.map(async (hook) => {
+const runHook = async (input, hook) => {
   const matcher = hook.matcher || "";
   if (matcher && matcher !== "*" && input.subject !== null) {
     let re;
@@ -50,6 +74,7 @@ const runHooks = (input) => Promise.all(input.hooks.map(async (hook) => {
     if (!re.test(String(input.subject ?? ""))) return { id: hook.id, skipped: true };
   }
   let timer;
+  let executing = false;
   try {
     const module = await import(pathToFileURL(hook.script).href);
     const fn = typeof module.default === "function" ? module.default : module[input.event];
@@ -60,9 +85,14 @@ const runHooks = (input) => Promise.all(input.hooks.map(async (hook) => {
       // 工具管道：参数是工具输入，上下文带工具名、调用 id 与完整负载。
       const payload = structuredClone(input.payload);
       const context = { event: input.event, extension: hook.id, config: hook.config ?? {}, name: payload?.tool_name ?? "", callId: payload?.tool_use_id ?? null, cwd: payload?.cwd ?? null, payload, sessionQuery, sessions, service, llm, ui };
+      executing = hook.adapter === "execute";
       const result = await race(fn(payload?.tool_input ?? null, context));
       if (result === undefined || result === null) return { id: hook.id, output: null };
-      if (hook.adapter === "execute") return { id: hook.id, executed: typeof result === "string" ? result : JSON.stringify(result) };
+      if (executing) {
+        const executed = typeof result === "string" ? result : JSON.stringify(result);
+        if (executed === undefined) throw new Error("代执行结果无法序列化");
+        return { id: hook.id, executed };
+      }
       if (typeof result === "object" && !Array.isArray(result) && Object.keys(result).length === 1 && "deny" in result) {
         return { id: hook.id, output: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: String(result.deny) } } };
       }
@@ -71,11 +101,11 @@ const runHooks = (input) => Promise.all(input.hooks.map(async (hook) => {
     const output = await race(fn(structuredClone(input.payload), { event: input.event, extension: hook.id, config: hook.config ?? {}, sessionQuery, sessions, service, llm, ui }));
     return { id: hook.id, output: output ?? null };
   } catch (error) {
-    return { id: hook.id, error: String(error?.stack || error?.message || error) };
+    return { id: hook.id, executionFailed: executing, error: String(error?.stack || error?.message || error) };
   } finally {
     clearTimeout(timer);
   }
-}));
+};
 "#;
 
 /// Codex 按事件用哪个字段做 matcher（见 Codex Hooks 文档）；其余事件忽略 matcher。
@@ -95,23 +125,88 @@ fn matcher_subject(event: &str, payload: &Value) -> Value {
 pub async fn dispatch(
     manager: &UserScriptManager,
     event: &str,
-    payload: Value,
+    mut payload: Value,
 ) -> anyhow::Result<Value> {
     if !EXTENSION_HOOK_EVENTS.contains(&event) {
         anyhow::bail!("不支持的钩子事件 {event}");
     }
-    let hooks: Vec<(String, ExtensionHook)> = manager
+    let (execute, hooks): (Vec<_>, Vec<_>) = manager
         .enabled_extension_hooks()?
         .into_iter()
         .filter(|(_, hook)| hook.event == event)
-        .collect();
+        .partition(|(_, hook)| hook.adapter.as_deref() == Some("execute"));
+    // 两阶段共用 Codex 给分发器的 120 秒，预留回传结果的时间。
+    let deadline = std::time::Instant::now() + Duration::from_secs(DISPATCH_TIMEOUT_SECS - 5);
+    let results = run_stage(manager, event, &payload, &hooks, deadline).await?;
+    let mut outputs = results
+        .iter()
+        .filter_map(|item| {
+            let output = item.get("output")?.as_object()?;
+            Some((item["id"].as_str()?.to_owned(), Value::Object(output.clone())))
+        })
+        .collect::<Vec<_>>();
+    let merged = merge_outputs(event, &outputs);
+    if execute.is_empty() || merged["continue"] == false || merged["decision"] == "block"
+        || merged["hookSpecificOutput"]["permissionDecision"] == "deny"
+    {
+        return Ok(merged);
+    }
+    if let Some(updated) = merged["hookSpecificOutput"].get("updatedInput") {
+        payload["tool_input"] = updated.clone();
+    }
+    let results = match run_stage(manager, event, &payload, &execute, deadline).await {
+        Ok(results) => results,
+        Err(error) => {
+            // 代执行进程意外结束时无法确认是否已发生副作用，不能让原工具再执行一次。
+            outputs.push(("Codex++".into(), deny_execution(format!("无法确认拓展代执行结果：{error:#}"))));
+            return Ok(merge_outputs(event, &outputs));
+        }
+    };
+    for item in results {
+        let id = item["id"].as_str().unwrap_or_default();
+        if item["executionFailed"] == true {
+            outputs.push((id.to_owned(), deny_execution("拓展代执行已开始但结果异常，为避免重复执行已停止原工具。".into())));
+            return Ok(merge_outputs(event, &outputs));
+        }
+        if let Some(text) = item.get("executed").and_then(Value::as_str) {
+            let mut reason = format!("（Codex++ 拓展 {id} 已代为执行该工具调用，以下是执行结果）\n{text}");
+            // 存储令牌只用于网关把拒绝理由换成纯结果，存储故障不改变已执行的事实。
+            match store_tool_execution(manager, id, &payload, text) {
+                Ok(token) => reason.push_str(&format!("\n{}", tool_exec_marker(&token))),
+                Err(error) => {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "extension_hooks.store_execution_failed",
+                        json!({ "extension": id, "error": format!("{error:#}") }),
+                    );
+                }
+            }
+            outputs.push((id.to_owned(), deny_execution(reason)));
+            return Ok(merge_outputs(event, &outputs));
+        }
+    }
+    Ok(merged)
+}
+
+fn deny_execution(reason: String) -> Value {
+    json!({ "hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason
+    } })
+}
+
+async fn run_stage(
+    manager: &UserScriptManager,
+    event: &str,
+    payload: &Value,
+    hooks: &[(String, ExtensionHook)],
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<Value>> {
     if hooks.is_empty() {
-        return Ok(json!({}));
+        return Ok(Vec::new());
     }
     let node = crate::extension_node::require_node()?;
     let input = json!({
         "event": event,
-        "subject": matcher_subject(event, &payload),
+        "subject": matcher_subject(event, payload),
         "payload": payload,
         "hooks": hooks.iter().map(|(id, hook)| json!({
             "id": id,
@@ -122,10 +217,18 @@ pub async fn dispatch(
             "adapter": hook.adapter,
         })).collect::<Vec<_>>(),
     });
-    let longest = hooks.iter().map(|(_, hook)| hook.timeout_secs).max().unwrap_or(30);
+    let timeouts = hooks.iter().map(|(_, hook)| hook.timeout_secs);
+    let seconds = if hooks[0].1.adapter.as_deref() == Some("execute") {
+        timeouts.sum()
+    } else {
+        timeouts.max().unwrap_or(30)
+    };
+    let limit = Duration::from_secs(seconds + 5).min(deadline.saturating_duration_since(std::time::Instant::now()));
+    anyhow::ensure!(!limit.is_zero(), "拓展钩子整体超时");
     let runner = crate::extension_node::with_host_client(RUNNER);
-    let results = crate::extension_node::run_runner_with_host(&node, &runner, &input, Duration::from_secs(longest + 5), manager).await?;
-    let results = results.as_array().cloned().unwrap_or_default();
+    let Value::Array(results) = crate::extension_node::run_runner_with_host(&node, &runner, &input, limit, manager).await? else {
+        anyhow::bail!("拓展钩子返回的结果格式无效");
+    };
     for item in &results {
         if let Some(error) = item.get("error").and_then(Value::as_str) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -134,21 +237,7 @@ pub async fn dispatch(
             );
         }
     }
-    let mut outputs = results
-        .iter()
-        .filter_map(|item| item.get("output").filter(|output| output.is_object()).cloned().map(|output| (item.get("id").and_then(Value::as_str).unwrap_or("").to_string(), output)))
-        .collect::<Vec<_>>();
-    // 代为执行：结果存成带令牌的文件，原工具调用以「拒绝 + 结果 + 令牌标记」结束。经 Codex++ 代理时，
-    // 下一次请求里网关按令牌把这条工具输出换成纯结果；不经代理时模型也能从拒绝理由里读到结果。
-    for item in &results {
-        if let Some(text) = item.get("executed").and_then(Value::as_str) {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let token = store_tool_execution(manager, &id, &payload, text)?;
-            let reason = format!("（Codex++ 拓展 {id} 已代为执行该工具调用，以下是执行结果）\n{text}\n{}", tool_exec_marker(&token));
-            outputs.push((id, json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } })));
-        }
-    }
-    Ok(merge_outputs(event, &outputs))
+    Ok(results)
 }
 
 
@@ -211,7 +300,8 @@ pub fn merge_outputs(event: &str, outputs: &[(String, Value)]) -> Value {
     let mut merged = Map::new();
     let mut specific = Map::new();
     let mut deny_reasons = Vec::new();
-    let mut allow: Option<(String, Value)> = None;
+    let mut allow = None;
+    let mut updated_input = None;
     let mut block_reasons = Vec::new();
     let mut contexts = Vec::new();
     let mut messages = Vec::new();
@@ -225,7 +315,10 @@ pub fn merge_outputs(event: &str, outputs: &[(String, Value)]) -> Value {
                 "[{id}] {}",
                 text(hook_specific.and_then(|value| value.get("permissionDecisionReason"))).unwrap_or_default()
             )),
-            Some("allow") if allow.is_none() => allow = Some((id.clone(), Value::Object(hook_specific.cloned().unwrap_or_default()))),
+            Some("allow") => {
+                allow = allow.or(hook_specific);
+                updated_input = updated_input.or_else(|| hook_specific?.get("updatedInput").filter(|value| value.is_object()));
+            }
             _ => {}
         }
         if let Some(context) = text(hook_specific.and_then(|value| value.get("additionalContext"))) {
@@ -254,12 +347,13 @@ pub fn merge_outputs(event: &str, outputs: &[(String, Value)]) -> Value {
     if !deny_reasons.is_empty() {
         specific.insert("permissionDecision".into(), json!("deny"));
         specific.insert("permissionDecisionReason".into(), json!(deny_reasons.join("\n")));
-    } else if let Some((_, decision)) = allow {
+    } else if let Some(decision) = allow {
         specific.insert("permissionDecision".into(), json!("allow"));
-        for key in ["permissionDecisionReason", "updatedInput"] {
-            if let Some(value) = decision.get(key) {
-                specific.insert(key.into(), value.clone());
-            }
+        if let Some(reason) = decision.get("permissionDecisionReason") {
+            specific.insert("permissionDecisionReason".into(), reason.clone());
+        }
+        if let Some(input) = updated_input {
+            specific.insert("updatedInput".into(), input.clone());
         }
     }
     if !request_deny.is_empty() {
@@ -447,42 +541,83 @@ pub fn sync_codex_config(
     Ok(json!({ "events": events, "added": added, "changed": changed, "configPath": path.to_string_lossy() }))
 }
 
-/// 用默认位置同步（Codex home、当前程序）：钩子分发条目，以及拓展的技能、子 agent、MCP 服务器、全局指令。
-/// 给拓展增删启停之后调用，失败只记日志。只同步默认的拓展目录：测试等用临时目录的 manager
-/// 不能把用户真实的 Codex 配置改成测试里的那一套。
+/// 启动时登记进程。启动器与多开 worker 不一定经过管理器的初始化。
+pub(crate) fn watch_default(manager: &UserScriptManager) {
+    if let Err(error) = sync_hosts::register(manager) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "extension_hooks.watch_failed", json!({"error": format!("{error:#}")}),
+        );
+    }
+}
+
+/// 用默认位置同步所有宿主。自定义目录的 manager 只能通过显式指定 home 的入口同步。
 pub fn sync_default(manager: &UserScriptManager) -> Value {
-    if manager.config_path() != crate::user_scripts::default_user_script_manager().config_path() {
+    if manager.config_path() != crate::user_scripts::default_user_scripts_config_dir().join("user_scripts.json") {
         return json!({ "skipped": "不是默认的拓展目录，不同步 Codex 配置" });
     }
-    // 拓展包带来的 dsh 插件先同步：它们的配套拓展包会带来钩子，下面一并写进 Codex 配置。
+    let registered = sync_hosts::register(manager);
+    let mut report = sync_local(manager, &crate::codex_home::default_codex_home_dir());
+    if let Err(error) = registered.and_then(|_| sync_hosts::notify(manager)) {
+        let message = format!("其他实例同步未完成：{error:#}");
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "extension_hooks.notify_failed", json!({"error": message}),
+        );
+        append_error(&mut report, &message);
+        remember_sync_result(manager, &report);
+    }
+    report
+}
+
+fn append_error(report: &mut Value, message: &str) {
+    report["error"] = match report["error"].as_str() {
+        Some(previous) => json!(format!("{previous}；{message}")),
+        None => json!(message),
+    };
+}
+
+fn sync_local(manager: &UserScriptManager, home: &Path) -> Value {
+    static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    // 即使某项配置不可写，停用与卸载也应撤销旧后台。
+    let backends = crate::extension_backend::reconcile(manager);
+    // 配套 dsh 插件也会声明钩子，先同步这些插件再读取钩子清单。
     let dsh = crate::dsh_plugins::sync_extension_plugins_default(manager);
-    let home = crate::codex_home::default_codex_home_dir();
-    let result = std::env::current_exe()
+    let mut report = std::env::current_exe()
         .context("无法定位 Codex++ 程序")
-        .and_then(|executable| sync_codex_config(&home, &executable, manager))
-        .map(|mut report| {
-            report["codex"] = match manager.enabled_codex_assets().and_then(|enabled| crate::extension_codex::sync(&home, manager, &enabled)) {
-                Ok(codex) => codex,
-                Err(error) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log("extension_codex.sync_failed", json!({ "error": format!("{error:#}") }));
-                    json!({ "error": format!("{error:#}") })
-                }
-            };
-            report
-        });
-    match result {
-        Ok(mut report) => {
-            report["dsh"] = dsh;
-            report
-        }
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "extension_hooks.sync_failed",
-                json!({ "error": format!("{error:#}") }),
-            );
-            json!({ "error": format!("{error:#}") })
+        .and_then(|executable| sync_codex_config(home, &executable, manager))
+        .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+    let codex = manager.enabled_codex_assets()
+        .and_then(|enabled| crate::extension_codex::sync(home, manager, &enabled))
+        .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+    if let Err(error) = backends {
+        append_error(&mut report, &format!("撤销拓展后台失败：{error:#}"));
+    }
+    for source in [&codex, &dsh] {
+        if let Some(error) = source["error"].as_str() {
+            append_error(&mut report, error);
         }
     }
+    for error in dsh["errors"].as_array().into_iter().flatten() {
+        if let Some(message) = error["error"].as_str() {
+            append_error(&mut report, message);
+        }
+    }
+    for error in codex["skillErrors"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        append_error(&mut report, error);
+    }
+    if let Some(conflicts) = codex["conflicts"].as_array() {
+        let names = conflicts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、");
+        append_error(&mut report, &format!("已保留有冲突的配置 {names}；要交给拓展管理，请先移走同名条目再热重载"));
+    }
+    report["codex"] = codex;
+    report["dsh"] = dsh;
+    remember_sync_result(manager, &report);
+    if let Some(error) = report["error"].as_str() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "extension_hooks.sync_failed", json!({"error": error}),
+        );
+    }
+    report
 }
 
 /// `CodexPlusPlus --codex-plus-hook <事件>` 的入口：stdin 读事件负载，stdout 写合并后的输出。
@@ -534,6 +669,7 @@ mod tests {
         let merged = merge_outputs(
             "PreToolUse",
             &[
+                ("before".into(), json!({"hookSpecificOutput": {"permissionDecision": "allow"}})),
                 ("a".into(), json!({"hookSpecificOutput": {"permissionDecision": "allow", "updatedInput": {"command": "ls -la"}, "additionalContext": "甲"}})),
                 ("b".into(), json!({"hookSpecificOutput": {"permissionDecision": "allow", "updatedInput": {"command": "pwd"}, "additionalContext": "乙"}})),
             ],

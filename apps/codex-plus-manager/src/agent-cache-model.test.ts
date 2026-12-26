@@ -7,12 +7,13 @@ const group = (id: string, patch: Partial<CacheGroup> = {}): CacheGroup => ({
   eligibleBytes: 60, eligibleFiles: 2, skippedFiles: 1, cleanable: true, ...patch,
 });
 
-test("recommended excludes logs while all includes only eligible cleanable groups", () => {
+test("recommended excludes logs and undo backups while all includes only eligible cleanable groups", () => {
   const groups = [group("cache"), group("logs", { kind: "logs" }),
+    group("undo", { app: "Codex++", kind: "backup" }),
     group("update", { kind: "update" }), group("temporary", { kind: "temporary", cleanable: false }),
     group("recent", { eligibleFiles: 0, eligibleBytes: 0 })];
   assert.deepEqual(cacheSelection(groups, "recommended"), ["cache", "update"]);
-  assert.deepEqual(cacheSelection(groups, "all"), ["cache", "logs", "update"]);
+  assert.deepEqual(cacheSelection(groups, "all"), ["cache", "logs", "undo", "update"]);
   assert.deepEqual(cacheSelection([], "all"), []);
 });
 

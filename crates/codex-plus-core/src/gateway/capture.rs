@@ -378,9 +378,15 @@ pub fn captured_ids() -> HashSet<String> {
 
 /// 清空内存中全部已采集的请求体快照。
 pub fn clear() {
+    *lock_store() = CaptureRingBuffer::default();
+}
+
+/// 调用方已取得日志锁。删除文件期间暂停写入报文，提交失败时保留整批快照。
+pub(crate) fn clear_after_log_removal(remove: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut guard = lock_store();
-    guard.order.clear();
-    guard.entries.clear();
+    remove()?;
+    *guard = CaptureRingBuffer::default();
+    Ok(())
 }
 
 /// 通过本地网关地址端到端重放一条已采集的请求。

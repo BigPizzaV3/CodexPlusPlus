@@ -15,7 +15,7 @@ function makeApi() {
 function turn(id, prompt='', status='completed', items=[]) {
   return {turnId:id,status,params:{input:[{type:'text',text:prompt}]},items};
 }
-async function scenario({partial=false, malformed=false, concurrent=false, failed=false, readIncomplete=false, failBackup=false, legacy=false, revertFails=false, syncFails=false, timeout=false, disabled=false, follower=false, disabledBeforeRevert=false, disabledBeforePrompt=false, busy=false}={}) {
+async function scenario({partial=false, malformed=false, correction=false, concurrent=false, failed=false, readIncomplete=false, failBackup=false, legacy=false, revertFails=false, syncFails=false, timeout=false, disabled=false, follower=false, disabledBeforeRevert=false, disabledBeforePrompt=false, busy=false}={}) {
   const api=makeApi(), calls=[], saved=[];
   api.setEnabledCheck(() => !disabled);
   let turns=[turn('a','keep'),turn('b','remove'),turn('c','remove too')], listener;
@@ -33,6 +33,7 @@ async function scenario({partial=false, malformed=false, concurrent=false, faile
       const report={status:partial?'partial':'complete',undone:['file restored'],unresolved:partial?['missing backup']:[],verification:['checked']};
       const text=malformed?'done':`CODEX_REWIND_RESULT_test=${JSON.stringify(report)}`;
       turns.push(turn('undo',options.prompt,timeout?'inProgress':failed?'failed':'completed',[{type:'assistant',text,completed:true}]));
+      if (correction) turns.at(-1).items.push({type:'agentMessage', text:'更正：撤销验证失败。'});
       if(concurrent)turns.push(turn('independent','new user message'));
       if(!timeout)await listener({conversationId:id,turnId:'undo'});
     },
@@ -55,7 +56,7 @@ async function scenario({partial=false, malformed=false, concurrent=false, faile
 }
 (async()=>{
   let s=await scenario();assert.equal(s.record.status,'complete');assert.deepEqual(s.calls,['prompt','revert','apply']);assert.deepEqual(s.turns.map(t=>t.turnId),['a']);assert.equal(s.saved[0].historyBefore.length,3);
-  for(const options of [{partial:true},{malformed:true},{concurrent:true},{failed:true},{readIncomplete:true},{failBackup:true},{legacy:true},{disabled:true},{follower:true},{disabledBeforeRevert:true},{disabledBeforePrompt:true},{busy:true}]) {
+  for(const options of [{partial:true},{malformed:true},{correction:true},{concurrent:true},{failed:true},{readIncomplete:true},{failBackup:true},{legacy:true},{disabled:true},{follower:true},{disabledBeforeRevert:true},{disabledBeforePrompt:true},{busy:true}]) {
     s=await scenario(options);assert.equal(s.record.status,'incomplete',JSON.stringify(options));assert.ok(!s.calls.includes('revert'),JSON.stringify(options));
   }
   s=await scenario({revertFails:true});assert.equal(s.record.status,'incomplete');assert.ok(!s.calls.includes('apply'));assert.equal(s.turns.length,4);
@@ -63,5 +64,11 @@ async function scenario({partial=false, malformed=false, concurrent=false, faile
   s=await scenario({timeout:true});assert.equal(s.record.status,'incomplete');assert.ok(s.calls.includes('interrupt'));assert.ok(!s.calls.includes('revert'));
   const api=makeApi();assert.throws(()=>api.parseResult('CODEX_REWIND_RESULT_x={"status":"complete"}','x'));
   assert.throws(()=>api.parseResult('CODEX_REWIND_RESULT_x={}\nCODEX_REWIND_RESULT_x={}','x'));
+  const marker = 'CODEX_REWIND_RESULT_x={"status":"complete","undone":[],"unresolved":[],"verification":[]}';
+  assert.equal(api.parseResult('```text\n验证记录\n```\n' + marker + '\n  ', 'x').status, 'complete');
+  for (const text of [marker+'\n验证失败', '```json\n'+marker+'\n```', '~~~\n'+marker, '    '+marker, marker+'\n'+marker]) {
+    assert.throws(() => api.parseResult(text, 'x'));
+  }
+  assert.throws(() => api.parseResult(marker, 'x', ''));
   console.log('PASS: successful truncation, full backup, partial rollback, malformed report, concurrent message, failed turn, incomplete history, backup failure, legacy history, server failure, UI synchronization failure, timeout interruption.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

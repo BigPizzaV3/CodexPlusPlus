@@ -380,20 +380,26 @@ pub async fn claude_enhance_set_bash_timeout(
     claude_enhance_result("Bash 时间限制已保存，重新启动 Claude 后生效。", result)
 }
 
-/// 读一次列表（claude-local 顺带重写完整功能模式的注入计划），再把补丁副本那份也换成新的。
-fn page_extensions_payload() -> Value {
-    let extensions = codex_plus_core::claude_local_backend::page_extensions();
+/// claude-local 读取列表时已刷新完整功能模式的注入计划，再把补丁副本那份也换成新的。
+fn page_extensions_payload(extensions: Vec<codex_plus_core::claude_local_backend::PageExtensionInfo>) -> Value {
     codex_plus_core::claude_localization::refresh_page_injection();
     // pageStatus：Claude 页面回报的各拓展加载结果，按脚本 key；「万物皆拓展」里 Codex++ 拓展目录的那几行也用它。
     json!({ "extensions": extensions, "pageStatus": codex_plus_core::claude_local_backend::page_status() })
 }
 
-#[tauri::command]
-pub async fn claude_page_extensions() -> CommandResult<Value> {
-    match tauri::async_runtime::spawn_blocking(page_extensions_payload).await {
-        Ok(payload) => ok("页面扩展已读取。", payload),
+async fn page_extensions_result(message: &str) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(|| {
+        codex_plus_core::claude_local_backend::try_page_extensions().map(page_extensions_payload)
+    }).await {
+        Ok(Ok(payload)) => ok(message, payload),
+        Ok(Err(error)) => failed(&format!("读取页面扩展失败：{error:#}"), json!({})),
         Err(error) => failed(&format!("读取页面扩展失败：{error}"), json!({})),
     }
+}
+
+#[tauri::command]
+pub async fn claude_page_extensions() -> CommandResult<Value> {
+    page_extensions_result("页面扩展已读取。").await
 }
 
 #[tauri::command]
@@ -403,27 +409,21 @@ pub async fn claude_page_extension_enable(id: String, enabled: bool) -> CommandR
     })
     .await
     {
-        Ok(Ok(list)) => {
-            codex_plus_core::claude_localization::refresh_page_injection();
-            ok(
-                if enabled { "扩展已启用，刷新 Claude 页面后生效。" } else { "扩展已停用，刷新 Claude 页面后生效。" },
-                json!({ "extensions": list, "pageStatus": codex_plus_core::claude_local_backend::page_status() }),
-            )
-        }
-        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
-        Err(error) => failed(&format!("设置扩展失败：{error}"), page_extensions_payload()),
+        Ok(Ok(list)) => ok(
+            if enabled { "扩展已启用，刷新 Claude 页面后生效。" } else { "扩展已停用，刷新 Claude 页面后生效。" },
+            page_extensions_payload(list),
+        ),
+        Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
+        Err(error) => failed(&format!("设置扩展失败：{error}"), json!({})),
     }
 }
 
-/// 新装的扩展默认启用；更新（同 id 换版本）保留原来的开关。
-fn enable_new_install(imported: &codex_plus_core::claude_local_backend::PageExtensionImported) -> anyhow::Result<String> {
+/// 宿主在同一事务内完成新装和启用，更新保留原开关。
+fn page_install_message(imported: &codex_plus_core::claude_local_backend::PageExtensionImported) -> String {
     let manifest = &imported.manifest;
     match &imported.replaced {
-        Some(old) => Ok(format!("「{}」已从 {old} 更新到 {}。", manifest.name, manifest.version)),
-        None => {
-            codex_plus_core::claude_local_backend::set_page_extension_enabled(&manifest.id, true)?;
-            Ok(format!("「{}」已安装并启用，刷新 Claude 页面后生效。", manifest.name))
-        }
+        Some(old) => format!("「{}」已从 {old} 更新到 {}。", manifest.name, manifest.version),
+        None => format!("「{}」已安装并启用，刷新 Claude 页面后生效。", manifest.name),
     }
 }
 
@@ -433,17 +433,16 @@ pub async fn claude_page_extension_import(
     path: String,
 ) -> CommandResult<Value> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
-        return failed("请从管理器主窗口操作。", page_extensions_payload());
+        return failed("请从管理器主窗口操作。", json!({}));
     }
     match tauri::async_runtime::spawn_blocking(move || {
-        let imported = codex_plus_core::claude_local_backend::import_page_extension(std::path::Path::new(&path))?;
-        enable_new_install(&imported)
+        codex_plus_core::claude_local_backend::import_page_extension(std::path::Path::new(&path))
     })
     .await
     {
-        Ok(Ok(message)) => ok(&message, page_extensions_payload()),
-        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
-        Err(error) => failed(&format!("导入扩展失败：{error}"), page_extensions_payload()),
+        Ok(Ok(imported)) => page_extensions_result(&page_install_message(&imported)).await,
+        Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
+        Err(error) => failed(&format!("导入扩展失败：{error}"), json!({})),
     }
 }
 
@@ -451,18 +450,18 @@ pub async fn claude_page_extension_import(
 #[tauri::command]
 pub async fn claude_page_extension_config(id: String, values: serde_json::Map<String, Value>) -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::set_page_extension_config(&id, &values)).await {
-        Ok(Ok(_)) => ok("设置已保存，刷新 Claude 页面后生效。", page_extensions_payload()),
-        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
-        Err(error) => failed(&format!("保存设置失败：{error}"), page_extensions_payload()),
+        Ok(Ok(list)) => ok("设置已保存，刷新 Claude 页面后生效。", page_extensions_payload(list)),
+        Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
+        Err(error) => failed(&format!("保存设置失败：{error}"), json!({})),
     }
 }
 
 #[tauri::command]
 pub async fn claude_page_extension_remove(id: String) -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::remove_page_extension(&id)).await {
-        Ok(Ok(name)) => ok(&format!("「{name}」已删除。"), page_extensions_payload()),
-        Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
-        Err(error) => failed(&format!("删除扩展失败：{error}"), page_extensions_payload()),
+        Ok(Ok(name)) => page_extensions_result(&format!("「{name}」已删除。")).await,
+        Ok(Err(error)) => failed(&format!("{error:#}"), json!({})),
+        Err(error) => failed(&format!("删除扩展失败：{error}"), json!({})),
     }
 }
 
@@ -485,15 +484,14 @@ pub async fn claude_page_extension_market() -> CommandResult<Value> {
 #[tauri::command]
 pub async fn claude_page_extension_install(
     entry: codex_plus_core::claude_page_market::MarketEntry,
+    confirmed_downgrade: Option<codex_plus_core::claude_local_backend::PageExtensionDowngrade>,
 ) -> CommandResult<Value> {
-    let result = async {
-        let imported = codex_plus_core::claude_page_market::install(&entry).await?;
-        tauri::async_runtime::spawn_blocking(move || enable_new_install(&imported)).await?
-    }
-    .await;
-    match result {
-        Ok(message) => ok(&message, page_extensions_payload()),
-        Err(error) => failed(&format!("{error:#}"), page_extensions_payload()),
+    match codex_plus_core::claude_page_market::install_with_confirmation(&entry, confirmed_downgrade).await {
+        Ok(imported) => page_extensions_result(&page_install_message(&imported)).await,
+        Err(error) => {
+            let downgrade = error.downcast_ref::<codex_plus_core::claude_local_backend::PageExtensionDowngrade>();
+            failed(&format!("{error:#}"), json!({ "downgrade": downgrade }))
+        }
     }
 }
 
@@ -505,7 +503,9 @@ pub async fn scan_agent_cache() -> CommandResult<Value> {
             .lock()
             .map_err(|_| anyhow::anyhow!("缓存扫描状态不可用"))?;
         *slot = None;
-        let plan = codex_plus_core::agent_cache::scan_default()?;
+        let plan = codex_plus_core::agent_cache::scan_default_with_backups(
+            codex_plus_data::BackupStore::visit_expired_backups,
+        )?;
         let report = serde_json::to_value(&plan.report)?;
         *slot = Some(plan);
         Ok(json!({ "report": report }))
@@ -596,6 +596,7 @@ pub struct SettingsPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeixinQrPayload {
+    pub qr_generation: u64,
     pub qr_status: String,
     pub qr_content: String,
     pub qr_svg: String,
@@ -604,6 +605,13 @@ pub struct WeixinQrPayload {
     pub has_token: bool,
 }
 
+#[derive(Default)]
+struct WeixinQrState {
+    generation: u64,
+    session: Option<WeixinQrSession>,
+}
+
+#[derive(Clone)]
 struct WeixinQrSession {
     base_url: String,
     route_tag: String,
@@ -664,18 +672,25 @@ pub struct PendingDreamSkinCommunityPayload {
     pub version_id: String,
 }
 
-struct ManagedDreamSkinImageBackup {
-    path: PathBuf,
-    bytes: Vec<u8>,
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CcsProviderEntry {
+    pub source_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: codex_plus_core::settings::RelayProtocol,
+    pub has_key: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CcsProvidersPayload {
     pub db_path: String,
     pub configured_db_path: String,
     pub fallback_reason: Option<String>,
-    pub providers: Vec<codex_plus_core::ccs_import::CcsProviderImport>,
+    pub preview_revision: String,
+    pub skipped: usize,
+    pub providers: Vec<CcsProviderEntry>,
     /// 已经导入过的条目（`sourceId`），导入对话框里标「已导入」、默认不勾。
     pub imported: Vec<String>,
 }
@@ -1253,6 +1268,20 @@ pub struct CodexMultiInstancesPayload {
 #[serde(rename_all = "camelCase")]
 pub struct CodexMultiInstanceRequest {
     pub instance_id: String,
+    pub generation: u64,
+    pub started_at_ms: u64,
+    pub pid: Option<u32>,
+}
+
+impl CodexMultiInstanceRequest {
+    // 只把客户端提供的旧快照用于核对，实际停止目标始终取自锁内重新加载的清单。
+    fn matches(&self, current: &CodexMultiInstance) -> bool {
+        !current.is_main
+            && self.instance_id == current.instance_id
+            && self.generation == current.generation
+            && self.started_at_ms == current.started_at_ms
+            && self.pid == current.pid
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1575,75 +1604,151 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     let _operation = multi_instance_mutation_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    launch_codex_multi_instance_locked(request, None)
+}
+
+fn multi_instance_launch_profile(
+    settings: &BackendSettings,
+    stored: &BackendSettings,
+    profile_id: &str,
+) -> anyhow::Result<RelayProfile> {
+    let mut profile = settings.relay_profiles.iter()
+        .find(|profile| profile.id == profile_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("供应商身份不存在：{profile_id}"))?;
+    anyhow::ensure!(
+        profile.relay_mode != RelayMode::Aggregate,
+        "Codex 多开暂不支持需要共享本地聚合代理的供应商，请选择纯 API 或官方身份。"
+    );
+    anyhow::ensure!(
+        !profile.model_routes.iter().any(|route| {
+            !route.model.trim().is_empty() || !route.target_relay_id.trim().is_empty()
+        }),
+        "Codex 多开暂不支持模型路由，请选择单一上游供应商。"
+    );
+    anyhow::ensure!(
+        matches!(
+            profile.protocol,
+            codex_plus_core::settings::RelayProtocol::Responses
+                | codex_plus_core::settings::RelayProtocol::ChatCompletions
+        ),
+        "此供应商的协议暂不支持多开。"
+    );
+    // 前端传来的设置会省略密钥，只能从相同供应商补回。
+    if let Some(saved) = stored.relay_profiles.iter().find(|saved| saved.id == profile_id) {
+        if profile.api_key.trim().is_empty() {
+            profile.api_key = saved.api_key.clone();
+        }
+        if profile.auth_contents.trim().is_empty() {
+            profile.auth_contents = saved.auth_contents.clone();
+        }
+    }
+    Ok(profile)
+}
+
+fn launch_codex_multi_instance_locked(
+    request: CodexMultiLaunchRequest,
+    restart: Option<&CodexMultiInstance>,
+) -> CommandResult<Value> {
     let stored_settings = match SettingsStore::default().load() {
         Ok(settings) => settings,
         Err(error) => return failed(&format!("读取供应商设置失败：{error}"), json!({})),
     };
-    let mut settings = request
-        .settings
-        .clone()
-        .unwrap_or_else(|| stored_settings.clone());
+    let settings = request.settings.as_ref().unwrap_or(&stored_settings);
     let profile_id = if request.profile_id.trim().is_empty() {
         settings.active_relay_id.clone()
     } else {
         request.profile_id.trim().to_string()
     };
-    let Some(profile_index) = settings
-        .relay_profiles
-        .iter()
-        .position(|profile| profile.id == profile_id)
-    else {
-        return failed(
-            &format!("供应商身份不存在：{profile_id}"),
-            json!({ "profileId": profile_id }),
-        );
+    let profile = match multi_instance_launch_profile(settings, &stored_settings, &profile_id) {
+        Ok(profile) => profile,
+        Err(error) => return failed(&error.to_string(), json!({ "profileId": profile_id })),
     };
-    // 前端序列化 BackendSettings 时会省略 api_key；使用磁盘中的同一 profile
-    // 补回密钥，避免把未持久化的空 key 写入多开实例。
-    if let Some(saved_profile) = stored_settings
-        .relay_profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-    {
-        let profile = &mut settings.relay_profiles[profile_index];
-        if profile.api_key.trim().is_empty() {
-            profile.api_key = saved_profile.api_key.clone();
-        }
-        if profile.auth_contents.trim().is_empty() {
-            profile.auth_contents = saved_profile.auth_contents.clone();
-        }
-    }
-    let profile = settings.relay_profiles[profile_index].clone();
-    if profile.relay_mode == codex_plus_core::settings::RelayMode::Aggregate {
-        return failed(
-            "Codex 多开暂不支持需要共享本地聚合代理的供应商，请选择纯 API 或官方身份。",
-            json!({ "profileId": profile_id }),
-        );
-    }
-    if profile.has_model_routes() {
-        return failed(
-            "Codex 多开暂不支持模型路由，请选择单一上游供应商。",
-            json!({ "profileId": profile_id }),
-        );
-    }
 
     let instance_id = if request.instance_id.trim().is_empty() {
         profile_id.clone()
     } else {
         request.instance_id.trim().to_string()
     };
-    let slug = multi_instance_slug(&instance_id);
-    let root = multi_instance_root(&slug);
-    let previous = load_multi_instance_manifest(&root).ok();
-    if previous
-        .as_ref()
-        .is_some_and(|previous| previous.instance_id != instance_id)
-    {
-        return failed(
-            "该实例目录已属于另一个身份，请使用不同的实例名称。",
-            json!({"instanceId": instance_id}),
+    let fail_preflight = |error: anyhow::Error| {
+        failed(
+            &format!("多开实例启动检查失败：{error:#}"),
+            json!({"instanceId": instance_id, "profileId": profile_id}),
+        )
+    };
+    let root = match multi_instance_root(&instance_id) {
+        Ok(root) => root,
+        Err(error) => return fail_preflight(error),
+    };
+    let codex_home = root.join("codex-home");
+    let sqlite_home = root.join("sqlite-home");
+    let worker_home = root.join("worker-home");
+    let worker_state_dir = worker_home.join(".codex-session-delete");
+    let default_home = codex_plus_core::relay_config::default_codex_home_dir();
+    let common_config = if settings.relay_profiles_enabled {
+        settings.relay_common_config_contents.as_str()
+    } else {
+        ""
+    };
+    let preflight = (|| -> anyhow::Result<_> {
+        let manifest = read_multi_instance_manifest(&root)?;
+        if let Some(existing) = &manifest {
+            anyhow::ensure!(
+                !existing.is_main && existing.instance_id == instance_id,
+                "该实例目录已属于另一个身份，请使用不同的实例名称。"
+            );
+        }
+        let options = load_multi_instance_options(&root, &instance_id)?;
+        let slug = root.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("多开实例目录无效"))?;
+        let user_data_dir = std::path::absolute(multi_instance_user_data_dir(slug))?;
+        for dir in [&root, &worker_home, &worker_state_dir, &codex_home, &sqlite_home, &user_data_dir] {
+            anyhow::ensure!(
+                !dir.is_symlink() && (!dir.try_exists()? || dir.is_dir()),
+                "多开实例工作目录无效：{}", dir.display()
+            );
+        }
+        let app_dir = codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(
+            (!request.app_path.trim().is_empty()).then(|| Path::new(request.app_path.trim())),
+            Some(settings.codex_app_path.as_str()),
+        ).ok_or_else(|| anyhow::anyhow!("未找到 Codex Desktop，请先设置应用路径。"))?;
+        let app_dir = std::path::absolute(app_dir)?;
+        let executable = codex_plus_core::app_paths::build_codex_executable(&app_dir);
+        // WindowsApps 的 ACL 可能不允许枚举包内 exe，包目录存在时由激活流程最终确认。
+        anyhow::ensure!(
+            executable.is_file() || (cfg!(windows) && app_dir.is_dir()),
+            "Codex 可执行文件不存在：{}", executable.display()
         );
-    }
+        check_multi_instance_profile(&codex_home, &default_home, &profile, common_config)?;
+        if let Some(bytes) = read_multi_instance_file(&codex_home.join("config.toml"))? {
+            let config = std::str::from_utf8(&bytes)?;
+            if options.disable_windows_sandbox {
+                multi_instance_sandbox_config(config, true)?;
+            } else {
+                codex_plus_core::relay_config::parse_isolated_instance_config(config)?;
+            }
+        }
+        read_multi_instance_state(&codex_home)?;
+        SettingsStore::new(worker_state_dir.join("settings.json")).load()?;
+        if let Some(target) = restart {
+            let current = manifest.as_ref().ok_or_else(|| anyhow::anyhow!("多开实例清单缺失"))?;
+            anyhow::ensure!(
+                current.generation == target.generation
+                    && current.started_at_ms == target.started_at_ms
+                    && current.profile_id == target.profile_id
+                    && current.pid == target.pid
+                    && current.identity == target.identity,
+                "实例已换代，请刷新后重试。"
+            );
+            stop_multi_instance_lifecycle(&root, target)?;
+        }
+        let previous = manifest.map(|_| load_multi_instance_manifest(&root)).transpose()?;
+        Ok((previous, user_data_dir, app_dir, executable))
+    })();
+    let (previous, user_data_dir, app_dir, executable) = match preflight {
+        Ok(prepared) => prepared,
+        Err(error) => return fail_preflight(error),
+    };
     if previous.as_ref().is_some_and(|previous| {
         !multi_instance_is_running(previous)
             && previous.pid.is_some_and(|pid| {
@@ -1678,8 +1783,8 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             .as_ref()
             .map_or(1, |instance| instance.generation.saturating_add(1)),
     );
-    if let Ok(existing) = load_multi_instance_manifest(&root) {
-        if multi_instance_is_running(&existing) {
+    if let Some(existing) = &previous {
+        if multi_instance_is_running(existing) {
             // 运行中的实例不会重新写入供应商配置（#2754：改了 Key 再点「启动」仍用旧配置），
             // 明确告诉用户要点「重启」，前端据 alreadyRunning 直接展示这句提示。
             return ok(
@@ -1687,6 +1792,8 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
                 json!({
                     "alreadyRunning": true,
                     "instanceId": existing.instance_id,
+                    "generation": existing.generation,
+                    "startedAtMs": existing.started_at_ms,
                     "profileId": existing.profile_id,
                     "pid": existing.pid,
                     "debugPort": existing.debug_port,
@@ -1698,7 +1805,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
                 }),
             );
         }
-        if !multi_instance_relaunch_is_safe_with(&existing, stale_multi_instance_is_absent) {
+        if !multi_instance_relaunch_is_safe_with(existing, stale_multi_instance_is_absent) {
             return failed(
                 "旧实例的进程或数据目录仍在使用，或暂时无法确认已释放；请关闭旧实例后重试。",
                 json!({"instanceId": instance_id}),
@@ -1712,12 +1819,44 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         debug_port.saturating_add(1),
         &format!("{instance_id}-helper"),
     );
-    let codex_home = root.join("codex-home");
-    let sqlite_home = root.join("sqlite-home");
-    let user_data_dir = multi_instance_user_data_dir(&slug);
+    // 生成配置、登录及 worker 快照之前复核代次，并一直锁到启动清单发布完成。
+    let _lifecycle = match std::fs::create_dir_all(&root)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| codex_plus_core::multi_worker::lock_instance_lifecycle(&root))
+    {
+        Ok(lock) => lock,
+        Err(error) => return fail_preflight(error),
+    };
+    let current = match read_multi_instance_manifest(&root) {
+        Ok(current) => current,
+        Err(error) => return fail_preflight(error),
+    };
+    if !multi_instance_launch_unchanged(&instance_id, previous.as_ref(), current.as_ref()) {
+        return failed("实例已换代，请刷新后重试。", json!({}));
+    }
+    let options = match load_multi_instance_options(&root, &instance_id) {
+        Ok(options) => options,
+        Err(error) => return fail_preflight(error),
+    };
+    // 首启途中失败时也保留完整 ID。后续重试能区分本实例和旧版截断后重名的目录。
+    if current.is_none() && options.instance_id.is_empty() {
+        let owner = CodexMultiInstanceOptions {
+            instance_id: instance_id.clone(),
+            ..Default::default()
+        };
+        if let Err(error) = serde_json::to_vec_pretty(&owner)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                codex_plus_core::settings::atomic_write(&multi_instance_options_path(&root), &bytes)
+            })
+        {
+            return fail_preflight(error);
+        }
+    }
     if let Err(error) = std::fs::create_dir_all(&codex_home)
         .and_then(|_| std::fs::create_dir_all(&sqlite_home))
         .and_then(|_| std::fs::create_dir_all(&user_data_dir))
+        .and_then(|_| std::fs::create_dir_all(&worker_state_dir))
     {
         return failed(
             &format!("创建 Codex 多开隔离目录失败：{error}"),
@@ -1725,12 +1864,15 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         );
     }
 
-    let default_home = codex_plus_core::relay_config::default_codex_home_dir();
-    let common_config = if settings.relay_profiles_enabled {
-        settings.relay_common_config_contents.as_str()
-    } else {
-        ""
+    let proxy_snapshot = match codex_plus_core::relay_proxy::snapshot_instance_proxy(
+        &profile_id, &worker_state_dir,
+    ) {
+        Ok(guard) => guard,
+        Err(error) => return fail_preflight(error),
     };
+    if let Err(error) = codex_plus_core::relay_features::snapshot_instance_features(&profile_id, &worker_state_dir) {
+        return fail_preflight(error);
+    }
     // 纯 API 实例写入的是去掉 ChatGPT 登录态后的 profile（#2794），worker 设置也用它。
     let profile = match write_multi_instance_codex_home(
         &codex_home,
@@ -1763,8 +1905,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             json!({ "profileId": profile_id, "codexHome": codex_home.to_string_lossy() }),
         );
     }
-    if let Err(error) = seed_multi_instance_onboarding_state(&codex_home)
-        .and_then(|_| seed_multi_instance_permission_selection(&codex_home, &default_home))
+    if let Err(error) = seed_multi_instance_state(&codex_home, &default_home)
     {
         return failed(
             &format!("写入多开实例首次启动状态失败：{error}"),
@@ -1772,7 +1913,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         );
     }
     // 生成配置会重写 config.toml，按实例选项把「关闭 Windows 沙箱」再写回去（#3259）。
-    if load_multi_instance_options(&root).disable_windows_sandbox
+    if options.disable_windows_sandbox
         && let Err(error) = write_multi_instance_sandbox_features(&codex_home, true)
     {
         return failed(
@@ -1781,32 +1922,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         );
     }
 
-    let app_dir = codex_plus_core::app_paths::resolve_codex_app_dir_with_saved(
-        (!request.app_path.trim().is_empty()).then(|| Path::new(request.app_path.trim())),
-        Some(settings.codex_app_path.as_str()),
-    );
-    let Some(app_dir) = app_dir else {
-        return failed("未找到 Codex Desktop，请先设置应用路径。", json!({}));
-    };
-    let executable = codex_plus_core::app_paths::build_codex_executable(&app_dir);
-    // Windows 上包内 exe 的 `is_file()` 可能因 WindowsApps 的 ACL 返回假
-    // （仓库在 app_paths.rs 里记录过「常因 ACL 无法枚举」）。目录在就不要误报
-    // 「可执行文件不存在」——真正的结论交给启动后的就绪校验。
-    if !executable.is_file() && !app_dir.is_dir() {
-        return failed(
-            &format!("Codex 可执行文件不存在：{}", executable.display()),
-            json!({ "appPath": app_dir.to_string_lossy() }),
-        );
-    }
     let launcher_guard_port = select_multi_instance_port(0, &format!("{instance_id}-guard"));
-    let worker_home = root.join("worker-home");
-    let worker_state_dir = worker_home.join(".codex-session-delete");
-    if let Err(error) = std::fs::create_dir_all(&worker_state_dir) {
-        return failed(
-            &format!("创建多开 launcher 状态目录失败：{error}"),
-            json!({ "instanceId": instance_id }),
-        );
-    }
     let worker_settings_path = worker_state_dir.join("settings.json");
     let mut worker_settings = settings.clone();
     let worker_store = SettingsStore::new(worker_settings_path);
@@ -1844,7 +1960,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         match codex_plus_core::dream_skin_library::prepare_instance_theme_snapshot(
             &codex_plus_core::paths::default_app_state_dir(),
             &worker_state_dir,
-            &settings,
+            settings,
         ) {
             Ok(snapshot) => {
                 worker_settings.codex_app_dream_skin_theme_config = snapshot.config;
@@ -1859,17 +1975,16 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         }
     }
     worker_settings.codex_app_path = app_dir.to_string_lossy().to_string();
+    // 主窗口选择的是主网关里的账号，独立实例始终使用其自己的登录文件。
+    worker_settings.native_auth_selection = None;
     worker_settings.active_relay_id = profile.id.clone();
     worker_settings.relay_profiles = vec![profile.clone()];
     worker_settings.aggregate_relay_profiles.clear();
     worker_settings.active_aggregate_relay_id.clear();
     worker_settings.provider_sync_enabled = false;
-    // Chat Completions（例如 Zhipu GLM）需要 launcher 启动实例自己的协议代理。
-    // 保持 relay_profiles_enabled，让 `ensure_active_protocol_proxy_config_in_home`
-    // 用多开进程的 CODEX_PLUS_PROTOCOL_PROXY_PORT 修正 config.toml 中的本地代理地址；
-    // 否则父进程写入的默认 57321 会让多个实例互相抢同一个代理端口。
-    worker_settings.relay_profiles_enabled =
-        profile.protocol == codex_plus_core::settings::RelayProtocol::ChatCompletions;
+    // 直连协议也可能需要独立代理。按与 launcher 相同的条件允许修正实际 helper 端口。
+    worker_settings.relay_profiles_enabled = worker_settings.active_relay_uses_protocol_proxy()
+        || (profile.relay_mode == RelayMode::Official && profile.official_mix_api_key);
     worker_settings.codex_extra_args = multi_instance_extra_args(&settings.codex_extra_args);
     worker_settings
         .codex_extra_args
@@ -1880,23 +1995,8 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             json!({ "instanceId": instance_id }),
         );
     }
+    drop(proxy_snapshot);
     let worker_options_path = root.join("worker-options.json");
-    let _lifecycle = match codex_plus_core::multi_worker::lock_instance_lifecycle(&root) {
-        Ok(lock) => lock,
-        Err(error) => return failed(&format!("锁定实例生命周期失败：{error}"), json!({})),
-    };
-    let current: Option<CodexMultiInstance> = std::fs::read(multi_instance_manifest_path(&root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if current
-        .as_ref()
-        .map(|instance| (&instance.instance_id, instance.generation))
-        != previous
-            .as_ref()
-            .map(|instance| (&instance.instance_id, instance.generation))
-    {
-        return failed("实例已换代，请刷新后重试。", json!({}));
-    }
     let worker_options = CodexMultiWorkerOptions {
         instance_id: instance_id.clone(),
         generation,
@@ -1915,14 +2015,6 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             );
         }
     };
-    if let Err(error) =
-        codex_plus_core::settings::atomic_write(&worker_options_path, &worker_options_bytes)
-    {
-        return failed(
-            &format!("保存多开 worker 参数失败：{error}"),
-            json!({ "instanceId": instance_id }),
-        );
-    }
     let manager_executable = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -1975,10 +2067,26 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         .stdin(worker_input)
         .stdout(worker_output)
         .stderr(std::process::Stdio::null());
+    if let Err(error) =
+        codex_plus_core::settings::atomic_write(&worker_options_path, &worker_options_bytes)
+    {
+        return failed(
+            &format!("保存多开 worker 参数失败：{error}"),
+            json!({ "instanceId": instance_id }),
+        );
+    }
+    let discard_new_options = || {
+        if previous.is_none()
+            && std::fs::read(&worker_options_path).is_ok_and(|bytes| bytes == worker_options_bytes)
+        {
+            let _ = std::fs::remove_file(&worker_options_path);
+        }
+    };
     // 回执按 generation 过滤，保留旧结果也不会混淆新启动。
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            discard_new_options();
             return failed(
                 &format!("启动 Codex 多开实例失败：{error}"),
                 json!({ "executable": executable.to_string_lossy() }),
@@ -2016,6 +2124,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     };
     if let Err(error) = save_multi_instance_manifest(&root, &instance) {
         let _ = terminate_multi_worker(pid, &worker_options_path, worker_birth_id);
+        discard_new_options();
         return failed(
             &format!("保存 Codex 多开实例信息失败：{error}"),
             json!({ "instanceId": instance_id }),
@@ -2038,6 +2147,8 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         "Codex 多开实例已启动。",
         json!({
             "instanceId": instance_id,
+            "generation": instance.generation,
+            "startedAtMs": instance.started_at_ms,
             "profileId": profile_id,
             "pid": pid,
             "debugPort": debug_port,
@@ -2125,9 +2236,7 @@ fn collect_codex_multi_instances() -> CommandResult<CodexMultiInstancesPayload> 
             let mut current = instance;
             current.running = running;
             current.status = multi_instance_snapshot_status(&current, running).to_string();
-            if !running {
-                current.pid = None;
-            }
+            // 未就绪的 worker 也可能仍在运行，保留清单 PID 供停止和重启核对。
             instances.push(current);
         }
     }
@@ -2226,7 +2335,7 @@ pub async fn stop_codex_multi_instance(
     request: CodexMultiInstanceRequest,
 ) -> CommandResult<CodexMultiInstancesPayload> {
     match tauri::async_runtime::spawn_blocking(move || {
-        stop_codex_multi_instance_blocking(&request.instance_id)
+        stop_codex_multi_instance_blocking(&request)
     })
     .await
     {
@@ -2241,8 +2350,9 @@ pub async fn stop_codex_multi_instance(
 }
 
 fn stop_codex_multi_instance_blocking(
-    instance_id: &str,
+    request: &CodexMultiInstanceRequest,
 ) -> CommandResult<CodexMultiInstancesPayload> {
+    let instance_id = request.instance_id.as_str();
     let operation = multi_instance_mutation_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2254,8 +2364,13 @@ fn stop_codex_multi_instance_blocking(
             },
         );
     }
-    let path = multi_instance_root(&multi_instance_slug(instance_id));
-    let Some(instance) = load_multi_instance_manifest(&path).ok() else {
+    let Ok(path) = multi_instance_root(instance_id) else {
+        return failed(
+            "无法核对多开实例目录，请检查实例清单。",
+            CodexMultiInstancesPayload { instances: Vec::new() },
+        );
+    };
+    let Ok(instance) = load_multi_instance_manifest(&path) else {
         return failed(
             &format!("运行实例不存在：{instance_id}"),
             CodexMultiInstancesPayload {
@@ -2263,9 +2378,9 @@ fn stop_codex_multi_instance_blocking(
             },
         );
     };
-    if instance.instance_id != instance_id {
+    if !request.matches(&instance) {
         return failed(
-            "实例目录身份与请求不一致，未结束任何进程。",
+            "实例已换代，请刷新后重试。",
             CodexMultiInstancesPayload {
                 instances: Vec::new(),
             },
@@ -2343,7 +2458,7 @@ pub async fn restart_codex_multi_instance(
     request: CodexMultiInstanceRequest,
 ) -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(move || {
-        restart_codex_multi_instance_blocking(&request.instance_id)
+        restart_codex_multi_instance_blocking(&request)
     })
     .await
     {
@@ -2352,37 +2467,154 @@ pub async fn restart_codex_multi_instance(
     }
 }
 
-fn restart_codex_multi_instance_blocking(instance_id: &str) -> CommandResult<Value> {
+fn restart_codex_multi_instance_blocking(request: &CodexMultiInstanceRequest) -> CommandResult<Value> {
+    let instance_id = request.instance_id.as_str();
     if instance_id.trim() == "main" {
         return failed(
             "主 Codex 请使用顶部的「重启 Codex」。",
             json!({ "instanceId": "main" }),
         );
     }
-    let path = multi_instance_root(&multi_instance_slug(instance_id));
-    let Some(instance) = load_multi_instance_manifest(&path).ok() else {
+    let _operation = multi_instance_mutation_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let instance = match multi_instance_root(instance_id)
+        .and_then(|path| load_multi_instance_manifest(&path))
+    {
+        Ok(instance) => instance,
+        Err(error) => return failed(
+            &format!("无法核对多开实例：{error}"),
+            json!({ "instanceId": instance_id }),
+        ),
+    };
+    if !request.matches(&instance) {
         return failed(
-            &format!("运行实例不存在：{instance_id}"),
+            "实例已换代，请刷新后重试。",
             json!({ "instanceId": instance_id }),
         );
-    };
-    let stop = stop_codex_multi_instance_blocking(instance_id);
-    if stop.status == "failed" {
-        return failed(&stop.message, json!({ "instanceId": instance_id }));
     }
-    launch_codex_multi_instance_blocking(CodexMultiLaunchRequest {
-        settings: None,
-        profile_id: instance.profile_id,
-        instance_id: instance.instance_id,
-        app_path: instance.app_path.unwrap_or_default(),
-        debug_port: instance.debug_port,
-    })
+    if instance.profile_id.trim().is_empty() {
+        return failed(
+            "实例目录或供应商身份与请求不一致。",
+            json!({ "instanceId": instance_id }),
+        );
+    }
+    launch_codex_multi_instance_locked(
+        CodexMultiLaunchRequest {
+            settings: None,
+            profile_id: instance.profile_id.clone(),
+            instance_id: instance.instance_id.clone(),
+            app_path: instance.app_path.clone().unwrap_or_default(),
+            debug_port: instance.debug_port,
+        },
+        Some(&instance),
+    )
 }
 
-fn multi_instance_root(slug: &str) -> PathBuf {
-    codex_plus_core::paths::default_app_state_dir()
-        .join("codex-multi")
-        .join(slug)
+fn multi_instance_root(instance_id: &str) -> anyhow::Result<PathBuf> {
+    let base = codex_plus_core::paths::default_app_state_dir().join("codex-multi");
+    multi_instance_root_in(&base, instance_id)
+}
+
+fn multi_instance_root_in(base: &Path, instance_id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(!instance_id.trim().is_empty() && instance_id != "main", "多开实例身份无效");
+    let base = std::path::absolute(base)?;
+    let legacy_slug = legacy_multi_instance_slug(instance_id);
+    let legacy = base.join(&legacy_slug);
+    let root = base.join(multi_instance_slug(instance_id));
+    // 普通短 ID 也可能恰好等于另一档的旧截断名。即使旧档后来被删除，
+    // 已经另建的隔离目录仍然属于这个 ID，后续启动和选项读取必须继续沿用。
+    let isolated = if root == legacy {
+        base.join(hashed_multi_instance_slug(&legacy_slug, instance_id))
+    } else {
+        root.clone()
+    };
+    if isolated.try_exists()? {
+        return Ok(isolated);
+    }
+    if !legacy.try_exists()? {
+        return Ok(root);
+    }
+    // 旧版会替换特殊字符并截断 ID。只有登记的完整身份一致才沿用旧目录，
+    // 不能仅凭共同前缀把另一个供应商的选项、登录或用户数据当成自己的。
+    let owner = if let Some(instance) = read_multi_instance_manifest(&legacy)? {
+        instance.instance_id
+    } else if let Some(options) = read_multi_instance_options(&legacy)? {
+        options.instance_id
+    } else {
+        anyhow::ensure!(
+            !legacy.join("codex-home").try_exists()?,
+            "无法核实旧多开目录的身份，请先检查实例清单"
+        );
+        return Ok(root);
+    };
+    anyhow::ensure!(
+        !owner.trim().is_empty()
+            && legacy_multi_instance_slug(&owner).eq_ignore_ascii_case(&legacy_slug),
+        "旧多开目录与登记的实例身份不一致，请检查实例清单"
+    );
+    Ok(if owner == instance_id { legacy } else { isolated })
+}
+
+fn read_multi_instance_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "无效的多开实例文件：{}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some(std::fs::read(path)?))
+}
+
+fn read_multi_instance_manifest(root: &Path) -> anyhow::Result<Option<CodexMultiInstance>> {
+    if let Some(bytes) = read_multi_instance_file(&multi_instance_manifest_path(root))? {
+        let instance: CodexMultiInstance = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            !instance.instance_id.trim().is_empty()
+                && !instance.profile_id.trim().is_empty()
+                && instance.debug_port != 0
+                && instance.helper_port != 0
+                && instance.debug_port != instance.helper_port,
+            "多开实例清单无效，请先恢复 instance.json"
+        );
+        return Ok(Some(instance));
+    }
+    anyhow::ensure!(
+        read_multi_instance_file(&root.join(MULTI_LAUNCH_RESULT_FILE))?.is_none()
+            && read_multi_instance_file(&root.join("worker-options.json"))?.is_none(),
+        "多开实例清单缺失，仍有启动记录，请先恢复 instance.json"
+    );
+    anyhow::ensure!(
+        !root.join("codex-home").try_exists()?
+            || read_multi_instance_options(root)?.is_some_and(|options| !options.instance_id.is_empty()),
+        "多开实例清单缺失，无法确认已有工作目录的归属，请先恢复 instance.json"
+    );
+    Ok(None)
+}
+
+fn multi_instance_launch_unchanged(
+    instance_id: &str,
+    previous: Option<&CodexMultiInstance>,
+    current: Option<&CodexMultiInstance>,
+) -> bool {
+    let (Some(previous), Some(current)) = (previous, current) else {
+        return previous.is_none() && current.is_none();
+    };
+    !current.is_main
+        && current.instance_id == instance_id
+        && current.instance_id == previous.instance_id
+        && current.profile_id == previous.profile_id
+        && current.generation == previous.generation
+        && current.started_at_ms == previous.started_at_ms
+        && current.pid == previous.pid
+        && current.worker_birth_id == previous.worker_birth_id
+        && current.identity == previous.identity
+        && current.debug_port == previous.debug_port
+        && current.helper_port == previous.helper_port
+        && current.status == previous.status
+        && current.user_data_dir == previous.user_data_dir
+        && current.app_path == previous.app_path
+        && current.codex_home == previous.codex_home
+        && current.sqlite_home == previous.sqlite_home
 }
 
 fn multi_instance_manifest_path(root: &Path) -> PathBuf {
@@ -2771,7 +3003,7 @@ fn multi_instance_relaunch_is_safe_with(
     instance: &CodexMultiInstance,
     mut absent: impl FnMut(&CodexMultiInstance) -> anyhow::Result<bool>,
 ) -> bool {
-    instance.identity.is_none()
+    (instance.generation == 0 && instance.identity.is_none())
         || matches!(absent(instance), Ok(true)) && matches!(absent(instance), Ok(true))
 }
 
@@ -2992,6 +3224,44 @@ fn terminate_multi_worker(
     Ok(())
 }
 
+fn validate_multi_worker_paths(
+    root: &Path,
+    instance: &CodexMultiInstance,
+    options: &CodexMultiWorkerOptions,
+    env_path: impl Fn(&str) -> Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let codex_home = root.join("codex-home");
+    let sqlite_home = root.join("sqlite-home");
+    let worker_home = root.join("worker-home");
+    let state_dir = worker_home.join(".codex-session-delete");
+    let user_data = Path::new(&options.user_data_dir);
+    anyhow::ensure!(
+        root.is_absolute()
+            && !root.is_symlink()
+            && instance.codex_home.as_deref().map(Path::new) == Some(codex_home.as_path())
+            && instance.sqlite_home.as_deref().map(Path::new) == Some(sqlite_home.as_path())
+            && Path::new(&options.state_dir) == state_dir
+            && user_data.is_absolute()
+            && !user_data.is_symlink()
+            && user_data.is_dir()
+            && (user_data == root.join("user-data") || user_data.file_name() == root.file_name())
+            && Path::new(&options.app_path).is_absolute(),
+        "多开实例的工作目录与清单不符"
+    );
+    for (key, expected) in [
+        ("HOME", worker_home),
+        ("CODEX_HOME", codex_home),
+        ("CODEX_SQLITE_HOME", sqlite_home),
+        (codex_plus_core::paths::STATE_DIR_ENV, state_dir),
+    ] {
+        anyhow::ensure!(
+            env_path(key).as_ref() == Some(&expected) && expected.is_dir() && !expected.is_symlink(),
+            "多开 worker 的 {key} 未指向已登记的隔离目录"
+        );
+    }
+    Ok(())
+}
+
 /// Hidden child process used by Codex multi-launch. Its environment is isolated
 /// before this function is called, so the normal launcher can safely use its
 /// existing default-home/settings/helper/bridge code without touching the main
@@ -3025,7 +3295,12 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         serde_json::from_slice(&std::fs::read(multi_instance_manifest_path(root))?)?
     };
     anyhow::ensure!(
-        instance.instance_id == options.instance_id
+        !instance.is_main
+            && instance.instance_id != "main"
+            && instance.pid == Some(std::process::id())
+            && instance.instance_id == options.instance_id
+            && std::env::var("CODEX_PLUS_INSTANCE_ID").ok().as_ref() == Some(&options.instance_id)
+            && std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1")
             && instance.generation == options.generation
             && instance.generation != 0
             && instance.debug_port == options.debug_port
@@ -3034,6 +3309,9 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
             && instance.app_path.as_deref() == Some(options.app_path.as_str()),
         "worker 参数与实例清单不一致"
     );
+    validate_multi_worker_paths(root, &instance, &options, |key| {
+        std::env::var_os(key).map(PathBuf::from)
+    })?;
     // 状态文件也显式指向实例目录：`StatusStore::default()` 会解析主实例路径，
     // worker 只应写自己那份 latest-status.json。
     let instance_status_store = StatusStore::new(instance_state_dir.join("latest-status.json"));
@@ -3043,8 +3321,8 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         helper_port: options.helper_port,
         status_store: instance_status_store.clone(),
         state_dir: Some(instance_state_dir.clone()),
-        codex_home: std::env::var_os("CODEX_HOME").map(PathBuf::from),
-        sqlite_home: std::env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from),
+        codex_home: Some(root.join("codex-home")),
+        sqlite_home: Some(root.join("sqlite-home")),
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
     };
@@ -3120,7 +3398,7 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         &CodexMultiLaunchResult {
             instance_id: options.instance_id.clone(),
             generation: options.generation,
-            helper_port: Some(receipt.helper_port),
+            helper_port: Some(identity.as_ref().map_or(instance.helper_port, |item| item.helper_port)),
             identity: identity.clone(),
             status: if !ready {
                 "failed"
@@ -3132,12 +3410,15 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
             .into(),
             message,
             finished_at_ms: current_timestamp_ms(),
-            debug_port: Some(receipt.debug_port),
+            debug_port: Some(identity.as_ref().map_or(instance.debug_port, |item| item.debug_port)),
             pid: identity.as_ref().map(|identity| identity.process_id),
         },
     );
     let was_ready = identity.is_some();
-    let lifetime = if written.is_ok() && let Some(identity) = identity.as_ref() {
+    // 回执磁盘故障也不能提前拆掉仍在使用的 helper。
+    let lifetime = if let Some(identity) = identity.as_ref() {
+        instance.debug_port = identity.debug_port;
+        instance.helper_port = identity.helper_port;
         codex_plus_core::multi_worker::wait_for_codex_instance_exit(identity)
     } else {
         Ok(())
@@ -3212,8 +3493,32 @@ fn write_multi_instance_result(
     result: &CodexMultiLaunchResult,
 ) -> anyhow::Result<()> {
     let _lifecycle = codex_plus_core::multi_worker::lock_instance_lifecycle(root)?;
-    let current: CodexMultiInstance =
+    let mut current: CodexMultiInstance =
         serde_json::from_slice(&std::fs::read(multi_instance_manifest_path(root))?)?;
+    let saved = load_multi_launch_result(root).filter(|saved| {
+        saved.instance_id == current.instance_id && saved.generation == current.generation
+    });
+    let same_worker = current.pid.is_some()
+        && current.pid == expected.pid
+        && current.worker_birth_id == expected.worker_birth_id;
+    // 回执先于清单原子发布。上次两次写入之间中断时，清理也能采用同代已验证的端口。
+    let recover_shift = current.status == "starting"
+        && current.identity.is_none()
+        && same_worker
+        && matches!(result.status.as_str(), "stopped" | "cleanup_failed")
+        && saved.as_ref().is_some_and(|receipt| {
+            matches!(receipt.status.as_str(), "ready" | "ready_degraded")
+                && receipt.identity.is_some()
+                && receipt.identity == expected.identity
+                && receipt.pid == result.pid
+                && receipt.debug_port == Some(expected.debug_port)
+                && receipt.helper_port == Some(expected.helper_port)
+        });
+    if recover_shift {
+        current.debug_port = expected.debug_port;
+        current.helper_port = expected.helper_port;
+        current.identity = expected.identity.clone();
+    }
     anyhow::ensure!(
         !current.is_main
             && current.instance_id != "main"
@@ -3227,11 +3532,30 @@ fn write_multi_instance_result(
             && current.user_data_dir == expected.user_data_dir
             && current.app_path == expected.app_path
             && current.instance_id == result.instance_id
-            && current.generation == result.generation
-            && result.debug_port == Some(current.debug_port)
-            && result.helper_port == Some(current.helper_port),
+            && current.generation == result.generation,
         "实例已换代或路径、端口改变，未覆盖回执"
     );
+    let shifted = result.debug_port != Some(current.debug_port)
+        || result.helper_port != Some(current.helper_port);
+    if shifted {
+        // 只有同一 worker 首次就绪取得的完整进程身份能确认 launcher 的端口换位。
+        let identity = result.identity.as_ref().ok_or_else(|| anyhow::anyhow!("实际端口缺少实例身份"))?;
+        anyhow::ensure!(
+            current.status == "starting" && current.identity.is_none()
+                && matches!(result.status.as_str(), "ready" | "ready_degraded")
+                && same_worker
+                && expected.identity.as_ref() == Some(identity)
+                && identity.process_id != 0 && identity.process_birth_id != 0
+                && !identity.browser_id.is_empty()
+                && identity.debug_port != 0 && identity.helper_port != 0
+                && identity.debug_port != identity.helper_port
+                && result.debug_port == Some(identity.debug_port)
+                && result.helper_port == Some(identity.helper_port),
+            "无法核实实例实际端口，未覆盖回执"
+        );
+        current.debug_port = identity.debug_port;
+        current.helper_port = identity.helper_port;
+    }
     anyhow::ensure!(
         expected
             .identity
@@ -3248,9 +3572,7 @@ fn write_multi_instance_result(
             && (result.identity.is_some() || result.pid.is_none()),
         "实例身份改变，未覆盖回执"
     );
-    if let Some(saved) = load_multi_launch_result(root).filter(|saved| {
-        saved.instance_id == current.instance_id && saved.generation == current.generation
-    }) {
+    if let Some(saved) = saved {
         anyhow::ensure!(
             saved
                 .identity
@@ -3265,7 +3587,12 @@ fn write_multi_instance_result(
             return Ok(());
         }
     }
-    write_multi_launch_result(&root.join(MULTI_LAUNCH_RESULT_FILE), result)
+    write_multi_launch_result(&root.join(MULTI_LAUNCH_RESULT_FILE), result)?;
+    if shifted || recover_shift {
+        current.identity = result.identity.clone();
+        save_multi_instance_manifest(root, &current)?;
+    }
+    Ok(())
 }
 
 fn finish_multi_instance_cleanup(
@@ -3274,6 +3601,18 @@ fn finish_multi_instance_cleanup(
     cleanup: anyhow::Result<()>,
     absent: impl Fn(&CodexMultiInstance) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
+    // worker 持有的启动快照可能还带着预选端口。探测与清理回执都按捕获的进程
+    // 身份核实实际端口，写入时仍须在生命周期锁内通过清单和同代回执校验。
+    let shifted = instance.identity.as_ref()
+        .filter(|identity| {
+            identity.debug_port != instance.debug_port || identity.helper_port != instance.helper_port
+        })
+        .map(|identity| CodexMultiInstance {
+            debug_port: identity.debug_port,
+            helper_port: identity.helper_port,
+            ..instance.clone()
+        });
+    let instance = shifted.as_ref().unwrap_or(instance);
     let verified = cleanup.and_then(|()| {
         anyhow::ensure!(
             absent(instance)? && absent(instance)?,
@@ -3374,6 +3713,20 @@ fn load_multi_launch_result(root: &Path) -> Option<CodexMultiLaunchResult> {
 }
 
 fn multi_instance_slug(value: &str) -> String {
+    let slug = legacy_multi_instance_slug(value);
+    if slug == value && !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return slug;
+    }
+    hashed_multi_instance_slug(&slug, value)
+}
+
+fn hashed_multi_instance_slug(slug: &str, value: &str) -> String {
+    // 旧命名会合并连续的 '-'，使用双分隔符避免普通 ID 恰好等于散列路径。
+    let digest = codex_plus_core::update::sha256_hex(value.as_bytes());
+    format!("{}--{}", &slug[..slug.len().min(38)], &digest[..24])
+}
+
+fn legacy_multi_instance_slug(value: &str) -> String {
     let mut slug = value
         .chars()
         .map(|ch| {
@@ -3447,7 +3800,8 @@ fn multi_instance_user_data_roots_with(
             .map(Path::to_path_buf)
     };
     let mut roots: Vec<PathBuf> = [
-        multi_instance_user_data_dir_with_root(PROBE, electron_root, state),
+        multi_instance_user_data_dir_with_root(PROBE, electron_root, state.clone()),
+        multi_instance_user_data_dir_with_root(PROBE, None, state),
         legacy_multi_instance_user_data_dir(PROBE),
     ]
     .into_iter()
@@ -3486,7 +3840,7 @@ fn multi_instance_extra_args(args: &[String]) -> Vec<String> {
 fn absolutize_multi_instance_model_catalog(home: &Path) -> anyhow::Result<()> {
     let config_path = home.join("config.toml");
     let contents = std::fs::read_to_string(&config_path)?;
-    let mut doc = contents.parse::<toml_edit::DocumentMut>()?;
+    let mut doc = codex_plus_core::relay_config::parse_isolated_instance_config(&contents)?;
     let Some(raw_path) = doc
         .get("model_catalog_json")
         .and_then(|item| item.as_str())
@@ -3502,6 +3856,76 @@ fn absolutize_multi_instance_model_catalog(home: &Path) -> anyhow::Result<()> {
     let absolute = home.join(path);
     doc["model_catalog_json"] = toml_edit::value(absolute.to_string_lossy().to_string());
     codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
+    Ok(())
+}
+
+fn multi_instance_profile(
+    codex_home: &Path,
+    default_home: &Path,
+    profile: &RelayProfile,
+) -> anyhow::Result<RelayProfile> {
+    let mut isolated = codex_plus_core::relay_config::pure_api_profile_for_isolated_instance(profile)?;
+    if profile.relay_mode == RelayMode::PureApi {
+        isolated.official_account_ref.clear();
+        return Ok(isolated);
+    }
+    if profile.relay_mode == RelayMode::MixedApi || profile.official_mix_api_key {
+        // 兼容旧混合档仅把 Key 放在登录快照中的情况。
+        isolated.api_key = codex_plus_core::relay_config::relay_profile_api_key(profile);
+    }
+    let live = read_multi_instance_file(&codex_home.join("auth.json"))?;
+    if let Some(bytes) = &live {
+        anyhow::ensure!(
+            serde_json::from_slice::<Value>(bytes)?.is_object(),
+            "多开实例登录文件格式无效，请检查 auth.json"
+        );
+    }
+    let initialized = codex_home.parent()
+        .map(|root| multi_instance_manifest_path(root).try_exists())
+        .transpose()?.unwrap_or(false);
+    if live.is_some() || initialized {
+        // 空快照让 apply 在配置锁内读取实例的最新登录。退出登录后也不能再从主账号补回。
+        isolated.auth_contents.clear();
+    } else {
+        isolated = codex_plus_core::relay_config::resolve_relay_profile_for_apply(&isolated)?;
+        if isolated.relay_mode == RelayMode::Official && isolated.auth_contents.trim().is_empty()
+            && let Some(bytes) = read_multi_instance_file(&default_home.join("auth.json"))?
+        {
+            let contents = String::from_utf8(bytes)?;
+            if codex_plus_core::official_login::official_login_from_auth_contents(&contents).is_some() {
+                isolated.auth_contents = contents;
+            }
+        }
+    }
+    // worker 不应再次去主网关解析旧引用。
+    isolated.official_account_ref.clear();
+    Ok(isolated)
+}
+
+fn check_multi_instance_profile(
+    codex_home: &Path,
+    default_home: &Path,
+    profile: &RelayProfile,
+    common_config: &str,
+) -> anyhow::Result<()> {
+    let mut isolated = multi_instance_profile(codex_home, default_home, profile)?;
+    if isolated.relay_mode != RelayMode::Official || isolated.official_mix_api_key {
+        anyhow::ensure!(
+            !codex_plus_core::relay_config::relay_profile_base_url(&isolated).trim().is_empty(),
+            "当前供应商缺少上游地址，请先修复供应商配置"
+        );
+        anyhow::ensure!(
+            isolated.uses_no_auth()
+                || !codex_plus_core::relay_config::relay_profile_api_key(&isolated).is_empty(),
+            "当前供应商缺少 API Key，请先修复供应商配置"
+        );
+    }
+    codex_plus_core::relay_config::normalize_relay_profile_for_storage(&mut isolated)?;
+    if isolated.use_common_config {
+        codex_plus_core::relay_config::prepare_common_config_for_apply(common_config)?;
+    }
+    codex_plus_core::relay_proxy::read_profile_proxy(&profile.id)?;
+    codex_plus_core::relay_features::read_stabilize_prompt_prefix(&profile.id)?;
     Ok(())
 }
 
@@ -3522,27 +3946,43 @@ fn write_multi_instance_codex_home(
     helper_port: u16,
     preserve_nonprovider: bool,
 ) -> anyhow::Result<RelayProfile> {
-    let instance_auth = codex_home.join("auth.json");
-    if profile.relay_mode == codex_plus_core::settings::RelayMode::Official
-        && !instance_auth.exists()
-    {
-        let default_auth = default_home.join("auth.json");
-        if let Ok(contents) = std::fs::read(&default_auth) {
-            codex_plus_core::settings::atomic_write_secret(&instance_auth, &contents)?;
-        }
-    }
-    let profile = codex_plus_core::relay_config::pure_api_profile_for_isolated_instance(profile)?;
+    codex_plus_core::relay_config::with_isolated_instance_config_lock(codex_home, || {
+        let isolated = multi_instance_profile(codex_home, default_home, profile)?;
+        apply_multi_instance_profile(
+            codex_home,
+            default_home,
+            isolated,
+            common_config,
+            helper_port,
+            preserve_nonprovider,
+        )
+    })
+}
+
+fn apply_multi_instance_profile(
+    codex_home: &Path,
+    default_home: &Path,
+    mut profile: RelayProfile,
+    common_config: &str,
+    helper_port: u16,
+    preserve_nonprovider: bool,
+) -> anyhow::Result<RelayProfile> {
     // 写入前的实例 config：主实例没有 `[windows]` 时，用它区分「实例自己的沙箱设置」
     // 与「profile 快照带进来的旧值」（#3144）。
-    let instance_live_before =
-        std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
-    codex_plus_core::relay_config::apply_relay_profile_with_preservation(
+    let instance_live_before = String::from_utf8(
+        read_multi_instance_file(&codex_home.join("config.toml"))?.unwrap_or_default()
+    )?;
+    let applied = codex_plus_core::relay_config::apply_relay_profile_with_preservation(
         codex_home,
         &profile,
         common_config,
         helper_port,
         preserve_nonprovider,
     )?;
+    if profile.relay_mode == RelayMode::PureApi && !applied.configured {
+        applied.rollback_live()?;
+        anyhow::bail!("多开实例的供应商配置未通过写后校验，请检查地址和 API Key");
+    }
     // Windows 沙箱实现是本机设置，沿用主实例当前的选择，不用 profile 快照里的旧值（#3144）。
     codex_plus_core::relay_config::align_isolated_instance_windows_settings(
         codex_home,
@@ -3555,112 +3995,137 @@ fn write_multi_instance_codex_home(
         && catalog.is_file()
     {
         let config_path = codex_home.join("config.toml");
-        let mut doc = std::fs::read_to_string(&config_path)?.parse::<toml_edit::DocumentMut>()?;
+        let mut doc = codex_plus_core::relay_config::parse_isolated_instance_config(
+            &std::fs::read_to_string(&config_path)?,
+        )?;
         doc["model_catalog_json"] = toml_edit::value(catalog.to_string_lossy().to_string());
         codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
+    }
+    if profile.relay_mode != RelayMode::PureApi {
+        profile.auth_contents.clear();
     }
     Ok(profile)
 }
 
-fn seed_multi_instance_onboarding_state(home: &Path) -> anyhow::Result<()> {
-    let path = home.join(".codex-global-state.json");
-    let mut state = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error.into()),
+const MULTI_INSTANCE_SIGNED_OUT: &str = "electron-owner-atoms:signed-out";
+const MULTI_INSTANCE_STATE: &str = ".codex-global-state.json";
+
+fn read_multi_instance_state(
+    home: &Path,
+) -> anyhow::Result<Option<serde_json::Map<String, Value>>> {
+    let Some(bytes) = read_multi_instance_file(&home.join(MULTI_INSTANCE_STATE))? else {
+        return Ok(None);
     };
-    let root = state
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!(".codex-global-state.json 不是 JSON 对象"))?;
-    let atoms = root
-        .entry("electron-persisted-atom-state")
-        .or_insert_with(|| json!({}));
-    let atoms = atoms
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("electron-persisted-atom-state 不是 JSON 对象"))?;
-    atoms.insert(
-        "electron:onboarding-projectless-completed".to_string(),
-        Value::Bool(true),
-    );
-    atoms
-        .entry("last_completed_onboarding".to_string())
-        .or_insert_with(|| Value::from(current_timestamp_ms() / 1000));
-    let bytes = serde_json::to_vec_pretty(&state)?;
-    codex_plus_core::settings::atomic_write(&path, &bytes)?;
-    Ok(())
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .map_err(|error| anyhow::anyhow!("无法读取 .codex-global-state.json，请修复原文件：{error}"))
 }
 
-/// 输入框权限控件记住的选择（「完全访问权限」「帮我批准」等）存在
-/// `.codex-global-state.json` 的 `electron-owner-atoms:<登录身份>` 里。新建的多开实例没有这份记录，
-/// Codex 就退回自己的默认值，和主窗口不一致（#3259）。实例还没有自己的选择时，沿用主实例的。
-const MULTI_INSTANCE_PERMISSION_ATOMS: [&str; 2] = [
-    "permission-selection-by-host-id:",
-    "preferred-non-full-access-agent-mode-by-host-id",
-];
-
-fn is_permission_selection_atom(key: &str) -> bool {
-    MULTI_INSTANCE_PERMISSION_ATOMS
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
-}
-
-fn seed_multi_instance_permission_selection(home: &Path, default_home: &Path) -> anyhow::Result<()> {
-    let Ok(main_bytes) = std::fs::read(default_home.join(".codex-global-state.json")) else {
-        return Ok(());
-    };
-    let Ok(Value::Object(main)) = serde_json::from_slice::<Value>(&main_bytes) else {
-        return Ok(());
-    };
-    // 主实例每个登录身份下的权限选择。
-    let mut by_owner: Vec<(String, serde_json::Map<String, Value>)> = main
-        .iter()
-        .filter(|(key, _)| key.starts_with("electron-owner-atoms:"))
-        .filter_map(|(key, atoms)| {
-            let picked: serde_json::Map<String, Value> = atoms
-                .as_object()?
-                .iter()
-                .filter(|(atom, _)| is_permission_selection_atom(atom))
-                .map(|(atom, value)| (atom.clone(), value.clone()))
-                .collect();
-            (!picked.is_empty()).then(|| (key.clone(), picked))
+fn multi_instance_permission_atoms(atoms: &Value) -> Option<Value> {
+    let selected: serde_json::Map<_, _> = atoms.as_object()?.iter()
+        .filter(|(name, _)| {
+            name.starts_with("permission-selection-by-host-id:")
+                || name.as_str() == "preferred-non-full-access-agent-mode-by-host-id"
         })
+        .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if by_owner.is_empty() {
+    (!selected.is_empty()).then_some(Value::Object(selected))
+}
+
+fn multi_instance_permission_owner(
+    home: &Path,
+    state: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    let auth = String::from_utf8(read_multi_instance_file(&home.join("auth.json")).ok()??).ok()?;
+    let account = codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(&auth);
+    codex_plus_core::native_auth::desktop_permission_owner(&auth)
+        .into_iter()
+        .chain((!account.is_empty()).then_some(account))
+        .map(|id| format!("electron-owner-atoms:{id}"))
+        .find(|owner| state.contains_key(owner))
+}
+
+/// 老版本会把所有账号都复制到实例，再把第一份选择原样复制给 signed-out。
+/// 只清理仍与旧账号副本完全一致的越权项，保留实例后来改过的权限和其他数据。
+fn repair_legacy_multi_instance_permissions(
+    state: &mut serde_json::Map<String, Value>,
+    current_owner: Option<&str>,
+    effective: Option<&Value>,
+) -> bool {
+    let Some(current_owner) = current_owner else {
+        return false;
+    };
+    let Some(signed_out) = state.get(MULTI_INSTANCE_SIGNED_OUT)
+        .and_then(multi_instance_permission_atoms) else {
+        return false;
+    };
+    let mut owners = state.iter().filter(|(owner, _)| {
+        owner.starts_with("electron-owner-atoms:") && owner.as_str() != MULTI_INSTANCE_SIGNED_OUT
+    }).filter_map(|(owner, atoms)| Some((owner, multi_instance_permission_atoms(atoms)?)));
+    let Some((first, source)) = owners.next() else { return false };
+    if current_owner == first || !owners.any(|(owner, _)| owner == current_owner) || signed_out != source {
+        return false;
+    }
+    let Some(atoms) = state.get_mut(MULTI_INSTANCE_SIGNED_OUT).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    atoms.retain(|key, value| {
+        if !key.starts_with("permission-selection-by-host-id:")
+            || value.get("kind").and_then(Value::as_str) != Some("full-access")
+            || effective.and_then(|prefs| prefs.get(key)) == Some(value)
+        {
+            return true;
+        }
+        changed = true;
+        if let Some(current) = effective.and_then(|prefs| prefs.get(key)) {
+            *value = current.clone();
+            true
+        } else {
+            false
+        }
+    });
+    changed
+}
+
+fn seed_multi_instance_state(home: &Path, default_home: &Path) -> anyhow::Result<()> {
+    let path = home.join(MULTI_INSTANCE_STATE);
+    let existing = read_multi_instance_state(home)?;
+    if existing.is_none()
+        && home.parent().is_some_and(|root| multi_instance_manifest_path(root).exists())
+    {
+        // 已有实例可能已将全局状态移入 SQLite。
         return Ok(());
     }
-    // 纯 API 实例是未登录身份：主实例只在登录账号下选过时，也拿那份给未登录身份用。
-    let signed_out = "electron-owner-atoms:signed-out".to_string();
-    if !by_owner.iter().any(|(owner, _)| *owner == signed_out) {
-        let fallback = by_owner[0].1.clone();
-        by_owner.push((signed_out, fallback));
+    let main = read_multi_instance_state(default_home).ok().flatten().unwrap_or_default();
+    let current_owner = multi_instance_permission_owner(default_home, &main);
+    let current = current_owner.as_ref()
+        .and_then(|owner| main.get(owner))
+        .and_then(multi_instance_permission_atoms);
+    let signed_out = main.get(MULTI_INSTANCE_SIGNED_OUT)
+        .and_then(multi_instance_permission_atoms)
+        .or_else(|| current.clone());
+    if let Some(mut state) = existing {
+        if repair_legacy_multi_instance_permissions(&mut state, current_owner.as_deref(), signed_out.as_ref()) {
+            codex_plus_core::settings::atomic_write(&path, &serde_json::to_vec_pretty(&state)?)?;
+        }
+        return Ok(());
     }
 
-    let path = home.join(".codex-global-state.json");
-    let mut state = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(error.into()),
-    };
-    let root = state
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!(".codex-global-state.json 不是 JSON 对象"))?;
-    let mut changed = false;
-    for (owner, picked) in by_owner {
-        let atoms = root.entry(owner).or_insert_with(|| json!({}));
-        let Some(atoms) = atoms.as_object_mut() else {
-            continue;
-        };
-        // 实例里已经选过（哪怕只选过其中一项）就以实例自己的为准。
-        if atoms.keys().any(|atom| is_permission_selection_atom(atom)) {
-            continue;
+    let mut state = json!({
+        "electron-persisted-atom-state": {
+            "electron:onboarding-projectless-completed": true,
+            "last_completed_onboarding": current_timestamp_ms() / 1000
         }
-        atoms.extend(picked);
-        changed = true;
+    });
+    if let (Some(owner), Some(atoms)) = (current_owner, current) {
+        state[owner] = atoms;
     }
-    if changed {
-        codex_plus_core::settings::atomic_write(&path, &serde_json::to_vec_pretty(&state)?)?;
+    if let Some(atoms) = signed_out {
+        state[MULTI_INSTANCE_SIGNED_OUT] = atoms;
     }
-    Ok(())
+    codex_plus_core::settings::atomic_write(&path, &serde_json::to_vec_pretty(&state)?)
 }
 
 /// 多开实例自己的选项，存在实例目录里，跨重启保留。
@@ -3681,24 +4146,44 @@ fn multi_instance_options_path(root: &Path) -> PathBuf {
     root.join("options.json")
 }
 
-fn load_multi_instance_options(root: &Path) -> CodexMultiInstanceOptions {
-    std::fs::read(multi_instance_options_path(root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+fn read_multi_instance_options(root: &Path) -> anyhow::Result<Option<CodexMultiInstanceOptions>> {
+    read_multi_instance_file(&multi_instance_options_path(root))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+fn load_multi_instance_options(
+    root: &Path,
+    instance_id: &str,
+) -> anyhow::Result<CodexMultiInstanceOptions> {
+    let Some(options) = read_multi_instance_options(root)? else {
+        return Ok(CodexMultiInstanceOptions::default());
+    };
+    anyhow::ensure!(
+        options.instance_id == instance_id,
+        "多开实例选项与请求身份不一致，请检查 options.json"
+    );
+    Ok(options)
 }
 
 /// 关：`[features]` 里两项写成 false。开：只去掉值为 false 的这两项（交还给 Codex 默认）。
 fn write_multi_instance_sandbox_features(codex_home: &Path, disable: bool) -> anyhow::Result<()> {
     let config_path = codex_home.join("config.toml");
-    let contents = match std::fs::read_to_string(&config_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !disable => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
+    let Some(contents) = read_multi_instance_file(&config_path)? else {
+        return Ok(());
     };
-    let mut doc = contents.parse::<toml_edit::DocumentMut>()?;
+    if let Some(updated) = multi_instance_sandbox_config(std::str::from_utf8(&contents)?, disable)? {
+        codex_plus_core::settings::atomic_write_secret(&config_path, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn multi_instance_sandbox_config(contents: &str, disable: bool) -> anyhow::Result<Option<String>> {
+    let mut doc = codex_plus_core::relay_config::parse_isolated_instance_config(contents)?;
     let mut changed = false;
+    if let Some(features) = doc.get("features") {
+        anyhow::ensure!(features.is_table_like(), "config.toml 里的 features 不是表");
+    }
     if disable {
         if !doc.contains_key("features") {
             doc["features"] = toml_edit::table();
@@ -3723,10 +4208,63 @@ fn write_multi_instance_sandbox_features(codex_home: &Path, disable: bool) -> an
             doc.remove("features");
         }
     }
-    if changed {
-        codex_plus_core::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
+    Ok(changed.then(|| doc.to_string()))
+}
+
+fn save_multi_instance_sandbox_options(
+    root: &Path,
+    options: &CodexMultiInstanceOptions,
+) -> anyhow::Result<()> {
+    save_multi_instance_sandbox_options_with(root, options, codex_plus_core::settings::atomic_write)
+}
+
+fn save_multi_instance_sandbox_options_with(
+    root: &Path,
+    options: &CodexMultiInstanceOptions,
+    publish: impl FnOnce(&Path, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let home = root.join("codex-home");
+    anyhow::ensure!(!root.is_symlink() && !home.is_symlink(), "实例目录无效");
+    std::fs::create_dir_all(root)?;
+    let _lifecycle = codex_plus_core::multi_worker::lock_instance_lifecycle(root)?;
+    if let Some(instance) = read_multi_instance_manifest(root)? {
+        anyhow::ensure!(
+            !instance.is_main && instance.instance_id == options.instance_id,
+            "实例目录身份与请求不一致"
+        );
     }
-    Ok(())
+    load_multi_instance_options(root, &options.instance_id)?;
+    let options_bytes = serde_json::to_vec_pretty(options)?;
+    let options_path = multi_instance_options_path(root);
+    let publish = || publish(&options_path, &options_bytes);
+    if !home.try_exists()? {
+        return publish();
+    }
+
+    // 新实例等首次生成配置时应用；已有配置先完整解析，最后才发布选项。
+    codex_plus_core::relay_config::with_isolated_instance_config_lock(&home, || {
+        let config_path = home.join("config.toml");
+        let Some(original) = read_multi_instance_file(&config_path)? else {
+            return publish();
+        };
+        let Some(updated) = multi_instance_sandbox_config(
+            std::str::from_utf8(&original)?,
+            options.disable_windows_sandbox,
+        )? else {
+            return publish();
+        };
+        codex_plus_core::settings::atomic_write_secret(&config_path, updated.as_bytes())?;
+        if let Err(error) = publish() {
+            anyhow::ensure!(
+                std::fs::read(&config_path)? == updated.as_bytes(),
+                "{error}；配置已被外部修改，无法回滚"
+            );
+            codex_plus_core::settings::atomic_write_secret(&config_path, &original)
+                .map_err(|restore| anyhow::anyhow!("{error}；恢复原配置失败：{restore}"))?;
+            return Err(error);
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -3736,8 +4274,18 @@ pub fn list_codex_multi_instance_options() -> CommandResult<Value> {
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| load_multi_instance_options(&entry.path()))
-        .filter(|options| !options.instance_id.is_empty())
+        .filter_map(|entry| {
+            let path = std::path::absolute(entry.path()).ok()?;
+            let options = read_multi_instance_options(&path).ok()??;
+            if multi_instance_root(&options.instance_id).ok()? != path
+                || read_multi_instance_manifest(&path).ok()?.is_some_and(|instance| {
+                    instance.is_main || instance.instance_id != options.instance_id
+                })
+            {
+                return None;
+            }
+            Some(options)
+        })
         .collect();
     ok("已读取多开实例选项。", json!({ "options": options }))
 }
@@ -3760,21 +4308,15 @@ pub fn set_codex_multi_instance_windows_sandbox(
     let _operation = multi_instance_mutation_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let root = multi_instance_root(&multi_instance_slug(&instance_id));
+    let root = match multi_instance_root(&instance_id) {
+        Ok(root) => root,
+        Err(error) => return failed(&format!("核对多开实例目录失败：{error}"), json!({ "instanceId": instance_id })),
+    };
     let options = CodexMultiInstanceOptions {
         instance_id: instance_id.clone(),
         disable_windows_sandbox: request.disabled,
     };
-    let result = std::fs::create_dir_all(&root)
-        .map_err(anyhow::Error::from)
-        .and_then(|_| {
-            codex_plus_core::settings::atomic_write(
-                &multi_instance_options_path(&root),
-                &serde_json::to_vec_pretty(&options)?,
-            )
-        })
-        // 实例已经建过就立刻改它的 config.toml；没建过的等第一次启动时写。
-        .and_then(|_| write_multi_instance_sandbox_features(&root.join("codex-home"), request.disabled));
+    let result = save_multi_instance_sandbox_options(&root, &options);
     if let Err(error) = result {
         return failed(&format!("保存多开实例的沙箱设置失败：{error}"), json!({ "instanceId": instance_id }));
     }
@@ -3793,7 +4335,7 @@ pub fn set_codex_multi_instance_windows_sandbox(
 fn remove_invalid_multi_instance_mcp_servers(home: &Path) -> anyhow::Result<()> {
     let config_path = home.join("config.toml");
     let contents = std::fs::read_to_string(&config_path)?;
-    let mut doc = contents.parse::<toml_edit::DocumentMut>()?;
+    let mut doc = codex_plus_core::relay_config::parse_isolated_instance_config(&contents)?;
     let Some(servers) = doc
         .get_mut("mcp_servers")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -4027,12 +4569,7 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
             "sync_active_relay": request.sync_active_relay
         }),
     );
-    // 按本实例的调试端口判定是否在跑。
-    // 早先用 `find_codex_processes_for_debug_port`，但它在非 macOS 上返回全部
-    // Codex 进程：Windows 上只要有多开实例在跑，就会把「主 Codex 没开」误判成
-    // 「已运行」，进而走进重启分支去停进程。
-    let app_running =
-        codex_plus_core::cdp::endpoint_available(running_debug_port(request.debug_port));
+    let app_running = main_codex_may_be_running(request.debug_port);
     if restart_disposition(request.sync_active_relay, app_running, cfg!(windows))
         == RestartDisposition::LaunchOnly
     {
@@ -4202,7 +4739,7 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
 
 /// 结束主 Codex 进程并确认退出。重启和「停止 Codex」共用。
 fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         let session = codex_plus_launcher::session_snapshot();
         let needs_settings = (session.launch_extra_args.is_none() && !session.owned)
@@ -4233,13 +4770,26 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             )
         });
         let app_dir = app_dir.ok_or_else(|| anyhow::anyhow!("无法核实 Codex 应用路径"))?;
-        #[cfg(target_os = "macos")]
-        return codex_plus_core::watcher::stop_main_codex_processes_and_wait(
-            &app_dir,
-            owned_debug_port.unwrap_or(request.debug_port),
-            launch_extra_args.unwrap_or_default(),
-            &multi_instance_user_data_roots(),
-        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let debug_port = owned_debug_port.unwrap_or(request.debug_port);
+            let count = codex_plus_core::watcher::stop_main_codex_processes_and_wait(
+                &app_dir,
+                debug_port,
+                launch_extra_args.unwrap_or_default(),
+                &multi_instance_user_data_roots(),
+            )?;
+            anyhow::ensure!(
+                count != 0 || !session.owned,
+                "无法确认托管的 Codex 主进程已退出，请稍后重试"
+            );
+            #[cfg(target_os = "linux")]
+            anyhow::ensure!(
+                !codex_plus_core::cdp::endpoint_available(debug_port),
+                "调试端口仍被占用，无法确认主实例归属，请检查多开窗口或更换端口"
+            );
+            return Ok(count);
+        }
         #[cfg(windows)]
         let executable = codex_plus_core::app_paths::build_codex_executable(&app_dir);
         // 多开窗口与主实例同一入口，按用户数据目录跳过它们（#3160）。
@@ -4251,9 +4801,9 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
             &multi_instance_user_data_roots(),
         );
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let debug_port = running_debug_port(request.debug_port);
+        let debug_port = request.debug_port;
         let was_running = codex_plus_core::cdp::endpoint_available(debug_port);
         codex_plus_core::watcher::stop_codex_processes_for_debug_port_and_wait(debug_port);
         anyhow::ensure!(!codex_plus_core::cdp::endpoint_available(debug_port), "Codex 进程尚未退出");
@@ -4261,30 +4811,21 @@ fn stop_main_codex_process(request: &LaunchRequest) -> anyhow::Result<usize> {
     }
 }
 
-/// 主 Codex 实际在用的调试端口。
-///
-/// 首选端口被别的程序占着时，启动器会给 Codex 换一个空闲端口（见
-/// `ports::select_packaged_codex_debug_port`）。这时按表单里的端口探测，会把正在运行的 Codex
-/// 当成「没开」：「重启」只启动不停止、复用旧会话，「停止」直接报没有在运行（#3191）。
-/// 本进程拉起的会话还活着时，以它的端口为准。
-fn running_debug_port(requested: u16) -> u16 {
-    let session = codex_plus_launcher::session_snapshot();
-    resolve_running_debug_port(
+/// 主窗口重载或仅剩 worker 时 CDP 没有可注入页面，仍须按实际托管会话核实进程。
+fn main_codex_may_be_running(requested: u16) -> bool {
+    main_codex_needs_process_check(
+        codex_plus_launcher::session_snapshot().owned,
         requested,
-        session.owned.then_some(session.debug_port).flatten(),
         codex_plus_core::cdp::endpoint_available,
     )
 }
 
-fn resolve_running_debug_port(
+fn main_codex_needs_process_check(
+    owned: bool,
     requested: u16,
-    owned: Option<u16>,
-    endpoint_available: impl Fn(u16) -> bool,
-) -> u16 {
-    match owned {
-        Some(port) if port != requested && endpoint_available(port) => port,
-        _ => requested,
-    }
+    endpoint_available: impl FnOnce(u16) -> bool,
+) -> bool {
+    owned || endpoint_available(requested)
 }
 
 /// 主 Codex 开着却没带调试端口：从 Dock / Finder 等外部启动，调试端口探测不到它。
@@ -4326,7 +4867,7 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         }),
     );
     if !cfg!(windows)
-        && !codex_plus_core::cdp::endpoint_available(running_debug_port(request.debug_port))
+        && !main_codex_may_be_running(request.debug_port)
         && !main_codex_running_without_debug_port()
     {
         return ok("Codex 没有在运行。", json!({}));
@@ -4612,13 +5153,29 @@ where
         None
     };
 
-    if let Err(error) = spawn(request) {
+    let mut migration = None;
+    let started = (|| {
+        if applied.is_some() {
+            migration = Some(codex_plus_core::codex_sqlite::ThreadModelMigrationGuard::begin(home)?);
+        }
+        spawn(request)
+    })();
+    if let Err(error) = started {
+        let error = match migration.map(|guard| guard.rollback()) {
+            Some(Err(restore)) => anyhow::anyhow!("{error}；恢复会话模型失败：{restore}"),
+            _ => error,
+        };
         if let Some(applied) = applied
             && let Err(restore_error) = applied.rollback_live()
         {
             anyhow::bail!("启动 Codex 失败：{error}；回滚 live 配置也失败：{restore_error}");
         }
         return Err(error);
+    }
+    if let Some(guard) = migration
+        && let Err(error) = guard.commit()
+    {
+        warnings.push(format!("清理已执行的会话模型迁移记录失败：{error}"));
     }
     Ok(warnings)
 }
@@ -4633,13 +5190,15 @@ fn apply_relay_profile_honoring_preservation(
     relay: &RelayProfile,
     settings: &BackendSettings,
 ) -> anyhow::Result<codex_plus_core::relay_config::RelayApplyResult> {
-    codex_plus_core::relay_config::apply_relay_profile_with_preservation(
+    codex_plus_core::relay_config::apply_relay_profile_with_preservation_and_settings(
         home,
         relay,
         &relay_combined_common_config(settings),
         codex_plus_core::protocol_proxy::protocol_proxy_port(),
         settings.relay_preserve_nonprovider_settings,
-    )
+        Some(settings),
+    )?
+    .ensure_configured_for(relay.relay_mode)
 }
 
 fn sync_active_relay_to_home(
@@ -4671,17 +5230,11 @@ fn sync_active_relay_to_home(
             aggregate.session_provider,
         );
     }
-    if relay.relay_mode == codex_plus_core::settings::RelayMode::Official
-        && !relay.official_mix_api_key
+    // 旧官方档也可能只保存了账号引用或模型设置，统一由 core 解析后应用。
+    if codex_plus_core::official_login::is_official_login_profile(&relay)
+        || relay_has_complete_files(&relay)
+        || (relay.relay_mode == RelayMode::PureApi && !relay.config_contents.trim().is_empty())
     {
-        let auth_contents =
-            (!relay.auth_contents.trim().is_empty()).then_some(relay.auth_contents.as_str());
-        return codex_plus_core::relay_config::clear_relay_config_to_home_with_auth(
-            home,
-            auth_contents,
-        );
-    }
-    if relay_has_complete_files(&relay) {
         return apply_relay_profile_honoring_preservation(home, &relay, settings);
     }
 
@@ -4703,7 +5256,8 @@ fn sync_active_relay_to_home(
             codex_plus_core::relay_config::relay_session_provider_from_config(
                 &relay.config_contents,
             ),
-        );
+        )?
+        .ensure_configured_for(relay.relay_mode);
     }
 
     let auth = codex_plus_core::relay_config::chatgpt_auth_status_from_home(home);
@@ -4982,6 +5536,14 @@ pub async fn weixin_connect_qr_start(
     base_url: String,
     route_tag: String,
 ) -> CommandResult<WeixinQrPayload> {
+    let generation = {
+        // 与确认写入串行；网络请求期间释放锁，让下一次刷新立即作废旧请求。
+        let _control = weixin_control().lock().await;
+        let mut current = weixin_qr_state();
+        current.generation = current.generation.wrapping_add(1);
+        current.session = None;
+        current.generation
+    };
     match codex_plus_core::connect::weixin::WeixinClient::fetch_qr_code(&base_url, &route_tag).await
     {
         Ok(qr) => {
@@ -4998,12 +5560,15 @@ pub async fn weixin_connect_qr_start(
                 qr_content: qr.qr_content.clone(),
                 qr_svg: qr_svg.clone(),
             };
-            if let Ok(mut current) = weixin_qr_session().lock() {
-                *current = Some(session);
+            let mut current = weixin_qr_state();
+            if current.generation != generation {
+                return superseded_weixin_qr();
             }
+            current.session = Some(session);
             ok(
                 "微信登录二维码已生成。",
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "wait".to_string(),
                     qr_content: qr.qr_content,
                     qr_svg,
@@ -5020,17 +5585,43 @@ pub async fn weixin_connect_qr_start(
     }
 }
 
+fn save_weixin_qr_settings(
+    store: &SettingsStore,
+    settings: &mut BackendSettings,
+    session: &WeixinQrSession,
+    status: &codex_plus_core::connect::weixin::WeixinQrStatus,
+) -> anyhow::Result<()> {
+    // 通用设置补丁不接收绑定人 ID。用版本校验将扫码身份与凭据一次写入。
+    let account = status.ilink_bot_id.trim();
+    let owner = status.ilink_user_id.trim();
+    if !owner.is_empty() || settings.weixin_connect_account_id != account {
+        settings.weixin_connect_linked_user_id = owner.to_owned();
+    }
+    if settings.weixin_connect_allow_from.trim().is_empty() && !owner.is_empty() {
+        settings.weixin_connect_allow_from = owner.to_owned();
+    }
+    settings.weixin_connect_enabled = true;
+    settings.weixin_connect_token = status.bot_token.trim().to_owned();
+    settings.weixin_connect_account_id = account.to_owned();
+    settings.weixin_connect_base_url = if status.baseurl.trim().is_empty() {
+        session.base_url.clone()
+    } else {
+        status.baseurl.trim().trim_end_matches('/').to_owned()
+    };
+    settings.weixin_connect_route_tag.clone_from(&session.route_tag);
+    settings.settings_revision = store.save_versioned(settings)?;
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
-    let session = weixin_qr_session().lock().ok().and_then(|current| {
-        current.as_ref().map(|session| WeixinQrSession {
-            base_url: session.base_url.clone(),
-            route_tag: session.route_tag.clone(),
-            qr_code: session.qr_code.clone(),
-            qr_content: session.qr_content.clone(),
-            qr_svg: session.qr_svg.clone(),
-        })
-    });
+pub async fn weixin_connect_qr_status(qr_generation: Option<u64>) -> CommandResult<WeixinQrPayload> {
+    let (generation, session) = {
+        let current = weixin_qr_state();
+        if qr_generation.is_some_and(|expected| expected != current.generation) {
+            return superseded_weixin_qr();
+        }
+        (current.generation, current.session.clone())
+    };
     let Some(session) = session else {
         return failed(
             "当前没有待确认的微信二维码。",
@@ -5044,12 +5635,23 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
         &session.qr_code,
     )
     .await;
+    let _control = weixin_control().lock().await;
+    {
+        let mut current = weixin_qr_state();
+        if current.generation != generation || current.session.is_none() {
+            return superseded_weixin_qr();
+        }
+        if !result.as_ref().is_ok_and(|status| matches!(status.status.as_str(), "" | "wait" | "scaned")) {
+            current.session = None;
+        }
+    }
     let qr_status = match result {
         Ok(status) => status,
         Err(error) => {
             return failed(
                 &format!("查询微信扫码状态失败：{error}"),
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "failed".to_string(),
                     qr_content: session.qr_content,
                     qr_svg: session.qr_svg,
@@ -5062,25 +5664,11 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
     };
 
     if qr_status.status == "confirmed" {
-        let _control = weixin_control().lock().await;
-        let still_current = weixin_qr_session()
-            .lock()
-            .map(|current| {
-                current
-                    .as_ref()
-                    .is_some_and(|current| current.qr_code == session.qr_code)
-            })
-            .unwrap_or(false);
-        if !still_current {
-            return failed(
-                "微信登录二维码已更新，请使用当前二维码。",
-                empty_weixin_qr_payload("missing"),
-            );
-        }
         if qr_status.bot_token.trim().is_empty() || qr_status.ilink_bot_id.trim().is_empty() {
             return failed(
                 "微信已确认登录，但网关未返回完整凭据。",
                 WeixinQrPayload {
+                    qr_generation: generation,
                     qr_status: "failed".to_string(),
                     qr_content: session.qr_content,
                     qr_svg: session.qr_svg,
@@ -5091,7 +5679,7 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
             );
         }
         let store = SettingsStore::default();
-        let settings = match store.load() {
+        let mut settings = match store.load() {
             Ok(settings) => settings,
             Err(error) => {
                 return failed(
@@ -5100,53 +5688,22 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
                 );
             }
         };
-        let base_url = if !qr_status.baseurl.trim().is_empty() {
-            qr_status.baseurl.trim().trim_end_matches('/').to_string()
-        } else {
-            session.base_url.clone()
-        };
-        let mut patch = json!({
-            "revision": settings.settings_revision,
-            "weixinConnectEnabled": true,
-            "weixinConnectToken": qr_status.bot_token,
-            "weixinConnectAccountId": qr_status.ilink_bot_id,
-            "weixinConnectBaseUrl": base_url,
-            "weixinConnectRouteTag": session.route_tag,
-        });
-        if settings.weixin_connect_allow_from.trim().is_empty()
-            && !qr_status.ilink_user_id.trim().is_empty()
-        {
-            patch["weixinConnectAllowFrom"] = json!(qr_status.ilink_user_id);
-        }
-        // 记下扫码的本人：只有本人能在微信里用加加、审批（白名单里可能还有别人）。
-        if !qr_status.ilink_user_id.trim().is_empty() {
-            patch["weixinConnectLinkedUserId"] = json!(qr_status.ilink_user_id);
-        }
-        let settings = match store.update(patch) {
-            Ok(settings) => settings,
-            Err(error) => {
-                return failed(
-                    &format!("微信登录成功，但保存连接凭据失败：{error}"),
-                    WeixinQrPayload {
-                        qr_status: "failed".to_string(),
-                        qr_content: session.qr_content,
-                        qr_svg: session.qr_svg,
-                        account_id: qr_status.ilink_bot_id,
-                        linked_user_id: qr_status.ilink_user_id,
-                        has_token: false,
-                    },
-                );
-            }
-        };
-        if let Ok(mut current) = weixin_qr_session().lock() {
-            if current
-                .as_ref()
-                .is_some_and(|current| current.qr_code == session.qr_code)
-            {
-                *current = None;
-            }
+        if let Err(error) = save_weixin_qr_settings(&store, &mut settings, &session, &qr_status) {
+            return failed(
+                &format!("微信登录成功，但保存连接凭据失败：{error}"),
+                WeixinQrPayload {
+                    qr_generation: generation,
+                    qr_status: "failed".to_string(),
+                    qr_content: session.qr_content,
+                    qr_svg: session.qr_svg,
+                    account_id: qr_status.ilink_bot_id,
+                    linked_user_id: qr_status.ilink_user_id,
+                    has_token: false,
+                },
+            );
         }
         let payload = WeixinQrPayload {
+            qr_generation: generation,
             qr_status: "confirmed".to_string(),
             qr_content: String::new(),
             qr_svg: String::new(),
@@ -5183,9 +5740,16 @@ pub async fn weixin_connect_qr_status() -> CommandResult<WeixinQrPayload> {
         };
     }
 
+    if !matches!(qr_status.status.as_str(), "" | "wait" | "scaned" | "expired") {
+        return failed(
+            "获取或检查登录状态失败，请刷新二维码重试。",
+            empty_weixin_qr_payload("failed"),
+        );
+    }
     ok(
         "微信扫码状态已更新。",
         WeixinQrPayload {
+            qr_generation: generation,
             qr_status: qr_status.status,
             qr_content: session.qr_content,
             qr_svg: session.qr_svg,
@@ -5421,6 +5985,7 @@ pub fn find_desktop_codex_cli() -> CommandResult<Value> {
     }
 }
 
+#[cfg(not(windows))]
 fn codex_cli_can_start(path: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -5430,11 +5995,6 @@ fn codex_cli_can_start(path: &std::path::Path) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(codex_plus_core::windows_create_no_window());
-    }
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -5535,9 +6095,16 @@ fn spawn_weixin_connect(
     Ok(current_weixin_status())
 }
 
-fn weixin_qr_session() -> &'static Mutex<Option<WeixinQrSession>> {
-    static SESSION: OnceLock<Mutex<Option<WeixinQrSession>>> = OnceLock::new();
-    SESSION.get_or_init(|| Mutex::new(None))
+fn weixin_qr_state() -> std::sync::MutexGuard<'static, WeixinQrState> {
+    static STATE: OnceLock<Mutex<WeixinQrState>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn superseded_weixin_qr() -> CommandResult<WeixinQrPayload> {
+    failed(
+        "微信登录二维码已更新，请使用当前二维码。",
+        empty_weixin_qr_payload("missing"),
+    )
 }
 
 fn weixin_runtime() -> &'static Mutex<Option<WeixinRuntime>> {
@@ -5564,6 +6131,7 @@ fn current_weixin_status() -> codex_plus_core::connect::WeixinConnectStatus {
 
 fn empty_weixin_qr_payload(status: &str) -> WeixinQrPayload {
     WeixinQrPayload {
+        qr_generation: 0,
         qr_status: status.to_string(),
         qr_content: String::new(),
         qr_svg: String::new(),
@@ -5761,23 +6329,6 @@ fn save_settings_inner(
             },
         );
     }
-    let dream_skin_enabled = settings.enhancements_enabled && settings.codex_app_dream_skin_enabled;
-    if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
-        dream_skin_enabled,
-        &settings.codex_app_dream_skin_theme_config,
-    ) {
-        return failed(
-            &format!("保存皮肤基础主题失败：{error}"),
-            SettingsPayload {
-                revision: settings.settings_revision.clone(),
-                settings,
-                settings_path: codex_plus_core::paths::default_settings_path()
-                    .to_string_lossy()
-                    .to_string(),
-                user_scripts: user_script_inventory(),
-            },
-        );
-    }
     match codex_plus_core::aggregate_catalog::save_with_active_catalog_refresh(
         &store,
         &codex_plus_core::relay_config::default_codex_home_dir(),
@@ -5822,16 +6373,10 @@ fn save_settings_inner(
             );
             settings_payload("设置已保存。", "设置保存后重新读取失败")
         }
-        Err(error) => {
-            let _ = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
-                previous.enhancements_enabled && previous.codex_app_dream_skin_enabled,
-                &previous.codex_app_dream_skin_theme_config,
-            );
-            failed(
-                &format!("保存设置失败：{error:#}"),
-                fallback_settings_payload(),
-            )
-        }
+        Err(error) => failed(
+            &format!("保存设置失败：{error:#}"),
+            fallback_settings_payload(),
+        ),
     }
 }
 
@@ -6160,38 +6705,28 @@ pub async fn activate_dream_skin_theme(
 ) -> CommandResult<DreamSkinThemeActivationPayload> {
     let state_dir = codex_plus_core::paths::default_app_state_dir();
     let store = SettingsStore::default();
-    let previous = store.load().unwrap_or_default();
-    let previous_runtime_signature =
-        codex_plus_core::assets::dream_skin_runtime_content_signature(&previous);
-    let previous_path = PathBuf::from(previous.codex_app_dream_skin_image_path.trim());
-    let previous_backup = managed_dream_skin_image_backup(&previous_path, &state_dir).ok();
-    let activation = match codex_plus_core::dream_skin_library::prepare_dream_skin_activation(
-        &state_dir,
-        &request.draft,
-    ) {
-        Ok(activation) => activation,
+    let previous = match store.load() {
+        Ok(settings) => settings,
         Err(error) => {
             return failed(
-                &format!("准备 Dream Skin 主题失败：{error}"),
-                failed_dream_skin_activation_payload(&previous, request.debug_port).await,
+                &format!("读取 Dream Skin 设置失败：{error}"),
+                failed_dream_skin_activation_payload(&BackendSettings::default(), request.debug_port)
+                    .await,
             );
         }
     };
-    let theme = serde_json::to_value(&activation.config).unwrap_or_else(|_| json!({}));
-    let saved = store.update(json!({
-        "codexAppDreamSkinThemeConfig": theme,
-        "codexAppDreamSkinImagePath": activation.active_image_path
-    }));
-    let settings = match saved {
+    let previous_runtime_signature =
+        codex_plus_core::assets::dream_skin_runtime_content_signature(&previous);
+    let settings = match codex_plus_core::dream_skin_library::activate_dream_skin_theme_with_settings(
+        &state_dir,
+        &store,
+        &previous,
+        &request.draft,
+    ) {
         Ok(settings) => settings,
         Err(error) => {
-            let _ = codex_plus_core::dream_skin::clear_managed_dream_skin_image(&state_dir);
-            if let Some(backup) = previous_backup {
-                let _ = restore_managed_dream_skin_image_backup(backup);
-            }
-            let _ = store.save(&previous);
             return failed(
-                &format!("保存 Dream Skin 活动主题失败：{error}"),
+                &format!("保存 Dream Skin 活动主题失败：{error:#}"),
                 failed_dream_skin_activation_payload(&previous, request.debug_port).await,
             );
         }
@@ -6328,27 +6863,15 @@ pub async fn restore_dream_skin(
     request: DreamSkinRuntimeRequest,
 ) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus> {
     let store = SettingsStore::default();
-    let base_theme_changed = match codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
-        false,
-        &codex_plus_core::settings::DreamSkinThemeConfig::default(),
-    ) {
+    let base_theme_changed = match codex_plus_core::dream_skin::disable_dream_skin(&store, false) {
         Ok(changed) => changed,
         Err(error) => {
             return failed(
-                &format!("恢复 Codex 原始外观失败：{error}"),
+                &format!("恢复 Codex 原始外观失败：{error:#}"),
                 codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
             );
         }
     };
-    if let Err(error) = store.update(json!({
-        "codexAppDreamSkinEnabled": false,
-        "codexAppDreamSkinPaused": false
-    })) {
-        return failed(
-            &format!("保存恢复状态失败：{error}"),
-            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(false, false),
-        );
-    }
     let live = codex_plus_core::dream_skin_runtime::pause_dream_skin_live(request.debug_port)
         .await
         .map_err(|error| error.to_string());
@@ -6442,62 +6965,51 @@ async fn failed_dream_skin_activation_payload(
     }
 }
 
-fn managed_dream_skin_image_backup(
-    path: &Path,
-    state_dir: &Path,
-) -> anyhow::Result<ManagedDreamSkinImageBackup> {
-    if !codex_plus_core::dream_skin::is_managed_dream_skin_image(path, state_dir) {
-        anyhow::bail!("Dream Skin image is not managed by Codex++");
-    }
-    Ok(ManagedDreamSkinImageBackup {
-        path: path.to_path_buf(),
-        bytes: fs::read(path)?,
-    })
-}
-
-fn restore_managed_dream_skin_image_backup(
-    backup: ManagedDreamSkinImageBackup,
-) -> anyhow::Result<()> {
-    codex_plus_core::settings::atomic_write(&backup.path, &backup.bytes)
-}
-
-#[tauri::command]
+#[tauri::command(async)]
 pub fn load_ccs_providers() -> CommandResult<CcsProvidersPayload> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
-    match codex_plus_core::ccs_import::resolve_codex_provider_source(&settings.ccs_db_path) {
-        Ok(source) => ok(
-            &format!(
-                "已读取 cc-switch Codex 供应商配置：{} 个。",
-                source.providers.len()
-            ),
-            CcsProvidersPayload {
-                imported: codex_plus_core::ccs_import::imported_source_ids(&settings, &source),
-                db_path: source.db_path.to_string_lossy().to_string(),
-                configured_db_path: source.configured_db_path,
-                fallback_reason: source.fallback_reason,
-                providers: source.providers,
-            },
-        ),
-        Err(error) => failed(
+    let settings = match SettingsStore::default().load() {
+        Ok(settings) => settings,
+        Err(error) => return failed(&format!("读取设置失败：{error}"), CcsProvidersPayload::default()),
+    };
+    let preview = match codex_plus_core::ccs_import::preview_codex_providers(&settings.ccs_db_path) {
+        Ok(preview) => preview,
+        Err(error) => return failed(
             &format!("读取 cc-switch 供应商配置失败：{error}"),
             CcsProvidersPayload {
-                db_path: codex_plus_core::ccs_import::default_ccs_db_path()
-                    .to_string_lossy()
-                    .to_string(),
                 configured_db_path: settings.ccs_db_path,
-                fallback_reason: None,
-                providers: Vec::new(),
-                imported: Vec::new(),
+                ..Default::default()
             },
         ),
-    }
+    };
+    let source = preview.source;
+    let imported = codex_plus_core::ccs_import::imported_source_ids(&settings, &source);
+    let providers: Vec<_> = source.providers.into_iter().map(|row| CcsProviderEntry {
+        source_id: row.source_id,
+        name: row.name,
+        base_url: row.base_url,
+        protocol: row.protocol,
+        has_key: !row.api_key.trim().is_empty(),
+    }).collect();
+    ok(
+        &format!("已读取 cc-switch Codex 供应商配置：{} 个。", providers.len()),
+        CcsProvidersPayload {
+            imported,
+            db_path: source.db_path.to_string_lossy().to_string(),
+            configured_db_path: source.configured_db_path,
+            fallback_reason: source.fallback_reason,
+            preview_revision: preview.revision,
+            skipped: preview.skipped,
+            providers,
+        },
+    )
 }
 
 /// `only` 是导入对话框里勾选的条目（`sourceId`）；不传就是全部（旧行为）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_ccs_providers(
     bindings: Option<std::collections::BTreeMap<String, String>>,
     only: Option<Vec<String>>,
+    preview_revision: String,
 ) -> CommandResult<SettingsPayload> {
     let store = SettingsStore::default();
     let mut settings = match store.load() {
@@ -6509,19 +7021,15 @@ pub fn import_ccs_providers(
             );
         }
     };
-    let mut source =
-        match codex_plus_core::ccs_import::resolve_codex_provider_source(&settings.ccs_db_path) {
-            Ok(source) => source,
-            Err(error) => {
-                return failed(
-                    &format!("读取 cc-switch 供应商配置失败：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
-        };
-    if let Some(only) = &only {
-        source.providers.retain(|provider| only.contains(&provider.source_id));
-    }
+    let source = match codex_plus_core::ccs_import::preview_codex_providers(&settings.ccs_db_path)
+        .and_then(|preview| preview.select(&preview_revision, only.as_deref()))
+    {
+        Ok(source) => source,
+        Err(error) => return failed(
+            &format!("读取 cc-switch 供应商配置失败：{error}"),
+            fallback_settings_payload(),
+        ),
+    };
     let (imported, linked) = match codex_plus_core::ccs_import::import_providers_with_origins(
         &mut settings,
         &source,
@@ -7426,6 +7934,7 @@ fn delete_local_session_under_guard(
         };
         candidate_paths.push(allowed_path.clone());
     }
+    let selected_db = candidate_paths.first().cloned();
     for path in allowed_paths {
         if !candidate_paths.iter().any(|candidate| candidate == &path) {
             candidate_paths.push(path);
@@ -7443,13 +7952,14 @@ fn delete_local_session_under_guard(
                 .collect::<Vec<_>>(),
         }),
     );
-    let result = codex_plus_data::delete_local_from_paths(
+    let result = codex_plus_data::storage::delete_selected_local_from_paths(
         candidate_paths.clone(),
         codex_plus_data::BackupStore::new(
             codex_plus_core::paths::default_app_state_dir().join("backups"),
         ),
         &session,
         Some(&home),
+        selected_db.as_deref(),
     );
     log_manager_event(
         "manager.delete_local_session.finish",
@@ -7587,57 +8097,57 @@ fn managed_archive_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn archive_one_local_session(paths: &[PathBuf], session_id: &str, archived: bool) -> anyhow::Result<()> {
-    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-    let mut databases = paths.iter().map(|path| {
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-    }).collect::<rusqlite::Result<Vec<_>>>()?;
-    // 分页列表合并了同 ID 的受管副本。先逐库确认可以写入，再一起提交。
-    let mut staged = Vec::new();
+    let (mut db, schemas) = codex_plus_core::codex_sqlite::open_joined_session_dbs(paths)?;
+    // 回滚日志模式下共享读锁可让 BEGIN IMMEDIATE 成功却挡住提交。
+    // 写入前就锁定所有受管副本，所有更新和回读校验共用一次提交。
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
     let archived_at = archived.then(|| (current_timestamp_ms() / 1000) as i64);
-    for db in &mut databases {
-        let columns = db.prepare("PRAGMA table_info(threads)")?
+    let mut matched = false;
+    for schema in schemas {
+        let columns = tx.prepare(&format!("PRAGMA {schema}.table_info(threads)"))?
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
         if !columns.contains("id") {
             continue;
         }
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let found: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)", [session_id], |row| row.get(0),
+            &format!("SELECT EXISTS(SELECT 1 FROM {schema}.threads WHERE id = ?1)"),
+            [session_id], |row| row.get(0),
         )?;
         if !found {
             continue;
         }
+        matched = true;
         anyhow::ensure!(columns.contains("archived"), "当前数据库不支持归档字段");
         let changed = if columns.contains("archived_at") {
             tx.execute(
-                "UPDATE threads SET archived = ?1, archived_at = ?2 WHERE id = ?3",
+                &format!("UPDATE {schema}.threads SET archived = ?1, archived_at = ?2 WHERE id = ?3"),
                 (archived, archived_at, session_id),
             )?
         } else {
-            tx.execute("UPDATE threads SET archived = ?1 WHERE id = ?2", (archived, session_id))?
+            tx.execute(
+                &format!("UPDATE {schema}.threads SET archived = ?1 WHERE id = ?2"),
+                (archived, session_id),
+            )?
         };
         anyhow::ensure!(changed == 1, "归档状态更新失败");
         let verified: bool = if columns.contains("archived_at") {
             tx.query_row(
-                "SELECT archived IS ?1 AND archived_at IS ?2 FROM threads WHERE id = ?3",
+                &format!("SELECT archived IS ?1 AND archived_at IS ?2 FROM {schema}.threads WHERE id = ?3"),
                 (archived, archived_at, session_id),
                 |row| row.get(0),
             )?
         } else {
             tx.query_row(
-                "SELECT archived IS ?1 FROM threads WHERE id = ?2",
+                &format!("SELECT archived IS ?1 FROM {schema}.threads WHERE id = ?2"),
                 (archived, session_id),
                 |row| row.get(0),
             )?
         };
         anyhow::ensure!(verified, "归档状态更新后校验失败");
-        staged.push(tx);
     }
-    anyhow::ensure!(!staged.is_empty(), "未找到会话记录");
-    for tx in staged {
-        tx.commit()?;
-    }
+    anyhow::ensure!(matched, "未找到会话记录");
+    tx.commit()?;
     Ok(())
 }
 
@@ -7687,14 +8197,16 @@ pub async fn preview_session_relocation(
 #[tauri::command]
 pub async fn apply_session_relocation(
     request: codex_plus_data::SessionRelocationRequest,
+    snapshot_sha256: String,
 ) -> CommandResult<codex_plus_data::SessionRelocationReport> {
-    tauri::async_runtime::spawn_blocking(move || apply_session_relocation_blocking(request))
+    tauri::async_runtime::spawn_blocking(move || apply_session_relocation_blocking(request, &snapshot_sha256))
         .await
         .unwrap_or_else(|error| failed(&format!("移动会话的后台任务失败：{error}"), Default::default()))
 }
 
 fn apply_session_relocation_blocking(
     request: codex_plus_data::SessionRelocationRequest,
+    snapshot_sha256: &str,
 ) -> CommandResult<codex_plus_data::SessionRelocationReport> {
     let running = codex_plus_core::watcher::find_session_index_cleanup_blocking_processes();
     if !running.is_empty() {
@@ -7706,7 +8218,9 @@ fn apply_session_relocation_blocking(
     }
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
     let backups = codex_plus_core::paths::default_app_state_dir().join("backups");
-    let report = match codex_plus_data::apply_session_relocation(&home, &request, &backups) {
+    let report = match codex_plus_data::session_relocate::apply_previewed_session_relocation(
+        &home, &request, &backups, snapshot_sha256,
+    ) {
         Ok(report) => report,
         Err(error) => return failed(&format!("移动会话失败：{error:#}"), Default::default()),
     };
@@ -7717,19 +8231,32 @@ fn apply_session_relocation_blocking(
             "rollouts_rewritten": report.rollouts_rewritten,
             "rollouts_missing": report.rollouts_missing,
             "project_roots_updated": report.project_roots_updated,
+            "global_hints_updated": report.global_hints_updated,
+            "backup_updated": report.backup_updated,
             "failures": report.failures.len(),
             "backup_dir": report.backup_dir,
         }),
     );
-    if report.moved == 0 && report.project_roots_updated == 0 && report.failures.is_empty() {
+    if report.backup_dir.is_none() && report.failures.is_empty() {
         return ok("没有需要移动的会话。", report);
     }
-    let mut message = format!("已把 {} 个会话改到新目录", report.moved);
+    let mut message = if report.moved > 0 {
+        format!("已把 {} 个会话改到新目录", report.moved)
+    } else if report.project_roots_updated > 0 || report.global_hints_updated > 0 {
+        "已更新项目记录".to_string()
+    } else if report.backup_updated {
+        "已补写 Codex 全局状态备份".to_string()
+    } else {
+        "会话移动未完成".to_string()
+    };
     if report.rollouts_missing > 0 {
         message.push_str(&format!("（其中 {} 个找不到会话文件，只更新了索引）", report.rollouts_missing));
     }
     if report.project_roots_updated > 0 {
         message.push_str(&format!("，更新了 {} 处项目根路径", report.project_roots_updated));
+    }
+    if report.global_hints_updated > 0 {
+        message.push_str(&format!("，更新了 {} 处项目提示或归属", report.global_hints_updated));
     }
     if let Some(backup) = &report.backup_dir {
         message.push_str(&format!("。改动前的记录已备份到 {backup}"));
@@ -8429,11 +8956,16 @@ pub async fn refresh_plugin_market(source: String, refresh: bool) -> Value {
 }
 
 #[tauri::command]
-pub async fn install_plugin_market_item(source: String, id: String) -> Value {
-    match codex_plus_core::plugin_market::install_plugin(
+pub async fn install_plugin_market_item(
+    source: String,
+    id: String,
+    config_key: Option<String>,
+) -> Value {
+    match codex_plus_core::plugin_market::install_plugin_checked(
         &codex_plus_core::codex_home::default_codex_home_dir(),
         &source,
         &id,
+        config_key.as_deref(),
     )
     .await
     {
@@ -8443,13 +8975,18 @@ pub async fn install_plugin_market_item(source: String, id: String) -> Value {
 }
 
 #[tauri::command]
-pub async fn uninstall_plugin_market_item(source: String, id: String) -> Value {
+pub async fn uninstall_plugin_market_item(
+    source: String,
+    id: String,
+    config_key: Option<String>,
+) -> Value {
     // 只撤销插件市场安装时写入的目录与配置条目（#2701）；删目录放到阻塞线程，避免卡住界面。
     match tauri::async_runtime::spawn_blocking(move || {
-        codex_plus_core::plugin_market::uninstall_plugin(
+        codex_plus_core::plugin_market::uninstall_plugin_checked(
             &codex_plus_core::codex_home::default_codex_home_dir(),
             &source,
             &id,
+            config_key.as_deref(),
         )
     })
     .await
@@ -8524,23 +9061,15 @@ pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
             }
         }
     }
-    let (user_scripts, message) = match runtime {
-        Some(runtime_status) => (
-            manager
-                .inventory_with_runtime_status(Some(&runtime_status))
-                .unwrap_or_else(
-                    |error| json!({ "enabled": true, "scripts": [], "error": error.to_string() }),
-                ),
-            "已同步 Codex 用户脚本运行状态。",
-        ),
-        None => (
-            manager.inventory().unwrap_or_else(
-                |error| json!({ "enabled": true, "scripts": [], "error": error.to_string() }),
-            ),
-            "Codex 未运行或暂不可连接，已显示本地脚本状态。",
-        ),
+    let message = if runtime.is_some() {
+        "已同步 Codex 用户脚本运行状态。"
+    } else {
+        "Codex 未运行或暂不可连接，已显示本地脚本状态。"
     };
-    ok(message, settings_with_user_scripts(user_scripts))
+    match manager.inventory_with_runtime_status(runtime.as_ref()) {
+        Ok(inventory) => ok(message, settings_with_user_scripts(inventory)),
+        Err(error) => failed(&error.to_string(), settings_with_user_scripts(inventory_read_error(error))),
+    }
 }
 
 // 连接异常不能提前终止后续实例的重载，也不能丢失已返回的脚本错误或整页刷新请求。
@@ -8588,6 +9117,11 @@ fn summarize_user_script_reload(
         }
     }
     let script_failed = scripts.iter().any(|script| script["status"] == "failed");
+    // 各实例回执的开关可能早于用户刚保存的修改。运行状态按实例合并，整体开关只读最终磁盘值。
+    let latest = fallback();
+    if let Some(error) = latest["error"].as_str().map(str::to_owned) {
+        return failed(&error, latest);
+    }
     let mut payload = if let Some(mut value) = inventory {
         if timed_out || hard_error {
             for script in &mut scripts {
@@ -8597,9 +9131,14 @@ fn summarize_user_script_reload(
             }
         }
         value["scripts"] = Value::Array(scripts);
+        for field in ["enabled", "claude_enabled", "skip_next_start"] {
+            if latest[field].is_boolean() {
+                value[field] = latest[field].clone();
+            }
+        }
         value
     } else {
-        let mut value = fallback();
+        let mut value = latest;
         if timed_out {
             codex_plus_core::user_scripts::mark_inventory_runtime_unknown(&mut value);
         }
@@ -8625,25 +9164,38 @@ fn summarize_user_script_reload(
     CommandResult { status: status.to_owned(), message: messages.join("\n"), payload }
 }
 
+fn with_extension_sync(mut result: CommandResult<SettingsPayload>, report: Value) -> CommandResult<SettingsPayload> {
+    if let Some(error) = report["error"].as_str() {
+        result.payload.user_scripts["sync_error"] = json!(error);
+        if result.status == "ok" {
+            result.status = "warning".to_owned();
+        }
+        result.message.push_str(&format!("资源同步未完成：{error}。修复后请热重载拓展重试。"));
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn reload_user_scripts() -> CommandResult<SettingsPayload> {
     let manager = default_user_script_manager();
     // 手动改过拓展文件后热重载：顺带让 Codex 钩子条目与拓展声明一致。
-    codex_plus_core::extension_hooks::sync_default(&manager);
+    let report = codex_plus_core::extension_hooks::sync_default(&manager);
     let ports = match user_script_debug_ports().await {
         Ok(ports) => ports,
-        Err(error) => return failed(&format!("用户脚本热重载失败：{error}"), fallback_settings_payload()),
+        Err(error) => return with_extension_sync(
+            failed(&format!("用户脚本热重载失败：{error}"), fallback_settings_payload()), report,
+        ),
     };
     let mut results = Vec::new();
     for port in ports {
         results.push((port, codex_plus_core::user_scripts::reload_live_scripts(port, &manager).await));
     }
     let result = summarize_user_script_reload(results, user_script_inventory);
-    CommandResult {
+    with_extension_sync(CommandResult {
         status: result.status,
         message: result.message,
         payload: settings_with_user_scripts(result.payload),
-    }
+    }, report)
 }
 
 #[tauri::command]
@@ -8688,7 +9240,7 @@ pub async fn install_market_script(id: String) -> CommandResult<ScriptMarketPayl
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_user_scripts_enabled(enabled: bool, host: Option<String>) -> CommandResult<SettingsPayload> {
     let claude = match host.as_deref() {
         None | Some("codex") => false,
@@ -8701,13 +9253,14 @@ pub fn set_user_scripts_enabled(enabled: bool, host: Option<String>) -> CommandR
     } else {
         manager.set_global_enabled(enabled).map(|_| ())
     };
-    // 拓展声明的 Codex 钩子跟着拓展开关走：同步 Codex 配置里的分发条目（失败只记日志）。
-    if !claude {
-        codex_plus_core::extension_hooks::sync_default(&manager);
-    }
+    let report = if !claude && result.is_ok() {
+        codex_plus_core::extension_hooks::sync_default(&manager)
+    } else {
+        Value::Null
+    };
     // Claude 页面里的拓展脚本跟着两个总开关走：重新生成注入计划，刷新 Claude 页面就按新的来。
     codex_plus_core::claude_localization::refresh_page_injection();
-    match result {
+    let response = match result {
         Ok(_) => settings_payload(
             if claude && enabled {
                 "Claude Desktop 拓展已开启：页面里的脚本刷新 Claude 页面后生效，Code 会话里的按钮和工具重新启动 Claude 后加载。"
@@ -8724,7 +9277,8 @@ pub fn set_user_scripts_enabled(enabled: bool, host: Option<String>) -> CommandR
             &format!("本地拓展整体开关设置失败：{error}"),
             fallback_settings_payload(),
         ),
-    }
+    };
+    with_extension_sync(response, report)
 }
 
 /// 记下管理器的启动引导已经出现过（#2902）：页面本地存储之外再在设置文件里留个记号，本地存储丢了也不会重复弹。
@@ -8869,7 +9423,7 @@ pub async fn extension_manager_backend_call(key: String, method: String, params:
 /// 保存拓展包的配置（清单 config 里声明的项）。页面侧要热重载后才读到新值，由前端随后触发。
 /// `merge`：只覆盖给出的项、其余已存的值保留。拓展自己的面板调 `codexPlusManager.config.set(values)` 时用，
 /// 它常常只传改动的那一项；设置表单提交的是整份，照旧整份替换。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>, merge: Option<bool>) -> CommandResult<SettingsPayload> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -8884,7 +9438,10 @@ pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>,
     // 配置也给 Claude 页面里的拓展脚本和它的后台用：注入计划跟着换。
     codex_plus_core::claude_localization::refresh_page_injection();
     match saved {
-        Ok(_) => settings_payload("拓展配置已保存。", "拓展配置保存失败"),
+        Ok(_) => {
+            let report = codex_plus_core::extension_hooks::sync_default(&manager);
+            with_extension_sync(settings_payload("拓展配置已保存。", "拓展配置保存失败"), report)
+        }
         Err(error) => failed(&format!("拓展配置保存失败：{error:#}"), fallback_settings_payload()),
     }
 }
@@ -8907,7 +9464,7 @@ pub async fn update_extension_config_live(key: String) -> Result<String, String>
     Ok("applied".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_user_script_enabled(key: String, enabled: bool, host: Option<String>) -> CommandResult<SettingsPayload> {
     let claude = match host.as_deref() {
         None | Some("codex") => false,
@@ -8924,11 +9481,13 @@ pub fn set_user_script_enabled(key: String, enabled: bool, host: Option<String>)
     } else {
         manager.set_script_enabled(trimmed, enabled)
     };
-    if !claude {
-        codex_plus_core::extension_hooks::sync_default(&manager);
-    }
+    let report = if !claude && result.is_ok() {
+        codex_plus_core::extension_hooks::sync_default(&manager)
+    } else {
+        Value::Null
+    };
     codex_plus_core::claude_localization::refresh_page_injection();
-    match result {
+    let response = match result {
         Ok(_) => settings_payload(
             if claude && enabled {
                 "Claude Desktop 拓展已启用：页面里的脚本刷新 Claude 页面后生效，Code 会话里的按钮和工具重新启动 Claude 后加载。"
@@ -8945,10 +9504,11 @@ pub fn set_user_script_enabled(key: String, enabled: bool, host: Option<String>)
             &format!("脚本启停失败：{error}"),
             fallback_settings_payload(),
         ),
-    }
+    };
+    with_extension_sync(response, report)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
@@ -8956,10 +9516,12 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     }
     let manager = default_user_script_manager();
     let result = manager.delete_user_script(trimmed);
-    codex_plus_core::extension_hooks::sync_default(&manager);
     codex_plus_core::claude_localization::refresh_page_injection();
     match result {
-        Ok(_) => settings_payload("脚本已删除。", "脚本删除失败"),
+        Ok(_) => {
+            let report = codex_plus_core::extension_hooks::sync_default(&manager);
+            with_extension_sync(settings_payload("脚本已删除。", "脚本删除失败"), report)
+        }
         Err(error) => failed(
             &format!("脚本删除失败：{error}"),
             fallback_settings_payload(),
@@ -9417,7 +9979,7 @@ fn import_local_skills_blocking(path: &str) -> CommandResult<SkillsPayload> {
     for (id, path) in candidates {
         match manager.import_from_local_directory(&id, &path) {
             Ok(_) => imported += 1,
-            Err(error) => errors.push(format!("{id}：{error}")),
+            Err(error) => errors.push(format!("{id}：{error:#}")),
         }
     }
     let payload = current_skills_payload(&manager);
@@ -9444,10 +10006,13 @@ pub async fn export_skill_bundle(
     path: String,
     skills: Vec<codex_plus_core::skills::SkillBundleSelection>,
     groups: Vec<String>,
+    versions: Option<BTreeMap<String, codex_plus_core::skills::SkillBundleVersionChoice>>,
 ) -> CommandResult<codex_plus_core::skills::SkillBundleExport> {
     tauri::async_runtime::spawn_blocking(move || {
         let destination = std::path::PathBuf::from(path.trim());
-        match default_skills_manager().and_then(|manager| manager.export_skill_bundle(&skills, &groups, &destination)) {
+        match default_skills_manager().and_then(|manager| {
+            manager.export_skill_bundle_with_versions(&skills, &groups, &destination, &versions.unwrap_or_default())
+        }) {
             Ok(outcome) if outcome.errors.is_empty() => ok(
                 &format!("已导出 {} 个 Skill：{}", outcome.exported.len(), destination.display()),
                 outcome,
@@ -10417,6 +10982,7 @@ pub async fn check_update() -> CommandResult<Value> {
             } else {
                 "not_checked"
             };
+            let (downloaded, downloading) = update_download_state(&update);
             CommandResult {
                 status: status.to_string(),
                 message: if update.update_available {
@@ -10440,7 +11006,9 @@ pub async fn check_update() -> CommandResult<Value> {
                     "channel": update.channel,
                     "updateAvailable": update.update_available,
                     // 安装包是否已经在后台下好：界面据此显示「安装」而不是「下载并安装」。
-                    "downloaded": update.update_available && update_already_downloaded(&update),
+                    "downloaded": downloaded,
+                    "downloading": downloading,
+                    "autoRestart": cfg!(target_os = "macos"),
                     "progress": 0
                 }),
             }
@@ -10468,7 +11036,10 @@ fn update_download_dir() -> std::path::PathBuf {
     codex_plus_core::paths::default_app_state_dir().join("updates")
 }
 
-fn update_already_downloaded(update: &codex_plus_core::update::UpdateCheck) -> bool {
+fn update_download_state(update: &codex_plus_core::update::UpdateCheck) -> (bool, bool) {
+    if !update.update_available {
+        return (false, false);
+    }
     let release = codex_plus_core::update::Release {
         version: update.latest_version.clone().unwrap_or_default(),
         url: String::new(),
@@ -10479,7 +11050,21 @@ fn update_already_downloaded(update: &codex_plus_core::update::UpdateCheck) -> b
         checksums_url: update.checksums_url.clone(),
         prerelease: update.prerelease,
     };
-    codex_plus_core::update::downloaded_installer(&release, &update_download_dir()).is_some()
+    let dir = update_download_dir();
+    let downloading = codex_plus_core::update::update_download_in_progress(&release, &dir);
+    let downloaded =
+        !downloading && codex_plus_core::update::downloaded_installer(&release, &dir).is_some();
+    (downloaded, downloading)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundUpdateProgress<'a> {
+    version: &'a str,
+    asset_name: Option<&'a str>,
+    asset_sha256: Option<&'a str>,
+    #[serde(flatten)]
+    progress: codex_plus_core::update::UpdateProgress,
 }
 
 /// 只下载安装包、不安装（「有可用更新时自动下载」）。下载进度走 `update-download-progress` 事件，
@@ -10489,6 +11074,7 @@ pub async fn download_update(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     release: Option<codex_plus_core::update::Release>,
+    wait_only: Option<bool>,
 ) -> CommandResult<Value> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return failed("请从管理器主窗口操作。", json!({ "downloaded": false }));
@@ -10499,18 +11085,25 @@ pub async fn download_update(
             json!({ "downloaded": false }),
         );
     };
-    let emitter = app.clone();
-    let options = configured_update_download_options();
-    match codex_plus_core::update::download_update_with_options(
-        &release,
-        &update_download_dir(),
-        &options,
-        move |progress| {
-            let _ = emitter.emit("update-download-progress", progress);
-        },
-    )
-    .await
-    {
+    let dir = update_download_dir();
+    let download = if wait_only == Some(true) {
+        codex_plus_core::update::wait_for_update_download(&release, &dir).await
+    } else {
+        let options = configured_update_download_options();
+        codex_plus_core::update::download_update_with_options(&release, &dir, &options, |progress| {
+            let _ = app.emit(
+                "update-download-progress",
+                BackgroundUpdateProgress {
+                    version: &release.version,
+                    asset_name: release.asset_name.as_deref(),
+                    asset_sha256: release.asset_sha256.as_deref(),
+                    progress,
+                },
+            );
+        })
+        .await
+    };
+    match download {
         Ok(path) => ok(
             &format!("新版本 {} 已下载并完成校验，点「安装」即可更新。", release.version),
             json!({
@@ -10542,21 +11135,13 @@ pub async fn perform_update(
             }),
         );
     }
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    // 轻量模式重建窗口后，旧窗口发起的安装仍可能在运行。
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(install) = INSTALL.try_lock() else {
+        return failed("正在安装更新，请稍候。", json!({ "progress": 0 }));
+    };
     let emitter = app.clone();
-    let launching = Arc::new(AtomicBool::new(false));
-    let restored = Arc::new(AtomicBool::new(false));
-    let restored_flag = restored.clone();
     let result = perform_update_inner(release, move |progress| {
-        // 安装包已下载校验、马上启动安装器：先把接入网关的 Agent 恢复成直连（不看「退出时恢复直连」开关）。
-        // 新版本没起来或回滚到旧版时，Agent 不会因为网关不在而全部连不上。
-        if progress.stage == codex_plus_core::update::UpdateStage::Launching
-            && !launching.swap(true, Ordering::SeqCst)
-            && crate::gateway_commands::restore_for_update()
-        {
-            restored_flag.store(true, Ordering::SeqCst);
-        }
         let _ = emitter.emit("update-progress", progress);
     })
     .await;
@@ -10565,10 +11150,8 @@ pub async fn perform_update(
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(750));
             app.exit(0);
+            drop(install);
         });
-    } else if restored.load(Ordering::SeqCst) {
-        // 安装器没启动起来，Codex++ 继续运行：重新接回网关。
-        crate::gateway_commands::undo_restore_for_update();
     }
     result
 }
@@ -10610,11 +11193,16 @@ where
     };
     let download_dir = update_download_dir();
     let options = configured_update_download_options();
-    match codex_plus_core::update::perform_update_with_options(
+    let mut restore = None;
+    match codex_plus_core::update::perform_update_with_preparation(
         &release,
         &download_dir,
         &options,
         &mut on_progress,
+        || {
+            restore = Some(crate::gateway_commands::restore_for_update()?);
+            Ok(())
+        },
     )
     .await
     {
@@ -10622,7 +11210,7 @@ where
             if cfg!(target_os = "macos") {
                 "安装包已验证，Codex++ 将关闭以安装更新，完成后自动重启；失败时保留旧版。"
             } else {
-                "安装包已下载并启动，请按安装向导完成更新。"
+                "安装包已打开，请完成安装后重新打开 Codex++。"
             },
             json!({
             "currentVersion": codex_plus_core::version::VERSION,
@@ -10633,15 +11221,23 @@ where
             "progress": 100
             }),
         ),
-        Err(error) => failed(
-            &format!("安装更新失败：{error}"),
-            json!({
-                "currentVersion": codex_plus_core::version::VERSION,
-                "latestVersion": release.version,
-                "releaseSummary": release.body,
-                "progress": 0
-            }),
-        ),
+        Err(error) => {
+            let mut message = format!("安装更新失败：{error:#}");
+            if let Some(restore) = restore
+                && let Err(rollback) = restore.undo()
+            {
+                message.push_str(&format!("；重新接入本地服务失败：{rollback:#}"));
+            }
+            failed(
+                &message,
+                json!({
+                    "currentVersion": codex_plus_core::version::VERSION,
+                    "latestVersion": release.version,
+                    "releaseSummary": release.body,
+                    "progress": 0
+                }),
+            )
+        }
     }
 }
 
@@ -10831,11 +11427,12 @@ pub async fn load_request_logs(
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
     model: Option<String>,
+    model_unknown: Option<bool>,
     cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
 ) -> CommandResult<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         load_request_logs_blocking(
-            limit, (since_ms, until_ms), agent, relay_id, relay_unknown, model, cursor,
+            limit, (since_ms, until_ms), agent, relay_id, relay_unknown, (model, model_unknown), cursor,
         )
     })
     .await
@@ -10853,7 +11450,7 @@ fn load_request_logs_blocking(
     agent: Option<String>,
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
-    model: Option<String>,
+    (model, model_unknown): (Option<String>, Option<bool>),
     cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
 ) -> CommandResult<Value> {
     let limit = limit.unwrap_or(200).clamp(1, 1000);
@@ -10864,7 +11461,7 @@ fn load_request_logs_blocking(
         agent: present(agent),
         relay_id: present(relay_id),
         relay_unknown: relay_unknown.unwrap_or(false),
-        model: present(model),
+        model: if model_unknown == Some(true) { Some(String::new()) } else { present(model) },
     };
     if let Some(cursor) = cursor {
         match codex_plus_core::request_log::read_request_logs_after(&filter, &cursor) {
@@ -10872,7 +11469,7 @@ fn load_request_logs_blocking(
                 let entries = decorate_request_log_entries(&delta.entries);
                 return ok(
                     &format!("已读取 {} 条新请求日志。", entries.len()),
-                    json!({ "entries": entries, "incremental": true, "cursor": delta.cursor }),
+                    json!({ "entries": entries, "incremental": true, "cursor": delta.cursor, "oldestMs": delta.oldest_ms }),
                 );
             }
             // 游标失效：落到下面整页重读。
@@ -10953,7 +11550,6 @@ fn decorate_request_log_entries(
 
 #[tauri::command]
 pub fn clear_request_logs() -> CommandResult<Value> {
-    codex_plus_core::gateway::capture::clear();
     match codex_plus_core::request_log::clear_request_logs() {
         Ok(()) => ok("请求日志已清空。", json!({})),
         Err(error) => failed(&format!("清空请求日志失败：{error}"), json!({})),
@@ -11022,8 +11618,24 @@ pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
 }
 
 #[tauri::command]
-pub fn set_relay_proxy(profile_id: String, proxy_url: String) -> CommandResult<Value> {
-    match codex_plus_core::relay_proxy::set_proxy_for_profile(&profile_id, &proxy_url) {
+pub fn set_relay_proxy(
+    profile_id: String,
+    proxy_url: String,
+    linked_proxy: Option<codex_plus_core::gateway::apply::LinkedProxyChange>,
+    expected_proxy: Option<String>,
+) -> CommandResult<Value> {
+    let result = match linked_proxy {
+        Some(change) => codex_plus_core::gateway::apply::set_linked_provider_proxies(
+            &codex_plus_core::gateway::store::GatewayStore::default(),
+            &profile_id,
+            &proxy_url,
+            &change,
+        ),
+        None => codex_plus_core::relay_proxy::set_proxy_if_current(
+            &profile_id, &proxy_url, expected_proxy.as_deref(),
+        ),
+    };
+    match result {
         Ok(()) => ok(
             if proxy_url.trim().is_empty() {
                 "供应商独立代理已清除。请保存并重新应用该供应商，然后重启 Codex 使会话请求生效。"
@@ -11211,7 +11823,7 @@ pub fn export_settings(
         Ok(contents) => contents,
         Err(error) => return failed(&format!("序列化配置失败：{error}"), json!({})),
     };
-    match codex_plus_core::settings::atomic_write_secret(&path, &contents) {
+    match SettingsStore::default().export_backup(&path, &contents) {
         Ok(()) => ok(
             "配置已导出。导出文件包含供应商密钥等敏感信息，请妥善保管。",
             json!({ "path": path.to_string_lossy() }),
@@ -11331,146 +11943,37 @@ pub fn set_settings_path(
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return failed("请从管理器主窗口操作。", fallback_settings_payload());
     }
-    if codex_plus_core::paths::state_dir_override().is_some() {
-        return failed(
-            "多开实例使用独立的状态目录，不支持修改配置文件路径；请在主实例中修改。",
-            fallback_settings_payload(),
-        );
-    }
     let target = PathBuf::from(path.trim());
-    if !target.is_absolute() {
-        return failed("配置文件路径必须是绝对路径。", fallback_settings_payload());
-    }
-    let current = codex_plus_core::paths::default_settings_path();
-    if current != target && target.exists() {
-        return failed(
-            "目标配置文件已存在，为避免覆盖文件请先选择新路径。",
-            fallback_settings_payload(),
-        );
-    }
-    if current != target {
-        let contents = match fs::read(&current) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let settings = match SettingsStore::default().load() {
-                    Ok(settings) => settings,
-                    Err(error) => {
-                        return failed(
-                            &format!("读取当前设置失败：{error}"),
-                            fallback_settings_payload(),
-                        );
-                    }
-                };
-                match serde_json::to_vec_pretty(&settings) {
-                    Ok(contents) => contents,
-                    Err(error) => {
-                        return failed(
-                            &format!("序列化当前设置失败：{error}"),
-                            fallback_settings_payload(),
-                        );
-                    }
-                }
-            }
-            Err(error) => {
-                return failed(
-                    &format!("读取当前设置失败：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
-        };
-        if let Err(error) = codex_plus_core::settings::atomic_write_secret(&target, &contents) {
-            return failed(
-                &format!("复制配置文件失败：{error}"),
-                fallback_settings_payload(),
-            );
-        }
-    }
-    if let Err(error) = codex_plus_core::paths::set_settings_path_pointer(Some(&target)) {
-        if current != target {
-            let _ = fs::remove_file(&target);
-        }
-        return failed(
-            &format!("保存配置路径失败：{error}"),
-            fallback_settings_payload(),
-        );
+    if let Err(error) = SettingsStore::default().relocate(Some(&target)) {
+        return failed(&format!("更改配置路径失败：{error:#}"), fallback_settings_payload());
     }
     codex_plus_launcher::sync_usage_history_capture();
-    settings_payload(
-        "配置文件路径已更新；重新打开管理器后所有组件都会使用新路径。",
-        "路径更新后重新读取失败",
-    )
+    let message = if codex_plus_core::agent_cache::in_managed_cache(&target) {
+        "配置已移至缓存或临时目录。其他清理工具可能删除此文件，建议改用长期保存的目录。重新打开管理器后所有组件都会使用新路径。"
+    } else {
+        "配置文件路径已更新；重新打开管理器后所有组件都会使用新路径。"
+    };
+    settings_payload(message, "路径更新后重新读取失败")
 }
 
 #[tauri::command]
 pub fn reset_settings_path() -> CommandResult<SettingsPayload> {
-    if codex_plus_core::paths::state_dir_override().is_some() {
-        return failed(
-            "多开实例使用独立的状态目录，不支持修改配置文件路径；请在主实例中修改。",
-            fallback_settings_payload(),
-        );
-    }
-    let current = codex_plus_core::paths::default_settings_path();
-    let target = codex_plus_core::paths::default_app_state_dir().join("settings.json");
-    if current != target {
-        let contents = match fs::read(&current) {
-            Ok(contents) => contents,
-            Err(error) => {
-                return failed(
-                    &format!("读取当前设置失败：{error}"),
-                    fallback_settings_payload(),
-                );
-            }
-        };
-        if let Err(error) = restore_default_settings_file(&target, &contents) {
-            return failed(
-                &format!("恢复默认配置路径失败：{error:#}"),
-                fallback_settings_payload(),
-            );
-        }
-    }
-    if let Err(error) = codex_plus_core::paths::set_settings_path_pointer(None) {
-        return failed(
-            &format!("清除配置路径失败：{error}"),
-            fallback_settings_payload(),
-        );
+    if let Err(error) = SettingsStore::default().relocate(None) {
+        return failed(&format!("恢复默认配置路径失败：{error:#}"), fallback_settings_payload());
     }
     codex_plus_launcher::sync_usage_history_capture();
     settings_payload("已恢复默认配置文件路径。", "恢复默认路径后重新读取失败")
 }
 
-fn restore_default_settings_file(target: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    use anyhow::Context;
-
-    // 旧副本移走后已没有权限可继承，新配置必须按敏感文件创建。
-    let backup = if target.try_exists()? {
-        anyhow::ensure!(target.is_file(), "默认配置路径不是文件");
-        let backup = target.with_file_name(format!(
-            "settings.json.before-reset-{}.bak",
-            current_timestamp_ms()
-        ));
-        anyhow::ensure!(!backup.try_exists()?, "默认配置的备份路径已存在，请重试");
-        fs::rename(target, &backup).context("备份默认位置的旧配置失败")?;
-        Some(backup)
-    } else {
-        None
-    };
-    if let Err(error) = codex_plus_core::settings::atomic_write_secret(target, contents) {
-        if let Some(backup) = backup
-            && !target.try_exists()?
-        {
-            fs::rename(&backup, target).with_context(|| {
-                format!("写入失败（{error}），恢复旧配置失败，请检查 {}", backup.display())
-            })?;
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub fn reset_settings() -> CommandResult<SettingsPayload> {
-    let settings = BackendSettings::default();
-    match SettingsStore::default().save(&settings) {
+    let store = SettingsStore::default();
+    let mut settings = BackendSettings::default();
+    let reset = store.load().and_then(|current| {
+        settings.settings_revision = current.settings_revision;
+        store.save(&settings)
+    });
+    match reset {
         Ok(()) => {
             codex_plus_launcher::sync_usage_history_capture();
             settings_payload("设置已重置为默认值。", "设置重置后重新读取失败")
@@ -12050,14 +12553,15 @@ pub fn list_context_entries(
 pub fn read_live_context_entries() -> CommandResult<LiveContextEntriesPayload> {
     let home = codex_plus_core::relay_config::default_codex_home_dir();
     let config_path = home.join("config.toml");
-    let config = read_optional_text_file(&config_path).unwrap_or_default();
-    match codex_plus_core::relay_config::list_context_entries_from_common_config(&config) {
+    match read_optional_text_file(&config_path).and_then(|config| {
+        codex_plus_core::relay_config::list_context_entries_from_common_config(&config)
+    }) {
         Ok(entries) => ok(
             "live MCP&插件已读取。",
             LiveContextEntriesPayload { entries },
         ),
         Err(error) => failed(
-            &format!("读取 live MCP&插件失败：{error}"),
+            &format!("读取 live MCP&插件失败（{}）：{error}", config_path.display()),
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
@@ -12186,7 +12690,7 @@ pub fn build_mcp_entry(
 /// 只解析不写入，让用户先看清会导入哪几条、有哪些字段被改写。
 #[tauri::command]
 pub fn preview_mcp_servers_json(json: String) -> CommandResult<McpImportPreviewPayload> {
-    match codex_plus_core::mcp_config::parse_mcp_servers_json(&json) {
+    match codex_plus_core::mcp_config::parse_codex_mcp_servers_json(&json) {
         Ok(import) => {
             let message = if import.warnings.is_empty() {
                 format!("解析出 {} 个 MCP 服务器。", import.entries.len())
@@ -12219,7 +12723,7 @@ pub fn preview_mcp_servers_json(json: String) -> CommandResult<McpImportPreviewP
 #[tauri::command]
 pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<ContextEntriesPayload> {
     let mut settings = request.settings;
-    let import = match codex_plus_core::mcp_config::parse_mcp_servers_json(&request.json) {
+    let import = match codex_plus_core::mcp_config::parse_codex_mcp_servers_json(&request.json) {
         Ok(import) => import,
         Err(error) => {
             return failed(
@@ -12294,117 +12798,105 @@ fn check_codex_mcp_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `removed` 是用户刚删除的条目（kind, id）。公共配置里已经没有它，合并时会被当成用户自己写在
-/// live config.toml 里的条目保留下来，所以要在这里明确删掉（#3923）。
+enum ContextSync {
+    // 公共配置已无该条目，普通合并会把它当成用户手写的实时条目保留（#3923）。
+    Remove { kind: String, id: String },
+    TogglePlugin { id: String, enabled: bool },
+}
+
 fn sync_live_context_entries_blocking(
     request: ContextSettingsRequest,
-    removed: Option<(&str, &str)>,
+    change: Option<ContextSync>,
 ) -> CommandResult<LiveContextEntriesPayload> {
-    if let Err(error) = check_codex_mcp_path() {
-        return failed(&format!("{error:#}"), LiveContextEntriesPayload { entries: empty_context_entries() });
-    }
-    let home = codex_plus_core::relay_config::default_codex_home_dir();
-    let config_path = home.join("config.toml");
-    let current_config = match read_optional_text_file(&config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            return failed(
-                &format!("读取 live config.toml 失败：{error}"),
-                LiveContextEntriesPayload {
-                    entries: empty_context_entries(),
-                },
+    use codex_plus_core::relay_config;
+    let sync = || -> anyhow::Result<_> {
+        let _paths = codex_plus_core::management_agents::lock_paths()?;
+        check_codex_mcp_path()?;
+        let path = relay_config::default_codex_home_dir().join("config.toml");
+        let submitted = &request.settings;
+        SettingsStore::default().with_revision_lock(|revision, committed| {
+            let common = &committed.relay_context_config_contents;
+            // 旧调用方可能没有 revision，仍必须和当前已保存的模板一致。
+            anyhow::ensure!(
+                (submitted.settings_revision.is_empty() || submitted.settings_revision == revision)
+                    && submitted.relay_context_config_contents == *common,
+                "公共配置已变化，请刷新后重新检查 MCP 和插件配置。"
             );
-        }
+            relay_config::update_live_context_config(&path, |current| match change {
+                Some(ContextSync::TogglePlugin { id, enabled }) => {
+                    let entries = relay_config::list_context_entries_from_common_config(common)?;
+                    anyhow::ensure!(
+                        entries
+                            .plugins
+                            .iter()
+                            .any(|entry| entry.id == id && entry.enabled == enabled),
+                        "插件配置已变化，请刷新插件列表重试"
+                    );
+                    relay_config::set_plugin_enabled_in_common_config(current, &id, common, enabled)
+                }
+                Some(ContextSync::Remove { kind, id }) => {
+                    relay_config::ensure_context_entry_absent(common, &kind, &id)?;
+                    let updated = relay_config::sync_live_config_context_entries(current, common)?;
+                    relay_config::delete_context_entry_from_common_config(&updated, &kind, &id)
+                }
+                None => relay_config::sync_live_config_context_entries(current, common),
+            })
+        })
     };
-    let updated_config = match codex_plus_core::relay_config::sync_live_config_context_entries(
-        &current_config,
-        &request.settings.relay_context_config_contents,
-    )
-    .and_then(|config| match removed {
-        Some((kind, id)) => {
-            codex_plus_core::relay_config::delete_context_entry_from_common_config(&config, kind, id)
-        }
-        None => Ok(config),
-    }) {
-        Ok(config) => config,
-        Err(error) => {
-            return failed(
-                &format!("同步 live MCP&插件失败：{error}"),
-                LiveContextEntriesPayload {
-                    entries: empty_context_entries(),
-                },
-            );
-        }
-    };
-    // 写盘前先整体校验：合成结果不是合法 TOML 时拒绝落盘（#2887），
-    // 避免把 live config.toml 写成 Codex 直接拒载的坏文件。
-    if let Err(error) = updated_config.parse::<toml_edit::DocumentMut>() {
-        return failed(
-            &format!("同步结果不是合法 TOML，已拒绝写入 live config.toml：{error}"),
-            LiveContextEntriesPayload {
-                entries: empty_context_entries(),
-            },
-        );
-    }
-    // 没装 Codex（live config.toml 不存在）且没有要写的内容时，不凭空建一个空文件。
-    if updated_config.trim().is_empty() && !config_path.exists() {
-        return ok(
-            "live MCP&插件已同步。",
-            LiveContextEntriesPayload {
-                entries: empty_context_entries(),
-            },
-        );
-    }
-    if let Some(parent) = config_path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            return failed(
-                &format!("创建 Codex 配置目录失败：{error}"),
-                LiveContextEntriesPayload {
-                    entries: empty_context_entries(),
-                },
-            );
-        }
-    }
-    // 覆盖前给现有 live 文件留一份备份，出问题可手工恢复。
-    if let Err(error) = codex_plus_core::relay_config::create_live_backup(
-        &home,
-        Some(current_config.as_bytes()),
-        read_optional_text_file(&home.join("auth.json"))
-            .ok()
-            .map(|text| text.into_bytes())
-            .as_deref(),
-    ) {
-        return failed(
-            &format!("备份 live 配置失败：{error}"),
-            LiveContextEntriesPayload {
-                entries: empty_context_entries(),
-            },
-        );
-    }
-    // 必须原子替换：`fs::write` 先截断再写，Codex 若在这一瞬间读 config.toml
-    // 会拿到空文件或半截内容，对话中报「无法加载 config.toml」（#2621）。
-    if let Err(error) =
-        codex_plus_core::settings::atomic_write_secret(&config_path, updated_config.as_bytes())
-    {
-        return failed(
-            &format!("写入 live config.toml 失败：{error}"),
-            LiveContextEntriesPayload {
-                entries: empty_context_entries(),
-            },
-        );
-    }
-    match codex_plus_core::relay_config::list_context_entries_from_common_config(&updated_config) {
+    match sync() {
         Ok(entries) => ok(
             "live MCP&插件已同步。",
             LiveContextEntriesPayload { entries },
         ),
         Err(error) => failed(
-            &format!("读取同步后的 live MCP&插件失败：{error}"),
+            &format!("同步 live MCP&插件失败：{error:#}"),
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
         ),
     }
+}
+
+/// 新建和跨列复制具有“必须不存在”语义。实时文件已有同名项时一并撤销公共配置的新增。
+fn create_context_entry(
+    submitted: &BackendSettings,
+    kind: &str,
+    id: &str,
+    body: &str,
+) -> anyhow::Result<AppliedContextEntryPayload> {
+    use codex_plus_core::relay_config;
+    let _paths = codex_plus_core::management_agents::lock_paths()?;
+    check_codex_mcp_path()?;
+    let path = relay_config::default_codex_home_dir().join("config.toml");
+    let store = SettingsStore::default();
+    let mut settings = store.load()?;
+    anyhow::ensure!(
+        submitted.settings_revision == settings.settings_revision
+            || (submitted.settings_revision.is_empty() && settings.settings_revision == "missing"),
+        "settings_revision_conflict：公共配置已变化，请刷新后重新检查 MCP 和插件配置。"
+    );
+    relay_config::ensure_context_entry_absent(&submitted.relay_context_config_contents, kind, id)?;
+    relay_config::ensure_context_entry_absent(&settings.relay_context_config_contents, kind, id)?;
+    settings.relay_context_config_contents = relay_config::upsert_context_entry_in_common_config(
+        &submitted.relay_context_config_contents,
+        kind,
+        id,
+        body,
+    )?;
+    let added = relay_config::upsert_context_entry_in_common_config("", kind, id, body)?;
+    let mut live_entries = None;
+    store.save_with_commit(&settings, |_| {
+        live_entries = Some(relay_config::update_live_context_config(&path, |live| {
+            relay_config::ensure_context_entry_absent(live, kind, id)?;
+            relay_config::sync_live_config_context_entries(live, &added)
+        })?);
+        Ok(())
+    })?;
+    let saved = settings_payload_value().map_err(|(error, _)| error)?;
+    Ok(AppliedContextEntryPayload {
+        saved: Some(saved),
+        live_entries,
+    })
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -12416,11 +12908,13 @@ pub struct ApplyContextEntryRequest {
     /// 新的表体；为 None 表示删除这一条。
     #[serde(default)]
     pub toml_body: Option<String>,
-    /// 仅 MCP 页按 Agent 指定启停，未指定时沿用原表体。
+    /// MCP 按 Agent 指定启停，插件只在切换开关时使用该字段。
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub toggle_only: bool,
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -12466,10 +12960,20 @@ fn apply_context_entry_blocking(
     if let Err(error) = check_codex_mcp_path() {
         return unsaved(&error.to_string());
     }
-    let removed = request
-        .toml_body
-        .is_none()
-        .then(|| (request.kind.clone(), request.id.clone()));
+    if request.create_only && (request.toggle_only || request.toml_body.is_none()) {
+        return unsaved("新建条目需要完整配置");
+    }
+    let sync_change = match (&request.toml_body, request.toggle_only, request.enabled) {
+        (None, _, _) => Some(ContextSync::Remove {
+            kind: request.kind.clone(),
+            id: request.id.clone(),
+        }),
+        (_, true, Some(enabled)) if request.kind == "plugin" => Some(ContextSync::TogglePlugin {
+            id: request.id.clone(),
+            enabled,
+        }),
+        _ => None,
+    };
     let changed = match (request.toggle_only, request.toml_body, request.enabled) {
         (true, Some(body), Some(enabled)) if request.kind == "mcp" => {
             match codex_plus_core::relay_config::set_mcp_enabled_in_common_config(
@@ -12485,7 +12989,26 @@ fn apply_context_entry_blocking(
                 settings: request.settings,
             })
         }
-        (true, _, _) => return unsaved("缺少 MCP 配置或启停状态"),
+        (true, Some(_), Some(enabled)) if request.kind == "plugin" => {
+            let home = codex_plus_core::relay_config::default_codex_home_dir();
+            let live = match read_optional_text_file(&home.join("config.toml")) {
+                Ok(contents) => contents,
+                Err(error) => return unsaved(&format!("读取 live config.toml 失败：{error}")),
+            };
+            match codex_plus_core::relay_config::set_plugin_enabled_in_common_config(
+                &request.settings.relay_context_config_contents,
+                &request.id,
+                &live,
+                enabled,
+            ) {
+                Ok(contents) => request.settings.relay_context_config_contents = contents,
+                Err(error) => return unsaved(&error.to_string()),
+            }
+            list_context_entries(ContextSettingsRequest {
+                settings: request.settings,
+            })
+        }
+        (true, _, _) => return unsaved("缺少 MCP 或插件配置或启停状态"),
         (false, Some(mut toml_body), enabled) => {
             if request.kind == "mcp"
                 && let Some(enabled) = enabled
@@ -12494,6 +13017,12 @@ fn apply_context_entry_blocking(
                     Ok(contents) => toml_body = contents,
                     Err(error) => return unsaved(&error.to_string()),
                 }
+            }
+            if request.create_only {
+                return match create_context_entry(&request.settings, &request.kind, &request.id, &toml_body) {
+                    Ok(payload) => ok("MCP&插件已保存并同步。", payload),
+                    Err(error) => unsaved(&format!("保存 MCP&插件失败：{error:#}")),
+                };
             }
             upsert_context_entry_blocking(ContextEntryRequest {
                 settings: request.settings,
@@ -12519,9 +13048,7 @@ fn apply_context_entry_blocking(
         ContextSettingsRequest {
             settings: saved.payload.settings.clone(),
         },
-        removed
-            .as_ref()
-            .map(|(kind, id)| (kind.as_str(), id.as_str())),
+        sync_change,
     );
     let synced_ok = synced.status == "ok";
     CommandResult {
@@ -13530,7 +14057,7 @@ fn prepare_relay_file_contents(
     Ok(contents.to_string())
 }
 
-fn read_optional_text_file(path: &std::path::Path) -> anyhow::Result<String> {
+pub(crate) fn read_optional_text_file(path: &std::path::Path) -> anyhow::Result<String> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(contents),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -13625,15 +14152,11 @@ fn settings_with_user_scripts(user_scripts: Value) -> SettingsPayload {
 }
 
 fn user_script_inventory() -> Value {
-    default_user_script_manager()
-        .inventory()
-        .unwrap_or_else(|error| {
-            json!({
-                "enabled": true,
-                "scripts": [],
-                "error": error.to_string()
-            })
-        })
+    default_user_script_manager().inventory().unwrap_or_else(inventory_read_error)
+}
+
+fn inventory_read_error(error: anyhow::Error) -> Value {
+    json!({ "scripts": [], "error": error.to_string() })
 }
 
 fn failed_script_market_payload(message: &str) -> ScriptMarketPayload {
@@ -14115,6 +14638,8 @@ pub fn set_full_access_lock(
             status: "ok".to_string(),
             message: if enabled {
                 "已写入机器级 requirements.toml 锁定完全访问权限，重启 Codex 后生效。"
+            } else if status.locked {
+                "当前机器级策略由用户设置，默认权限仍为完全访问。"
             } else {
                 "已解除完全访问权限锁定并还原策略文件，重启 Codex 后生效。"
             }
@@ -14164,6 +14689,86 @@ mod tests {
         assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
             .unwrap_err().contains("不存在或无法访问"));
         assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
+    }
+
+    #[test]
+    fn weixin_qr_persists_the_bound_user_separately_from_allowed_contacts() {
+        let root = tempfile::tempdir().unwrap();
+        let store = super::SettingsStore::new(root.path().join("settings.json"));
+        let mut settings = store.load().unwrap();
+        settings.weixin_connect_allow_from = "owner,guest".into();
+        let session = super::WeixinQrSession {
+            base_url: "https://example.invalid".into(),
+            route_tag: String::new(),
+            qr_code: "fixture".into(),
+            qr_content: String::new(),
+            qr_svg: String::new(),
+        };
+        let status = codex_plus_core::connect::weixin::WeixinQrStatus {
+            bot_token: "fixture".into(),
+            ilink_bot_id: "account".into(),
+            ilink_user_id: "owner".into(),
+            ..Default::default()
+        };
+        super::save_weixin_qr_settings(&store, &mut settings, &session, &status).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.weixin_connect_linked_user_id, "owner");
+        assert_eq!(saved.weixin_connect_allow_from, "owner,guest");
+        assert_eq!(saved.settings_revision, settings.settings_revision);
+        store.update(serde_json::json!({"weixinConnectAllowFrom": "guest"})).unwrap();
+        assert!(super::save_weixin_qr_settings(&store, &mut settings, &session, &status).is_err());
+        assert_eq!(store.load().unwrap().weixin_connect_allow_from, "guest");
+    }
+
+    #[tokio::test]
+    async fn weixin_qr_late_start_and_poll_cannot_replace_a_fresher_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::{Duration, timeout};
+
+        async fn accept(listener: &TcpListener) -> TcpStream {
+            let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            let mut input = [0; 1024];
+            let size = socket.read(&mut input).await.unwrap();
+            assert!(input[..size].starts_with(b"GET "));
+            socket
+        }
+
+        async fn respond(mut socket: TcpStream, body: &str) {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let start = || tokio::spawn(super::weixin_connect_qr_start(base.clone(), String::new()));
+        let first = start();
+        let slow = accept(&listener).await;
+        let second = start();
+        respond(accept(&listener).await, r#"{"qrcode":"two","qrcode_img_content":"second"}"#).await;
+        let newer = second.await.unwrap();
+        assert_eq!(newer.payload.qr_content, "second");
+        respond(slow, r#"{"qrcode":"one","qrcode_img_content":"first"}"#).await;
+        assert_eq!(first.await.unwrap().payload.qr_status, "missing");
+        let poll = tokio::spawn(super::weixin_connect_qr_status(Some(newer.payload.qr_generation)));
+        let delayed_status = accept(&listener).await;
+        let third = start();
+        respond(accept(&listener).await, r#"{"qrcode":"three","qrcode_img_content":"third"}"#).await;
+        let newest = third.await.unwrap();
+        respond(delayed_status, r#"{"status":"scaned"}"#).await;
+        assert_eq!(poll.await.unwrap().payload.qr_status, "missing");
+        let stale = super::weixin_connect_qr_status(Some(newer.payload.qr_generation)).await;
+        assert_eq!(stale.payload.qr_status, "missing");
+        let poll = tokio::spawn(super::weixin_connect_qr_status(Some(newest.payload.qr_generation)));
+        respond(accept(&listener).await, "invalid JSON").await;
+        let failed = poll.await.unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.payload.qr_status, "failed");
+        assert_eq!(failed.payload.qr_content, "third");
+        assert!(super::weixin_qr_state().session.is_none());
     }
 
     #[test]
@@ -14295,6 +14900,28 @@ mod tests {
     }
 
     #[test]
+    fn user_script_reload_uses_latest_switches_and_reports_unreadable_inventory() {
+        let early = json!({
+            "enabled": true, "claude_enabled": false, "skip_next_start": false,
+            "scripts": [{"key": "a", "status": "loaded"}]
+        });
+        let later = json!({"scripts": [{"key": "a", "status": "not_loaded"}]});
+        let result = summarize_user_script_reload(vec![(9222, Ok(early.clone())), (9223, Ok(later))], || {
+            json!({"enabled": true, "claude_enabled": true, "skip_next_start": true})
+        });
+        assert_eq!(result.payload["scripts"][0]["status"], "loaded");
+        assert_eq!(result.payload["skip_next_start"], true);
+        assert_eq!(result.payload["claude_enabled"], true);
+
+        let unreadable = summarize_user_script_reload(vec![(9222, Ok(early))], || {
+            inventory_read_error(anyhow::anyhow!("fixture unreadable"))
+        });
+        assert_eq!(unreadable.status, "failed");
+        assert_eq!(unreadable.payload["error"], "fixture unreadable");
+        assert!(unreadable.payload.get("enabled").is_none());
+    }
+
+    #[test]
     fn user_script_reload_keeps_failures_by_key_in_either_instance_order() {
         let loaded = json!({"reload_mode": "scripts", "scripts": [
             {"key": "a", "status": "loaded"}, {"key": "b", "status": "loaded"}
@@ -14377,12 +15004,19 @@ mod tests {
 
     #[test]
     fn multi_instance_commands_reject_main_with_the_real_controls() {
-        let stop = stop_codex_multi_instance_blocking(" main ");
+        let mut request = CodexMultiInstanceRequest {
+            instance_id: " main ".into(),
+            generation: 0,
+            started_at_ms: 0,
+            pid: None,
+        };
+        let stop = stop_codex_multi_instance_blocking(&request);
         assert_eq!(stop.status, "failed");
         assert_eq!(stop.message, "主 Codex 请使用侧栏的「停止 Codex」。");
         assert!(stop.payload.instances.is_empty());
 
-        let restart = restart_codex_multi_instance_blocking("main");
+        request.instance_id = "main".into();
+        let restart = restart_codex_multi_instance_blocking(&request);
         assert_eq!(restart.status, "failed");
         assert_eq!(restart.message, "主 Codex 请使用顶部的「重启 Codex」。");
     }
@@ -14688,25 +15322,38 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(unix)]
     #[test]
-    fn default_settings_reset_preserves_private_backup_and_replacement() {
-        use std::os::unix::fs::PermissionsExt;
+    fn reset_settings_uses_the_existing_revision_and_preserves_unreadable_data() {
+        let _guard = lock_codex_home_for_test();
         let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("settings.json");
-        let previous = br#"{"previous":true}"#;
-        let current = br#"{"current":true}"#;
-        restore_default_settings_file(&target, previous).unwrap();
-        restore_default_settings_file(&target, current).unwrap();
-        let backup = fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
-            .unwrap();
-        for (file, expected) in [(&target, current.as_slice()), (&backup, previous.as_slice())] {
-            assert_eq!(fs::read(file).unwrap(), expected);
-            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        let path = root.path().join("settings.json");
+        struct Restore(Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                codex_plus_core::paths::set_settings_path_for_tests(self.0.take());
+            }
         }
+        let _restore = Restore(codex_plus_core::paths::set_settings_path_for_tests(Some(
+            path.clone(),
+        )));
+        let store = SettingsStore::default();
+        let previous = store
+            .save_versioned(&BackendSettings {
+                enhancements_enabled: false,
+                ..BackendSettings::default()
+            })
+            .unwrap();
+
+        let result = super::reset_settings();
+        assert_eq!(result.status, "ok", "{}", result.message);
+        let saved = store.load().unwrap();
+        assert!(saved.enhancements_enabled);
+        assert_ne!(saved.settings_revision, previous);
+        assert_eq!(result.payload.revision, saved.settings_revision);
+
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(super::reset_settings().status, "failed");
+        assert_eq!(fs::read(path).unwrap(), b"{");
     }
 
     #[test]
@@ -15214,7 +15861,10 @@ cwd = \"/tmp\"
             "{",
             r#"{"bad":{"command":"invalid","disabled":"yes"}}"#,
             r#"{"mcpServers":{"one":{"command":"valid"}," ":{"command":"invalid"}}}"#,
+            r#"{"mcpServers":{" one ":{"command":"first"},"one":{"command":"second"}}}"#,
+            r#"{"events":{"type":"sse","url":"https://example.invalid/events"}}"#,
         ] {
+            assert_eq!(preview_mcp_servers_json(invalid.into()).status, "failed");
             let result = import(invalid);
             assert_eq!(result.status, "failed");
             assert!(!result.message.contains("已导入"));
@@ -15223,11 +15873,20 @@ cwd = \"/tmp\"
                 original
             );
         }
-        let staged =
-            import(r#"{"mcpServers":{"one":{"command":"valid","disabled_tools":["write"]}}}"#);
+        let mixed = r#"{"mcpServers":{
+            "one":{"command":"valid","disabled_tools":["write"]},
+            "events":{"type":"sse","url":"https://example.invalid/events"}
+        }}"#;
+        let preview = preview_mcp_servers_json(mixed.into());
+        assert_eq!(preview.status, "ok");
+        assert_eq!(preview.payload.entries.len(), 1);
+        assert_eq!(preview.payload.entries[0].id, "one");
+        assert!(preview.payload.warnings.iter().any(|text| text.contains("SSE")));
+        let staged = import(mixed);
         assert_eq!(staged.status, "ok");
         let contents = staged.payload.settings.relay_context_config_contents;
         let doc = contents.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(doc["mcp_servers"].get("events").is_none());
         assert_eq!(
             doc["mcp_servers"]["kept"]["command"].as_str(),
             Some("existing")
@@ -15236,6 +15895,80 @@ cwd = \"/tmp\"
             doc["mcp_servers"]["one"]["disabled_tools"][0].as_str(),
             Some("write")
         );
+    }
+
+    #[test]
+    fn toggling_a_plugin_edits_only_the_root_switch_in_each_config() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        fs::create_dir(&home).unwrap();
+        struct Restore(Option<std::ffi::OsString>, Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                codex_plus_core::paths::set_settings_path_for_tests(self.1.take());
+                restore_codex_home(self.0.take());
+            }
+        }
+        let _restore = Restore(
+            std::env::var_os("CODEX_HOME"),
+            codex_plus_core::paths::set_settings_path_for_tests(Some(
+                temp.path().join("settings.json"),
+            )),
+        );
+        unsafe { std::env::set_var("CODEX_HOME", &home) };
+        let live = home.join("config.toml");
+        let common = r#"[plugins."notes@demo"]
+enabled = true # switch
+description = """
+enabled = false
+"""
+[plugins."notes@demo".tools.search]
+enabled = false # keep
+"#;
+        fs::write(
+            &live,
+            common
+                .replace("true # switch", "false # live")
+                .replace("# keep", "# live only"),
+        )
+        .unwrap();
+        let store = SettingsStore::default();
+        store
+            .save(&BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: common.into(),
+                ..BackendSettings::default()
+            })
+            .unwrap();
+
+        for enabled in [true, false] {
+            let request = serde_json::from_value(json!({
+                "settings": store.load().unwrap(), "kind": "plugin", "id": "notes@demo",
+                "tomlBody": "enabled = false", "toggleOnly": true, "enabled": enabled, "createOnly": false,
+            })).unwrap();
+            let result = apply_context_entry_blocking(request);
+            assert_eq!(result.status, "ok", "{}", result.message);
+            assert_eq!(
+                result.payload.live_entries.unwrap().plugins[0].enabled,
+                enabled
+            );
+            for (text, comment) in [
+                (
+                    store.load().unwrap().relay_context_config_contents,
+                    "# keep",
+                ),
+                (fs::read_to_string(&live).unwrap(), "# live only"),
+            ] {
+                let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+                let plugin = &doc["plugins"]["notes@demo"];
+                assert_eq!(plugin["enabled"].as_bool(), Some(enabled));
+                assert_eq!(plugin["tools"]["search"]["enabled"].as_bool(), Some(false));
+                assert_eq!(plugin["description"].as_str(), Some("enabled = false\n"));
+                assert!(text.contains(comment));
+            }
+        }
     }
 
     #[test]
@@ -15281,12 +16014,18 @@ cwd = \"/tmp\"
                 toml_body: Some("command = 'stale'".into()),
                 enabled: Some(enabled),
                 toggle_only: true,
+                create_only: false,
             })
         };
         let initial = store.load().unwrap();
         assert_eq!(toggle(initial.clone(), false).status, "ok");
         let off = fs::read_to_string(&live).unwrap();
         assert!(!off.contains("command ="));
+        let late = sync_live_context_entries_blocking(
+            ContextSettingsRequest { settings: initial.clone() }, None,
+        );
+        assert_eq!(late.status, "failed");
+        assert_eq!(fs::read_to_string(&live).unwrap(), off);
         let conflict = toggle(initial, true);
         assert_eq!(conflict.status, "failed");
         assert!(conflict.payload.saved.is_none());
@@ -15303,6 +16042,96 @@ cwd = \"/tmp\"
             assert_eq!(server["tools"]["search"]["enabled"].as_bool(), Some(false));
             assert_eq!(server["tools"]["search"]["disabled"].as_bool(), Some(true));
             assert!(text.contains("# keep"));
+        }
+    }
+
+    #[test]
+    fn mcp_new_entries_require_absence_in_both_files_and_live_read_errors_are_visible() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        fs::create_dir_all(&home).unwrap();
+        let live = home.join("config.toml");
+        struct Restore(Option<std::ffi::OsString>, Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                codex_plus_core::paths::set_settings_path_for_tests(self.1.take());
+                restore_codex_home(self.0.take());
+            }
+        }
+        let _restore = Restore(
+            std::env::var_os("CODEX_HOME"),
+            codex_plus_core::paths::set_settings_path_for_tests(Some(
+                temp.path().join("settings.json"),
+            )),
+        );
+        unsafe { std::env::set_var("CODEX_HOME", &home) };
+        let store = SettingsStore::default();
+        assert_eq!(read_live_context_entries().status, "ok");
+        fs::write(&live, [0xff]).unwrap();
+        let read = read_live_context_entries();
+        assert_eq!(read.status, "failed");
+        assert!(read.message.contains("config.toml"));
+        let create = |id: &str| {
+            apply_context_entry_blocking(ApplyContextEntryRequest {
+                settings: store.load().unwrap(),
+                kind: "mcp".into(),
+                id: id.into(),
+                toml_body: Some("command = 'new'".into()),
+                enabled: Some(true),
+                toggle_only: false,
+                create_only: true,
+            })
+        };
+        assert_eq!(create("one").status, "failed");
+        assert_eq!(fs::read(&live).unwrap(), [0xff]);
+        let original = "mcp_servers = { one = { command = 'local' } }\n";
+        fs::write(&live, original).unwrap();
+        let common = list_context_entries(
+            serde_json::from_value(json!({
+                "settings": { "relayContextConfigContents": original }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(common.status, "ok");
+        assert_eq!(common.payload.entries.mcp_servers[0].id, "one");
+        assert_eq!(
+            read_live_context_entries().payload.entries.mcp_servers[0].id,
+            "one"
+        );
+        assert_eq!(create("one").status, "failed");
+        assert_eq!(fs::read_to_string(&live).unwrap(), original);
+        assert!(!temp.path().join("settings.json").exists());
+        let mut settings = store.load().unwrap();
+        let stale = settings.clone();
+        settings.relay_context_config_contents =
+            "[mcp_servers]\ntwo = { command = 'common', enabled = false }\n".into();
+        store.save(&settings).unwrap();
+        assert!(create_context_entry(&stale, "mcp", "three", "command='new'").is_err());
+        assert_eq!(create("two").status, "failed");
+        assert_eq!(fs::read_to_string(&live).unwrap(), original);
+        let added = create("three");
+        assert_eq!(added.status, "ok", "{}", added.message);
+        let saved = store
+            .load()
+            .unwrap()
+            .relay_context_config_contents
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let current = fs::read_to_string(&live)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            saved["mcp_servers"]["two"]["command"].as_str(),
+            Some("common")
+        );
+        assert_eq!(
+            current["mcp_servers"]["one"]["command"].as_str(),
+            Some("local")
+        );
+        for doc in [saved, current] {
+            assert_eq!(doc["mcp_servers"]["three"]["command"].as_str(), Some("new"));
         }
     }
 
@@ -15340,6 +16169,7 @@ cwd = \"/tmp\"
             toml_body: None,
             enabled: None,
             toggle_only: false,
+            create_only: false,
         });
         let stored = store.load().unwrap();
         let config = fs::read_to_string(&live).unwrap();
@@ -15377,6 +16207,7 @@ cwd = \"/tmp\"
             toml_body: None,
             enabled: None,
             toggle_only: false,
+            create_only: false,
         });
         let stored = SettingsStore::default().load().unwrap();
         codex_plus_core::paths::set_settings_path_for_tests(previous);
@@ -15581,15 +16412,17 @@ base_url = "https://example.invalid/v1"
         }
     }
 
-    /// #3191：首选端口被别的程序占着、Codex 实际跑在备用端口时，重启和停止要认备用端口。
+    /// 首选端口和托管端口可以不同，主页面暂时不可见时也不能走直接启动。
     #[test]
     fn running_port_follows_the_owned_session_when_it_moved_off_the_requested_port() {
-        let alive = |port: u16| port == 51234;
-        assert_eq!(resolve_running_debug_port(9229, Some(51234), alive), 51234);
-        // 本进程没有会话、会话就在首选端口、或会话端口已经不通：都按首选端口。
-        assert_eq!(resolve_running_debug_port(9229, None, alive), 9229);
-        assert_eq!(resolve_running_debug_port(9229, Some(9229), alive), 9229);
-        assert_eq!(resolve_running_debug_port(9229, Some(40000), alive), 9229);
+        let running = main_codex_needs_process_check(true, 9229, |_| false);
+        assert!(running);
+        assert_eq!(
+            restart_disposition(false, running, false),
+            RestartDisposition::StopAndRestart
+        );
+        assert!(!main_codex_needs_process_check(false, 9229, |_| false));
+        assert!(main_codex_needs_process_check(false, 9229, |port| port == 9229));
     }
 
     #[test]
@@ -15705,6 +16538,31 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
+    fn update_download_events_identify_the_release_and_keep_progress_fields() {
+        use codex_plus_core::update::{UpdateProgress, UpdateStage};
+
+        let payload = serde_json::to_value(BackgroundUpdateProgress {
+            version: "v3.0.0-beta.1",
+            asset_name: Some("fixture.dmg"),
+            asset_sha256: Some("fixture-digest"),
+            progress: UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: 12,
+                total_bytes: Some(48),
+                percent: Some(25.0),
+                elapsed_ms: 3,
+            },
+        })
+        .unwrap();
+        assert_eq!(payload["version"], "v3.0.0-beta.1");
+        assert_eq!(payload["assetName"], "fixture.dmg");
+        assert_eq!(payload["assetSha256"], "fixture-digest");
+        assert_eq!(payload["stage"], "downloading");
+        assert_eq!(payload["downloadedBytes"], 12);
+        assert_eq!(payload["percent"], 25.0);
+    }
+
+    #[test]
     fn watcher_state_returns_disabled_flag_path() {
         let result = load_watcher_state();
 
@@ -15738,21 +16596,6 @@ base_url = "https://example.invalid/v1"
         assert!(!encoded.contains("\"bytes\""));
         assert!(!encoded.contains("data:image"));
         assert!(!encoded.contains("apiKey"));
-    }
-
-    #[test]
-    fn dream_skin_image_backup_restores_after_managed_files_are_cleared() {
-        let temp = tempfile::tempdir().unwrap();
-        let state_dir = temp.path();
-        let image_path = state_dir.join("dream-skin/theme/current.png");
-        std::fs::create_dir_all(image_path.parent().unwrap()).unwrap();
-        std::fs::write(&image_path, b"old-image").unwrap();
-        let backup = managed_dream_skin_image_backup(&image_path, state_dir).unwrap();
-        codex_plus_core::dream_skin::clear_managed_dream_skin_image(state_dir).unwrap();
-
-        restore_managed_dream_skin_image_backup(backup).unwrap();
-
-        assert_eq!(std::fs::read(image_path).unwrap(), b"old-image");
     }
 
     #[test]
@@ -15812,10 +16655,8 @@ base_url = "https://example.invalid/v1"
             .unwrap();
         let activation = &source[start..end];
 
-        assert!(activation.contains("previous_backup"));
-        assert!(activation.contains("clear_managed_dream_skin_image"));
-        assert!(activation.contains("restore_managed_dream_skin_image_backup"));
-        assert!(activation.contains("store.save(&previous)"));
+        assert!(activation.contains("activate_dream_skin_theme_with_settings"));
+        assert!(!activation.contains("store.save(&previous)"));
         assert!(activation.contains("previous_runtime_signature"));
         assert!(activation.contains("theme_changed"));
         assert!(activation.contains("pending_restart"));
@@ -16139,6 +16980,66 @@ base_url = "https://example.invalid/v1"
         sync_active_relay_to_home(&settings, dir.path()).unwrap();
         let restored: Value = serde_json::from_slice(&std::fs::read(auth).unwrap()).unwrap();
         assert_eq!(restored, current);
+    }
+
+    #[test]
+    fn active_official_sync_applies_edited_catalog_and_window_before_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let mut settings = BackendSettings {
+            active_relay_id: "official".into(),
+            relay_profiles: vec![RelayProfile {
+                id: "official".into(),
+                relay_mode: RelayMode::Official,
+                official_mix_api_key: false,
+                config_contents: "model = 'custom-one'\n".into(),
+                model_list: "custom-one\ncustom-two".into(),
+                context_window: "200000".into(),
+                auto_compact_limit: "150000".into(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        sync_active_relay_to_home(&settings, home).unwrap();
+        settings.relay_profiles[0].context_window = "300000".into();
+        settings.relay_profiles[0].auto_compact_limit = "210000".into();
+        settings.relay_profiles[0].model_list = "custom-one\ncustom-three".into();
+        restart_codex_plus_after_stop(&launch_request(true), home, Some(&settings), |_| {
+            let config = std::fs::read_to_string(home.join("config.toml"))?
+                .parse::<toml_edit::DocumentMut>()?;
+            assert_eq!(config["model_context_window"].as_integer(), Some(300000));
+            assert_eq!(config["model_auto_compact_token_limit"].as_integer(), Some(210000));
+            let catalog = std::fs::read_to_string(config["model_catalog_json"].as_str().unwrap())?;
+            assert!(catalog.contains("custom-three"));
+            assert!(!catalog.contains("custom-two"));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn restart_rejects_incomplete_api_credentials_before_spawn_and_restores_live_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = "model = 'previous'\n";
+        let auth = r#"{"OPENAI_API_KEY":"previous-provider","custom":{"keep":true}}"#;
+        std::fs::write(home.join("config.toml"), config).unwrap();
+        std::fs::write(home.join("auth.json"), auth).unwrap();
+        for contents in ["{}", "", "   "] {
+            let mut settings = routed_pure_api_settings();
+            let target = &mut settings.relay_profiles[0];
+            target.api_key.clear();
+            target.model_routes.clear();
+            target.auth_contents = contents.into();
+            target.model_list = "new-one\nnew-two".into();
+            let error = restart_codex_plus_after_stop(
+                &launch_request(true), home, Some(&settings),
+                |_| panic!("缺少 Key 时不能启动 Codex"),
+            ).unwrap_err();
+            assert!(error.to_string().contains("纯 API 配置写入后未检测到完整"));
+            assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), config);
+            assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), auth);
+            assert!(!home.join("model-catalogs/source.json").exists());
+        }
     }
 
     #[test]
@@ -16525,6 +17426,66 @@ base_url = "https://example.invalid/v1"
             codex_plus_core::codex_sqlite::peek_pending_thread_model_migration_to(home).as_deref(),
             Some("old")
         );
+    }
+
+    #[test]
+    fn failed_spawn_restores_only_the_rows_migrated_in_this_launch_and_the_prior_record() {
+        use codex_plus_core::codex_sqlite::{
+            ThreadModelMigrationGuard, apply_pending_thread_model_migration,
+            peek_pending_thread_model_migration_to, record_pending_thread_model_migration,
+        };
+        for (enabled, prior, success) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE threads(id INTEGER PRIMARY KEY, model TEXT);
+                 INSERT INTO threads(model) VALUES('prior'),('old'),('custom'),('new'),('old');",
+            ).unwrap();
+            std::fs::write(home.join("config.toml"), "model = 'old'\n").unwrap();
+            if prior {
+                record_pending_thread_model_migration(home, "prior", "old").unwrap();
+            }
+            let mut settings = routed_pure_api_settings();
+            settings.thread_model_follow_switch_enabled = enabled;
+            settings.relay_profiles[0].config_contents.insert_str(0, "model = 'new'\n");
+            let result = restart_codex_plus_after_stop(&launch_request(true), home, Some(&settings), |_| {
+                // 内嵌 launcher 在独立线程完成迁移，管理器收到就绪回执后才提交。
+                std::thread::scope(|scope| scope.spawn(|| -> anyhow::Result<()> {
+                    let guard = ThreadModelMigrationGuard::begin(home)?;
+                    let updated = apply_pending_thread_model_migration(home, enabled)?;
+                    assert_eq!(updated, if enabled { 2 + usize::from(prior) } else { 0 });
+                    guard.commit()
+                }).join().unwrap())?;
+                assert_eq!(peek_pending_thread_model_migration_to(home).as_deref(), Some("new"));
+                db.execute("UPDATE threads SET model='edited' WHERE id=5", [])?;
+                anyhow::ensure!(success, "synthetic helper failure");
+                Ok(())
+            });
+            if success {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "synthetic helper failure");
+                assert_eq!(std::fs::read_to_string(home.join("config.toml")).unwrap(), "model = 'old'\n");
+            }
+            assert_eq!(
+                peek_pending_thread_model_migration_to(home).as_deref(),
+                (prior && !success).then_some("old")
+            );
+            let rows = db.prepare("SELECT model FROM threads ORDER BY id").unwrap()
+                .query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            if success {
+                assert_eq!(rows, ["new", "new", "custom", "new", "edited"]);
+            } else {
+                assert_eq!(rows, ["prior", "old", "custom", "new", "edited"]);
+            }
+        }
     }
 
     #[test]
@@ -17335,6 +18296,15 @@ base_url = "https://example.invalid/v1"
         unsafe {
             std::env::set_var("CODEX_HOME", &codex_home);
         }
+        let listed = list_local_sessions_blocking(None);
+        let refused = [None, Some(independent.to_string_lossy().into_owned())].map(|db_path| {
+            delete_local_session_blocking(DeleteLocalSessionRequest {
+                session_id: "t1".into(),
+                title: "Independent".into(),
+                db_path,
+            })
+        });
+        let before_explicit = (thread_count(&current_db, "t1"), thread_count(&legacy_db, "t1"));
         let result = delete_local_session_blocking(DeleteLocalSessionRequest {
             session_id: "t1".to_string(),
             title: "Legacy Copy".to_string(),
@@ -17342,11 +18312,71 @@ base_url = "https://example.invalid/v1"
         });
         restore_codex_home(previous_codex_home);
 
+        assert_eq!(listed.payload.sessions.len(), 1);
+        let selected = &listed.payload.sessions[0];
+        assert_eq!(selected.db_path, independent.to_string_lossy());
+        assert!(selected.read_only);
+        assert_eq!(serde_json::to_value(selected).unwrap()["readOnly"], true);
+        for rejected in refused {
+            assert_eq!(rejected.status, "failed");
+            assert!(rejected.payload.undo_token.is_none());
+        }
+        assert_eq!(before_explicit, (1, 1));
         assert_eq!(result.status, "ok");
         assert_eq!(thread_count(&current_db, "t1"), 0);
         assert_eq!(thread_count(&legacy_db, "t1"), 0);
         assert_eq!(thread_count(&independent, "t1"), 1);
         assert!(standalone.is_file());
+    }
+
+    #[test]
+    fn delete_local_session_partial_keeps_the_same_undo_token_after_a_busy_retry() {
+        let _codex_home_guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::create_dir(home.join("sqlite")).unwrap();
+        let first = home.join("state_5.sqlite");
+        let second = home.join("sqlite/state_5.sqlite");
+        create_minimal_thread_db(&first, "t1", "First", 100);
+        create_minimal_thread_db(&second, "t1", "Second", 200);
+        rusqlite::Connection::open(&second)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER busy BEFORE DELETE ON threads BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let locks = home.join("thread-writer-locks");
+        std::fs::create_dir(&locks).unwrap();
+        std::fs::File::create(locks.join(".coordination.lock")).unwrap();
+        let writer = std::fs::File::create(locks.join("t1.lock")).unwrap();
+
+        let previous_codex_home = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", home) };
+        let deleted = delete_local_session_blocking(DeleteLocalSessionRequest {
+            session_id: "t1".into(),
+            title: "First".into(),
+            db_path: Some(first.to_string_lossy().into_owned()),
+        });
+        let rows = || (thread_count(&first, "t1"), thread_count(&second, "t1"));
+        let after_delete = rows();
+        let token = deleted.payload.undo_token.as_deref().unwrap_or_default();
+        writer.try_lock().unwrap();
+        let busy = undo_delete_local_sessions_blocking(token);
+        let after_busy = rows();
+        writer.unlock().unwrap();
+        let restored = undo_delete_local_sessions_blocking(token);
+        restore_codex_home(previous_codex_home);
+
+        let response = serde_json::to_value(&deleted).unwrap();
+        assert_eq!(response["status"], "partial", "{}", deleted.message);
+        assert!(!token.is_empty());
+        assert_eq!(response["undo_token"], token);
+        assert_eq!(after_delete, (0, 1));
+        assert_eq!(busy.status, "failed");
+        assert_eq!(busy.payload.undo_token.as_deref(), Some(token));
+        assert_eq!(after_busy, (0, 1));
+        assert_eq!(restored.status, "ok", "{}", restored.message);
+        assert_eq!(rows(), (1, 1));
     }
 
     #[test]
@@ -17538,6 +18568,31 @@ base_url = "https://example.invalid/v1"
         let paths = managed_archive_paths(home).unwrap();
         assert!(archive_one_local_session(&paths, "t1", true).is_err());
         assert_eq!((state(&active), state(&other), state(&independent)), (0, 0, 1));
+    }
+
+    #[test]
+    fn archiving_keeps_both_copies_on_a_reader_blocking_the_second_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = [temp.path().join("state_5.sqlite"), temp.path().join("codex-dev.db")];
+        for path in &paths {
+            rusqlite::Connection::open(path).unwrap().execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER);
+                 INSERT INTO threads VALUES ('t1', 0);"
+            ).unwrap();
+        }
+        let reader = rusqlite::Connection::open(&paths[1]).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM threads;").unwrap();
+        let state = || paths.each_ref().map(|path| {
+            rusqlite::Connection::open(path).unwrap()
+                .query_row("SELECT archived FROM threads WHERE id = 't1'", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        });
+        assert!(archive_one_local_session(&paths, "t1", true).is_err());
+        assert_eq!(state(), [0, 0]);
+        reader.execute_batch("ROLLBACK").unwrap();
+        archive_one_local_session(&paths, "t1", true).unwrap();
+        assert_eq!(state(), [1, 1]);
     }
 
     #[test]
@@ -18110,13 +19165,57 @@ model_reasoning_effort = "high"
     }
 
     #[test]
+    fn multi_instance_restart_preflight_needs_a_present_supported_profile() {
+        use codex_plus_core::settings::{RelayModelRoute, RelayProtocol};
+        let profile = RelayProfile {
+            id: "demo".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            api_key: "fixture".into(),
+            ..RelayProfile::default()
+        };
+        let saved = BackendSettings {
+            relay_profiles: vec![profile],
+            ..Default::default()
+        };
+        let mut edited = saved.clone();
+        edited.relay_profiles[0].api_key.clear();
+        for protocol in [RelayProtocol::Responses, RelayProtocol::ChatCompletions] {
+            edited.relay_profiles[0].protocol = protocol;
+            let ready = multi_instance_launch_profile(&edited, &saved, "demo").unwrap();
+            assert_eq!(ready.api_key, "fixture");
+        }
+        for protocol in [RelayProtocol::Gemini, RelayProtocol::AnthropicMessages] {
+            edited.relay_profiles[0].protocol = protocol;
+            assert!(multi_instance_launch_profile(&edited, &saved, "demo").is_err());
+        }
+        edited.relay_profiles[0].protocol = RelayProtocol::Responses;
+        edited.relay_profiles[0].relay_mode = RelayMode::Aggregate;
+        assert!(multi_instance_launch_profile(&edited, &saved, "demo").is_err());
+        edited.relay_profiles[0].relay_mode = RelayMode::PureApi;
+        for (model, target) in [("model", "other"), ("model", ""), ("", "other"), (" ", " ")] {
+            edited.relay_profiles[0].model_routes = vec![RelayModelRoute {
+                model: model.into(),
+                target_relay_id: target.into(),
+                target_model: String::new(),
+            }];
+            assert_eq!(
+                multi_instance_launch_profile(&edited, &saved, "demo").is_ok(),
+                model.trim().is_empty() && target.trim().is_empty(),
+            );
+        }
+        edited.relay_profiles.clear();
+        assert!(multi_instance_launch_profile(&edited, &saved, "demo").is_err());
+    }
+
+    #[test]
     fn multi_instance_slug_is_safe_and_bounded() {
-        assert_eq!(
-            multi_instance_slug("Deep/Seek .. profile"),
-            "Deep-Seek-profile"
-        );
-        assert_eq!(multi_instance_slug("///"), "instance");
+        assert_eq!(multi_instance_slug("official"), "official");
+        assert!(multi_instance_slug("Deep/Seek .. profile").starts_with("Deep-Seek-profile-"));
+        assert!(multi_instance_slug("///").starts_with("instance-"));
         assert!(multi_instance_slug(&"x".repeat(200)).len() <= 64);
+        assert_ne!(multi_instance_slug("x-y"), multi_instance_slug("x/y"));
+        assert_ne!(multi_instance_slug("ABC"), multi_instance_slug("abc"));
     }
 
     #[test]
@@ -18209,6 +19308,62 @@ model_reasoning_effort = "high"
         std::fs::write(&catalog, r#"{"models":[{"slug":"new"}]}"#).unwrap();
         let shared = codex_plus_core::model_catalog::gateway_catalog_path(&instance_home).unwrap();
         assert!(std::fs::read_to_string(shared).unwrap().contains(r#""new""#));
+    }
+
+    #[test]
+    fn multi_instance_official_relogin_overrides_profile_snapshots_and_old_references() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let home = temp.path().join("instance/codex-home");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(main.join("auth.json"), MAIN_CHATGPT_AUTH).unwrap();
+        let mut profile = RelayProfile {
+            id: "official".into(),
+            relay_mode: RelayMode::Official,
+            auth_contents: MAIN_CHATGPT_AUTH.into(),
+            ..Default::default()
+        };
+        let apply = |profile: &RelayProfile| {
+            write_multi_instance_codex_home(&home, &main, profile, "", 61235, false)
+        };
+        let read_account = || {
+            let contents = std::fs::read_to_string(home.join("auth.json")).unwrap_or_default();
+            codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(&contents)
+        };
+        let written = apply(&profile).unwrap();
+        assert_eq!(read_account(), "acct-main");
+        assert!(written.auth_contents.is_empty());
+        let independent = MAIN_CHATGPT_AUTH.replace("main", "independent");
+        std::fs::write(home.join("auth.json"), &independent).unwrap();
+        for reference in ["", "removed-reference"] {
+            profile.official_account_ref = reference.into();
+            let written = apply(&profile).unwrap();
+            assert_eq!(read_account(), "acct-independent");
+            assert!(written.official_account_ref.is_empty());
+            assert!(written.auth_contents.is_empty());
+        }
+        let mut mixed = profile.clone();
+        mixed.official_mix_api_key = true;
+        mixed.api_key = "fixture-only".to_owned();
+        mixed.base_url = "https://relay.example.invalid/v1".to_owned();
+        mixed.upstream_base_url = mixed.base_url.clone();
+        check_multi_instance_profile(&home, &main, &mixed, "").unwrap();
+        let worker = apply(&mixed).unwrap();
+        assert_eq!(read_account(), "acct-independent");
+        assert!(worker.auth_contents.is_empty());
+        assert!(worker.official_account_ref.is_empty());
+        assert_eq!(worker.api_key, mixed.api_key);
+        std::fs::write(home.join("auth.json"), b"{}").unwrap();
+        apply(&profile).unwrap();
+        assert!(read_account().is_empty());
+        std::fs::remove_file(home.join("auth.json")).ok();
+        std::fs::write(home.parent().unwrap().join("instance.json"), b"{}").unwrap();
+        apply(&profile).unwrap();
+        assert!(read_account().is_empty());
+        std::fs::write(home.join("auth.json"), b"{").unwrap();
+        assert!(apply(&profile).is_err());
+        assert_eq!(std::fs::read(home.join("auth.json")).unwrap(), b"{");
     }
 
     #[test]
@@ -18402,12 +19557,12 @@ model_reasoning_effort = "high"
         };
         let result_path = temp.path().join(MULTI_LAUNCH_RESULT_FILE);
         write_multi_launch_result(&result_path, &result).unwrap();
-        let old = load_multi_instance_manifest(temp.path()).unwrap();
+        let old = load_multi_instance_manifest_with_absence(temp.path(), |_| Ok(false)).unwrap();
         assert!(old.identity.is_none());
         assert_eq!(old.debug_port, 19400);
         result.generation = 7;
         write_multi_launch_result(&result_path, &result).unwrap();
-        let current = load_multi_instance_manifest(temp.path()).unwrap();
+        let current = load_multi_instance_manifest_with_absence(temp.path(), |_| Ok(false)).unwrap();
         assert_eq!(current.debug_port, 19401);
         assert_eq!(current.identity, Some(identity.clone()));
         assert!(multi_manifest_identity_matches(&current, &identity));
@@ -18555,6 +19710,168 @@ model_reasoning_effort = "high"
     }
 
     #[test]
+    fn multi_instance_verified_port_shift_is_used_until_cleanup() {
+        for (debug, helper, interrupted) in [(9501, 19402, false), (19401, 9502, false), (9501, 9502, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let ready = ready_multi_instance_fixture(root);
+            let receipt = ready.launch_result.as_ref().unwrap();
+            let starting = CodexMultiInstance {
+                debug_port: debug,
+                helper_port: helper,
+                identity: None,
+                launch_result: None,
+                ..ready.clone()
+            };
+            save_multi_instance_manifest(root, &starting).unwrap();
+            std::fs::remove_file(root.join(MULTI_LAUNCH_RESULT_FILE)).unwrap();
+            let worker = CodexMultiInstance {
+                identity: ready.identity.clone(),
+                ..starting.clone()
+            };
+            for mismatch in ["generation", "worker", "data", "identity"] {
+                let mut stale = worker.clone();
+                match mismatch {
+                    "generation" => stale.generation += 1,
+                    "worker" => stale.worker_birth_id = Some(99),
+                    "data" => stale.user_data_dir = None,
+                    _ => stale.identity = None,
+                }
+                assert!(write_multi_instance_result(root, &stale, receipt).is_err());
+                assert!(!root.join(MULTI_LAUNCH_RESULT_FILE).exists());
+            }
+            write_multi_instance_result(root, &worker, receipt).unwrap();
+            let saved = read_multi_instance_manifest(root).unwrap().unwrap();
+            assert_eq!(saved.debug_port, ready.debug_port);
+            assert_eq!(saved.helper_port, ready.helper_port);
+            assert_eq!(saved.identity, ready.identity);
+            if interrupted {
+                save_multi_instance_manifest(root, &starting).unwrap();
+            }
+            let failed = finish_multi_instance_cleanup(root, &worker, Ok(()), |instance| {
+                assert_eq!(instance.debug_port, ready.debug_port);
+                assert_eq!(instance.helper_port, ready.helper_port);
+                Ok(false)
+            }).unwrap_err();
+            assert!(!failed.to_string().contains("回执未写入"));
+            let retry = load_multi_launch_result(root).unwrap();
+            assert_eq!(retry.status, "cleanup_failed");
+            assert_eq!(retry.identity, ready.identity);
+            assert_eq!(retry.debug_port, Some(ready.debug_port));
+            assert_eq!(retry.helper_port, Some(ready.helper_port));
+            finish_multi_instance_cleanup(root, &ready, Ok(()), |instance| {
+                assert_eq!(instance.debug_port, ready.debug_port);
+                assert_eq!(instance.helper_port, ready.helper_port);
+                Ok(true)
+            }).unwrap();
+            let stopped = load_multi_launch_result(root).unwrap();
+            assert_eq!(stopped.status, "stopped");
+            assert_eq!(stopped.identity, ready.identity);
+            assert_eq!(stopped.debug_port, Some(ready.debug_port));
+            assert_eq!(stopped.helper_port, Some(ready.helper_port));
+        }
+    }
+
+    #[test]
+    fn multi_instance_absolute_paths_match_the_worker_environment() {
+        let relative = multi_instance_root_in(Path::new("relative-state/codex-multi"), "example").unwrap();
+        assert!(relative.is_absolute());
+        assert!(relative.ends_with("relative-state/codex-multi/example"));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut current = ready_multi_instance_fixture(root);
+        let paths = [
+            ("HOME", root.join("worker-home")),
+            ("CODEX_HOME", root.join("codex-home")),
+            ("CODEX_SQLITE_HOME", root.join("sqlite-home")),
+            (codex_plus_core::paths::STATE_DIR_ENV, root.join("worker-home/.codex-session-delete")),
+        ];
+        for (_, path) in &paths {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        current.codex_home = Some(paths[1].1.to_string_lossy().into_owned());
+        current.sqlite_home = Some(paths[2].1.to_string_lossy().into_owned());
+        let options = CodexMultiWorkerOptions {
+            instance_id: current.instance_id.clone(),
+            generation: current.generation,
+            app_path: current.app_path.clone().unwrap(),
+            debug_port: current.debug_port,
+            helper_port: current.helper_port,
+            user_data_dir: current.user_data_dir.clone().unwrap(),
+            state_dir: paths[3].1.to_string_lossy().into_owned(),
+        };
+        let lookup = |key: &str| paths.iter().find(|(name, _)| *name == key).map(|(_, path)| path.clone());
+        validate_multi_worker_paths(root, &current, &options, lookup).unwrap();
+        for (bad, _) in &paths {
+            assert!(validate_multi_worker_paths(root, &current, &options, |key| {
+                if key == *bad { Some(PathBuf::from("relative")) } else { lookup(key) }
+            }).is_err());
+        }
+        assert!(validate_multi_worker_paths(Path::new("relative"), &current, &options, lookup).is_err());
+    }
+
+    #[test]
+    fn multi_instance_corrupt_or_missing_manifest_blocks_overwriting_the_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let ready = ready_multi_instance_fixture(root);
+        let config = root.join("codex-home/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let before = b"model = 'old'\n";
+        std::fs::write(&config, before).unwrap();
+        let options = CodexMultiInstanceOptions {
+            instance_id: ready.instance_id.clone(),
+            disable_windows_sandbox: true,
+        };
+        let manifest = multi_instance_manifest_path(root);
+        for bytes in [Some(b"{".as_slice()), Some(b"{}"), None] {
+            match bytes {
+                Some(bytes) => std::fs::write(&manifest, bytes).unwrap(),
+                None => std::fs::remove_file(&manifest).unwrap(),
+            }
+            assert!(read_multi_instance_manifest(root).is_err());
+            assert!(save_multi_instance_sandbox_options(root, &options).is_err());
+            assert_eq!(std::fs::read(&config).unwrap(), before);
+            assert!(!multi_instance_options_path(root).exists());
+        }
+        std::fs::remove_file(root.join(MULTI_LAUNCH_RESULT_FILE)).unwrap();
+        assert!(read_multi_instance_manifest(root).is_err());
+        assert!(save_multi_instance_sandbox_options(root, &options).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        let mut updated = ready.clone();
+        assert!(multi_instance_launch_unchanged(&ready.instance_id, Some(&ready), Some(&updated)));
+        updated.worker_birth_id = Some(801);
+        assert!(!multi_instance_launch_unchanged(&ready.instance_id, Some(&ready), Some(&updated)));
+        assert!(!multi_instance_launch_unchanged(&ready.instance_id, Some(&ready), None));
+    }
+
+    #[test]
+    fn multi_instance_commands_require_the_confirmed_worker_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let instance = ready_multi_instance_fixture(temp.path());
+        let request = CodexMultiInstanceRequest {
+            instance_id: instance.instance_id.clone(),
+            generation: instance.generation,
+            started_at_ms: instance.started_at_ms,
+            pid: instance.pid,
+        };
+        assert!(request.matches(&instance));
+        assert!(serde_json::from_value::<CodexMultiInstanceRequest>(
+            json!({ "instanceId": instance.instance_id })
+        )
+        .is_err());
+        for stale in [
+            CodexMultiInstanceRequest { generation: request.generation + 1, ..request.clone() },
+            CodexMultiInstanceRequest { started_at_ms: request.started_at_ms + 1, ..request.clone() },
+            CodexMultiInstanceRequest { pid: None, ..request.clone() },
+            CodexMultiInstanceRequest { pid: Some(999), ..request.clone() },
+            CodexMultiInstanceRequest { instance_id: "other".into(), ..request.clone() },
+        ] {
+            assert!(!stale.matches(&instance));
+        }
+    }
+
+    #[test]
     fn restore_window_requires_a_unique_live_generation_including_main() {
         let temp = tempfile::tempdir().unwrap();
         let mut worker = ready_multi_instance_fixture(temp.path());
@@ -18619,6 +19936,8 @@ model_reasoning_effort = "high"
         }));
         assert_eq!(calls.get(), 2);
         instance.identity = None;
+        assert!(!multi_instance_relaunch_is_safe_with(&instance, |_| Ok(false)));
+        instance.generation = 0;
         assert!(multi_instance_relaunch_is_safe_with(&instance, |_| {
             panic!("legacy instances retain their existing admission checks")
         }));
@@ -19295,9 +20614,11 @@ model_reasoning_effort = "high"
         );
         // 停止流程最后写回执的一步不再报「实例身份改变，未覆盖回执」。
         finish_multi_instance_cleanup(temp.path(), &again, Ok(()), |_| Ok(true)).unwrap();
-        // 旧记录不再挡住同一身份重新启动。
-        assert!(multi_instance_relaunch_is_safe_with(&again, |_| {
-            panic!("identity was dropped after confirmed exit")
+        // 丢弃旧身份后仍须确认数据目录和端口没有被重新占用。
+        assert!(!multi_instance_relaunch_is_safe_with(&again, |_| Ok(false)));
+        assert!(multi_instance_relaunch_is_safe_with(&again, |instance| {
+            assert!(instance.identity.is_none() && instance.pid.is_none());
+            Ok(true)
         }));
     }
 
@@ -19362,9 +20683,13 @@ model_reasoning_effort = "high"
         .unwrap();
         assert_eq!(multi_instance_snapshot_status(&again, false), "stopped");
         finish_multi_instance_cleanup(temp.path(), &again, Ok(()), |_| Ok(true)).unwrap();
-        assert!(multi_instance_relaunch_is_safe_with(&again, |_| {
-            panic!("identity was dropped after confirmed exit")
+        let mut checks = 0;
+        assert!(multi_instance_relaunch_is_safe_with(&again, |instance| {
+            assert!(instance.identity.is_none() && instance.pid.is_none());
+            checks += 1;
+            Ok(true)
         }));
+        assert_eq!(checks, 2);
     }
 
     #[test]
@@ -19914,33 +21239,139 @@ model_reasoning_effort = "high"
     #[test]
     fn multi_instance_onboarding_state_is_seeded_without_account_data() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            temp.path().join(".codex-global-state.json"),
-            r#"{"electron-persisted-atom-state":{"keep":true}}"#,
-        )
-        .unwrap();
-
-        seed_multi_instance_onboarding_state(temp.path()).unwrap();
+        let main = tempfile::tempdir().unwrap();
+        seed_multi_instance_state(temp.path(), main.path()).unwrap();
 
         let state: Value = serde_json::from_slice(
             &std::fs::read(temp.path().join(".codex-global-state.json")).unwrap(),
         )
         .unwrap();
         let atoms = &state["electron-persisted-atom-state"];
-        assert_eq!(atoms["keep"], true);
         assert_eq!(atoms["electron:onboarding-projectless-completed"], true);
         assert!(atoms["last_completed_onboarding"].is_number());
         assert!(state.get("auth").is_none());
     }
 
     #[test]
+    fn multi_instance_state_keeps_bom_projects_and_preserves_invalid_input() {
+        let main = tempfile::tempdir().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let path = instance.path().join(MULTI_INSTANCE_STATE);
+        let body = serde_json::to_string(&json!({
+            "local-projects": [{"id": "project"}],
+            MULTI_INSTANCE_SIGNED_OUT: {
+                "permission-selection-by-host-id:local": {"kind": "agent-mode"}
+            }
+        })).unwrap();
+        for text in [body.clone(), format!("\u{feff}{body}")] {
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            seed_multi_instance_state(instance.path(), main.path()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+            let state = read_multi_instance_state(instance.path()).unwrap().unwrap();
+            assert_eq!(state["local-projects"][0]["id"], "project");
+            assert_eq!(state[MULTI_INSTANCE_SIGNED_OUT]["permission-selection-by-host-id:local"]["kind"], "agent-mode");
+        }
+        for bad in [&body.as_bytes()[..body.len() - 1], b"[]", b"null", b"\xff"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(seed_multi_instance_state(instance.path(), main.path()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn multi_instance_permissions_follow_the_active_account_or_use_defaults() {
+        const KEY: &str = "permission-selection-by-host-id:local";
+        let main = tempfile::tempdir().unwrap();
+        let main_state = main.path().join(MULTI_INSTANCE_STATE);
+        let a = "electron-owner-atoms:a-old";
+        let b = "electron-owner-atoms:acct-main";
+        let full = json!({"kind": "full-access"});
+        let limited = json!({"kind": "agent-mode", "agentMode": "guardian-approvals"});
+        let mut original = json!({
+            a: {KEY: full},
+            b: {KEY: limited, "other": "private"},
+        });
+        std::fs::write(&main_state, serde_json::to_vec(&original).unwrap()).unwrap();
+        let seed = || {
+            let temp = tempfile::tempdir().unwrap();
+            seed_multi_instance_state(temp.path(), main.path()).unwrap();
+            read_multi_instance_state(temp.path()).unwrap().unwrap()
+        };
+        let unknown = seed();
+        assert!(!unknown.contains_key(MULTI_INSTANCE_SIGNED_OUT));
+        assert!(!unknown.contains_key(a));
+        assert!(!unknown.contains_key(b));
+
+        std::fs::write(main.path().join("auth.json"), MAIN_CHATGPT_AUTH).unwrap();
+        let current = seed();
+        assert!(!current.contains_key(a));
+        assert!(current[b].get("other").is_none());
+        assert_eq!(current[MULTI_INSTANCE_SIGNED_OUT][KEY], limited);
+        assert_eq!(current[b][KEY], limited);
+
+        let legacy = tempfile::tempdir().unwrap();
+        let legacy_path = legacy.path().join(MULTI_INSTANCE_STATE);
+        let previous = json!({
+            a: {KEY: full},
+            b: {KEY: limited},
+            MULTI_INSTANCE_SIGNED_OUT: {KEY: full, "other": "keep"},
+            "local-projects": ["mine"],
+        });
+        std::fs::write(&legacy_path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        original.as_object_mut().unwrap().remove(a);
+        std::fs::write(&main_state, serde_json::to_vec(&original).unwrap()).unwrap();
+        seed_multi_instance_state(legacy.path(), main.path()).unwrap();
+        let repaired = read_multi_instance_state(legacy.path()).unwrap().unwrap();
+        assert_eq!(repaired[MULTI_INSTANCE_SIGNED_OUT][KEY], limited);
+        assert_eq!(repaired[MULTI_INSTANCE_SIGNED_OUT]["other"], "keep");
+        assert_eq!(repaired["local-projects"][0], "mine");
+
+        // 单独修改过的实例不能被当作旧版的首账号副本。
+        let mut edited = previous;
+        edited[MULTI_INSTANCE_SIGNED_OUT][KEY]["explicit"] = json!(true);
+        std::fs::write(&legacy_path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        seed_multi_instance_state(legacy.path(), main.path()).unwrap();
+        let kept = read_multi_instance_state(legacy.path()).unwrap().unwrap();
+        assert_eq!(kept[MULTI_INSTANCE_SIGNED_OUT], edited[MULTI_INSTANCE_SIGNED_OUT]);
+
+        original[MULTI_INSTANCE_SIGNED_OUT] = json!({KEY: {"kind": "explicit"}});
+        std::fs::write(&main_state, serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(seed()[MULTI_INSTANCE_SIGNED_OUT][KEY]["kind"], "explicit");
+    }
+
+    #[test]
+    fn multi_instance_permissions_prefer_desktop_user_and_workspace_over_shared_workspace() {
+        use base64::Engine;
+        let main = tempfile::tempdir().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let claims = json!({"https://api.openai.com/auth": {"chatgpt_user_id": "person-b"}});
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let auth = MAIN_CHATGPT_AUTH.replace("main-id", &format!("e30.{payload}.fixture"));
+        std::fs::write(main.path().join("auth.json"), auth).unwrap();
+        let id = codex_plus_core::update::sha256_hex(br#"["person-b","acct-main"]"#);
+        let owner = format!("electron-owner-atoms:{id}");
+        let key = "permission-selection-by-host-id:local";
+        let main_state = json!({
+            "electron-owner-atoms:acct-main": {key: {"kind": "full-access"}},
+            owner.clone(): {key: {"kind": "agent-mode"}},
+        });
+        std::fs::write(main.path().join(MULTI_INSTANCE_STATE), serde_json::to_vec(&main_state).unwrap()).unwrap();
+        seed_multi_instance_state(instance.path(), main.path()).unwrap();
+        let state = read_multi_instance_state(instance.path()).unwrap().unwrap();
+        assert_eq!(state[MULTI_INSTANCE_SIGNED_OUT][key]["kind"], "agent-mode");
+        assert_eq!(state[&owner][key]["kind"], "agent-mode");
+        assert!(!state.contains_key("electron-owner-atoms:acct-main"));
+    }
+
+    #[test]
     fn multi_instance_inherits_main_permission_selection_once() {
         let main = tempfile::tempdir().unwrap();
         let instance = tempfile::tempdir().unwrap();
+        std::fs::write(main.path().join("auth.json"), MAIN_CHATGPT_AUTH).unwrap();
         std::fs::write(
             main.path().join(".codex-global-state.json"),
             serde_json::to_vec(&json!({
-                "electron-owner-atoms:acct": {
+                "electron-owner-atoms:acct-main": {
                     "permission-selection-by-host-id:local": { "kind": "full-access" },
                     "preferred-non-full-access-agent-mode-by-host-id": { "local": "guardian-approvals" },
                     "unrelated": 1
@@ -19950,13 +21381,13 @@ model_reasoning_effort = "high"
         )
         .unwrap();
 
-        seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
+        seed_multi_instance_state(instance.path(), main.path()).unwrap();
         let read = || -> Value {
             serde_json::from_slice(&std::fs::read(instance.path().join(".codex-global-state.json")).unwrap()).unwrap()
         };
         let state = read();
         // 同一身份照搬；纯 API 实例的未登录身份也拿到主实例的选择（#3259）。
-        for owner in ["electron-owner-atoms:acct", "electron-owner-atoms:signed-out"] {
+        for owner in ["electron-owner-atoms:acct-main", "electron-owner-atoms:signed-out"] {
             assert_eq!(state[owner]["permission-selection-by-host-id:local"]["kind"], "full-access", "{owner}");
             assert!(state[owner].get("unrelated").is_none());
         }
@@ -19966,11 +21397,89 @@ model_reasoning_effort = "high"
         changed["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"] =
             json!({ "kind": "agent-mode", "agentMode": "guardian-approvals" });
         std::fs::write(instance.path().join(".codex-global-state.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
-        seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
+        seed_multi_instance_state(instance.path(), main.path()).unwrap();
         assert_eq!(
             read()["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"]["kind"],
             "agent-mode"
         );
+    }
+
+    #[test]
+    fn multi_instance_sandbox_failure_keeps_both_files_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut options = CodexMultiInstanceOptions {
+            instance_id: "demo".into(),
+            disable_windows_sandbox: false,
+        };
+        save_multi_instance_sandbox_options(root, &options).unwrap();
+        let original_options = std::fs::read(multi_instance_options_path(root)).unwrap();
+        let config = root.join("codex-home/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        options.disable_windows_sandbox = true;
+        let malformed = b"features = true\n";
+        std::fs::write(&config, malformed).unwrap();
+        assert!(save_multi_instance_sandbox_options(root, &options).is_err());
+        assert_eq!(std::fs::read(multi_instance_options_path(root)).unwrap(), original_options);
+        assert_eq!(std::fs::read(&config).unwrap(), malformed);
+        let invalid = b"api_key = 'fixture-unterminated\n";
+        std::fs::write(&config, invalid).unwrap();
+        let error = save_multi_instance_sandbox_options(root, &options).unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture-unterminated"));
+        assert_eq!(std::fs::read(&config).unwrap(), invalid);
+        assert_eq!(std::fs::read(multi_instance_options_path(root)).unwrap(), original_options);
+        let valid = b"model = 'original'\n[features]\nmemories = true\n";
+        std::fs::write(&config, valid).unwrap();
+        assert!(save_multi_instance_sandbox_options_with(root, &options, |_, _| {
+            let pending = std::fs::read_to_string(&config)?;
+            assert!(pending.contains("windows_sandbox_service = false"));
+            anyhow::bail!("fixture: publish failed")
+        }).is_err());
+        assert_eq!(std::fs::read(multi_instance_options_path(root)).unwrap(), original_options);
+        assert!(!load_multi_instance_options(root, "demo").unwrap().disable_windows_sandbox);
+        assert_eq!(std::fs::read(&config).unwrap(), valid);
+        save_multi_instance_sandbox_options(root, &options).unwrap();
+        assert!(load_multi_instance_options(root, "demo").unwrap().disable_windows_sandbox);
+        assert!(std::fs::read_to_string(&config).unwrap().contains("windows_sandbox_service = false"));
+    }
+
+    #[test]
+    fn multi_instance_sandbox_resolves_colliding_legacy_ids_by_full_owner() {
+        let base = tempfile::tempdir().unwrap();
+        let prefix = format!("ccs-{}", "x".repeat(60));
+        let owner = format!("{prefix}-first");
+        let other = format!("{prefix}-second");
+        let legacy = base.path().join(&prefix);
+        let mut instance = ready_multi_instance_fixture(&legacy);
+        instance.instance_id = owner.clone();
+        save_multi_instance_manifest(&legacy, &instance).unwrap();
+        let config = legacy.join("codex-home/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original = b"model = 'first'\n";
+        std::fs::write(&config, original).unwrap();
+
+        let other_options = CodexMultiInstanceOptions {
+            instance_id: other.clone(),
+            disable_windows_sandbox: true,
+        };
+        assert_eq!(multi_instance_root_in(base.path(), &owner).unwrap(), legacy);
+        let isolated = multi_instance_root_in(base.path(), &other).unwrap();
+        assert_ne!(legacy, isolated);
+        let exact_prefix = multi_instance_root_in(base.path(), &prefix).unwrap();
+        assert_ne!(legacy, exact_prefix);
+        assert_ne!(isolated, exact_prefix);
+        save_multi_instance_sandbox_options(&exact_prefix, &CodexMultiInstanceOptions {
+            instance_id: prefix.clone(),
+            disable_windows_sandbox: true,
+        }).unwrap();
+        assert!(save_multi_instance_sandbox_options(&legacy, &other_options).is_err());
+        save_multi_instance_sandbox_options(&isolated, &other_options).unwrap();
+        assert!(load_multi_instance_options(&isolated, &other).unwrap().disable_windows_sandbox);
+        assert!(load_multi_instance_options(&isolated, &owner).is_err());
+        assert!(!multi_instance_options_path(&legacy).exists());
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+        std::fs::rename(&legacy, base.path().join("old-instance")).unwrap();
+        assert_eq!(multi_instance_root_in(base.path(), &prefix).unwrap(), exact_prefix);
     }
 
     #[test]

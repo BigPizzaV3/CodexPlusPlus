@@ -6,7 +6,7 @@
  * 仓库根目录有 directory-layout.json 时（官方目录的分组、组内顺序和图标地址，见 docs/plugin-market.md），
  * 把其中属于本索引的部分写进索引，原生插件页据此排成和官方目录一样的分组。
  */
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
@@ -20,33 +20,39 @@ const git = (...args) => execFileSync("git", ["-C", root, ...args], {
   encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
 });
 const revision = git("rev-parse", "HEAD").trim();
-const trees = new Map(git("ls-tree", "-r", "-d", revision).trim().split("\n").map((line) => {
-  const [metadata, name] = line.split("\t");
-  return [name, metadata.split(" ")[2]];
-}));
+// -z 禁用 Git 对非 ASCII 路径的引用与转义，文件名本身也可能包含制表符或换行。
+function* treeEntries(mode) {
+  for (const row of git("ls-tree", "-r", mode, "-z", revision).split("\0")) {
+    if (!row) continue;
+    const separator = row.indexOf("\t");
+    if (separator < 0) throw new Error("无法解析 git ls-tree 输出");
+    yield [row.slice(separator + 1), row.slice(0, separator).split(/\s+/)];
+  }
+}
+const trees = new Map();
+for (const [name, metadata] of treeEntries("-d")) trees.set(name, metadata[2]);
 const sizes = new Map();
 const skillCounts = new Map();
 // .app.json 是 ChatGPT 托管的连接器（要 ChatGPT 登录），.mcp.json 是可在本机登录的 MCP 服务。
 const appPackages = new Set();
 const mcpPackages = new Set();
 const trackedFiles = new Set();
-for (const line of git("ls-tree", "-r", "-l", revision).trim().split("\n")) {
-  const [metadata, file] = line.split("\t");
+for (const [file, metadata] of treeEntries("-l")) {
   trackedFiles.add(file);
   const parts = file.split("/");
   const key = parts.slice(0, 4).join("/");
   if (!key.startsWith("markets/")) continue;
-  const bytes = Number(metadata.trim().split(/\s+/)[3]);
+  const bytes = Number(metadata[3]);
   sizes.set(key, (sizes.get(key) ?? 0) + (Number.isFinite(bytes) ? bytes : 0));
   if (file.endsWith("/SKILL.md")) skillCounts.set(key, (skillCounts.get(key) ?? 0) + 1);
   if (parts.at(-1) === ".app.json") appPackages.add(key);
   if (parts.at(-1) === ".mcp.json") mcpPackages.add(key);
 }
-const catalog = JSON.parse(await readFile(path.join(root, "directory.json"), "utf8"));
+const catalog = JSON.parse(git("show", `${revision}:directory.json`));
 const entries = catalog.entries.filter((item) => item.marketState === "ready");
-let layout = null;
-try { layout = JSON.parse(await readFile(path.join(root, "directory-layout.json"), "utf8")); }
-catch (error) { if (error.code !== "ENOENT") throw error; }
+const layout = trackedFiles.has("directory-layout.json")
+  ? JSON.parse(git("show", `${revision}:directory-layout.json`))
+  : null;
 const httpsUrl = (value) => typeof value === "string" && /^https:\/\/[^\s"'<>\\]{1,600}$/.test(value) ? value : "";
 const text = (value, max = 2000) => typeof value === "string" ? value.slice(0, max) : "";
 const plugins = [];
@@ -86,7 +92,7 @@ for (const entry of entries) {
     ...(httpsUrl(iconUrlDark) && iconUrlDark !== iconUrl ? { iconUrlDark } : {}),
   });
 }
-plugins.sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id));
+plugins.sort((a, b) => a.displayName.localeCompare(b.displayName, "en") || a.id.localeCompare(b.id, "en"));
 // 分组只留本索引里有的插件，没有成员的分组不写。
 const known = new Set(plugins.map((plugin) => plugin.id));
 const title = (value) => Object.fromEntries(Object.entries(value && typeof value === "object" ? value : {})

@@ -43,6 +43,9 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
         }
         "list" => {
             let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if !store.load_state().enabled {
+                return Ok(store.list(&endpoints, &manager, force).await);
+            }
             Ok(store.list_filtered(&endpoints, &manager, force, &curated_filter().await).await)
         }
         "prepare" => {
@@ -87,6 +90,9 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
         "setEnabled" => {
             let enabled = payload.get("enabled").and_then(Value::as_bool).context("缺少参数 enabled")?;
             store.set_enabled(enabled)?;
+            if !enabled {
+                return Ok(store.list(&endpoints, &manager, false).await);
+            }
             Ok(store.list_filtered(&endpoints, &manager, false, &curated_filter().await).await)
         }
         "remix" => {
@@ -108,7 +114,10 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
         }
         "takePendingLink" => {
             let pending = codex_plus_core::extension_install_link::take_pending_extension_install()?;
-            Ok(json!({ "pending": pending }))
+            let more = codex_plus_core::extension_install_link::pending_file_path_in(
+                &codex_plus_core::paths::default_app_state_dir(),
+            ).is_file();
+            Ok(json!({ "pending": pending, "hasMore": pending.is_some() && more }))
         }
         other => anyhow::bail!("未知操作 {other}"),
     }

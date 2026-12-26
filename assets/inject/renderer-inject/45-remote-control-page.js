@@ -26,6 +26,7 @@
     copied: "",
     copyTimer: null,
     pollTimer: null,
+    pollRequest: null,
     tickTimer: null,
     deviceCount: null,
     robots: null,
@@ -113,6 +114,8 @@
 
   async function codexPlusRemoteRun(action, args = {}, busy = action) {
     const state = codexPlusRemotePageState;
+    // 操作可能先于旧状态请求完成，旧回执此后不能再回写页面。
+    state.pollRequest = null;
     state.busy = busy;
     state.error = "";
     renderCodexPlusRemotePage();
@@ -477,13 +480,16 @@
   /** 手机配上、设备活动、别处（管理器）改了开关：静默刷新；倒计时每秒走。 */
   function codexPlusRemotePoll() {
     const state = codexPlusRemotePageState;
-    if (!document.querySelector("[data-codex-remote-panel]") || state.busy || document.hidden) return;
-    void codexPlusRemoteRequest("status").then((data) => {
-      if (state.busy) return;
+    if (state.pollRequest || !document.querySelector("[data-codex-remote-panel]") || state.busy || document.hidden) return;
+    const request = state.pollRequest = codexPlusRemoteRequest("status");
+    void request.then((data) => {
+      if (state.pollRequest !== request || state.busy) return;
       const before = JSON.stringify(state.data);
       codexPlusRemoteApply(data);
       if (JSON.stringify(state.data) !== before) renderCodexPlusRemotePage();
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      if (state.pollRequest === request) state.pollRequest = null;
+    });
   }
 
   function codexPlusRemoteTick() {
@@ -564,6 +570,7 @@
       clearInterval(state.tickTimer);
       clearTimeout(state.copyTimer);
       state.pollTimer = null;
+      state.pollRequest = null;
       state.tickTimer = null;
       state.robotEdit = null;
       window.removeEventListener("keydown", codexPlusRemoteCaptureKeydown, true);

@@ -41,7 +41,7 @@ pub(super) fn joined(block: &str, responses: bool) -> Option<Vec<&str>> {
                     return None;
                 }
                 terminal = explicit_responses_terminal(&value);
-                if kind == "response.completed" && !terminal { return None; }
+                if matches!(kind, "response.completed" | "response.done") && !terminal { return None; }
             } else {
                 if event_name.take().is_some_and(|name| !matches!(name,"message" | "" | "error")) {
                     return None;
@@ -90,10 +90,10 @@ pub(super) fn terminal_name<'a>(block: &'a str, data: &Value) -> Option<&'a str>
     if names.next().is_some() { return None; }
     let status = data.pointer("/response/status")?.as_str()?;
     match (name, status) {
-        ("response.completed","completed")
+        ("response.completed" | "response.done","completed")
             if data.pointer("/response/error").is_none_or(Value::is_null)
             && data.get("error").is_none_or(Value::is_null) => Some(name),
-        ("response.failed","failed") | ("response.incomplete","incomplete") => Some(name),
+        ("response.failed","failed") | ("response.incomplete" | "response.done" | "response.completed","incomplete") => Some(name),
         _ => None,
     }
 }

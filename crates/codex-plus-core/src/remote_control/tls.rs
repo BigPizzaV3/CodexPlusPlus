@@ -290,7 +290,7 @@ pub fn server_config(certificate: &StoredCertificate) -> anyhow::Result<Arc<rust
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let cert = CertificateDer::from(pem_to_der(&certificate.cert_pem).context("证书内容无效")?);
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_to_der(&certificate.key_pem).context("证书密钥无效")?));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
         .with_safe_default_protocol_versions()
         .context("TLS 协议版本配置失败")?
         .with_no_client_auth()

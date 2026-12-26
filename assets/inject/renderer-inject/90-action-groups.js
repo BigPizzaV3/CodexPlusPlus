@@ -503,6 +503,7 @@
     return {
       row,
       session_id: ref.session_id,
+      host_id: ref.host_id,
       title: ref.title || row.getAttribute?.("data-app-action-sidebar-thread-title") || "",
       archived,
       resolve: () => (archived ? resolveArchivedThread(row) : Promise.resolve(sessionRefFromRow(row))),
@@ -514,11 +515,14 @@
   function attachButton(row, pendingLayouts) {
     const ref = sessionRefFromRow(row);
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
-    const items = sessionRowActionItems().filter((item) => ref.session_id
+    const items = sessionRowActionItems().filter((item) => (ref.session_id && (!item.localOnly || ref.host_id === "local"))
       || (uncreated && item.scriptKey === "builtin:session-delete"));
     const inlineItems = items.filter((item) => item.placement === "inline");
     // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
-    const moreMenuKey = items.filter((item) => item.placement !== "inline").map((item) => `ext:${item.id}`).join("|");
+    // 原生侧栏会复用同一个行节点，自绘项的闭包必须随归属一起重建。
+    const moreMenuKey = items.filter((item) => item.placement !== "inline")
+      .map((item) => typeof item.render === "function"
+        ? JSON.stringify([item.id, ref.host_id, ref.session_id]) : `ext:${item.id}`).join("|");
     const inlineKey = inlineItems.map((item) => item.id).join("|");
     const needsMoreMenu = !!moreMenuKey;
     if (!inlineItems.length && !needsMoreMenu) {
@@ -561,7 +565,7 @@
       moreMenu.hidden = true;
       // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
       // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
-      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton);
+      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items);
       const openMoreMenu = (event, { keyboard = false } = {}) => {
         event.preventDefault();
         event.stopPropagation();

@@ -60,6 +60,18 @@ pub fn account_scope(auth_contents: &str) -> Option<String> {
     Some(format!("{issuer}|{subject}|{workspace}"))
 }
 
+/// Desktop 将用户和工作区一起作为权限作用域。旧版状态也可能直接用账号 ID。
+pub fn desktop_permission_owner(auth_contents: &str) -> Option<String> {
+    let account = crate::official_login::chatgpt_account_id_from_auth_contents(auth_contents);
+    if account.is_empty() {
+        return None;
+    }
+    let auth: Value = serde_json::from_str(auth_contents).ok()?;
+    let user = token_claim(&auth, "/https:~1~1api.openai.com~1auth/chatgpt_user_id")?;
+    let pair = serde_json::json!([user, account]).to_string();
+    Some(crate::update::sha256_hex(pair.as_bytes()))
+}
+
 fn token_pair(auth_contents: &str) -> Option<(String, String, String)> {
     let auth: Value = serde_json::from_str(auth_contents).ok()?;
     let tokens = auth.get("tokens")?;
@@ -120,6 +132,12 @@ pub fn same_credential_generation(current: &str, expected: &str) -> bool {
             .is_some_and(|(current, expected)| current.1 == expected.1 && current.2 == expected.2)
 }
 
+/// 列表、切换预检和写入共用同一身份要求。缺少完整声明的旧登录至少要能核对同一代凭据。
+pub fn can_select_native_login(auth: &str) -> bool {
+    crate::official_login::official_login_from_auth_contents(auth).is_some()
+        && same_credential_generation(auth, auth)
+}
+
 const NATIVE_GENERATION: &str = "nativeAuthGeneration";
 
 fn credential_generation(auth: &str) -> anyhow::Result<String> {
@@ -164,6 +182,13 @@ pub(crate) fn projection_key(slot: &str) -> String {
     if slot.is_empty() { NATIVE_GENERATION.into() } else { format!("{NATIVE_GENERATION}~{slot}") }
 }
 
+pub(crate) fn projection_key_slot(key: &str) -> Option<&str> {
+    match key.strip_prefix(NATIVE_GENERATION)? {
+        "" => Some(""),
+        suffix => suffix.strip_prefix('~'),
+    }
+}
+
 fn projection_slot(gateway: &crate::gateway::store::GatewaySettings, reference: &str) -> Option<(usize, String)> {
     // 与 GatewaySettings::credential 一致：完整供应商 ID 优先，随后才解析多账号引用。
     if let Some(i) = gateway.providers.iter().position(|provider| provider.relay.id == reference) {
@@ -174,6 +199,39 @@ fn projection_slot(gateway: &crate::gateway::store::GatewaySettings, reference: 
     Some((i, slot.to_owned()))
 }
 
+/// 桌面和网关都可能刷新登录。只接受能从上一次成功投影追溯到桌面的轮换，
+/// 两边各自产生新凭据时保留现场，供再次对账。
+pub(crate) fn preserve_projected_login(
+    provider: &mut GatewayProvider,
+    slot: &str,
+    live: &str,
+) -> anyhow::Result<()> {
+    let stored = provider.relay.account_auth(slot).context("所选 ChatGPT 账号已被删除")?;
+    anyhow::ensure!(same_account(stored, live), "桌面账号已变化，已保留两边登录，请重试");
+    let generation = credential_generation(live)?;
+    let current = credential_generation(stored)?;
+    let key = projection_key(slot);
+    let baseline = provider.extra.get(&key).and_then(Value::as_str);
+    if current != generation && baseline == Some(generation.as_str()) {
+        return Ok(());
+    }
+    if current != generation && baseline.is_some_and(|baseline| baseline != current) {
+        anyhow::bail!("原生登录与保存凭据同时更新，已停止切换以保留两边的新凭据");
+    }
+    let login = crate::official_login::official_login_from_auth_contents(live)
+        .context("桌面登录已不完整，已保留两边凭据，请重新登录后重试")?;
+    anyhow::ensure!(
+        !login.refresh_token.is_empty()
+            || crate::official_login::official_login_from_auth_contents(stored)
+                .is_none_or(|stored| stored.refresh_token.is_empty()),
+        "桌面登录缺少刷新凭据，已保留两边凭据，请重试"
+    );
+    let merged = merge_selected_auth(stored, Some(live))?;
+    anyhow::ensure!(provider.relay.set_account_auth(slot, merged), "所选 ChatGPT 账号已被删除");
+    provider.extra.insert(key, Value::String(generation));
+    Ok(())
+}
+
 fn preserve_auth(
     store: &GatewayStore,
     settings: &BackendSettings,
@@ -182,7 +240,10 @@ fn preserve_auth(
     if crate::official_login::official_login_from_auth_contents(live).is_none() {
         return Ok(None);
     }
-    let generation = credential_generation(live)?;
+    anyhow::ensure!(
+        same_credential_generation(live, live),
+        "无法确认当前桌面登录身份，已保留原登录，请先在 Codex 中重新登录后重试"
+    );
     let (_, account_ref) = store.update(|gateway| {
         let selected = selection_account_ref(settings);
         let existing = selected.and_then(|reference| projection_slot(gateway, reference))
@@ -201,24 +262,12 @@ fn preserve_auth(
             let reference = if slot.is_empty() { provider.relay.id.clone() } else {
                 format!("{}~{slot}", provider.relay.id)
             };
-            let stored = provider.relay.account_auth(&slot).context("所选 ChatGPT 账号已被删除")?;
-            let current = credential_generation(stored)?;
-            let key = projection_key(&slot);
-            let baseline = provider.extra.get(&key).and_then(Value::as_str);
-            // A completed gateway rotation must not be replaced by its old native projection.
-            if current != generation && baseline == Some(generation.as_str()) {
-                return Ok(Some(reference));
-            }
-            if current != generation && baseline.is_some_and(|baseline| baseline != current) {
-                anyhow::bail!("原生登录与保存凭据同时更新，已停止切换以保留两边的新凭据");
-            }
-            let merged = merge_selected_auth(stored, Some(live))?;
-            anyhow::ensure!(provider.relay.set_account_auth(&slot, merged), "所选 ChatGPT 账号已被删除");
-            provider.extra.insert(key, Value::String(generation.clone()));
+            preserve_projected_login(provider, &slot, live)?;
             return Ok(Some(reference));
         }
         // A preserved native session remains a backup, not a separately rotating gateway login.
-        let mut stored_auth = auth_object(live)?;
+        // 新备份只取登录字段；当前供应商的 Key 和第三方字段仍归实时文件所有。
+        let mut stored_auth = auth_object(&merge_selected_auth("{}", Some(live))?)?;
         stored_auth.insert(
             crate::official_login::GATEWAY_OWNED_MARKER.to_string(),
             Value::Bool(true),
@@ -227,7 +276,6 @@ fn preserve_auth(
             crate::official_login::NATIVE_OWNED_MARKER.to_string(),
             Value::Bool(true),
         );
-        stored_auth.remove(crate::official_login::LENT_TO_CODEX_MARKER);
         let relay = RelayProfile {
             id: format!("native-{}", uuid::Uuid::new_v4()),
             name: token_claim(&Value::Object(stored_auth.clone()), "email")
@@ -246,7 +294,7 @@ fn preserve_auth(
         }))?;
         provider.extra.insert(
             NATIVE_GENERATION.to_string(),
-            Value::String(generation.clone()),
+            Value::String(credential_generation(live)?),
         );
         gateway.providers.push(provider);
         Ok(Some(account_ref))
@@ -272,6 +320,24 @@ pub fn preserve_live_auth(home: &Path) -> anyhow::Result<Option<String>> {
     )
 }
 
+/// 实时文件中由用户或其他工具维护的字段随桌面保留，供应商 Key、登录和内部归属按目标重建。
+pub(crate) fn preserve_custom_auth_fields(
+    target: &mut serde_json::Map<String, Value>,
+    live: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in live {
+        if matches!(key.as_str(),
+            "tokens" | "auth_mode" | "last_refresh" | "OPENAI_API_KEY"
+            | crate::official_login::GATEWAY_OWNED_MARKER
+            | crate::official_login::NATIVE_OWNED_MARKER
+            | crate::official_login::LENT_TO_CODEX_MARKER
+        ) {
+            continue;
+        }
+        target.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
 fn project_with_selection(
     live: &str,
     proposed: &str,
@@ -281,12 +347,7 @@ fn project_with_selection(
 ) -> anyhow::Result<String> {
     let mut proposed = auth_object(proposed)?;
     let live_object = auth_object(live)?;
-    // Non-login fields remain live-owned unless the caller intentionally changes them.
-    for (key, value) in &live_object {
-        if !["tokens", "auth_mode", "last_refresh"].contains(&key.as_str()) {
-            proposed.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
+    preserve_custom_auth_fields(&mut proposed, &live_object);
     let proposed = serde_json::to_string(&proposed)?;
     let live_serialized = serde_json::to_string(&live_object)?;
     let keep_local_login =
@@ -312,18 +373,18 @@ fn project_with_selection(
 
 /// Final native auth projection. Callers must still compare live bytes before publishing.
 pub fn project_native_auth(home: &Path, proposed: &str) -> anyhow::Result<String> {
-    project_native_auth_with_local_login(home, proposed, true)
+    if !is_default_home(home) {
+        return Ok(proposed.to_string());
+    }
+    project_native_auth_with_local_login(home, proposed, true, &SettingsStore::default().load()?)
 }
 
 pub(crate) fn project_native_auth_with_local_login(
     home: &Path,
     proposed: &str,
     allow_local_login: bool,
+    settings: &BackendSettings,
 ) -> anyhow::Result<String> {
-    if !is_default_home(home) {
-        return Ok(proposed.to_string());
-    }
-    let settings = SettingsStore::default().load()?;
     let preserve_local_login = allow_local_login
         && settings.chatgpt_compat_enabled
         && crate::chatgpt_compat_apply::written_for(home);
@@ -331,15 +392,13 @@ pub(crate) fn project_native_auth_with_local_login(
         return Ok(proposed.to_string());
     }
     let live = read_auth(home)?;
-    let store = GatewayStore::default();
-    preserve_auth(&store, &settings, live.as_deref().unwrap_or_default())?;
-    let selected = selected_account_ref(&settings)
-        .map(|account_ref| {
-            let auth = gateway_auth(&account_ref)?;
-            remember_projection(&store, &account_ref, &auth)?;
-            Ok::<_, anyhow::Error>(auth)
-        })
+    preserve_auth(&GatewayStore::default(), settings, live.as_deref().unwrap_or_default())?;
+    let selected = selected_account_ref(settings)
+        .map(|account_ref| gateway_auth(&account_ref))
         .transpose()?;
+    if selected.as_deref().is_some_and(|auth| !can_select_native_login(auth)) {
+        anyhow::bail!("所选 ChatGPT 账号凭据不完整，请重新登录后再选择");
+    }
     project_with_selection(
         live.as_deref().unwrap_or_default(),
         proposed,
@@ -442,12 +501,19 @@ pub fn project_native_auth_config(home: &Path, config_contents: &str) -> anyhow:
     if !is_default_home(home) {
         return Ok(config_contents.to_string());
     }
-    let settings = SettingsStore::default().load()?;
+    project_native_auth_config_for_settings(home, config_contents, &SettingsStore::default().load()?)
+}
+
+pub(crate) fn project_native_auth_config_for_settings(
+    home: &Path,
+    config_contents: &str,
+    settings: &BackendSettings,
+) -> anyhow::Result<String> {
     project_native_auth_config_with(
         config_contents,
         settings.native_auth_selection.as_ref(),
         crate::wsl_network::codex_runs_in_wsl(home),
-        crate::chatgpt_compat_apply::owns_files(&settings),
+        crate::chatgpt_compat_apply::owns_files(settings),
     )
 }
 
@@ -472,18 +538,108 @@ pub fn sync_direct_provider_login_declaration(home: &Path) -> anyhow::Result<boo
     Ok(true)
 }
 
-fn remember_projection(store: &GatewayStore, account_ref: &str, auth: &str) -> anyhow::Result<()> {
+/// 只回滚这次发布改动的代次标记，不回滚网关文件或轮换后的凭据。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProjectionChange {
+    account_ref: String,
+    before: Option<Value>,
+    written: Value,
+}
+
+impl std::fmt::Debug for ProjectionChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectionChange").finish_non_exhaustive()
+    }
+}
+
+impl ProjectionChange {
+    pub(crate) fn restore(&self, store: &GatewayStore) -> anyhow::Result<()> {
+        store.update(|gateway| {
+            let (i, slot) = projection_slot(gateway, &self.account_ref)
+                .context("所选 ChatGPT 账号已被删除")?;
+            let extra = &mut gateway.providers[i].extra;
+            let key = projection_key(&slot);
+            if extra.get(&key) == self.before.as_ref() {
+                return Ok(());
+            }
+            anyhow::ensure!(extra.get(&key) == Some(&self.written), "原生登录代次已更新，已保留新记录");
+            if let Some(previous) = &self.before {
+                extra.insert(key, previous.clone());
+            } else {
+                extra.remove(&key);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+fn remember_projection(
+    store: &GatewayStore,
+    account_ref: &str,
+    auth: &str,
+) -> anyhow::Result<Option<ProjectionChange>> {
     let generation = credential_generation(auth)?;
-    store.update(|gateway| {
+    let (_, change) = store.update(|gateway| {
         let (i, slot) = projection_slot(gateway, account_ref).context("所选 ChatGPT 账号已被删除")?;
         let provider = &mut gateway.providers[i];
         let current = provider.relay.account_auth(&slot).context("所选 ChatGPT 账号已被删除")?;
-        if !same_credential_generation(current, auth) {
+        if !same_credential_generation(current, auth)
+            || saved_account_revision(current) != saved_account_revision(auth)
+        {
             anyhow::bail!("所选 ChatGPT 凭据已更新，请重试");
         }
-        provider.extra.insert(projection_key(&slot), Value::String(generation));
-        Ok(())
+        let key = projection_key(&slot);
+        let written = Value::String(generation);
+        if provider.extra.get(&key) == Some(&written) {
+            return Ok(None);
+        }
+        let before = provider.extra.insert(key, written.clone());
+        Ok(Some(ProjectionChange { account_ref: account_ref.to_string(), before, written }))
     })?;
+    Ok(change)
+}
+
+pub(crate) fn commit_live_projection(
+    home: &Path,
+    account_ref: Option<&str>,
+    written: &str,
+) -> anyhow::Result<Option<ProjectionChange>> {
+    let Some(account_ref) = account_ref else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        read_auth(home)?.as_deref() == Some(written),
+        "原生登录在发布期间已更新，已停止记录旧代次"
+    );
+    remember_projection(&GatewayStore::default(), account_ref.trim(), written)
+}
+
+/// 独立写入登录时，与配置切换使用同样的写前比较和写后代次校验。
+pub(crate) fn write_projected_auth(
+    home: &Path,
+    account_ref: Option<&str>,
+    previous: Option<&str>,
+    next: &str,
+) -> anyhow::Result<()> {
+    let _guard = crate::relay_config::native_auth_write_guard(home)?;
+    let path = home.join("auth.json");
+    anyhow::ensure!(
+        read_auth(home)?.as_deref() == previous,
+        "原生登录已被其他进程更新，已停止切换，请重试"
+    );
+    crate::settings::atomic_write_secret(&path, next.as_bytes())?;
+    if let Err(error) = commit_live_projection(home, account_ref, next) {
+        let change = crate::relay_config::RelayFileChange {
+            path,
+            before: previous.map(|text| text.as_bytes().to_vec()),
+            written: Some(next.as_bytes().to_vec()),
+        };
+        if let Err(restore_error) = change.restore() {
+            return Err(error.context(format!("原生登录发布失败，恢复 auth.json 失败：{restore_error}")));
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -689,9 +845,28 @@ fn repair_metadata_in(
 pub fn current_login_revision(live: &str) -> Option<String> {
     use std::hash::{BuildHasher, RandomState};
     static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
-    crate::official_login::official_login_from_auth_contents(live)?;
-    if !same_account(live, live) { return None; }
+    if !can_select_native_login(live) { return None; }
     Some(format!("{:016x}", STATE.get_or_init(RandomState::new).hash_one(live)))
+}
+
+/// 主账号被移除后，接任者沿用同一供应商引用。只给界面进程内版本，忽略投影时附加的顶层标记。
+pub fn saved_account_revision(auth: &str) -> Option<String> {
+    use std::hash::{BuildHasher, RandomState};
+    static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let auth: Value = serde_json::from_str(auth).ok()?;
+    let tokens = auth.get("tokens")?;
+    Some(format!(
+        "{:016x}",
+        STATE.get_or_init(RandomState::new).hash_one(tokens)
+    ))
+}
+
+pub fn check_saved_account_revision(auth: &str, expected: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        saved_account_revision(auth).as_deref() == Some(expected),
+        "所选 ChatGPT 账号已变化，请重新选择"
+    );
+    Ok(())
 }
 
 fn preserve_current_login(
@@ -701,26 +876,31 @@ fn preserve_current_login(
         !settings.chatgpt_compat_enabled && current_login_revision(live).as_deref() == Some(revision),
         "当前桌面登录已变化或无法识别，请刷新账号后重试"
     );
-    // 用户只授权保存桌面登录。将 OAuth 字段投影到空对象，避免把中转 Key 和第三方字段带入账号库。
-    let oauth = merge_selected_auth("{}", Some(live))?;
-    preserve_auth(store, settings, &oauth)?.context("未发现可保存的真实 ChatGPT 登录")
+    preserve_auth(store, settings, live)?.context("未发现可保存的真实 ChatGPT 登录")
 }
 
 /// 明确点击「应用」后才收录本机登录。与普通账号选择共用同一把锁与写前校验。
 pub fn select_current_native_login(revision: &str) -> anyhow::Result<()> {
-    set_native_auth_selection_inner(None, Some(revision))
+    set_native_auth_selection_inner(None, Some(revision), None)
 }
 
 pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()> {
-    set_native_auth_selection_inner(account_ref, None)
+    set_native_auth_selection_inner(account_ref, None, None)
 }
 
-fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&str>) -> anyhow::Result<()> {
+pub fn select_saved_native_login(account_ref: &str, account_revision: &str) -> anyhow::Result<()> {
+    set_native_auth_selection_inner(Some(account_ref), None, Some(account_revision))
+}
+
+fn set_native_auth_selection_inner(
+    account_ref: Option<&str>,
+    revision: Option<&str>,
+    account_revision: Option<&str>,
+) -> anyhow::Result<()> {
     let home = crate::codex_home::default_codex_home_dir();
-    let _guard = crate::official_login::native_auth_selection_write_guard()?;
+    let _guard = crate::relay_config::reentrant_native_auth_selection_guard(&home)?;
     let settings_store = SettingsStore::default();
     let mut settings = settings_store.load()?;
-    let auth_path = home.join("auth.json");
     let previous_auth = read_auth(&home)?;
     let gateway = GatewayStore::default();
     let live = previous_auth.as_deref().unwrap_or_default();
@@ -734,18 +914,16 @@ fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&
     let selected_auth = account_ref
         .map(|account_ref| gateway_auth(account_ref.trim()))
         .transpose()?;
-    if selected_auth.as_deref().is_some_and(|auth| {
-        crate::official_login::official_login_from_auth_contents(auth).is_none()
-    }) {
-        anyhow::bail!("所选供应商没有可用的 ChatGPT 登录凭据");
+    if selected_auth.as_deref().is_some_and(|auth| !can_select_native_login(auth)) {
+        anyhow::bail!("所选 ChatGPT 账号凭据不完整，请重新登录后再选择");
+    }
+    if let Some(expected) = account_revision {
+        check_saved_account_revision(selected_auth.as_deref().context("所选 ChatGPT 账号不存在")?, expected)?;
     }
     let next_auth = merge_selected_auth(
         previous_auth.as_deref().unwrap_or_default(),
         selected_auth.as_deref(),
     )?;
-    if let Some((account_ref, auth)) = account_ref.zip(selected_auth.as_deref()) {
-        remember_projection(&gateway, account_ref.trim(), auth)?;
-    }
     settings.native_auth_selection = Some(match account_ref {
         Some(account_ref) => NativeAuthSelection::Account {
             account_ref: account_ref.trim().to_string(),
@@ -753,10 +931,10 @@ fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&
         None => NativeAuthSelection::None,
     });
     settings_store.save_with_commit(&settings, |_| {
-        if read_auth(&home)? != previous_auth {
-            anyhow::bail!("原生登录已被其他进程更新，已停止切换，请重试");
+        if let Some((account_ref, expected)) = account_ref.zip(account_revision) {
+            check_saved_account_revision(&gateway_auth(account_ref.trim())?, expected)?;
         }
-        crate::settings::atomic_write_secret(&auth_path, next_auth.as_bytes())
+        write_projected_auth(&home, account_ref, previous_auth.as_deref(), &next_auth)
     })?;
     Ok(())
 }
@@ -787,6 +965,18 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn pending_saved_account_checks_user_and_generation_even_for_reused_primary_ref() {
+        let first = auth("first", 1);
+        let expected = saved_account_revision(&first).unwrap();
+        let mut projected: Value = serde_json::from_str(&first).unwrap();
+        projected[crate::official_login::NATIVE_OWNED_MARKER] = Value::Bool(true);
+        check_saved_account_revision(&projected.to_string(), &expected).unwrap();
+        assert!(check_saved_account_revision(&auth("second", 1), &expected).is_err());
+        assert!(check_saved_account_revision(&auth("first", 2), &expected).is_err());
+        assert!(check_saved_account_revision("{}", &expected).is_err());
     }
 
     fn selected_gateway_settings() -> BackendSettings {
@@ -997,6 +1187,37 @@ mod tests {
     }
 
     #[test]
+    fn signing_out_saves_only_oauth_fields_even_before_store_normalization() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let live = old_login().to_string();
+        let reference = preserve_auth(&store, &BackendSettings::default(), &live)
+            .unwrap().unwrap();
+        let disk = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!disk.contains("proxy-only"));
+        assert!(!disk.contains("unrelated"));
+        let gateway = store.load().unwrap();
+        let stored = &gateway.provider(&reference).unwrap().relay.auth_contents;
+        assert!(same_credential_generation(stored, &live));
+        let remaining: Value = serde_json::from_str(&merge_selected_auth(&live, None).unwrap()).unwrap();
+        assert_eq!(remaining["OPENAI_API_KEY"], "proxy-only");
+        assert_eq!(remaining["unrelated"]["hello"], 1);
+        assert!(remaining.get("tokens").is_none());
+    }
+
+    #[test]
+    fn native_selection_rejects_an_unverifiable_legacy_credential_before_writing() {
+        let incomplete = json!({"tokens": {"account_id":"workspace", "access_token":"access"}}).to_string();
+        assert!(!can_select_native_login(&incomplete));
+        assert!(current_login_revision(&incomplete).is_none());
+        assert!(can_select_native_login(&auth("verified", 0)));
+        let legacy = json!({"tokens": {
+            "account_id":"workspace", "access_token":"access", "refresh_token":"refresh"
+        }});
+        assert!(can_select_native_login(&legacy.to_string()));
+    }
+
+    #[test]
     fn explicit_switch_preserves_native_sessions_as_non_refreshable_backups() {
         let temp = tempfile::tempdir().unwrap();
         let store = GatewayStore::at(temp.path().join("gateway.json"));
@@ -1048,11 +1269,48 @@ mod tests {
                 .unwrap()
         );
         preserve_auth(&store, &settings, &original).unwrap();
+        let published = remember_projection(&store, &account_ref, &auth("alice", 1))
+            .unwrap().unwrap();
+        // 外层写后校验失败，回滚桌面时还原基线，重试仍以网关新凭据为准。
+        published.restore(&store).unwrap();
+        preserve_auth(&store, &settings, &original).unwrap();
         let gateway = store.load().unwrap();
         assert!(same_credential_generation(
             &gateway.provider(&account_ref).unwrap().relay.auth_contents,
             &auth("alice", 1)
         ));
+    }
+
+    #[test]
+    fn failed_projection_restores_only_its_own_desktop_and_generation_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let _scope = crate::gateway::store::GatewayPathTestScope::new(temp.path());
+        let store = GatewayStore::default();
+        let previous = auth("alice", 0);
+        let next = auth("alice", 1);
+        let latest = auth("alice", 2);
+        let reference = preserve_auth(&store, &BackendSettings::default(), &previous)
+            .unwrap().unwrap();
+        let auth_path = temp.path().join("auth.json");
+        std::fs::write(&auth_path, &previous).unwrap();
+        assert!(persist_gateway_rotation_with(&store, &reference, &previous, &next).unwrap());
+        let change = remember_projection(&store, &reference, &next).unwrap().unwrap();
+        assert!(persist_gateway_rotation_with(&store, &reference, &next, &latest).unwrap());
+
+        // 准备好的凭据在写入前刚被网关刷新，发布代次失败时桌面需恢复到原文。
+        let result = write_projected_auth(temp.path(), Some(&reference), Some(&previous), &next);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), previous);
+        write_projected_auth(temp.path(), Some(&reference), Some(&previous), &latest).unwrap();
+        assert!(change.restore(&store).is_err());
+        let gateway = store.load().unwrap();
+        assert_eq!(
+            gateway.provider(&reference).unwrap().extra[NATIVE_GENERATION],
+            credential_generation(&latest).unwrap()
+        );
+        // 另一个写入者已更新桌面时，旧操作连第一次写入都应被阻止。
+        assert!(write_projected_auth(temp.path(), Some(&reference), Some(&previous), &next).is_err());
+        assert_eq!(std::fs::read_to_string(auth_path).unwrap(), latest);
     }
 
     #[test]
@@ -1094,6 +1352,19 @@ mod tests {
         assert!(none.get("auth_mode").is_none());
         assert_eq!(none["custom"]["keep"], true);
         assert_eq!(none["OPENAI_API_KEY"], "new-api");
+        for missing in ["{}", "", "  "] {
+            let projected = project_with_selection(
+                &live.to_string(),
+                missing,
+                Some(&NativeAuthSelection::None),
+                None,
+                false,
+            ).unwrap();
+            let parsed: Value = serde_json::from_str(&projected).unwrap();
+            assert_eq!(parsed["custom"]["keep"], true);
+            assert!(parsed.get("OPENAI_API_KEY").is_none());
+            assert!(parsed.get("tokens").is_none());
+        }
         // #3807：启用虚拟账号时保留本地假登录，但仍清掉真实 ChatGPT 账号。
         let stripped_real = project_with_selection(
             &live.to_string(),

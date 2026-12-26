@@ -10,8 +10,9 @@ WeChat iLink -> codex app-server/exec -> WeChat iLink.
 from __future__ import annotations
 
 import argparse
-import base64
 import atexit
+import base64
+import hashlib
 import json
 import os
 import queue
@@ -20,14 +21,16 @@ import secrets
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
@@ -50,6 +53,8 @@ ITEM_VOICE = 6
 
 MSG_TYPE_BOT = 2
 MSG_STATE_FINISH = 2
+MAX_COMPLETED_MESSAGES = 512
+TURN_UNCONFIRMED = "Codex 请求可能已执行，结果暂时无法确认。请核对执行状态后再决定是否重试。"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 LOG_FILE: Path | None = None
@@ -197,17 +202,69 @@ def api_get(base_url: str, endpoint_with_query: str, timeout: int) -> dict[str, 
     return json.loads(raw)
 
 
+def account_state_dir(cfg: BridgeConfig) -> Path:
+    identity = [cfg.base_url.rstrip("/"), cfg.account_id or cfg.token]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return cfg.state_dir / "accounts" / key
+
+
+def write_private_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    try:
+        with temporary:
+            temporary.write(text)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+
 def load_sync_buf(cfg: BridgeConfig) -> str:
-    path = cfg.state_dir / "get_updates_buf.txt"
+    path = account_state_dir(cfg) / "get_updates_buf.txt"
     try:
         return path.read_text("utf-8")
     except FileNotFoundError:
+        pass
+    # 旧版只有一个无账号标识的游标，仅由首次升级的账号接续。
+    if any((cfg.state_dir / "accounts").glob("*/get_updates_buf.txt")):
         return ""
+    try:
+        legacy = (cfg.state_dir / "get_updates_buf.txt").read_text("utf-8")
+    except FileNotFoundError:
+        return ""
+    save_sync_buf(cfg, legacy)
+    return legacy
 
 
 def save_sync_buf(cfg: BridgeConfig, buf: str) -> None:
-    cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    (cfg.state_dir / "get_updates_buf.txt").write_text(buf, "utf-8")
+    write_private_text(account_state_dir(cfg) / "get_updates_buf.txt", buf)
+
+
+# None 表示该条已确认。游标提交之前保留整批去重记录，避免中断重取时重复执行。
+MessageProgress = dict[str, Optional[dict[str, Any]]]
+
+
+def load_progress(cfg: BridgeConfig) -> MessageProgress:
+    try:
+        return load_json_file(account_state_dir(cfg) / "messages.json")
+    except FileNotFoundError:
+        return {}
+
+
+def save_progress(cfg: BridgeConfig, seen: MessageProgress) -> None:
+    write_private_text(account_state_dir(cfg) / "messages.json", json.dumps(seen, ensure_ascii=False))
+
+
+def message_key(msg: dict[str, Any]) -> str:
+    message_id = str(msg.get("message_id") or "")
+    identity = [msg.get("from_user_id"), message_id]
+    if message_id in {"", "0"}:
+        identity.extend([msg.get("seq"), msg.get("client_id"), msg.get("create_time_ms"), msg.get("item_list")])
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def extract_text(item_list: list[dict[str, Any]]) -> str:
@@ -364,12 +421,21 @@ def resolve_app_server_command(codex: CodexConfig) -> str:
     return command
 
 
+class BeforeTurnError(RuntimeError):
+    """在尝试发送 turn/start 之前失败，可以安全改用 exec。"""
+
+
+class TurnFailedError(RuntimeError):
+    """app-server 明确报告失败。"""
+
+
 class AppServerCodexClient:
     def __init__(self, cfg: BridgeConfig):
         self.cfg = cfg
         self.command = resolve_app_server_command(cfg.codex)
         self.proc: subprocess.Popen[str] | None = None
         self.messages: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.early_events: deque[dict[str, Any]] = deque()
         self.next_id = 1
         self.threads: dict[str, str] = {}
         self.lock = threading.Lock()
@@ -377,6 +443,10 @@ class AppServerCodexClient:
     def close(self) -> None:
         proc = self.proc
         self.proc = None
+        self.threads.clear()
+        self.early_events.clear()
+        # 旧进程的读线程仍可能在排空 stdout，只能写回自己的队列。
+        self.messages = queue.Queue()
         if not proc:
             return
         try:
@@ -388,7 +458,7 @@ class AppServerCodexClient:
             except Exception:
                 pass
 
-    def _reader(self, stream: Any, name: str) -> None:
+    def _reader(self, stream: Any, name: str, messages: queue.Queue[dict[str, Any]]) -> None:
         for line in stream:
             line = line.strip()
             if not line:
@@ -397,7 +467,7 @@ class AppServerCodexClient:
                 log(f"app-server stderr: {line[:500]}")
                 continue
             try:
-                self.messages.put(json.loads(line))
+                messages.put(json.loads(line))
             except Exception:
                 log(f"app-server 输出无法解析：{line[:500]}")
 
@@ -405,6 +475,7 @@ class AppServerCodexClient:
         if self.proc and self.proc.poll() is None:
             return
 
+        self.close()
         args = [self.command, "app-server", "--stdio"]
         log(f"启动 codex app-server: {self.command}")
         self.proc = subprocess.Popen(
@@ -419,16 +490,20 @@ class AppServerCodexClient:
         )
         assert self.proc.stdout is not None
         assert self.proc.stderr is not None
-        threading.Thread(target=self._reader, args=(self.proc.stdout, "stdout"), daemon=True).start()
-        threading.Thread(target=self._reader, args=(self.proc.stderr, "stderr"), daemon=True).start()
-        self._request(
-            "initialize",
-            {
-                "clientInfo": {"name": "codex-wechat", "version": "0.1.0"},
-                "capabilities": None,
-            },
-            timeout=20,
-        )
+        for name, stream in (("stdout", self.proc.stdout), ("stderr", self.proc.stderr)):
+            threading.Thread(target=self._reader, args=(stream, name, self.messages), daemon=True).start()
+        try:
+            self._request(
+                "initialize",
+                {
+                    "clientInfo": {"name": "codex-wechat", "version": "0.1.0"},
+                    "capabilities": None,
+                },
+                timeout=20,
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def _send(self, message: dict[str, Any]) -> None:
         if not self.proc or not self.proc.stdin:
@@ -439,21 +514,29 @@ class AppServerCodexClient:
     def _request(self, method: str, params: Any, timeout: int | None = None) -> dict[str, Any]:
         req_id = self.next_id
         self.next_id += 1
+        self.early_events.clear()
         self._send({"id": req_id, "method": method, "params": params})
 
-        deadline = time.time() + (timeout or self.cfg.codex.timeout_seconds)
-        while time.time() < deadline:
+        deadline = time.monotonic() + (timeout or self.cfg.codex.timeout_seconds)
+        while time.monotonic() < deadline:
             try:
                 msg = self.messages.get(timeout=0.5)
             except queue.Empty:
                 if self.proc and self.proc.poll() is not None:
                     raise RuntimeError(f"app-server 已退出，退出码 {self.proc.returncode}")
                 continue
-            if msg.get("id") == req_id:
+            if msg.get("id") == req_id and "method" not in msg:
                 if "error" in msg:
+                    if method == "turn/start":
+                        raise TurnFailedError("Codex 未能开始这一轮请求。")
                     raise RuntimeError(f"{method} 失败：{msg['error']}")
                 return msg.get("result") or {}
-            # 其它通知留给当前请求外的事件循环自然丢弃。
+            if (
+                method == "turn/start"
+                and msg.get("method") in {"item/started", "item/agentMessage/delta", "item/completed", "turn/completed"}
+                and (msg.get("params") or {}).get("threadId") == params["threadId"]
+            ):
+                self.early_events.append(msg)
         raise TimeoutError(f"{method} 超时")
 
     def _ensure_thread(self, user_id: str) -> str:
@@ -477,8 +560,11 @@ class AppServerCodexClient:
 
     def run(self, user_id: str, prompt: str) -> str:
         with self.lock:
-            self._start()
-            thread_id = self._ensure_thread(user_id)
+            try:
+                self._start()
+                thread_id = self._ensure_thread(user_id)
+            except Exception as exc:
+                raise BeforeTurnError("app-server 准备会话失败") from exc
             full_prompt = build_wechat_prompt(self.cfg.codex, prompt)
             result = self._request(
                 "turn/start",
@@ -494,15 +580,14 @@ class AppServerCodexClient:
             return self._collect_turn(thread_id, turn_id)
 
     def _collect_turn(self, thread_id: str, turn_id: str) -> str:
-        deadline = time.time() + self.cfg.codex.timeout_seconds
+        deadline = time.monotonic() + self.cfg.codex.timeout_seconds
         final_item_id = ""
         final_chunks: list[str] = []
         completed = False
-        error = ""
 
-        while time.time() < deadline and not completed:
+        while time.monotonic() < deadline and not completed:
             try:
-                msg = self.messages.get(timeout=1)
+                msg = self.early_events.popleft() if self.early_events else self.messages.get(timeout=1)
             except queue.Empty:
                 if self.proc and self.proc.poll() is not None:
                     raise RuntimeError(f"app-server 已退出，退出码 {self.proc.returncode}")
@@ -512,13 +597,19 @@ class AppServerCodexClient:
             params = msg.get("params") or {}
             if params.get("threadId") != thread_id:
                 continue
+            if method == "turn/completed":
+                if (params.get("turn") or {}).get("id") != turn_id or params.get("turnId", turn_id) != turn_id:
+                    continue
+            elif params.get("turnId") != turn_id:
+                continue
 
             if method == "item/started":
                 item = params.get("item") or {}
                 if item.get("type") == "agentMessage" and item.get("phase") == "final_answer":
                     final_item_id = str(item.get("id") or "")
+                    final_chunks.clear()
             elif method == "item/agentMessage/delta":
-                if final_item_id and params.get("turnId") == turn_id and params.get("itemId") == final_item_id:
+                if final_item_id and params.get("itemId") == final_item_id:
                     final_chunks.append(str(params.get("delta") or ""))
             elif method == "item/completed":
                 item = params.get("item") or {}
@@ -526,17 +617,14 @@ class AppServerCodexClient:
                     text = str(item.get("text") or "")
                     if text:
                         final_chunks = [text]
-            elif method == "turn/completed" and params.get("turn", {}).get("id") == turn_id:
+            elif method == "turn/completed":
                 turn = params.get("turn") or {}
-                if turn.get("status") == "failed":
-                    error = str((turn.get("error") or {}).get("message") or "turn failed")
+                if turn.get("status") in {"failed", "interrupted"}:
+                    raise TurnFailedError("Codex 处理失败或中断，请核对已执行的操作。")
                 completed = True
 
         if not completed:
             raise TimeoutError("app-server turn 超时")
-        if error:
-            raise RuntimeError(error)
-
         reply = "".join(final_chunks).strip()
         return reply or "Codex 没有返回最终答复。"
 
@@ -554,8 +642,13 @@ class CodexRunner:
             try:
                 log("调用 codex app-server")
                 return self.app_server.run(user_id, prompt)
+            except BeforeTurnError as exc:
+                log(f"{exc}，回退 exec")
+            except TurnFailedError as exc:
+                return str(exc)
             except Exception as exc:
-                log(f"app-server 调用失败，回退 exec：{exc}")
+                log(f"app-server 开轮后未确认结果（{type(exc).__name__}）")
+                return TURN_UNCONFIRMED
         return run_codex(self.cfg, prompt)
 
 
@@ -567,28 +660,59 @@ def split_reply(text: str, max_chars: int) -> list[str]:
     rest = text
     while len(rest) > max_chars:
         cut = rest.rfind("\n", 0, max_chars)
-        if cut < max_chars // 2:
+        if cut <= 0 or cut < max_chars // 2:
             cut = max_chars
-        chunks.append(rest[:cut].strip())
+        chunk = rest[:cut].strip()
+        if chunk:
+            chunks.append(chunk)
         rest = rest[cut:].strip()
     if rest:
         chunks.append(rest)
     return chunks
 
 
+def send_chunk(cfg: BridgeConfig, user_id: str, chunk: str, context_token: str, client_id: str) -> None:
+    msg = {
+        "from_user_id": "",
+        "to_user_id": user_id,
+        "client_id": client_id,
+        "message_type": MSG_TYPE_BOT,
+        "message_state": MSG_STATE_FINISH,
+        "item_list": [{"type": ITEM_TEXT, "text_item": {"text": chunk}}],
+    }
+    if context_token:
+        msg["context_token"] = context_token
+    response = api_post(cfg.base_url, EP_SEND_MESSAGE, {"msg": msg}, cfg.token, timeout=15)
+    ret, code = response.get("ret"), response.get("errcode")
+    if ret not in (None, 0) or code not in (None, 0):
+        raise RuntimeError(f"sendmessage 被拒绝 ret={ret} errcode={code}")
+
+
 def send_text(cfg: BridgeConfig, to_user_id: str, text: str, context_token: str = "") -> None:
     for chunk in split_reply(text, cfg.max_reply_chars):
-        msg = {
-            "from_user_id": "",
-            "to_user_id": to_user_id,
-            "client_id": "codex-claw-" + secrets.token_hex(8),
-            "message_type": MSG_TYPE_BOT,
-            "message_state": MSG_STATE_FINISH,
-            "item_list": [{"type": ITEM_TEXT, "text_item": {"text": chunk}}],
-        }
-        if context_token:
-            msg["context_token"] = context_token
-        api_post(cfg.base_url, EP_SEND_MESSAGE, {"msg": msg}, cfg.token, timeout=15)
+        send_chunk(cfg, to_user_id, chunk, context_token, "codex-claw-" + secrets.token_hex(8))
+
+
+def deliver_reply(cfg: BridgeConfig, seen: MessageProgress, key: str) -> None:
+    pending = seen[key]
+    if pending is None:
+        return
+    user_id = pending["user_id"]
+    if not is_authorized(cfg, user_id) and not (
+        pending["public_command"] and cfg.allow_id_command_for_unauthorized
+    ):
+        seen[key] = None
+        save_progress(cfg, seen)
+        return
+    chunks = pending["chunks"]
+    while chunks:
+        send_chunk(cfg, user_id, chunks[0], pending["context_token"], pending["client_id"])
+        chunks.pop(0)
+        if chunks:
+            pending["client_id"] = "codex-claw-" + secrets.token_hex(8)
+        else:
+            seen[key] = None
+        save_progress(cfg, seen)
 
 
 def get_typing_ticket(cfg: BridgeConfig, user_id: str, context_token: str) -> str:
@@ -631,7 +755,7 @@ def process_message(
     cfg: BridgeConfig,
     runner: CodexRunner,
     msg: dict[str, Any],
-    seen: dict[str, float],
+    seen: MessageProgress,
 ) -> None:
     if msg.get("message_type", 1) != 1:
         return
@@ -640,15 +764,10 @@ def process_message(
     if not user_id or user_id == cfg.account_id:
         return
 
-    msg_id = str(msg.get("message_id") or "")
-    now = time.time()
-    for key, ts in list(seen.items()):
-        if now - ts > 300:
-            del seen[key]
-    if msg_id:
-        if msg_id in seen:
-            return
-        seen[msg_id] = now
+    key = message_key(msg)
+    if key in seen:
+        deliver_reply(cfg, seen, key)
+        return
 
     context_token = str(msg.get("context_token") or "")
     item_list = msg.get("item_list") or []
@@ -657,26 +776,22 @@ def process_message(
 
     text = extract_text(item_list).strip()
     command_reply = handle_command(cfg, user_id, text)
-    if command_reply and (is_authorized(cfg, user_id) or cfg.allow_id_command_for_unauthorized):
-        send_text(cfg, user_id, command_reply, context_token)
-        return
-
-    if not is_authorized(cfg, user_id):
+    if not is_authorized(cfg, user_id) and not (command_reply and cfg.allow_id_command_for_unauthorized):
         log(f"忽略未授权用户：{user_id[:12]}")
         return
 
-    accepted, stripped = strip_prefix(cfg, text)
-    if not accepted:
-        return
-
-    prompt = normalize_prompt(stripped, item_list)
-    if not prompt:
-        send_text(cfg, user_id, "没有可处理的文本内容。", context_token)
-        return
+    prompt = ""
+    reply = command_reply
+    if not command_reply:
+        accepted, stripped = strip_prefix(cfg, text)
+        if not accepted:
+            return
+        prompt = normalize_prompt(stripped, item_list)
+        reply = TURN_UNCONFIRMED if prompt else "没有可处理的文本内容。"
 
     log(f"收到消息 user={user_id[:12]} len={len(prompt)}")
     typing_ticket = ""
-    if cfg.enable_typing:
+    if prompt and cfg.enable_typing:
         try:
             typing_ticket = get_typing_ticket(cfg, user_id, context_token)
             send_typing(cfg, user_id, typing_ticket, 1)
@@ -684,8 +799,22 @@ def process_message(
             log(f"发送 typing 失败：{exc}")
 
     try:
-        reply = runner.run(user_id, prompt)
-        send_text(cfg, user_id, reply, context_token)
+        # 先记录待核对状态。即使在开轮后被中断，重启也只补发结果或核对提示。
+        pending = {
+            "user_id": user_id,
+            "context_token": context_token,
+            "public_command": bool(command_reply),
+            "client_id": "codex-claw-" + secrets.token_hex(8),
+            "chunks": split_reply(reply, cfg.max_reply_chars),
+        }
+        # 写盘失败时仍是未派发状态，下一次应处理原始输入。
+        save_progress(cfg, {**seen, key: pending})
+        seen[key] = pending
+        if prompt:
+            reply = runner.run(user_id, prompt)
+            pending["chunks"] = split_reply(reply, cfg.max_reply_chars)
+            save_progress(cfg, seen)
+        deliver_reply(cfg, seen, key)
     finally:
         if cfg.enable_typing and typing_ticket:
             try:
@@ -704,13 +833,24 @@ def poll_loop(cfg: BridgeConfig) -> None:
 
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     sync_buf = load_sync_buf(cfg)
-    seen: dict[str, float] = {}
+    seen = load_progress(cfg)
     failures = 0
     runner = CodexRunner(cfg)
 
     log(f"启动 Codex 微信助手，base={cfg.base_url}，backend={cfg.codex.backend}")
     while True:
         try:
+            # 待发回复不依赖长轮询成功或网关重投。先重试，再接收其他消息。
+            retry_failed = set()
+            for key, pending in seen.items():
+                if pending is None:
+                    continue
+                try:
+                    deliver_reply(cfg, seen, key)
+                except Exception as exc:
+                    retry_failed.add(key)
+                    log(f"补发回复失败：{exc}")
+
             resp = api_post(
                 cfg.base_url,
                 EP_GET_UPDATES,
@@ -728,20 +868,33 @@ def poll_loop(cfg: BridgeConfig) -> None:
                     failures = 0
                 continue
 
-            failures = 0
-            sync_buf = str(resp.get("get_updates_buf") or sync_buf)
-            if sync_buf:
-                save_sync_buf(cfg, sync_buf)
-
             msgs = resp.get("msgs") or []
+            if not isinstance(msgs, list):
+                raise ValueError("getupdates 消息列表格式无效")
             if msgs:
                 log(f"收到 {len(msgs)} 条 iLink 消息")
+            errors = len(retry_failed)
             for msg in msgs:
-                if isinstance(msg, dict):
+                if isinstance(msg, dict) and message_key(msg) not in retry_failed:
                     try:
                         process_message(cfg, runner, msg, seen)
                     except Exception as exc:
+                        errors += 1
                         log(f"处理消息失败：{exc}")
+            if errors:
+                raise RuntimeError(f"{errors} 条消息待重试，保留原游标")
+
+            next_buf = str(resp.get("get_updates_buf") or sync_buf)
+            if next_buf != sync_buf:
+                # 上次已收到回执但进度写盘失败时，先补齐确认记录再推进游标。
+                if seen:
+                    save_progress(cfg, seen)
+                save_sync_buf(cfg, next_buf)
+                sync_buf = next_buf
+                if len(seen) > MAX_COMPLETED_MESSAGES:
+                    seen = dict(list(seen.items())[-MAX_COMPLETED_MESSAGES:])
+                    save_progress(cfg, seen)
+            failures = 0
 
         except KeyboardInterrupt:
             log("收到中断，退出。")

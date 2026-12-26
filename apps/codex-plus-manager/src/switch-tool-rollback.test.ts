@@ -47,6 +47,7 @@ function runSwitchToolHarness(options: {
   const notices: Array<{ title: string; detail: unknown; tone?: string }> = [];
   const resultNotices: Array<{ title: string; result: unknown }> = [];
   let refreshed = 0;
+  const navigationSequence = { current: 0 };
 
   const switchToolSource = declaration("switchTool").getText(app);
   const code = transpile(`
@@ -57,6 +58,8 @@ function runSwitchToolHarness(options: {
   const context = vm.createContext({
     activeTool,
     route,
+    navigationSequence,
+    latestToolSwitch: { current: 0 },
     dirtyPage: { current: options.dirtyPage ?? null },
     confirmDiscard: options.confirmDiscard,
     settings,
@@ -78,7 +81,9 @@ function runSwitchToolHarness(options: {
     normalizeSettings: (value: unknown) => value,
     setActiveTool: (next: string) => { activeTool = next; },
     setRoute: (next: string) => { route = next; },
-    setSettingsForm: (next: Record<string, unknown>) => { settingsForm = next; },
+    setSettingsForm: (next: Record<string, unknown> | ((current: Record<string, unknown>) => Record<string, unknown>)) => {
+      settingsForm = typeof next === "function" ? next(settingsForm) : next;
+    },
     acceptSavedSettings: (result: { settings: typeof settingsForm }, before: typeof settingsForm) => {
       settingsForm = rebaseSettingsReceipt(settingsForm, before, result.settings);
     },
@@ -113,10 +118,29 @@ function runSwitchToolHarness(options: {
   vm.runInContext(code, context);
   return {
     switchTool: context.__switchTool as (toolId: string, destination?: string) => Promise<void>,
+    openPage: (next: string) => { navigationSequence.current++; route = next; },
     edit: (edits: Record<string, unknown>) => { settingsForm = { ...settingsForm, ...edits }; },
     state: () => ({ activeTool, route, settingsForm, calls, navigations, notices, resultNotices, refreshed }),
   };
 }
+
+test("切 Agent 回执到达前进入会话页，成功和失败都保留新页面及编辑", async () => {
+  for (const status of ["ok", "failed"]) {
+    const harness = runSwitchToolHarness({
+      initialTool: "claude-desktop", initialRoute: "claude",
+      callImpl: async () => ({ status, settings: { activeTool: "codex", revision: "rev-2" } }),
+    });
+    const switching = harness.switchTool("codex", "relay");
+    harness.openPage("sessions");
+    harness.edit({ preference: "changed" });
+    await switching;
+    const state = harness.state();
+    assert.equal(state.route, "sessions");
+    assert.deepEqual(state.navigations, []);
+    assert.equal(state.activeTool, status === "ok" ? "codex" : "claude-desktop");
+    assert.equal(state.settingsForm.preference, "changed");
+  }
+});
 
 test("从提示词草稿跳到其他 Agent，取消放弃时不写入工具选择也不切页", async () => {
   const harness = runSwitchToolHarness({

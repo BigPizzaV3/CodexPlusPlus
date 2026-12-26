@@ -258,7 +258,8 @@
     return {
       turns: kept,
       truncatedTurns: baseTruncatedTurns + dropped,
-      earlierCursor: dropped > 0 ? null : earlierCursor,
+      // 裁剪后新首轮和原游标不再匹配，省略该字段以回退到 before 锚点。
+      earlierCursor: dropped > 0 ? undefined : earlierCursor,
     };
   }
 
@@ -278,7 +279,7 @@
     if (before && cursor) {
       const page = await codexPlusRemoteTurns(client, threadId, before, cursor, limit);
       const normalized = codexPlusNormalizeViewTurns(threadId, page.turns);
-      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor ?? null);
+      return codexPlusApplyTurnsByteBudget(normalized, page.truncatedTurns ?? 0, page.earlierCursor);
     }
     const header = tailOnly ? null : await client.sendRequest("thread/read", { threadId, includeTurns: false });
     const thread = header?.thread;
@@ -316,7 +317,7 @@
     const budgeted = codexPlusApplyTurnsByteBudget(
       normalized,
       (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
-      page?.earlierCursor,
+      turns.length > limit ? undefined : page?.earlierCursor,
     );
     return {
       threadId, title: thread?.name || state?.title || thread?.preview || "", cwd: state?.cwd ?? thread?.cwd,

@@ -556,14 +556,13 @@ async fn upstream_errors_and_redirects_are_sanitized_and_never_retried() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn build_test_tls_connector(ca_pem: &str) -> tokio_rustls::TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     for cert in cert::parse_cert_chain_pem(ca_pem).unwrap() {
         roots.add(cert).unwrap();
     }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let cfg = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -571,6 +570,7 @@ fn build_test_tls_connector(ca_pem: &str) -> tokio_rustls::TlsConnector {
     tokio_rustls::TlsConnector::from(Arc::new(cfg))
 }
 
+#[cfg(target_os = "macos")]
 async fn read_raw_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> (String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];

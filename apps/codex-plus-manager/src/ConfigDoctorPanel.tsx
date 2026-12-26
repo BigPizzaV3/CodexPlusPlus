@@ -15,6 +15,7 @@ import {
   matchedPresetId,
   ollamaDocsUrl,
   presetFields,
+  sameDoctorEndpoint,
   savedPayload,
   sourceOptions,
   summaryLine,
@@ -27,6 +28,7 @@ import {
   type DoctorState,
   type SettingsDraft,
   sortFindings,
+  updateDoctorEndpoint,
 } from "./config-doctor-model";
 import { CxBadge, CxCard, CxEmpty, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import { Switch } from "./gateway-ui";
@@ -47,10 +49,11 @@ export function ConfigDoctorPanel() {
 
   const load = useCallback(async () => {
     setBusy("status");
+    setNotice(null);
     try {
       const next = await invoke<DoctorState>("config_doctor_request", { action: "status" });
       setState(next);
-      setDraft(draftFromSettings(next.settings));
+      setDraft(draftFromSettings(next.settings, next.revision));
       if (next.status && next.status !== "ok") setNotice({ tone: "error", text: next.message });
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
@@ -65,12 +68,13 @@ export function ConfigDoctorPanel() {
 
   /** 统一的保存流程：开关与来源变化也走这里，保存完以后端返回的设置重建草稿。 */
   const persist = useCallback(async (target: SettingsDraft) => {
+    if (!target.expectedRevision) return;
     setBusy("save");
     setNotice(null);
     try {
       const next = await invoke<DoctorState>("config_doctor_request", { action: "save", payload: savedPayload(target) });
       setState(next);
-      setDraft(draftFromSettings(next.settings));
+      setDraft(draftFromSettings(next.settings, next.revision));
       setNotice(next.status && next.status !== "ok"
         ? { tone: "error", text: next.message }
         : { tone: "ok", text: next.message || t("已保存 AI 接入配置。") });
@@ -102,16 +106,21 @@ export function ConfigDoctorPanel() {
     setNotice(null);
     try {
       // 本地体检不传 useAi；AI 深度体检才带上。
-      const result = await invoke<DoctorReport>("config_doctor_request", { action: "run", payload: useAi ? { useAi: true } : {} });
+      const result = await invoke<DoctorReport>("config_doctor_request", {
+        action: "run",
+        payload: useAi ? { useAi: true, expectedRevision: state?.revision } : {},
+      });
       setReport(result);
     } catch (error) {
       setNotice({ tone: "error", text: String(error) });
     } finally {
       setBusy(null);
     }
-  }, []);
+  }, [state?.revision]);
 
   const settings: DoctorSettings | null = state?.settings ?? null;
+  const canKeepKey = settings?.hasKey && sameDoctorEndpoint(settings.baseUrl, draft.baseUrl);
+  const keepingKey = canKeepKey && !draft.clearApiKey;
   const presets: DoctorPreset[] = state?.presets ?? [];
   /** 草稿地址对得上的预设：自定义来源下下拉回显、一键填表都用它。 */
   const draftPreset = presets.find((preset) => preset.id === matchedPresetId(presets, draft)) ?? null;
@@ -130,11 +139,15 @@ export function ConfigDoctorPanel() {
 
   const choosePreset = (id: string) => {
     const fields = presetFields(presets.find((preset) => preset.id === id) ?? null);
-    if (fields) setDraft((current) => ({ ...current, ...fields }));
+    if (fields) setDraft((current) => ({ ...updateDoctorEndpoint(current, fields.baseUrl), model: fields.model }));
   };
 
   /** 输入框只把值交给 updater，不在 updater 里读 event。 */
-  const setField = (field: "baseUrl" | "model" | "apiKey", value: string) => setDraft((current) => ({ ...current, [field]: value }));
+  const setField = (field: "baseUrl" | "model" | "apiKey", value: string) => setDraft((current) => {
+    if (field === "baseUrl") return updateDoctorEndpoint(current, value);
+    if (field === "apiKey") return { ...current, apiKey: value, clearApiKey: false };
+    return { ...current, model: value };
+  });
 
   const presetOptions: AppSelectOption<string>[] = [
     { value: "", label: t("自定义地址") },
@@ -152,7 +165,7 @@ export function ConfigDoctorPanel() {
   return (
     <div className="cx-set-group" id="app-settings-doctor">
       <CxSection
-        aside={settings?.hasKey ? <span className="config-doctor-key">{tf("已存 Key：{0}", [settings.apiKeyMasked || t("已保存")])}</span> : null}
+        aside={keepingKey ? <span className="config-doctor-key">{tf("已存 Key：{0}", [settings.apiKeyMasked || t("已保存")])}</span> : null}
         title={t("AI 接入配置")}
       >
         <CxCard>
@@ -164,7 +177,7 @@ export function ConfigDoctorPanel() {
                   <button
                     aria-checked={active}
                     data-active={active}
-                    disabled={busy !== null}
+                    disabled={busy !== null || !settings}
                     key={option.value}
                     onClick={() => chooseSource(option.value)}
                     role="radio"
@@ -198,7 +211,7 @@ export function ConfigDoctorPanel() {
             title={t("启用 AI 解释")}
           >
             <Switch
-              disabled={busy !== null}
+              disabled={busy !== null || !settings}
               label={t("启用 AI 解释")}
               on={draft.enabled}
               onToggle={() => chooseEnabled(!draft.enabled)}
@@ -252,16 +265,28 @@ export function ConfigDoctorPanel() {
                     aria-label={t("AI 服务的 API Key")}
                     disabled={busy !== null}
                     onChange={(event) => setField("apiKey", event.currentTarget.value)}
-                    placeholder={settings?.hasKey ? t("已保存，留空表示不改动") : t("粘贴 Key，只存在本机设置里")}
+                    placeholder={keepingKey ? t("已保存，留空表示不改动") : t("粘贴 Key，只存在本机设置里")}
                     type="password"
                     value={draft.apiKey}
                   />
                 </label>
               </div>
               <CxRow
-                detail={t("Key 只写入本机设置，界面只回显末几位；留空保存表示沿用已存的 Key。")}
+                detail={draft.clearApiKey && !draft.apiKey
+                  ? t("保存后将清除已存的 Key。")
+                  : t("同一地址留空可沿用已存的 Key。更换地址后请重新填写。")}
                 title={t("保存接入配置")}
               >
+                {canKeepKey ? (
+                  <button
+                    className="cx-secondary"
+                    disabled={busy !== null}
+                    onClick={() => setDraft((current) => ({ ...current, apiKey: "", clearApiKey: !current.clearApiKey }))}
+                    type="button"
+                  >
+                    {draft.clearApiKey ? t("撤销清除") : t("清除 Key")}
+                  </button>
+                ) : null}
                 <button className="cx-secondary" disabled={busy !== null} onClick={save} type="button">
                   {busy === "save" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Save aria-hidden="true" />}
                   {t("保存")}
@@ -279,6 +304,11 @@ export function ConfigDoctorPanel() {
           role="status"
         >
           {notice.text}
+          {notice.tone === "error" ? (
+            <button className="cx-secondary" disabled={busy !== null} onClick={() => void load()} type="button">
+              {t("重新加载配置")}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

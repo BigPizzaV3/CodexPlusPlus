@@ -26,9 +26,11 @@
         asset: (path) => ctx.asset(path),
       }),
     });
-    // ctx.config 已原地换成新值，按新设置对齐即可，不必整体热重载。
+    // 内核在回调返回 true 后才提交 ctx.config，等提交后再同步两个挂件。
     ctx.onConfigUpdate(() => {
-      sync();
+      void Promise.resolve().then(() => {
+        if (!ctx.disposed) sync();
+      }).catch((error) => ctx.fail(error));
       return true;
     });
     ctx.effect(() => {

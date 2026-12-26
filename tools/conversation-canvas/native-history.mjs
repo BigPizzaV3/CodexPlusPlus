@@ -25,11 +25,17 @@ export async function readNativeHistory(send,threadId,cache=new Map(),onProgress
   const messages=[],seen=new Set();
   for(const [index,turn] of turns.entries()){
     signal?.throwIfAborted();onProgress(`正在读取历史 ${index+1}/${turns.length}…`);
-    const key=`${threadId}:${turn.id}`,cached=await cache.get(key);
-    let parsed;
-    if(cached&&turn.status==='completed')parsed=cached;
-    else{
-      const partial=turn.status==='completed'?await cache.get(`${key}:partial`):null;
+    const key=`${threadId}:${turn.id}`,updatedAt=turn.updatedAt??turn.completedAt??null;
+    const readCache=async cacheKey=>{
+      if(turn.status!=='completed')return;
+      const cached=await cache.get(cacheKey);
+      if(updatedAt!==null&&cached?.updatedAt!==updatedAt)return;
+      // 旧版完整缓存只保存了消息数组。
+      return Array.isArray(cached)?{messages:cached}:cached;
+    };
+    let parsed=(await readCache(key))?.messages;
+    if(!parsed){
+      const partial=await readCache(`${key}:partial`);
       parsed=partial?.messages?.slice()||[];let itemCursor=partial?.cursor??null,limit=32;const cursors=new Set();
       do{
         signal?.throwIfAborted();
@@ -52,17 +58,17 @@ export async function readNativeHistory(send,threadId,cache=new Map(),onProgress
           const role=item.type==='userMessage'?'user':'assistant';
           const content=role==='user'?(item.content??[]):[{text:item.text??''}];
           const message=parseMessage({type:'response_item',payload:{type:'message',id:item.id,role,phase:role==='assistant'?(item.phase??'final_answer'):'',content}},item.id);
-          if(message)parsed.push({...message,turnId:turn.id,turnStatus:turn.status});
+          if(message)parsed.push(message);
         }
         itemCursor=page.nextCursor??null;
         onProgress(`正在读取历史 ${index+1}/${turns.length} · 已读 ${parsed.length} 条消息…`);
-        if(turn.status==='completed'&&itemCursor!==null)await cache.set(`${key}:partial`,{messages:parsed,cursor:itemCursor});
+        if(turn.status==='completed'&&itemCursor!==null)await cache.set(`${key}:partial`,{messages:parsed,cursor:itemCursor,updatedAt});
       }while(itemCursor!==null);
-      if(turn.status==='completed'){await cache.set(key,parsed);await cache.delete(`${key}:partial`);}
+      if(turn.status==='completed'){await cache.set(key,{messages:parsed,updatedAt});await cache.delete(`${key}:partial`);}
     }
     // Older completed-turn caches contain text and IDs but no turn metadata.
     // The current directory and cache key provide the authoritative owner.
-    for(const message of parsed)if(!seen.has(message.id)){seen.add(message.id);messages.push({...message,turnId:turn.id,turnStatus:turn.status});}
+    for(const message of parsed)if(!seen.has(message.id)){seen.add(message.id);messages.push({...message,turnId:turn.id,turnStatus:turn.status,turnUpdatedAt:updatedAt});}
   }
   // Bound cross-task retention, without truncating the returned conversation.
   while(cache.size>500)cache.delete(cache.keys().next().value);

@@ -409,6 +409,11 @@ test("共享供应商按公开资料填写窗口，只更新命中模型，保�
   assert.deepEqual(calls, [["save_gateway_provider_windows", {
     id: "a", windows: { m: 128000, other: 64000 }, fallback: 32000, autoCompact: provider.autoCompact,
     maxOutputTokens: { models: {}, fallback: null },
+    synced: [],
+    original: {
+      models: ["m", "other"], windows: { other: 64000 }, fallback: 32000, autoCompact: provider.autoCompact,
+      maxOutputTokens: { models: {}, fallback: null },
+    },
   }]]);
 });
 
@@ -428,7 +433,8 @@ test("Agent 接入只保留生图设置跳转，统一管理生图模型，独�
   const dialog = read("ProviderReasoningDialog.tsx");
   assert.match(dialog, /setModelReasoningLevelsForSlug\(current, model, levels, defaultLevel\)/);
   assert.match(dialog, /invoke<ReasoningResult>\("gateway_provider_reasoning", \{ id: entry\.id \}\)/);
-  assert.match(read("GatewayProviders.tsx"), /"save_gateway_provider_metadata", \{ id: entry\.id, modelMetadata \}/);
+  assert.match(dialog, /onSave\(metadata, filled\.filter\(stillUpstream\), original\)/);
+  assert.match(read("GatewayProviders.tsx"), /"save_gateway_provider_metadata", \{ id: entry\.id, modelMetadata, synced, original \}/);
 });
 
 test("用量快速切换只接纳最后一次结果，点明细按时间和准确的供应商、模型或 Agent 查日志", async t => {
@@ -452,7 +458,12 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
   const usage = ui.mount(find(page, p => p.run && "payload" in p));
   const counts = { inputTokens: 5, outputTokens: 1, cachedTokens: 0, calls: 1, errors: 0 };
   const group = (key: string, label = key) => ({ ...counts, key, label });
-  const summary = { status: "ok", totals: counts, byProvider: [group("relay-a", "ChatGPT · me@example.com"), group("")],
+  const oldLogin = "sub~identity:" + "a".repeat(64);
+  const newLogin = "sub~identity:" + "b".repeat(64);
+  const summary = { status: "ok", totals: counts, byProvider: [
+    group("relay-a", "ChatGPT · me@example.com"), group(""),
+    group(oldLogin, "ChatGPT · a@example.com"), { ...group(newLogin, ""), activeProviderId: "sub" },
+  ],
     byModel: [group("model-a")], byAgent: [group("claude")] };
   action(usage(), "7 天").onClick();
   action(usage(), "30 天").onClick();
@@ -468,7 +479,8 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
   };
   const focuses: any[] = [];
   unsubscribe = ui.onOpenRequestLog((focus: object) => { focuses.push(focus); log(focus); });
-  assert.equal(rows().length, 2);
+  assert.equal(rows().length, 4);
+  assert.doesNotMatch(text(rows()[3]), /identity:/);
   assert.match(text(rows()[0]), /ChatGPT · m\*{3}@example.com/);
   assert.ok(!nodes(rows()[0]).some(n => n.props.title?.includes("me@example.com")));
   for (const row of rows()) row.props.onClick();
@@ -479,13 +491,16 @@ test("用量快速切换只接纳最后一次结果，点明细按时间和准�
   assert.deepEqual(focuses, [
     { range: "30d", relayId: "relay-a", relayLabel: "ChatGPT · m***@example.com" },
     { range: "30d", relayUnknown: true, relayLabel: "未知" },
+    { range: "30d", relayId: oldLogin, relayLabel: "ChatGPT · a***@example.com" },
+    { range: "30d", relayId: newLogin, relayLabel: "sub" },
     { range: "30d", model: "model-a" }, { range: "30d", agent: "claude" },
   ]);
   assert.ok(requests.every(args => args.sinceMs > 0));
   log({});
   log({ relayId: "", relayUnknown: true });
   assert.deepEqual(requests.map(r => [r.relayId, r.relayUnknown, r.model, r.agent]), [
-    ["relay-a", false, null, null], [null, true, null, null], [null, false, "model-a", null],
+    ["relay-a", false, null, null], [null, true, null, null],
+    [oldLogin, false, null, null], [newLogin, false, null, null], [null, false, "model-a", null],
     [null, false, null, "claude"], [null, false, null, null], [null, true, null, null],
   ]);
 });

@@ -11,7 +11,7 @@ type DisplayableSkill = GroupableSkill & {
   locations?: Array<{ rootKind: string; updateAvailable?: boolean }>;
   safeDisableAgents?: string[];
 };
-type SkillGroupStorage = Record<string, unknown> & {
+export type SkillGroupStorage = Record<string, unknown> & {
   names: string[];
   assignments: Record<string, string>;
   assignmentsByIdentity: Record<string, string>;

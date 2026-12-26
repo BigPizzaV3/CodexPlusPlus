@@ -18,16 +18,16 @@ export type Language = "zh" | "zh-TW" | "en";
 
 const STORAGE_KEY = "codex-plus-lang";
 
-function resolveInitialLanguage(): Language {
+function storedLanguage(): Language | null {
   try {
     const stored = window.localStorage.getItem(STORAGE_KEY);
     return stored === "en" || stored === "zh-TW" ? stored : "zh";
   } catch {
-    return "zh";
+    return null;
   }
 }
 
-let LANG: Language = resolveInitialLanguage();
+let LANG: Language = storedLanguage() ?? "zh";
 let languageRequest = 0;
 const listeners = new Set<() => void>();
 // 词典只在用到时才加载（几百 KB 的源码）：中文用户、托盘面板不再解析它们。
@@ -96,17 +96,26 @@ export function intlLocale(): string {
 }
 
 /** 原地切换（先加载词典再通知界面），绝不把包含凭据的表单草稿写入浏览器存储。 */
-export async function setLanguage(language: Language): Promise<void> {
+export async function setLanguage(language: Language, persist = true): Promise<void> {
   // 选回当前语言也要取消在途的切换，防止慢到的词典覆盖最后一次选择。
   const request = ++languageRequest;
   if (LANG === language) return;
   await loadLanguagePack(language);
   if (request !== languageRequest) return;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, language);
-  } catch {
-    // 存储不可用时仍允许本窗口切换语言。
+  if (persist) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, language);
+    } catch {
+      // 存储不可用时仍允许本窗口切换语言。
+    }
   }
   LANG = language;
   for (const listener of listeners) listener();
+}
+
+/** 已打开的托盘窗口可能错过隐藏期间的通知，显示时重新核对；不回写主窗口的选择。 */
+export async function syncStoredLanguage(key?: string | null): Promise<void> {
+  if (key != null && key !== STORAGE_KEY) return;
+  const language = storedLanguage();
+  if (language) await setLanguage(language, false);
 }

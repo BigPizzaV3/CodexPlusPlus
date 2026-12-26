@@ -99,11 +99,13 @@ test("开关仅通过管理器命令保存，插件生成只在补丁版启动�
   assert.doesNotMatch(read("crates/codex-plus-core/src/routes.rs"), /set_extensions_enabled|claude_localization_set_extensions/);
 });
 
-test("重建本地管理器时保留客户端持有的 Claude 拓展 MCP", () => {
+test("重建本地管理器时保留客户端持有的 Claude 拓展 MCP", async () => {
   const relaunch = read("scripts/relaunch-local.mjs");
-  const flags = relaunch.match(/const CLIENT_OWNED_FLAGS = \[([\s\S]*?)\];/)?.[1];
-  assert.ok(flags);
-  assert.match(flags, /"--codex-plus-claude-extension-mcp"/);
-  assert.match(flags, /"--codex-plus-extension-mcp"/);
-  assert.match(relaunch, /!CLIENT_OWNED_FLAGS\.some/);
+  assert.match(relaunch, /stopOldInstance\(bundleBinary\)/);
+  const { isManagerCommand } = await import(new URL("../../../scripts/local-build-processes.mjs", import.meta.url).href);
+  const binary = "/local build/Codex++.app/Contents/MacOS/codex-plus-plus";
+  assert.equal(isManagerCommand(binary, binary), true);
+  for (const flag of ["--codex-plus-claude-extension-mcp", "--codex-plus-extension-mcp"]) {
+    assert.equal(isManagerCommand(binary, binary + " " + flag), false);
+  }
 });

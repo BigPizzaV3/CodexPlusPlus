@@ -440,65 +440,66 @@ pub fn codex_user_agent(version: &str) -> String {
     format!("codex_cli_rs/{version} ({os}; {arch}) {terminal}")
 }
 
+fn response_events(mut rest: &[u8]) -> impl Iterator<Item = (String, Value)> {
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let end = crate::protocol_proxy::sse_framing::next_sse_boundary_bytes(rest, 0)
+                .unwrap_or(rest.len());
+            let (block, tail) = rest.split_at(end);
+            rest = tail;
+            if let Some(event) = super::chat_outbound::parse_sse_block(block) {
+                return Some(event);
+            }
+        }
+        None
+    })
+}
+
 /// 把一段 Responses SSE 里 `response.completed`（或 `response.incomplete`）携带的完整响应取出来；
 /// 后端只给流式结果，客户端要非流式时用它拼回 JSON。
 pub fn responses_json_from_sse(body: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(body);
-    let mut rest = text.as_ref();
     let mut last = None;
-    while !rest.is_empty() {
-        let (len, delimiter) =
-            crate::protocol_proxy::sse_framing::next_sse_boundary(rest).unwrap_or((rest.len(), 0));
-        let block = &rest[..len];
-        rest = &rest[len + delimiter..];
-        let data = block
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        let event = value.get("type").and_then(Value::as_str).or_else(|| {
-            block
-                .lines()
-                .find_map(|line| line.strip_prefix("event:").map(str::trim))
-        });
-        if matches!(event, Some("response.failed" | "error")) {
-            let mut response = value.get("response").cloned().unwrap_or_else(|| json!({}));
-            if !response.is_object() {
-                response = json!({});
+    for (kind, mut value) in response_events(body) {
+        match kind.as_str() {
+            "response.failed" | "error" => {
+                let mut response = value["response"].take();
+                if !response.is_object() {
+                    response = json!({});
+                }
+                response["status"] = json!("failed");
+                if response["error"].is_null() {
+                    response["error"] = value.get("error").cloned().unwrap_or(value);
+                }
+                return Some(response);
             }
-            response["status"] = json!("failed");
-            if response["error"].is_null() {
-                response["error"] = value.get("error").cloned().unwrap_or(value);
+            "response.completed" | "response.incomplete" if value["response"].is_object() => {
+                let mut response = value["response"].take();
+                if response["service_tier"].is_null()
+                    && let Some(tier) = value["service_tier"].as_str()
+                {
+                    response["service_tier"] = json!(tier);
+                }
+                last = Some(response);
             }
-            return Some(response);
-        }
-        if matches!(
-            event,
-            Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(response) = value
-            .get("response")
-            .filter(|response| response.is_object())
-        {
-            let mut response = response.clone();
-            if event == Some("response.incomplete") && response["status"].is_null() {
-                response["status"] = json!("incomplete");
-            }
-            if response["service_tier"].is_null()
-                && let Some(tier) = value["service_tier"].as_str()
-            {
-                response["service_tier"] = json!(tier);
-            }
-            last = Some(response);
+            _ => {}
         }
     }
-    last
+    let mut response = last?;
+    if response["output"].as_array().is_none_or(Vec::is_empty)
+        && super::chat_outbound::response_failure(&response).is_none()
+    {
+        match super::responses_output::ResponseOutput::recover_items(
+            response_events(body), response["status"] == "incomplete",
+        ) {
+            Ok(items) if !items.is_empty() => response["output"] = Value::Array(items),
+            Ok(_) => {}
+            Err(message) => {
+                response["status"] = json!("failed");
+                response["error"] = json!({"message":message});
+            }
+        }
+    }
+    Some(response)
 }
 
 /// 「用 ChatGPT 登录」（ChatGPT API 订阅）不接受的 Responses 字段。`previous_response_id` 也去掉：
@@ -536,16 +537,21 @@ const API_HOSTED_TOOLS: &[&str] = &[
 
 /// 发往 api.openai.com 的 ChatGPT API 订阅请求：不存储、只流式，去掉不接受的字段和托管工具，
 /// `system` 消息改成 `developer`。与 Codex 订阅不同，指令保留 Agent 自己的。
-pub fn adapt_api_request(body: &mut Value) {
-    adapt_api_request_for_transport(body, false);
+pub fn adapt_api_request(body: &mut Value) -> anyhow::Result<()> {
+    adapt_api_request_for_transport(body, false)
 }
 
 /// 同 [`adapt_api_request`]；WS 增量续接保留 `previous_response_id`（同一连接上的前文由上游保留）。
-pub fn adapt_api_request_for_transport(body: &mut Value, websocket: bool) {
+pub fn adapt_api_request_for_transport(body: &mut Value, websocket: bool) -> anyhow::Result<()> {
     let Some(object) = body.as_object_mut() else {
-        return;
+        return Ok(());
     };
     let continuation = websocket_continuation(object, websocket);
+    // WS 续接若省略声明，可沿用上一轮的函数。显式提交的工具仍按本轮实际保留项检查。
+    let inherits_tools = continuation && !object.contains_key("tools")
+        && !object.get("input").and_then(Value::as_array).is_some_and(|items| {
+            items.iter().any(|item| item["type"] == "additional_tools")
+        });
     for key in API_REJECTED_FIELDS {
         if continuation && *key == "previous_response_id" {
             continue;
@@ -632,7 +638,6 @@ pub fn adapt_api_request_for_transport(body: &mut Value, websocket: bool) {
             object.insert("prompt_cache_key".to_string(), Value::String(key));
         }
     }
-    remove_disabled_tools(object);
     if let Some(Value::Array(tools)) = object.get_mut("tools") {
         tools.retain(|tool| !is_hosted_tool(tool));
         if tools.is_empty() {
@@ -642,6 +647,12 @@ pub fn adapt_api_request_for_transport(body: &mut Value, websocket: bool) {
             }
         }
     }
+    let has_tools = inherits_tools || crate::protocol_proxy::response_tool_declarations(object).next().is_some();
+    if let Some(choice) = object.get_mut("tool_choice") {
+        crate::protocol_proxy::filter_tool_choice(choice, has_tools, is_hosted_tool)?;
+    }
+    remove_disabled_tools(object);
+    Ok(())
 }
 
 fn is_hosted_tool(tool: &Value) -> bool {
@@ -670,7 +681,7 @@ mod tests {
                         "tools":[function], "input":[{"type":"additional_tools","tools":[function]}],
                     });
                     if api {
-                        adapt_api_request_for_transport(&mut body, websocket);
+                        adapt_api_request_for_transport(&mut body, websocket).unwrap();
                     } else {
                         adapt_request_for_transport(&mut body, None, websocket);
                     }
@@ -694,6 +705,45 @@ mod tests {
     }
 
     #[test]
+    fn api_hosted_tools_cannot_leave_a_dangling_or_weakened_choice() {
+        let image = json!({"type":"image_generation"});
+        let read = json!({"type":"function","name":"read"});
+        for websocket in [false, true] {
+            for choice in [
+                image.clone(),
+                json!("required"),
+                json!({"type":"allowed_tools","mode":"required","tools":[image]}),
+            ] {
+                let mut request = json!({"tools":[image],"tool_choice":choice});
+                if choice.is_object() {
+                    request["tools"] = json!([image, read]);
+                }
+                let error = adapt_api_request_for_transport(&mut request, websocket).unwrap_err();
+                assert!(error.is::<crate::protocol_proxy::UnsupportedToolChoice>());
+            }
+            let mut request = json!({
+                "input":[{"type":"additional_tools","tools":[read, image]}],
+                "tool_choice":{"type":"allowed_tools","mode":"required","tools":[image,read]},
+            });
+            adapt_api_request_for_transport(&mut request, websocket).unwrap();
+            assert_eq!(request["tool_choice"]["tools"], json!([read]));
+            assert_eq!(request["tool_choice"]["mode"], "required");
+            request["tool_choice"] = json!({"type":"allowed_tools","mode":"auto","tools":[image]});
+            adapt_api_request_for_transport(&mut request, websocket).unwrap();
+            assert_eq!(request["tool_choice"], "none");
+            assert_eq!(request["input"], json!([]));
+        }
+        let mut continuation = json!({
+            "previous_response_id":"resp_fixture",
+            "tool_choice":{"type":"function","name":"read"}
+        });
+        adapt_api_request_for_transport(&mut continuation, true).unwrap();
+        assert_eq!(continuation["tool_choice"]["name"], "read");
+        continuation["tool_choice"] = json!({"type":"image_generation"});
+        assert!(adapt_api_request_for_transport(&mut continuation, true).is_err());
+    }
+
+    #[test]
     fn api_requests_keep_own_instructions_and_drop_hosted_tools() {
         let mut body = json!({
             "model": "gpt-6.1-sol",
@@ -709,7 +759,7 @@ mod tests {
             "tools": [{ "type": "web_search" }, { "type": "code_interpreter" }, { "type": "function", "name": "f" }],
             "tool_choice": "auto"
         });
-        adapt_api_request(&mut body);
+        adapt_api_request(&mut body).unwrap();
         assert_eq!(
             body["instructions"], "You are Grok.",
             "指令保留 Agent 自己的"
@@ -735,7 +785,7 @@ mod tests {
 
         let mut only_hosted =
             json!({ "input": "hi", "tools": [{ "type": "mcp" }], "tool_choice": "auto" });
-        adapt_api_request(&mut only_hosted);
+        adapt_api_request(&mut only_hosted).unwrap();
         assert!(only_hosted.get("tools").is_none());
         assert!(only_hosted.get("tool_choice").is_none());
         assert_eq!(only_hosted["input"][0]["content"][0]["text"], "hi");
@@ -755,7 +805,7 @@ mod tests {
                 { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "test3" }] }
             ]
         });
-        adapt_api_request(&mut body);
+        adapt_api_request(&mut body).unwrap();
         let types: Vec<&str> = body["input"]
             .as_array()
             .unwrap()
@@ -773,12 +823,12 @@ mod tests {
         let mut bare = json!({
             "input": [{ "type": "configuration_update", "reasoning": { "effort": "xhigh" } }]
         });
-        adapt_api_request(&mut bare);
+        adapt_api_request(&mut bare).unwrap();
         assert_eq!(bare["reasoning"], json!({ "effort": "xhigh" }));
         assert_eq!(bare["input"], json!([]));
 
         let mut untouched = json!({ "reasoning": { "effort": "low" }, "input": "hi" });
-        adapt_api_request(&mut untouched);
+        adapt_api_request(&mut untouched).unwrap();
         assert_eq!(untouched["reasoning"], json!({ "effort": "low" }));
     }
 
@@ -881,10 +931,10 @@ mod tests {
 
         // ChatGPT API 订阅通道同理。
         let mut api = continuation();
-        adapt_api_request_for_transport(&mut api, true);
+        adapt_api_request_for_transport(&mut api, true).unwrap();
         assert_eq!(api["previous_response_id"], "resp_with_task");
         let mut api_http = continuation();
-        adapt_api_request_for_transport(&mut api_http, false);
+        adapt_api_request_for_transport(&mut api_http, false).unwrap();
         assert!(api_http.get("previous_response_id").is_none());
     }
 

@@ -7,6 +7,8 @@
 use anyhow::Context;
 use serde_json::{Value, json};
 
+use crate::protocol_proxy::sse_framing::{next_sse_boundary_bytes, responses_event_type, strip_sse_field};
+
 /// 单次调用的最长等待。
 const LLM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -48,8 +50,8 @@ fn input_items(input: &Value) -> anyhow::Result<Vec<Value>> {
 /// 当前 Codex 配置里的默认模型。
 fn default_model() -> Option<String> {
     let text = std::fs::read_to_string(crate::codex_home::default_codex_home_dir().join("config.toml")).ok()?;
-    let document = text.parse::<toml_edit::DocumentMut>().ok()?;
-    document.get("model").and_then(|item| item.as_str()).map(str::to_string)
+    let model = crate::model_catalog::effective_config_model(&text);
+    (!model.is_empty()).then_some(model)
 }
 
 /// 拼请求体：`{ model?, input, instructions?, reasoningEffort?, maxOutputTokens?, temperature? }`。
@@ -104,19 +106,94 @@ pub fn request_body(params: &Value, fallback_model: Option<String>) -> anyhow::R
     Ok(body)
 }
 
+/// data 字段可以跨多行。与代理共用分帧及字段拼接，event 字段补足省略的 type。
+fn sse_event(block: &[u8]) -> Option<Value> {
+    let block = std::str::from_utf8(block).ok()?;
+    let data = crate::protocol_proxy::extract_sse_data(block)?;
+    if data.trim() == "[DONE]" {
+        return Some(Value::String("[DONE]".into()));
+    }
+    let mut event = serde_json::from_str::<Value>(&data).ok()?;
+    if event.is_object() {
+        let name = block.lines()
+            .filter_map(|line| strip_sse_field(line, "event"))
+            .next_back()
+            .map(str::trim);
+        if let Some(kind) = event["type"].as_str().or(name) {
+            let status = event.get("response").unwrap_or(&event)["status"].as_str();
+            let normalized = responses_event_type(kind, name, status);
+            if event["type"].as_str() != Some(normalized) {
+                event["type"] = json!(normalized);
+            }
+        }
+    }
+    Some(event)
+}
+
+#[derive(Default)]
+enum ReplyEnd {
+    #[default]
+    Interrupted,
+    Complete,
+    Incomplete(String),
+    Failed(Value),
+}
+
+impl ReplyEnd {
+    fn observe(&mut self, event: &Value, whole: bool) {
+        let response = event.get("response").unwrap_or(event);
+        let status = response["status"].as_str();
+        let kind = responses_event_type(event["type"].as_str().unwrap_or_default(), None, status);
+        let error = response.get("error").or_else(|| event.get("error")).filter(|value| !value.is_null());
+        if matches!(kind, "response.failed" | "error") || status == Some("failed") || error.is_some() {
+            *self = Self::Failed(error.unwrap_or(event).clone());
+            return;
+        }
+        // 供应商可能在截断/失败之后再发 usage 和 [DONE]，后续标记不能把它改回成功。
+        if matches!(self, Self::Failed(_) | Self::Incomplete(_)) {
+            return;
+        }
+        if kind == "response.incomplete" || matches!(status, Some("incomplete" | "cancelled" | "canceled")) {
+            let reason = response.pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| match status {
+                    Some("cancelled" | "canceled") => "cancelled",
+                    _ => "incomplete",
+                });
+            *self = Self::Incomplete(reason.to_owned());
+            return;
+        }
+        if kind == "response.completed" || status == Some("completed") || event == "[DONE]"
+            || (whole && (event["object"] == "response" || event["choices"].is_array()) && status.is_none())
+        {
+            *self = Self::Complete;
+        }
+        for choice in event["choices"].as_array().into_iter().flatten() {
+            if let Some(reason) = choice["finish_reason"].as_str().filter(|reason| !reason.is_empty()) {
+                if matches!(reason, "length" | "content_filter" | "max_tokens") {
+                    *self = Self::Incomplete(reason.to_owned());
+                    return;
+                }
+                *self = Self::Complete;
+            }
+        }
+    }
+}
+
 /// 从上游回复里取文字：Responses / Chat Completions，流式（SSE）或整段 JSON。
+
 pub fn parse_reply(bytes: &[u8]) -> Value {
-    let text = String::from_utf8_lossy(bytes);
     let mut out = String::new();
     let mut completed: Option<String> = None;
     let mut usage = Value::Null;
     let mut model = Value::Null;
-    let mut error = Value::Null;
+    let mut end = ReplyEnd::default();
     // 工具调用：Responses 的 function_call 条目，或 Chat 的 tool_calls（流式按 index 拼参数）。
     let mut calls: Vec<Value> = Vec::new();
     let mut chat_calls: std::collections::BTreeMap<u64, (String, String, String)> = std::collections::BTreeMap::new();
     let mut reasoning = String::new();
-    let mut absorb = |event: &Value, out: &mut String| {
+    let mut absorb = |event: &Value, whole: bool| {
+        end.observe(event, whole);
         let mut push_call = |item: &Value| {
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
                 let call_id = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -128,7 +205,9 @@ pub fn parse_reply(bytes: &[u8]) -> Value {
         if event.get("type").and_then(Value::as_str) == Some("response.output_item.done") {
             push_call(&event["item"]);
         }
-        if let Some(Some(delta)) = (event.get("type").and_then(Value::as_str) == Some("response.reasoning_summary_text.delta")).then(|| event["delta"].as_str()) {
+        if matches!(event["type"].as_str(), Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta"))
+            && let Some(delta) = event["delta"].as_str()
+        {
             reasoning.push_str(delta);
         }
         for item in event.pointer("/response/output").and_then(Value::as_array).into_iter().flatten() {
@@ -155,28 +234,18 @@ pub fn parse_reply(bytes: &[u8]) -> Value {
                 }
             }
         }
-        if let Some(found) = event.get("model").filter(|value| value.is_string()) {
+        let response = event.get("response").unwrap_or(event);
+        if let Some(found) = response.get("model").or_else(|| event.get("model")).filter(|value| value.is_string()) {
             model = found.clone();
         }
-        if let Some(found) = event.get("usage").filter(|value| !value.is_null()) {
+        if let Some(found) = response.get("usage").or_else(|| event.get("usage")).filter(|value| !value.is_null()) {
             usage = found.clone();
         }
-        match event.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta") => out.push_str(event["delta"].as_str().unwrap_or_default()),
-            Some("response.completed" | "response.done") => {
-                let response = &event["response"];
-                if let Some(found) = response.get("usage").filter(|value| !value.is_null()) {
-                    usage = found.clone();
-                }
-                if let Some(found) = response.get("model").filter(|value| value.is_string()) {
-                    model = found.clone();
-                }
-                completed = Some(output_text(response));
-            }
-            Some("response.failed" | "error") => {
-                error = event.get("response").and_then(|response| response.get("error")).or_else(|| event.get("error")).cloned().unwrap_or_else(|| event.clone());
-            }
-            _ => {}
+        if event["type"] == "response.output_text.delta" {
+            out.push_str(event["delta"].as_str().unwrap_or_default());
+        }
+        if response["output"].is_array() {
+            completed = Some(output_text(response));
         }
         // Chat Completions：流式 delta 或整段 message。
         for choice in event.get("choices").and_then(Value::as_array).into_iter().flatten() {
@@ -186,33 +255,39 @@ pub fn parse_reply(bytes: &[u8]) -> Value {
                 out.push_str(content);
             }
         }
-        // 整段的错误体：`{ error: {...} }`。
-        if event.get("type").is_none() {
-            if let Some(found) = event.get("error").filter(|value| !value.is_null()) {
-                error = found.clone();
-            }
-        }
-        // 非流式的 Responses 对象。
-        if event.get("object").and_then(Value::as_str) == Some("response") {
-            completed = Some(output_text(event));
-        }
     };
-    if let Ok(whole) = serde_json::from_str::<Value>(text.trim()) {
-        absorb(&whole, &mut out);
+    if let Ok(whole) = serde_json::from_slice::<Value>(bytes) {
+        absorb(&whole, true);
     } else {
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
-            if data == "[DONE]" {
-                continue;
+        let mut start = 0;
+        while start < bytes.len() {
+            let next = next_sse_boundary_bytes(bytes, start).unwrap_or(bytes.len());
+            if let Some(event) = sse_event(&bytes[start..next]) {
+                absorb(&event, false);
             }
-            if let Ok(event) = serde_json::from_str::<Value>(data) {
-                absorb(&event, &mut out);
-            }
+            start = next;
         }
     }
     let text = completed.filter(|text| !text.is_empty()).unwrap_or(out);
     calls.extend(chat_calls.into_values().map(|(id, name, arguments)| json!({ "callId": id, "name": name, "arguments": arguments })));
-    let mut reply = json!({ "text": text, "model": model, "usage": usage, "error": error });
+    let mut reply = json!({ "text": text, "model": model, "usage": usage, "error": null });
+    match end {
+        ReplyEnd::Complete => reply["status"] = json!("completed"),
+        ReplyEnd::Failed(error) => {
+            reply["status"] = json!("failed");
+            reply["error"] = error;
+        }
+        ReplyEnd::Incomplete(reason) => {
+            reply["status"] = json!("incomplete");
+            reply["incomplete"] = json!(true);
+            reply["incompleteReason"] = json!(reason);
+        }
+        ReplyEnd::Interrupted => {
+            reply["status"] = json!("interrupted");
+            reply["incomplete"] = json!(true);
+            reply["incompleteReason"] = json!("unexpected_eof");
+        }
+    }
     if !calls.is_empty() {
         reply["toolCalls"] = json!(calls);
     }
@@ -234,7 +309,7 @@ fn output_text(response: &Value) -> String {
         .join("")
 }
 
-/// 流式回复的增量解析：按行切 SSE（字节可能在任意处断开，攒到换行再解码），
+/// 流式回复的增量解析：按空行切 SSE（字节可能在任意处断开，攒到事件完整再解码），
 /// 每个 `data:` 事件里的文字 / 推理增量交出来（Responses 与 Chat Completions 都认）。
 #[derive(Debug, Default)]
 pub struct SseDeltas {
@@ -244,19 +319,19 @@ pub struct SseDeltas {
 impl SseDeltas {
     /// 喂一段字节，返回这段里完整事件的增量：`{ "type": "text" | "reasoning", "text": ... }`。
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Value> {
+        // 上一块只可能留下缺少最后一个换行的边界，长事件不用从头反复扫描。
+        let mut from = self.buffer.len().saturating_sub(2);
         self.buffer.extend_from_slice(bytes);
         let mut deltas = Vec::new();
-        while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
-            if data == "[DONE]" {
-                continue;
-            }
-            if let Ok(event) = serde_json::from_str::<Value>(data) {
+        let mut start = 0;
+        while let Some(end) = next_sse_boundary_bytes(&self.buffer, from) {
+            if let Some(event) = sse_event(&self.buffer[start..end]) {
                 deltas.extend(event_deltas(&event));
             }
+            start = end;
+            from = end;
         }
+        self.buffer.drain(..start);
         deltas
     }
 }
@@ -289,14 +364,15 @@ pub async fn complete(params: &Value) -> anyhow::Result<Value> {
 /// 发一次请求，边收边把文字 / 推理增量交给 `on_delta`，结束后整理成与 [`complete`] 相同的回复。
 pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> anyhow::Result<Value> {
     let body = request_body(params, default_model())?;
+    let mut bytes = Vec::new();
+    let mut status = 0;
     let run = async {
         let mut response = crate::protocol_proxy::open_responses_proxy_request(&body.to_string(), Some("CodexPlusPlus/extension-llm")).await?;
-        let status = response.status_code;
+        status = response.status_code;
         let mut deltas = SseDeltas::default();
         // 代理预读的流开头要先处理，再接着读剩下的。
         let prefix = std::mem::take(&mut response.stream_prefix);
-        let mut bytes = Vec::new();
-        let mut feed = |chunk: &[u8], bytes: &mut Vec<u8>| {
+        let mut feed = |chunk: &[u8]| {
             bytes.extend_from_slice(chunk);
             if (200..300).contains(&status) {
                 for delta in deltas.push(chunk) {
@@ -304,21 +380,28 @@ pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> a
                 }
             }
         };
-        feed(&prefix, &mut bytes);
+        feed(&prefix);
         if let Some(buffered) = response.buffered_body.take() {
-            feed(&buffered, &mut bytes);
+            feed(&buffered);
         } else if let Some(mut upstream) = response.response.take() {
             while let Some(chunk) = upstream.chunk().await? {
-                feed(&chunk, &mut bytes);
+                feed(&chunk);
             }
         }
-        anyhow::Ok((status, bytes))
+        anyhow::Ok(())
     };
-    let (status, bytes) = crate::extension_gateway::EXTENSIONS_ALREADY_APPLIED
-        .scope(true, tokio::time::timeout(LLM_TIMEOUT, run))
-        .await
-        .context("模型调用超时")??;
-    let reply = parse_reply(&bytes);
+    let received = crate::extension_gateway::with_internal_llm(tokio::time::timeout(LLM_TIMEOUT, run)).await;
+    let interruption = match received {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) if bytes.is_empty() => return Err(error),
+        Err(_) if bytes.is_empty() => anyhow::bail!("模型调用超时"),
+        Ok(Err(_)) => Some("read_error"),
+        Err(_) => Some("timeout"),
+    };
+    let mut reply = parse_reply(&bytes);
+    if reply["status"] == "interrupted" && let Some(reason) = interruption {
+        reply["incompleteReason"] = json!(reason);
+    }
     if !(200..300).contains(&status) || !reply["error"].is_null() {
         let detail = match &reply["error"] {
             Value::Null => String::from_utf8_lossy(&bytes[..bytes.len().min(400)]).to_string(),
@@ -327,7 +410,6 @@ pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> a
         };
         anyhow::bail!("模型调用失败（HTTP {status}）：{detail}");
     }
-    let mut reply = reply;
     if reply["model"].is_null() {
         reply["model"] = body["model"].clone();
     }
@@ -339,7 +421,7 @@ pub async fn stream(params: &Value, mut on_delta: impl FnMut(Value) + Send) -> a
 pub fn list_models() -> anyhow::Result<Value> {
     let home = crate::codex_home::default_codex_home_dir();
     let text = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
-    let document = text.parse::<toml_edit::DocumentMut>().unwrap_or_default();
+    let document = crate::model_catalog::effective_config(&text).unwrap_or_default();
     let mut models = Vec::new();
     if let Some(catalog) = document.get("model_catalog_json").and_then(|item| item.as_str()) {
         let path = std::path::Path::new(catalog);
@@ -357,7 +439,12 @@ pub fn list_models() -> anyhow::Result<Value> {
             }
         }
     }
-    let current = document.get("model").and_then(|item| item.as_str()).map(str::to_string);
+    let current = document
+        .get("model")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
     if let Some(current) = &current {
         if !models.iter().any(|model| model["id"] == current.as_str()) {
             models.insert(0, json!({ "id": current, "name": Value::Null, "contextWindow": Value::Null }));
@@ -368,7 +455,9 @@ pub fn list_models() -> anyhow::Result<Value> {
 
 /// 桥接路由 `/extensions/llm/complete`。
 pub async fn route_complete(payload: &Value) -> anyhow::Result<Value> {
-    Ok(json!({ "status": "ok", "result": complete(payload).await? }))
+    let result = complete(payload).await?;
+    let status = if result["incomplete"] == true { result["status"].as_str().unwrap_or("incomplete") } else { "ok" };
+    Ok(json!({ "status": status, "result": result }))
 }
 
 /// 桥接路由 `/extensions/llm/models`。

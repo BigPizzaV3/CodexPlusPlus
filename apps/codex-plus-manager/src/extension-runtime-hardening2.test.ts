@@ -293,6 +293,99 @@ describe("内置服务的订阅随拓展实例卸载撤销", () => {
     assert.equal(k.calls("/extensions/history").length, before, "卸载后不再轮询");
   });
 
+  it("第 21 个旧会话进入列表只补发新事件，工具结果按会话和非空调用号配对一次", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1800000000000 });
+    const sessions = Array.from({ length: 21 }, (_, i) => ({ id: "s" + i, createdAt: 100, updatedAt: 200 }));
+    const logs = new Map<string, any[]>();
+    for (const { id } of sessions) logs.set(id, [{ seq: 0, type: "turn/aborted", time: new Date(100000).toISOString() }]);
+    const k = harness({ bridge: (_path, { method, params }) => {
+      if (method === "listSessions") return { result: sessions.slice(0, params.limit) };
+      const events = logs.get(params.id || params.sessionId)!;
+      if (method === "listEvents") {
+        const { fromEnd, offset, limit } = params.options;
+        return { result: fromEnd ? events.slice(-limit) : events.slice(offset, offset + limit) };
+      }
+      return { result: events.slice(params.seq, params.seq + params.limit) };
+    } });
+    let tick!: () => Promise<void>;
+    k.window.__codexPlusReadScheduler = { watch(fn: typeof tick) { tick = fn; return { stop() {} }; }, active: () => true, noteTurn() {} };
+    const seen: string[] = [];
+    const notices: string[] = [];
+    const results: unknown[] = [];
+    const ctx = k.runScript(k, (ctx: any) => {
+      ctx.on("session/event", (event: any, meta: any) => seen.push(meta.sessionId + ":" + event.seq));
+      ctx.on("agent/created", ({ agent }: any) => notices.push("created:" + agent.id));
+      ctx.on("agent/error", ({ agent }: any) => notices.push("error:" + agent.id));
+      ctx.on("tools/result", (call: any) => results.push([call.agent.id, call.name, call.arguments]));
+    });
+    const advance = async () => { t.mock.timers.tick(7000); await tick(); };
+    for (let i = 0; i < 20; i++) await advance();
+    const append = (id: string, type: string, callId: string) => {
+      const events = logs.get(id)!;
+      events.push({ seq: events.length, time: new Date().toISOString(), type, data: { callId, name: "tool-" + id, input: JSON.stringify({ id }) } });
+      sessions.find((session) => session.id === id)!.updatedAt++;
+    };
+    sessions.unshift(sessions.pop()!);
+    for (const id of ["s20", "s0"]) append(id, "tool/call", "same");
+    await advance();
+    assert.deepEqual(seen, ["s20:1", "s0:1"]);
+    assert.deepEqual(notices, []);
+    for (const id of ["s20", "s0"]) append(id, "tool/result", "same");
+    append("s0", "tool/result", "same");
+    append("s0", "tool/call", "");
+    append("s0", "tool/result", "");
+    append("s0", "tool/call", "pending");
+    append("s0", "turn/complete", "");
+    append("s0", "tool/result", "pending");
+    sessions.unshift({ id: "new", createdAt: Date.now() / 1000, updatedAt: 400 });
+    logs.set("new", [{ seq: 0, type: "turn/start" }]);
+    await advance();
+    assert.deepEqual(notices, ["created:new"]);
+    assert.ok(seen.includes("new:0"));
+    assert.deepEqual(results, [
+      ["s20", "tool-s20", { id: "s20" }], ["s0", "tool-s0", { id: "s0" }],
+      ["s0", "", undefined], ["s0", "", undefined], ["s0", "", undefined],
+    ]);
+    ctx.dispose();
+  });
+
+  it("单会话订阅识别日志截短和等长替换，按订阅时间续读并报告中断位置", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1800000000000 });
+    const old = new Date(Date.now() - 100000).toISOString();
+    let events = Array.from({ length: 100 }, (_, seq) => ({ seq, time: old }));
+    const k = harness({ bridge: (_path, { method, params }) => {
+      const tail = events.length;
+      if (method === "listEvents") {
+        const { fromEnd, offset, limit } = params.options;
+        if (!fromEnd) return { result: events.slice(offset, offset + limit) };
+        return { result: { tail, events: events.slice(-1), anchor: events.at(-1)?.time } };
+      }
+      const { seq, anchor } = params;
+      const reset = anchor != null && anchor !== events[seq - 1]?.time;
+      return { result: { tail, reset, anchor: events.at(-1)?.time, events: reset ? [] : events.slice(seq) } };
+    } });
+    k.installBuiltins();
+    const seen: number[] = [];
+    const resets: unknown[] = [];
+    const query = k.services.get("sessionQuery")!.value;
+    const stop = query.observeSession("s", (event: any) => seen.push(event.seq), {
+      intervalMs: 500, onReset: (reset: unknown) => resets.push(reset),
+    });
+    const advance = async () => { t.mock.timers.tick(500); await flush(); };
+    await flush();
+    events = [events[0], { seq: 1, time: new Date().toISOString() }];
+    await advance();
+    await advance();
+    events = [events[0], { seq: 1, time: new Date().toISOString() }];
+    await advance();
+    await advance();
+    events.push({ seq: 2, time: new Date().toISOString() });
+    await advance();
+    stop();
+    assert.deepEqual(seen, [1, 1, 2]);
+    assert.deepEqual(resets, [{ sessionId: "s", fromSeq: 100, nextSeq: 1 }, { sessionId: "s", fromSeq: 2, nextSeq: 1 }]);
+  });
+
   it("locale.register：经 ctx.get 登记的词条随卸载撤销", () => {
     const k = harness();
     k.installBuiltins();
@@ -715,6 +808,166 @@ describe("拓展作用域的配置和后台寿命", () => {
     complete();
     await flush();
     assert.deepEqual(seen, ["apply", "cleanup", "apply"]);
+  });
+});
+
+describe("异步回调和订阅只归发起它们的实例", () => {
+  it("重载后旧 apply 不能发布服务、启动子作用域或定时器，旧拒绝不写入新脚本", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const k = harness();
+    new Function("window", userScriptsRuntimeSource)(k.window);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const seen: string[] = [];
+    const old = k.runScript(k, async (ctx: any) => {
+      await gate;
+      ctx.provide("lateService", "旧服务");
+      ctx.inject([], () => seen.push("子作用域"));
+      ctx.setTimeout(() => seen.push("定时器"), 1)();
+      ctx.setInterval(() => seen.push("定时器"), 1);
+      ctx.effect(() => () => { throw new Error("旧清理失败"); });
+      throw new Error("旧初始化请求失败");
+    });
+    assert.equal(k.window.__codexPlusUserScripts.prepareReload(), "scripts");
+    assert.equal(old.disposed, true);
+    k.runScript(k, () => {});
+    k.runScript(k, { inject: ["lateService"], apply(ctx: any) { seen.push(ctx.lateService); } }, "user:consumer");
+    release();
+    await flush();
+    t.mock.timers.tick(10);
+    assert.deepEqual(seen, []);
+    assert.equal(k.record().error, "");
+  });
+
+  it("依赖实例异步 apply 失败时回滚，只有依赖变更后才重试，过期拒绝不撤销新实例", async () => {
+    const k = harness();
+    const provide = () => k.create((ctx: any) => ctx.provide("dep", {}), { scriptKey: "user:provider" });
+    let provider = provide();
+    const reject: Array<(error: Error) => void> = [];
+    const fiber = k.runScript(k, { inject: ["dep"], async apply(ctx: any) {
+      ctx.provide("temporary", "hello");
+      await new Promise((_, fail) => reject.push(fail));
+    } });
+    const first = fiber.ctx;
+    reject[0](new Error("首次启动失败"));
+    await flush();
+    assert.equal(first.disposed, true);
+    assert.equal(fiber.state, "failed");
+    assert.equal(fiber.ctx, null);
+    assert.equal(k.services.has("temporary"), false);
+    assert.equal(reject.length, 1);
+    assert.match(k.record().error, /首次启动失败/);
+    provider.dispose();
+    provider = provide();
+    provider.dispose();
+    provide();
+    const current = fiber.ctx;
+    reject[1](new Error("过期失败"));
+    await flush();
+    assert.equal(fiber.state, "active");
+    assert.equal(fiber.ctx, current);
+    assert.equal(current.disposed, false);
+    assert.match(k.record().error, /首次启动失败/);
+    fiber.dispose();
+  });
+
+  it("ready 队列在每个回调执行前复核退订和卸载", async () => {
+    const k = harness();
+    const seen: string[] = [];
+    const ctx = k.runScript(k, () => {});
+    ctx.on("ready", () => seen.push("已退订"))();
+    k.runScript(k, (ctx: any) => {
+      let cancel!: () => void;
+      ctx.on("ready", () => cancel());
+      cancel = ctx.on("ready", () => seen.push("被前一项退订"));
+      ctx.on("ready", () => ctx.dispose());
+      ctx.on("ready", () => seen.push("已卸载"));
+    }, "user:another");
+    await flush();
+    assert.deepEqual(seen, []);
+  });
+
+  it("异步 ready、普通事件和定时器的拒绝各上报一次，迟到的事件错误不污染新加载", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const k = harness();
+    let reject!: (error: Error) => void;
+    const old = k.runScript(k, (ctx: any) => {
+      ctx.on("ready", async () => { throw new Error("ready rejected"); });
+      ctx.on("demo/event", async () => { throw new Error("event rejected"); });
+      ctx.on("later", () => new Promise((_, fail) => { reject = fail; }));
+      ctx.setTimeout(async () => { throw new Error("timer rejected"); }, 1);
+    });
+    k.emit("demo/event");
+    k.emit("later");
+    t.mock.timers.tick(1);
+    await flush();
+    const messages = k.window.__codexPlusExtensionFailures.map((entry: any) => entry.message.split("\n")[0]);
+    assert.equal(messages.length, 3);
+    assert.match(messages[0], /ready rejected/);
+    assert.match(messages[1], /event rejected/);
+    assert.match(messages[2], /timer rejected/);
+    assert.match(k.record().extensionError, /timer rejected/);
+    old.dispose();
+    k.runScript(k, () => {});
+    reject(new Error("旧事件"));
+    await flush();
+    assert.equal(k.record().error, "");
+  });
+
+  it("DOM、会话订阅和异步清理的错误归属实例脚本，重复监听只触发一次", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const target = new EventTarget();
+    const k = harness({ bridge: () => ({ result: [{ seq: 0, type: "turn/start" }] }) });
+    k.installBuiltins();
+    let receiver: unknown;
+    const listener = async function (this: unknown) {
+      receiver = this;
+      throw new Error("dom rejected");
+    };
+    const ctx = k.runScript(k, (ctx: any) => {
+      ctx.listen(target, "focus", listener);
+      ctx.listen(target, "focus", listener);
+      ctx.listen(target, "click", { async handleEvent() { throw new Error("object rejected"); } });
+      const query = ctx.get("sessionQuery");
+      query.observeAll(async () => { throw new Error("all rejected"); });
+      query.observeSession("s-1", async () => { throw new Error("single rejected"); }, { fromSeq: 0 });
+      ctx.on("dispose", async () => { throw new Error("dispose rejected"); });
+    });
+    target.dispatchEvent(new Event("focus"));
+    target.dispatchEvent(new Event("click"));
+    k.emit("session/event", [{ seq: 0 }, { sessionId: "s-1" }]);
+    await flush();
+    assert.equal(receiver, target);
+    await ctx.dispose();
+    target.dispatchEvent(new Event("focus"));
+    await flush();
+    const failures = k.window.__codexPlusExtensionFailures;
+    assert.equal(failures.length, 5);
+    for (const kind of ["dom", "object", "all", "single", "dispose"]) {
+      assert.ok(failures.some((item: any) => item.script_key === scriptKey && item.message.includes(kind + " rejected")), kind);
+    }
+  });
+
+  it("最后一个后台订阅退出后重订，从新队尾开始并丢弃旧长轮询的返回", async () => {
+    const replies: Array<(result: any) => void> = [];
+    const k = harness({ bridge: () => new Promise((resolve) => replies.push(resolve)) });
+    const seen: string[] = [];
+    const ctx = k.runScript(k, () => {});
+    const stop = ctx.backend.on("progress", (item: string) => seen.push(item));
+    replies[0]({ running: true, next: 10, events: [] });
+    await flush();
+    stop();
+    const cancel = ctx.backend.on("progress", (item: string) => seen.push(item));
+    replies[2]({ running: true, next: 11, events: [] });
+    replies[1]({ running: true, next: 11, events: [{ event: "progress", payload: "gap" }] });
+    await flush();
+    assert.deepEqual(k.calls("/extensions/backend/events").map(({ payload }) => payload.since), ["latest", 10, "latest", 11]);
+    replies[3]({ running: true, next: 12, events: [{ event: "progress", payload: "current" }] });
+    await flush();
+    cancel();
+    replies[4]({ running: true, next: 13, events: [{ event: "progress", payload: "late" }] });
+    await flush();
+    assert.deepEqual(seen, ["current"]);
   });
 });
 

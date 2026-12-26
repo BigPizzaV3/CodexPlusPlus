@@ -46,7 +46,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
             Ok(serde_json::to_value(result)?)
         }
         "qrStatus" => {
-            let result = commands::weixin_connect_qr_status().await;
+            let result = commands::weixin_connect_qr_status(payload["qrGeneration"].as_u64()).await;
             // 扫码确认后凭据已写进设置：通知管理器界面刷新。
             if result.payload.qr_status == "confirmed" {
                 codex_plus_core::settings::notify_external_settings_change();

@@ -40,7 +40,7 @@
     sessionManagerMessage: "",
   };
 
-  // 语音服务预设：只改端点、模型与 provider（默认端点与管理器 dictation-settings.ts 的默认值一致）。
+  // 语音服务预设：服务地址变化时由后端在同一次保存中解除旧密钥和环境变量的绑定。
   const codexPlusDictationPresets = {
     sensevoice: { provider: "sensevoice", baseUrl: "local://sensevoice", model: "SenseVoiceSmall (INT8)" },
     groq: { provider: "api", baseUrl: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" },
@@ -684,8 +684,29 @@
   /**
    * 服务每次更新一个后端字段，密钥只进入请求，本地只更新是否已配置。
    */
-  async function writeCodexPlusServiceSettings(localPatch, remotePatch, section) {
+  async function writeCodexPlusServiceSettings(localPatch, remotePatch, section, credentialInput) {
     const [key] = Object.keys(localPatch);
+    if (credentialInput) {
+      // 绑定用户填写凭据时看到的地址，不能使用心跳刷新后的另一窗口配置。
+      const form = credentialInput.closest("[data-codex-plus-service-section]");
+      const voice = key === "dictation";
+      const selector = voice ? '[data-codex-plus-dictation-field="baseUrl"]'
+        : '[data-codex-plus-stepwise-field="codexAppStepwiseBaseUrl"]';
+      const address = form?.querySelector?.(selector)?.value;
+      if (typeof address !== "string") {
+        queueCodexPlusServiceRefresh(voice ? "dictation" : "stepwise");
+        showToast(voice ? "语音服务地址已变更，请确认后重新填写密钥或环境变量" : "下一步建议服务地址已变更，请确认后重新填写密钥或环境变量", { type: "error" });
+        return false;
+      }
+      if (voice) {
+        remotePatch = { dictation: { ...remotePatch.dictation, expectedBaseUrl: address } };
+      } else {
+        remotePatch = { ...remotePatch, codexAppStepwiseExpectedBaseUrl: address };
+        // 听写的嵌套设置已有串行写队列，建议服务的地址与密钥是两个独立字段。
+        const pending = codexPlusBackendWrites.get("codexAppStepwiseBaseUrl")?.tail;
+        if (pending) await pending;
+      }
+    }
     const saving = writeCodexPlusBackendSetting(key, localPatch[key], remotePatch);
     queueCodexPlusServiceRefresh(section);
     const saved = await saving;
@@ -701,13 +722,13 @@
     return true;
   }
 
-  function setCodexPlusDictationFields(patch, rerender) {
+  function setCodexPlusDictationFields(patch, rerender, credentialInput) {
     const dictation = { ...patch };
     if (typeof patch.apiKey === "string") {
       delete dictation.apiKey;
       dictation.apiKeyConfigured = patch.apiKey.trim() !== "";
     }
-    return writeCodexPlusServiceSettings({ dictation }, { dictation: patch }, rerender ? "dictation" : "");
+    return writeCodexPlusServiceSettings({ dictation }, { dictation: patch }, rerender ? "dictation" : "", credentialInput);
   }
 
   function clampCodexPlusServiceNumber(value, range, fallback) {
@@ -791,7 +812,8 @@
         void setCodexPlusDictationFields({ timeoutSeconds: value }, false);
       } else {
         // 地址、环境变量改了会影响「配置不完整」提示，重建一下这节。
-        void setCodexPlusDictationFields({ [key]: dictationField.value.trim() }, key === "baseUrl" || key === "model" || key === "apiKeyEnv");
+        void setCodexPlusDictationFields({ [key]: dictationField.value.trim() },
+          key === "baseUrl" || key === "model" || key === "apiKeyEnv", key === "apiKeyEnv" ? dictationField : null);
       }
       return true;
     }
@@ -806,8 +828,8 @@
       // 留空表示不改。
       if (!value) return true;
       secret.value = "";
-      if (secret.hasAttribute("data-codex-plus-dictation-secret")) void setCodexPlusDictationFields({ apiKey: value }, true);
-      else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: true }, { codexAppStepwiseApiKey: value }, "stepwise");
+      if (secret.hasAttribute("data-codex-plus-dictation-secret")) void setCodexPlusDictationFields({ apiKey: value }, true, secret);
+      else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: true }, { codexAppStepwiseApiKey: value }, "stepwise", secret);
       return true;
     }
     const stepwiseField = target?.closest?.("[data-codex-plus-stepwise-field]");
@@ -819,7 +841,8 @@
         value = clampCodexPlusServiceNumber(value, range, Number(codexPlusBackendSettings[key]) || range.min);
         stepwiseField.value = String(value);
       }
-      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value }, "");
+      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value },
+        key === "codexAppStepwiseBaseUrl" ? "stepwise" : "", key === "codexAppStepwiseApiKeyEnv" ? stepwiseField : null);
       return true;
     }
     const stepwiseSelect = target?.closest?.("[data-codex-plus-stepwise-select]");
@@ -882,8 +905,8 @@
         options: [{ value: "clear", label: "清除" }],
       })).then((answer) => {
         if (answer?.value !== "clear") return;
-        if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true);
-        else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise");
+        if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true, clear);
+        else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise", clear);
       });
       return true;
     }

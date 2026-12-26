@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 
 use super::{
-    PluginIndex, Source, download_package, ensure_directory, load_index, market_root,
-    package_root, prepare_home, remove_owned_directory, validate_payload,
+    PluginEntry, PluginIndex, Source, acquire_lock, cached_package, check_regular_file,
+    download_package, ensure_directory, install_key, installed_present, load_index, market_root,
+    package_root, prepare_home, read_state, remove_owned_directory, validate_payload,
 };
 
 /// 目录里的一个插件（索引条目里兼容服务用得到的字段）。
@@ -132,16 +133,16 @@ pub(crate) async fn bundle(home: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
         .with_context(|| format!("目录里没有插件 {id}"))?
         .clone();
     let _guard = BUNDLE_LOCK.lock().await;
-    let bundles = market_root(&home).join("bundles");
+    // 老缓存只核对包名和版本，可能在新树的键下存着旧包。换命名空间让这些包自然失效。
+    let bundles = market_root(&home).join("bundles/v2");
     ensure_directory(&home, &bundles)?;
     let cached = bundles.join(format!("{}-{}.tar.gz", plugin.id, plugin.tree.to_ascii_lowercase()));
+    check_regular_file(&cached)?;
     if let Ok(bytes) = std::fs::read(&cached) {
         return Ok(bytes);
     }
-    // 已经从快照装过同一版本：直接用本机的文件，不用再下载。
-    let installed = package_root(&home, full, &plugin);
-    let bytes = if validate_payload(&installed, &plugin).is_ok() {
-        tar_gz(&installed)?
+    let bytes = if let Some(bytes) = installed_bundle(&home, full, &plugin)? {
+        bytes
     } else {
         let downloaded = download_package(&home, full, &index, &plugin).await?;
         let result = validate_payload(downloaded.package_path(), &plugin).and_then(|()| tar_gz(downloaded.package_path()));
@@ -153,6 +154,35 @@ pub(crate) async fn bundle(home: &Path, id: &str) -> anyhow::Result<Vec<u8>> {
     };
     crate::settings::atomic_write(&cached, &bytes).context("无法缓存插件包")?;
     Ok(bytes)
+}
+
+/// 在安装提交锁里完成核对和打包，避免同版本换树时把另一份内容存到当前键下。
+fn installed_bundle(
+    home: &Path,
+    source: Source,
+    plugin: &PluginEntry,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let _guard = acquire_lock(
+        home,
+        "config.lock",
+        "另一个窗口正在更新插件配置，请稍后重试",
+    )?;
+    let state = read_state(home)?;
+    let current = state.plugins.get(&install_key(source, &plugin.id));
+    if !current.is_some_and(|item| {
+        !item.uninstall_pending
+            && item.matches_package(plugin)
+            && installed_present(home, source, item)
+    }) || !cached_package(home, source, plugin, &state)?
+        .is_some_and(|item| item.matches_package(plugin))
+    {
+        return Ok(None);
+    }
+    let installed = package_root(home, source, plugin);
+    if validate_payload(&installed, plugin).is_err() {
+        return Ok(None);
+    }
+    tar_gz(&installed).map(Some)
 }
 
 /// `downloads/<uuid>/…/<插件目录>` 里的 `downloads/<uuid>`。
@@ -292,6 +322,52 @@ mod tests {
             offset += size.div_ceil(512) * 512;
         }
         out
+    }
+
+    #[tokio::test]
+    async fn same_version_tree_update_never_reuses_the_old_package_or_an_old_bundle_cache() {
+        use super::super::{
+            commit_install, list_plugins, read_receipt,
+            tests::{cache_indexes, entry, write_payload},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home = prepare_home(temp.path()).unwrap();
+        let original = entry();
+        let mut updated = original.clone();
+        updated.tree = "c".repeat(40);
+        let source = cache_indexes(&home, vec![updated.clone()]);
+        let download = home.join(".tmp/download");
+        write_payload(&download, &original);
+        std::fs::write(download.join("marker"), "old").unwrap();
+        commit_install(&home, source, &original, Some(&download)).unwrap();
+        let listed = list_plugins(&home, "full", false).await.unwrap();
+        assert_eq!(listed["plugins"][0]["updateAvailable"], true);
+        assert!(installed_bundle(&home, source, &updated).unwrap().is_none());
+
+        // 旧版本曾在新 tree 的键下缓存旧包。修复后即使这份文件还在也不能命中。
+        let stale = installed_bundle(&home, source, &original).unwrap().unwrap();
+        let cache = market_root(&home).join("bundles");
+        std::fs::create_dir_all(&cache).unwrap();
+        let file = format!("{}-{}.tar.gz", updated.id, updated.tree);
+        std::fs::write(cache.join(&file), stale).unwrap();
+        write_payload(&download, &updated);
+        std::fs::write(download.join("marker"), "new").unwrap();
+        let result = commit_install(&home, source, &updated, Some(&download)).unwrap();
+        assert_eq!(result["plugin"]["updateAvailable"], false);
+        assert!(
+            read_receipt(&home, source, &updated.id)
+                .unwrap()
+                .unwrap()
+                .matches_package(&updated)
+        );
+        assert!(
+            installed_bundle(&home, source, &original)
+                .unwrap()
+                .is_none()
+        );
+        let packed = bundle(&home, &updated.id).await.unwrap();
+        assert!(read_back(&packed).contains(&("marker".to_owned(), b"new".to_vec())));
+        assert_eq!(std::fs::read(cache.join("v2").join(file)).unwrap(), packed);
     }
 
     #[test]

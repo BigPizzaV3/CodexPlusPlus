@@ -253,6 +253,7 @@ async fn bridge_dictation_self_check(debug_port: u16) -> Result<()> {
         serde_json::json!({
             "requestId": request_id,
             "helperToken": token,
+            "serviceRevision": status["serviceRevision"],
             "audioBase64": base64::engine::general_purpose::STANDARD.encode(&audio),
             "mimeType": "audio/wav",
             "filename": "smoke.wav",

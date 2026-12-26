@@ -587,6 +587,29 @@ test("仅手动启动可选补丁版时先制作副本；制作失败就不启�
   assert.match(text(failing.render()), /制作失败/);
 });
 
+test("副本制作跨换页保留忙碌状态，选项变化时提示更新并停止自动启动", async () => {
+  const memo = { status: { ...ready, prepared: false }, autoDetected: true };
+  const first = harness(memo, {}, { mode: "patch" });
+  enhancedLaunch(first).props.onClick();
+  assert.equal(first.calls.length, 1);
+  first.unmount();
+  const again = harness(memo, {}, { mode: "patch" });
+  const flag = () => inputs(again.render()).find(item => item.props["aria-label"] === "Computer Use")!;
+  assert.equal(flag().props.disabled, true);
+  assert.equal(text(enhancedLaunch(again)), "制作中…");
+  flag().props.onChange({ currentTarget: { checked: true } });
+  assert.equal(again.calls.length, 0);
+  first.calls[0].resolve({ ...ready, computerUse: true, needsRebuild: true });
+  await tick();
+  assert.equal(first.calls.length, 1);
+  assert.equal(again.calls.length, 0);
+  assert.equal(flag().props.disabled, false);
+  assert.equal(flag().props.checked, true);
+  assert.match(text(again.render()), /需要更新/);
+  assert.equal(enhancedLaunch(again).props.title, "制作副本并启动补丁版");
+  assert.match(text(harness(memo, {}, { mode: "patch" }).render()), /更新副本/);
+});
+
 test("启动模式下拉独立保存 3p 与完整功能配置，两条原版启动均不制作副本", async () => {
   const screen = harness(undefined, {}, { openAdvanced: false });
   const mode = () => findElements(screen.render(), "AppSelect").find((item) => item.props.ariaLabel === "启动模式")!;

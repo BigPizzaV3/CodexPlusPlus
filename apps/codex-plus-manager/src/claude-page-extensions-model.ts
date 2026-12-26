@@ -1,4 +1,5 @@
 import type { ExtensionConfigField } from "./extension-config-schema.ts";
+import { compareVersionTags } from "./update-notification.ts";
 
 /** Claude 页面扩展（与 claude-local 的 extensions::ExtensionInfo、Codex++ 的 claude_page_market::MarketEntry 对应）。 */
 export type PageExtension = {
@@ -55,20 +56,7 @@ export type PageMarketEntry = {
 
 /** 比较 `1.2.3` 这样的版本号：前缀数字逐段比，`-beta` 之类的预发布版排在正式版前面。 */
 export function compareVersions(a: string, b: string): number {
-  const parse = (value: string) => {
-    const [core, pre = ""] = value.split("+")[0].split(/-(.*)/s);
-    return { parts: core.split(".").map((part) => Number.parseInt(part, 10) || 0), pre };
-  };
-  const left = parse(a);
-  const right = parse(b);
-  for (let index = 0; index < Math.max(left.parts.length, right.parts.length); index++) {
-    const diff = (left.parts[index] ?? 0) - (right.parts[index] ?? 0);
-    if (diff) return Math.sign(diff);
-  }
-  if (left.pre === right.pre) return 0;
-  if (!left.pre) return 1;
-  if (!right.pre) return -1;
-  return left.pre < right.pre ? -1 : 1;
+  return compareVersionTags(a, b) ?? 0;
 }
 
 export type MarketAction = { kind: "install" } | { kind: "update"; from: string } | { kind: "installed" } | { kind: "builtin" };

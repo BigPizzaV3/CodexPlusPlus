@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { tryWriteClipboardText } from "@/lib/utils";
 import { noticeDuration, noticeTone } from "./notice-model";
 import { ReleaseNotes } from "./ReleaseNotes";
+import { hasUpdateAsset } from "./update-notification";
 import { t, tf } from "@/i18n";
 import { useModalShell } from "./use-modal-shell";
 import type { LiveConflictResolution, NoticeState, ProviderImportRequest, SessionIndexCleanupCandidate, TaskProgress, UpdateResult } from "./app-types";
@@ -22,6 +23,7 @@ export function UpdateDialog({ update, progress, downloaded = false, onClose, on
   onOpenUrl: (url: string) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const installable = hasUpdateAsset(update);
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
@@ -42,9 +44,9 @@ export function UpdateDialog({ update, progress, downloaded = false, onClose, on
       </div>
       <TaskProgressBox completedTitle={t("上次更新结果")} progress={progress} title={t("安装包更新进度")} />
       <p className="update-dialog-hint">{t("也可随时在「设置 → 版本与更新」里检查和安装。")}</p>
-      {!update.assetName || !update.assetUrl ? <p className="update-dialog-hint">{t("此版本暂未提供适用于当前系统的安装包。")}</p> : null}
+      {!installable ? <p className="update-dialog-hint">{t("此版本暂未提供适用于当前系统的安装包。")}</p> : null}
       <Toolbar className="update-dialog-actions">
-        <Button autoFocus disabled={progress.active || !update.assetName || !update.assetUrl} onClick={onUpdate}>
+        <Button autoFocus disabled={progress.active || !installable} onClick={onUpdate}>
           <Download className="h-4 w-4" />
           {progress.active ? t("正在安装…") : downloaded ? t("立即安装") : t("立即更新")}
         </Button>

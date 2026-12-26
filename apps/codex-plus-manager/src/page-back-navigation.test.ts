@@ -354,7 +354,7 @@ test("the active native memory route is the single source of truth for pages", (
   }
   assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
   assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\|\s*\(node\.childElementCount > 0 && node\.querySelector\(codexPlusNativeActivePage\)\)/);
-  assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
+  assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page", "data-tab-id"\]/);
 });
 
 test("原生入口与功能页共用访问顺序，恢复入口不会带回旧的前进分支", () => {

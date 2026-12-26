@@ -45,7 +45,7 @@ export function defaultMagpieMode(items: ThirdPartyItem[]): MagpieImportMode {
   return items.some((item) => item.source === "magpie" && item.upstream && !item.imported) ? "upstream" : "copy";
 }
 
-export type CcsListing = { providers: Array<{ sourceId: string; name: string; baseUrl: string; apiKey: string; protocol: RelayProtocol }>; imported?: string[] };
+export type CcsListing = { providers: Array<{ sourceId: string; name: string; baseUrl: string; hasKey: boolean; protocol: RelayProtocol }>; imported?: string[] };
 export type MagpieListing = {
   providers: Array<{ sourceId: string; name: string; baseUrl: string; protocol: RelayProtocol; disabled: boolean; hasKey: boolean; imported: boolean }>;
   gateway?: { sourceId: string; baseUrl: string; imported: boolean } | null;
@@ -65,7 +65,7 @@ export function thirdPartyItems(ccs: CcsListing | null, magpie: MagpieListing | 
       protocol: provider.protocol,
       imported: ccsImported.has(provider.sourceId),
       disabled: false,
-      hasKey: provider.apiKey.trim() !== "",
+      hasKey: provider.hasKey,
       upstream: false,
     })),
     // 「把 Magpie 当作一个上游」排在它的各家供应商前面。

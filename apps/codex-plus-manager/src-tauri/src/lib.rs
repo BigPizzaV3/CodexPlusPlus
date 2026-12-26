@@ -133,8 +133,8 @@ pub fn run_extension_creator_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<
 }
 
 /// 卸载清理：把走网关的 Agent 恢复成直连（见 [`gateway_commands::restore_for_uninstall`]）。
-pub fn restore_gateway_for_uninstall() {
-    gateway_commands::restore_for_uninstall();
+pub fn restore_gateway_for_uninstall() -> anyhow::Result<()> {
+    gateway_commands::restore_for_uninstall()
 }
 
 /// Computer Use 诊断入口。只给命令行与排障使用，不经过 GUI，也不注册到路由。
@@ -398,7 +398,10 @@ pub fn run() {
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后
             // 旧条目会指向不存在的路径，启动时按当前程序与拓展同步一次。没有拓展钩子时只读不写。
             tauri::async_runtime::spawn_blocking(|| {
-                codex_plus_core::extension_hooks::sync_default(&commands::default_user_script_manager());
+                let report = codex_plus_core::extension_hooks::sync_default(&commands::default_user_script_manager());
+                if report["error"].is_string() {
+                    codex_plus_core::user_scripts::notify_user_scripts_changed(false);
+                }
             });
             codex_plus_core::settings::set_external_settings_change_listener(
                 || {
@@ -433,6 +436,10 @@ pub fn run() {
             cu_pip::start(app.handle().clone());
             commands::start_weixin_connect_from_saved_settings();
             // 远程控制（默认关闭）：打开过就随管理器启动。
+            let remote_app = app.handle().clone();
+            codex_plus_core::remote_control::on_bridge_change(move || {
+                let _ = remote_app.emit_to(MAIN_WINDOW_LABEL, "codex-plus-remote-control-changed", ());
+            });
             remote_control_commands::start_from_saved_state_in_background();
             commands::resume_existing_codex_background(
                 app.handle().clone(),

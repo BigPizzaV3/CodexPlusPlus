@@ -112,6 +112,7 @@ test("合并原生历史与进行中的流式正文，增量订阅结束时释�
   });
   const { value } = await call("view", { threadId, limit: 2 });
   assert.equal(value.truncatedTurns, 1);
+  assert.equal("earlierCursor" in JSON.parse(JSON.stringify(value)), false);
   assert.deepEqual(value.turns.map((t: Args) => t.turnId), ["b", "c"]);
   assert.equal(value.turns[1].items[0].text, "正在生成");
   const { value: tail } = await call("view", { threadId, limit: 2, active: true, wait: true });
@@ -120,6 +121,16 @@ test("合并原生历史与进行中的流式正文，增量订阅结束时释�
   assert.equal(disposed, 1);
   const { value: page } = await call("view", { threadId, limit: 2, before: "b" });
   assert.equal(page.turns[0].id, "a");
+});
+
+test("字节预算裁掉首轮时退回锚点翻页，原生明确读完时保留 null", () => {
+  const clip = new Function("window", source + "\nreturn codexPlusApplyTurnsByteBudget;")({});
+  const turns = [{ id: "a", items: [{ text: "x".repeat(200) }] }, { id: "b", items: [] }];
+  const page = JSON.parse(JSON.stringify(clip(turns, 2, "bound-to-a", 80)));
+  assert.equal("earlierCursor" in page, false);
+  assert.equal(page.truncatedTurns, 3);
+  assert.equal(page.turns[0].id, "b");
+  assert.equal(clip(turns, 0, null, 1000).earlierCursor, null);
 });
 
 test("新一轮还没进分页历史时，窗口第一轮仍和更早历史的游标对得上，整页不超过上限", async () => {

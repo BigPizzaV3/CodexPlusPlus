@@ -15,12 +15,12 @@ pub(super) fn structured_output(text: &str, skill: bool) -> io::Result<Value> {
     output::project(&mut input, 0, text.len() as u64, skill)
 }
 
-pub(super) struct Spool {
+pub(crate) struct Spool {
     compressed: bool,
     decompressed: Option<File>,
     reserved: u64,
     projected: Option<Vec<u8>>,
-    pub(super) bytes: u64,
+    pub(crate) bytes: u64,
     pub(super) complete: bool,
 }
 
@@ -28,7 +28,7 @@ const MAX_COMPRESSED_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 static COMPRESSED_SPOOL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Spool {
-    pub(super) fn new(prefix: &[u8], compressed: bool) -> io::Result<Self> {
+    pub(crate) fn new(prefix: &[u8], compressed: bool) -> io::Result<Self> {
         let mut spool = Self {
             compressed,
             decompressed: compressed.then(tempfile::tempfile).transpose()?,
@@ -41,7 +41,7 @@ impl Spool {
         Ok(spool)
     }
 
-    pub(super) fn extend(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn extend(&mut self, bytes: &[u8]) -> io::Result<()> {
         if let Some(file) = &mut self.decompressed {
             let added = bytes.len() as u64;
             if COMPRESSED_SPOOL_BYTES
@@ -78,7 +78,7 @@ impl Spool {
         self.projected.as_ref().map_or(0, Vec::capacity)
     }
 
-    pub(super) fn finish(
+    pub(crate) fn finish(
         &mut self,
         path: &Path,
         end: u64,

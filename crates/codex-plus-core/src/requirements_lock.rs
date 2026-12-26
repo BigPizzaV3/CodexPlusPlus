@@ -23,6 +23,9 @@ pub const LOCKED_REQUIREMENTS_TOML: &str = "# Managed by CodexPlusPlus (#3448): 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequirementsLockStatus {
+    /// 当前策略的默认权限，独立于是否由管理器托管。
+    #[serde(default)]
+    pub default_permissions: Option<String>,
     pub locked: bool,
     pub managed: bool,
     pub path: String,
@@ -75,14 +78,15 @@ pub fn default_requirements_path() -> PathBuf {
 
 pub fn status_at(requirements_path: &Path, state_dir: &Path) -> RequirementsLockStatus {
     let existing = std::fs::read_to_string(requirements_path).ok();
-    let managed = existing
+    let default_permissions = existing
         .as_deref()
-        .is_some_and(|text| text.contains(MANAGED_HEADER));
-    let locked = existing.as_deref().is_some_and(|text| {
-        text.contains("default_permissions") && text.contains(":danger-full-access")
-    });
+        .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+        .and_then(|doc| doc.get("default_permissions")?.as_str().map(str::to_owned));
+    let locked = default_permissions.as_deref() == Some(":danger-full-access");
     let has_backup = state_dir.join(BACKUP_FILE).is_file();
+    let managed = has_backup && existing.as_deref() == Some(LOCKED_REQUIREMENTS_TOML);
     RequirementsLockStatus {
+        default_permissions,
         locked,
         managed,
         path: requirements_path.display().to_string(),
@@ -227,6 +231,29 @@ mod tests {
     }
 
     #[test]
+    fn status_only_reads_the_effective_root_permission_and_tracks_ownership_separately() {
+        let temp = tempfile::tempdir().unwrap();
+        let req = temp.path().join("requirements.toml");
+        let state = temp.path().join("state");
+        let original = r#"# default_permissions = ":danger-full-access"
+default_permissions = ':workspace-write'
+[allowed_permission_profiles]
+":danger-full-access" = true
+[profiles.example]
+default_permissions = ":danger-full-access"
+"#;
+        std::fs::write(&req, original).unwrap();
+        let manual = status_at(&req, &state);
+        assert!(!manual.locked && !manual.managed);
+        assert_eq!(manual.default_permissions.as_deref(), Some(":workspace-write"));
+        let managed = enable_at(&req, &state).unwrap();
+        assert!(managed.locked && managed.managed);
+        let restored = disable_at(&req, &state).unwrap();
+        assert!(!restored.locked && !restored.managed);
+        assert_eq!(std::fs::read_to_string(&req).unwrap(), original);
+    }
+
+    #[test]
     fn disable_does_not_delete_unmanaged_file_without_backup() {
         let temp = tempfile::tempdir().unwrap();
         let req = temp.path().join("requirements.toml");
@@ -235,7 +262,11 @@ mod tests {
         let custom = "default_permissions = \":danger-full-access\"\n";
         std::fs::write(&req, custom).unwrap();
 
-        let _ = disable_at(&req, &state).unwrap();
+        let manual = disable_at(&req, &state).unwrap();
+        assert!(manual.locked && !manual.managed);
+        assert!(enable_at(&req, &state).unwrap().managed);
+        let restored = disable_at(&req, &state).unwrap();
+        assert!(restored.locked && !restored.managed);
         assert_eq!(std::fs::read_to_string(&req).unwrap(), custom);
     }
 

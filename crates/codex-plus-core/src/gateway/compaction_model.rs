@@ -17,8 +17,9 @@
 use serde_json::Value;
 
 use crate::gateway::pipeline::{self, GatewayOutcome, GatewayRequest, GatewayUpstream};
+use crate::gateway::quota::{DispatchGate, SubscriptionBlocked};
 use crate::gateway::route::{self, GatewayCandidate, RoutePlan};
-use crate::gateway::store::{AgentBinding, GatewaySettings};
+use crate::gateway::store::{AgentBinding, GatewaySettings, SubscriptionLimitAction};
 use crate::settings::{BackendSettings, RelayProtocol};
 use crate::tools::ToolId;
 
@@ -95,6 +96,8 @@ pub enum Decision {
     NotApplicable,
     /// 改发到压缩模型。
     Use(CompactionRoute),
+    /// 已禁止回退到计费 API，保留订阅策略给出的状态和原因。
+    Blocked(SubscriptionBlocked),
     /// 配了压缩模型但这次不能用，直接走原模型。
     Fallback { model: String, reason: Fallback },
 }
@@ -191,8 +194,20 @@ pub fn decide(
     if !declared && !route::model_is_routable(gateway, binding, &model) {
         return fallback(Fallback::Unavailable);
     }
-    let Ok(mut plan) = route::resolve_plan(gateway, agent, &model, conversation) else {
-        return fallback(Fallback::Unavailable);
+    let mut plan = match route::resolve_plan(gateway, agent, &model, conversation) {
+        Ok(plan) => plan,
+        Err(error) => {
+            if let Some(blocked) = error.downcast_ref::<SubscriptionBlocked>()
+                && blocked.action != SubscriptionLimitAction::ApiFallback
+            {
+                return Decision::Blocked(blocked.clone());
+            }
+            return fallback(Fallback::Unavailable);
+        }
+    };
+    let fallback = |reason| match &plan.quota_block {
+        Some(blocked) => Decision::Blocked(blocked.clone()),
+        None => fallback(reason),
     };
     if plan.candidates.is_empty() && plan.waiting.is_empty() {
         return fallback(Fallback::Unavailable);
@@ -278,8 +293,8 @@ fn should_not_fallback(error: &anyhow::Error) -> bool {
         {
             return true;
         }
-        if let Some(blocked) = cause.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>()
-            && blocked.action == crate::gateway::store::SubscriptionLimitAction::Stop
+        if let Some(blocked) = cause.downcast_ref::<SubscriptionBlocked>()
+            && blocked.action != SubscriptionLimitAction::ApiFallback
         {
             return true;
         }
@@ -314,6 +329,7 @@ pub async fn open(
                 Vec::new(),
             ));
         }
+        Decision::Blocked(error) => return Err(error.into()),
         Decision::Fallback { model, reason } => (model, reason),
         Decision::Use(route) => {
             let attempt = GatewayRequest {
@@ -328,8 +344,13 @@ pub async fn open(
                 client: request.client,
                 queue_timeout: request.queue_timeout,
             };
-            let detail = match Box::pin(pipeline::open(settings, &route.plan, attempt)).await {
-                Ok(outcome) if outcome.upstream.is_success() => {
+            let mut gate = DispatchGate::default();
+            let result = Box::pin(pipeline::open_with_gate(
+                settings, &route.plan, attempt, None, &mut gate,
+            )).await;
+            let restricted = route.plan.quota_block.is_some() || !gate.permits_api_fallback();
+            let detail = match result {
+                Ok(outcome) if outcome.upstream.is_success() || restricted => {
                     log(agent, &route.model, None, None);
                     return Ok((
                         outcome,
@@ -347,7 +368,7 @@ pub async fn open(
                         format!("上游返回 {}", response.status_code)
                     }
                 },
-                Err(error) if should_not_fallback(&error) => return Err(error),
+                Err(error) if restricted || should_not_fallback(&error) => return Err(error),
                 Err(error) => crate::protocol_proxy::error_chain(&error),
             };
             log(agent, &route.model, Some(Fallback::Failed), Some(&detail));

@@ -9,17 +9,22 @@
 //!   `LOCAL_PEERCRED` 校验真实对端 UID 与 PID，拒绝非授权本机进程与伪造 PID；
 //! - 关闭桥接、切回官方应用、退出 Codex++ 或进程崩溃（EOF + 1 秒 PID 存活巡检）均自动清理。
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::sync::{Mutex, Notify};
 
 pub const WATCHDOG_FLAG: &str = "--codex-plus-skydive-route-watchdog";
@@ -54,11 +59,6 @@ fn is_pid_alive(pid: i32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() != Some(3) // 3 == ESRCH
-}
-
-#[cfg(not(unix))]
-fn is_pid_alive(_pid: i32) -> bool {
-    true
 }
 
 /// 通过 macOS 内核 `LOCAL_PEERPID` / `LOCAL_PEERCRED` 获取 Unix Socket 真实对端 `(pid, uid)`。
@@ -231,6 +231,7 @@ pub(crate) fn parse_pf_lo0_skipped(interfaces_output: &str) -> bool {
 
 /// 解析 `/etc/pf.conf` 静态配置，检测是否存在 `set skip on lo0` / `set skip on { ... lo0 ... }`。
 /// 供非 root 管理器进程在 Watchdog 未运行时作为只读兜底诊断使用。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_pf_conf_skips_lo0(pf_conf: &str) -> bool {
     for raw in pf_conf.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -1013,6 +1014,7 @@ impl RouteLeaseGuard {
     }
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parse_status_probe(line: &str) -> WatchdogProbe {
     if !line.starts_with("OK ") {
         return WatchdogProbe::default();
@@ -1232,24 +1234,18 @@ pub fn render_launch_daemon_plist(split_port: u16, owner_uid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicUsize;
 
+    #[cfg(unix)]
+    #[derive(Default)]
     struct FakeApplier {
         active_port: std::sync::Mutex<Option<u16>>,
         activations: AtomicUsize,
         deactivations: AtomicUsize,
     }
 
-    impl FakeApplier {
-        fn new() -> Self {
-            Self {
-                active_port: std::sync::Mutex::new(None),
-                activations: AtomicUsize::new(0),
-                deactivations: AtomicUsize::new(0),
-            }
-        }
-    }
-
+    #[cfg(unix)]
     impl RouteApplier for FakeApplier {
         fn activate(&self, split_port: u16) -> Result<()> {
             *self.active_port.lock().unwrap() = Some(split_port);
@@ -1357,7 +1353,7 @@ mod tests {
     async fn watchdog_lease_auto_cleans_on_drop_and_reconciles_multi_port_leases() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("watchdog.sock");
-        let applier = Arc::new(FakeApplier::new());
+        let applier = Arc::new(FakeApplier::default());
         let shutdown = Arc::new(Notify::new());
         let server_sock = sock.clone();
         let server_applier = Arc::clone(&applier);
@@ -1442,7 +1438,7 @@ mod tests {
     async fn watchdog_rejects_oversized_command_line_without_oom() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("watchdog-limit.sock");
-        let applier = Arc::new(FakeApplier::new());
+        let applier = Arc::new(FakeApplier::default());
         let shutdown = Arc::new(Notify::new());
         let server_sock = sock.clone();
         let server_applier = Arc::clone(&applier);

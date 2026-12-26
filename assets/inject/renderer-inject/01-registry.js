@@ -163,13 +163,26 @@
    * 通道（和用户脚本自身的失败上报同一个字段），并由调用方决定如何降级展示。
    * 返回值约定：成功返回 { ok: true, value }，失败返回 { ok: false, error }。
    */
-  function runCodexPlusExtensionCallback(scriptKey, label, callback) {
-    try {
-      return { ok: true, value: callback() };
-    } catch (error) {
+  function runCodexPlusExtensionCallback(scriptKey, label, callback, script = window.__codexPlusUserScripts?.scripts?.[scriptKey]) {
+    const report = (error) => {
       const message = String(error?.stack || error?.message || error);
-      codexPlusMarkExtensionFailure(scriptKey, `${label}: ${message}`);
-      return { ok: false, error: message };
+      // 回调等待期间可能已换成同名脚本的新一轮加载。
+      if (script === window.__codexPlusUserScripts?.scripts?.[scriptKey]) {
+        codexPlusMarkExtensionFailure(scriptKey, `${label}: ${message}`);
+      }
+      return message;
+    };
+    try {
+      const value = callback();
+      if (value && typeof value.then === "function") {
+        // 旁路观察拒绝；调用方仍然可以等待原结果，按原来的语义处理失败。
+        const promise = Promise.resolve(value);
+        promise.catch(report);
+        return { ok: true, value: promise };
+      }
+      return { ok: true, value };
+    } catch (error) {
+      return { ok: false, error: report(error) };
     }
   }
 

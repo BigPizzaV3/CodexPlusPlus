@@ -26,6 +26,17 @@ const PENDING_MANAGER_NAVIGATION_FILE: &str = "pending-manager-navigation.json";
 /// 挪到指定位置，不依赖任何平台特有的家目录语义。
 pub const STATE_DIR_ENV: &str = "CODEX_PLUS_STATE_DIR";
 
+/// 单次创建，保留目录已存在的错误，供调用方处理冲突或重试。
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
 /// 去掉 Windows canonicalize 带上的 `\\?\` verbatim 前缀（`\\?\UNC\` 换回 `\\`）。
 /// 用于交给外部进程或显示给用户的路径，内部比较仍可用 canonicalize 的原始结果。
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -62,7 +73,7 @@ pub fn default_app_state_dir() -> PathBuf {
     default_state_base_dir()
 }
 
-fn default_state_base_dir() -> PathBuf {
+pub(crate) fn default_state_base_dir() -> PathBuf {
     if let Some(home_dir) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
         return home_dir.join(APP_STATE_DIR);
     }
@@ -73,7 +84,7 @@ pub fn settings_path_pointer_path() -> PathBuf {
     default_state_base_dir().with_file_name(SETTINGS_PATH_POINTER_FILE)
 }
 
-fn read_settings_path_pointer() -> Option<PathBuf> {
+pub(crate) fn read_settings_path_pointer() -> Option<PathBuf> {
     let path = settings_path_pointer_path();
     let contents = fs::read_to_string(path).ok()?;
     let target = PathBuf::from(contents.trim());
@@ -92,10 +103,21 @@ pub fn set_settings_path_pointer(target: Option<&Path>) -> std::io::Result<()> {
     let pointer = settings_path_pointer_path();
     match target {
         Some(target) => {
-            if let Some(parent) = pointer.parent() {
-                fs::create_dir_all(parent)?;
+            let target = target
+                .to_str()
+                .filter(|value| Path::new(value).is_absolute() && value.trim() == *value)
+                .ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "配置文件路径必须是可直接读取的绝对路径",
+                ))?;
+            if pointer.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "配置路径指针不能为符号链接",
+                ));
             }
-            fs::write(pointer, target.to_string_lossy().as_bytes())
+            crate::settings::atomic_write_secret(&pointer, target.as_bytes())
+                .map_err(std::io::Error::other)
         }
         None => match fs::remove_file(pointer) {
             Ok(()) => Ok(()),

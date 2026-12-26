@@ -61,6 +61,21 @@ fn agent_pet_package_is_a_valid_extension_that_only_uses_public_interfaces() {
 }
 
 #[test]
+fn failed_package_does_not_block_others_or_prevent_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("bundled");
+    let conflict = directory.join("agent-pet/main.js");
+    std::fs::create_dir_all(&conflict).unwrap();
+    assert!(materialize(&directory).is_err());
+    for name in ["typing-effects", "image-overlay", "proxy-request-status"] {
+        assert!(directory.join(name).join("main.js").is_file());
+    }
+    std::fs::remove_dir(&conflict).unwrap();
+    materialize(&directory).unwrap();
+    assert!(conflict.is_file());
+}
+
+#[test]
 fn materialize_is_idempotent_and_restores_edited_files() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("bundled");

@@ -32,36 +32,38 @@ export function useProviderImports({
   const [pendingProviderImport, setPendingProviderImport] = useState<PendingProviderImport | null>(null);
   const [pendingResourceImport, setPendingResourceImport] = useState<PendingResourceImportPayload | null>(null);
   const [resourceImportBusy, setResourceImportBusy] = useState(false);
+  const [mcpImportRevision, setMcpImportRevision] = useState(0);
   const resourceAction = useRef(false);
   const resourceLoad = useRef(0);
+  const ccsLoad = useRef(0);
 
   const refreshCcsProviders = async (silent = false) => {
+    const sequence = ++ccsLoad.current;
     const result = await run(() => call<CcsProvidersResult>("load_ccs_providers"));
-    if (result) {
-      setCcsProviders(result);
-      if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("cc-switch 导入"), result, { silentSuccess: true });
+    if (sequence !== ccsLoad.current) return null;
+    setCcsProviders(result ?? null);
+    if (result && (!silent || !isSuccessStatus(result.status))) {
+      showResultNotice(t("cc-switch 导入"), result, { silentSuccess: true });
     }
     return result;
   };
 
-  const importCcsProviders = async (bindings: Record<string, string> = {}, only?: string[]) => {
-    const result = await run(() => call<SettingsResult>("import_ccs_providers", { bindings, only }));
-    if (result) {
-      setSettings(result);
-      setSettingsForm(normalizeSettings(result.settings));
-      showResultNotice(t("cc-switch 导入"), result);
-      await refreshCcsProviders(true);
-    }
+  const importCcsProviders = async (bindings: Record<string, string>, only: string[], previewRevision: string) => {
+    const result = await run(() => call<SettingsResult>("import_ccs_providers", { bindings, only, previewRevision }));
+    if (result) showResultNotice(t("cc-switch 导入"), result);
+    const imported = !!result && isSuccessStatus(result.status);
+    if (imported) await refreshSettings(true);
+    await refreshCcsProviders(true);
+    return imported;
   };
 
   /** 把 Magpie 里勾选的供应商导入成直连供应商（「从第三方导入」对话框）。 */
   const importMagpieProviders = async (ids: string[]) => {
     const result = await run(() => call<SettingsResult>("import_magpie_providers", { ids }));
-    if (result) {
-      setSettings(result);
-      setSettingsForm(normalizeSettings(result.settings));
-      showResultNotice(t("Magpie 导入"), result);
-    }
+    if (result) showResultNotice(t("Magpie 导入"), result);
+    if (!result || !isSuccessStatus(result.status)) return false;
+    await refreshSettings(true);
+    return true;
   };
 
   const refreshPendingProviderImport = async (silent = true) => {
@@ -119,10 +121,14 @@ export function useProviderImports({
     resourceAction.current = true;
     const sequence = ++resourceLoad.current;
     setResourceImportBusy(true);
+    const refreshImportedMcp = () => {
+      setMcpImportRevision(previous => previous + 1);
+      void refreshSettings(true);
+    };
     const reloadProgress = async () => {
       const pending = await refreshPendingResourceImport();
-      if (pending?.request.kind === "mcp" && pending.request.completedAgents?.includes("codex")) {
-        void refreshSettings(true);
+      if (pending?.request.kind === "mcp" && pending.request.completedAgents?.length) {
+        refreshImportedMcp();
       }
     };
     try {
@@ -132,6 +138,8 @@ export function useProviderImports({
           action: "confirmPending",
           payload: {
             fingerprint: pendingResourceImport.fingerprint,
+            targetRevisions: pendingResourceImport.request.kind === "mcp"
+              ? pendingResourceImport.request.targetRevisions : undefined,
             agents: options.agents,
             applyPrompt: options.applyPrompt,
           },
@@ -141,16 +149,14 @@ export function useProviderImports({
         setPendingResourceImport(current => current?.fingerprint === pendingResourceImport.fingerprint ? null : current);
         if (sequence !== resourceLoad.current) await refreshPendingResourceImport();
         showNotice(t("一键导入"), result.message || t("导入成功。"), "ok");
-        if (result.kind === "mcp") {
-          void refreshSettings(true);
-        }
+        if (result.kind === "mcp") refreshImportedMcp();
       } else {
         showNotice(t("一键导入"), result?.message || t("导入失败。"), "failed");
         if (result?.changed || pendingResourceImport.request.kind === "mcp") await reloadProgress();
       }
     } catch (error) {
       showNotice(t("一键导入"), stringifyError(error), "failed");
-      if (pendingResourceImport.request.kind === "mcp") await reloadProgress();
+      await reloadProgress();
     } finally {
       resourceAction.current = false;
       setResourceImportBusy(false);
@@ -195,6 +201,7 @@ export function useProviderImports({
     dismissPendingProviderImport,
     pendingResourceImport,
     resourceImportBusy,
+    mcpImportRevision,
     confirmPendingResourceImport,
     dismissPendingResourceImport,
   };

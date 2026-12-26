@@ -1,19 +1,19 @@
 //! 小鲸鱼的本机会话摘要。只读 rollout，不读取消息正文或凭据，不推断官方账单。
 
+mod stream;
+
+pub(crate) use stream::UsageStream;
 use crate::SQLiteStorageAdapter;
 use chrono::{DateTime, Local, NaiveDate};
 use codex_plus_core::models::SessionRef;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{File, Metadata};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 const READ_BUDGET: u64 = 4 * 1024 * 1024;
-const MAX_LINE: usize = 256 * 1024;
 const CACHE_LIMIT: usize = 16;
 
 pub(crate) fn normalize_session_id(id: &str) -> Option<String> {
@@ -62,14 +62,15 @@ pub fn session_summary(adapter: &SQLiteStorageAdapter, session: &SessionRef) -> 
         .entry(path.clone())
         .or_insert_with(|| CachedRollout::new(&id));
     reader.touched = Instant::now();
-    if reader.read(&path, &id).is_err() {
-        return unavailable(&id, "会话记录暂不可读", now.timestamp_millis());
+    if reader.read(adapter, &path, &id).is_err() {
+        cache.remove(&path);
+        return unavailable(&id, "会话记录暂不可读或历史分片不完整", now.timestamp_millis());
     }
     reader.summary(now.date_naive(), now.timestamp_millis())
 }
 
 fn unavailable(id: &str, message: &str, now: i64) -> Value {
-    json!({"status":"unavailable", "sessionId":id, "model":null, "today":null,
+    json!({"status":"unavailable", "complete":false, "sessionId":id, "model":null, "today":null,
         "total":null, "lastTurn":null, "rateLimits":[], "updatedAt":now, "message":message})
 }
 
@@ -83,42 +84,11 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn parse(value: &Value) -> Option<Self> {
-        let input = value.get("input_tokens")?.as_u64()?;
-        let output = value.get("output_tokens")?.as_u64()?;
-        Some(Self::new(
-            input,
-            value
-                .get("cached_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(input),
-            output,
-        ))
-    }
-    fn new(input: u64, cached: u64, output: u64) -> Self {
-        Self {
-            input_tokens: input,
-            cached_input_tokens: cached.min(input),
-            output_tokens: output,
-            total_tokens: input.saturating_add(output),
-        }
-    }
-    fn add(&mut self, other: Self) {
-        *self = Self::new(
-            self.input_tokens.saturating_add(other.input_tokens),
-            self.cached_input_tokens
-                .saturating_add(other.cached_input_tokens),
-            self.output_tokens.saturating_add(other.output_tokens),
-        );
-    }
-    fn delta(self, previous: Self) -> Self {
-        Self::new(
-            self.input_tokens.saturating_sub(previous.input_tokens),
-            self.cached_input_tokens
-                .saturating_sub(previous.cached_input_tokens),
-            self.output_tokens.saturating_sub(previous.output_tokens),
-        )
+    fn add(&mut self, other: crate::whale_history::Tokens) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(other.cached_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
     }
 }
 
@@ -134,11 +104,9 @@ struct Turn {
 #[derive(Default)]
 struct Summary {
     id: String,
-    identity_seen: bool,
     verified: bool,
-    wrong_session: bool,
     model: Option<String>,
-    previous: Option<Tokens>,
+    has_tokens: bool,
     total: Tokens,
     days: BTreeMap<NaiveDate, Tokens>,
     unknown_day: bool,
@@ -147,26 +115,16 @@ struct Summary {
 }
 
 impl Summary {
-    fn accept(&mut self, line: &[u8]) {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else {
-            return;
-        };
+    fn accept(&mut self, record: &Value, delta: Option<crate::whale_history::Tokens>) {
         let payload = &record["payload"];
         let kind = record["type"].as_str().unwrap_or("");
         if kind == "session_meta" {
-            if !self.identity_seen {
-                self.identity_seen = true;
-                self.verified = payload["id"]
-                    .as_str()
-                    .or_else(|| payload["session_id"].as_str())
-                    .and_then(normalize_session_id)
-                    .as_deref()
-                    == Some(&self.id);
-                self.wrong_session = !self.verified;
-            }
+            self.verified = crate::rollout::session_meta_id(record)
+                .and_then(normalize_session_id)
+                .as_deref() == Some(&self.id);
             return;
         }
-        if !self.verified || self.wrong_session {
+        if !self.verified {
             return;
         }
         let timestamp = record["timestamp"]
@@ -275,20 +233,10 @@ impl Summary {
                 {
                     self.rate_limits = parse_rate_limits(limits, timestamp.map(|t| t.timestamp()));
                 }
-                let Some(next) = Tokens::parse(&payload["info"]["total_token_usage"]) else {
+                let Some(delta) = delta else {
                     return;
                 };
-                let delta = match self.previous {
-                    Some(previous)
-                        if next.input_tokens < previous.input_tokens
-                            || next.output_tokens < previous.output_tokens =>
-                    {
-                        Tokens::parse(&payload["info"]["last_token_usage"]).unwrap_or(next)
-                    }
-                    Some(previous) => next.delta(previous),
-                    None => next,
-                };
-                self.previous = Some(next);
+                self.has_tokens = true;
                 self.total.add(delta);
                 if let Some(timestamp) = timestamp {
                     self.days
@@ -342,79 +290,29 @@ fn parse_rate_limits(limits: &Value, observed_at: Option<i64>) -> Vec<Value> {
 
 struct CachedRollout {
     summary: Summary,
-    offset: u64,
-    pending: Vec<u8>,
-    skipping_line: bool,
-    modified: Option<SystemTime>,
-    identity: Option<(u64, u64)>,
-    created: Option<SystemTime>,
-    catching_up: bool,
+    stream: UsageStream,
     touched: Instant,
 }
 
 impl CachedRollout {
     fn new(id: &str) -> Self {
         Self {
-            summary: Summary {
-                id: id.to_owned(),
-                ..Summary::default()
-            },
-            offset: 0,
-            pending: Vec::new(),
-            skipping_line: false,
-            modified: None,
-            identity: None,
-            created: None,
-            catching_up: false,
+            summary: Summary { id: id.to_owned(), ..Summary::default() },
+            stream: UsageStream::default(),
             touched: Instant::now(),
         }
     }
-    fn read(&mut self, path: &Path, id: &str) -> std::io::Result<()> {
-        let mut file = File::open(path)?;
-        let metadata = file.metadata()?;
-        let identity = file_identity(&metadata);
-        let modified = metadata.modified().ok();
-        let created = metadata.created().ok();
-        if self.summary.id != id
-            || metadata.len() < self.offset
-            || self.offset > 0
-                && (self.identity != identity
-                    || self.created != created
-                    || metadata.len() == self.offset && modified != self.modified)
-        {
-            *self = Self::new(id);
+
+    fn read(&mut self, adapter: &SQLiteStorageAdapter, path: &Path, id: &str) -> anyhow::Result<()> {
+        if adapter.prepare_whale_stream(&mut self.stream, id, path)? {
+            self.summary = Summary { id: id.to_owned(), ..Summary::default() };
         }
-        self.identity = identity;
-        self.created = created;
-        self.modified = modified;
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut bytes = Vec::new();
-        file.take(READ_BUDGET).read_to_end(&mut bytes)?;
-        self.offset += bytes.len() as u64;
-        self.catching_up = self.offset < metadata.len();
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            let complete = part.last() == Some(&b'\n');
-            if !self.skipping_line {
-                if self.pending.len() + part.len() <= MAX_LINE {
-                    self.pending.extend_from_slice(part);
-                } else {
-                    self.pending.clear();
-                    self.skipping_line = true;
-                }
-            }
-            if complete {
-                if !self.skipping_line {
-                    self.summary.accept(&self.pending);
-                }
-                self.pending.clear();
-                self.skipping_line = false;
-            }
-        }
+        self.stream.read(READ_BUDGET, |event, delta| self.summary.accept(event, delta))?;
         Ok(())
     }
     fn summary(&self, today: NaiveDate, now: i64) -> Value {
-        let ready = self.summary.verified && !self.summary.wrong_session && !self.catching_up;
-        let tokens_ready = ready && self.summary.previous.is_some();
+        let ready = self.summary.verified && !self.stream.catching_up && !self.stream.incomplete;
+        let tokens_ready = ready && self.summary.has_tokens;
         let available = ready
             && (tokens_ready && !self.summary.unknown_day
                 || !self.summary.rate_limits.is_empty()
@@ -434,15 +332,15 @@ impl CachedRollout {
             })
             .collect();
         let mut value = json!({"status": if available {"ok"} else {"unavailable"},
-            "sessionId":self.summary.id, "model":self.summary.model,
+            "complete":ready && !self.stream.has_pending_line(), "sessionId":self.summary.id, "model":self.summary.model,
             "total":tokens_ready.then_some(self.summary.total),
             "today":(tokens_ready && !self.summary.unknown_day).then(|| self.summary.days.get(&today).copied().unwrap_or_default()),
             "lastTurn":if ready { self.summary.last_turn.as_ref() } else { None }, "rateLimits":limits, "updatedAt":now});
         if value["status"] == "unavailable" {
-            value["message"] = json!(if self.catching_up {
+            value["message"] = json!(if self.stream.catching_up {
                 "正在读取会话用量"
-            } else if self.summary.wrong_session {
-                "会话记录与 ID 不匹配"
+            } else if self.stream.incomplete || !self.summary.verified {
+                "会话历史不完整，暂无法确认累计用量"
             } else if self.summary.unknown_day {
                 "部分用量缺少日期，今日统计暂不可用"
             } else {
@@ -451,16 +349,6 @@ impl CachedRollout {
         }
         value
     }
-}
-
-#[cfg(unix)]
-fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
-}
-#[cfg(not(unix))]
-fn file_identity(_: &Metadata) -> Option<(u64, u64)> {
-    None
 }
 
 #[cfg(test)]
@@ -683,6 +571,30 @@ mod tests {
         let second = fixture.summary();
         assert_eq!(second["status"], "ok");
         assert_eq!(second["total"]["totalTokens"], 5);
+    }
+
+    #[test]
+    fn compressed_summary_resumes_at_the_decoded_budget_and_handles_a_final_record_without_lf() {
+        let fixture = Fixture::new(true);
+        let now = Utc::now().to_rfc3339();
+        let mut body = format!("{}\n", json!({"type":"session_meta","payload":{"id":ID}}));
+        let noise = format!("{}\n", json!({"type":"response_item","payload":{"text":"x".repeat(16384)}}));
+        while body.len() < READ_BUDGET as usize {
+            body.push_str(&noise);
+        }
+        body.push_str(&tokens(&now, 7, 1, 2).to_string());
+        let compressed = fixture.path.with_extension("jsonl.zst");
+        fs::write(&compressed, zstd::encode_all(body.as_bytes(), 1).unwrap()).unwrap();
+        let first = fixture.summary();
+        assert_eq!(first["complete"], false);
+        assert!(first["total"].is_null());
+        for _ in 0..2 {
+            let ready = fixture.summary();
+            assert_eq!(ready["complete"], true, "{ready}");
+            assert_eq!(ready["total"]["totalTokens"], 9);
+        }
+        fs::write(compressed, "broken").unwrap();
+        assert!(fixture.summary()["total"].is_null());
     }
 
     #[test]

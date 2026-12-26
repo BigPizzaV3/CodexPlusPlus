@@ -3,16 +3,21 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import postcss from "postcss";
 import ts from "typescript";
+import { sessionDeleteSucceeded } from "./session-list-cache.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 import { createElement, Fragment } from "react";
 import { action, entry as poolEntry, find, gatewayData, gatewayUI, nodes as views, text as words } from "./gateway-ui.test-helper.ts";
 import * as gateway from "./gateway-model.ts";
 import { runningInstancesForProfile } from "./multi-launch-model.ts";
+import { classifyCodexExitNotice, resolveLaunchStatus } from "./launch-status.ts";
+import { sessionResumeCommand } from "./management-model.ts";
 import { loginIdentityArgs } from "./native-auth-model.ts";
 import * as notice from "./notice-model.ts";
+import { sessionUndo } from "./session-undo.ts";
 import { resolveRouteAlias } from "./route-aliases.ts";
 import { installSwitchOnlyClicks } from "./switch-only.ts";
 import { TOUR_STEPS } from "./onboarding-model.ts";
+import { hasUpdateAsset } from "./update-notification.ts";
 
 const readSource = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const text = readAppSource();
@@ -642,6 +647,171 @@ test("服务设置与请求避震由本地服务页共用，直连高级页不�
   assert.match(functionSource("RelayEnvironmentScreen"), /checks\.filter\(\(check\) => !check\.passed\)/);
 });
 
+test("启动轮询和普通概览共用快照版本，旧读取晚到不覆盖运行态，随后退出提示一次", async () => {
+  let last = "";
+  let status = "running";
+  let release!: (value: unknown) => void;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let first = true;
+  const notices: string[] = [];
+  const snapshot = (value: string) => ({ status: "ok", latest_launch: { status: value, started_at_ms: 4 }, runtime_health: null });
+  const refreshOverview = evaluate(initial("refreshOverview"), {
+    overviewRequestSequence: { current: 0 }, prevLaunchStatusRef: { current: null }, handledTerminalLaunchRef: { current: null },
+    run: (fn: Function) => fn(), call: async () => {
+      if (status === "read_error") return { status: "failed", latest_launch: null };
+      if (!first) return snapshot(status);
+      first = false;
+      return pending;
+    },
+    classifyCodexExitNotice, setOverview: (result: Props) => { last = result.latest_launch.status; },
+    showNotice: (title: string) => notices.push(title),
+  });
+  const wait = evaluate(initial("waitForLaunchCompletion"), { refreshOverview, resolveLaunchStatus });
+  const stale = refreshOverview(true);
+  assert.equal((await wait(4)).latest_launch.status, "running");
+  release(snapshot("stopped"));
+  assert.equal(await stale, null);
+  status = "read_error";
+  assert.equal(await refreshOverview(true), null);
+  assert.equal(last, "running");
+  status = "stopped";
+  await refreshOverview(true);
+  await refreshOverview(true);
+  assert.deepEqual(notices, ["Codex 意外停止"]);
+});
+
+test("多开重启等待新代回执，列表超时提示未知并允许刷新，迟到回执失效", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
+  const api = gatewayUI();
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const notices: any[][] = [];
+  const worker = { instanceId: "demo", generation: 1, startedAtMs: 10, pid: 91, profileId: "demo", status: "running", running: true };
+  let read: () => Promise<unknown> = async () => ({ status: "ok", instances: [worker] });
+  const call = async (command: string, args: Props) => {
+    if (command === "list_codex_multi_instances") return read();
+    if (command === "restart_codex_multi_instance") {
+      assert.deepEqual(args.request, { instanceId: "demo", generation: 1, startedAtMs: 10, pid: 91 });
+    }
+    return { status: "ok", message: "worker 已启动", instanceId: "demo", generation: 2 };
+  };
+  const hook = api.mount(api.useMultiLaunch, { call, run: (fn: Function) => fn(), showNotice: (...args: any[]) => notices.push(args) });
+  const restarting = hook().restartMultiLaunchInstance(worker);
+  await flush();
+  assert.equal(notices.length, 0);
+  const receipt = { instanceId: "demo", status: "failed", generation: 2 };
+  read = async () => ({ status: "ok", instances: [{ ...worker, ...receipt, running: false, launchResult: receipt }] });
+  context.mock.timers.tick(3000);
+  await restarting;
+  assert.equal(notices.at(-1)?.[2], "failed");
+
+  let late!: (value: unknown) => void;
+  read = () => new Promise((resolve) => { late = resolve; });
+  const launching = hook().launchMultiInstance({ id: "demo" });
+  await flush();
+  context.mock.timers.tick(120000);
+  await launching;
+  assert.equal(notices.at(-1)?.[2], "warning");
+  assert.match(notices.at(-1)?.[1], /状态未知/);
+  read = async () => ({ status: "ok", instances: [{ ...worker, generation: 3 }] });
+  notices.at(-1)?.[3].run();
+  await flush();
+  late({ status: "ok", instances: [worker] });
+  await flush();
+  assert.equal(hook().multiLaunchInstances[0].generation, 3);
+});
+
+test("主窗口每次切换语言都更新原生菜单和已打开的托盘，包括切回简中", () => {
+  const panel = component("TrayPanel", parse(readSource("./TrayPanel.tsx")));
+  const listener = nodes(panel, ts.isCallExpression).find((call) =>
+    call.expression.getText() === "listen" && call.arguments[0]?.getText() === "TRAY_LANGUAGE_EVENT");
+  const broadcast = nodes(entry, ts.isCallExpression).find((call) =>
+    call.expression.getText() === "useEffect" && call.arguments[0]?.getText().includes("update_tray_labels"));
+  assert.ok(listener && broadcast);
+  assert.equal(broadcast.arguments[1].getText(), "[language]");
+  const choices: unknown[][] = [];
+  const labels: string[] = [];
+  const onLanguage = evaluate(listener.arguments[1].getText(), {
+    setLanguage: async (...args: unknown[]) => { choices.push(args); },
+  });
+  for (const language of ["en", "zh-TW", "zh"]) {
+    evaluate(broadcast.arguments[0].getText(), {
+      language, TRAY_LANGUAGE_EVENT: "language", t: (key: string) => `${language}-${key}`,
+      emit: async (event: string, payload: unknown) => { if (event === "language") onLanguage({ payload }); },
+      invoke: async (name: string, args: Props) => { if (name === "update_tray_labels") labels.push(args.quitLabel); },
+    })();
+  }
+  assert.deepEqual(choices, [["en", false], ["zh-TW", false], ["zh", false]]);
+  assert.deepEqual(labels, ["en-退出程序", "zh-TW-退出程序", "zh-退出程序"]);
+});
+
+test("托盘退出先核对最新服务和请求，读取失败或活跃时需要二次确认", async () => {
+  const panel = component("TrayPanel", parse(readSource("./TrayPanel.tsx")));
+  const reads: Array<(value: unknown) => void> = [];
+  const actions: string[] = [];
+  const gatewaySequence = { current: 0 };
+  let latest: boolean | undefined;
+  let confirm = false;
+  let active = false;
+  const gateway = (helperRunning: boolean) => ({ status: "ok", gateway: {}, pool: [], helperRunning });
+  const loadGateway = evaluate(initial("loadGateway", panel), {
+    gatewaySequence, setPayload: (data: Props) => { latest = data.helperRunning; },
+    invoke: () => new Promise((resolve) => reads.push(resolve)),
+  });
+  const loadLogs = evaluate(initial("loadLogs", panel), {
+    logsSequence: { current: 0 }, setLogs: noop,
+    invoke: async () => ({ status: "ok", entries: active ? [{ state: "running" }] : [] }),
+  });
+  const quit = evaluate(initial("requestQuit", panel), {
+    gatewaySequence, checkingQuitRef: { current: false }, setCheckingQuit: noop, setFlash: noop,
+    setConfirmingQuit: (next: boolean) => { confirm = next; }, loadGateway, loadLogs,
+    window: { setTimeout, clearTimeout }, action: (name: string) => actions.push(name),
+  });
+  const previous = loadGateway();
+  const first = quit();
+  await quit();
+  assert.equal(reads.length, 2);
+  assert.deepEqual(actions, []);
+  reads[1](gateway(true));
+  await first;
+  reads[0](gateway(false));
+  await previous;
+  assert.equal(latest, true);
+  assert.equal(confirm, true);
+  for (const status of ["failed", "active", "idle"]) {
+    active = status === "active";
+    confirm = false;
+    const pending = quit();
+    reads.at(-1)!({ ...gateway(false), status: status === "failed" ? "failed" : "ok" });
+    await pending;
+    assert.equal(confirm, status !== "idle");
+    assert.deepEqual(actions, status === "idle" ? ["quit"] : []);
+  }
+});
+
+test("今日用量首读失败可重试，后续刷新失败保留上次成功的时间和用量", async () => {
+  const responses = [{ status: "failed", message: "数据库忙" }, { status: "ok", totals: { calls: 11 } }];
+  const api = gatewayUI(async (command, args) => {
+    assert.equal(command, "load_gateway_usage");
+    assert.deepEqual(args, { range: "today" });
+    if (!responses.length) throw new Error("读取中断");
+    return responses.shift();
+  });
+  const usage = api.mount(api.useTodayUsage);
+  assert.equal(usage().loading, true);
+  await usage().retry();
+  assert.equal(usage().error, "数据库忙");
+  assert.equal(usage().loading, false);
+  assert.equal(usage().updatedAt, null);
+  await Promise.all([usage().retry(), usage().retry()]);
+  const updated = usage();
+  assert.equal(updated.error, "");
+  assert.ok(updated.updatedAt);
+  await updated.retry();
+  assert.match(usage().error, /读取中断/);
+  assert.equal(usage().summary.totals.calls, 11);
+  assert.equal(usage().updatedAt, updated.updatedAt);
+});
+
 test("首页先状态与概览、后赞助；置顶去重、排除过期、其余赞助商全部可点", () => {
   const ui = gatewayUI();
   const opened: string[] = [];
@@ -731,13 +901,33 @@ test("设置里重开引导重置进度，回到主导航后再导览；向导�
   assert.deepEqual(events, [2, ["setup", true], ["wizard", true], "home", "home", ["tour", true]]);
 });
 
+test("更新弹窗和设置均要求完整的本机安装包信息", () => {
+  const dialog = evaluate(functionSource("UpdateDialog").replace(/^export /, ""), {
+    Button: "button", Toolbar: "toolbar", Download: "download", ReleaseNotes: "notes", TaskProgressBox: "progress",
+    hasUpdateAsset,
+  });
+  const show = (overrides: Props) => dialog({
+    update: { currentVersion: "1", latestVersion: "2", assetName: "app.rpm", assetUrl: "https://example.test/app.rpm", ...overrides },
+    progress: { active: false }, onUpdate: noop,
+  });
+  assert.equal(action(show({}), "立即更新").disabled, false);
+  for (const fields of [{ assetName: null }, { assetUrl: null }, { assetName: " " }, { assetUrl: " " }]) {
+    const missing = show(fields);
+    assert.match(words(missing), /暂未提供适用于当前系统的安装包/);
+    assert.equal(action(missing, "立即更新").disabled, true);
+  }
+});
+
 test("只有新版本显示安装包和可展开说明，已下载的更新可直接安装", () => {
   const about = evaluate(functionSource("AboutScreen").replace(/^export /, ""), {
     CxSection: "section", CxCard: "article", CxRow: "row", CxBadge: "badge", Switch: "switch", TaskProgressBox: "progress",
     AppSelect: "select", Input: "input", APP_LOGO_URL: "test", RefreshCw: "refresh", Download: "download", ReleaseNotes: "notes",
+    hasUpdateAsset,
   });
-  const render = (updateAvailable: boolean, downloaded = false) => about({ sections: ["app-settings-update"], form: {}, updateInstallProgress: {},
-    update: { updateAvailable, downloaded, latestVersion: "2", assetName: "app.zip", releaseSummary: "changes" } });
+  const render = (updateAvailable: boolean, downloaded = false, overrides: Props = {}) => about({
+    sections: ["app-settings-update"], form: {}, updateInstallProgress: { active: false }, updateSettingsPending: false,
+    update: { updateAvailable, downloaded, latestVersion: "2", assetName: "app.zip", assetUrl: "https://example.test/app.zip", releaseSummary: "changes", ...overrides },
+  });
   const current = render(false, true);
   const detail = (tree: any) => words(find(tree, (p) => p.title?.startsWith("Codex++ ")).props.detail);
   assert.equal(detail(current), "已是最新版本");
@@ -746,9 +936,18 @@ test("只有新版本显示安装包和可展开说明，已下载的更新可�
     const next = render(true, downloaded);
     assert.match(detail(next), /app\.zip/);
     assert.equal(byClass(next, "app-update-notes")[0].type, "details");
-    assert.ok(action(next, downloaded ? "安装" : "下载并安装"));
+    assert.equal(action(next, downloaded ? "安装" : "下载并安装").disabled, false);
     assert.ok(find(next, (p) => p.label === "有可用更新时自动下载"));
   }
+  for (const overrides of [{ assetName: null }, { assetUrl: null }, { assetUrl: " " }]) {
+    const missing = render(true, true, overrides);
+    assert.match(detail(missing), /暂未提供适用于当前系统的安装包/);
+    assert.equal(action(missing, "下载并安装").disabled, true);
+    assert.equal(action(missing, "检查更新").disabled, false);
+  }
+  assert.match(detail(render(true, true, { autoRestart: true })), /自动重启/);
+  assert.match(detail(render(true, true, { autoRestart: false })), /重新打开 Codex\+\+/);
+  assert.doesNotMatch(detail(render(true, true)), /自动重启/);
 });
 
 test("Computer Use 接入分组：没有已接入项时自动展开；接入与移除只操作选中的客户端", () => {
@@ -778,15 +977,94 @@ test("Computer Use 接入分组：没有已接入项时自动展开；接入与�
   assert.match(mac.getText(), /className="tp-tabs cu-tabs" role="tablist"/);
 });
 
+test("全部会话保留后端命中，部分失败仍可翻页，重新进入或重试会从头拉取", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const reads: Props[] = [];
+  const effects: Function[] = [];
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const api = gatewayUI(async (command, args) => {
+    if (command === "list_agent_sessions") {
+      assert.equal(args.agent, "claude");
+      return { status: "ok", sessions: [] };
+    }
+    assert.equal(command, "list_local_sessions");
+    const { request } = args;
+    if (!request.query) return { status: "ok", sessions: [] };
+    reads.push(request);
+    const partial = !request.offset && reads.length < 4;
+    const title = request.offset ? "后续命中" : "只在供应商名命中";
+    return { status: partial ? "failed" : "ok", message: partial ? "旧库损坏" : "",
+      sessions: [{ id: title, title, cwd: "/demo" }], limit: 100, hasMore: !request.offset, totalCount: 101 };
+  }, { useEffect: (effect) => { effects.push(effect); } });
+  const render = () => api.mount(api.SessionsView, { agent: "all", notify: noop });
+  let view = render();
+  find(view(), (p) => !!p.onQuery).props.onQuery("provider-X");
+  effects.length = 0;
+  view();
+  const cleanup = effects.splice(0).map((effect) => effect());
+  context.mock.timers.tick(300);
+  await flush();
+  assert.equal(find(view(), (p) => !!p.onCopy).props.title, "只在供应商名命中");
+  assert.match(find(view(), (p) => p.tone === "warn").props.detail, /旧库损坏/);
+  action(view(), "加载更多 · 已显示 1 / 101").onClick();
+  await flush();
+  assert.equal(views(view()).filter(({ props }) => props.onCopy).length, 2);
+  assert.match(find(view(), (p) => p.tone === "warn").props.detail, /旧库损坏/);
+  cleanup.forEach((fn) => fn?.());
+  effects.length = 0;
+  view = render();
+  view();
+  effects.splice(0).forEach((effect) => effect());
+  context.mock.timers.tick(300);
+  await flush();
+  action(view(), "重试").onClick();
+  await flush();
+  assert.equal(views(view()).some(({ props }) => props.role === "alert"), false);
+  assert.deepEqual(reads.map((r) => r.offset), [0, 100, 0, 0]);
+  assert.ok(reads.every((r) => r.query === "provider-X" && r.archived === null && r.sourceGroupKey === null));
+});
+
+test("会话写入刷新两个页签，迟到的旧查询不能恢复已删除的记录", async () => {
+  const effects: Function[] = [];
+  let finish!: (page: unknown) => void;
+  let reads = 0;
+  const page = (title: string) => ({ status: "ok", sessions: [{ id: title, title, cwd: "/demo" }], offset: 0, limit: 50 });
+  const api = gatewayUI(async (command) => {
+    if (command === "list_agent_sessions") return { status: "ok", sessions: [] };
+    if (++reads === 1) return new Promise((resolve) => { finish = resolve; });
+    return page("写入后");
+  }, { useEffect: (effect) => { effects.push(effect); } });
+  const management = api.mount(api.useSessionManagement, { call: async () => page("管理页新快照"), sessionsVisible: true });
+  const all = api.mount(api.SessionsView, { agent: "all", notify: noop });
+  const actions = management();
+  all();
+  effects.splice(0).forEach((effect) => effect());
+  await actions.refreshChangedSessions();
+  finish(page("已删除"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(find(all(), (p) => !!p.onCopy).props.title, "写入后");
+  assert.equal(management().localSessions.sessions[0].title, "管理页新快照");
+  assert.equal(prop("SessionsView", "reloadCodex"), "refreshChangedSessions");
+  const refresh = evaluate(prop("ProjectSessionPage", "onRefresh"), {
+    refreshChangedSessions: () => "全部",
+    actions: { refreshLocalSessions: () => "本页" },
+  });
+  assert.equal(refresh(), "全部"); // 手动刷新、撤销自动清理
+  assert.equal(refresh(50), "本页");
+  assert.equal(refresh(0, { query: "test" }), "本页");
+});
+
 test("会话删除先危险确认，Desktop 提醒退出，按 Agent 使用正确的删除命令和恢复标识", async () => {
   const file = parse(readSource("./AgentSessions.tsx"));
   const screen = component("SessionsView", file);
   const calls: unknown[] = [];
-  const copyCommand = evaluate(initial("copyCommand", screen), { copy: (...args: unknown[]) => { calls.push(args); return true; } });
+  const copyCommand = evaluate(initial("copyCommand", screen), { sessionResumeCommand, copy: (...args: unknown[]) => { calls.push(args); return true; } });
   const desktop = { id: "desktop-id", agent: "claude", title: "test", surface: "desktop", resumeId: "cli-id" };
   await copyCommand(desktop);
   assert.deepEqual(calls.pop(), ["claude:desktop-id", "claude --resume cli-id"]);
-  for (const session of [desktop, { ...desktop, agent: "codex", surface: "cli" }, { ...desktop, agent: "grok", surface: "cli" }]) {
+  const dbPath = "/fixture/state_5.sqlite";
+  for (const session of [desktop, { ...desktop, agent: "codex", surface: "cli", dbPath }, { ...desktop, agent: "grok", surface: "cli" }]) {
     for (const accepted of [false, true]) {
       const remove = evaluate(initial("remove", screen), { agentName: gateway.agentName,
         appConfirm: (message: string, options: Props) => {
@@ -795,11 +1073,11 @@ test("会话删除先危险确认，Desktop 提醒退出，按 Agent 使用正�
           return accepted;
         },
         invoke: async (...args: unknown[]) => { calls.push(args); return { status: "ok" }; },
-        sessionDeleteSucceeded: evaluate(component("sessionDeleteSucceeded", file).getText().replace(/^export /, "")),
-        setDeleting: noop, setUndo: noop, notify: noop, forget: (id: string) => calls.push(id),
+        sessionDeleteSucceeded,
+        setDeleting: noop, sessionUndo, reloadCodex: noop, notify: noop, forget: (id: string) => calls.push(id),
       });
       await remove(session);
-      const deletion = session.agent === "codex" ? ["delete_local_session", { request: { sessionId: session.id, title: session.title } }] : ["delete_agent_session", { agent: session.agent, id: session.id }];
+      const deletion = session.agent === "codex" ? ["delete_local_session", { request: { sessionId: session.id, title: session.title, dbPath } }] : ["delete_agent_session", { agent: session.agent, id: session.id }];
       assert.deepEqual(calls.splice(0), accepted ? [deletion, `${session.agent}:${session.id}`] : []);
     }
   }
@@ -807,8 +1085,52 @@ test("会话删除先危险确认，Desktop 提醒退出，按 Agent 使用正�
   assert.match(screen.getText(), /session\.archived \? <CxBadge>\{t\("已归档"\)/);
   assert.doesNotMatch(screen.getText(), /resume_agent_session/);
   const commands = readSource("../src-tauri/src/gateway_commands.rs");
-  assert.match(commands, /sessions::list_claude_sessions_with_desktop\(/);
+  assert.match(commands, /sessions::claude_session_page\(/);
   assert.match(commands, /"claude" if desktop => \{\s*if codex_plus_core::computer_use::claude_desktop_running\(\)/);
+});
+
+test("全部页拒绝只读或缺失来源的删除，部分删除与撤销失败保留备份令牌", async () => {
+  const file = parse(readSource("./AgentSessions.tsx"));
+  const screen = component("SessionsView", file);
+  const session = { agent: "codex", id: "one", title: "第一份", dbPath: "/fixture/state_5.sqlite" };
+  const calls: unknown[] = [];
+  const actions = {
+    sessionUndo, notify: noop, setDeleting: noop,
+    sessionDeleteSucceeded,
+    appConfirm: () => { calls.push("confirm"); return true; },
+    reloadCodex: () => calls.push("reload"),
+  };
+  const remove = evaluate(initial("remove", screen), {
+    ...actions,
+    invoke: (command: string) => {
+      calls.push(command);
+      return { status: "partial", message: "另一份仍在使用", undo_token: "  fixture  " };
+    },
+  });
+  await remove({ ...session, readOnly: true });
+  await remove({ ...session, dbPath: "" });
+  assert.equal(calls.length, 0);
+  await remove(session);
+  assert.deepEqual(calls.splice(0), ["confirm", "delete_local_session", "reload"]);
+  assert.equal(sessionUndo.current()?.warning, "另一份仍在使用");
+  sessionUndo.remember("第二份", "second");
+  sessionUndo.dismiss("second");
+  for (const status of ["failed", "rejected", "undone"]) {
+    const undo = sessionUndo.current();
+    assert.equal(undo?.token, "fixture");
+    assert.equal(undo?.restoring, false);
+    const undoDelete = evaluate(initial("undoDelete", screen), {
+      ...actions, undo,
+      invoke: async (command: string, args: unknown) => {
+        calls.push([command, args]);
+        if (status === "rejected") throw new Error("IPC");
+        return { status, message: status };
+      },
+    });
+    await Promise.all([undoDelete(), undoDelete()]);
+    assert.deepEqual(calls.splice(0), [["undo_delete_local_sessions", { token: "fixture" }], "reload"]);
+  }
+  assert.equal(sessionUndo.current(), undefined);
 });
 
 test("Codex 隐藏窗口不查进程，明确的运行状态变化才刷新总览", async () => {
@@ -1016,7 +1338,7 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.deepEqual(find(render(), (p) => p.dialog).props.dialog, { kind: "test", id: "account" });
   assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow/);
   assert.match(readSource("./ProviderFormDialog.tsx"), /subscriptionEditing \? resetCredits : null/);
-  assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
+  assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef, accountRevision \}/);
 });
 
 test("账号聚合从选中的本机项目新建 Codex 对话，取消选择不启动也不更改登录身份", async () => {

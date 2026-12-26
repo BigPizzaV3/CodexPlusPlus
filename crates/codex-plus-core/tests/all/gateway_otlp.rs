@@ -38,6 +38,7 @@ fn sample_entry(id: &str, thread_id: Option<&str>) -> RequestLogEntry {
         upstream_model: "claude-sonnet-4-5-20250929".to_string(),
         relay_id: "relay-anthropic".to_string(),
         relay_name: "Anthropic Primary".to_string(),
+        account_identity: None,
         wire_api: "anthropic_messages".to_string(),
         attempts: 2,
         auto_retries: 1,
@@ -256,6 +257,24 @@ fn settings_defaults_masking_and_merge_roundtrip() {
         },
     );
     assert_eq!(low_timeout.timeout_ms, MIN_TIMEOUT_MS);
+}
+
+#[test]
+fn masked_headers_are_bound_to_the_saved_endpoint() {
+    let existing = OtlpSettings {
+        endpoint: "https://collector.invalid/team-a".into(),
+        headers: vec![OtlpHeader { key: "Authorization".into(), value: "fixture-a".into() }],
+        ..Default::default()
+    };
+    let mut patch = existing.masked_for_ui();
+    assert_eq!(OtlpSettings::checked_merge_from_ui(&existing, patch.clone()).unwrap(), existing);
+    patch.endpoint = "https://collector.invalid/team-b".into();
+    assert!(OtlpSettings::checked_merge_from_ui(&existing, patch.clone()).is_err());
+    assert!(OtlpSettings::merge_from_ui(&existing, patch.clone()).headers.is_empty());
+    patch.headers[0].value = "fixture-b".into();
+    assert_eq!(OtlpSettings::checked_merge_from_ui(&existing, patch.clone()).unwrap(), patch);
+    patch.headers.clear();
+    assert!(OtlpSettings::checked_merge_from_ui(&existing, patch).unwrap().headers.is_empty());
 }
 
 #[test]
@@ -585,6 +604,84 @@ async fn export_entry_propagates_collector_http_errors_and_respects_signal_toggl
         ..traces_only
     };
     assert!(test_connection(&none_enabled).await.is_err());
+}
+
+#[test]
+fn queued_records_are_dropped_when_destination_or_credentials_change() {
+    let _lock = crate::common::global_state_lock();
+    let _reset = ResetOtlpGuard;
+    reset_status_for_tests();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (original, next) = runtime.block_on(async {
+        let original = MockServer::start().await;
+        let next = MockServer::start().await;
+        let next_url = next.uri();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                // 后台线程仍在等待第一条的响应，以下任务都确定尚未出队。
+                enqueue_request_log(&sample_entry("old-endpoint", None), None);
+                let mut settings = OtlpSettings {
+                    enabled: true,
+                    endpoint: next_url.clone(),
+                    export_metrics: false,
+                    ..Default::default()
+                };
+                configure(&settings);
+                enqueue_request_log(&sample_entry("old-account", None), None);
+                settings.headers.push(OtlpHeader { key: "X-API-Key".into(), value: "fixture".into() });
+                configure(&settings);
+                enqueue_request_log(&sample_entry("new-account", None), None);
+                settings.timeout_ms += 1000;
+                configure(&settings);
+                configure(&settings);
+                ResponseTemplate::new(200)
+            })
+            .mount(&original)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&next).await;
+        (original, next)
+    });
+    configure(&OtlpSettings {
+        enabled: true,
+        endpoint: original.uri(),
+        export_metrics: false,
+        ..Default::default()
+    });
+    enqueue_request_log(&sample_entry("first", None), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while status().exported_count < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(status().exported_count, 2);
+    assert_eq!(status().dropped_count, 2);
+    let received = runtime.block_on(next.received_requests()).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received_header(&received[0], "x-api-key").as_deref(), Some("fixture"));
+    let payload: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["spanId"], codex_plus_core::gateway::otlp::derive_span_id(&sample_entry("new-account", None)));
+}
+
+#[tokio::test]
+async fn collector_redirect_does_not_forward_headers_or_request_records() {
+    let original = MockServer::start().await;
+    let next = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", next.uri()))
+        .mount(&original)
+        .await;
+    let settings = OtlpSettings {
+        endpoint: original.uri(),
+        export_metrics: false,
+        headers: vec![OtlpHeader { key: "X-API-Key".into(), value: "fixture".into() }],
+        ..Default::default()
+    };
+    assert!(test_connection(&settings).await.is_err());
+    assert!(next.received_requests().await.unwrap().is_empty());
 }
 
 #[test]

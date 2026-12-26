@@ -17,6 +17,7 @@ struct Identity {
 // 当前实例只打开一个库。换登录、重启应用、切换模式都会重新打开，
 // 尚在执行的旧任务只能拿到旧库的引用，不能把结果写到新账号。同一登录重启后打开的是同一个文件。
 type Cache = Option<(Identity, Arc<Mutex<Store>>)>;
+#[cfg(windows)]
 static ACTIVE: Mutex<Cache> = Mutex::new(None);
 
 pub(in crate::chatgpt_compat) struct Session {

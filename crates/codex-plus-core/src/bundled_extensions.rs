@@ -151,39 +151,96 @@ pub fn proxy_request_status_files() -> Vec<(&'static str, Vec<u8>)> {
 /// 已下架的官方拓展包目录名：`materialize` 时如在 `<配置目录>/bundled_extensions` 发现旧残留目录则自动清理。
 pub const RETIRED_BUNDLED_DIRS: &[&str] = &[USAGE_STATUSLINE_DIR];
 
+type PackageFiles = Vec<(&'static str, Vec<u8>)>;
+const BUNDLED_PACKAGES: &[(&str, fn() -> PackageFiles)] = &[
+    (AGENT_PET_DIR, agent_pet_files),
+    (TYPING_EFFECTS_DIR, typing_effects_files),
+    (IMAGE_OVERLAY_DIR, image_overlay_files),
+    (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files),
+];
+
 /// 全部官方拓展包：(目录名, 包内文件)。
-pub fn packages() -> Vec<(&'static str, Vec<(&'static str, Vec<u8>)>)> {
-    vec![
-        (AGENT_PET_DIR, agent_pet_files()),
-        (TYPING_EFFECTS_DIR, typing_effects_files()),
-        (IMAGE_OVERLAY_DIR, image_overlay_files()),
-        (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files()),
-    ]
+pub fn packages() -> Vec<(&'static str, PackageFiles)> {
+    BUNDLED_PACKAGES.iter().map(|&(name, files)| (name, files())).collect()
 }
 
 /// 把官方拓展包写到 `directory`（`<配置目录>/bundled_extensions`）下；内容没变的文件不重写。
 /// 同时清理已下架官方拓展包的旧残留目录。
 pub fn materialize(directory: &Path) -> anyhow::Result<()> {
+    materialize_pending(directory, &mut Default::default())
+}
+
+/// 默认目录由进程负责物化。只缓存写完的包，单个包失败后下一次扫描仍可补齐。
+pub(crate) fn ensure_materialized(directory: &Path) {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    static READY: Mutex<BTreeMap<std::path::PathBuf, BTreeSet<&'static str>>> = Mutex::new(BTreeMap::new());
+    let mut ready = READY.lock().unwrap();
+    let installed = ready.entry(directory.to_owned()).or_default();
+    if let Err(error) = materialize_pending(directory, installed) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bundled_extensions.materialize_failed",
+            json!({ "error": format!("{error:#}") }),
+        );
+    }
+}
+
+fn materialize_pending(directory: &Path, installed: &mut std::collections::BTreeSet<&'static str>) -> anyhow::Result<()> {
+    // 运行途中清掉目录或移走包时，下一次扫描也能重新补齐。
+    installed.retain(|name| directory.join(name).join("codexpp.json").is_file());
+    if installed.len() == BUNDLED_PACKAGES.len() {
+        return Ok(());
+    }
     for retired in RETIRED_BUNDLED_DIRS {
         let stale = directory.join(retired);
         if stale.exists() {
             let _ = std::fs::remove_dir_all(&stale);
         }
     }
-    for (package, files) in packages() {
-        let root = directory.join(package);
-        for (relative, content) in files {
-            let path = root.join(relative);
-            if std::fs::read(&path).is_ok_and(|existing| existing == content) {
-                continue;
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| format!("无法创建 {}", parent.display()))?;
-            }
-            crate::settings::atomic_write(&path, &content).with_context(|| format!("无法写入 {}", path.display()))?;
+    let mut failures = Vec::new();
+    for &(package, files) in BUNDLED_PACKAGES {
+        if installed.contains(package) {
+            continue;
+        }
+        match materialize_package(&directory.join(package), files()) {
+            Ok(()) => { installed.insert(package); }
+            Err(error) => failures.push(format!("{package}: {error:#}")),
         }
     }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("；"));
     Ok(())
+}
+
+fn materialize_package(root: &Path, files: PackageFiles) -> anyhow::Result<()> {
+    for (relative, content) in files {
+        let path = root.join(relative);
+        if std::fs::read(&path).is_ok_and(|existing| existing == content) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("无法创建 {}", parent.display()))?;
+        }
+        crate::settings::atomic_write(&path, &content).with_context(|| format!("无法写入 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cached_materialization_retries_partial_and_missing_packages() {
+    let directory = tempfile::tempdir().unwrap();
+    let conflict = directory.path().join(AGENT_PET_DIR).join("main.js");
+    std::fs::create_dir_all(&conflict).unwrap();
+    ensure_materialized(directory.path());
+    assert!(directory.path().join(IMAGE_OVERLAY_DIR).join("main.js").is_file());
+    std::fs::remove_dir(&conflict).unwrap();
+    ensure_materialized(directory.path());
+    assert!(conflict.is_file());
+
+    let manifest = directory.path().join(TYPING_EFFECTS_DIR).join("codexpp.json");
+    std::fs::remove_file(&manifest).unwrap();
+    ensure_materialized(directory.path());
+    assert!(manifest.is_file());
 }
 
 /// 原来的内置桌宠设置（`agentPet` 与 `codexAppWhaleBalance*`）换算成桌宠拓展的配置。

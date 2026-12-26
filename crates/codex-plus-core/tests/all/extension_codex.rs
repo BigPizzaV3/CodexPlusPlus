@@ -172,6 +172,160 @@ fn sync_preserves_unreadable_instructions_and_expands_only_input_placeholders() 
     }
 }
 
+fn state_path(manager: &UserScriptManager, home: &std::path::Path) -> std::path::PathBuf {
+    let key = codex_plus_core::update::sha256_hex(home.canonicalize().unwrap().as_os_str().as_encoded_bytes());
+    manager.tool_exec_dir().with_file_name(".codex-sync").join(key).join("state.json")
+}
+
+#[test]
+fn sync_migrates_matching_legacy_entries_once_and_preserves_unknown_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("codex");
+    let legacy = manager.tool_exec_dir().with_file_name(".codex-sync");
+    let role = legacy.join("agents/kit-checker.toml");
+    fs::create_dir_all(role.parent().unwrap()).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(&role, "developer_instructions = \"before\"\n").unwrap();
+    fs::write(legacy.join("state.json"), json!({
+        "agents": ["kit-checker"], "mcp_servers": ["kit-docs", "kit-user"]
+    }).to_string()).unwrap();
+    let mut original = toml_edit::DocumentMut::new();
+    original["agents"]["kit-checker"]["description"] = toml_edit::value("review");
+    original["agents"]["kit-checker"]["config_file"] = toml_edit::value(role.to_str().unwrap());
+    original["mcp_servers"]["kit-docs"]["command"] = toml_edit::value("before");
+    original["mcp_servers"]["kit-user"]["command"] = toml_edit::value("manual");
+    let path = home.join("config.toml");
+    fs::write(&path, original.to_string()).unwrap();
+    write_package(&temp, "kit", json!({
+        "agents": [{"name": "checker", "description": "review", "instructions": "before"}],
+        "mcpServers": {"docs": {"command": "before"}, "user": {"command": "managed"}}
+    }), &[]);
+    let mut enabled = manager.enabled_codex_assets().unwrap();
+    let report = sync(&home, &manager, &enabled).unwrap();
+    assert_eq!(report["conflicts"], json!(["mcp_servers.kit-user"]));
+    enabled[0].assets.agents[0].instructions = Some("after".into());
+    for server in &mut enabled[0].assets.mcp_servers {
+        server.spec.insert("command".into(), json!("after"));
+    }
+    sync(&home, &manager, &enabled).unwrap();
+    let updated = fs::read_to_string(&path).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+    let new_role = updated["agents"]["kit-checker"]["config_file"].as_str().unwrap();
+    assert_ne!(new_role, role.to_str().unwrap());
+    assert!(fs::read_to_string(new_role).unwrap().contains("after"));
+    assert_eq!(updated["mcp_servers"]["kit-docs"]["command"].as_str(), Some("after"));
+    let report = sync(&home, &manager, &[]).unwrap();
+    assert_eq!(report["conflicts"], json!(["mcp_servers.kit-user"]));
+    let remaining = fs::read_to_string(&path).unwrap();
+    assert!(remaining.contains("manual"));
+    assert!(!remaining.contains("kit-checker") && !remaining.contains("kit-docs"));
+    // 用户重新添加了内容碰巧与旧版一样的项，也不能再次接管。
+    fs::write(&path, original.to_string()).unwrap();
+    let report = sync(&home, &manager, &manager.enabled_codex_assets().unwrap()).unwrap();
+    assert!(report["conflicts"].as_array().unwrap().contains(&json!("mcp_servers.kit-docs")));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
+}
+
+#[test]
+fn interrupted_sync_recovers_written_roles_and_config_by_fingerprint() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("codex");
+    write_package(&temp, "kit", json!({
+        "agents": [{"name": "checker", "description": "review"}],
+        "mcpServers": {"docs": {"command": "demo"}}
+    }), &[]);
+    let enabled = manager.enabled_codex_assets().unwrap();
+    sync(&home, &manager, &enabled).unwrap();
+    let path = state_path(&manager, &home);
+    let pending: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let journal = json!({"mcp_servers": {}, "agents": {}, "role_files": {}, "pending": pending});
+    fs::write(&path, journal.to_string()).unwrap();
+    assert!(sync(&home, &manager, &enabled).unwrap()["conflicts"].is_null());
+    fs::write(&path, journal.to_string()).unwrap();
+    let config = home.join("config.toml");
+    fs::write(&config, fs::read_to_string(&config).unwrap().replace("demo", "manual")).unwrap();
+    let report = sync(&home, &manager, &[]).unwrap();
+    assert!(!path.parent().unwrap().join("agents/kit-checker.toml").exists());
+    assert!(fs::read_to_string(config).unwrap().contains("manual"));
+    assert!(report["agents"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn inline_tables_keep_user_fields_and_http_headers_roundtrip_through_mcp_adapter() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("codex");
+    fs::create_dir(&home).unwrap();
+    let path = home.join("config.toml");
+    fs::write(&path, "agents = { max_threads = 3 } # keep agents\nmcp_servers = { personal = { command = 'mine' } } # keep mcp\n").unwrap();
+    write_package(&temp, "kit", json!({
+        "agents": [{"name": "checker", "description": "review"}],
+        "mcpServers": {"docs": {"url": "https://example.invalid/mcp", "headers": {"X-Theme": "light"}}}
+    }), &[]);
+    let enabled = manager.enabled_codex_assets().unwrap();
+    for _ in 0..2 {
+        assert!(sync(&home, &manager, &enabled).unwrap()["conflicts"].is_null());
+    }
+    let doc = fs::read_to_string(&path).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+    let body = doc["mcp_servers"]["kit-docs"].clone().into_table().unwrap().to_string();
+    let form = codex_plus_core::mcp_config::parse_mcp_toml_body(&body).unwrap();
+    assert_eq!(form.http_headers.len(), 1);
+    assert_eq!(form.http_headers[0].key, "X-Theme");
+    assert_eq!(form.http_headers[0].value, "light");
+    assert_eq!(doc["agents"]["kit-checker"]["description"].as_str(), Some("review"));
+    assert!(sync(&home, &manager, &[]).unwrap()["conflicts"].is_null());
+    let remaining = fs::read_to_string(path).unwrap();
+    assert!(remaining.contains("# keep agents") && remaining.contains("# keep mcp"));
+    assert!(!remaining.contains("kit-"));
+    let user = remaining.parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(user["agents"]["max_threads"].as_integer(), Some(3));
+    assert_eq!(user["mcp_servers"]["personal"]["command"].as_str(), Some("mine"));
+}
+
+#[test]
+fn skill_update_stages_and_checks_the_copy_before_replacing() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("codex");
+    write_package(&temp, "kit", json!({"skills": ["skills/docs"]}), &[("skills/docs/SKILL.md", "v1")]);
+    let enabled = manager.enabled_codex_assets().unwrap();
+    sync(&home, &manager, &enabled).unwrap();
+    let source = enabled[0].assets.skills[0].join("SKILL.md");
+    let target = home.join("skills/kit-docs");
+    fs::remove_file(&source).unwrap();
+    assert!(sync(&home, &manager, &enabled).is_err());
+    assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "v1");
+    assert!(target.join(SKILL_MARKER).is_file());
+    fs::write(&source, "v2").unwrap();
+    sync(&home, &manager, &enabled).unwrap();
+    assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "v2");
+    sync(&home, &manager, &[]).unwrap();
+    assert!(!target.exists());
+}
+
+#[test]
+fn composite_name_collision_rejects_all_changes_and_identifies_both_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    let home = temp.path().join("codex");
+    for (id, name) in [("acme", "kit-docs"), ("acme-kit", "docs")] {
+        write_package(&temp, id, json!({
+            "agents": [{"name": name, "description": id}],
+            "mcpServers": {(name): {"command": id}}
+        }), &[(&format!("skills/{name}/SKILL.md"), id)]);
+    }
+    let enabled = manager.enabled_codex_assets().unwrap();
+    sync(&home, &manager, &enabled[..1]).unwrap();
+    let before = fs::read(home.join("config.toml")).unwrap();
+    let error = sync(&home, &manager, &enabled).unwrap_err().to_string();
+    for detail in ["acme/kit-docs", "acme-kit/docs", "mcp_servers.", "skills.", "agents."] {
+        assert!(error.contains(detail), "{error}");
+    }
+    assert_eq!(fs::read(home.join("config.toml")).unwrap(), before);
+    assert_eq!(fs::read_to_string(home.join("skills/acme-kit-docs/SKILL.md")).unwrap(), enabled[0].id);
+}
+
 #[test]
 fn invalid_declarations_are_reported_on_the_package() {
     let temp = tempfile::tempdir().unwrap();

@@ -361,9 +361,8 @@ test("local deletion hides React-rebuilt rows of the deleted thread until undo",
   const style = f.styles.get("codex-plus-deleted-session-rows");
   assert.ok(style, "本地删除后应写入隐藏样式表");
   assert.equal(style.getAttribute("data-codex-plus-ext"), "deleted-session-rows");
-  // #2671：React 重建时同一会话可能换成 `local:<uuid>` 等写法，按 uuid 后缀匹配覆盖全部变体。
-  assert.match(style.textContent, new RegExp(`data-app-action-sidebar-thread-id\\$="${uuid}"`));
-  assert.doesNotMatch(style.textContent, new RegExp(otherUuid), "不能隐藏其它会话");
+  assert.match(style.textContent, /\[data-codex-plus-deleted-session-row="true"\]\{display:none !important\}/);
+  assert.doesNotMatch(style.textContent, /data-app-action-sidebar-thread-id/, "属性本身不能区分所有本机和远程行");
   f.context.unhideDeletedSessionRows([uuid]);
   assert.equal(f.styles.has("codex-plus-deleted-session-rows"), false, "撤销后应移除样式表");
 });
@@ -391,9 +390,33 @@ test("async deletion cannot remove a DOM row reused for another thread or host",
     f.rows[0].setAttribute(changeHost ? "data-app-action-sidebar-thread-host-id" : "data-app-action-sidebar-thread-id", changeHost ? "ssh:fixture" : otherUuid);
     await f.finish();
     assert.equal(f.rows[0].removed, false);
+    assert.equal(f.rows[0].getAttribute("data-codex-plus-deleted-session-row"), null);
     assert.equal(f.native.clicks, 0);
     assert.equal(f.timers.length, 0);
   }
+});
+
+test("local deletion and undo distinguish SSH copies, unresolved hosts and reused rows with the same ID", async () => {
+  const f = deleteFixture();
+  const marker = "data-codex-plus-deleted-session-row";
+  const local = row(uuid, "local");
+  const others = [
+    row(uuid, "ssh:fixture"), row(`ssh:fixture:${uuid}`), row(uuid),
+    row(`local:${uuid}`, "ssh:fixture"), row(uuid, null, { conversationId: uuid, hostId: "ssh:fixture" }),
+  ];
+  f.rows.push(local, ...others);
+  await f.begin();
+  await f.finish();
+  assert.equal(local.getAttribute(marker), "true");
+  for (const item of others) assert.equal(item.getAttribute(marker), null);
+  local.setAttribute("data-app-action-sidebar-thread-host-id", "ssh:fixture");
+  others[0].setAttribute("data-app-action-sidebar-thread-host-id", "local");
+  f.context.hideDeletedSessionRowsInMutations([local, ...others].map(target => ({ type: "attributes", target })));
+  assert.equal(local.getAttribute(marker), null);
+  assert.equal(others[0].getAttribute(marker), "true");
+  f.context.unhideDeletedSessionRows([`local:${uuid}`]);
+  assert.equal(others[0].getAttribute(marker), null);
+  assert.match(shard("99-startup.js"), /attributeFilter:\s*\[[^\]]*"data-app-action-sidebar-thread-host-id"/);
 });
 
 test("native navigation cannot remove a row synchronously repurposed by React", async () => {
@@ -517,14 +540,20 @@ test("hide rules follow the thread uuid across id spellings (#2671)", async () =
   const f = deleteFixture();
   f.rows[0].setAttribute("data-app-action-sidebar-thread-id", `local:${uuid}`);
   await f.begin(); await f.finish();
-  const style = f.styles.get("codex-plus-deleted-session-rows");
-  assert.ok(style);
-  assert.match(style.textContent, new RegExp(`data-app-action-sidebar-thread-id\\$="${uuid}"`));
-  // 非 uuid 的 id 没有后缀可依，退回精确匹配原值。
+  const rebuilt = [row(uuid, "local"), row(`local:${uuid}`), row(uuid, null, { conversationId: uuid, hostId: "local" })];
+  f.rows.push(...rebuilt);
+  f.context.filterDeletedSessionRows();
+  for (const item of rebuilt) assert.equal(item.getAttribute("data-codex-plus-deleted-session-row"), "true");
+  assert.deepEqual(Array.from(f.context.window.__codexPlusDeletedSessionRowIds), [`local:${uuid}`]);
+  const opaque = row("opaque-thread-key", "local");
+  const remote = row("opaque-thread-key", "ssh:fixture");
+  f.rows.push(opaque, remote);
   f.context.hideDeletedSessionRows("opaque-thread-key");
-  assert.match(style.textContent, /data-app-action-sidebar-thread-id="opaque-thread-key"/);
-  // 原始 id 与规范 uuid 归并为同一条后缀规则，外加一条扫描标记规则。
-  assert.equal(style.textContent.split("\n").length, 3, "同一会话只留一条规则");
+  assert.equal(opaque.getAttribute("data-codex-plus-deleted-session-row"), "true");
+  assert.equal(remote.getAttribute("data-codex-plus-deleted-session-row"), null);
+  f.context.unhideDeletedSessionRows([uuid]);
+  for (const item of rebuilt) assert.equal(item.getAttribute("data-codex-plus-deleted-session-row"), null);
+  assert.equal(opaque.getAttribute("data-codex-plus-deleted-session-row"), "true");
 });
 
 test("deletion still navigates when the new chat button is not visible (#2671)", async () => {
@@ -587,7 +616,10 @@ test("deleted thread stays hidden even if its row was replaced during the reques
   await f.finish();
   const style = f.styles.get("codex-plus-deleted-session-rows");
   assert.ok(style, "后端确认删除后应按规范 uuid 记录");
-  assert.match(style.textContent, new RegExp(`data-app-action-sidebar-thread-id\\$="${uuid}"`));
+  const rebuilt = row(`local:${uuid}`);
+  f.rows.push(rebuilt);
+  f.context.filterDeletedSessionRows();
+  assert.equal(rebuilt.getAttribute("data-codex-plus-deleted-session-row"), "true");
 });
 
 test("sidebar rebuilds hide rows resolved to a deleted thread until undo (#2671)", async () => {
@@ -632,8 +664,13 @@ test("observer callback hides rebuilt rows of a deleted thread before the first 
   const untouched = row(uuid, "local");
   idle.context.hideDeletedSessionRowsInMutations([{ type: "childList", addedNodes: [untouched], removedNodes: [] }]);
   assert.equal(untouched.getAttribute("data-codex-plus-deleted-session-row"), null);
-  // 后缀规则不区分大小写，属性里是大写 uuid 的行也由样式表在首帧隐藏。
-  assert.match(f.styles.get("codex-plus-deleted-session-rows")!.textContent, new RegExp(`thread-id\\$="${uuid}" i\\]`));
+  const mixed = "abcd1234-1111-4111-8111-111111111111";
+  f.context.hideDeletedSessionRows(mixed);
+  const uppercase = row(mixed.toUpperCase(), "local");
+  const ssh = row(mixed.toUpperCase(), "ssh:fixture");
+  f.context.hideDeletedSessionRowsInMutations([{ type: "childList", addedNodes: [uppercase, ssh] }]);
+  assert.equal(uppercase.getAttribute("data-codex-plus-deleted-session-row"), "true");
+  assert.equal(ssh.getAttribute("data-codex-plus-deleted-session-row"), null);
   // 观察器回调先同步过滤，再排常规扫描。
   const startup = shard("99-startup.js");
   // 只断言先后顺序：#2791 要求先同步过滤再排常规扫描；观察器回调里后来加的步骤

@@ -28,6 +28,19 @@ test("市场按钮：安装、更新、已安装、内置", () => {
   assert.equal(countUpdates([entry("theme", "1.1.0"), entry("new", "1.0.0")], installed), 1);
 });
 
+test("市场按预发布标识逐段比较数字、文本和构建号", () => {
+  for (const [older, newer] of [
+    ["1.0.0-beta.9", "1.0.0-beta.10"],
+    ["1.0.0-beta.10", "1.0.0-beta.10.1"],
+    ["1.0.0-rc.99", "1.0.0-rc.dev"],
+    ["1.0.0-rc.99999999999999999999", "1.0.0-rc.100000000000000000000"],
+  ]) {
+    assert.equal(marketAction(entry("theme", newer), [local("theme", older)]).kind, "update");
+    assert.equal(marketAction(entry("theme", older), [local("theme", newer)]).kind, "installed");
+  }
+  assert.equal(compareVersions("1.0.0-beta.9+next", "1.0.0-beta.9+prior"), 0);
+});
+
 test("搜索不分大小写，空查询全匹配", () => {
   assert.equal(matchesQuery("", "x"), true);
   assert.equal(matchesQuery("WIDE", "wide-chat", null), true);

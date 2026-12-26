@@ -1007,25 +1007,33 @@ fn launcher_keeps_packaged_codex_taskbar_identity_and_icons() {
 }
 
 #[test]
-fn local_relaunch_process_pattern_matches_literal_bundle_paths_only() {
+fn local_relaunch_only_targets_the_fixed_manager() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/relaunch-local.mjs");
+        .join("../../scripts/local-build-processes.mjs");
     let fixture = r#"
-const fs = require('node:fs');
-const assert = require('node:assert/strict');
-const source = fs.readFileSync(process.argv[1], 'utf8');
-const fn = source.match(/^function localBundleProcessPattern\(bundle\) \{[^]*?^\}/m);
-assert.ok(fn);
-const pattern = new Function(fn[0] + '; return localBundleProcessPattern;')();
-const bundle = '/tmp/work+[fixture]/Codex++.app';
-const re = new RegExp(pattern(bundle));
-assert.ok(re.test(bundle + '/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test('/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test('/tmp/work+[fixture]/Codexxx.app/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test(bundle + '.other/Contents/MacOS/CodexPlusPlus'));
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const { isManagerCommand } = await import(pathToFileURL(process.argv[1]));
+const binary = '/tmp/work +[fixture]/Codex++.app/Contents/MacOS/CodexPlusPlus';
+for (const args of ['', ' --autostart', ' --show-update', ' -psn_0_42']) {
+    assert.ok(isManagerCommand(binary, binary + args));
+}
+for (const command of [
+    '/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus',
+    binary.replace('Codex++.', 'Codexxx.'),
+    binary + '.other',
+    '/usr/bin/file ' + binary,
+    binary + ' --codex-plus-image-mcp --agent fixture',
+    binary + ' --codex-plus-deepseek-mcp',
+    binary + ' --codex-plus-jiajia-mcp',
+    binary + ' --codex-plus-hook',
+    binary + ' --unknown-role',
+]) {
+    assert.ok(!isManagerCommand(binary, command), command);
+}
 "#;
     let output = std::process::Command::new("node")
-        .args(["-e", fixture]).arg(script).output().unwrap();
+        .args(["--input-type=module", "-e", fixture]).arg(script).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -1741,6 +1749,53 @@ async fn a_transient_forbidden_protocol_proxy_port_retries_until_it_can_bind() {
             .iter()
             .any(|event| event.starts_with("start-helper:58123"))
     );
+}
+
+#[tokio::test]
+async fn helper_bind_failure_rolls_back_migrated_sessions_and_preserves_the_retry() {
+    use codex_plus_core::codex_sqlite::{
+        apply_pending_thread_model_migration, peek_pending_thread_model_migration_to,
+        record_pending_thread_model_migration,
+    };
+
+    let _state = crate::common::IsolatedTestState::new();
+    let mut settings = official_mix_responses_settings();
+    settings.thread_model_follow_switch_enabled = true;
+    let hooks = FakeHooks::new(Arc::new(Mutex::new(Vec::new())))
+        .with_settings(settings)
+        .with_helper_bind_other_error("fixture bind failure");
+    let home = hooks.codex_home_dir();
+    let app = home.join("Codex.app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(home.join("config.toml"), "model = 'new'\n").unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT);
+         INSERT INTO threads VALUES ('one','old'), ('two','new');
+         CREATE TABLE changes(id TEXT, model TEXT);
+         CREATE TRIGGER track_changes AFTER UPDATE OF model ON threads
+         BEGIN INSERT INTO changes VALUES (NEW.id, NEW.model); END;",
+    ).unwrap();
+    record_pending_thread_model_migration(&home, "old", "new").unwrap();
+    let error = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app),
+            status_store: StatusStore::new(home.join("status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    ).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture bind failure"), "{error:#}");
+    let changes = db.prepare("SELECT id, model FROM changes ORDER BY rowid").unwrap()
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(changes, [
+        ("one".to_string(), "new".to_string()),
+        ("one".to_string(), "old".to_string()),
+    ]);
+    assert_eq!(peek_pending_thread_model_migration_to(&home).as_deref(), Some("new"));
+    assert_eq!(apply_pending_thread_model_migration(&home, true).unwrap(), 1);
+    assert!(peek_pending_thread_model_migration_to(&home).is_none());
 }
 
 /// 与占用/保留都无关的其他 bind 失败：错误原样冒泡，不误贴「被占用」「被保留」的标签。

@@ -55,9 +55,12 @@ pub(super) struct Report {
     // 仅供合成基准测量真正从来源读入的字节，不包含 SQLite、stat 和解压后的膨胀量。
     #[cfg(test)]
     source_bytes: u64,
+    #[cfg(test)]
     pub(super) complete: bool,
     pub(super) can_classify: bool,
+    #[cfg(test)]
     pub(super) pending_sources: usize,
+    #[cfg(test)]
     pub(super) issues: usize,
     pub(super) errors: Vec<(PathBuf, anyhow::Error)>,
     pub(super) maintenance_error: Option<anyhow::Error>,
@@ -706,7 +709,8 @@ impl Scan {
             store.record_scoped_coverage(coverage, &affected, &rechecking, can_publish_scope)
         };
         let coverage_error = recorded.err();
-        issues += usize::from(coverage_error.is_some());
+        #[cfg(test)]
+        let issues = issues + usize::from(coverage_error.is_some());
         let maintenance_error = coverage_error.or(maintenance_error);
         let write_blocked = write_blocked || maintenance_error.as_ref().is_some_and(disk_full);
         if write_blocked {
@@ -716,9 +720,12 @@ impl Scan {
         Report {
             #[cfg(test)]
             source_bytes,
+            #[cfg(test)]
             complete: !write_blocked && pending_sources == 0 && issues == 0 && maintenance_error.is_none(),
             can_classify: !write_blocked && can_classify && maintenance_error.is_none(),
+            #[cfg(test)]
             pending_sources,
+            #[cfg(test)]
             issues,
             errors,
             maintenance_error,

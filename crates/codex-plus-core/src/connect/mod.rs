@@ -1,6 +1,7 @@
 pub mod app_server;
 pub mod controls;
 pub mod desktop_sync;
+mod direct_delivery;
 mod inbox;
 pub mod jiajia_bridge;
 pub mod media;
@@ -22,7 +23,7 @@ use self::app_server::{
 };
 use self::inbox::Inbox;
 use self::media::{AttachmentKind, DownloadedAttachments};
-use self::session_store::{ConnectSessionStore, ConnectState};
+use self::session_store::{ConnectSessionStore, ConnectState, DirectProgress, PendingDirect};
 use self::weixin::{WeixinClient, WeixinMessage};
 
 pub const DEFAULT_WEIXIN_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
@@ -334,8 +335,9 @@ async fn run_weixin_connect_with_jiajia(
         bail!("请先扫码登录微信");
     }
     let work_dir = connection_work_dir(&config, &crate::paths::default_app_state_dir())?;
+    let mut state = store.load()?;
 
-    update_status(&status, &config, |current| {
+    update_status(&status, &config, &state, |current| {
         current.state = "starting".to_string();
         current.message = "正在连接微信网关...".to_string();
         current.account_id = config.account_id.clone();
@@ -343,7 +345,6 @@ async fn run_weixin_connect_with_jiajia(
     });
 
     let client = WeixinClient::new(&config.base_url, &config.token, &config.route_tag)?;
-    let mut state = store.load()?;
     // 微信里的加加：模式、命令、审批在消息进直连流程前处理；加加的回复由后台任务转发。
     let bridge = Arc::new(jiajia_bridge::JiajiaBridge::new(
         jiajia,
@@ -371,30 +372,71 @@ async fn run_weixin_connect_with_jiajia(
     let mut long_poll_timeout_ms = 35_000;
     let mut poll_retrying = true;
     let mut unanswered_polls = 0;
+    let mut retry_direct_at = tokio::time::Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
-        update_status(&status, &config, |_| {});
+        if !state.pending_direct.is_empty() && tokio::time::Instant::now() >= retry_direct_at {
+            codex_path.apply_defaults(&mut config);
+            codex_path.apply(&mut app_config);
+            for key in state.pending_direct.keys().cloned().collect::<Vec<_>>() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let peer = state.pending_direct[&key].peer_id.clone();
+                outbound.refresh_contacts(&mut config)?;
+                if is_allowed_peer(&config.allow_from, &config.linked_user_id, &peer) {
+                    tokio::select! {
+                        result = direct_delivery::reconcile(&app_config, &mut state, &store, &key) => result?,
+                        _ = wait_for_stop(&stop) => break,
+                    }
+                }
+                let delivered = direct_delivery::deliver(
+                    &client, &mut state, &store, &key, &stop, &outbound, &mut config,
+                ).await;
+                update_status(&status, &config, &state, |current| {
+                    current.last_peer_id = peer.clone();
+                    current.last_message_at_ms = now_ms();
+                    match delivered {
+                        Ok(()) => {
+                            current.processed_messages = current.processed_messages.saturating_add(1);
+                            current.message = "已补发上次未确认的微信回复。".into();
+                        }
+                        Err(error) => {
+                            let reason = sanitize_failure_reason(&error.to_string());
+                            current.message = format!("微信回复补发失败：{reason}");
+                            current.record_failure(peer, now_ms(), reason);
+                        }
+                    }
+                });
+            }
+            retry_direct_at = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        update_status(&status, &config, &state, |_| {});
         let result = tokio::select! {
             result = client.get_updates(&state.get_updates_buf, long_poll_timeout_ms) => result,
             _ = wait_for_stop(&stop) => break,
         };
-        let updates = match result {
+        let (updates, received_at) = match result {
             Ok(Some(updates)) => {
+                let received_at = now_ms();
                 unanswered_polls = 0;
                 if poll_retrying {
-                    update_status(&status, &config, |current| {
+                    update_status(&status, &config, &state, |current| {
                         current.state = "running".to_string();
                         current.message = outbound.status_message("微信连接正在运行。");
                     });
                     poll_retrying = false;
                 }
-                updates
+                (updates, received_at)
             }
             Ok(None) => {
                 unanswered_polls += 1;
                 if unanswered_polls >= 2 {
                     poll_retrying = true;
-                    update_status(&status, &config, |current| {
+                    update_status(&status, &config, &state, |current| {
                         current.state = "retrying".to_string();
                         current.message = "微信网关暂未响应，正在继续检查连接。".to_string();
                     });
@@ -404,7 +446,7 @@ async fn run_weixin_connect_with_jiajia(
             Err(error) => {
                 unanswered_polls = 0;
                 poll_retrying = true;
-                update_status(&status, &config, |current| {
+                update_status(&status, &config, &state, |current| {
                     current.state = "retrying".to_string();
                     current.message = format!("微信长轮询失败，稍后重试：{error:#}");
                 });
@@ -420,21 +462,34 @@ async fn run_weixin_connect_with_jiajia(
             long_poll_timeout_ms = updates.longpolling_timeout_ms;
         }
 
+        // 同一批只按收件时刻判断一次。中途停止用旧游标重取时，已接收的尾部也不会因排队而过期。
+        if accept_batch(&mut state, &updates.messages, received_at) {
+            store.save(&state)?;
+        }
         for message in updates.messages {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             let message_key = message.dedup_key();
             if !message.is_finished_user_message()
-                || message.is_older_than(now_ms(), MAX_INBOUND_MESSAGE_AGE_MS)
+                || !state.accepted_batch_keys.contains(&message_key)
                 || state.is_processed(&message_key)
+                || state.pending_direct.contains_key(&message_key)
             {
                 continue;
+            }
+            codex_path.apply_defaults(&mut config);
+            if let Err(error) = outbound.refresh_contacts(&mut config) {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                return Err(error).context("无法核验微信允许联系人");
             }
             // 白名单外的消息以前完全静默：不回复也没有任何提示，
             // 用户无法区分「消息没到」和「被过滤了」。
             if !is_allowed_peer(&config.allow_from, &config.linked_user_id, &message.from_user_id) {
-                update_status(&status, &config, |current| {
+                state.mark_batch_processed(&message_key);
+                update_status(&status, &config, &state, |current| {
                     current.state = "running".to_string();
                     current.message =
                         format!("已忽略来自非白名单发送方的消息：{}", message.from_user_id);
@@ -447,7 +502,7 @@ async fn run_weixin_connect_with_jiajia(
                 continue;
             }
             if message.context_token.trim().is_empty() {
-                update_status(&status, &config, |current| {
+                update_status(&status, &config, &state, |current| {
                     current.state = "running".to_string();
                     current.message = "收到缺少 context_token 的微信消息，已忽略。".to_string();
                 });
@@ -458,7 +513,6 @@ async fn run_weixin_connect_with_jiajia(
             state
                 .context_tokens
                 .insert(message.from_user_id.clone(), message.context_token.clone());
-            codex_path.apply_defaults(&mut config);
             bridge.sync_direct_thread(&state.thread_ids);
             let routed = tokio::select! {
                 routed = bridge.handle_inbound(&message, &text) => routed,
@@ -471,12 +525,16 @@ async fn run_weixin_connect_with_jiajia(
             let direct_turn = routed == jiajia_bridge::Inbound::Direct
                 && (message.has_attachments()
                     || !matches!(text.trim(), "/reset" | "/reset-session" | "/reset-attachments"));
-            if routed != jiajia_bridge::Inbound::Direct || (direct_turn && tokio::select! {
+            let restoring_workspace = state.thread_ids.get(&message.from_user_id)
+                .and_then(|id| state.thread_work_dirs.get(id).map(|dir| (id, dir)))
+                .and_then(|(id, dir)| fallback_target(&config, &state, Some(id), dir))
+                .is_some_and(|target| target.is_dir());
+            if routed != jiajia_bridge::Inbound::Direct || (direct_turn && !restoring_workspace && tokio::select! {
                 handled = bridge.continue_direct(&message, &text, &config, controls::SessionOptionsStore::for_peer(&config.account_id, &message.from_user_id)) => handled,
                 _ = wait_for_stop(&stop) => break,
             }) {
                 state.mark_batch_processed(&message_key);
-                update_status(&status, &config, |current| {
+                update_status(&status, &config, &state, |current| {
                     current.state = "running".to_string();
                     current.message = outbound.status_message("最近一条微信消息已处理。");
                     current.last_peer_id = message.from_user_id.clone();
@@ -532,6 +590,14 @@ async fn run_weixin_connect_with_jiajia(
                 server.close().await;
             }
 
+            let dispatched = state.pending_direct.contains_key(&message_key);
+            if dispatched && (result.is_ok() || result.as_ref().is_err_and(|error| error.is::<app_server::TurnFailed>())) {
+                let delivery = direct_delivery::deliver(
+                    &client, &mut state, &store, &message_key, &stop, &outbound, &mut config,
+                ).await;
+                result = result.and(delivery);
+            }
+
             let mut attempted_handoff = false;
             // 仅 resume 明确被拒绝时转交；turn/start 后的错误不能重发。
             if !stop.load(Ordering::SeqCst)
@@ -550,7 +616,9 @@ async fn run_weixin_connect_with_jiajia(
             bridge.sync_direct_thread(&state.thread_ids);
             let stopping = stop.load(Ordering::SeqCst);
             if !stopping || result.is_ok() {
-                state.mark_batch_processed(&message_key);
+                if !state.pending_direct.contains_key(&message_key) {
+                    state.mark_batch_processed(&message_key);
+                }
                 store.save(&state)?;
                 match result {
                     Ok(()) => {
@@ -561,7 +629,7 @@ async fn run_weixin_connect_with_jiajia(
                         {
                             bridge.watch_direct(&message.from_user_id, id).await;
                         }
-                        update_status(&status, &config, |current| {
+                        update_status(&status, &config, &state, |current| {
                             current.state = "running".to_string();
                             current.message = outbound.status_message("最近一条微信消息已处理。");
                             current.last_peer_id = message.from_user_id.clone();
@@ -571,18 +639,20 @@ async fn run_weixin_connect_with_jiajia(
                     }
                     Err(error) => {
                         app_server = None;
-                        let _ = client
-                            .send_text_chunks(
-                                &message.from_user_id,
-                                &weixin_failure_reply(&error.to_string()),
-                                &message.context_token,
-                            )
-                            .await;
+                        if !dispatched {
+                            let _ = client
+                                .send_text_chunks(
+                                    &message.from_user_id,
+                                    &weixin_failure_reply(&error.to_string()),
+                                    &message.context_token,
+                                )
+                                .await;
+                        }
                         let sanitized_reason = sanitize_failure_reason(&error.to_string());
-                        update_status(&status, &config, |current| {
+                        update_status(&status, &config, &state, |current| {
                             let failed_at = now_ms();
                             current.state = "running".to_string();
-                            current.message = format!("处理微信消息失败，等待下一条消息重试：{error}");
+                            current.message = format!("处理微信消息失败：{sanitized_reason}");
                             current.last_peer_id = message.from_user_id.clone();
                             current.last_message_at_ms = failed_at;
                             current.record_failure(
@@ -620,11 +690,24 @@ async fn run_weixin_connect_with_jiajia(
     if let Some(mut server) = app_server {
         server.close().await;
     }
-    update_status(&status, &config, |current| {
+    update_status(&status, &config, &state, |current| {
         current.state = "stopped".to_string();
         current.message = "微信连接已停止。".to_string();
     });
     Ok(())
+}
+
+fn accept_batch(state: &mut ConnectState, messages: &[WeixinMessage], received_at: u64) -> bool {
+    let original = state.accepted_batch_keys.len();
+    for message in messages {
+        if message.is_finished_user_message() && !message.is_older_than(received_at, MAX_INBOUND_MESSAGE_AGE_MS) {
+            let key = message.dedup_key();
+            if !state.is_processed(&key) {
+                state.accepted_batch_keys.insert(key);
+            }
+        }
+    }
+    state.accepted_batch_keys.len() != original
 }
 
 fn connection_work_dir(config: &WeixinConnectConfig, state_dir: &std::path::Path) -> anyhow::Result<PathBuf> {
@@ -640,6 +723,29 @@ fn connection_work_dir(config: &WeixinConnectConfig, state_dir: &std::path::Path
     let fallback = state_dir.join("weixin-text-workspace");
     std::fs::create_dir_all(&fallback).context("无法创建微信文字连接的临时工作目录")?;
     Ok(fallback)
+}
+
+fn fallback_target(
+    config: &WeixinConnectConfig,
+    state: &ConnectState,
+    thread_id: Option<&str>,
+    work_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    let fallback = crate::paths::default_app_state_dir().join("weixin-text-workspace");
+    if work_dir != fallback && (work_dir.file_name() != fallback.file_name()
+        || work_dir.canonicalize().ok()? != fallback.canonicalize().ok()?)
+    {
+        return None;
+    }
+    if let Some(target) = thread_id.and_then(|id| state.fallback_targets.get(id)) {
+        return Some(target.clone());
+    }
+    // 旧版只记下了备用目录，按连接设置补齐原目标。
+    if config.work_dir.is_empty() {
+        return None;
+    }
+    let target = std::path::absolute(&config.work_dir).ok()?;
+    (target != fallback).then_some(target)
 }
 
 struct PreparedWeixinInput {
@@ -726,14 +832,7 @@ async fn wait_for_stop(stop: &AtomicBool) {
     }
 }
 
-fn checked_thread_work_dir(path: &std::path::Path) -> anyhow::Result<PathBuf> {
-    if !path.is_absolute() || !path.is_dir() {
-        bail!("原会话工作目录不可用，未发送消息。请恢复该目录或发送 /reset 新开直连会话");
-    }
-    Ok(path.to_owned())
-}
-
-// 旧版本只保存线程 ID。先核对原线程和目录，避免用当前的连接默认值覆盖它。
+// 目录可被管理器显式迁移。每次恢复都核对原生线程，连接默认目录只影响新会话。
 async fn read_thread_work_dir(server: &mut CodexAppServer, thread_id: &str) -> anyhow::Result<PathBuf> {
     let result = server
         .api_request(
@@ -746,8 +845,11 @@ async fn read_thread_work_dir(server: &mut CodexAppServer, thread_id: &str) -> a
     if thread["id"] != thread_id {
         bail!("读取的会话与原会话不匹配，未发送消息。请重试或发送 /reset 新开直连会话");
     }
-    let path = thread["cwd"].as_str().unwrap_or_default();
-    checked_thread_work_dir(std::path::Path::new(path))
+    let path = PathBuf::from(thread["cwd"].as_str().unwrap_or_default());
+    if !path.is_absolute() {
+        bail!("原会话工作目录不可用，未发送消息。请恢复该目录或发送 /reset 新开直连会话");
+    }
+    Ok(path)
 }
 
 async fn process_weixin_message(
@@ -802,15 +904,9 @@ async fn process_weixin_message(
         .reset_request
         .as_ref()
         .is_some_and(|request| state.completed_resets.get(&message.from_user_id) != Some(request));
-    let saved_thread_id = (!reset_pending)
+    let mut saved_thread_id = (!reset_pending)
         .then(|| saved_thread_id(state, &message.from_user_id))
         .flatten();
-    let saved_work_dir = saved_thread_id
-        .as_ref()
-        .and_then(|id| state.thread_work_dirs.get(id));
-    if let Some(path) = saved_work_dir {
-        app_config.work_dir = checked_thread_work_dir(path)?;
-    }
     if let Some(reason) = local_model_endpoint_unreachable_reason().await {
         bail!("{reason}");
     }
@@ -822,10 +918,20 @@ async fn process_weixin_message(
         *app_server = Some(CodexAppServer::start(app_config.clone()).await?);
     }
     let server = app_server.as_mut().context("Codex app-server 未启动")?;
-    let project = if let Some(thread_id) = saved_thread_id.as_deref() {
-        if saved_work_dir.is_none() {
-            app_config.work_dir = read_thread_work_dir(server, thread_id).await?;
-        }
+    if let Some(thread_id) = saved_thread_id.as_deref() {
+        app_config.work_dir = read_thread_work_dir(server, thread_id).await?;
+    }
+    let mut temporary_target = fallback_target(connection, state, saved_thread_id.as_deref(), &app_config.work_dir);
+    let restored_target = temporary_target.take_if(|target| target.is_dir());
+    let restored_other_project = restored_target.as_ref().is_some_and(|target| {
+        target != std::path::Path::new(&connection.work_dir)
+    });
+    if let Some(target) = restored_target {
+        // 临时线程没有项目附件工具。保留它的历史，在原目录新建具备当前授权的会话。
+        app_config.work_dir = target;
+        saved_thread_id = None;
+    }
+    let project = if saved_thread_id.is_some() || temporary_target.is_some() || restored_other_project {
         None
     } else {
         projects::resolve_project(server, &connection.project_id)
@@ -843,10 +949,13 @@ async fn process_weixin_message(
         app_config.work_dir = PathBuf::from(path);
     }
     if !app_config.work_dir.is_dir() {
+        if saved_thread_id.is_some() {
+            bail!("原会话工作目录不可用，未发送消息。请恢复该目录或发送 /reset 新开直连会话");
+        }
         bail!("工作项目目录不可用");
     }
     app_config.work_dir = std::path::absolute(&app_config.work_dir)?;
-    let permit = permit_for(&app_config.work_dir);
+    let permit = if temporary_target.is_some() { None } else { permit_for(&app_config.work_dir) };
     let allow_attachments = permit.as_ref().is_some_and(|permit| permit.check().is_ok());
     let config_response = server
         .api_request(
@@ -908,6 +1017,9 @@ async fn process_weixin_message(
             anyhow::anyhow!("无法准备微信会话，原映射已保留：{error}；可发送 /reset 重置当前微信会话后重试")
         })?;
     state.bind_thread(&message.from_user_id, &thread_id, &app_config.work_dir);
+    if let Some(target) = temporary_target {
+        state.fallback_targets.insert(thread_id.clone(), target);
+    }
     if let Some(request) = &options.reset_request {
         state
             .completed_resets
@@ -933,8 +1045,32 @@ async fn process_weixin_message(
         input = prepare_weixin_input(client, &app_config.work_dir, message, text) => input?,
         _ = wait_for_stop(stop) => bail!("微信连接已停止"),
     };
+    if stop.load(Ordering::SeqCst) {
+        bail!("微信连接已停止");
+    }
+    let key = message.dedup_key();
+    state.pending_direct.insert(key.clone(), PendingDirect {
+        peer_id: message.from_user_id.clone(),
+        context_token: message.context_token.clone(),
+        progress: DirectProgress::Dispatched {
+            thread_id: thread_id.clone(),
+            turn_id: None,
+            model: app_config.model.clone(),
+            work_dir: app_config.work_dir.clone(),
+            warnings: input.warnings.clone(),
+        },
+    });
+    store.save(state)?;
     let turn_result = {
-        let turn = server.run_turn_with_images_and_release(
+        let mut on_started = |id: &str| {
+            let pending = state.pending_direct.get_mut(&key).context("找不到已派发的微信请求")?;
+            if let DirectProgress::Dispatched { turn_id, .. } = &mut pending.progress {
+                *turn_id = Some(id.to_owned());
+                store.save(state)?;
+            }
+            Ok(())
+        };
+        let turn = server.run_turn_with_reply_and_controls(
             &thread_id,
             &input.prompt,
             &input.image_paths,
@@ -943,46 +1079,28 @@ async fn process_weixin_message(
                 peer: &message.from_user_id,
                 context_token: &message.context_token,
                 permit,
+                on_started: Some(&mut on_started),
             }),
             Some(SessionControlChannel {
                 options_store: &options_store,
                 defaults: &defaults,
             }),
         );
-        tokio::pin!(turn);
-        loop {
-            tokio::select! {
-                reply = &mut turn => break reply?,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                    if stop.load(Ordering::SeqCst) {
-                        bail!("微信连接已停止");
-                    }
-                }
-            }
+        tokio::select! {
+            result = turn => result,
+            _ = wait_for_stop(stop) => bail!("微信连接已停止"),
         }
     };
-    let reply = if turn_result.reply.trim().is_empty() {
-        "Codex 已完成处理，但没有返回文字内容。"
-    } else {
-        turn_result.reply.trim()
+    let (reply, result) = match turn_result {
+        Ok(turn) => (direct_delivery::final_reply(&turn, &app_config.work_dir, &input.warnings), Ok(())),
+        Err(error) if error.is::<app_server::TurnFailed>() => (weixin_failure_reply(&error.to_string()), Err(error)),
+        Err(error) => return Err(error),
     };
+    state.pending_direct.get_mut(&key).context("找不到已完成的微信请求")?.progress =
+        DirectProgress::reply(reply);
+    store.save(state)?;
     let _ = desktop_sync::record(&thread_id, project.as_ref());
-    let reply = if input.warnings.is_empty() {
-        reply.to_owned()
-    } else {
-        format!(
-            "微信附件接收提示：\n{}\n\n{reply}",
-            input.warnings.join("\n")
-        )
-    };
-    let reply_with_footer = append_reply_footer(&reply, &turn_result, &app_config.work_dir);
-    client
-        .send_text_chunks(
-            &message.from_user_id,
-            &reply_with_footer,
-            &message.context_token,
-        )
-        .await
+    result
 }
 
 fn saved_thread_id(state: &ConnectState, peer: &str) -> Option<String> {
@@ -1141,6 +1259,7 @@ fn default_mode() -> String {
 fn update_status(
     status: &SharedWeixinConnectStatus,
     config: &WeixinConnectConfig,
+    state: &ConnectState,
     update: impl FnOnce(&mut WeixinConnectStatus),
 ) {
     if let Ok(mut current) = status.lock() {
@@ -1149,10 +1268,11 @@ fn update_status(
             .message
             .trim_end_matches(FALLBACK_WORKSPACE_NOTICE)
             .to_string();
-        if current.state != "stopped"
-            && !config.work_dir.is_empty()
-            && !std::path::Path::new(&config.work_dir).is_dir()
-        {
+        let using_fallback = match state.thread_ids.get(&current.last_peer_id) {
+            Some(id) => state.fallback_targets.contains_key(id),
+            None => !config.work_dir.is_empty() && !std::path::Path::new(&config.work_dir).is_dir(),
+        };
+        if current.state != "stopped" && using_fallback {
             current.message.push_str(FALLBACK_WORKSPACE_NOTICE);
         }
     }
@@ -1386,7 +1506,7 @@ mod tests {
         assert!(!workspace.exists());
         let status = Arc::new(Mutex::new(WeixinConnectStatus::default()));
         for state in ["starting", "running", "retrying"] {
-            update_status(&status, &config, |current| {
+            update_status(&status, &config, &ConnectState::default(), |current| {
                 current.state = state.into();
                 current.message = "text-ready".into();
             });
@@ -1394,7 +1514,7 @@ mod tests {
             assert!(message.starts_with("text-ready"));
             assert!(message.contains("原项目目录不可用"));
             assert!(message.contains("备用空目录"));
-            update_status(&status, &config, |_| {});
+            update_status(&status, &config, &ConnectState::default(), |_| {});
             assert_eq!(status.lock().unwrap().message, message);
         }
         std::fs::create_dir(&workspace).unwrap();
@@ -1402,7 +1522,7 @@ mod tests {
             connection_work_dir(&config, &root.path().join("state")).unwrap(),
             workspace,
         );
-        update_status(&status, &config, |_| {});
+        update_status(&status, &config, &ConnectState::default(), |_| {});
         assert_eq!(status.lock().unwrap().message, "text-ready");
     }
 
@@ -1519,6 +1639,88 @@ mod tests {
         assert!(is_allowed_peer("*", "", "a@im.wechat"));
         assert!(is_allowed_peer("a@im.wechat, b@im.wechat", "", "b@im.wechat"));
         assert!(!is_allowed_peer("a@im.wechat", "", "b@im.wechat"));
+    }
+
+    #[test]
+    fn admitted_batch_tail_survives_queue_delay_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ConnectSessionStore::new(root.path().join("state.json"));
+        let received = MAX_INBOUND_MESSAGE_AGE_MS + 100;
+        let messages: Vec<WeixinMessage> = [101, 100, 99].into_iter().map(|created| {
+            serde_json::from_value(serde_json::json!({
+                "from_user_id":"peer", "message_type":1, "message_state":2, "create_time_ms":created,
+            })).unwrap()
+        }).collect();
+        let mut state = ConnectState::default();
+        assert!(accept_batch(&mut state, &messages, received));
+        state.mark_batch_processed(messages[0].dedup_key());
+        store.save(&state).unwrap();
+        let mut resumed = store.load().unwrap();
+        assert!(!accept_batch(&mut resumed, &messages, received + 600_000));
+        assert!(resumed.accepted_batch_keys.contains(&messages[1].dedup_key()));
+        assert!(!resumed.accepted_batch_keys.contains(&messages[2].dedup_key()));
+        resumed.complete_batch("after".into());
+        assert!(resumed.accepted_batch_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn committed_contact_changes_apply_before_filtering_the_next_message() {
+        use crate::settings::{BackendSettings, SettingsStore};
+        use serde_json::{Value, json};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = SettingsStore::new(root.path().join("settings.json"));
+        let api = MockServer::start().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = WeixinConnectConfig {
+            token: "fixture".into(), base_url: api.uri(), account_id: "test-account".into(),
+            linked_user_id: "owner".into(), allow_from: "owner".into(),
+            work_dir: root.path().display().to_string(),
+            codex_path: root.path().join("must-not-spawn").display().to_string(),
+            ..Default::default()
+        };
+        settings.save(&BackendSettings {
+            weixin_connect_enabled: true,
+            weixin_connect_token: config.token.clone(),
+            weixin_connect_base_url: config.base_url.clone(),
+            weixin_connect_account_id: config.account_id.clone(),
+            weixin_connect_linked_user_id: config.linked_user_id.clone(),
+            weixin_connect_allow_from: config.allow_from.clone(),
+            ..Default::default()
+        }).unwrap();
+        let outbound = settings.weixin_outbound_policy(&config, stop.clone()).unwrap();
+        let finish = stop.clone();
+        Mock::given(path("/ilink/bot/getupdates")).respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let (next, allowed) = match body["get_updates_buf"].as_str().unwrap() {
+                "" => ("one", "owner,peer"),
+                "one" => ("two", "owner"),
+                _ => {
+                    finish.store(true, Ordering::SeqCst);
+                    return ResponseTemplate::new(200).set_body_json(json!({}));
+                }
+            };
+            settings.update(json!({"weixinConnectAllowFrom":allowed})).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "get_updates_buf":next, "msgs":[{
+                    "from_user_id":"peer", "client_id":next, "context_token":next,
+                    "message_type":1, "message_state":2,
+                    "item_list":[{"type":1,"text_item":{"text":"/help"}}],
+                }],
+            }))
+        }).mount(&api).await;
+        Mock::given(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+            .expect(1).mount(&api).await;
+        let store = ConnectSessionStore::new(root.path().join("connect.json"));
+        let cli = WeixinCodexPath::new(&config.codex_path);
+        tokio::time::timeout(std::time::Duration::from_secs(8), run_weixin_connect_with_store(
+            config, stop, Default::default(), cli, outbound, store.clone(),
+        )).await.unwrap().unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.get_updates_buf, "two");
+        assert_eq!(saved.context_tokens["peer"], "one");
     }
 
     /// 白名单外的消息不再无声消失：状态栏要能看到「已忽略」，

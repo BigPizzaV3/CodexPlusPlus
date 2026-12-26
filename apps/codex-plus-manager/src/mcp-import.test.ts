@@ -66,6 +66,37 @@ function fixture(file: string, invoke?: (command: string, args: any) => Promise<
   };
 }
 
+test("公共内联表使用后端 TOML 列表，实时配置读取失败时保留上次成功的条目", async () => {
+  const { render } = fixture("./use-context-entries.ts");
+  const commonConfig = "mcp_servers = { one = { command = 'local' } }";
+  const common = { mcpServers: [{ id: "one" }], plugins: [], skills: [] };
+  const live = { mcpServers: [{ id: "other" }], plugins: [], skills: [] };
+  const notices: string[] = [];
+  let fail = false;
+  const draw = () => render("useContextEntries", {
+    commonConfig,
+    run: (task: () => Promise<any>) => task(),
+    call: async (command: string, args: any) => {
+      if (command === "list_context_entries") {
+        assert.deepEqual(Object.keys(args.request.settings), ["relayContextConfigContents"]);
+        assert.equal(args.request.settings.relayContextConfigContents, commonConfig);
+        return { status: "ok", entries: common };
+      }
+      assert.equal(command, "read_live_context_entries");
+      if (fail) return { status: "failed", message: "无法读取 config.toml", entries: {} };
+      return { status: "ok", entries: live };
+    },
+    showResultNotice: (_title: string, result: any) => notices.push(result.message),
+  });
+  await draw().refreshLiveContextEntries(true);
+  assert.equal(draw().commonContextEntries, common);
+  assert.equal(draw().liveContextEntries, live);
+  fail = true;
+  await draw().refreshLiveContextEntries(true);
+  assert.equal(draw().liveContextEntries, live);
+  assert.deepEqual(notices, ["无法读取 config.toml"]);
+});
+
 test("MCP 批量导入须依次解析、保存、同步，失败不关闭也不误报成功", async () => {
   for (const failure of ["parse", "save", "throw", "sync", "none"]) {
     const { render } = fixture("./use-context-entries.ts");
@@ -165,6 +196,7 @@ test("MCP 回执迟到时重新加载新设置，失败重试仍绑定原来写�
 
 const mcpRequest = {
   kind: "mcp", targetAgents: ["codex"],
+  targetRevisions: { codex: "codex-preview", claude: "claude-preview" },
   items: [{
     id: "one", command: "fixture", tomlBody: "command = 'fixture'", transport: "stdio",
     args: [], envKeys: [], headerKeys: [], warnings: [], existingAgents: ["codex", "claude"],
@@ -248,6 +280,49 @@ test("一键导入展示各目标覆盖、停用和跳过的区别，部分成�
   assert.ok(modern.includes("跳过此项，无法保留 disabled_tools"));
 });
 
+test("SSE 预览显示服务地址，只有不支持协议的目标时禁用确认", () => {
+  const view = dialog();
+  const request = {
+    ...mcpRequest,
+    items: [{ ...mcpRequest.items[0], transport: "sse", url: "https://example.invalid/events" }],
+  };
+  view.draw(request);
+  assert.ok(view.includes("https://example.invalid/events"));
+  assert.ok(view.includes("跳过此项，目标不支持 SSE"));
+  assert.equal(view.confirm().disabled, true);
+  view.checks()[1].onChange({ target: { checked: true } });
+  view.draw(request);
+  assert.equal(view.confirm().disabled, false);
+});
+
+test("目标版本变化时先更新预览，用户再次确认后才通知 MCP 页面重读", async () => {
+  const versions: string[] = [];
+  let refreshes = 0;
+  const { render } = fixture("./use-provider-imports.ts", async (_command, args) => {
+    if (args.action === "loadPending") return {
+      status: "ok", fingerprint: "same",
+      pending: { ...mcpRequest, targetRevisions: { claude: versions.length ? "changed" : "initial" } },
+    };
+    versions.push(args.payload.targetRevisions.claude);
+    return versions.length === 1
+      ? { status: "error", kind: "mcp", changed: true }
+      : { status: "ok", kind: "mcp" };
+  });
+  const draw = () => render("useProviderImports", {
+    showNotice: () => {}, refreshSettings: async () => { refreshes++; },
+  });
+  await draw().refreshPendingResourceImport();
+  await draw().confirmPendingResourceImport({ agents: ["claude"] });
+  assert.deepEqual(versions, ["initial"]);
+  assert.equal(draw().pendingResourceImport.request.targetRevisions.claude, "changed");
+  assert.equal(draw().mcpImportRevision, 0);
+  await draw().confirmPendingResourceImport({ agents: ["claude"] });
+  assert.deepEqual(versions, ["initial", "changed"]);
+  assert.equal(draw().pendingResourceImport, null);
+  assert.equal(draw().mcpImportRevision, 1);
+  assert.equal(refreshes, 1);
+});
+
 test("窗口聚焦的旧响应不能覆盖新指纹，提交失败后读回进度，重复确认只提交一次", async () => {
   const loads: ((data: object) => void)[] = [];
   const confirmed: any[] = [];
@@ -274,9 +349,11 @@ test("窗口聚焦的旧响应不能覆盖新指纹，提交失败后读回进�
   await hook.confirmPendingResourceImport({ agents });
   assert.equal(confirmed.length, 1);
   assert.equal(confirmed[0].fingerprint, "new");
+  assert.equal(confirmed[0].targetRevisions, mcpRequest.targetRevisions);
   loads[2]({ ...response, pending: { ...mcpRequest, targetAgents: agents, completedAgents: ["codex"] } });
   await action;
   assert.equal(refreshed, 1);
+  assert.equal(draw().mcpImportRevision, 1);
   assert.deepEqual(draw().pendingResourceImport.request.completedAgents, ["codex"]);
   assert.equal(draw().resourceImportBusy, false);
 });
@@ -307,4 +384,34 @@ test("确认或取消的回执晚于窗口聚焦刷新时，保留最新的一�
     assert.equal(draw().pendingResourceImport.fingerprint, "next");
     assert.equal(draw().resourceImportBusy, false);
   }
+});
+
+test("cc-switch 用当前预览确认，迟到的旧库列表和失败设置回执都不能覆盖当前状态", async () => {
+  const { render } = fixture("./use-provider-imports.ts");
+  let resolveOld!: (value: any) => void;
+  const old = new Promise(resolve => { resolveOld = resolve; });
+  const fresh = { status: "ok", previewRevision: "new", providers: [] };
+  const loads = [old, Promise.resolve(fresh), Promise.resolve({ ...fresh, previewRevision: "changed" })];
+  const submitted: any[] = [];
+  const draw = () => render("useProviderImports", {
+    run: (task: () => Promise<unknown>) => task(),
+    call: async (command: string, args: unknown) => {
+      if (command === "load_ccs_providers") return loads.shift();
+      assert.equal(command, "import_ccs_providers");
+      submitted.push(args);
+      return { status: "failed", settings: {} };
+    },
+    showResultNotice() {},
+    setSettings: () => assert.fail("失败回执不能覆盖当前设置"),
+    setSettingsForm: () => assert.fail("失败回执不能覆盖草稿"),
+    refreshSettings: () => assert.fail("失败时只需重读预览"),
+  });
+  const stale = draw().refreshCcsProviders(true);
+  await draw().refreshCcsProviders(true);
+  resolveOld({ status: "ok", previewRevision: "old", providers: [] });
+  await stale;
+  assert.equal(draw().ccsProviders.previewRevision, "new");
+  assert.equal(await draw().importCcsProviders({}, ["one"], "new"), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted)), [{ bindings: {}, only: ["one"], previewRevision: "new" }]);
+  assert.equal(draw().ccsProviders.previewRevision, "changed");
 });

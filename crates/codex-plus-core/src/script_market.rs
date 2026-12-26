@@ -1,7 +1,11 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use crate::user_scripts::package::{PackageTransaction, entry_exists};
 use crate::user_scripts::UserScriptManager;
 
 pub const DEFAULT_MARKET_INDEX_URL: &str =
@@ -190,31 +194,113 @@ pub async fn download_script(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(body)
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingInstall {
+    id: String,
+    nonce: String,
+    previous_digest: Option<String>,
+    config_digest: String,
+}
+
+pub(crate) fn pending_install_path(manager: &UserScriptManager) -> PathBuf {
+    let mut path = manager.config_path().as_os_str().to_owned();
+    path.push(".market-pending");
+    path.into()
+}
+
+fn script_digest(path: &Path) -> anyhow::Result<Option<String>> {
+    if !entry_exists(path)? {
+        return Ok(None);
+    }
+    anyhow::ensure!(fs::symlink_metadata(path)?.is_file(), "脚本路径不是普通文件：{}", path.display());
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
+/// 持有脚本写锁。只有记录已提交、候选与记录吻合且原件未被另行修改时，才完成中断的最后一次重命名。
+pub(crate) fn recover_pending_install(manager: &UserScriptManager) -> anyhow::Result<()> {
+    let receipt = pending_install_path(manager);
+    let bytes = match fs::read(&receipt) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("无法读取未完成的脚本安装记录"),
+    };
+    let pending: PendingInstall = serde_json::from_slice(&bytes).context("未完成的脚本安装记录损坏")?;
+    let nonce = uuid::Uuid::parse_str(&pending.nonce)?;
+    let candidate = manager.user_dir().join(format!(".codexpp-market-{nonce}"));
+    if entry_exists(&candidate)? {
+        let committed = manager.config_path().try_exists()?
+            && format!("{:x}", Sha256::digest(fs::read(manager.config_path())?)) == pending.config_digest;
+        if committed {
+            let config = manager.load_config_for_update()?;
+            let name = config.market_filename(&pending.id)?;
+            let record = config.market.get(&format!("user:{name}")).context("缺少已提交的脚本安装记录")?;
+            let target = manager.user_dir().join(&name);
+            anyhow::ensure!(
+                record.id == pending.id && script_digest(&candidate)? == record.content_digest
+                    && script_digest(&target)? == pending.previous_digest,
+                "脚本 {name} 在安装中断后有改动，已保留原件和候选文件"
+            );
+            fs::rename(&candidate, target).context("恢复未完成的脚本安装失败")?;
+        } else {
+            fs::remove_file(candidate)?;
+        }
+    }
+    fs::remove_file(receipt)?;
+    Ok(())
+}
+
 pub fn install_market_script_content(
     manager: &UserScriptManager,
     script: &MarketScript,
     content: &[u8],
 ) -> anyhow::Result<()> {
-    let path = manager.user_script_path_for_market_id(&script.id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create user script directory {}",
-                parent.display()
-            )
-        })?;
+    let _guard = manager.lock_for_update()?;
+    let mut config = manager.load_config_for_update()?;
+    let name = config.market_filename(&script.id)?;
+    let path = manager.user_dir().join(&name);
+    fs::create_dir_all(manager.user_dir())?;
+    let previous_digest = script_digest(&path)?;
+    let key = format!("user:{name}");
+    if !config.market.contains_key(&key) {
+        anyhow::ensure!(
+            previous_digest.is_none() || !config.scripts.contains_key(&key),
+            "脚本 {name} 已有独立开关但缺少市场归属，已保留原文件和开关"
+        );
+        config.scripts.insert(key, true);
     }
-    if path.try_exists()? {
+    if previous_digest.is_some() {
         let backups = manager.user_dir().parent().context("缺少拓展配置目录")?.join(crate::extension_discovery::BACKUP_DIR);
-        std::fs::create_dir_all(&backups)?;
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        let backup = backups.join(format!("{stamp}-{}", crate::user_scripts::market_script_filename(&script.id)));
-        let mut output = std::fs::File::create_new(&backup)?;
-        std::io::copy(&mut std::fs::File::open(&path)?, &mut output).context("备份本地脚本失败，已取消替换")?;
+        fs::create_dir_all(&backups)?;
+        let backup = backups.join(format!("{}-{name}", uuid::Uuid::new_v4()));
+        let mut output = fs::File::create_new(backup)?;
+        std::io::copy(&mut fs::File::open(&path)?, &mut output).context("备份本地脚本失败，已取消替换")?;
+        output.sync_all()?;
     }
-    crate::settings::atomic_write(&path, content)
-        .with_context(|| format!("failed to write script {}", path.display()))?;
-    manager.record_market_install(script)?;
+    config.record_market_script(&name, script, content);
+    let pending = PendingInstall {
+        id: script.id.clone(),
+        nonce: uuid::Uuid::new_v4().to_string(),
+        previous_digest,
+        config_digest: format!("{:x}", Sha256::digest(serde_json::to_vec_pretty(&config)?)),
+    };
+    let receipt = pending_install_path(manager);
+    let candidate = manager.user_dir().join(format!(".codexpp-market-{}", pending.nonce));
+    let result = PackageTransaction::run(|transaction| {
+        transaction.write_json(&receipt, &pending)?;
+        crate::settings::atomic_write_secret(&candidate, content)?;
+        transaction.write_json(manager.config_path(), &config)?;
+        anyhow::ensure!(script_digest(&path)? == pending.previous_digest, "本地脚本在安装期间有改动，请重新安装");
+        fs::rename(&candidate, &path).with_context(|| format!("替换脚本 {} 失败", path.display()))
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_file(candidate);
+        return Err(error);
+    }
+    let _ = fs::remove_file(receipt);
+    crate::extension_backend::invalidate_scan_cache();
+    crate::extension_backend::stop_disabled(manager, &config);
     Ok(())
 }
 

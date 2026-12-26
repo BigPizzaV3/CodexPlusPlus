@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionSourceGroupSummary } from "./management-model.ts";
 import { relativeTime } from "./gateway-model.ts";
+import { sessionResumeCommand } from "./management-model.ts";
 import { homePath } from "./lib/utils.ts";
 import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
 import { TW_TEMPLATE } from "./i18n-zh-tw.ts";
@@ -23,6 +27,7 @@ const componentCode = (name: string) => {
 const code = componentCode("ProjectSessionPage.tsx");
 const ruleDrawerCode = componentCode("SessionSourceRulesDrawer.tsx");
 const retentionDrawerCode = componentCode("SessionRetentionDrawer.tsx");
+const relocationDrawerCode = componentCode("SessionRelocateDrawer.tsx");
 const sourceGroupsCode = componentCode("SessionSourceGroups.tsx");
 const sourceManagementCode = componentCode("SessionSourceManagement.tsx");
 const isSuccessStatus = (status: string) => status === "ok" || status === "accepted";
@@ -47,7 +52,7 @@ function button(tree: Tree, label: string | RegExp): Tree {
   return found;
 }
 
-function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules" | "retention" | "history" | "management"; pageEffects?: boolean; translate?: (text: string) => string; copy?: (text: string) => Promise<void>; invoke?: (command: string, args?: unknown) => Promise<unknown> } = {}) {
+function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules" | "retention" | "history" | "management" | "relocation"; pageEffects?: boolean; translate?: (text: string) => string; copy?: (text: string) => Promise<void>; invoke?: (command: string, args?: unknown) => Promise<unknown> } = {}) {
   const slots: any[] = [];
   const effects: Array<() => unknown> = [];
   let cursor = 0;
@@ -55,7 +60,7 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules
     ? type({ ...props, children: children.length === 1 ? children[0] : children })
     : { type, props: props ?? {}, children };
   const context = vm.createContext({
-    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, relativeTime, homePath,
+    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, sessionResumeCommand, relativeTime, homePath,
     sameLocalSessionFilter, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, isSuccessStatus,
     t: options.translate ?? ((value: string) => value),
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),
@@ -103,9 +108,11 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules
   context.SessionSourceRulesDrawer = "SessionSourceRulesDrawer";
   context.SessionRetentionDrawer = "SessionRetentionDrawer";
   context.SessionRetentionHistory = "SessionRetentionHistory";
-  const component = options.drawer === "management" ? "SessionSourceManagement" : options.drawer === "rules" ? "SessionSourceRulesDrawer"
+  const component = options.drawer === "relocation" ? "SessionRelocateDrawer"
+    : options.drawer === "management" ? "SessionSourceManagement" : options.drawer === "rules" ? "SessionSourceRulesDrawer"
     : options.drawer === "retention" ? "SessionRetentionDrawer" : options.drawer === "history" ? "SessionRetentionHistory" : "ProjectSessionPage";
-  vm.runInContext(options.drawer === "management" ? sourceManagementCode : options.drawer === "rules" ? ruleDrawerCode : options.drawer ? retentionDrawerCode : code, context);
+  vm.runInContext(options.drawer === "relocation" ? relocationDrawerCode
+    : options.drawer === "management" ? sourceManagementCode : options.drawer === "rules" ? ruleDrawerCode : options.drawer ? retentionDrawerCode : code, context);
   const onDraftState = () => {};
   let props = {
     sessions: { sessions: [session("first", "/projects/alpha"), session("second", "/projects/beta")], totalCount: 4, hasMore: true, offset: 0, limit: 2 },
@@ -131,7 +138,108 @@ function session(id: string, cwd: string): ManagedSession {
   return { id, title: id, cwd, modelProvider: "custom", archived: false, updatedAtMs: 1, rolloutPath: "", dbPath: "" };
 }
 
+test("恢复命令按字面量进入含变量和单引号的目录，失败时不执行 Agent", { skip: process.platform === "win32" }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "session-resume-")));
+  const project = join(root, "plan$Q1 a'b `pwd`");
+  mkdirSync(project);
+  try {
+    for (const agent of ["codex", "claude", "grok"] as const) {
+      const script = `${agent}() { pwd; }\n${sessionResumeCommand(agent, "test-id", project, false)}`;
+      assert.equal(execFileSync("/bin/sh", ["-c", script], { cwd: root, env: {}, encoding: "utf8" }).trim(), project);
+      const missing = sessionResumeCommand(agent, "test-id", join(root, "absent"), false);
+      assert.throws(() => execFileSync("/bin/sh", ["-c", `${agent}() { pwd; }\n${missing}`], { cwd: root, env: {}, stdio: "pipe" }));
+    }
+  } finally {
+    rmdirSync(project);
+    rmdirSync(root);
+  }
+});
+
+test("PowerShell 恢复命令保留通配符、变量和目录中的单引号", () => {
+  assert.equal(sessionResumeCommand("codex", "test-id", "D:\\[a]'$Q1", true),
+    "if (Set-Location -LiteralPath 'D:\\[a]''$Q1' -PassThru) { codex resume test-id }");
+});
+
 const flushActions = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("重新定位已完成会话移动后，保留原映射重新检查并只补写项目目录", async () => {
+  const request = { kind: "remap", from: "/old/project", to: "/new/project" };
+  const notices: unknown[] = [];
+  let moved = false;
+  const f = fixture({ request, onDone: (message: string, ok: boolean) => notices.push([message, ok]) }, {
+    drawer: "relocation",
+    invoke: async (command, args) => {
+      const snapshotSha256 = moved ? "roots-only" : "with-session";
+      if (command === "preview_session_relocation") {
+        assert.deepEqual(structuredClone(args), { request });
+        return {
+          status: "ok", targetExists: true, codexRunning: false, skipped: [], snapshotSha256,
+          projectRoots: [{ oldPath: request.from, newPath: request.to }],
+          items: moved ? [] : [{ threadId: "one", oldCwd: request.from, newCwd: request.to }],
+        };
+      }
+      assert.equal(command, "apply_session_relocation");
+      assert.deepEqual(structuredClone(args), { request, snapshotSha256 });
+      if (moved) return { status: "ok", message: "目录已更新" };
+      moved = true;
+      return { status: "failed", message: "项目根更新失败" };
+    },
+  });
+  f.render();
+  await flushActions();
+  button(f.render().props.footer, "确认移动 1 个会话").props.onClick();
+  await flushActions();
+  const partial = f.render();
+  assert.match(text(partial), /项目根更新失败/);
+  assert.equal(button(partial.props.footer, "确认移动 0 个会话").props.disabled, true);
+  button(partial.props.footer, "重新检查").props.onClick();
+  f.render();
+  await flushActions();
+  const retry = button(f.render().props.footer, "仅更新项目目录");
+  assert.equal(retry.props.disabled, false);
+  retry.props.onClick();
+  await flushActions();
+  assert.deepEqual(notices, [["项目根更新失败", false], ["目录已更新", true]]);
+});
+
+test("relocation confirms only the displayed snapshot and can retry hints or the backup alone", async () => {
+  const request = { kind: "remap", from: "/old", to: "/new" };
+  const applied: unknown[] = [];
+  let checks = 0;
+  const f = fixture({ request, onDone: () => {} }, {
+    drawer: "relocation",
+    invoke: async (command, args) => {
+      if (command === "preview_session_relocation") {
+        checks += 1;
+        return {
+          status: "ok", items: [], projectRoots: [], skipped: [], targetExists: true, codexRunning: false,
+          globalHints: checks === 1 ? 2 : 0, backupPending: checks === 2, snapshotSha256: `plan-${checks}`,
+        };
+      }
+      assert.equal(command, "apply_session_relocation");
+      applied.push(JSON.parse(JSON.stringify(args)));
+      return { status: "failed", message: "请重新检查" };
+    },
+  });
+  f.render();
+  for (const message of ["将更新 2 处项目路径提示。", "将补写 Codex 全局状态备份。"]) {
+    await flushActions();
+    let tree = f.render();
+    assert.ok(text(tree).includes(message));
+    const repair = button(tree.props.footer, "修复项目记录");
+    assert.equal(repair.props.disabled, false);
+    repair.props.onClick();
+    await flushActions();
+    tree = f.render();
+    assert.ok(text(tree).includes("请重新检查"));
+    assert.equal(button(tree.props.footer, "确认移动 0 个会话").props.disabled, true);
+    button(tree.props.footer, "重新检查").props.onClick();
+    f.render();
+  }
+  await flushActions();
+  assert.equal(button(f.render().props.footer, "确认移动 0 个会话").props.disabled, true);
+  assert.deepEqual(applied, [{ request, snapshotSha256: "plan-1" }, { request, snapshotSha256: "plan-2" }]);
+});
 const bulkButtons = (tree: Tree) => nodes(tree).filter((node) => node.type === "button" && /全选当前列表|取消全部选择|归档已选|删除已选/.test(text(node)));
 
 test("session management exposes bulk actions only during selection and finishing clears the selection", () => {
@@ -154,6 +262,30 @@ test("session management exposes bulk actions only during selection and finishin
   assert.equal(bulkButtons(tree).length, 0);
   button(tree, "选择多个…").props.onClick();
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
+});
+
+test("独立库会话可查看，单删、当前列表和整项目选择只操作受管会话", async () => {
+  const independent = { ...session("copy", "/project"), dbPath: "/fixture/extra.db", readOnly: true };
+  const sessions = [independent, session("owned", "/project")];
+  const deleted: string[] = [];
+  const f = fixture({
+    sessions: { sessions, totalCount: 2, hasMore: false, offset: 0, limit: 50 },
+    onListProjectSessions: async () => sessions,
+    onDelete: async (row: ManagedSession) => { deleted.push(row.id); return true; },
+    onDeleteMany: async (rows: ManagedSession[]) => { deleted.push(...rows.map((row) => row.id)); return true; },
+  });
+  const tree = f.render();
+  const remove = nodes(tree).find((node) => node.props["aria-label"] === "删除会话：copy");
+  assert.equal(remove?.props.disabled, true);
+  remove!.props.onClick();
+  button(tree, "选择多个…").props.onClick();
+  for (const action of ["全选当前列表", "全选项目"]) {
+    button(f.render(), action).props.onClick();
+    await flushActions();
+    button(f.render(), "删除已选 (1)").props.onClick();
+    await flushActions();
+  }
+  assert.deepEqual(deleted, ["owned", "owned"]);
 });
 
 test("只有一页时保留会话总数，隐藏无法使用的翻页按钮", () => {
@@ -256,8 +388,11 @@ test("moving selected sessions and relocating a project open the preview drawer 
   relocate(tree).props.onClick(); await flushActions();
   tree = f.render();
   assert.deepEqual(request(tree), { kind: "remap", from: "/projects/alpha", to: "/moved/alpha" });
+  drawer(tree)!.props.onDone("项目根更新失败", false); await flushActions();
+  tree = f.render({ sessions: { sessions: [session("first", "/moved/alpha")], totalCount: 1, hasMore: false, offset: 0, limit: 2 } });
+  assert.deepEqual(request(tree), { kind: "remap", from: "/projects/alpha", to: "/moved/alpha" });
   drawer(tree)!.props.onClose();
-  assert.equal(drawer(f.render()), undefined);
+  assert.equal(drawer(f.render({ sessions: { sessions: [session("first", "/projects/alpha"), session("second", "/projects/beta")], totalCount: 2, hasMore: false, offset: 0, limit: 2 } })), undefined);
 
   // 批量移动：选中的会话 id 连同目标目录交给预览；成功后清空选择并通知外层刷新。
   button(f.render(), "选择多个…").props.onClick();
@@ -269,13 +404,13 @@ test("moving selected sessions and relocating a project open the preview drawer 
   assert.deepEqual(request(tree), { kind: "move", threadIds: ["first", "second"], to: "/moved/alpha" });
   drawer(tree)!.props.onDone("没改成", false); await flushActions();
   tree = f.render();
-  assert.equal(drawer(tree), undefined);
+  assert.deepEqual(request(tree), { kind: "move", threadIds: ["first", "second"], to: "/moved/alpha" });
   assert.equal(button(tree, "删除已选 (2)").props.disabled, false, "失败时保留选择");
-  button(tree, "移动已选…").props.onClick(); await flushActions();
   drawer(f.render())!.props.onDone("已移动", true); await flushActions();
+  assert.equal(drawer(f.render()), undefined);
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
-  assert.deepEqual(notices, [["没改成", false], ["已移动", true]]);
-  assert.equal(titles.length, 4);
+  assert.deepEqual(notices, [["项目根更新失败", false], ["没改成", false], ["已移动", true]]);
+  assert.equal(titles.length, 3);
 
   // 按时间查看时没有项目目录，不显示重新定位。
   button(f.render(), "按时间").props.onClick();
@@ -439,7 +574,7 @@ function manualDeleteFixture(result: object | null, confirmation: boolean | Prom
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
   const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions", "archiveLocalSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => handlers.includes(decl.name.getText(app))));
-  const helpers = [parseTsx("app-support.ts"), parseTsx("AgentSessions.tsx")].flatMap((file) => file.statements.filter(
+  const helpers = [parseTsx("app-support.ts"), parseTsx("session-list-cache.ts")].flatMap((file) => file.statements.filter(
     (node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && ["sessionDeleteSucceeded", "truncateSessionDeletePreview"].includes(node.name?.text ?? ""),
   ).map((node) => node.getText(file).replace(/^export /, "")));
   const calls: { command: string; args: unknown }[] = [];
@@ -454,7 +589,7 @@ function manualDeleteFixture(result: object | null, confirmation: boolean | Prom
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),
     localSessions: null,
     isSuccessStatus: (status: string) => status === "ok",
-    refreshLocalSessions: async () => {
+    refreshChangedSessions: async () => {
       if (!refreshFails) return;
       const error = { title: "会话管理", message: "refresh failed", status: "failed" };
       notices.push(error);
@@ -759,7 +894,7 @@ test("source view and rules drawer resolve English labels and interpolated strin
   for (const key of ["按来源", "未知来源", "会话来源分组规则", "全部来源", "此来源组没有匹配的会话", "未能完整读取来源组，保留原有选择", "全选此来源组", "未能保存规则，草稿仍保留。", "匹配原值不能为空。", "不能重复匹配同一字段的同一原值。"]) {
     assert.ok(EN_PLAIN[key], key);
   }
-  for (const key of ["本页 {0} 个，此来源组共 {1} 个", "复制 {0}", "规则 {0}", "移除规则 {0}"]) {
+  for (const key of ["{0} 个来源组 · {1} 个会话", "复制 {0}", "编辑规则 {0}", "移除规则 {0}"]) {
     assert.ok(EN_TEMPLATE[key], key);
   }
 });
@@ -974,10 +1109,11 @@ test("starting a rule from a recognized source prefills its untouched values and
 test("App drops stale list results and syncs narrow rule and retention saves into both settings states", async () => {
   const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const exposure = ["localSessionFilter", "localSessionRequest", "pendingSessionSearch", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
+  const exposure = ["localSessionFilter", "localSessionRequest", "pendingSessionSearch", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy", "listSessionSourcePage", "weixinSessionRequest", "refreshRecentWeixinSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => exposure.includes(decl.name.getText(app))));
   const calls: { command: string; args: any; result: ReturnType<typeof deferred<any>> }[] = [];
   const lists: unknown[] = [];
+  let recent: unknown;
   const notices: unknown[] = [];
   const readErrors: string[] = [];
   const policy = { groupKey: '["auto","cli",null]', enabled: true, olderThanDays: 30, keepLatestCount: null, includeArchived: false };
@@ -999,6 +1135,7 @@ test("App drops stale list results and syncs narrow rule and retention saves int
       return result.promise;
     },
     setLocalSessions: (value: unknown) => lists.push(value),
+    setRecentWeixinSessions: (value: unknown) => { recent = value; },
     setSettings: (update: (previous: typeof loaded) => typeof loaded) => { loaded = update(loaded); },
     setSettingsForm: (update: (previous: typeof form) => typeof form) => { form = update(form); },
   });
@@ -1023,6 +1160,18 @@ test("App drops stale list results and syncs narrow rule and retention saves int
   await newer;
   olderCall.result.resolve({ ...sourcePage, offset: 50 });
   assert.equal(await older, null);
+  assert.deepEqual(lists, [sourcePage]);
+  const savedFilter = api.localSessionFilter.current;
+  const weixinFirst = api.refreshRecentWeixinSessions();
+  const firstCall = calls.at(-1)!;
+  const weixinSecond = api.refreshRecentWeixinSessions();
+  assert.deepEqual(calls.at(-1)!.args.request, { offset: 0, limit: 50, query: "", archived: false, sourceGroupKey: null });
+  calls.at(-1)!.result.resolve(sourcePage);
+  await weixinSecond;
+  firstCall.result.resolve({ status: "ok", sessions: [] });
+  await weixinFirst;
+  assert.equal(recent, sourcePage.sessions);
+  assert.equal(api.localSessionFilter.current, savedFilter);
   assert.deepEqual(lists, [sourcePage]);
   const obsoleteFailure = api.refreshLocalSessions(false);
   const obsoleteCall = calls.at(-1)!;

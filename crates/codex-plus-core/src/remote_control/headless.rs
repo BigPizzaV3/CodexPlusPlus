@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
 use super::follower::{SettingsChange, normalize_service_tier, permission_mode_of, permission_preset, sandbox_level_of, history_turn, VIEW_TURN_LIMIT};
-use super::sidecar::Sidecar;
+use super::sidecar::{RpcFailure, Sidecar};
 
 /// 一轮跑完后等多久放锁：给网页留出读完最后几条推送的时间，也避免连发两条时反复拿锁放锁。
 const RELEASE_AFTER_TURN: Duration = Duration::from_millis(800);
@@ -42,6 +42,16 @@ struct SessionState {
     token_usage: Value,
     /// 网页改过、还没随 `turn/start` 发出去的设置。
     pending: SettingsChange,
+    /// 开轮请求已发出，尚未收到回执或轮次通知。超时或调用方断开后仍要先核实。
+    start_unconfirmed: bool,
+    /// 退订返回失败或卸载结果未确认。重新开轮前先完成上一次释放。
+    release_pending: bool,
+}
+
+impl SessionState {
+    fn idle(&self) -> bool {
+        !self.start_unconfirmed && self.runtime != "active" && self.turn_id.is_none() && self.requests.is_empty()
+    }
 }
 
 fn preset_sandbox(mode: &str) -> Option<&'static str> {
@@ -85,6 +95,7 @@ impl HeadlessSession {
     }
 
     fn sidecar(&self) -> anyhow::Result<Arc<Sidecar>> {
+        anyhow::ensure!(self.alive.load(Ordering::SeqCst), "后台会话已关闭，请重新连接");
         self.sidecar.upgrade().filter(|sidecar| sidecar.is_alive()).context("后台执行进程已退出")
     }
 
@@ -100,15 +111,40 @@ impl HeadlessSession {
         self.changed.subscribe()
     }
 
+    pub(super) fn invalidate(&self) {
+        if self.alive.swap(false, Ordering::SeqCst) {
+            self.holding.store(false, Ordering::SeqCst);
+            self.changed.send_modify(|version| *version += 1);
+        }
+    }
+
     /// 侧车已有写锁、审批或尚未应用的选项时，不把同一会话交给另一个执行器。
     pub(super) async fn owns_work(&self) -> bool {
         let state = self.state.lock().await;
-        self.is_alive() && (self.is_holding() || state.runtime == "active" || !state.requests.is_empty()
-            || state.pending != SettingsChange::default())
+        self.is_alive() && (self.is_holding() || !state.idle() || state.pending != SettingsChange::default())
     }
 
     pub async fn is_running(&self) -> bool {
         self.state.lock().await.runtime == "active"
+    }
+
+    /// 放锁期间其他客户端可能已经续聊、改名或迁移了会话。保留尚未发送的设置。
+    pub(super) async fn refresh_if_idle(&self) -> anyhow::Result<()> {
+        if self.is_holding() {
+            return Ok(());
+        }
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.is_holding() || !self.state.lock().await.idle() {
+            return Ok(());
+        }
+        let thread = self.sidecar()?.read_thread(&self.thread_id).await?;
+        anyhow::ensure!(thread["id"] == self.thread_id, "找不到这个会话");
+        let mut state = self.state.lock().await;
+        if state.idle() {
+            refresh_from_thread(&mut state, &thread);
+            self.touch(&mut state);
+        }
+        Ok(())
     }
 
     pub(super) async fn earlier(&self, before: &str) -> anyhow::Result<Value> {
@@ -158,6 +194,7 @@ impl HeadlessSession {
             permission_preset(mode).context("未知的权限模式")?;
         }
         let mut state = self.state.lock().await;
+        anyhow::ensure!(self.is_alive(), "后台会话已关闭，请重新连接");
         if let Some(model) = &change.model {
             state.pending.model = Some(model.clone());
         }
@@ -177,11 +214,20 @@ impl HeadlessSession {
     /// 拿写锁：`thread/resume`，顺带读回会话当前的模型 / 推理强度 / 权限和最新历史。
     async fn ensure_loaded(&self, sidecar: &Sidecar) -> anyhow::Result<()> {
         if self.is_holding() {
-            return Ok(());
+            if !self.state.lock().await.release_pending {
+                return Ok(());
+            }
+            self.release().await.context("上一次后台会话卸载尚未确认")?;
         }
-        let cwd = self.state.lock().await.cwd.clone();
+        // 只传当前记录里的工作目录，不能用上一次放锁前的缓存覆盖迁移后的目录。
+        let metadata = sidecar.call("thread/read", json!({
+            "threadId": self.thread_id, "includeTurns": false,
+        })).await?;
+        let current = &metadata["thread"];
+        anyhow::ensure!(current["id"] == self.thread_id, "找不到这个会话");
+        let cwd = current["cwd"].as_str().filter(|cwd| !cwd.is_empty());
         let mut params = json!({ "threadId": self.thread_id });
-        if !cwd.is_empty() {
+        if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
         }
         let resumed = sidecar.call("thread/resume", params).await.map_err(|error| {
@@ -192,10 +238,13 @@ impl HeadlessSession {
             }
         })?;
         self.holding.store(true, Ordering::SeqCst);
-        let history = sidecar.read_thread(&self.thread_id).await.unwrap_or(Value::Null);
+        let history = sidecar.read_thread(&self.thread_id).await.ok().filter(|thread| thread["id"] == self.thread_id);
         let mut state = self.state.lock().await;
-        if !history.is_null() {
-            refresh_from_thread(&mut state, &history);
+        if let Some(thread) = history {
+            refresh_from_thread(&mut state, &thread);
+        } else if let Some(cwd) = cwd {
+            // 元数据读取返回的空数组不代表历史已清空。
+            state.cwd = cwd.to_owned();
         }
         if let Some(model) = resumed.get("model").and_then(Value::as_str) {
             state.model = Some(model.to_string());
@@ -213,17 +262,48 @@ impl HeadlessSession {
         Ok(())
     }
 
+    /// 等到前一个发送拿到回执后，再决定本条是插话还是开新一轮。
+    pub(super) async fn send(&self, input: Vec<Value>) -> anyhow::Result<Value> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.reconcile_start().await?;
+        if self.is_running().await {
+            return Ok(json!({ "kind": "steer", "result": self.steer(input).await? }));
+        }
+        Ok(json!({ "kind": "start", "background": true, "result": self.start_turn_locked(input).await? }))
+    }
+
     /// 开一轮。网页改过的设置随这一轮发出。
     pub async fn start_turn(&self, input: Vec<Value>) -> anyhow::Result<Value> {
-        let sidecar = self.sidecar()?;
         let _lifecycle = self.lifecycle.lock().await;
+        self.reconcile_start().await?;
+        self.start_turn_locked(input).await
+    }
+
+    async fn start_turn_locked(&self, input: Vec<Value>) -> anyhow::Result<Value> {
+        anyhow::ensure!(self.state.lock().await.idle(), "这个会话正在后台运行或等待审批");
+        let sidecar = self.sidecar()?;
         self.ensure_loaded(&sidecar).await?;
         let mut params = json!({ "threadId": self.thread_id, "input": input });
-        let pending = std::mem::take(&mut self.state.lock().await.pending);
+        // 等待 RPC 时仍允许为下一轮改设置。只在成功后清除本轮确实采用、且其间未改变的字段。
+        let (pending, current_model) = {
+            let state = self.state.lock().await;
+            (state.pending.clone(), state.model.clone())
+        };
         if let Some(model) = &pending.model {
             params["model"] = json!(model);
         }
-        if let Some(Some(effort)) = &pending.effort {
+        let effort = match &pending.effort {
+            Some(None) => {
+                let model = pending.model.as_deref().or(current_model.as_deref());
+                match default_effort(&sidecar, model).await {
+                    Ok(effort) => Some(effort),
+                    Err(error) => return Err(self.start_failed(error, true).await),
+                }
+            }
+            Some(Some(effort)) => Some(effort.clone()),
+            None => None,
+        };
+        if let Some(effort) = &effort {
             params["effort"] = json!(effort);
         }
         if let Some(service_tier) = &pending.service_tier {
@@ -234,18 +314,20 @@ impl HeadlessSession {
             params["approvalsReviewer"] = json!(preset.reviewer);
             params["sandboxPolicy"] = sandbox_policy_for(preset.profile);
         }
+        self.state.lock().await.start_unconfirmed = true;
         let result = match tokio::time::timeout(TURN_START_TIMEOUT, sidecar.call("turn/start", params)).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
-                self.state.lock().await.pending = pending;
-                return Err(error);
+                let rejected = error.is::<RpcFailure>();
+                return Err(self.start_failed(error, rejected).await);
             }
             Err(_) => {
-                self.state.lock().await.pending = pending;
-                bail!("后台开这一轮超时");
+                let error = anyhow::anyhow!("后台开这一轮超时");
+                return Err(self.start_failed(error, false).await);
             }
         };
         let mut state = self.state.lock().await;
+        state.start_unconfirmed = false;
         // 先记下这一轮，免得 turn/started 还没到时插话、中断找不到轮次，或者放锁抢在前面。
         // 很快结束的一轮，turn/completed 可能已经先处理完：不能再改回运行中，否则下一条消息会被当成插话而失败。
         let turn_id = result.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
@@ -257,11 +339,23 @@ impl HeadlessSession {
             state.runtime = "active";
             state.turn_id = turn_id;
         }
+        if state.pending.model == pending.model {
+            state.pending.model = None;
+        }
+        if state.pending.effort == pending.effort {
+            state.pending.effort = None;
+        }
+        if state.pending.service_tier == pending.service_tier {
+            state.pending.service_tier = None;
+        }
+        if state.pending.permission_mode == pending.permission_mode {
+            state.pending.permission_mode = None;
+        }
         if let Some(model) = pending.model {
             state.model = Some(model);
         }
-        if let Some(effort) = pending.effort {
-            state.effort = effort;
+        if let Some(effort) = effort {
+            state.effort = Some(effort);
         }
         if let Some(service_tier) = pending.service_tier {
             state.service_tier = service_tier;
@@ -272,6 +366,52 @@ impl HeadlessSession {
         }
         self.touch(&mut state);
         Ok(json!({ "turn": result.get("turn").cloned().unwrap_or(Value::Null) }))
+    }
+
+    /// 在 lifecycle 内核实上一次开轮，不能把未收到回执当成空闲而再次开轮或卸载。
+    async fn reconcile_start(&self) -> anyhow::Result<()> {
+        if !self.state.lock().await.start_unconfirmed {
+            return Ok(());
+        }
+        let result = self.sidecar()?.read_thread(&self.thread_id).await;
+        let mut state = self.state.lock().await;
+        // 读取期间可能已经收到轮次通知，此时以通知为准。
+        if !state.start_unconfirmed {
+            return Ok(());
+        }
+        let thread = result.context("上一轮运行状态未确认，请稍后重试")?;
+        anyhow::ensure!(thread["id"] == self.thread_id, "找不到这个会话");
+        let active = thread["turns"].as_array().and_then(|turns| turns.iter().rev().find(|turn| turn["status"] == "inProgress"));
+        if let Some(turn) = active {
+            state.turn_id = Some(turn_id_of(turn).context("上一轮缺少轮次 ID")?.to_owned());
+            state.runtime = "active";
+        } else {
+            let status = thread["status"]["type"].as_str();
+            anyhow::ensure!(matches!(status, Some("idle" | "notLoaded")), "上一轮运行状态未确认，请稍后重试");
+            if status == Some("notLoaded") {
+                self.holding.store(false, Ordering::SeqCst);
+            }
+            state.runtime = "idle";
+            state.turn_id = None;
+        }
+        refresh_from_thread(&mut state, &thread);
+        state.start_unconfirmed = false;
+        self.touch(&mut state);
+        Ok(())
+    }
+
+    async fn start_failed(&self, error: anyhow::Error, rejected: bool) -> anyhow::Error {
+        if rejected {
+            self.state.lock().await.start_unconfirmed = false;
+        } else if self.reconcile_start().await.is_err() {
+            return error;
+        }
+        if self.state.lock().await.idle() {
+            if let Err(release) = self.release().await {
+                return error.context(format!("后台开轮失败，释放会话也失败：{release}"));
+            }
+        }
+        error
     }
 
     pub async fn steer(&self, input: Vec<Value>) -> anyhow::Result<Value> {
@@ -303,20 +443,27 @@ impl HeadlessSession {
         Ok(json!({ "ok": true }))
     }
 
-    /// 不再使用：放锁并标记失效。
-    pub async fn stop(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.changed.send_modify(|version| *version += 1);
+    /// 移交桌面时和发送互斥。卸载失败仍保留原会话，下一次移交可以重试。
+    pub async fn stop(&self) -> anyhow::Result<()> {
         let _lifecycle = self.lifecycle.lock().await;
-        let _ = self.release().await;
+        self.reconcile_start().await?;
+        anyhow::ensure!(self.state.lock().await.idle(), "这个会话正在后台运行，等它跑完再在桌面打开");
+        self.release().await.context("后台会话尚未释放，请稍后重试")?;
+        self.invalidate();
+        Ok(())
     }
 
     /// 放掉写锁，桌面才能打开这个会话。
     async fn release(&self) -> anyhow::Result<()> {
-        if !self.holding.swap(false, Ordering::SeqCst) {
+        if !self.is_holding() {
             return Ok(());
         }
-        self.sidecar()?.release(&self.thread_id).await
+        // 先记为待确认，即使调用方在等待回执时断开，下一次发送也会先核实卸载。
+        self.state.lock().await.release_pending = true;
+        self.sidecar()?.release(&self.thread_id).await?;
+        self.state.lock().await.release_pending = false;
+        self.holding.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     /// 这一轮结束后放锁：等一小会儿，期间又开了新的一轮或还有没回答的请求就不放。
@@ -325,11 +472,7 @@ impl HeadlessSession {
         tokio::spawn(async move {
             tokio::time::sleep(RELEASE_AFTER_TURN).await;
             let _lifecycle = session.lifecycle.lock().await;
-            let idle = {
-                let state = session.state.lock().await;
-                state.runtime != "active" && state.requests.is_empty()
-            };
-            if idle {
+            if session.state.lock().await.idle() {
                 let _ = session.release().await;
             }
         });
@@ -362,6 +505,7 @@ impl HeadlessSession {
                 }
             }
             "turn/started" => {
+                state.start_unconfirmed = false;
                 let turn_id = params.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
                 state.turn_id = turn_id.clone();
                 state.runtime = "active";
@@ -392,6 +536,7 @@ impl HeadlessSession {
                 }
             }
             "turn/completed" => {
+                state.start_unconfirmed = false;
                 if let Some(turn) = params.get("turn") {
                     let id = turn.get("id").and_then(Value::as_str);
                     match state.turns.iter_mut().find(|existing| turn_id_of(existing) == id) {
@@ -415,6 +560,7 @@ impl HeadlessSession {
             "serverRequest/resolved" => {
                 let id = params.get("requestId");
                 state.requests.retain(|request| request.get("id") != id);
+                turn_finished = state.idle() && self.is_holding();
             }
             "thread/tokenUsage/updated" => {
                 state.token_usage = super::follower::token_usage(params.get("tokenUsage"));
@@ -439,6 +585,33 @@ impl HeadlessSession {
             self.schedule_release();
         }
     }
+}
+
+/// 部分 app-server 将空 effort 和省略字段同样解释为沿用上轮设置，需传目标模型的实际默认档位。
+async fn default_effort(sidecar: &Sidecar, model: Option<&str>) -> anyhow::Result<String> {
+    let mut cursor = Value::Null;
+    for _ in 0..100 {
+        let result = sidecar.call("model/list", json!({
+            "cursor": cursor, "includeHidden": true, "limit": 100,
+        })).await?;
+        let models = result["data"].as_array().context("无法获取模型默认推理强度，请选择具体档位")?;
+        if let Some(found) = models.iter().find(|row| match model {
+            Some(id) => row["model"] == id || row["id"] == id,
+            None => row["isDefault"] == true,
+        }) {
+            return found["defaultReasoningEffort"].as_str()
+                .or_else(|| found["defaultEffort"].as_str())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .context("模型未提供默认推理强度，请选择具体档位");
+        }
+        let next = &result["nextCursor"];
+        if !next.is_string() || *next == cursor || models.is_empty() {
+            break;
+        }
+        cursor = next.clone();
+    }
+    bail!("找不到目标模型的默认推理强度，请选择具体档位")
 }
 
 fn turn_id_of(turn: &Value) -> Option<&str> {
@@ -476,11 +649,11 @@ fn refresh_from_thread(state: &mut SessionState, thread: &Value) {
     if let Some(model) = thread.get("model").and_then(Value::as_str) {
         state.model = Some(model.to_string());
     }
-    if let Some(effort) = thread.get("reasoningEffort").and_then(Value::as_str) {
-        state.effort = Some(effort.to_string());
+    if let Some(effort) = thread.get("reasoningEffort") {
+        state.effort = effort.as_str().map(str::to_owned);
     }
-    if let Some(service_tier) = normalize_service_tier(thread.get("serviceTier").and_then(Value::as_str)) {
-        state.service_tier = Some(service_tier);
+    if let Some(service_tier) = thread.get("serviceTier") {
+        state.service_tier = normalize_service_tier(service_tier.as_str());
     }
     if let Some(turns) = thread.get("turns").and_then(Value::as_array) {
         state.turns = turns.clone();
@@ -507,6 +680,10 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(sidecar: &Arc<Sidecar>) -> Arc<Self> {
+        sidecar.headless.get_or_init(|| Self::start(sidecar)).clone()
+    }
+
+    fn start(sidecar: &Arc<Sidecar>) -> Arc<Self> {
         let hub = Arc::new(Self { sessions: Mutex::new(HashMap::new()) });
         let mut events = sidecar.events();
         let weak_hub = Arc::downgrade(&hub);
@@ -525,8 +702,14 @@ impl Hub {
         hub
     }
 
-    pub async fn insert(&self, session: Arc<HeadlessSession>) {
-        self.sessions.lock().await.insert(session.thread_id.clone(), session);
+    /// 并发初始化可能都读到了历史，临界区内只发布一个有效对象和通知源。
+    pub async fn insert(&self, session: Arc<HeadlessSession>) -> Arc<HeadlessSession> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(&session.thread_id).filter(|existing| existing.is_alive()) {
+            return existing.clone();
+        }
+        sessions.insert(session.thread_id.clone(), session.clone());
+        session
     }
 
     pub async fn get(&self, thread_id: &str) -> Option<Arc<HeadlessSession>> {
@@ -535,6 +718,13 @@ impl Hub {
 
     pub async fn remove(&self, thread_id: &str) -> Option<Arc<HeadlessSession>> {
         self.sessions.lock().await.remove(thread_id)
+    }
+
+    pub(super) async fn remove_if_current(&self, session: &Arc<HeadlessSession>) {
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(&session.thread_id).is_some_and(|current| Arc::ptr_eq(current, session)) {
+            sessions.remove(&session.thread_id);
+        }
     }
 
     pub async fn drain(&self) -> Vec<Arc<HeadlessSession>> {
@@ -577,7 +767,7 @@ mod tests {
 
     #[tokio::test]
     async fn thread_name_updated_notification_updates_view_title_from_thread_name_field() {
-        let mut state = SessionState {
+        let state = SessionState {
             title: Some("远程会话".to_string()),
             runtime: "idle",
             ..Default::default()

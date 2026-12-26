@@ -7,6 +7,7 @@ import { createContext, useCallback, useEffect, useState, useSyncExternalStore }
 import { invoke } from "@tauri-apps/api/core";
 import { rememberAgentNames, rememberGatewayAgentOrder, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
+import { syncProviderBalancePool } from "./provider-balances";
 
 export type GatewayState = { payload: GatewayPayload | null; error: string | null };
 
@@ -77,6 +78,7 @@ function acceptPayload(payload: GatewayPayload) {
     return;
   }
   payloadJson = json;
+  syncProviderBalancePool(payload.pool);
   emit({ payload, error: null });
 }
 

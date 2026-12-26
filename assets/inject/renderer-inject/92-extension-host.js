@@ -528,7 +528,7 @@
       event.stopImmediatePropagation();
       hideCodexPlusCommandHints();
       codexPlusClearComposer(editor);
-      const result = runCodexPlusExtensionCallback(command.scriptKey, `command./${command.name}`, () => command.run(match[2] || "", {
+      runCodexPlusExtensionCallback(command.scriptKey, `command./${command.name}`, () => command.run(match[2] || "", {
         editor,
         insertText: (value) => codexPlusInsertComposerText(editor, value),
         setText: (value) => {
@@ -538,9 +538,6 @@
         toast: (message, toastOptions) => showToast(String(message ?? ""), toastOptions || {}),
         sessionId: codexPlusCurrentSessionId(),
       }));
-      if (result.ok && result.value && typeof result.value.then === "function") {
-        result.value.catch((error) => codexPlusMarkExtensionFailure(command.scriptKey, `command./${command.name}: ${String(error?.stack || error?.message || error)}`));
-      }
     };
     const onInput = (event) => {
       const editor = codexPlusComposerEditorFrom(event.target);
@@ -626,8 +623,8 @@
    * 由 attachButton 在构建 moreMenu 时调用。返回的节点直接 append 进菜单，
    * 所以样式与内置项一致；点击后关闭菜单再执行回调。
    */
-  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton) {
-    const items = sessionRowActionItems().filter((item) => item.placement !== "inline");
+  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems()) {
+    const items = actions.filter((item) => item.placement !== "inline");
     if (!items.length) return;
     items.forEach((definition) => {
       // 自绘项：render({ container, session_id, title, close }) 往菜单里的一个容器画（返回的清理函数在菜单拆掉时调用）。
@@ -642,6 +639,7 @@
           container: item,
           row,
           session_id: ref.session_id,
+          host_id: ref.host_id,
           title: ref.title || row.getAttribute("data-app-action-sidebar-thread-title") || "",
           close: () => closeSessionMoreMenus(),
         }));

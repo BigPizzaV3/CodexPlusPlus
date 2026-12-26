@@ -165,6 +165,52 @@ test("fast native turns notify once and thread changes align historical completi
   f.emit("turn/started", { threadId: "other-thread", turn: { id: "unrelated" } }); assert.equal(runtime.state.turn.id, "fast"); runtime.dispose();
 });
 
+test("切换会话后丢弃旧费用、原生用量和迟到的完成通知", async () => {
+  const f = fixture({ enabled: false });
+  const runtime = f.create();
+  runtime.subscribe();
+  runtime.state.models = [{ id: "model", price: { hit: 1, miss: 2, out: 3, cur: "CNY" } }];
+  let resolveHistory!: (value: unknown) => void;
+  f.responder(async (path: string, payload: any) => {
+    if (path === "/whale/history") return new Promise((resolve) => { resolveHistory = resolve; });
+    const lastTurn = payload.session_id === "session-one" ? { id: "fast", status: "completed" } : null;
+    return { status: "ok", sessionId: payload.session_id, lastTurn };
+  });
+  f.emit("turn/started", { threadId: "session-one", turn: { id: "fast" } });
+  f.emit("thread/tokenUsage/updated", { threadId: "session-one", tokenUsage: { total: { totalTokens: 765 } } });
+  f.emit("turn/completed", { threadId: "session-one", turn: { id: "fast" } });
+  const last = () => runtime.fetch("/dsh-whale/last-turn.json").then((result: Response) => result.json());
+  const pending = last();
+  await f.settle();
+  f.thread("session-two");
+  assert.equal((await last()).turn, null);
+  assert.equal(runtime.state.nativeUsage, null);
+  resolveHistory({ records: [{ turnId: "fast", estimatedCost: { currency: "CNY", amount: 5 } }] });
+  assert.equal((await pending).ok, false);
+  const current = await last();
+  assert.equal(current.turn, null);
+  assert.equal(current.amount, null);
+  runtime.dispose();
+});
+
+test("切走再切回同一个会话时，旧的会话查询不能覆盖新结果", async () => {
+  const f = fixture({ enabled: false });
+  const runtime = f.create();
+  let resolveOld!: (value: unknown) => void;
+  f.responder(() => new Promise((resolve) => { resolveOld = resolve; }));
+  const old = runtime.session();
+  f.thread("session-two");
+  runtime.context();
+  f.thread("session-one");
+  f.responder(async () => ({ ...f.session, lastTurn: null }));
+  await runtime.session();
+  resolveOld(f.session);
+  assert.equal(await old, null);
+  assert.equal(runtime.state.turn, null);
+  assert.equal(runtime.state.session.lastTurn, null);
+  runtime.dispose();
+});
+
 test("approval and input sound events clear when actual request is resolved", () => {
   const f = fixture(); const runtime = f.create(); runtime.subscribe();
   runtime.nativeEnvelope({ type: "mcp-request", message: { method: "item/tool/requestUserInput", id: "request-1", params: { threadId: "session-one", itemId: "question-one" } } });

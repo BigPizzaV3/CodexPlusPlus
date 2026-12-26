@@ -7,7 +7,8 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value, value};
 
-use crate::settings::DreamSkinThemeConfig;
+use crate::relay_config::{RelayFileChange, read_optional_bytes};
+use crate::settings::{DreamSkinThemeConfig, SettingsStore};
 
 const BACKUP_FILE: &str = "dream-skin-base-theme-backup.json";
 const BACKUP_SCHEMA_VERSION: u32 = 2;
@@ -244,6 +245,22 @@ pub(crate) fn is_managed_image_name(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with(MANAGED_IMAGE_PREFIX))
 }
 
+/// 恢复外观和卸载共用设置版本检查，避免旧操作覆盖另一窗口刚启用的主题。
+pub fn disable_dream_skin(store: &SettingsStore, uninstall: bool) -> anyhow::Result<bool> {
+    let mut next = store.load()?;
+    if uninstall {
+        next.codex_app_dream_skin_installed = Some(false);
+    }
+    next.codex_app_dream_skin_enabled = false;
+    next.codex_app_dream_skin_paused = false;
+    let mut changed = false;
+    store.save_with_commit(&next, |_| {
+        changed = sync_default_dream_skin_base_theme(false, &next.codex_app_dream_skin_theme_config)?;
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
 pub fn sync_default_dream_skin_base_theme(
     enabled: bool,
     theme: &DreamSkinThemeConfig,
@@ -273,6 +290,11 @@ pub fn sync_dream_skin_base_theme_in_home(
 ) -> anyhow::Result<bool> {
     let config_path = home.join("config.toml");
     let backup_path = state_dir.join(BACKUP_FILE);
+    if !enabled && !backup_path.try_exists()? {
+        return Ok(false);
+    }
+    let _config_guard = crate::relay_config::native_auth_write_guard(home)?;
+    let _backup_guard = crate::settings::lock_json_file(&backup_path)?;
     if enabled {
         apply_base_theme(&config_path, &backup_path, theme)
     } else {
@@ -289,7 +311,7 @@ fn apply_base_theme(
     let mut document = parse_config(&existing, config_path)?;
     let desktop_existed = document.get("desktop").is_some();
 
-    if backup_path.exists() {
+    if backup_path.try_exists()? {
         match backup_identity(backup_path, config_path)? {
             BackupIdentity::Same => {}
             BackupIdentity::Stale => {
@@ -300,7 +322,8 @@ fn apply_base_theme(
             }
         }
     }
-    if !backup_path.exists() {
+    let create_backup = !backup_path.try_exists()?;
+    let backup = if create_backup {
         let values = APPEARANCE_KEYS
             .iter()
             .map(|key| {
@@ -312,22 +335,15 @@ fn apply_base_theme(
                 ((*key).to_string(), item)
             })
             .collect();
-        let backup = DreamSkinThemeBackup {
+        DreamSkinThemeBackup {
             schema_version: BACKUP_SCHEMA_VERSION,
             config_path: normalized_config_identity(config_path),
             desktop_existed,
             values,
-        };
-        let bytes = serde_json::to_vec_pretty(&backup)?;
-        crate::settings::atomic_write(backup_path, &bytes).with_context(|| {
-            format!(
-                "failed to back up Dream Skin theme to {}",
-                backup_path.display()
-            )
-        })?;
-    }
-
-    let backup = read_backup(backup_path)?;
+        }
+    } else {
+        read_backup(backup_path)?
+    };
     let profile = target_base_theme(theme);
     let desktop = desktop_table_mut(&mut document)?;
     match profile.appearance_theme {
@@ -347,14 +363,29 @@ fn apply_base_theme(
     }
     let next = document.to_string();
     let changed = next != existing;
-    if changed {
-        write_config(config_path, next.as_bytes())?;
+    let backup_change = if create_backup {
+        let bytes = serde_json::to_vec_pretty(&backup)?;
+        crate::settings::atomic_write(backup_path, &bytes)
+            .with_context(|| format!("failed to back up Dream Skin theme to {}", backup_path.display()))?;
+        Some(RelayFileChange {
+            path: backup_path.to_path_buf(),
+            before: None,
+            written: Some(bytes),
+        })
+    } else {
+        None
+    };
+    if changed && let Err(error) = write_config(config_path, &existing, next.as_bytes()) {
+        if let Some(change) = backup_change {
+            change.restore().with_context(|| format!("保存基础主题失败：{error}，恢复备份失败"))?;
+        }
+        return Err(error);
     }
     Ok(changed)
 }
 
 fn restore_base_theme(config_path: &Path, backup_path: &Path) -> anyhow::Result<bool> {
-    if !backup_path.exists() {
+    if !backup_path.try_exists()? {
         return Ok(false);
     }
     let backup = read_backup(backup_path)?;
@@ -392,14 +423,20 @@ fn restore_base_theme(config_path: &Path, backup_path: &Path) -> anyhow::Result<
     let next = document.to_string();
     let changed = next != existing;
     if changed {
-        write_config(config_path, next.as_bytes())?;
+        write_config(config_path, &existing, next.as_bytes())?;
     }
-    std::fs::remove_file(backup_path).with_context(|| {
-        format!(
-            "failed to remove restored Dream Skin backup {}",
-            backup_path.display()
-        )
-    })?;
+    if let Err(error) = std::fs::remove_file(backup_path) {
+        if changed {
+            RelayFileChange {
+                path: config_path.to_path_buf(),
+                before: Some(existing.into_bytes()),
+                written: Some(next.into_bytes()),
+            }
+            .restore()
+            .with_context(|| format!("移除皮肤备份失败：{error}，回滚基础主题失败"))?;
+        }
+        return Err(error).context("failed to remove restored Dream Skin backup");
+    }
     Ok(changed)
 }
 
@@ -697,8 +734,12 @@ fn parse_config(contents: &str, path: &Path) -> anyhow::Result<DocumentMut> {
         .with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn write_config(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    crate::settings::atomic_write(path, bytes).with_context(|| {
+fn write_config(path: &Path, previous: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        read_optional_bytes(path)?.as_deref().unwrap_or_default() == previous.as_bytes(),
+        "基础主题保存期间实时配置发生变化"
+    );
+    crate::settings::atomic_write_secret(path, bytes).with_context(|| {
         format!(
             "failed to write Dream Skin base theme to {}",
             path.display()

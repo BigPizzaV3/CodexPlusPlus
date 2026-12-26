@@ -418,6 +418,77 @@ fn mounted_catalog_must_exist_in_the_selected_distro_before_publishing() {
 }
 
 #[test]
+fn unc_catalog_must_belong_to_the_selected_distribution_even_if_a_namesake_exists() {
+    let windows = tempfile::tempdir().unwrap();
+    let wsl = tempfile::tempdir().unwrap();
+    let target = WslCodexTarget {
+        distro: "Ubuntu".into(),
+        linux_home: LINUX_HOME.into(),
+        write_root: wsl.path().join("home/me/.codex"),
+    };
+    let config = target.write_root.join("config.toml");
+    let previous = "model = 'old'\n";
+    write(&config, previous);
+    write(&wsl.path().join("opt/catalog.json"), r#"{"models":[]}"#);
+    for prefix in [r"\\wsl.localhost", r"\\wsl$", r"\\?\UNC\wsl.localhost"] {
+        let source = format!("model_catalog_json = '{prefix}\\Debian\\opt\\catalog.json'\n");
+        write(&windows.path().join("config.toml"), &source);
+        let error = sync_codex_home_to_wsl(windows.path(), &target, &gateway_network()).unwrap_err();
+        assert!(error.to_string().contains("Debian"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), previous);
+    }
+    write(
+        &windows.path().join("config.toml"),
+        r"model_catalog_json = '\\wsl$\ubuntu\opt\catalog.json'",
+    );
+    sync_codex_home_to_wsl(windows.path(), &target, &gateway_network()).unwrap();
+    let doc: toml::Value = toml::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    assert_eq!(doc["model_catalog_json"].as_str(), Some("/opt/catalog.json"));
+}
+
+#[test]
+fn hook_write_error_rolls_back_catalog_market_and_plugin_files_before_retry() {
+    let windows = tempfile::tempdir().unwrap();
+    let wsl = tempfile::tempdir().unwrap();
+    let target = WslCodexTarget {
+        distro: "Ubuntu".into(),
+        linux_home: LINUX_HOME.into(),
+        write_root: wsl.path().join(".codex"),
+    };
+    let catalog = "model-catalogs/relay.json";
+    let plugin = "plugins/cache/market-a/linear/main.js";
+    let market = ".tmp/markets/market-a/marketplace.json";
+    let previous = "model = 'old'\nmodel_catalog_json = '/home/me/.codex/model-catalogs/relay.json'\n";
+    write(&target.write_root.join("config.toml"), previous);
+    write(&target.write_root.join(catalog), r#"{"models":["old"]}"#);
+    write(&target.write_root.join(plugin), "v1");
+    let hooks = target.write_root.join("hooks.json");
+    std::fs::create_dir(&hooks).unwrap();
+    write(
+        &windows.path().join("config.toml"),
+        &windows_side_config(windows.path()),
+    );
+    write(&windows.path().join(catalog), r#"{"models":["new"]}"#);
+    write(&windows.path().join(plugin), "v2");
+    write(&windows.path().join(market), "{}");
+    write(&windows.path().join("hooks.json"), "{}");
+    let sync = || sync_codex_home_to_wsl(windows.path(), &target, &gateway_network());
+    assert!(sync().is_err());
+    let read = |name: &str| std::fs::read_to_string(target.write_root.join(name)).unwrap();
+    assert_eq!(read("config.toml"), previous);
+    assert_eq!(read(catalog), r#"{"models":["old"]}"#);
+    assert_eq!(read(plugin), "v1");
+    assert!(!target.write_root.join(market).exists());
+    std::fs::remove_dir(hooks).unwrap();
+    assert!(sync().unwrap().config_changed);
+    assert_eq!(read(catalog), r#"{"models":["new"]}"#);
+    assert_eq!(read(plugin), "v2");
+    assert_eq!(read(market), "{}");
+    assert_eq!(read("hooks.json"), "{}");
+    assert!(sync().unwrap().files_written.is_empty());
+}
+
+#[test]
 fn sync_writes_wsl_home_and_is_idempotent() {
     let windows = tempfile::tempdir().unwrap();
     let wsl_root = tempfile::tempdir().unwrap();

@@ -266,13 +266,15 @@ export function relayBillingGatewayCacheKey(entry: {
   balanceApi?: boolean;
   newapiAccess?: { masked: string; userId: string } | null;
   activeKeyId?: string;
+  balanceRevision?: string;
 }): string {
   if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
   const url = entry.baseUrl.trim().replace(/\/+$/, "");
   const access = entry.newapiAccess ? `\n${entry.newapiAccess.masked}\n${entry.newapiAccess.userId}` : "";
   // 没选过当前 Key（旧数据 / 单 Key）时不进指纹，键和以前一样。
   const active = entry.activeKeyId ? `\n#${entry.activeKeyId}` : "";
-  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}${active}`)}`;
+  const revision = entry.balanceRevision ? `\n@${entry.balanceRevision}` : "";
+  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}${active}${revision}`)}`;
 }
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;

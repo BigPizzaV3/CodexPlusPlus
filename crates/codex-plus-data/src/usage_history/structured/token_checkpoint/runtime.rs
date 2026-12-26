@@ -384,7 +384,7 @@ impl Runtime {
                         index.provider_endpoint_since,
                         aliases,
                         &index.provider_cache,
-                        super::super::native_endpoints::ScanCoverage::Complete,
+                        super::super::native_endpoints::ScanCoverage::COMPLETE,
                         Some(scope),
                     );
                     index.native_evidence.apply_count_conflicts(events);

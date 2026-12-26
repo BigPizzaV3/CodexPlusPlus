@@ -1,5 +1,4 @@
-import type { Dispatch } from "react";
-import { type SetStateAction, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { OverviewResult } from "./app-types";
 import { isSuccessStatus } from "./app-shared";
 import { t } from "@/i18n";
@@ -8,12 +7,11 @@ import { type LaunchCommandResult, numberOrDefault } from "./app-support";
 import type { AppCore } from "./app-core";
 
 export type LaunchDeps = Pick<AppCore, "showNotice" | "run" | "call"> & {
-  refreshOverview: (silent?: boolean) => Promise<void>;
-  setOverview: Dispatch<SetStateAction<OverviewResult | null>>;
+  refreshOverview: (silent?: boolean) => Promise<OverviewResult | null>;
 };
 
 /** 启动、重启、停止 Codex，以及等待启动结果。 */
-export function useLaunch({ showNotice, refreshOverview, run, call, setOverview }: LaunchDeps) {
+export function useLaunch({ showNotice, refreshOverview, run, call }: LaunchDeps) {
   const [dreamSkinRestartPending, setDreamSkinRestartPending] = useState(false);
   const [launchForm, setLaunchForm] = useState({
     appPath: "",
@@ -119,16 +117,14 @@ export function useLaunch({ showNotice, refreshOverview, run, call, setOverview 
     }
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      const result = await run(() => call<OverviewResult>("load_overview"));
+      const result = await refreshOverview(true);
       if (result) {
-        setOverview(result);
         const resolution = resolveLaunchStatus(result.latest_launch, requestStartedAtMs);
         if (resolution === "success" || resolution === "failed") return result;
       }
       await new Promise((resolve) => window.setTimeout(resolve, 400));
     }
-    await refreshOverview(true);
-    return null;
+    return refreshOverview(true);
   };
 
   const showLaunchCompletionNotice = (title: string, result: OverviewResult | null, requestedAt?: number) => {

@@ -604,7 +604,13 @@ fn b64(value: &Value) -> String {
 
 /// `auth.json` 的 `tokens` 是否是本地账号的假登录（[`fake_auth_json`] 写的那份）。
 pub fn is_local_login_tokens(tokens: &Value) -> bool {
-    tokens.get("account_id").and_then(Value::as_str) == Some(ACCOUNT_ID)
+    // Codex 刷新后可能省略 account_id，仍可从本地签发的任一 JWT 识别虚拟身份。
+    tokens.get("account_id").and_then(Value::as_str).map(str::trim) == Some(ACCOUNT_ID)
+        || ["access_token", "id_token"].iter().any(|name| {
+            tokens.get(*name).and_then(Value::as_str)
+                .and_then(crate::official_login::jwt_account_id)
+                .as_deref() == Some(ACCOUNT_ID)
+        })
 }
 
 /// 写入 `~/.codex/auth.json` 的假登录。保留文件里已有的字段（API Key 等），
@@ -659,12 +665,47 @@ fn rfc3339_now() -> String {
 
 /// 证书文件的路径。
 pub fn cert_path() -> PathBuf {
-    crate::paths::default_app_state_dir().join(CERT_FILE)
+    let state = crate::paths::default_app_state_dir();
+    let multi = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
+    compatibility_state_dir(&state, multi).join(CERT_FILE)
+}
+
+// 桌面只允许 localhost:8000。仅同一管理器的标准多开目录共享这个监听者和证书。
+fn compatibility_state_dir(state: &std::path::Path, multi: bool) -> &std::path::Path {
+    if multi
+        && state.is_absolute()
+        && state.ends_with("worker-home/.codex-session-delete")
+        && let Some(instances) = state.ancestors().nth(3)
+        && instances.ends_with("codex-multi")
+        && let Some(manager) = instances.parent()
+    {
+        return manager;
+    }
+    state
 }
 
 /// 确保证书存在并覆盖 `localhost`，返回 PEM。
 pub fn ensure_certificate() -> anyhow::Result<crate::remote_control::tls::StoredCertificate> {
-    crate::remote_control::tls::ensure_certificate_at(&cert_path(), &[])
+    ensure_compat_certificate_at(&cert_path())
+}
+
+fn ensure_compat_certificate_at(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::remote_control::tls::StoredCertificate> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    let now = time::OffsetDateTime::now_utc();
+    // 已运行的桌面仍信任这张证书。兼容服务仅使用 localhost，不能因为主机名、
+    // 接口地址或远控的提前续期窗口发生变化而换掉其它实例正在使用的证书。
+    if let Some(existing) = crate::remote_control::tls::load_from(path)
+        && existing.not_after > now.unix_timestamp()
+        && existing.names.iter().any(|name| name == "localhost")
+    {
+        return Ok(existing);
+    }
+    let names = ["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    let cert = crate::remote_control::tls::generate(&names, now)?;
+    crate::settings::atomic_write_secret(path, &serde_json::to_vec_pretty(&cert)?)?;
+    Ok(cert)
 }
 
 /// 证书公钥的 SHA-256（base64），给 Chromium 的 `--ignore-certificate-errors-spki-list`：
@@ -700,7 +741,7 @@ pub fn launch_env() -> anyhow::Result<Vec<(&'static str, String)>> {
 /// 证书 PEM 落到磁盘上的路径。
 fn cert_file_path() -> anyhow::Result<String> {
     let cert = ensure_certificate()?;
-    let path = crate::paths::default_app_state_dir().join("chatgpt-compat-cert.pem");
+    let path = std::path::absolute(cert_path().with_extension("pem"))?;
     crate::settings::atomic_write(&path, cert.cert_pem.as_bytes())
         .map_err(|error| anyhow::anyhow!("写证书失败：{error}"))?;
     Ok(path.to_string_lossy().into_owned())
@@ -708,7 +749,11 @@ fn cert_file_path() -> anyhow::Result<String> {
 
 /// 兼容服务是否在跑。
 pub fn running() -> bool {
-    SERVER.lock().expect("chatgpt compat server lock").is_some()
+    SERVER
+        .lock()
+        .expect("chatgpt compat server lock")
+        .as_ref()
+        .is_some_and(|handle| !handle.shutdown.is_closed())
 }
 
 struct ServerHandle {
@@ -719,7 +764,70 @@ struct ServerHandle {
 static SERVER: Mutex<Option<ServerHandle>> = Mutex::new(None);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// 启动兼容服务。已经在跑时直接返回。端口被占用时返回错误，由调用方提示。
+/// 独立进程复用已有监听者前，用本管理器的证书验证 localhost，禁止信任任意端口占用者。
+async fn verify_shared_listener(
+    address: std::net::SocketAddr,
+    certificate: &crate::remote_control::tls::StoredCertificate,
+) -> anyhow::Result<()> {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let expected = CertificateDer::from_pem_slice(certificate.cert_pem.as_bytes())?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(expected.clone())?;
+    let server_config = crate::remote_control::tls::server_config(certificate)?;
+    let config = rustls::ClientConfig::builder_with_provider(server_config.crypto_provider().clone())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let mut stream = connector.connect(ServerName::try_from("localhost")?, stream).await?;
+        anyhow::ensure!(
+            stream.get_ref().1.peer_certificates().and_then(|certs| certs.first()) == Some(&expected),
+            "兼容服务的证书与当前管理器不一致"
+        );
+        let _ = stream.shutdown().await;
+        Ok(())
+    }).await?
+}
+
+async fn bind_compat_listener(
+    address: std::net::SocketAddr,
+    certificate: &crate::remote_control::tls::StoredCertificate,
+) -> anyhow::Result<Option<tokio::net::TcpListener>> {
+    match tokio::net::TcpListener::bind(address).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            verify_shared_listener(address, certificate).await?;
+            Ok(None)
+        }
+        Err(error) if address.is_ipv6()
+            && (error.kind() == std::io::ErrorKind::AddrNotAvailable
+                || matches!(error.raw_os_error(), Some(47 | 49 | 97 | 10047 | 10049))) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 原监听者退出后，由仍在使用虚拟登录的实例接手同一端口。
+async fn wait_for_compat_listener(
+    address: std::net::SocketAddr,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::net::TcpListener> {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return None,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        if let Ok(listener) = tokio::net::TcpListener::bind(address).await {
+            return Some(listener);
+        }
+    }
+}
+
+/// 启动兼容服务。复用本管理器的其它实例时保留待命任务。
 ///
 /// 不以句柄判断「已经在跑」：存着的句柄可能比监听者活得久（任务被提前结束），
 /// 只看句柄会让服务再也起不来——日志里就是 `started` 只出现过一次，之后端口早就没人听，
@@ -730,19 +838,16 @@ pub async fn start() -> anyhow::Result<()> {
     // 只说 HTTP/1.1：Chromium 默认先协商 h2，这里只会按 HTTP/1.1 应答。
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
-        Ok(listener) => listener,
-        // 绑不上但句柄还在：就是本进程在听，按已启动处理。
-        Err(_) if running() => return Ok(()),
-        Err(error) => {
-            anyhow::bail!("兼容服务绑定 127.0.0.1:{PORT} 失败：{error}（端口可能被占用）")
-        }
-    };
-    // macOS 等系统把 `localhost` 同时解析为 `127.0.0.1` 与 `::1`（#3618）：尽力同时监听 IPv6 回环，
-    // 避免客户端优先尝试 `[::1]:8000` 时直接被拒；禁用了 IPv6 的环境忽略失败即可。
-    let ipv6_listener = tokio::net::TcpListener::bind(("::1", PORT)).await.ok();
+    let ipv4 = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, PORT));
+    let ipv6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, PORT));
+    let listener = bind_compat_listener(ipv4, &cert).await?;
+    let ipv6_listener = bind_compat_listener(ipv6, &cert).await?;
+    let shared = listener.is_none();
+    if shared && running() {
+        return Ok(());
+    }
     let ipv6_bound = ipv6_listener.is_some();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let previous = SERVER
         .lock()
@@ -751,12 +856,21 @@ pub async fn start() -> anyhow::Result<()> {
             shutdown: shutdown_tx,
             generation,
         });
-    // 上一个句柄对应的监听者已经不在（否则上面绑不上）：把它的任务收掉。
+    // 清理陈旧句柄对应的待命或监听任务。
     if let Some(previous) = previous {
         let _ = previous.shutdown.send(true);
     }
     tokio::spawn(async move {
-        serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+        if let Some(listener) = listener {
+            serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+        } else {
+            drop(ipv6_listener);
+            if let Some(listener) = wait_for_compat_listener(ipv4, &mut shutdown_rx).await
+                && let Ok(ipv6_listener) = bind_compat_listener(ipv6, &cert).await
+            {
+                serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+            }
+        }
         // 被 stop 或任务自己结束时只清自己这一代，别把后来启动的那个句柄清掉。
         let mut server = SERVER.lock().expect("chatgpt compat server lock");
         if server
@@ -768,7 +882,7 @@ pub async fn start() -> anyhow::Result<()> {
     });
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.started",
-        json!({ "port": PORT, "ipv6": ipv6_bound, "recordings": recordings().len() }),
+        json!({ "port": PORT, "ipv6": ipv6_bound && !shared, "shared": shared, "recordings": recordings().len() }),
     );
     Ok(())
 }
@@ -1347,6 +1461,61 @@ mod tests {
         let (source, reply) = reply_for("GET", "/backend-api/models");
         assert_eq!(source, ReplySource::Recorded);
         assert!(reply.body.contains("slug"));
+    }
+
+    #[test]
+    fn multi_workers_share_only_their_own_managers_compatibility_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = dir.path();
+        let worker = manager.join("codex-multi/one/worker-home/.codex-session-delete");
+        let other = manager.join("other/worker-home/.codex-session-delete");
+        assert_eq!(compatibility_state_dir(manager, false), manager);
+        assert_eq!(compatibility_state_dir(&worker, true), manager);
+        assert_eq!(compatibility_state_dir(&worker, false), worker);
+        assert_eq!(compatibility_state_dir(&other, true), other);
+        let path = manager.join(CERT_FILE);
+        let mut cert = ensure_compat_certificate_at(&path).unwrap();
+        cert.not_after = time::OffsetDateTime::now_utc().unix_timestamp() + 86_400;
+        cert.names = vec!["localhost".to_owned(), "old-name.local".to_owned()];
+        crate::settings::atomic_write_secret(&path, &serde_json::to_vec(&cert).unwrap()).unwrap();
+        let shared_path = compatibility_state_dir(&worker, true).join(CERT_FILE);
+        let shared = ensure_compat_certificate_at(&shared_path).unwrap();
+        assert_eq!(shared.fingerprint(), cert.fingerprint());
+        assert_ne!(
+            ensure_compat_certificate_at(&other.join(CERT_FILE)).unwrap().fingerprint(),
+            cert.fingerprint(),
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_compat_listener_requires_its_own_certificate_and_hands_over_on_exit() {
+        let cert = crate::remote_control::tls::generate(
+            &["localhost".to_string()],
+            time::OffsetDateTime::now_utc(),
+        ).unwrap();
+        let foreign = crate::remote_control::tls::generate(
+            &["localhost".to_string()],
+            time::OffsetDateTime::now_utc(),
+        ).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::remote_control::tls::server_config(&cert).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(serve(listener, None, acceptor, shutdown));
+        assert!(bind_compat_listener(addr, &cert).await.unwrap().is_none());
+        assert!(bind_compat_listener(addr, &foreign).await.is_err());
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let (cancel, mut standby) = tokio::sync::watch::channel(false);
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            wait_for_compat_listener(addr, &mut standby),
+        ).await.unwrap().unwrap();
+        assert_eq!(next.local_addr().unwrap(), addr);
+        cancel.send(true).unwrap();
+        assert!(wait_for_compat_listener(addr, &mut standby).await.is_none());
     }
 
     #[test]

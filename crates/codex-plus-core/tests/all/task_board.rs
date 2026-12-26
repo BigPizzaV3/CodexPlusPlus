@@ -5,7 +5,7 @@ use codex_plus_core::task_board::{
     take_opened_links_for_tests, task_marker_id, task_prompt, update_task, NewTask, RunState, Task, TaskPatch, TaskRun, TaskStatus,
 };
 use std::path::Path;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn new_task(title: &str) -> NewTask {
     NewTask { title: title.to_string(), ..Default::default() }
@@ -472,11 +472,21 @@ fn recent_projects_come_from_thread_working_dirs() {
     for (id, cwd, updated_at, archived) in rows {
         connection.execute("INSERT INTO threads VALUES (?1, '', ?2, ?3, ?4)", rusqlite::params![id, cwd, updated_at, archived]).unwrap();
     }
-    drop(connection);
     assert_eq!(
         recent_projects(&home),
         [repo_b.display().to_string(), repo_a.display().to_string()],
         "最近的在前、去重（末尾斜杠不算不同）；不存在的、临时目录、已归档、空的都不算"
+    );
+
+    connection.execute_batch(
+        "ALTER TABLE threads RENAME COLUMN updated_at TO updated_at_ms;
+         UPDATE threads SET updated_at_ms = CASE WHEN id = '2' THEN 50001 ELSE updated_at_ms * 1000 END;",
+    ).unwrap();
+    drop(connection);
+    assert_eq!(
+        recent_projects(&home),
+        [repo_a.display().to_string(), repo_b.display().to_string()],
+        "仅有毫秒时间列时，同一秒内最近更新的项目也排在前面"
     );
 }
 
@@ -631,6 +641,61 @@ fn start_opens_a_new_thread_link_and_the_board_reports_linked_runs() {
 }
 
 #[test]
+fn board_uses_verified_relative_rollouts_and_never_commits_foreign_completions() -> anyhow::Result<()> {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    let task = create_task(&dir, NewTask {
+        status: Some(TaskStatus::InProgress),
+        ..new_task("检查归属")
+    })?;
+    let first = Path::new("sessions/own.jsonl");
+    let other = Path::new("sessions/other.jsonl.zst");
+    std::fs::create_dir_all(home.join("sessions"))?;
+    let body = |id: &str, text: &str| {
+        let header = json!({"type":"session_meta", "payload":{"id":id}});
+        let done = event("2099-01-01T00:00:00Z", json!({"type":"task_complete", "last_agent_message":text}));
+        format!("{header}\n{done}\n")
+    };
+    let write = |path: &Path, data: String| -> anyhow::Result<()> {
+        std::fs::write(home.join(path), zstd::encode_all(data.as_bytes(), 1)?)?;
+        Ok(())
+    };
+    write(other, body("other", "foreign"))?;
+    write(&first.with_extension("jsonl.zst"), body("own", "own answer"))?;
+    write_threads(&home, &[
+        ("own", "[T-1] 检查归属", 2, other, false),
+        ("other", "其他任务", 1, other, false),
+    ]);
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home.clone()));
+    let list = || bridge_route(&json!({"action":"list"}));
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    let rejected = || -> anyhow::Result<()> {
+        let result = list()?;
+        assert_eq!(result["runs"][0]["state"], "unverified");
+        assert!(result["runs"][0]["lastMessage"].is_null());
+        assert!(!result.to_string().contains("foreign"));
+        assert_eq!(read_task(&dir, 1)?, task);
+        Ok(())
+    };
+    rejected()?;
+    db.execute("DELETE FROM threads WHERE id='other'", [])?;
+    rejected()?; // 只有一条登记时也要核对文件头
+    db.execute("UPDATE threads SET rollout_path=?1 WHERE id='own'", [first.to_str().unwrap()])?;
+    db.execute("INSERT INTO threads VALUES ('dup',?1,'','',1,1,'')", [home.join(first.with_extension("jsonl.zst")).to_str().unwrap()])?;
+    rejected()?; // 指向同一文件的相对旧名和绝对压缩名
+    db.execute("DELETE FROM threads WHERE id='dup'", [])?;
+    let result = list()?;
+    assert_eq!(result["runs"][0]["lastMessage"], "own answer");
+    assert_eq!(read_task(&dir, 1)?.status, TaskStatus::InReview);
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+    Ok(())
+}
+
+#[test]
 fn mixed_links_require_fresh_completion_and_preserve_manual_changes() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();
@@ -650,7 +715,7 @@ fn mixed_links_require_fresh_completion_and_preserve_manual_changes() {
         &[
             ("manual", "检查之前的工作", 2, &manual, false),
             ("native", "[T-1] 测试", 1, &native, false),
-            ("hidden", "已归档", 3, &manual, true),
+            ("hidden", "已归档", 3, &temp.path().join("hidden.jsonl"), true),
         ],
     );
     let create = || dispatch("create", &json!({"task":{"title":"测试","status":"todo","project":"/repo"}})).unwrap();
@@ -738,6 +803,43 @@ fn picker_uses_recent_index_sidebar_names_and_cross_page_search() {
 }
 
 #[test]
+fn draft_confirmation_requires_the_prepared_project_and_revision() -> anyhow::Result<()> {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    write_threads(&home, &[]);
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE project_roots (project_id TEXT, path TEXT);
+         INSERT INTO project_roots VALUES ('a','/work/a'), ('b','/work/b');",
+    )?;
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home));
+    dispatch("create", &json!({"task":{"title":"核对工作目录","project":"/work/a","status":"in_review"}}))?;
+    let first = dispatch("prepareDraft", &json!({"id":1}))?;
+    assert_eq!(first["projectId"], "a");
+    dispatch("update", &json!({"id":1,"patch":{"project":"/work/b"}}))?;
+    let second = dispatch("prepareDraft", &json!({"id":1}))?;
+    assert_eq!(second["projectId"], "b");
+    let ready = |project: &Value, updated: &Value| dispatch("draftReady", &json!({
+        "id":1, "statusAt":second["statusAt"], "before":[], "project":project, "updatedAt":updated,
+    }));
+    let before = std::fs::read(dir.join("1.md"))?;
+    assert!(ready(&first["project"], &second["updatedAt"]).is_err());
+    assert!(ready(&second["project"], &json!(0)).is_err());
+    assert_eq!(std::fs::read(dir.join("1.md"))?, before);
+    ready(&second["project"], &second["updatedAt"])?;
+    let saved = read_task(&dir, 1)?;
+    assert_eq!(saved.project.as_deref(), Some("/work/b"));
+    assert_eq!(saved.status, TaskStatus::InProgress);
+    assert!(saved.pending_draft.is_some());
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+    Ok(())
+}
+
+#[test]
 fn confirmed_draft_waits_for_new_marker_and_can_be_cancelled() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();
@@ -759,7 +861,9 @@ fn confirmed_draft_waits_for_new_marker_and_can_be_cancelled() {
     assert_eq!(cancelled["tasks"][0]["status"], "in_review");
     ready();
     let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute("INSERT INTO threads VALUES ('new',?1,'','',2,0,'[T-1] 再做一次')", [file.to_str().unwrap()]).unwrap();
+    let new_file = temp.path().join("new.jsonl");
+    std::fs::copy(&file, &new_file).unwrap();
+    db.execute("INSERT INTO threads VALUES ('new',?1,'','',2,0,'[T-1] 再做一次')", [new_file.to_str().unwrap()]).unwrap();
     let refreshed = dispatch("list", &json!({})).unwrap();
     assert_eq!(refreshed["tasks"][0]["status"], "in_review");
     assert!(refreshed["tasks"][0]["pendingDraft"].is_null());
@@ -778,10 +882,55 @@ fn aborted_marker_run_does_not_hold_back_a_later_completion() {
     let aborted = |at| with_id("first", run(1, RunState::Aborted, None, Some(at)));
     let done = with_id("second", run(1, RunState::Finished, None, Some(300)));
     let unknown = with_id("lost", run(1, RunState::Idle, None, None));
+    let conflict = with_id("conflict", run(1, RunState::Unverified, None, None));
+    assert_eq!(auto_status(&task, &[conflict, done.clone()]), None, "关联会话存在归属冲突时暂停推进");
     assert_eq!(auto_status(&task, &[aborted(200), done.clone(), unknown]), Some(TaskStatus::InReview));
     assert_eq!(auto_status(&task, &[aborted(400), done.clone()]), None, "最后一次是中断，不算做完");
+    task.linked_threads.insert("second".into(), 400);
+    assert_eq!(auto_status(&task, &[aborted(200), done.clone()]), None, "中断和关联前完成不能合成新完成事件");
+    task.linked_threads.clear();
     task.linked_threads.insert("first".into(), 100);
     assert_eq!(auto_status(&task, &[aborted(200), done]), None, "手动关联的会话要正常结束");
+}
+
+#[test]
+fn failed_turns_end_running_and_block_review_until_recovered() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut task = sample_task(1, TaskStatus::Todo, 100);
+    let started = event("1970-01-01T00:00:00.150Z", json!({"type":"task_started"}));
+    let mut done = run(1, RunState::Finished, None, Some(300));
+    done.thread_id = "other".into();
+    for kind in ["task_failed", "task_complete"] {
+        let path = temp.path().join(kind);
+        let error = (kind == "task_complete").then(|| json!({"message":"failed"}));
+        let failed = event("1970-01-01T00:00:00.200Z", json!({"type":kind, "error":error}));
+        std::fs::write(&path, format!("{started}\n{failed}\n")).unwrap();
+        let (state, start, end, _) = rollout_run_state(&path);
+        assert_eq!((state, start, end), (RunState::Failed, Some(150), Some(200)));
+        let failed = run(1, state, start, end);
+        assert_eq!(auto_status(&task, &[failed.clone(), done.clone()]), None);
+        task.linked_threads.insert(failed.thread_id.clone(), 120);
+        assert_eq!(auto_status(&task, &[failed, done.clone()]), None);
+        task.linked_threads.clear();
+    }
+}
+
+#[test]
+fn oversized_content_events_preserve_running_even_on_cold_or_compressed_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let started = event("1970-01-01T00:00:00.150Z", json!({"type":"task_started"}));
+    let image = "A".repeat(4 * 1024 * 1024);
+    let content = format!("{started}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"images\":[\"{image}\"]}}}}\n");
+    let plain = temp.path().join("image.jsonl");
+    let compressed = temp.path().join("image.jsonl.zst");
+    std::fs::write(&plain, &content).unwrap();
+    std::fs::write(&compressed, zstd::encode_all(content.as_bytes(), 1).unwrap()).unwrap();
+    for path in [plain, compressed] {
+        let (state, start, end, _) = rollout_run_state(&path);
+        assert_eq!((state, start, end), (RunState::Running, Some(150), None));
+        let runs = [run(1, state, start, end), run(1, RunState::Finished, None, Some(300))];
+        assert_eq!(auto_status(&sample_task(1, TaskStatus::Todo, 100), &runs), Some(TaskStatus::InProgress));
+    }
 }
 
 /// 对话跑着时输出很长，开始事件被挤出尾部，也要一直显示进行中；做完后要能看到。

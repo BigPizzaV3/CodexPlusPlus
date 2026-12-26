@@ -35,48 +35,35 @@ const SIG_MARK: &str = "__gts";
 const SIG_END: &str = "__";
 const MAX_SIG_ENTRIES: usize = 4096;
 
+#[derive(Default)]
 struct SigStore {
-    next_id: u64,
     order: VecDeque<String>,
-    by_key: HashMap<String, String>,
-    by_sig: HashMap<String, String>,
+    by_id: HashMap<String, String>,
+}
+
+fn random_call_reference() -> String {
+    use base64::Engine;
+
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes())
 }
 
 impl SigStore {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            order: VecDeque::new(),
-            by_key: HashMap::new(),
-            by_sig: HashMap::new(),
+    fn insert(&mut self, id: &str, sig: &str) -> String {
+        // 每次调用都生成独立引用，避免重启后重用旧序号或按相同签名串联不同会话。
+        let key = random_call_reference();
+        let signed = format!("{id}{SIG_MARK}{}{SIG_END}{key}", key.len());
+        if self.order.len() >= MAX_SIG_ENTRIES
+            && let Some(old_id) = self.order.pop_front()
+        {
+            self.by_id.remove(&old_id);
         }
-    }
-
-    fn insert(&mut self, sig: &str) -> String {
-        if let Some(existing) = self.by_sig.get(sig) {
-            return existing.clone();
-        }
-        let key = format!("{:x}", self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        while self.order.len() >= MAX_SIG_ENTRIES {
-            if let Some(old_key) = self.order.pop_front() {
-                if let Some(old_sig) = self.by_key.remove(&old_key) {
-                    self.by_sig.remove(&old_sig);
-                }
-            }
-        }
-        self.order.push_back(key.clone());
-        self.by_key.insert(key.clone(), sig.to_string());
-        self.by_sig.insert(sig.to_string(), key.clone());
-        key
-    }
-
-    fn get(&self, key: &str) -> Option<String> {
-        self.by_key.get(key).cloned()
+        self.order.push_back(signed.clone());
+        self.by_id.insert(signed.clone(), sig.to_string());
+        signed
     }
 }
 
-static SIG_STORE: LazyLock<Mutex<SigStore>> = LazyLock::new(|| Mutex::new(SigStore::new()));
+static SIG_STORE: LazyLock<Mutex<SigStore>> = LazyLock::new(|| Mutex::new(SigStore::default()));
 
 /// 把 `thoughtSignature` 存入内存表，并返回带短引用的 `call_id`。
 pub fn sign_call_id(id: &str, signature: &str) -> String {
@@ -84,16 +71,15 @@ pub fn sign_call_id(id: &str, signature: &str) -> String {
     if sig.is_empty() {
         return id.to_string();
     }
-    let key = SIG_STORE
+    SIG_STORE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(sig);
-    format!("{id}{SIG_MARK}{}{SIG_END}{key}", key.len())
+        .insert(id, sig)
 }
 
 /// 从 `call_id` 中剥离签名引用，还原原始 `call_id` 与签名。
 pub fn unsign_call_id(id: &str) -> (String, Option<String>) {
-    let Some(pos) = id.find(SIG_MARK) else {
+    let Some(pos) = id.rfind(SIG_MARK) else {
         return (id.to_string(), None);
     };
     let rest = &id[pos + SIG_MARK.len()..];
@@ -109,7 +95,9 @@ pub fn unsign_call_id(id: &str) -> (String, Option<String>) {
     let sig = SIG_STORE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(key);
+        .by_id
+        .get(id)
+        .cloned();
     (id[..pos].to_string(), sig)
 }
 
@@ -566,11 +554,12 @@ fn sanitize_gemini_schema(value: &Value) -> Value {
 }
 
 /// 将 Codex Responses API 请求体转换为 Google Gemini `generateContent` 请求体。
-pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value> {
+pub fn responses_to_gemini_request(mut request_json: Value) -> anyhow::Result<Value> {
     crate::protocol_proxy::validate_converted_attachments(
         &request_json,
         crate::settings::RelayProtocol::Gemini,
     )?;
+    crate::protocol_proxy::project_computer_screenshots(&mut request_json)?;
     let model = request_json
         .get("model")
         .and_then(Value::as_str)
@@ -746,20 +735,32 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
             "encrypted_content" => {
                 return Err(crate::protocol_proxy::UnsupportedEncryptedAgentContent.into());
             }
-            "function_call" => {
+            "function_call" | "custom_tool_call" | "tool_search_call" => {
                 let raw_id = item
                     .get("call_id")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let (clean_id, sig) = unsign_call_id(raw_id);
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let (name, args) = match item_type {
+                    "custom_tool_call" => {
+                        let (name, args) = crate::protocol_proxy::build_custom_tool_call_history(
+                            item["name"].as_str().unwrap_or_default(), &item["input"],
+                        );
+                        (name, serde_json::from_str::<Value>(&args)?)
+                    }
+                    "tool_search_call" => ("tool_search".into(), parse_tool_arguments(item.get("arguments"))),
+                    _ => (crate::protocol_proxy::responses_history_function_name(item),
+                          parse_tool_arguments(item.get("arguments"))),
+                };
+                if name.is_empty() {
+                    return Err(UnsupportedToolChoice("Gemini 历史工具调用缺少函数名").into());
+                }
                 // 按完整标识、按历史顺序配对。旧客户端复用同一 ID 时从新调用重新计数。
                 if !raw_id.is_empty() {
                     call_names.insert(raw_id.to_string(), name.to_string());
                     seen_responses.remove(raw_id);
                 }
-                let args = parse_tool_arguments(item.get("arguments"));
                 let mut fc = json!({
                     "name": name,
                     "args": args,
@@ -792,21 +793,21 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
                 }
                 push_gemini_turn(&mut contents, "model", vec![part]);
             }
-            "function_call_output" => {
+            "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
                 let raw_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
                 let (clean_id, _) = unsign_call_id(raw_id);
                 if !raw_id.is_empty() && !seen_responses.insert(raw_id.to_string()) {
                     // 同一个 call_id 的工具结果只保留第一份，重复的不再发给 Gemini。
                     continue;
                 }
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| call_names.get(raw_id).cloned())
+                let name = call_names.get(raw_id).cloned()
+                    .or_else(|| item["name"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
                     .unwrap_or_else(|| "tool".to_string());
-                let (text, media_parts) = extract_tool_output(item.get("output"));
+                let (text, media_parts) = if item_type == "tool_search_output" {
+                    (item["tools"].to_string(), Vec::new())
+                } else {
+                    extract_tool_output(item.get("output"))
+                };
                 let mut fr = json!({
                     "name": name,
                     "response": { "output": text },
@@ -874,56 +875,53 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
     let tool_choice = &request_json["tool_choice"];
     let choice_none = tool_choice == "none";
     let (required, allowed) =
-        if let Some((mode, names)) = crate::protocol_proxy::allowed_functions(tool_choice)? {
-            (mode == "required", names)
-        } else if tool_choice["type"] == "function" {
-            let name = tool_choice
-                .get("name")
-                .or_else(|| tool_choice.pointer("/function/name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or(UnsupportedToolChoice("指定 Gemini 函数时需要函数名"))?;
-            (true, vec![name.to_string()])
+        if let Some((mode, selectors)) = crate::protocol_proxy::allowed_tool_selectors(tool_choice)? {
+            (mode == "required", selectors)
+        } else if matches!(tool_choice["type"].as_str(), Some("function" | "custom")) {
+            (true, std::slice::from_ref(tool_choice))
         } else if tool_choice.is_null()
             || matches!(tool_choice.as_str(), Some("none" | "required" | "auto"))
         {
-            (tool_choice == "required", Vec::new())
+            (tool_choice == "required", &[][..])
         } else {
             return Err(UnsupportedToolChoice("Gemini 无法表达指定的工具约束").into());
         };
-    let mut function_decls = Vec::new();
-    let mut wants_google_search = false;
-    if let Some(tools) = request_json.get("tools").and_then(Value::as_array) {
-        for tool in tools {
-            let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "function" => {
-                    let Some(name) = tool.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    if !allowed.is_empty() && !allowed.iter().any(|allowed| allowed == name) {
-                        continue;
-                    }
-                    let mut decl = Map::new();
-                    decl.insert("name".to_string(), json!(name));
-                    if let Some(desc) = tool.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        decl.insert("description".to_string(), json!(desc));
-                    }
-                    let schema = tool
-                        .get("parameters")
-                        .filter(|value| value.is_object())
-                        .map(sanitize_gemini_schema)
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                    decl.insert("parametersJsonSchema".to_string(), schema);
-                    function_decls.push(Value::Object(decl));
-                }
-                "web_search" | "web_search_preview" | "web_search_preview_2025_03_11" => {
-                    wants_google_search = true;
-                }
-                _ => {}
-            }
+    for selector in allowed {
+        if !matches!(selector["type"].as_str(), Some("function" | "custom"))
+            || crate::protocol_proxy::chat_function_name(selector).is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(UnsupportedToolChoice("Gemini 只能选择具名函数或自定义工具").into());
         }
+    }
+    let mut function_decls = Vec::new();
+    let wants_google_search = request_json
+        .as_object()
+        .into_iter()
+        .flat_map(crate::protocol_proxy::response_tool_declarations)
+        .any(|tool| matches!(tool["type"].as_str(),
+            Some("web_search" | "web_search_preview" | "web_search_preview_2025_03_11")));
+    for tool in crate::protocol_proxy::gemini_function_tools(&request_json)? {
+        let name = tool["name"].as_str().unwrap_or_default();
+        let namespace = crate::protocol_proxy::chat_function_namespace(&tool);
+        if !allowed.is_empty() && !allowed.iter().any(|selector| {
+            selector["type"] == tool["type"]
+                && crate::protocol_proxy::chat_function_name(selector) == Some(name)
+                && crate::protocol_proxy::chat_function_namespace(selector) == namespace
+        }) {
+            continue;
+        }
+        let name = crate::protocol_proxy::flatten_namespace_tool_name(namespace, name);
+        let mut decl = Map::new();
+        decl.insert("name".to_string(), json!(name));
+        if let Some(desc) = tool["description"].as_str().filter(|s| !s.is_empty()) {
+            decl.insert("description".to_string(), json!(desc));
+        }
+        let schema = tool.get("parameters")
+            .filter(|value| value.is_object())
+            .map(sanitize_gemini_schema)
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        decl.insert("parametersJsonSchema".to_string(), schema);
+        function_decls.push(Value::Object(decl));
     }
 
     if (required || !allowed.is_empty()) && function_decls.is_empty() {
@@ -961,6 +959,17 @@ pub fn responses_to_gemini_request(request_json: Value) -> anyhow::Result<Value>
 
     // generationConfig
     let mut gen_config = Map::new();
+    if let Some(modes) = request_json["modalities"].as_array() {
+        let mut modalities = Vec::with_capacity(modes.len());
+        for mode in modes {
+            match mode.as_str() {
+                Some("image") => modalities.push("IMAGE"),
+                Some("text") => modalities.push("TEXT"),
+                _ => anyhow::bail!("Gemini 仅支持图片和文本响应模式"),
+            }
+        }
+        gen_config.insert("responseModalities".into(), json!(modalities));
+    }
     if let Some(max_tokens) = request_json
         .get("max_output_tokens")
         .or_else(|| request_json.get("max_tokens"))
@@ -1053,7 +1062,7 @@ fn gemini_call_id(call: &Value, part: &Value) -> String {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("call_gemini_{}", uuid::Uuid::new_v4().simple()));
+        .unwrap_or_else(|| format!("call_gem_{}", random_call_reference()));
     sign_call_id(&id, part["thoughtSignature"].as_str().unwrap_or_default())
 }
 
@@ -1104,6 +1113,21 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn inline_image_to_chat(inline: &Value) -> anyhow::Result<Value> {
+    let mime = inline["mimeType"]
+        .as_str()
+        .or_else(|| inline["mime_type"].as_str())
+        .map(str::trim)
+        .filter(|mime| mime.starts_with("image/") && mime.len() > 6)
+        .ok_or_else(|| anyhow::anyhow!("Gemini 返回了不支持的内联媒体格式"))?;
+    let data = inline["data"]
+        .as_str()
+        .map(str::trim)
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Gemini 返回的内联图片为空"))?;
+    Ok(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}))
+}
+
 /// 将非流式 Gemini `generateContent` JSON 响应转为 OpenAI Chat Completions JSON，
 /// 再由外层复用既有 `chat_completion_to_response`。
 pub fn gemini_response_to_chat_completion(response: Value) -> anyhow::Result<Value> {
@@ -1131,6 +1155,7 @@ pub fn gemini_response_to_chat_completion(response: Value) -> anyhow::Result<Val
         .ok_or_else(|| anyhow::anyhow!("Gemini 响应缺少候选内容"))?;
 
     let mut content = String::new();
+    let mut content_parts = Vec::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
 
@@ -1158,6 +1183,11 @@ pub fn gemini_response_to_chat_completion(response: Value) -> anyhow::Result<Val
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                     reasoning.push_str(text);
                 }
+            } else if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+                if !content.is_empty() {
+                    content_parts.push(json!({"type":"text","text":std::mem::take(&mut content)}));
+                }
+                content_parts.push(inline_image_to_chat(inline)?);
             } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                 content.push_str(text);
             }
@@ -1168,7 +1198,12 @@ pub fn gemini_response_to_chat_completion(response: Value) -> anyhow::Result<Val
     message.insert("role".to_string(), json!("assistant"));
     message.insert(
         "content".to_string(),
-        if content.is_empty() && !tool_calls.is_empty() {
+        if !content_parts.is_empty() {
+            if !content.is_empty() {
+                content_parts.push(json!({"type":"text","text":content}));
+            }
+            Value::Array(content_parts)
+        } else if content.is_empty() && !tool_calls.is_empty() {
             Value::Null
         } else {
             json!(content)
@@ -1373,6 +1408,18 @@ impl GeminiSseToChatSse {
                             delta.insert("reasoning_content".to_string(), json!(text));
                             self.emit_delta(output, delta, None);
                         }
+                    } else if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+                        match inline_image_to_chat(inline) {
+                            Ok(image) => {
+                                let mut delta = Map::new();
+                                delta.insert("content".into(), Value::Array(vec![image]));
+                                self.emit_delta(output, delta, None);
+                            }
+                            Err(error) => {
+                                self.stream_error = Some(error.to_string());
+                                return;
+                            }
+                        }
                     } else if let Some(text) = part.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         let mut delta = Map::new();
                         delta.insert("content".to_string(), json!(text));
@@ -1514,6 +1561,25 @@ mod tests {
     }
 
     #[test]
+    fn thought_signature_handles_expire_across_stores_and_bind_the_original_id() {
+        let generated = gemini_call_id(&json!({}), &json!({"thoughtSignature":"synthetic"}));
+        assert!(generated.len() <= 64);
+        assert_eq!(unsign_call_id(&generated).1.as_deref(), Some("synthetic"));
+        let old = SigStore::default().insert("call_A", "old");
+        let signed = sign_call_id("call_A", "current");
+        assert_ne!(old, signed);
+        assert_eq!(unsign_call_id(&old), ("call_A".into(), None));
+        assert_eq!(unsign_call_id("call_A__gts1__1"), ("call_A".into(), None));
+        let forged = signed.replacen("call_A", "call_B", 1);
+        assert_eq!(unsign_call_id(&forged), ("call_B".into(), None));
+        assert_eq!(
+            unsign_call_id(&signed),
+            ("call_A".into(), Some("current".into()))
+        );
+        assert_ne!(sign_call_id("call_A", "current"), signed);
+    }
+
+    #[test]
     fn responses_to_gemini_maps_system_tools_thinking_and_signatures() {
         let signed = sign_call_id("call_1", "sig_abc_123");
         let req = json!({
@@ -1622,6 +1688,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn namespace_and_custom_tools_keep_declarations_history_and_choice() {
+        let mut request = json!({"tools":[
+            {"type":"function","name":"read"},
+            {"type":"namespace","name":"files","tools":[
+                {"type":"function","name":"read","parameters":{"type":"object","required":["path"]}}
+            ]},
+            {"type":"custom","name":"cmd"}
+        ],"input":[
+            {"role":"user","content":"inspect"},
+            {"type":"function_call","namespace":"files","name":"read","call_id":"a","arguments":"{}"},
+            {"type":"function_call_output","name":"read","call_id":"a","output":"first"},
+            {"type":"custom_tool_call","name":"cmd","call_id":"b","input":"date"},
+            {"type":"custom_tool_call_output","call_id":"b","output":"second"}
+        ]});
+        let out = responses_to_gemini_request(request.clone()).unwrap();
+        let declarations = out["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(declarations.len(), 3);
+        let cmd = declarations
+            .iter()
+            .find(|decl| decl["name"] == "cmd")
+            .unwrap();
+        assert_eq!(
+            cmd["parametersJsonSchema"]["properties"]["input"]["type"],
+            "string"
+        );
+        let contents = &out["contents"];
+        assert_eq!(
+            contents[1]["parts"][0]["functionCall"]["name"],
+            "files__read"
+        );
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["name"],
+            "files__read"
+        );
+        assert_eq!(
+            contents[3]["parts"][0]["functionCall"]["args"]["input"],
+            "date"
+        );
+        assert_eq!(
+            contents[4]["parts"][0]["functionResponse"]["response"]["output"],
+            "second"
+        );
+        let chat = gemini_response_to_chat_completion(json!({"candidates":[{
+            "finishReason":"STOP", "content":{"parts":[
+                {"functionCall":{"name":"files__read","args":{"path":"file"}}},
+                {"functionCall":{"name":"cmd","args":{"input":"date"}}}
+            ]}
+        }]}))
+        .unwrap();
+        let mut incremental = request.clone();
+        let definitions = incremental["tools"].take();
+        incremental["input"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type":"additional_tools","tools":definitions}));
+        let projected = responses_to_gemini_request(incremental.clone()).unwrap();
+        assert_eq!(projected["tools"], out["tools"]);
+        let reply =
+            crate::protocol_proxy::chat_completion_to_response_with_request(chat, &incremental)
+                .unwrap();
+        assert_eq!(reply["output"][0]["name"], "read");
+        assert_eq!(reply["output"][0]["namespace"], "files");
+        assert_eq!(reply["output"][1]["type"], "custom_tool_call");
+        assert_eq!(reply["output"][1]["input"], "date");
+        for (choice, expected) in [
+            (
+                json!({"type":"function","namespace":"files","name":"read"}),
+                "files__read",
+            ),
+            (json!({"type":"custom","name":"cmd"}), "cmd"),
+        ] {
+            request["tool_choice"] = choice;
+            let out = responses_to_gemini_request(request.clone()).unwrap();
+            assert_eq!(
+                out["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+                json!([expected])
+            );
+            assert_eq!(out["tools"][0]["functionDeclarations"][0]["name"], expected);
+        }
+        request["tool_choice"] = json!({"type":"allowed_tools","mode":"required","tools":[
+            {"type":"custom","name":"cmd"},
+            {"type":"function","function":{"namespace":"files","name":"read"}}
+        ]});
+        let out = responses_to_gemini_request(request.clone()).unwrap();
+        assert_eq!(
+            out["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["cmd", "files__read"])
+        );
+
+        request["tools"][0]["name"] = json!("files__read");
+        assert!(responses_to_gemini_request(request.clone()).is_err());
+        request["tool_choice"] = json!({"type":"function","namespace":"files","name":"read"});
+        request["tools"].as_array_mut().unwrap().remove(1);
+        assert!(responses_to_gemini_request(request).is_err());
     }
 
     #[test]

@@ -39,7 +39,10 @@ if [ -z "$VERSION" ]; then
     fi
     VERSION="$(node -e 'const p = require(process.argv[1]); if (!p.version) process.exit(1); process.stdout.write(p.version)' "$PROJECT_DIR/package.json")"
 fi
-if ! dpkg --validate-version "$VERSION" >/dev/null 2>&1; then
+# Debian 的 ~ 排在空串之前，预发布版才能正常升级到相同主版本的正式版。
+DEB_VERSION="${VERSION/-/~}"
+DEB_VERSION="${DEB_VERSION//-/+}"
+if ! dpkg --validate-version "$DEB_VERSION" >/dev/null 2>&1; then
     echo "error: invalid Debian package version: $VERSION" >&2
     exit 1
 fi
@@ -129,6 +132,7 @@ package_deb() {
     # ── 复制二进制 ──
     cp "$REPO_DIR/target/release/codex-plus-plus" "$stage/bin/"
     chmod 755 "$stage/bin/codex-plus-plus"
+    install -m 644 "$SCRIPT_DIR/pre-uninstall.sh" "$stage/lib/$PACKAGE_NAME/pre-uninstall.sh"
 
     # ── 复制前端资源 ──
     if [ -d "$PROJECT_DIR/dist" ]; then
@@ -165,13 +169,13 @@ EOF
     installed_size=$(du -sk "$stage" | awk '{print $1}')
     cat > "$DEB_DIR/DEBIAN/control" <<EOF
 Package: ${PACKAGE_NAME}
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: misc
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: BigPizzaV3 <237402563+BigPizzaV3@users.noreply.github.com>
 Installed-Size: ${installed_size}
-Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0, libssl3t64 (>= 3.0.0), libatspi2.0-0t64, libasound2t64
+Depends: libc6 (>= 2.34), libgcc-s1 (>= 4.2), libstdc++6 (>= 13), libdbus-1-3, libglib2.0-0t64, libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjavascriptcoregtk-4.1-0, libssl3t64 (>= 3.0.0), libatspi2.0-0t64, libasound2t64
 Recommends: codex
 Description: Codex++ configures and launches OpenAI Codex / ChatGPT desktop apps.
  It provides provider switching, protocol conversion, session management and UI enhancements
@@ -200,6 +204,9 @@ EOF
     cat > "$DEB_DIR/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = remove ]; then
+    /bin/sh /usr/lib/codex-plus-plus/pre-uninstall.sh
+fi
 if [ -d "/usr/share/icons/hicolor" ]; then
     gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor/ 2>/dev/null || true
 fi
@@ -208,7 +215,7 @@ EOF
     chmod 755 "$DEB_DIR/DEBIAN/prerm"
 
     # ── 创建 deb ──
-    dpkg-deb --build "$DEB_DIR" "$deb_path"
+    dpkg-deb --root-owner-group --build "$DEB_DIR" "$deb_path"
     echo ">>> .deb 构建完成: $deb_path"
 }
 

@@ -332,6 +332,38 @@ async fn api_errors_become_tool_errors_without_the_key() {
 }
 
 #[tokio::test]
+async fn successful_http_status_does_not_hide_search_or_fetch_errors() {
+    let state = tempfile::tempdir().unwrap();
+    save_key(state.path(), true, true);
+    for (error, expected) in [
+        (json!({"code":"busy"}), "busy"),
+        (json!("quota"), "quota"),
+        (json!({"message":" ", "code":429}), "429"),
+        (json!({"type":"failure"}), "服务暂时不可用"),
+    ] {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"error":error})))
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let server = server_with(state.path(), &mock.uri());
+        for response in [
+            call(&server, SEARCH_TOOL, json!({"query":"x"})).await,
+            call(
+                &server,
+                FETCH_TOOL,
+                json!({"url":"https://example.invalid"}),
+            )
+            .await,
+        ] {
+            assert!(is_error(&response));
+            assert!(text_of(&response).contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
 async fn unreachable_api_is_a_tool_error() {
     let state = tempfile::tempdir().unwrap();
     save_key(state.path(), true, true);

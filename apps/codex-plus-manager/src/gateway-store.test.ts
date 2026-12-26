@@ -49,6 +49,7 @@ function harness() {
         },
       };
       if (name === "./gateway-model") return { rememberAgentNames: () => {} };
+      if (name === "./provider-balances") return { syncProviderBalancePool: () => {} };
       if (name === "./window-visibility") return {
         isWindowVisible: () => document.visibilityState === "visible",
         subscribeWindowVisibility: (listener: (visible: boolean) => void) => {

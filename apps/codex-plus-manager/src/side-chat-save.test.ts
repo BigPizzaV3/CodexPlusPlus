@@ -273,6 +273,150 @@ test("canceling a queued save, disabling the feature or closing the side never w
   }
 });
 
+const flushSideChat = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function pauseSideChat() {
+  let resolve!: (result: any) => void;
+  const promise = new Promise<any>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
+function sideChatTabFixture() {
+  const { api, calls, context } = harness({ post: async () => ({ status: "ok", session_id: "saved", path: "/saved.jsonl" }) });
+  const sides: Record<string, any> = { side: conversation(), other: { ...conversation(), id: "other" } };
+  sides.other.turns[0].turnId = "other-t1";
+  for (const id of Object.keys(sides)) api.state.entries.set(id, { source: { source_id: "parent", content: "fixed" } });
+  const writes = () => calls.filter(call => call.path === "/side-chat/save").map(call => call.body);
+  const manager: any = {
+    getConversation: async (id: string) => sides[id] || { id },
+    getThreadProjectAssignment: async () => null,
+    getRecentConversations: async () => [],
+    sendRequest: async (method: string) => method === "thread/read" ? { thread: {
+      id: "saved", ephemeral: false, path: "/saved.jsonl",
+      turns: writes().at(-1).turns.map((turn: any) => ({ ...turn, id: turn.turnId })),
+    } } : {},
+  };
+  api.state.manager = new WeakRef(manager);
+  const timers: Array<() => void> = [];
+  context.setTimeout = (resume: () => void, delay: number) => { assert.equal(delay, 1500); timers.push(resume); };
+  const tab: any = {
+    id: "side", isConnected: true, button: null,
+    getAttribute: () => `sidechat:${tab.id}`,
+    querySelector: (selector: string) => selector.includes("side-chat-save") ? tab.button : {},
+    insertBefore: (node: any) => { tab.button = node; },
+  };
+  context.document.querySelectorAll = (selector: string) => {
+    if (!tab.isConnected) return [];
+    if (selector.includes("side-chat-save")) return tab.button ? [tab.button] : [];
+    return selector.includes("data-tab-id") ? [tab] : [];
+  };
+  context.document.createElement = () => ({
+    style: {}, dataset: {}, getAttribute() {}, setAttribute() {}, removeAttribute() {}, appendChild() {},
+    closest: () => tab, remove() { if (tab.button === this) tab.button = null; },
+  });
+  context.installActionButtonEvents = (_tab: any, button: any, callback: any) => {
+    button.click = () => callback({ preventDefault() {}, stopPropagation() {} });
+  };
+  return { api, calls, context, tab, manager, side: sides.side, writes, timers };
+}
+
+test("queued saves stay cancellable through project and title lookup, including disable and tab closure", async () => {
+  for (const stop of ["click", "disable", "close", "unmount", "reschedule"]) {
+    const { api, context, tab, manager, side, timers, writes } = sideChatTabFixture();
+    const lookup = pauseSideChat();
+    let pending = false;
+    const title = stop === "click" || stop === "reschedule";
+    manager[title ? "getRecentConversations" : "getThreadProjectAssignment"] = () => {
+      pending = true;
+      return lookup.promise;
+    };
+    side.turns[0].status = "inProgress";
+    api.refresh();
+    await flushSideChat();
+    tab.button.click();
+    await flushSideChat();
+    side.turns[0].status = "completed";
+    timers.shift()!();
+    await flushSideChat();
+    assert.ok(pending);
+    assert.equal(tab.button.textContent, "取消保存");
+    assert.equal(tab.button.disabled, false);
+    if (stop === "close") await api.send({ hostId: "local" }, "thread/stop", { threadId: "side" }, async () => ({}));
+    else if (stop === "unmount") tab.isConnected = false;
+    else if (stop === "disable") {
+      context.codexPlusSettings = () => ({ sideChatSave: false });
+      api.refresh();
+      context.codexPlusSettings = () => ({ sideChatSave: true });
+    } else {
+      tab.button.click();
+      if (stop === "reschedule") {
+        side.turns[0].status = "inProgress";
+        await flushSideChat();
+        tab.button.click();
+        await flushSideChat();
+      }
+    }
+    lookup.resolve(title ? [] : null);
+    await flushSideChat();
+    assert.equal(writes().length, 0, stop);
+    if (stop === "reschedule") {
+      assert.equal(tab.button.textContent, "取消保存");
+      side.turns[0].status = "completed";
+      timers.shift()!();
+      await flushSideChat();
+      assert.equal(writes().length, 1);
+    }
+  }
+});
+
+test("queued saves end at the displayed turn even if the next reply starts before the first read or poll", async () => {
+  for (const next of ["before-read", "inProgress", "completed"]) {
+    const { api, tab, side, timers, writes, calls } = sideChatTabFixture();
+    side.turns[0].status = "inProgress";
+    api.refresh();
+    await flushSideChat();
+    tab.button.click();
+    if (next !== "before-read") await flushSideChat();
+    side.turns[0].status = "completed";
+    side.turns.push({ turnId: "t2", status: next === "completed" ? "completed" : "inProgress", items: [] });
+    side.threadRuntimeStatus = { type: next === "completed" ? "idle" : "active" };
+    if (next !== "before-read") timers.shift()!();
+    await flushSideChat();
+    assert.deepEqual(writes().map(body => Array.from(body.turns, (turn: any) => turn.turnId)), [["t1"]]);
+    assert.match(calls.at(-1).toast[0], /已保存为普通会话/);
+    assert.equal(calls.at(-1).toast.length, 1);
+  }
+});
+
+test("tab reuse invalidates old clicks, scans and pending reads before saving the newly displayed side", async () => {
+  for (const phase of ["button", "scan", "save"]) {
+    const { api, tab, side, manager, writes } = sideChatTabFixture();
+    const read = pauseSideChat();
+    const original = manager.getConversation;
+    if (phase === "scan") manager.getConversation = () => read.promise;
+    api.refresh();
+    await flushSideChat();
+    const old = tab.button;
+    if (phase === "save") {
+      manager.getConversation = () => read.promise;
+      old.click();
+      await flushSideChat();
+    }
+    tab.id = "other";
+    if (phase === "button") old.click();
+    manager.getConversation = original;
+    api.refresh();
+    read.resolve(side);
+    await flushSideChat();
+    assert.equal(writes().length, 0);
+    assert.equal(tab.button.dataset.codexSideChatId, "other");
+    old?.click();
+    tab.button.click();
+    await flushSideChat();
+    assert.deepEqual(writes().map(body => [body.side_id, body.turns[0].turnId]), [["other", "other-t1"]]);
+  }
+});
+
 test("readback rejects missing or changed attachments even when the item ID matches", () => {
   const { api } = harness();
   const url = "https://example.org/image.png";
@@ -326,6 +470,17 @@ test("missing saved tools or a remaining ephemeral thread fail verification", ()
   assert.doesNotThrow(() => api.verify(thread, "saved", turns));
   thread.ephemeral = true;
   assert.throws(() => api.verify(thread, "saved", turns), /校验失败/);
+});
+
+test("side chat verifies the captured source and the last parent turn before the fork", async () => {
+  const { api } = harness();
+  await assert.rejects(api.source(conversation(), { source: { source_id: "another" } }), /来源不符/);
+  const turns = [{ turnId: "t1", status: "completed", items: [] }];
+  const thread = { id: "saved", path: "/saved.jsonl", ephemeral: false,
+    turns: [{ id: "t1", status: "completed", items: [] }] };
+  assert.throws(() => api.verify(thread, "saved", turns, "latest"), /主会话历史/);
+  thread.turns.unshift({ id: "latest", status: "completed", items: [] });
+  assert.doesNotThrow(() => api.verify(thread, "saved", turns, "latest"));
 });
 
 test("fork naming numbers the same family and preserves intentional suffixes", () => {
@@ -480,8 +635,8 @@ test("failed naming retains the side and retries the same saved conversation", a
 });
 
 test("successful save opens the ordinary thread and only closes an unchanged side", async () => {
-  for (const changedDuringSave of [false, true]) {
-    let closes = 0;
+  for (const navigation of ["opened", "sidebar", "changed", "silent", "moved", "loading", "moved-after-open"]) {
+    let closes = 0, dispatched = 0, sidebarClicks = 0;
     const nativeCalls: string[] = [];
     const c = conversation();
     const reference = { byte_length: 160000000, sha256: "captured-prefix" };
@@ -492,20 +647,48 @@ test("successful save opens the ordinary thread and only closes an unchanged sid
       assert.ok(JSON.stringify(body).length < 4096);
       return { status: "ok", session_id: "saved", path: "/saved.jsonl" };
     } });
-    context.document.querySelectorAll = () => [{
+    context.window.location = { href: "app://-/local/parent" };
+    context.setTimeout = (fn: () => void) => queueMicrotask(fn);
+    const tab = {
       getAttribute: () => "sidechat:side",
-      querySelector: (selector: string) => selector.startsWith("[data-tab-id") ? null : {},
-      querySelectorAll: () => [{ getAttribute: () => "Close tab", click: () => { closes++; } }],
-    }];
+      querySelector: (selector: string) => selector === ":scope > [data-app-shell-tab-close-button]" ? { click: () => { closes++; } } : null,
+    };
+    const marker = {
+      closest: () => ({ getBoundingClientRect: () => ({ width: 100 }),
+        closest: (s: string) => navigation === "sidebar" && s.includes("data-codex-inactive-chat-pane") ? {} : null }),
+      getAttribute: () => "parent",
+    };
+    context.document.querySelectorAll = (selector: string) => {
+      if (selector.includes("data-tab-id")) return [tab];
+      return ["loading", "sidebar"].includes(navigation) && selector.includes("data-above-composer") ? [marker] : [];
+    };
+    if (navigation === "sidebar") {
+      context.sessionRefFromRow = () => ({ host_id: "local", session_id: "saved" });
+      context.document.querySelector = (selector: string) => {
+        assert.ok(selector.includes('"local:saved"'));
+        return { querySelector: () => ({ offsetWidth: 100, click() {
+          sidebarClicks++;
+          context.window.location.href = "app://-/local/saved";
+        } }) };
+      };
+    }
     // 本测试关注保存完成后的行为，按钮刷新由扫描负责。
     context.codexPlusSettings = () => ({ sideChatSave: true });
     api.state.scanning = true;
     context.codexServiceTierDispatcherFromModule = () => ({ dispatchHostMessage: async (message: any) => {
       assert.equal(message.path, "/local/saved");
-      if (changedDuringSave) c.turns.push({ turnId: "new-turn", status: "inProgress", items: [] });
+      dispatched++;
+      if (navigation !== "silent" || dispatched > 1) context.window.location.href = "app://-/local/saved";
+      if (navigation === "changed") c.turns.push({ turnId: "new-turn", status: "inProgress", items: [] });
     } });
-    const manager = { requestClient: {}, getConversation: (id: string) => id === "parent" ? { id, title: "需求讨论" } : c,
-      getRecentConversations: () => [], getThreadProjectAssignment: async () => null,
+    const manager = { requestClient: {}, getConversation: (id: string) => {
+      if (dispatched && navigation === "moved-after-open") context.window.location.href = "app://-/local/unrelated";
+      return id === "parent" ? { id, title: "需求讨论" } : c;
+    },
+      getRecentConversations: () => [], getThreadProjectAssignment: async () => {
+        if (navigation === "moved") context.window.location.href = "app://-/local/unrelated";
+        return null;
+      },
       setThreadTitle: async (id: string, title: string) => {
         assert.equal(id, "saved"); assert.equal(title, "需求讨论 (2)"); nativeCalls.push("setThreadTitle");
       }, sendRequest: async (method: string) => {
@@ -517,8 +700,21 @@ test("successful save opens the ordinary thread and only closes an unchanged sid
     api.state.entries.set("side", { source: { source_id: "parent", source_ref: reference } });
     await api.save("side");
     assert.deepEqual(nativeCalls, ["thread/resume", "thread/read", "setThreadTitle"]);
-    assert.equal(closes, changedDuringSave ? 0 : 1);
-    assert.equal(calls.at(-1).toast[0], "已保存为普通会话「需求讨论 (2)」");
+    assert.equal(closes, ["opened", "sidebar"].includes(navigation) ? 1 : 0, navigation);
+    assert.equal(dispatched, ["moved", "sidebar"].includes(navigation) ? 0 : 1, navigation);
+    assert.equal(sidebarClicks, navigation === "sidebar" ? 1 : 0, navigation);
+    const [message, options] = calls.at(-1).toast;
+    if (["silent", "moved", "loading"].includes(navigation)) {
+      assert.match(message, /可从聊天列表打开/);
+      assert.equal(options.actionLabel, "打开");
+      if (navigation === "silent") {
+        await options.onAction();
+        assert.equal(context.window.location.href, "app://-/local/saved");
+        assert.equal(closes, 0);
+      }
+    } else {
+      assert.equal(message, "已保存为普通会话「需求讨论 (2)」");
+    }
   }
 });
 
@@ -549,7 +745,8 @@ test("inherits the parent project ID even when two projects have the same name a
     await api.save("side");
     assert.deepEqual(assignments.get("saved"), assignment);
     assert.deepEqual(order, ["assign", "refresh"]);
-    assert.equal(calls.at(-1).toast.length, 1);
+    assert.equal(calls.at(-1).toast[1].actionLabel, "打开");
+    assert.equal(typeof calls.at(-1).toast[1].onAction, "function");
     assert.match(calls.at(-1).toast[0], /^已保存为普通会话/);
   }
 });

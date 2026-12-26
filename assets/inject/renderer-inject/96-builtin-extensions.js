@@ -192,6 +192,7 @@
       id: "quota-auto-continue",
       label: "额度恢复后自动继续",
       surfaces: ["sidebar"],
+      localOnly: true,
       order: 15,
       render: renderQuotaAutoContinueRowAction,
     });

@@ -238,7 +238,7 @@ pub fn has_other_desktop_instance(
 /// - 跑在我们调试端口上的，是我们管的实例，不算。
 /// - 当前评估的实例本身也不算——**除非**它自带了别的调试端口：那是多开实例、
 ///   截图/调试用的隔离实例，或别的工具拉起的，自动接管应跳过它。
-#[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn counts_as_other_instance(
     pid: u32,
     has_debug_port: bool,
@@ -249,13 +249,6 @@ fn counts_as_other_instance(
         return false;
     }
     Some(pid) != current_pid || has_debug_port
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DesktopRuntime {
-    pid: u32,
-    /// macOS 用 `ps` 的 lstart；Windows 用进程启动时刻（秒）。
-    incarnation: u64,
 }
 
 /// 一次完整探测的结果。把「进程判据」与「CDP 判据」一起算出来，便于端到端验证。

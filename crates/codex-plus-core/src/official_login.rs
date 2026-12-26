@@ -153,19 +153,21 @@ fn account_id_from_tokens(tokens: &Value) -> String {
         if token.is_empty() {
             continue;
         }
-        if let Some(claims) = jwt_claims(&token) {
-            if let Some(id) = claims
-                .get("https://api.openai.com/auth")
-                .and_then(|auth| auth.get("chatgpt_account_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                return id.to_string();
-            }
+        if let Some(id) = jwt_account_id(&token) {
+            return id;
         }
     }
     String::new()
+}
+
+pub(crate) fn jwt_account_id(token: &str) -> Option<String> {
+    jwt_claims(token.trim())?
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_account_id")?
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn jwt_claims(token: &str) -> Option<Value> {
@@ -718,7 +720,7 @@ async fn resolve_official_credential_mode(
         && crate::native_auth::same_account(&contents, &expected_auth)
         && !same_credential_generation(&contents, &expected_auth)
     {
-        persist_live_login(codex_home, &contents, &expected_auth);
+        persist_live_login(codex_home, &contents, &expected_auth, None);
     }
     let login =
         official_login_from_auth_contents(&expected_auth).context("官方登录凭据格式无效")?;
@@ -824,7 +826,7 @@ async fn resolve_official_credential_mode(
             anyhow::bail!("官方登录凭据已被其他操作更新，未覆盖新凭据，请重试");
         }
         if native_selected {
-            persist_live_login(codex_home, &expected_auth, &updated_auth);
+            persist_live_login(codex_home, &expected_auth, &updated_auth, None);
         }
     } else if owned_by_gateway {
         let written = persist_gateway_login(
@@ -841,7 +843,10 @@ async fn resolve_official_credential_mode(
             anyhow::bail!("官方登录凭据已被其他操作更新，未覆盖新凭据，请重试");
         }
         if lent_to_codex || native_selected {
-            persist_live_login(codex_home, &expected_auth, &updated_auth);
+            persist_live_login(
+                codex_home, &expected_auth, &updated_auth,
+                lent_to_codex.then_some(credential_ref.as_str()),
+            );
         }
     } else {
         let written =
@@ -850,7 +855,7 @@ async fn resolve_official_credential_mode(
             anyhow::bail!("官方登录凭据已被其他操作更新，未覆盖新凭据，请重试");
         }
         if native_selected {
-            persist_live_login(codex_home, &expected_auth, &updated_auth);
+            persist_live_login(codex_home, &expected_auth, &updated_auth, None);
         }
     }
     Ok(OfficialCredential {
@@ -1048,7 +1053,12 @@ fn auth_with_tokens(
 }
 
 /// 借给 Codex 的账号由网关刷新后，新一代 token 也写回 Codex 的 auth.json（只在仍是同一账号时）。
-fn persist_live_login(codex_home: &Path, expected_auth: &str, updated_auth: &str) {
+fn persist_live_login(
+    codex_home: &Path,
+    expected_auth: &str,
+    updated_auth: &str,
+    lent_account_ref: Option<&str>,
+) {
     let _publication = native_auth_publication_lock();
     let path = codex_home.join("auth.json");
     let result = (|| -> anyhow::Result<()> {
@@ -1059,11 +1069,9 @@ fn persist_live_login(codex_home: &Path, expected_auth: &str, updated_auth: &str
             return Ok(());
         }
         let merged = crate::native_auth::merge_selected_auth(&contents, Some(updated_auth))?;
-        // The native client does not take our locks; do not replace an observed newer write.
-        if std::fs::read_to_string(&path)? != contents {
-            anyhow::bail!("原生登录在刷新发布前已更新，保留外部新凭据");
-        }
-        crate::settings::atomic_write_secret(&path, merged.as_bytes())
+        let settings = SettingsStore::default().load()?;
+        let account_ref = crate::native_auth::selection_account_ref(&settings).or(lent_account_ref);
+        crate::native_auth::write_projected_auth(codex_home, account_ref, Some(&contents), &merged)
     })();
     if let Err(error) = result {
         let _ = crate::diagnostic_log::append_diagnostic_log(

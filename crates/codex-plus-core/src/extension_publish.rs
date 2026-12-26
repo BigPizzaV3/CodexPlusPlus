@@ -14,9 +14,13 @@ use anyhow::{Context, bail};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::extension_discovery::{CommunityStore, manifest_repository, resolve_github_asset_url};
-use crate::user_scripts::{EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, UserScriptManager, validate_extension_id};
+use crate::extension_discovery::{
+    CommunityStore, copy_dir_no_symlinks, extract_package, manifest_repository, package_digest, resolve_github_asset_url,
+};
+use crate::user_scripts::package::{PackageTransaction, WriteStaging};
+use crate::user_scripts::{EXTENSION_MANIFEST_FILE, UserScriptManager, validate_extension_id, validate_extension_package};
 
 /// dsh 导入生成的配套包带这个标记文件，不提供发布入口。
 const DSH_COMPANION_MARKER: &str = "dsh-bridge.json";
@@ -27,7 +31,6 @@ const MAX_BYTES: u64 = crate::extension_discovery::PACKAGE_MAX_BYTES;
 
 /// 旧发布记录没有摘要。发布器按 package_files 的相同顺序写入 ZIP，可直接按包摘要规则读取。
 pub(crate) fn published_digest(config: &Path, id: &str, record: &Value) -> anyhow::Result<Option<String>> {
-    use sha2::{Digest, Sha256};
     use std::io::Read;
     use std::sync::{LazyLock, Mutex};
     type CachedArchive = (std::time::SystemTime, u64, String);
@@ -250,10 +253,15 @@ fn secret_kind(line: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn load_publish_state(config_dir: &Path) -> BTreeMap<String, Value> {
-    std::fs::read(config_dir.join(PUBLISH_STATE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_publish_state(config_dir).unwrap_or_default()
+}
+
+fn read_publish_state(config_dir: &Path) -> anyhow::Result<BTreeMap<String, Value>> {
+    match std::fs::read(config_dir.join(PUBLISH_STATE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("发布记录损坏，请先修复后重试"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).context("读取发布记录失败"),
+    }
 }
 
 /// 发布前检查。
@@ -282,9 +290,8 @@ fn check_package(dir: &Path, manifest: &Value, config_dir: &Path, id: &str) -> C
             errors.push(format!("清单缺少{label}（{key}）"));
         }
     }
-    let engine = manifest.pointer("/engines/codexpp").and_then(Value::as_u64).unwrap_or(1);
-    if engine > EXTENSION_API_VERSION {
-        errors.push(format!("清单要求拓展 API v{engine}，高于本机 v{EXTENSION_API_VERSION}"));
+    if let Err(error) = validate_extension_package(dir, id) {
+        errors.push(format!("{error:#}"));
     }
     // config 里 secret 字段的默认值必须为空：默认值会随包发出去。
     for (key, field) in manifest.get("config").and_then(Value::as_object).into_iter().flatten() {
@@ -456,7 +463,13 @@ pub fn generate_readme(manifest: &Value, repo: &str) -> String {
         ("managerData", "读取的管理器数据"),
         ("routes", "本地路由"),
         ("preload", "页面最早期脚本"),
-        ("renderer", "页面脚本"),
+        ("renderer", "Codex 页面脚本"),
+        ("claudeRenderer", "Claude Desktop 页面脚本"),
+        ("claudeStyles", "Claude Desktop 页面样式"),
+        ("claudeMethods", "Claude Desktop 页面后台方法"),
+        ("claudeButtons", "Claude Code 按钮"),
+        ("claudeTools", "Claude Code 工具"),
+        ("claudeEvents", "Claude Code 事件"),
     ] {
         if !list(key).is_empty() {
             rows.push(format!("| {label} | {} |", list(key).join(" ")));
@@ -487,13 +500,47 @@ pub fn build_archive(dir: &Path, destination: &Path) -> anyhow::Result<()> {
     }
     let file = std::fs::File::create(destination)?;
     let mut writer = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // 同一份包重试时必须得到同一份归档，不能把本次打包的时间写进 ZIP。
+    let options = zip::write::SimpleFileOptions::default()
+        .last_modified_time(zip::DateTime::default())
+        .compression_method(zip::CompressionMethod::Deflated);
     for (relative, _) in files {
+        let source = dir.join(&relative);
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::PermissionsExt;
+            options.unix_permissions(0o644 | (source.metadata()?.permissions().mode() & 0o111))
+        };
         writer.start_file(relative.as_str(), options)?;
-        writer.write_all(&std::fs::read(dir.join(&relative))?)?;
+        writer.write_all(&std::fs::read(source)?)?;
     }
     writer.finish()?;
     Ok(())
+}
+
+/// 创建 Release 前落盘。只允许匹配同一提交及实际上传内容的未完成操作补做后续步骤。
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingRelease {
+    repo: String,
+    id: String,
+    version: String,
+    commit: String,
+    archive_sha256: String,
+    topic_added: bool,
+}
+
+impl PendingRelease {
+    fn load(path: &Path) -> anyhow::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("未完成的发布记录损坏")?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("读取未完成的发布记录失败"),
+        }
+    }
+
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        crate::settings::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
 }
 
 /// 在给定目录里找命令文件：目录按给定顺序优先，同一目录内先试带扩展名的候选
@@ -784,9 +831,26 @@ impl Publisher {
     ) -> anyhow::Result<(String, String)> {
         let _lock = self.lock_publication()?;
         let (dir, original) = package_dir(manager, id)?;
-        let report = check_package(&dir, &original, &self.config_dir, id);
+        let work_root = self.config_dir.join(PUBLISH_DIR);
+        std::fs::create_dir_all(&work_root)?;
+        // 只从正在编辑的目录复制一次。后续检查、提交和打包都基于这份快照。
+        let snapshot = WriteStaging::new(&work_root, None)?;
+        copy_dir_no_symlinks(&dir, &snapshot.candidate)?;
+        let source_digest = package_digest(&snapshot.candidate, false)?;
+        let report = check_package(&snapshot.candidate, &original, &self.config_dir, id);
         let version = options.version.clone();
+        let ensure_unchanged = || -> anyhow::Result<()> {
+            if package_dir(manager, id)?.1 != original {
+                bail!("发布期间本地清单已变更，未覆盖本地修改");
+            }
+            if package_digest(&dir, false)? != source_digest {
+                bail!("发布期间本地文件已变更，请重新检查后发布");
+            }
+            Ok(())
+        };
         steps.run("发布前检查", || {
+            ensure_unchanged()?;
+            read_publish_state(&self.config_dir)?;
             if !report.errors.is_empty() {
                 bail!("{}", report.errors.join("；"));
             }
@@ -818,17 +882,22 @@ impl Publisher {
             bail!("仓库名只能包含字母、数字、- _ .");
         }
         let repo = format!("{owner}/{name}");
+        let asset = crate::extension_discovery::asset_name(id, &tag);
+        // 同一个包可以在不同账号、仓库下分别发布，互相不能覆盖未完成的回执。
+        let operation = format!("{}/{id}/{tag}", repo.to_ascii_lowercase());
+        let pending_path = work_root.join(format!("{:x}.pending.json", Sha256::digest(operation)));
+        let pending = PendingRelease::load(&pending_path)?;
+        if let Some(record) = &pending {
+            anyhow::ensure!(
+                record.id == id && record.version == version && record.repo.eq_ignore_ascii_case(&repo),
+                "未完成的发布记录与 {repo} {tag} 不一致，停止续发"
+            );
+        }
         if report.published_repo != options.published_repo
             || report.published_repo.as_ref().is_some_and(|known| !known.eq_ignore_ascii_case(&repo))
         {
             bail!("拓展来源或发布仓库已变更，请重新检查后发布");
         }
-        let ensure_unchanged = || -> anyhow::Result<()> {
-            if package_dir(manager, id)?.1 != original {
-                bail!("发布期间本地清单已变更，未覆盖本地修改");
-            }
-            Ok(())
-        };
         steps.run("确认 git 身份", || {
             self.git(&["config", "--get", "user.name"], &self.config_dir)
                 .and_then(|_| self.git(&["config", "--get", "user.email"], &self.config_dir))
@@ -838,18 +907,19 @@ impl Publisher {
 
         let mut exists = false;
         steps.run("检查仓库与版本", || {
-            exists = self.gh(&["repo", "view", &repo, "--json", "name"]).is_ok();
-            if !exists {
+            if let Err(error) = self.gh(&["repo", "view", &repo, "--json", "name"]) {
+                if pending.is_some() {
+                    return Err(error.context(format!("无法核对未完成的发布 {repo} {tag}")));
+                }
                 return Ok(format!("{repo} 还不存在，将新建"));
             }
-            if report.source_repo.as_ref().is_some_and(|source| !source.eq_ignore_ascii_case(&repo)) {
+            exists = true;
+            if pending.is_none() && report.source_repo.as_ref().is_some_and(|source| !source.eq_ignore_ascii_case(&repo)) {
                 bail!("仓库 {repo} 已存在，且不是当前拓展的来源。请换一个仓库名，避免覆盖已有内容。");
             }
             Ok(format!("{repo} 已存在，发布 {tag}"))
         })?;
         ensure_unchanged()?;
-        let work_root = self.config_dir.join(PUBLISH_DIR);
-        std::fs::create_dir_all(&work_root)?;
         let work = work_root.join(id);
         if work.exists() {
             std::fs::remove_dir_all(&work).with_context(|| format!("无法清理工作副本 {}", work.display()))?;
@@ -878,8 +948,9 @@ impl Publisher {
             steps.run("初始化工作副本", || self.git(&["init", "-b", "main", &work_text], &work_root).and_then(|_| self.git(&["remote", "add", "origin", &remote], &work)))?;
         }
 
-        // 用拓展包当前文件整体替换工作副本（保留 .git）。
-        for entry in std::fs::read_dir(&work)?.flatten() {
+        // 用已通过预检的快照整体替换工作副本（保留 .git）。
+        for entry in std::fs::read_dir(&work)? {
+            let entry = entry?;
             if entry.file_name() == ".git" {
                 continue;
             }
@@ -890,17 +961,9 @@ impl Publisher {
                 std::fs::remove_file(&path)?;
             }
         }
-        let mut copy_errors = Vec::new();
-        let files = package_files(&dir, &mut copy_errors);
-        if !copy_errors.is_empty() {
-            bail!("{}", copy_errors.join("；"));
-        }
-        for (relative, _) in &files {
-            let target = work.join(relative);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(dir.join(relative), &target)?;
+        for entry in std::fs::read_dir(&snapshot.candidate)? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), work.join(entry.file_name()))?;
         }
         // 提交、标签与 release 都使用同一份草稿。远端步骤完成前不修改本地拓展目录。
         let mut manifest = original.clone();
@@ -927,9 +990,31 @@ impl Publisher {
             std::fs::write(work.join("LICENSE"), &body)?;
             extras.push("LICENSE");
         }
-        steps.run("整理文件", || Ok(format!("{} 个文件{}", files.len(), if extras.is_empty() { String::new() } else { format!("，生成 {}", extras.join("、")) })))?;
+        // 原快照已移入工作副本。把最终 ZIP 解回独立目录，走安装时的实际路径和校验。
+        let archive = snapshot.candidate.join(&asset);
+        let verified = snapshot.candidate.join("verified");
+        steps.run("整理文件", || {
+            build_archive(&work, &archive).context("打包失败")?;
+            extract_package(&std::fs::read(&archive)?, id, &verified)?;
+            let checked = check_package(&verified, &manifest, &self.config_dir, id);
+            if !checked.errors.is_empty() {
+                bail!("最终发布包校验失败：{}", checked.errors.join("；"));
+            }
+            Ok(format!("{} 个文件{}", checked.files, if extras.is_empty() { String::new() } else { format!("，生成 {}", extras.join("、")) }))
+        })?;
+        let archive_bytes = std::fs::read(&archive)?;
+        let archive_sha256 = format!("{:x}", Sha256::digest(&archive_bytes));
+        let package_hash = package_digest(&verified, false)?;
+        let ensure_ready = || -> anyhow::Result<()> {
+            ensure_unchanged()?;
+            anyhow::ensure!(package_digest(&work, false)? == package_hash, "工作副本与发布包内容不一致，请重新检查后发布");
+            anyhow::ensure!(std::fs::read(&archive)? == archive_bytes, "归档已变更，请重新检查后发布");
+            Ok(())
+        };
 
         let tag_ref = format!("refs/tags/{tag}");
+        let mut released = false;
+        let mut topic_added = false;
         if exists && self.git(&["tag", "--list", &tag], &work)? == tag {
             steps.run("核对未完成的发布", || {
                 // 推送与创建 Release 是两个独立操作。只续发当前提交的同一份包，不移动标签。
@@ -937,54 +1022,90 @@ impl Publisher {
                 let tagged = self.git(&["rev-parse", &format!("{tag_ref}^{{commit}}")], &work)?;
                 // 按 Git 实际提交的文件树比较，避免 Windows 的 LF/CRLF 转换导致误判。
                 self.git(&["add", "-A", "--force"], &work)?;
+                let same_commit = tagged == self.git(&["rev-parse", "HEAD"], &work)?
+                    && self.git(&["write-tree"], &work)? == self.git(&["rev-parse", "HEAD^{tree}"], &work)?;
                 if releases.lines().any(|name| name == tag) {
-                    return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
+                    let Some(record) = pending.as_ref().filter(|record| {
+                        same_commit && record.commit == tagged && record.archive_sha256 == archive_sha256
+                    }) else {
+                        return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
+                    };
+                    let remote_dir = snapshot.candidate.join("remote");
+                    std::fs::create_dir(&remote_dir)?;
+                    self.gh(&["release", "download", &tag, "--repo", &repo, "--pattern", &asset, "--dir", &remote_dir.to_string_lossy()])?;
+                    if std::fs::read(remote_dir.join(&asset))? != archive_bytes {
+                        bail!("远端 {tag} 的归档与待发布内容不一致，无法续发");
+                    }
+                    ensure_ready()?;
+                    released = true;
+                    topic_added = record.topic_added;
+                    return Ok(format!("{tag} 的提交和 Release 归档已核对，继续完成发布"));
                 }
-                if tagged != self.git(&["rev-parse", "HEAD"], &work)?
-                    || self.git(&["write-tree"], &work)? != self.git(&["rev-parse", "HEAD^{tree}"], &work)?
-                {
+                if !same_commit || pending.as_ref().is_some_and(|record| {
+                    record.commit != tagged || record.archive_sha256 != archive_sha256
+                }) {
                     anyhow::bail!("{repo} 已有标签 {tag}，但没有对应的 Release。标签与默认分支或待发布文件不一致，无法续发。");
                 }
-                ensure_unchanged()?;
+                ensure_ready()?;
                 Ok(format!("{tag} 与待发布内容一致，继续创建 release"))
             })?;
         } else {
+            anyhow::ensure!(pending.is_none(), "{repo} 的标签 {tag} 已不存在，无法核对上次发布的提交");
             let message = format!("release {tag}");
-            steps.run("提交", || self.git(&["add", "-A"], &work).and_then(|_| self.git(&["commit", "--allow-empty", "-m", &message], &work)))?;
+            steps.run("提交", || {
+                ensure_ready()?;
+                self.git(&["add", "-A", "--force"], &work)?;
+                self.git(&["commit", "--allow-empty", "-m", &message], &work)
+            })?;
             steps.run("打标签", || self.git(&["tag", "-a", &tag, "-m", &tag], &work))?;
             let helper = format!("credential.helper=!'{}' auth git-credential", self.gh.display());
             steps.run("推送", || {
-                ensure_unchanged()?;
+                ensure_ready()?;
                 self.git(&["-c", "credential.helper=", "-c", &helper, "push", "origin", "HEAD", &tag_ref], &work)
             })?;
         }
 
-        let archive = work_root.join(crate::extension_discovery::asset_name(id, &tag));
-        let archive_text = archive.to_string_lossy().to_string();
-        steps.run("创建 release", || {
-            build_archive(&work, &archive).context("打包失败")?;
-            self.gh(&["release", "create", &tag, &archive_text, "--repo", &repo, "--title", &tag, "--verify-tag", "--generate-notes"])
-        })?;
-        steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
+        let mut receipt = PendingRelease {
+            repo: repo.clone(), id: id.into(), version: version.clone(),
+            commit: self.git(&["rev-parse", "HEAD"], &work)?, archive_sha256, topic_added,
+        };
+        if !released {
+            steps.run("创建 release", || {
+                ensure_ready()?;
+                receipt.save(&pending_path)?;
+                self.gh(&["release", "create", &tag, &archive.to_string_lossy(), "--repo", &repo, "--title", &tag, "--verify-tag", "--generate-notes"])
+            })?;
+        }
+        if !receipt.topic_added {
+            steps.run("添加 topic", || {
+                let output = self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC])?;
+                receipt.topic_added = true;
+                receipt.save(&pending_path)?;
+                Ok(output)
+            })?;
+        }
 
         steps.run("同步本地拓展", || {
+            let _scripts = manager.lock_for_update()?;
             ensure_unchanged()?;
-            for file in extras {
-                let bytes = std::fs::read(work.join(file))?;
-                std::fs::File::create_new(dir.join(file)).with_context(|| format!("无法新建 {file}"))?.write_all(&bytes)?;
-            }
-            let mut state = load_publish_state(&self.config_dir);
+            let mut state = read_publish_state(&self.config_dir)?;
             let resolve = |path: &str| resolve_github_asset_url(path, "https://raw.githubusercontent.com", &repo, &tag);
             let screenshots = report.screenshots.iter().map(|path| resolve(path)).collect::<Vec<_>>();
             state.insert(id.to_string(), json!({
                 "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs(),
                 "preview": resolve(&report.preview), "screenshots": screenshots,
-                "packageDigest": crate::extension_discovery::package_digest(&work, false)?,
+                "packageDigest": package_hash,
             }));
-            crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), &serde_json::to_vec_pretty(&state)?)?;
-            CommunityStore::new(&self.config_dir).forget_install(id)?;
-            ensure_unchanged()?;
-            crate::settings::atomic_write(&dir.join(EXTENSION_MANIFEST_FILE), manifest_text.as_bytes())?;
+            crate::settings::atomic_write(&work_root.join(&asset), &archive_bytes)?;
+            PackageTransaction::run(|transaction| {
+                for file in extras {
+                    transaction.rename(&verified.join(file), &dir.join(file))?;
+                }
+                transaction.write_json(&self.config_dir.join(PUBLISH_STATE), &state)?;
+                transaction.write_json(&dir.join(EXTENSION_MANIFEST_FILE), &manifest)?;
+                transaction.rename(&pending_path, &snapshot.candidate.join("completed.json"))?;
+                CommunityStore::new(&self.config_dir).forget_install(id)
+            })?;
             Ok(format!("{repo} {tag}"))
         }).with_context(|| format!("{repo} {tag} 已发布，但本地同步未完成"))?;
         Ok((repo, version))

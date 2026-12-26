@@ -5,8 +5,8 @@ import { MAGPIE_UPSTREAM_ID, defaultMagpieMode, defaultPicked, importPlan, initi
 
 const ccs = {
   providers: [
-    { sourceId: "a", name: "Alpha", baseUrl: "https://alpha.example.com/v1", apiKey: "sk-a", protocol: "responses" as const },
-    { sourceId: "b", name: "Beta", baseUrl: "https://beta.example.com/v1", apiKey: "", protocol: "chatCompletions" as const },
+    { sourceId: "a", name: "Alpha", baseUrl: "https://alpha.example.com/v1", hasKey: true, protocol: "responses" as const },
+    { sourceId: "b", name: "Beta", baseUrl: "https://beta.example.com/v1", hasKey: false, protocol: "chatCompletions" as const },
   ],
   imported: ["a"],
 };

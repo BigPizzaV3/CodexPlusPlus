@@ -245,6 +245,13 @@ fn downloaded_installer_requires_complete_marker_with_matching_size() {
     // 没留下半截的临时文件。
     assert!(!dir.path().join("pkg.dmg.part").exists());
 
+    // 两个通道即便使用同名附件也不能跨版本复用。旧版纯数字完成标记仍可读。
+    let mut other = release.clone();
+    other.version = "v1.1.0-beta.1".into();
+    assert!(codex_plus_core::update::downloaded_installer(&other, dir.path()).is_none());
+    std::fs::write(dir.path().join("pkg.dmg.complete"), "6").unwrap();
+    assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_some());
+
     // 安装包被改过（大小对不上）就不算下好，点「安装」时会重新下载。
     std::fs::write(&path, b"abc").unwrap();
     assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_none());

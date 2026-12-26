@@ -6,7 +6,7 @@
 //! - 提供异步直发（`export_entry` / `test_connection`）与不阻塞请求路径的有界后台导出队列
 //!   （`enqueue_request_log`）。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -162,7 +162,19 @@ impl OtlpSettings {
         cloned
     }
 
-    /// 合并前端提交的配置：若请求头值为 [`HEADER_SECRET_MASK`]，按不区分大小写的键名保留原值。
+    /// 保存和测试走同一校验，地址改动时要求重新输入凭据或显式删除该请求头。
+    pub fn checked_merge_from_ui(existing: &Self, incoming: Self) -> anyhow::Result<Self> {
+        if incoming.endpoint.trim() != existing.endpoint.trim()
+            && incoming.headers.iter().any(|header| {
+                !header.key.trim().is_empty() && header.value.trim() == HEADER_SECRET_MASK
+            })
+        {
+            bail!("OTLP 地址已变更，请重新填写或删除已脱敏的请求头。");
+        }
+        Ok(Self::merge_from_ui(existing, incoming))
+    }
+
+    /// 只有同一地址、同名（忽略大小写）的请求头才能用 [`HEADER_SECRET_MASK`] 保留原值。
     pub fn merge_from_ui(existing: &Self, incoming: Self) -> Self {
         let endpoint = incoming.endpoint.trim().to_string();
         let service_name = {
@@ -181,6 +193,9 @@ impl OtlpSettings {
                 continue;
             }
             let value = if header.value.trim() == HEADER_SECRET_MASK {
+                if endpoint != existing.endpoint.trim() {
+                    continue;
+                }
                 match existing
                     .headers
                     .iter()
@@ -272,36 +287,48 @@ struct RuntimeMeta {
     last_error: Option<String>,
 }
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct ActiveSettings {
+    generation: u64,
+    settings: OtlpSettings,
+}
+
+// 0 表示关闭。队列只保存代次，不复制每个请求入队时的凭据。
+static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static EXPORTED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAILED_COUNT: AtomicU64 = AtomicU64::new(0);
 static DROPPED_COUNT: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_SETTINGS: OnceLock<Mutex<OtlpSettings>> = OnceLock::new();
+static ACTIVE_SETTINGS: OnceLock<Mutex<ActiveSettings>> = OnceLock::new();
 static RUNTIME_META: OnceLock<Mutex<RuntimeMeta>> = OnceLock::new();
 
-fn active_settings_lock() -> &'static Mutex<OtlpSettings> {
-    ACTIVE_SETTINGS.get_or_init(|| Mutex::new(OtlpSettings::default()))
+fn active_settings_lock() -> &'static Mutex<ActiveSettings> {
+    ACTIVE_SETTINGS.get_or_init(Mutex::default)
 }
 
 fn runtime_meta_lock() -> &'static Mutex<RuntimeMeta> {
     RUNTIME_META.get_or_init(|| Mutex::new(RuntimeMeta::default()))
 }
 
-fn current_settings() -> OtlpSettings {
-    active_settings_lock()
+fn settings_for_job(generation: u64) -> Option<OtlpSettings> {
+    let current = active_settings_lock()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (current.generation == generation && current.settings.is_active()).then(|| current.settings.clone())
 }
 
-/// 更新进程级 OTLP 运行配置。关闭时 `enqueue_request_log` 仅需一次 Relaxed 原子读即可返回。
+/// 更新进程级 OTLP 运行配置。重复加载或只调整传输超时不改变代次。
 pub fn configure(settings: &OtlpSettings) {
     let normalized = settings.normalized();
-    let active = normalized.is_active();
-    *active_settings_lock()
+    let mut current = active_settings_lock()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalized;
-    ENABLED.store(active, Ordering::Release);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    current.settings.timeout_ms = normalized.timeout_ms;
+    if current.settings != normalized {
+        current.generation = current.generation.wrapping_add(1).max(1);
+        current.settings = normalized;
+        let active = if current.settings.is_active() { current.generation } else { 0 };
+        ACTIVE_GENERATION.store(active, Ordering::Release);
+    }
 }
 
 /// 查询当前进程级 OTLP 导出统计与最近一次导出结果。
@@ -309,6 +336,7 @@ pub fn status() -> OtlpExportStatus {
     let enabled = active_settings_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .settings
         .enabled;
     let meta = runtime_meta_lock()
         .lock()
@@ -325,10 +353,7 @@ pub fn status() -> OtlpExportStatus {
 
 /// 重置进程级 OTLP 配置与统计（仅供测试隔离使用）。
 pub fn reset_status_for_tests() {
-    ENABLED.store(false, Ordering::Release);
-    *active_settings_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = OtlpSettings::default();
+    configure(&OtlpSettings::default());
     EXPORTED_COUNT.store(0, Ordering::Relaxed);
     FAILED_COUNT.store(0, Ordering::Relaxed);
     DROPPED_COUNT.store(0, Ordering::Relaxed);
@@ -713,19 +738,23 @@ fn build_otlp_client(target_url: &str, timeout_ms: u64) -> anyhow::Result<reqwes
     let total_timeout = Duration::from_millis(timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS));
     let connect_timeout = Duration::from_millis(timeout_ms.clamp(MIN_TIMEOUT_MS, 5000));
     let user_agent = format!("CodexPlusPlus-OTLP/{}", env!("CARGO_PKG_VERSION"));
+    // 重定向也会改变接收端，不能跟随跳转转送自定义凭据和请求记录。
+    let redirect = reqwest::redirect::Policy::none();
     if is_loopback_url(target_url) {
         // 本机 Collector（如 127.0.0.1:4318）始终直连，避免被系统代理劫持。
         let builder = reqwest::Client::builder()
             .user_agent(user_agent)
+            .redirect(redirect)
             .connect_timeout(connect_timeout)
             .timeout(total_timeout);
         crate::http_client::build_with_relay_proxy(builder, Some("direct"))
     } else {
-        crate::http_client::proxied_client_for_url_with_timeouts(
+        crate::http_client::proxied_client_for_url_with_redirect(
             &user_agent,
             target_url,
             connect_timeout,
             total_timeout,
+            redirect,
         )
     }
 }
@@ -843,6 +872,7 @@ fn synthetic_test_entry(now_ms: u64) -> RequestLogEntry {
         upstream_model: "otlp_test".to_string(),
         relay_id: "otlp_test".to_string(),
         relay_name: "OTLP Connection Test".to_string(),
+        account_identity: None,
         wire_api: "responses".to_string(),
         attempts: 1,
         auto_retries: 0,
@@ -908,6 +938,7 @@ pub async fn test_connection(settings: &OtlpSettings) -> anyhow::Result<OtlpTest
 }
 
 struct ExportJob {
+    generation: u64,
     entry: RequestLogEntry,
     cost_usd: Option<f64>,
 }
@@ -931,13 +962,10 @@ fn worker_loop(rx: Receiver<ExportJob>) {
         return;
     };
     while let Ok(job) = rx.recv() {
-        if !ENABLED.load(Ordering::Acquire) {
+        let Some(settings) = settings_for_job(job.generation) else {
+            DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
             continue;
-        }
-        let settings = current_settings();
-        if !settings.is_active() {
-            continue;
-        }
+        };
         match runtime.block_on(export_entry(&settings, &job.entry, job.cost_usd)) {
             Ok(()) => {
                 EXPORTED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -964,10 +992,12 @@ fn worker_loop(rx: Receiver<ExportJob>) {
 /// - 同步非阻塞，可在任意线程（包括非 tokio 上下文）安全调用；
 /// - 队列满时丢弃并递增 `dropped_count`，绝不拖慢网关请求响应。
 pub fn enqueue_request_log(entry: &RequestLogEntry, cost_usd: Option<f64>) {
-    if !ENABLED.load(Ordering::Relaxed) {
+    let generation = ACTIVE_GENERATION.load(Ordering::Acquire);
+    if generation == 0 {
         return;
     }
     let job = ExportJob {
+        generation,
         entry: entry.clone(),
         cost_usd,
     };

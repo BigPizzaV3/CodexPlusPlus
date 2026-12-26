@@ -59,7 +59,7 @@ fn tools_are_sent_and_tool_calls_parsed() {
 
 /// 流式增量：字节在任意处断开（包括多字节字符中间）也能拼回完整事件；Responses 与 Chat 的文字 / 推理增量都交出来。
 #[test]
-fn stream_deltas_are_emitted_as_lines_complete() {
+fn stream_deltas_are_emitted_as_events_complete() {
     let sse = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"想\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r\",\"content\":\"c\"}}]}\n\ndata: [DONE]\n\n";
     let bytes = sse.as_bytes();
     let mut parser = SseDeltas::default();
@@ -74,8 +74,67 @@ fn stream_deltas_are_emitted_as_lines_complete() {
         json!({ "type": "reasoning", "text": "r" }),
         json!({ "type": "text", "text": "c" }),
     ]);
-    // 半行不交：等换行到了才算一个事件。
+    // 直到空行才知道同一事件是否还有下一个 data 字段。
     let mut parser = SseDeltas::default();
     assert!(parser.push(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}").is_empty());
+    assert!(parser.push(b"\n").is_empty());
     assert_eq!(parser.push(b"\n"), vec![json!({ "type": "text", "text": "x" })]);
+}
+
+#[test]
+fn multi_line_events_keep_final_text_usage_and_stream_deltas() {
+    let stream = concat!(
+        ": heartbeat\r\n\r\n",
+        "event: response.output_text.delta\r\ndata: {\r\ndata: \"delta\":\"原文\"}\r\n\r\n",
+        "data: {\"type\":\"response.completed\",\n",
+        "data: \"response\":{\"model\":\"fixture\",\"usage\":{\"total_tokens\":9},\n",
+        "data: \"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"完整正文\"}]}]}}\n\n",
+    );
+    let mut deltas = SseDeltas::default();
+    let parts: Vec<_> = stream.as_bytes().chunks(1).flat_map(|chunk| deltas.push(chunk)).collect();
+    assert_eq!(parts, vec![json!({ "type": "text", "text": "原文" })]);
+    let reply = parse_reply(stream.as_bytes());
+    assert_eq!(reply["status"], "completed");
+    assert_eq!(reply["text"], "完整正文");
+    assert_eq!(reply["model"], "fixture");
+    assert_eq!(reply["usage"]["total_tokens"], 9);
+}
+
+#[test]
+fn partial_replies_keep_text_and_distinguish_truncation_failure_and_eof() {
+    let prefix = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+    let truncated = json!({
+        "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+        "usage": {"total_tokens": 9}, "model": "fixture"
+    });
+    for kind in ["response.incomplete", "response.completed", "response.done"] {
+        let event = json!({ "type": kind, "response": truncated });
+        let reply = parse_reply(format!("{prefix}data: {event}\n\ndata: [DONE]\n\n").as_bytes());
+        assert_eq!(reply["status"], "incomplete");
+        assert_eq!(reply["incomplete"], true);
+        assert_eq!(reply["incompleteReason"], "max_output_tokens");
+        assert_eq!(reply["text"], "partial");
+        assert_eq!(reply["usage"]["total_tokens"], 9);
+    }
+    let conflicting = json!({"type": "response.done", "response": {"status": "completed"}});
+    let stream = format!("{prefix}event: response.incomplete\ndata: {conflicting}\n\ndata: [DONE]\n\n");
+    let reply = parse_reply(stream.as_bytes());
+    assert_eq!(reply["status"], "incomplete");
+    assert_eq!(reply["text"], "partial");
+    let raw = parse_reply(truncated.to_string().as_bytes());
+    assert_eq!(raw["status"], "incomplete");
+    let eof = parse_reply(prefix.as_bytes());
+    assert_eq!(eof["status"], "interrupted");
+    assert_eq!(eof["incompleteReason"], "unexpected_eof");
+    assert_eq!(eof["text"], "partial");
+    let failed = parse_reply(format!("{prefix}event: response.failed\ndata: {{\"response\":{{\"error\":{{\"message\":\"failure\"}}}}}}\n\n").as_bytes());
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"]["message"], "failure");
+    assert_eq!(failed["text"], "partial");
+    for (reason, expected) in [("stop", "completed"), ("length", "incomplete"), ("content_filter", "incomplete")] {
+        let event = json!({"choices":[{"delta":{"content":"piece"},"finish_reason": reason}]});
+        let reply = parse_reply(format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes());
+        assert_eq!(reply["status"], expected);
+        assert_eq!(reply["text"], "piece");
+    }
 }

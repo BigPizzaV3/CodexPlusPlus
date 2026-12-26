@@ -4,7 +4,7 @@ use codex_plus_core::install::{
     companion_binary_path_from_exe, default_install_root_strategy,
     macos_companion_bundle_identifier_from_exe, shortcut_names,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[test]
 fn windows_entrypoint_plan_has_one_gui_executable_and_shortcut() {
@@ -184,7 +184,8 @@ fn windows_installer_is_named_by_arch_and_refuses_the_wrong_arch() {
     // 2.9.0 之前的客户端取 latest.json 里第一个 setup.exe：arm64 附件必须排在最后，
     // 否则 x64 机器会拿到 arm64 安装包，被上面的架构检查中止，自动更新失败。
     let release = std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
-    let latest = release.split_once("name: Generate latest.json").unwrap().1;
+    assert!(release.contains("run: node scripts/release-assets.mjs"));
+    let latest = std::fs::read_to_string("../../scripts/release-assets.mjs").unwrap();
     assert!(latest.contains("const isArm64 = (name) => /-arm64[-.]/i.test(name);"));
     assert!(latest.contains(".sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))"));
 }
@@ -289,7 +290,7 @@ fn windows_installer_ignores_mcp_children_owned_by_other_apps() {
     assert!(probe < fallback);
     assert!(wait[fallback..].contains("tasklist.exe /FI \"IMAGENAME eq $1\" /NH"));
 
-    // MCP 子进程占着旧 exe：删不掉就改名挪开再写新文件，不能卡在「文件被占用」。
+    // MCP 子进程可继续使用改名后的旧映像，提交新版后才尝试删除。
     let install = nsi
         .split_once("Section \"Install\"")
         .unwrap()
@@ -297,24 +298,102 @@ fn windows_installer_ignores_mcp_children_owned_by_other_apps() {
         .split_once("SectionEnd")
         .unwrap()
         .0;
-    let loop_body = install
-        .split_once("main_binary_delete_loop:\n")
+    let (before, committed) = install.split_once("files_committed:\n").unwrap();
+    assert!(
+        before.contains(r#"Rename "$INSTDIR\codex-plus-plus.exe" "$StageDir\previous-app.exe""#)
+    );
+    assert!(committed.contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#));
+    assert!(
+        committed.contains(
+            r#"Rename "$StageDir\previous-app.exe" "$INSTDIR\codex-plus-plus.exe.$0.old""#
+        )
+    );
+    assert!(
+        nsi.split_once("Section \"Uninstall\"")
+            .unwrap()
+            .1
+            .contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#)
+    );
+}
+
+#[test]
+fn windows_installer_stages_both_files_and_can_restore_all_previous_programs() {
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
         .unwrap()
-        .1
-        .split_once("main_binary_delete_failed:")
+        .replace("\r\n", "\n");
+    assert!(nsi.contains("CRCCheck force") && nsi.contains("AllowSkipFiles off"));
+    let install = nsi.split_once("Section \"Install\"").unwrap().1;
+    let (before, committed) = install.split_once("files_committed:\n").unwrap();
+    let (stage, switch) = before.split_once("legacy_binary_backup_loop:").unwrap();
+    assert!(stage.contains(r#"GetTempFileName $0 "$INSTDIR""#));
+    let extract = stage.split_once(r#"SetOutPath "$StageDir""#).unwrap().1;
+    for command in [
+        r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#,
+        r#"WriteUninstaller "$StageDir\uninstall.exe""#,
+    ] {
+        assert!(extract.contains(&format!("{command}\n  IfErrors stage_failed")));
+    }
+    assert!(!stage.contains(r#"Rename "$INSTDIR\"#));
+    assert!(!before.contains(r#"Delete "$INSTDIR\"#));
+    assert!(!before.contains("CreateShortcut") && !before.contains("WriteRegStr"));
+    let (replace, rollback) = switch.split_once("restore_previous:\n").unwrap();
+    assert!(replace.contains(
+        "Rename \"$StageDir\\uninstall.exe\" \"$INSTDIR\\uninstall.exe\"\n  IfErrors restore_previous"
+    ));
+    assert!(replace.contains(
+        "Rename \"$StageDir\\codex-plus-plus.exe\" \"$INSTDIR\\codex-plus-plus.exe\"\n  IfErrors 0 files_committed"
+    ));
+    for (exe, backup) in [
+        ("codex-plus-plus.exe", "previous-app.exe"),
+        ("codex-plus-plus-manager.exe", "previous-manager.exe"),
+        ("uninstall.exe", "previous-uninstaller.exe"),
+    ] {
+        assert!(replace.contains(&format!(r#"Rename "$INSTDIR\{exe}" "$StageDir\{backup}""#)));
+        assert!(rollback.contains(&format!(r#"Rename "$StageDir\{backup}" "$INSTDIR\{exe}""#)));
+        assert!(rollback.contains(&format!(
+            r#"IfFileExists "$StageDir\{backup}" rollback_incomplete"#
+        )));
+        assert!(committed.contains(&format!(r#"Delete "$StageDir\{backup}""#)));
+    }
+    let failed_cleanup = nsi.split_once("Function .onInstFailed").unwrap().1;
+    let failed_cleanup = failed_cleanup.split_once("FunctionEnd").unwrap().0;
+    assert!(!failed_cleanup.contains("previous-") && !failed_cleanup.contains("RMDir /r"));
+    assert!(
+        rollback
+            .split_once("rollback_incomplete:")
+            .unwrap()
+            .1
+            .contains("Abort")
+    );
+}
+
+#[test]
+fn windows_uninstaller_preserves_retry_entrypoints_while_an_executable_is_locked() {
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
         .unwrap()
-        .0;
-    let rename = loop_body
-        .find(r#"Rename "$INSTDIR\codex-plus-plus.exe" "$INSTDIR\codex-plus-plus.exe.$LegacyDeleteTries.old""#)
-        .expect("删不掉时改名挪开");
-    assert!(loop_body.find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#).unwrap() < rename);
-    let cleanup = install.find(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#).unwrap();
-    assert!(cleanup < install.find("main_binary_delete_loop:").unwrap());
-    assert!(nsi
-        .split_once("Section \"Uninstall\"")
-        .unwrap()
-        .1
-        .contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#));
+        .replace("\r\n", "\n");
+    let uninstall = nsi.split_once("Section \"Uninstall\"").unwrap().1;
+    let (attempt, removed) = uninstall.split_once("uninstall_removed:\n").unwrap();
+    assert!(!attempt.contains("DeleteReg") && !attempt.contains(".lnk"));
+    let retry = attempt.split_once("uninstall_retry:\n").unwrap().1;
+    let mut remaining = retry;
+    for exe in [
+        "codex-plus-plus.exe.*.old",
+        "codex-plus-plus-manager.exe",
+        "codex-plus-plus.exe",
+        "uninstall.exe",
+    ] {
+        let deletion = format!(
+            "Delete \"$INSTDIR\\{exe}\"\n  IfFileExists \"$INSTDIR\\{exe}\" uninstall_busy"
+        );
+        remaining = remaining.split_once(&deletion).unwrap().1;
+    }
+    assert!(remaining.contains("/SD IDCANCEL IDRETRY uninstall_retry IDCANCEL uninstall_cancel"));
+    assert!(remaining.contains("uninstall_cancel:\n    SetErrorLevel 2\n    Abort"));
+    assert!(removed.contains(r#"Delete "$SMPROGRAMS\Codex++\卸载 Codex++.lnk""#));
+    assert!(removed.contains(
+        r#"DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus""#
+    ));
 }
 
 #[test]
@@ -356,9 +435,7 @@ fn windows_installer_guards_protected_dirs_and_locked_main_binary() {
     assert!(nsi.contains("MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2"));
     assert!(nsi.contains("IDYES protected_dir_confirmed"));
 
-    // 覆盖升级时主 exe 可能因残留文件锁替换失败，File 直接弹系统级“无权限
-    // 操作”对话框误导用户找管理员提权；安装段必须先轮询删除并给出可重试的
-    // 明确提示。
+    // 覆盖升级时主 exe 可能因残留文件锁无法改名。轮询备份并给出可重试的明确提示。
     let install = nsi
         .split_once("Section \"Install\"")
         .unwrap()
@@ -366,21 +443,13 @@ fn windows_installer_guards_protected_dirs_and_locked_main_binary() {
         .split_once("SectionEnd")
         .unwrap()
         .0;
-    let file_idx = install
-        .find(r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#)
-        .unwrap();
-    let delete_idx = install
-        .find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#)
-        .unwrap();
-    assert!(delete_idx < file_idx);
-    assert!(install.contains("IntCmp $LegacyDeleteTries 20 main_binary_delete_failed"));
-    assert!(install.contains("IDRETRY main_binary_delete_retry IDCANCEL main_binary_abort"));
+    assert!(install.contains("IntCmp $BackupTries 20 main_binary_backup_failed"));
+    assert!(install.contains("IDRETRY main_binary_backup_retry IDCANCEL restore_previous"));
     // 重试必须重新计数，否则计数越过 20 后不再弹窗、无提示地一直轮询。
-    let retry = install.split_once("main_binary_delete_retry:\n").unwrap().1;
-    let retry = retry.split_once("main_binary_abort:").unwrap().0;
-    assert!(retry.contains("StrCpy $LegacyDeleteTries 0"));
-    assert!(retry.contains("Goto main_binary_delete_loop"));
-    assert!(install.contains("main_binary_abort:\n    Abort"));
+    let retry = install.split_once("main_binary_backup_retry:\n").unwrap().1;
+    let retry = retry.split_once("main_binary_ready:").unwrap().0;
+    assert!(retry.contains("StrCpy $BackupTries 0"));
+    assert!(retry.contains("Goto main_binary_backup_loop"));
 }
 
 #[test]
@@ -485,6 +554,7 @@ fn default_install_root_uses_platform_strategy() {
 #[cfg(target_os = "macos")]
 mod macos_install {
     use super::*;
+    use std::path::PathBuf;
 
     fn write_native_app(root: &Path) -> Vec<PathBuf> {
         let contents = root.join("Codex++.app/Contents");

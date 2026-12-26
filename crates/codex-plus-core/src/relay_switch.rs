@@ -74,10 +74,33 @@ pub fn switch_relay_profile_in_home_resolving_conflict(
     previous_active_relay_id: &str,
     resolution: LiveConflictResolution,
 ) -> anyhow::Result<(RelaySwitchResult, LiveConflictOutcome)> {
-    let mut selected_settings = next_settings;
-    if !selected_settings.relay_profiles_enabled {
+    if !next_settings.relay_profiles_enabled {
         anyhow::bail!("供应商配置总开关已关闭，未写入 config.toml / auth.json。");
     }
+    let (result, outcome) = {
+        // 锁序为官方登录 → 设置 → 实时文件。回填、冲突判断和写入遵循同一份实时配置。
+        let _official = crate::relay_config::reentrant_official_native_auth_write_guard(home)?;
+        let write = store.write_lock()?;
+        let _live = crate::relay_config::native_auth_write_guard(home)?;
+        switch_locked(store, &write, home, next_settings, previous_active_relay_id, resolution)?
+    };
+    crate::codex_app_state::sync_app_state_after_provider_switch_nonfatal(home, "relay_switch.after");
+    crate::codex_app_state::prune_stale_model_references_after_switch_nonfatal(
+        home,
+        &result.settings,
+        "relay_switch.after",
+    );
+    Ok((result, outcome))
+}
+
+fn switch_locked(
+    store: &SettingsStore,
+    write: &crate::settings::SettingsWrite<'_>,
+    home: &Path,
+    mut selected_settings: BackendSettings,
+    previous_active_relay_id: &str,
+    resolution: LiveConflictResolution,
+) -> anyhow::Result<(RelaySwitchResult, LiveConflictOutcome)> {
     // 读不到当前设置时不要用默认值继续：回滚分支会把「仅剩默认供应商」写回磁盘，
     // 这正是供应商列表被清空的成因。读失败直接中止切换，保住原文件。
     let saved_settings = store
@@ -86,6 +109,11 @@ pub fn switch_relay_profile_in_home_resolving_conflict(
     // 先补回被过滤掉的供应商，再做上一个供应商的回填：回填按 id 在列表里找
     // 「当前供应商」，子集请求里同样可能缺它（否则会误报「已不在配置列表中」）。
     restore_missing_saved_profiles(&mut selected_settings, &saved_settings);
+    // 外部编辑器不会使用我们的锁。把回填窗口也纳入写前的内容核对。
+    let config = home.join("config.toml");
+    let auth = home.join("auth.json");
+    let old_config = crate::relay_config::read_optional_bytes(&config)?;
+    let old_auth = crate::relay_config::read_optional_bytes(&auth)?;
     let mut outcome = LiveConflictOutcome::default();
     if !previous_active_relay_id.trim().is_empty()
         && previous_active_relay_id != selected_settings.active_relay_id
@@ -110,28 +138,29 @@ pub fn switch_relay_profile_in_home_resolving_conflict(
     }
     crate::codex_app_state::capture_app_state_snapshot_nonfatal(home, "relay_switch.before");
 
-    // 固定锁序：官方登录 → 设置 → 实时文件。设置回滚沿用同一写锁内保存的原始字节。
-    let mut applied = None;
-    {
-        let _official = crate::relay_config::reentrant_official_native_auth_write_guard(home)?;
-        store.save_with_commit(&selected_settings, |revision| {
-            let committed = store.load().context("读取供应商设置失败")?;
-            anyhow::ensure!(committed.settings_revision == revision, "切换期间供应商设置已更新，请重试");
-            let _live = crate::relay_config::native_auth_write_guard(home)?;
-            applied = Some(apply_selected_relay_profile(home, &committed)?);
-            Ok(())
-        }).map_err(|error| {
+    // 代理、WebSocket 和其他进程始终从设置文件读取已完成的切换。
+    let (settings, applied) = write
+        .apply_then_save(
+            &selected_settings,
+            |staged| {
+                anyhow::ensure!(
+                    crate::relay_config::read_optional_bytes(&config)? == old_config
+                        && crate::relay_config::read_optional_bytes(&auth)? == old_auth,
+                    "实时配置在回填期间被其他程序修改，请重新切换"
+                );
+                apply_selected_relay_profile(home, staged)
+            },
+            crate::relay_config::RelayApplyResult::rollback_live,
+        )
+        .map_err(|error| {
             let message = format!("切换供应商失败：{error:#}");
             error.context(message)
         })?;
-    }
-    let result = applied.context("未能确认供应商写入结果")?;
-    crate::codex_app_state::sync_app_state_after_provider_switch_nonfatal(home, "relay_switch.after");
-    crate::codex_app_state::prune_stale_model_references_after_switch_nonfatal(
-        home,
-        &result.settings,
-        "relay_switch.after",
-    );
+    let result = RelaySwitchResult {
+        settings,
+        configured: applied.configured,
+        backup_path: applied.backup_path,
+    };
     Ok((result, outcome))
 }
 
@@ -260,31 +289,21 @@ fn import_live_as_new_profile(
 fn apply_selected_relay_profile(
     home: &Path,
     settings: &BackendSettings,
-) -> anyhow::Result<RelaySwitchResult> {
+) -> anyhow::Result<crate::relay_config::RelayApplyResult> {
     let relay = settings.active_relay_profile();
     let common_config = relay_combined_common_config(settings);
     if relay.relay_mode != RelayMode::Official || relay.official_mix_api_key {
         validate_switch_profile_files(&relay)?;
     }
-    let result = crate::relay_config::apply_relay_profile_with_preservation(
+    crate::relay_config::apply_relay_profile_with_preservation_and_settings(
         home,
         &relay,
         &common_config,
         crate::protocol_proxy::protocol_proxy_port(),
         settings.relay_preserve_nonprovider_settings,
-    )?;
-    if relay.relay_mode == RelayMode::PureApi && !result.configured {
-        let reason = "纯 API 配置写入后未检测到完整 custom provider，请检查 config.toml 和供应商 API Key。";
-        if let Err(error) = result.rollback_live() {
-            anyhow::bail!("{reason}回滚实时文件时发生冲突或失败：{error}");
-        }
-        anyhow::bail!(reason);
-    }
-    Ok(RelaySwitchResult {
-        settings: settings.clone(),
-        configured: result.configured,
-        backup_path: result.backup_path,
-    })
+        Some(settings),
+    )?
+    .ensure_configured_for(relay.relay_mode)
 }
 
 fn validate_switch_profile_files(profile: &crate::settings::RelayProfile) -> anyhow::Result<()> {

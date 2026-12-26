@@ -47,8 +47,73 @@ pub struct AgentSession {
     pub resume_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionPage {
+    pub sessions: Vec<AgentSession>,
+    pub total_count: usize,
+    pub has_more: bool,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl AgentSessionPage {
+    fn new(offset: usize, limit: usize) -> Self {
+        Self {
+            offset,
+            limit,
+            ..Self::default()
+        }
+    }
+
+    fn push_match(&mut self, session: AgentSession) {
+        self.total_count += 1;
+        if self.total_count <= self.offset {
+            return;
+        }
+        if self.sessions.len() < self.limit {
+            self.sessions.push(session);
+        } else {
+            self.has_more = true;
+        }
+    }
+}
+
+fn search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+impl AgentSession {
+    // 先在完整标题、目录、列表 ID 和恢复 ID 中匹配，再截短用于展示的标题。
+    fn matching(mut self, terms: &[String]) -> Option<Self> {
+        if !terms.is_empty() {
+            let text = [
+                self.title.as_str(),
+                self.cwd.as_str(),
+                self.id.as_str(),
+                self.resume_id.as_deref().unwrap_or_default(),
+            ]
+            .join(" ")
+            .to_lowercase();
+            if !terms.iter().all(|term| text.contains(term.as_str())) {
+                return None;
+            }
+        }
+        self.title = shorten(&self.title, 120);
+        Some(self)
+    }
+}
+
 /// Claude Code 的会话：每个项目目录下一个 `<会话 id>.jsonl`。按修改时间倒序，最多 `limit` 个。
 pub fn list_claude_sessions(claude_home: &Path, limit: usize) -> Vec<AgentSession> {
+    claude_session_files(claude_home)
+        .into_iter()
+        .take(limit)
+        .filter_map(|(modified, path)| read_claude_session(&path, modified)?.matching(&[]))
+        .collect()
+}
+
+fn claude_session_files(claude_home: &Path) -> Vec<(u64, PathBuf)> {
     let projects = claude_home.join("projects");
     let Ok(dirs) = std::fs::read_dir(&projects) else {
         return Vec::new();
@@ -73,12 +138,8 @@ pub fn list_claude_sessions(claude_home: &Path, limit: usize) -> Vec<AgentSessio
             files.push((modified, path));
         }
     }
-    files.sort_by(|left, right| right.0.cmp(&left.0));
+    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     files
-        .into_iter()
-        .take(limit)
-        .filter_map(|(modified, path)| read_claude_session(&path, modified))
-        .collect()
 }
 
 fn read_claude_session(path: &Path, modified: u64) -> Option<AgentSession> {
@@ -126,7 +187,7 @@ fn read_claude_session(path: &Path, modified: u64) -> Option<AgentSession> {
     Some(AgentSession {
         agent: "claude".to_string(),
         id,
-        title: shorten(&title, 120),
+        title,
         cwd,
         updated_at_ms: modified,
         path: path.display().to_string(),
@@ -157,55 +218,56 @@ fn user_text(value: &Value) -> String {
 }
 
 fn shorten(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        text.to_string()
-    } else {
-        format!("{}…", chars[..max].iter().collect::<String>())
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
 }
 
 /// Grok 的会话：Grok 自己维护的搜索库里有标题、目录和更新时间。
 pub fn list_grok_sessions(grok_home: &Path, limit: usize) -> Vec<AgentSession> {
+    grok_session_page(grok_home, "", 0, limit)
+        .unwrap_or_default()
+        .sessions
+}
+
+pub fn grok_session_page(
+    grok_home: &Path,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<AgentSessionPage> {
     let path = grok_home.join("sessions").join("session_search.sqlite");
-    if !path.is_file() {
-        return Vec::new();
+    let mut page = AgentSessionPage::new(offset, limit);
+    if !path.try_exists()? {
+        return Ok(page);
     }
-    let Ok(connection) = rusqlite::Connection::open_with_flags(
+    let connection = rusqlite::Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(mut statement) = connection.prepare(
-        "SELECT session_id, cwd, updated_at, title FROM session_docs ORDER BY updated_at DESC LIMIT ?1",
-    ) else {
-        return Vec::new();
-    };
-    let rows = statement.query_map([limit as i64], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    });
-    let Ok(rows) = rows else {
-        return Vec::new();
-    };
-    rows.flatten()
-        .map(|(id, cwd, updated, title)| AgentSession {
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT session_id, cwd, updated_at, title FROM session_docs ORDER BY updated_at DESC, session_id ASC",
+    )?;
+    let mut rows = statement.query([])?;
+    let terms = search_terms(query);
+    while let Some(row) = rows.next()? {
+        let session = AgentSession {
             agent: "grok".to_string(),
-            id,
-            title: shorten(title.trim(), 120),
-            cwd,
-            updated_at_ms: normalize_timestamp(updated),
+            id: row.get(0)?,
+            title: row.get::<_, String>(3)?.trim().to_string(),
+            cwd: row.get(1)?,
+            updated_at_ms: normalize_timestamp(row.get(2)?),
             path: path.display().to_string(),
             surface: None,
             archived: false,
             resume_id: None,
-        })
-        .collect()
+        };
+        if let Some(session) = session.matching(&terms) {
+            page.push_match(session);
+        }
+    }
+    Ok(page)
 }
 
 /// Claude Desktop 可能用到的数据目录（只返回已存在的）：第三方网关模式在 `Claude-3p`，官方登录在 `Claude`。
@@ -357,7 +419,7 @@ fn read_desktop_record(path: &Path) -> Option<DesktopRecord> {
         session: AgentSession {
             agent: "claude".to_string(),
             id,
-            title: shorten(&title.split_whitespace().collect::<Vec<_>>().join(" "), 120),
+            title: title.split_whitespace().collect::<Vec<_>>().join(" "),
             cwd: text("cwd"),
             updated_at_ms,
             path: path.display().to_string(),
@@ -376,23 +438,57 @@ pub fn list_claude_sessions_with_desktop(
     desktop_dirs: &[PathBuf],
     limit: usize,
 ) -> Vec<AgentSession> {
-    let records: Vec<DesktopRecord> = desktop_record_files(desktop_dirs)
+    claude_session_page(claude_home, desktop_dirs, "", 0, limit).sessions
+}
+
+pub fn claude_session_page(
+    claude_home: &Path,
+    desktop_dirs: &[PathBuf],
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> AgentSessionPage {
+    let terms = search_terms(query);
+    // 先按完整的 Desktop 记录去重，即使相应的 Desktop 标题没有命中，也不能把旧的 CLI 记录列出来。
+    let mut owned = HashSet::new();
+    let mut desktop = Vec::new();
+    for record in desktop_record_files(desktop_dirs)
         .iter()
         .filter_map(|path| read_desktop_record(path))
-        .collect();
-    let owned: HashSet<&str> = records
-        .iter()
-        .flat_map(|record| record.cli_ids.iter().map(String::as_str))
-        .collect();
-    // 被 Desktop 占用的 jsonl 会被滤掉，多取一些，免得命令行会话不够 `limit` 个。
-    let mut sessions: Vec<AgentSession> = list_claude_sessions(claude_home, limit + owned.len())
+    {
+        owned.extend(record.cli_ids);
+        if let Some(session) = record.session.matching(&terms) {
+            desktop.push(session);
+        }
+    }
+    let cli = claude_session_files(claude_home)
         .into_iter()
-        .filter(|session| !owned.contains(session.id.as_str()))
-        .collect();
-    sessions.extend(records.into_iter().map(|record| record.session));
-    sessions.sort_by(|left, right| right.updated_at_ms.cmp(&left.updated_at_ms));
-    sessions.truncate(limit);
-    sessions
+        .filter_map(|(modified, path)| {
+            if owned.contains(path.file_stem()?.to_str()?) {
+                return None;
+            }
+            read_claude_session(&path, modified)?.matching(&terms)
+        });
+    // CLI 文件已按时间和路径排好序，仅将 Desktop 记录按相同顺序合并，避免保存全部会话内容。
+    let order = |left: &AgentSession, right: &AgentSession| {
+        right
+            .updated_at_ms
+            .cmp(&left.updated_at_ms)
+            .then_with(|| left.path.cmp(&right.path))
+    };
+    desktop.sort_by(order);
+    let mut desktop = desktop.into_iter().peekable();
+    let mut page = AgentSessionPage::new(offset, limit);
+    for session in cli {
+        while let Some(record) = desktop.next_if(|record| order(record, &session).is_lt()) {
+            page.push_match(record);
+        }
+        page.push_match(session);
+    }
+    for record in desktop {
+        page.push_match(record);
+    }
+    page
 }
 
 /// 删除一个 Claude Desktop 会话，做法与 Desktop 自己删除时一致：在记录旁写 `deleted_<id>` 墓碑（内容是删除时刻），
@@ -506,6 +602,7 @@ pub fn resume_command(agent: &str, id: &str) -> anyhow::Result<String> {
     })
 }
 
+#[cfg(any(not(windows), test))]
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -741,12 +838,79 @@ mod tests {
     }
 
     #[test]
+    fn agent_search_filters_before_paging_even_beyond_the_first_three_hundred() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let mut db =
+            rusqlite::Connection::open(home.join("sessions/session_search.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_docs(session_id TEXT, cwd TEXT, updated_at INTEGER, title TEXT)",
+        )
+        .unwrap();
+        let transaction = db.transaction().unwrap();
+        for index in 0..=300 {
+            let id = format!("session-{index:03}");
+            let title = if index == 300 {
+                format!("{} Needle", "x".repeat(145))
+            } else {
+                "Other".into()
+            };
+            write_transcript(home, &id, &title);
+            let path = home
+                .join("projects/-Users-me-app")
+                .join(format!("{id}.jsonl"));
+            // 相同更新时间的会话也应稳定分页。
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+                .unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO session_docs VALUES (?1, '/Users/me/app', 1700000000, ?2)",
+                    [&id, &title],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(db);
+        for agent in ["grok", "claude"] {
+            let page = |query: &str, offset| match agent {
+                "grok" => grok_session_page(home, query, offset, 100).unwrap(),
+                _ => claude_session_page(home, &[], query, offset, 100),
+            };
+            let first = page("APP", 0);
+            assert_eq!(first.total_count, 301);
+            assert_eq!(first.sessions.len(), 100);
+            assert!(first.has_more);
+            let last = page("app", 300);
+            assert_eq!(last.sessions.len(), 1);
+            assert_eq!(last.sessions[0].id, "session-300");
+            assert!(!last.has_more);
+            for query in ["session-300", "needle   /USERS"] {
+                let found = page(query, 0);
+                assert_eq!(found.total_count, 1);
+                assert_eq!(found.sessions, last.sessions);
+                assert!(!found.has_more);
+            }
+        }
+    }
+
+    #[test]
     fn desktop_sessions_replace_the_transcripts_they_own() {
         let root = tempfile::tempdir().unwrap();
         let claude_home = root.path().join(".claude");
         write_transcript(&claude_home, "cli-now", "第一句");
         write_transcript(&claude_home, "cli-before", "改写前");
         write_transcript(&claude_home, "cli-only", "命令行里开的");
+        std::fs::File::options()
+            .write(true)
+            .open(claude_home.join("projects/-Users-me-app/cli-only.jsonl"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
         let org = desktop_org_dir(root.path());
         std::fs::write(
             org.join("local_d1.json"),
@@ -772,6 +936,16 @@ mod tests {
         assert_eq!(desktop.surface.as_deref(), Some("desktop"));
         assert!(desktop.archived);
         assert_eq!(desktop.resume_id.as_deref(), Some("cli-now"));
+        let matching = claude_session_page(&claude_home, &dirs, "cli-now desktop", 0, 1);
+        assert_eq!(matching.sessions, [desktop.clone()]);
+        assert_eq!(
+            claude_session_page(&claude_home, &dirs, "改写前", 0, 1).total_count,
+            0
+        );
+        let next = claude_session_page(&claude_home, &dirs, "", 1, 1);
+        assert_eq!(next.total_count, 2);
+        assert_eq!(next.sessions, [sessions[1].clone()]);
+        assert!(!next.has_more);
         assert_eq!(sessions[1].surface, None);
         // 前端靠这几个字段区分 Desktop 会话；命令行会话不带它们
         let json = serde_json::to_value(&sessions).unwrap();

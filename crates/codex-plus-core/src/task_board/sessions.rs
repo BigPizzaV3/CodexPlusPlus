@@ -1,5 +1,5 @@
 //! 选择器和状态汇总共用当前实例的只读索引。只在打开选择器时扫描搜索字段。
-use super::{MAX_TITLE_CHARS, RunState, Task, TaskRun, rollout_run_state, task_marker_id};
+use super::{IDLE, MAX_TITLE_CHARS, RunState, Task, TaskRun, Turn, read_run_state, task_marker_id};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params_from_iter};
 use serde::Serialize;
@@ -20,7 +20,7 @@ pub(super) fn valid_id(id: &str) -> bool {
 
 struct Index {
     db: Connection,
-    columns: Vec<String>,
+    columns: HashSet<String>,
 }
 
 impl Index {
@@ -53,7 +53,7 @@ impl Index {
     }
 
     fn has(&self, field: &str) -> bool {
-        self.columns.iter().any(|c| c == field)
+        self.columns.contains(field)
     }
 
     fn clock(&self, recent: bool) -> String {
@@ -304,10 +304,19 @@ pub(super) fn check_links(home: &Path, task_id: u64, ids: &[String]) -> Result<(
     Ok(())
 }
 
+fn verified_turn(home: &Path, row: &Thread, owners: &crate::rollout_history::RegistrationIndex) -> Result<Turn> {
+    let Some(path) = crate::rollout_history::recorded_path(Some(home), &row.rollout)? else {
+        return Ok(IDLE);
+    };
+    owners.verify(home, &row.item.id, &path)?;
+    read_run_state(&path, Some(&row.item.id))
+}
+
 // 手动关联与 [T-N] 共用一份事件结果；同一个会话可以属于多个任务。
 // 找不到的手动关联保留占位，不能让剩余会话把任务误推到待验收。
 pub(super) fn runs(home: &Path, tasks: Option<&[Task]>) -> Result<Vec<TaskRun>> {
     let index = Index::open(home)?;
+    let owners = crate::extension_history::registration_index(home)?;
     let mut manual: HashMap<&str, Vec<u64>> = HashMap::new();
     let mut runs = Vec::new();
     for task in tasks.unwrap_or_default() {
@@ -316,7 +325,8 @@ pub(super) fn runs(home: &Path, tasks: Option<&[Task]>) -> Result<Vec<TaskRun>> 
         }
     }
     let mut append = |row: Thread, task_ids: Vec<u64>| {
-        let (state, started_at, finished_at, last_message) = rollout_run_state(Path::new(&row.rollout));
+        let (state, started_at, finished_at, last_message) = verified_turn(home, &row, &owners)
+            .unwrap_or((RunState::Unverified, None, None, None));
         for task_id in task_ids {
             runs.push(TaskRun {
                 task_id,

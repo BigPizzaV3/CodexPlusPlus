@@ -15,7 +15,7 @@ function runtime() {
   const state = {
     relayMode: "aggregate", profileEnabled: true, hostId: "local", status: "idle", turns: 1, fail: "", unloaded: false, ephemeral: false,
     unloadPolls: 0, unsubscribed: false, nativeWindow: 131072, sentWindows: [] as number[],
-    threadModelProvider: "", targetProvider: "", providerSyncEnabled: false,
+    threadModel: "", threadModelProvider: "", targetProvider: "", providerSyncEnabled: false,
     nativeCatalog: ["selected", "other"],
     runtime: { status: "ok", models: {
       selected: { model_context_window: 131072, model_auto_compact_token_limit: 117964 },
@@ -57,6 +57,7 @@ function runtime() {
         thread: {
           ephemeral: state.ephemeral,
           status: { type: state.unloaded ? "notLoaded" : state.status },
+          ...(state.threadModel ? { model: state.threadModel } : {}),
           ...(state.threadModelProvider ? { modelProvider: state.threadModelProvider } : {}),
         },
       };
@@ -121,6 +122,62 @@ function runtime() {
 }
 
 describe("runtime context refresh", () => {
+  it("uses the current warm model for an implicit turn even when the catalog default matches the observed window", async () => {
+    const env = runtime();
+    env.snapshot.model = "other";
+    env.state.threadModel = "selected";
+    env.state.runtime.effectiveWindows = { selected: 131072, other: 65536 };
+    env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 131072]]);
+    const turn = { threadId: "thread", input: [{ type: "text", text: "continue" }] };
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", turn, {}), true);
+    assert.deepEqual(env.calls.map(call => call.method),
+      ["thread/read", "thread/turns/list", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]);
+    const reload = env.calls.at(-1)!.params;
+    assert.equal(reload.model, "other");
+    assert.equal(reload.config.model_context_window, 65536);
+    assert.equal(reload.config.model_auto_compact_token_limit, 50000);
+    assert.equal("model" in turn, false);
+    await env.send("turn/start", turn, {});
+    assert.deepEqual(env.state.sentWindows, [65536]);
+  });
+
+  it("uses a confirmed cold model but never substitutes the catalog default for an unknown implicit selection", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    const turn = { threadId: "thread" };
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", turn, {}), null);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+    env.state.threadModel = "other";
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", turn, {}), true);
+    assert.equal(env.calls.at(-1)!.params.model, "other");
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 65536);
+    env.state.turns = 0;
+    env.calls.length = 0;
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", turn, {}), null);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read", "thread/turns/list"]);
+  });
+
+  it("keeps model discovery under the same thread lock and rejects a different thread's snapshot", async () => {
+    const env = runtime();
+    const turn = { threadId: "thread" };
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const delayed = async (method: string, params: any, options: any) => {
+      if (method === "thread/read") await blocked;
+      return env.send(method, params, options);
+    };
+    const waiting = env.api.refresh(env.client, delayed, "turn/start", turn, {});
+    await assert.rejects(env.refresh(), /正在检查连接/);
+    env.snapshot.thread.id = "another";
+    release();
+    assert.equal(await waiting, null);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+    assert.ok(!env.calls.some(call => call.method === "thread/unsubscribe"));
+    env.state.fail = "thread/read";
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", turn, {}), false);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending.size, 0);
+  });
+
   it("uses the changed window for the first native turn after a deferred edit", async () => {
     const env = runtime();
     env.state.status = "active";

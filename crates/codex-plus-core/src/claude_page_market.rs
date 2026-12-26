@@ -170,14 +170,24 @@ async fn download(entry: &MarketEntry, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 下载并安装（同 id 的直接换成这一版）。下载到临时文件夹，装完删掉。
+/// 下载并安装。当前版本高于市场版本时需要确认。
 pub async fn install(entry: &MarketEntry) -> Result<Imported> {
+    install_with_confirmation(entry, None).await
+}
+
+pub async fn install_with_confirmation(
+    entry: &MarketEntry,
+    confirmed: Option<crate::claude_local_backend::PageExtensionDowngrade>,
+) -> Result<Imported> {
     let staging = std::env::temp_dir().join(format!("codex-plus-claude-ext-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&staging)?;
+    std::fs::create_dir(&staging)?;
     let result = async {
         download(entry, &staging).await?;
         let dir = staging.clone();
-        tokio::task::spawn_blocking(move || crate::claude_local_backend::import_page_extension(&dir)).await?
+        let expected = entry.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::claude_local_backend::install_market_package(&dir, &expected, confirmed.as_ref())
+        }).await?
     }
     .await;
     let _ = std::fs::remove_dir_all(&staging);

@@ -73,7 +73,7 @@ pub(super) fn explicit(body: &Value) -> bool {
             .is_some_and(owned)
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 pub(super) fn diagnostic_flags(body: &Value) -> Value {
     let message = last(body);
     let content_type = message

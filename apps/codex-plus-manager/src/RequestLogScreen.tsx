@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
-import { confirmEnableBodyCapture } from "./request-capture-confirm";
+import { refreshRequestCapture, setRequestCapture, useRequestCapture } from "./request-capture-confirm";
 import { maskRequestText, requestPathLabel } from "./request-log-privacy";
 import { AgentGlyph, useGatewayPayload } from "./hub-shared";
 import {
@@ -161,6 +161,7 @@ type RequestLogRowProps = {
   upstream: string;
   provider: string;
   expanded: boolean;
+  captureRevision: number;
   /** 只有进行中的行用得到（算已用时）；其它行传 0，免得每秒跟着重渲染。 */
   nowMs: number;
   onToggle: (id: string) => void;
@@ -170,7 +171,7 @@ type RequestLogRowProps = {
 };
 
 /** 请求日志的一行（含展开的明细）。按 props 记忆：自动刷新时只有变了的行（进行中、新来的）才重渲染。 */
-const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, provider, expanded, nowMs, onToggle, pool, onRefresh, onError }: RequestLogRowProps) {
+const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, provider, expanded, captureRevision, nowMs, onToggle, pool, onRefresh, onError }: RequestLogRowProps) {
   const running = entry.state === "running";
   const [cancelPending, setCancelPending] = useState(false);
   const cancelling = cancelPending || entry.phase === "cancelling";
@@ -458,7 +459,12 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                 </dd>
               </div>
             </dl>
-            <RequestBodyInspector onReplayed={onRefresh} pool={pool} requestId={entry.id} />
+            <RequestBodyInspector
+              onReplayed={onRefresh}
+              pool={pool}
+              requestId={entry.id}
+              refreshKey={`${entry.state}:${captureRevision}`}
+            />
           </div>
         </div>
       ) : null}
@@ -476,7 +482,8 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   // 时间段、供应商、模型在后端筛：日志只读最近 REQUEST_LOG_LIMIT 条，先截再筛会漏。
   const [range, setRange] = useState<UsageRange>(initialFocus.range ?? "all");
   const [relayFilter, setRelayFilter] = useState<RelayFilter | null>(() => relayFilterFromFocus(initialFocus));
-  const [modelFilter, setModelFilter] = useState(initialFocus.model ?? "");
+  // 未传模型表示全部；用量明细里空模型名对应「未知」。
+  const [modelFilter, setModelFilter] = useState(initialFocus.model?.trim() ?? null);
   const [more, setMore] = useState(false);
   const [oldestMs, setOldestMs] = useState<number | null>(null);
   const [filter, setFilter] = useState<"all" | "running" | "success" | "failed" | "retried">("all");
@@ -486,10 +493,9 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   // 初始过滤只用一次：之后从侧栏进来仍是「全部」。
   useEffect(() => { if (initialAgent !== "all" || Object.keys(initialFocus).length) onConsumeInitialAgent?.(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [bodyCapture, setBodyCapture] = useState(false);
-  const [bodyCaptureBusy, setBodyCaptureBusy] = useState(false);
-  const captureVersion = useRef(0);
+  const { enabled: bodyCapture, pending: bodyCaptureBusy } = useRequestCapture(payload?.gateway.bodyCapture);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [captureRevision, setCaptureRevision] = useState(0);
   const tableRef = useRef<HTMLDivElement>(null);
   const [clearing, setClearing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -537,30 +543,12 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     return stop;
   }, [expanded]);
 
-  useEffect(() => {
-    void invoke<{ status?: string; enabled?: boolean }>("request_inspect_request", { action: "status" })
-      .then((res) => { if (captureVersion.current === 0 && res?.status === "ok" && typeof res.enabled === "boolean") setBodyCapture(res.enabled); })
-      .catch(() => {});
-  }, []);
-
   const toggleBodyCapture = async () => {
-    if (bodyCaptureBusy) return;
     setError("");
-    const next = !bodyCapture;
-    setBodyCaptureBusy(true);
     try {
-      if (next && !(await confirmEnableBodyCapture())) return;
-      captureVersion.current += 1;
-      const res = await invoke<{ status?: string; enabled?: boolean }>("request_inspect_request", {
-        action: "setEnabled",
-        payload: { enabled: next },
-      });
-      if (res?.status !== "ok" || res.enabled !== next) throw new Error(t("操作失败"));
-      setBodyCapture(next);
+      await setRequestCapture(!bodyCapture);
     } catch (err) {
       setError(errorText(err));
-    } finally {
-      setBodyCaptureBusy(false);
     }
   };
 
@@ -586,6 +574,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     agent: agentScope === "all" ? null : agentScope,
     ...relayFilterArgs(relayFilter),
     model: modelFilter || null,
+    modelUnknown: modelFilter === "",
   };
   // 自动刷新的定时器拿最新的筛选条件；序号保证只认最后一次读取。
   const filterRef = useRef(filterArgs);
@@ -621,10 +610,15 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
       if (id !== latestLoad.current) return;
       if (result.status === "ok") {
         cursorRef.current = result.cursor ?? null;
+        if (expanded && (!silent || entriesRef.current.some((entry) => entry.id === expanded && entry.state === "running"))) {
+          setCaptureRevision(id);
+        }
         if (result.incremental) {
-          const merged = mergeRequestLogDelta(entriesRef.current, result.entries ?? [], REQUEST_LOG_LIMIT, bounds.sinceMs);
+          const merged = mergeRequestLogDelta(entriesRef.current, result.entries ?? [], REQUEST_LOG_LIMIT, bounds.sinceMs, bounds.untilMs);
           if (merged.entries !== entriesRef.current) setEntries(merged.entries);
           if (merged.truncated) setMore(true);
+          const oldest = result.oldestMs;
+          if (oldest != null) setOldestMs((previous) => Math.min(previous ?? oldest, oldest));
         } else {
           setEntries((prev) => reuseRequestLogEntries(prev, result.entries ?? []));
           setMore(Boolean(result.more));
@@ -644,6 +638,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   const loadRef = useRef(load);
   loadRef.current = load;
   const refreshLogs = useCallback(() => {
+    void refreshRequestCapture();
     void loadRef.current(false);
   }, []);
 
@@ -668,7 +663,10 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
 
   // 取消命令只确认信号已发送。手动刷新模式也要等中断完成，读失败时交给用户重试。
   const cancelling = entries.some((entry) => entry.state === "running" && entry.phase === "cancelling");
-  usePolling(() => load(true), REQUEST_LOG_POLL_MS, {
+  usePolling(() => {
+    void refreshRequestCapture();
+    return load(true);
+  }, REQUEST_LOG_POLL_MS, {
     enabled: !loading && !clearing && (autoRefresh || (cancelling && !loadError)),
     immediate: false,
   });
@@ -739,13 +737,13 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   }, [sessionFilter, sessions, hasUnknownSession, loading, loadError]);
 
   // 筛的时间段（或点进来的那一项）比日志里最早的一条还早：日志里看到的比统计少。
-  const partial = oldestMs !== null && (sinceMs ?? 0) < oldestMs && (range !== "all" || relayFilter !== null || modelFilter !== "");
+  const partial = oldestMs !== null && (sinceMs ?? 0) < oldestMs && (range !== "all" || relayFilter !== null || modelFilter !== null);
 
   // 模型展示名（分组别名）与供应商当前展示名按 entries 和网关数据算一次，行组件和搜索都用它，不再每行每次渲染线性查找。
   const displayNames = useMemo(() => {
     const names = new Map<string, { agent: string; model: string; upstream: string; provider: string; rawProvider: string }>();
     for (const entry of entries) {
-      const currentProvider = providerDisplayName(payload, entry.relayId);
+      const currentProvider = entry.accountIdentity ? undefined : providerDisplayName(payload, entry.relayId);
       const resolvedProvider = currentProvider ?? (entry.relayName || entry.relayId || "");
       names.set(entry.id, {
         agent: agentName(requestLogAgent(entry)),
@@ -784,7 +782,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     ];
   }, [entries, agentFilter]);
 
-  const hasFilters = Boolean(query.trim() || relayFilter || modelFilter)
+  const hasFilters = Boolean(query.trim() || relayFilter) || modelFilter !== null
     || filter !== "all" || agentScope !== "all" || range !== "all" || sessionFilter !== "all";
   const resetAllFilters = () => {
     setQuery("");
@@ -793,7 +791,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     setRange("all");
     setSessionFilter("all");
     setRelayFilter(null);
-    setModelFilter("");
+    setModelFilter(null);
   };
 
   const filtered = useMemo(() => {
@@ -856,7 +854,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     <div className="request-log-panel request-log-page cx-page">
       <CxToolbar onQuery={setQuery} placeholder={t("搜索模型 / 供应商 / 路径 / 错误 / 状态码")} query={query}>
         <span className="request-log-auto" title={t("开启后在内存中记录协议转换前后报文，展开请求可对比与一键重放")}>
-          <Switch disabled={bodyCaptureBusy} label={t("报文抓包")} on={bodyCapture} onToggle={() => void toggleBodyCapture()} />
+          <Switch disabled={bodyCaptureBusy} pending={bodyCaptureBusy} label={t("报文抓包")} on={bodyCapture} onToggle={() => void toggleBodyCapture()} />
           <span>{t("报文抓包")}</span>
         </span>
         <span className="request-log-auto" title={t("每 2 秒读取一次新请求")}>
@@ -931,7 +929,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         value={filter}
       />
 
-      {relayFilter || modelFilter ? (
+      {relayFilter || modelFilter !== null ? (
         <div className="request-log-chips">
           {relayFilter ? (
             <button className="request-log-chip" onClick={() => setRelayFilter(null)} title={t("去掉这个筛选")} type="button">
@@ -939,9 +937,9 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
               <X aria-hidden="true" className="h-3 w-3" />
             </button>
           ) : null}
-          {modelFilter ? (
-            <button className="request-log-chip" onClick={() => setModelFilter("")} title={t("去掉这个筛选")} type="button">
-              {tf("模型：{0}", [maskRequestText(groupDisplayName(payload, modelFilter) ?? modelFilter)])}
+          {modelFilter !== null ? (
+            <button className="request-log-chip" onClick={() => setModelFilter(null)} title={t("去掉这个筛选")} type="button">
+              {tf("模型：{0}", [modelFilter ? maskRequestText(groupDisplayName(payload, modelFilter) ?? modelFilter) : t("未知")])}
               <X aria-hidden="true" className="h-3 w-3" />
             </button>
           ) : null}
@@ -982,6 +980,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                 const names = displayNames.get(entry.id);
                 return (
                   <RequestLogRow
+                    captureRevision={expanded === entry.id ? captureRevision : 0}
                     entry={entry}
                     expanded={expanded === entry.id}
                     key={entry.id}

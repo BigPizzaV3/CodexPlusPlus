@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, mpsc};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use time::{Date, Duration, format_description::well_known::Iso8601};
 
-use crate::gateway::store::{GatewaySettings, ProviderPrice};
+use crate::gateway::store::{GatewayProvider, GatewaySettings, GatewayStore, ProviderPrice, ProviderPriceArchive};
 use crate::request_log::{RequestLogEntry, input_including_cache};
 
 pub mod sessions;
@@ -81,6 +81,9 @@ impl UsageCounts {
 pub struct UsageRow {
     pub agent: String,
     pub provider_id: String,
+    /// 发出请求时的登录身份摘要。旧数据和普通 API 供应商无需该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identity: Option<String>,
     pub provider: String,
     pub model: String,
     /// 请求实际使用的服务档位（如 `priority`，空串表示标准档位，#3065）。
@@ -126,6 +129,26 @@ impl UsageStore {
         Self { path: path.into() }
     }
 
+    /// 入队前取共享锁、记账后释放。清空取独占锁，等所有进程此前已收下的请求写完。
+    /// 和实际改写 JSON 的独占锁分开，平时入队不必等前一笔的 fsync。
+    fn pending_lock(&self, clear: bool) -> anyhow::Result<PendingLock> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.path.with_added_extension("pending.lock"))?;
+        if clear {
+            fs2::FileExt::lock_exclusive(&file)?;
+        } else {
+            fs2::FileExt::lock_shared(&file)?;
+        }
+        Ok(PendingLock(file))
+    }
+
     fn load(&self) -> anyhow::Result<UsageFile> {
         match std::fs::read_to_string(&self.path) {
             Ok(text) if text.trim().is_empty() => Ok(UsageFile::default()),
@@ -155,15 +178,22 @@ impl UsageStore {
     }
 
     /// 记一个请求。`day` 是本地日期 `YYYY-MM-DD`。
-    pub fn record(&self, day: &str, row: UsageRow) -> anyhow::Result<()> {
+    pub fn record(&self, day: &str, mut row: UsageRow) -> anyhow::Result<()> {
+        // 直接传入日记录的旧调用者没有请求上下文。只使用同目录、同名的当前账号补齐身份。
+        let store = GatewayStore::at(self.path.with_file_name(super::store::STORE_FILE));
+        if row.account_identity.is_none() && !row.provider_id.is_empty() && store.path.is_file()
+            && let Ok(gateway) = store.load()
+            && let Some(provider) = gateway.provider(&row.provider_id)
+            && provider.relay.name == row.provider
+        {
+            row.account_identity = super::credentials::account_fingerprint(&provider.relay);
+        }
         self.record_at(day, None, row)
     }
 
     fn record_at(&self, day: &str, hour: Option<u8>, mut row: UsageRow) -> anyhow::Result<()> {
         row.counts.normalize_cached_input();
-        let _guard = write_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = crate::settings::lock_json_file(&self.path)?;
         let mut file = self.load()?;
         if let Some(hour) = hour {
             file.hourly
@@ -180,6 +210,7 @@ impl UsageStore {
         match rows.iter_mut().find(|known| {
             known.agent == row.agent
                 && known.provider_id == row.provider_id
+                && known.account_identity == row.account_identity
                 && known.model == row.model
                 && known.service_tier == row.service_tier
         }) {
@@ -194,9 +225,8 @@ impl UsageStore {
 
     /// 清空全部用量统计。
     pub fn clear(&self) -> anyhow::Result<()> {
-        let _guard = write_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _pending = self.pending_lock(true)?;
+        let _guard = crate::settings::lock_json_file(&self.path)?;
         self.save(&UsageFile::default())
     }
 
@@ -250,13 +280,8 @@ impl UsageStore {
             );
         }
         let mut dated_counts = BTreeMap::new();
-        // 登录账号的短 ID 可以复用，保留历史记录的名称，避免把旧账号的用量显示在新账号名下。
-        let current_names: BTreeMap<_, _> = gateway.providers.iter()
-            .filter(|provider| !provider.source.starts_with("login:")
-                && crate::gateway::accounts::relay_account_kind(&provider.relay).is_none())
-            .map(|provider| (provider.relay.id.as_str(), provider.relay.name.trim()))
-            .filter(|(_, name)| !name.is_empty())
-            .collect();
+        // 每个供应商及身份只解析一次，多个日期、模型和档位复用同一价格来源。
+        let mut providers = BTreeMap::new();
         // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
         let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
             std::collections::HashMap::new();
@@ -285,7 +310,11 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
-                let price = usage_price(gateway, &row.provider_id, &row.model, || {
+                let identity = row.account_identity.as_deref();
+                let provider = providers
+                    .entry((row.provider_id.as_str(), identity))
+                    .or_insert_with(|| UsageProvider::resolve(gateway, &row.provider_id, identity));
+                let price = provider.price_for(&row.model, || {
                     let catalog = catalog.get_or_insert_with(|| fallback()).as_deref();
                     fallback_price_cache
                         .entry(row.model.as_str())
@@ -294,8 +323,11 @@ impl UsageStore {
                 });
                 let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
-                let provider_label = current_names.get(row.provider_id.as_str())
-                    .copied()
+                let provider_label = provider.active
+                    .filter(|current| row.account_identity.is_none()
+                        && !current.source.starts_with("login:")
+                        && super::accounts::relay_account_kind(&current.relay).is_none())
+                    .map(|current| current.relay.name.trim()).filter(|name| !name.is_empty())
                     .unwrap_or(row.provider.as_str());
                 add_group(
                     &mut summary.by_agent,
@@ -304,13 +336,16 @@ impl UsageStore {
                     &row.counts,
                     price,
                 );
-                add_group(
+                let group = add_group(
                     &mut summary.by_provider,
-                    &row.provider_id,
+                    &provider.key,
                     provider_label,
                     &row.counts,
                     price,
                 );
+                if provider.active.is_some() && provider.key != row.provider_id {
+                    group.active_provider_id.get_or_insert_with(|| row.provider_id.clone());
+                }
                 add_group(
                     &mut summary.by_model,
                     &row.model,
@@ -327,7 +362,7 @@ impl UsageStore {
                 summary.daily_routes.push(UsageRouteDay {
                     date: day.clone(),
                     agent: row.agent.clone(),
-                    provider_id: row.provider_id.clone(),
+                    provider_id: provider.key.clone(),
                     provider: provider_label.to_string(),
                     model: row.model.clone(),
                     counts: row.counts,
@@ -379,18 +414,21 @@ impl UsageStore {
     }
 }
 
-fn write_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(Mutex::default)
+struct PendingLock(std::fs::File);
+
+impl Drop for PendingLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
-fn add_group(
-    groups: &mut Vec<UsageGroup>,
+fn add_group<'a>(
+    groups: &'a mut Vec<UsageGroup>,
     key: &str,
     label: &str,
     counts: &UsageCounts,
     price: Option<&ProviderPrice>,
-) {
+) -> &'a mut UsageGroup {
     let index = match groups.iter().position(|group| group.key == key) {
         Some(index) => index,
         None => {
@@ -407,6 +445,7 @@ fn add_group(
     if let Some(price) = price {
         add_cost(&mut group.costs, price, counts);
     }
+    group
 }
 
 /// 一条请求按供应商里填的价格估算的费用；没填价格或没有 token 时为空。
@@ -416,10 +455,8 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     if input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
-    let price = match gateway.provider(&entry.relay_id) {
-        Some(provider) => provider.price_for(entry.usage_model()),
-        None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
-    }?;
+    let provider = UsageProvider::resolve(gateway, &entry.relay_id, entry.account_identity.as_deref());
+    let price = provider.price_for(entry.usage_model(), || None)?;
     let effective = price.for_service_tier(usage.service_tier.as_deref())?;
     let counts = UsageCounts {
         input_tokens,
@@ -432,20 +469,54 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     costs.pop()
 }
 
-/// 仅在没有在用供应商和价格存档时查公开价，保留用户清空单价以关闭估算的选择（#3464）。
-fn usage_price(
-    gateway: &GatewaySettings,
-    provider_id: &str,
-    model: &str,
-    fallback: impl FnOnce() -> Option<ProviderPrice>,
-) -> Option<ProviderPrice> {
-    if let Some(provider) = gateway.provider(provider_id) {
-        return provider.price_for(model).cloned();
+/// 登录账号只匹配同一身份的现价或存档，绝不借用短 id 后来所有者的价格。
+struct UsageProvider<'a> {
+    key: String,
+    active: Option<&'a GatewayProvider>,
+    archive: Option<&'a ProviderPriceArchive>,
+}
+
+impl<'a> UsageProvider<'a> {
+    fn resolve(gateway: &'a GatewaySettings, id: &str, identity: Option<&str>) -> Self {
+        let current = gateway.provider(id);
+        if let Some(identity) = identity {
+            let key = super::credentials::account_usage_key(id, identity);
+            let active = current.filter(|provider| {
+                provider.relay.credential_views().iter().any(|view| {
+                    super::credentials::account_fingerprint(view).as_deref() == Some(identity)
+                })
+            });
+            return Self { archive: gateway.forgotten_prices.get(&key), key, active };
+        }
+        // 旧记录缺身份。短 id 复用后保留第一次删除时的价格和原名，不猜测它属于新账号。
+        let archive = gateway.forgotten_prices.get(id);
+        let has_login = current.is_some_and(|provider| {
+            super::credentials::login_kind(&provider.relay).is_some()
+        });
+        let archived_login = archive.is_some() && gateway.forgotten_prices.keys()
+            .any(|key| super::credentials::usage_identity(id, key).is_some());
+        if has_login || archived_login {
+            return Self {
+                key: super::credentials::account_usage_key(id, "legacy"),
+                active: current.filter(|_| archive.is_none()),
+                archive,
+            };
+        }
+        Self { key: id.to_owned(), active: current, archive }
     }
-    if gateway.forgotten_prices.contains_key(provider_id) {
-        return gateway.forgotten_price_for(provider_id, model).cloned();
+
+    /// 仅在没有在用供应商和价格存档时查公开价，保留用户清空单价以关闭估算的选择。
+    fn price_for(&self, model: &str, fallback: impl FnOnce() -> Option<ProviderPrice>) -> Option<ProviderPrice> {
+        if let Some(provider) = self.active {
+            return provider.price_for(model).cloned();
+        }
+        if let Some(archive) = self.archive
+            && (archive.price.is_some() || !archive.model_prices.is_empty())
+        {
+            return archive.price_for(model).cloned();
+        }
+        fallback()
     }
-    fallback()
 }
 
 /// 按公开价格表（models.dev）兜底查一个模型的估算价格；表格没给或没传时为空。
@@ -495,6 +566,9 @@ pub struct UsageDay {
 pub struct UsageGroup {
     pub key: String,
     pub label: String,
+    /// 登录账号仍在时供总览归并到当前供应商，历史账号继续单独显示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_provider_id: Option<String>,
     #[serde(flatten)]
     pub counts: UsageCounts,
     /// 这一组里填了价格的部分估算出的费用。
@@ -592,26 +666,113 @@ pub fn shift_day(day: &str, delta: i64) -> String {
         .unwrap_or_else(|_| day.to_string())
 }
 
-/// 请求结束时记一笔（从请求日志条目取数）。失败不影响请求本身。
-/// 在后台线程里记：请求结束时在本地服务的单线程运行时里调用，整份文件重写加 fsync 会卡住别的流。
-pub fn record_entry(entry: &RequestLogEntry) {
-    let entry = entry.clone();
-    std::thread::spawn(move || {
-        let _ = record_entry_in(&UsageStore::default(), &entry);
+struct PendingUsage {
+    store: UsageStore,
+    timestamp_ms: u64,
+    row: UsageRow,
+    pending: Option<PendingLock>,
+}
+
+impl PendingUsage {
+    fn write(self) {
+        if let Err(error) = record_row_in(&self.store, self.timestamp_ms, self.row) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "gateway.usage_write_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+struct UsageWriter {
+    listeners: usize,
+    sender: mpsc::SyncSender<PendingUsage>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+static WRITER: Mutex<Option<UsageWriter>> = Mutex::new(None);
+
+/// 进程内的 helper 共用一个有界队列。最后一个监听器退出时等待已取到发送端的请求和队列排空。
+pub(crate) struct UsageWriterGuard(());
+
+pub(crate) fn start_writer() -> Option<UsageWriterGuard> {
+    let mut current = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(writer) = current.as_mut() {
+        writer.listeners += 1;
+        return Some(UsageWriterGuard(()));
+    }
+    let (sender, receiver) = mpsc::sync_channel::<PendingUsage>(128);
+    let thread = std::thread::Builder::new()
+        .name("codex-plus-usage".into())
+        .spawn(move || {
+            for job in receiver {
+                job.write();
+            }
+        })
+        .ok()?;
+    *current = Some(UsageWriter {
+        listeners: 1,
+        sender,
+        thread,
     });
+    Some(UsageWriterGuard(()))
+}
+
+impl Drop for UsageWriterGuard {
+    fn drop(&mut self) {
+        let mut current = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(writer) = current.as_mut() else { return };
+        writer.listeners -= 1;
+        if writer.listeners == 0 && let Some(writer) = current.take() {
+            drop(current);
+            drop(writer.sender);
+            let _ = writer.thread.join();
+        }
+    }
+}
+
+/// 单线程 helper 把整份文件的重写与 fsync 交给后台；短命令和收尾阶段直接写完再返回。
+pub fn record_entry(entry: &RequestLogEntry) {
+    let Some(row) = usage_row(entry) else { return };
+    let store = UsageStore::default();
+    let sender = WRITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|writer| writer.sender.clone());
+    // 后台只持有统计字段，不保留整条日志。登记失败时也同步写完，避免清空后出现迟到的旧账。
+    let job = PendingUsage {
+        pending: store.pending_lock(false).ok(),
+        store,
+        timestamp_ms: entry.usage_timestamp_ms(),
+        row,
+    };
+    if let Some(sender) = sender && job.pending.is_some() {
+        if let Err(mpsc::SendError(job)) = sender.send(job) {
+            job.write();
+        }
+    } else {
+        job.write();
+    }
 }
 
 pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::Result<()> {
+    let Some(row) = usage_row(entry) else { return Ok(()) };
+    record_row_in(store, entry.usage_timestamp_ms(), row)
+}
+
+fn usage_row(entry: &RequestLogEntry) -> Option<UsageRow> {
     if entry.state.as_deref() == Some("running") {
-        return Ok(());
+        return None;
     }
     let usage = entry.usage.clone().unwrap_or_default();
-    let row = UsageRow {
+    Some(UsageRow {
         agent: entry.agent_id().to_string(),
         provider_id: entry.relay_id.clone(),
+        account_identity: entry.account_identity.clone(),
         provider: entry.relay_name.clone(),
         model: entry.usage_model().to_string(),
-        service_tier: usage.service_tier.clone().unwrap_or_default(),
+        service_tier: usage.service_tier.unwrap_or_default(),
         counts: UsageCounts {
             calls: 1,
             errors: u64::from(!entry.success),
@@ -625,18 +786,16 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
             token_metered_calls: Some(u64::from(entry.usage.is_some())),
         },
         extra: Default::default(),
-    };
-    let timestamp = if entry.timestamp_ms > 0 {
-        entry.timestamp_ms
-    } else {
-        entry.started_at_ms
-    };
+    })
+}
+
+fn record_row_in(store: &UsageStore, timestamp: u64, row: UsageRow) -> anyhow::Result<()> {
     if timestamp == 0 {
-        return store.record(UNDATED_USAGE_DAY, row);
+        return store.record_at(UNDATED_USAGE_DAY, None, row);
     }
     match local_day_and_hour(timestamp) {
         Ok((day, hour)) => store.record_at(&day, Some(hour), row),
-        Err(_) => store.record(UNDATED_USAGE_DAY, row),
+        Err(_) => store.record_at(UNDATED_USAGE_DAY, None, row),
     }
 }
 
@@ -819,6 +978,83 @@ mod tests {
     }
 
     #[test]
+    fn recreated_subscription_keeps_prior_prices_rows_and_request_detail_separate() {
+        use crate::gateway::{apply, credentials, subscriptions};
+        use crate::request_log::RequestLogFilter;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = GatewayStore::at(dir.path().join("gateway.json"));
+        let usage = UsageStore::at(dir.path().join(USAGE_FILE));
+        let day = local_day(1_790_000_000_000);
+        let add = |account: &str, rate: f64| {
+            let relay = subscriptions::relay_for(
+                subscriptions::get("kiro").unwrap(),
+                &subscriptions::LoginDone { account: account.into(), credentials: json!({"revision": 1}) },
+                &["text-m".into()],
+            );
+            let (_, id) = apply::add_provider(&gateway, relay, "login:sub:kiro", None).unwrap();
+            let (saved, ()) = gateway.update(|settings| {
+                settings.providers[0].price = Some(ProviderPrice {
+                    input: rate,
+                    currency: "USD".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            }).unwrap();
+            let relay = &saved.provider(&id).unwrap().relay;
+            let mut request = entry(Some("codex"), &id, 1_000_000, 0, 0);
+            request.upstream_model = "text-m".into();
+            request.relay_name.clone_from(&relay.name);
+            request.account_identity = credentials::account_fingerprint(relay);
+            request
+        };
+        let record = |request: &RequestLogEntry| {
+            // 无请求上下文的日统计入口也要在记账时补齐身份。
+            usage.record(&day, UsageRow {
+                agent: "codex".into(),
+                provider_id: request.relay_id.clone(),
+                provider: request.relay_name.clone(),
+                model: "text-m".into(),
+                counts: UsageCounts { calls: 1, input_tokens: 1_000_000, ..Default::default() },
+                ..Default::default()
+            }).unwrap();
+        };
+        let summary = || usage.summary(&day, None, &gateway.load().unwrap()).unwrap();
+        let a = add("alpha", 2.0);
+        record(&a);
+        apply::delete_provider(&gateway, &a.relay_id).unwrap();
+        assert_eq!(summary().costs[0].amount, 2.0);
+        let b = add("beta", 20.0);
+        assert_eq!(a.relay_id, b.relay_id);
+        assert_ne!(a.account_identity, b.account_identity);
+        assert_eq!(summary().costs[0].amount, 2.0);
+        record(&b);
+        let both = summary();
+        assert_eq!(both.costs[0].amount, 22.0);
+        assert_eq!(both.by_provider.len(), 2);
+        assert_eq!(both.daily_routes.len(), 2);
+        for (request, other, expected, active) in [(&a, &b, 2.0, false), (&b, &a, 20.0, true)] {
+            let group = both.by_provider.iter().find(|group| group.label == request.relay_name).unwrap();
+            assert_eq!(group.active_provider_id.is_some(), active);
+            assert_eq!(group.costs[0].amount, expected);
+            assert_eq!(entry_cost(request, &gateway.load().unwrap()).unwrap().amount, expected);
+            let filter = RequestLogFilter { relay_id: Some(group.key.clone()), ..Default::default() };
+            assert!(filter.matches(request));
+            assert!(!filter.matches(other));
+            assert!(both.daily_routes.iter().any(|route| route.provider_id == group.key));
+        }
+        apply::delete_provider(&gateway, &b.relay_id).unwrap();
+        assert_eq!(summary().costs[0].amount, 22.0);
+        // 异步排队的 A 记录直到 B 删除后才落盘，必须仍回到 A 的组。
+        record_entry_in(&usage, &a).unwrap();
+        let late = summary();
+        assert_eq!(late.by_provider.len(), 2);
+        assert_eq!(late.costs[0].amount, 24.0);
+        assert!(late.by_provider.iter().all(|group| group.active_provider_id.is_none()));
+    }
+
+    #[test]
     fn costs_fall_back_to_public_price_catalog_without_archive() {
         let temp = tempfile::tempdir().unwrap();
         let store = UsageStore::at(temp.path().join("usage.json"));
@@ -970,6 +1206,7 @@ mod tests {
             upstream_model: "deepseek-v4-pro".to_string(),
             relay_id: relay.to_string(),
             relay_name: relay.to_uppercase(),
+            account_identity: None,
             wire_api: "ChatCompletions".to_string(),
             attempts: 1,
             auto_retries: 0,
@@ -999,6 +1236,80 @@ mod tests {
             final_response_id: None,
             agent: agent.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn writers_drain_on_exit_and_clear_waits_for_queued_usage() {
+        const CHILD: &str = "CODEX_PLUS_USAGE_WRITER_TEST";
+        let sample = entry(None, "relay", 7, 3, 1);
+        let day = local_day(sample.timestamp_ms);
+        if let Ok(mode) = std::env::var(CHILD) {
+            let store = UsageStore::default();
+            crate::request_log::set_request_log_path_for_tests(Some(
+                store.path.with_extension("test-log"),
+            ));
+            let _writer = (mode != "direct").then(|| start_writer().unwrap());
+            if mode == "queued" {
+                // 另一个监听器先退出，留下的监听器仍应能把请求交给同一个后台队列。
+                drop(start_writer().unwrap());
+            }
+            for _ in 0..8 {
+                crate::request_log::finish_request(&sample);
+            }
+            if mode == "clear" {
+                store.clear().unwrap();
+            } else if mode == "queued" {
+                std::fs::write(store.path.with_extension("queued"), []).unwrap();
+            }
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join(USAGE_FILE));
+        let spawn = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway::usage::tests::writers_drain_on_exit_and_clear_waits_for_queued_usage",
+                ])
+                .env(CHILD, mode)
+                .env("CODEX_PLUS_STATE_DIR", temp.path())
+                .spawn()
+                .unwrap()
+        };
+        let totals = || store.summary(&day, None, &GatewaySettings::default()).unwrap().totals;
+        let workers = ["helper", "direct", "helper", "direct"].map(spawn);
+        for mut worker in workers {
+            assert!(worker.wait().unwrap().success());
+        }
+        let logs = crate::request_log::read_request_logs_at(&store.path.with_extension("test-log"), 40).unwrap();
+        assert_eq!(logs.len(), 32);
+        assert_eq!(totals().calls, 32);
+        assert_eq!(totals().input_tokens, 32 * 7);
+        assert!(spawn("clear").wait().unwrap().success());
+        assert_eq!(totals().calls, 0);
+
+        // 父进程暂时阻止写盘，确认子进程已经入队并登记共享锁，再跨进程清空。
+        let writing = crate::settings::lock_json_file(&store.path).unwrap();
+        let mut queued = spawn("queued");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !store.path.with_extension("queued").exists() {
+            assert!(queued.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.path.with_added_extension("pending.lock"))
+            .unwrap();
+        let error = fs2::FileExt::try_lock_exclusive(&lock).unwrap_err();
+        assert_eq!(error.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+        drop(writing);
+        store.clear().unwrap();
+        assert!(queued.wait().unwrap().success());
+        assert_eq!(totals().calls, 0);
+        assert!(spawn("helper").wait().unwrap().success());
+        assert_eq!(totals().calls, 8);
     }
 
     #[test]

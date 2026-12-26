@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
 import { t, tf } from "./i18n";
-import type { ProviderBalance } from "./gateway-model";
+import type { GatewayPoolEntry, ProviderBalance } from "./gateway-model";
 import {
   cachedProviderBalances,
   loadProviderBalances,
@@ -232,23 +232,29 @@ function newApiAccessText(probe: RelayBillingProbe): { text: string; failed: boo
  * 有余额接口的厂商（DeepSeek、Kimi 等）在共享供应商卡片上的余额（#2793）：和「用量」页用同一份查询结果，
  * 几张卡片一起要也只查一次；卡片 5 分钟内不重查，点刷新才强制重查。
  */
-export function useProviderBalance(id: string, enabled: boolean) {
-  const { balances, failed } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
+export function useProviderBalance(entry: GatewayPoolEntry | null, enabled: boolean) {
+  const id = entry?.id ?? "";
+  const baseUrl = entry?.baseUrl ?? "";
+  const balanceRevision = entry?.balanceRevision;
+  const { balances, failed, at, poolVersion } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
   const [loading, setLoading] = useState(false);
+  const latest = useRef(0);
   const load = useCallback((force: boolean) => {
+    const request = ++latest.current;
     setLoading(true);
     void loadProviderBalances(() => invoke<{ status: string; balances?: ProviderBalance[] }>("load_gateway_balances"), { force })
-      .finally(() => setLoading(false));
+      .finally(() => { if (latest.current === request) setLoading(false); });
   }, []);
   useEffect(() => {
     if (!enabled) return;
     // 缓存里没有这家（刚添加、刚打开）时重查一次，其余按缓存时间。
     const cached = cachedProviderBalances().balances;
-    load(cached !== null && !providerBalanceFor(cached, id));
-  }, [enabled, id, load]);
+    load(cached !== null && !providerBalanceFor(cached, id, { baseUrl, balanceRevision }));
+  }, [enabled, id, baseUrl, balanceRevision, load, poolVersion]);
   return {
-    balance: enabled ? providerBalanceFor(balances, id) : null,
+    balance: enabled ? providerBalanceFor(balances, id, entry) : null,
     failed: enabled && Boolean(failed),
+    at,
     loading,
     refresh: () => load(true),
   };

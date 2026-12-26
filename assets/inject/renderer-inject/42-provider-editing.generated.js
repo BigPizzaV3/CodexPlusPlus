@@ -59,6 +59,7 @@ var codexPlusProviderEditing = (() => {
     gateway: () => gateway_model_exports,
     gatewaySafety: () => gateway_agent_safety_exports,
     hydrateAggregateRelayProfile: () => hydrateAggregateRelayProfile,
+    isAdExpired: () => isAdExpired,
     isAggregateRelayProfile: () => isAggregateRelayProfile,
     isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
@@ -111,6 +112,7 @@ var codexPlusProviderEditing = (() => {
     soonestResetCardExpiry: () => soonestResetCardExpiry,
     splitTomlRootAndTables: () => splitTomlRootAndTables,
     syncLegacyRelayFields: () => syncLegacyRelayFields,
+    syncProviderBalancePool: () => syncProviderBalancePool,
     tomlDottedKeyPath: () => tomlDottedKeyPath,
     tomlInlineComment: () => tomlInlineComment,
     tomlKeyAssignment: () => tomlKeyAssignment,
@@ -125,6 +127,19 @@ var codexPlusProviderEditing = (() => {
     usableResetCardCount: () => usableResetCardCount,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
+
+  // apps/codex-plus-manager/src/ads-cache.ts
+  function localDay(now) {
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+  function isAdExpired(value, now = /* @__PURE__ */ new Date()) {
+    const expires = typeof value === "string" ? value.trim() : "";
+    if (!expires) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(expires)) return expires < localDay(now);
+    const timestamp = Date.parse(expires);
+    return Number.isFinite(timestamp) && timestamp <= now.getTime();
+  }
 
   // apps/codex-plus-manager/src/compat-toggle-options.ts
   function imageCompressionForProtocol(mode, protocol) {
@@ -1925,6 +1940,7 @@ ${key} = ${value}`]);
     disabledGroup: () => disabledGroup,
     dispatchStatus: () => dispatchStatus,
     draftFromBinding: () => draftFromBinding,
+    dynamicGroupTargets: () => dynamicGroupTargets,
     failureLabel: () => failureLabel,
     filterSessions: () => filterSessions,
     findKeyHealth: () => findKeyHealth,
@@ -1993,6 +2009,7 @@ ${key} = ${value}`]);
     providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
+    providerEditArgs: () => providerEditArgs,
     providerEnabled: () => providerEnabled,
     providerInput: () => providerInput,
     providerRelayOptions: () => providerRelayOptions,
@@ -2024,6 +2041,7 @@ ${key} = ${value}`]);
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
+    usageProviderLabel: () => usageProviderLabel,
     usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
@@ -2269,21 +2287,21 @@ ${key} = ${value}`]);
     for (const row of normalizeRelayHeaders(rows)) {
       const name = row.key;
       if (!name) {
-        return "自定义请求头存在空的名称";
+        return t("自定义请求头存在空的名称");
       }
       if (!isToken(name)) {
-        return `自定义请求头「${name}」不是合法的 HTTP 头名称`;
+        return tf("自定义请求头「{0}」不是合法的 HTTP 头名称", [name]);
       }
       const lowered = name.toLowerCase();
       if (FORBIDDEN_RELAY_HEADERS.includes(lowered)) {
-        return `自定义请求头「${name}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）`;
+        return tf("自定义请求头「{0}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）", [name]);
       }
       if (seen.has(lowered)) {
-        return `自定义请求头「${name}」重复配置`;
+        return tf("自定义请求头「{0}」重复配置", [name]);
       }
       seen.add(lowered);
       if (/[\r\n]/.test(row.value)) {
-        return `自定义请求头「${name}」的值不能包含换行`;
+        return tf("自定义请求头「{0}」的值不能包含换行", [name]);
       }
     }
     return null;
@@ -2301,7 +2319,7 @@ ${key} = ${value}`]);
   }
   function providerHeadersValidationMessage(rows) {
     const renamed = rows.find((row) => row.masked && row.savedKey && row.value.trim() === "" && row.key.trim() && !keepsSaved(row));
-    if (renamed) return `改了请求头「${renamed.key.trim()}」的名称，请重新填写它的值`;
+    if (renamed) return tf("改了请求头「{0}」的名称，请重新填写它的值", [renamed.key.trim()]);
     return relayHeadersValidationMessage(rows);
   }
 
@@ -2340,12 +2358,12 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
-  function groupShareConflict(views, owner, id, name, targets) {
+  function groupShareConflict(views, owner, id, name, targets2) {
     for (const view of views) {
-      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      if (view.agent !== owner && !targets2.includes(view.agent)) continue;
       for (const group of view.groups) {
         if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
-        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (view.agent === owner && !targets2.length && !group.sharedWith?.length) continue;
         if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
           return { agent: view.name, group };
         }
@@ -2683,6 +2701,22 @@ ${count + 1}`;
     const owner = groupOwner(agent);
     return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
   }
+  function dynamicGroupTargets(payload, scope) {
+    const views = payload?.agentGroups ?? [];
+    const agents = scope.length ? [...new Set(scope.map(groupOwner))] : views.map((view) => view.agent);
+    const targets2 = /* @__PURE__ */ new Map();
+    for (const agent of agents.length ? agents : [""]) {
+      const owner = views.find((view) => view.agent === agent)?.name ?? agent;
+      for (const group of groupsForAgent(payload, agent)) {
+        if (group.disabled) continue;
+        const value = groupModelId(group.id);
+        const names = targets2.get(value) ?? [];
+        names.push(agents.length > 1 ? `${owner} · ${group.name}` : group.name);
+        targets2.set(value, names);
+      }
+    }
+    return [...targets2].map(([value, names]) => ({ value, label: `${names.join(" / ")} (${value})` }));
+  }
   var agentPayloads = /* @__PURE__ */ new WeakMap();
   function payloadForAgent(payload, agent) {
     if (!payload) return payload;
@@ -2751,11 +2785,11 @@ ${count + 1}`;
         const key = model.toLowerCase();
         if (skip.has(key)) continue;
         skip.add(key);
-        const targets = nativeTargets(entry, model);
-        if (!targets.length) continue;
+        const targets2 = nativeTargets(entry, model);
+        if (!targets2.length) continue;
         const existing = options.get(key);
-        if (existing) existing.targets.push(...targets);
-        else options.set(key, { model, targets });
+        if (existing) existing.targets.push(...targets2);
+        else options.set(key, { model, targets: targets2 });
       }
     }
     return options;
@@ -3184,12 +3218,12 @@ ${count + 1}`;
   function subscriptionBlockReason(entry, nowMs = Date.now()) {
     if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
     const policy = normalizeSubscriptionPolicy(entry.subscriptionPolicy);
-    if (policy.defaultUsedPercentLimit === 0) return "订阅额度已用上限设为 0%，已停止新请求";
+    if (policy.defaultUsedPercentLimit === 0) return t("订阅额度已用上限设为 0%，已停止新请求");
     const unknown = (text) => policy.unknownUsage === "allow" ? null : text;
     const quota = entry.quota;
-    if (!quota) return entry.subscriptionBlockReason || unknown("官方额度未知，请刷新额度");
+    if (!quota) return entry.subscriptionBlockReason || unknown(t("官方额度未知，请刷新额度"));
     const fresh = quota.updatedAtMs <= nowMs && nowMs - quota.updatedAtMs <= policy.maxAgeSeconds * 1e3;
-    if (fresh && (quota.officialAllowed === false || quota.officialLimitReached === true && quota.officialAllowed !== true)) return "官方订阅额度受限，请等待重置或刷新额度";
+    if (fresh && (quota.officialAllowed === false || quota.officialLimitReached === true && quota.officialAllowed !== true)) return t("官方订阅额度受限，请等待重置或刷新额度");
     let uncertain = !fresh || !quota.windowsComplete && Object.keys(policy.windowUsedPercentLimits).some((key) => !quota.windows.some((window) => String(window.windowMinutes) === key)) || !quota.windows.length && !(quota.windowsComplete && quota.officialAllowed === true);
     for (const window of quota.windows) {
       if (!quotaWindowFresh(quota, window, nowMs, policy.maxAgeSeconds)) {
@@ -3198,11 +3232,11 @@ ${count + 1}`;
       }
       const cap = policy.windowUsedPercentLimits[String(window.windowMinutes)] ?? policy.defaultUsedPercentLimit ?? 100;
       if (window.usedPercent >= cap) {
-        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : `${window.windowMinutes ?? ""} 分钟`;
-        return `${label} 已用 ${window.usedPercent}%，达到 ${cap}% 上限`;
+        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : tf("{0} 分钟", [window.windowMinutes ?? ""]);
+        return tf("{0} 已用 {1}%，达到 {2}% 上限", [label, window.usedPercent, cap]);
       }
     }
-    return entry.subscriptionBlockReason || (uncertain ? unknown("官方额度待刷新，请先刷新额度") : null);
+    return entry.subscriptionBlockReason || (uncertain ? unknown(t("官方额度待刷新，请先刷新额度")) : null);
   }
   function memberLabel(payload, model) {
     if (isPattern(model)) return model;
@@ -3471,17 +3505,19 @@ ${count + 1}`;
     };
   }
   function providerDraftFromEntry(entry) {
+    const { currency, input, cachedInput, output, ...fastPrice } = entry.price ?? {};
     return {
       name: entry.name,
       baseUrl: entry.baseUrl,
       keys: "",
       protocol: entry.protocol,
-      model: entry.models[0] ?? "",
+      model: entry.defaultModel || entry.models[0] || "",
       modelList: entry.models.join("\n"),
-      priceCurrency: entry.price?.currency || "CNY",
-      priceInput: entry.price ? String(entry.price.input) : "",
-      priceCached: entry.price ? String(entry.price.cachedInput) : "",
-      priceOutput: entry.price ? String(entry.price.output) : "",
+      priceCurrency: currency || "CNY",
+      priceInput: String(input ?? ""),
+      priceCached: String(cachedInput ?? ""),
+      priceOutput: String(output ?? ""),
+      fastPrice,
       proxy: entry.proxy ?? "",
       stripImageGenerationTool: entry.stripImageGenerationTool === true,
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
@@ -3515,6 +3551,18 @@ ${count + 1}`;
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
+  function providerEditArgs(id, draft, original) {
+    const input = providerInput(draft);
+    if (!original) return { id, input };
+    const before = providerInput(original);
+    const { name, baseUrl, protocol, modelList, model, price } = before;
+    const baseline = { name, baseUrl, protocol, modelList, model, price };
+    const changed = Object.entries(input).filter(([key, value]) => {
+      if (key in baseline || key === "customHeaders" && input.baseUrl !== baseUrl) return true;
+      return JSON.stringify(value) !== JSON.stringify(before[key]);
+    });
+    return { id, input: Object.fromEntries(changed), original: baseline };
+  }
   function providerRelayOptions(draft) {
     return {
       stripImageGenerationTool: draft.stripImageGenerationTool === true,
@@ -3534,7 +3582,8 @@ ${count + 1}`;
   }
   function priceFromDraft(draft) {
     const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-    return price.input || price.cachedInput || price.output ? price : null;
+    if (!price.input && !price.cachedInput && !price.output) return null;
+    return { ...price, ...draft.fastPrice };
   }
   var DIRECT_PROXY = "direct";
   function isDirectProxy(proxy) {
@@ -3543,7 +3592,13 @@ ${count + 1}`;
   function proxyAddressError(proxy) {
     const value = proxy.trim();
     if (!value || isDirectProxy(value)) return null;
-    return /^(https?|socks5h?):\/\/\S+$/i.test(value) ? null : "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+    const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+    if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+    try {
+      return new URL(value).hostname ? null : error;
+    } catch {
+      return error;
+    }
   }
   function validateProviderDraft(draft, editing = false) {
     if (!draft.name.trim()) return "请填写名称";
@@ -3555,6 +3610,9 @@ ${count + 1}`;
     }
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
+  function usageProviderLabel(key, label) {
+    return maskAccountName(label?.trim() || key.split("~identity:", 1)[0]);
+  }
   function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
     const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
     const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
@@ -3562,7 +3620,7 @@ ${count + 1}`;
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
-    return focus.relayId ? { id: focus.relayId, label: focus.relayLabel || focus.relayId } : null;
+    return focus.relayId ? { id: focus.relayId, label: usageProviderLabel(focus.relayId, focus.relayLabel) } : null;
   }
   function relayFilterArgs(filter) {
     return filter?.unknown ? { relayId: null, relayUnknown: true } : { relayId: filter?.id || null, relayUnknown: false };
@@ -4179,9 +4237,11 @@ ${entry.newapiAccess.masked}
 ${entry.newapiAccess.userId}` : "";
     const active = entry.activeKeyId ? `
 #${entry.activeKeyId}` : "";
+    const revision = entry.balanceRevision ? `
+@${entry.balanceRevision}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}${active}`)}`;
+${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
   function readNegatives(storage) {
     try {
@@ -4234,31 +4294,78 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   var PROVIDER_BALANCE_TTL_MS = 5 * 6e4;
   var cache = { balances: null, at: 0 };
   var inflight = null;
+  var targets = null;
   var listeners = /* @__PURE__ */ new Set();
   function cachedProviderBalances() {
     return cache;
   }
-  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
-    return !entry.failed && entry.balances !== null && now - entry.at < ttl;
+  function matchesIdentity(balance, target) {
+    if (target.balanceRevision && target.balanceRevision !== balance.balanceRevision) return false;
+    return !balance.baseUrl || target.baseUrl == null || balance.baseUrl.trim() === target.baseUrl.trim();
   }
-  function providerBalanceFor(balances, id) {
-    return balances?.find((balance) => balance.providerId === id) ?? null;
+  function matchesTarget(balance) {
+    if (!targets) return true;
+    const target = targets.get(balance.providerId);
+    return Boolean(target && matchesIdentity(balance, target));
+  }
+  function syncProviderBalancePool(pool) {
+    const next = /* @__PURE__ */ new Map();
+    for (const entry of pool) {
+      if (entry.enabled === false) continue;
+      const baseUrl = entry.baseUrl?.trim() ?? "";
+      const revision = entry.balanceRevision;
+      const identity = revision || [
+        entry.source,
+        entry.linkedCodexRelay,
+        entry.account,
+        entry.official,
+        entry.proxy,
+        entry.activeKeyId,
+        entry.keyCount,
+        entry.keys,
+        entry.newapiAccess
+      ];
+      const key = JSON.stringify([baseUrl, identity]);
+      next.set(entry.id, { key, baseUrl, balanceRevision: revision });
+    }
+    const previous = targets;
+    if (previous?.size === next.size && [...next].every(([id, target]) => previous.get(id)?.key === target.key)) return;
+    targets = next;
+    if (!previous && inflight && cache.balances === null) return;
+    inflight = null;
+    const kept = cache.balances?.filter((balance) => matchesTarget(balance) && previous?.get(balance.providerId)?.key === next.get(balance.providerId)?.key);
+    cache = {
+      balances: kept?.length ? kept : null,
+      at: kept?.length ? cache.at : 0,
+      failed: kept?.length ? cache.failed : false,
+      poolVersion: (cache.poolVersion ?? 0) + 1,
+      stale: true
+    };
+    for (const listener of listeners) listener(cache.balances ?? []);
+  }
+  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
+    return !entry.stale && !entry.failed && entry.balances !== null && now - entry.at < ttl;
+  }
+  function providerBalanceFor(balances, id, identity) {
+    return balances?.find((balance) => balance.providerId === id && (!identity || matchesIdentity(balance, identity))) ?? null;
   }
   function loadProviderBalances(loader, options = {}) {
     const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
     if (inflight) return inflight;
-    if (!force && !cache.failed && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+    if (!force && !cache.stale && !cache.failed && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
       return Promise.resolve(cache.balances);
     }
-    inflight = loader().then((result) => result.status && result.status !== "ok" ? null : result.balances ?? []).catch(() => null).then((next) => {
-      cache = next === null ? { ...cache, failed: true } : { balances: next, at: Date.now() };
+    const request = Promise.resolve().then(loader).then((result) => result.status && result.status !== "ok" ? null : result.balances ?? null).catch(() => null).then((next) => {
+      if (inflight !== request) return cache.balances ?? [];
+      cache = !Array.isArray(next) || !next.every(matchesTarget) ? { ...cache, failed: true } : { balances: next, at: Date.now(), poolVersion: cache.poolVersion };
       const balances = cache.balances ?? [];
       for (const listener of listeners) listener(balances);
       return balances;
     }).finally(() => {
-      inflight = null;
+      if (inflight === request) inflight = null;
     });
-    return inflight;
+    inflight = request;
+    return request;
   }
 
   // apps/codex-plus-manager/src/reset-card-operation.ts

@@ -5,6 +5,8 @@
  * @date 2026-09-23
  */
 
+import { t, tf } from "./i18n.ts";
+
 export type RelayHeaderRow = { key: string; value: string };
 
 /** 传输层 / 逐跳头：由协议层按实际报文决定，用户不能覆盖。 */
@@ -46,21 +48,21 @@ export function relayHeadersValidationMessage(rows: RelayHeaderRow[]): string | 
   for (const row of normalizeRelayHeaders(rows)) {
     const name = row.key;
     if (!name) {
-      return "自定义请求头存在空的名称";
+      return t("自定义请求头存在空的名称");
     }
     if (!isToken(name)) {
-      return `自定义请求头「${name}」不是合法的 HTTP 头名称`;
+      return tf("自定义请求头「{0}」不是合法的 HTTP 头名称", [name]);
     }
     const lowered = name.toLowerCase();
     if (FORBIDDEN_RELAY_HEADERS.includes(lowered)) {
-      return `自定义请求头「${name}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）`;
+      return tf("自定义请求头「{0}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）", [name]);
     }
     if (seen.has(lowered)) {
-      return `自定义请求头「${name}」重复配置`;
+      return tf("自定义请求头「{0}」重复配置", [name]);
     }
     seen.add(lowered);
     if (/[\r\n]/.test(row.value)) {
-      return `自定义请求头「${name}」的值不能包含换行`;
+      return tf("自定义请求头「{0}」的值不能包含换行", [name]);
     }
   }
   return null;
@@ -109,7 +111,7 @@ export function providerHeaderInputs(rows: ProviderHeaderRow[]): ProviderHeaderI
 /** 与直连模式同一套校验；另外：改了敏感头的名字就要重新填值（旧值只按原名沿用）。 */
 export function providerHeadersValidationMessage(rows: ProviderHeaderRow[]): string | null {
   const renamed = rows.find((row) => row.masked && row.savedKey && row.value.trim() === "" && row.key.trim() && !keepsSaved(row));
-  if (renamed) return `改了请求头「${renamed.key.trim()}」的名称，请重新填写它的值`;
+  if (renamed) return tf("改了请求头「{0}」的名称，请重新填写它的值", [renamed.key.trim()]);
   return relayHeadersValidationMessage(rows);
 }
 

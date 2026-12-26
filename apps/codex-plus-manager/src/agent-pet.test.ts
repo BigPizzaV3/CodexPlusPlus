@@ -115,28 +115,32 @@ function fixture(config: Record<string, unknown>, responses: Record<string, unkn
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-function settingsPanel() {
+function settingsPanel(call: (path: string, payload: PetSettings) => Promise<unknown> = () => new Promise(() => {})) {
   const timers = new Map<number, () => void>();
   let timerId = 0;
   let toggle!: () => void;
-  const writes: Array<{ enabled: boolean; complete: () => void; fail: () => void }> = [];
+  const writes: Array<{ enabled: boolean; image: string; complete: () => void; fail: () => void }> = [];
   class Control {
     className = "";
     textContent = "";
     attrs: Record<string, string> = {};
+    events: Record<string, Listener> = {};
     style = { setProperty() {} };
     setAttribute(key: string, value: string) { this.attrs[key] = value; }
     removeAttribute(key: string) { delete this.attrs[key]; }
-    addEventListener(event: string, fn: () => void) {
-      if (event === "click" && this.attrs["aria-label"] === "按压音效") toggle = fn;
+    addEventListener(event: string, fn: Listener) {
+      this.events[event] = fn;
+      if (event === "click" && this.attrs["aria-label"] === "按压音效") toggle = () => fn({});
     }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
     append() {}
     replaceChildren() {}
     remove() {}
   }
   const nodes: Control[] = [];
   const context = createContext({
-    window: {},
+    window: {}, URL,
     document: { createElement: () => {
       const node = new Control();
       nodes.push(node);
@@ -147,19 +151,41 @@ function settingsPanel() {
   });
   runInContext(settingsSource, context);
   const dispose = context.createCodexPlusAgentPetSettings({ appendChild() {} }, {
-    config: defaults(), call: () => new Promise(() => {}), asset: () => "",
+    config: defaults(), call, asset: () => "",
     save: (value: PetSettings) => new Promise<void>((resolve, reject) => {
-      writes.push({ enabled: value.soundEnabled, complete: resolve, fail: () => reject(new Error("fixture failure")) });
+      writes.push({ enabled: value.soundEnabled, image: value.image, complete: resolve, fail: () => reject(new Error("fixture failure")) });
     }),
   });
   return {
     writes, dispose, toggle: () => toggle(),
+    control: (attr: string, value: string) => [...nodes].reverse().find((node) => node.attrs[attr] === value)!.events,
     status: () => nodes.find((node) => node.className === "cpps-status")!.textContent,
     runTimers() {
       for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
     },
   };
 }
+
+test("图库选择使旧的自定义预览失效，迟到的预览不会再自动保存", async () => {
+  let resolvePreview!: (value: unknown) => void;
+  const panel = settingsPanel(async (route, payload) => {
+    if (route === "/agent-pet/catalog") return { status: "ok", images: [{ id: "fox", name: "Fox" }] };
+    if (payload.image === "custom") return new Promise((resolve) => { resolvePreview = resolve; });
+    return { status: "ok", image: "builtin" };
+  });
+  await flush();
+  const input = panel.control("aria-label", "自定义图片地址");
+  input.input({ target: { value: "https://example.invalid/pet.png" } });
+  input.keydown({ key: "Enter" });
+  panel.control("data-cpps-tile", "fox").click({});
+  panel.runTimers();
+  panel.writes[0].complete();
+  resolvePreview({ status: "ok", image: "custom" });
+  await flush();
+  panel.runTimers();
+  panel.dispose();
+  assert.deepEqual(panel.writes.map((write) => write.image), ["fox"]);
+});
 
 for (const close of [false, true]) {
   test(`桌宠音效在保存期间改回原值，${close ? "关掉面板也" : ""}串行补写`, async () => {
@@ -313,6 +339,29 @@ test("选了大肥鱼时图片桌宠不挂载，切过去时已挂载的会卸�
   assert.equal(f.body.children.length, 1);
   f.configure({ kind: "whaleWidget" });
   assert.equal(f.body.children.length, 0);
+});
+
+test("热配置提交后两个挂件立即读取新值，无需再一次扫描", async () => {
+  const reads: string[] = [];
+  let update!: (next: PetSettings) => boolean;
+  const ctx = {
+    config: defaults(),
+    registerSlot() {}, registerSettingsPanel() {}, listen() {}, onScan() {},
+    onConfigUpdate(handler: typeof update) { update = handler; },
+    effect(fn: () => void) { fn(); },
+  };
+  const widget = () => ({ sync() { reads.push(ctx.config.kind); } });
+  runInContext(main, createContext({
+    window: {}, document: {},
+    codexPlus: { extension: (fn: (value: typeof ctx) => void) => fn(ctx) },
+    createCodexPlusAgentPet: widget, createCodexPlusWhaleWidget: widget,
+  }));
+  reads.length = 0;
+  const next = { ...ctx.config, kind: "whaleWidget" };
+  assert.equal(update(next), true);
+  ctx.config = next;
+  await flush();
+  assert.deepEqual(reads, ["whaleWidget", "whaleWidget"]);
 });
 
 test("拓展卸下时桌宠撤掉，之后再同步也不挂回来", () => {

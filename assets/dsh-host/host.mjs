@@ -778,7 +778,7 @@ export class Host {
     this.shared = undefined
     /**
      * 插件提供的服务（Service 子类插件、ctx.set / ctx.provide）：作用域键 → 服务名 → { instance }。
-     * 作用域键是 'global'，或行上 isolate 声明 / ctx.isolate 给出的私有键（Cordis 的 isolate 语义）。
+     * 每包单独分区，包内再按行上 isolate 声明 / ctx.isolate 给出的私有键隔离。
      */
     this.realms = new Map()
     this.isolateSeq = 0
@@ -801,24 +801,24 @@ export class Host {
     this.rpcStreams = new Map()
   }
 
-  /** 服务名在一组 isolate 声明下落在哪个作用域。 */
-  realmKey(name, isolate) {
-    return isolate?.[name] ?? 'global'
+  /** 包 id 和标签都可以包含分隔符，按两个独立字段编码。 */
+  realmKey(name, { packageKey, isolate } = {}) {
+    return JSON.stringify([packageKey, isolate?.[name] ?? 'global'])
   }
 
   /** 插件提供的服务实例（按 isolate 找作用域）；没有返回 undefined。 */
-  findService(name, isolate) {
-    return this.realms.get(this.realmKey(name, isolate))?.get(name)?.instance
+  findService(name, owner) {
+    return this.realms.get(this.realmKey(name, owner))?.get(name)?.instance
   }
 
-  /** 服务是否可用：宿主替身，或同一个宿主里有插件提供了它。 */
-  serviceAvailable(name, isolate) {
-    return SUPPORTED_SERVICES.has(name) || this.findService(name, isolate) !== undefined
+  /** 服务是否可用：宿主替身，或同一个包里有插件提供了它。 */
+  serviceAvailable(name, owner) {
+    return SUPPORTED_SERVICES.has(name) || this.findService(name, owner) !== undefined
   }
 
   /** 登记插件提供的服务，返回撤销函数（撤销时恢复被它顶替的旧实现）。发 internal/service 同 Cordis。 */
-  provideService(name, instance, isolate) {
-    const key = this.realmKey(name, isolate)
+  provideService(name, instance, owner) {
+    const key = this.realmKey(name, owner)
     if (!this.realms.has(key)) this.realms.set(key, new Map())
     return registerPluginValue(this.realms.get(key), name, { instance }, () => {
       queueMicrotask(() => this.emitEvent('internal/service', [name]))
@@ -1003,7 +1003,7 @@ export class Host {
         for (const item of added) this.typertInvocations.delete(item)
         throw new Error(`typert endpoint ${endpoint} 已经登记过`)
       }
-      this.typertInvocations.set(endpoint, { descriptor, isolate: owner.isolate })
+      this.typertInvocations.set(endpoint, { descriptor, packageKey: owner.packageKey, isolate: owner.isolate })
       this.typertSeen.add(endpoint)
       added.push(endpoint)
     }
@@ -1105,7 +1105,7 @@ export class Host {
       if (!scoped) throw Object.assign(new Error(`typert ${endpoint}：作用域不存在`), { code: 'gateway/context-not-found' })
       return scoped[descriptor.service] ?? scoped
     }
-    const receiver = this.findService(String(descriptor.service), entry.isolate)
+    const receiver = this.findService(String(descriptor.service), entry)
     if (!receiver) throw Object.assign(new Error(`typert ${endpoint}：服务 ${descriptor.service} 没有提供`), { code: 'gateway/service-unavailable' })
     return receiver
   }
@@ -1289,19 +1289,19 @@ export class Host {
    * `!!js` 表达式里的 `ctx`：按名字取本包已提供的服务（含 Service 子类插件提供的、按行的 isolate 作用域），
    * 再取宿主替身服务；`ctx.dshHomePath(...)` 指到插件的数据目录（dsh 里是 Harness home）。
    */
-  expressionContext(row) {
+  expressionContext(owner) {
     const host = this
     return new Proxy({}, {
       get(_target, key) {
         if (typeof key !== 'string') return undefined
         if (key === 'dshHomePath') return (...parts) => join(host.dataDir ?? join(HOST_DIR, '..', 'data'), ...parts.map(String))
-        const provided = host.findService(key, row?.isolate)
+        const provided = host.findService(key, owner)
         if (provided !== undefined) return provided
         // loader 在 !!js 表达式里读宿主里已登记的行（better-sidebar 的 disabled 表达式用它）；其余按插件建的服务在表达式里不可用。
         if (key === 'loader') return host.hostLoader()
         return SUPPORTED_SERVICES.has(key) ? host.sharedServices()[key] : undefined
       },
-      has: (_target, key) => typeof key === 'string' && (key === 'dshHomePath' || SUPPORTED_SERVICES.has(key) || host.findService(key, row?.isolate) !== undefined),
+      has: (_target, key) => typeof key === 'string' && (key === 'dshHomePath' || SUPPORTED_SERVICES.has(key) || host.findService(key, owner) !== undefined),
     })
   }
 
@@ -1394,7 +1394,7 @@ export class Host {
 
   /** parallel 语义：并发等待全部监听器。 */
   async parallel(event, args) {
-    await Promise.allSettled([...(this.listeners.get(event) ?? [])].map(({ listener }) => listener(...args)))
+    await Promise.allSettled([...(this.listeners.get(event) ?? [])].map(async ({ listener }) => listener(...args)))
   }
 
   hasListeners(event) {
@@ -1724,7 +1724,7 @@ export class Host {
       typert: (() => {
         const register = (manifest) => {
           if (scope.closed) return async () => {}
-          const registered = host.registerTypert(manifest, { isolate: state.isolate })
+          const registered = host.registerTypert(manifest, state)
           if (Array.isArray(manifest?.invocations) ? manifest.invocations.length : manifest?.descriptors?.length) mapTo(CONNECTION_TARGET)
           // 记下已登记的 包/面（cost-meter 等用 ctx.typert.getPackage 判断清单是不是已经登记过）。
           const faceKey = manifest?.package && manifest?.face ? `${manifest.package}/${manifest.face}` : undefined
@@ -2072,7 +2072,7 @@ export class Host {
       inject(names, callback) {
         if (scope.closed) return () => {}
         const list = Array.isArray(names) ? names : Object.keys(names ?? {})
-        const missing = list.filter((name) => !host.serviceAvailable(name, state.isolate))
+        const missing = list.filter((name) => !host.serviceAvailable(name, state))
         if (missing.length > 0) {
           note(`ctx.inject 里的 ${missing.join(', ')} 在 Codex++ 里没有，这一段不会生效`)
           return () => {}
@@ -2172,19 +2172,19 @@ export class Host {
         return host.waterfallSync(event, rest, tail)
       },
       get(name) {
-        const provided = host.findService(String(name), state.isolate)
+        const provided = host.findService(String(name), state)
         if (provided !== undefined) return provided
         if (!SUPPORTED_SERVICES.has(name)) return undefined
         if (MIRROR_SERVICES.has(name)) mapTo(MIRROR_TARGET)
         if (name === 'schedule') mapTo(SCHEDULE_TARGET)
         return proxy[name]
       },
-      /** Cordis 的 ctx.set(name, value)：把一个值作为服务提供给同一个宿主里的其它插件（随本插件卸载撤销）。 */
+      /** Cordis 的 ctx.set(name, value)：把一个值作为服务提供给同一个包里的其它插件（随本插件卸载撤销）。 */
       set(name, value) {
         if (scope.closed) return () => {}
         if (typeof name !== 'string' || !name) throw new TypeError('ctx.set 需要服务名')
         state.provides?.push(name)
-        return track(host.provideService(name, value, state.isolate))
+        return track(host.provideService(name, value, state))
       },
       /** Cordis 的 ctx.provide(name, value?)：声明服务；给了值就同 ctx.set。 */
       provide(name, value) {
@@ -2215,7 +2215,7 @@ export class Host {
       get(target, key) {
         // 插件提供的服务可以顶替宿主替身（同 Cordis：后提供的生效），但不顶替 ctx 自己的方法与核心能力。
         if (typeof key === 'string' && !CORE_CONTEXT_KEYS.has(key) && (!(key in target) || SUPPORTED_SERVICES.has(key))) {
-          const provided = host.findService(key, state.isolate)
+          const provided = host.findService(key, state)
           if (provided !== undefined) return provided
         }
         if (key in target) return target[key]
@@ -2238,7 +2238,7 @@ export class Host {
         : plugin
     if (!serviceClass && (!normalized || typeof normalized.apply !== 'function')) throw new Error('ctx.plugin 需要带 apply 的插件或 Service 子类')
     const inject = normalizeInject(normalized.inject)
-    const missing = inject.required.filter((name) => !this.serviceAvailable(name, parentState.isolate))
+    const missing = inject.required.filter((name) => !this.serviceAvailable(name, parentState))
     if (missing.length > 0) throw new Error(`子插件依赖 Codex++ 不提供的服务：${missing.join(', ')}`)
     const resolvedConfig = typeof normalized.Config === 'function' ? normalized.Config(config ?? {}) : config
     const scope = createPluginScope()
@@ -2337,9 +2337,10 @@ export class Host {
       return record
     }
     if (plugin.serviceClass) record.kind = 'service'
+    const owner = { packageKey, isolate: row.isolate ?? {} }
     const inject = normalizeInject(plugin.inject)
     record.inject = inject
-    const missing = inject.required.filter((name) => !this.serviceAvailable(name, row.isolate))
+    const missing = inject.required.filter((name) => !this.serviceAvailable(name, owner))
     if (missing.length > 0) {
       // 依赖可能由同一个包里后面的行（Service 子类插件）提供：先跳过，等别的行加载完再试（同 Cordis 等服务就绪再 apply）。
       if (options.defer) return { deferred: missing }
@@ -2347,7 +2348,7 @@ export class Host {
       record.reasons.push(`依赖 Codex++ 不提供、包里也没有插件提供的服务：${missing.join(', ')}（属于 dsh 的 agent 循环 / 会话 / 模型等运行时）`)
       return record
     }
-    const optionalMissing = inject.optional.filter((name) => !this.serviceAvailable(name, row.isolate))
+    const optionalMissing = inject.optional.filter((name) => !this.serviceAvailable(name, owner))
     if (optionalMissing.length > 0) record.notes.push(`可选服务 ${optionalMissing.join(', ')} 不可用`)
     // 依赖会话 / agent / 投影的插件要会话镜像：配套拓展包会挂上把 Codex 钩子翻成 dsh 会话日志的那几个钩子。
     // 只声明 sessions 的插件多半只是 get 一下会话读 cwd，不值得为它在每次工具调用上起钩子；用到 agent / 投影才挂。
@@ -2376,7 +2377,7 @@ export class Host {
     }
     for (const name of [...inject.required, ...inject.optional]) if (mirrorNotes[name]) record.notes.push(mirrorNotes[name])
     // 配置里的 !!js：在 apply 前按 Cordis 的写法求值（能用本包已提供的服务）；求不出的保留原样并说明。
-    let config = resolveTaggedConfig(row.config ?? {}, { ctx: this.expressionContext(row) }, (text) => record.notes.push(`配置里的${text}`))
+    let config = resolveTaggedConfig(row.config ?? {}, { ctx: this.expressionContext(owner) }, (text) => record.notes.push(`配置里的${text}`))
     // 配置 schema 给管理器生成表单：先记下来，配置不合法（比如缺必填项）时用户才有地方填。
     if (plugin.Config && typeof plugin.Config.toJSON === 'function') {
       try {
@@ -2410,7 +2411,7 @@ export class Host {
       dataDir: options.dataDir ? join(options.dataDir, row.id.replace(/[^\w.-]/g, '_')) : undefined,
       schedule: options.schedule,
       // 行上的 isolate 声明（Cordis 作用域服务）与本行提供的服务名。
-      isolate: row.isolate ?? {},
+      ...owner,
       provides: [],
       // 本行监听的插件间自定义事件（别的包 emit 时转过来）。
       listens: [],
@@ -2435,16 +2436,22 @@ export class Host {
       record.reasons.push(`${plugin.serviceClass ? '服务启动' : 'apply'} 失败：${errorText(error)}`)
       return record
     }
-    if (state.provides.length) record.provides = [...new Set(state.provides)]
-    if (state.listens.length) record.listens = [...new Set(state.listens)]
     // 包导出了 ./typert（生成的类型化 RPC 清单）：同 dsh 的 typert-loader 自动登记，前端 ctx.remote 就能调。
     try {
-      if (await this.registerTypertExport(resolved.packageDir ?? root, { isolate: state.isolate }, state.scope.track)) {
+      if (await this.registerTypertExport(resolved.packageDir ?? root, state, state.scope.track)) {
         if (!record.mappings.includes(CONNECTION_TARGET)) record.mappings.push(CONNECTION_TARGET)
       }
     } catch (error) {
       record.notes.push(`typert 清单登记失败：${errorText(error)}`)
     }
+    if (options.afterReady) options.afterReady.push(() => this.describeRow(record, state, plugin))
+    else await this.describeRow(record, state, plugin)
+    return record
+  }
+
+  async describeRow(record, state, plugin) {
+    if (state.provides.length) record.provides = [...new Set(state.provides)]
+    if (state.listens.length) record.listens = [...new Set(state.listens)]
     if (plugin.serviceClass && !record.provides?.length) {
       record.notes.push(`${plugin.name || '该模块'} 是 Service 子类，但构造时没有用 super(ctx, 名字) 登记服务名，别的插件拿不到它`)
     }
@@ -2479,7 +2486,6 @@ export class Host {
     } else if (record.tools.length === 0 && record.mappings.length === 0 && record.status !== 'partial' && !record.provides?.length) {
       record.notes.push('加载成功，但没有注册任何工具')
     }
-    return record
   }
 
   async loadPackage(root, packageKey, options = {}) {
@@ -2488,6 +2494,7 @@ export class Host {
     const rowOptions = {
       dataDir: this.dataDir,
       schedule: createSchedule(this.dataDir, (event, args) => this.emitEvent(event, args)),
+      afterReady: options.inspect ? [] : undefined,
     }
     // inspect 时把代码注册的 skill 写到这里；serve 不写。
     this.skillsOut = typeof options.skillsOut === 'string' && options.skillsOut ? options.skillsOut : undefined
@@ -2539,7 +2546,7 @@ export class Host {
     let rows
     if (pkg.dsh?.bundle?.patch) {
       report.kind = 'bundle'
-      rows = readBundleRows(root, pkg, report.diagnostics, { ctx: this.expressionContext() })
+      rows = readBundleRows(root, pkg, report.diagnostics, { ctx: this.expressionContext({ packageKey }) })
     } else {
       const entry = packageEntry(root, pkg)
       rows = entry && existsSync(entry) ? [{ id: pkg.name ?? 'plugin', name: pkg.name ?? entry, config: undefined, disabled: false, baseDir: root }] : []
@@ -2575,6 +2582,11 @@ export class Host {
       queue = waiting
     }
     for (const item of queue) records[item.index] = await this.loadRow(item.row, root, pkg, packageKey, rowOptions)
+    // 只有分析进程在这里派发 ready。MCP 和桥接进程分别等所有包、总线就绪后自行派发。
+    if (rowOptions.afterReady) {
+      await this.emitReady()
+      for (const describe of rowOptions.afterReady) await describe()
+    }
     report.rows.push(...records)
     report.bridge = this.bridgeSummary(report.rows)
     if (report.clientEntry) {
@@ -2917,7 +2929,7 @@ async function serve(registryPath) {
 async function inspect(root, optionsPath) {
   const host = new Host()
   const options = optionsPath ? readJson(optionsPath) : {}
-  const report = await host.loadPackage(resolve(root), 'inspect', options)
+  const report = await host.loadPackage(resolve(root), 'inspect', { ...options, inspect: true })
   await host.dispose()
   writeStdout(`${JSON.stringify(report)}\n`)
 }

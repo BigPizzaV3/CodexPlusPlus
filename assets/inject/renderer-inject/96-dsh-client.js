@@ -404,20 +404,26 @@
       }
       return stop;
     };
+    let listGeneration = 0;
     const refreshList = async () => {
       if (!sessionQuery || !stillActive()) return;
+      const generation = ++listGeneration;
       try {
         const records = await sessionQuery.listSessions({ limit: 100 });
-        if (!stillActive()) return;
+        if (generation !== listGeneration || !stillActive()) return;
         sessionList.set(toList(records));
       } catch (error) {
-        if (stillActive()) fail(`读取会话列表失败：${error?.message || error}`);
+        if (generation === listGeneration && stillActive()) fail(`读取会话列表失败：${error?.message || error}`);
       }
     };
     const sessionList = codexPlusDshSnapshotStore(emptyList, () => {
       if (!stillActive()) return () => {};
       void refreshList();
-      return startManagedInterval(() => void refreshList(), 15000);
+      const stop = startManagedInterval(() => void refreshList(), 15000);
+      return () => {
+        listGeneration++;
+        stop();
+      };
     });
     const workspaceList = codexPlusDshSnapshotStore({ items: [], archivedSessionIds: [], pinnedSessionIds: [] });
     const clientSessions = {
@@ -501,16 +507,21 @@
             let closed = false;
             let closing;
             let revoke;
+            let uplinkError;
+            let pendingPush;
+            let downlinkDone = false;
+            let wakePull;
             const active = () => !closed && !signal?.aborted && stillActive();
-            const closeOpened = (stream) => {
+            const closeOpened = async (stream) => {
               if (stream?.ok) return ctx.backend.call("rpcClose", { id: stream.id });
             };
             const close = () => {
               if (closed) return closing;
               closed = true;
+              wakePull?.();
               finishUplink?.();
               // 取消时可能还没有流 id；销毁实例也要等迟到的 id 关闭后再释放后台。
-              closing = (opened ? Promise.resolve(closeOpened(opened)) : opening.then(closeOpened)).catch(() => {});
+              closing = (opened ? closeOpened(opened) : opening.then(closeOpened)).catch(() => {});
               // 取消后消费者未必再调用 next()，立即解绑销毁回调。
               revoke?.();
               return closing;
@@ -526,23 +537,47 @@
               }
               const id = opened.id;
               if (uplink && typeof uplink[Symbol.asyncIterator] === "function") {
+                const failUplink = (error) => {
+                  if (!active()) return;
+                  uplinkError = error instanceof Error ? error : new Error(String(error));
+                  void close();
+                };
+                const push = async (params) => {
+                  try {
+                    const reply = await ctx.backend.call("rpcPush", { id, ...params });
+                    if (!reply?.ok) throw remoteFailure(reply);
+                  } catch (error) {
+                    // 先通知下行，避免被外部迭代器耗时的 return() 挡住。
+                    failUplink(error);
+                  }
+                };
                 void (async () => {
                   for await (const item of uplink) {
-                    if (!active()) return;
-                    await ctx.backend.call("rpcPush", { id, items: [item] });
-                    if (!active()) return;
+                    if (downlinkDone || !active()) return;
+                    pendingPush = push({ items: [item] });
+                    await pendingPush;
+                    if (downlinkDone || !active()) return;
                   }
-                  if (active()) await ctx.backend.call("rpcPush", { id, items: [], end: true });
-                })().catch(() => {});
+                  if (!downlinkDone && active()) pendingPush = push({ items: [], end: true });
+                })().catch(failUplink);
               }
               while (active()) {
-                const batch = await ctx.backend.call("rpcPull", { id, waitMs: 1000 }, { timeout: 30000 });
-                if (!active()) return;
+                // 上行失败时即使长轮询没有回复，也要唤醒读取者并交付原始错误。
+                const interrupted = new Promise((resolve) => { wakePull = resolve; });
+                const pull = ctx.backend.call("rpcPull", { id, waitMs: 1000 }, { timeout: 30000 });
+                const batch = await Promise.race([pull, interrupted]);
+                if (batch?.done) {
+                  // 正常收尾只等已发出的上行回执。取消仍能立即唤醒，生产者也无需再给下一项。
+                  downlinkDone = true;
+                  if (pendingPush && !batch.error) await Promise.race([pendingPush, interrupted]);
+                }
+                wakePull = undefined;
+                if (!active()) break;
                 for (const item of batch?.items || []) {
-                  if (!active()) return;
+                  if (!active()) break;
                   yield item;
                 }
-                if (!active()) return;
+                if (!active()) break;
                 if (batch?.error) throw Object.assign(new Error(batch.error.message), { code: batch.error.code, details: batch.error.details });
                 if (batch?.done) {
                   closed = true;
@@ -557,6 +592,7 @@
               void close();
               revoke?.();
             }
+            if (uplinkError) throw uplinkError;
           })();
         },
       },

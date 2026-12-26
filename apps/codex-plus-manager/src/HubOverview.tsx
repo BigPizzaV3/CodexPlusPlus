@@ -46,11 +46,17 @@ export function HubOverview({
   onNavigate: (target: "gateway" | "gatewayProviders" | "requestLog") => void;
 }) {
   const { payload, error } = useGatewayState(LIVE_REFRESH_MS);
-  const usage = useTodayUsage();
-  const callsByProvider = useMemo(
-    () => (usage ? new Map(usage.byProvider.map((group) => [group.key, group.calls])) : null),
-    [usage],
-  );
+  const { summary, error: usageError } = useTodayUsage();
+  const usage = usageError ? null : summary;
+  const callsByProvider = useMemo(() => {
+    if (!usage) return null;
+    const totals = new Map<string, number>();
+    for (const group of usage.byProvider) {
+      const provider = group.activeProviderId ?? group.key;
+      totals.set(provider, (totals.get(provider) ?? 0) + group.calls);
+    }
+    return totals;
+  }, [usage]);
   // 侧栏「显示的 Agent」已经不包含 Grok：总览里只在已接入本地服务时展示它，未接入时不再占一行灰项。
   const agents = hubAgents(payload, codex).filter((agent) => agent.id !== "grok" || agent.enabled);
   const providers = hubProviders(payload, callsByProvider);

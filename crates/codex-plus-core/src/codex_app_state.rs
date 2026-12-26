@@ -640,7 +640,7 @@ fn load_global_state(home: &Path) -> anyhow::Result<Option<Map<String, Value>>> 
     }
     let text =
         fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    let value: Value = serde_json::from_str(&text)
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .with_context(|| format!("failed to parse {}", path.display()))?;
     value
         .as_object()

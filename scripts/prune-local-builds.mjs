@@ -23,9 +23,10 @@
 //   4. 目录里有 .keep 文件的构建
 //   5. --keep N 指定的最新 N 个旧构建
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, renameSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, renameSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { processSnapshot } from "./local-build-processes.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = path.join(root, "dist");
@@ -58,50 +59,30 @@ const listBuildDirs = () => {
 
 // 目录及其一层子项的最新 mtime；只看两层足够判断“最近有没有被动过”。
 const newestMtime = (dir) => {
-  const statOf = (target) => {
-    try {
-      return statSync(target);
-    } catch {
-      return undefined;
-    }
-  };
-  let newest = statOf(dir)?.mtimeMs ?? 0;
-  let children = [];
-  try {
-    children = readdirSync(dir);
-  } catch {
-    return newest;
-  }
-  for (const name of children) {
+  let newest = lstatSync(dir).mtimeMs;
+  for (const name of readdirSync(dir)) {
     const child = path.join(dir, name);
-    const stat = statOf(child);
-    if (!stat) continue;
+    const stat = lstatSync(child);
     newest = Math.max(newest, stat.mtimeMs);
     if (stat.isDirectory()) {
-      try {
-        for (const grandchild of readdirSync(child)) {
-          const stat2 = statOf(path.join(child, grandchild));
-          if (stat2) newest = Math.max(newest, stat2.mtimeMs);
-        }
-      } catch {
-        // 忽略无权限的子目录
+      for (const grandchild of readdirSync(child)) {
+        newest = Math.max(newest, lstatSync(path.join(child, grandchild)).mtimeMs);
       }
     }
   }
   return newest;
 };
 
-// 哪些目录正被进程使用（app 的可执行文件路径里含该目录）。
-const pathsInUse = () => {
-  let commands = "";
-  try {
-    commands = execFileSync("ps", ["-axo", "command="], { encoding: "utf8" });
-  } catch {
-    return new Set();
-  }
-  return new Set(
-    listBuildDirs().filter((dir) => commands.includes(`${dir}/`) || commands.includes(`${dir} `)),
-  );
+// 同时保护从构建目录启动的进程和在参数中引用该目录的客户端。快照异常直接中止清理。
+const pathsInUse = (dirs) => {
+  if (!dirs.length) return new Set();
+  const commands = [...processSnapshot("comm").values(), ...processSnapshot("args").values()]
+    .join("\n").normalize().toLowerCase();
+  return new Set(dirs.filter((dir) => {
+    const prefix = dir.normalize().toLowerCase();
+    return commands.includes(`${prefix}/`) || commands.includes(`${prefix} `)
+      || commands.includes(`${prefix}\n`) || commands.endsWith(prefix);
+  }));
 };
 
 const dirSizeKb = (dir) => {
@@ -151,19 +132,22 @@ const trashPath = (dir) => {
 };
 
 const dirs = listBuildDirs();
-const inUse = pathsInUse();
+const inUse = pathsInUse(dirs.filter((dir) => dir !== canonicalDir));
 const now = Date.now();
 const ageLimit = minAgeMinutes * 60 * 1000;
 
-const entries = dirs.map((dir) => ({
-  dir,
-  name: path.basename(dir),
-  canonical: dir === canonicalDir,
-  inUse: inUse.has(dir),
-  fresh: now - newestMtime(dir) < ageLimit,
-  keepMarker: existsSync(path.join(dir, ".keep")),
-  mtime: newestMtime(dir),
-}));
+const entries = dirs.map((dir) => {
+  const mtime = dir === canonicalDir ? 0 : newestMtime(dir);
+  return {
+    dir,
+    name: path.basename(dir),
+    canonical: dir === canonicalDir,
+    inUse: inUse.has(dir),
+    fresh: now - mtime < ageLimit,
+    keepMarker: existsSync(path.join(dir, ".keep")),
+    mtime,
+  };
+});
 
 if (!entries.length) {
   console.log("dist/ 下没有 local-build* 目录，无需清理。");
@@ -196,10 +180,11 @@ if (!removable.length) {
   process.exit(0);
 }
 
-const totalKb = removable.reduce((sum, entry) => sum + dirSizeKb(entry.dir), 0);
+for (const entry of removable) entry.sizeKb = dirSizeKb(entry.dir);
+const totalKb = removable.reduce((sum, entry) => sum + entry.sizeKb, 0);
 console.log(`\n待移入废纸篓: ${removable.length} 个目录，共约 ${formatSize(totalKb)}${apply ? "" : "（预览，加 --apply 执行）"}`);
 for (const entry of removable) {
-  console.log(`  - ${entry.name}（${formatSize(dirSizeKb(entry.dir))}）`);
+  console.log(`  - ${entry.name}（${formatSize(entry.sizeKb)}）`);
 }
 
 if (!apply) {
@@ -208,12 +193,19 @@ if (!apply) {
 }
 
 let moved = 0;
+let movedKb = 0;
 for (const entry of removable) {
+  if (!lstatSync(entry.dir).isDirectory() || existsSync(path.join(entry.dir, ".keep"))
+      || newestMtime(entry.dir) !== entry.mtime || pathsInUse([entry.dir]).has(entry.dir)) {
+    console.log(`  保留  ${entry.name}（复查发现目录变化或有进程正在使用）`);
+    continue;
+  }
   const destination = trashPath(entry.dir);
   unregisterApps(entry.dir);
   renameSync(entry.dir, destination);
   console.log(`  已移入废纸篓: ${entry.name} -> ${destination}`);
   moved += 1;
+  movedKb += entry.sizeKb;
 }
-console.log(`\n已移入废纸篓 ${moved} 个历史构建。清空废纸篓后可释放约 ${formatSize(totalKb)}。`);
+console.log(`\n已移入废纸篓 ${moved} 个历史构建。清空废纸篓后可释放约 ${formatSize(movedKb)}。`);
 console.log("固定实例仍是 dist/local-build/Codex++.app，下次构建直接原地替换即可。");

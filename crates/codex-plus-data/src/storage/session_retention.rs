@@ -1,8 +1,8 @@
 use super::*;
 use crate::backup::{preflight_retention_disk_space, rollout_file_identity, sync_directory};
 use crate::provider_sync::{
-    preflight_restore_session_index_entries, remove_local_retention_sidebar,
-    remove_session_index_entry, retention_sidebar_paths, session_index_lines_for_thread,
+    known_session_index_candidate, preflight_restore_session_index_entries,
+    remove_backed_up_index_entries, remove_local_retention_sidebar, retention_sidebar_paths,
     snapshot_local_retention_sidebar, validate_thread_sidebar_snapshot,
 };
 use crate::retention_state::{
@@ -24,6 +24,8 @@ use codex_plus_core::session_sources::{SessionSourceRule, resolve_session_source
 use codex_plus_core::settings::SettingsStore;
 use rusqlite::{TransactionBehavior, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -320,6 +322,10 @@ fn run_sweep(
             return Ok(summary);
         }
     };
+    if crate::provider_sync::ensure_no_pending_recovery(home).is_err() {
+        defer(&mut summary, "provider_sync_recovery_pending");
+        return save_summary(store, summary);
+    }
     if idle().is_err() {
         defer(&mut summary, "codex_not_idle");
         return save_summary(store, summary);
@@ -778,38 +784,45 @@ fn prepare(
         }
         parts.push((copy.db.clone(), Value::Object(tables), owned));
     }
-    // A reference can be registered in a different physical database.
+    // 原生分页库和独立的派生关系库也参与复核。分页正文不在自动清理可备份、
+    // 可写入的范围内，即使最后一轮已完成，也不能只删除主表和 rollout。
+    let local_id = format!("local:{}", candidate.id);
     for path in databases {
         let db = open_read(path)?;
-        ensure!(
-            find_history_base_dependent(
-                Some(&db),
-                Some(home),
-                &candidate.id,
-                &rollouts,
-                DeleteIntent::Retention,
-                Vec::new(),
-            )?
-            .is_none(),
-            "another rollout depends on this thread"
-        );
-        if has_table(&db, "thread_spawn_edges")? {
-            let has_child: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id = ?1)",
-                [&candidate.id],
-                |row| row.get(0),
-            )?;
-            ensure!(!has_child, "another thread depends on this thread");
-        }
-        for table in ["automation_runs", "inbox_items"] {
+        for (table, column) in [
+            ("thread_spawn_edges", "parent_thread_id"),
+            ("thread_spawn_edges", "child_thread_id"),
+            ("thread_turns", "thread_id"),
+            ("thread_items", "thread_id"),
+            ("automation_runs", "thread_id"),
+            ("inbox_items", "thread_id"),
+        ] {
+            // 主库自身的子边随会话一起备份、删除。独立关系库是只读的，不能留下孤边。
+            if column == "child_thread_id" && candidate.copies.iter().any(|copy| copy.db == *path) {
+                continue;
+            }
             if has_table(&db, table)? {
                 let associated: bool = db.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE thread_id = ?1)"),
-                    [&candidate.id],
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (?1, ?2))"),
+                    [&candidate.id, &local_id],
                     |row| row.get(0),
                 )?;
-                ensure!(!associated, "thread belongs to an automation");
+                ensure!(!associated, "thread is referenced by {table}");
             }
+        }
+        if has_table(&db, "threads")? {
+            ensure!(
+                find_history_base_dependent(
+                    Some(&db),
+                    Some(home),
+                    &candidate.id,
+                    &rollouts,
+                    DeleteIntent::Retention,
+                    Vec::new(),
+                )?
+                .is_none(),
+                "another rollout depends on this thread"
+            );
         }
     }
     let sidebar =
@@ -1009,8 +1022,7 @@ fn strict_index_lines(home: &Path, id: &str) -> anyhow::Result<Vec<String>> {
     if checked_entry(&path, false)?.is_none() {
         return Ok(Vec::new());
     }
-    let lines = session_index_lines_for_thread(home, id)?;
-    let mut matched = 0;
+    let mut lines = Vec::new();
     for line in BufReader::new(File::open(path)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -1021,20 +1033,20 @@ fn strict_index_lines(home: &Path, id: &str) -> anyhow::Result<Vec<String>> {
             .as_str()
             .context("session index entry has no ID")?;
         if entry.trim() == id {
-            matched += 1;
+            ensure!(
+                known_session_index_candidate(&line).is_some(),
+                "unverified session index entry shape"
+            );
+            lines.push(line);
         } else {
             ensure!(
-                !entry
+                !entry.trim()
                     .strip_suffix(id)
                     .is_some_and(|prefix| prefix.ends_with(':')),
                 "unverified session index host"
             );
         }
     }
-    ensure!(
-        matched == lines.len(),
-        "unverified session index entry shape"
-    );
     Ok(lines)
 }
 
@@ -1163,11 +1175,7 @@ fn commit_delete(
                 .context("rollout path has no parent directory")?,
         )?;
     }
-    let removed = remove_session_index_entry(home, id)?;
-    ensure!(
-        removed == targets.index.len(),
-        "session index cleanup conflict"
-    );
+    remove_backed_up_index_entries(home, id, Some(&json!(targets.index)))?;
     remove_local_retention_sidebar(home, sidebar_paths, id, targets.sidebar)?;
     ensure!(
         record_presence(home, databases, sidebar_paths, record, backups, manifests)?
@@ -1379,10 +1387,24 @@ fn retention_db_rows(
     Ok(tables)
 }
 
-// 按完整行逐条抵扣，保留重复次数。SQLite 未指定 ORDER BY，补回缺失行后顺序可能不同。
+// 逐条核对备份的全部字段和重复次数。迁移新增的列由 SQLite 在 INSERT 时补默认值，
+// 重试及写后复核只投影到旧列，缺列、旧值变化或多出的行仍算冲突。
 pub(crate) fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
+    use std::borrow::Cow;
+
+    let columns = expected.first().and_then(Value::as_object);
     let mut counts = std::collections::HashMap::new();
     for row in present {
+        let row = match (columns, row.as_object()) {
+            (Some(columns), Some(current)) if current.len() > columns.len() => {
+                let mut projected = Map::new();
+                for key in columns.keys() {
+                    projected.insert(key.clone(), current.get(key)?.clone());
+                }
+                Cow::Owned(Value::Object(projected))
+            }
+            _ => Cow::Borrowed(row),
+        };
         *counts.entry(row).or_insert(0usize) += 1;
     }
     let mut missing = Vec::new();
@@ -1842,8 +1864,7 @@ fn inspect_manifest_conflicts(
                 .as_object()
                 .with_context(|| format!("invalid manifest row object for table {table}"))?;
             ensure!(
-                (missing.is_none() || row.len() == columns.len())
-                    && row.keys().all(|key| columns.contains(key)),
+                row.keys().all(|key| columns.contains(key)),
                 "restore columns changed: {table}"
             );
             ensure!(
@@ -2270,6 +2291,118 @@ mod tests {
     }
 
     #[test]
+    fn standalone_history_and_spawn_references_veto_auto_delete() {
+        for (table, column, value) in [
+            ("thread_turns", "thread_id", "inProgress"),
+            ("thread_turns", "thread_id", "completed"),
+            ("thread_items", "thread_id", "follow-up"),
+            ("thread_spawn_edges", "parent_thread_id", "child"),
+            ("thread_spawn_edges", "child_thread_id", "parent"),
+        ] {
+            let fx = Fixture::new();
+            let path = if table == "thread_spawn_edges" {
+                fs::create_dir(fx.home.join("sqlite")).unwrap();
+                fx.home.join("sqlite/extra.db")
+            } else {
+                fx.home.join("thread_history_1.sqlite")
+            };
+            let db = Connection::open(&path).unwrap();
+            let other_column = match column {
+                "parent_thread_id" => "child_thread_id",
+                "child_thread_id" => "parent_thread_id",
+                _ => "status",
+            };
+            db.execute_batch(&format!(
+                "CREATE TABLE {table}({column} TEXT, {other_column} TEXT)"
+            ))
+            .unwrap();
+            db.execute(&format!("INSERT INTO {table} VALUES (?1,?2)"), [ID, value])
+                .unwrap();
+            let original = fs::read(&path).unwrap();
+            let sweep = fx.sweep();
+            assert_eq!(sweep.skipped["candidate_unverified"], 1, "{table} {value}");
+            assert_eq!(sweep.deleted, 0);
+            assert_eq!(fx.rows(), 1);
+            assert!(fx.rollout.is_file());
+            assert!(fx.store.load().unwrap().records.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), original);
+
+            db.execute(&format!("UPDATE {table} SET {column} = 'other'"), []).unwrap();
+            assert_eq!(fx.sweep().deleted, 1, "{table} {value}");
+        }
+    }
+
+    #[test]
+    fn interrupted_sync_protects_rollouts_from_sweep_delete_and_relocation() {
+        let fx = Fixture::new();
+        let original = fs::read(&fx.rollout).unwrap();
+        fs::write(fx.home.join("config.toml"), "model_provider = \"openai\"\n").unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            crate::run_provider_sync_with_target_and_progress(Some(&fx.home), None, |progress| {
+                if progress.phase == crate::ProviderSyncProgressPhase::UpdatingIndexes
+                    && progress.applied_rewrite_files == 1
+                {
+                    panic!("simulated interruption");
+                }
+            })
+        });
+        assert!(interrupted.is_err());
+        let pending = crate::pending_recovery_journal(&fx.home).unwrap();
+        let written = fs::read(&fx.rollout).unwrap();
+        assert_ne!(written, original);
+        let sweep = fx.sweep();
+        assert_eq!(sweep.status, SweepStatus::Deferred);
+        assert_eq!(
+            sweep.deferred_reason.as_deref(),
+            Some("provider_sync_recovery_pending")
+        );
+        let session = SessionRef {
+            session_id: ID.into(),
+            title: "test".into(),
+            host_id: Some("local".into()),
+        };
+        let adapter =
+            crate::SQLiteStorageAdapter::new(&fx.db, BackupStore::new(fx.home.join("backups")));
+        let guard = crate::try_acquire_provider_sync_lifecycle_guard(Some(&fx.home)).unwrap();
+        let busy = adapter.delete_local(&session);
+        assert_eq!(busy.status, DeleteStatus::Failed);
+        assert!(busy.message.contains("mutation busy"));
+        drop(guard);
+        let direct = adapter.delete_local(&session);
+        assert_eq!(direct.status, DeleteStatus::Failed);
+        assert!(direct.message.contains("recovery is pending"));
+        let deleted = crate::delete_local_from_paths(
+            [fx.db.clone()],
+            BackupStore::new(fx.home.join("backups")),
+            &session,
+            Some(&fx.home),
+        );
+        assert_eq!(deleted.status, DeleteStatus::Failed);
+        assert!(deleted.message.contains("recovery is pending"));
+        let moved = crate::apply_session_relocation(
+            &fx.home,
+            &crate::SessionRelocationRequest::Move {
+                thread_ids: vec![ID.into()],
+                to: fx.home.to_string_lossy().into_owned(),
+            },
+            &fx.home.join("backups"),
+        );
+        assert!(
+            moved
+                .unwrap_err()
+                .to_string()
+                .contains("recovery is pending")
+        );
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(fs::read(&fx.rollout).unwrap(), written);
+        let report =
+            crate::recover_provider_sync_from_backup(&fx.home, pending.parent().unwrap()).unwrap();
+        assert!(report.completed, "{report:?}");
+        assert_eq!(fs::read(&fx.rollout).unwrap(), original);
+        assert_eq!(fx.sweep().deleted, 1);
+    }
+
+    #[test]
     fn thread_writer_lock_alone_blocks_auto_delete() {
         let fx = Fixture::new();
         let file = File::create(fx.home.join(format!("thread-writer-locks/{ID}.lock"))).unwrap();
@@ -2523,6 +2656,12 @@ mod tests {
         let record = prepare_pending(&fx);
         db.execute("DELETE FROM thread_dynamic_tools WHERE position = 1", [])
             .unwrap();
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN recency_at INTEGER;
+             ALTER TABLE thread_dynamic_tools ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+             UPDATE thread_dynamic_tools SET enabled = 0 WHERE position = 2;",
+        )
+        .unwrap();
         fs::rename(&fx.rollout, fx.home.join("saved-rollout")).unwrap();
         reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
         assert_partial_undo(&fx, &record.operation_id);
@@ -2536,7 +2675,9 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["name"], "first");
+        assert_eq!(rows[0]["enabled"], 1);
         assert_eq!(rows[1]["name"], "second");
+        assert_eq!(rows[1]["enabled"], 0);
     }
 
     #[test]
@@ -2627,6 +2768,34 @@ mod tests {
             CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT);
             INSERT INTO local_thread_catalog_hosts VALUES ('local','local'), ('remote','remote');").unwrap();
         catalog
+    }
+
+    #[test]
+    fn retention_preserves_remote_project_maps_and_restores_local_owner_hints() {
+        let fx = Fixture::new();
+        let path = fx.home.join(".codex-global-state.json");
+        let owner_key = "electron-owner-value:thread-workspace-root-hints:account";
+        let mut state = json!({
+            (owner_key): {(ID): "/project", "other": "/other"},
+            "thread-project-assignments": {(ID): {"projectKind": "local", "projectId": "p"}},
+            "thread-project-membership-host-ids": {(ID): "remote"},
+        });
+        let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, state.to_string()).unwrap();
+        assert_eq!(fx.sweep().skipped["sidebar_host_unverified"], 1);
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(read(), state);
+
+        state["thread-project-membership-host-ids"][ID] = json!("local");
+        fs::write(&path, state.to_string()).unwrap();
+        let summary = fx.sweep();
+        assert_eq!(summary.deleted, 1, "{summary:?}");
+        let after = read();
+        assert_eq!(after[owner_key], json!({"other": "/other"}));
+        assert_eq!(after["thread-project-assignments"], json!({}));
+        assert_eq!(after["thread-project-membership-host-ids"], json!({}));
+        undo_retention_record(&fx.home, &fx.store, &summary.operation_ids[0]).unwrap();
+        assert_eq!(read(), state);
     }
 
     #[test]

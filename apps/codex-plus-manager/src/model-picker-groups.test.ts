@@ -642,8 +642,7 @@ it("右侧推理强度与原生滑杆同源：档位、当前档、中文文案�
   assert.match(source, /function codexPlusModelPickerNativeEfforts\(fiber\)/);
   assert.match(source, /\(Number\(a\?\.powerSettingIndex\) \|\| 0\) - \(Number\(b\?\.powerSettingIndex\) \|\| 0\)/);
   assert.match(source, /const efforts = native \? native\.efforts : codexPlusModelPickerEffortsFor\(target\)/);
-  // 刚点过的覆盖值只短暂有效，之后以原生当前档为准。
-  assert.match(source, /Date\.now\(\) - \(state\.selectedEffortOverrideAt \|\| 0\) < 1500/);
+  assert.doesNotMatch(source, /selectedEffortOverride/);
   // 中文与 Codex 原生一致。
   assert.match(source, /reasoningTitle: "推理强度"/);
   for (const label of ['low: "轻度"', 'medium: "中"', 'high: "高"', 'xhigh: "极高"', 'max: "Max"', 'ultra: "Ultra"', 'persistent: "Persistent"']) {
@@ -656,6 +655,64 @@ it("右侧推理强度与原生滑杆同源：档位、当前档、中文文案�
   assert.equal(normalize("Persistent"), "persistent");
   assert.equal(normalize("循环思考"), "persistent");
   assert.equal(normalize("持续"), "persistent");
+});
+
+it("旧版推理档位只调用当前弹层所属输入框的处理函数，等原生确认后才切换高亮", async () => {
+  const source = await readShard();
+  const edits: string[] = [];
+  const makeTrigger = (id: string, selectedReasoningEffort: string, hidden = false) => ({
+    id, hidden, isConnected: true,
+    __reactProps$test: { selectedReasoningEffort, onReasoningEffortChange: (effort: string) => edits.push(id + effort) },
+    closest: (_selector: string) => null as any,
+  });
+  const background = makeTrigger("A", "medium", true);
+  const foreground = makeTrigger("B", "low");
+  const composer = { querySelectorAll: () => [foreground] };
+  const otherComposer = { querySelectorAll: () => [background] };
+  foreground.closest = (selector: string) => selector.includes("data-codex-composer-root") ? composer : null;
+  background.closest = (selector: string) => selector.includes("data-codex-composer-root") ? otherComposer : null;
+  const menu = { id: "", label: "", getAttribute: (key: string) => key === "aria-labelledby" ? menu.label : null };
+  const list = {
+    isConnected: true,
+    closest: (selector: string) => selector === '[role="menu"]' ? menu : null,
+  };
+  const document = {
+    getElementById: (id: string) => [foreground, background].find(node => node.id === id),
+    querySelectorAll: (selector: string) => selector.startsWith("[aria-controls") ? [foreground] : [background, foreground],
+  };
+  const functions = source.slice(source.indexOf("  function codexPlusModelPickerNormalizeEffort("),
+    source.indexOf("  function codexPlusModelPickerSyncReasoning("));
+  const api = new Function("document", "visibleElement", "codexPlusModelPickerGroupsState", `${functions}
+    function cssEscapeValue(value) { return value; }
+    return {
+      apply: codexPlusModelPickerApplyEffort,
+      active(list) {
+        const trigger = codexPlusModelPickerFindReasoningTrigger(list);
+        const fiber = codexPlusModelPickerReadFiberReasoning(list, trigger);
+        return codexPlusModelPickerActiveEffort(fiber, trigger, ["low", "medium", "high"].map(value => ({ value })));
+      },
+    };`)(document, () => true, { activeList: list });
+  assert.equal(api.active(list), "low");
+  api.apply(list, "high");
+  assert.deepEqual(edits, ["Bhigh"]);
+  assert.equal(api.active(list), "low", "原生还没接受这次切换");
+  foreground.__reactProps$test.selectedReasoningEffort = "high";
+  assert.equal(api.active(list), "high");
+  background.hidden = false;
+  api.apply(list, "low");
+  assert.deepEqual(edits, ["Bhigh"], "多个可见输入框且无归属时不猜");
+  assert.equal(api.active(list), "");
+  menu.label = foreground.id;
+  api.apply(list, "medium");
+  assert.deepEqual(edits, ["Bhigh", "Bmedium"]);
+  menu.id = "menu";
+  menu.label = background.id;
+  assert.equal(api.active(list), "", "弹层的两个关联指向不同输入框");
+  menu.label = "";
+  assert.equal(api.active(list), "high", "通过 aria-controls 找到菜单的打开按钮");
+  foreground.hidden = true;
+  api.apply(list, "low");
+  assert.deepEqual(edits, ["Bhigh", "Bmedium"], "原生触发按钮已隐藏时不切到其他输入框");
 });
 
 it("重注入复用并更新已有样式，包含三栏壳、左侧图标栏、搜索框与右侧推理面板样式", async () => {

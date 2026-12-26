@@ -626,6 +626,7 @@ impl JiajiaBridge {
     }
 
     /// 本人当前同步的会话（专注优先，否则直连跟随）。
+    #[cfg(test)]
     pub(super) fn focused_thread(&self, inner: &Inner) -> Option<String> {
         let owner = self.owner.as_deref()?;
         inner.synced_thread(owner).map(|watch| watch.thread_id.clone())
@@ -935,7 +936,7 @@ impl JiajiaBridge {
     ) -> bool {
         let peer = &message.from_user_id;
         if !self.is_owner(peer) { return false; }
-        let Some(watch) = self.inner().state.direct_watch.get(peer).cloned() else { return false };
+        let Some(mut watch) = self.inner().state.direct_watch.get(peer).cloned() else { return false };
         let options = match store.load() {
             Ok(options) if options.reset_request.is_none() => options,
             Ok(_) => return false,
@@ -990,6 +991,8 @@ impl JiajiaBridge {
             self.reply(peer, &message.context_token, "会话已切换，这条消息未发送。").await;
             return true;
         }
+        // 直连跟随可能跨重启。附件也要落到原生线程当前的目录，避免写入迁移前的项目。
+        watch.cwd = view["cwd"].as_str().unwrap_or_default().to_owned();
         self.send_to_focus_inner(peer, &message.context_token, message, text, &watch, true, Some(config)).await;
         true
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -6,6 +6,31 @@ use serde::{Deserialize, Serialize};
 
 const STATE_FILE: &str = "weixin-connect-state.json";
 const MAX_PROCESSED_IDS: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingDirect {
+    pub peer_id: String,
+    pub context_token: String,
+    pub progress: DirectProgress,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "stage", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(super) enum DirectProgress {
+    /// 开轮前先落盘，回执到达后补上 turn_id。即使没有回执，也不能再执行一次。
+    Dispatched {
+        thread_id: String,
+        turn_id: Option<String>,
+        model: String,
+        work_dir: PathBuf,
+        warnings: Vec<String>,
+    },
+    Reply {
+        remaining: String,
+        client_id: String,
+    },
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -17,12 +42,19 @@ pub struct ConnectState {
     /// 工作目录随直连线程保存。旧记录只有联系人到线程的映射，续聊时从原线程补齐。
     #[serde(default)]
     pub thread_work_dirs: BTreeMap<String, PathBuf>,
+    /// 仅包含临时文字会话，按线程记住原目标，连接默认目录可能随后改变。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) fallback_targets: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub completed_resets: BTreeMap<String, String>,
     #[serde(default)]
     pub context_tokens: BTreeMap<String, String>,
     #[serde(default)]
     processed_message_keys: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) accepted_batch_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) pending_direct: BTreeMap<String, PendingDirect>,
 }
 
 impl ConnectState {
@@ -38,6 +70,7 @@ impl ConnectState {
             && !self.thread_ids.values().any(|other| other == &id)
         {
             self.thread_work_dirs.remove(&id);
+            self.fallback_targets.remove(&id);
         }
     }
 
@@ -64,9 +97,11 @@ impl ConnectState {
     }
 
     pub(super) fn complete_batch(&mut self, next_cursor: String) {
-        if !next_cursor.is_empty() {
-            self.get_updates_buf = next_cursor;
+        if next_cursor.is_empty() || next_cursor == self.get_updates_buf {
+            return;
         }
+        self.get_updates_buf = next_cursor;
+        self.accepted_batch_keys.clear();
         self.trim_processed_history();
     }
 
@@ -152,7 +187,7 @@ impl ConnectSessionStore {
 
     pub fn save(&self, state: &ConnectState) -> anyhow::Result<()> {
         let bytes = serde_json::to_vec_pretty(state)?;
-        crate::settings::atomic_write(&self.path, &bytes)
+        crate::settings::atomic_write_secret(&self.path, &bytes)
     }
 }
 
@@ -289,6 +324,7 @@ mod tests {
         }
         store.save(&state).unwrap();
         let mut resumed = store.load().unwrap();
+        resumed.complete_batch(String::new());
         assert!(resumed.is_processed("message-0"));
         assert!(resumed.get_updates_buf.is_empty());
         resumed.complete_batch("next".into());

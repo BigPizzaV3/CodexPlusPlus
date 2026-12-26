@@ -152,9 +152,18 @@ async fn send(gateway: &GatewaySettings, body: Value) -> Vec<String> {
 }
 
 async fn send_outcome(gateway: &GatewaySettings, body: Value) -> (GatewayOutcome, Vec<String>) {
+    let (outcome, notes) = try_send_outcome(gateway, body).await.unwrap();
+    assert!(outcome.trace.attempts >= 1);
+    (outcome, notes)
+}
+
+async fn try_send_outcome(
+    gateway: &GatewaySettings,
+    body: Value,
+) -> anyhow::Result<(GatewayOutcome, Vec<String>)> {
     let model = body["model"].as_str().unwrap().to_string();
-    let plan = route::resolve_plan(gateway, &ToolId::Codex, &model, None).unwrap();
-    let (outcome, notes) = compaction_model::open(
+    let plan = route::resolve_plan(gateway, &ToolId::Codex, &model, None)?;
+    compaction_model::open(
         &BackendSettings::default(),
         gateway,
         &ToolId::Codex,
@@ -174,9 +183,6 @@ async fn send_outcome(gateway: &GatewaySettings, body: Value) -> (GatewayOutcome
         None,
     )
     .await
-    .unwrap();
-    assert!(outcome.trace.attempts >= 1);
-    (outcome, notes)
 }
 
 async fn received(server: &MockServer) -> Vec<Value> {
@@ -351,6 +357,61 @@ async fn unconfigured_binding_keeps_compaction_on_the_main_model() {
         sent[0]["reasoning"]["effort"], "xhigh",
         "没配置时请求原样不动"
     );
+}
+
+#[tokio::test]
+async fn subscription_policy_controls_both_preflight_and_upstream_compaction_fallback() {
+    use crate::common::OfficialLoopback;
+    use codex_plus_core::gateway::quota::SubscriptionBlocked;
+    use codex_plus_core::gateway::store::{GatewayStore, SubscriptionLimitAction as Action};
+
+    let official = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(
+            json!({"error":{"code":"usage_limit_reached"}}),
+        ))
+        .mount(&official)
+        .await;
+    let fixture = OfficialLoopback::new(&official.uri());
+    for preblocked in [true, false] {
+        for action in [Action::Stop, Action::NextPermitted, Action::ApiFallback] {
+            let id = format!("compact-{preblocked}-{action:?}").to_lowercase();
+            let api_id = format!("{id}-api");
+            let model = format!("{api_id}/main");
+            let api = upstream(200).await;
+            let mut main = provider(&api_id, &base(&api), "main", RelayProtocol::Responses);
+            main.relay.model = "main".into();
+            main.relay.upstream_base_url = base(&api);
+            codex_plus_core::relay_config::normalize_relay_profile_for_storage(&mut main.relay)
+                .unwrap();
+            let mut sub = fixture.provider(&id, "gpt-6.1-sol", action);
+            sub.subscription_policy.as_mut().unwrap().default_used_percent_limit = preblocked.then_some(0);
+            let settings = gateway(main, sub, &model, &format!("{id}/gpt-6.1-sol"));
+            let temp = tempfile::tempdir().unwrap();
+            let store = GatewayStore::at(temp.path().join("gateway.json"));
+            store.save(&settings).unwrap();
+            let settings = store.load().unwrap();
+            let main = &settings.providers[0].relay;
+            assert_eq!(main.upstream_base_url, base(&api));
+            assert!(!main.api_key.is_empty());
+            let before = official.received_requests().await.unwrap().len();
+            let result = try_send_outcome(&settings, inline_compaction(&model)).await;
+            let allowed = action == Action::ApiFallback;
+            if preblocked && !allowed {
+                let error = result.err().expect("应在压缩路由阶段被订阅策略拦截");
+                assert_eq!(error.downcast_ref::<SubscriptionBlocked>().unwrap().action, action);
+            } else {
+                let (outcome, _) = result.unwrap();
+                let GatewayUpstream::Pipeline(response) = outcome.upstream else {
+                    panic!("期望实际请求的响应");
+                };
+                assert_eq!(response.status_code, if allowed { 200 } else { 429 }, "{id}");
+                assert_eq!(&outcome.trace.relay_id, if allowed { &api_id } else { &id });
+            }
+            assert_eq!(api.received_requests().await.unwrap().len(), usize::from(allowed), "{id}");
+            assert_eq!(official.received_requests().await.unwrap().len() - before, usize::from(!preblocked), "{id}");
+        }
+    }
 }
 
 #[tokio::test]

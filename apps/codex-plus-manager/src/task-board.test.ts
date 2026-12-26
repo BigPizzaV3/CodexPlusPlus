@@ -183,7 +183,8 @@ test("交给 Codex：当前窗口准备并确认草稿，对话行跳到那条�
   assert.match(page, /JSON\.stringify\(\[data\.tasks, data\.runs\]\)/, "定时重读也比对对话进展");
   assert.match(core, /format!\("\[T-\{\}\] \{\}", task\.id, task\.title\)/, "提示词以 [T-N] 开头，core 才认得回来");
 
-  const variants = [...core.matchAll(/^    (Running|Finished|Aborted|Idle),$/gm)].map((match) => match[1].toLowerCase());
+  const runState = core.match(/pub enum RunState \{([^}]+)\}/)?.[1] || "";
+  const variants = [...runState.matchAll(/^    (\w+),$/gm)].map(match => match[1].toLowerCase());
   assert.deepEqual(Object.keys(shard.codexPlusTaskRunStates).sort(), variants.sort());
 
   const runs: Run[] = [
@@ -280,6 +281,141 @@ test("关页、窗口隐藏或仅剩终态时，不定时扫描会话库", async
   tasks[0].status = "in_progress";
   await Promise.all([poll(), poll()]);
   assert.deepEqual(actions, ["taskFiles", "list"]);
+});
+
+test("较早的开页读取、旧挂载和乱序列表都不能回滚已经确认的状态", async () => {
+  const replies: Array<(value: object) => void> = [];
+  const board = (status: string) => ({ status: "ok", tasks: [task(1, { status })] });
+  const api = new Function("document", "postJson", await read(shardPath) + `
+    return { state: codexPlusTaskBoardState, run: codexPlusTaskRun, update: codexPlusTaskUpdate };
+  `)({ querySelector: () => null }, (_: string, { action }: { action: string }) =>
+    action === "list" ? new Promise(resolve => replies.push(resolve)) : board("blocked"));
+  api.state.data = board("todo");
+  const opening = api.run("list");
+  api.update(1, { status: "blocked" });
+  assert.equal(await api.state.lastWrite, true);
+  replies.shift()!(board("todo"));
+  await opening;
+  assert.equal(api.state.data.tasks[0].status, "blocked");
+  const first = api.run("list");
+  const second = api.run("list");
+  replies.pop()!(board("done"));
+  await second;
+  replies.pop()!(board("todo"));
+  await first;
+  assert.equal(api.state.data.tasks[0].status, "done");
+  const oldMount = api.run("list");
+  api.state.mount++;
+  replies.pop()!(board("in_progress"));
+  await oldMount;
+  assert.equal(api.state.data.tasks[0].status, "done");
+});
+
+test("快速新建回执只清理提交的分类并保留其他分类的草稿和选区", async () => {
+  const source = await read(shardPath);
+  for (const ok of [true, false]) {
+    let finish!: (data: object) => void;
+    let active: QuickInput | null = null;
+    class QuickInput {
+      dataset: Record<string, string> = {};
+      value = "";
+      disabled = false;
+      selectionStart = 0;
+      selectionEnd = 0;
+      focus() { active = this; }
+      getAttribute() { return this.dataset.codexTaskQuickFilter; }
+      setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
+    }
+    let input!: QuickInput;
+    const main = {
+      scrollTo() {},
+      querySelector() { return input; },
+      set innerHTML(_html: string) { input = new QuickInput(); active = null; },
+    };
+    const doc = {
+      get activeElement() { return active; },
+      querySelector: (selector: string) => selector === "[data-codex-task-main]" ? main : null,
+    };
+    const api = new Function("document", "postJson", "escapeHtml", source + `
+      return { state: codexPlusTaskBoardState, filter: codexPlusTaskSetFilter, create: codexPlusTaskCreate };
+    `)(doc, (_: string, { action }: { action: string }) =>
+      action === "create" ? new Promise(resolve => { finish = resolve; }) : { status: "ok", tasks: [] }, String);
+    api.state.data = { tasks: [] };
+    api.filter("todo");
+    input.focus();
+    input.value = "第一条";
+    const pending = api.create(input, false);
+    assert.equal(input.disabled, true);
+    api.filter("in_progress");
+    input.value = "第二条";
+    input.focus();
+    input.setSelectionRange(1, 2);
+    finish(ok ? { status: "ok", tasks: [], created: 2 } : { status: "failed", message: "写入失败" });
+    await pending;
+    assert.equal(input.value, "第二条");
+    assert.equal(active, input);
+    assert.deepEqual([input.selectionStart, input.selectionEnd], [1, 2]);
+    api.filter("todo");
+    assert.equal(input.value, ok ? "" : "第一条");
+    assert.equal(input.disabled, false);
+    api.filter("in_progress");
+    assert.equal(input.value, "第二条");
+  }
+});
+
+test("新聊天的项目和实际目录都匹配才写入并确认任务草稿", async () => {
+  const source = await read(shardPath);
+  for (const mode of ["delayed", "other-project", "other-dir", "remote", "unavailable", "other-root", "changed-after-insert", "changed-on-focus"]) {
+    let tick = 0;
+    let inserted = 0;
+    let focused = false;
+    const actions: string[] = [];
+    const warnings: string[] = [];
+    const page = { isConnected: true };
+    const root = { dataset: {} };
+    class Editor {
+      value = "";
+      getClientRects() { return [{}]; }
+      closest(selector: string) { return selector.includes("data-composer-placement") ? root : null; }
+      focus() { focused = true; }
+    }
+    const editor = new Editor();
+    const doc = {
+      querySelector: () => page.isConnected ? page : null,
+      querySelectorAll: (s: string) => s.includes("data-composer-placement") ? [editor] : [],
+    };
+    const draft = { status: "ok", statusFrom: "in_review", statusAt: 3, updatedAt: 5, project: "/work/A", projectId: "A", prompt: "[T-1] demo" };
+    const api = new Function("document", "postJson", "codexPlusInsertComposerText", "codexPlusReactOwnerProps",
+      "sameWorkspacePath", "closeCodexPlusPage", "showToast", "setTimeout", "getComputedStyle", "window", "MessageEvent",
+      "HTMLTextAreaElement", source + "\nreturn {state:codexPlusTaskBoardState, start:codexPlusTaskStartHere};")(
+      doc, (_: string, request: { action: string; project?: string; updatedAt?: number }) => {
+        actions.push(request.action);
+        if (request.action === "prepareDraft") return draft;
+        assert.equal(request.project, draft.project);
+        assert.equal(request.updatedAt, draft.updatedAt);
+        return { status: "ok", tasks: [] };
+      },
+      (_: Editor, text: string) => { inserted = tick; editor.value = text; },
+      (_node: any, _depth: number, matches: (props: any) => boolean) => mode === "unavailable" ? null : [
+        { executionHostId: mode === "remote" ? "ssh" : "local",
+          workspaceRoots: mode === "other-root" ? ["/work/B"] : undefined,
+          cwd: mode === "other-dir" || tick < 12 || (mode === "changed-after-insert" && inserted) ? "/work/B" : "/work/A" },
+        { projectAssignment: { projectId: mode === "other-project" || (mode === "changed-on-focus" && focused) ? "B" : "A", projectKind: "local" } },
+      ].find(matches),
+      (a: string, b: string) => a === b, () => { page.isConnected = false; }, (s: string) => warnings.push(s),
+      (callback: () => void) => { tick++; callback(); }, () => ({ visibility: "visible" }),
+      { location: { origin: "app://fixture" }, dispatchEvent() {} }, class {}, Editor);
+    api.state.selectedId = 1;
+    await api.start(task(1), page);
+    if (mode === "delayed") {
+      assert.ok(inserted >= 12);
+      assert.deepEqual(actions, ["prepareDraft", "draftReady"]);
+    } else {
+      if (mode !== "changed-after-insert") assert.equal(editor.value, "");
+      assert.deepEqual(actions, ["prepareDraft"]);
+      assert.match(warnings[0], /工作目录/);
+    }
+  }
 });
 
 async function taskEditor(post: (request: { action: string; patch?: Record<string, string> }) => Promise<object>) {

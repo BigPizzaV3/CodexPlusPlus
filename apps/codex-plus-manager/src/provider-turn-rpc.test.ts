@@ -18,10 +18,10 @@ function installedCapnweb() {
     readSync(fd, header, 0, header.length, 0);
     const json = Buffer.alloc(header.readUInt32LE(12));
     readSync(fd, json, 0, json.length, 16);
-    const assets = JSON.parse(json.toString()).files.webview.files.assets.files.async.files;
-    // 26.1212 的 Capnweb 模块与导出名都已变化。只运行核对过的客户端分片，
-    // 遇到未知版本明确失败，不猜测其它 JS 文件。
-    const entry = assets["907092.949ff1e625.js"] ?? assets["885188.3857056929.js"];
+    const assets = JSON.parse(json.toString()).files.webview?.files.assets?.files.async?.files;
+    assert.ok(assets, "请将 CODEX_PLUS_CAPNWEB_ASAR 指向包含 webview 的归档，新版客户端使用 webview.asar");
+    // 只运行已核对的客户端分片。26.1218 使用独立的 webview.asar，仍导出 ZG9f 的 T 和 a。
+    const entry = assets["183223.e3b78e64d7.js"] ?? assets["907092.949ff1e625.js"] ?? assets["885188.3857056929.js"];
     assert.ok(entry, "此版本的 Capnweb 测试分片尚未核对");
     const bytes = Buffer.alloc(entry.size);
     readSync(fd, bytes, 0, bytes.length, 8 + header.readUInt32LE(4) + Number(entry.offset));
@@ -103,6 +103,8 @@ function runtime() {
       calls.push({ method, params });
       if (method === "thread/read") return { thread: { status: { type: state.active ? "active" : "idle" } } };
       if (method === "config/read") return { config: { model_provider: "custom" } };
+      // 参数中的回调只在本次 RPC 返回前有效。
+      if (method === "hooks/list") return params.callback(params.cwds);
       return "pong";
     }
     resumeThread(params: any) { return params; }
@@ -172,6 +174,23 @@ function runtime() {
 }
 
 describe("installed Capnweb prepared turn provider gate", { skip: !existsSync(asarPath), timeout: 10000 }, () => {
+  it("delivers in-place request edits and keeps exported callbacks callable", async () => {
+    const env = runtime();
+    try {
+      env.interceptors.set("codex/request", true);
+      env.state.middleware = async (request) => {
+        if (request.method === "hooks/list") request.params.cwds.push("/extra");
+        return request;
+      };
+      env.install();
+      await env.subscribe();
+      const params = { cwds: ["/project"], callback: (cwds: string[]) => cwds.join(",") };
+      assert.equal(await env.client.sendRequest("hooks/list", params), "/project,/extra");
+      assert.deepEqual(params.cwds, ["/project"]);
+      assert.deepEqual(env.failures, []);
+    } finally { env.close(); }
+  });
+
   it("runs provider preparation and context refresh in order before a turn", async () => {
     const env = runtime();
     try {

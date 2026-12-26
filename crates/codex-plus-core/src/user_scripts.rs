@@ -256,6 +256,48 @@ impl UserScriptConfig {
     pub fn extensions_skipped(&self) -> bool {
         self.skip_next_start || self.skipped_session
     }
+
+    /// 已装脚本沿用记录中的旧文件名和开关。旧版可能把不同 id 压成同一个名字，
+    /// 新安装只能使用空闲名字，不能接管另一个 id 的记录。
+    pub(crate) fn market_filename(&self, id: &str) -> anyhow::Result<String> {
+        let canonical = market_script_filename(id);
+        let encoded = encoded_market_filename(id);
+        let legacy = legacy_market_filename(id);
+        let mut installed = self.market.iter().filter(|(_, record)| record.id == id);
+        if let Some((key, _)) = installed.next() {
+            let name = key.strip_prefix("user:").unwrap_or_default();
+            anyhow::ensure!(
+                installed.next().is_none()
+                    && (name == canonical || name == encoded || name == legacy)
+                    && !self.market.keys().any(|other| other != key && other.eq_ignore_ascii_case(key)),
+                "脚本 {id} 的安装记录存在文件名冲突，已保留原文件和开关"
+            );
+            return Ok(name.to_owned());
+        }
+        let occupied = |name: &str| self.market.keys().any(|key| {
+            key.strip_prefix("user:").is_some_and(|file| file.eq_ignore_ascii_case(name))
+        });
+        if !occupied(&canonical) {
+            return Ok(canonical);
+        }
+        anyhow::ensure!(!occupied(&encoded), "脚本 {id} 的存储名冲突，已保留原文件和开关");
+        Ok(encoded)
+    }
+
+    pub(crate) fn record_market_script(&mut self, name: &str, script: &MarketScript, content: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let key = format!("user:{name}");
+        self.scripts.entry(key.clone()).or_insert(true);
+        self.market.insert(key, MarketScriptInstall {
+            content_digest: Some(format!("{:x}", Sha256::digest(content))),
+            id: script.id.clone(),
+            name: script.name.clone(),
+            version: script.version.clone(),
+            script_url: script.script_url.clone(),
+            homepage: script.homepage.clone(),
+            installed_at: current_unix_timestamp_string(),
+        });
+    }
 }
 
 impl Default for UserScriptConfig {
@@ -298,6 +340,7 @@ pub struct UserScriptManager {
     settings_path: Option<PathBuf>,
     /// 随 Codex++ 发布的官方拓展包所在目录（来源 `bundled`），见 [`crate::bundled_extensions`]。
     bundled_dir: Option<PathBuf>,
+    materialize_bundled: bool,
 }
 
 impl UserScriptManager {
@@ -313,12 +356,14 @@ impl UserScriptManager {
             config_lock: Arc::new(Mutex::new(())),
             settings_path: None,
             bundled_dir: None,
+            materialize_bundled: false,
         }
     }
 
     /// 指定官方拓展包目录（来源 `bundled`，脚本 key 为 `bundled:<目录名>`）。只扫描，不在这里写文件。
     pub fn with_bundled_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.bundled_dir = Some(directory.into());
+        self.materialize_bundled = false;
         self
     }
 
@@ -379,8 +424,7 @@ impl UserScriptManager {
 
     /// 保留只读接口。读取失败时暂停执行，不能把丢失的停用记录当成首次安装。
     pub fn load_config(&self) -> UserScriptConfig {
-        let _guard = self.config_lock.lock().unwrap();
-        self.read_config_unlocked(ConfigRead::Inspect).unwrap_or_else(|error| {
+        self.read_config(ConfigRead::Inspect).unwrap_or_else(|error| {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "user_scripts.config_read_failed",
                 json!({ "error": format!("{error:#}") }),
@@ -390,16 +434,29 @@ impl UserScriptManager {
     }
 
     fn try_load_config(&self) -> anyhow::Result<UserScriptConfig> {
+        self.read_config(ConfigRead::Strict)
+    }
+
+    fn read_config(&self, mode: ConfigRead) -> anyhow::Result<UserScriptConfig> {
         let _guard = self.config_lock.lock().unwrap();
-        self.read_config_unlocked(ConfigRead::Strict)
+        if crate::script_market::pending_install_path(self).try_exists()? {
+            let _file = self.lock_config_file()?;
+            crate::script_market::recover_pending_install(self)?;
+        }
+        self.read_config_unlocked(mode)
+    }
+
+    fn lock_config_file(&self) -> anyhow::Result<fs::File> {
+        let mut path = self.config_path.clone().into_os_string();
+        path.push(".lock");
+        package::lock_file(&PathBuf::from(path))
     }
 
     /// 所有写入都持有同一把文件锁，避免独立管理器改写同一个临时文件。
     pub(crate) fn lock_for_update(&self) -> anyhow::Result<ConfigUpdateGuard<'_>> {
         let process = self.config_lock.lock().unwrap();
-        let mut path = self.config_path.clone().into_os_string();
-        path.push(".lock");
-        let file = package::lock_file(&PathBuf::from(path))?;
+        let file = self.lock_config_file()?;
+        crate::script_market::recover_pending_install(self)?;
         Ok(ConfigUpdateGuard { _process: process, _file: file })
     }
 
@@ -428,7 +485,10 @@ impl UserScriptManager {
             let scripts_valid = ["scripts", "claude_scripts"].iter().all(|key| {
                 raw.get(*key).is_none_or(|value| value.as_object().is_some_and(|map| map.values().all(Value::is_boolean)))
             });
-            if flags_valid && scripts_valid {
+            let market_valid = raw.get("market").is_none_or(|value| {
+                value.as_object().is_some_and(|records| records.values().all(|record| market_install_from_value(record).is_some()))
+            });
+            if flags_valid && scripts_valid && market_valid {
                 return Ok(self.config_from_raw(raw));
             }
         }
@@ -629,6 +689,7 @@ impl UserScriptManager {
             anyhow::bail!("invalid user script key");
         }
         let _guard = self.lock_for_update()?;
+        let mut config = self.load_config_for_update()?;
         let path = self.user_dir.join(file_name);
         let canonical_user_dir = self
             .user_dir
@@ -648,62 +709,61 @@ impl UserScriptManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).context("无法检查用户脚本"),
         };
-        if metadata.as_ref().is_some_and(|metadata| metadata.file_type().is_symlink()) {
-            // 只移除目录项本身，不能把解开链接后的真实脚本或拓展包送进废纸篓。
-            fs::remove_file(&path).context("无法移除脚本符号链接")?;
-        } else if let Some(metadata) = metadata {
+        if metadata.as_ref().is_some_and(|meta| !meta.is_symlink()) {
             let canonical_path = path
                 .canonicalize()
                 .with_context(|| format!("failed to resolve user script {}", path.display()))?;
             if canonical_path.parent() != Some(canonical_user_dir.as_path()) {
                 anyhow::bail!("refusing to delete script outside user script directory");
             }
-            if metadata.is_dir() {
-                // 拓展包是文件夹（#2919）：不做递归删除，整个移进废纸篓，可以找回。
-                crate::gateway::sessions::move_to_trash(&path, trash_dir).with_context(|| {
-                    format!("拓展包移进废纸篓失败：{}", canonical_path.display())
-                })?;
-            } else {
-                fs::remove_file(&path).with_context(|| {
-                    format!("failed to delete user script {}", canonical_path.display())
-                })?;
-            }
         }
 
-        let mut config = self.load_config_for_update()?;
         config.scripts.remove(key);
         config.claude_scripts.remove(key);
         config.market.remove(key);
-        self.save_config_unlocked(&config)?;
-        if !file_name.ends_with(".js") {
-            // 同名目录以后可能是另一个本地项目，不能继承已删除包的仓库和版本。
-            self.community_store().forget_install(file_name)?;
+        config.configs.remove(key);
+        // 包移进废纸篓；单文件和链接先改成扫描器不识别的名字，记录提交后才移除目录项。
+        let directory = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
+        let destination = if directory {
+            let trash = trash_dir.join(file_name);
+            if package::entry_exists(&trash)? {
+                trash_dir.join(format!("{file_name} {}", uuid::Uuid::new_v4()))
+            } else {
+                trash
+            }
+        } else {
+            self.user_dir.join(format!(".codexpp-delete-{}", uuid::Uuid::new_v4()))
+        };
+        crate::extension_backend::stop_uninstalled(self, key)?;
+        PackageTransaction::run(|transaction| {
+            if metadata.is_some() {
+                transaction.rename(&path, &destination)?;
+            }
+            transaction.write_json(&self.config_path, &config)?;
+            if !file_name.ends_with(".js") {
+                self.community_store().forget_install(file_name)?;
+            }
+            Ok(())
+        })?;
+        if metadata.is_some() && !directory {
+            let _ = fs::remove_file(destination);
         }
+        crate::extension_backend::invalidate_scan_cache();
+        crate::extension_backend::stop_disabled(self, &config);
         Ok(config)
     }
 
     pub fn user_script_path_for_market_id(&self, id: &str) -> PathBuf {
-        self.user_dir.join(market_script_filename(id))
+        let name = self.load_config().market_filename(id).unwrap_or_else(|_| market_script_filename(id));
+        self.user_dir.join(name)
     }
 
     pub fn record_market_install(&self, script: &MarketScript) -> anyhow::Result<UserScriptConfig> {
-        use sha2::{Digest, Sha256};
         let _guard = self.lock_for_update()?;
         let mut config = self.load_config_for_update()?;
-        let key = format!("user:{}", market_script_filename(&script.id));
-        config.scripts.entry(key.clone()).or_insert(true);
-        config.market.insert(
-            key,
-            MarketScriptInstall {
-                content_digest: Some(format!("{:x}", Sha256::digest(fs::read(self.user_script_path_for_market_id(&script.id))?))),
-                id: script.id.clone(),
-                name: script.name.clone(),
-                version: script.version.clone(),
-                script_url: script.script_url.clone(),
-                homepage: script.homepage.clone(),
-                installed_at: current_unix_timestamp_string(),
-            },
-        );
+        let name = config.market_filename(&script.id)?;
+        let content = fs::read(self.user_dir.join(&name))?;
+        config.record_market_script(&name, script, &content);
         self.save_config_unlocked(&config)?;
         Ok(config)
     }
@@ -900,9 +960,11 @@ impl UserScriptManager {
     }
 
     fn save_extension_config(&self, key: &str, values: &Map<String, Value>, merge: bool) -> anyhow::Result<Value> {
-        let config = self.load_config();
+        // 读取字段定义和保存配置之间不能替换成另一来源的同名包。
+        let _guard = self.lock_for_update()?;
+        let mut latest = self.load_config_for_update()?;
         let package = self
-            .scan_script_files(&config)?
+            .scan_script_files(&latest)?
             .into_iter()
             .find(|script| script.key == key)
             .and_then(|script| script.package)
@@ -910,8 +972,6 @@ impl UserScriptManager {
         if let Some(error) = &package.error {
             anyhow::bail!("拓展包清单有误，不能保存配置：{error}");
         }
-        let _guard = self.lock_for_update()?;
-        let mut latest = self.load_config_for_update()?;
         let stored = latest.configs.entry(key.to_string()).or_default();
         if merge {
             stored.retain(|name, _| package.config_schema.iter().any(|field| &field.key == name));
@@ -947,6 +1007,26 @@ impl UserScriptManager {
             .and_then(|script| script.package)
             .with_context(|| format!("没有找到拓展包 {key}"))?;
         Ok(resolve_extension_config(&package.config_schema, config.configs.get(key)))
+    }
+
+    /// 其他实例变更过共享开关或包目录后，按当前清单核对两个宿主的后台归属。
+    pub(crate) fn active_backend_keys(&self) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let _guard = self.lock_for_update()?;
+        let config = self.load_config_for_update()?;
+        let mut codex = BTreeSet::new();
+        let mut claude = BTreeSet::new();
+        for script in self.scan_script_files(&config)? {
+            let Some(package) = script.package.filter(|package| package.error.is_none() && package.backend.is_some()) else {
+                continue;
+            };
+            if config.enabled && script.enabled {
+                codex.insert(script.key.clone());
+            }
+            if package.claude_desktop.is_some() && config.claude_scripts.get(&script.key) != Some(&false) {
+                claude.insert(script.key);
+            }
+        }
+        Ok((codex, claude))
     }
 
     /// 启用中、清单无误的拓展包的常驻后台：(拓展 id, 后台脚本, 生效配置)。
@@ -1103,23 +1183,12 @@ impl UserScriptManager {
 
     /// 启用中、清单无误的拓展包声明的网关请求中间件，按拓展 key 排序（即执行顺序）。
     pub fn enabled_gateway_middlewares(&self) -> anyhow::Result<Vec<(String, ExtensionGatewayMiddleware)>> {
-        self.enabled_gateway_list(|package| &package.gateway_request)
+        Ok(self.gateway_snapshot()?.request)
     }
 
     /// 启用中的拓展关掉的内置网关环节：(拓展 id, 环节名)。
     pub fn enabled_gateway_replaces(&self) -> anyhow::Result<Vec<(String, String)>> {
-        let config = self.load_config();
-        if !config.enabled {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .scan_script_files(&config)?
-            .into_iter()
-            .filter(|script| script.enabled)
-            .filter_map(|script| script.package)
-            .filter(|package| package.error.is_none())
-            .flat_map(|package| package.gateway_replaces.iter().map(|name| (package.id.clone(), name.clone())).collect::<Vec<_>>())
-            .collect())
+        Ok(self.gateway_snapshot()?.replaces)
     }
 
     /// 启用中、清单无误的拓展声明的模型供应商：(拓展 id, 供应商)，Key 已按配置解析好。
@@ -1182,10 +1251,31 @@ impl UserScriptManager {
             })
     }
 
+    /// URL 使用清单 id，后台登记使用实际脚本 key。多个启用包同名时不能猜测该交给谁。
+    pub(crate) fn extension_http_target(&self, id: &str) -> anyhow::Result<ExtensionHttpTarget> {
+        let config = self.try_load_config()?;
+        if !config.enabled {
+            return Ok(ExtensionHttpTarget::Missing);
+        }
+        let mut matches = self.scan_script_files(&config)?.into_iter().filter(|script| {
+            script.enabled && script.package.as_ref().is_some_and(|package| package.error.is_none() && package.id == id)
+        });
+        let Some(script) = matches.next() else {
+            return Ok(ExtensionHttpTarget::Missing);
+        };
+        if matches.next().is_some() {
+            return Ok(ExtensionHttpTarget::Conflict);
+        }
+        if !script.package.is_some_and(|package| package.backend_http && package.backend.is_some()) {
+            return Ok(ExtensionHttpTarget::Missing);
+        }
+        Ok(ExtensionHttpTarget::Key(script.key))
+    }
+
     /// 启用中、清单无误的拓展的定时任务：(拓展 key, 任务)。
     pub fn enabled_extension_schedules(&self) -> anyhow::Result<Vec<(String, ExtensionSchedule)>> {
         let config = self.load_config();
-        if !config.enabled {
+        if !config.enabled || config.extensions_skipped() {
             return Ok(Vec::new());
         }
         Ok(self
@@ -1225,30 +1315,12 @@ impl UserScriptManager {
 
     /// 启用中、清单无误的拓展包声明的失败重试中间件（gateway.error），附带拓展 id。
     pub fn enabled_gateway_error_middlewares(&self) -> anyhow::Result<Vec<(String, ExtensionGatewayMiddleware)>> {
-        self.enabled_gateway_list(|package| &package.gateway_error)
+        Ok(self.gateway_snapshot()?.error)
     }
 
     /// 启用中、清单无误的拓展包声明的工具结果改写（toolPipeline.postExecute），附带拓展 id。
     pub fn enabled_tool_post_execute(&self) -> anyhow::Result<Vec<(String, ExtensionHook)>> {
-        let config = self.load_config();
-        if !config.enabled {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .scan_script_files(&config)?
-            .into_iter()
-            .filter(|script| script.enabled)
-            .filter_map(|script| script.package)
-            .filter(|package| package.error.is_none())
-            .flat_map(|package| {
-                let id = package.id.clone();
-                let config = package.config.clone();
-                package.tool_post_execute.into_iter().map(move |mut hook| {
-                    hook.config = config.clone();
-                    (id.clone(), hook)
-                })
-            })
-            .collect())
+        Ok(self.gateway_snapshot()?.post_execute)
     }
 
     /// 拓展的工具代执行结果存放目录（钩子进程写、网关读）。
@@ -1263,32 +1335,34 @@ impl UserScriptManager {
 
     /// 启用中、清单无误的拓展包声明的网关响应流中间件，附带拓展 id，按拓展 key 顺序。
     pub fn enabled_gateway_response_middlewares(&self) -> anyhow::Result<Vec<(String, ExtensionGatewayMiddleware)>> {
-        self.enabled_gateway_list(|package| &package.gateway_response)
+        Ok(self.gateway_snapshot()?.response)
     }
 
-    fn enabled_gateway_list(
-        &self,
-        pick: impl Fn(&ExtensionPackage) -> &Vec<ExtensionGatewayMiddleware>,
-    ) -> anyhow::Result<Vec<(String, ExtensionGatewayMiddleware)>> {
-        let config = self.load_config();
-        if !config.enabled {
-            return Ok(Vec::new());
+    /// 同一次读配置和扫描决定转换由谁接管，以及各阶段实际运行的脚本。
+    pub(crate) fn gateway_snapshot(&self) -> anyhow::Result<GatewaySnapshot> {
+        let config = self.try_load_config()?;
+        let mut snapshot = GatewaySnapshot::default();
+        if !config.enabled || config.extensions_skipped() {
+            return Ok(snapshot);
         }
-        Ok(self
-            .scan_script_files(&config)?
-            .into_iter()
-            .filter(|script| script.enabled)
-            .filter_map(|script| script.package)
-            .filter(|package| package.error.is_none())
-            .flat_map(|package| {
-                let id = package.id.clone();
-                let config = package.config.clone();
-                pick(&package).clone().into_iter().map(move |mut item| {
-                    item.config = config.clone();
-                    (id.clone(), item)
-                })
-            })
-            .collect())
+        for script in self.scan_script_files(&config)? {
+            let Some(package) = script.package.filter(|package| script.enabled && package.error.is_none()) else {
+                continue;
+            };
+            let attach = |mut item: ExtensionGatewayMiddleware| {
+                item.config = package.config.clone();
+                (package.id.clone(), item)
+            };
+            snapshot.request.extend(package.gateway_request.into_iter().map(attach));
+            snapshot.error.extend(package.gateway_error.into_iter().map(attach));
+            snapshot.response.extend(package.gateway_response.into_iter().map(attach));
+            snapshot.replaces.extend(package.gateway_replaces.into_iter().map(|name| (package.id.clone(), name)));
+            snapshot.post_execute.extend(package.tool_post_execute.into_iter().map(|mut hook| {
+                hook.config = package.config.clone();
+                (package.id.clone(), hook)
+            }));
+        }
+        Ok(snapshot)
     }
 
     /// 用户脚本配置文件（启停、配置值都存在这里）。
@@ -1402,16 +1476,6 @@ impl UserScriptManager {
         if copied_total > EXTENSION_COPIED_TEXT_MAX_TOTAL_BYTES {
             anyhow::bail!("复制进包的文本文件合计超过 {} MiB", EXTENSION_COPIED_TEXT_MAX_TOTAL_BYTES / 1024 / 1024);
         }
-        // 没指定页面入口时：有 renderer.js 就用它；只声明 hooks 的拓展可以没有页面入口。
-        let renderer = if !write.renderer.is_empty() {
-            write.renderer.clone()
-        } else if write.files.contains_key("renderer.js")
-            || (write.hooks.is_none() && write.gateway.is_none() && write.tools.is_none() && write.backend.is_none() && write.tool_pipeline.is_none() && write.providers.is_none())
-        {
-            vec!["renderer.js".to_string()]
-        } else {
-            Vec::new()
-        };
         fs::create_dir_all(&self.user_dir).with_context(|| {
             format!("failed to create user scripts directory {}", self.user_dir.display())
         })?;
@@ -1479,9 +1543,6 @@ impl UserScriptManager {
         if provided("description") {
             manifest["description"] = json!(write.description);
         }
-        if provided("renderer") {
-            manifest["renderer"] = json!(renderer);
-        }
         if provided("routes") {
             manifest["permissions"]["routes"] = json!(write.routes);
         }
@@ -1512,14 +1573,22 @@ impl UserScriptManager {
                 manifest[key.as_str()] = item.clone();
             }
         }
+        // 只有实际写入了默认脚本才推断页面入口。纯技能、管理器等包由完整清单校验其声明。
+        if provided("renderer") {
+            manifest["renderer"] = if write.renderer.is_empty() && write.files.contains_key("renderer.js") {
+                json!(["renderer.js"])
+            } else {
+                json!(write.renderer)
+            };
+        }
         crate::settings::atomic_write(
             &directory.join(EXTENSION_MANIFEST_FILE),
             serde_json::to_string_pretty(&manifest)?.as_bytes(),
         )
         .context("无法写入拓展清单")?;
-        let package = load_extension_package(directory);
-        if let Some(error) = &package.error
-            && replacing && load_extension_package(&target).error.is_none()
+        let manifest_error = validate_extension_package(directory, &write.id).err().map(|error| format!("{error:#}"));
+        if let Some(error) = &manifest_error
+            && replacing && validate_extension_package(&target, &write.id).is_ok()
         {
             anyhow::bail!("新拓展清单校验失败，已保留原版本：{error}");
         }
@@ -1528,7 +1597,7 @@ impl UserScriptManager {
         Ok(json!({
             "key": extension_package_key(&write.id),
             "directory": target.to_string_lossy(),
-            "manifestError": package.error,
+            "manifestError": manifest_error,
         }))
     }
 
@@ -1575,7 +1644,7 @@ impl UserScriptManager {
     ) -> anyhow::Result<Value> {
         let config = self.try_load_config()?;
         let scripts = self.scan_scripts(&config, runtime_status)?;
-        Ok(json!({
+        let mut inventory = json!({
             "builtins": self.builtin_extensions()?,
             "enabled": config.enabled,
             "claude_enabled": self.claude_extensions_enabled(),
@@ -1583,7 +1652,11 @@ impl UserScriptManager {
             "builtin_dir": self.builtin_dir.to_string_lossy(),
             "user_dir": self.user_dir.to_string_lossy(),
             "scripts": scripts
-        }))
+        });
+        if let Some(error) = crate::extension_hooks::sync_error(self) {
+            inventory["sync_error"] = json!(error);
+        }
+        Ok(inventory)
     }
 
     /// 启用中、清单无误的拓展包声明的页面最早期脚本：(脚本 key, 拓展 id, 生效配置, 脚本)，以及有没有拓展要求启动后重载一次。
@@ -1649,6 +1722,31 @@ impl UserScriptManager {
                 Some((script.key.clone(), package.id.clone(), root, config.enabled && script.enabled, package.version.clone()))
             })
             .collect())
+    }
+
+    /// 扫描遗漏已有插件时，区分拓展已卸载、主动撤销 dsh 声明和清单暂时不可用。
+    pub(crate) fn dsh_owner_removed(&self, key: &str) -> anyhow::Result<bool> {
+        // 安装器替换拓展目录时，旧目录移走到新目录就位之间的空隙不是卸载。
+        let _guard = self.lock_for_update()?;
+        let (source, name) = key.split_once(':').context("dsh 插件所属拓展来源无效")?;
+        let directory = match source {
+            "user" => &self.user_dir,
+            "builtin" => &self.builtin_dir,
+            crate::bundled_extensions::BUNDLED_SOURCE => self.bundled_dir.as_ref().context("未配置随附拓展目录")?,
+            _ => anyhow::bail!("dsh 插件所属拓展来源无效"),
+        };
+        if std::path::Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) || name.contains(['\\', '/', ':']) {
+            anyhow::bail!("dsh 插件所属拓展目录名无效");
+        }
+        let root = directory.join(name);
+        if !package::entry_exists(&root.join(EXTENSION_MANIFEST_FILE))? {
+            return Ok(true);
+        }
+        let package = load_extension_package(&root);
+        if let Some(error) = package.error {
+            anyhow::bail!("拓展 {key} 暂时不可用，已保留 dsh 插件设置：{error}");
+        }
+        Ok(package.dsh.is_none())
     }
 
     /// 内置拓展的停用 / 顶替状态：`{ disabled: [id], replacedBy: { id: 拓展 key } }`。
@@ -1980,6 +2078,9 @@ impl UserScriptManager {
         let mut scripts = Vec::new();
         self.append_scripts("builtin", &self.builtin_dir, config, &mut scripts)?;
         if let Some(bundled) = &self.bundled_dir {
+            if self.materialize_bundled {
+                crate::bundled_extensions::ensure_materialized(bundled);
+            }
             self.append_scripts(crate::bundled_extensions::BUNDLED_SOURCE, bundled, config, &mut scripts)?;
         }
         self.append_scripts("user", &self.user_dir, config, &mut scripts)?;
@@ -2216,6 +2317,21 @@ pub fn extension_tool_public_name(extension_id: &str, tool: &str) -> String {
     format!("{extension_id}__{tool}")
 }
 
+pub(crate) enum ExtensionHttpTarget {
+    Key(String),
+    Missing,
+    Conflict,
+}
+
+#[derive(Default)]
+pub(crate) struct GatewaySnapshot {
+    pub request: Vec<(String, ExtensionGatewayMiddleware)>,
+    pub error: Vec<(String, ExtensionGatewayMiddleware)>,
+    pub response: Vec<(String, ExtensionGatewayMiddleware)>,
+    pub replaces: Vec<(String, String)>,
+    pub post_execute: Vec<(String, ExtensionHook)>,
+}
+
 /// 拓展声明的一条网关请求中间件（codexpp.json 的 `gateway.request[]`）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExtensionGatewayMiddleware {
@@ -2293,18 +2409,14 @@ pub(crate) fn default_user_script_manager_for_settings(settings_path: PathBuf) -
         .map(|path| path.join("user_scripts"))
         .unwrap_or_else(|| PathBuf::from("user_scripts"));
     let bundled_dir = config_dir.join("bundled_extensions");
-    let manager = UserScriptManager::new(builtin_dir, config_dir.join("user_scripts"), config_dir.join("user_scripts.json"))
+    let mut manager = UserScriptManager::new(builtin_dir, config_dir.join("user_scripts"), config_dir.join("user_scripts.json"))
         .with_settings_path(settings_path.clone())
         .with_bundled_dir(bundled_dir.clone());
+    manager.materialize_bundled = true;
+    crate::bundled_extensions::ensure_materialized(&bundled_dir);
     // 每个进程第一次用到时写出官方拓展包、迁移旧的内置桌宠 / 打字特效 / 背景图 / 用量状态栏 / 请求状态条设置；失败只记日志，不影响别的拓展。
-    static BUNDLED_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    BUNDLED_READY.get_or_init(|| {
-        if let Err(error) = crate::bundled_extensions::materialize(&bundled_dir) {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "bundled_extensions.materialize_failed",
-                json!({ "error": format!("{error:#}") }),
-            );
-        }
+    static BUNDLED_MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    BUNDLED_MIGRATED.get_or_init(|| {
         let settings = crate::settings::SettingsStore::new(settings_path).load().unwrap_or_default();
         if let Err(error) = manager.migrate_bundled_agent_pet(&settings) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -2942,6 +3054,38 @@ fn collect_package_files(
         }
         files.push(json!({ "path": relative, "size": size, "content": content }));
     }
+}
+
+/// 创作、安装、发布都以实际加载器为准，并检查运行时才会读取的包内文件。校验时不启动任何程序。
+pub(crate) fn validate_extension_package(directory: &std::path::Path, id: &str) -> anyhow::Result<()> {
+    let package = load_extension_package(directory);
+    if let Some(error) = package.error {
+        anyhow::bail!("拓展包校验失败：{error}");
+    }
+    anyhow::ensure!(package.id == id, "拓展包校验失败：清单 id 与 {id} 不一致");
+    let root = package.root.context("拓展包校验失败：无法解析拓展目录")?;
+    if let Some(page) = package.claude_desktop.and_then(|declaration| declaration.page) {
+        for path in page.scripts.iter().chain(&page.styles) {
+            let file = resolve_package_path(&root, path)?;
+            anyhow::ensure!(file.is_file(), "Claude Desktop 入口 {path} 必须是文件");
+        }
+    }
+    for server in package.codex.mcp_servers {
+        let Some(entry) = server.spec.get("command").and_then(Value::as_str)
+            .and_then(|command| command.strip_prefix("${extensionDir}/"))
+            .filter(|entry| !entry.contains("${"))
+        else {
+            continue;
+        };
+        let file = resolve_package_path(&root, entry)?;
+        anyhow::ensure!(file.is_file(), "MCP 命令 {entry} 必须是文件");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(file.metadata()?.permissions().mode() & 0o100 != 0, "MCP 命令 {entry} 缺少执行权限");
+        }
+    }
+    Ok(())
 }
 
 fn load_extension_package(directory: &std::path::Path) -> ExtensionPackage {
@@ -3854,6 +3998,21 @@ fn config_from_object(raw: &Map<String, Value>) -> UserScriptConfig {
 }
 
 pub fn market_script_filename(id: &str) -> String {
+    // 保留常用 id 的路径。其余 id 用旧版绝不会生成的前缀，兼容大小写不敏感的文件系统。
+    if !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, b'-' | b'_'))
+    {
+        return format!("market-{id}.js");
+    }
+    encoded_market_filename(id)
+}
+
+fn encoded_market_filename(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("market-~{:x}.js", Sha256::digest(id.as_bytes()))
+}
+
+fn legacy_market_filename(id: &str) -> String {
     let sanitized = sanitize_market_id(id);
     format!(
         "market-{}.js",

@@ -24,7 +24,7 @@ import {
   truncateSessionDeletePreview,
 } from "./app-support";
 import { appConfirm } from "./app-dialog";
-import { sessionDeleteSucceeded } from "./AgentSessions";
+import { invalidateCodexSessions, sessionDeleteSucceeded } from "./session-list-cache";
 import type { AppCore } from "./app-core";
 
 export type SessionManagementDeps = Pick<AppCore, "run" | "call" | "showResultNotice" | "setSettings" | "setSettingsForm" | "showNotice"> & {
@@ -38,6 +38,8 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     resolve: (selectedIds: string[] | null) => void;
   } | null>(null);
   const [localSessions, setLocalSessions] = useState<LocalSessionsResult | null>(null);
+  const [recentWeixinSessions, setRecentWeixinSessions] = useState<LocalSession[]>([]);
+  const weixinSessionRequest = useRef(0);
   const [sessionReadError, setSessionReadError] = useState("");
   const sessionsVisibleRef = useRef(sessionsVisible);
   sessionsVisibleRef.current = sessionsVisible;
@@ -96,6 +98,27 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
   // 组内与管理抽屉的读取不会更新主列表或记住的筛选。
   const listSessionSourcePage = (offset: number, limit: number, filter: LocalSessionFilter) =>
     call<LocalSessionsResult>("list_local_sessions", { request: { offset, limit, ...filter } });
+
+  // 微信的目录选择器只取最近活跃会话，独立于管理页的分页、来源组和待发送的搜索。
+  const refreshRecentWeixinSessions = async () => {
+    const request = ++weixinSessionRequest.current;
+    setRecentWeixinSessions([]);
+    try {
+      const page = await listSessionSourcePage(0, 50, { query: "", archived: false, sourceGroupKey: null });
+      if (request !== weixinSessionRequest.current) return;
+      setRecentWeixinSessions(page.sessions ?? []);
+      if (!isSuccessStatus(page.status)) showNotice(t("读取会话失败"), page.message, "failed");
+    } catch (error) {
+      if (request === weixinSessionRequest.current) showNotice(t("读取会话失败"), stringifyError(error), "failed");
+    }
+  };
+
+  const refreshChangedSessions = () => {
+    invalidateCodexSessions();
+    const offset = localSessionsRef.current?.offset ?? 0;
+    setLocalSessions(null);
+    return refreshLocalSessions(true, offset);
+  };
 
   const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
     const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
@@ -163,7 +186,7 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     } catch (error) {
       message = stringifyError(error);
     }
-    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    const refreshed = await refreshChangedSessions();
     const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
     showNotice(t("撤销删除"), error ? `${message}\n${error}` : message, restored && !error ? "ok" : "failed", restored ? undefined : undoDeleteAction(token));
   };
@@ -190,8 +213,8 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     if (!confirmed) return false;
     const result = await run(() => requestDeleteLocalSession(session));
     const deleted = !!result && sessionDeleteSucceeded(result.status);
+    const refreshed = await refreshChangedSessions();
     if (result) {
-      const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
       const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
       showNotice(t("会话删除"), error ? `${result.message}\n${error}` : result.message, deleted && !error ? "ok" : "failed", undoDeleteAction(result.undo_token));
     }
@@ -218,7 +241,7 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
     const result = await run(() => call<DeleteLocalSessionsResult>("delete_local_sessions", {
       request: { sessions: uniqueSessions.map((session) => ({ sessionId: session.id, title: session.title, dbPath: session.dbPath })) },
     }));
-    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    const refreshed = await refreshChangedSessions();
     if (result) {
       const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
       showNotice(t("批量删除会话"), error ? `${result.message}\n${error}` : result.message, error ? "failed" : result.status, undoDeleteAction(result.undoToken));
@@ -242,7 +265,7 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
       request: { sessions: uniqueSessions, archived },
     }));
     if (result) showNotice(archived ? t("归档会话") : t("取消归档会话"), result.message, result.status);
-    await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    await refreshChangedSessions();
     if (!result?.succeeded) return false;
     return result.succeeded === uniqueSessions.length ? true : result.succeededIds ?? false;
   };
@@ -250,6 +273,9 @@ export function useSessionManagement({ run, call, showResultNotice, setSettings,
   return {
     localSessionsRef,
     refreshLocalSessions,
+    refreshChangedSessions,
+    recentWeixinSessions,
+    refreshRecentWeixinSessions,
     selectSessionIndexCleanupCandidates,
     listProjectSessions,
     deleteLocalSession,

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
+#[cfg(windows)]
 const WINDOWS_USER_ENV_KEY: &str = "Environment";
 
 /// 记录本进程内已被逻辑清除的冲突环境变量名，避免在多线程 Tauri 进程中调用
@@ -239,17 +240,11 @@ fn timestamp_millis() -> u128 {
 
 #[cfg(windows)]
 fn detect_user_env_conflicts(active_credentials: &[String]) -> Vec<EnvConflict> {
-    crate::windows_integration::read_current_user_string_values(WINDOWS_USER_ENV_KEY)
+    let pairs = crate::windows_integration::read_current_user_string_values(WINDOWS_USER_ENV_KEY)
         .unwrap_or_default()
         .into_iter()
-        .map(|(name, value)| (name, value.unwrap_or_default()))
-        .pipe(|pairs| {
-            detected_env_conflicts_from_pairs_except(
-                pairs,
-                EnvConflictSource::User,
-                active_credentials,
-            )
-        })
+        .map(|(name, value)| (name, value.unwrap_or_default()));
+    detected_env_conflicts_from_pairs_except(pairs, EnvConflictSource::User, active_credentials)
 }
 
 #[cfg(not(windows))]
@@ -267,14 +262,6 @@ fn remove_user_env_value(name: &str) -> anyhow::Result<bool> {
 fn remove_user_env_value(_name: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
-
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
-    }
-}
-
-impl<T> Pipe for T {}
 
 #[cfg(test)]
 mod tests {

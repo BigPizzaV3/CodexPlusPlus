@@ -154,10 +154,27 @@ fn string_list(items: &[Value]) -> Option<Vec<String>> {
     items.iter().map(|item| item.as_str().map(str::to_string)).collect()
 }
 
-/// 把启用中拓展的 preload 脚本包成一段新文档脚本：每个拓展各自 try/catch，抛错记进
-/// `window.__codexPlusPreloadErrors`，不影响别的拓展与 Codex 自己的脚本。脚本里能读 `codexPlusPreload`
-/// （`{ id, key, config }`）。没有时返回 None。
+/// 聚合接口供只能求值一段源码的调用方使用。每个脚本独立解析，语法错误也能归到相应拓展。
 pub fn preload_document_script(entries: &[(String, String, Value, Vec<PathBuf>)]) -> Option<String> {
+    let blocks = preload_blocks(entries, true);
+    (!blocks.is_empty()).then(|| blocks.join("\n"))
+}
+
+/// CDP 会逐个编译并登记这些静态脚本。刷新时无需 eval 或 Function，兼容禁用动态求值的页面。
+pub fn preload_document_scripts(entries: &[(String, String, Value, Vec<PathBuf>)]) -> Vec<String> {
+    preload_blocks(entries, false)
+}
+
+const PRELOAD_PREFIX: &str = "// Codex++ preload ";
+
+pub(crate) fn preload_parse_failure(script: &str) -> Option<String> {
+    let key = script.strip_prefix(PRELOAD_PREFIX)?.lines().next()?;
+    let key = serde_json::from_str::<String>(key).ok()?;
+    let failure = json!({ "key": key, "error": "preload 脚本语法错误" });
+    Some(format!("(window.__codexPlusPreloadErrors ||= []).push({failure});"))
+}
+
+fn preload_blocks(entries: &[(String, String, Value, Vec<PathBuf>)], aggregate: bool) -> Vec<String> {
     let mut blocks = Vec::new();
     for (key, id, config, scripts) in entries {
         for path in scripts {
@@ -165,12 +182,18 @@ pub fn preload_document_script(entries: &[(String, String, Value, Vec<PathBuf>)]
                 continue;
             };
             let meta = json!({ "key": key, "id": id, "config": config });
+            let run = if aggregate {
+                format!("new Function('codexPlusPreload', {})(meta);", json!(source))
+            } else {
+                format!("(function(codexPlusPreload) {{\n{source}\n}})(meta);")
+            };
             blocks.push(format!(
-                "(() => {{ const codexPlusPreload = Object.freeze({meta}); try {{\n{source}\n}} catch (error) {{ (window.__codexPlusPreloadErrors ||= []).push({{ key: codexPlusPreload.key, error: String(error?.stack || error?.message || error) }}); }} }})();"
+                "{PRELOAD_PREFIX}{}\n(() => {{ const meta = Object.freeze({meta}); try {{ {run} }} catch (error) {{ (window.__codexPlusPreloadErrors ||= []).push({{ key: meta.key, error: String(error?.stack || error?.message || error) }}); }} }})();",
+                json!(key)
             ));
         }
     }
-    (!blocks.is_empty()).then(|| blocks.join("\n"))
+    blocks
 }
 
 /// 启动前后脚本的运行器：import 拓展脚本，调用默认导出（或 `before` / `after` 具名导出），结果写回 stdout。

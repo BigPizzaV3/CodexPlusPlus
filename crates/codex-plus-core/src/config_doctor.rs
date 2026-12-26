@@ -135,18 +135,45 @@ pub fn settings_path() -> PathBuf {
     crate::paths::default_app_state_dir().join(CONFIG_FILE)
 }
 
-/// 读不到或格式坏了都当默认值：体检配置坏掉不该让管理器起不来。
+/// 本地规则离线运行时允许跳过不可用的 AI 配置。编辑和发起 AI 请求须使用带版本的读取。
 pub fn load_settings(path: &Path) -> DoctorSettings {
-    std::fs::read_to_string(path)
+    load_settings_with_revision(path).map(|(settings, _)| settings).unwrap_or_default()
+}
+
+pub fn load_settings_with_revision(path: &Path) -> anyhow::Result<(DoctorSettings, String)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DoctorSettings::default(), crate::settings::settings_revision(None)));
+        }
+        Err(error) => anyhow::bail!("读取 AI 体检配置失败：{error}"),
+    };
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    // serde 也能按字段顺序解析数组。配置仅接受对象，错误不得回显字段内容。
+    let settings = serde_json::from_slice::<DoctorSettings>(json)
         .ok()
-        .and_then(|text| serde_json::from_str::<DoctorSettings>(&text).ok())
-        .unwrap_or_default()
+        .filter(|_| json.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'))
+        .ok_or_else(|| anyhow::anyhow!("AI 体检配置格式异常，请修复 config-doctor.json 后重新加载。"))?;
+    Ok((settings, crate::settings::settings_revision(Some(&bytes))))
 }
 
 pub fn save_settings(path: &Path, settings: &DoctorSettings) -> anyhow::Result<()> {
-    let text = serde_json::to_string_pretty(settings)?;
-    crate::settings::atomic_write_secret(path, format!("{text}\n").as_bytes())?;
-    Ok(())
+    let (_, revision) = load_settings_with_revision(path)?;
+    save_settings_if_current(path, settings, &revision).map(drop)
+}
+
+pub fn save_settings_if_current(
+    path: &Path,
+    settings: &DoctorSettings,
+    expected_revision: &str,
+) -> anyhow::Result<String> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    let (_, revision) = load_settings_with_revision(path)?;
+    anyhow::ensure!(revision == expected_revision, "AI 体检配置已更新，请重新加载后再保存。");
+    let mut bytes = serde_json::to_vec_pretty(settings)?;
+    bytes.push(b'\n');
+    crate::settings::atomic_write_secret(path, &bytes)?;
+    Ok(crate::settings::settings_revision(Some(&bytes)))
 }
 
 // ───────────────────────── 预设 ─────────────────────────
@@ -1347,8 +1374,7 @@ pub struct DoctorSources {
 pub fn current_source(backend: &BackendSettings, home: &Path) -> CurrentSource {
     let model = std::fs::read_to_string(home.join("config.toml"))
         .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|document| document.get("model").and_then(|item| item.as_str()).map(str::to_string))
+        .map(|text| crate::model_catalog::effective_config_model(&text))
         .unwrap_or_default();
     let profile = active_profile(backend).name;
     let available = !model.trim().is_empty();
@@ -1412,6 +1438,10 @@ async fn run_ai_current(settings: &DoctorSettings, snapshot: &Value) -> AiReport
         "maxOutputTokens": 1200,
     });
     match crate::extension_llm::complete(&params).await {
+        Ok(reply) if reply["incomplete"] == true => {
+            let reason = reply["incompleteReason"].as_str().unwrap_or("incomplete");
+            AiReport::failed(format!("当前供应商的回复未完成（{reason}）。"), settings, started.elapsed().as_millis() as u64)
+        }
         Ok(reply) => {
             let text = reply.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
             let model = reply.get("model").and_then(Value::as_str).unwrap_or_default().to_string();

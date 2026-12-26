@@ -92,6 +92,7 @@ export type RequestSignals = {
 
 export type DynamicRoutingPanelProps = {
   availableModels: Array<{ value: string; label: string }>;
+  groupsForAgents?: (scope: string[]) => Array<{ value: string; label: string }>;
   agents: Array<{ id: string; label: string }>;
   notify?: (title: string, message: string, status?: Status) => void | Promise<void>;
   onSaved?: () => void;
@@ -278,11 +279,8 @@ function ModelTargetPicker({
   size?: "sm" | "md";
 }) {
   const knownSet = useMemo(() => new Set(availableModels.map((item) => item.value)), [availableModels]);
-  const [customMode, setCustomMode] = useState(() => Boolean(value) && !knownSet.has(value));
-
-  useEffect(() => {
-    if (value && !knownSet.has(value)) setCustomMode(true);
-  }, [value, knownSet]);
+  const [customInput, setCustomInput] = useState(false);
+  const customMode = customInput || (Boolean(value) && !knownSet.has(value));
 
   const options = useMemo<AppSelectOption<string>[]>(() => {
     const list: AppSelectOption<string>[] = availableModels.map((item) => ({
@@ -321,9 +319,9 @@ function ModelTargetPicker({
         menuWidth={300}
         onChange={(picked) => {
           if (picked === CUSTOM_MODEL_SENTINEL) {
-            setCustomMode(true);
+            setCustomInput(true);
           } else {
-            setCustomMode(false);
+            setCustomInput(false);
             onChange(picked);
           }
         }}
@@ -403,6 +401,7 @@ function RuleEditorModal({
   isNew,
   presetHint,
   availableModels,
+  groupsForAgents,
   agents,
   busy,
   onSave,
@@ -412,6 +411,7 @@ function RuleEditorModal({
   isNew: boolean;
   presetHint?: string;
   availableModels: Array<{ value: string; label: string }>;
+  groupsForAgents: DynamicRoutingPanelProps["groupsForAgents"];
   agents: Array<{ id: string; label: string }>;
   busy: boolean;
   onSave: (next: DynamicRouteRule) => void;
@@ -425,6 +425,7 @@ function RuleEditorModal({
   );
   const [targetModel, setTargetModel] = useState(rule.targetModel);
   const [selectedAgents, setSelectedAgents] = useState<string[]>(rule.agents);
+  const targets = useMemo(() => [...(groupsForAgents?.(selectedAgents) ?? []), ...availableModels], [groupsForAgents, selectedAgents, availableModels]);
   const [sourceModelsText, setSourceModelsText] = useState(rule.sourceModels.join(", "));
 
   const normalizedCondition = useMemo<DynamicRouteCondition>(() => {
@@ -637,7 +638,7 @@ function RuleEditorModal({
             <span>{t("目标模型")}</span>
             <ModelTargetPicker
               ariaLabel={t("目标模型")}
-              availableModels={availableModels}
+              availableModels={targets}
               onChange={setTargetModel}
               placeholder={t("例如 provider/model 或 group/fast")}
               value={targetModel}
@@ -688,7 +689,7 @@ function RuleEditorModal({
 
 /* —————————————— 主面板组件 —————————————— */
 
-export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }: DynamicRoutingPanelProps) {
+export function DynamicRoutingPanel({ availableModels, groupsForAgents, agents, notify, onSaved }: DynamicRoutingPanelProps) {
   const [settings, setSettings] = useState<DynamicRoutingSettings | null>(null);
   const [intentDraft, setIntentDraft] = useState<IntentRouterConfig>(EMPTY_SETTINGS.intent);
   const [busy, setBusy] = useState<string | null>(null);
@@ -729,6 +730,9 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
     for (const item of availableModels) map.set(item.value, item.label);
     return map;
   }, [availableModels]);
+  const targetLabelFor = (model: string, scope: string[]) =>
+    modelLabelMap.get(model) ?? groupsForAgents?.(scope).find(option => option.value === model)?.label ?? model;
+  const intentTargets = useMemo(() => [...(groupsForAgents?.(intentDraft.agents) ?? []), ...availableModels], [groupsForAgents, intentDraft.agents, availableModels]);
 
   const agentLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -1039,7 +1043,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
           ) : (
             currentSettings.rules.map((rule, index) => {
               const summary = formatConditionSummary(rule.condition);
-              const targetLabel = modelLabelMap.get(rule.targetModel) ?? rule.targetModel;
+              const targetLabel = targetLabelFor(rule.targetModel, rule.agents);
               const agentScopeText =
                 rule.agents.length === 0
                   ? t("全部 Agent")
@@ -1227,7 +1231,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
                         <strong>{dryResult.matched.ruleName || dryResult.matched.ruleId}</strong>
                         <span className="dr-target-pill">
                           <ArrowRight aria-hidden="true" className="h-3 w-3" />
-                          <span>{modelLabelMap.get(dryResult.matched.targetModel) ?? dryResult.matched.targetModel}</span>
+                          <span>{targetLabelFor(dryResult.matched.targetModel, dryAgent ? [dryAgent] : [])}</span>
                         </span>
                       </div>
                       <small className="gw-muted">{tf("路由原因：{0}", [dryResult.matched.reason])}</small>
@@ -1272,7 +1276,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
                 <span>{t("分类器模型")}</span>
                 <ModelTargetPicker
                   ariaLabel={t("分类器模型")}
-                  availableModels={availableModels}
+                  availableModels={intentTargets}
                   disabled={busy !== null}
                   onChange={(classifierModel) => setIntentDraft((prev) => ({ ...prev, classifierModel }))}
                   placeholder={t("推荐使用低延迟轻量模型")}
@@ -1368,7 +1372,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
                       />
                       <ModelTargetPicker
                         ariaLabel={t("意图目标模型")}
-                        availableModels={availableModels}
+                        availableModels={intentTargets}
                         disabled={busy !== null}
                         onChange={(targetModel) => updateIntentRoute(index, { targetModel })}
                         placeholder={t("目标模型")}
@@ -1429,6 +1433,7 @@ export function DynamicRoutingPanel({ availableModels, agents, notify, onSaved }
         <RuleEditorModal
           agents={agents}
           availableModels={availableModels}
+          groupsForAgents={groupsForAgents}
           busy={busy === "rule-save"}
           isNew={editorState.isNew}
           onCancel={() => setEditorState(null)}

@@ -572,3 +572,74 @@ fn target_agent_metadata_serde_and_env_paths() {
         opencode_dir.join("AGENTS.md")
     );
 }
+
+#[test]
+fn stale_preset_cannot_overwrite_recreate_delete_or_apply_changed_content() {
+    use codex_plus_core::prompt_presets::{
+        apply_preset_if_current_at, delete_preset_if_current_at, upsert_preset_if_current_at,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prompt-presets.json");
+    let agent_file = dir.path().join("AGENTS.md");
+    let mut input = PromptPresetInput {
+        name: "原稿".into(),
+        content: "first".into(),
+        ..Default::default()
+    };
+    let old = upsert_preset_at(&path, input.clone()).unwrap();
+    input.id = Some(old.id.clone());
+    input.name = "改名".into();
+    let mut store = load_store_at(&path).unwrap();
+    store.presets[0].content = "second".into();
+    save_store_at(&path, &store).unwrap();
+    let revised = fs::read(&path).unwrap();
+
+    assert!(upsert_preset_if_current_at(&path, input.clone(), Some(&old)).is_err());
+    assert!(delete_preset_if_current_at(&path, &old.id, Some(&old)).is_err());
+    assert!(apply_preset_if_current_at(
+        PromptTargetAgent::Codex, &agent_file, &path, Some(&old.id), Some(&old),
+    ).is_err());
+    assert!(!agent_file.exists());
+    assert_eq!(fs::read(&path).unwrap(), revised);
+    assert!(delete_preset_if_current_at(&path, &old.id, Some(&store.presets[0])).unwrap());
+    assert!(upsert_preset_if_current_at(&path, input, Some(&old)).is_err());
+    assert!(load_store_at(&path).unwrap().presets.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn preset_library_failure_restores_agent_file_including_absent_and_clear() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (existing, clear) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("prompt-presets.json");
+        let file = dir.path().join("AGENTS.md");
+        if existing {
+            fs::write(&file, "user instructions\r\n").unwrap();
+        }
+        let preset = upsert_preset_at(&path, PromptPresetInput {
+            name: "demo".into(), content: "managed".into(), ..Default::default()
+        }).unwrap();
+        if clear {
+            apply_preset_to_agent_at(PromptTargetAgent::Codex, &file, &path, Some(&preset.id)).unwrap();
+        }
+        let before = fs::read(&file).ok();
+        let library = fs::read(&path).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create_new(state.join("write-probe")).is_ok() {
+            // 可绕过目录权限的容器环境不能用这个夹具模拟写失败。
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = apply_preset_to_agent_at(
+            PromptTargetAgent::Codex, &file, &path, (!clear).then_some(preset.id.as_str()),
+        );
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&file).ok(), before);
+        assert_eq!(fs::read(&path).unwrap(), library);
+    }
+}

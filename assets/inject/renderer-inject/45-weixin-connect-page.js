@@ -145,7 +145,7 @@
       if (generation !== state.qrGeneration || !document.querySelector("[data-codex-weixin-panel]")) return;
       let next;
       try {
-        next = await codexPlusWeixinRequest("qrStatus");
+        next = await codexPlusWeixinRequest("qrStatus", { qrGeneration: result.qrGeneration });
       } catch (error) {
         if (generation !== state.qrGeneration) return;
         state.qr = null;

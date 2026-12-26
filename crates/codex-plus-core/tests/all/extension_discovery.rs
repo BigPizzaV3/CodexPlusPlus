@@ -122,6 +122,9 @@ fn latest_tag_prefers_highest_stable_semver() {
     assert_eq!(pick_latest_tag(["v1.2.0", "v1.10.0", "v1.9.9", "latest"]).as_deref(), Some("v1.10.0"));
     assert_eq!(pick_latest_tag(["v2.0.0-beta.1", "v1.0.0"]).as_deref(), Some("v1.0.0"));
     assert_eq!(pick_latest_tag(["v2.0.0-beta.1", "v2.0.0-beta.2"]).as_deref(), Some("v2.0.0-beta.2"));
+    assert_eq!(pick_latest_tag(["v2.0.0-rc.10", "v2.0.0-rc.9"]).as_deref(), Some("v2.0.0-rc.10"));
+    assert_eq!(pick_latest_tag(["v1.0.0-beta.8.20", "v1.0.0-beta.8.9", "v1.0.0-beta.7.rc"]).as_deref(), Some("v1.0.0-beta.8.20"));
+    assert_eq!(pick_latest_tag(["v1.0.0-10", "v1.0.0-rc.1"]).as_deref(), Some("v1.0.0-rc.1"));
     assert_eq!(pick_latest_tag(["1.0.0", "release"]), None);
 }
 
@@ -158,6 +161,12 @@ fn permissions_cover_every_capability_a_manifest_can_declare() {
         (json!({ "preload": { "scripts": ["early.js"], "reloadOnLaunch": true } }), "preload", json!(["early.js"])),
         (json!({ "preload": "early.js" }), "preload", json!(["early.js"])),
         (json!({ "renderer": ["main.js"] }), "renderer", json!(["main.js"])),
+        (json!({ "claudeDesktop": { "renderer": "main.js" } }), "claudeRenderer", json!(["main.js"])),
+        (json!({ "claudeDesktop": { "styles": ["ui.css"] } }), "claudeStyles", json!(["ui.css"])),
+        (json!({ "claudeDesktop": { "methods": ["refresh"] } }), "claudeMethods", json!(["refresh"])),
+        (json!({ "claudeDesktop": { "buttons": [{ "id": "review" }] } }), "claudeButtons", json!(["review"])),
+        (json!({ "claudeDesktop": { "tools": [{ "name": "count" }] } }), "claudeTools", json!(["count"])),
+        (json!({ "claudeDesktop": { "events": { "session.start": "init" } } }), "claudeEvents", json!(["session.start"])),
     ];
     // 什么都没声明时，每一项都是「空」；下面据此判断某项有没有被报出来。
     let empty = manifest_permissions(&json!({ "id": "x" }));
@@ -367,6 +376,134 @@ async fn listing_is_cached_and_falls_back_when_github_fails() {
 }
 
 #[test]
+fn installs_and_remixes_isolate_switches_and_source_settings() {
+    let root = tempdir().unwrap();
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path()).with_settings_path(root.path().join("settings.json"));
+    manager.set_claude_extensions_enabled(true).unwrap();
+    let stage = |token: &str, repo: &str| {
+        let staging = root.path().join(".extension_staging").join(token);
+        let package = staging.join("user/dual");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("codexpp.json"), json!({
+            "id": "dual", "version": token, "renderer": "main.js",
+            "claudeDesktop": {"renderer": "main.js"},
+            "config": {"sample": {"type": "string", "secret": true}}
+        }).to_string()).unwrap();
+        std::fs::write(package.join("main.js"), "// fixture").unwrap();
+        let state = store.load_state();
+        let digest = state.installs.get("dual").and_then(|record| record.package_digest.as_deref());
+        std::fs::write(staging.join("prepare.json"), json!({
+            "id": "dual", "version": token, "repo": repo, "localDigest": digest
+        }).to_string()).unwrap();
+    };
+    stage("v1", "alice/dual");
+    store.install(&manager, "v1", false, false).unwrap();
+    let first = manager.load_config();
+    assert!(!first.scripts["user:dual"] && !first.claude_scripts["user:dual"]);
+    assert!(manager.enabled_claude_page_packages().is_empty());
+    manager.update_extension_config("user:dual", json!({"sample":"fixture"}).as_object().unwrap()).unwrap();
+    manager.set_claude_script_enabled("user:dual", true).unwrap();
+    stage("v2", "Alice/dual");
+    store.install(&manager, "v2", false, false).unwrap();
+    let updated = manager.load_config();
+    assert!(!updated.scripts["user:dual"] && updated.claude_scripts["user:dual"]);
+    assert_eq!(updated.configs["user:dual"]["sample"], "fixture");
+    let remix = store.remix_local(&manager, "dual", None).unwrap();
+    let key = remix["key"].as_str().unwrap();
+    let cloned = manager.load_config();
+    assert!(!cloned.scripts[key] && !cloned.claude_scripts[key]);
+    let enabled = manager.enabled_claude_page_packages();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled[0].key, "user:dual");
+
+    // 旧版已装的包可能没有单独写入 Claude 开关，升级后沿用其生效值。
+    let mut legacy = cloned;
+    legacy.claude_scripts.remove("user:dual");
+    manager.save_config(&legacy).unwrap();
+    stage("legacy", "alice/dual");
+    store.install(&manager, "legacy", false, false).unwrap();
+    assert_eq!(manager.enabled_claude_page_packages().len(), 1);
+    stage("v3", "bob/dual");
+    store.install(&manager, "v3", false, true).unwrap();
+    assert!(!manager.load_config().configs.contains_key("user:dual"));
+    assert!(!manager.load_config().claude_scripts["user:dual"]);
+    assert!(manager.enabled_claude_page_packages().is_empty());
+    manager.update_extension_config("user:dual", json!({"sample":"second"}).as_object().unwrap()).unwrap();
+    // 目录移走后若无法清理来源记录，文件与已保存的配置一起恢复。
+    let state_path = root.path().join("extension_community.json");
+    let state = std::fs::read(&state_path).unwrap();
+    std::fs::write(&state_path, "{broken").unwrap();
+    assert!(manager.delete_user_script_with_trash("user:dual", &root.path().join("trash")).is_err());
+    assert!(manager.user_dir().join("dual/main.js").is_file());
+    assert_eq!(manager.load_config().configs["user:dual"]["sample"], "second");
+    std::fs::write(&state_path, state).unwrap();
+    manager.delete_user_script_with_trash("user:dual", &root.path().join("trash")).unwrap();
+    assert!(!manager.load_config().configs.contains_key("user:dual"));
+    stage("v4", "charlie/dual");
+    store.install(&manager, "v4", true, false).unwrap();
+    assert!(!manager.load_config().configs.contains_key("user:dual"));
+    assert_eq!(manager.enabled_claude_page_packages().len(), 1);
+}
+
+#[tokio::test]
+async fn disabled_community_survives_individual_bad_records_and_allows_switch_writes() {
+    let root = tempdir().unwrap();
+    let store = CommunityStore::new(root.path());
+    let server = MockServer::start().await;
+    let path = root.path().join("extension_community.json");
+    let raw = json!({"enabled":false,"installs":{
+        "bad": {"installedAt":"bad"},
+        "good": {"repo":"alice/good","version":"1","sha":SHA_V1,"installedAt":1}
+    }});
+    std::fs::write(&path, raw.to_string()).unwrap();
+    let listing = store.list(&endpoints(&server), &manager(root.path()), true).await;
+    assert_eq!(listing["enabled"], false);
+    assert!(listing["message"].as_str().unwrap().contains("bad"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(store.load_state().installs.contains_key("good"));
+    for enabled in [true, false] {
+        store.set_enabled(enabled).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["enabled"], enabled);
+        assert_eq!(saved["installs"], raw["installs"]);
+    }
+}
+
+#[test]
+fn renderer_only_update_requests_cleanup_of_previous_codex_resources() {
+    use std::fs;
+    let root = tempdir().unwrap();
+    let home = root.path().join("codex");
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let mut digest = None;
+    for version in ["1.0.0", "2.0.0"] {
+        let token = version.replace('.', "-");
+        let staging = root.path().join(".extension_staging").join(&token);
+        let candidate = staging.join("user/demo");
+        fs::create_dir_all(&candidate).unwrap();
+        let mut manifest = json!({"id": "demo", "version": version, "renderer": "renderer.js"});
+        if version == "1.0.0" {
+            manifest["mcpServers"] = json!({"docs": {"command": "demo"}});
+            manifest["instructions"] = json!("demo instructions");
+        }
+        fs::write(candidate.join("codexpp.json"), manifest.to_string()).unwrap();
+        fs::write(candidate.join("renderer.js"), "// demo").unwrap();
+        fs::write(staging.join("prepare.json"), json!({
+            "id": "demo", "repo": "alice/demo", "version": version, "localDigest": digest
+        }).to_string()).unwrap();
+        let result = store.install(&manager, &token, true, false).unwrap();
+        assert_eq!(result["hooks"], true);
+        digest = store.load_state().installs["demo"].package_digest.clone();
+        codex_plus_core::extension_codex::sync(&home, &manager, &manager.enabled_codex_assets().unwrap()).unwrap();
+        let installed = version == "1.0.0";
+        assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap().contains("demo-docs"), installed);
+        assert_eq!(fs::read_to_string(home.join("AGENTS.md")).unwrap().contains("demo instructions"), installed);
+    }
+}
+
+#[test]
 fn failed_install_record_preserves_package_switches_and_staging_for_retry() {
     use std::fs;
     let root = tempdir().unwrap();
@@ -418,6 +555,78 @@ fn failed_install_record_preserves_package_switches_and_staging_for_retry() {
         assert_eq!(manager.load_config().scripts.get("user:demo"), Some(&true));
         assert!(!update.exists());
     }
+}
+
+#[tokio::test]
+async fn compatibility_uses_the_selected_release_instead_of_an_unreleased_default_branch() {
+    let temp = tempdir().unwrap();
+    let manager = manager(temp.path());
+    let store = CommunityStore::new(temp.path());
+    let server = MockServer::start().await;
+    let endpoints = endpoints(&server);
+    let repo = "alice/notes";
+    let mut future = manifest("notes", "2.0.0");
+    future["engines"] = json!({"codexpp": ">=900.0.0"});
+    let stable = manifest("notes", "1.0.0");
+    for (url, body) in [
+        ("/search/repositories".to_owned(), json!({"items":[search_item(repo)],"total_count":1})),
+        (format!("/repos/{repo}"), search_item(repo)),
+        (format!("/raw/{repo}/main/codexpp.json"), future.clone()),
+        (format!("/repos/{repo}/releases/latest"), json!({"tag_name":"v1.0.0","assets":[]})),
+        (format!("/repos/{repo}/commits/v1.0.0"), json!({"sha":SHA_V1})),
+        (format!("/raw/{repo}/{SHA_V1}/codexpp.json"), stable.clone()),
+    ] {
+        Mock::given(method("GET")).and(path(url)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    }
+    let archive = Mock::given(method("GET")).and(path(format!("/codeload/{repo}/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes-v1", &stable)))
+        .mount_as_scoped(&server).await;
+    let direct = store.prepare(&endpoints, &manager, repo).await.unwrap();
+    assert_eq!(direct["version"], "1.0.0");
+    let listed = store.list(&endpoints, &manager, false).await;
+    assert_eq!(listed["entries"][0]["compatible"], true, "{listed}");
+    assert_eq!(listed["entries"][0]["version"], "1.0.0");
+    assert_eq!(listed["entries"][0]["defaultBranch"], "main");
+    let prepared = store.prepare(&endpoints, &manager, repo).await.unwrap();
+    assert_eq!(prepared["version"], "1.0.0");
+    drop(archive);
+    Mock::given(method("GET")).and(path(format!("/codeload/{repo}/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes-v1", &future))).mount(&server).await;
+    let error = store.prepare(&endpoints, &manager, repo).await.unwrap_err();
+    assert!(error.to_string().contains(">=900.0.0"), "{error:#}");
+}
+
+#[tokio::test]
+async fn incompatible_tag_source_cannot_disable_a_compatible_release_asset() {
+    let temp = tempdir().unwrap();
+    let manager = manager(temp.path());
+    let store = CommunityStore::new(temp.path());
+    let server = MockServer::start().await;
+    let endpoints = endpoints(&server);
+    let repo = "alice/notes";
+    let mut source = manifest("notes", "1.0.0");
+    source["engines"] = json!({"codexpp": ">=900.0.0"});
+    let asset = json!({
+        "name": asset_name("notes", "v1.0.0"),
+        "browser_download_url": format!("{}/assets/notes.zip", server.uri()),
+    });
+    for (url, body) in [
+        ("/search/repositories".to_owned(), json!({"items":[search_item(repo)],"total_count":1})),
+        (format!("/raw/{repo}/main/codexpp.json"), source.clone()),
+        (format!("/raw/{repo}/{SHA_V1}/codexpp.json"), source),
+        (format!("/repos/{repo}/releases/latest"), json!({"tag_name":"v1.0.0","assets":[asset]})),
+        (format!("/repos/{repo}/commits/v1.0.0"), json!({"sha":SHA_V1})),
+    ] {
+        Mock::given(method("GET")).and(path(url)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    }
+    Mock::given(method("GET")).and(path("/assets/notes.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("", &manifest("notes", "1.0.0"))))
+        .expect(1).mount(&server).await;
+    let listing = store.list(&endpoints, &manager, false).await;
+    assert_eq!(listing["entries"][0]["compatible"], true, "{listing}");
+    assert_eq!(listing["entries"][0]["engine"], Value::Null);
+    let prepared = store.prepare(&endpoints, &manager, repo).await.unwrap();
+    assert_eq!(prepared["fromAsset"], true);
 }
 
 #[tokio::test]
@@ -996,6 +1205,11 @@ fn remix_local_clones_independent_draft_with_prompt() {
     std::fs::write(src_dir.join("assets/pet.png"), b"pngdata").unwrap();
 
     let store = CommunityStore::new(dir.path());
+    let lock = dir.path().join("user_scripts.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    assert!(store.remix_local(&mgr, "demo-pet", None).is_err());
+    assert!(!mgr.user_dir().join("demo-pet-remix").exists());
+    std::fs::remove_dir(&lock).unwrap();
     let result = store.remix_local(&mgr, "demo-pet", Some("把桌宠换成我家橘猫")).unwrap();
     assert_eq!(result["id"], "demo-pet-remix");
     assert_eq!(result["sourceRepo"], "alice/codexpp-demo-pet");

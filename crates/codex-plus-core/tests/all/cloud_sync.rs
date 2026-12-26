@@ -1163,7 +1163,11 @@ fn restore_rejects_aliases_of_local_settings_even_when_only_restoring_presets() 
     let original = br#"{"codexGoalsEnabled":true}"#;
     fs::write(&path, original).unwrap();
     let mut scope = CloudSyncScope::default();
-    let mut bundle = collect_bundle_at(dir.path(), &path, "test", "fixture", &scope).unwrap();
+    let error = collect_bundle_at(dir.path(), &path, "test", "fixture", &scope).unwrap_err();
+    assert!(error.to_string().contains("路径冲突"));
+    let other = tempfile::tempdir().unwrap();
+    let mut bundle = collect_bundle_at(other.path(), &other.path().join("settings.json"), "test", "fixture", &scope).unwrap();
+    bundle.settings = Some(json!({"codexGoalsEnabled": true}));
     bundle.prompt_presets = Some(json!({"presets":[]}));
     for include_settings in [false, true] {
         scope.include_settings = include_settings;
@@ -1180,7 +1184,8 @@ fn restore_detects_duplicate_write_locks_before_taking_either_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
     let scope = CloudSyncScope::default();
-    let mut bundle = collect_bundle_at(dir.path(), &path, "test", "fixture", &scope).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut bundle = collect_bundle_at(other.path(), &other.path().join("settings.json"), "test", "fixture", &scope).unwrap();
     bundle.settings = Some(json!({}));
     bundle.prompt_presets = Some(json!({"presets":[]}));
     let lock = path.with_extension("json.lock");
@@ -1270,7 +1275,7 @@ async fn oversized_bundle_stops_before_remote_access_or_sync_record_changes() {
     let settings = root.join("settings.json");
     // 单文件未超限，打包后才超限。重复内容经 gzip 压缩后远小于信封上限。
     let padding = "a".repeat(MAX_DECOMPRESSED_BYTES - 32);
-    fs::write(&settings, format!(r#"{{"padding":"{padding}"}}"#)).unwrap();
+    fs::write(&settings, format!(r#"{{"codexAppPath":"{padding}"}}"#)).unwrap();
     drop(padding);
     for backend in [CloudSyncBackendKind::WebDav, CloudSyncBackendKind::S3] {
         let mut cfg = mock_sync_config(&server, backend);
@@ -1298,6 +1303,7 @@ async fn conditional_put_guards_creation_and_replacement_on_both_backends() {
         let root = dir.path();
         let settings = root.join("settings.json");
         let mut cfg = mock_sync_config(&server, backend);
+        fs::write(&settings, br#"{"codexGoalsEnabled":true}"#).unwrap();
         let remote = Arc::new(Mutex::new(None::<Vec<u8>>));
         let get = remote.clone();
         Mock::given(method("GET"))
@@ -1382,6 +1388,7 @@ async fn uploads_fail_closed_without_a_reliable_condition() {
                 .expect(if strong { 1 } else { 0 }).mount(&server).await;
             let before = cfg.clone();
             let settings = dir.path().join("settings.json");
+            seed_device_a(dir.path(), &settings);
             let err = push_at_with_iterations(dir.path(), &settings, &mut cfg, "pass", 100, &[])
                 .await.unwrap_err();
             assert!(err.to_string().contains(if strong { "条件上传" } else { "ETag" }), "{err:#}");
@@ -1444,5 +1451,230 @@ async fn restore_failure_rolls_back_settings_sidecars_and_sync_record() {
         if blocked != "cloud-sync.json" {
             assert_eq!(load_config_at(root).unwrap(), original);
         }
+    }
+}
+
+#[test]
+fn cloud_does_not_transfer_machine_permissions_bindings_or_active_prompt_ids() {
+    use codex_plus_core::cloud_sync::{apply_bundle_at, collect_bundle_at};
+    use codex_plus_core::gateway::store::AgentBinding;
+    use codex_plus_core::settings::NativeAuthSelection;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("settings.json");
+    let destination = dst.path().join("settings.json");
+    let scope = CloudSyncScope { preserve_local_paths: false, ..Default::default() };
+    let mut settings = BackendSettings::default();
+    settings.codex_goals_enabled = true;
+    settings.weixin_connect_enabled = true;
+    settings.weixin_connect_allow_outbound_attachments = true;
+    settings.weixin_connect_allow_from = "fixture-sender".into();
+    settings.native_auth_selection = Some(NativeAuthSelection::Account { account_ref: "other".into() });
+    fs::write(&source, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let local = SettingsStore::new(destination.clone());
+    let mut local_settings = local.load().unwrap();
+    local_settings.native_auth_selection = Some(NativeAuthSelection::None);
+    local_settings.weixin_connect_work_dir = "fixture-local".into();
+    local.save(&local_settings).unwrap();
+
+    let mut source_gateway = GatewaySettings::default();
+    source_gateway.body_capture = true;
+    source_gateway.otlp.enabled = true;
+    source_gateway.local_login_discovery = true;
+    source_gateway.bindings.insert("remote".into(), AgentBinding::default());
+    fs::write(src.path().join("gateway.json"), serde_json::to_vec(&source_gateway).unwrap()).unwrap();
+    let target = GatewayStore::at(dst.path().join("gateway.json"));
+    let mut previous = GatewaySettings::default();
+    previous.bindings.insert("opencode".into(), AgentBinding {
+        enabled: true, model: "local-only".into(), ..Default::default()
+    });
+    target.save(&previous).unwrap();
+
+    let presets = json!({
+        "presets": [{"id":"preset","name":"remote","content":"other text"}],
+        "activeByAgent": {"codex":"preset"},
+    });
+    fs::write(src.path().join("prompt-presets.json"), format!("\u{feff}{presets}")).unwrap();
+    let mut bundle = collect_bundle_at(src.path(), &source, "fixture", "fixture", &scope).unwrap();
+    let settings = bundle.settings.as_mut().unwrap();
+    for key in ["nativeAuthSelection", "weixinConnectEnabled", "weixinConnectAllowFrom", "weixinConnectWorkDir"] {
+        assert!(settings.get(key).is_none(), "{key}");
+    }
+    for key in ["bindings", "bodyCapture", "otlp", "localLoginDiscovery"] {
+        assert!(bundle.gateway.as_ref().unwrap().get(key).is_none(), "{key}");
+    }
+    assert!(bundle.prompt_presets.as_ref().unwrap().get("activeByAgent").is_none());
+
+    // 已有快照仍可能含有源设备的授权。
+    settings["weixinConnectEnabled"] = json!(true);
+    settings["weixinConnectAllowOutboundAttachments"] = json!(true);
+    settings["weixinConnectAllowFrom"] = json!("remote");
+    bundle.gateway = Some(serde_json::to_value(&source_gateway).unwrap());
+    bundle.prompt_presets = Some(presets);
+    apply_bundle_at(dst.path(), &destination, &bundle, &scope).unwrap();
+    let restored = local.load().unwrap();
+    assert_eq!(restored.native_auth_selection, Some(NativeAuthSelection::None));
+    assert!(restored.codex_goals_enabled);
+    assert!(!restored.weixin_connect_enabled);
+    assert!(!restored.weixin_connect_allow_outbound_attachments);
+    assert!(restored.weixin_connect_allow_from.is_empty());
+    assert_eq!(restored.weixin_connect_work_dir, "fixture-local");
+    let gateway = target.load().unwrap();
+    assert!(!gateway.body_capture && !gateway.otlp.enabled && !gateway.local_login_discovery);
+    assert_eq!(gateway.bindings, previous.bindings);
+    let library = codex_plus_core::prompt_presets::load_store_at(&dst.path().join("prompt-presets.json")).unwrap();
+    assert!(library.active_by_agent.is_empty());
+    assert_eq!(library.presets[0].content, "other text");
+}
+
+#[test]
+fn unrecognized_documents_never_replace_local_settings_or_providers() {
+    use codex_plus_core::cloud_sync::{apply_bundle_at, collect_bundle_at};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("settings.json");
+    let target = dst.path().join("settings.json");
+    let gateway = dst.path().join("gateway.json");
+    seed_device_a(dst.path(), &target);
+    let before = (fs::read(&target).unwrap(), fs::read(&gateway).unwrap());
+    let scope = CloudSyncScope::default();
+    let mut bundle = collect_bundle_at(src.path(), &source, "a", "a", &scope).unwrap();
+    for invalid in [json!({}), json!({"differentApp":true}), json!(["other"])] {
+        for file in [&source, &src.path().join("gateway.json")] {
+            fs::write(file, invalid.to_string()).unwrap();
+            assert!(collect_bundle_at(src.path(), &source, "a", "a", &scope).is_err());
+            fs::remove_file(file).unwrap();
+            bundle.settings = (file == &source).then(|| invalid.clone());
+            bundle.gateway = (file != &source).then(|| invalid.clone());
+            assert!(apply_bundle_at(dst.path(), &target, &bundle, &scope).is_err());
+            assert_eq!(fs::read(&target).unwrap(), before.0);
+            assert_eq!(fs::read(&gateway).unwrap(), before.1);
+        }
+    }
+}
+
+#[test]
+fn restore_hydrates_gateway_links_before_publishing_the_new_settings() {
+    use codex_plus_core::cloud_sync::{apply_bundle_at, collect_bundle_at};
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source = src.path().join("settings.json");
+    let target = dst.path().join("settings.json");
+    seed_device_a(src.path(), &source);
+    let scope = CloudSyncScope::default();
+    let bundle = collect_bundle_at(src.path(), &source, "a", "test", &scope).unwrap();
+    apply_bundle_at(dst.path(), &target, &bundle, &scope).unwrap();
+    // 直接核对落盘快照，避免把下次 load 时的自动修复误认为恢复成功。
+    let raw: Value = serde_json::from_slice(&fs::read(dst.path().join("gateway.json")).unwrap()).unwrap();
+    let linked = raw["providers"].as_array().unwrap().iter()
+        .find(|provider| provider["linkedCodexRelay"] == "alpha-relay").unwrap();
+    assert!(linked["relay"]["configContents"].as_str().unwrap().contains("alpha.example.com"));
+}
+
+#[test]
+fn collection_rejects_damaged_sidecars_provider_ids_and_aliases_of_the_publication_lock() {
+    use codex_plus_core::cloud_sync::collect_bundle_at;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let scope = CloudSyncScope::default();
+    let collect = || collect_bundle_at(dir.path(), &settings, "a", "test", &scope);
+    for (name, value) in [
+        ("settings.json", json!({"weixinConnectUnknown":true})),
+        ("settings.json", json!({"relayProfiles":[{"id":"one"},{"id":"one"}]})),
+        ("gateway.json", json!({"providers":[{"relay":{}}]})),
+        ("gateway.json", json!({"providers":[{"relay":{"id":"one"}},{"relay":{"id":"one"}}]})),
+        ("relay-proxies.json", json!({"one":123})),
+        ("relay-features.json", json!({"one":{"active":"yes"}})),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, value.to_string()).unwrap();
+        assert!(collect().is_err(), "{name}");
+        fs::remove_file(path).unwrap();
+    }
+    let lock = settings.with_extension("json.publish.lock");
+    fs::write(&lock, b"{}").unwrap();
+    fs::hard_link(lock, dir.path().join("relay-proxies.json")).unwrap();
+    assert!(collect().unwrap_err().to_string().contains("路径冲突"));
+}
+
+#[test]
+fn collection_waits_for_failed_setting_publication_to_roll_back() {
+    use codex_plus_core::cloud_sync::collect_bundle_at;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let store = SettingsStore::new(path.clone());
+    store.save(&store.load().unwrap()).unwrap();
+    let mut settings = store.load().unwrap();
+    let original = settings.codex_goals_enabled;
+    settings.codex_goals_enabled = !original;
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let result = store.save_with_commit(&settings, |_| {
+            scope.spawn(|| {
+                tx.send(collect_bundle_at(dir.path(), &path, "a", "a", &CloudSyncScope::default())).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            anyhow::bail!("模拟发布失败")
+        });
+        assert!(result.is_err());
+        let snapshot = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(snapshot.settings.unwrap()["codexGoalsEnabled"], original);
+    });
+}
+
+#[tokio::test]
+async fn interrupted_snapshot_cannot_replace_previous_and_stale_receipts_cannot_change_target() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings = root.join("settings.json");
+    fs::write(&settings, br#"{"codexGoalsEnabled":true}"#).unwrap();
+    let mut cfg = mock_sync_config(&server, CloudSyncBackendKind::WebDav);
+    cfg.ensure_device_identity();
+    save_config_at(root, &cfg).unwrap();
+    let mut newer = cfg.clone();
+    newer.webdav.remote_path = "changed.enc".into();
+    newer.scope.include_settings = false;
+    let saved = newer.clone();
+    let target = root.to_owned();
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+    Mock::given(method("PUT")).respond_with(move |_: &Request| {
+        save_config_at(&target, &saved).unwrap();
+        ResponseTemplate::new(201)
+    }).expect(1).mount(&server).await;
+    let before = cfg.clone();
+    let error = push_at_with_iterations(root, &settings, &mut cfg, "pass", 100, &[]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("配置已更新"));
+    assert_eq!(cfg, before);
+    assert_eq!(load_config_at(root).unwrap(), newer);
+    for value in ["", "   \n", r#"{"sessionSourceRules":[]}"#] {
+        fs::write(&settings, value).unwrap();
+        assert!(push_at_with_iterations(root, &settings, &mut cfg, "pass", 100, &[]).await.is_err());
+    }
+    fs::remove_file(&settings).unwrap();
+    assert!(push_at_with_iterations(root, &settings, &mut cfg, "pass", 100, &[]).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(load_config_at(root).unwrap(), newer);
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_sidecar_and_its_backup_are_private_even_if_original_was_public() {
+    use codex_plus_core::cloud_sync::{apply_bundle_at, collect_bundle_at};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let path = dir.path().join("relay-proxies.json");
+    fs::write(&path, "{}").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let scope = CloudSyncScope::default();
+    let mut bundle = collect_bundle_at(dir.path(), &settings, "test", "test", &scope).unwrap();
+    bundle.relay_proxies = Some(json!({"test":"http://127.0.0.1:8080"}));
+    let report = apply_bundle_at(dir.path(), &settings, &bundle, &scope).unwrap();
+    for file in [path, Path::new(&report.backup_dir).join("relay-proxies.json")] {
+        assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

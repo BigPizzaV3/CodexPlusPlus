@@ -1,4 +1,6 @@
-use super::{Checkpoint, Counter, FileState, Observation, UsageEvent};
+#[cfg(test)]
+use super::UsageEvent;
+use super::{Checkpoint, Counter, FileState, Observation};
 use crate::usage_history::structured::append_guard::{AppendGuard, SAMPLE_BYTES};
 use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
@@ -502,6 +504,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn save(
         &mut self,
         source: &Path,
@@ -1196,6 +1199,7 @@ impl Store {
         Ok(changed == 1)
     }
 
+    #[cfg(test)]
     pub(super) fn observations(&self, source: &Path) -> Result<Vec<UsageEvent>> {
         let mut stmt = self.db.prepare(
             "SELECT o.event_id, s.session, o.payload FROM token_observations o

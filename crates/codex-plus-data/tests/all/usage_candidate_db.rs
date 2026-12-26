@@ -18,6 +18,87 @@ fn database(path: &Path, thread: Option<(&str, &Path)>) {
 fn rollout(path: &Path) {
     fs::write(path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":23},\"last_token_usage\":{\"input_tokens\":11,\"output_tokens\":12,\"total_tokens\":23},\"model_context_window\":1000000}}}\n").unwrap();
 }
+
+fn write_usage(path: &Path, id: &str, input: u64) {
+    let header = serde_json::json!({"type":"session_meta","payload":{"id":id}});
+    let event = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "last_token_usage":{"input_tokens":input,"output_tokens":0,"total_tokens":input},
+        "total_token_usage":{"input_tokens":input,"output_tokens":0,"total_tokens":input}
+    }}});
+    let bytes = format!("{header}\n{event}\n").into_bytes();
+    if path.extension().is_some_and(|e| e == "zst") {
+        fs::write(path, zstd::encode_all(bytes.as_slice(), 1).unwrap()).unwrap();
+    } else {
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn usage_refuses_foreign_headers_and_remote_hosts_then_recovers_the_local_compressed_file() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "12345678-1234-4234-8234-123456789012";
+    let dir = home.path().join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let foreign = dir.join("other.jsonl");
+    write_usage(&foreign, "other", 345);
+    let db = home.path().join("state_5.sqlite");
+    database(&db, Some((id, &foreign)));
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(home.path().join("backups")))
+        .with_codex_home(home.path());
+    let mut session = SessionRef::new(format!("local:{id}"), "").unwrap();
+    let check_empty = |session: &SessionRef| {
+        let history = adapter.codex_thread_usage_history(session);
+        let live = adapter.codex_thread_usage_live(session);
+        assert_eq!(history["status"], "failed");
+        assert_eq!(live["status"], "failed");
+        assert_eq!(history["history"], serde_json::json!([]));
+        assert_eq!(live["events"], serde_json::json!([]));
+    };
+    check_empty(&session);
+    let actual = dir.join(format!("rollout-x-{id}.jsonl.zst"));
+    write_usage(&actual, id, 75);
+    let check_own = |session: &SessionRef| {
+        let history = adapter.codex_thread_usage_history(session);
+        let live = adapter.codex_thread_usage_live(session);
+        assert_eq!(history["history"][0]["usage"]["inputTokens"], 75, "{history}");
+        assert_eq!(live["events"][0]["input_tokens"], 75, "{live}");
+    };
+    check_own(&session);
+    let relative = format!("sessions/rollout-x-{id}.jsonl");
+    Connection::open(&db).unwrap().execute("UPDATE threads SET rollout_path=?1", [relative]).unwrap();
+    check_own(&session);
+    session.host_id = Some("ssh:remote".into());
+    check_empty(&session);
+    session.host_id = Some("local".into());
+    fs::write(&actual, b"broken zstd").unwrap();
+    check_empty(&session);
+}
+
+#[test]
+fn usage_prefers_the_latest_verified_copy_across_seconds_and_milliseconds() {
+    let home = tempfile::tempdir().unwrap();
+    let first = home.path().join("first.db");
+    let second = home.path().join("second.db");
+    let old = home.path().join("old.jsonl");
+    let new = home.path().join("new.jsonl.zst");
+    write_usage(&old, "target", 55);
+    write_usage(&new, "target", 75);
+    database(&first, Some(("target", &old)));
+    database(&second, Some(("target", &new)));
+    Connection::open(&first).unwrap().execute_batch("ALTER TABLE threads ADD COLUMN updated_at INTEGER DEFAULT 10").unwrap();
+    Connection::open(&second).unwrap().execute_batch("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER DEFAULT 10001").unwrap();
+    let adapter = SQLiteStorageAdapter::new(&first, BackupStore::new(home.path().join("backups")))
+        .with_allowed_db_paths([second]);
+    let session = SessionRef::new("target", "").unwrap();
+    for expected in [75, 55] {
+        let history = adapter.codex_thread_usage_history(&session);
+        let live = adapter.codex_thread_usage_live(&session);
+        assert_eq!(history["history"][0]["usage"]["inputTokens"], expected);
+        assert_eq!(live["events"][0]["input_tokens"], expected);
+        Connection::open(&first).unwrap().execute("UPDATE threads SET updated_at=11", []).unwrap();
+    }
+}
+
 #[test]
 fn both_usage_routes_find_target_after_empty_or_other_thread_primary() {
     for other in [false, true] {

@@ -36,6 +36,8 @@ const MAX_PROMPT_CONTENT_BYTES: usize = 128 * 1024;
 const MAX_PROMPT_NAME_CHARS: usize = 120;
 const MAX_MCP_ID_LEN: usize = 128;
 const MAX_SLUG_LEN: usize = 100;
+// Skill 安装目录名还带有 "--" 和 64 位摘要，不能沿用仓库名称的长度限制。
+const MAX_SKILL_ID_LEN: usize = 255;
 const MAX_BRANCH_LEN: usize = 128;
 
 const VALID_MCP_AGENTS: &[&str] = &["codex", "claude", "grok"];
@@ -51,7 +53,7 @@ pub fn default_pending_resource_import_path() -> PathBuf {
 pub struct McpImportItem {
     pub id: String,
     pub toml_body: String,
-    /// `"stdio"` 或 `"http"`。
+    /// `"stdio"`、`"http"` 或 `"sse"`。
     pub transport: String,
     #[serde(default)]
     pub command: Option<String>,
@@ -72,16 +74,28 @@ pub struct McpImportItem {
 /// 只展示链接会用到的字段、环境变量名和请求头名，避免将原始表体交给弹窗。
 pub struct McpImportDetails {
     pub enabled: bool,
+    pub is_sse: bool,
     pub env_keys: BTreeSet<String>,
     pub header_keys: BTreeSet<String>,
     pub advanced_keys: Vec<String>,
     pub claude_skip_reason: Option<String>,
 }
 
+impl McpImportDetails {
+    pub fn skip_reason(&self, target: &str) -> Option<&str> {
+        match target {
+            "claude" => self.claude_skip_reason.as_deref(),
+            "codex" | "grok" if self.is_sse => Some("跳过此项，目标不支持 SSE"),
+            _ => None,
+        }
+    }
+}
+
 impl McpImportItem {
     /// 兼容旧 pending 文件。以实际写入的 TOML 为准，不能信任预览摘要或链接自报的状态。
     pub fn details(&self) -> anyhow::Result<McpImportDetails> {
         let form = parse_mcp_toml_body(&self.toml_body)?;
+        let fields = crate::mcp_config::json_unsupported_fields(&form)?;
         let extra: toml::Table = form.extra_toml.parse().context("MCP 高级配置格式无效")?;
         let mut env_keys = form
             .env
@@ -118,13 +132,6 @@ impl McpImportItem {
         {
             env_keys.insert(name.to_owned());
         }
-        let mut fields = extra.keys().cloned().collect::<Vec<_>>();
-        if !form.cwd.is_empty() {
-            fields.push("cwd".into());
-        }
-        if !form.startup_timeout_sec.is_empty() {
-            fields.push("startup_timeout_sec".into());
-        }
         let claude_skip_reason = if !form.enabled {
             Some("Claude Code 不支持导入停用项，将跳过并保留本机配置。".into())
         } else if !fields.is_empty() {
@@ -134,6 +141,7 @@ impl McpImportItem {
         };
         Ok(McpImportDetails {
             enabled: form.enabled,
+            is_sse: crate::agent_mcp::is_sse(&self.toml_body)?,
             env_keys,
             header_keys,
             advanced_keys: fields,
@@ -257,6 +265,13 @@ impl McpImportConfirmation {
         let ResourceImportRequest::Mcp(request) = pending.request else {
             return Err(PendingResourceImportChanged.into());
         };
+        let mut ids = BTreeSet::new();
+        for item in &request.items {
+            let id = validate_mcp_id(&item.id)?;
+            if id != item.id || !ids.insert(id) {
+                bail!("待导入的 MCP 服务器 ID 有空白或重名，请检查原链接。");
+            }
+        }
         if targets.is_empty()
             || targets.iter().enumerate().any(|(index, agent)| {
                 !VALID_MCP_AGENTS.contains(&agent.as_str()) || targets[..index].contains(agent)
@@ -321,7 +336,7 @@ impl McpImportConfirmation {
     }
 }
 
-/// 确认时 pending 文件已被新链接覆盖。
+/// 确认时待导入的内容或目标配置已经变化，需要重新查看预览。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingResourceImportChanged;
 
@@ -483,6 +498,26 @@ pub fn dismiss_pending_resource_import_matching_at(
     };
     clear_pending_resource_import_if_unchanged_at(path, fingerprint)?;
     load_pending_resource_import_with_fingerprint_at(path)
+}
+
+/// Skill 和提示词在同一把文件锁下复核指纹、保存数据、消费请求。
+/// 保存失败直接释放锁，原请求及其指纹可继续用于重试。网络下载等后续工作在锁外进行。
+pub fn commit_pending_resource_import_at<T>(
+    path: &Path,
+    fingerprint: &str,
+    save: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _lock = pending_lock(path)?;
+    let pending = load_pending_resource_import_with_fingerprint_at(path)?
+        .ok_or(PendingResourceImportChanged)?;
+    if pending.fingerprint != fingerprint
+        || matches!(pending.request, ResourceImportRequest::Mcp(_))
+    {
+        return Err(PendingResourceImportChanged.into());
+    }
+    let result = save()?;
+    clear_pending_resource_import_if_unchanged_at(path, fingerprint)?;
+    Ok(result)
 }
 
 /// 消费待确认导入：校验指纹一致后删除 pending 文件并返回请求；指纹不一致时报错且保留文件。
@@ -844,7 +879,7 @@ fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImpo
                 matched
             };
 
-            items.push(mcp_item_from_form(id, body, &form, warnings));
+            items.push(mcp_item_from_form(id, body, &form, warnings)?);
         }
 
         // 将未归属到具体条目的告警（例如已跳过项）附加到首条，避免信息丢失。
@@ -934,7 +969,7 @@ fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImpo
     }
 
     let toml_body = build_mcp_toml_body(&form)?;
-    let item = mcp_item_from_form(id, toml_body, &form, Vec::new());
+    let item = mcp_item_from_form(id, toml_body, &form, Vec::new())?;
 
     Ok(McpImportPayload {
         items: vec![item],
@@ -947,9 +982,10 @@ fn mcp_item_from_form(
     toml_body: String,
     form: &McpServerForm,
     mut warnings: Vec<String>,
-) -> McpImportItem {
+) -> anyhow::Result<McpImportItem> {
     let transport = match form.transport {
         McpTransport::Stdio => "stdio".to_string(),
+        McpTransport::Http if crate::agent_mcp::is_sse(&toml_body)? => "sse".to_string(),
         McpTransport::Http => "http".to_string(),
     };
     let command = (!form.command.trim().is_empty()).then(|| form.command.clone());
@@ -960,7 +996,7 @@ fn mcp_item_from_form(
         warnings.push("此服务器已标记为停用。Claude Code 将跳过此项并保留本机配置。".into());
     }
 
-    McpImportItem {
+    Ok(McpImportItem {
         id,
         toml_body,
         transport,
@@ -970,7 +1006,7 @@ fn mcp_item_from_form(
         env_keys,
         header_keys,
         warnings,
-    }
+    })
 }
 
 fn parse_mcp_args(raw: &str) -> anyhow::Result<Vec<String>> {
@@ -1070,7 +1106,7 @@ fn parse_skill_import(values: &BTreeMap<String, String>) -> anyhow::Result<Skill
         .filter(|value| !value.is_empty())
     {
         Some(raw_id) => {
-            validate_safe_slug(raw_id, "Skill ID")?;
+            validate_safe_slug(raw_id, "Skill ID", MAX_SKILL_ID_LEN)?;
             Some(raw_id.to_string())
         }
         None => None,
@@ -1183,14 +1219,14 @@ fn parse_and_validate_repo(raw: &str) -> anyhow::Result<(String, String)> {
     if parts.len() != 2 {
         bail!("Skill 仓库格式必须为 owner/name：{raw}");
     }
-    validate_safe_slug(parts[0], "Skill 仓库 owner")?;
-    validate_safe_slug(parts[1], "Skill 仓库名称")?;
+    validate_safe_slug(parts[0], "Skill 仓库 owner", MAX_SLUG_LEN)?;
+    validate_safe_slug(parts[1], "Skill 仓库名称", MAX_SLUG_LEN)?;
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
-fn validate_safe_slug(value: &str, label: &str) -> anyhow::Result<()> {
+fn validate_safe_slug(value: &str, label: &str, max_len: usize) -> anyhow::Result<()> {
     if value.is_empty()
-        || value.len() > MAX_SLUG_LEN
+        || value.len() > max_len
         || value.starts_with('.')
         || value.contains("..")
         || !value

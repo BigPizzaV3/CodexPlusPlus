@@ -28,7 +28,7 @@ function declaration(name: string): string {
 const transpile = (source: string) => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
 type Script = { key: string; enabled: boolean; status: string; error: string; manifestError: string };
-type Result = { status: string; message: string; settings: { revision: string }; user_scripts: { enabled: boolean; skip_next_start?: boolean; scripts: Script[] } };
+type Result = { status: string; message: string; settings: { revision: string }; user_scripts: { enabled?: boolean; skip_next_start?: boolean; scripts: Script[]; error?: string } };
 
 const script = (key: string, status: string, error = ""): Script => ({ key, enabled: status !== "disabled", status, error, manifestError: "" });
 const result = (scripts: Script[], extra: Partial<Result["user_scripts"]> = {}): Result => ({
@@ -40,6 +40,7 @@ function harness(actionNames: string[] = []) {
   const state: { settings: Result | null; market: unknown } = { settings: null, market: null };
   const responses = new Map<string, unknown>();
   const requests: string[] = [];
+  const notices: Result[] = [];
   const context = vm.createContext({
     useCallback: (callback: unknown) => callback,
     keepUserScriptRuntime,
@@ -58,14 +59,16 @@ function harness(actionNames: string[] = []) {
     inventorySequence: { current: 0 },
     setScriptMarket: (update: (previous: unknown) => unknown) => { state.market = update(state.market); },
     syncMarketInstalledState: (current: unknown) => current,
-    showResultNotice: () => {},
+    showResultNotice: (_title: string, value: Result) => notices.push(value),
   });
   vm.runInContext(transpile([
     declaration("setSettings"),
+    declaration("reportInventoryError"),
+    declaration("extensionChangeSaved"),
     ...actionNames.map(declaration),
     `Object.assign(globalThis, { ${["setSettings", ...actionNames].join(", ")} });`,
   ].join("\n")), context);
-  return { state, responses, requests, actions: context as unknown as Record<string, (...args: unknown[]) => Promise<unknown>> };
+  return { state, responses, requests, notices, actions: context as unknown as Record<string, (...args: unknown[]) => Promise<unknown>> };
 }
 
 const statuses = (settings: Result | null) => Object.fromEntries((settings?.user_scripts.scripts ?? []).map((item) => [item.key, item.status]));
@@ -107,6 +110,16 @@ test("切「下次启动跳过拓展」、保存拓展配置且原地生效：�
   assert.equal(await h.actions.setExtensionConfig("user:a", { color: "red" }, { merge: true }), true);
   assert.deepEqual(h.requests, ["set_user_scripts_skip_next_start", "set_extension_config", "update_extension_config_live"], "原地生效时不热重载");
   assert.deepEqual(statuses(h.state.settings), { "user:a": "loaded", "user:b": "loaded", "user:off": "disabled" });
+});
+
+test("拓展配置保存后资源同步失败时仍热更新页面并保留重试提示", async () => {
+  const h = harness(["setExtensionConfig"]);
+  const saved = { ...result([script("user:a", "not_loaded")]), status: "warning", message: "资源同步未完成" };
+  h.responses.set("set_extension_config", { ...saved, user_scripts: { ...saved.user_scripts, sync_error: "同步失败" } });
+  h.responses.set("update_extension_config_live", "applied");
+  assert.equal(await h.actions.setExtensionConfig("user:a", { color: "green" }, { silent: true }), true);
+  assert.deepEqual(h.requests, ["set_extension_config", "update_extension_config_live"]);
+  assert.equal(h.notices.at(-1)?.status, "warning");
 });
 
 test("带运行状态的刷新与热重载整份替换，不被合并挡住", async () => {
@@ -171,4 +184,89 @@ test("侧栏事件只更新拓展清单，晚到的旧刷新不能覆盖热重�
   finish(result([script("user:a", "loaded")]));
   await old;
   assert.equal(h.state.settings, saved);
+});
+
+test("读取失败保留上次有效清单，标明未知并允许下一次刷新恢复", async () => {
+  const h = harness(["refreshUserScriptInventory", "reloadUserScripts"]);
+  const saved = result([script("user:a", "loaded")], { skip_next_start: true });
+  h.state.settings = saved;
+  const invalid = result([], { error: "模拟损坏" });
+  h.responses.set("refresh_user_script_inventory", invalid);
+  await h.actions.refreshUserScriptInventory();
+  assert.equal(h.state.settings.user_scripts.scripts, saved.user_scripts.scripts);
+  assert.equal(h.state.settings.user_scripts.enabled, undefined);
+  assert.equal(h.state.settings.user_scripts.skip_next_start, undefined);
+  assert.equal(h.state.settings.user_scripts.error, "模拟损坏");
+  assert.equal(h.notices.at(-1)?.status, "failed");
+  assert.equal(h.notices.at(-1)?.message, "模拟损坏");
+  h.responses.set("reload_user_scripts", invalid);
+  assert.equal(await h.actions.reloadUserScripts(), "failed");
+  assert.equal(h.state.settings.user_scripts.scripts, saved.user_scripts.scripts);
+  h.responses.set("refresh_user_script_inventory", saved);
+  await h.actions.refreshUserScriptInventory(true);
+  assert.equal(h.state.settings.user_scripts, saved.user_scripts);
+});
+
+test("热重载中切换下次启动跳过，旧回执不能覆盖刚保存的开关", async () => {
+  const h = harness(["setUserScriptsSkipNextStart", "reloadUserScripts"]);
+  const earlier = result([script("user:a", "loaded")], { skip_next_start: false });
+  h.state.settings = earlier;
+  let finish!: (value: Result) => void;
+  h.responses.set("reload_user_scripts", new Promise<Result>((resolve) => { finish = resolve; }));
+  const pending = h.actions.reloadUserScripts();
+  h.responses.set("set_user_scripts_skip_next_start", result([script("user:a", "not_loaded")], { skip_next_start: true }));
+  await h.actions.setUserScriptsSkipNextStart(true);
+  finish(earlier);
+  await pending;
+  assert.equal(h.state.settings.user_scripts.skip_next_start, true);
+  assert.equal(h.state.settings.user_scripts.scripts[0].status, "loaded");
+});
+
+test("多个网页链接只在前一个确认或取消后取下一个，并按令牌重建勾选", async () => {
+  const links = ["first", "second", "third"];
+  const installed: Array<[string, boolean]> = [];
+  const discarded: string[] = [];
+  const context = vm.createContext({
+    pendingExtensionPrepared: null,
+    setPendingExtensionPrepared: (value: unknown) => { context.pendingExtensionPrepared = value; },
+    useRef: (current: unknown) => ({ current }),
+    navigateRef: { current: () => {} },
+    showNotice: () => {},
+    t: (value: string) => value,
+    tf: (value: string) => value,
+    stringifyError: (error: Error) => { throw error; },
+    refreshSettings: async () => {},
+    reloadUserScripts: async () => {},
+    refreshScriptMarket: async () => {},
+    extensionCommunityRequest: async (action: string, payload: { repo: string; token: string; enable: boolean }) => {
+      if (action === "takePendingLink") {
+        const name = links.shift();
+        return { pending: name && { repo: `fixture/${name}` }, hasMore: !!links.length };
+      }
+      if (action === "prepare") return { token: payload.repo, conflict: null };
+      if (action === "install") installed.push([payload.token, payload.enable]);
+      if (action === "discard") discarded.push(payload.token);
+      return {};
+    },
+  });
+  const names = ["refreshPendingExtensionInstall", "confirmPendingExtensionInstall", "cancelPendingExtensionInstall"];
+  vm.runInContext(transpile([
+    ...["pendingExtensionBusyRef", "pendingExtensionToken", "pendingExtensionQueue", "prepareNextExtensionInstall", ...names].map(declaration),
+    `Object.assign(globalThis, { ${names.join(", ")} });`,
+  ].join("\n")), context);
+  const receive = context.refreshPendingExtensionInstall;
+  await Promise.all([receive(), receive()]);
+  await receive();
+  assert.equal(context.pendingExtensionPrepared.token, "fixture/first");
+  assert.deepEqual(links, ["second", "third"]);
+  await context.confirmPendingExtensionInstall(true);
+  assert.equal(context.pendingExtensionPrepared.token, "fixture/second");
+  context.cancelPendingExtensionInstall();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.pendingExtensionPrepared.token, "fixture/third");
+  await context.confirmPendingExtensionInstall(false);
+  assert.deepEqual(installed, [["fixture/first", true], ["fixture/third", false]]);
+  assert.deepEqual(discarded, ["fixture/second"]);
+  assert.equal(context.pendingExtensionPrepared, null);
+  assert.match(text, /<CommunityInstallDialog\s+key=\{pendingExtensionPrepared\.token\}\s+initialEnabled=/);
 });

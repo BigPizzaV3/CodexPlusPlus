@@ -1062,6 +1062,32 @@ async fn direct_interleaving_preserves_unpolled_desktop_inputs_and_does_not_retr
 }
 
 #[tokio::test]
+async fn direct_watch_receives_attachments_in_the_relocated_thread_directory() {
+    let fixture = Fixture::new().await;
+    let original = fixture.add_login_thread();
+    let bridge = fixture.bridge_with(Some("me"), PeerMode::Direct, false);
+    bridge.watch_direct("me", T1).await;
+    let destination = fixture.dir.path().join("moved");
+    std::fs::create_dir(&destination).unwrap();
+    let mut desktop = view(T1, "重构登录", destination.to_str().unwrap(), "idle", json!([]), json!([]));
+    desktop["desktopManaged"] = json!(true);
+    desktop["controls"] = json!({"sandbox":"read-only"});
+    fixture.sessions.set_view(T1, desktop);
+    Mock::given(method("GET")).and(path("/image"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"\x89PNG\r\n\x1a\nfixture".to_vec()))
+        .mount(&fixture.gateway.server).await;
+    let image = serde_json::from_value(json!({
+        "from_user_id":"me", "context_token":"ctx-me",
+        "item_list":[{"type":2,"image_item":{"url":format!("{}/image", fixture.gateway.server.uri())}}],
+    })).unwrap();
+    let store = crate::connect::controls::SessionOptionsStore::test_store(fixture.dir.path().join("options.json"), "me");
+    assert!(bridge.continue_direct(&image, "看看图片", &Default::default(), store).await);
+    let sent = &fixture.sessions.lock().sent;
+    assert!(sent[0].2[0].path.starts_with(destination.canonicalize().unwrap()));
+    assert!(!Path::new(&original).join(".codex-plus/weixin/inbox").exists());
+}
+
+#[tokio::test]
 async fn continue_direct_enforces_config_model_effort_and_sandbox_boundaries() {
     let fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();

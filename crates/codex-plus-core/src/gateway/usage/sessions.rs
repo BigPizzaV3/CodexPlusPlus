@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    GatewaySettings, ProviderPrice, UsageCost, UsageCounts, add_cost, public_price_for, usage_price,
+    GatewaySettings, ProviderPrice, UsageCost, UsageCounts, UsageProvider, add_cost, public_price_for,
 };
 use crate::model_pricing::PriceCatalog;
 
@@ -64,6 +64,7 @@ struct Breakdown {
     role: Role,
     model: String,
     provider: String,
+    account_identity: Option<String>,
     #[serde(default)]
     provider_conflict: bool,
     #[serde(default)]
@@ -101,6 +102,24 @@ impl Breakdown {
             return "";
         }
         &self.provider
+    }
+}
+
+impl<'a> UsageProvider<'a> {
+    fn for_session(gateway: &'a GatewaySettings, id: &str, identity: Option<&str>) -> Self {
+        let mut provider = Self::resolve(gateway, id, identity);
+        // 本机会话可合并多笔请求。短 id 被复用且没有身份时，不能把整组按某一任账号计价。
+        if identity.is_none() && provider.key != id && let Some(archive) = provider.archive {
+            let reused = gateway.provider(id).is_some()
+                || gateway.forgotten_prices.iter().any(|(key, price)| {
+                    crate::gateway::credentials::usage_identity(id, key).is_some()
+                        && price != archive
+                });
+            if reused {
+                provider.archive = None;
+            }
+        }
+        provider
     }
 }
 
@@ -182,9 +201,14 @@ impl SessionUsage {
         let days: Vec<Day> = serde_json::from_value(history["days"].take())?;
         let mut groups = BTreeMap::new();
         let mut public_prices = HashMap::new();
+        let mut providers = HashMap::new();
         for day in days {
             for row in day.breakdowns {
-                let price = usage_price(gateway, row.price_provider(), &row.model, || {
+                let key = (row.price_provider().to_owned(), row.account_identity.clone());
+                let provider = providers.entry(key).or_insert_with_key(|(id, identity)| {
+                    UsageProvider::for_session(gateway, id, identity.as_deref())
+                });
+                let price = provider.price_for(&row.model, || {
                     public_prices
                         .entry(row.model.clone())
                         .or_insert_with(|| public_price_for(catalog, &row.model))
@@ -282,6 +306,48 @@ mod tests {
                 .unwrap()
                 .contains("private fixture")
         );
+    }
+
+    #[test]
+    fn session_pricing_uses_account_evidence_and_skips_ambiguous_reused_ids() {
+        use crate::gateway::{apply, credentials, store::GatewayProvider};
+        use crate::settings::RelayProfile;
+
+        let mut gateway = GatewaySettings::default();
+        let login = |account: &str, input| {
+            let relay = RelayProfile {
+                id: "session-reused".into(),
+                auth_contents: json!({"codex_plus_account":"copilot","login":account}).to_string(),
+                ..Default::default()
+            };
+            let mut provider = GatewayProvider::new(relay, "login:copilot");
+            provider.price = Some(ProviderPrice { input, ..Default::default() });
+            provider
+        };
+        let a = login("alpha", 2.0);
+        let b = login("beta", 20.0);
+        let identity_a = credentials::account_fingerprint(&a.relay).unwrap();
+        let identity_b = credentials::account_fingerprint(&b.relay).unwrap();
+        gateway.providers.push(a);
+        assert!(apply::forget_provider_in(&mut gateway, "session-reused"));
+        gateway.providers.push(b);
+        let row = |identity: Option<&str>| json!({
+            "role":"main", "model":"text-m", "provider":"session-reused", "accountIdentity":identity,
+            "recordCount":1, "usage":{"inputTokens":1_000_000, "outputTokens":0, "cachedInputTokens":0, "cachedKnown":true},
+        });
+        let history = json!({
+            "status":"ok","accountingVersion":2,"source":"persistent-local-rollout",
+            "days":[{"date":"2026-12-24","breakdowns":[row(Some(&identity_a)),row(Some(&identity_b)),row(None)]}]
+        });
+        for archived in [false, true] {
+            if archived {
+                assert!(apply::forget_provider_in(&mut gateway, "session-reused"));
+            }
+            let usage = SessionUsage::from_history(history.clone(), &gateway, None).unwrap();
+            assert_eq!(usage.totals.input_tokens, 3_000_000);
+            assert_eq!(usage.totals.priced_tokens, 2_000_000);
+            assert_eq!(usage.totals.costs[0].amount, 22.0);
+        }
     }
 
     #[test]

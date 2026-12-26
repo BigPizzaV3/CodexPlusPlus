@@ -6,10 +6,21 @@ use std::collections::BTreeSet;
 pub(super) const WINDOW_MS: i64 = 600_000;
 const MAX_NEGATIVE_LOOKUPS: usize = 100_000;
 
-pub(super) enum ScanCoverage<'a> {
-    Complete,
-    Partial(&'a HashSet<String>),
-    Unavailable,
+pub(super) struct ScanCoverage<'a> {
+    available: bool,
+    incomplete_sessions: Option<&'a HashSet<String>>,
+}
+
+impl<'a> ScanCoverage<'a> {
+    pub(super) const COMPLETE: Self = Self { available: true, incomplete_sessions: None };
+
+    #[cfg(test)]
+    pub(super) const UNAVAILABLE: Self = Self { available: false, incomplete_sessions: None };
+
+    #[cfg(test)]
+    pub(super) fn partial(sessions: &'a HashSet<String>) -> Self {
+        Self { available: true, incomplete_sessions: Some(sessions) }
+    }
 }
 
 pub(super) fn timestamp_ms(seconds: i64, nanos: i64) -> Option<i64> {
@@ -683,6 +694,7 @@ impl Cache {
         available
     }
 
+    #[cfg(test)]
     pub(super) fn unobserved_count_conflicts(&self, seen: &HashMap<[u8; 32], usize>) -> usize {
         self.verified
             .iter()
@@ -716,14 +728,14 @@ impl Cache {
             .filter(|event| event.count_incomplete || !event.delta.cached_known)
             .filter_map(|event| aliases.resolve(&event.session))
             .collect();
-        if let ScanCoverage::Partial(incomplete) = scan {
+        if let Some(incomplete) = scan.incomplete_sessions {
             blocked_sessions.extend(
                 incomplete.iter().filter_map(|session| aliases.resolve(session)),
             );
         }
-        let scan_complete = matches!(scan, ScanCoverage::Complete)
+        let scan_available = scan.available;
+        let scan_complete = scan_available && scan.incomplete_sessions.is_none()
             && !scope.is_some_and(|scope| scope.paired_only);
-        let scan_available = !matches!(scan, ScanCoverage::Unavailable);
         let keys: Vec<_> = events
             .iter()
             .map(|event| event_key(event, &aliases))
@@ -1220,7 +1232,7 @@ mod tests {
                 floor,
                 &BTreeMap::new(),
                 &storage,
-                ScanCoverage::Complete,
+                ScanCoverage::COMPLETE,
                 None,
             );
         };
@@ -1299,7 +1311,7 @@ mod tests {
             floor - 1,
             &BTreeMap::new(),
             &storage,
-            ScanCoverage::Complete,
+            ScanCoverage::COMPLETE,
             None,
         );
         assert_eq!(stats["capturedRequestsRead"], 20_001);
@@ -1369,7 +1381,7 @@ mod tests {
 
         let mut cache = Cache::default();
         let mut events = original.clone();
-        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::Complete);
+        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::COMPLETE);
         assert_eq!(stats["recoveredEvents"], 259);
         assert_eq!(stats["limited"], false);
         assert!(events.iter().all(|event| event.provider == "supplier-a"));
@@ -1408,7 +1420,7 @@ mod tests {
             &mut cache,
             &mut pending,
             &storage,
-            ScanCoverage::Partial(&incomplete),
+            ScanCoverage::partial(&incomplete),
         );
         assert_eq!(stats["recoveredEvents"], 0);
         assert!(cache.verified[&pending[0].id].rejected);
@@ -1416,7 +1428,7 @@ mod tests {
         assert!(pending.iter().all(|event| unknown_provider(&event.provider)));
 
         let mut events = original;
-        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::Complete);
+        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::COMPLETE);
         assert_eq!(stats["capturedRequestsRead"], 260);
         assert_eq!(stats["limited"], false);
         assert_eq!(stats["logRowsRead"], 20_002);
@@ -1445,7 +1457,7 @@ mod tests {
         unproven.provider.clear();
         cache.verified.remove(&unproven.id);
         let mut window = [previous.clone(), independent, unproven];
-        let stats = attribute(&mut cache, &mut window, &storage, ScanCoverage::Complete);
+        let stats = attribute(&mut cache, &mut window, &storage, ScanCoverage::COMPLETE);
         assert_eq!(stats["recoveredEvents"], 1);
         assert_eq!(window[0].provider, "supplier-a");
         assert_eq!(window[1].provider, "gateway-confirmed");
@@ -1471,7 +1483,7 @@ mod tests {
             &mut cache,
             std::slice::from_mut(&mut previous),
             &storage,
-            ScanCoverage::Complete,
+            ScanCoverage::COMPLETE,
         );
         assert_eq!(stats["recoveredEvents"], 0);
         assert!(unknown_provider(&previous.provider));

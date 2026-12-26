@@ -201,6 +201,32 @@ fn edits_for_one_agent_do_not_touch_others() {
     assert!(set_group_enabled_for(&store, Some("codex"), &id, false).is_err());
 }
 
+#[test]
+fn checked_group_edits_require_the_original_source_and_snapshot() {
+    let mut gateway = GatewaySettings::default();
+    let original = group("shared", &["a"]);
+    gateway.groups = vec![original.clone()];
+    gateway
+        .agent_groups
+        .insert("codex".into(), vec![group("shared", &["b"])]);
+    let (_temp, store) = store_with(&gateway);
+    let input = GroupInput {
+        id: original.id.clone(),
+        name: "renamed".into(),
+        members: original.members.clone(),
+        ..Default::default()
+    };
+    let save = |owner| apply::save_group_for_checked(&store, Some(owner), &input, Some(&original));
+    assert!(save("codex").is_err());
+    save("claude").unwrap();
+    assert!(save("claude").is_err());
+    delete_group_for(&store, Some("claude"), "shared").unwrap();
+    assert!(save("claude").is_err());
+    let saved = disk(&store);
+    assert_eq!(saved["agentGroups"]["claude"], json!([]));
+    assert_eq!(saved["agentGroups"]["codex"][0]["members"][0]["model"], "b");
+}
+
 /// 同一个组 id 在两个 Agent 里成员不同：各自的请求只按自己那份展开，模型列表也只列自己的组。
 #[test]
 fn routing_and_model_lists_use_each_agents_own_groups() {

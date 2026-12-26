@@ -6,9 +6,11 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, Header
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::settings::BackendSettings;
+use crate::gateway::{pipeline, route, store::{AgentBinding, GatewaySettings, GatewayStore}};
+use crate::settings::{BackendSettings, RelayMode, RelayProfile};
+use crate::tools::ToolId;
+use crate::{protocol_proxy, relay_config};
 
-const MAX_PROMPT_LENGTH: usize = 420;
 const MAX_LABEL_LENGTH: usize = 36;
 const MAX_SUMMARY_LENGTH: usize = 72;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -42,6 +44,12 @@ struct StepwiseUpstreamRequest {
     endpoint: String,
     headers: HeaderMap,
     body: Value,
+}
+
+#[derive(Clone, Copy)]
+enum StepwiseTask<'a> {
+    Suggestions(&'a StepwiseRequest),
+    Enhance { system: &'a str, input: &'a str },
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,7 +146,13 @@ pub fn settings_with_payload(mut settings: BackendSettings, payload: &Value) -> 
         .get("codexAppStepwiseBaseUrl")
         .and_then(Value::as_str)
     {
-        settings.codex_app_stepwise_base_url = value.trim().trim_end_matches('/').to_string();
+        let address = crate::settings::service_address(value);
+        if address != crate::settings::service_address(&settings.codex_app_stepwise_base_url) {
+            // 测试连接的临时覆盖也不能把原服务的凭据带到新地址。
+            settings.codex_app_stepwise_api_key.clear();
+            settings.codex_app_stepwise_api_key_env.clear();
+        }
+        settings.codex_app_stepwise_base_url = address.to_string();
     }
     if let Some(value) = raw_settings
         .get("codexAppStepwiseApiKey")
@@ -150,11 +164,7 @@ pub fn settings_with_payload(mut settings: BackendSettings, payload: &Value) -> 
         .get("codexAppStepwiseApiKeyEnv")
         .and_then(Value::as_str)
     {
-        settings.codex_app_stepwise_api_key_env = if value.trim().is_empty() {
-            crate::settings::default_stepwise_api_key_env()
-        } else {
-            value.trim().to_string()
-        };
+        settings.codex_app_stepwise_api_key_env = value.trim().to_string();
     }
     if let Some(value) = raw_settings
         .get("codexAppStepwiseProtocol")
@@ -243,8 +253,23 @@ pub async fn generate(
         ));
     }
 
+    send_stepwise(settings, &api_key, StepwiseTask::Suggestions(&request)).await
+}
+
+async fn send_stepwise(
+    settings: &BackendSettings,
+    api_key: &str,
+    task: StepwiseTask<'_>,
+) -> anyhow::Result<Value> {
+    let configured_protocol =
+        crate::settings::normalize_stepwise_protocol(&settings.codex_app_stepwise_protocol);
+    let base_url = settings.codex_app_stepwise_base_url.trim().trim_end_matches('/');
+    let model = settings.codex_app_stepwise_model.trim();
     let client = crate::http_client::proxied_client("")?;
-    let timeout = Duration::from_millis(settings.codex_app_stepwise_timeout_ms);
+    let timeout = Duration::from_millis(match task {
+        StepwiseTask::Suggestions(_) => settings.codex_app_stepwise_timeout_ms,
+        StepwiseTask::Enhance { .. } => settings.codex_app_stepwise_timeout_ms.clamp(8_000, 45_000),
+    });
     let protocols = stepwise_protocols(&configured_protocol);
     let auto_protocol = configured_protocol == "auto";
     let mut protocol_errors = Vec::new();
@@ -252,7 +277,7 @@ pub async fn generate(
     for (index, protocol) in protocols.iter().copied().enumerate() {
         let has_next_protocol = index + 1 < protocols.len();
         let upstream =
-            match build_upstream_request(protocol, base_url, &api_key, model, &request, settings) {
+            match build_upstream_request(protocol, base_url, api_key, model, task, settings) {
                 Ok(upstream) => upstream,
                 Err(error) => {
                     return Ok(failed_result(
@@ -302,7 +327,7 @@ pub async fn generate(
                 format!(
                     "下一步建议上游 {}：{}",
                     status.as_u16(),
-                    redact_secret(&text, &api_key)
+                    redact_secret(&text, api_key)
                 ),
             ));
         }
@@ -336,10 +361,13 @@ pub async fn generate(
             }
             break;
         }
+        if matches!(task, StepwiseTask::Enhance { .. }) {
+            return enhanced_result(&data, model);
+        }
         return Ok(json!({
             "status": "ok",
             "protocol": protocol.as_str(),
-            "items": extract_stepwise_items(&data, max_items)
+            "items": extract_stepwise_items(&data, settings.codex_app_stepwise_max_items)
         }));
     }
 
@@ -384,39 +412,51 @@ fn build_upstream_request(
     base_url: &str,
     api_key: &str,
     model: &str,
-    request: &StepwiseRequest,
+    task: StepwiseTask<'_>,
     settings: &BackendSettings,
 ) -> anyhow::Result<StepwiseUpstreamRequest> {
-    let messages = build_messages(request, settings);
+    let messages = match task {
+        StepwiseTask::Suggestions(request) => build_messages(request, settings),
+        StepwiseTask::Enhance { system, input } => vec![
+            json!({"role": "system", "content": system}),
+            json!({"role": "user", "content": input}),
+        ],
+    };
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
     let (endpoint, body) = match protocol {
         StepwiseProtocol::ChatCompletions => {
             insert_bearer_header(&mut headers, api_key)?;
-            let limit_field = crate::protocol_proxy::chat_output_limit_field(model);
-            let mut body = json!({
-                "model": model,
-                "messages": messages,
-                "response_format": { "type": "json_object" },
-            });
-            body[limit_field] = json!(settings.codex_app_stepwise_max_output_tokens);
+            let limit_field = protocol_proxy::chat_output_limit_field(model);
+            let mut body = json!({"model": model, "messages": messages});
+            // 增强返回纯文本，不能套用建议列表的 JSON 格式或短输出上限。
+            if matches!(task, StepwiseTask::Suggestions(_)) {
+                body["response_format"] = json!({"type": "json_object"});
+                body[limit_field] = json!(settings.codex_app_stepwise_max_output_tokens);
+            } else {
+                body["stream"] = json!(false);
+            }
             if limit_field == "max_tokens" {
                 // 只认 max_completion_tokens 的推理模型同样不接受自定义 temperature（#3962）。
-                body["temperature"] = json!(0.2);
+                body["temperature"] = match task {
+                    StepwiseTask::Suggestions(_) => json!(0.2),
+                    StepwiseTask::Enhance { .. } => json!(0.3),
+                };
             }
             (format!("{base_url}/chat/completions"), body)
         }
         StepwiseProtocol::Responses => {
             insert_bearer_header(&mut headers, api_key)?;
-            (
-                format!("{base_url}/responses"),
-                json!({
+            let body = match task {
+                StepwiseTask::Suggestions(_) => json!({
                     "model": model,
                     "input": messages,
                     "max_output_tokens": settings.codex_app_stepwise_max_output_tokens,
                 }),
-            )
+                StepwiseTask::Enhance { system, input } => enhancement_request(model, system, input),
+            };
+            (format!("{base_url}/responses"), body)
         }
         StepwiseProtocol::AnthropicMessages => {
             headers.insert(
@@ -437,13 +477,17 @@ fn build_upstream_request(
                 .into_iter()
                 .filter(|message| message.get("role").and_then(Value::as_str) != Some("system"))
                 .collect::<Vec<_>>();
+            let max_tokens = match task {
+                StepwiseTask::Suggestions(_) => settings.codex_app_stepwise_max_output_tokens,
+                StepwiseTask::Enhance { .. } => 4096,
+            };
             (
                 format!("{base_url}/messages"),
                 json!({
                     "model": model,
                     "system": system,
                     "messages": messages,
-                    "max_tokens": settings.codex_app_stepwise_max_output_tokens,
+                    "max_tokens": max_tokens,
                 }),
             )
         }
@@ -499,67 +543,166 @@ pub async fn enhance_prompt(
         }));
     }
 
-    let (base_url, api_key, model, use_responses) = resolve_prompt_enhance_target(settings)?;
     let system_prompt = if locale.to_ascii_lowercase().starts_with("en") {
         "You are a senior software engineering prompt editor. Rewrite the user's rough request into a clear, concise, rigorous, and actionable engineering prompt. Keep the same language, preserve all concrete details (files, commands, names, constraints), structure it cleanly (Goal, Constraints, Expected Output when helpful), and do NOT invent requirements or answer the request. Output ONLY the rewritten prompt text."
     } else {
         "你是一位资深软件工程提示词优化专家。请将用户的口语化/简略需求改写为结构清晰、表述严谨、可直接执行的工程提示词。保持与用户输入相同的语言，完整保留所有具体细节（文件路径、命令、术语、限制条件），按需清晰列出目标、约束与验收标准，不要杜撰未提及的需求，也不要直接回答问题。只输出优化后的提示词正文，不要加前后说明或代码块包裹。"
     };
 
-    let client = crate::http_client::proxied_client("")?;
+    let key = stepwise_api_key(settings);
+    if !settings.codex_app_stepwise_base_url.trim().is_empty()
+        && !settings.codex_app_stepwise_model.trim().is_empty()
+        && !key.is_empty()
+    {
+        let task = StepwiseTask::Enhance { system: system_prompt, input: raw };
+        let mut result = send_stepwise(settings, &key, task).await?;
+        if let Some(error) = result.as_object_mut().and_then(|obj| obj.remove("error")) {
+            result["message"] = error;
+        }
+        return Ok(result);
+    }
+
     let timeout = Duration::from_millis(settings.codex_app_stepwise_timeout_ms.clamp(8_000, 45_000));
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if !api_key.is_empty() {
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {api_key}"))?,
-        );
-    }
-
-    let (endpoint, body) = if use_responses {
-        (
-            format!("{}/responses", base_url.trim_end_matches('/')),
-            json!({
-                "model": model,
-                "instructions": system_prompt,
-                "input": raw,
-                "stream": false,
-            }),
-        )
-    } else {
-        (
-            format!("{}/chat/completions", base_url.trim_end_matches('/')),
-            json!({
-                "model": model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": raw }
-                ],
-                "temperature": 0.3,
-                "stream": false,
-            }),
-        )
-    };
-
-    let response = client
-        .post(&endpoint)
-        .headers(headers)
-        .timeout(timeout)
-        .json(&body)
-        .send()
+    tokio::time::timeout(timeout, Box::pin(enhance_with_provider(settings, system_prompt, raw)))
         .await
-        .with_context(|| "请求提示词增强接口失败")?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Ok(json!({
-            "status": "failed",
-            "message": format!("上游返回 {}：{}", status.as_u16(), redact_secret(&text, &api_key))
-        }));
+        .context("提示词增强请求超时")?
+}
+
+fn enhancement_request(model: &str, system: &str, input: &str) -> Value {
+    json!({"model": model, "instructions": system, "input": input, "stream": false})
+}
+
+fn direct_enhancement_relay(settings: &BackendSettings) -> Option<(RelayProfile, String)> {
+    if !settings.relay_profiles_enabled {
+        return None;
     }
-    let data: Value = serde_json::from_str(&text).with_context(|| "解析提示词增强响应失败")?;
-    let enhanced = extract_enhanced_prompt_text(&data)
+    let mut relay = settings.relay_profiles.iter()
+        .find(|relay| relay.id == settings.active_relay_id)?.clone();
+    if relay.relay_mode == RelayMode::Aggregate
+        || crate::official_login::member_uses_official_login_transport(&relay)
+    {
+        return None;
+    }
+    let model = relay_config::relay_profile_model(&relay);
+    let base = relay_config::relay_profile_base_url(&relay);
+    let key = relay_config::relay_profile_api_key(&relay);
+    if model.is_empty() || base.is_empty() || relay_config::is_local_codex_gateway_or_proxy_url(&base)
+        || (key.is_empty() && !relay.uses_no_auth())
+    {
+        return None;
+    }
+    relay.base_url = base.clone();
+    relay.upstream_base_url = base;
+    relay.api_key = key;
+    relay.protocol = relay.protocol_for_model(&model);
+    Some((relay, model))
+}
+
+fn enhancement_plan(gateway: &mut GatewaySettings) -> anyhow::Result<route::RoutePlan> {
+    if let Some(binding) = gateway.active_binding(&ToolId::Codex) {
+        let model = route::binding_default_model(gateway, binding);
+        return route::resolve_plan(gateway, &ToolId::Codex, &model, None);
+    }
+
+    // 没有接管 Codex 时，沿用从共享池选第一家可用 API 供应商的行为。
+    // 临时绑定只用于本次内存选路，按供应商限定模型，凭据仍交给网关调度。
+    let agent = ToolId::parse("prompt-enhancement");
+    gateway.bindings.insert(agent.as_str().into(), AgentBinding {
+        enabled: true,
+        ..Default::default()
+    });
+    for provider in gateway.providers.iter().filter(|provider| provider.enabled) {
+        let relay = &provider.relay;
+        if crate::gateway::accounts::relay_account_kind(relay).is_some()
+            || crate::official_login::member_uses_official_login_transport(relay)
+        {
+            continue;
+        }
+        let model = relay_config::relay_profile_model(relay);
+        if model.is_empty() || relay_config::relay_profile_base_url(relay).is_empty() {
+            continue;
+        }
+        let qualified = format!("{}/{}", relay.id, model);
+        if let Ok(plan) = route::resolve_plan(gateway, &agent, &qualified, None)
+            && !plan.candidates.is_empty()
+            && plan.candidates.iter().all(|candidate| candidate.relay.id == relay.id)
+        {
+            return Ok(plan);
+        }
+    }
+    anyhow::bail!("尚未配置可用的提示词增强模型（请先配置供应商或在「下一步建议」里配置模型）")
+}
+
+async fn enhance_with_provider(
+    settings: &BackendSettings,
+    system: &str,
+    input: &str,
+) -> anyhow::Result<Value> {
+    if let Some((relay, model)) = direct_enhancement_relay(settings) {
+        let request = enhancement_request(&model, system, input);
+        let forced = protocol_proxy::ForcedRelay {
+            relay,
+            upstream_model: Some(model.clone()),
+            auto_retry: false,
+            gateway_retry: None,
+        };
+        let response = Box::pin(protocol_proxy::open_responses_proxy_request_for_relay(
+            &request.to_string(), settings.clone(), forced, None, "/responses", Default::default(), None,
+        )).await?;
+        return read_enhancement(response, &request, &model).await;
+    }
+
+    let mut gateway = GatewayStore::default().load()?;
+    let plan = enhancement_plan(&mut gateway)?;
+    let mut request = enhancement_request(&plan.source_model, system, input);
+    let mut redaction = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
+    if let Some(session) = &mut redaction {
+        session.redact_json_value(&mut request);
+    }
+    let outcome = Box::pin(pipeline::open(settings, &plan, pipeline::GatewayRequest {
+        responses_body: request.clone(),
+        anthropic: None,
+        user_agent: None,
+        session_headers: Default::default(),
+        live_request_id: None,
+        auto_retry: false,
+        is_stream: false,
+        upstream_path: "/responses",
+        client: None,
+        queue_timeout: Duration::ZERO,
+    })).await?;
+    let pipeline::GatewayUpstream::Pipeline(response) = outcome.upstream else {
+        anyhow::bail!("提示词增强模型暂不可用，请稍后重试");
+    };
+    let mut result = read_enhancement(response, &request, &outcome.trace.upstream_model).await?;
+    if let Some(session) = redaction
+        && let Some(enhanced) = result["enhanced"].as_str()
+    {
+        result["enhanced"] = Value::String(session.restore_text(enhanced));
+    }
+    Ok(result)
+}
+
+async fn read_enhancement(
+    mut response: protocol_proxy::UpstreamProxyResponse,
+    request: &Value,
+    model: &str,
+) -> anyhow::Result<Value> {
+    if !response.is_success() {
+        // 上游错误可能原样包含自定义请求头，避免回显任何上游凭据。
+        return Ok(json!({"status": "failed", "message": format!("上游返回 {}", response.status_code)}));
+    }
+    let scope = response.chat_tool_scope();
+    let bytes = response.read_body().await?;
+    let (data, _) = response.decoded_response(&bytes, Some(request), scope)?;
+    enhanced_result(&data, model)
+}
+
+fn enhanced_result(data: &Value, model: &str) -> anyhow::Result<Value> {
+    anyhow::ensure!(data["status"] != "incomplete" && data["status"] != "failed"
+        && data["stop_reason"] != "max_tokens" && data["choices"][0]["finish_reason"] != "length",
+        "提示词增强响应未完成");
+    let enhanced = extract_enhanced_prompt_text(data)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("上游未返回有效的增强提示词文本"))?;
@@ -568,86 +711,6 @@ pub async fn enhance_prompt(
         "enhanced": enhanced,
         "model": model
     }))
-}
-
-fn resolve_prompt_enhance_target(
-    settings: &BackendSettings,
-) -> anyhow::Result<(String, String, String, bool)> {
-    let sw_url = settings.codex_app_stepwise_base_url.trim();
-    let sw_key = stepwise_api_key(settings);
-    let sw_model = settings.codex_app_stepwise_model.trim();
-    if !sw_url.is_empty() && !sw_model.is_empty() && !sw_key.is_empty() {
-        let is_resp = settings.codex_app_stepwise_protocol.eq_ignore_ascii_case("responses");
-        return Ok((sw_url.to_string(), sw_key, sw_model.to_string(), is_resp));
-    }
-
-    let active_key = |relay: &crate::settings::RelayProfile| -> String {
-        if !relay.active_api_key_id.trim().is_empty()
-            && let Some(found) = relay
-                .api_keys
-                .iter()
-                .find(|k| k.id == relay.active_api_key_id && !k.api_key.trim().is_empty())
-        {
-            return found.api_key.trim().to_string();
-        }
-        if !relay.api_key.trim().is_empty() {
-            return relay.api_key.trim().to_string();
-        }
-        relay
-            .api_keys
-            .iter()
-            .find(|k| !k.api_key.trim().is_empty())
-            .map(|k| k.api_key.trim().to_string())
-            .unwrap_or_default()
-    };
-
-    if let Some(active) = settings
-        .relay_profiles
-        .iter()
-        .find(|p| p.id == settings.active_relay_id)
-        .filter(|p| !p.base_url.trim().is_empty() && !p.base_url.contains("/gw/"))
-    {
-        let key = active_key(active);
-        let model = crate::relay_config::relay_profile_model(active);
-        if !model.trim().is_empty() && (!key.trim().is_empty() || active.uses_no_auth()) {
-            let is_resp = active.protocol_for_model(&model) == crate::settings::RelayProtocol::Responses;
-            return Ok((active.base_url.trim().to_string(), key, model, is_resp));
-        }
-    }
-
-    if let Ok(gateway) = crate::gateway::store::GatewayStore::default().load() {
-        for provider in &gateway.providers {
-            if !provider.enabled {
-                continue;
-            }
-            if crate::gateway::accounts::relay_account_kind(&provider.relay).is_some() {
-                continue;
-            }
-            let base_url = provider.relay.base_url.trim();
-            let key = active_key(&provider.relay);
-            let model = crate::relay_config::relay_profile_model(&provider.relay);
-            if !base_url.is_empty()
-                && !model.trim().is_empty()
-                && (!key.trim().is_empty() || provider.relay.uses_no_auth())
-            {
-                let proto = provider.relay.protocol_for_model(&model);
-                if matches!(
-                    proto,
-                    crate::settings::RelayProtocol::ChatCompletions
-                        | crate::settings::RelayProtocol::Responses
-                ) {
-                    return Ok((
-                        base_url.to_string(),
-                        key,
-                        model,
-                        proto == crate::settings::RelayProtocol::Responses,
-                    ));
-                }
-            }
-        }
-    }
-
-    anyhow::bail!("尚未配置可用的提示词增强模型（请先配置供应商或在「下一步建议」里配置模型）")
 }
 
 fn extract_enhanced_prompt_text(data: &Value) -> Option<String> {
@@ -660,22 +723,16 @@ fn extract_enhanced_prompt_text(data: &Value) -> Option<String> {
     if let Some(text) = data.get("output_text").and_then(Value::as_str) {
         return Some(text.to_string());
     }
-    if let Some(outputs) = data.get("output").and_then(Value::as_array) {
-        let mut parts = Vec::new();
-        for item in outputs {
-            if let Some(content) = item.get("content").and_then(Value::as_array) {
-                for block in content {
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        parts.push(text);
-                    }
-                }
-            }
-        }
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
-        }
-    }
-    None
+    let output = data["output"].as_array().into_iter().flatten()
+        .filter(|item| item["type"] != "reasoning")
+        .filter_map(|item| item.get("content"));
+    let parts = [data.get("content"), data.pointer("/choices/0/message/content")]
+        .into_iter().flatten().chain(output)
+        .filter_map(Value::as_array).flatten()
+        .filter(|part| matches!(part["type"].as_str(), None | Some("text" | "output_text")))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 pub async fn test_connection(settings: &BackendSettings) -> anyhow::Result<Value> {
@@ -953,6 +1010,126 @@ mod tests {
     const TEST_API_KEY: &str = "sk-stepwise-test";
 
     #[tokio::test]
+    async fn enhancement_uses_the_same_anthropic_protocol_as_suggestions() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{"type": "thinking", "text": "hidden"}, {"type": "text", "text": "edited"}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        for protocol in ["anthropic_messages", "auto"] {
+            let settings = test_settings(server.uri(), protocol);
+            let result = enhance_prompt("draft", "zh", &settings).await.unwrap();
+            assert_eq!(result["enhanced"], "edited");
+        }
+        let calls = server.received_requests().await.unwrap();
+        let messages = calls.iter().filter(|r| r.url.path() == "/messages");
+        for call in messages {
+            assert_eq!(call.headers["x-api-key"], TEST_API_KEY);
+            assert_eq!(call.headers["anthropic-version"], ANTHROPIC_VERSION);
+            assert!(!call.headers.contains_key("authorization"));
+            let body: Value = serde_json::from_slice(&call.body).unwrap();
+            assert_eq!(body["messages"][0]["content"], "draft");
+            assert!(body["system"].as_str().unwrap().contains("提示词"));
+        }
+    }
+
+    #[tokio::test]
+    async fn enhancement_respects_no_auth_and_custom_relay_headers() {
+        use crate::settings::{RelayApiKey, RelayHeaderKeyValue};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output_text": "edited"})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let relay = RelayProfile {
+            id: "stepwise-direct".into(),
+            model: "fixture".into(),
+            base_url: server.uri(),
+            relay_mode: RelayMode::PureApi,
+            no_auth: true,
+            api_keys: vec![RelayApiKey {
+                id: "saved".into(), name: "saved".into(), api_key: TEST_API_KEY.into(),
+            }],
+            ..Default::default()
+        };
+        let mut settings = BackendSettings {
+            active_relay_id: relay.id.clone(),
+            relay_profiles: vec![relay],
+            codex_app_stepwise_base_url: String::new(),
+            ..Default::default()
+        };
+        let first = enhance_prompt("draft", "zh", &settings).await.unwrap();
+        assert_eq!(first["enhanced"], "edited");
+        settings.relay_profiles[0].no_auth = false;
+        settings.relay_profiles[0].custom_headers = vec![
+            RelayHeaderKeyValue { key: "Authorization".into(), value: "custom".into() },
+            RelayHeaderKeyValue { key: "X-Project".into(), value: "fixture".into() },
+        ];
+        let second = enhance_prompt("draft", "zh", &settings).await.unwrap();
+        assert_eq!(second["enhanced"], "edited");
+        let calls = server.received_requests().await.unwrap();
+        assert!(!calls[0].headers.contains_key("authorization"));
+        assert_eq!(calls[1].headers["authorization"], "custom");
+        assert_eq!(calls[1].headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(calls[1].headers["x-project"], "fixture");
+    }
+
+    #[tokio::test]
+    async fn enhancement_never_sends_a_disabled_shared_credential() {
+        use crate::gateway::{credentials, store::{CredentialSettings, GatewayPathTestScope, GatewayProvider}};
+        use crate::settings::RelayApiKey;
+        let temp = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(temp.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output_text": "edited"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut relay = RelayProfile {
+            id: "stepwise-shared".into(),
+            name: "test".into(),
+            model: "fixture".into(),
+            model_list: "fixture".into(),
+            base_url: server.uri(),
+            relay_mode: RelayMode::PureApi,
+            active_api_key_id: "first".into(),
+            api_keys: ["first", "next"].into_iter().map(|id| RelayApiKey {
+                id: id.into(), name: id.into(), api_key: format!("fixture-{id}"),
+            }).collect(),
+            ..Default::default()
+        };
+        relay_config::normalize_relay_profile_for_storage(&mut relay).unwrap();
+        let store = GatewayStore::default();
+        store.update(|gateway| {
+            gateway.providers.push(GatewayProvider::new(relay.clone(), "manual"));
+            Ok(())
+        }).unwrap();
+        let settings = BackendSettings {
+            relay_profiles: Vec::new(),
+            codex_app_stepwise_base_url: String::new(),
+            ..Default::default()
+        };
+        let disabled = CredentialSettings { disabled: true, ..Default::default() };
+        credentials::set_credential_settings(&store, &relay.id, "first", disabled.clone()).unwrap();
+        let result = enhance_prompt("draft", "zh", &settings).await.unwrap();
+        assert_eq!(result["enhanced"], "edited");
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls[0].headers["authorization"], "Bearer fixture-next");
+        assert!(credentials::set_credential_settings(&store, &relay.id, "next", disabled).is_err());
+        store.update(|gateway| {
+            gateway.providers[0].enabled = false;
+            Ok(())
+        }).unwrap();
+        assert!(enhance_prompt("draft", "zh", &settings).await.is_err());
+    }
+
+    #[tokio::test]
     async fn missing_configuration_uses_next_step_suggestion_name() {
         let settings = BackendSettings {
             codex_app_stepwise_enabled: true,
@@ -1135,10 +1312,7 @@ mod tests {
             "https://api.example.test/v1"
         );
         assert_eq!(settings.codex_app_stepwise_api_key, "sk-test");
-        assert_eq!(
-            settings.codex_app_stepwise_api_key_env,
-            crate::settings::default_stepwise_api_key_env()
-        );
+        assert!(settings.codex_app_stepwise_api_key_env.is_empty());
         assert_eq!(settings.codex_app_stepwise_protocol, "responses");
         assert_eq!(settings.codex_app_stepwise_model, "stepwise-mini");
         assert_eq!(settings.codex_app_stepwise_max_items, 6);

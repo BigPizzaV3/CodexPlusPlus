@@ -314,6 +314,34 @@ test("慢预热或首次失败只补发订阅后到来的事件，跨页且不�
   for (const id of ["t0", "t19"]) assert.deepEqual(seen.get(id), recent.slice(2).map((e) => e.seq));
 });
 
+test("后台会话缺少时间或同一秒内发生毫秒更新时仍读增量", async (t) => {
+  const f = fixture(t);
+  let timestamp = 1766600000.001;
+  const counts = new Map<string, number>();
+  const seen: string[] = [];
+  f.ctx.codexPlusSessionQueryService = () => ({
+    async listSessions() {
+      return [{ id: "legacy", updatedAt: null }, { id: "ms", updatedAt: timestamp }];
+    },
+    async listEvents() { return [{ seq: 0, time: "" }]; },
+    async readEventsSince({ sessionId, seq }: { sessionId: string; seq: number }) {
+      return Array.from({ length: (counts.get(sessionId) || 0) - seq + 1 }, (_, i) => ({ seq: seq + i }));
+    },
+  });
+  f.ctx.codexPlusEmitExtensionEvent = (name: string, [event, { sessionId }]: [{ seq: number }, { sessionId: string }]) => {
+    if (name === "session/event") seen.push(sessionId + "/" + event.seq);
+  };
+  f.ctx.codexPlusSessionStatusOf = () => null;
+  f.ctx.codexPlusEmitSessionNotices = () => {};
+  f.mount();
+  await f.advance(3000);
+  counts.set("legacy", 1);
+  counts.set("ms", 1);
+  timestamp = 1766600000.002;
+  await f.advance(30000);
+  assert.deepEqual(seen.sort(), ["legacy/1", "ms/1"]);
+});
+
 test("已订阅会话截短后不重放历史，也不等新序号追上旧游标", async (t) => {
   const f = fixture(t);
   let updatedAt = 1;

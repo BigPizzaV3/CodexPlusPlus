@@ -38,6 +38,17 @@ test("滚动时间段：落到时间段以外的旧记录被去掉", () => {
   assert.deepEqual(result.entries.map((item) => item.id), ["c", "b"]);
 });
 
+test("跨午夜的增量按完成日期筛选，运行中的记录沿用开始日期，列表仍按开始时间倒序", () => {
+  const slow = entry("slow", 90, { timestampMs: 120 });
+  const running = entry("running", 90, { timestampMs: 120, state: "running" });
+  const previous = [entry("fast", 110, { timestampMs: 115 })];
+  const delta = [slow, running, entry("legacy", 0, { timestampMs: 105 })];
+  const today = mergeRequestLogDelta(previous, delta, 300, 100);
+  assert.deepEqual(today.entries.map((item) => item.id), ["fast", "legacy", "slow"]);
+  const yesterday = mergeRequestLogDelta(previous, delta, 300, 0, 100);
+  assert.deepEqual(yesterday.entries.map((item) => item.id), ["running"]);
+});
+
 test("整页重读：内容没变时沿用旧数组和旧对象", () => {
   const previous = [entry("b", 200), entry("a", 100)];
   assert.equal(reuseRequestLogEntries(previous, previous.map((item) => ({ ...item }))), previous);

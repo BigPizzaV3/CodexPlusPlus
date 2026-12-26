@@ -387,17 +387,22 @@ fn github_release_workflow_builds_one_universal_macos_dmg() {
 #[test]
 fn github_release_workflow_uploads_static_latest_json() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workflow = manifest_dir
+    let root = manifest_dir
         .parent()
         .and_then(std::path::Path::parent)
         .and_then(std::path::Path::parent)
-        .unwrap()
-        .join(".github/workflows/release-assets.yml");
+        .unwrap();
+    let workflow = root.join(".github/workflows/release-assets.yml");
     let workflow = std::fs::read_to_string(&workflow).expect("read release assets workflow");
 
-    assert!(workflow.contains("latest-json:"));
-    assert!(workflow.contains("latest.json"));
-    assert!(workflow.contains("gh release upload \"$TAG\" latest.json --clobber"));
+    let (_, job) = workflow.split_once("\n  latest-json:").unwrap();
+    let (before_publish, _) = job.split_once("- name: Publish Release").unwrap();
+    assert!(before_publish.contains("run: node scripts/release-assets.mjs"));
+    let script = std::fs::read_to_string(root.join("scripts/release-assets.mjs")).unwrap();
+    assert!(script.contains("const latest = \"latest.json\""));
+    assert!(script.contains("return [sums, latest]"));
+    assert!(script.contains("command(\"upload\", file,"));
+    assert!(script.contains("await verifyRemote(changed, hashes, \"uploaded\")"));
 }
 
 #[test]

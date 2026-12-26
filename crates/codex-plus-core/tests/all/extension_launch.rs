@@ -60,6 +60,31 @@ fn preload_and_launch_alone_make_a_valid_package() {
 }
 
 #[test]
+fn invalid_preload_is_attributed_without_stopping_later_scripts() {
+    let Some(node) = codex_plus_core::dsh_plugins::locate_node() else { return };
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "a", json!({"preload":"pre.js"}), &[("pre.js", "const broken = ;")]);
+    write_package(&temp, "b", json!({"preload":["first.js","next.js"]}), &[
+        ("first.js", "window.log = [codexPlusPreload.key];"),
+        ("next.js", "window.log.push(codexPlusPreload.id);"),
+    ]);
+    let (entries, _) = manager.enabled_preloads().unwrap();
+    let script = preload_document_script(&entries).unwrap();
+    let output = std::process::Command::new(node)
+        .args(["-e", r#"
+            const window = {};
+            require('node:vm').runInNewContext(process.argv[1], { window });
+            console.log(JSON.stringify(window));
+        "#, &script])
+        .output().unwrap();
+    assert!(output.status.success());
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["log"], json!(["user:b", "b"]));
+    assert_eq!(state["__codexPlusPreloadErrors"][0]["key"], "user:a");
+}
+
+#[test]
 fn invalid_switches_pause_startup_and_are_not_repaired_by_automatic_migrations() {
     let temp = tempfile::tempdir().unwrap();
     let manager = manager(&temp);

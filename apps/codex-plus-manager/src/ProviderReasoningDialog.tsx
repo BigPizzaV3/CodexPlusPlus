@@ -65,13 +65,14 @@ export function ProviderReasoningDialog({
   upstreamSync?: boolean;
   /** 从详情行的「从上游同步」进来：打开就展开同步面板。 */
   syncOnOpen?: boolean;
-  onSave: (modelMetadata: string, synced: ReasoningSyncPick[]) => void;
+  onSave: (modelMetadata: string, synced: ReasoningSyncPick[], original: string) => void;
   onCancel: () => void;
   renderTabs?: (runIfClean: (action: () => void) => void) => ReactNode;
   noEnterAnimation?: boolean;
 }) {
   const titleId = useId();
-  const [metadata, setMetadata] = useState(entry.modelMetadata ?? "");
+  const [original] = useState(entry.modelMetadata ?? "");
+  const [metadata, setMetadata] = useState(original);
   const [builtin, setBuiltin] = useState<Record<string, BuiltinReasoning>>({});
   // 从上游同步：展开同步面板；填进来的档位记下来做高亮，保存时还没被改掉的记成同步来的。
   const [syncOpen, setSyncOpen] = useState(upstreamSync && syncOnOpen);
@@ -82,7 +83,7 @@ export function ProviderReasoningDialog({
   const shownModels = useMemo(() => filterModels(entry.models, query, (model) => model), [entry.models, query]);
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({
     onClose: onCancel,
-    dirty: metadata !== (entry.modelMetadata ?? ""),
+    dirty: metadata !== original,
     labelledBy: titleId,
   });
 
@@ -105,8 +106,10 @@ export function ProviderReasoningDialog({
   const map = parseModelMetadataMap(metadata);
   // 填进来的上游档位保存时还在（没被手动改掉）。
   const stillUpstream = (pick: ReasoningSyncPick) => {
-    const levels = resolveModelReasoningLevels(map[modelMetadataKey(pick.model)], []).levels;
-    return levels.join(",") === normalizeReasoningLevels(pick.levels).join(",");
+    const override = map[modelMetadataKey(pick.model)];
+    const { levels, defaultLevel } = resolveModelReasoningLevels(override, []);
+    return reasoningParameterMode(override) !== "omit" && defaultLevel === pick.defaultLevel
+      && levels.join(",") === normalizeReasoningLevels(pick.levels).join(",");
   };
   const row = (model: string) => {
     const override = map[modelMetadataKey(model)];
@@ -219,7 +222,7 @@ export function ProviderReasoningDialog({
         data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          onSave(metadata, filled.filter(stillUpstream));
+          if (!busy) onSave(metadata, filled.filter(stillUpstream), original);
         }}
       >
         <header className="pf-head">
@@ -254,8 +257,14 @@ export function ProviderReasoningDialog({
               kind="reasoning"
               onFill={(preview, picked) => {
                 const picks = reasoningPicks(preview, picked);
-                setMetadata((current) => fillUpstreamReasoning(current, picks));
-                setFilled((previous) => [...previous.filter((item) => !picks.some((pick) => pick.model === item.model)), ...picks]);
+                const next = fillUpstreamReasoning(metadata, picks);
+                const applied = parseModelMetadataMap(next);
+                const recorded = picks.map(pick => ({
+                  ...pick,
+                  defaultLevel: resolveModelReasoningLevels(applied[modelMetadataKey(pick.model)], []).defaultLevel,
+                }));
+                setMetadata(next);
+                setFilled((previous) => [...previous.filter((item) => !picks.some((pick) => pick.model === item.model)), ...recorded]);
               }}
             />
           ) : null}

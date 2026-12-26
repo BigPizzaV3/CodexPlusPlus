@@ -31,24 +31,31 @@ export function localizedText(text: LocalizedText | undefined): string {
   return Object.values(text)[0] ?? "";
 }
 
-export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabel, partial }: {
+export function ExtensionConfigForm({ fields, values, onSave, onCancel, onEditJson, saveLabel, saveDisabled, partial }: {
   fields: ExtensionConfigField[];
   /** 保存按钮的文字，默认「保存并热重载」。 */
   saveLabel?: string;
+  saveDisabled?: boolean;
   partial?: boolean;
   values: Record<string, unknown>;
   onSave: (values: Record<string, unknown>) => Promise<void>;
   onCancel: () => void;
+  onEditJson?: (values: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   return (
     <form
       className="extension-config-form"
       onSubmit={(event) => {
         event.preventDefault();
+        if (saving || saveDisabled) return;
         setSaving(true);
-        void onSave(partial ? draft : { ...values, ...draft }).finally(() => setSaving(false));
+        setSaveError("");
+        void onSave(partial ? draft : { ...values, ...draft })
+          .catch((error) => setSaveError(error instanceof Error ? error.message : String(error)))
+          .finally(() => setSaving(false));
       }}
     >
       {fields.map((field) => (
@@ -60,9 +67,15 @@ export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabe
           value={draft[field.key] ?? values[field.key] ?? field.default}
         />
       ))}
+      {saveError ? <small className="extension-config-file-error" role="alert">{saveError}</small> : null}
       <div className="extension-config-actions">
+        {onEditJson ? (
+          <Button disabled={saving || saveDisabled} onClick={() => onEditJson({ ...values, ...draft })} size="sm" type="button" variant="secondary">
+            {t("改用 JSON 编辑")}
+          </Button>
+        ) : null}
         <Button disabled={saving} onClick={onCancel} size="sm" type="button" variant="ghost">{t("取消")}</Button>
-        <Button disabled={saving} size="sm" type="submit">{saving ? t("保存中…") : (saveLabel ?? t("保存并热重载"))}</Button>
+        <Button disabled={saving || Boolean(saveDisabled)} size="sm" type="submit">{saving ? t("保存中…") : (saveLabel ?? t("保存并热重载"))}</Button>
       </div>
     </form>
   );

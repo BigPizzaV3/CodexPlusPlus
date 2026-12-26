@@ -323,11 +323,24 @@ impl DeepseekClient {
         let bytes = response.bytes().await.context("读取 DeepSeek 响应失败")?;
         // OCR 等接口在已返回 200 后仍可能把错误放进 body；Search / Fetch 一并检查。
         let value: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let error_message = value
-            .as_ref()
-            .and_then(|value| value.pointer("/error/message"))
-            .and_then(Value::as_str)
-            .map(|message| self.scrub(message));
+        let error_message = value.as_ref().and_then(|value| value.get("error")).and_then(|error| {
+            match error {
+                Value::Null | Value::Bool(false) => return None,
+                Value::String(text) if text.trim().is_empty() => return None,
+                Value::Array(items) if items.is_empty() => return None,
+                Value::Object(fields) if fields.is_empty() => return None,
+                _ => {}
+            }
+            let message = [error.get("message"), error.get("code"), Some(error)]
+                .into_iter()
+                .flatten()
+                .find_map(|value| match value {
+                    Value::String(text) if !text.trim().is_empty() => Some(self.scrub(text.trim())),
+                    Value::Number(code) => Some(self.scrub(&code.to_string())),
+                    _ => None,
+                });
+            Some(message.unwrap_or_default())
+        });
         if status != 200 || error_message.is_some() {
             return Err(ApiError {
                 status: if status == 200 { 500 } else { status },

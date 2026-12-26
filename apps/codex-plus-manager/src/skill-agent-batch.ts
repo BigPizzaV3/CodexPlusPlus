@@ -1,4 +1,5 @@
 import { managementAgentName } from "./agent-columns.ts";
+import type { SkillGroupStorage } from "./skill-groups.ts";
 
 export type SkillAgentState = { installed: boolean; bundled: boolean; enabled: boolean; agents?: string[]; conflict?: string | null;
   locations?: Array<{ statusError?: string | null }> };
@@ -108,6 +109,14 @@ export class SkillBatchRegistry {
   private operations: PendingSkillBatchOperation[] = [];
   private listeners = new Set<() => void>();
   private settledListeners = new Set<(owner: symbol, batchProgress: boolean) => void | Promise<void>>();
+  private bundleListeners = new Set<(groups: SkillGroupStorage) => void>();
+  subscribeBundleGroups = (listener: (groups: SkillGroupStorage) => void) => {
+    this.bundleListeners.add(listener);
+    return () => { this.bundleListeners.delete(listener); };
+  };
+  notifyBundleGroups(groups: SkillGroupStorage) {
+    for (const listener of this.bundleListeners) listener(groups);
+  }
   private tail: Promise<void> = Promise.resolve();
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   subscribeSettled = (listener: (owner: symbol, batchProgress: boolean) => void | Promise<void>) => { this.settledListeners.add(listener); return () => { this.settledListeners.delete(listener); }; };

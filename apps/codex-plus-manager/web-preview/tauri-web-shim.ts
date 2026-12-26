@@ -1,3 +1,5 @@
+import { matchesManagementQuery } from "../src/management-model.ts";
+
 type CommandResult = {
   status: string;
   message: string;
@@ -568,6 +570,12 @@ const demoRequestFlow = (limit: number) => {
 };
 
 // 会话页演示数据：Codex 的本地会话与 Claude Code / Grok 的会话放在一起。
+function demoSessionPage<Row>(rows: Row[], request: { limit?: unknown; offset?: unknown }) {
+  const limit = Math.max(1, Number(request.limit) || 50);
+  const offset = Math.max(0, Number(request.offset) || 0);
+  return { sessions: rows.slice(offset, offset + limit), offset, limit, totalCount: rows.length, hasMore: offset + limit < rows.length };
+}
+
 const demoCodexSessions = () => [
   { id: "c1", title: L("重构网关的路由面板", "Refactor the gateway routing panel"), cwd: "/Users/demo/Projects/codex-plus", modelProvider: "codex_plus_gateway", archived: false, updatedAtMs: Date.now() - 30_000, rolloutPath: "", dbPath: "" },
   { id: "c2", title: L("修复托盘余额显示", "Fix tray balance display"), cwd: "/Users/demo/Projects/codex-plus", modelProvider: "codex_plus_gateway", archived: false, updatedAtMs: Date.now() - 21 * 60_000, rolloutPath: "", dbPath: "" },
@@ -946,13 +954,17 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         { operationId: "demo-op-2", threadId: "0199a1b2-demo-7c31-9d40-0d9c8b7a6f5e", status: "restored" },
       ],
     }) as T;
-    case "list_agent_sessions": return ok({ sessions: args.agent === "claude" ? [
-      { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
-      { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
-      { agent: "claude", id: "s3", title: L("帮我清理一点电脑垃圾", "Clean up some disk space"), cwd: "/Users/demo", updatedAtMs: Date.now() - 57 * 60_000 },
-    ] : args.agent === "grok" ? [
-      { agent: "grok", id: "g1", title: L("解释这段正则", "Explain this regex"), cwd: "/Users/demo/Projects/data-tools", updatedAtMs: Date.now() - 5 * 3_600_000 },
-    ] : [] }) as T;
+    case "list_agent_sessions": {
+      const rows = args.agent === "claude" ? [
+        { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
+        { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
+        { agent: "claude", id: "s3", title: L("帮我清理一点电脑垃圾", "Clean up some disk space"), cwd: "/Users/demo", updatedAtMs: Date.now() - 57 * 60_000 },
+      ] : args.agent === "grok" ? [
+        { agent: "grok", id: "g1", title: L("解释这段正则", "Explain this regex"), cwd: "/Users/demo/Projects/data-tools", updatedAtMs: Date.now() - 5 * 3_600_000 },
+      ] : [];
+      const filtered = rows.filter((row) => matchesManagementQuery([row.id, row.title, row.cwd], String(args.query ?? "")));
+      return ok(demoSessionPage(filtered, args)) as T;
+    }
     case "load_request_logs": return ok({ entries: demoRequestLogs() }) as T;
     // 「版本与更新」演示：有新版本，后台下载 1 秒后完成（只下载不安装）。
     case "check_update": if (!new URLSearchParams(window.location.search).has("showUpdate")) return ok({ currentVersion: "2.9.20", latestVersion: "2.9.20", releaseSummary: "", assetName: null, assetUrl: null, updateAvailable: false, progress: 0 }) as T;
@@ -1053,14 +1065,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "weixin_connect_status": return ok({ state: "disconnected", message: "演示模式", accountId: "", hasToken: false, lastPeerId: "", lastMessageAtMs: 0, processedMessages: 0, failedMessages: 0, recentFailures: [] }) as T;
     case "load_local_sessions":
     case "list_local_sessions": {
-      const request = (args.request ?? {}) as { sourceGroupKey?: string; query?: string; archived?: boolean };
+      const request = (args.request ?? {}) as { sourceGroupKey?: string; query?: string; archived?: boolean; offset?: number; limit?: number };
       const sessions = demoCodexSessions().map((row, i) => {
         const source = i < 3 ? "vscode" : "cli";
         return { ...row, source, sourceGroupKey: JSON.stringify(["auto", source, null]) };
-      }).filter(row => request.archived !== true && (!request.query || row.title.includes(request.query)));
+      }).filter(row => request.archived !== true && matchesManagementQuery([row.id, row.title, row.cwd, row.modelProvider], request.query ?? ""));
       const sourceGroups = ["vscode", "cli"].map(source => ({ key: JSON.stringify(["auto", source, null]), kind: "auto", source, label: source, count: sessions.filter(row => row.source === source).length }));
       const filtered = sessions.filter(row => !request.sourceGroupKey || row.sourceGroupKey === request.sourceGroupKey);
-      return ok({ dbPath: "演示模式", dbPaths: [], sessions: filtered, sourceGroups, sourceGroupKey: request.sourceGroupKey ?? null, sourceRulesRevision: "demo", query: request.query ?? "", archived: request.archived, offset: 0, limit: 50, hasMore: false, totalCount: filtered.length }) as T;
+      return ok({ dbPath: "演示模式", dbPaths: [], ...demoSessionPage(filtered, request), sourceGroups, sourceGroupKey: request.sourceGroupKey ?? null, sourceRulesRevision: "demo", query: request.query ?? "", archived: request.archived }) as T;
     }
     // 多开演示数据：主 Codex 与两个供应商身份的实例都在运行。
     case "list_codex_multi_instances": return ok({ instances: [

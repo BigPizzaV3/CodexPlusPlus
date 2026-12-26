@@ -7,9 +7,11 @@ import {
   multiLaunchInstanceFailure,
   multiLaunchInstanceIsMain,
   multiLaunchInstanceLabel,
+  multiLaunchInstanceRequest,
   multiLaunchInstanceRunning,
   multiLaunchInstanceStatus,
   multiLaunchInstanceVisible,
+  multiLaunchOutcome,
   restoreWindowRequest,
   runningInstancesForProfile,
   type MultiLaunchInstance,
@@ -23,6 +25,33 @@ const instance = (patch: Partial<MultiLaunchInstance> = {}): MultiLaunchInstance
 });
 
 describe("Codex 多开运行实例模型", () => {
+  it("停止或重启绑定点击时的代次、启动时刻和 worker PID", () => {
+    const worker = instance({ generation: 3, startedAtMs: 90, pid: 122 });
+    const request = multiLaunchInstanceRequest(worker);
+    Object.assign(worker, { generation: 4, startedAtMs: 92, pid: 124 });
+    assert.deepEqual(request, { instanceId: "deepseek", generation: 3, startedAtMs: 90, pid: 122 });
+    for (const invalid of [{ isMain: true }, { instanceId: "main" }, { generation: undefined }, { startedAtMs: undefined }]) {
+      assert.equal(multiLaunchInstanceRequest({ ...worker, ...invalid }), null);
+    }
+    assert.equal(multiLaunchInstanceRequest({ ...worker, generation: 0, pid: null })?.pid, null);
+  });
+
+  it("只有目标代次的就绪回执且实例在运行才表示启动成功", () => {
+    const receipt = { instanceId: "deepseek", generation: 8, status: "ready" };
+    const row = instance({ running: true, generation: 8, launchResult: receipt });
+    assert.equal(multiLaunchOutcome(row, 8), "ready");
+    assert.equal(multiLaunchOutcome(row, 9), "pending");
+    assert.equal(multiLaunchOutcome({ ...row, running: false }, 8), "pending");
+    assert.equal(multiLaunchOutcome({ ...row, launchResult: null }, 8), "pending");
+    for (const change of [{ instanceId: "other" }, { generation: 7 }, { status: "starting" }]) {
+      assert.equal(multiLaunchOutcome({ ...row, launchResult: { ...receipt, ...change } }, 8), "pending");
+    }
+    for (const status of ["failed", "cleanup_failed", "stopped", "ready_degraded"]) {
+      const result = multiLaunchOutcome({ ...row, launchResult: { ...receipt, status } }, 8);
+      assert.equal(result, status === "ready_degraded" ? "ready" : "failed");
+    }
+  });
+
   it("启动期间禁止结束和重启，其他状态保留原有操作", () => {
     const starting = instance({ status: " STARTING ", running: true });
     assert.equal(multiLaunchInstanceCanStop(starting), false);

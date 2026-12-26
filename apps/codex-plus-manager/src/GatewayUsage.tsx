@@ -26,6 +26,7 @@ import {
   type UsageRange,
   type UsageSummary,
   maskAccountName,
+  usageProviderLabel,
   maskAccountText,
 } from "./gateway-model";
 import { AGENT_ICONS, AgentIcon, Avatar, type Run } from "./gateway-ui";
@@ -33,7 +34,7 @@ import { successRate } from "./hub-overview-model";
 import { formatUsagePercentValue } from "./usage-visuals-model";
 import { openRequestLog, requestLogAgent } from "./UsageTabs";
 import { TopbarActions } from "./TopbarActions";
-import { cachedProviderBalances, loadProviderBalances, subscribeProviderBalances } from "./provider-balances";
+import { balancesForPool, cachedProviderBalances, loadProviderBalances, subscribeProviderBalances } from "./provider-balances";
 import { CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStats } from "./cx-layout";
 import { Menu, MenuItem } from "./ManagementPages";
 import { UsageVisuals } from "./UsageVisuals";
@@ -55,8 +56,10 @@ export function UsageView({ payload, busy, run, initialRange }: {
   const [loadError, setLoadError] = useState("");
   const summary = loaded?.range === range ? loaded.summary : null;
   // 余额和供应商池卡片共用一份（#2793），谁先查到另一边直接用。
-  const { balances, failed: balanceFailed } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
+  const { balances: cachedBalances, failed: balanceFailed, at: balanceAt, poolVersion } = useSyncExternalStore(subscribeProviderBalances, cachedProviderBalances, cachedProviderBalances);
+  const balances = balancesForPool(cachedBalances, payload?.pool);
   const [loadingBalances, setLoadingBalances] = useState(false);
+  const latestBalance = useRef(0);
   const [loading, setLoading] = useState(!summary);
   const [split, setSplit] = useState<"provider" | "model" | "agent">("provider");
   const [chartStyle, setChartStyle] = useState<"bar" | "line">("bar");
@@ -93,6 +96,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
     }
   };
   const loadBalances = async (force: boolean) => {
+    const request = ++latestBalance.current;
     setLoadingBalances(true);
     try {
       await loadProviderBalances(
@@ -100,7 +104,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
         { force, maxAge: null },
       );
     } finally {
-      setLoadingBalances(false);
+      if (request === latestBalance.current) setLoadingBalances(false);
     }
   };
   const setRange = (next: UsageRange) => {
@@ -111,11 +115,15 @@ export function UsageView({ payload, busy, run, initialRange }: {
 
   useEffect(() => {
     void load(range);
-    void loadBalances(false);
     return () => { latest.current += 1; };
     // 进入时读一次；切换范围时由 setRange 读。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    void loadBalances(false);
+    return () => { latestBalance.current += 1; };
+  }, [poolVersion]);
 
   const clearUsage = async () => {
     if (!await appConfirm(t("清空本地服务的用量统计？请求日志和本机会话历史都会保留。"), {
@@ -283,8 +291,8 @@ export function UsageView({ payload, busy, run, initialRange }: {
             const total = group.inputTokens + group.outputTokens;
             const share = total / tokenTotal;
             const groupHit = cacheHitRate(group);
-            const providerEntry = payload?.pool.find((entry) => entry.id === group.key);
-            const name = split === "agent" ? agentName(group.key) : split === "model" ? groupDisplayName(payload, group.key) ?? prettyModelName(group.label) : maskAccountName(group.label);
+            const providerEntry = payload?.pool.find((entry) => entry.id === (group.activeProviderId ?? group.key));
+            const name = split === "agent" ? agentName(group.key) : split === "model" ? groupDisplayName(payload, group.key) ?? prettyModelName(group.label) : usageProviderLabel(group.key, group.label);
             return (
               <div
                 className="gw-usage-row gw-usage-row-link"
@@ -294,7 +302,7 @@ export function UsageView({ payload, busy, run, initialRange }: {
                   ? { agent: requestLogAgent(group.key || "codex"), range }
                   : split === "provider"
                     ? group.key
-                      ? { relayId: group.key, relayLabel: maskAccountName(group.label), range }
+                      ? { relayId: group.key, relayLabel: name, range }
                       : { relayUnknown: true, relayLabel: t("未知"), range }
                     : { model: group.key, range })}
                 onKeyDown={(event) => {
@@ -341,38 +349,37 @@ export function UsageView({ payload, busy, run, initialRange }: {
         </CxSection>
       ) : null}
 
-      {loadingBalances || balanceFailed || balances?.length ? (
-        <CxSection count={balances?.length || undefined} title={t("余额")} aside={balanceFailed ? null : (
-          <button aria-label={t("刷新余额")} className="gw-icon-button" disabled={loadingBalances}
-            onClick={() => void loadBalances(true)} title={t("刷新余额")} type="button">
-            <RefreshCw className={loadingBalances ? "animate-spin" : undefined} size={14} />
+      <CxSection count={balances?.length || undefined} title={t("余额")} aside={(
+        <button aria-label={t("刷新余额")} className="gw-icon-button" disabled={loadingBalances}
+          onClick={() => void loadBalances(true)} title={t("刷新余额")} type="button">
+          <RefreshCw className={loadingBalances ? "animate-spin" : undefined} size={14} />
+        </button>
+      )}>
+        {balanceFailed ? <CxBanner tone="warn" detail={balances?.length ? new Date(balanceAt).toLocaleString() : undefined} title={<span role="alert">
+          {balances?.length ? t("余额刷新失败，当前显示上次读取的余额。") : t("余额查询失败，请稍后重试。")}
+        </span>}>
+          <button className="cx-secondary" disabled={loadingBalances} onClick={() => void loadBalances(true)} type="button">
+            {loadingBalances ? t("正在读取余额…") : t("重试")}
           </button>
-        )}>
-          {balanceFailed ? <CxBanner tone="warn" title={<span role="alert">
-            {balances?.length ? t("余额刷新失败，当前显示上次读取的余额。") : t("余额查询失败，请稍后重试。")}
-          </span>}>
-            <button className="cx-secondary" disabled={loadingBalances} onClick={() => void loadBalances(true)} type="button">
-              {loadingBalances ? t("正在读取余额…") : t("重试")}
-            </button>
-          </CxBanner> : null}
-          {balances?.length ? <CxCard>
-            {balances.map((balance) => (
-              <CxRow
-                detail={balance.amount == null && (balance.error || balance.note)
-                  ? maskAccountText(t(balance.error || balance.note || "")) : undefined}
-                icon={<Avatar baseUrl={balance.baseUrl} name={balance.provider} size="sm" />}
-                key={balance.providerId}
-                title={maskAccountName(balance.provider)}
-              >
-                {balance.amount !== null && balance.amount !== undefined
-                  ? <strong className="gw-usage-balance">{formatMoney(balance.amount, balance.currency)}</strong>
-                  : balance.note && !balance.error ? null
-                  : <small className="gw-usage-balance-missing">{balance.error ? t("查询失败") : t("查不到")}</small>}
-              </CxRow>
-            ))}
-          </CxCard> : loadingBalances && !balanceFailed ? <CxCard><CxLoading label={t("正在读取余额…")} /></CxCard> : null}
-        </CxSection>
-      ) : null}
+        </CxBanner> : null}
+        {balances?.length ? <CxCard>
+          {balances.map((balance) => (
+            <CxRow
+              detail={balance.amount == null && (balance.error || balance.note)
+                ? maskAccountText(t(balance.error || balance.note || "")) : undefined}
+              icon={<Avatar baseUrl={balance.baseUrl} name={balance.provider} size="sm" />}
+              key={balance.providerId}
+              title={maskAccountName(balance.provider)}
+            >
+              {balance.amount !== null && balance.amount !== undefined
+                ? <strong className="gw-usage-balance">{formatMoney(balance.amount, balance.currency)}</strong>
+                : balance.note && !balance.error ? null
+                : <small className="gw-usage-balance-missing">{balance.error ? t("查询失败") : t("查不到")}</small>}
+            </CxRow>
+          ))}
+        </CxCard> : balanceFailed ? null : loadingBalances ? <CxCard><CxLoading label={t("正在读取余额…")} /></CxCard>
+          : <CxEmpty title={t("没有可以查询余额的供应商。")} />}
+      </CxSection>
     </div>
   );
 }

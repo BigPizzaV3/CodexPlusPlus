@@ -38,12 +38,20 @@ async function mount(isWindowVisible = () => true) {
   const hooks: any[] = [];
   const effects: Array<() => void> = [];
   const controls: Record<string, any> = {};
-  const requests: Array<{ action: string; id?: string; resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+  const requests: Array<{
+    action: string; id?: string; payload: Record<string, unknown>; pinnedTaskId?: string;
+    rolePreview?: { role: string; agent: { id: string }; path: string };
+    resolve: (value: unknown) => void; reject: (error: Error) => void;
+  }> = [];
   let cursor = 0;
   let poll!: () => Promise<void>;
   let unmount!: () => void;
   const jsx = (_type: unknown, props: any) => {
     if (props.onToggle || props.id) controls[props.label ?? props.id] = props;
+    if (props.onSubmit) controls.form = props;
+    if (props.type === "submit") controls.submit = props;
+    if (props.children === "继续该任务") controls.continue = props;
+    if (props.className === "agent-collaboration-task-select") controls.rows.push(props);
     if (props.children === "多模型讨论") controls.discuss = props;
   };
   const modules: Record<string, unknown> = {
@@ -64,7 +72,7 @@ async function mount(isWindowVisible = () => true) {
     },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "./i18n": { t: String, tf: String, getLanguage: () => "zh", intlLocale: () => "zh-CN" },
-    "./lib/utils": { errorText: String },
+    "./lib/utils": { errorText: String, homePath: String },
     "./gateway-store": { useGatewayPayload: () => null },
     "./gateway-model": { groupsForAgent: () => [], groupDisplayName: () => null },
     "./agent-collaboration-auto-approve": { AutoApproveSession },
@@ -72,8 +80,8 @@ async function mount(isWindowVisible = () => true) {
     "./use-polling": { usePolling: (fn: typeof poll) => { poll = fn; } },
     "./window-visibility": { isWindowVisible },
     "@tauri-apps/api/core": {
-      invoke: (_command: string, { action, payload }: any) => new Promise((resolve, reject) => {
-        requests.push({ action, id: payload.id, resolve, reject });
+      invoke: (_command: string, { action, payload, pinnedTaskId, rolePreview }: any) => new Promise((resolve, reject) => {
+        requests.push({ action, id: payload.id, payload, pinnedTaskId, rolePreview, resolve, reject });
       }),
     },
   };
@@ -81,6 +89,7 @@ async function mount(isWindowVisible = () => true) {
   vm.runInNewContext(source, { exports, require: (id: string) => modules[id] ?? {} });
   function render() {
     cursor = 0;
+    controls.rows = [];
     exports.AgentCollaborationPage();
     for (const run of effects.splice(0)) run();
   }
@@ -90,7 +99,7 @@ async function mount(isWindowVisible = () => true) {
     assert.equal(req.action, action);
     return req;
   }
-  async function respond(next: ReturnType<typeof snapshot>) {
+  async function respond(next: unknown) {
     request("snapshot").resolve(next);
     await flush();
     render();
@@ -105,6 +114,107 @@ async function mount(isWindowVisible = () => true) {
   assert.equal(controls[label].on, false);
   return { controls, requests, render, request, respond, toggle, poll: () => void poll(), unmount };
 }
+
+const task = (id: string, createdAtMs: number, status = "completed") => ({
+  id, createdAtMs, updatedAtMs: createdAtMs, status, agentId: "claude", role: "worker",
+  cwd: "/fixture", prompt: id, sessionId: "session-" + id, answer: "", error: "", progress: "",
+});
+const debugSnapshot = (tasks: ReturnType<typeof task>[], mapped = "claude", model = "", path = "/fixture/cli") => ({
+  tasks,
+  availability: [{ id: mapped, available: true, path }],
+  config: {
+    enabled: true, maxRuntimeMinutes: 10, defaultAgentId: "claude", roleAgents: { worker: mapped },
+    agents: ["claude", "codex"].map((id) => ({ id, name: id, enabled: true, executable: "", model })),
+  },
+});
+const submit = (controls: Record<string, any>) => controls.form.onSubmit({ preventDefault() {} });
+
+test("续聊父项离开最近 50 条时按 ID 保留，父项消失时禁止把追问当作新任务", async () => {
+  const h = await mount();
+  const tasks = Array.from({ length: 50 }, (_, index) => task(String(index), 100 - index));
+  h.poll();
+  await h.respond(debugSnapshot(tasks));
+  h.controls.rows[49].onClick();
+  h.render();
+  h.controls.continue.onClick();
+  h.render();
+  h.controls["agent-collaboration-prompt"].onChange({ target: { value: "追问" } });
+  const recent = [task("new", 101, "queued"), ...tasks.slice(0, 49)];
+  h.poll();
+  const refresh = h.request("snapshot");
+  assert.equal(refresh.pinnedTaskId, "49");
+  refresh.resolve(debugSnapshot(recent));
+  await flush();
+  h.render();
+  assert.equal(h.controls.submit.disabled, true);
+  assert.equal(h.controls["agent-collaboration-cwd"].disabled, true);
+  submit(h.controls);
+  assert.equal(h.requests.length, 0);
+  h.poll();
+  await h.respond(debugSnapshot([...recent, tasks[49]]));
+  assert.equal(h.controls.submit.disabled, false);
+  submit(h.controls);
+  const request = h.request("submit");
+  assert.equal(request.payload.continueTaskId, "49");
+  assert.equal(request.payload.prompt, "追问");
+});
+
+test("角色选择绑定预览的 Agent 和配置，轮询变化后必须重新选择", async () => {
+  for (const [mapped, model, path] of [
+    ["codex", "", "/fixture/cli"],
+    ["claude", "other-model", "/fixture/cli"],
+    ["claude", "", "/other/cli"],
+  ]) {
+    const h = await mount();
+    h.poll();
+    await h.respond(debugSnapshot([]));
+    h.controls["agent-collaboration-cwd"].onChange({ target: { value: "/fixture" } });
+    h.controls["agent-collaboration-prompt"].onChange({ target: { value: "review" } });
+    h.controls["agent-collaboration-target"].onChange("byRole");
+    h.render();
+    assert.equal(h.controls.submit.disabled, false);
+    h.poll();
+    await h.respond(debugSnapshot([]));
+    assert.equal(h.controls.submit.disabled, false);
+    h.poll();
+    await h.respond(debugSnapshot([], mapped, model, path));
+    assert.equal(h.controls.submit.disabled, true);
+    submit(h.controls);
+    assert.equal(h.requests.length, 0);
+    h.controls["agent-collaboration-target"].onChange("byRole");
+    h.render();
+    assert.equal(h.controls.submit.disabled, false);
+    submit(h.controls);
+    const request = h.request("submit_by_role");
+    assert.equal(request.payload.agentId, mapped);
+    assert.equal(request.rolePreview?.agent.id, mapped);
+    assert.equal(request.rolePreview?.role, "worker");
+    assert.equal(request.rolePreview?.path, path);
+    assert.equal(request.payload.requiresApproval, true);
+  }
+});
+
+test("提交后按回执选择本次任务，其他客户端的更新记录不会抢占选中项", async () => {
+  for (const byRole of [true, false]) {
+    const h = await mount();
+    h.poll();
+    await h.respond(debugSnapshot([]));
+    if (byRole) h.controls["agent-collaboration-target"].onChange("byRole");
+    h.controls["agent-collaboration-cwd"].onChange({ target: { value: "/fixture" } });
+    h.controls["agent-collaboration-prompt"].onChange({ target: { value: "mine" } });
+    h.render();
+    submit(h.controls);
+    const request = h.request(byRole ? "submit_by_role" : "submit");
+    request.resolve({
+      ...debugSnapshot([task("other", 102, "awaiting_approval"), task("mine", 101, byRole ? "awaiting_approval" : "queued")]),
+      submittedTaskId: "mine",
+    });
+    await flush();
+    h.render();
+    assert.equal(h.controls.rows[0]["aria-pressed"], false);
+    assert.equal(h.controls.rows[1]["aria-pressed"], true);
+  }
+});
 
 test("点击前轮询未返回，基线排除漏看的旧任务，同毫秒内基线后的新 ID 才可批准", async () => {
   const h = await mount();

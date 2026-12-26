@@ -9,7 +9,7 @@
 //! - `"buildShareLink"`：生成 `codexplusplus://v1/import/prompt?...` 一键导入链接。
 
 use codex_plus_core::prompt_presets::{
-    self, PromptPresetInput, PromptPresetsPayload, PromptTargetAgent,
+    self, PromptPreset, PromptPresetInput, PromptPresetsPayload, PromptTargetAgent,
 };
 use codex_plus_core::resource_import_link;
 use serde_json::{Value, json};
@@ -49,6 +49,15 @@ fn load_state() -> Result<PromptPresetsPayload, String> {
     prompt_presets::load_payload().map_err(|error| error.to_string())
 }
 
+fn expected_preset(payload: &Value, id: Option<&str>) -> Result<Option<PromptPreset>, String> {
+    let Some(id) = id else { return Ok(None) };
+    let expected = payload.get("expectedPreset")
+        .and_then(|value| serde_json::from_value::<PromptPreset>(value.clone()).ok())
+        .filter(|item| item.id == id)
+        .ok_or_else(|| "请重新加载提示词预设后再操作".to_owned())?;
+    Ok(Some(expected))
+}
+
 fn dispatch_prompt_presets_action(action: &str, payload: Value) -> Result<Value, String> {
     match action {
         "load" => {
@@ -60,10 +69,13 @@ fn dispatch_prompt_presets_action(action: &str, payload: Value) -> Result<Value,
             }))
         }
         "upsert" => {
+            let expected = expected_preset(&payload, read_trimmed_string(&payload, "id").as_deref())?;
             let input: PromptPresetInput = serde_json::from_value(payload)
                 .map_err(|error| format!("系统提示词预设参数无效：{error}"))?;
             // 仅读写 prompt-presets.json，不触碰任何 Agent 文件。
-            let preset = prompt_presets::upsert_preset(input).map_err(|error| error.to_string())?;
+            let preset = prompt_presets::upsert_preset_if_current_at(
+                &prompt_presets::default_prompt_presets_path(), input, expected.as_ref(),
+            ).map_err(|error| error.to_string())?;
             let state = load_state()?;
             Ok(json!({
                 "status": "ok",
@@ -76,7 +88,10 @@ fn dispatch_prompt_presets_action(action: &str, payload: Value) -> Result<Value,
             let id = read_trimmed_string(&payload, "id")
                 .ok_or_else(|| "缺少要删除的预设 ID（id）".to_string())?;
             // 仅读写 prompt-presets.json，不触碰任何 Agent 文件。
-            let deleted = prompt_presets::delete_preset(&id).map_err(|error| error.to_string())?;
+            let expected = expected_preset(&payload, Some(&id))?;
+            let deleted = prompt_presets::delete_preset_if_current_at(
+                &prompt_presets::default_prompt_presets_path(), &id, expected.as_ref(),
+            ).map_err(|error| error.to_string())?;
             let state = load_state()?;
             Ok(json!({
                 "status": "ok",
@@ -88,8 +103,11 @@ fn dispatch_prompt_presets_action(action: &str, payload: Value) -> Result<Value,
         "apply" => {
             let target = parse_target_agent(&payload)?;
             let preset_id = read_trimmed_string(&payload, "presetId");
-            let agent_status = prompt_presets::apply_preset_to_agent(target, preset_id.as_deref())
-                .map_err(|error| error.to_string())?;
+            let expected = expected_preset(&payload, preset_id.as_deref())?;
+            let agent_status = prompt_presets::apply_preset_if_current_at(
+                target, &target.resolve_path(), &prompt_presets::default_prompt_presets_path(),
+                preset_id.as_deref(), expected.as_ref(),
+            ).map_err(|error| error.to_string())?;
             let state = load_state()?;
             Ok(json!({
                 "status": "ok",
@@ -115,12 +133,16 @@ fn dispatch_prompt_presets_action(action: &str, payload: Value) -> Result<Value,
             let id = read_trimmed_string(&payload, "id")
                 .ok_or_else(|| "缺少要生成分享链接的预设 ID（id）".to_string())?;
             let agents = read_string_list(&payload, "agents");
+            let expected = expected_preset(&payload, Some(&id))?;
             let store = prompt_presets::load_store().map_err(|error| error.to_string())?;
             let preset = store
                 .presets
                 .into_iter()
                 .find(|item| item.id == id)
                 .ok_or_else(|| format!("未找到系统提示词预设：{id}"))?;
+            if expected.as_ref() != Some(&preset) {
+                return Err("预设已更改，请核对最新内容后再分享".into());
+            }
             if preset.content.trim().is_empty() {
                 return Err(format!("预设「{}」内容为空，无法生成一键导入链接", preset.name));
             }

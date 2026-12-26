@@ -534,6 +534,16 @@
   grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr));
 }
 
+.gw-portal .pf-price-model {
+  display: grid;
+  min-width: 0;
+}
+
+.gw-portal .pf-price-model small {
+  color: hsl(var(--muted-foreground));
+  font-size: var(--fs-micro);
+}
+
 .gw-portal .pf-price-row + .pf-price-row {
   border-top: 1px solid hsl(var(--border) / 0.6);
 }

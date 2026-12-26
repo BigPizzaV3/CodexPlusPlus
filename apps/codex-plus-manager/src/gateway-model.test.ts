@@ -64,6 +64,7 @@ import {
   imageModelLabel,
   quotaEntries,
   quotaSupported,
+  dynamicGroupTargets,
   groupsForAgent,
   groupShareConflict,
   payloadForGroupEditor,
@@ -165,6 +166,28 @@ test("按 Agent 读取模型组：Codex 独立组优先，共享组作为未单�
 
   assert.deepEqual(groupsForAgent(data, "codex").map((group) => group.id), ["codex-review"]);
   assert.deepEqual(groupsForAgent(data, "claude").map((group) => group.id), ["daily"]);
+});
+
+test("动态路由按 Agent 展示实际组名，忽略禁用组并区分跨 Agent 同名 ID", () => {
+  const data = payload();
+  const group = { ...data.groups[0], id: "review", name: "代码审查" };
+  data.agentGroups = [
+    { agent: "codex", name: "Codex", connected: true, customized: true, unavailable: {}, groups: [
+      group, { ...group, id: "disabled", disabled: true },
+    ] },
+    { agent: "claude-desktop", name: "Claude", connected: true, customized: true, unavailable: {}, groups: [
+      { ...group, name: "桌面审查" },
+    ] },
+  ];
+  assert.deepEqual(dynamicGroupTargets(data, ["claude-desktop-local"]), [
+    { value: "group/review", label: "桌面审查 (group/review)" },
+  ]);
+  assert.deepEqual(dynamicGroupTargets(data, []), [
+    { value: "group/review", label: "Codex · 代码审查 / Claude · 桌面审查 (group/review)" },
+  ]);
+  assert.deepEqual(dynamicGroupTargets(data, ["grok"]), [
+    { value: "group/daily", label: "Daily (group/daily)" },
+  ]);
 });
 
 test("跨 Agent 共享只使用目标视图，不带入源端的供应商权限或专属组", () => {
@@ -975,6 +998,10 @@ test("供应商代理：留空和直连都合法，直连不分大小写（#2760
   assert.equal(proxyAddressError(" direct "), null);
   assert.equal(proxyAddressError("DIRECT"), null);
   assert.equal(proxyAddressError("socks5://127.0.0.1:1080"), null);
+  assert.equal(proxyAddressError("socks5h://[::1]:65535"), null);
+  for (const invalid of ["http://localhost:65536", "https://localhost:oops", "socks5://:123", "socks5h://[::1"]) {
+    assert.match(proxyAddressError(invalid) ?? "", /代理地址要写成/);
+  }
   assert.match(proxyAddressError("127.0.0.1:7890") ?? "", /代理地址要写成/);
   assert.equal(isDirectProxy("Direct"), true);
   assert.equal(isDirectProxy(""), false);

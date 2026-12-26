@@ -982,27 +982,53 @@ pub fn save_with_active_catalog_refresh(
     home: &Path,
     next: &BackendSettings,
 ) -> anyhow::Result<String> {
-    save_with_catalog_publisher(store, home, next, |path, content| {
-        crate::settings::atomic_write(path, content)
-    })
+    let state_dir = cfg!(windows).then(crate::paths::default_app_state_dir);
+    save_with_catalog_publisher(
+        store,
+        home,
+        next,
+        state_dir.as_deref(),
+        crate::settings::atomic_write_secret,
+    )
 }
 
 fn save_with_catalog_publisher(
     store: &SettingsStore,
     home: &Path,
     next: &BackendSettings,
+    theme_state_dir: Option<&Path>,
     publish: impl FnOnce(&Path, &[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     recover_pending_catalog_refresh(store, home)?;
+    // 两种发布都要先在设置写锁内通过版本校验，再修改共用的 config.toml。
+    let sync_theme = || -> anyhow::Result<()> {
+        if let Some(state_dir) = theme_state_dir {
+            crate::dream_skin::sync_dream_skin_base_theme_in_home(
+                home,
+                state_dir,
+                next.enhancements_enabled && next.codex_app_dream_skin_enabled,
+                &next.codex_app_dream_skin_theme_config,
+            )
+            .context("保存皮肤基础主题失败")?;
+        }
+        Ok(())
+    };
+    let save_without_catalog = || {
+        if theme_state_dir.is_some() {
+            store.save_with_commit(next, |_| sync_theme())
+        } else {
+            store.save_versioned(next)
+        }
+    };
     let previous = store.load()?;
     let Some(aggregate) = active_model_aggregation(next) else {
-        return store.save_versioned(next);
+        return save_without_catalog();
     };
     if !next.relay_profiles_enabled
         || previous.active_relay_id != next.active_relay_id
         || previous.active_aggregate_relay_id != next.active_aggregate_relay_id
     {
-        return store.save_versioned(next);
+        return save_without_catalog();
     }
     let catalog = build_catalog_json(next, &aggregate)?;
     crate::relay_config::validate_managed_model_catalog(&catalog)?;
@@ -1010,17 +1036,17 @@ fn save_with_catalog_publisher(
     let config = match std::fs::read_to_string(&config_path) {
         Ok(config) => config,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return store.save_versioned(next);
+            return save_without_catalog();
         }
         Err(error) => return Err(error.into()),
     };
     let Some(pointer) = config_catalog_pointer(&config)
         .and_then(|pointer| owned_catalog_path(home, &aggregate.id, &pointer))
     else {
-        return store.save_versioned(next);
+        return save_without_catalog();
     };
     if std::fs::read_to_string(&pointer)? == catalog {
-        return store.save_versioned(next);
+        return save_without_catalog();
     }
     let digest = format!("{:x}", Sha256::digest(catalog.as_bytes()));
     let staged = home.join("model-catalogs").join(format!(
@@ -1041,7 +1067,7 @@ fn save_with_catalog_publisher(
     let mut doc: toml_edit::DocumentMut = config.parse()?;
     let pointer = aggregate_catalog_pointer(home, &staged, &config)?;
     doc["model_catalog_json"] = toml_edit::value(pointer);
-    let result = store.save_with_prepared_commit(
+    store.save_with_prepared_commit(
         next,
         |revision| {
             // 锁序：settings.json.lock（外层） -> config.toml 跨进程写锁（内层）。
@@ -1067,19 +1093,25 @@ fn save_with_catalog_publisher(
             if std::fs::read_to_string(&config_path)? != config {
                 anyhow::bail!("实时配置已被其他操作修改，未发布目录指针");
             }
-            publish(&config_path, doc.to_string().as_bytes())
+            let written = doc.to_string().into_bytes();
+            let result = publish(&config_path, &written).and_then(|_| sync_theme());
+            if let Err(error) = result {
+                let _ = write_journal("aborted", revision);
+                crate::relay_config::RelayFileChange {
+                    path: config_path.clone(),
+                    before: Some(config.as_bytes().to_vec()),
+                    written: Some(written),
+                }
+                .restore()
+                .with_context(|| format!("发布失败：{error:#}，恢复目录指针失败"))?;
+                return Err(error);
+            }
+            let _ = write_journal("completed", revision);
+            Ok(())
         },
-    );
-    match result {
-        Ok(revision) => {
-            let _ = write_journal("completed", &revision);
-            Ok(revision)
-        }
-        // prepare 未执行时（例如 CAS 冲突）不能在锁外覆盖其他事务的 journal。
-        // 已 prepare 但发布失败时 settings 会回滚，目标 revision 不匹配即可阻止恢复。
-        Err(error) => Err(error),
-    }
+    )
 }
+
 /// 注入层读取与原生 Codex 相同的目录条目，显示名与能力仍属于对应成员。
 pub fn catalog_summary(
     home: &Path,
@@ -1401,10 +1433,76 @@ mod tests {
     }
 
     #[test]
+    fn rejected_theme_edit_does_not_change_the_native_appearance() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let mut draft = store.load().unwrap();
+        store.save(&draft).unwrap();
+        draft.enhancements_enabled = true;
+        draft.codex_app_dream_skin_enabled = true;
+        draft.codex_app_dream_skin_theme_config.style_preset = "codex-snow".into();
+        let config = temp.path().join("config.toml");
+        let original = "[desktop]\nappearanceTheme = 'dark'\n";
+        std::fs::write(&config, original).unwrap();
+        let save = |next: &BackendSettings| {
+            save_with_catalog_publisher(
+                &store,
+                temp.path(),
+                next,
+                Some(temp.path()),
+                crate::settings::atomic_write_secret,
+            )
+        };
+
+        assert!(save(&draft).unwrap_err().to_string().contains("settings_revision_conflict"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        assert!(!temp.path().join("dream-skin-base-theme-backup.json").exists());
+        draft.settings_revision = store.revision().unwrap();
+        save(&draft).unwrap();
+        let native: toml_edit::DocumentMut =
+            std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(native["desktop"]["appearanceTheme"].as_str(), Some("light"));
+        let mut restored = store.load().unwrap();
+        restored.codex_app_dream_skin_enabled = false;
+        save(&restored).unwrap();
+        let native: toml_edit::DocumentMut =
+            std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(native["desktop"]["appearanceTheme"].as_str(), Some("dark"));
+    }
+
+    #[test]
+    fn theme_failure_after_catalog_publication_rolls_back_both_files() {
+        let (temp, store, home) = publication_fixture();
+        let config = home.join("config.toml");
+        let original = std::fs::read(&config).unwrap();
+        let before = store.snapshot_raw_bytes().unwrap();
+        let mut next = store.load().unwrap();
+        next.enhancements_enabled = true;
+        next.codex_app_dream_skin_enabled = true;
+        next.relay_profiles[0].model_list.push_str("\nnew-fixture-model");
+        let backup = temp.path().join("dream-skin-base-theme-backup.json");
+        std::fs::write(&backup, b"{").unwrap();
+        let mut published = false;
+        let error = save_with_catalog_publisher(&store, &home, &next, Some(temp.path()), |path, bytes| {
+            crate::settings::atomic_write_secret(path, bytes)?;
+            published = true;
+            Ok(())
+        }).unwrap_err();
+        assert!(published);
+        assert!(format!("{error:#}").contains("保存皮肤基础主题失败"));
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{");
+        assert_eq!(store.snapshot_raw_bytes().unwrap(), before);
+        assert!(!recover_pending_catalog_refresh(&store, &home).unwrap());
+    }
+
+    #[test]
     fn catalog_publication_failure_restores_settings_and_keeps_old_pointer() {
         let (_temp,store,home)=publication_fixture();let before=store.snapshot_raw_bytes().unwrap().unwrap();
         let config=std::fs::read(home.join("config.toml")).unwrap();let mut next=store.load().unwrap();next.relay_profiles[0].model_list.push_str("\nnew-fixture-model");
-        let error=save_with_catalog_publisher(&store,&home,&next,|_,_|anyhow::bail!("injected publication failure")).unwrap_err();
+        let error = save_with_catalog_publisher(&store, &home, &next, None, |_, _| {
+            anyhow::bail!("injected publication failure")
+        }).unwrap_err();
         assert!(error.to_string().contains("发布失败"));assert_eq!(store.snapshot_raw_bytes().unwrap().unwrap(),before);
         assert_eq!(std::fs::read(home.join("config.toml")).unwrap(),config);
         assert!(!recover_pending_catalog_refresh(&store,&home).unwrap());

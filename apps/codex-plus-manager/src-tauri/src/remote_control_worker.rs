@@ -1,4 +1,4 @@
-//! 多开窗口把远程控制请求交回唯一持有监听服务的管理器。
+//! 多开窗口把远程控制和微信连接请求交回持有运行状态的管理器。
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::Duration;
@@ -18,8 +18,15 @@ type Reply = Result<Value, String>;
 enum Route {
     Control,
     Robots,
+    Weixin,
     UserScriptsChanged { published_changed: bool },
 }
+
+const HOST_ROUTES: [(&str, Route); 3] = [
+    ("/remote-control", Route::Control),
+    ("/remote-control/robots", Route::Robots),
+    (codex_plus_core::connect::page::BRIDGE_ROUTE, Route::Weixin),
+];
 
 #[derive(Serialize, Deserialize)]
 struct RequestFrame {
@@ -50,6 +57,9 @@ pub(crate) fn serve(requests: io::PipeReader, replies: io::PipeWriter) {
                 Route::Robots => tauri::async_runtime::block_on(
                     codex_plus_core::remote_control::robots_bridge_route(payload),
                 ),
+                Route::Weixin => tauri::async_runtime::block_on(
+                    crate::weixin_connect_bridge::bridge_request(payload.clone()),
+                ),
                 Route::UserScriptsChanged { published_changed } => {
                     codex_plus_core::user_scripts::notify_user_scripts_changed(published_changed);
                     Ok(Value::Null)
@@ -75,16 +85,20 @@ pub(crate) fn register_routes() -> anyhow::Result<()> {
         .context("无法隔离多开 worker 的远程控制管道")?;
     let (sender, receiver) = mpsc::channel(8);
     std::thread::spawn(move || forward_requests(receiver, BufReader::new(replies), requests));
-    for (path, route) in [
-        ("/remote-control", Route::Control),
-        ("/remote-control/robots", Route::Robots),
-    ] {
+    for (path, route) in HOST_ROUTES {
         let sender = sender.clone();
         codex_plus_core::routes::register_host_route(
             path,
             std::sync::Arc::new(move |payload| {
                 let sender = sender.clone();
-                Box::pin(async move { call(&sender, route, payload, REQUEST_TIMEOUT).await })
+                Box::pin(async move {
+                    // 微信二维码接口自身最多等待 40 秒。
+                    let timeout = match (route, payload["action"].as_str()) {
+                        (Route::Weixin, Some("qrStart" | "qrStatus")) => Duration::from_secs(45),
+                        _ => REQUEST_TIMEOUT,
+                    };
+                    call(&sender, route, payload, timeout).await
+                })
             }),
         );
     }
@@ -236,7 +250,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn routes_status_robots_and_action_errors_over_parent_pipes() {
+    async fn routes_status_robots_weixin_and_action_errors_over_parent_pipes() {
         let (requests, worker_output) = io::pipe().unwrap();
         let (worker_input, replies) = io::pipe().unwrap();
         let manager = std::thread::spawn(move || {
@@ -244,6 +258,7 @@ mod tests {
                 match (route, payload["action"].as_str()) {
                     (Route::Control, Some("status")) => Ok(json!({ "lan": { "port": 1234 } })),
                     (Route::Robots, Some("status")) => Ok(json!({ "dingtalk": {}, "feishu": {} })),
+                    (Route::Weixin, Some("state")) => Ok(json!({"connection": {"state": "running"}})),
                     (Route::UserScriptsChanged { published_changed }, None) if payload.is_null() => Ok(Value::Bool(published_changed)),
                     _ => anyhow::bail!("action rejected"),
                 }
@@ -270,6 +285,13 @@ mod tests {
                 .await
                 .unwrap(),
             json!({ "dingtalk": {}, "feishu": {} }),
+        );
+        let (_, weixin) = HOST_ROUTES.into_iter().find(|(path, _)| *path == "/weixin-connect").unwrap();
+        assert_eq!(
+            call(&sender, weixin, json!({"action": "state"}), REQUEST_TIMEOUT)
+                .await
+                .unwrap(),
+            json!({"connection": {"state": "running"}}),
         );
         assert_eq!(
             call(

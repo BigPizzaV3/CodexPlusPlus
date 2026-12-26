@@ -215,6 +215,7 @@ pub fn estimate(
     logs: &[RequestLogEntry],
     catalog: Option<&PriceCatalog>,
 ) -> QuotaValueSummary {
+    let account = super::credentials::account_fingerprint(&provider.relay);
     // 合并历史采样点与最新实时窗口（同一 window_minutes 归组）。
     let mut all_points: Vec<QuotaObservation> = observations.to_vec();
     if let Some(quota) = quota {
@@ -300,7 +301,9 @@ pub fn estimate(
         // 第 i 桶对应 (samples[i-1], samples[i]]。先按完成时间定位，乱序日志也只计一次。
         let mut buckets = vec![LocalSpend::default(); samples.len()];
         for entry in logs {
-            if !entry.success || entry.relay_id != provider.relay.id || entry.usage.is_none() {
+            if !entry.success || entry.relay_id != provider.relay.id || entry.usage.is_none()
+                || entry.account_identity.as_ref().is_some_and(|id| Some(id) != account.as_ref())
+            {
                 continue;
             }
             let ts = if entry.timestamp_ms > 0 {
@@ -479,6 +482,7 @@ mod tests {
             upstream_model: model.into(),
             relay_id: relay_id.into(),
             relay_name: "ChatGPT Pro".into(),
+            account_identity: None,
             wire_api: "responses".into(),
             attempts: 1,
             auto_retries: 0,

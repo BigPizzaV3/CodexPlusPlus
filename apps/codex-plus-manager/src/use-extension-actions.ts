@@ -23,6 +23,8 @@ import { appConfirm } from "./app-dialog";
 import type { DreamSkinCommunityResult, DreamSkinRuntimeResult } from "./dream-skin";
 import type { AppCore } from "./app-core";
 
+type ExtensionInstallTarget = { repo: string; id?: string | null; channel?: "curated" | "official" };
+
 export type ExtensionActionsDeps = Pick<AppCore, "run" | "call" | "showResultNotice" | "setSettings" | "setSettingsForm" | "showNotice" | "settings"> & {
   overview: OverviewResult | null;
   launchForm: { appPath: string; debugPort: string; helperPort: string; };
@@ -58,6 +60,8 @@ export function useExtensionActions({
   const dreamSkinCommunityInstallingRef = useRef(false);
   const [pendingExtensionPrepared, setPendingExtensionPrepared] = useState<PreparedCommunityExtension | null>(null);
   const pendingExtensionBusyRef = useRef(false);
+  const pendingExtensionToken = useRef("");
+  const pendingExtensionQueue = useRef<Array<ExtensionInstallTarget | null>>([]);
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
   const marketRequest = useRef<Promise<ScriptMarketResult | null> | null>(null);
   const inventorySequence = useRef(0);
@@ -90,10 +94,27 @@ export function useExtensionActions({
     if (!silent || !success) showResultNotice(t("拓展"), result, { silentSuccess: true });
   };
 
+  const reportInventoryError = (result: SettingsResult) => {
+    const failed = { ...result, status: "failed", message: result.user_scripts.error || result.message };
+    setSettings((current) => ({
+      ...(current ?? failed),
+      user_scripts: {
+        ...current?.user_scripts,
+        enabled: undefined,
+        claude_enabled: undefined,
+        skip_next_start: undefined,
+        error: failed.message,
+      },
+    }));
+    showResultNotice(t("本地拓展"), failed);
+    return failed;
+  };
+
   const refreshUserScriptInventory = async (external = false) => {
     const sequence = ++inventorySequence.current;
     const result = await run(() => call<SettingsResult>("refresh_user_script_inventory"));
     if (result && sequence === inventorySequence.current) {
+      if (result.user_scripts.error) return reportInventoryError(result);
       // 这份清单带页面运行状态（Codex 没开时就是实打实的「未加载」）：整份替换，不沿用旧状态。
       if (external) {
         setSettingsWithRuntime((current) => current ? { ...current, user_scripts: result.user_scripts } : result);
@@ -111,6 +132,7 @@ export function useExtensionActions({
     if (result) {
       // 热重载的结果就是最新的运行状态（失败时是「未加载」/「状态待确认」）：整份替换。
       if (sequence === inventorySequence.current) {
+        if (result.user_scripts.error) return reportInventoryError(result).status;
         setSettingsWithRuntime(result);
         setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
       }
@@ -123,6 +145,7 @@ export function useExtensionActions({
     const result = await run(() => call<ScriptMarketResult>("install_market_script", { id }));
     if (result) {
       if (isSuccessStatus(result.status)) {
+        ++inventorySequence.current;
         marketRequest.current = null;
         setScriptMarket(result);
         setSettings((current) => (current ? { ...current, user_scripts: result.user_scripts } : current));
@@ -132,14 +155,18 @@ export function useExtensionActions({
     }
   };
 
+  const extensionChangeSaved = (result: SettingsResult) => isSuccessStatus(result.status)
+    || (result.status === "warning" && Boolean(result.user_scripts?.sync_error));
+
   const setUserScriptsEnabled = async (enabled: boolean, host: ExtensionHost = "codex") => {
     const previous = settingsRef.current?.settings;
     const result = await run(() => call<SettingsResult>("set_user_scripts_enabled", { enabled, ...(host === "claude" ? { host } : {}) }));
     if (!result) return;
-    if (!isSuccessStatus(result.status)) {
+    if (!extensionChangeSaved(result)) {
       showResultNotice(t("本地拓展"), result);
       return;
     }
+    ++inventorySequence.current;
     setSettings(result);
     setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
     if (host === "claude") {
@@ -155,12 +182,17 @@ export function useExtensionActions({
       }
     }
     showResultNotice(t("本地拓展"), result);
-    if (host === "codex") await reloadUserScripts();
+    if (host === "codex") await reloadUserScripts(Boolean(result.user_scripts?.sync_error));
   };
 
   const setUserScriptsSkipNextStart = async (skip: boolean) => {
     const result = await run(() => call<SettingsResult>("set_user_scripts_skip_next_start", { skip }));
     if (!result) return;
+    ++inventorySequence.current;
+    if (result.user_scripts.error) {
+      reportInventoryError(result);
+      return;
+    }
     setSettings(result);
     setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
     showResultNotice(t("本地拓展"), result);
@@ -175,10 +207,10 @@ export function useExtensionActions({
     setSettings(result);
     // 自动保存（Agent 桌宠页）成功时不弹提示，失败照常提示。
     showResultNotice(t("本地拓展"), result, { silentSuccess: options.silent === true });
-    if (!isSuccessStatus(result.status)) return false;
+    if (!extensionChangeSaved(result)) return false;
     // 拓展用 ctx.onConfigUpdate 接住新配置时原地生效，不必整体热重载。
     const live = await call<string>("update_extension_config_live", { key }).catch(() => "reload");
-    if (live !== "applied") await reloadUserScripts(options.silent === true);
+    if (live !== "applied") await reloadUserScripts(options.silent === true || Boolean(result.user_scripts?.sync_error));
     return true;
   };
 
@@ -189,10 +221,12 @@ export function useExtensionActions({
   const setUserScriptEnabled = async (key: string, enabled: boolean, host: ExtensionHost = "codex") => {
     const result = await run(() => call<SettingsResult>("set_user_script_enabled", { key, enabled, ...(host === "claude" ? { host } : {}) }));
     if (result) {
+      ++inventorySequence.current;
       setSettings(result);
       setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
-      if (isSuccessStatus(result.status) && host === "codex") {
-        await reloadUserScripts();
+      if (extensionChangeSaved(result) && host === "codex") {
+        if (result.user_scripts?.sync_error) showResultNotice(t("本地拓展"), result);
+        await reloadUserScripts(Boolean(result.user_scripts?.sync_error));
       } else {
         showResultNotice(t("本地拓展"), result);
         await refreshUserScriptInventory();
@@ -210,10 +244,11 @@ export function useExtensionActions({
     if (!(await appConfirm(question, { title: isPackage ? t("卸载拓展") : t("删除脚本"), confirmText: isPackage ? t("卸载") : t("删除"), danger: true }))) return;
     const result = await run(() => call<SettingsResult>("delete_user_script", { key }));
     if (result) {
+      ++inventorySequence.current;
       setSettings(result);
       setScriptMarket((current) => syncMarketInstalledState(current, result.user_scripts));
       showResultNotice(t("本地拓展"), result);
-      if (isSuccessStatus(result.status)) await reloadUserScripts(true);
+      if (extensionChangeSaved(result)) await reloadUserScripts(true);
     }
   };
 
@@ -223,38 +258,58 @@ export function useExtensionActions({
     return result;
   };
 
-  /// 市场和本地卡片直接提供目标；网页链接需先消费请求并切到拓展页。两者共用安装确认。
-  const refreshPendingExtensionInstall = async (target?: { repo: string; id?: string | null; channel?: "curated" | "official" }) => {
-    if (pendingExtensionBusyRef.current || pendingExtensionPrepared) return;
+  // 启动、聚焦和链接事件可能持有第一帧的回调。以令牌和队列为准，等当前确认结束再领取下一条。
+  const prepareNextExtensionInstall = async () => {
+    if (pendingExtensionBusyRef.current || pendingExtensionToken.current) return;
     pendingExtensionBusyRef.current = true;
     try {
-      const link = target ?? (await extensionCommunityRequest<{
-        pending?: { repo?: string; id?: string; channel?: string; source?: string } | null;
-      }>("takePendingLink")).pending;
-      if (!link || (!link.repo && !link.id)) return;
-      if (!target) void navigateRef.current("userScripts");
-      showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
-      const prepared = (link.channel === "curated" || link.channel === "official") && link.id
-        ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
-        : await extensionCommunityRequest<PreparedCommunityExtension>("prepare", { repo: link.repo });
-      setPendingExtensionPrepared(prepared);
-    } catch (error) {
-      showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+      const queue = pendingExtensionQueue.current;
+      while (queue.length) {
+        const target = queue.shift();
+        try {
+          const request = target ? null : await extensionCommunityRequest<{
+            pending?: { repo?: string; id?: string; channel?: string } | null;
+            hasMore?: boolean;
+          }>("takePendingLink");
+          if (request?.hasMore && !queue.includes(null)) queue.push(null);
+          const link = target ?? request?.pending;
+          if (!link || (!link.repo && !link.id)) continue;
+          if (!target) void navigateRef.current("userScripts");
+          showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
+          const prepared = (link.channel === "curated" || link.channel === "official") && link.id
+            ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
+            : await extensionCommunityRequest<PreparedCommunityExtension>("prepare", { repo: link.repo });
+          pendingExtensionToken.current = prepared.token;
+          setPendingExtensionPrepared(prepared);
+          break;
+        } catch (error) {
+          showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+        }
+      }
     } finally {
       pendingExtensionBusyRef.current = false;
     }
   };
 
+  const refreshPendingExtensionInstall = async (target?: ExtensionInstallTarget) => {
+    // null 表示从磁盘领一条；同一批聚焦、唤起通知只需唤醒一次。
+    if (target || !pendingExtensionQueue.current.includes(null)) pendingExtensionQueue.current.push(target ?? null);
+    await prepareNextExtensionInstall();
+  };
+
   const cancelPendingExtensionInstall = () => {
-    if (pendingExtensionPrepared) {
-      void extensionCommunityRequest("discard", { token: pendingExtensionPrepared.token }).catch(() => undefined);
-    }
+    if (!pendingExtensionPrepared || pendingExtensionToken.current !== pendingExtensionPrepared.token) return;
+    pendingExtensionToken.current = "";
+    void extensionCommunityRequest("discard", { token: pendingExtensionPrepared.token }).catch(() => undefined);
     setPendingExtensionPrepared(null);
+    void prepareNextExtensionInstall();
   };
 
   const confirmPendingExtensionInstall = async (enable: boolean) => {
     const target = pendingExtensionPrepared;
-    if (!target) return;
+    if (!target || pendingExtensionToken.current !== target.token) return;
+    pendingExtensionToken.current = "";
+    pendingExtensionBusyRef.current = true;
     setPendingExtensionPrepared(null);
     try {
       const result = await extensionCommunityRequest<{ hooksAdded?: boolean; hooksError?: string | null }>("install", {
@@ -263,14 +318,17 @@ export function useExtensionActions({
         replace: target.conflict !== null,
       });
       const parts = [enable ? t("拓展已安装并启用。") : t("拓展已安装，尚未启用，可在「本地拓展」里启用。")];
-      if (result.hooksError) parts.push(tf("Codex 钩子配置未能同步：{0}", [result.hooksError]));
+      if (result.hooksError) parts.push(tf("拓展资源同步未完成：{0}。修复后请热重载拓展重试。", [result.hooksError]));
       else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
-      showNotice(tf("已安装 {0}", [target.name]), parts.join(""), "ok");
+      showNotice(tf("已安装 {0}", [target.name]), parts.join(""), result.hooksError ? "warning" : "ok");
       await refreshSettings(true);
       await reloadUserScripts(true);
       await refreshScriptMarket(true);
     } catch (error) {
       showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+    } finally {
+      pendingExtensionBusyRef.current = false;
+      await prepareNextExtensionInstall();
     }
   };
 

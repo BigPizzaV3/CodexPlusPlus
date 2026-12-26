@@ -42,6 +42,7 @@
     state.initialSeq = state.seq;
     state.priceRevision = 0;
     state.statRevision = 0;
+    state.sessionRevision = 0;
     const active = () => !state.disposed;
     function listen(target, name, callback, options) {
       const wrapped = typeof callback === "function" ? function (event) { if (active()) callback.call(target, event); } : { handleEvent(event) { if (active()) callback?.handleEvent?.(event); } };
@@ -108,6 +109,8 @@
     function context() {
       const ref = platform.session() || {}, id = String(ref.session_id || ""), host = String(ref.host_id || "local");
       if (id !== state.sessionId || host !== state.sessionHost) {
+        state.sessionRevision += 1;
+        state.nativeUsage = null; state.nativeTurnAt = 0; state.completion = null; state.completed.clear();
         state.sessionId = id; state.session = null; state.sessionAt = 0; state.sessionPending = null; state.turn = null; state.pendingWait = null; state.lastTurnResult = null; state.lastTurnPending = null;
       }
       state.sessionHost = host; state.sessionRef = ref; state.remote = host !== "local";
@@ -116,6 +119,10 @@
     function observe(turn, baseline = false) {
       if (!turn?.id) return;
       const previous = state.turn;
+      if (previous?.id !== turn.id || previous.status !== turn.status) {
+        state.lastTurnResult = null;
+        state.lastTurnPending = null;
+      }
       if (!baseline && previous?.id === turn.id && previous.status === "running" && turn.status === "completed" && !state.completed.has(turn.id)) {
         state.seq += 1; state.completed.add(turn.id);
         if (state.completed.size > 128) state.completed.delete(state.completed.values().next().value);
@@ -138,7 +145,7 @@
       const baseline = !state.session && !state.turn;
       const statRevision = state.statRevision;
       const pending = bridge("/whale/session", { ...state.sessionRef, session_id: id }).then((data) => {
-        if (!active() || context() !== id || statRevision !== state.statRevision || state.codexStatsOn === false || state.remote) return null;
+        if (!active() || context() !== id || state.sessionPending !== pending || statRevision !== state.statRevision || state.codexStatsOn === false || state.remote) return null;
         state.session = data; state.sessionAt = Date.now();
         if (data?.status === "ok" && !(Date.now() - (state.nativeTurnAt || 0) < 10000 && state.turn?.id === data.lastTurn?.id && state.turn.status === "completed" && data.lastTurn.status === "running")) observe(data.lastTurn, baseline);
         return data;
@@ -205,6 +212,7 @@
           observe({ id, status: method === "turn/started" ? "running" : ({ failed: "failed", interrupted: "aborted", aborted: "aborted" })[turn.status] || "completed", usage: turn.usage });
           state.nativeTurnAt = Date.now();
           state.pendingWait = null;
+          state.sessionPending = null;
           state.sessionAt = 0;
           void state.controls?.pollLastTurn?.();
         } else {
@@ -226,7 +234,10 @@
       for (const key of ["message", "request", "payload", "data", "notification"]) if (value[key] && typeof value[key] === "object") nativeEnvelope(value[key], depth + 1);
     }
     async function lastTurn() {
+      const id = context(), revision = state.sessionRevision;
+      const stale = { status: 200, body: { ok: false } };
       await session().catch(() => null);
+      if (!active() || state.paused || context() !== id || state.sessionRevision !== revision) return stale;
       if (state.lastTurnResult?.body?.seq === state.seq) return state.lastTurnResult;
       if (state.lastTurnPending) return state.lastTurnPending;
       const seq = state.seq;
@@ -234,17 +245,20 @@
       let amount = null, currency = null, usage = turn?.usage || state.session?.lastTurn?.usage || null;
       if (turn && seq > state.initialSeq && prices().length && state.codexStatsOn !== false && !state.remote) {
         const pending = (async () => {
-        const details = await bridge("/whale/history", { period: "all", sessionId: context().replace(/^local:/, ""), turnId: turn.id, page: 1, pageSize: 500, prices: prices() }).catch(() => null);
-        const totals = {};
-        for (const record of details?.records || []) {
-          if (record.turnId !== turn.id || !record.estimatedCost) continue;
-          const cost = record.estimatedCost; totals[cost.currency] = (totals[cost.currency] || 0) + cost.amount;
-        }
-        const currencies = Object.keys(totals);
-        if (currencies.length === 1) { currency = currencies[0]; amount = totals[currency]; }
-        const result = { status: 200, body: { ok: true, seq, turn, amount, currency, usage, estimated: amount !== null } };
-        if (active() && state.seq === seq) state.lastTurnResult = result;
-        return result;
+          const details = await bridge("/whale/history", { period: "all", sessionId: id.replace(/^local:/, ""), turnId: turn.id, page: 1, pageSize: 500, prices: prices() }).catch(() => null);
+          // seq 只随完成通知递增，切换会话或开始下一轮时可能仍与旧请求相同。
+          if (!active() || state.paused || context() !== id || state.sessionRevision !== revision
+            || state.lastTurnPending !== pending || state.seq !== seq || state.turn?.id !== turn.id || state.turn.status !== "completed") return stale;
+          const totals = {};
+          for (const record of details?.records || []) {
+            if (record.turnId !== turn.id || !record.estimatedCost) continue;
+            const cost = record.estimatedCost; totals[cost.currency] = (totals[cost.currency] || 0) + cost.amount;
+          }
+          const currencies = Object.keys(totals);
+          if (currencies.length === 1) { currency = currencies[0]; amount = totals[currency]; }
+          const result = { status: 200, body: { ok: true, seq, turn, amount, currency, usage, estimated: amount !== null } };
+          state.lastTurnResult = result;
+          return result;
         })().finally(() => { if (state.lastTurnPending === pending) state.lastTurnPending = null; });
         state.lastTurnPending = pending; return pending;
       }

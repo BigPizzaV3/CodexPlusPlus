@@ -172,7 +172,10 @@
   }
 
   /** 换好文字后让 Codex 自己发：点发送按钮；找不到就留在输入框里让用户再按一次回车。 */
-  function codexPlusPromptArgsSubmit(editor) {
+  function codexPlusPromptArgsSubmit(editor, draft) {
+    draft.dispose();
+    if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) return false;
+    if (!codexPlusPromptArgsEnabled() || !codexPlusPromptComposerTarget(editor) || !draft.matches(editor)) return false;
     const button = typeof codexPlusDictationSendButton === "function" ? codexPlusDictationSendButton(editor) : null;
     if (button) {
       button.click();
@@ -192,6 +195,9 @@
     const prompt = codexPlusPromptArgsCache.prompts.get(match[1]);
     // 清单里没有：可能还没读到或文件刚删，交给原生。
     if (!prompt) return;
+    const target = codexPlusPromptComposerTarget(editor);
+    if (!target) return;
+    const href = window.location.href;
     const result = codexPlusPromptArgsExpand(prompt, match[2]);
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -200,10 +206,15 @@
       return;
     }
     if (result.hint) showToast(result.hint, { type: "warn" });
-    codexPlusClearComposer(editor);
-    if (result.text) document.execCommand("insertText", false, result.text);
-    // 等编辑器把新内容同步进自己的状态再点发送。
-    setTimeout(() => codexPlusPromptArgsSubmit(editor), 30);
+    // 一次原生编辑事务替换原命令。插入失败或编辑器实际内容不符时不安排发送。
+    if (!result.text || !codexPlusReplaceComposerText(editor, result.text, { allowFallback: false })) return;
+    const draft = codexPlusWatchComposerDraft(editor);
+    if (draft.text !== result.text.replace(/\r\n?/g, "\n") || href !== window.location.href
+        || draft.target?.root !== target.root || draft.target.threadId !== target.threadId || draft.target.hostId !== target.hostId) {
+      draft.dispose();
+      return;
+    }
+    setTimeout(() => codexPlusPromptArgsSubmit(editor, draft), 30);
   }
 
   function codexPlusPromptArgsInput(event) {

@@ -18,6 +18,7 @@
 //! 写入经 `\\wsl.localhost\<发行版>\…`（旧系统 `\\wsl$\…`），WSL 里的 home 由 `wsl.exe` 查询。
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -28,6 +29,9 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item};
+
+use crate::extension_codex::{read_optional_text, write_if_unchanged};
+use crate::relay_config::read_optional_bytes;
 
 /// 由 Codex 自己提供、两边各有一份的插件市场：只同步启用开关，不复制插件包和市场配置。
 const SYSTEM_MARKETS: &[&str] = &["openai-bundled", "openai-primary-runtime"];
@@ -91,6 +95,7 @@ pub struct WslMergePlan {
 pub enum WslCatalog {
     CopyFromHome(PathBuf),
     AlreadyMounted(String),
+    InDistro { distro: String, path: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -140,6 +145,18 @@ fn join_linux(base: &str, rel: &Path) -> String {
     out
 }
 
+fn wsl_unc_parts(normalized: &str) -> Option<(&str, &str)> {
+    let mut parts = normalized.strip_prefix("//")?.splitn(3, '/');
+    let server = parts.next()?;
+    let distro = parts.next()?;
+    if !(server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$"))
+        || matches!(distro, "" | "." | "..")
+    {
+        return None;
+    }
+    Some((distro, parts.next().unwrap_or_default()))
+}
+
 /// Windows 侧路径在 WSL 里怎么写（纯函数）。
 ///
 /// - 在 Windows 侧 CODEX_HOME 里：换成 WSL CODEX_HOME 下同一相对路径，并返回该相对路径（调用方复制过去）；
@@ -179,16 +196,10 @@ pub fn map_windows_path_to_wsl(
         let drive = (bytes[0] as char).to_ascii_lowercase();
         return Some((join_linux(&format!("/mnt/{drive}"), &rel), None));
     }
-    if let Some(unc) = normalized.strip_prefix("//") {
-        let mut parts = unc.splitn(3, '/');
-        let server = parts.next().unwrap_or_default();
-        let _distro = parts.next()?;
-        if server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$") {
-            let rel = safe_relative(parts.next().unwrap_or_default())?;
-            let mapped = join_linux("", &rel);
-            return Some((if mapped.is_empty() { "/".to_string() } else { mapped }, None));
-        }
-        return None;
+    if normalized.starts_with("//") {
+        let (_, path) = wsl_unc_parts(&normalized)?;
+        let mapped = join_linux("", &safe_relative(path)?);
+        return Some((if mapped.is_empty() { "/".to_string() } else { mapped }, None));
     }
     if normalized.starts_with('/') {
         return Some((normalized, None));
@@ -314,7 +325,9 @@ pub fn parse_wsl_distro_list(bytes: &[u8]) -> Vec<String> {
 
 fn decode_wsl_output(bytes: &[u8]) -> String {
     let utf16 = bytes.len() >= 2
-        && (bytes.starts_with(&[0xff, 0xfe]) || bytes.iter().skip(1).step_by(2).take(8).all(|b| *b == 0));
+        && (bytes.starts_with(&[0xff, 0xfe])
+            || bytes.ends_with(b"\n\0")
+            || bytes.iter().skip(1).step_by(2).take(8).all(|b| *b == 0));
     if utf16 {
         let units: Vec<u16> = bytes
             .chunks_exact(2)
@@ -455,6 +468,11 @@ pub fn merge_codex_config_for_wsl(
                         anyhow::ensure!(!rel.as_os_str().is_empty(), "模型目录必须指向文件");
                         copy_paths.insert(rel.clone());
                         required_catalog = Some(WslCatalog::CopyFromHome(rel));
+                    } else if let Some((distro, _)) = wsl_unc_parts(&normalize_slashes(path)) {
+                        required_catalog = Some(WslCatalog::InDistro {
+                            distro: distro.to_owned(),
+                            path: mapped.clone(),
+                        });
                     } else {
                         required_catalog = Some(WslCatalog::AlreadyMounted(mapped.clone()));
                     }
@@ -631,47 +649,232 @@ fn rel_display(rel: &Path) -> String {
         .join("/")
 }
 
-/// 内容不同才写；返回是否写过。
-fn write_if_changed(path: &Path, bytes: &[u8]) -> anyhow::Result<bool> {
-    if std::fs::read(path).is_ok_and(|current| current == bytes) {
-        return Ok(false);
-    }
-    crate::settings::atomic_write(path, bytes)
-        .with_context(|| format!("写入 {} 失败", path.display()))?;
-    Ok(true)
-}
-
 /// 首次覆盖前留一份备份（已有备份就不再动，保留的是同步前的原样）。
-fn backup_once(path: &Path) -> anyhow::Result<()> {
-    let Some(name) = path.file_name() else {
+fn backup_once(path: &Path, before: Option<&[u8]>) -> anyhow::Result<()> {
+    let (Some(name), Some(bytes)) = (path.file_name(), before) else {
         return Ok(());
     };
     let backup = path.with_file_name(format!("{}{BACKUP_SUFFIX}", name.to_string_lossy()));
-    if backup.exists() || !path.is_file() {
+    if crate::user_scripts::package::entry_exists(&backup)? {
         return Ok(());
     }
-    std::fs::copy(path, &backup).with_context(|| format!("备份 {} 失败", path.display()))?;
+    crate::settings::atomic_write_secret(&backup, bytes)
+        .with_context(|| format!("备份 {} 失败", path.display()))
+}
+
+enum SourceEntry<'a> {
+    Missing,
+    Directory,
+    File(&'a [u8]),
+}
+
+/// 指纹和复制共用同一棵有序文件树。插件目录内不跟随链接，也不吞掉枚举错误。
+fn visit_tree(
+    home: &Path,
+    rel: &Path,
+    visit: &mut impl FnMut(&Path, SourceEntry<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let source = home.join(rel);
+    let meta = match fs::symlink_metadata(&source) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return visit(rel, SourceEntry::Missing);
+        }
+        Err(error) => return Err(error).with_context(|| format!("无法访问 {}", source.display())),
+    };
+    if meta.is_file() {
+        let bytes = fs::read(&source).with_context(|| format!("读取 {} 失败", source.display()))?;
+        visit(rel, SourceEntry::File(&bytes))?;
+    } else if meta.is_dir() {
+        visit(rel, SourceEntry::Directory)?;
+        let mut entries = fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            visit_tree(home, &rel.join(entry.file_name()), visit)?;
+        }
+    }
     Ok(())
 }
 
-fn copy_tree(source: &Path, target: &Path, rel: &Path, written: &mut Vec<String>) -> anyhow::Result<()> {
-    let meta = std::fs::symlink_metadata(source)?;
-    if meta.is_file() {
-        let bytes = std::fs::read(source).with_context(|| format!("读取 {} 失败", source.display()))?;
-        if write_if_changed(target, &bytes)? {
-            written.push(rel_display(rel));
-        }
-    } else if meta.is_dir() {
-        std::fs::create_dir_all(target).with_context(|| format!("创建 {} 失败", target.display()))?;
-        let mut entries: Vec<_> = std::fs::read_dir(source)?.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let name = entry.file_name();
-            copy_tree(&entry.path(), &target.join(&name), &rel.join(&name), written)?;
+fn visit_sources(
+    home: &Path,
+    plan: &WslMergePlan,
+    mut visit: impl FnMut(&Path, SourceEntry<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for rel in &plan.copy_paths {
+        let name = rel_display(rel);
+        let lower = name.to_ascii_lowercase();
+        let base = lower.strip_suffix(BACKUP_SUFFIX).unwrap_or(&lower);
+        anyhow::ensure!(
+            !matches!(base, "config.toml" | "hooks.json"),
+            "复制路径与 WSL 配置或备份重叠：{name}"
+        );
+        if matches!(&plan.required_catalog, Some(WslCatalog::CopyFromHome(catalog)) if catalog == rel) {
+            let source = home.join(rel);
+            let metadata =
+                fs::symlink_metadata(&source).with_context(|| format!("无法读取 Windows 模型目录 {name}"))?;
+            anyhow::ensure!(metadata.is_file(), "模型目录不是普通文件：{name}");
+            let bytes = fs::read(source).context("读取 Windows 模型目录失败")?;
+            visit(rel, SourceEntry::File(&bytes))?;
+        } else {
+            visit_tree(home, rel, &mut visit)?;
         }
     }
-    // 符号链接不跟随：插件包里不该有，跟随了可能把 CODEX_HOME 外的东西带过去。
+    let hooks = Path::new("hooks.json");
+    if let Some(bytes) = read_optional_bytes(&home.join(hooks)).context("读取 Windows 侧 hooks.json 失败")?
+    {
+        visit(hooks, SourceEntry::File(&bytes))?;
+    }
     Ok(())
+}
+
+/// 只暂存有变更的文件，避免整棵插件树同时驻留内存。首次备份独立保留。
+struct WslWrites<'a> {
+    root: &'a Path,
+    staging: Option<PathBuf>,
+    changes: Vec<WslChange>,
+    published: usize,
+    created_dirs: Vec<PathBuf>,
+}
+
+struct WslChange {
+    path: PathBuf,
+    previous: Option<PathBuf>,
+    staged: PathBuf,
+}
+
+impl WslChange {
+    fn publish(&self) -> anyhow::Result<()> {
+        let before = self.previous.as_ref().map(fs::read).transpose()?;
+        let bytes = fs::read(&self.staged)?;
+        anyhow::ensure!(
+            read_optional_bytes(&self.path)? == before,
+            "{} 在同步期间被修改，未覆盖",
+            self.path.display()
+        );
+        crate::settings::atomic_write(&self.path, &bytes)
+            .with_context(|| format!("写入 {} 失败", self.path.display()))
+    }
+
+    fn restore(&self) -> anyhow::Result<()> {
+        let current = read_optional_bytes(&self.path)?;
+        let before = self.previous.as_ref().map(fs::read).transpose()?;
+        if current == before {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            current.as_deref() == Some(fs::read(&self.staged)?.as_slice()),
+            "文件又被其他程序修改，已保留当前内容"
+        );
+        match before {
+            Some(bytes) => crate::settings::atomic_write(&self.path, &bytes),
+            None => Ok(fs::remove_file(&self.path)?),
+        }
+    }
+}
+
+impl<'a> WslWrites<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            staging: None,
+            changes: Vec::new(),
+            published: 0,
+            created_dirs: Vec::new(),
+        }
+    }
+
+    fn ensure_dir(&mut self, rel: &Path) -> anyhow::Result<()> {
+        let dir = self.root.join(rel);
+        let missing: Vec<_> = dir
+            .ancestors()
+            .take_while(|path| *path != self.root && !path.is_dir())
+            .collect();
+        for path in missing.into_iter().rev() {
+            fs::create_dir(path).with_context(|| format!("创建 {} 失败", path.display()))?;
+            self.created_dirs.push(path.to_owned());
+        }
+        Ok(())
+    }
+
+    fn stage(&mut self, rel: &Path, bytes: &[u8]) -> anyhow::Result<bool> {
+        let path = self.root.join(rel);
+        let before = read_optional_bytes(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
+        if before.as_deref() == Some(bytes) {
+            return Ok(false);
+        }
+        if let Some(parent) = rel.parent() {
+            self.ensure_dir(parent)?;
+        }
+        let staging = match &self.staging {
+            Some(dir) => dir,
+            None => {
+                let dir = self
+                    .root
+                    .join(format!(".codex-plus-wsl-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&dir)?;
+                self.staging.insert(dir)
+            }
+        };
+        let staged = staging.join("new").join(rel);
+        // 市场目录和插件包可能重叠，同一路径只提交一次。
+        if let Some(existing) = read_optional_bytes(&staged)? {
+            anyhow::ensure!(
+                existing == bytes,
+                "Windows 文件 {} 在同步期间被修改",
+                rel.display()
+            );
+            return Ok(false);
+        }
+        crate::settings::atomic_write_secret(&staged, bytes)?;
+        let previous = if let Some(old) = before.as_deref() {
+            let backup = staging.join("old").join(rel);
+            crate::settings::atomic_write_secret(&backup, old)?;
+            Some(backup)
+        } else {
+            None
+        };
+        if rel == Path::new("hooks.json") {
+            backup_once(&path, before.as_deref())?;
+        }
+        self.changes.push(WslChange {
+            path,
+            previous,
+            staged,
+        });
+        Ok(true)
+    }
+
+    fn publish(&mut self) -> anyhow::Result<()> {
+        for change in &self.changes {
+            change.publish()?;
+            self.published += 1;
+        }
+        Ok(())
+    }
+
+    fn finish<T>(self, mut result: anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut keep_backup = false;
+        if result.is_err() {
+            for change in self.changes[..self.published].iter().rev() {
+                if let Err(restore) = change.restore() {
+                    keep_backup = true;
+                    result = result.context(format!("回滚 {} 失败：{restore:#}", change.path.display()));
+                }
+            }
+            // 只撤销本次新建且仍为空的目录，保留并发写入的其他文件。
+            for path in self.created_dirs.iter().rev() {
+                let _ = fs::remove_dir(path);
+            }
+        }
+        if let Some(dir) = self.staging {
+            if keep_backup {
+                return result.with_context(|| format!("同步回滚未完成，原文件保留在 {}", dir.display()));
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+        result
+    }
 }
 
 /// 按目标发行版的实际挂载位置校验引用，包括 /mnt 下的盘符路径和原生 Linux 路径。
@@ -697,12 +900,20 @@ pub fn sync_codex_home_to_wsl(
     target: &WslCodexTarget,
     network: &WslNetwork,
 ) -> anyhow::Result<WslSyncReport> {
-    let windows_config = std::fs::read_to_string(windows_home.join("config.toml"))
-        .context("读取 Windows 侧 config.toml 失败")?;
-    let parent_ok = target
-        .write_root
-        .parent()
-        .is_some_and(|parent| parent.is_dir());
+    sync_with_fingerprint(windows_home, target, network).map(|(report, _)| report)
+}
+
+fn sync_with_fingerprint(
+    windows_home: &Path,
+    target: &WslCodexTarget,
+    network: &WslNetwork,
+) -> anyhow::Result<(WslSyncReport, String)> {
+    // 手动同步、写配置后的同步和轮询可能并发触发，回滚必须和发布串行。
+    static SYNC_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let windows_config =
+        fs::read_to_string(windows_home.join("config.toml")).context("读取 Windows 侧 config.toml 失败")?;
+    let parent_ok = target.write_root.parent().is_some_and(|parent| parent.is_dir());
     if !parent_ok && !target.write_root.is_dir() {
         anyhow::bail!(
             "访问不到 WSL 发行版 {} 里的 {}（{}），请确认发行版已启动",
@@ -711,26 +922,81 @@ pub fn sync_codex_home_to_wsl(
             target.write_root.display()
         );
     }
-    std::fs::create_dir_all(&target.write_root)
+    fs::create_dir_all(&target.write_root)
         .with_context(|| format!("创建 {} 失败", target.write_root.display()))?;
-    let wsl_config_path = target.write_root.join("config.toml");
-    let wsl_config = match std::fs::read_to_string(&wsl_config_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).context("读取 WSL 侧 config.toml 失败"),
-    };
+    let before =
+        read_optional_text(&target.write_root.join("config.toml")).context("读取 WSL 侧 config.toml 失败")?;
+    publish_plan(windows_home, target, network, &windows_config, before.as_deref())
+}
+
+fn plan_for_target(
+    windows_home: &Path,
+    target: &WslCodexTarget,
+    network: &WslNetwork,
+    windows_config: &str,
+    before: Option<&str>,
+) -> anyhow::Result<WslMergePlan> {
     let windows_home_text = std::path::absolute(windows_home)
         .unwrap_or_else(|_| windows_home.to_path_buf())
         .to_string_lossy()
         .into_owned();
     let plan = merge_codex_config_for_wsl(
-        &windows_config,
-        &wsl_config,
+        windows_config,
+        before.unwrap_or_default(),
         &windows_home_text,
         &target.linux_home,
         network,
     )?;
+    if let Some(WslCatalog::InDistro { distro, .. }) = &plan.required_catalog {
+        anyhow::ensure!(
+            distro.eq_ignore_ascii_case(&target.distro),
+            "模型目录位于 WSL 发行版 {distro}，无法在目标发行版 {} 中引用，未同步",
+            target.distro
+        );
+    }
+    Ok(plan)
+}
 
+/// 只允许重新合并后仍完整保留的并发编辑。表按键比较，数组等整体判断。
+fn preserves_edits(
+    before: Option<&toml::Value>,
+    live: Option<&toml::Value>,
+    merged: Option<&toml::Value>,
+) -> bool {
+    if before == live || live == merged {
+        return true;
+    }
+    let (Some(live), Some(merged)) = (
+        live.and_then(toml::Value::as_table),
+        merged.and_then(toml::Value::as_table),
+    ) else {
+        return false;
+    };
+    if before.is_some_and(|value| !value.is_table()) {
+        return false;
+    }
+    let before = before.and_then(toml::Value::as_table);
+    let removed = before
+        .into_iter()
+        .flat_map(|table| table.keys())
+        .filter(|key| !live.contains_key(*key));
+    live.keys().chain(removed).all(|key| {
+        preserves_edits(
+            before.and_then(|table| table.get(key)),
+            live.get(key),
+            merged.get(key),
+        )
+    })
+}
+
+fn publish_plan(
+    windows_home: &Path,
+    target: &WslCodexTarget,
+    network: &WslNetwork,
+    windows_config: &str,
+    before: Option<&str>,
+) -> anyhow::Result<(WslSyncReport, String)> {
+    let plan = plan_for_target(windows_home, target, network, windows_config, before)?;
     let mut report = WslSyncReport {
         distro: target.distro.clone(),
         linux_home: target.linux_home.clone(),
@@ -739,51 +1005,66 @@ pub fn sync_codex_home_to_wsl(
     };
 
     // 先复制文件，再写指向它们的配置：配置先到时 WSL 侧会读到不存在的目录文件。
-    if let Some(WslCatalog::AlreadyMounted(path)) = &plan.required_catalog {
+    if let Some(WslCatalog::AlreadyMounted(path) | WslCatalog::InDistro { path, .. }) = &plan.required_catalog
+    {
         check_mounted_catalog(target, path)?;
     }
-    if let Some(WslCatalog::CopyFromHome(rel)) = &plan.required_catalog {
-        let source = windows_home.join(rel);
-        let metadata = std::fs::symlink_metadata(&source)
-            .with_context(|| format!("无法读取 Windows 模型目录 {}", rel_display(rel)))?;
-        anyhow::ensure!(metadata.is_file(), "模型目录不是普通文件：{}", rel_display(rel));
-        let bytes = std::fs::read(&source).context("读取 Windows 模型目录失败")?;
-        if write_if_changed(&target.write_root.join(rel), &bytes)? {
-            report.files_written.push(rel_display(rel));
+    let mut writes = WslWrites::new(&target.write_root);
+    let result = (|| {
+        let fingerprint = scan_sources(
+            windows_home,
+            target,
+            network,
+            windows_config,
+            &plan,
+            |rel, entry| {
+                match entry {
+                    SourceEntry::Missing => report
+                        .warnings
+                        .push(format!("Windows 侧缺少 {}，未复制", rel_display(rel))),
+                    SourceEntry::Directory => writes.ensure_dir(rel)?,
+                    SourceEntry::File(bytes) => {
+                        if writes.stage(rel, bytes)? {
+                            report.files_written.push(rel_display(rel));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        writes.publish()?;
+        // 同步期间 WSL 侧可能新增了独有的 MCP 等设置。用原 Windows 快照再合并一次，
+        // 冲突、原文件消失或从无到有时中止并回滚；最后一次写入仍需核对新基线。
+        let config = target.write_root.join("config.toml");
+        let live = read_optional_text(&config)?;
+        let current = live.as_deref();
+        let merged = if current == before {
+            plan.config
+        } else {
+            let conflict = "WSL 侧 config.toml 在同步期间被修改，请重试";
+            let (old, now) = before.zip(current).context(conflict)?;
+            let refreshed = plan_for_target(windows_home, target, network, windows_config, current)?;
+            let parse =
+                |text: &str| toml::from_str::<toml::Value>(text).map_err(|_| anyhow::anyhow!(conflict));
+            anyhow::ensure!(
+                preserves_edits(
+                    Some(&parse(old)?),
+                    Some(&parse(now)?),
+                    Some(&parse(&refreshed.config)?)
+                ),
+                "{conflict}"
+            );
+            refreshed.config
+        };
+        if merged != current.unwrap_or_default() {
+            backup_once(&config, current.map(str::as_bytes))?;
+            write_if_unchanged(&config, current, &merged)?;
+            report.config_changed = true;
+            report.files_written.push("config.toml".to_string());
         }
-    }
-    for rel in &plan.copy_paths {
-        if matches!(&plan.required_catalog, Some(WslCatalog::CopyFromHome(catalog)) if catalog == rel) {
-            continue;
-        }
-        let source = windows_home.join(rel);
-        if std::fs::symlink_metadata(&source).is_err() {
-            report
-                .warnings
-                .push(format!("Windows 侧缺少 {}，未复制", rel_display(rel)));
-            continue;
-        }
-        copy_tree(&source, &target.write_root.join(rel), rel, &mut report.files_written)?;
-    }
-
-    let hooks = windows_home.join("hooks.json");
-    if hooks.is_file() {
-        let bytes = std::fs::read(&hooks).context("读取 Windows 侧 hooks.json 失败")?;
-        let wsl_hooks = target.write_root.join("hooks.json");
-        if std::fs::read(&wsl_hooks).ok().as_deref() != Some(bytes.as_slice()) {
-            backup_once(&wsl_hooks)?;
-            write_if_changed(&wsl_hooks, &bytes)?;
-            report.files_written.push("hooks.json".to_string());
-        }
-    }
-
-    if plan.config != wsl_config {
-        backup_once(&wsl_config_path)?;
-        write_if_changed(&wsl_config_path, plan.config.as_bytes())?;
-        report.config_changed = true;
-        report.files_written.push("config.toml".to_string());
-    }
-    Ok(report)
+        Ok((report, fingerprint))
+    })();
+    writes.finish(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +1135,35 @@ pub fn running_wsl_distros() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 只用列表查询默认项。状态列会本地化，实际运行状态以 --running 的完整名称为准。
+fn running_target_name(
+    configured: &str,
+    running: &[String],
+    verbose_list: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<String> {
+    if running.is_empty() {
+        return None;
+    }
+    let configured = configured.trim();
+    let verbose;
+    let selected = if configured.is_empty() {
+        verbose = decode_wsl_output(&verbose_list()?);
+        let row = verbose
+            .lines()
+            .find_map(|line| line.trim_start_matches(['\u{feff}', ' ', '\t']).strip_prefix('*'))?;
+        // 从右边拆出版本和状态，保留名字里的空格，避免把 "Ubuntu Dev" 当作 "Ubuntu"。
+        let (name_state, version) = row.trim().rsplit_once(char::is_whitespace)?;
+        version.parse::<u32>().ok()?;
+        name_state.trim_end().rsplit_once(char::is_whitespace)?.0.trim()
+    } else {
+        configured
+    };
+    running
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(selected))
+        .cloned()
+}
+
 /// Windows 这边访问 WSL 文件系统的前缀：新系统 `\\wsl.localhost`，旧系统只有 `\\wsl$`。
 fn wsl_unc_server(distro: &str) -> &'static str {
     if Path::new(&wsl_unc_path("wsl.localhost", distro, "/")).is_dir() {
@@ -876,7 +1186,10 @@ pub fn probe_wsl_codex_target(distro: &str) -> anyhow::Result<WslCodexTarget> {
     let output = run_wsl(&args).context("调用 wsl.exe 查询 CODEX_HOME 失败（WSL 未安装或发行版无法启动）")?;
     let (name, linux_home) = parse_wsl_home_probe(&decode_wsl_output(&output))
         .context("没能从 WSL 里读到 CODEX_HOME")?;
-    let name = if name.is_empty() { distro.trim().to_string() } else { name };
+    anyhow::ensure!(
+        distro.trim().is_empty() || name.eq_ignore_ascii_case(distro.trim()),
+        "WSL 返回的发行版与选择不一致，未同步"
+    );
     let server = wsl_unc_server(&name);
     Ok(WslCodexTarget {
         write_root: PathBuf::from(wsl_unc_path(server, &name, &linux_home)),
@@ -895,8 +1208,8 @@ pub fn current_wsl_network() -> WslNetwork {
 
 #[derive(Default)]
 struct RuntimeState {
-    /// 按设置里的发行版缓存探测结果，避免每次同步都起 wsl.exe。
-    target: Option<(String, WslCodexTarget)>,
+    /// 最近的探测结果只供状态页展示，默认发行版和 CODEX_HOME 随时可能变化。
+    target: Option<WslCodexTarget>,
     /// 上次成功同步时源文件的指纹：没变化就不再写 WSL。
     fingerprint: Option<String>,
     last: Option<Value>,
@@ -907,51 +1220,68 @@ fn runtime() -> &'static Mutex<RuntimeState> {
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
 }
 
-/// 源文件指纹：config.toml、hooks.json、模型目录文件和网络方式，任何一个变了都要重新同步。
-fn source_fingerprint(windows_home: &Path, distro: &str, network: &WslNetwork) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(distro.as_bytes());
-    hasher.update([network.loopback_shared as u8]);
-    hasher.update(network.gateway_host.as_deref().unwrap_or_default().as_bytes());
-    let config = std::fs::read(windows_home.join("config.toml")).unwrap_or_default();
-    hasher.update(&config);
-    hasher.update(std::fs::read(windows_home.join("hooks.json")).unwrap_or_default());
-    if let Some(catalog) = std::str::from_utf8(&config)
-        .ok()
-        .and_then(|text| text.parse::<DocumentMut>().ok())
-        .and_then(|doc| doc.get("model_catalog_json").and_then(Item::as_str).map(str::to_string))
-    {
-        let path = Path::new(&catalog);
-        let path = if path.is_absolute() { path.to_path_buf() } else { windows_home.join(path) };
-        hasher.update(std::fs::read(path).unwrap_or_default());
-    }
-    format!("{:x}", hasher.finalize())
+/// 目标、网络、配置及其选中的每个文件都参与比较。缺包和空包要能区分，读取失败不缓存。
+fn source_fingerprint(windows_home: &Path, target: &WslCodexTarget, network: &WslNetwork) -> Option<String> {
+    let config = fs::read_to_string(windows_home.join("config.toml")).ok()?;
+    let plan = plan_for_target(windows_home, target, network, &config, None).ok()?;
+    scan_sources(windows_home, target, network, &config, &plan, |_, _| Ok(())).ok()
 }
 
-fn resolve_target(distro: &str) -> anyhow::Result<WslCodexTarget> {
-    let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((cached_for, target)) = &state.target
-        && cached_for == distro
-    {
-        return Ok(target.clone());
-    }
-    drop(state);
-    let target = probe_wsl_codex_target(distro)?;
-    state = runtime().lock().unwrap_or_else(|error| error.into_inner());
-    state.target = Some((distro.to_string(), target.clone()));
+/// 成功后只记下实际暂存的那份内容。轮询后、复制前源文件也可能再次变化。
+fn scan_sources(
+    windows_home: &Path,
+    target: &WslCodexTarget,
+    network: &WslNetwork,
+    config: &str,
+    plan: &WslMergePlan,
+    mut visit: impl FnMut(&Path, SourceEntry<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hasher.update(bytes.len().to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(windows_home.as_os_str().as_encoded_bytes());
+    field(target.distro.as_bytes());
+    field(target.linux_home.as_bytes());
+    field(target.write_root.as_os_str().as_encoded_bytes());
+    field(&[network.loopback_shared as u8]);
+    field(network.gateway_host.as_deref().unwrap_or_default().as_bytes());
+    field(config.as_bytes());
+    visit_sources(windows_home, plan, |rel, entry| {
+        field(rel.as_os_str().as_encoded_bytes());
+        match &entry {
+            SourceEntry::Missing => field(b"missing"),
+            SourceEntry::Directory => field(b"dir"),
+            SourceEntry::File(bytes) => {
+                field(b"file");
+                field(bytes);
+            }
+        }
+        visit(rel, entry)
+    })?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn resolve_target(
+    distro: &str,
+    probe: impl FnOnce(&str) -> anyhow::Result<WslCodexTarget>,
+) -> anyhow::Result<WslCodexTarget> {
+    let target = probe(distro)?;
+    runtime().lock().unwrap_or_else(|error| error.into_inner()).target = Some(target.clone());
     Ok(target)
 }
 
-fn record(result: &anyhow::Result<WslSyncReport>, fingerprint: Option<String>) {
+fn record(result: &anyhow::Result<(WslSyncReport, String)>) {
     let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or_default();
     let last = match result {
-        Ok(report) => {
-            state.fingerprint = fingerprint;
+        Ok((report, fingerprint)) => {
+            state.fingerprint = Some(fingerprint.clone());
             json!({ "ok": true, "atMs": at, "report": report })
         }
         Err(error) => {
@@ -969,19 +1299,18 @@ fn record(result: &anyhow::Result<WslSyncReport>, fingerprint: Option<String>) {
 /// 立即同步一次（管理器里的「立即同步」）：不看指纹，发行版没启动时会被 wsl.exe 拉起来。
 pub fn sync_now(windows_home: &Path) -> anyhow::Result<WslSyncReport> {
     let settings = crate::settings::SettingsStore::default().load()?.codex_wsl_sync;
-    let target = match resolve_target(&settings.distro) {
+    let target = match resolve_target(&settings.distro, probe_wsl_codex_target) {
         Ok(target) => target,
         Err(error) => {
             let message = format!("{error:#}");
-            record(&Err(error), None);
+            record(&Err(error));
             anyhow::bail!(message);
         }
     };
     let network = current_wsl_network();
-    let fingerprint = source_fingerprint(windows_home, &target.distro, &network);
-    let result = sync_codex_home_to_wsl(windows_home, &target, &network);
-    record(&result, Some(fingerprint));
-    result
+    let result = sync_with_fingerprint(windows_home, &target, &network);
+    record(&result);
+    result.map(|(report, _)| report)
 }
 
 /// 后台同步：开关开着、目标发行版正在运行、源文件有变化时才写。
@@ -993,35 +1322,29 @@ fn sync_if_changed(windows_home: &Path) {
     if !settings.enabled || !crate::native_auth::is_default_home(windows_home) {
         return;
     }
-    let running = running_wsl_distros();
-    if running.is_empty() {
+    let Some(distro) = running_target_name(&settings.distro, &running_wsl_distros(), || {
+        run_wsl(&["-l", "-v"])
+    }) else {
         return;
-    }
-    // 指定了发行版就只等它；用默认发行版时，有任意发行版在跑就探测（探测本身不会多拉起别的）。
-    if !settings.distro.is_empty() && !running.iter().any(|name| name == &settings.distro) {
-        return;
-    }
-    let target = match resolve_target(&settings.distro) {
+    };
+    // 始终显式传入刚确认在运行的名字，避免默认项恰好变化时拉起另一个发行版。
+    let target = match resolve_target(&distro, probe_wsl_codex_target) {
         Ok(target) => target,
         Err(error) => {
-            record(&Err(error), None);
+            record(&Err(error));
             return;
         }
     };
-    if !running.iter().any(|name| name == &target.distro) {
-        return;
-    }
     let network = current_wsl_network();
-    let fingerprint = source_fingerprint(windows_home, &target.distro, &network);
-    let unchanged = runtime()
-        .lock()
-        .map(|state| state.fingerprint.as_deref() == Some(fingerprint.as_str()))
-        .unwrap_or(false);
-    if unchanged {
+    let fingerprint = source_fingerprint(windows_home, &target, &network);
+    if fingerprint.is_some()
+        && runtime()
+            .lock()
+            .is_ok_and(|state| state.fingerprint == fingerprint)
+    {
         return;
     }
-    let result = sync_codex_home_to_wsl(windows_home, &target, &network);
-    record(&result, Some(fingerprint));
+    record(&sync_with_fingerprint(windows_home, &target, &network));
 }
 
 /// Codex++ 写完 Windows 侧配置后顺手同步（不阻塞调用方；非 Windows 或开关关着时什么都不做）。
@@ -1070,7 +1393,230 @@ pub fn status_view() -> Value {
         "supported": cfg!(windows),
         "enabled": settings.enabled,
         "distro": settings.distro,
-        "target": state.target.as_ref().map(|(_, target)| target),
+        "target": state.target,
         "last": state.last,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(root: &Path, distro: &str, home: &str) -> WslCodexTarget {
+        WslCodexTarget {
+            distro: distro.into(),
+            linux_home: format!("/home/{home}"),
+            write_root: root.join(distro).join(home),
+        }
+    }
+
+    #[test]
+    fn concurrent_config_changes_cancel_publication_and_restore_files() -> anyhow::Result<()> {
+        let windows = tempfile::tempdir()?;
+        let wsl = tempfile::tempdir()?;
+        let target = target(wsl.path(), "A", "one");
+        let network = WslNetwork::default();
+        let source = "model = 'new'\nmodel_catalog_json = 'models.json'\n";
+        let new_mcp = "[mcp_servers.only_linux]\ncommand = 'local'\n";
+        fs::write(windows.path().join("config.toml"), source)?;
+        fs::write(windows.path().join("models.json"), "new")?;
+        fs::write(windows.path().join("hooks.json"), "new hooks")?;
+        fs::create_dir_all(&target.write_root)?;
+        let config = target.write_root.join("config.toml");
+        let backup = target.write_root.join(format!("config.toml{BACKUP_SUFFIX}"));
+        fs::write(&backup, "initial")?;
+        let models = target.write_root.join("models.json");
+        let hooks = target.write_root.join("hooks.json");
+        fs::write(&models, "old")?;
+        fs::write(&hooks, "old hooks")?;
+        for (before, current) in [
+            (Some("model = 'old'\n"), Some(new_mcp)),
+            (Some("model = 'old'\n"), Some("model = 'edited'\n")),
+            (Some(""), None),
+            (None, Some("")),
+            (None, Some(new_mcp)),
+        ] {
+            // 模拟另一进程在合并之后、最终发布之前改写、删除或新建配置。
+            match current {
+                Some(text) => fs::write(&config, text)?,
+                None => fs::remove_file(&config)?,
+            }
+            let error = publish_plan(windows.path(), &target, &network, source, before).unwrap_err();
+            assert!(error.to_string().contains("同步期间被修改"));
+            assert_eq!(read_optional_text(&config)?.as_deref(), current);
+            assert_eq!(fs::read_to_string(&backup)?, "initial");
+            assert_eq!(fs::read_to_string(&models)?, "old");
+            assert_eq!(fs::read_to_string(&hooks)?, "old hooks");
+        }
+        let old = "model = 'old'\n";
+        fs::write(&config, format!("{old}{new_mcp}"))?;
+        publish_plan(windows.path(), &target, &network, source, Some(old))?;
+        let doc = parse_doc(&fs::read_to_string(config)?, "WSL")?;
+        assert_eq!(
+            doc["mcp_servers"]["only_linux"]["command"].as_str(),
+            Some("local")
+        );
+        assert_eq!(doc["model"].as_str(), Some("new"));
+        assert_eq!(fs::read_to_string(models)?, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_file_publication_reverts_only_our_own_changes() -> anyhow::Result<()> {
+        let wsl = tempfile::tempdir()?;
+        let root = wsl.path();
+        let catalog = root.join("models.json");
+        let hooks = root.join("hooks.json");
+        fs::write(&catalog, "old")?;
+        fs::write(&hooks, "old hooks")?;
+        let mut writes = WslWrites::new(root);
+        writes.stage(Path::new("models.json"), b"new")?;
+        writes.stage(Path::new("plugins/new/main.js"), b"v1")?;
+        writes.stage(Path::new("hooks.json"), b"new hooks")?;
+        assert_eq!(fs::read_to_string(&catalog)?, "old");
+        fs::write(&hooks, "user edit")?;
+        let result = writes.publish().map(|_| WslSyncReport::default());
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&catalog)?, "new");
+        assert!(writes.finish(result).is_err());
+        assert_eq!(fs::read_to_string(catalog)?, "old");
+        assert_eq!(fs::read_to_string(hooks)?, "user edit");
+        assert!(!root.join("plugins").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_keeps_an_external_edit_and_a_recoverable_original() -> anyhow::Result<()> {
+        let wsl = tempfile::tempdir()?;
+        let path = wsl.path().join("models.json");
+        fs::write(&path, "old")?;
+        let mut writes = WslWrites::new(wsl.path());
+        writes.stage(Path::new("models.json"), b"new")?;
+        writes.publish()?;
+        let backup = writes.changes[0].previous.clone().unwrap();
+        fs::write(&path, "external")?;
+        let error = writes.finish::<()>(Err(anyhow::anyhow!("配置冲突"))).unwrap_err();
+        assert!(error.to_string().contains("原文件保留在"));
+        assert_eq!(fs::read_to_string(&path)?, "external");
+        assert_eq!(fs::read_to_string(backup)?, "old");
+        Ok(())
+    }
+
+    #[test]
+    fn manual_resolution_reprobes_the_default_and_home_even_when_previous_target_exists() -> anyhow::Result<()>
+    {
+        let windows = tempfile::tempdir()?;
+        let wsl = tempfile::tempdir()?;
+        let network = WslNetwork::default();
+        let targets = [
+            target(wsl.path(), "A", "one"),
+            target(wsl.path(), "B", "one"),
+            target(wsl.path(), "B", "two"),
+        ];
+        let mut fingerprints = BTreeSet::new();
+        fs::write(windows.path().join("config.toml"), "model = 'sample'\n")?;
+        for next in &targets {
+            fs::create_dir_all(&next.write_root)?;
+            let actual = resolve_target("", |distro| {
+                assert!(distro.is_empty());
+                Ok(next.clone())
+            })?;
+            assert_eq!(actual, *next);
+            let fingerprint = source_fingerprint(windows.path(), &actual, &network).unwrap();
+            assert!(fingerprints.insert(fingerprint));
+            sync_codex_home_to_wsl(windows.path(), &actual, &network)?;
+            assert!(next.write_root.join("config.toml").is_file());
+        }
+        reset_runtime_cache();
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_tracks_late_plugins_package_bytes_and_local_market_files() -> anyhow::Result<()> {
+        let windows = tempfile::tempdir()?;
+        let wsl = tempfile::tempdir()?;
+        let target = target(wsl.path(), "A", "one");
+        fs::create_dir_all(&target.write_root)?;
+        let network = WslNetwork::default();
+        let home = windows.path();
+        fs::write(
+            home.join("config.toml"),
+            r#"
+            [plugins."sample@extra"]
+            enabled = true
+            [plugins."other@extra"]
+            enabled = false
+            [plugins."browser@openai-bundled"]
+            enabled = true
+            [marketplaces.extra]
+            source_type = "local"
+            source = "markets/extra"
+        "#,
+        )?;
+        let fingerprint = || source_fingerprint(home, &target, &network);
+        let mut seen = BTreeSet::new();
+        let mut sync_changed = || -> anyhow::Result<WslSyncReport> {
+            let observed = fingerprint().unwrap();
+            let (report, published) = sync_with_fingerprint(home, &target, &network)?;
+            assert_eq!(published, observed);
+            assert!(seen.insert(published));
+            Ok(report)
+        };
+        assert_eq!(sync_changed()?.warnings.len(), 2);
+        let plugin = "plugins/cache/extra/sample/1.0.0/plugin.js";
+        let market = "markets/extra/marketplace.json";
+        for (rel, contents) in [(plugin, "v1"), (plugin, "v2"), (market, "m1"), (market, "m2")] {
+            fs::create_dir_all(home.join(rel).parent().unwrap())?;
+            fs::write(home.join(rel), contents)?;
+            assert_eq!(sync_changed()?.files_written, [rel]);
+            assert_eq!(fs::read_to_string(target.write_root.join(rel))?, contents);
+        }
+        let stable = fingerprint().unwrap();
+        for rel in [
+            "plugins/cache/extra/other",
+            "plugins/cache/openai-bundled/browser",
+        ] {
+            fs::create_dir_all(home.join(rel))?;
+            fs::write(home.join(rel).join("plugin.js"), "ignored")?;
+        }
+        assert_eq!(fingerprint(), Some(stable));
+        let polled = fingerprint().unwrap();
+        fs::write(home.join(plugin), "v3")?;
+        let (_, published) = sync_with_fingerprint(home, &target, &network)?;
+        assert_ne!(published, polled);
+        assert_eq!(Some(published), fingerprint());
+        assert_eq!(fs::read_to_string(target.write_root.join(plugin))?, "v3");
+        fs::create_dir(home.join("hooks.json"))?;
+        assert_eq!(fingerprint(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn background_waits_for_the_actual_default_instead_of_probing_a_stopped_distro() {
+        let running = vec!["Ubuntu".to_string(), "B".to_string()];
+        let verbose = "  NAME          STATE       VERSION\r\n* Ubuntu Dev    Stopped     2\r\n  B             Running     2\r\n";
+        assert_eq!(
+            running_target_name("", &running, || Some(verbose.as_bytes().to_vec())),
+            None
+        );
+        assert_eq!(running_target_name("", &running, || None), None);
+        assert_eq!(
+            running_target_name("b", &running, || panic!()).as_deref(),
+            Some("B")
+        );
+        assert_eq!(running_target_name("Ubuntu Dev", &running, || panic!()), None);
+        assert_eq!(running_target_name("", &[], || panic!()), None);
+        let running = vec!["Ubuntu Dev".to_string(), "B".to_string()];
+        for header in [
+            "\u{feff}  NAME   STATE   VERSION",
+            "  名称        状态         版本",
+        ] {
+            let output = format!("{header}\r\n* Ubuntu Dev   正在运行   2\r\n  B  运行中  2\r\n");
+            let bytes = output.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(
+                running_target_name("", &running, || Some(bytes)).as_deref(),
+                Some("Ubuntu Dev")
+            );
+        }
+    }
 }

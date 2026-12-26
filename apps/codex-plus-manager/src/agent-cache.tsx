@@ -26,6 +26,7 @@ function bytes(value: number) {
 // 行标题用短名；「单独选择」「仅统计」做成标题旁的小标签。
 function kindShortLabel(kind: string) {
   if (kind === "logs") return t("日志");
+  if (kind === "backup") return t("会话撤销备份");
   if (kind === "update") return t("更新下载");
   if (kind === "temporary") return t("临时文件");
   return t("应用缓存");
@@ -106,7 +107,10 @@ export function AgentCachePanel() {
     let submitted = false;
     try {
       const includesLogs = chosen.some((group) => group.kind === "logs");
-      const accepted = await appConfirm(tf(
+      const backupNotice = chosen.some((group) => group.kind === "backup")
+        ? t("已选中会话撤销备份。删除后将无法通过这些备份恢复会话。最近 7 天、最新 10 份和恢复未完成的备份会保留。") + "\n\n"
+        : "";
+      const accepted = await appConfirm(backupNotice + tf(
         includesLogs
           ? "将永久删除 {0} 个缓存文件（逻辑大小 {1}）。\n涉及应用：{2}\n\n请先退出相关 AI 应用及 CLI。只处理超过 24 小时未修改的文件，包含已选择的日志。\n\n此操作不可撤销。是否继续？"
           : "将永久删除 {0} 个缓存文件（逻辑大小 {1}）。\n涉及应用：{2}\n\n请先退出相关 AI 应用及 CLI。只处理超过 24 小时未修改的文件（不含日志）。\n\n此操作不可撤销。是否继续？",
@@ -210,7 +214,7 @@ export function AgentCachePanel() {
               const usable = group.cleanable && group.eligibleFiles > 0;
               const showEligibleDiff = group.cleanable && group.eligibleBytes !== group.totalBytes;
               return <CxRow key={group.id}
-                badges={group.kind === "logs" ? <CxBadge>{t("单独选择")}</CxBadge> : group.kind === "temporary" ? <CxBadge>{t("仅统计")}</CxBadge> : null}
+                badges={!group.cleanable ? <CxBadge>{t("仅统计")}</CxBadge> : group.kind === "logs" || group.kind === "backup" ? <CxBadge>{t("单独选择")}</CxBadge> : null}
                 detail={<code className="cx-set-path">{homePath(group.path)}</code>}
                 title={kindShortLabel(group.kind)}
                 tooltip={`${group.path}\n${tf("占用 {0} · 可清理 {1} / {2} 个文件 · 跳过 {3} 个", [bytes(group.totalBytes), bytes(group.eligibleBytes), group.eligibleFiles, group.skippedFiles])}`}>
@@ -239,6 +243,9 @@ export function AgentCachePanel() {
         <ul>{report?.warnings.map((warning, index) => <li key={index}>{t(warning)}</li>)}</ul>
       </details> : null}
       <p className="tp-foot">{t("会话、凭据、配置、插件和虚拟机资源不在清理范围。临时文件仅统计；最近 24 小时修改的文件、链接及变化的文件会跳过。")}</p>
+      {groups.some((group) => group.kind === "backup") && (
+        <p className="tp-foot">{t("会话撤销备份须主动选择。最近 7 天、最新 10 份和恢复未完成的备份会保留。")}</p>
+      )}
     </div>
   );
 }

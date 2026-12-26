@@ -2,10 +2,14 @@ use std::path::{Path, PathBuf};
 
 use super::{APP_NAME, InstallOptions, application_source, install_root_or_default};
 
+#[cfg(any(windows, test))]
 const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexPlusPlus";
+#[cfg(any(windows, test))]
 const LEGACY_UNINSTALL_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Codex++";
+#[cfg(windows)]
 const URL_PROTOCOL_SUBKEY: &str = r"Software\Classes\codexplusplus";
+#[cfg(windows)]
 const DREAM_SKIN_URL_PROTOCOL_SUBKEY: &str = r"Software\Classes\dreamskin";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,14 +70,14 @@ pub fn build_windows_entrypoint_plan(options: &InstallOptions) -> WindowsEntrypo
 pub fn install_shortcuts(options: &InstallOptions) -> anyhow::Result<()> {
     let plan = build_windows_entrypoint_plan(options);
     // 必须在写入本轮卸载登记之前读取：图标缺失可能是用户主动删除，而非首次安装。
-    let already_installed =
-        has_existing_installation(crate::windows_integration::read_current_user_string_values)?;
+    let installed =
+        registered_installation(crate::windows_integration::read_current_user_string_values)?;
     let install_root = PathBuf::from(&plan.install_root);
     std::fs::create_dir_all(&install_root)?;
     // 与 NSIS 同步：仅首次安装补桌面图标；升级/修复保留现状（issue #2376）。
     create_desktop_shortcut_on_first_install(
         Path::new(&plan.silent_shortcut),
-        already_installed,
+        installed.is_some(),
         || {
             create_entrypoint_shortcut(
                 PathBuf::from(&plan.silent_shortcut),
@@ -83,24 +87,55 @@ pub fn install_shortcuts(options: &InstallOptions) -> anyhow::Result<()> {
             )
         },
     )?;
-    register_url_protocol(&plan.manager_path)?;
-    write_uninstall_registration(&plan)?;
+    // ZIP 只有主程序，不能为它构造卸载器，也不能接管另一目录的安装登记。
+    if installed.is_none() || matches_installation(&plan, installed.as_deref()) {
+        register_url_protocol(&plan.manager_path)?;
+    }
+    if owns_uninstaller(&plan, installed.as_deref()) {
+        write_uninstall_registration(&plan)?;
+    }
     Ok(())
 }
 
 #[cfg(any(windows, test))]
-fn has_existing_installation(
+fn registered_installation(
     mut read_values: impl FnMut(&str) -> anyhow::Result<Vec<(String, Option<String>)>>,
-) -> anyhow::Result<bool> {
-    for key in [UNINSTALL_SUBKEY, LEGACY_UNINSTALL_SUBKEY] {
-        if read_values(key)?.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("InstallLocation")
-                && value.as_ref().is_some_and(|value| !value.is_empty())
-        }) {
-            return Ok(true);
+) -> anyhow::Result<Option<PathBuf>> {
+    // NSIS 自己维护 InstallDir；旧版本只剩卸载项时也能识别。
+    for (key, field) in [
+        (r"Software\Codex++", "InstallDir"),
+        (UNINSTALL_SUBKEY, "InstallLocation"),
+        (LEGACY_UNINSTALL_SUBKEY, "InstallLocation"),
+    ] {
+        for (name, value) in read_values(key)? {
+            if name.eq_ignore_ascii_case(field)
+                && let Some(path) = value.filter(|value| !value.trim().is_empty())
+            {
+                return Ok(Some(PathBuf::from(path)));
+            }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+#[cfg(any(windows, test))]
+fn matches_installation(plan: &WindowsEntrypointPlan, installed: Option<&Path>) -> bool {
+    let Some(registered) = installed.filter(|path| path.is_absolute()) else {
+        return false;
+    };
+    let Some(parent) = Path::new(&plan.manager_path).parent() else {
+        return false;
+    };
+    std::fs::canonicalize(registered)
+        .ok()
+        .zip(std::fs::canonicalize(parent).ok())
+        .is_some_and(|(registered, current)| registered == current)
+}
+
+#[cfg(any(windows, test))]
+fn owns_uninstaller(plan: &WindowsEntrypointPlan, installed: Option<&Path>) -> bool {
+    matches_installation(plan, installed)
+        && std::fs::symlink_metadata(&plan.uninstaller_path).is_ok_and(|meta| meta.is_file())
 }
 
 /// 仅首次安装补建；后续缺失说明用户选择了无桌面图标，不能用缺失判定首次安装。
@@ -119,6 +154,11 @@ fn create_desktop_shortcut_on_first_install(
 #[cfg(windows)]
 pub fn uninstall_shortcuts(options: &InstallOptions) -> anyhow::Result<()> {
     let plan = build_windows_entrypoint_plan(options);
+    let installed =
+        registered_installation(crate::windows_integration::read_current_user_string_values)?;
+    if installed.is_some() && !matches_installation(&plan, installed.as_deref()) {
+        return Ok(());
+    }
     let _ = std::fs::remove_file(&plan.silent_shortcut);
     let _ = crate::windows_integration::delete_current_user_key(&format!(
         r"{URL_PROTOCOL_SUBKEY}\shell\open\command"
@@ -140,8 +180,10 @@ pub fn uninstall_shortcuts(options: &InstallOptions) -> anyhow::Result<()> {
         r"{DREAM_SKIN_URL_PROTOCOL_SUBKEY}\shell"
     ));
     let _ = crate::windows_integration::delete_current_user_key(DREAM_SKIN_URL_PROTOCOL_SUBKEY);
-    let _ = crate::windows_integration::delete_current_user_key(LEGACY_UNINSTALL_SUBKEY);
-    let _ = crate::windows_integration::delete_current_user_key(UNINSTALL_SUBKEY);
+    if owns_uninstaller(&plan, installed.as_deref()) {
+        let _ = crate::windows_integration::delete_current_user_key(LEGACY_UNINSTALL_SUBKEY);
+        let _ = crate::windows_integration::delete_current_user_key(UNINSTALL_SUBKEY);
+    }
     Ok(())
 }
 
@@ -175,7 +217,6 @@ fn create_entrypoint_shortcut(
 
 #[cfg(windows)]
 fn write_uninstall_registration(plan: &WindowsEntrypointPlan) -> anyhow::Result<()> {
-    let _ = crate::windows_integration::delete_current_user_key(LEGACY_UNINSTALL_SUBKEY);
     let install_location = Path::new(&plan.manager_path)
         .parent()
         .map(Path::to_path_buf)
@@ -193,6 +234,7 @@ fn write_uninstall_registration(plan: &WindowsEntrypointPlan) -> anyhow::Result<
     ] {
         crate::windows_integration::set_current_user_string_value(UNINSTALL_SUBKEY, name, &value)?;
     }
+    let _ = crate::windows_integration::delete_current_user_key(LEGACY_UNINSTALL_SUBKEY);
     Ok(())
 }
 
@@ -244,12 +286,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_repair_requires_registered_directory_and_its_own_uninstaller() {
+        let root = tempfile::tempdir().unwrap();
+        let portable = root.path().join("ZIP");
+        let installed = root.path().join("NSIS");
+        for dir in [&portable, &installed] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("codex-plus-plus.exe"), b"fixture").unwrap();
+        }
+        let plan = |dir: &Path| {
+            build_windows_entrypoint_plan(&InstallOptions {
+                install_root: Some(root.path().join("Desktop")),
+                launcher_path: Some(dir.join("codex-plus-plus.exe")),
+                ..InstallOptions::default()
+            })
+        };
+        let registration = registered_installation(|key| {
+            Ok(if key == r"Software\Codex++" {
+                vec![(
+                    "InstallDir".into(),
+                    Some(installed.to_string_lossy().into_owned()),
+                )]
+            } else {
+                Vec::new()
+            })
+        })
+        .unwrap();
+        assert!(!owns_uninstaller(&plan(&portable), registration.as_deref()));
+        assert!(!owns_uninstaller(
+            &plan(&installed),
+            registration.as_deref()
+        ));
+        std::fs::write(installed.join("uninstall.exe"), b"NSIS").unwrap();
+        std::fs::write(portable.join("uninstall.exe"), b"foreign").unwrap();
+        assert!(!owns_uninstaller(&plan(&portable), None));
+        assert!(!owns_uninstaller(&plan(&portable), registration.as_deref()));
+        assert!(owns_uninstaller(&plan(&installed), registration.as_deref()));
+    }
+
+    #[test]
     fn deleted_desktop_shortcuts_stay_absent_on_upgrade_or_repair() {
         let root = tempfile::tempdir().unwrap();
         let desktop = root.path().join("Desktop");
         std::fs::create_dir(&desktop).unwrap();
         // 安装记录来自另一个目录；空桌面不代表首次安装。
-        let installed = has_existing_installation(|key| {
+        let installed = registered_installation(|key| {
             Ok(if key == UNINSTALL_SUBKEY {
                 vec![("InstallLocation".into(), Some("C:/Programs/Codex++".into()))]
             } else {
@@ -259,7 +340,7 @@ mod tests {
         .unwrap();
         for name in ["Codex++.lnk", "Codex++ 管理工具.lnk"] {
             let shortcut = desktop.join(name);
-            create_desktop_shortcut_on_first_install(&shortcut, installed, || {
+            create_desktop_shortcut_on_first_install(&shortcut, installed.is_some(), || {
                 std::fs::write(&shortcut, b"new shortcut")?;
                 Ok(())
             })
@@ -271,7 +352,9 @@ mod tests {
     #[test]
     fn first_install_creates_missing_shortcuts_and_preserves_existing_ones() {
         let root = tempfile::tempdir().unwrap();
-        let installed = has_existing_installation(|_| Ok(Vec::new())).unwrap();
+        let installed = registered_installation(|_| Ok(Vec::new()))
+            .unwrap()
+            .is_some();
         let shortcut = root.path().join("Codex++.lnk");
         create_desktop_shortcut_on_first_install(&shortcut, installed, || {
             std::fs::write(&shortcut, b"original shortcut")?;
@@ -289,7 +372,7 @@ mod tests {
     #[test]
     fn legacy_installation_registration_also_preserves_a_clean_desktop() {
         let root = tempfile::tempdir().unwrap();
-        let installed = has_existing_installation(|key| {
+        let installed = registered_installation(|key| {
             Ok(if key == LEGACY_UNINSTALL_SUBKEY {
                 vec![("InstallLocation".into(), Some("C:/Programs/Codex++".into()))]
             } else {
@@ -298,7 +381,7 @@ mod tests {
         })
         .unwrap();
         let shortcut = root.path().join("Codex++.lnk");
-        create_desktop_shortcut_on_first_install(&shortcut, installed, || {
+        create_desktop_shortcut_on_first_install(&shortcut, installed.is_some(), || {
             std::fs::write(&shortcut, b"unwanted shortcut")?;
             Ok(())
         })
@@ -309,10 +392,11 @@ mod tests {
     #[test]
     fn empty_install_location_does_not_block_first_install() {
         assert!(
-            !has_existing_installation(|_| {
+            registered_installation(|_| {
                 Ok(vec![("InstallLocation".into(), Some(String::new()))])
             })
             .unwrap()
+            .is_none()
         );
     }
 }

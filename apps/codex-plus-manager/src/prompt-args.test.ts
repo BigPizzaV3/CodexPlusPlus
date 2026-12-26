@@ -5,12 +5,25 @@ import vm from "node:vm";
 
 // 内置拓展「自定义 prompt 参数」：回车发送 /prompts:名字 参数 时按 Codex CLI 规则展开占位符。
 const source = readFileSync(new URL("../../../assets/inject/renderer-inject/96-prompt-args.js", import.meta.url), "utf8");
+const helpers = readFileSync(new URL("../../../assets/inject/renderer-inject/96-composer-helpers.js", import.meta.url), "utf8");
+const voice = readFileSync(new URL("../../../assets/inject/renderer-inject/93-dictation.js", import.meta.url), "utf8");
+const draftHelpers = [
+  helpers.slice(helpers.indexOf("  function codexPlusReplaceComposerText"), helpers.indexOf("  async function codexPlusEnhanceCurrentComposerPrompt")),
+  voice.slice(voice.indexOf("  function codexPlusWatchComposerDraft"), voice.indexOf("  function codexPlusInsertDictation")),
+].join("\n");
 
 function load(overrides: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const timers: Array<() => void> = [];
-  const editor = { innerText: "", id: "editor" };
+  const editor = Object.assign(new EventTarget(), { innerText: "", id: "editor", isConnected: true, focus() {} });
+  const target = { root: {}, threadId: "first", hostId: "local" };
   const context: Record<string, any> = vm.createContext({
+    window: {
+      location: { href: "app://-/local/first" },
+      getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    },
+    visibleElement: () => true,
+    codexPlusComposerTarget: () => ({ ...target }),
     codexPlusBackendSettingsLoaded: true,
     settings: { promptArgs: true },
     codexPlusSettings: () => context.settings,
@@ -21,15 +34,13 @@ function load(overrides: Record<string, unknown> = {}) {
     },
     showToast: (message: string, options: { type?: string } = {}) => calls.push(`toast:${options.type || ""}:${message}`),
     codexPlusComposerEditorFrom: (target: unknown) => (target === editor ? editor : null),
-    codexPlusClearComposer: () => {
-      calls.push("clear");
-      editor.innerText = "";
-    },
     codexPlusDictationSendButton: () => ({ click: () => calls.push(`send:${editor.innerText}`) }),
     document: {
+      activeElement: editor,
+      createRange: () => ({ selectNodeContents: () => calls.push("select") }),
       execCommand: (command: string, _ui: boolean, text: string) => {
         calls.push(`${command}:${text}`);
-        editor.innerText += text;
+        editor.innerText = text;
         return true;
       },
     },
@@ -39,8 +50,8 @@ function load(overrides: Record<string, unknown> = {}) {
     Promise,
     ...overrides,
   });
-  vm.runInContext(`${source}\nthis.cache = codexPlusPromptArgsCache;`, context);
-  return { context, calls, timers, editor };
+  vm.runInContext(`${draftHelpers}\n${source}\nthis.cache = codexPlusPromptArgsCache;`, context);
+  return { context, calls, timers, editor, target };
 }
 
 const expand = (content: string, args: string) => load().context.codexPlusPromptArgsExpand({ id: "p", content }, args);
@@ -79,7 +90,7 @@ test("正文里的 $HOME 这类没按 名字=值 传时，不当具名参数拦�
   assert.deepEqual({ ...expand("Explain this.", "  foo bar ") }, { ok: true, text: "Explain this. foo bar", hint: "" });
 });
 
-test("回车发送：展开后清空输入框、写入展开结果、再点发送按钮", async () => {
+test("回车发送时一次替换原命令，写入展开结果后再点发送按钮", async () => {
   const { context, calls, timers, editor } = load();
   context.prompts = [{ id: "fix", content: "Fix $1 now" }];
   await context.codexPlusPromptArgsRefresh(true);
@@ -88,9 +99,37 @@ test("回车发送：展开后清空输入框、写入展开结果、再点发�
   const event = { key: "Enter", target: editor, preventDefault: () => prevented++, stopImmediatePropagation: () => prevented++ };
   context.codexPlusPromptArgsKeyDown(event);
   assert.equal(prevented, 2);
-  assert.deepEqual(calls.slice(1), ["clear", "insertText:Fix the-bug now"]);
+  assert.deepEqual(calls.slice(1), ["select", "insertText:Fix the-bug now"]);
   timers.forEach((fn) => fn());
   assert.equal(calls.at(-1), "send:Fix the-bug now");
+});
+
+test("展开失败、编辑或输入框归属变化时取消延迟发送", async () => {
+  for (const stage of ["failed", "ignored", "replaced", "undo", "detached", "thread", "host", "root", "href", "disabled", "reinjected"]) {
+    const { context, calls, timers, editor, target } = load();
+    context.prompts = [{ id: "fix", content: "Fix $1 now" }];
+    await context.codexPlusPromptArgsRefresh(true);
+    editor.innerText = "/prompts:fix example";
+    if (stage === "failed" || stage === "ignored") context.document.execCommand = () => stage === "ignored";
+    context.codexPlusPromptArgsKeyDown({ key: "Enter", target: editor, preventDefault() {}, stopImmediatePropagation() {} });
+    if (stage === "failed" || stage === "ignored") {
+      assert.equal(timers.length, 0);
+      assert.equal(editor.innerText, "/prompts:fix example");
+    } else {
+      assert.equal(timers.length, 1);
+      if (stage === "replaced") editor.innerText = "new draft";
+      if (stage === "undo") editor.dispatchEvent(new Event("input"));
+      if (stage === "detached") editor.isConnected = false;
+      if (stage === "thread") target.threadId = "other";
+      if (stage === "host") target.hostId = "other";
+      if (stage === "root") target.root = {};
+      if (stage === "href") context.window.location.href += "/other";
+      if (stage === "disabled") context.settings.promptArgs = false;
+      if (stage === "reinjected") context.codexPlusInjectionStillCurrent = () => false;
+      timers[0]();
+    }
+    assert.equal(calls.some(call => call.startsWith("send:")), false, stage);
+  }
 });
 
 test("缺参数时拦下回车并提示，输入框保持原样", async () => {

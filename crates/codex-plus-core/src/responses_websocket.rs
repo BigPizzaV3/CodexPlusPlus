@@ -223,6 +223,7 @@ struct Affinity {
     relay: String,
     model: String,
     key: Option<KeyRef>,
+    standalone_truncation: bool,
 }
 
 #[derive(Default)]
@@ -291,7 +292,7 @@ pub(crate) struct PreparedWebsocket {
     registration: Option<tokio::sync::OwnedMutexGuard<()>>,
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) gateway: Option<GatewayResponse>,
-    pub(crate) rotation: Option<crate::settings::BackendSettings>,
+    pub(crate) rotation: Option<crate::relay_rotation::RotationAttempt>,
     pub(crate) recorder: Option<crate::gateway::activity::RouteRecorder>,
     pub(crate) busy: Option<crate::gateway::activity::InFlight>,
 }
@@ -1063,8 +1064,8 @@ fn record_failure_effects(
         .map(|dur| dur.as_secs().max(1));
         recorded = Some((class, cooldown_secs));
     }
-    if let Some(settings) = &response.ready.rotation {
-        crate::relay_rotation::record_relay_request_failure(settings);
+    if let Some(rotation) = response.ready.rotation {
+        rotation.failure();
     }
     recorded
 }
@@ -1684,6 +1685,7 @@ async fn open_request(
                     session,
                     Some(&log.entry.id),
                     None,
+                    &mut log.redaction,
                 ))
                 .await
             }
@@ -1869,6 +1871,7 @@ async fn send_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     lane: &str,
     bytes: &[u8],
+    redaction: Option<&crate::gateway::redaction::RedactionSession>,
 ) -> anyhow::Result<()> {
     let text = String::from_utf8_lossy(bytes);
     let mut rest = text.as_ref();
@@ -1888,7 +1891,11 @@ async fn send_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             if !lane.is_empty() {
                 value["stream_id"] = json!(lane);
             }
-            send_message(ws, Message::Text(value.to_string().into())).await?;
+            let mut encoded = value.to_string();
+            if let Some(session) = redaction {
+                encoded = session.restore_json_encoded_bytes(&encoded);
+            }
+            send_message(ws, Message::Text(encoded.into())).await?;
         }
     }
     Ok(())
@@ -1914,7 +1921,7 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     } else {
         bytes
     };
-    send_sse(ws, lane, &bytes).await
+    send_sse(ws, lane, &bytes, response.log.redaction.as_deref()).await
 }
 
 async fn finish_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -1929,9 +1936,9 @@ async fn finish_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     } else {
         bytes
     };
-    send_sse(ws, lane, &bytes).await?;
+    send_sse(ws, lane, &bytes, response.log.redaction.as_deref()).await?;
     if let Some(filter) = response.filter.as_mut() {
-        send_sse(ws, lane, &filter.finish().await).await?;
+        send_sse(ws, lane, &filter.finish().await, response.log.redaction.as_deref()).await?;
     }
     Ok(())
 }
@@ -2149,8 +2156,8 @@ async fn handle_with_limit(
     // 升级只在路由能全程服务原生 Responses 时才允许：客户端升级后才收到路由拒绝不会
     // 自动回落 HTTP，整轮会失败。混合协议池按既有约定继续走 HTTP/SSE。
     let settings = crate::settings::SettingsStore::default()
-        .load()
-        .unwrap_or_default();
+        .load_for_proxy()
+        .await?;
     let blocked = if http_fallback_active() {
         Some("upstream_requires_http")
     } else {
@@ -2420,13 +2427,46 @@ async fn handle_with_limit(
                 UpstreamEvent::Frame(id, Message::Text(text)) => {
                     let event: Value = serde_json::from_str(&text).context("WS 上游返回无效 JSON")?;
                     let mut lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let kind = event["type"].as_str().unwrap_or("");
+                    let kind = crate::protocol_proxy::sse_framing::responses_event_type(
+                        event["type"].as_str().unwrap_or(""),
+                        None,
+                        event["response"]["status"].as_str(),
+                    );
                     // 中断回执独立于响应流，不能按当前默认 lane 进入中间件或计量。
                     if matches!(kind, "response.interrupt.accepted" | "response.interrupt.failed") {
                         if let Some(ack) = connections.get_mut(&id).and_then(|c| interrupt_ack(c, event)) {
                             send_message(&mut ws, ack).await?;
                         }
                         continue;
+                    }
+                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
+                    let nested_id = event.pointer("/response/id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let top_id = event["response_id"].as_str().filter(|s| !s.is_empty());
+                    let response_id = nested_id.or(top_id);
+                    if (terminal || kind.starts_with("response."))
+                        && let Some(response_id) = response_id
+                    {
+                        // 先排除旧响应，再考虑尚未收到 created 的候选。命名流也可能刚被下一轮复用。
+                        if nested_id.zip(top_id).is_some_and(|(a, b)| a != b)
+                            || (!lane.is_empty() && active.get(&lane).is_some_and(|r|
+                                r.ready.connection == id && r.response_id.as_deref().is_some_and(|known| known != response_id)))
+                        {
+                            continue;
+                        }
+                        // 有的兼容站对每次独立截断都返回同一个占位 ID。仅在默认流没有
+                        // created、也没有续接关系时允许这种回执，避免永久占住活动流。
+                        let standalone_truncation = kind == "response.incomplete"
+                            && lane.is_empty()
+                            && active.get("").is_some_and(|r| r.ready.connection == id
+                                && r.response_id.is_none() && r.ready.body["previous_response_id"].is_null());
+                        if registry.lock().unwrap_or_else(|p| p.into_inner()).responses
+                            .get(response_id).is_some_and(|prior| prior.connection == id
+                                && !(standalone_truncation && prior.standalone_truncation))
+                            && !active.iter().any(|(name, r)| (lane.is_empty() || *name == lane)
+                                && r.ready.connection == id && r.response_id.as_deref() == Some(response_id))
+                        {
+                            continue;
+                        }
                     }
                     // 不带 lane 的连接级错误影响该连接上的全部活动响应。
                     if kind == "error" && event.get("stream_id").is_none()
@@ -2462,24 +2502,13 @@ async fn handle_with_limit(
                         }
                         continue;
                     }
-                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
                     if lane.is_empty() && kind.starts_with("response.") {
-                        let response_id = event.pointer("/response/id")
-                            .and_then(Value::as_str)
-                            .or_else(|| event["response_id"].as_str())
-                            .filter(|value| !value.is_empty());
                         let mut candidates = unlabelled_response_lanes(&active, &id, response_id);
                         if candidates.len() == 1 {
                             lane = candidates.remove(0);
                         } else if terminal {
                             if candidates.is_empty() {
-                                // 已完成响应的迟到终态不能影响下一轮。全新的冲突 ID 则无法归给任何活动流。
-                                if let Some(response_id) = response_id
-                                    && registry.lock().unwrap_or_else(|p| p.into_inner()).responses
-                                        .get(response_id).is_some_and(|prior| prior.connection == id)
-                                {
-                                    continue;
-                                }
+                                // 全新的冲突 ID 无法归给任何活动流。
                                 candidates.extend(active.iter()
                                     .filter(|(_, response)| response.ready.connection == id)
                                     .map(|(lane, _)| lane.clone()));
@@ -2548,7 +2577,7 @@ async fn handle_with_limit(
                         continue;
                     };
                     if response.response_id.is_none()
-                        && let Some(response_id) = event.pointer("/response/id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                        && let Some(response_id) = response_id
                     {
                         // Codex 只对 response.created 给出的 ID 发中断，不能用其他事件猜测目标。
                         response.ready.can_interrupt &= kind == "response.created";
@@ -2557,6 +2586,8 @@ async fn handle_with_limit(
                             connection: id.clone(), relay: response.ready.relay.clone(),
                             model: response.ready.body["model"].as_str().unwrap_or("").into(),
                             key: response.ready.gateway.as_ref().map(|gateway| gateway.candidate.key.clone()),
+                            standalone_truncation: kind == "response.incomplete" && lane.is_empty()
+                                && response.ready.body["previous_response_id"].is_null(),
                         });
                     }
                     if kind.ends_with(".delta") { response.log.mark_first_token_at(crate::launcher::current_time_ms()); }
@@ -2572,14 +2603,14 @@ async fn handle_with_limit(
                             response.log.record_final_response(response.transformer.final_response_usage());
                             if let Some(gateway) = &response.ready.gateway {
                                 let candidate = &gateway.candidate;
-                                crate::gateway::key_pool::record_success(&candidate.key, &candidate.upstream_model, gateway.key_conversation.as_deref());
-                                if gateway.remember_route {
+                                let current = crate::gateway::key_pool::record_success_since(
+                                    &candidate.key, &candidate.upstream_model,
+                                    gateway.key_conversation.as_deref(), response.started,
+                                );
+                                if current && gateway.remember_route {
                                     crate::gateway::route::remember_answer(&gateway.plan, candidate);
                                 }
                                 crate::gateway::speed::record(&candidate.relay.id, &candidate.upstream_model, response.started.elapsed());
-                            }
-                            if let Some(settings) = &response.ready.rotation {
-                                crate::relay_rotation::record_relay_request_event(settings, crate::relay_rotation::RotationEvent::Success);
                             }
                         } else {
                             response.log.record_stream(Some("incomplete"), None, None);

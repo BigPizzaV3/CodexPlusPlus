@@ -3,6 +3,7 @@
  * 网关模式与直连模式完全独立：共享供应商、模型组只属于网关；所有接入的 Agent 共用整个池。
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
+import { t, tf } from "./i18n.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
 import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
@@ -176,6 +177,8 @@ export type GatewayPoolEntry = {
   linkedCodexRelay?: string | null;
   /** 登录得到的账号：chatgpt / copilot / grok；普通供应商为空。 */
   account?: string;
+  /** 直连登录时核对点击的主账号。 */
+  accountRevision?: string;
   subscriptionPolicy?: SubscriptionPolicyInput | null;
   /** 后端合并同账号所有别名策略后的准入结果。 */
   subscriptionBlockReason?: string | null;
@@ -198,6 +201,8 @@ export type GatewayPoolEntry = {
   keys?: ProviderKeyView[];
   /** 有余额接口的厂商（DeepSeek、Kimi 等，#2793）：卡片用「用量」页同一份余额。旧版后端没有。 */
   balanceApi?: boolean;
+  /** 当前余额查询目标的进程内版本，地址、账号或实际凭据更改时变化。 */
+  balanceRevision?: string;
   /** new-api 访问令牌（打码，#2793）：只用来查账户余额；没配置为空。令牌原文不出后端。 */
   newapiAccess?: NewApiAccessView | null;
   /** 自定义请求头（#3075）：敏感头只有打码后的 `masked`；订阅账号等不开放编辑的为空。旧版后端没有。 */
@@ -1038,6 +1043,24 @@ export function groupsForAgent(payload: GatewayPayload | null, agent: string): G
   return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
 }
 
+/** 动态路由仍按同一个 group/id 提交。多个 Agent 共用 ID 时标出各自生效的组。 */
+export function dynamicGroupTargets(payload: GatewayPayload | null, scope: string[]) {
+  const views = payload?.agentGroups ?? [];
+  const agents = scope.length ? [...new Set(scope.map(groupOwner))] : views.map(view => view.agent);
+  const targets = new Map<string, string[]>();
+  for (const agent of agents.length ? agents : [""]) {
+    const owner = views.find(view => view.agent === agent)?.name ?? agent;
+    for (const group of groupsForAgent(payload, agent)) {
+      if (group.disabled) continue;
+      const value = groupModelId(group.id);
+      const names = targets.get(value) ?? [];
+      names.push(agents.length > 1 ? `${owner} · ${group.name}` : group.name);
+      targets.set(value, names);
+    }
+  }
+  return [...targets].map(([value, names]) => ({ value, label: `${names.join(" / ")} (${value})` }));
+}
+
 const agentPayloads = new WeakMap<GatewayPayload, Map<string, GatewayPayload>>();
 
 /**
@@ -1708,12 +1731,12 @@ export function quotaWindowFresh(quota: ProviderQuota, window: QuotaWindow, nowM
 export function subscriptionBlockReason(entry: GatewayPoolEntry, nowMs = Date.now()): string | null {
   if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
   const policy = normalizeSubscriptionPolicy(entry.subscriptionPolicy);
-  if (policy.defaultUsedPercentLimit === 0) return "订阅额度已用上限设为 0%，已停止新请求";
+  if (policy.defaultUsedPercentLimit === 0) return t("订阅额度已用上限设为 0%，已停止新请求");
   const unknown = (text: string) => policy.unknownUsage === "allow" ? null : text;
   const quota = entry.quota;
-  if (!quota) return entry.subscriptionBlockReason || unknown("官方额度未知，请刷新额度");
+  if (!quota) return entry.subscriptionBlockReason || unknown(t("官方额度未知，请刷新额度"));
   const fresh = quota.updatedAtMs <= nowMs && nowMs - quota.updatedAtMs <= policy.maxAgeSeconds * 1000;
-  if (fresh && (quota.officialAllowed === false || (quota.officialLimitReached === true && quota.officialAllowed !== true))) return "官方订阅额度受限，请等待重置或刷新额度";
+  if (fresh && (quota.officialAllowed === false || (quota.officialLimitReached === true && quota.officialAllowed !== true))) return t("官方订阅额度受限，请等待重置或刷新额度");
   let uncertain = !fresh || (!quota.windowsComplete && Object.keys(policy.windowUsedPercentLimits).some(key => !quota.windows.some(window => String(window.windowMinutes) === key)))
     || (!quota.windows.length && !(quota.windowsComplete && quota.officialAllowed === true));
   for (const window of quota.windows) {
@@ -1723,11 +1746,11 @@ export function subscriptionBlockReason(entry: GatewayPoolEntry, nowMs = Date.no
     }
     const cap = policy.windowUsedPercentLimits[String(window.windowMinutes)] ?? policy.defaultUsedPercentLimit ?? 100;
     if (window.usedPercent >= cap) {
-      const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : `${window.windowMinutes ?? ""} 分钟`;
-      return `${label} 已用 ${window.usedPercent}%，达到 ${cap}% 上限`;
+      const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : tf("{0} 分钟", [window.windowMinutes ?? ""]);
+      return tf("{0} 已用 {1}%，达到 {2}% 上限", [label, window.usedPercent, cap]);
     }
   }
-  return entry.subscriptionBlockReason || (uncertain ? unknown("官方额度待刷新，请先刷新额度") : null);
+  return entry.subscriptionBlockReason || (uncertain ? unknown(t("官方额度待刷新，请先刷新额度")) : null);
 }
 
 /** 模型组成员在列表里的显示：「供应商 · 模型」「组名」，通配符原样显示。 */
@@ -2074,6 +2097,7 @@ export type ProviderDraft = {
   priceInput: string;
   priceCached: string;
   priceOutput: string;
+  fastPrice?: Pick<ProviderPrice, "fastMultiplier" | "fastInput" | "fastCachedInput" | "fastOutput">;
   /** 单独走的 HTTP 代理，空串表示不单独走代理（沿用系统代理）。 */
   proxy: string;
   /** 按模型的价格：新添加时按公开价格表自动查；不带表示不改。 */
@@ -2119,17 +2143,19 @@ export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderD
 
 /** 编辑已有供应商：Key 不回显（留空表示不改）。 */
 export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
+  const { currency, input, cachedInput, output, ...fastPrice } = entry.price ?? {};
   return {
     name: entry.name,
     baseUrl: entry.baseUrl,
     keys: "",
     protocol: entry.protocol,
-    model: entry.models[0] ?? "",
+    model: entry.defaultModel || entry.models[0] || "",
     modelList: entry.models.join("\n"),
-    priceCurrency: entry.price?.currency || "CNY",
-    priceInput: entry.price ? String(entry.price.input) : "",
-    priceCached: entry.price ? String(entry.price.cachedInput) : "",
-    priceOutput: entry.price ? String(entry.price.output) : "",
+    priceCurrency: currency || "CNY",
+    priceInput: String(input ?? ""),
+    priceCached: String(cachedInput ?? ""),
+    priceOutput: String(output ?? ""),
+    fastPrice,
     proxy: entry.proxy ?? "",
     stripImageGenerationTool: entry.stripImageGenerationTool === true,
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
@@ -2168,6 +2194,20 @@ export function providerInput(draft: ProviderDraft) {
   };
 }
 
+/** 常规编辑只提交改过的可选项。必填字段和默认价由后端在写锁内与打开时的值比较。 */
+export function providerEditArgs(id: string, draft: ProviderDraft, original?: ProviderDraft) {
+  const input = providerInput(draft);
+  if (!original) return { id, input };
+  const before = providerInput(original);
+  const { name, baseUrl, protocol, modelList, model, price } = before;
+  const baseline = { name, baseUrl, protocol, modelList, model, price };
+  const changed = Object.entries(input).filter(([key, value]) => {
+    if (key in baseline || (key === "customHeaders" && input.baseUrl !== baseUrl)) return true;
+    return JSON.stringify(value) !== JSON.stringify(before[key as keyof typeof before]);
+  });
+  return { id, input: Object.fromEntries(changed), original: baseline };
+}
+
 /** 直连和共享池从同一表单创建供应商时使用相同的协议选项。 */
 export function providerRelayOptions(draft: ProviderDraft) {
   return {
@@ -2191,7 +2231,8 @@ function priceNumber(text: string): number {
 /** 三个价格都没填（或都是 0）时不带价格。 */
 export function priceFromDraft(draft: ProviderDraft): ProviderPrice | null {
   const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-  return price.input || price.cachedInput || price.output ? price : null;
+  if (!price.input && !price.cachedInput && !price.output) return null;
+  return { ...price, ...draft.fastPrice };
 }
 
 /** 供应商代理设成这个值：不走任何代理，直接连上游（与后端 `relay_proxy::DIRECT_PROXY` 一致，#2760）。 */
@@ -2205,7 +2246,13 @@ export function isDirectProxy(proxy: string | undefined): boolean {
 export function proxyAddressError(proxy: string): string | null {
   const value = proxy.trim();
   if (!value || isDirectProxy(value)) return null;
-  return /^(https?|socks5h?):\/\/\S+$/i.test(value) ? null : "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+  const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+  if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+  try {
+    return new URL(value).hostname ? null : error;
+  } catch {
+    return error;
+  }
 }
 
 /** 表单校验：返回中文错误原文，没问题返回 null。编辑时可以不填 Key。 */
@@ -2239,7 +2286,13 @@ export type UsageCounts = {
 export type UsageCost = { currency: string; amount: number };
 export type UsageDay = UsageCounts & { date: string };
 /** `costs` 只含填了价格的部分，旧版后端没有。 */
-export type UsageGroup = UsageCounts & { key: string; label: string; costs?: UsageCost[] };
+export type UsageGroup = UsageCounts & { key: string; label: string; activeProviderId?: string; costs?: UsageCost[] };
+
+/** 账号摘要仅作明细筛选键，旧记录没有名字时显示供应商短名。 */
+export function usageProviderLabel(key: string, label?: string) {
+  return maskAccountName(label?.trim() || key.split("~identity:", 1)[0]);
+}
+
 export type UsageHour = UsageCounts & { hour: number };
 export type UsageRouteDay = UsageCounts & { date: string; agent: string; providerId: string; provider: string; model: string };
 export type UsageSummary = {
@@ -2253,7 +2306,7 @@ export type UsageSummary = {
   byModel: UsageGroup[];
   costs: UsageCost[];
 };
-export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
+export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; balanceRevision?: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
 export type UsageRange = "today" | "yesterday" | "7d" | "30d" | "all";
 
 /** 本地日历范围，含起点、不含终点。昨天可能有 23 或 25 小时。 */
@@ -2269,7 +2322,7 @@ export type RelayFilter = { id: string; label: string; unknown?: boolean };
 /** 统计表点一行带进来的供应商筛选：空 id 是「未知」行，不能当成没有筛选。 */
 export function relayFilterFromFocus(focus: { relayId?: string; relayLabel?: string; relayUnknown?: boolean }): RelayFilter | null {
   if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
-  return focus.relayId ? { id: focus.relayId, label: focus.relayLabel || focus.relayId } : null;
+  return focus.relayId ? { id: focus.relayId, label: usageProviderLabel(focus.relayId, focus.relayLabel) } : null;
 }
 
 /** 读请求日志时的供应商参数：「未知」单独传 relayUnknown，普通供应商仍按 id 精确筛。 */
@@ -2370,7 +2423,10 @@ export function shortDate(date: string, english = false): string {
 
 export type SessionAgent = "codex" | "claude" | "grok";
 /** `surface: "desktop"` 是 Claude Desktop 里的会话；`resumeId` 是在终端恢复时用的 id（Desktop 会话与列表 id 不同）。 */
-export type AgentSessionView = { agent: SessionAgent; id: string; title: string; cwd: string; updatedAtMs: number; surface?: "desktop"; archived?: boolean; resumeId?: string };
+export type AgentSessionView = {
+  agent: SessionAgent; id: string; title: string; cwd: string; updatedAtMs: number;
+  surface?: "desktop"; archived?: boolean; resumeId?: string; dbPath?: string; readOnly?: boolean;
+};
 
 /** 合并各 Agent 的会话：按更新时间倒序，按 Agent 和关键词（标题、目录、id）过滤。 */
 export function filterSessions(sessions: AgentSessionView[], agent: SessionAgent | "all", query: string): AgentSessionView[] {

@@ -251,6 +251,9 @@ pub struct Registry {
     pub version: u32,
     #[serde(default)]
     pub plugins: Vec<PluginRecord>,
+    /// 解除登记后 data/<id> 仍由原包保留，重装时按来源摘要找回，避免同名新包读到它的数据。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retained_ids: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,9 +289,44 @@ pub struct PluginRecord {
     /// 由拓展包（codexpp.json 的 `dsh`）带来的插件：拓展的脚本 key。随拓展启停、删除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// 拓展包的版本与插件目录的修改时间：变了就重新分析。
+    /// 上次成功同步配套包时的拓展版本和插件目录内容摘要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_fingerprint: Option<String>,
+}
+
+impl PluginRecord {
+    fn identity(&self) -> String {
+        plugin_identity(&self.name, &self.source, Path::new(&self.root), self.owner.as_deref())
+    }
+
+    fn check_owner(&self, expected: Option<&str>) -> anyhow::Result<()> {
+        if self.owner.as_deref() != expected {
+            if let Some(owner) = &self.owner {
+                bail!("请在拓展「{owner}」中管理启停和移除");
+            }
+            bail!("插件 {} 的归属已改变，请刷新后重试", self.id);
+        }
+        Ok(())
+    }
+
+    /// 保存行设置与调用 Node 分两步完成。分析完成前只保留可供编辑的行信息，旧工具和映射失效。
+    fn invalidate_report(&mut self) {
+        let report = &self.report;
+        let rows = report.get("rows").and_then(Value::as_array)
+            .into_iter().flatten().map(|row| {
+                let disabled = row["id"].as_str().is_some_and(|id| self.disabled_rows.iter().any(|item| item == id));
+                json!({
+                    "id": row["id"], "module": row["module"], "kind": row["kind"],
+                    "configSchema": row["configSchema"], "enabled": !disabled,
+                    "status": if disabled { "disabled" } else { "pending" },
+                    "tools": [], "notes": [], "reasons": []
+                })
+            }).collect::<Vec<_>>();
+        self.report = json!({
+            "stale": true, "kind": report["kind"], "title": report["title"],
+            "description": report["description"], "rows": rows
+        });
+    }
 }
 
 fn default_true() -> bool {
@@ -506,6 +544,24 @@ pub fn plugin_id_from_name(name: &str) -> String {
     }
 }
 
+/// 目录名有截断和字符替换，只作首选 id。包身份还包括来源，升级版本或切换 git 引用沿用登记。
+fn plugin_identity(name: &str, source: &PluginSource, root: &Path, owner: Option<&str>) -> String {
+    let identity = match (owner, source) {
+        (Some(key), _) => json!(["extension", key, name]),
+        (None, PluginSource::Local { .. }) => json!(["local", strip_verbatim_prefix(root).to_string_lossy(), name]),
+        (None, PluginSource::Npm { spec, registry }) => {
+            // 保留导入时指定的完整包名；只剥离版本，不能把 @scope 自身当成分隔符。
+            let package = match spec.rsplit_once('@') {
+                Some((package, _)) if !package.is_empty() => package,
+                _ => spec.as_str(),
+            };
+            json!(["npm", registry, package, name])
+        }
+        (None, PluginSource::Git { url, path, .. }) => json!(["git", url, path, name]),
+    };
+    crate::update::sha256_hex(identity.to_string().as_bytes())
+}
+
 fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
     if id.is_empty()
         || id.len() > 96
@@ -551,26 +607,23 @@ pub fn locate_node() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from(
-            "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node",
-        ));
-        candidates.push(PathBuf::from(
-            "/Applications/Codex.app/Contents/Resources/cua_node/bin/node",
-        ));
+        let mut candidates = vec![
+            PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"),
+            PathBuf::from("/Applications/Codex.app/Contents/Resources/cua_node/bin/node"),
+        ];
         if let Some(base) = crate::user_dirs::BaseDirs::new() {
             candidates.push(
                 base.home_dir()
                     .join("Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"),
             );
         }
+        if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
+            return Some(path);
+        }
     }
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .or_else(|| locate_program("node"))
+    locate_program("node")
 }
 
 /// 在 PATH 与常见安装目录里找程序。访达启动的 App 拿不到 shell 的 PATH，补上常见位置。
@@ -859,7 +912,7 @@ impl DshPlugins {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Registry {
                 version: REGISTRY_VERSION,
-                plugins: Vec::new(),
+                ..Registry::default()
             }),
             Err(error) => Err(error).context("无法读取 dsh 插件注册表"),
         }
@@ -875,7 +928,7 @@ impl DshPlugins {
         .context("无法保存 dsh 插件注册表")
     }
 
-    /// 导入一个插件包：获取 → 安装依赖 → 分析 → 登记。同名插件视为更新，旧的托管目录移入备份。
+    /// 导入一个插件包：获取 → 安装依赖 → 分析 → 登记。同来源同名插件视为更新，旧的托管目录移入备份。
     pub fn import(&self, source: &PluginSource, toolchain: &Toolchain) -> anyhow::Result<PluginRecord> {
         let host = self.ensure_host()?;
         let node = toolchain.require_node()?;
@@ -889,14 +942,14 @@ impl DshPlugins {
         result
     }
 
-    /// 以指定 id 导入本地目录（拓展包带来的插件用 `ext-<拓展 id>`，不和用户自己导入的同名包冲突）。
-    fn import_local_as(&self, root: &Path, id: &str, toolchain: &Toolchain) -> anyhow::Result<PluginRecord> {
+    /// 随拓展导入的插件从第一笔登记起就带有归属，防止并发的手工导入认领同一条记录。
+    fn import_local_as(&self, root: &Path, extension_id: &str, owner: &str, toolchain: &Toolchain) -> anyhow::Result<PluginRecord> {
         let host = self.ensure_host()?;
         let node = toolchain.require_node()?;
         let staging = self.staging_dir().join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir_all(&staging).with_context(|| format!("无法创建临时目录 {}", staging.display()))?;
         let source = PluginSource::Local { path: root.to_string_lossy().into_owned() };
-        let result = self.import_in(&source, toolchain, node, &host, &staging, Some(id));
+        let result = self.import_in(&source, toolchain, node, &host, &staging, Some((extension_id, owner)));
         let _ = remove_dir_quietly(&staging);
         result
     }
@@ -908,7 +961,7 @@ impl DshPlugins {
         node: &Path,
         host: &Path,
         staging: &Path,
-        id_override: Option<&str>,
+        extension: Option<(&str, &str)>,
     ) -> anyhow::Result<PluginRecord> {
         let (fetched, managed) = match source {
             PluginSource::Local { path } => {
@@ -943,8 +996,6 @@ impl DshPlugins {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "plugin".to_string())
             });
-        let id = id_override.map(str::to_string).unwrap_or_else(|| plugin_id_from_name(&name));
-        validate_plugin_id(&id)?;
         if managed && needs_dependency_install(&package, &fetched) {
             let registry = match source {
                 PluginSource::Npm { registry, .. } => registry.as_deref(),
@@ -954,7 +1005,34 @@ impl DshPlugins {
         }
         let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
-        let previous = registry.plugins.iter().position(|plugin| plugin.id == id);
+        let owner = extension.map(|(_, key)| key);
+        let identity = plugin_identity(&name, source, &fetched, owner);
+        let previous = registry.plugins.iter().position(|old| old.identity() == identity);
+        let id = if let Some(index) = previous {
+            registry.plugins[index].id.clone()
+        } else {
+            if let Some(key) = owner
+                && let Some(old) = registry.plugins.iter().find(|old| old.owner.as_deref() == Some(key))
+            {
+                bail!("拓展 {key} 的插件包名从 {} 改为 {name}，已保留原登记", old.name);
+            }
+            let mut id = registry.retained_ids.remove(&identity).unwrap_or_else(|| {
+                extension.map(|(id, _)| extension_plugin_id(id)).unwrap_or_else(|| plugin_id_from_name(&name))
+            });
+            let occupied = |id: &str| registry.plugins.iter().any(|old| old.id == id)
+                || registry.retained_ids.values().any(|old| old == id);
+            if occupied(&id) {
+                validate_plugin_id(&id)?;
+                id.truncate(75);
+                id.push('-');
+                id.push_str(&identity[..20]);
+                if occupied(&id) {
+                    bail!("插件 id {id} 已由其他来源占用，已保留原登记");
+                }
+            }
+            id
+        };
+        validate_plugin_id(&id)?;
         // 托管包落到 packages/<id>；先分析暂存目录，失败就不动已有版本。
         let root = if managed {
             self.packages_dir().join(&id)
@@ -978,14 +1056,12 @@ impl DshPlugins {
             imported_at: now_millis(),
             report: Value::Null,
             imported_skills: Vec::new(),
-            owner: None,
+            owner: owner.map(str::to_owned),
             owner_fingerprint: None,
         };
         if let Some(index) = previous {
             let old = &registry.plugins[index];
-            record.owner = old.owner.clone();
-            record.owner_fingerprint = old.owner_fingerprint.clone();
-            record.enabled = old.enabled;
+            record.enabled = owner.is_some() || old.enabled;
             record.disabled_rows = old.disabled_rows.clone();
             record.configs = old.configs.clone();
             record.imported_skills = old.imported_skills.clone();
@@ -1003,14 +1079,7 @@ impl DshPlugins {
             }
             record.report = inspect_package(node, host, &root, &record, staging, skills)?;
             if let Some(index) = previous {
-                let old = registry.plugins.remove(index);
-                let old_root = Path::new(&old.root);
-                // 本地导入替换托管包时也要先保留旧目录，且不能移动注册表指向的任意路径。
-                if old.managed && old_root == self.packages_dir().join(&id)
-                    && !root.starts_with(old_root) && entry_exists(old_root)?
-                {
-                    transaction.rename(old_root, &self.backup_path(&id))?;
-                }
+                registry.plugins.remove(index);
             }
             registry.plugins.push(record.clone());
             self.save(&registry)?;
@@ -1071,7 +1140,12 @@ impl DshPlugins {
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
+        self.set_enabled_for(id, enabled, None)
+    }
+
+    fn set_enabled_for(&self, id: &str, enabled: bool, owner: Option<&str>) -> anyhow::Result<()> {
         self.update(id, |record| {
+            record.check_owner(owner)?;
             record.enabled = enabled;
             Ok(())
         })
@@ -1083,6 +1157,7 @@ impl DshPlugins {
             if !enabled {
                 record.disabled_rows.push(row_id.to_string());
             }
+            record.invalidate_report();
             Ok(())
         })
     }
@@ -1099,6 +1174,7 @@ impl DshPlugins {
                 }
                 Some(_) => bail!("配置必须是 JSON 对象"),
             }
+            record.invalidate_report();
             Ok(())
         })
     }
@@ -1128,6 +1204,10 @@ impl DshPlugins {
 
     /// 移除插件：托管目录移入备份（可恢复），本地目录只解除登记。
     pub fn remove(&self, id: &str) -> anyhow::Result<PluginRecord> {
+        self.remove_for(id, None)
+    }
+
+    fn remove_for(&self, id: &str, owner: Option<&str>) -> anyhow::Result<PluginRecord> {
         validate_plugin_id(id)?;
         let _guard = self.lock_registry()?;
         let mut registry = self.load()?;
@@ -1136,7 +1216,11 @@ impl DshPlugins {
             .iter()
             .position(|plugin| plugin.id == id)
             .with_context(|| format!("没有 id 为 {id} 的 dsh 插件"))?;
+        registry.plugins[index].check_owner(owner)?;
         let record = registry.plugins.remove(index);
+        if entry_exists(&self.root.join("data").join(id))? {
+            registry.retained_ids.insert(record.identity(), id.to_owned());
+        }
         PackageTransaction::run(|transaction| {
             let root = Path::new(&record.root);
             if record.managed && root == self.packages_dir().join(id) && entry_exists(root)? {
@@ -1580,6 +1664,9 @@ fn inspect_package(
         .find(|line| line.trim_start().starts_with('{'))
         .context("插件分析没有输出报告")?;
     let mut report: Value = serde_json::from_str(line).context("插件分析报告不是有效 JSON")?;
+    if report["kind"] == "invalid" {
+        bail!("{}", report["diagnostics"][0].as_str().unwrap_or("无法读取插件清单"));
+    }
     // 装依赖时跳过的依赖：用到它们的行分析时已逐行报出，这里在包级说明原因。
     if let Some(skipped) = read_package_json(root).ok().and_then(|package| package.get(SKIPPED_DEPENDENCIES_KEY).and_then(Value::as_object).cloned()) {
         if let Some(diagnostics) = report.get_mut("diagnostics").and_then(Value::as_array_mut) {
@@ -1684,7 +1771,7 @@ fn legacy_companion_id(plugin_id: &str) -> String {
 
 impl DshPlugins {
     /// 只接管本注册表中同一个插件生成的配套目录。历史标记可能只记录插件名。
-    fn companion_marker(&self, directory: &Path, plugin_id: &str) -> Option<Value> {
+    fn companion_metadata(&self, directory: &Path, plugin_id: &str) -> Option<(Value, Value)> {
         if !std::fs::symlink_metadata(directory).ok()?.is_dir() {
             return None;
         }
@@ -1706,12 +1793,12 @@ impl DshPlugins {
         {
             return None;
         }
-        Some(marker)
+        Some((marker, manifest))
     }
 
     fn legacy_companion(&self, manager: &UserScriptManager, id: &str) -> Option<String> {
         let legacy = legacy_companion_id(id);
-        (legacy != companion_id(id) && self.companion_marker(&manager.user_dir().join(&legacy), id).is_some())
+        (legacy != companion_id(id) && self.companion_metadata(&manager.user_dir().join(&legacy), id).is_some())
             .then_some(legacy)
     }
 }
@@ -2079,7 +2166,7 @@ impl DshPlugins {
         };
         let _scripts = manager.lock_for_update()?;
         let directory = manager.user_dir().join(&write.id);
-        let previous = self.companion_marker(&directory, id);
+        let previous = self.companion_metadata(&directory, id);
         if entry_exists(&directory)? && previous.is_none() {
             bail!("配套拓展目录 {} 已由其他拓展占用，未覆盖", directory.display());
         }
@@ -2095,7 +2182,7 @@ impl DshPlugins {
             }
         }
         // 插件启停变化时跟随插件。同一状态下重复同步，保留用户对配套拓展的单独停用。
-        let preserve = legacy.is_some() || previous.as_ref().is_some_and(|marker| {
+        let preserve = legacy.is_some() || previous.as_ref().is_some_and(|(marker, _)| {
             marker["pluginEnabled"].as_bool().is_none_or(|was_enabled| was_enabled == record.enabled)
         });
         let enabled = record.enabled && (!preserve || config.scripts.get(&key).copied().unwrap_or(true));
@@ -2106,6 +2193,9 @@ impl DshPlugins {
             }
             transaction.write_json(manager.config_path(), &config)
         })?;
+        if let Some(error) = written["manifestError"].as_str() {
+            bail!("配套拓展清单校验失败：{error}");
+        }
         crate::extension_backend::stop_disabled(manager, &config);
         let plan = report_bridge(&record.report);
         Ok(json!({
@@ -2132,7 +2222,7 @@ impl DshPlugins {
             let mut removed = false;
             for name in [companion_id(id), legacy_companion_id(id)] {
                 let directory = manager.user_dir().join(&name);
-                if self.companion_marker(&directory, id).is_some() {
+                if self.companion_metadata(&directory, id).is_some() {
                     transaction.rename(&directory, &self.backup_path(&format!("companion-{name}")))?;
                     removed = true;
                 }
@@ -2154,7 +2244,7 @@ impl DshPlugins {
         let id = companion_id(&record.id);
         let key = crate::user_scripts::extension_package_key(&id);
         let config = manager.load_config();
-        let installed = self.companion_marker(&manager.user_dir().join(&id), &record.id).is_some();
+        let installed = self.companion_metadata(&manager.user_dir().join(&id), &record.id).is_some();
         json!({
             "id": id,
             "hooks": plan.hooks,
@@ -2180,66 +2270,145 @@ pub fn extension_plugin_id(extension_id: &str) -> String {
     plugin_id_from_name(&format!("ext-{extension_id}"))
 }
 
-fn dsh_fingerprint(root: &Path, version: &str) -> String {
-    let modified = |path: PathBuf| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis())
-            .unwrap_or(0)
-    };
-    format!("{version}|{}|{}", modified(root.join("package.json")), modified(root.to_path_buf()))
+/// 就地修改入口或嵌套依赖不会刷新父目录时间。按路径和实际内容计算摘要，不跟随包外链接。
+fn dsh_fingerprint(root: &Path, version: &str) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if entry.file_name() == ".git" || entry.file_name() == ".DS_Store" {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() || kind.is_symlink() {
+                digest.update(path.strip_prefix(root)?.as_os_str().as_encoded_bytes());
+                digest.update([0]);
+                let mut content = Sha256::new();
+                if kind.is_symlink() {
+                    content.update(std::fs::read_link(path)?.as_os_str().as_encoded_bytes());
+                } else {
+                    std::io::copy(&mut std::fs::File::open(path)?, &mut content)?;
+                }
+                digest.update(content.finalize());
+            }
+        }
+    }
+    Ok(format!("{version}|{:x}", digest.finalize()))
 }
 
 impl DshPlugins {
+    /// 快速跳过前仍需验证配套包归属和生成文件。用户对配套包的独立开关由 sync_companion 保留。
+    fn companion_current(&self, manager: &UserScriptManager, record: &PluginRecord) -> bool {
+        if self.legacy_companion(manager, &record.id).is_some() {
+            return false;
+        }
+        let directory = manager.user_dir().join(companion_id(&record.id));
+        let metadata = self.companion_metadata(&directory, &record.id);
+        if report_bridge(&record.report).is_empty() {
+            return metadata.is_none();
+        }
+        let Some((_, manifest)) = metadata else { return false };
+        let bridge = self.root.join("host/bridge.mjs");
+        let Some(write) = companion_write(record, &self.registry_path(), &bridge) else { return false };
+        manifest.get("hooks") == write.hooks.as_ref()
+            && manifest.get("gateway") == write.gateway.as_ref()
+            && manifest.get("backend") == write.backend.as_ref()
+            && manifest.get("schedules") == write.extra.get("schedules")
+            && manifest.get("renderer").map_or_else(|| write.renderer.is_empty(), |renderer| renderer == &json!(write.renderer))
+            && write.files.iter().all(|(name, expected)| {
+                let path = directory.join(name);
+                std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+                    && std::fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+            })
+    }
+
     /// 让拓展包带来的插件与拓展的启停一致：启用的导入（插件目录或拓展版本变了就重新分析）、停用的停用、
     /// 拓展删掉的移除，并同步各自的配套拓展包。没有拓展声明 `dsh` 时什么也不做。
     pub fn sync_extension_plugins(&self, manager: &UserScriptManager, toolchain: &Toolchain) -> anyhow::Result<Value> {
+        // 扫描、导入、发布和确认指纹是一轮同步；同一注册表的另一轮同步应基于它的最终结果。
+        let _sync = lock_file(&self.root.join("extensions.lock"))?;
         let declared = manager.extension_dsh_plugins()?;
         let registry = self.load()?;
-        let owned: Vec<PluginRecord> = registry.plugins.iter().filter(|plugin| plugin.owner.is_some()).cloned().collect();
+        let mut owned = registry.plugins.iter().filter_map(|plugin| {
+            plugin.owner.as_deref().map(|key| (key, plugin))
+        }).collect::<BTreeMap<_, _>>();
         if declared.is_empty() && owned.is_empty() {
             return Ok(json!({ "changed": [] }));
         }
         let mut changed = Vec::new();
         let mut errors = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
         for (key, extension_id, root, enabled, version) in declared {
             // 包边界已由清单解析验证；比较时沿用导入记录交给 Node 的路径表示。
             let root = strip_verbatim_prefix(&root);
-            let id = extension_plugin_id(&extension_id);
-            seen.insert(id.clone());
-            let fingerprint = dsh_fingerprint(&root, &version);
-            let existing = registry.plugins.iter().find(|plugin| plugin.id == id);
-            let outcome = (|| -> anyhow::Result<bool> {
-                if enabled && existing.is_none_or(|plugin| plugin.owner_fingerprint.as_deref() != Some(fingerprint.as_str()) || strip_verbatim_prefix(Path::new(&plugin.root)) != root) {
-                    self.import_local_as(&root, &id, toolchain)?;
+            let existing = owned.remove(key.as_str());
+            let outcome = (|| -> anyhow::Result<Option<String>> {
+                let fingerprint = enabled.then(|| dsh_fingerprint(&root, &version)).transpose()?;
+                let needs_import = enabled && existing.is_none_or(|plugin| {
+                    plugin.owner_fingerprint != fingerprint || strip_verbatim_prefix(Path::new(&plugin.root)) != root
+                });
+                let id = if needs_import {
+                    self.import_local_as(&root, &extension_id, &key, toolchain)?.id
+                } else if let Some(plugin) = existing {
+                    if plugin.enabled != enabled {
+                        self.set_enabled_for(&plugin.id, enabled, Some(&key))?;
+                    } else if self.companion_current(manager, plugin) {
+                        return Ok(None);
+                    }
+                    plugin.id.clone()
+                } else {
+                    return Ok(None);
+                };
+                self.sync_companion(manager, &id)?;
+                if needs_import {
                     self.update(&id, |record| {
-                        record.owner = Some(key.clone());
-                        record.owner_fingerprint = Some(fingerprint.clone());
-                        record.enabled = true;
+                        record.check_owner(Some(&key))?;
+                        if !self.companion_current(manager, record) {
+                            bail!("配套拓展尚未同步完成");
+                        }
+                        record.owner_fingerprint = fingerprint;
                         Ok(())
                     })?;
-                } else if existing.is_some_and(|plugin| plugin.enabled != enabled) {
-                    self.set_enabled(&id, enabled)?;
-                } else if existing.is_none() || self.legacy_companion(manager, &id).is_none() {
-                    return Ok(false);
                 }
-                self.sync_companion(manager, &id)?;
-                Ok(true)
+                Ok(Some(id))
             })();
             match outcome {
-                Ok(true) => changed.push(id),
-                Ok(false) => {}
+                Ok(Some(id)) => changed.push(id),
+                Ok(None) => {}
                 Err(error) => errors.push(json!({ "extension": key, "error": format!("{error:#}") })),
             }
         }
-        for plugin in owned.iter().filter(|plugin| !seen.contains(&plugin.id)) {
-            let _ = self.remove_companion(manager, &plugin.id);
-            match self.remove(&plugin.id) {
-                Ok(_) => changed.push(plugin.id.clone()),
-                Err(error) => errors.push(json!({ "plugin": plugin.id, "error": format!("{error:#}") })),
+        for (key, plugin) in owned {
+            let outcome = (|| -> anyhow::Result<()> {
+                match manager.dsh_owner_removed(key) {
+                    Ok(true) => {
+                        self.remove_companion(manager, &plugin.id)?;
+                        self.remove_for(&plugin.id, Some(key))?;
+                        changed.push(plugin.id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        // 升级或编辑期间清单可能暂时解析失败。暂停映射，保留配置和逐行停用记录。
+                        if plugin.enabled {
+                            self.set_enabled_for(&plugin.id, false, Some(key))?;
+                            changed.push(plugin.id.clone());
+                        }
+                        if plugin.enabled || !self.companion_current(manager, plugin) {
+                            self.sync_companion(manager, &plugin.id)?;
+                        }
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                errors.push(json!({ "extension": key, "plugin": plugin.id, "error": format!("{error:#}") }));
             }
         }
         Ok(json!({ "changed": changed, "errors": errors }))
@@ -2358,6 +2527,7 @@ mod tests {
                 serde_json::to_string(&Registry {
                     version: REGISTRY_VERSION,
                     plugins: records,
+                    ..Registry::default()
                 })
                 .unwrap(),
             )

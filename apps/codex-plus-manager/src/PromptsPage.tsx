@@ -22,6 +22,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { t, tf } from "./i18n";
+import { BACKEND_SETTINGS_CHANGED_EVENT, type BackendSettingsChangedDetail } from "./settings-events";
 import { homePath, tryWriteClipboardText } from "./lib/utils";
 import { appConfirm } from "./app-dialog";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -88,6 +89,7 @@ type PromptPresetsResponse = {
 
 type EditorDraft = {
   id: string | null;
+  original?: PromptPreset;
   name: string;
   description: string;
   tagsText: string;
@@ -534,6 +536,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
   const [previewTab, setPreviewTab] = useState<"full" | "managed">("full");
 
   const lockRef = useRef(false);
+  const reloadPending = useRef(false);
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
 
@@ -555,8 +558,12 @@ export function PromptsPage({ notify, onDirtyChange }: {
     if (Array.isArray(result.agents)) setAgents(result.agents);
   }, []);
 
-  const loadData = useCallback(async () => {
-    if (lockRef.current) return;
+  const loadData = useCallback(async (): Promise<void> => {
+    if (lockRef.current) {
+      reloadPending.current = true;
+      return;
+    }
+    reloadPending.current = false;
     lockRef.current = true;
     setLoading(true);
     setLoadError("");
@@ -573,11 +580,19 @@ export function PromptsPage({ notify, onDirtyChange }: {
     } finally {
       lockRef.current = false;
       setLoading(false);
+      if (reloadPending.current) void loadData();
     }
   }, [syncPayload]);
 
   useEffect(() => {
+    const onRestore = (event: Event) => {
+      if (!(event as CustomEvent<BackendSettingsChangedDetail>).detail?.promptPresetsChanged) return;
+      setDraftSelections({});
+      void loadData();
+    };
+    window.addEventListener(BACKEND_SETTINGS_CHANGED_EVENT, onRestore);
     void loadData();
+    return () => window.removeEventListener(BACKEND_SETTINGS_CHANGED_EVENT, onRestore);
   }, [loadData]);
 
   const runAction = useCallback(
@@ -589,13 +604,15 @@ export function PromptsPage({ notify, onDirtyChange }: {
         return await task();
       } catch (error) {
         emitNotice(formatError(error), "failed");
+        reloadPending.current = true;
         return null;
       } finally {
         lockRef.current = false;
         setActing(false);
+        if (reloadPending.current) void loadData();
       }
     },
-    [emitNotice],
+    [emitNotice, loadData],
   );
 
   const presetById = useMemo(() => {
@@ -612,6 +629,14 @@ export function PromptsPage({ notify, onDirtyChange }: {
     [presets, query],
   );
 
+  const currentPreset = editor?.id ? presetById.get(editor.id) : undefined;
+  const original = editor?.original;
+  const presetChanged = original && (
+    !currentPreset || currentPreset.updatedAtMs !== original.updatedAtMs ||
+    currentPreset.name !== original.name || currentPreset.description !== original.description ||
+    currentPreset.content !== original.content || JSON.stringify(currentPreset.tags) !== JSON.stringify(original.tags)
+  );
+
   const previewAgent = useMemo(
     () => (previewAgentId ? agents.find((item) => item.agent === previewAgentId) ?? null : null),
     [agents, previewAgentId],
@@ -622,6 +647,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
     setEditorMode("edit");
     const draft = {
       id: preset?.id ?? null,
+      original: preset,
       name: preset?.name ?? "",
       description: preset?.description ?? "",
       tagsText: preset?.tags.join(", ") ?? "",
@@ -640,12 +666,13 @@ export function PromptsPage({ notify, onDirtyChange }: {
   };
 
   const handleSavePreset = async () => {
-    if (!editor || savingPreset) return;
+    if (!editor || lockRef.current || presetChanged) return;
     const trimmedName = editor.name.trim();
     if (!trimmedName) {
       setEditorError(t("请填写预设名称。"));
       return;
     }
+    lockRef.current = true;
     setSavingPreset(true);
     setEditorError("");
     try {
@@ -653,6 +680,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
         action: "upsert",
         payload: {
           id: editor.id ?? undefined,
+          expectedPreset: editor.original,
           name: trimmedName,
           description: editor.description.trim(),
           content: editor.content,
@@ -668,8 +696,11 @@ export function PromptsPage({ notify, onDirtyChange }: {
       setEditor(null);
     } catch (error) {
       setEditorError(tf("保存预设失败：{0}", [formatError(error)]));
+      reloadPending.current = true;
     } finally {
+      lockRef.current = false;
       setSavingPreset(false);
+      if (reloadPending.current) void loadData();
     }
   };
 
@@ -704,7 +735,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
     await runAction(async () => {
       const result = await invoke<PromptPresetsResponse>("prompt_presets_request", {
         action: "delete",
-        payload: { id: preset.id },
+        payload: { id: preset.id, expectedPreset: preset },
       });
       syncPayload(result);
       emitNotice(tf("已删除预设「{0}」", [preset.name]));
@@ -718,6 +749,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
         payload: {
           agent: agent.agent,
           presetId,
+          expectedPreset: presetId ? presetById.get(presetId) : undefined,
         },
       });
       syncPayload(result);
@@ -756,6 +788,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
         action: "buildShareLink",
         payload: {
           id: preset.id,
+          expectedPreset: preset,
           agents: activeAgents,
         },
       });
@@ -1086,7 +1119,7 @@ export function PromptsPage({ notify, onDirtyChange }: {
                 {t("取消")}
               </Action>
               <Action
-                disabled={savingPreset || !editor.name.trim()}
+                disabled={busy || !!presetChanged || !editor.name.trim()}
                 onClick={() => void handleSavePreset()}
                 primary
               >
@@ -1100,6 +1133,31 @@ export function PromptsPage({ notify, onDirtyChange }: {
           <p className="mg-muted">
             {t("保存仅更新 Codex++ 预设库，不会自动改写任何 Agent 磁盘上的提示词文件。")}
           </p>
+
+          {presetChanged && (
+            <CxBanner
+              title={currentPreset ? t("预设已有新版本，当前草稿已保留。") : t("预设已删除，当前草稿已保留。")}
+              tone="warn"
+            >
+              {currentPreset && (
+                <details>
+                  <summary>{tf("查看当前版本「{0}」", [currentPreset.name])}</summary>
+                  <p>{currentPreset.description}</p>
+                  <p>{currentPreset.tags.join(", ")}</p>
+                  <RawPromptFileView content={currentPreset.content} />
+                </details>
+              )}
+              <PageButton
+                disabled={busy}
+                onClick={() => {
+                  setEditor({ ...editor, id: null, original: undefined });
+                  setEditorError("");
+                }}
+              >
+                {t("将草稿转为新预设")}
+              </PageButton>
+            </CxBanner>
+          )}
 
           <Field label={t("预设名称")}>
             <input

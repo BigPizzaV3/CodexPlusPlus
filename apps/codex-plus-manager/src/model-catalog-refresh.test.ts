@@ -61,6 +61,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       patch: patchModelContainer, install: installModelJsonResponsePatch,
       installMessages: patchAppServerModelMessages, record: recordModelListRequest,
       patchMcp: patchMcpModelResponseData, patchAppResult: patchAppServerModelResult,
+      sync: syncCodexPlusGroupModelQueries,
       allowed: codexPureApiAllowedModelSet,
       patchStatsig: patchStatsigModelDynamicConfig,
       installStatsig: patchStatsigModelWhitelist,
@@ -559,6 +560,51 @@ it("restores native image input after removing a text-only override with unchang
   assert.deepEqual(value.models[0].inputModalities, ["text", "image", "audio"]);
   assert.equal(r.api.patch(value), false);
 });
+
+for (const relayMode of ["pureApi", "official"]) {
+  it(`restores native page capabilities and prefers later native rows after concatenation (${relayMode})`, async () => {
+    const r = runtime({}, { relayProfilesEnabled: true, activeRelayId: "gateway",
+      relayProfiles: [{ id: "gateway", relayMode }] });
+    const names = ["team/vision", "team/other"];
+    await load(r, names, { [names[0]]: { input_modalities: ["text"], supportsImageDetailOriginal: false } });
+    const native = Object.freeze({ model: names[0], hidden: false, inputModalities: ["text", "image"],
+      supportsImageDetailOriginal: true });
+    const next = { model: names[1], hidden: false, displayName: "Native second page" };
+    const first = r.api.patchAppResult("model/list", { data: [native], nextCursor: "1" },
+      "local", { cursor: null, limit: 1 });
+    const tail = r.api.patchAppResult("model/list", { data: [next], nextCursor: null },
+      "local", { cursor: first.nextCursor, limit: 1 });
+    assert.deepEqual(Array.from(first.data[0].inputModalities), ["text"]);
+    assert.equal(first.data[1].model, next.model);
+    assert.equal(tail.data[0], next);
+    const query = { queryKey: nativeQueryKey(), state: { data: {
+      data: [...first.data, ...tail.data], nextCursor: tail.nextCursor,
+    } } };
+    let writes = 0;
+    r.window.testQueryClient = {
+      getQueryCache: () => ({ getAll: () => [query], findAll: () => [query] }),
+      invalidateQueries: async () => {},
+      setQueryData(_key: unknown[], data: typeof query.state.data) {
+        writes++;
+        query.state.data = structuredClone(data);
+        return query.state.data;
+      },
+    };
+    r.api.sync();
+    r.api.sync();
+    assert.equal(writes, 1);
+    assert.deepEqual(query.state.data.data.map(row => row.model), names);
+    assert.equal(query.state.data.data[1].displayName, next.displayName);
+    assert.equal(query.state.data.data[0].supportsImageDetailOriginal, false);
+    assert.deepEqual(query.state.data.data[0].inputModalities, ["text"]);
+    query.state.data.data = [...query.state.data.data];
+    await load(r, names);
+    assert.deepEqual(query.state.data.data, [native, next]);
+    assert.equal(query.state.data.nextCursor, null);
+    r.api.sync();
+    assert.equal(writes, 2);
+  });
+}
 
 it("catalog image capability reaches native descriptors only when declared (#3042)", async () => {
   const r = runtime();

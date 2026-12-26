@@ -26,7 +26,7 @@ pub use config::{
     CloudSyncBackendKind, CloudSyncConfig, CloudSyncScope, DEFAULT_S3_OBJECT_NAME,
     DEFAULT_S3_PREFIX, DEFAULT_S3_REGION, DEFAULT_WEBDAV_REMOTE_PATH, S3Config, SECRET_MASK,
     WebDavConfig, config_path_in, default_config_path, load_config, load_config_at, save_config,
-    save_config_at,
+    save_config_at, save_config_from_ui,
 };
 pub use crypto::{
     DEFAULT_PBKDF2_ITERATIONS, ENVELOPE_VERSION, EncryptedEnvelope, decrypt_bytes, encrypt_bytes,
@@ -151,7 +151,12 @@ async fn download_remote(config: &CloudSyncConfig) -> anyhow::Result<Option<Remo
     }
 }
 
-async fn upload_remote_bytes(config: &CloudSyncConfig, bytes: &[u8]) -> anyhow::Result<()> {
+async fn upload_remote_bytes(
+    config: &CloudSyncConfig,
+    bytes: &[u8],
+    local: &CloudSyncBundle,
+    passphrase: &str,
+) -> anyhow::Result<()> {
     let condition = match download_remote(config).await? {
         None => PutCondition::Create,
         Some(snapshot) => {
@@ -159,9 +164,19 @@ async fn upload_remote_bytes(config: &CloudSyncConfig, bytes: &[u8]) -> anyhow::
             if config.last_remote_sha256.as_deref() != Some(&digest) {
                 bail!("云端已有本机尚未确认的快照，已停止上传。请先预览并确认拉取，或改用新的远端路径。")
             }
-            PutCondition::Replace(snapshot.strong_etag.context(
+            let etag = snapshot.strong_etag.context(
                 "云端没有提供唯一的强 ETag，无法安全覆盖快照，请改用新的远端路径。",
-            )?)
+            )?;
+            // 从未配置的可选项可以缺省，但不能用缺失的本机文件覆盖已经备份的同一项。
+            if !local.missing_selected(&config.scope, None).is_empty() {
+                let previous = decode_bundle(&snapshot.bytes, passphrase)
+                    .context("无法核对缺少的本机项目，已停止覆盖云端快照")?;
+                let missing = local.missing_selected(&config.scope, Some(&previous));
+                if !missing.is_empty() {
+                    bail!("本机缺少已选的同步文件：{}。为保留云端备份，已停止上传。", missing.join("、"));
+                }
+            }
+            PutCondition::Replace(etag)
         }
     };
     match config.backend {
@@ -198,6 +213,7 @@ pub async fn push_at_with_iterations(
     resource_links: &[String],
 ) -> anyhow::Result<CloudSyncPushResult> {
     let resources = resources_from_links(resource_links)?;
+    let record = config::SyncRecord::begin(state_dir)?;
     let mut next = config.clone();
     next.ensure_device_identity();
 
@@ -209,6 +225,13 @@ pub async fn push_at_with_iterations(
         &config.scope,
     )?;
     collected.resource_links = resources.into_iter().map(|item| item.link).collect();
+    // 只有设备专属字段的旧设置经过过滤会得到空对象，不能覆盖远端可用的配置。
+    collected.settings = collected.settings.filter(|value| {
+        value.as_object().is_some_and(|settings| !settings.is_empty())
+    });
+    if !collected.has_content() {
+        bail!("本机未找到已选的同步内容，请检查文件和同步范围后重试。");
+    }
     let plaintext = serde_json::to_vec(&collected).context("序列化云同步数据包失败")?;
     let envelope = encrypt_bytes_with_iterations(&plaintext, passphrase, iterations)?;
     let mut envelope_bytes =
@@ -217,13 +240,13 @@ pub async fn push_at_with_iterations(
     check_envelope_size(envelope_bytes.len() as u64)?;
 
     let remote_sha256 = sha256_hex(&envelope_bytes);
-    upload_remote_bytes(config, &envelope_bytes).await?;
+    upload_remote_bytes(config, &envelope_bytes, &collected, passphrase).await?;
 
     let pushed_at_ms = bundle::now_ms();
     next.last_push_at_ms = Some(pushed_at_ms);
     next.last_remote_sha256 = Some(remote_sha256.clone());
     next.last_remote_device = Some(next.device_name.clone());
-    save_config_at(state_dir, &next).context("快照已上传，但本机未能保存同步记录，请先预览并确认拉取")?;
+    record.finish(state_dir, &next).context("快照已上传，但本机未能保存同步记录，请先预览并确认拉取")?;
     *config = next;
 
     let preview = preview_from_bundle(&collected, remote_sha256.clone(), None);
@@ -258,13 +281,16 @@ async fn fetch_and_decrypt_bundle(
     };
     let envelope_bytes = snapshot.bytes;
     let remote_sha256 = sha256_hex(&envelope_bytes);
-    let envelope: EncryptedEnvelope = serde_json::from_slice(&envelope_bytes)
-        .context("解析云端加密信封失败：文件不是有效的 JSON 格式")?;
-    let plaintext = decrypt_bytes(&envelope, passphrase)?;
-    let parsed: CloudSyncBundle = serde_json::from_slice(&plaintext)
-        .context("解析解密后的云同步数据包失败")?;
+    let parsed = decode_bundle(&envelope_bytes, passphrase)?;
     let resources = incoming_resources(&parsed.resource_links)?;
     Ok(Some((parsed, remote_sha256, resources)))
+}
+
+fn decode_bundle(envelope_bytes: &[u8], passphrase: &str) -> anyhow::Result<CloudSyncBundle> {
+    let envelope: EncryptedEnvelope = serde_json::from_slice(envelope_bytes)
+        .context("解析云端加密信封失败：文件不是有效的 JSON 格式")?;
+    let plaintext = decrypt_bytes(&envelope, passphrase)?;
+    serde_json::from_slice(&plaintext).context("解析解密后的云同步数据包失败")
 }
 
 /// 下载并解密云端快照以预览内容与冲突状态，不修改任何本地文件。
@@ -326,6 +352,7 @@ pub async fn pull_at(
     scope_override: Option<&CloudSyncScope>,
     preview_sha256: &str,
 ) -> anyhow::Result<CloudSyncPullResult> {
+    let record = config::SyncRecord::begin(state_dir)?;
     let mut next = config.clone();
     next.ensure_device_identity();
 
@@ -343,7 +370,7 @@ pub async fn pull_at(
     next.last_pull_at_ms = Some(pulled_at_ms);
     next.last_remote_sha256 = Some(remote_sha256.clone());
     next.last_remote_device = Some(parsed.device_name.clone());
-    let report = bundle::restore_at(state_dir, settings_path, &parsed, effective_scope, Some(&next))?;
+    let report = bundle::restore_at(state_dir, settings_path, &parsed, effective_scope, Some((record, &next)))?;
     *config = next;
 
     Ok(CloudSyncPullResult {

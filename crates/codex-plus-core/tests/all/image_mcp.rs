@@ -281,6 +281,30 @@ async fn downloads_url_results_and_shrinks_large_previews() {
 }
 
 #[tokio::test]
+async fn truncated_images_fail_before_saving_or_previewing_any_result() {
+    let image = png(4, 3, false);
+    for len in [8, 48] {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "b64_json": b64(&image) }, { "b64_json": b64(&image[..len]) }]
+            })))
+            .mount(&mock)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let response = call(
+            &server_for(&mock, dir.path()),
+            json!({ "prompt": "x", "n": 2 }),
+        )
+        .await;
+        assert!(is_error(&response));
+        assert!(text_of(&response).contains("不完整"));
+        assert_eq!(response["result"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn gateway_errors_are_reported_to_the_agent() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -327,6 +351,73 @@ async fn gateway_errors_are_reported_to_the_agent() {
     let response = call(&closed, json!({ "prompt": "x" })).await;
     assert!(is_error(&response));
     assert!(text_of(&response).contains("连不上 Codex++ 本地服务"), "{response}");
+}
+
+#[tokio::test]
+async fn cancellation_stops_waiting_generation_and_download_by_request_id() {
+    use std::time::Duration;
+    for downloading in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockServer::start().await;
+        let server = server_for(&mock, dir.path());
+        let image = png(1, 1, false);
+        let post = Mock::given(method("POST"))
+            .and(body_json(json!({ "model": "gpt-image-2", "prompt": "wait" })));
+        let delay = Duration::from_secs(10);
+        let waiting = if downloading {
+            post.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "url": format!("{}/pending.png", mock.uri()) }]
+            }))).mount(&mock).await;
+            Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_bytes(image.clone()).set_delay(delay))
+        } else {
+            post.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "b64_json": b64(&image) }]
+            })).set_delay(delay))
+        };
+        let guard = waiting.expect(1).mount_as_scoped(&mock).await;
+        Mock::given(method("POST"))
+            .and(body_json(json!({ "model": "gpt-image-2", "prompt": "ready" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{ "b64_json": b64(&image) }] })))
+            .mount(&mock)
+            .await;
+        let request = |id: Value, prompt: &str| json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": TOOL_NAME, "arguments": { "prompt": prompt, "file_name": prompt } },
+        });
+        let pending = server.handle_request(request(json!(17), "wait"));
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => panic!("调用应仍在等待"),
+            result = tokio::time::timeout(Duration::from_secs(3), guard.wait_until_satisfied()) => result.unwrap(),
+        }
+        let duplicate = server.handle_request(request(json!(17), "ready")).await.unwrap();
+        assert_eq!(duplicate["error"]["code"], -32600);
+        let cancel = json!({ "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":17} });
+        assert!(server.handle_request(cancel).await.is_none());
+        let next = server.handle_request(request(json!(17), "ready"));
+        let (cancelled, next) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(pending, next) }).await.unwrap();
+        assert!(cancelled.is_none());
+        assert!(!is_error(&next.unwrap()));
+        assert_eq!(std::fs::read(dir.path().join("ready.png")).unwrap(), image);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn partial_batch_reports_completed_paths_and_removes_staging_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = image_mcp::GeneratedImage {
+        bytes: png(1, 1, false), mime: "image/png", extension: "png", revised_prompt: None,
+    };
+    // 第二张在发布阶段触发文件系统错误，第一张及调用前已有的文件均应保留。
+    std::fs::write(dir.path().join("pair-1.png"), b"original").unwrap();
+    let invalid = image_mcp::GeneratedImage { extension: "bad/path", ..image.clone() };
+    let error = image_mcp::save_images(&[image.clone(), invalid], dir.path(), Some("pair")).unwrap_err();
+    let completed = dir.path().join("pair-1-2.png");
+    assert_eq!(saved_paths(&format!("{error:#}")), [completed.clone()]);
+    assert_eq!(std::fs::read(completed).unwrap(), image.bytes);
+    assert_eq!(std::fs::read(dir.path().join("pair-1.png")).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[tokio::test]

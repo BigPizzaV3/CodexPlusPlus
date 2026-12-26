@@ -26,7 +26,7 @@ use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, DefaultModelSelection, GROUP_MODEL_PREFIX, GatewayGroup,
     GatewayProvider, GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, MemoryTarget, ProviderPrice,
-    ProviderPriceArchive, group_owner, new_client_token,
+    ProviderAutoCompact, ProviderMaxOutputTokens, ProviderPriceArchive, group_owner, new_client_token,
 };
 use crate::settings::{
     BackendSettings, RelayApiKey, RelayMode, RelayProfile, RelayProtocol, SettingsStore,
@@ -1890,106 +1890,157 @@ fn with_openai_session_identity(contents: &str) -> anyhow::Result<String> {
     Ok(doc.to_string())
 }
 
+fn can_lend_login(provider: &GatewayProvider) -> bool {
+    provider.enabled
+        && provider.source != "native:external"
+        && crate::official_login::is_gateway_owned_login(&provider.relay)
+        && crate::native_auth::can_select_native_login(&provider.relay.auth_contents)
+}
+
 /// 池里能借给 Codex 登录的账号：打开着的、网关自己登录的 ChatGPT 账号（按池里的顺序取第一个）。
 fn lendable_login(gateway: &GatewaySettings) -> Option<&GatewayProvider> {
-    gateway.providers.iter().find(|provider| {
-        provider.enabled && provider.source != "native:external"
-            && crate::official_login::is_gateway_owned_login(&provider.relay)
-    })
+    gateway.providers.iter().find(|provider| can_lend_login(provider))
+}
+
+/// 持有原生登录锁、配置锁后，在网关更新内核对并写入桌面。保存借出标记失败时
+/// 只撤销本次确实写入的内容，外部已刷新的登录保留给下次对账。
+fn update_lent_login(
+    store: &GatewayStore,
+    path: &std::path::Path,
+    previous: Option<&str>,
+    edit: impl FnOnce(&mut GatewaySettings) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<()> {
+    let mut written = None;
+    let result = store.update(|gateway| {
+        let next = edit(gateway)?;
+        anyhow::ensure!(
+            stash::read_optional(path)?.as_deref() == previous,
+            "原生登录已更新，已保留当前登录，请重试"
+        );
+        if let Some(next) = next {
+            crate::settings::atomic_write_secret(path, next.as_bytes())?;
+            written = Some(next.into_bytes());
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        if written.is_some() {
+            let change = crate::relay_config::RelayFileChange {
+                path: path.to_path_buf(),
+                before: previous.map(|text| text.as_bytes().to_vec()),
+                written,
+            };
+            change.restore().with_context(|| format!("保存借用状态失败：{error}，恢复登录也失败"))?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// 把网关的 ChatGPT 账号借给 Codex 登录：token 写进 Codex 的 auth.json（其余字段不动），
 /// 网关里标记「借出」——之后这个账号以 Codex 那份为准，网关刷新也写回那里，两边始终同一代。
 fn lend_login_to_codex(ctx: &ApplyContext, provider_id: &str) -> anyhow::Result<()> {
     let _guard = crate::official_login::native_auth_write_guard(&ctx.codex_home)?;
+    let _config_guard = crate::relay_config::native_auth_write_guard(&ctx.codex_home)?;
+    let path = ctx.codex_home.join("auth.json");
+    let live = stash::read_optional(&path)?;
+    anyhow::ensure!(
+        crate::native_auth::selection_allows_auto_lend(&ctx.settings.load()?)
+            && live.as_deref().and_then(crate::official_login::official_login_from_auth_contents).is_none(),
+        "Codex 登录已变化，已停止借用账号，请重试"
+    );
     // 带锁读改写：借出用的是锁内读到的最新一代 token，也不会把同时刷新写回的 token 盖掉。
-    ctx.gateway.update(|gateway| {
-        let Some(provider) = gateway
+    update_lent_login(&ctx.gateway, &path, live.as_deref(), |gateway| {
+        let provider = gateway
             .providers
             .iter_mut()
             .find(|provider| provider.relay.id == provider_id)
-        else {
-            return Ok(());
-        };
-        let path = ctx.codex_home.join("auth.json");
-        let live = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
-        let merged = crate::official_login::auth_contents_with_member_login(
-            &live,
-            &provider.relay.auth_contents,
-            false,
-        )
-        .context("Codex 已经登录了别的 ChatGPT 账号，不能再借用本地服务的账号")?;
-        crate::settings::atomic_write(&path, merged.as_bytes())?;
+            .filter(|provider| can_lend_login(provider))
+            .context("要借用的 ChatGPT 账号已删除或停用，请重试")?;
+        let merged = crate::native_auth::merge_selected_auth(
+            live.as_deref().unwrap_or_default(),
+            Some(&provider.relay.auth_contents),
+        )?;
+        crate::native_auth::preserve_projected_login(provider, "", &merged)?;
         let mut auth: Value = serde_json::from_str(&provider.relay.auth_contents)?;
         auth[crate::official_login::LENT_TO_CODEX_MARKER] = Value::Bool(true);
         provider.relay.auth_contents = serde_json::to_string_pretty(&auth)?;
-        Ok(())
-    })?;
-    Ok(())
+        Ok(Some(merged))
+    })
 }
 
 /// 收回借给 Codex 的账号：Codex 那份是最新一代，token 写回网关、去掉「借出」标记，
 /// 再从 Codex 的 auth.json 里拿掉这个登录（借之前 Codex 本来就没登录）。
 pub fn return_lent_login(store: &GatewayStore, codex_home: &std::path::Path) -> anyhow::Result<()> {
+    return_lent_logins(store, codex_home, false)
+}
+
+fn return_lent_logins(
+    store: &GatewayStore,
+    codex_home: &std::path::Path,
+    disabled_only: bool,
+) -> anyhow::Result<()> {
     let _guard = crate::official_login::native_auth_write_guard(codex_home)?;
-    let path = codex_home.join("auth.json");
-    let live = stash::read_optional(&path)?.unwrap_or_default();
+    let _config_guard = crate::relay_config::native_auth_write_guard(codex_home)?;
     let expected = store.load()?;
-    let explicit_selection = if codex_home == crate::codex_home::default_codex_home_dir() {
-        SettingsStore::default().load()?.native_auth_selection.is_some()
-    } else {
-        false
+    let path = codex_home.join("auth.json");
+    let previous_live = stash::read_optional(&path)?;
+    let live = previous_live.as_deref().unwrap_or_default();
+    let explicit_selection = crate::native_auth::is_default_home(codex_home)
+        && SettingsStore::default().load()?.native_auth_selection.is_some();
+    if disabled_only && explicit_selection {
+        return Ok(());
+    }
+    let returning = |provider: &GatewayProvider| {
+        crate::official_login::is_lent_to_codex(&provider.relay)
+            && (!disabled_only
+                || (!provider.enabled
+                    && crate::official_login::is_gateway_owned_login(&provider.relay)
+                    && crate::native_auth::same_account(&provider.relay.auth_contents, live)))
     };
-    // 带锁读改写：只动借出的那几个供应商，不拿旧状态覆盖同时写进来的改动（没有借出的就不写盘）。
-    let (_, strip_live) = store.update(|gateway| {
+    if !expected.providers.iter().any(returning) {
+        return Ok(());
+    }
+    // 先保存桌面轮换后的整套凭据。此时借出标记仍在，清理失败可以重试。
+    let (saved, strip_live) = store.update(|gateway| {
         let mut strip_live = false;
-        if stash::read_optional(&path)?.unwrap_or_default() != live {
-            bail!("原生登录已更新，已停止收回借用账号，请重试");
-        }
-        for provider in gateway
-            .providers
-            .iter_mut()
-            .filter(|provider| crate::official_login::is_lent_to_codex(&provider.relay))
-        {
+        anyhow::ensure!(stash::read_optional(&path)? == previous_live, "原生登录已更新，请重试");
+        for provider in gateway.providers.iter_mut().filter(|p| returning(p)) {
             let previous = expected.provider(&provider.relay.id)
+                .filter(|p| returning(p))
                 .context("借用账号已被其他进程更新，请重试")?;
-            if !crate::native_auth::same_credential_generation(
-                &provider.relay.auth_contents, &previous.relay.auth_contents,
-            ) {
-                bail!("借用账号凭据已刷新，已停止旧凭据回写，请重试");
+            anyhow::ensure!(
+                crate::native_auth::same_credential_generation(
+                    &provider.relay.auth_contents, &previous.relay.auth_contents,
+                ),
+                "借用账号凭据已刷新，已停止旧凭据回写，请重试"
+            );
+            if !explicit_selection && crate::native_auth::same_account(&provider.relay.auth_contents, live) {
+                crate::native_auth::preserve_projected_login(provider, "", live)?;
+                strip_live = true;
             }
+        }
+        Ok(strip_live)
+    })?;
+    update_lent_login(store, &path, previous_live.as_deref(), |gateway| {
+        for previous in saved.providers.iter().filter(|p| returning(p)) {
+            let provider = gateway.providers.iter_mut()
+                .find(|p| p.relay.id == previous.relay.id && returning(p))
+                .context("借用账号已被其他进程更新，请重试")?;
+            anyhow::ensure!(
+                crate::native_auth::same_credential_generation(
+                    &provider.relay.auth_contents, &previous.relay.auth_contents,
+                ),
+                "借用账号凭据已刷新，已保留当前登录，请重试"
+            );
             let mut auth: Value = serde_json::from_str(&provider.relay.auth_contents)?;
-            if crate::native_auth::same_account(&provider.relay.auth_contents, &live) {
-                auth = serde_json::from_str(&crate::native_auth::merge_selected_auth(
-                    &provider.relay.auth_contents,
-                    Some(&live),
-                )?)?;
-                strip_live = !explicit_selection;
-            }
             if let Some(object) = auth.as_object_mut() {
                 object.remove(crate::official_login::LENT_TO_CODEX_MARKER);
             }
             provider.relay.auth_contents = serde_json::to_string_pretty(&auth)?;
         }
-        Ok(strip_live)
-    })?;
-    if strip_live && let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(&live) {
-        if stash::read_optional(&path)?.unwrap_or_default() != live {
-            bail!("原生登录已更新，已保留当前登录，请重试");
-        }
-        for key in ["tokens", "auth_mode", "last_refresh"] {
-            object.remove(key);
-        }
-        crate::settings::atomic_write(
-            &path,
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&Value::Object(object))?
-            )
-            .as_bytes(),
-        )?;
-    }
-    Ok(())
+        strip_live.then(|| crate::native_auth::merge_selected_auth(live, None)).transpose()
+    })
 }
 
 /// Codex 现在是否用 ChatGPT 账号登录（auth.json 里有登录 token）。
@@ -2026,37 +2077,10 @@ fn reconcile_codex_sign_in(
         }
         None => {}
     }
-    let path = ctx.codex_home.join("auth.json");
-    let live = std::fs::read_to_string(&path).unwrap_or_default();
-    let owner = gateway.providers.iter().find(|provider| {
-        crate::official_login::is_gateway_owned_login(&provider.relay)
-            && crate::native_auth::same_account(&provider.relay.auth_contents, &live)
-    });
-    if let Some(provider) = owner.filter(|provider|
-        !provider.enabled && crate::official_login::is_lent_to_codex(&provider.relay))
-        && let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(&live)
-    {
-        let removed = object.remove("tokens").is_some()
-            | object.remove("auth_mode").is_some()
-            | object.remove("last_refresh").is_some();
-        if removed {
-            let result = crate::settings::atomic_write(
-                &path,
-                format!(
-                    "{}\n",
-                    serde_json::to_string_pretty(&Value::Object(object)).unwrap_or_default()
-                )
-                .as_bytes(),
-            );
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                if result.is_ok() {
-                    "gateway.stale_lent_login_stripped"
-                } else {
-                    "gateway.stale_lent_login_strip_failed"
-                },
-                serde_json::json!({ "provider": provider.relay.id }),
-            );
-        }
+    if gateway.providers.iter().any(|provider| {
+        !provider.enabled && crate::official_login::is_lent_to_codex(&provider.relay)
+    }) {
+        return_lent_logins(&ctx.gateway, &ctx.codex_home, true)?;
     }
     Ok(codex_signed_in(&ctx.codex_home))
 }
@@ -2306,17 +2330,27 @@ fn restore_codex_files(
     let config = restored_codex_config(saved, live)?;
     stash::write_or_remove(&ctx.codex_home.join(CODEX_LIVE_FILES[0]), config.as_deref())?;
     let auth = restored_codex_auth(saved, live)?;
-    let projected = crate::native_auth::project_native_auth(
-        &ctx.codex_home,
-        auth.as_deref().unwrap_or("{}"),
+    let auth_path = ctx.codex_home.join(CODEX_LIVE_FILES[1]);
+    if !crate::native_auth::is_default_home(&ctx.codex_home) {
+        return stash::write_or_remove(&auth_path, auth.as_deref());
+    }
+    let settings = ctx.settings.load()?;
+    let previous = stash::read_optional(&auth_path)?;
+    let projected = crate::native_auth::project_native_auth_with_local_login(
+        &ctx.codex_home, auth.as_deref().unwrap_or("{}"), true, &settings,
     )?;
     let auth = if auth.is_some() || projected.trim() != "{}" {
         Some(projected)
     } else {
         None
     };
-    stash::write_or_remove(&ctx.codex_home.join(CODEX_LIVE_FILES[1]), auth.as_deref())?;
-    Ok(())
+    if let Some(next) = auth.as_deref() {
+        return crate::native_auth::write_projected_auth(
+            &ctx.codex_home, crate::native_auth::selection_account_ref(&settings), previous.as_deref(), next,
+        );
+    }
+    anyhow::ensure!(stash::read_optional(&auth_path)? == previous, "原生登录已更新，请重试");
+    stash::write_or_remove(&auth_path, None)
 }
 
 fn restored_codex_config(
@@ -3755,6 +3789,71 @@ pub fn restore_all_for_exit(
     if !force && !gateway.restore_on_exit {
         return Ok(());
     }
+    restore_enabled_agents(ctx, settings, &gateway, None)
+}
+
+/// 只撤销本次更新切回直连的 Agent，保留用户改过的配置以及此前的待恢复标记。
+pub struct UpdateRestore {
+    ctx: ApplyContext,
+    agents: Vec<ToolId>,
+    restored_at_exit: bool,
+}
+
+impl UpdateRestore {
+    pub fn undo(self) -> anyhow::Result<()> {
+        self.undo_with_retries(None)
+    }
+
+    fn undo_with_retries(
+        self,
+        mut guard: Option<std::sync::MutexGuard<'_, ()>>,
+    ) -> anyhow::Result<()> {
+        if self.agents.is_empty() {
+            return Ok(());
+        }
+        // 部分还原失败时第一次接回沿用原锁。遇到凭据刷新冲突，等待前先释放配置锁。
+        retry_reapply_on_auth_refresh(
+            || {
+                let _guard = guard.take().unwrap_or_else(|| {
+                    AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+                });
+                reapply_enabled_locked(&self.ctx, Some(&self.agents), self.restored_at_exit)
+            },
+            30,
+            Duration::from_secs(1),
+        )?;
+        Ok(())
+    }
+}
+
+/// 安装器启动前必须全部还原成功。部分失败时在同一把配置锁内接回已切换的 Agent。
+pub fn restore_for_update(ctx: &ApplyContext) -> anyhow::Result<UpdateRestore> {
+    let guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let gateway = ctx.gateway.load().context("更新前读取本地服务配置失败")?;
+    let mut restore = UpdateRestore {
+        ctx: ctx.clone(),
+        agents: Vec::new(),
+        restored_at_exit: gateway.restored_at_exit,
+    };
+    if !gateway.any_enabled() {
+        return Ok(restore);
+    }
+    let settings = ctx.settings.load().context("更新前读取直连设置失败")?;
+    if let Err(error) = restore_enabled_agents(ctx, &settings, &gateway, Some(&mut restore.agents)) {
+        if let Err(rollback) = restore.undo_with_retries(Some(guard)) {
+            bail!("{error:#}；重新接入本地服务也失败：{rollback:#}");
+        }
+        return Err(error);
+    }
+    Ok(restore)
+}
+
+fn restore_enabled_agents(
+    ctx: &ApplyContext,
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    mut changed: Option<&mut Vec<ToolId>>,
+) -> anyhow::Result<()> {
     let mut outcomes = Vec::new();
     let mut first_error = None;
     for (agent, binding) in &gateway.bindings {
@@ -3762,10 +3861,29 @@ pub fn restore_all_for_exit(
             continue;
         }
         let tool = ToolId::parse(agent);
+        let was_connected = changed.is_some() && agent_points_at_gateway(ctx, &tool);
         match restore_agent(ctx, settings, &tool, binding) {
-            Ok(outcome) => outcomes.push((agent.clone(), tool, outcome)),
+            Ok(outcome) => {
+                if outcome == RestoreOutcome::Restored
+                    && let Some(agents) = &mut changed
+                {
+                    // 此前已经处于直连的绑定不属于本次更新，取消时不能强制接回。
+                    if !was_connected {
+                        continue;
+                    }
+                    agents.push(tool.clone());
+                }
+                outcomes.push((agent.clone(), tool, outcome));
+            }
             Err(error) => {
                 first_error.get_or_insert(error.context(format!("还原 {agent} 失败")));
+                if let Some(agents) = &mut changed {
+                    // 例如已切走托管供应商，但随后写回存档失败。
+                    if was_connected && !agent_points_at_gateway(ctx, &tool) {
+                        agents.push(tool);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -4062,6 +4180,14 @@ fn retry_reapply_on_auth_refresh(
 /// 不接回的：还原之后用户又用别的工具改过的（绑定关掉），以及接着网关时被别的工具接管的（界面提示漂移）。
 pub fn reapply_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    reapply_enabled_locked(ctx, None, false)
+}
+
+fn reapply_enabled_locked(
+    ctx: &ApplyContext,
+    only_agents: Option<&[ToolId]>,
+    restored_at_exit: bool,
+) -> anyhow::Result<usize> {
     let gateway = ctx.gateway.load()?;
     let mut count = 0;
     let mut first_error = None;
@@ -4070,6 +4196,9 @@ pub fn reapply_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
             continue;
         }
         let agent = ToolId::parse(agent);
+        if only_agents.is_some_and(|agents| !agents.contains(&agent)) {
+            continue;
+        }
         match reapply_binding(ctx, &agent, binding, gateway.restored_at_exit) {
             Ok(true) => count += 1,
             Ok(false) => {}
@@ -4083,7 +4212,7 @@ pub fn reapply_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
         return Err(error);
     }
     ctx.gateway.update(|latest| {
-        latest.restored_at_exit = false;
+        latest.restored_at_exit = restored_at_exit;
         Ok(())
     })?;
     Ok(count)
@@ -4644,10 +4773,54 @@ fn clean_proxy(proxy: &str) -> anyhow::Result<String> {
     let ok = ["http://", "https://", "socks5://", "socks5h://"]
         .iter()
         .any(|scheme| proxy.to_ascii_lowercase().starts_with(scheme));
-    if !ok || reqwest::Url::parse(proxy).is_err() {
+    if !ok || !reqwest::Url::parse(proxy).is_ok_and(|url| url.has_host()) {
         bail!("代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
     }
     Ok(proxy.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedProxyChange {
+    pub id: String,
+    pub proxy: String,
+    pub previous_proxy: String,
+    pub previous_direct: String,
+}
+
+/// 两个代理都通过校验、且仍指向打开编辑器时的同一对供应商后才写盘。
+pub fn set_linked_provider_proxies(
+    store: &GatewayStore,
+    profile_id: &str,
+    direct: &str,
+    change: &LinkedProxyChange,
+) -> anyhow::Result<()> {
+    let direct = clean_proxy(direct)?;
+    let proxy = clean_proxy(&change.proxy)?;
+    let mut wrote_direct = false;
+    let result = store.update(|gateway| {
+        let provider = gateway.providers.iter_mut()
+            .find(|provider| provider.relay.id == change.id)
+            .context("共享供应商不存在，请刷新后重试")?;
+        if provider.linked_codex_relay.as_deref() != Some(profile_id)
+            || provider.proxy != change.previous_proxy
+        {
+            bail!("共享供应商或代理已变更，请刷新后重试");
+        }
+        crate::relay_proxy::set_proxy_if_current(profile_id, &direct, Some(&change.previous_direct))?;
+        wrote_direct = true;
+        provider.proxy = proxy;
+        Ok(())
+    });
+    if let Err(error) = result {
+        if wrote_direct {
+            // 回滚也核对旧值，避免覆盖另一个窗口刚保存的代理。
+            crate::relay_proxy::set_proxy_if_current(profile_id, &change.previous_direct, Some(&direct))
+                .context("保存本地服务代理失败，独立代理回滚失败，请刷新后检查")?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn clean_keys(keys: &[String]) -> Vec<String> {
@@ -4873,24 +5046,82 @@ pub fn update_provider(
     id: &str,
     input: &ProviderInput,
 ) -> anyhow::Result<GatewaySettings> {
-    let (gateway, ()) = store.update(|gateway| update_provider_in(gateway, id, input))?;
+    update_provider_checked(store, id, input, None)
+}
+
+/// 常规编辑也在写锁内合并未改的模型和价格，模型冲突与专用模型页使用同一基线。
+pub fn update_provider_checked(
+    store: &GatewayStore,
+    id: &str,
+    input: &ProviderInput,
+    original: Option<&ProviderInput>,
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let Some(provider) = gateway.providers.iter_mut().find(|p| p.relay.id == id) else {
+            bail!("供应商不存在：{id}");
+        };
+        crate::gateway::codex_link::ensure_unlinked(provider)?;
+        let previous = crate::gateway::route::relay_models(&provider.relay);
+        let mut input = input.clone();
+        if let Some(original) = original {
+            let models_changed =
+                input.model_list != original.model_list || input.model != original.model;
+            let upstream_changed = provider.relay.base_url.trim() != original.base_url
+                || provider.relay.protocol != original.protocol;
+            // 地址或协议变过时，不能把旧站点的勾选结果、Key 或请求头写给新的上游。
+            if upstream_changed
+                && (models_changed
+                    || input.base_url != original.base_url
+                    || input.protocol != original.protocol
+                    || !input.keys.is_empty()
+                    || input.custom_headers.is_some())
+            {
+                bail!("设置版本已变化，草稿无法保存。请重新打开编辑。");
+            }
+            if !models_changed {
+                input.model_list = provider.relay.model_list.clone();
+                input.model = crate::relay_config::relay_profile_model(&provider.relay);
+            } else {
+                let models = original
+                    .model_list
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                super::model_sync::check_model_baseline(
+                    &provider.relay,
+                    &previous,
+                    &models,
+                    &original.model,
+                )?;
+            }
+            if input.name == original.name {
+                input.name = provider.relay.name.clone();
+            }
+            if input.base_url == original.base_url {
+                input.base_url = provider.relay.base_url.clone();
+            }
+            if input.protocol == original.protocol {
+                input.protocol = provider.relay.protocol;
+            }
+            if input.price == original.price {
+                input.price = provider.price.clone();
+            }
+        }
+        update_provider_in(provider, id, input)?;
+        let current = crate::gateway::route::relay_models(&provider.relay);
+        if current != previous {
+            super::model_sync::prune_removed_models(provider, &current, &previous);
+        }
+        Ok(())
+    })?;
     Ok(gateway)
 }
 
 fn update_provider_in(
-    gateway: &mut GatewaySettings,
+    provider: &mut GatewayProvider,
     id: &str,
-    input: &ProviderInput,
+    mut input: ProviderInput,
 ) -> anyhow::Result<()> {
-    let Some(provider) = gateway
-        .providers
-        .iter_mut()
-        .find(|provider| provider.relay.id == id)
-    else {
-        bail!("供应商不存在：{id}");
-    };
-    // 引用 Codex 直连供应商的：名称、地址、协议、Key、模型都归直连供应商；价格、代理走「更多设置」里单独的入口。
-    crate::gateway::codex_link::ensure_unlinked(provider)?;
     if crate::official_login::member_uses_official_login_transport(&provider.relay) {
         if let Some(proxy) = &input.proxy {
             provider.proxy = clean_proxy(proxy)?;
@@ -4899,7 +5130,9 @@ fn update_provider_in(
             provider.relay.name = input.name.trim().to_string();
         }
         if !input.model.trim().is_empty() || !input.model_list.trim().is_empty() {
-            provider.relay.model = input.model.trim().to_string();
+            if crate::relay_config::relay_profile_model(&provider.relay) != input.model.trim() {
+                crate::relay_config::set_relay_profile_model(&mut provider.relay, &input.model)?;
+            }
             provider.relay.model_list = input.model_list.clone();
         }
         if let Some(value) = input.strip_image_generation_tool {
@@ -4941,7 +5174,6 @@ fn update_provider_in(
         }
         return Ok(());
     }
-    let mut input = input.clone();
     let keep_keys = clean_keys(&input.keys).is_empty();
     if keep_keys {
         input.keys = if provider.relay.api_keys.len() > 1 {
@@ -5405,6 +5637,164 @@ fn newapi_access_origin(relay: &RelayProfile) -> Option<String> {
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderWindowSnapshot {
+    pub models: Vec<String>,
+    pub windows: BTreeMap<String, u64>,
+    pub fallback: Option<u64>,
+    pub auto_compact: ProviderAutoCompact,
+    pub max_output_tokens: ProviderMaxOutputTokens,
+}
+
+/// 未传的列保持原值。提供基线时只合并改过的单元格，三列与同步记录同时写盘。
+#[derive(Debug, Default)]
+pub struct ProviderWindowEdit {
+    pub windows: Option<BTreeMap<String, u64>>,
+    pub fallback: Option<u64>,
+    pub auto_compact: Option<ProviderAutoCompact>,
+    pub max_output_tokens: Option<ProviderMaxOutputTokens>,
+    pub original: Option<ProviderWindowSnapshot>,
+    pub synced: Vec<super::meta_sync::WindowPick>,
+}
+
+fn merge_window_value<T: Copy + PartialEq>(
+    current: Option<T>,
+    edited: Option<T>,
+    original: Option<Option<T>>,
+) -> anyhow::Result<Option<T>> {
+    let Some(original) = original else {
+        return Ok(edited);
+    };
+    if original == edited {
+        return Ok(current);
+    }
+    if original != current && current != edited {
+        bail!("模型窗口、最大输出或压缩阈值已在其他窗口更新，请重新打开后再编辑");
+    }
+    Ok(edited)
+}
+
+fn merge_window_column<T: Copy + PartialEq>(
+    current: &mut BTreeMap<String, T>,
+    edited: BTreeMap<String, T>,
+    original: Option<&BTreeMap<String, T>>,
+    removed: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let Some(original) = original else {
+        *current = edited;
+        return Ok(());
+    };
+    let by_name = |values: &BTreeMap<String, T>| {
+        values
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = by_name(original);
+    let after = by_name(&edited);
+    let live = by_name(current);
+    let mut changed = BTreeSet::new();
+    for name in before.keys().chain(after.keys()) {
+        if before.get(name) == after.get(name) || !changed.insert(name.clone()) {
+            continue;
+        }
+        if removed.contains(name) {
+            bail!("模型已在其他窗口移除，请重新打开后再编辑：{name}");
+        }
+        merge_window_value(
+            live.get(name).copied(),
+            after.get(name).copied(),
+            Some(before.get(name).copied()),
+        )?;
+    }
+    current.retain(|name, _| !changed.contains(&name.to_ascii_lowercase()));
+    current.extend(
+        edited
+            .into_iter()
+            .filter(|(name, _)| changed.contains(&name.to_ascii_lowercase())),
+    );
+    Ok(())
+}
+
+fn clean_limits(models: BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    models
+        .into_iter()
+        .map(|(model, limit)| (model.trim().to_string(), limit))
+        .filter(|(model, limit)| !model.is_empty() && *limit > 0)
+        .collect()
+}
+
+pub fn save_provider_window_edit(
+    store: &GatewayStore,
+    id: &str,
+    edit: ProviderWindowEdit,
+) -> anyhow::Result<GatewaySettings> {
+    let original = edit.original.as_ref();
+    let auto_compact = edit.auto_compact.map(clean_auto_compact).transpose()?;
+    let (gateway, ()) = super::meta_sync::with_provider(store, id, |provider| {
+        let mut removed = BTreeSet::new();
+        if let Some(snapshot) = original {
+            let live = route::relay_models(&provider.relay);
+            for model in &snapshot.models {
+                if !live.iter().any(|name| name.eq_ignore_ascii_case(model)) {
+                    removed.insert(model.to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(windows) = edit.windows {
+            merge_window_column(
+                &mut provider.model_windows,
+                clean_limits(windows),
+                original.map(|s| &s.windows),
+                &removed,
+            )?;
+            provider.context_window = merge_window_value(
+                provider.context_window,
+                edit.fallback.filter(|value| *value > 0),
+                original.map(|s| s.fallback),
+            )?;
+            super::meta_sync::record_window_sources(provider, &edit.synced);
+        }
+        if let Some(compact) = auto_compact {
+            merge_window_column(
+                &mut provider.auto_compact.models,
+                compact.models,
+                original.map(|s| &s.auto_compact.models),
+                &removed,
+            )?;
+            provider.auto_compact.fallback = merge_window_value(
+                provider.auto_compact.fallback,
+                compact.fallback,
+                original.map(|s| s.auto_compact.fallback),
+            )?;
+        }
+        if let Some(max) = edit.max_output_tokens {
+            merge_window_column(
+                &mut provider.model_max_output_tokens,
+                clean_limits(max.models),
+                original.map(|s| &s.max_output_tokens.models),
+                &removed,
+            )?;
+            let current = provider.max_output_tokens.or_else(|| {
+                (provider.relay.anthropic_max_tokens > 0)
+                    .then_some(provider.relay.anthropic_max_tokens)
+            });
+            let fallback = merge_window_value(
+                current,
+                max.fallback.filter(|value| *value > 0),
+                original.map(|s| s.max_output_tokens.fallback),
+            )?;
+            if original.is_none() || current != fallback {
+                provider.max_output_tokens = fallback;
+                provider.relay.anthropic_max_tokens = fallback.unwrap_or(0);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 /// 供应商的上下文窗口：按模型的（键是上游模型名）和其余模型用的默认值。0 或不写表示不设。
 /// 窗口会写进 Agent 的模型资料，保存后要重新写一遍 Agent 配置（调用方负责）。
 pub fn set_provider_windows(
@@ -5413,24 +5803,15 @@ pub fn set_provider_windows(
     windows: BTreeMap<String, u64>,
     fallback: Option<u64>,
 ) -> anyhow::Result<GatewaySettings> {
-    store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == id)
-        else {
-            bail!("供应商不存在：{id}");
-        };
-        crate::gateway::codex_link::ensure_unlinked(provider)?;
-        provider.model_windows = windows
-            .into_iter()
-            .map(|(model, window)| (model.trim().to_string(), window))
-            .filter(|(model, window)| !model.is_empty() && *window > 0)
-            .collect();
-        provider.context_window = fallback.filter(|window| *window > 0);
-        Ok(())
-    })?;
-    store.load()
+    save_provider_window_edit(
+        store,
+        id,
+        ProviderWindowEdit {
+            windows: Some(windows),
+            fallback,
+            ..Default::default()
+        },
+    )
 }
 
 /// 供应商的最大输出 tokens：按模型的（键是上游模型名）和其余模型用的默认值。0 或不写表示不设。
@@ -5441,25 +5822,14 @@ pub fn set_provider_max_output_tokens(
     models: BTreeMap<String, u64>,
     fallback: Option<u64>,
 ) -> anyhow::Result<GatewaySettings> {
-    store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == id)
-        else {
-            bail!("供应商不存在：{id}");
-        };
-        crate::gateway::codex_link::ensure_unlinked(provider)?;
-        provider.model_max_output_tokens = models
-            .into_iter()
-            .map(|(model, limit)| (model.trim().to_string(), limit))
-            .filter(|(model, limit)| !model.is_empty() && *limit > 0)
-            .collect();
-        provider.max_output_tokens = fallback.filter(|limit| *limit > 0);
-        provider.relay.anthropic_max_tokens = provider.max_output_tokens.unwrap_or(0);
-        Ok(())
-    })?;
-    store.load()
+    save_provider_window_edit(
+        store,
+        id,
+        ProviderWindowEdit {
+            max_output_tokens: Some(ProviderMaxOutputTokens { models, fallback }),
+            ..Default::default()
+        },
+    )
 }
 
 /// 供应商的自动压缩阈值（#3100）：按模型的（键是上游模型名）和其余模型用的默认值，单位是窗口的百分比，
@@ -5470,6 +5840,12 @@ pub fn set_provider_auto_compact(
     id: &str,
     auto_compact: crate::gateway::store::ProviderAutoCompact,
 ) -> anyhow::Result<GatewaySettings> {
+    save_provider_window_edit(store, id, ProviderWindowEdit {
+        auto_compact: Some(auto_compact), ..Default::default()
+    })
+}
+
+fn clean_auto_compact(auto_compact: ProviderAutoCompact) -> anyhow::Result<ProviderAutoCompact> {
     let clean = |percent: f64| -> anyhow::Result<f64> {
         if !crate::gateway::store::ProviderAutoCompact::valid_percent(percent) {
             bail!("自动压缩阈值要在 1% ~ 100% 之间：{percent}");
@@ -5484,19 +5860,7 @@ pub fn set_provider_auto_compact(
         }
     }
     let fallback = auto_compact.fallback.map(clean).transpose()?;
-    store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == id)
-        else {
-            bail!("供应商不存在：{id}");
-        };
-        crate::gateway::codex_link::ensure_unlinked(provider)?;
-        provider.auto_compact = crate::gateway::store::ProviderAutoCompact { models, fallback };
-        Ok(())
-    })?;
-    store.load()
+    Ok(ProviderAutoCompact { models, fallback })
 }
 
 /// 供应商一个模型的思考等级：内置资料里的（不含用户改过的），界面拿它当没改时的显示值。
@@ -5561,20 +5925,29 @@ pub fn set_provider_metadata(
     id: &str,
     metadata: &str,
 ) -> anyhow::Result<GatewaySettings> {
+    save_provider_metadata_edit(store, id, metadata, None, &[])
+}
+
+pub fn save_provider_metadata_edit(
+    store: &GatewayStore,
+    id: &str,
+    metadata: &str,
+    original: Option<&str>,
+    synced: &[super::meta_sync::ReasoningPick],
+) -> anyhow::Result<GatewaySettings> {
     crate::relay_config::parse_model_metadata_map(metadata)?;
-    store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == id)
-        else {
-            bail!("供应商不存在：{id}");
-        };
-        crate::gateway::codex_link::ensure_unlinked(provider)?;
+    let (gateway, ()) = super::meta_sync::with_provider(store, id, |provider| {
+        if let Some(original) = original {
+            let current = provider.relay.model_metadata.trim();
+            if original.trim() != current && metadata.trim() != current {
+                bail!("模型资料已在其他窗口更新，请重新打开后再编辑");
+            }
+        }
         provider.relay.model_metadata = metadata.trim().to_string();
+        super::meta_sync::record_reasoning_sources(provider, synced);
         Ok(())
     })?;
-    store.load()
+    Ok(gateway)
 }
 
 /// 删除网关供应商：同时清掉路由组里指向它的成员和 Agent「挑选」里的记录，以及内存里按 id 记的
@@ -5606,19 +5979,17 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
             .iter()
             .filter(|provider| provider.relay.id == id)
         {
-            if provider.price.is_some() || !provider.model_prices.is_empty() {
-                gateway.forgotten_prices.insert(
-                    provider.relay.id.clone(),
-                    ProviderPriceArchive {
-                        price: provider.price.clone(),
-                        model_prices: provider.model_prices.clone(),
-                    },
-                );
-            }
+            ProviderPriceArchive::remember(&mut gateway.forgotten_prices, provider, None);
         }
         gateway.providers.retain(|provider| provider.relay.id != id);
         if gateway.providers.len() == before {
             return false;
+        }
+        // 生图显式绑定失效后等待重新选择。移除配置项会恢复自动，可能转发给另一家。
+        for selection in gateway.image_models.values_mut().chain(std::iter::once(&mut gateway.image_model)) {
+            if selection.trim().split_once('/').is_some_and(|(provider, _)| provider.eq_ignore_ascii_case(id)) {
+                *selection = super::images::IMAGE_OFF.to_string();
+            }
         }
         // `<id>/…` 的成员一般指向它；但模型名本身带 `/`、被别的供应商声明的（如 OpenRouter 的
         // `openai/gpt-5`），以及还能匹配到别家模型的通配符，留着。
@@ -5808,7 +6179,29 @@ pub fn save_group_for(
     agent: Option<&str>,
     input: &GroupInput,
 ) -> anyhow::Result<(GatewaySettings, String)> {
-    store.update(|gateway| save_group_in(gateway, agent, input))
+    save_group_for_checked(store, agent, input, None)
+}
+
+/// 编辑器带上打开时的源组，在写锁内检查，避免重新创建已删除的组或覆盖并发编辑。
+pub fn save_group_for_checked(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    input: &GroupInput,
+    original: Option<&GatewayGroup>,
+) -> anyhow::Result<(GatewaySettings, String)> {
+    store.update(|gateway| {
+        if let Some(original) = original {
+            let groups = agent
+                .map(str::trim)
+                .filter(|agent| !agent.is_empty())
+                .and_then(|agent| gateway.agent_groups.get(group_owner(agent)))
+                .unwrap_or(&gateway.groups);
+            if input.id.trim() != original.id || !groups.contains(original) {
+                bail!("模型组已变化，请重新打开后再编辑");
+            }
+        }
+        save_group_in(gateway, agent, input)
+    })
 }
 
 /// 要改的那份路由组里按 id 找组。
@@ -7271,6 +7664,48 @@ mod tests {
     }
 
     #[test]
+    fn linked_proxies_validate_both_addresses_and_reject_stale_writes() {
+        use crate::relay_proxy::{ProxyPathTestScope, proxy_for_profile};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _scope = ProxyPathTestScope::new(temp.path());
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let direct_id = "linked-proxy-fixture";
+        let settings = BackendSettings {
+            relay_profiles: vec![direct_relay(direct_id, "https://linked.invalid/v1", "mock")],
+            ..Default::default()
+        };
+        crate::settings::SettingsStore::new(temp.path().join("settings.json")).save(&settings).unwrap();
+        let gateway = store.load().unwrap();
+        let provider = gateway.providers.iter()
+            .find(|provider| provider.linked_codex_relay.as_deref() == Some(direct_id))
+            .unwrap();
+        let mut change = LinkedProxyChange {
+            id: provider.relay.id.clone(),
+            proxy: "http://127.0.0.1:65536".into(),
+            previous_proxy: String::new(),
+            previous_direct: String::new(),
+        };
+        let direct = "http://127.0.0.1:8110";
+        assert!(set_linked_provider_proxies(&store, direct_id, direct, &change).is_err());
+        assert!(proxy_for_profile(direct_id).is_none());
+        assert!(store.load().unwrap().provider(&change.id).unwrap().proxy.is_empty());
+        change.proxy = "http://127.0.0.1:8111".into();
+        set_linked_provider_proxies(&store, direct_id, direct, &change).unwrap();
+        assert_eq!(proxy_for_profile(direct_id).as_deref(), Some(direct));
+        assert_eq!(store.load().unwrap().provider(&change.id).unwrap().proxy, change.proxy);
+        assert!(set_linked_provider_proxies(&store, direct_id, "direct", &change).is_err());
+        change.previous_proxy.clone_from(&change.proxy);
+        change.proxy.clear();
+        assert!(set_linked_provider_proxies(&store, direct_id, "", &change).is_err());
+        assert_eq!(proxy_for_profile(direct_id).as_deref(), Some(direct));
+        change.previous_direct = direct.into();
+        set_linked_provider_proxies(&store, direct_id, "", &change).unwrap();
+        assert!(proxy_for_profile(direct_id).is_none());
+        assert!(store.load().unwrap().provider(&change.id).unwrap().proxy.is_empty());
+    }
+
+    #[test]
     fn aggregate_import_keeps_going_when_a_member_fails() {
         let temp = tempfile::tempdir().unwrap();
         let store = GatewayStore::at(temp.path().join("gateway.json"));
@@ -7559,6 +7994,18 @@ mod tests {
         let (_, id) = add_provider(&store, relay, "login:chatgpt", None).unwrap();
         let mut live: Value = serde_json::from_str(&subscription_auth("alice", 1, false)).unwrap();
         live["OPENAI_API_KEY"] = json!("local-gateway-key");
+        let mut partial = live.clone();
+        partial["tokens"].as_object_mut().unwrap().remove("refresh_token");
+        std::fs::write(home.join("auth.json"), partial.to_string()).unwrap();
+        assert!(return_lent_login(&store, &home).is_err());
+        let gateway = store.load().unwrap();
+        let stored = &gateway.provider(&id).unwrap().relay;
+        assert!(crate::official_login::is_lent_to_codex(stored));
+        assert!(crate::native_auth::same_credential_generation(
+            &stored.auth_contents, &subscription_auth("alice", 0, true)
+        ));
+        assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), partial.to_string());
+
         std::fs::write(home.join("auth.json"), live.to_string()).unwrap();
         return_lent_login(&store, &home).unwrap();
         let gateway = store.load().unwrap();
@@ -7568,6 +8015,38 @@ mod tests {
         let native: Value = serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
         assert!(native.get("tokens").is_none());
         assert_eq!(native["OPENAI_API_KEY"], "local-gateway-key");
+    }
+
+    #[test]
+    fn returning_lent_login_does_not_revert_an_unpublished_gateway_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let home = temp.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let previous = subscription_auth("alice", 0, false);
+        let rotated = subscription_auth("alice", 1, true);
+        let relay = RelayProfile {
+            name: "ChatGPT".to_string(),
+            relay_mode: RelayMode::Official,
+            auth_contents: subscription_auth("alice", 0, true),
+            ..RelayProfile::default()
+        };
+        let (_, id) = add_provider(&store, relay, "login:chatgpt", None).unwrap();
+        std::fs::write(home.join("auth.json"), &previous).unwrap();
+        store.update(|gateway| {
+            let provider = gateway.providers.iter_mut().find(|p| p.relay.id == id).unwrap();
+            crate::native_auth::preserve_projected_login(provider, "", &previous)?;
+            provider.relay.auth_contents = rotated.clone();
+            provider.enabled = false;
+            Ok(())
+        }).unwrap();
+        return_lent_logins(&store, &home, true).unwrap();
+        let gateway = store.load().unwrap();
+        let saved = &gateway.provider(&id).unwrap().relay;
+        assert!(!crate::official_login::is_lent_to_codex(saved));
+        assert!(crate::native_auth::same_credential_generation(&saved.auth_contents, &rotated));
+        let desktop: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).unwrap()).unwrap();
+        assert!(desktop.get("tokens").is_none());
     }
 
     #[test]

@@ -246,6 +246,7 @@ pub(in super::super) struct Selection {
     pub(in super::super) days: Vec<Value>,
     pub(in super::super) unresolved: u64,
     unclassified: u64,
+    #[cfg(test)]
     pub(in super::super) archived: bool,
     pub(in super::super) needs_source_recovery: bool,
     pub(in super::super) session_cursors: Option<Vec<Value>>,
@@ -255,6 +256,7 @@ pub(in super::super) struct Selection {
     archive_classification_gap: bool,
 }
 
+#[cfg(test)]
 pub(in super::super) struct ScopedSelection {
     pub(in super::super) session_id: String,
     pub(in super::super) session_ids: Vec<String>,
@@ -2322,6 +2324,7 @@ impl Store {
         Ok((next.filter(|_| scanned == batch), expired.len(), scanned))
     }
 
+    #[cfg(test)]
     pub(in super::super) fn read_committed(
         db: &mut Connection,
         start_ms: i64,
@@ -2372,6 +2375,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in super::super) fn read_days(
         db: &mut Connection,
         start: NaiveDate,
@@ -2510,6 +2514,7 @@ impl Store {
     }
 
     // 旧的完整本地日与保留期内的明细不重叠；摘要不能证明旧范围完整。
+    #[cfg(test)]
     pub(in super::super) fn read_range(
         db: &mut Connection,
         start_ms: i64,
@@ -2572,6 +2577,7 @@ impl Store {
         Ok(needs_source_recovery)
     }
 
+    #[cfg(test)]
     pub(in super::super) fn read_selection(
         db: &mut Connection,
         query: &Query,
@@ -2585,6 +2591,7 @@ impl Store {
         Ok(selection)
     }
 
+    #[cfg(test)]
     pub(in super::super) fn read_scoped_selection(
         db: &mut Connection,
         query: &Query,
@@ -3594,6 +3601,7 @@ impl Store {
         let mut unresolved = 0;
         let mut unclassified = 0;
         let mut days = Vec::new();
+        #[cfg(test)]
         let archived = usage
             .keys()
             .next()
@@ -3631,6 +3639,7 @@ impl Store {
             days,
             unresolved,
             unclassified,
+            #[cfg(test)]
             archived,
             needs_source_recovery,
             session_cursors: None,

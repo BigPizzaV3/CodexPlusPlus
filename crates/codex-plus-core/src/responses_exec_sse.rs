@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
+use crate::protocol_proxy::sse_framing::{next_sse_boundary_bytes, strip_sse_field as sse_field};
 use crate::responses_exec::{
     ToolAdaptation, adapt_response_for, decode_exec_input, restore_adapted_event,
 };
@@ -56,6 +57,7 @@ pub(crate) struct ExecSseAdapter {
     retained_metadata_bytes: usize,
     next_sequence: u64,
     terminal_success: bool,
+    usage: Option<crate::request_log::RequestUsage>,
     done_marker_seen: bool,
     failed: bool,
     failure_emitted: bool,
@@ -88,6 +90,7 @@ impl ExecSseAdapter {
             retained_metadata_bytes: 0,
             next_sequence: 0,
             terminal_success: false,
+            usage: None,
             done_marker_seen: false,
             failed: false,
             failure_emitted: false,
@@ -112,15 +115,18 @@ impl ExecSseAdapter {
         {
             return Err(self.reject("Responses SSE pending frame exceeds 4 MiB"));
         }
+        let mut scan_from = self.frame_buffer.len().saturating_sub(2);
         self.frame_buffer.extend_from_slice(bytes);
         let mut output = Vec::new();
-        while let Some(block) = take_frame(&mut self.frame_buffer) {
+        while let Some(end) = next_sse_boundary_bytes(&self.frame_buffer, scan_from) {
+            let block: Vec<_> = self.frame_buffer.drain(..end).collect();
+            scan_from = 0;
             if block.iter().all(|byte| byte.is_ascii_whitespace()) {
                 continue;
             }
             let block = std::str::from_utf8(&block)
                 .map_err(|_| self.reject("invalid UTF-8 in Responses SSE frame"))?;
-            self.handle_frame(block, &mut output)?;
+            self.handle_frame(block.trim_end_matches(['\r', '\n']), &mut output)?;
             if self.failed || self.terminal_success {
                 self.frame_buffer.clear();
                 break;
@@ -140,16 +146,24 @@ impl ExecSseAdapter {
         if self.failed {
             return Ok(Vec::new());
         }
-        if !self.frame_buffer.is_empty() {
-            let message = if std::str::from_utf8(&self.frame_buffer).is_err() {
-                "invalid UTF-8 in truncated Responses SSE frame"
-            } else {
-                "truncated Responses SSE frame"
-            };
-            return Ok(self.fail_with_message(message));
-        }
         if let Some(message) = self.fatal.take() {
             return Ok(self.fail_with_message(&message));
+        }
+        let mut output = Vec::new();
+        if !self.frame_buffer.is_empty() {
+            let tail = std::mem::take(&mut self.frame_buffer);
+            let Ok(block) = std::str::from_utf8(&tail) else {
+                return Ok(self.fail_with_message("invalid UTF-8 in truncated Responses SSE frame"));
+            };
+            // 仅对正常 EOF 的完整终态补分隔，尾帧仍要走与分块相同的参数和状态校验。
+            if crate::protocol_proxy::responses_eof_separator(&tail).is_none()
+                || self.handle_frame(block.trim_end_matches(['\r', '\n']), &mut output).is_err()
+            {
+                return Ok(self.fail_with_message("truncated or invalid Responses SSE frame"));
+            }
+            if self.failed {
+                return Ok(output);
+            }
         }
         if !self.terminal_success {
             return Ok(self.fail_with_message(
@@ -161,11 +175,15 @@ impl ExecSseAdapter {
                 self.fail_with_message("Responses stream ended with incomplete exec arguments")
             );
         }
-        if self.done_marker_seen {
-            return Ok(Vec::new());
+        if !self.done_marker_seen {
+            self.done_marker_seen = true;
+            output.extend_from_slice(b"data: [DONE]\n\n");
         }
-        self.done_marker_seen = true;
-        Ok(b"data: [DONE]\n\n".to_vec())
+        Ok(output)
+    }
+
+    pub(crate) fn take_usage(&mut self) -> Option<crate::request_log::RequestUsage> {
+        self.usage.take()
     }
 
     /// Emits one sanitized failure terminal event.  Calling this repeatedly is
@@ -252,12 +270,15 @@ impl ExecSseAdapter {
         let mut event: Value = serde_json::from_str(&payload)
             .map_err(|_| self.reject("invalid JSON in Responses SSE frame"))?;
         restore_adapted_event(&mut event, &self.adaptation);
-        let event_type = event
-            .get("type")
-            .and_then(Value::as_str)
+        let event_type = event["type"]
+            .as_str()
             .or(event_name.as_deref())
-            .ok_or_else(|| self.reject("Responses SSE event has no type"))?
-            .to_string();
+            .ok_or_else(|| self.reject("Responses SSE event has no type"))?;
+        let event_type = crate::protocol_proxy::sse_framing::responses_event_type(
+            event_type,
+            event_name.as_deref(),
+            event["response"]["status"].as_str(),
+        ).to_string();
 
         let output_start = output.len();
         let result = match event_type.as_str() {
@@ -440,6 +461,9 @@ impl ExecSseAdapter {
             self.emit_value(output, "response.output_item.done", event);
             return Ok(());
         }
+        if item.get("status").is_some_and(|status| status != "completed") {
+            return Err(self.reject("adapted function_call item is not completed"));
+        }
 
         let call_id = item
             .get("call_id")
@@ -579,7 +603,9 @@ impl ExecSseAdapter {
         if self.calls.values().any(|call| call.input.is_none()) {
             return Err(self.reject("terminal response omitted complete exec arguments"));
         }
+        self.usage = crate::request_log::usage_from_response_json(&event);
         self.terminal_success = true;
+        event["type"] = json!("response.completed");
         self.emit_value(output, "response.completed", event);
         Ok(())
     }
@@ -976,36 +1002,6 @@ fn custom_exec_item(item: &Value, custom_id: &str, input: &str) -> Value {
     item
 }
 
-fn take_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let lf = find_delimiter(buffer, b"\n\n");
-    let crlf = find_delimiter(buffer, b"\r\n\r\n");
-    let (index, delimiter_len) = match (lf, crlf) {
-        (Some(left), Some(right)) if left <= right => (left, 2),
-        (Some(_), Some(right)) => (right, 4),
-        (Some(index), None) => (index, 2),
-        (None, Some(index)) => (index, 4),
-        (None, None) => return None,
-    };
-    let frame = buffer[..index].to_vec();
-    buffer.drain(..index + delimiter_len);
-    Some(frame)
-}
-
-fn find_delimiter(buffer: &[u8], delimiter: &[u8]) -> Option<usize> {
-    buffer
-        .windows(delimiter.len())
-        .position(|window| window == delimiter)
-}
-
-fn sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
-    let (name, value) = line.split_once(':')?;
-    if name == field {
-        Some(value.strip_prefix(' ').unwrap_or(value))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,6 +1133,63 @@ mod tests {
         }
         assert!(adapter.finish().unwrap().starts_with(b"data: [DONE]"));
         assert!(adapter.succeeded());
+    }
+
+    #[test]
+    fn mixed_boundaries_and_clean_eof_keep_validated_exec_usage() {
+        for ending in ["\n\r\n", "\r\n\n", "", "\r\n", "\ndata: [DONE]"] {
+            for with_call in [true, false] {
+                let mut terminal = completed("a", r#"{"input":"测试"}"#);
+                if !with_call {
+                    terminal["response"]["output"] = json!([]);
+                }
+                terminal["response"]["usage"] = json!({
+                    "input_tokens":137, "output_tokens":19, "input_tokens_details":{"cached_tokens":42}
+                });
+                terminal["response"]["service_tier"] = json!("priority");
+                let stream = format!("data: {{\"type\":\"response.created\"}}\n\r\ndata: {terminal}{ending}");
+                let mut adapter = ExecSseAdapter::new();
+                let mut output = Vec::new();
+                for chunk in stream.as_bytes().chunks(3) {
+                    output.extend(adapter.push_bytes(chunk).unwrap());
+                }
+                output.extend(adapter.finish().unwrap());
+                assert!(adapter.succeeded());
+                let parsed = events(&output);
+                assert_eq!(parsed.last().unwrap()["type"], "response.completed");
+                assert_eq!(
+                    parsed.iter().filter(|e| e["type"] == "response.output_item.done").count(),
+                    usize::from(with_call)
+                );
+                let usage = adapter.take_usage().unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens, usage.cached_tokens), (137, 19, 42));
+                assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+                assert!(usage.cached_tokens_known);
+                assert!(adapter.finish().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_exec_item_cannot_be_restored_or_emit_done() {
+        for status in ["incomplete", "in_progress", "failed"] {
+            let mut terminal = completed("a", r#"{"input":"fixture"}"#);
+            terminal["response"]["output"][0]["status"] = json!(status);
+            assert!(crate::responses_exec::adapt_response(terminal["response"].clone()).is_err());
+            let item_done = json!({
+                "type":"response.output_item.done", "output_index":0,
+                "item":terminal["response"]["output"][0]
+            });
+            for event in [item_done, terminal] {
+                let mut adapter = ExecSseAdapter::new();
+                let bytes = format!("data: {event}\n\n");
+                assert!(adapter.push_bytes(bytes.as_bytes()).is_err());
+                let failure = events(&adapter.fail());
+                assert_eq!(failure.len(), 1);
+                assert_eq!(failure[0]["type"], "response.failed");
+                assert!(!adapter.succeeded());
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { EN_PLAIN } from "./i18n-en.ts";
 import { TW_PLAIN } from "./i18n-zh-tw.ts";
-import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, shouldShowCodexLoginIdentity, type NativeAuthState } from "./native-auth-model.ts";
+import { loginChoiceAvailable, loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, shouldShowCodexLoginIdentity, type NativeAuthState } from "./native-auth-model.ts";
 
 const state: NativeAuthState = { managed: false, selection: null, actualAccountRef: "a", actualLabel: "A", accounts: [], drift: null };
 
@@ -35,6 +35,16 @@ test("解锁更多入口是纯 API 下的开关，以前选虚拟账号的用户
 
 test("已保存账号显示工作区以区分同名账号", () => {
   assert.equal(savedAuthLabel({ id: "a", name: "A", email: "a@example.test", workspaceId: "workspace-1", source: "gateway" }), "A · a@example.test · workspace-1");
+});
+
+test("待应用的账号随凭据、桌面登录版本或账号列表变化失效", () => {
+  const account = { id: "pool", name: "Demo", email: "", workspaceId: "shared", source: "saved", accountRevision: "r1" };
+  const choice = { value: "account:pool", accountRevision: "r1" };
+  assert.equal(loginChoiceAvailable(choice, { ...state, accounts: [account] }), true);
+  assert.deepEqual(loginIdentityArgs(choice.value, [account]), { kind: "account", accountRef: "pool", accountRevision: "r1" });
+  assert.equal(loginChoiceAvailable(choice, { ...state, accounts: [{ ...account, accountRevision: "r2" }] }), false);
+  assert.equal(loginChoiceAvailable(choice, state), false);
+  assert.equal(loginChoiceAvailable({ value: "current:r1" }, { ...state, currentLoginRevision: "r2" }), false);
 });
 
 test("直连纯官方账号时隐藏重复的「Codex 登录身份」选择器，聚合或非官方直连时保留", () => {

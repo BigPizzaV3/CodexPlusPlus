@@ -28,6 +28,7 @@ import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layo
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import {
   glanceAgents,
   defaultProviderAgents,
@@ -49,6 +50,7 @@ import {
   protocolLabel,
   providerEnabled,
   providerInput,
+  providerEditArgs,
   skippedAgents,
   withUnlistedMaxOutputTokens,
   quotaSupported,
@@ -78,7 +80,7 @@ import { AccountQuotaDetails } from "./ProviderQuotaPanel";
 import { modelClientSearch } from "./provider-form-model";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
-import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
+import { ProviderWindowsDialog, providerWindowSnapshot, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
 import { ProviderModelsDialog, type ModelEditContext } from "./ProviderModelsDialog";
@@ -442,9 +444,9 @@ export function ProvidersView({
     setForm(null);
     setFormWindows(null);
   };
-  const saveEdit = async (draft: ProviderDraft) => {
+  const saveEdit = async (draft: ProviderDraft, original?: ProviderDraft) => {
     if (form?.mode !== "edit") return;
-    if (await run(`edit:${form.entry.id}`, "update_gateway_provider", { id: form.entry.id, input: providerInput(draft) }, t("保存供应商"))) closeForm();
+    if (await run(`edit:${form.entry.id}`, "update_gateway_provider", providerEditArgs(form.entry.id, draft, original), t("保存供应商"))) closeForm();
   };
   const saveFormWindows = async (
     modelWindows: Record<string, number>,
@@ -460,6 +462,7 @@ export function ProvidersView({
         "save_gateway_provider_windows",
         {
           id: editingEntry.id,
+          original: providerWindowSnapshot(editingEntry),
           windows,
           fallback,
           autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact),
@@ -534,7 +537,7 @@ export function ProvidersView({
           form={form}
           onCancel={closeForm}
           onEditWindows={(models) => setFormWindows(models)}
-          onSubmit={(draft) => void saveEdit(draft)}
+          onSubmit={(draft, original) => void saveEdit(draft, original)}
           windowsEntry={editingEntry ?? undefined}
         />
       ) : null}
@@ -936,7 +939,7 @@ function PoolRow({
     () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
   );
   // DeepSeek、Kimi 等有余额接口的厂商：卡片余额和「用量」页、托盘面板同一来源（#2793）。
-  const vendorBalance = useProviderBalance(entry.id, enabled && Boolean(entry.balanceApi));
+  const vendorBalance = useProviderBalance(entry, enabled && Boolean(entry.balanceApi));
   // new-api 的访问令牌（#2793）：识别成 new-api 或已经配过时，详情里才有这一行。
   const [accessOpen, setAccessOpen] = useState(false);
   const showAccess = !entry.account && (billing.probe?.platform === "newapi" || Boolean(entry.newapiAccess));
@@ -963,11 +966,10 @@ function PoolRow({
   const [testKey, setTestKey] = useState<string | null | undefined>(undefined);
   const reasoning = reasoningSummary(entry);
   // 从上游同步上下文窗口 / 思考等级（#2807）在两个弹窗里：填入后随保存写入；
-  // 保存时仍是上游值的再按同步写一遍，记成「同步来的」，下次同步才默认跟着上游更新。订阅账号的模型接口不带这些资料。
+  // 仍与上游一致的值随保存一起标记来源。订阅账号的模型接口不带这些资料。
   const metaSyncable = !entry.account && entry.models.length > 0;
-  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[]) => {
-    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata }, t("保存思考等级")))) return;
-    if (synced.length) await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks: synced }, t("从上游同步思考等级"), true);
+  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[], original: string) => {
+    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata, synced, original }, t("保存思考等级")))) return;
     setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
@@ -978,8 +980,9 @@ function PoolRow({
     synced: WindowSyncPick[],
     maxOutputTokens: { models: Record<string, number>; fallback: number | null },
   ) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
-    if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", {
+      id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens, synced, original: providerWindowSnapshot(entry),
+    }, t("保存上下文窗口")))) return;
     setWindowsOpen(null);
   };
   const newModels = entry.upstreamNew?.length ?? 0;
@@ -1344,7 +1347,7 @@ function PoolRow({
           busy={busy !== null}
           entry={entry}
           onCancel={() => setReasoningOpen(null)}
-          onSave={(modelMetadata, synced) => void saveReasoning(modelMetadata, synced)}
+          onSave={saveReasoning}
           syncOnOpen={reasoningOpen === "sync"}
           upstreamSync={metaSyncable}
         />
@@ -1905,20 +1908,31 @@ export function PasteAuthJsonDialog({
 }) {
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const readSequence = useRef(0);
+  const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState("");
+  const valid = useMemo(() => authJsonLooksLikeChatGptSubscription(value, true), [value]);
+  const canSubmit = busy === null && !reading && !fileError && valid;
+  useEffect(() => () => { readSequence.current += 1; }, []);
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
+    const request = ++readSequence.current;
+    onChange("");
     setFileError("");
     if (file.size > 1024 * 1024) {
+      setReading(false);
       setFileError(t("文件超过 1 MB，请选择单个 auth.json 凭据文件。"));
       return;
     }
+    setReading(true);
     try {
       const content = await file.text();
-      onChange(content);
+      if (request === readSequence.current) onChange(content);
     } catch (error) {
-      setFileError(tf("读取文件失败：{0}", [String(error)]));
+      if (request === readSequence.current) setFileError(tf("读取文件失败：{0}", [String(error)]));
+    } finally {
+      if (request === readSequence.current) setReading(false);
     }
   };
   return createPortal(
@@ -1953,11 +1967,15 @@ export function PasteAuthJsonDialog({
               onClick={() => fileInputRef.current?.click()}
               type="button"
             >
-              {t("从文件读取…")}
+              {reading ? t("正在读取…") : t("从文件读取…")}
             </button>
           </div>
           {fileError ? <p className="gw-error" role="alert" style={{ margin: 0 }}>{fileError}</p> : null}
+          {!reading && !fileError && value.trim() && !valid ? (
+            <p className="gw-error" role="alert" style={{ margin: 0 }}>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</p>
+          ) : null}
           <textarea
+            disabled={busy !== null}
             rows={8}
             className="pf-mono"
             style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
@@ -1965,6 +1983,8 @@ export function PasteAuthJsonDialog({
             spellCheck={false}
             value={value}
             onChange={(event) => {
+              readSequence.current += 1;
+              setReading(false);
               if (fileError) setFileError("");
               onChange(event.currentTarget.value);
             }}
@@ -1972,7 +1992,7 @@ export function PasteAuthJsonDialog({
         </div>
         <footer className="pf-foot">
           <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-primary" disabled={!canSubmit} onClick={() => { if (canSubmit) onSubmit(); }} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -237,62 +237,110 @@ pub fn list_codex_providers_from_default_db() -> anyhow::Result<Vec<CcsProviderI
 pub fn resolve_codex_provider_source(
     configured_db_path: &str,
 ) -> anyhow::Result<CcsProviderSource> {
-    resolve_codex_provider_source_with_default(configured_db_path, default_ccs_db_path())
+    Ok(preview_codex_providers(configured_db_path)?.source)
 }
 
-fn resolve_codex_provider_source_with_default(
+pub struct CcsProviderPreview {
+    pub source: CcsProviderSource,
+    pub revision: String,
+    pub skipped: usize,
+    canonical_path: PathBuf,
+}
+
+impl CcsProviderPreview {
+    /// 确认只使用这次复读的行。任何缺失或重复都不能静默导入其余部分。
+    pub fn select(
+        mut self,
+        expected_revision: &str,
+        only: Option<&[String]>,
+    ) -> anyhow::Result<CcsProviderSource> {
+        anyhow::ensure!(
+            !expected_revision.is_empty() && self.revision == expected_revision,
+            "cc-switch 数据库或供应商已变化，请刷新后重新确认。"
+        );
+        if let Some(ids) = only {
+            let selected: std::collections::HashSet<_> = ids.iter().collect();
+            self.source.providers.retain(|row| selected.contains(&row.source_id));
+            anyhow::ensure!(
+                selected.len() == ids.len() && self.source.providers.len() == ids.len(),
+                "cc-switch 选择项有重复或已失效，请刷新后重新确认。"
+            );
+        }
+        self.source.db_path = self.canonical_path;
+        Ok(self.source)
+    }
+}
+
+pub fn preview_codex_providers(configured_db_path: &str) -> anyhow::Result<CcsProviderPreview> {
+    preview_with_default(configured_db_path, default_ccs_db_path())
+}
+
+fn preview_with_default(
     configured_db_path: &str,
     default_db_path: PathBuf,
-) -> anyhow::Result<CcsProviderSource> {
-    let configured_db_path = configured_db_path.trim().to_string();
-    if configured_db_path.is_empty() {
-        let providers = list_codex_providers_from_db(&default_db_path)?;
-        return Ok(CcsProviderSource {
-            configured_db_path,
-            db_path: default_db_path,
-            fallback_reason: None,
-            providers,
-        });
+) -> anyhow::Result<CcsProviderPreview> {
+    let configured = configured_db_path.trim();
+    if configured.is_empty() {
+        return read_provider_database(&default_db_path, configured, None);
     }
 
-    let custom_db_path = PathBuf::from(&configured_db_path);
-    let custom_result = if custom_db_path.exists() {
-        list_codex_providers_from_db(&custom_db_path)
-    } else {
-        Err(anyhow!("自定义数据库不存在：{}", custom_db_path.display()))
-    };
-    match custom_result {
-        Ok(providers) => Ok(CcsProviderSource {
-            configured_db_path,
-            db_path: custom_db_path,
-            fallback_reason: None,
-            providers,
-        }),
-        Err(custom_error) => {
-            let providers = list_codex_providers_from_db(&default_db_path).with_context(|| {
+    let custom = Path::new(configured);
+    match read_provider_database(custom, configured, None) {
+        Ok(preview) => Ok(preview),
+        Err(error) => {
+            let reason = format!("自定义数据库不可用（{error}），已回退默认数据库。");
+            read_provider_database(&default_db_path, configured, Some(reason)).with_context(|| {
                 format!(
-                    "自定义数据库不可用（{custom_error}），默认数据库 {} 也无法读取",
+                    "自定义数据库不可用（{error}），默认数据库 {} 也无法读取",
                     default_db_path.display()
                 )
-            })?;
-            Ok(CcsProviderSource {
-                configured_db_path,
-                db_path: default_db_path,
-                fallback_reason: Some(format!(
-                    "自定义数据库不可用（{custom_error}），已回退默认数据库。"
-                )),
-                providers,
             })
         }
     }
 }
 
 pub fn list_codex_providers_from_db(path: &Path) -> anyhow::Result<Vec<CcsProviderImport>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+    Ok(read_provider_database(path, "", None)?.source.providers)
+}
+
+fn read_provider_database(
+    path: &Path,
+    configured: &str,
+    fallback_reason: Option<String>,
+) -> anyhow::Result<CcsProviderPreview> {
+    use crate::codex_sqlite::opened_file_identity;
+    use sha2::{Digest, Sha256};
+    use std::fs::File;
+
+    let mut source = CcsProviderSource {
+        configured_db_path: configured.to_owned(),
+        db_path: path.to_owned(),
+        fallback_reason,
+        providers: Vec::new(),
+    };
+    if !path.try_exists()? {
+        if !configured.is_empty() && source.fallback_reason.is_none() {
+            anyhow::bail!("自定义数据库不存在：{}", path.display());
+        }
+        return Ok(CcsProviderPreview {
+            source,
+            revision: String::new(),
+            skipped: 0,
+            canonical_path: path.to_owned(),
+        });
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let canonical_path = path.canonicalize()?;
+    let file = File::open(&canonical_path)?;
+    let identity = opened_file_identity(&file)?;
+    let conn = Connection::open_with_flags(&canonical_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("failed to open provider database {}", path.display()))?;
+    // 原始行含密钥。仅将本次进程中可比较的摘要交给预览界面。
+    static SALT: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    let mut digest = Sha256::new();
+    digest.update(SALT.get_or_init(uuid::Uuid::new_v4).as_bytes());
+    digest.update(serde_json::to_vec(&(
+        configured, &canonical_path, identity, source.fallback_reason.is_some(),
+    ))?);
     let mut stmt = conn.prepare(
         "SELECT id, name, settings_config
          FROM providers
@@ -306,17 +354,30 @@ pub fn list_codex_providers_from_db(path: &Path) -> anyhow::Result<Vec<CcsProvid
         Ok((source_id, name, settings_config))
     })?;
 
-    let mut providers = Vec::new();
+    let mut skipped = 0;
     for row in rows {
-        let (source_id, name, settings_config) = row?;
-        let Ok(config) = serde_json::from_str::<Value>(&settings_config) else {
-            continue;
-        };
-        if let Some(provider) = import_from_ccs_value(&source_id, &name, &config) {
-            providers.push(provider);
+        let row = row?;
+        digest.update(serde_json::to_vec(&row)?);
+        let (source_id, name, settings_config) = row;
+        let provider = serde_json::from_str::<Value>(&settings_config)
+            .ok()
+            .and_then(|config| import_from_ccs_value(&source_id, &name, &config));
+        if let Some(provider) = provider {
+            source.providers.push(provider);
+        } else {
+            skipped += 1;
         }
     }
-    Ok(providers)
+    anyhow::ensure!(
+        path.canonicalize()? == canonical_path && opened_file_identity(&File::open(path)?)? == identity,
+        "读取期间 cc-switch 数据库已变化，请刷新后重新确认。"
+    );
+    Ok(CcsProviderPreview {
+        source,
+        revision: format!("{:x}", digest.finalize()),
+        skipped,
+        canonical_path,
+    })
 }
 
 /// 这个来源里已经导入过（来源记录还在、对应的供应商也还在）的条目 id，导入对话框里标「已导入」用。
@@ -468,12 +529,25 @@ pub(crate) fn third_party_relay_profile(
 }
 
 fn import_from_ccs_value(source_id: &str, name: &str, config: &Value) -> Option<CcsProviderImport> {
-    let base_url = extract_base_url(config)?;
     let api_key = extract_api_key(config).unwrap_or_default();
-    let protocol = extract_protocol(config);
-    let config_contents = extract_config_contents(config)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| build_config_toml(&base_url, &api_key, protocol));
+    let direct_url = string_at(config, &["base_url", "baseURL"])
+        .or_else(|| string_at(config.get("config")?, &["base_url", "baseURL"]));
+    let contents = config.get("config").and_then(Value::as_str).unwrap_or_default();
+    let (base_url, wire_api, config_contents) = if contents.trim().is_empty() {
+        (direct_url?, None, String::new())
+    } else {
+        selected_transport(contents, direct_url)?
+    };
+    let base_url = trim_trailing_slash(base_url);
+    if base_url.is_empty() {
+        return None;
+    }
+    let protocol = extract_protocol(config, wire_api.as_deref(), &base_url);
+    let config_contents = if config_contents.is_empty() {
+        build_config_toml(&base_url, &api_key, protocol)
+    } else {
+        config_contents
+    };
     let auth_contents = extract_auth_contents(config)
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| build_auth_json(&api_key));
@@ -489,21 +563,49 @@ fn import_from_ccs_value(source_id: &str, name: &str, config: &Value) -> Option<
     })
 }
 
-fn extract_base_url(config: &Value) -> Option<String> {
-    string_at(config, &["base_url", "baseURL"])
-        .or_else(|| {
-            config
-                .get("config")
-                .and_then(|value| string_at(value, &["base_url", "baseURL"]))
-        })
-        .or_else(|| {
-            config
-                .get("config")
-                .and_then(Value::as_str)
-                .and_then(extract_toml_base_url)
-        })
-        .map(trim_trailing_slash)
-        .filter(|value| !value.is_empty())
+/// 地址和协议必须来自同一张表。导入时固定当前 profile 的生效值，
+/// 后续归一化和重新载入均按根级 model_provider 读取这份快照。
+fn selected_transport(
+    contents: &str,
+    direct_url: Option<String>,
+) -> Option<(String, Option<String>, String)> {
+    let mut config = crate::model_catalog::effective_config(contents).ok()?;
+    let active_profile = config.remove("profile").is_some();
+    let mut rewrite = active_profile || contents.starts_with('\u{feff}');
+    let (transport, fallback) = if let Some(providers) = config.get("model_providers") {
+        let providers = providers.as_table()?;
+        let id = match config.get("model_provider") {
+            Some(value) => value.as_str()?.trim(),
+            None if providers.len() == 1 => providers.keys().next()?,
+            None => return None,
+        };
+        if id.is_empty() {
+            return None;
+        }
+        let id = id.to_owned();
+        if config.get("model_provider").and_then(toml::Value::as_str) != Some(id.as_str()) {
+            config.insert("model_provider".into(), toml::Value::String(id.clone()));
+            rewrite = true;
+        }
+        let providers = config.get_mut("model_providers")?.as_table_mut()?;
+        // Codex++ 的 openai 传输还会查询 custom 表，避免借用源库中未选中的上游。
+        if id == "openai" && providers.remove("custom").is_some() {
+            rewrite = true;
+        }
+        (providers.get(&id)?.as_table()?, None)
+    } else {
+        (&config, direct_url)
+    };
+    let base_url = transport.get("base_url")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .or(fallback)?;
+    let wire_api = match transport.get("wire_api") {
+        Some(value) => Some(value.as_str()?.to_owned()),
+        None => None,
+    };
+    let snapshot = if rewrite { toml::to_string(&config).ok()? } else { contents.to_owned() };
+    Some((base_url, wire_api, snapshot))
 }
 
 fn extract_api_key(config: &Value) -> Option<String> {
@@ -526,40 +628,23 @@ fn extract_api_key(config: &Value) -> Option<String> {
     })
 }
 
-fn extract_protocol(config: &Value) -> RelayProtocol {
-    if let Some(api_format) = string_at(config, &["api_format", "apiFormat"]) {
-        if is_chat_protocol(&api_format) {
+fn extract_protocol(config: &Value, wire_api: Option<&str>, base_url: &str) -> RelayProtocol {
+    let format = string_at(config, &["api_format", "apiFormat"]);
+    for name in [format.as_deref(), wire_api].into_iter().flatten() {
+        if is_chat_protocol(name) {
             return RelayProtocol::ChatCompletions;
         }
-        // 导入源的 Codex 供应商允许把上游设为 Anthropic Messages，
-        // 导入时要保住协议，否则会退化成 Responses 直连并必然 404。
-        if is_anthropic_protocol(&api_format) {
+        if is_anthropic_protocol(name) {
             return RelayProtocol::AnthropicMessages;
         }
-    }
-    if let Some(wire_api) = config
-        .get("config")
-        .and_then(Value::as_str)
-        .and_then(extract_toml_wire_api)
-    {
-        if is_chat_protocol(&wire_api) {
-            return RelayProtocol::ChatCompletions;
+        if name.trim().eq_ignore_ascii_case("responses") {
+            return RelayProtocol::Responses;
         }
     }
-    if extract_base_url(config)
-        .map(|value| value.to_ascii_lowercase().ends_with("/chat/completions"))
-        .unwrap_or(false)
-    {
+    if base_url.to_ascii_lowercase().ends_with("/chat/completions") {
         return RelayProtocol::ChatCompletions;
     }
     RelayProtocol::Responses
-}
-
-fn extract_config_contents(config: &Value) -> Option<String> {
-    config
-        .get("config")
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 fn extract_auth_contents(config: &Value) -> Option<String> {
@@ -600,36 +685,6 @@ fn is_anthropic_protocol(value: &str) -> bool {
             | "claude"
             | "claude_messages"
     )
-}
-
-fn extract_toml_base_url(text: &str) -> Option<String> {
-    extract_toml_string_value(text, "base_url")
-}
-
-fn extract_toml_wire_api(text: &str) -> Option<String> {
-    extract_toml_string_value(text, "wire_api")
-}
-
-fn extract_toml_string_value(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(key) else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let quote = rest.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            continue;
-        }
-        let rest = &rest[quote.len_utf8()..];
-        let end = rest.find(quote)?;
-        return Some(rest[..end].to_string());
-    }
-    None
 }
 
 fn build_config_toml(base_url: &str, api_key: &str, protocol: RelayProtocol) -> String {
@@ -860,6 +915,91 @@ mod tests {
     }
 
     #[test]
+    fn selected_profile_survives_import_and_reload_without_borrowing_other_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cc-switch.db");
+        create_ccs_db(&db);
+        let config = "\u{feff}profile = 'work'\n\
+            model_provider = 'old'\n\
+            [profiles.work]\nmodel_provider = 'current'\nmodel = 'fixture'\n\
+            [model_providers.old]\nbase_url = 'https://old.invalid'\nwire_api = 'chat'\n\
+            [model_providers.current]\nbase_url = 'https://current.invalid/v1'\nwire_api = 'responses'\n";
+        insert_provider(&db, "one", "One", json!({
+            "config": config, "auth": {"OPENAI_API_KEY": "fixture"}
+        }), 1);
+        let source = resolve_codex_provider_source(db.to_str().unwrap()).unwrap();
+        assert_eq!(source.providers[0].base_url, "https://current.invalid/v1");
+        let store = crate::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let mut settings = store.load().unwrap();
+        import_providers_with_origins(&mut settings, &source, &Default::default()).unwrap();
+        store.save(&settings).unwrap();
+        let saved = store.load().unwrap();
+        let relay = saved.relay_profiles.iter().find(|r| r.id == "ccs-one").unwrap();
+        assert_eq!(crate::relay_config::relay_profile_base_url(relay), "https://current.invalid/v1");
+        assert_eq!(crate::relay_config::relay_profile_model(relay), "fixture");
+        assert_eq!(relay.protocol, RelayProtocol::Responses);
+    }
+
+    #[test]
+    fn ambiguous_and_broken_rows_do_not_replace_the_selected_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("custom.db");
+        create_ccs_db(&db);
+        let first = "[model_providers.a]\nbase_url='https://a.invalid'\nwire_api='chat'\n";
+        let both = format!("{first}[model_providers.b]\nbase_url='https://b.invalid'\n");
+        for (i, config) in [
+            first.to_owned(),
+            both.clone(),
+            format!("model_provider='missing'\n{first}"),
+            format!("model_provider='b'\n{both}"),
+            format!("profile='absent'\n{first}"),
+            format!("model_provider='b'\n{first}[model_providers.b]\nwire_api='chat'\n"),
+            format!("{first}[broken"),
+        ].into_iter().enumerate() {
+            insert_provider(&db, &i.to_string(), "Row", json!({"config": config}), i as i64);
+        }
+        let preview = preview_with_default(db.to_str().unwrap(), dir.path().join("default.db")).unwrap();
+        assert_eq!(preview.skipped, 5);
+        assert_eq!(preview.source.db_path, db);
+        let providers = &preview.source.providers;
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].protocol, RelayProtocol::ChatCompletions);
+        assert_eq!(providers[1].base_url, "https://b.invalid");
+        assert_eq!(providers[1].protocol, RelayProtocol::Responses);
+    }
+
+    #[test]
+    fn confirmation_checks_source_identity_credentials_and_entire_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom.db");
+        let default = dir.path().join("default.db");
+        let row = json!({"base_url": "https://one.invalid", "apiKey": "before"});
+        for db in [&custom, &default] {
+            create_ccs_db(db);
+            insert_provider(db, "same", "One", row.clone(), 1);
+        }
+        let read = || preview_with_default(custom.to_str().unwrap(), default.clone()).unwrap();
+        let revision = read().revision;
+        assert!(read().select(&revision, Some(&["same".into()])).is_ok());
+        assert!(read().select(&revision, Some(&["same".into(), "missing".into()])).is_err());
+        assert!(read().select(&revision, Some(&["same".into(), "same".into()])).is_err());
+        let old = dir.path().join("old.db");
+        std::fs::rename(&custom, &old).unwrap();
+        assert!(read().select(&revision, None).is_err());
+        let fallback = read().revision;
+        std::fs::copy(&old, &custom).unwrap();
+        assert!(read().select(&revision, None).is_err());
+        assert!(read().select(&fallback, None).is_err());
+        let new_revision = read().revision;
+        let conn = Connection::open(&custom).unwrap();
+        conn.execute(
+            "UPDATE providers SET settings_config = ?1",
+            [json!({"base_url": "https://one.invalid", "apiKey": "after"}).to_string()],
+        ).unwrap();
+        assert!(read().select(&new_revision, None).is_err());
+    }
+
+    #[test]
     fn resolved_source_prefers_a_valid_custom_database() {
         let dir = tempfile::tempdir().unwrap();
         let custom = dir.path().join("custom.db");
@@ -875,8 +1015,8 @@ mod tests {
         );
 
         let source =
-            resolve_codex_provider_source_with_default(&custom.to_string_lossy(), default.clone())
-                .unwrap();
+            preview_with_default(&custom.to_string_lossy(), default.clone())
+                .unwrap().source;
 
         assert_eq!(source.db_path, custom);
         assert_eq!(source.fallback_reason, None);
@@ -898,8 +1038,8 @@ mod tests {
         );
 
         let source =
-            resolve_codex_provider_source_with_default(&custom.to_string_lossy(), default.clone())
-                .unwrap();
+            preview_with_default(&custom.to_string_lossy(), default.clone())
+                .unwrap().source;
 
         assert_eq!(source.configured_db_path, custom.to_string_lossy());
         assert_eq!(source.db_path, default);
@@ -925,8 +1065,8 @@ mod tests {
         create_ccs_db(&default);
 
         let source =
-            resolve_codex_provider_source_with_default(&custom.to_string_lossy(), default.clone())
-                .unwrap();
+            preview_with_default(&custom.to_string_lossy(), default.clone())
+                .unwrap().source;
 
         assert_eq!(source.db_path, default);
         assert!(source.fallback_reason.is_some());

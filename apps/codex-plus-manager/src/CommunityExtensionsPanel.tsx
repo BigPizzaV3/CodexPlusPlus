@@ -53,6 +53,12 @@ export type Permissions = {
   routes: string[];
   preload?: string[];
   renderer: string[];
+  claudeRenderer?: string[];
+  claudeStyles?: string[];
+  claudeMethods?: string[];
+  claudeButtons?: string[];
+  claudeTools?: string[];
+  claudeEvents?: string[];
 };
 // channel 为 "local"：本机就是这个仓库的源码（自己写的、从这里发布的），不是从 GitHub 装的。
 type Installed = { version: string; tag: string | null; sha: string; fromDefaultBranch: boolean; channel?: Channel | "local" } | null;
@@ -76,7 +82,7 @@ type Entry = {
   preview?: string;
   screenshots?: string[];
   keywords: string[];
-  engine: number | string;
+  engine: number | string | null;
   compatible: boolean;
   permissions: Permissions;
   safetyProfile?: SafetyProfile;
@@ -116,7 +122,7 @@ export function request<T>(action: string, payload?: unknown): Promise<T> {
   return invoke<T>("extension_community_request", { action, payload: payload ?? null });
 }
 
-function engineWarning(engine: Entry["engine"]): string {
+function engineWarning(engine: NonNullable<Entry["engine"]>): string {
   return typeof engine === "number"
     ? tf("需要拓展 API v{0}，请先更新 Codex++", [engine])
     : tf("需要 Codex++ {0}，当前版本不兼容", [engine]);
@@ -176,7 +182,13 @@ function describePermissions(permissions: Permissions): PermissionLine[] {
   if (permissions.managerData?.length) lines.push({ risk: "medium", text: tf("读取管理器数据：{0}", [list(permissions.managerData)]) });
   for (const route of permissions.routes) lines.push({ risk: "medium", text: tf("本地路由 {0}", [route]) });
   if (permissions.preload?.length) lines.push({ risk: "medium", text: tf("页面最早期脚本 {0}：在 Codex 自己的脚本之前运行", [list(permissions.preload)]) });
+  if (permissions.claudeButtons?.length) lines.push({ risk: "medium", text: tf("Claude Code 按钮：{0}", [list(permissions.claudeButtons)]) });
+  if (permissions.claudeTools?.length) lines.push({ risk: "medium", text: tf("Claude Code 工具：{0}", [list(permissions.claudeTools)]) });
+  if (permissions.claudeEvents?.length) lines.push({ risk: "medium", text: tf("Claude Code 事件：{0}", [list(permissions.claudeEvents)]) });
+  if (permissions.claudeMethods?.length) lines.push({ risk: "medium", text: tf("Claude Desktop 页面可调用后台方法：{0}", [list(permissions.claudeMethods)]) });
   if (permissions.renderer.length) lines.push({ risk: "low", text: tf("在 Codex 页面里运行脚本：{0}", [permissions.renderer.join("、")]) });
+  if (permissions.claudeRenderer?.length) lines.push({ risk: "low", text: tf("在 Claude Desktop 页面里运行脚本：{0}", [list(permissions.claudeRenderer)]) });
+  if (permissions.claudeStyles?.length) lines.push({ risk: "low", text: tf("在 Claude Desktop 页面里加载样式：{0}", [list(permissions.claudeStyles)]) });
   return lines;
 }
 
@@ -380,7 +392,7 @@ export function CommunityExtensionsPanel({
     try {
       const result = await request<{ hooksAdded?: boolean; hooksError?: string | null }>("install", { token: target.token, enable, replace: target.conflict !== null });
       const parts = [enable ? t("拓展已安装并启用。") : t("拓展已安装，尚未启用，可在「本地拓展」里启用。")];
-      if (result.hooksError) parts.push(tf("Codex 钩子配置未能同步：{0}", [result.hooksError]));
+      if (result.hooksError) parts.push(tf("拓展资源同步未完成：{0}。修复后请热重载拓展重试。", [result.hooksError]));
       else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
       setNotice(`${target.name} ${target.tag ?? target.sha.slice(0, 7)}：${parts.join("")}`);
       await onInstalled();
@@ -429,7 +441,7 @@ export function CommunityExtensionsPanel({
       entry.version ? `v${entry.version}` : "",
       entry.license,
       entry.pushedAt ? tf("更新于 {0}", [entry.pushedAt.slice(0, 10)]) : "",
-      !entry.compatible ? engineWarning(entry.engine) : "",
+      !entry.compatible && entry.engine != null ? engineWarning(entry.engine) : "",
     ].filter(Boolean).join(" · ");
     const local = installedCards.find(entry);
     const safety = resolveSafetyProfile(entry.permissions, entry.safetyProfile);
@@ -673,7 +685,7 @@ export function CommunityExtensionsPanel({
         detail={detailInfo}
         onClose={() => setDetailEntry(null)}
       />
-      {prepared ? <InstallDialog initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {prepared ? <InstallDialog key={prepared.token} initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
       {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
       {remixTarget ? (
         <ExtensionRemixDialog

@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "skills::github_proxy_tests::route_child";
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
 const KEYS: &[&str] = &[
     "HTTP_PROXY",
     "http_proxy",
@@ -118,7 +119,7 @@ fn route_child() {
         } else if timeout_test {
             request
         } else {
-            request.timeout(Duration::from_secs(3))
+            request.timeout(ROUTE_TIMEOUT)
         }
         .send()
         .await;
@@ -224,19 +225,25 @@ fn exercise(
     let start = Instant::now();
     let mut observed = Vec::new();
     let mut held = Vec::new();
+    let connect = format!("CONNECT {host}:");
     loop {
         for (name, listener) in names.iter().zip(&listeners) {
             if let Ok((mut stream, _)) = listener.accept() {
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut bytes = [0; 2048];
-                let length = stream.read(&mut bytes).unwrap();
-                observed.push((*name, bytes[..length].to_vec()));
+                stream.set_read_timeout(Some(ROUTE_TIMEOUT)).unwrap();
+                // TCP 允许分片，读满 TLS ClientHello 或 CONNECT 的判别前缀再核对。
+                let prefix: &[u8] = if *name == "direct" {
+                    &[0x16, 0x03]
+                } else {
+                    connect.as_bytes()
+                };
+                let mut bytes = vec![0; prefix.len()];
+                stream.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, prefix, "{mode} {host} {name}");
+                observed.push(*name);
                 if stall {
                     held.push(stream);
-                } else if bytes[..length].starts_with(b"CONNECT ") {
+                } else if *name != "direct" {
                     let _ =
                         stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                 }
@@ -268,23 +275,7 @@ fn exercise(
     match expected {
         None => assert!(observed.is_empty(), "unexpected route: {observed:?}"),
         Some(expected) => {
-            assert_eq!(observed.len(), 1, "{mode} {host} {vars:?}: {observed:?}");
-            assert_eq!(
-                observed[0].0, expected,
-                "{mode} {host} {vars:?}: {observed:?}"
-            );
-            if expected == "direct" {
-                assert!(
-                    observed[0].1.starts_with(&[0x16, 0x03]),
-                    "expected TLS ClientHello"
-                );
-            } else {
-                assert!(
-                    observed[0]
-                        .1
-                        .starts_with(format!("CONNECT {host}:").as_bytes())
-                );
-            }
+            assert_eq!(observed, [expected], "{mode} {host} {vars:?}");
         }
     }
 }

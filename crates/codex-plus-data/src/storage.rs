@@ -1,20 +1,20 @@
 use crate::BackupStore;
 use crate::backup::BackupFileSource;
+pub(crate) use codex_plus_core::codex_sqlite::thread_updated_at_expression;
 use codex_plus_core::models::{DeleteResult, DeleteStatus, SessionRef};
+use codex_plus_core::session_retention_guard::SessionWriterLocks;
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 mod manual_delete;
 mod session_paging;
 mod usage_tail;
-use usage_tail::read_rollout_usage_tail;
 #[cfg(test)]
 mod usage_tail_tests;
 pub mod session_retention;
@@ -89,6 +89,17 @@ pub fn delete_local_from_paths(
     session: &SessionRef,
     codex_home: Option<&Path>,
 ) -> DeleteResult {
+    delete_selected_local_from_paths(db_paths, backup_store, session, codex_home, None)
+}
+
+/// 列表来源用于核对所选会话的写入范围，同一 ID 的受管副本仍一起删除、一起撤销。
+pub fn delete_selected_local_from_paths(
+    db_paths: impl IntoIterator<Item = PathBuf>,
+    backup_store: BackupStore,
+    session: &SessionRef,
+    codex_home: Option<&Path>,
+    selected_db: Option<&Path>,
+) -> DeleteResult {
     let paths = db_paths.into_iter().collect::<Vec<_>>();
     let primary = paths.first().cloned().unwrap_or_else(|| {
         codex_home.unwrap_or_else(|| Path::new(".")).join("state_5.sqlite")
@@ -96,7 +107,7 @@ pub fn delete_local_from_paths(
     let mut adapter = SQLiteStorageAdapter::new(primary, backup_store)
         .with_allowed_db_paths(paths.iter().cloned());
     adapter.codex_home = codex_home.map(Path::to_path_buf);
-    manual_delete::delete(&adapter, session, &paths, true)
+    manual_delete::delete(&adapter, session, &paths, selected_db, true)
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +179,8 @@ pub struct LocalSession {
     pub updated_at_ms: Option<i64>,
     pub rollout_path: String,
     pub db_path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -241,8 +254,19 @@ impl SQLiteStorageAdapter {
         lines.join("；")
     }
 
+    fn writer_locks(&self) -> anyhow::Result<SessionWriterLocks> {
+        let home = self.codex_home.clone().unwrap_or_else(|| crate::rollout::home_for_db(&self.db_path));
+        Ok(SessionWriterLocks::acquire(&home)?)
+    }
+
     pub fn delete_local(&self, session: &SessionRef) -> DeleteResult {
-        manual_delete::delete(self, session, std::slice::from_ref(&self.db_path), false)
+        manual_delete::delete(
+            self,
+            session,
+            std::slice::from_ref(&self.db_path),
+            Some(&self.db_path),
+            false,
+        )
     }
 
     pub fn list_local_sessions(&self) -> anyhow::Result<Vec<LocalSession>> {
@@ -295,8 +319,13 @@ impl SQLiteStorageAdapter {
     pub fn undo(&self, token: &str) -> DeleteResult {
         let result = (|| -> anyhow::Result<DeleteResult> {
             let _lifecycle = self.codex_home.as_deref().map(session_mutation_guard).transpose()?;
+            let mut writers = self.writer_locks()?;
             let _backup_lock = self.backup_store.lock_writes()?;
             let backups = undo_backups(&self.backup_store, token)?;
+            for backup in &backups {
+                let id = backup["session_id"].as_str().unwrap_or_default();
+                writers.lock_thread(&normalize_codex_thread_id(id))?;
+            }
             let session_id = backups[0]["session_id"].as_str().unwrap_or("").to_string();
             let mut protection = None;
             if let Some(home) = self.codex_home.as_deref() {
@@ -360,12 +389,22 @@ impl SQLiteStorageAdapter {
     ///
     /// `Unavailable` 里已经是可直接返回前端的失败对象：语义是「本地没有这个会话的
     /// 历史」，不是后端故障，所以不走 anyhow；真正的 IO / SQLite 故障走 Err。
-    fn codex_thread_rollout(&self, session: &SessionRef) -> anyhow::Result<CodexThreadRollout> {
+    fn codex_thread_rollout(
+        &self,
+        session: &SessionRef,
+        allowed_roots: Option<&[PathBuf]>,
+    ) -> anyhow::Result<CodexThreadRollout> {
         let thread_id = normalize_codex_thread_id(&session.session_id);
+        if session.host_id.as_deref().is_some_and(|host| host != "local") {
+            return Ok(CodexThreadRollout::Unavailable(json!({
+                "status": "failed", "session_id": thread_id, "message": "本地用量仅支持本机会话"
+            })));
+        }
         let mut errors = Vec::new();
         let mut missing = Vec::new();
+        let mut candidates = Vec::new();
         for candidate in &self.allowed_db_paths {
-            let lookup = (|| -> anyhow::Result<Option<String>> {
+            let lookup = (|| -> anyhow::Result<Option<(String, Option<i64>)>> {
                 match fs::metadata(candidate) {
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -379,80 +418,74 @@ impl SQLiteStorageAdapter {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
                 db.busy_timeout(std::time::Duration::from_millis(50))?;
-                // has_table 的兼容探测会把错误转为 false；先显式识别坏库/IO，避免误报无目标。
-                db.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))?;
-                if schema_kind(&db)? != Some(SchemaKind::CodexThreads)
-                    || !has_columns(&db, "threads", &["rollout_path"])?
-                {
+                let columns = table_columns(&db, "threads")?.into_iter().collect::<HashSet<_>>();
+                if !columns.contains("id") || !columns.contains("rollout_path") {
                     missing.push(format!(
                         "{}: unsupported local storage schema",
                         candidate.display()
                     ));
                     return Ok(None);
                 }
-                let path = db
+                let updated = thread_updated_at_expression(&columns);
+                let row = db
                     .query_row(
-                        "SELECT rollout_path FROM threads WHERE id = ?1",
+                        &format!("SELECT rollout_path, {updated} FROM threads WHERE id = ?1"),
                         [&thread_id],
-                        |row| row.get::<_, Option<String>>(0),
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?)),
                     )
-                    .optional()?
-                    .flatten();
-                if path.as_ref().is_none_or(|path| path.trim().is_empty()) {
+                    .optional()?;
+                let Some((Some(path), updated)) = row.filter(|(path, _)| {
+                    path.as_ref().is_some_and(|value| !value.trim().is_empty())
+                }) else {
                     missing.push(format!(
                         "{}: target thread or rollout path missing",
                         candidate.display()
                     ));
                     return Ok(None);
-                }
-                Ok(path)
+                };
+                Ok(Some((path, updated)))
             })();
-            let path = match lookup {
+            match lookup {
+                Ok(Some((path, updated))) => candidates.push((updated, candidate, path)),
+                Ok(None) => {}
+                Err(error) => errors.push(format!("{}: {error:#}", candidate.display())),
+            }
+        }
+        // 时间相同沿用候选库顺序。迁移遗留的误指路径不能覆盖其它库或本机的正确正文。
+        candidates.sort_by_key(|(updated, _, _)| std::cmp::Reverse(*updated));
+        for (_, db, raw) in candidates {
+            let home = self.codex_home.clone().unwrap_or_else(|| crate::rollout::home_for_db(db));
+            let path = match crate::rollout::recorded_path(Some(&home), &raw) {
                 Ok(Some(path)) => path,
-                Ok(None) => continue,
+                Ok(None) => {
+                    missing.push(format!("rollout file not found: {raw}"));
+                    continue;
+                }
                 Err(error) => {
-                    errors.push(format!("{}: {error:#}", candidate.display()));
+                    errors.push(format!("{raw}: {error}"));
                     continue;
                 }
             };
-            for view in std::iter::once(path.clone()).chain(wsl_path_alternative(&path)) {
-                let rollout = PathBuf::from(&view);
-                match fs::metadata(&rollout) {
-                    Ok(metadata) if metadata.is_file() => match File::open(&rollout) {
-                        Ok(_) => {
-                            return Ok(CodexThreadRollout::Ready {
-                                thread_id,
-                                rollout_path: view,
-                                rollout,
-                            });
-                        }
-                        Err(error) => errors.push(format!("{}: {error}", rollout.display())),
-                    },
-                    Ok(_) => {
-                        missing.push(format!("{}: rollout is not a file", candidate.display()))
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        missing.push(format!("rollout file not found: {view}"))
-                    }
-                    Err(error) => errors.push(format!("{}: {error}", rollout.display())),
-                }
+            if allowed_roots.is_some_and(|roots| {
+                !fs::canonicalize(&path).is_ok_and(|path| roots.iter().any(|root| path.starts_with(root)))
+            }) {
+                continue;
             }
+            match verified_rollout_file(&path, &thread_id) {
+                Ok(file) => return Ok(CodexThreadRollout::Ready { thread_id, rollout: path, file }),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        if let Some(id) = crate::whale_usage::normalize_session_id(&thread_id)
+            && let Some((rollout, file)) = remembered_session_rollout(self.session_rollout_roots(), &id)
+        {
+            return Ok(CodexThreadRollout::Ready { thread_id, rollout, file });
         }
         if !errors.is_empty() {
             anyhow::bail!(
                 "No readable rollout found for thread {thread_id}; candidate errors: {}",
                 errors.join("; ")
             );
-        }
-        if session.host_id.as_deref().is_none_or(|host| host == "local")
-            && let Some(id) = crate::whale_usage::normalize_session_id(&thread_id)
-            && let Some(rollout) = remembered_session_rollout(self.session_rollout_roots(), &id)
-        {
-            return Ok(CodexThreadRollout::Ready {
-                thread_id,
-                rollout_path: rollout.to_string_lossy().into_owned(),
-                rollout,
-            });
         }
         Ok(CodexThreadRollout::Unavailable(json!({
             "status": "failed", "session_id": thread_id,
@@ -467,22 +500,18 @@ impl SQLiteStorageAdapter {
             }
             value
         };
-        match self.codex_thread_rollout(session) {
+        match self.codex_thread_rollout(session, None) {
             Err(err) => with_history(json!({
                 "status": "failed",
                 "session_id": session.session_id,
                 "message": err.to_string(),
             })),
             Ok(CodexThreadRollout::Unavailable(value)) => with_history(value),
-            Ok(CodexThreadRollout::Ready {
-                thread_id,
-                rollout_path,
-                rollout,
-            }) => match read_rollout_usage_history(&rollout, &thread_id) {
+            Ok(CodexThreadRollout::Ready { thread_id, rollout, file }) => match read_rollout_usage_history(&rollout, file, &thread_id) {
                 Ok(history) => json!({
                     "status": "ok",
                     "session_id": thread_id,
-                    "rollout_path": rollout_path,
+                    "rollout_path": rollout.to_string_lossy(),
                     "history": history,
                 }),
                 Err(err) => with_history(json!({
@@ -507,22 +536,18 @@ impl SQLiteStorageAdapter {
             }
             value
         };
-        match self.codex_thread_rollout(session) {
+        match self.codex_thread_rollout(session, None) {
             Err(err) => with_events(json!({
                 "status": "failed",
                 "session_id": session.session_id,
                 "message": err.to_string(),
             })),
             Ok(CodexThreadRollout::Unavailable(value)) => with_events(value),
-            Ok(CodexThreadRollout::Ready {
-                thread_id,
-                rollout_path,
-                rollout,
-            }) => match read_rollout_usage_tail(&rollout) {
+            Ok(CodexThreadRollout::Ready { thread_id, rollout, file }) => match usage_tail::read_rollout_usage_tail(&rollout, file) {
                 Ok(events) => json!({
                     "status": "ok",
                     "session_id": thread_id,
-                    "rollout_path": rollout_path,
+                    "rollout_path": rollout.to_string_lossy(),
                     "events": events,
                 }),
                 Err(err) => with_events(json!({
@@ -534,56 +559,47 @@ impl SQLiteStorageAdapter {
         }
     }
 
+    fn usage_home(&self) -> PathBuf {
+        self.codex_home.clone().unwrap_or_else(|| crate::rollout::home_for_db(&self.db_path))
+    }
+
     fn session_rollout_roots(&self) -> Vec<PathBuf> {
-        let Some(home) = self
-            .codex_home
-            .as_deref()
-            .or_else(|| self.db_path.parent())
-        else {
-            return Vec::new();
-        };
+        let home = self.usage_home();
         ["sessions", "archived_sessions"]
             .iter()
-            .filter_map(|name| fs::canonicalize(home.join(name)).ok())
+            .map(|name| home.join(name))
+            .filter(|root| !root.is_symlink())
+            .filter_map(|root| fs::canonicalize(root).ok())
             .collect()
     }
 
     /// 小鲸鱼只接受会话 UUID；路径来自只读数据库或受限会话目录，不接受前端路径。
     pub(crate) fn whale_rollout_path(&self, thread_id: &str) -> Option<PathBuf> {
-        crate::whale_usage::normalize_session_id(thread_id)?;
+        let id = crate::whale_usage::normalize_session_id(thread_id)?;
+        let session = SessionRef::new(id, "").ok()?;
         let roots = self.session_rollout_roots();
-        let allowed = |path: &Path| -> Option<PathBuf> {
-            let path = fs::canonicalize(path).ok()?;
-            (path.is_file()
-                && path.extension().is_some_and(|ext| ext == "jsonl")
-                && roots.iter().any(|root| path.starts_with(root)))
-            .then_some(path)
-        };
-        for db_path in &self.allowed_db_paths {
-            let Ok(db) = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) else {
-                continue;
-            };
-            let _ = db.busy_timeout(std::time::Duration::from_millis(50));
-            let path = db.query_row(
-                "SELECT rollout_path FROM threads WHERE id = ?1",
-                [thread_id],
-                |row| row.get::<_, Option<String>>(0),
-            );
-            if let Ok(Some(path)) = path {
-                if let Some(path) = allowed(Path::new(&path)) {
-                    return Some(path);
-                }
-                if let Some(alternative) = wsl_path_alternative(&path) {
-                    if let Some(path) = allowed(Path::new(&alternative)) {
-                        return Some(path);
-                    }
-                }
+        match self.codex_thread_rollout(&session, Some(&roots)).ok()? {
+            CodexThreadRollout::Ready { rollout, .. } => fs::canonicalize(rollout).ok(),
+            CodexThreadRollout::Unavailable(_) => None,
+        }
+    }
+
+    pub(crate) fn prepare_whale_stream(
+        &self,
+        stream: &mut crate::whale_usage::UsageStream,
+        id: &str,
+        leaf: &Path,
+    ) -> anyhow::Result<bool> {
+        let home = fs::canonicalize(self.usage_home())?;
+        let reset = stream.prepare(id, leaf, || crate::rollout::resolve_history(&home, id, leaf))?;
+        if stream.parents().next().is_some() {
+            // 即使各片内容没变，迁移也可能新增其它会话对同一父片的登记。
+            let owners = crate::rollout::RegistrationIndex::cached_in(&home, &self.allowed_db_paths)?;
+            for path in stream.parents().chain(std::iter::once(leaf)) {
+                owners.verify(&home, id, path)?;
             }
         }
-        find_session_rollout(roots, thread_id, |_| true)
+        Ok(reset)
     }
 
     fn add_thread_sidebar_backups(
@@ -622,18 +638,6 @@ fn optional_column_expression<'a>(
     }
 }
 
-pub(crate) fn thread_updated_at_expression(columns: &HashSet<String>) -> &'static str {
-    if columns.contains("updated_at_ms") {
-        "updated_at_ms"
-    } else if columns.contains("updated_at") {
-        "updated_at * 1000"
-    } else if columns.contains("created_at_ms") {
-        "created_at_ms"
-    } else {
-        "NULL"
-    }
-}
-
 fn failed(session_id: &str, message: String) -> DeleteResult {
     DeleteResult {
         status: DeleteStatus::Failed,
@@ -644,13 +648,19 @@ fn failed(session_id: &str, message: String) -> DeleteResult {
     }
 }
 
+fn verified_rollout_file(path: &Path, thread_id: &str) -> anyhow::Result<fs::File> {
+    let mut file = fs::File::open(path)?;
+    crate::rollout::checked_file_header(path, thread_id, &mut file)?;
+    Ok(file)
+}
+
 // API 模式可能没有 threads 行。只遍历标准目录，限制深度及条目数，不跟随目录项中的符号链接。
 fn find_session_rollout(
-    roots: Vec<PathBuf>,
+    roots: &[PathBuf],
     thread_id: &str,
-    accept: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, fs::File)> {
     let suffix = format!("-{thread_id}.jsonl");
+    let compressed = format!("{suffix}.zst");
     let mut pending: Vec<_> = roots.iter().rev().map(|root| (root.clone(), 0)).collect();
     let mut budget = 8192usize;
     while let Some((dir, depth)) = pending.pop() {
@@ -669,12 +679,13 @@ fn find_session_rollout(
             if kind.is_dir() && depth < 3 {
                 pending.push((entry.path(), depth + 1));
             } else if kind.is_file()
-                && entry.file_name().to_string_lossy().ends_with(&suffix)
+                && (entry.file_name().to_string_lossy().ends_with(&suffix)
+                    || entry.file_name().to_string_lossy().ends_with(&compressed))
                 && let Ok(path) = fs::canonicalize(entry.path())
                 && roots.iter().any(|root| path.starts_with(root))
-                && accept(&path)
+                && let Ok(file) = verified_rollout_file(&path, thread_id)
             {
-                return Some(path);
+                return Some((path, file));
             }
         }
     }
@@ -686,7 +697,7 @@ fn find_session_rollout(
 /// 用量状态栏每一两秒问一次，不记的话每次都要重新遍历会话目录。
 /// 记住的路径每次仍核对文件头：文件被删、挪走或换成别的会话后重新查找。
 /// 没找到的不记，会话稍后落盘就能找到。
-fn remembered_session_rollout(roots: Vec<PathBuf>, thread_id: &str) -> Option<PathBuf> {
+fn remembered_session_rollout(roots: Vec<PathBuf>, thread_id: &str) -> Option<(PathBuf, fs::File)> {
     type Found = std::collections::BTreeMap<(Vec<PathBuf>, String), PathBuf>;
     static FOUND: std::sync::Mutex<Found> = std::sync::Mutex::new(Found::new());
     const LIMIT: usize = 256;
@@ -697,16 +708,15 @@ fn remembered_session_rollout(roots: Vec<PathBuf>, thread_id: &str) -> Option<Pa
         .get(&key)
         .cloned();
     if let Some(path) = remembered
-        && rollout_header_matches(&path, thread_id)
+        && fs::canonicalize(&path).is_ok_and(|current| current == path)
+        && let Ok(file) = verified_rollout_file(&path, thread_id)
     {
-        return Some(path);
+        return Some((path, file));
     }
-    let found = find_session_rollout(key.0.clone(), thread_id, |path| {
-        rollout_header_matches(path, thread_id)
-    });
+    let found = find_session_rollout(&key.0, thread_id);
     let mut cache = FOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     match &found {
-        Some(path) => {
+        Some((path, _)) => {
             if cache.len() >= LIMIT {
                 cache.clear();
             }
@@ -719,32 +729,8 @@ fn remembered_session_rollout(roots: Vec<PathBuf>, thread_id: &str) -> Option<Pa
     found
 }
 
-fn rollout_header_matches(path: &Path, thread_id: &str) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let mut line = Vec::new();
-    if BufReader::new(file.take(512 * 1024))
-        .read_until(b'\n', &mut line)
-        .is_err()
-    {
-        return false;
-    }
-    let Ok(header) = serde_json::from_slice::<Value>(&line) else {
-        return false;
-    };
-    header["type"] == "session_meta"
-        && header["payload"]["id"]
-            .as_str()
-            .or_else(|| header["payload"]["session_id"].as_str())
-            .and_then(crate::whale_usage::normalize_session_id)
-            .as_deref()
-            == Some(thread_id)
-}
-
-fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str) -> anyhow::Result<Vec<Value>> {
-    let file = File::open(rollout_path)?;
-    let reader = BufReader::new(file);
+fn read_rollout_usage_history(rollout_path: &Path, file: fs::File, thread_id: &str) -> anyhow::Result<Vec<Value>> {
+    let reader = crate::rollout::reader_from(rollout_path, file)?;
     let mut current_turn_id = String::new();
     let mut history = Vec::new();
 
@@ -847,8 +833,8 @@ fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str) -> anyhow::R
 enum CodexThreadRollout {
     Ready {
         thread_id: String,
-        rollout_path: String,
         rollout: PathBuf,
+        file: fs::File,
     },
     /// 已经可以当作路由返回值的失败对象（本地没有这个会话的历史）。
     Unavailable(Value),
@@ -1270,11 +1256,10 @@ fn restore_rows(db: &Connection, tables: &Map<String, Value>) -> anyhow::Result<
         .iter()
         .filter(|(table, _)| !table.starts_with("__"))
         .collect::<Vec<_>>();
-    ordered.sort_by_key(|(table, _)| {
-        !matches!(
-            table.as_str(),
-            "threads" | "sessions" | "automation_runs" | "thread_turns"
-        )
+    ordered.sort_by_key(|(table, _)| match table.as_str() {
+        "threads" | "sessions" | "thread_turns" => 0,
+        "automation_runs" => 1,
+        _ => 2,
     });
     for (table, rows) in ordered {
         let rows = rows
@@ -1676,10 +1661,32 @@ fn detect_file_restore_conflicts(
         return Ok(());
     };
     let token = backup["token"].as_str().unwrap_or("");
-    let allowed_paths = allowed_backup_file_paths(backup["tables"].as_object().unwrap());
+    verify_backup_file_owners(
+        backup_store,
+        home,
+        token,
+        backup["session_id"].as_str().unwrap(),
+        backup["tables"].as_object().unwrap(),
+        files,
+    )?;
+    for file in files {
+        backup_store.validate_file_backup(token, file)?;
+        restored_file_matches(backup_store, file)?;
+    }
+    Ok(())
+}
+
+fn verify_backup_file_owners(
+    backup_store: &BackupStore,
+    home: Option<&Path>,
+    token: &str,
+    id: &str,
+    tables: &Map<String, Value>,
+    files: &[Value],
+) -> anyhow::Result<()> {
+    let allowed_paths = allowed_backup_file_paths(tables);
     for file in files {
         let path = Path::new(file["path"].as_str().unwrap());
-        backup_store.validate_file_backup(token, file)?;
         let recorded = allowed_paths.iter().any(|raw| {
             let source = Path::new(raw);
             path == source || home.is_some_and(|root| path == root.join(source))
@@ -1704,13 +1711,8 @@ fn detect_file_restore_conflicts(
                 path.display()
             );
             crate::retention_state::checked_entry(path, false)?;
-            backup_store.verify_rollout_blob(
-                token,
-                file,
-                backup["session_id"].as_str().unwrap(),
-            )?;
+            backup_store.verify_rollout_blob(token, file, id, in_place_compression)?;
         }
-        restored_file_matches(backup_store, file)?;
     }
     Ok(())
 }
@@ -1874,6 +1876,38 @@ fn delete_codex_thread_related_rows(
     Ok(())
 }
 
+/// 其他库可能仍登记归档前的路径。只为可能共享目标的失效登记做目录搜索，
+/// 其余历史依赖由下方统一遍历 sessions 和 archived_sessions 检查。
+fn manual_reference_path(
+    home: Option<&Path>,
+    owner: &str,
+    raw: &str,
+    target_id: &str,
+    sources: &[BackupFileSource],
+) -> anyhow::Result<Option<PathBuf>> {
+    use crate::rollout;
+
+    if let Some(path) = rollout::recorded_path(home, raw)? {
+        return Ok(Some(path));
+    }
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    let recorded = Path::new(raw);
+    let physical = rollout::physical_id(recorded);
+    let alternate = rollout::alternate_compression_path(recorded);
+    let owner = owner.strip_prefix("local:").unwrap_or(owner);
+    if owner == target_id || sources.iter().any(|source| {
+        let name = source.path.file_name();
+        name == recorded.file_name()
+            || name == alternate.as_deref().and_then(Path::file_name)
+            || physical.is_some() && rollout::physical_id(&source.path) == physical
+    }) {
+        return rollout::discover(home, owner, Some(recorded));
+    }
+    Ok(None)
+}
+
 /// 检查目标会话或其 rollout 文件是否仍被其他本地会话通过 `history_base` 直接或间接引用（#3390）。
 ///
 /// 命中时返回引用方的标识，供手动删除与自动清理在备份和删除前直接拒绝，
@@ -1952,7 +1986,9 @@ fn find_history_base_dependent(
                 }
                 continue;
             }
-            if let Some(candidate) = crate::rollout::recorded_path(codex_home, raw_path)? {
+            if let Some(candidate) =
+                manual_reference_path(codex_home, &other_id, raw_path, thread_id, file_sources)?
+            {
                 let key = canonical_or_raw(&candidate);
                 if target_paths.contains(&key) {
                     return Ok(Some(other_id));
@@ -1984,6 +2020,12 @@ fn find_history_base_dependent(
     let mut direct_edges: Vec<(String, uuid::Uuid)> = Vec::new();
     for (db_id, path) in &candidates {
         let Some((meta_id, history_base)) = history_scan_meta(path, intent)? else {
+            anyhow::ensure!(
+                rollout_uuid_from_path(path).is_none()
+                    && db_id.as_deref().is_none_or(|id| uuid::Uuid::parse_str(id).is_err()),
+                "cannot verify rollout history dependencies: {}",
+                path.display()
+            );
             continue;
         };
         if intent == DeleteIntent::Retention && meta_id.is_some_and(|id| targets.contains(&id)) {
@@ -2084,37 +2126,7 @@ fn rollout_uuid_from_path(path: &Path) -> Option<uuid::Uuid> {
     crate::rollout::physical_id(path)
 }
 
-/// `/mnt/<盘符>/...` 与 `<盘符>:/...` 两种路径视角互转（issue #162）。
-///
-/// WSL 把 Windows 盘符挂载在 `/mnt/<盘符>` 下：同一文件在 WSL 侧写作
-/// `/mnt/c/Users/a.jsonl`，在 Windows 侧写作 `C:/Users/a.jsonl`（或反斜杠）。
-/// 只做字符串形式转换，不保证目标存在；路径不属于这两种形式时返回 None。
-///
-/// `pub(crate)`：会话修复（provider_sync）也要按同一套视角回退，见 issue #1424。
-pub(crate) fn wsl_path_alternative(path: &str) -> Option<String> {
-    let normalized = path.replace('\\', "/");
-    if let Some(rest) = normalized.strip_prefix("/mnt/") {
-        let rest_bytes = rest.as_bytes();
-        if rest_bytes.len() > 1
-            && rest_bytes[0].is_ascii_alphabetic()
-            && rest_bytes[1] == b'/'
-            && rest.len() > 2
-        {
-            // 前两个字节是 ASCII，切片安全
-            let tail = &rest[2..];
-            let drive = rest_bytes[0].to_ascii_uppercase() as char;
-            return Some(format!("{drive}:/{tail}"));
-        }
-        return None;
-    }
-    let bytes = normalized.as_bytes();
-    if bytes.len() > 3 && bytes[1] == b':' && bytes[2] == b'/' && bytes[0].is_ascii_alphabetic() {
-        let drive = bytes[0].to_ascii_lowercase() as char;
-        let tail = &normalized[3..];
-        return Some(format!("/mnt/{drive}/{tail}"));
-    }
-    None
-}
+pub(crate) use codex_plus_core::rollout_history::wsl_path_alternative;
 
 fn sql_value_to_json(value: ValueRef<'_>) -> Value {
     match value {

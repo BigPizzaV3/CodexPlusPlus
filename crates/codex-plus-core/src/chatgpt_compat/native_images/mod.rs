@@ -161,10 +161,6 @@ pub(super) fn candidate(method: &str, path: &str, body: &[u8]) -> bool {
         _ => false,
     }
 }
-#[cfg(any(test, debug_assertions))]
-pub(super) fn diagnostic_flags(body: &[u8]) -> Value {
-    request::diagnostic_flags(&parse(body))
-}
 
 pub(super) fn upload_headers(headers: &str) -> bool {
     let mut words = headers.lines().next().unwrap_or_default().split_whitespace();

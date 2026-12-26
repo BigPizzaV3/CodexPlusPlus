@@ -892,7 +892,7 @@ impl JiajiaBridge {
     }
 
     fn is_owner(&self, peer: &str) -> bool {
-        self.owner.as_deref() == Some(peer)
+        self.owner.as_deref() == Some(peer) && self.outbound.owner_allowed(peer)
     }
 
     fn save(&self, state: &BridgeState) {
@@ -1175,12 +1175,6 @@ impl JiajiaBridge {
             }
         }
         Inbound::Handled
-    }
-
-    #[cfg(test)]
-    fn change_direct_model(&self, peer: &str, key: &str, arg: &str, catalog: &Value) -> anyhow::Result<String> {
-        let change = super::controls::model_change(key, arg, catalog)?;
-        self.change_direct_model_change(peer, &change, catalog)
     }
 
     /// 若只换模型回退到默认档位且新模型未声明 defaultReasoningEffort，
@@ -1653,6 +1647,9 @@ impl JiajiaBridge {
     async fn deliver_with(&self, kind: Kind, text: String, card: Option<u64>, watch_card: Option<CardKey>, thread: Option<&str>, focus_only: bool) {
         let Some(owner) = self.owner.clone() else { return };
         let _sending = self.push_lock.lock().await;
+        if !self.outbound.refresh_owner_allowed(&owner) {
+            return;
+        }
         let allowed = |inner: &Inner| {
             if focus_only {
                 inner.synced_thread(&owner).is_some_and(|watch| Some(watch.thread_id.as_str()) == thread)

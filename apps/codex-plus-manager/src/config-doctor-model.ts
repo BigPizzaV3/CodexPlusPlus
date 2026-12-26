@@ -45,13 +45,21 @@ export type DoctorSources = { current: CurrentSource; local: LocalSource };
 export type DoctorPreset = { id: string; label: string; baseUrl: string; model: string; needsKey: boolean; note: string; docsUrl: string };
 
 /** `status` / `save` 的返回：设置、预设与来源探测结果。`status` 非 ok 时按失败处理。 */
-export type DoctorState = { status?: string; message: string; settings: DoctorSettings; presets: DoctorPreset[]; sources: DoctorSources };
+export type DoctorState = { status?: string; message: string; revision: string; settings: DoctorSettings; presets: DoctorPreset[]; sources: DoctorSources };
 
 /** `run` 的返回：本地结论 + 汇总 + AI 报告。 */
 export type DoctorReport = { findings: Finding[]; summary: Summary; ai: AiReport; checkedAt: string };
 
-/** 表单里的接入配置草稿；`apiKey` 为空表示保存时不改动已存的 Key。 */
-export type SettingsDraft = { enabled: boolean; source: DoctorSource; baseUrl: string; model: string; apiKey: string };
+/** 同地址留空沿用原值，明确清除时才提交空串。 */
+export type SettingsDraft = {
+  enabled: boolean;
+  source: DoctorSource;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  clearApiKey?: boolean;
+  expectedRevision?: string;
+};
 
 /** 分组顺序：先错误，再警告，最后提示。 */
 export const FINDING_LEVELS: FindingLevel[] = ["error", "warn", "info"];
@@ -196,8 +204,9 @@ export function ollamaDocsUrl(presets: DoctorPreset[]): string {
 }
 
 /** 从后端设置生成表单草稿；Key 只回显掩码，草稿里留空。 */
-export function draftFromSettings(settings: DoctorSettings): SettingsDraft {
+export function draftFromSettings(settings: DoctorSettings, revision?: string): SettingsDraft {
   return {
+    ...(revision ? { expectedRevision: revision } : {}),
     enabled: settings.enabled,
     source: normalizeSource(settings.source),
     baseUrl: settings.baseUrl,
@@ -206,17 +215,25 @@ export function draftFromSettings(settings: DoctorSettings): SettingsDraft {
   };
 }
 
-/** 保存时提交的字段：带上来源；Key 留空就不提交，避免用空串清掉已存的 Key。 */
-export function savedPayload(draft: SettingsDraft): { enabled: boolean; source: DoctorSource; baseUrl: string; model: string; apiKey?: string } {
-  const payload: { enabled: boolean; source: DoctorSource; baseUrl: string; model: string; apiKey?: string } = {
+export function sameDoctorEndpoint(first: string, second: string): boolean {
+  return first.trim().replace(/\/+$/, "") === second.trim().replace(/\/+$/, "");
+}
+
+export function updateDoctorEndpoint(draft: SettingsDraft, baseUrl: string): SettingsDraft {
+  const apiKey = sameDoctorEndpoint(draft.baseUrl, baseUrl) ? draft.apiKey : "";
+  return { ...draft, baseUrl, apiKey };
+}
+
+export function savedPayload(draft: SettingsDraft) {
+  const apiKey = draft.apiKey.trim();
+  return {
     enabled: draft.enabled,
     source: normalizeSource(draft.source),
     baseUrl: draft.baseUrl.trim(),
     model: draft.model.trim(),
+    ...(draft.expectedRevision ? { expectedRevision: draft.expectedRevision } : {}),
+    ...(apiKey || draft.clearApiKey ? { apiKey } : {}),
   };
-  const apiKey = draft.apiKey.trim();
-  if (apiKey) payload.apiKey = apiKey;
-  return payload;
 }
 
 /** AI 深度体检能不能点：已启用；只有自定义来源要求 Base URL 与模型都填好（复用当前供应商 / 本机模型零配置）。 */

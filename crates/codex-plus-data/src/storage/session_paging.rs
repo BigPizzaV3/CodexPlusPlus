@@ -531,8 +531,14 @@ impl LocalSessionPager {
             }
             load_details(ids_by_db, &mut page.errors)
         });
-        for (_, id, group_index) in selected {
+        let writable = codex_home.map(|home| {
+            codex_plus_core::codex_sqlite::writable_session_db_paths_for_candidates(home, paths)
+        });
+        for (source, id, group_index) in selected {
             if let Some(mut session) = details.remove(id) {
+                session.read_only = writable
+                    .as_ref()
+                    .is_some_and(|dbs| !dbs.contains(&paths[source]));
                 session.source_group_key = Some(page.source_groups[group_index].key.clone());
                 page.sessions.push(session);
             }
@@ -567,6 +573,7 @@ pub(super) fn read_session(row: &Row<'_>, path: &Path) -> rusqlite::Result<Local
         updated_at_ms: row.get(5)?,
         rollout_path: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
         db_path: path.to_string_lossy().into_owned(),
+        read_only: false,
         source: row.get(7).ok(),
         originator: row.get(8).ok(),
         source_group_key: None,

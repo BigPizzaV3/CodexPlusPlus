@@ -3087,9 +3087,28 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     assert!(script.contains("return deleteUncreatedSession(row, button);"));
     assert!(script.contains("function uncreatedSessionActionFromRow(row)"));
     // 会话切换后历史容器上的 conversation id、以及 26.1215 行转正时的 archive thread id 都会变，观察器要跟着重扫（#3126 / #3900）。
-    assert!(script.contains(
-        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"data-sidebar-archive-thread-id\", \"href\", \"data-above-composer-conversation-id\", \"data-rail-home-visit\", \"data-app-shell-active-page\"]"
-    ));
+    let attributes = script
+        .split_once("window.__codexSessionDeleteObserver?.observe(")
+        .unwrap()
+        .1
+        .split_once("attributeFilter: [")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    for name in [
+        "data-app-action-sidebar-thread-id",
+        "data-app-action-sidebar-thread-host-id",
+        "data-sidebar-archive-thread-id",
+        "href",
+        "data-above-composer-conversation-id",
+        "data-rail-home-visit",
+        "data-app-shell-active-page",
+        "data-tab-id",
+    ] {
+        assert!(attributes.contains(&format!("\"{name}\"")), "{name}");
+    }
 
     let cases = run_session_ref_contract_harness();
     assert_eq!(
@@ -3393,7 +3412,7 @@ fn injection_script_moves_export_and_project_move_into_more_menu() {
     );
     // 导出是内置拓展「Markdown 导出」注册的菜单项（会话行操作），由宿主画进「…」菜单。
     assert!(script.contains("id: \"markdown-export\","));
-    assert!(script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton)"));
+    assert!(script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items)"));
     assert!(!script.contains("createSessionMoreMenuItem(\"移动\""));
     assert!(script.contains("group.appendChild(moreButton)"));
     assert!(script.contains("installMoreButtonEvents(row, moreButton, openMoreMenu)"));
@@ -3445,7 +3464,7 @@ fn injection_script_unlocks_custom_model_catalog() {
     assert!(script.contains("loadAppServerRequestCandidates"));
     assert!(script.contains("appServerFallbackAssetUrls"));
     assert!(script.contains("collectAppServerRequestCandidatesFromModule"));
-    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"51\""));
+    assert!(script.contains("codexAppServerModelRequestPatchVersion = \"52\""));
 
     assert!(script.contains("list-models-for-host"));
     assert!(script.contains("appServerModelRequestMethod"));
@@ -3507,6 +3526,7 @@ const codexPlusModelUnlockEnabled = () => true;
 const codexPlusBackendSettingsLoaded = true;
 const codexModelCatalogRuntime = {{}};
 const codexPlusModelCollectionSnapshots = new WeakMap();
+const codexPlusModelDescriptorOrigins = new WeakMap();
 const codexPlusModelDefaultSnapshots = new WeakMap();
 {function_source}
 
@@ -5487,6 +5507,46 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
     assert!(contents.contains("bridge.resolve_start"));
     assert!(contents.contains("bridge.resolve_ok"));
     codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+}
+
+#[tokio::test]
+async fn install_bridge_isolates_preload_syntax_errors_before_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let broken = root.path().join("broken.js");
+    let working = root.path().join("working.js");
+    std::fs::write(&broken, "const broken = ;").unwrap();
+    std::fs::write(&working, "window.good = codexPlusPreload.id;").unwrap();
+    let scripts = codex_plus_core::extension_launch::preload_document_scripts(&[
+        ("user:broken".into(), "broken".into(), json!({}), vec![broken]),
+        ("user:working".into(), "working".into(), json!({}), vec![working]),
+    ]);
+    let (url, finished) = spawn_cdp_server(|mut socket| async move {
+        acknowledge_bridge_install(&mut socket).await;
+        for broken in [true, false] {
+            let compile = recv_json(&mut socket).await;
+            assert_eq!(compile["method"], "Runtime.compileScript");
+            assert_eq!(compile["params"]["persistScript"], false);
+            let result = if broken { json!({"exceptionDetails":{"text":"SyntaxError"}}) } else { json!({}) };
+            send_json(&mut socket, json!({"id":compile["id"], "result":result})).await;
+            let add = recv_json(&mut socket).await;
+            assert_eq!(add["method"], "Page.addScriptToEvaluateOnNewDocument");
+            let source = add["params"]["source"].as_str().unwrap();
+            assert!(!source.contains("new Function"));
+            assert!(!source.contains("const broken = ;"));
+            if broken {
+                assert!(source.contains("user:broken") && source.contains("__codexPlusPreloadErrors"));
+            } else {
+                assert!(source.contains("window.good = codexPlusPreload.id;"));
+            }
+            send_json(&mut socket, json!({"id":add["id"], "result":{}})).await;
+            let evaluate = recv_json(&mut socket).await;
+            assert_eq!(evaluate["method"], "Runtime.evaluate");
+            assert_eq!(evaluate["params"]["expression"], source);
+            send_json(&mut socket, json!({"id":evaluate["id"], "result":{}})).await;
+        }
+    }).await;
+    install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts).await.unwrap();
+    finished.await.unwrap();
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 use super::key_pool::{self, KeyRef, KeySlot};
-use super::route;
+use super::{pipeline, route};
 use super::store::{GatewayProvider, GatewaySettings, GatewayStore};
 use crate::protocol_proxy::{self, UpstreamProxyResponse, UpstreamWireApi};
 use crate::request_log::RequestTrace;
@@ -355,11 +355,22 @@ impl<'a> References<'a> {
     }
 }
 
-async fn open_bound(gateway: &GatewaySettings, owner: Target<'_>, request: &mut Value) -> Result<Opened> {
+async fn open_bound(
+    gateway: &GatewaySettings,
+    owner: Target<'_>,
+    request: &mut Value,
+    live_request_id: Option<&str>,
+) -> Result<Opened> {
     let invalid = (400, "文件绑定的供应商和 Key 无法使用指定的 Responses 模型，未改派");
     let model = request["model"].as_str().filter(|m| !m.trim().is_empty()).ok_or(invalid)?;
     let plan = route::preview_plan_for_request(gateway, &ToolId::Codex, model, None, request).map_err(|_| invalid)?;
-    let candidate = plan.candidates.iter().find(|c| c.key == owner.key).ok_or(invalid)?;
+    let candidate = plan.candidates.iter().find(|c| c.key == owner.key).ok_or_else(|| {
+        if plan.waiting.iter().any(|waiting| waiting.candidate.key == owner.key) {
+            UNAVAILABLE
+        } else {
+            invalid
+        }
+    })?;
     if candidate.relay.protocol != RelayProtocol::Responses {
         return Err(invalid);
     }
@@ -372,14 +383,27 @@ async fn open_bound(gateway: &GatewaySettings, owner: Target<'_>, request: &mut 
         ..Default::default()
     };
     request["model"] = Value::String(candidate.upstream_model.clone());
+    if let Some(limit) = candidate.max_output_tokens.filter(|limit| *limit > 0) {
+        request["max_output_tokens"] = json!(super::responses_max_output_tokens(limit));
+    }
     trace.bind_upstream_model(request);
     let builder = owner.request(reqwest::Method::POST, "/responses")?.json(request);
-    let slot = owner.acquire()?;
+    let started = Instant::now();
+    let slot = key_pool::try_acquire_for(
+        &candidate.key, &candidate.upstream_model, candidate.limits, plan.dispatch_policy, started,
+    ).map_err(|_| UNAVAILABLE)?;
     trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
+    if let Some(id) = live_request_id {
+        let account = super::credentials::account_fingerprint(&candidate.relay);
+        crate::request_log::publish_gateway_attempt(id, &trace, request["stream"] == true, account.as_deref());
+    }
     let response = match protocol_proxy::model_response_header_timeout(request["stream"] == true) {
-        Some(timeout) => tokio::time::timeout(timeout, builder.send()).await.map_err(|_| NETWORK)?,
-        None => builder.send().await,
-    }.map_err(|_| NETWORK)?;
+        Some(timeout) => tokio::time::timeout(timeout, builder.send()).await.ok().and_then(std::result::Result::ok),
+        None => builder.send().await.ok(),
+    }.ok_or_else(|| {
+        pipeline::record_candidate_failure(candidate, &key_pool::FailureClass::ServerError, plan.disable_on_auth_error);
+        NETWORK
+    })?;
     if response.status().is_redirection() {
         return Err((502, "文件引用不允许上游重定向"));
     }
@@ -394,6 +418,16 @@ async fn open_bound(gateway: &GatewaySettings, owner: Target<'_>, request: &mut 
         && headers.get("x-codexplus-compaction-usage").is_none_or(|value| value != "reported");
     opened.request_trace = Some(trace);
     opened.response = Some(response);
+    if !opened.is_success() {
+        let class = pipeline::buffer_failure(&mut opened).await;
+        pipeline::record_candidate_failure(candidate, &class, plan.disable_on_auth_error);
+        return Ok((opened, None));
+    }
+    if opened.is_stream && let Some(id) = live_request_id {
+        pipeline::watch_stream(id, &plan, candidate, None, false, started);
+    } else {
+        key_pool::record_success_since(&candidate.key, &candidate.upstream_model, None, started);
+    }
     Ok((opened, Some(slot)))
 }
 
@@ -422,6 +456,8 @@ pub(super) async fn open_if_bound(
     agent: &ToolId,
     path: &str,
     request: &mut Value,
+    live_request_id: Option<&str>,
+    redaction: Option<&mut super::redaction::RedactionSession>,
 ) -> Option<Opened> {
     let mut refs = References::default();
     refs.collect(request);
@@ -437,7 +473,12 @@ pub(super) async fn open_if_bound(
         Err((400, "本地 Files 仅支持 Codex HTTP POST /responses"))
     } else {
         match refs.bind(gateway) {
-            Ok(owner) => open_bound(gateway, owner, request).await,
+            Ok(owner) => {
+                if let Some(session) = redaction {
+                    session.redact_json_value(request);
+                }
+                open_bound(gateway, owner, request, live_request_id).await
+            }
             Err(error) => Err(error),
         }
     };

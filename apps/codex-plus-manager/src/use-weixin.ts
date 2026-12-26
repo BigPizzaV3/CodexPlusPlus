@@ -1,5 +1,5 @@
 import type { BackendSettings, WeixinConnectStatusResult, WeixinQrResult } from "./app-types";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t } from "@/i18n";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isSuccessStatus, stringifyError } from "./app-shared";
@@ -12,6 +12,24 @@ export type WeixinDeps = Pick<AppCore, "run" | "call" | "showResultNotice" | "se
   saveSettingsValue: (next: BackendSettings, silent?: boolean) => Promise<BackendSettings | null>;
   refreshSettings: (silent?: boolean) => Promise<BackendSettings | null>;
 };
+
+export function isWeixinQrPending(qr: WeixinQrResult) {
+  return isSuccessStatus(qr.status) && ["", "wait", "scaned"].includes(qr.qrStatus);
+}
+
+function failedQr(error: unknown, qr?: WeixinQrResult): WeixinQrResult {
+  return {
+    qrContent: "",
+    qrSvg: "",
+    accountId: "",
+    linkedUserId: "",
+    hasToken: false,
+    ...qr,
+    status: "failed",
+    qrStatus: "failed",
+    message: stringifyError(error),
+  };
+}
 
 /** 微信连接：扫码登录、启停与状态轮询。 */
 export function useWeixin({
@@ -27,6 +45,8 @@ export function useWeixin({
 }: WeixinDeps) {
   const [weixinStatus, setWeixinStatus] = useState<WeixinConnectStatusResult | null>(null);
   const [weixinQr, setWeixinQr] = useState<WeixinQrResult | null>(null);
+  const [weixinQrLoading, setWeixinQrLoading] = useState(false);
+  const qrRequest = useRef({ generation: 0, loading: false });
 
   const refreshWeixinStatus = async (silent = false) => {
     const result = await run(() => call<WeixinConnectStatusResult>("weixin_connect_status"));
@@ -38,13 +58,25 @@ export function useWeixin({
   };
 
   const beginWeixinQrLogin = async () => {
-    const result = await run(() => call<WeixinQrResult>("weixin_connect_qr_start", {
-      baseUrl: settingsForm.weixinConnectBaseUrl,
-      routeTag: settingsForm.weixinConnectRouteTag,
-    }));
-    if (!result) return;
-    setWeixinQr(result);
-    showResultNotice(t("微信扫码登录"), result, { silentSuccess: true });
+    if (qrRequest.current.loading) return;
+    const generation = ++qrRequest.current.generation;
+    qrRequest.current.loading = true;
+    setWeixinQrLoading(true);
+    setWeixinQr(null);
+    try {
+      const result = await call<WeixinQrResult>("weixin_connect_qr_start", {
+        baseUrl: settingsForm.weixinConnectBaseUrl,
+        routeTag: settingsForm.weixinConnectRouteTag,
+      }).catch((error) => failedQr(error));
+      if (generation !== qrRequest.current.generation) return;
+      setWeixinQr(result);
+      showResultNotice(t("微信扫码登录"), result, { silentSuccess: true });
+    } finally {
+      if (generation === qrRequest.current.generation) {
+        qrRequest.current.loading = false;
+        setWeixinQrLoading(false);
+      }
+    }
   };
 
   const startWeixinConnect = async () => {
@@ -84,7 +116,8 @@ export function useWeixin({
   };
 
   useEffect(() => {
-    if (route !== "weixin" || !weixinQr || !["", "wait", "scaned"].includes(weixinQr.qrStatus)) return;
+    if (route !== "weixin" || !weixinQr || !isWeixinQrPending(weixinQr)) return;
+    const generation = qrRequest.current.generation;
     let cancelled = false;
     let running = false;
     let timer: number | undefined;
@@ -95,11 +128,11 @@ export function useWeixin({
       }
     };
     const poll = async () => {
-      if (cancelled || running || !isWindowVisible()) return;
+      if (cancelled || generation !== qrRequest.current.generation || running || !isWindowVisible()) return;
       running = true;
       try {
-        const result = await call<WeixinQrResult>("weixin_connect_qr_status");
-        if (cancelled) return;
+        const result = await call<WeixinQrResult>("weixin_connect_qr_status", { qrGeneration: weixinQr.qrGeneration });
+        if (cancelled || generation !== qrRequest.current.generation) return;
         setWeixinQr(result);
         if (result.qrStatus === "confirmed") {
           await refreshSettings(true);
@@ -107,7 +140,7 @@ export function useWeixin({
           showNotice(t("微信扫码登录"), result.message, result.status);
           return;
         }
-        if (!isSuccessStatus(result.status) || result.qrStatus === "expired") {
+        if (!isWeixinQrPending(result)) {
           showResultNotice(t("微信扫码登录"), result);
           return;
         }
@@ -119,7 +152,11 @@ export function useWeixin({
           }, 1_000);
         }
       } catch (error) {
-        if (!cancelled) showNotice(t("微信扫码登录"), stringifyError(error), "failed");
+        if (!cancelled && generation === qrRequest.current.generation) {
+          const result = failedQr(error, weixinQr);
+          setWeixinQr(result);
+          showResultNotice(t("微信扫码登录"), result);
+        }
       } finally {
         running = false;
       }
@@ -138,7 +175,7 @@ export function useWeixin({
       clearTimer();
       unsubscribe();
     };
-  }, [route, weixinQr?.qrStatus, weixinQr?.qrContent]);
+  }, [route, weixinQr?.qrGeneration, weixinQr?.qrStatus, weixinQr?.qrContent, weixinQr?.status]);
 
   // 微信页轮询连接状态：静默读，失败不弹提示（等下一轮），状态没变不重渲染。
   usePolling(async () => {
@@ -150,6 +187,7 @@ export function useWeixin({
     refreshWeixinStatus,
     weixinStatus,
     weixinQr,
+    weixinQrLoading,
     beginWeixinQrLogin,
     startWeixinConnect,
     stopWeixinConnect,

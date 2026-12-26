@@ -434,6 +434,7 @@ pub(super) fn resolve_model_command(
     }
 }
 
+#[cfg(test)]
 pub(super) fn model_change(key: &str, arg: &str, catalog: &Value) -> anyhow::Result<Value> {
     parse_model_change(key, arg, catalog, true).map_err(ModelParseError::into_anyhow)
 }

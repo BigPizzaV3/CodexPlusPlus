@@ -91,6 +91,8 @@ struct Inner {
     restart_history_ms: Vec<u64>,
     restarts_total: u32,
     paused_instance: Option<InstanceKey>,
+    // 即使退出后的探测已清掉暂停标记，正在等待本轮退出的任务也必须取消。
+    pause_revision: u64,
     last_attempt: Option<Instant>,
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
@@ -112,6 +114,26 @@ struct Inner {
     /// 守护线程启动时刻，用于启动静默期。
     started_at: Option<Instant>,
     platform_supported: bool,
+}
+
+impl Inner {
+    fn check_pause(
+        &self,
+        instance: &InstanceKey,
+        revision: u64,
+        manual: bool,
+    ) -> Result<(), &'static str> {
+        if !manual
+            && (self.pause_revision != revision
+                || self
+                    .paused_instance
+                    .as_ref()
+                    .is_some_and(|paused| instance.matches_pause(paused)))
+        {
+            return Err("paused_for_instance");
+        }
+        Ok(())
+    }
 }
 
 static INNER: OnceLock<Mutex<Inner>> = OnceLock::new();
@@ -213,11 +235,12 @@ pub fn apply_enabled(enabled: bool) {
 pub fn pause_until_next_instance() -> Result<(), String> {
     let key = current_instance().ok_or_else(|| "当前没有检测到官方 App 实例。".to_string())?;
     with_inner(|state| {
+        state.pause_revision = state.pause_revision.wrapping_add(1);
         state.paused_instance = Some(key.clone());
         state.last_reason = Some("paused_for_instance".to_string());
         state.state = "paused";
+        persist_paused_instance(&key);
     });
-    persist_paused_instance(&key);
     log_event(
         "takeover.paused_for_instance",
         json!({ "pid": key.pid, "lstart": key.lstart }),
@@ -457,7 +480,7 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
                 .consecutive_failures
                 .saturating_add(u32::from(state.restart_unconfirmed)),
             state.restart_history_ms.clone(),
-            state.paused_instance.clone(),
+            state.pause_revision,
         )
     });
     let platform_supported = PLATFORM_SUPPORTED;
@@ -486,25 +509,6 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         )
     }) || multi_instance_running();
 
-    // 「本次不接管」只管那一个实例：它退了或换了代，跳过标记就作废，
-    // 否则状态行一直显示「本次已跳过」，重开管理器后读回的旧标记也会一直挂着。
-    let paused_instance = match (&state.5, &app) {
-        (Some(paused), AppProbe::Running(current)) => {
-            current.matches_pause(paused).then(|| current.clone())
-        }
-        (Some(_), AppProbe::NotRunning) => None,
-        (paused, _) => paused.clone(),
-    };
-    if state.5.is_some() && paused_instance.is_none() {
-        with_inner(|state| {
-            state.paused_instance = None;
-            if state.state == "paused" {
-                state.state = "probing";
-            }
-        });
-        let _ = std::fs::remove_file(paused_instance_path());
-    }
-
     let session = SessionSnapshot {
         owned: session_snapshot.owned,
         ready: session_snapshot.ready,
@@ -522,6 +526,25 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
     let user_active = matches!(app, AppProbe::Running(_))
         && !(cdp_ready && session.is_running())
         && user_seems_active();
+
+    // 探测和扫描可能耗时很长。只能用本轮探测结果清理探测前已有的暂停。
+    let paused_instance = with_inner(|live| {
+        let paused = live.paused_instance.as_ref()?;
+        if state.5 != live.pause_revision || matches!(app, AppProbe::Unknown) {
+            return Some(paused.clone());
+        }
+        if let AppProbe::Running(current) = &app
+            && current.matches_pause(paused)
+        {
+            return Some(current.clone());
+        }
+        live.paused_instance = None;
+        if live.state == "paused" {
+            live.state = "probing";
+        }
+        let _ = std::fs::remove_file(paused_instance_path());
+        None
+    });
 
     let now = Instant::now();
     let inputs = TakeoverInputs {
@@ -759,6 +782,7 @@ fn quiesce_desktop_app(
     instance: &InstanceKey,
     port: u16,
     manual: bool,
+    pause_revision: u64,
 ) -> Result<(), &'static str> {
     log_event(
         "takeover.quitting",
@@ -768,11 +792,13 @@ fn quiesce_desktop_app(
             "graceMs": EXIT_GRACE.as_millis() as u64,
         }),
     );
+    with_inner(|state| state.check_pause(instance, pause_revision, manual))?;
     if !codex_plus_core::auto_takeover::request_desktop_exit(app_dir, instance, true) {
         return Err("exit_request_failed");
     }
     let result = wait_for_instance_exit(instance, EXIT_GRACE, || {
         check_live_connection(port, true, manual)?;
+        with_inner(|state| state.check_pause(instance, pause_revision, manual))?;
         Ok(probe_desktop_app(app_dir))
     });
     log_event(
@@ -792,6 +818,7 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
     };
     let actual_port = inputs.actual_port;
     let restarting = !inputs.cdp_ready;
+    let pause_revision = with_inner(|state| state.pause_revision);
     // 实际启动放到独立线程：`launcher::start` 会阻塞到注入完成（冷启动可达百秒），
     // 探针线程不能卡在那里；串行锁交给启动线程持有，避免与用户点「启动」抢跑。
     std::thread::spawn(move || {
@@ -829,7 +856,8 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
             check(&AppProbe::Running(instance.clone()))?;
             let now = now_ms();
             let started = Instant::now();
-            with_inner(|state| {
+            with_inner(|state| -> Result<(), &'static str> {
+                state.check_pause(&instance, pause_revision, manual)?;
                 if std::mem::take(&mut state.restart_unconfirmed) {
                     state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                 }
@@ -843,7 +871,8 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
                     state.restarts_total = state.restarts_total.saturating_add(1);
                 }
                 state.last_takeover_at_ms = Some(now);
-            });
+                Ok(())
+            })?;
             log_event(
                 if restarting {
                     "takeover.restart_requested"
@@ -853,10 +882,10 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
                 json!({ "debugPort": actual_port, "restarting": restarting }),
             );
             if restarting {
-                quiesce_desktop_app(&app_dir, &instance, actual_port, manual)?;
+                quiesce_desktop_app(&app_dir, &instance, actual_port, manual, pause_revision)?;
                 check(&AppProbe::NotRunning)?;
             }
-            Ok(())
+            with_inner(|state| state.check_pause(&instance, pause_revision, manual))
         };
         if let Err(reason) = prepare() {
             with_inner(|state| {
@@ -880,6 +909,10 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
             sync_active_relay: true,
         };
         let debug_port = request.debug_port;
+        if let Err(reason) = with_inner(|state| state.check_pause(&instance, pause_revision, manual)) {
+            log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
+            return;
+        }
         let result = crate::commands::run_auto_takeover_launch(request, restarting);
         drop(guard);
         match result {
@@ -974,6 +1007,24 @@ fn backoff_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_during_probe_or_exit_cancels_only_the_pending_automatic_attempt() {
+        let instance = InstanceKey::new(42, "100");
+        let mut state = Inner::default();
+        let revision = state.pause_revision;
+        assert!(state.check_pause(&instance, revision, false).is_ok());
+        state.paused_instance = Some(instance.clone());
+        state.pause_revision += 1;
+        let paused = Err("paused_for_instance");
+        assert_eq!(state.check_pause(&instance, revision, false), paused);
+        assert_eq!(state.check_pause(&instance, state.pause_revision, false), paused);
+        assert!(state.check_pause(&instance, revision, true).is_ok());
+        state.paused_instance = None;
+        assert_eq!(state.check_pause(&instance, revision, false), paused);
+        let next = InstanceKey::new(42, "101");
+        assert!(state.check_pause(&next, state.pause_revision, false).is_ok());
+    }
 
     #[test]
     fn takeover_rechecks_original_instance_connection_and_activity_under_launch_guard() {

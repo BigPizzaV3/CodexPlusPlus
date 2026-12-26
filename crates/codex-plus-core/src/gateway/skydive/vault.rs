@@ -11,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 
 const APP_SUPPORT_REL: &str = "Library/Application Support/com.openai.sky.dive";
@@ -23,6 +25,7 @@ enum DesiredProfile {
     Relay(String),
 }
 
+#[cfg(unix)]
 static VAULT_FS_LOCK: Mutex<()> = Mutex::new(());
 static DESIRED_PROFILE: Mutex<Option<DesiredProfile>> = Mutex::new(None);
 
@@ -262,11 +265,10 @@ pub fn switch_profile_in_dir(support_dir: &Path, _key: &str) -> Result<PathBuf> 
     Ok(support_dir.join("Tasks"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn migrates_existing_tasks_into_official_and_switches_atomically() {
         let dir = tempfile::tempdir().unwrap();

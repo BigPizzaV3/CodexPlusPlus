@@ -8,6 +8,7 @@ The `.deb` package dependencies explicitly target the **64-bit `time_t` (`t64`) 
 - `libssl3t64 (>= 3.0.0)`
 - `libatspi2.0-0t64`
 - `libasound2t64`
+- `libayatana-appindicator3-1` or `libappindicator3-1` for the tray icon
 
 ### Verified & Tested Distributions:
 - **Ubuntu 24.04 LTS (Noble Numbat)**: Primary CI verification baseline (`ubuntu-24.04` runner).
@@ -42,6 +43,8 @@ The script reads the default version from
 `apps/codex-plus-manager/package.json` using its absolute path, independent
 of the calling directory. To supply a release version explicitly, pass it
 after `--package-only`.
+DEB and RPM encode the prerelease separator as `~`, so package managers upgrade
+from `2.10.0~beta.1` to `2.10.0`. Release download names keep the original version.
 
 ```bash
 sudo apt install ./dist/linux/codex-plus-plus_*.deb
@@ -54,6 +57,35 @@ The PR build workflow verifies Linux release compilation and `.deb` package gene
 
 The CI build and package installation check is not a substitute for a manual GUI launch
 test in a real desktop session.
+
+## Uninstall
+
+Quit Codex++ first. Each user who connected an Agent to the local gateway should
+run the following command in their own desktop session, with their usual Codex++
+environment and without sudo.
+
+```bash
+codex-plus-plus --codex-plus-uninstall-cleanup
+```
+
+Wait for the success message and check that the affected clients can connect
+directly. If the command fails, check the Codex++ diagnostics, correct the
+configuration or permissions and rerun it before removing the package. Keep the
+manager closed until removal finishes. Opening it can reconnect the gateway.
+
+Then remove the installed package with the matching command.
+
+```bash
+sudo apt remove codex-plus-plus
+sudo dnf remove codex-plus-plus
+sudo pacman -Rns codex-plus-plus
+sudo pacman -Rns codex-plus-plus-bin  # AUR
+```
+
+The package removal hooks also run cleanup for the invoking user when sudo or
+polkit provides their UID. System transactions without a user identity print
+the manual cleanup command. On shared machines, run the user step for every
+affected account before starting the system transaction.
 
 ## Arch Linux / pacman packages
 
@@ -76,7 +108,6 @@ The output is `dist/linux/codex-plus-plus-<epoch>:<pkgver>-<pkgrel>-<arch>.pkg.t
 ```bash
 sudo pacman -U dist/linux/codex-plus-plus-*.pkg.tar.zst
 pacman -Q codex-plus-plus
-pacman -Rns codex-plus-plus
 ```
 
 Like the `.deb` script, it reads the default version from

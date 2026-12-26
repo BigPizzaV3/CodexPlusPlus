@@ -2,7 +2,34 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { compareVersions, VERSION_PATTERN } from "../release-meta.mjs";
+import { fileURLToPath } from "node:url";
+import { compareVersions, readText, VERSION_FILES, VERSION_PATTERN } from "../release-meta.mjs";
+
+test("改号在 LF 和 CRLF 下可逆，只改项目自己的版本", () => {
+  for (const { file, read, bump } of VERSION_FILES) {
+    const source = readText(file);
+    const from = read(source);
+    assert.ok(from, file);
+    const to = "71.2.3-beta.1";
+    for (const ending of ["\n", "\r\n"]) {
+      const text = source.replace(/\r?\n/g, ending);
+      assert.equal(read(text), from, file);
+      const changed = bump(text, from, to);
+      assert.equal(read(changed), to, file);
+      assert.equal(bump(changed, to, from), text, file);
+    }
+  }
+});
+
+test("未知或重复选项、多余版本号在调用 Git 前失败", () => {
+  const script = fileURLToPath(new URL("../release.mjs", import.meta.url));
+  for (const args of [["--dryrun"], ["--dry-run=true"], ["--dry-run", "--dry-run"], ["2.3.5"]]) {
+    const result = spawnSync(process.execPath, [script, "2.3.4", ...args], { encoding: "utf8", env: { PATH: "" } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /用法/);
+    assert.doesNotMatch(result.stderr, /git/i);
+  }
+});
 
 test("发版与更新器按完整的预发布标识排序", () => {
   const ordered = [

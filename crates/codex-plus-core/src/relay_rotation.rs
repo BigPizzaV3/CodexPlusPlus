@@ -147,7 +147,10 @@ pub enum RotationEvent {
 #[derive(Debug, Clone)]
 pub struct RelayRotationSelector {
     aggregate: AggregateRelayProfile,
+    settings_revision: String,
+    generation: uuid::Uuid,
     failover_index: usize,
+    legacy_failure_pending: bool,
     request_index: usize,
     weighted_index: usize,
     conversation_assignments: HashMap<String, String>,
@@ -155,13 +158,64 @@ pub struct RelayRotationSelector {
 
 static GLOBAL_SELECTOR: OnceLock<Mutex<Option<RelayRotationSelector>>> = OnceLock::new();
 
+/// 记录一次选路开始时的聚合代次和位置。一次请求最多走一圈，不能在绕回同名成员后
+/// 再让上一轮的迟到失败生效。显式指定的供应商不参与全局故障转移。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RotationPlan(Option<(uuid::Uuid, usize)>);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RotationAttempt(Option<(uuid::Uuid, usize)>);
+
+impl RotationPlan {
+    pub(crate) fn attempt(self, relay_id: &str) -> RotationAttempt {
+        let Some((generation, start)) = self.0 else {
+            return RotationAttempt::default();
+        };
+        let guard = GLOBAL_SELECTOR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(selector) = guard.as_ref() else {
+            return RotationAttempt::default();
+        };
+        let position = selector.failover_index;
+        let members = &selector.aggregate.members;
+        let current = selector.generation == generation
+            && position.wrapping_sub(start) < members.len()
+            && members[position % members.len()].relay_id == relay_id;
+        RotationAttempt(current.then_some((generation, position)))
+    }
+}
+
+impl RotationAttempt {
+    pub(crate) fn failure(self) {
+        let Some((generation, position)) = self.0 else {
+            return;
+        };
+        let mut guard = GLOBAL_SELECTOR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(selector) = guard.as_mut()
+            && selector.generation == generation
+            && selector.failover_index == position
+        {
+            selector.record_event(RotationEvent::Failure);
+        }
+    }
+
+}
+
 impl RelayRotationSelector {
     pub fn from_settings(settings: &BackendSettings) -> Result<Self, SelectionError> {
         let aggregate = active_aggregate(settings)?.clone();
         ensure_aggregate_has_members(&aggregate)?;
         Ok(Self {
             aggregate,
+            settings_revision: settings.settings_revision.clone(),
+            generation: uuid::Uuid::new_v4(),
             failover_index: 0,
+            legacy_failure_pending: false,
             request_index: 0,
             weighted_index: 0,
             conversation_assignments: HashMap::new(),
@@ -226,7 +280,8 @@ impl RelayRotationSelector {
             && self.aggregate.strategy == AggregateRelayStrategy::Failover
             && !self.aggregate.members.is_empty()
         {
-            self.failover_index = (self.failover_index + 1) % self.aggregate.members.len();
+            self.failover_index = self.failover_index.wrapping_add(1);
+            self.legacy_failure_pending = false;
         }
     }
 
@@ -278,27 +333,58 @@ pub fn select_relay_for_request(
     settings: &BackendSettings,
     context: RotationContext,
 ) -> Result<RelayProfile, SelectionError> {
+    select_for_request(settings, context, true).map(|(relay, _)| relay)
+}
+
+pub(crate) fn select_for_dispatch(
+    settings: &BackendSettings,
+    context: RotationContext,
+) -> Result<(RelayProfile, RotationPlan), SelectionError> {
+    select_for_request(settings, context, false)
+}
+
+fn current_selector<'a>(
+    slot: &'a mut Option<RelayRotationSelector>,
+    settings: &BackendSettings,
+    aggregate: &AggregateRelayProfile,
+) -> Result<&'a mut RelayRotationSelector, SelectionError> {
+    if slot.as_ref().is_none_or(|selector| &selector.aggregate != aggregate) {
+        *slot = Some(RelayRotationSelector::from_settings(settings)?);
+    }
+    let selector = slot.as_mut().expect("selector initialized");
+    // 同一聚合修改配置时保留会话分配，过期的请求不能影响新的首选位置。
+    if selector.settings_revision != settings.settings_revision {
+        selector.settings_revision.clone_from(&settings.settings_revision);
+        selector.generation = uuid::Uuid::new_v4();
+        selector.legacy_failure_pending = false;
+    }
+    Ok(selector)
+}
+
+fn select_for_request(
+    settings: &BackendSettings,
+    context: RotationContext,
+    legacy: bool,
+) -> Result<(RelayProfile, RotationPlan), SelectionError> {
     let Some(active_aggregate) = settings.active_aggregate_relay_profile() else {
         clear_global_selector();
-        return Ok(settings.active_relay_profile());
+        return Ok((settings.active_relay_profile(), RotationPlan::default()));
     };
 
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let needs_new_selector = guard
-        .as_ref()
-        .map(|selector| selector.aggregate != active_aggregate)
-        .unwrap_or(true);
-    if needs_new_selector {
-        *guard = Some(RelayRotationSelector::from_settings(settings)?);
-    }
     let model = context.model.clone();
-    let (relay, outcomes) = guard
-        .as_mut()
-        .expect("selector initialized")
-        .select_with_outcomes(settings, context)?;
+    let selector = current_selector(&mut guard, settings, &active_aggregate)?;
+    let (relay, outcomes) = selector.select_with_outcomes(settings, context)?;
+    let failover = selector.aggregate.strategy == AggregateRelayStrategy::Failover
+        && !matches!(outcomes.last(), Some(RouteMatchInfo::Matched { .. }));
+    if legacy && failover && selector.member_id_at(selector.failover_index) == relay.id {
+        selector.legacy_failure_pending = true;
+    }
+    let plan = RotationPlan(failover.then_some((selector.generation, selector.failover_index)));
+    drop(guard);
     log_route_outcomes(model.as_deref(), &outcomes);
-    Ok(relay)
+    Ok((relay, plan))
 }
 
 /// 将路由匹配过程结果写入 diagnostic_log，事件名与字段与旧 protocol_proxy 侧实现完全一致；
@@ -341,14 +427,7 @@ pub fn select_relay_for_probe(settings: &BackendSettings) -> Result<RelayProfile
 
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let needs_new_selector = guard
-        .as_ref()
-        .map(|selector| selector.aggregate != active_aggregate)
-        .unwrap_or(true);
-    if needs_new_selector {
-        *guard = Some(RelayRotationSelector::from_settings(settings)?);
-    }
-    guard.as_ref().expect("selector initialized").peek(settings)
+    current_selector(&mut guard, settings, &active_aggregate)?.peek(settings)
 }
 
 pub fn fallback_relays_after(
@@ -377,13 +456,17 @@ pub fn fallback_relays_after(
 }
 
 pub fn record_relay_request_event(settings: &BackendSettings, event: RotationEvent) {
-    if settings.active_aggregate_relay_profile().is_none() {
-        clear_global_selector();
+    let Some(aggregate) = settings.active_aggregate_relay_profile() else {
         return;
-    }
+    };
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(selector) = guard.as_mut() {
+    if let Some(selector) = guard.as_mut()
+        && selector.aggregate == aggregate
+        && selector.settings_revision == settings.settings_revision
+        && selector.legacy_failure_pending
+    {
+        selector.legacy_failure_pending = false;
         selector.record_event(event);
     }
 }

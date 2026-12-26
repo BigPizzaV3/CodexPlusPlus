@@ -47,6 +47,7 @@ fn live_fixture(response: reqwest::Response, base: &str) -> UpstreamProxyRespons
     settings.web_search.provider = WebSearchProvider::Exa;
     settings.web_search.exa_api_key = "fixture".into();
     upstream.web_search_context = Some(Box::new(WebSearchExecutionContext {
+        rotation: Default::default(),
         relay: RelayProfile {
             base_url: format!("{base}/v1"),
             api_key: "fixture".into(),
@@ -302,13 +303,20 @@ async fn web_search_followup_headers_only_times_out_and_preserves_first_usage() 
     log.record_upstream(&upstream);
     let mut sink = Output::default();
     let mut terminal = None;
-    let wait = UpstreamWait { live_request_id: None, idle: Duration::from_millis(500) };
-    let forward = forward_web_search_protocol_proxy_stream(
+    let wait = UpstreamWait { live_request_id: None, idle: Duration::from_secs(2) };
+    let mut forward = Box::pin(forward_web_search_protocol_proxy_stream(
         &mut sink, &mut upstream, context, ProxySessionHeaders::default(), wait, &mut terminal, &mut log,
-    );
-    let (result, _second) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(forward, serve_open_sse(&followup, ""))
-    }).await.expect("二段仅返回响应头时应触发空闲超时");
+    ));
+    // 先确认搜索成功、第二段确实已发回响应头，避免前一阶段出错后一直等空监听器。
+    let _second = tokio::select! {
+        result = &mut forward => panic!("二段响应头发送前转发已结束：{result:?}"),
+        socket = tokio::time::timeout(Duration::from_secs(10), serve_open_sse(&followup, "")) => {
+            socket.expect("没有收到二段请求")
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), forward)
+        .await
+        .expect("二段仅返回响应头时应触发空闲超时");
     assert!(result.unwrap().0.unwrap().contains("空闲超时"));
     assert!(!log.entry.success && terminal.is_none());
     let usage = log.entry.usage.as_ref().unwrap();
@@ -356,12 +364,35 @@ async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads(
         let (result, _held) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(forward, cancel) }).await.expect(stage);
         assert!(result.unwrap().0.unwrap().contains("手动取消"), "{stage}");
         assert!(!log.entry.success && terminal.is_none());
+        assert_eq!(log.entry.status_code, 499, "{stage}");
         let body = String::from_utf8(sink.0).unwrap();
         assert_eq!(body.matches("event: response.failed").count(), 1, "{stage}");
         assert!(!body.contains("event: response.completed"));
         drop(log);
         assert!(!cancel_live_request(&id));
     }
+}
+
+#[tokio::test]
+async fn cancelled_delivery_only_drains_a_failed_stream_and_respects_backpressure() {
+    use crate::request_log::{cancel_live_request, request_log_test_guard};
+    use std::io;
+    let _guard = request_log_test_guard();
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, false);
+    assert!(cancel_live_request(&log.entry.id));
+    let mut wrote = false;
+    let error = log.deliver(async {
+        wrote = true;
+        Ok::<(), io::Error>(())
+    }).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!wrote);
+    log.record_stream(Some("手动取消"), None, None);
+    let stalled = std::future::pending::<io::Result<()>>();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), log.deliver(stalled))
+        .await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!log.entry.success);
 }
 
 #[tokio::test]
@@ -464,6 +495,7 @@ async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
         chat_request: serde_json::json!({
@@ -700,6 +732,7 @@ async fn web_search_live_stream_executes_sequential_rounds() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("http://{followup_address}/v1/chat/completions"),
         chat_request: serde_json::json!({
@@ -907,6 +940,7 @@ async fn web_search_followup_and_summary_failure_returns_failed_search_results()
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
         chat_request: serde_json::json!({
@@ -1088,6 +1122,7 @@ async fn web_search_transient_followup_retry_can_continue_searching() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay: RelayProfile {
             base_url: format!("{}/v1", followup_model_server.uri()),
             api_key: "sk-upstream".to_string(),
@@ -1258,6 +1293,7 @@ async fn web_search_summary_fallback_marks_completed_answer() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay: RelayProfile {
             base_url: format!("{}/v1", followup_model_server.uri()),
             api_key: "sk-upstream".to_string(),
@@ -1423,6 +1459,7 @@ async fn web_search_permanent_followup_failure_skips_summary() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay: RelayProfile {
             base_url: format!("{}/v1", followup_model_server.uri()),
             api_key: "sk-upstream".to_string(),
@@ -1602,6 +1639,7 @@ async fn web_search_retry_incomplete_stream_fails_without_summary() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay: RelayProfile {
             base_url: format!("{}/v1", followup_model_server.uri()),
             api_key: "sk-upstream".to_string(),
@@ -1772,6 +1810,7 @@ async fn web_search_live_stream_mixed_tools_returns_client_tool_and_results() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", model_server.uri()),
         chat_request: serde_json::json!({
@@ -1967,6 +2006,7 @@ async fn web_search_provider_failure_degrades_to_completed_response() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
         chat_request: serde_json::json!({
@@ -2181,6 +2221,7 @@ async fn web_search_partial_provider_failure_keeps_body_out_of_followup_request(
             "tools": [{"type": "web_search"}]
         }),
         &settings,
+        Default::default(),
         None,
         None,
         ProxySessionHeaders::default(),
@@ -2330,6 +2371,7 @@ async fn web_search_round_limit_degrades_to_completed_response() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
         chat_request: serde_json::json!({
@@ -2524,6 +2566,7 @@ async fn web_search_live_stream_returns_client_tool_after_search_with_results() 
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
         chat_request: serde_json::json!({
@@ -2696,6 +2739,7 @@ async fn web_search_live_stream_passes_client_tool_calls_through() {
         timeout_seconds: 5,
     };
     let context = WebSearchExecutionContext {
+        rotation: Default::default(),
         relay,
         endpoint: format!("{}/v1/chat/completions", model_server.uri()),
         chat_request: serde_json::json!({

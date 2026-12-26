@@ -81,6 +81,18 @@ test("language switches notify React without reload or storing drafts", async ()
   assert.equal(exports.t("概览"), "概覽");
   assert.equal(exports.intlLocale(), "zh-TW");
   assert.equal(saved.get("codex-plus-lang"), "zh-TW");
+  // 托盘从其他窗口同步语言，不能把较早请求的语言回写给主窗口。
+  saved.set("codex-plus-lang", "en");
+  await exports.syncStoredLanguage("theme");
+  assert.equal(exports.getLanguage(), "zh-TW");
+  const incoming = exports.syncStoredLanguage("codex-plus-lang");
+  saved.set("codex-plus-lang", "zh");
+  await exports.syncStoredLanguage();
+  await incoming;
+  assert.equal(exports.getLanguage(), "zh");
+  await exports.setLanguage("en", false);
+  assert.equal(exports.t("概览"), "Overview");
+  assert.equal(saved.get("codex-plus-lang"), "zh");
   assert.equal(reloads, 0);
   assert.deepEqual([...saved.keys()], ["codex-plus-lang"]);
   const app = readAppSource();

@@ -173,10 +173,12 @@ describe("Codex 26.1201 请求不经过页面：codex/exchange 停用", () => {
   const warn = singleFunction(extensionRuntime, "codexPlusWarnRetiredExchange");
   const load = (runtime: any) => {
     const failures: any[] = [];
-    const run = new Function("codexRspackRuntime", "codexPlusMarkExtensionFailure",
+    const scripts = { "user:my-extension": {} };
+    const run = new Function("codexRspackRuntime", "codexPlusMarkExtensionFailure", "window",
       `${warn}\nreturn codexPlusWarnRetiredExchange;`)(async () => runtime,
-      (key: string, message: string) => failures.push([key, message]));
-    return { run, failures };
+      (key: string, message: string) => failures.push([key, message]),
+      { __codexPlusUserScripts: { scripts } });
+    return { run, failures, scripts };
   };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -193,6 +195,14 @@ describe("Codex 26.1201 请求不经过页面：codex/exchange 停用", () => {
     assert.equal(failures.length, 1);
     assert.equal(failures[0][0], "user:my-extension");
     assert.match(failures[0][1], /26\.1201.*codex\/request/);
+  });
+
+  it("检测结束前已重载时不向新实例报错", async () => {
+    const { run, failures, scripts } = load({ c: {}, m: {} });
+    run("user:my-extension");
+    scripts["user:my-extension"] = {};
+    await settle();
+    assert.deepEqual(failures, []);
   });
 
   it("内置拓展和旧版 Codex 不提示", async () => {

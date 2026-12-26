@@ -5,27 +5,21 @@
 //!
 //! - 文字增量 → `parts: [{"text": …}]`；推理增量 → `parts: [{"text": …, "thought": true}]`；
 //! - 函数调用的参数要整段解析成对象才能放进 `functionCall.args`，所以参数先缓冲，
-//!   该项完成（或终止事件补齐）时才发，绝不发半截 JSON；
+//!   整个响应成功且参数完整时才发；
 //! - `functionCall` 总是带 `id`（Responses 的 call_id），客户端带回 `functionResponse.id` 后
 //!   [`super::gemini_inbound`] 能原样配对；
 //! - 最后一块带 `finishReason` 与 `usageMetadata`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::gateway::chat_outbound::{
-    ResponsesSseReader, ResponsesUsage, incomplete_reason, item_key, message_text, output_item_key,
-    reasoning_text, responses_usage, tool_call_id, upstream_failure,
+use super::chat_outbound::{
+    ResponsesSseReader, ResponsesUsage, incomplete_reason, message_text, reasoning_text,
+    response_failure, responses_usage, upstream_failure,
 };
+use super::responses_output::{FunctionCall, Part, ResponseOutput, TextKind};
 use crate::request_log::RequestUsage;
-
-#[derive(Debug, Clone, Default)]
-struct PendingCall {
-    call_id: String,
-    name: String,
-    arguments: String,
-}
 
 /// Responses SSE → Gemini SSE 的增量转换器。
 pub struct ResponsesSseToGeminiSse {
@@ -34,20 +28,9 @@ pub struct ResponsesSseToGeminiSse {
     response_id: String,
     finished: bool,
     failed: bool,
-    /// 还没发出的函数调用（键是 Responses item 标识），参数在这里缓冲。
-    pending_calls: HashMap<String, PendingCall>,
-    /// 出现顺序，终止时按这个顺序补发没收到完成事件的调用。
-    call_order: Vec<String>,
-    /// 是否在响应里输出思考部件（对应客户端 `thinkingConfig.includeThoughts`）。
+    output: ResponseOutput,
+    delivered_images: HashSet<usize>,
     include_thoughts: bool,
-    /// 已经流式输出过文字 / 推理的 item，完成时不再整段补发。
-    streamed_items: HashSet<String>,
-    /// 各已流式输出 item 的累计文本；key 对不上时按内容识别已发过，同样不补发。
-    streamed_texts: HashMap<String, String>,
-    /// 已经处理过完成事件的 item，防止重复。
-    completed_items: HashSet<String>,
-    /// 各推理 item 当前所在的摘要段（换段时补两个换行）。
-    summary_index: HashMap<String, u64>,
     usage: Option<RequestUsage>,
     failure: Option<String>,
 }
@@ -61,13 +44,9 @@ impl ResponsesSseToGeminiSse {
             response_id: new_response_id(),
             finished: false,
             failed: false,
-            pending_calls: HashMap::new(),
-            call_order: Vec::new(),
+            output: ResponseOutput::default(),
+            delivered_images: HashSet::new(),
             include_thoughts: true,
-            streamed_items: HashSet::new(),
-            streamed_texts: HashMap::new(),
-            completed_items: HashSet::new(),
-            summary_index: HashMap::new(),
             usage: None,
             failure: None,
         }
@@ -128,171 +107,61 @@ impl ResponsesSseToGeminiSse {
         if self.finished {
             return;
         }
-        match kind {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let key = item_key(event);
-                if delta.is_empty() || self.completed_items.contains(&key) {
-                    return;
-                }
-                self.streamed_items.insert(key.clone());
-                self.streamed_texts.entry(key).or_default().push_str(delta);
-                self.push_parts(output, vec![json!({ "text": delta })]);
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if !self.include_thoughts {
-                    return;
-                }
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let key = item_key(event);
-                if delta.is_empty() || self.completed_items.contains(&key) {
-                    return;
-                }
-                let mut text = delta.to_string();
-                if let Some(current) = event.get("summary_index").and_then(Value::as_u64)
-                    && let Some(previous) = self.summary_index.insert(key.clone(), current)
-                    && previous != current
-                {
-                    text = format!("\n\n{text}");
-                }
-                self.streamed_items.insert(key.clone());
-                self.streamed_texts
-                    .entry(key)
-                    .or_default()
-                    .push_str(&text);
-                self.push_parts(output, vec![json!({ "text": text, "thought": true })]);
-            }
-            "response.output_item.added" => {
-                let Some(item) = event.get("item") else {
-                    return;
-                };
-                if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                    return;
-                }
-                let key = item_key(event);
-                if self.completed_items.contains(&key) {
-                    return;
-                }
-                let call = self.pending_call(&key);
-                if call.call_id.is_empty() {
-                    call.call_id = tool_call_id(item);
-                }
-                if call.name.is_empty() {
-                    call.name = str_field(item, "name");
-                }
-            }
-            "response.function_call_arguments.delta" => {
-                let delta = event
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let key = item_key(event);
-                if delta.is_empty() || self.completed_items.contains(&key) {
-                    return;
-                }
-                self.pending_call(&key).arguments.push_str(delta);
-            }
-            "response.output_item.done" => {
-                if let Some(item) = event.get("item") {
-                    let key = item_key(event);
-                    self.item_done(&key, item, output);
-                }
-            }
-            "response.completed" | "response.incomplete" => {
-                let response = event.get("response").cloned().unwrap_or(Value::Null);
-                if let Some(message) = super::chat_outbound::response_failure(&response) {
-                    self.fail_into(output, 502, &message);
-                    return;
-                }
-                // 有的上游只在终止事件里给完整 output：补发还没处理过的项。
-                if let Some(items) = response.get("output").and_then(Value::as_array) {
-                    for (index, item) in items.iter().enumerate() {
-                        let key = output_item_key(item, index);
-                        self.item_done(&key, item, output);
-                    }
-                }
-                // 只见过增量、没见过完成事件的函数调用：用缓冲的参数收尾。
-                for key in self.call_order.clone() {
-                    self.item_done(&key, &json!({ "type": "function_call" }), output);
-                }
-                self.finish_message(&response, output);
-            }
-            "response.failed" | "error" => {
-                let (message, code) = upstream_failure(event);
-                let status = if code.contains("overload") || code.contains("capacity") {
-                    503
-                } else if code.contains("rate_limit") || code.contains("quota") {
-                    429
-                } else if code.contains("invalid") {
-                    400
-                } else {
-                    500
-                };
-                self.fail_into(output, status, &message);
-            }
-            _ => {}
-        }
-    }
-
-    fn pending_call(&mut self, key: &str) -> &mut PendingCall {
-        if !self.pending_calls.contains_key(key) {
-            self.call_order.push(key.to_string());
-        }
-        self.pending_calls.entry(key.to_string()).or_default()
-    }
-
-    fn item_done(&mut self, key: &str, item: &Value, output: &mut String) {
-        if self.completed_items.contains(key) {
+        if matches!(kind, "response.failed" | "error") {
+            let (message, code) = upstream_failure(event);
+            let status = if code.contains("overload") || code.contains("capacity") {
+                503
+            } else if code.contains("rate_limit") || code.contains("quota") {
+                429
+            } else if code.contains("invalid") {
+                400
+            } else {
+                500
+            };
+            self.fail_into(output, status, &message);
             return;
         }
-        match item.get("type").and_then(Value::as_str) {
-            Some("message") => {
-                let text = message_text(item);
-                if !self.streamed_items.contains(key)
-                    && !self.streamed_texts.values().any(|sent| *sent == text)
-                    && !text.is_empty()
-                {
-                    self.push_parts(output, vec![json!({ "text": text })]);
+        let response = &event["response"];
+        let terminal = matches!(kind, "response.completed" | "response.incomplete");
+        if terminal && let Some(message) = response_failure(response) {
+            self.fail_into(output, 502, &message);
+            return;
+        }
+        let parts = match self.output.observe(kind, event) {
+            Ok(parts) => parts,
+            Err(message) => return self.fail_into(output, 502, message),
+        };
+        for part in parts {
+            match part {
+                Part::Text(delta) if delta.kind == TextKind::Reasoning => {
+                    if self.include_thoughts {
+                        self.push_parts(output, vec![json!({ "text": delta.text, "thought": true })]);
+                    }
                 }
-            }
-            Some("reasoning") => {
-                if self.include_thoughts {
-                    let text = reasoning_text(item);
-                    if !self.streamed_items.contains(key)
-                        && !self.streamed_texts.values().any(|sent| *sent == text)
-                        && !text.is_empty()
+                Part::Text(delta) => self.push_parts(output, vec![json!({ "text": delta.text })]),
+                Part::Image(key, item) => {
+                    if !self.delivered_images.contains(&key)
+                        && let Some(part) = image_generation_part(item)
                     {
-                        self.push_parts(output, vec![json!({ "text": text, "thought": true })]);
+                        self.delivered_images.insert(key);
+                        self.push_parts(output, vec![part]);
                     }
                 }
             }
-            Some("function_call") => {
-                let mut call = self.pending_calls.remove(key).unwrap_or_default();
-                if call.call_id.is_empty() {
-                    call.call_id = tool_call_id(item);
-                }
-                if call.name.is_empty() {
-                    call.name = str_field(item, "name");
-                }
-                // 完成事件里的完整参数为准，没有时用缓冲的增量。
-                if let Some(arguments) = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|arguments| !arguments.is_empty())
-                {
-                    call.arguments = arguments.to_string();
-                }
-                self.push_parts(output, vec![function_call_part(&call)]);
-            }
-            _ => {}
         }
-        self.completed_items.insert(key.to_string());
+        if !terminal {
+            return;
+        }
+        if incomplete_reason(response).is_none() {
+            let calls = match self.output.take_calls(true) {
+                Ok(calls) => calls,
+                Err(message) => return self.fail_into(output, 502, message),
+            };
+            for call in calls {
+                self.push_parts(output, vec![function_call_part(call)]);
+            }
+        }
+        self.finish_message(response, output);
     }
 
     fn push_parts(&self, output: &mut String, parts: Vec<Value>) {
@@ -333,19 +202,34 @@ impl ResponsesSseToGeminiSse {
     }
 }
 
-/// 函数调用 → Gemini 的 functionCall 部件；参数解析不成对象（截断等）时给空对象。
-fn function_call_part(call: &PendingCall) -> Value {
-    let args = serde_json::from_str::<Value>(&call.arguments)
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+fn function_call_part(call: FunctionCall) -> Value {
     let mut function_call = Map::new();
     if !call.call_id.is_empty() {
         function_call.insert("id".to_string(), json!(call.call_id));
     }
     function_call.insert("name".to_string(), json!(call.name));
-    function_call.insert("args".to_string(), args);
+    function_call.insert("args".to_string(), call.input);
     json!({ "functionCall": Value::Object(function_call) })
+}
+
+fn image_generation_part(item: &Value) -> Option<Value> {
+    if item["type"] != "image_generation_call" {
+        return None;
+    }
+    let data = item.get("result")?.as_str()?.trim();
+    if data.is_empty()
+        || item
+            .get("status")
+            .is_some_and(|status| status != "completed")
+    {
+        return None;
+    }
+    let format = item
+        .get("output_format")
+        .and_then(Value::as_str)
+        .unwrap_or("png");
+    let format = if format == "jpg" { "jpeg" } else { format };
+    Some(json!({ "inlineData": { "mimeType": format!("image/{format}"), "data": data } }))
 }
 
 fn finish_reason(response: &Value) -> &'static str {
@@ -403,17 +287,12 @@ pub fn responses_json_to_gemini_with_options(
                     parts.push(json!({ "text": text }));
                 }
             }
-            Some("function_call") => {
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(arguments)) => arguments.clone(),
-                    Some(Value::Null) | None => String::new(),
-                    Some(other) => other.to_string(),
-                };
-                parts.push(function_call_part(&PendingCall {
-                    call_id: tool_call_id(item),
-                    name: str_field(item, "name"),
-                    arguments,
-                }));
+            Some("image_generation_call") => parts.extend(image_generation_part(item)),
+            Some("function_call") if incomplete_reason(response).is_none() => {
+                match FunctionCall::from_item(item) {
+                    Ok(call) => parts.push(function_call_part(call)),
+                    Err(message) => return gemini_error_body(502, message),
+                }
             }
             _ => {}
         }
@@ -476,14 +355,6 @@ fn push_data(output: &mut String, data: &Value) {
 
 fn new_response_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
-}
-
-fn str_field(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 #[cfg(test)]
@@ -777,16 +648,87 @@ mod tests {
         assert_eq!(converted["usageMetadata"]["totalTokenCount"], 13);
         assert_eq!(converted["usageMetadata"]["cachedContentTokenCount"], 4);
 
-        // 截断的参数不发半截 JSON，退化为空对象。
+        // 截断时保留结束原因，不能把残缺参数改成可执行的空对象。
         let truncated = responses_json_to_gemini(
             &json!({"status":"incomplete","output":[{"type":"function_call","call_id":"c","name":"n","arguments":"{\"pa"}]}),
             "m",
         );
         assert_eq!(truncated["candidates"][0]["finishReason"], "MAX_TOKENS");
-        assert_eq!(
-            truncated["candidates"][0]["content"]["parts"][0]["functionCall"]["args"],
-            json!({})
+        assert_eq!(truncated["candidates"][0]["content"]["parts"], json!([]));
+    }
+
+    #[test]
+    fn gemini_image_modes_and_order_survive_the_whole_bridge() {
+        use crate::gemini_bridge::{
+            gemini_response_to_chat_completion, gemini_sse_to_responses_sse,
+            responses_to_gemini_request,
+        };
+        for config in [
+            json!({"generationConfig":{"responseModalities":["IMAGE"]}}),
+            json!({"generationConfig":{"responseModalities":["IMAGE","TEXT"]}}),
+            json!({"generation_config":{"response_modalities":["IMAGE","TEXT"]}}),
+        ] {
+            let mut request = config;
+            request["contents"] = json!([{"role":"user","parts":[{"text":"draw"}]}]);
+            let middle =
+                crate::gateway::gemini_inbound::gemini_to_responses("m", &request, true).unwrap();
+            let upstream = responses_to_gemini_request(middle.clone()).unwrap();
+            let expected = request.pointer("/generationConfig/responseModalities")
+                .or_else(|| request.pointer("/generation_config/response_modalities"))
+                .unwrap();
+            assert_eq!(&upstream["generationConfig"]["responseModalities"], expected);
+            let image = json!({"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="}});
+            for parts in [
+                vec![image.clone()],
+                vec![
+                    json!({"text":"before"}),
+                    image.clone(),
+                    json!({"text":"after"}),
+                ],
+            ] {
+                let response =
+                    json!({"candidates":[{"finishReason":"STOP","content":{"parts":parts}}]});
+                let chat = gemini_response_to_chat_completion(response.clone()).unwrap();
+                let responses =
+                    crate::protocol_proxy::chat_completion_to_response_with_request(chat, &middle)
+                        .unwrap();
+                let out = responses_json_to_gemini(&responses, "m");
+                assert_eq!(out["candidates"][0]["content"]["parts"], json!(parts));
+                let sse = gemini_sse_to_responses_sse(&format!("data: {response}\n\n"), &middle);
+                let mut converter = ResponsesSseToGeminiSse::new("m");
+                let mut out = converter.push_bytes(&sse);
+                out.extend(converter.finish());
+                assert_eq!(all_parts(&parse(&out)), parts);
+            }
+        }
+    }
+
+    #[test]
+    fn generated_image_round_trips_once_in_json_and_sse() {
+        assert!(
+            image_generation_part(&json!({"type":"code_interpreter_call","result":"AQID"}))
+                .is_none()
         );
+        let image = json!({
+            "type":"image_generation_call", "id":"ig_1", "status":"completed",
+            "output_format":"jpeg", "result":"AQID"
+        });
+        let response = json!({"status":"completed", "output":[image]});
+        let part = json!({"inlineData":{"mimeType":"image/jpeg", "data":"AQID"}});
+        let body = responses_json_to_gemini(&response, "m");
+        assert_eq!(body["candidates"][0]["content"]["parts"], json!([part]));
+        for snapshot in [
+            image.clone(),
+            json!({"type":"image_generation_call","id":"ig_1","status":"in_progress"}),
+        ] {
+            let events = sse(&[
+                json!({"type":"response.output_item.done","output_index":0,"item":snapshot}),
+                json!({"type":"response.completed","response":response}),
+            ]);
+            let mut converter = ResponsesSseToGeminiSse::new("m");
+            let chunks = parse(&converter.push_bytes(events.as_bytes()));
+            assert_eq!(all_parts(&chunks), vec![part.clone()]);
+        }
     }
 
     #[test]

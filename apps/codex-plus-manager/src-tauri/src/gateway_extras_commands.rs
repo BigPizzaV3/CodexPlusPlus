@@ -178,7 +178,7 @@ pub async fn gateway_extras_request(
             let incoming = parse_otlp_settings(&payload)?;
             let saved = tauri::async_runtime::spawn_blocking(move || {
                 GatewayStore::default().update(|gw| {
-                    let merged = OtlpSettings::merge_from_ui(&gw.otlp, incoming);
+                    let merged = OtlpSettings::checked_merge_from_ui(&gw.otlp, incoming)?;
                     if merged.enabled && !merged.endpoint.is_empty() {
                         let _ = otlp::traces_url(&merged.endpoint)?;
                     }
@@ -204,7 +204,8 @@ pub async fn gateway_extras_request(
                 .map_err(|error| format!("读取 OTLP 配置失败：{error}"))?
                 .otlp;
             let effective = match patch {
-                Some(incoming) => OtlpSettings::merge_from_ui(&existing, incoming),
+                Some(incoming) => OtlpSettings::checked_merge_from_ui(&existing, incoming)
+                    .map_err(|error| error.to_string())?,
                 None => existing,
             };
             let started = Instant::now();
@@ -271,6 +272,47 @@ mod tests {
         let blocked = preview_tool_compression(&sample, Some("read_file"), &cfg);
         assert_eq!(blocked["skippedByWhitelist"], true);
         assert!(blocked["savedChars"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn rejects_retargeted_otlp_mask_for_save_and_test() {
+        const CHILD: &str = "CODEX_PLUS_TEST_OTLP_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway_extras_commands::tests::rejects_retargeted_otlp_mask_for_save_and_test",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_PLUS_STATE_DIR", temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/original", receiver.local_addr().unwrap());
+        let call = |action: &str, draft: &Value| {
+            tauri::async_runtime::block_on(gateway_extras_request(
+                action.into(), Some(json!({ "otlp": draft })),
+            ))
+        };
+        let saved = call("saveOtlp", &json!({
+            "enabled": true, "endpoint": endpoint, "timeoutMs": 1000,
+            "headers": [{ "key": "Authorization", "value": "synthetic" }],
+        })).unwrap();
+        let mut draft = saved["otlp"].clone();
+        assert_eq!(draft["headers"][0]["value"], otlp::HEADER_SECRET_MASK);
+        draft["endpoint"] = json!(format!("http://{}/other", receiver.local_addr().unwrap()));
+        for action in ["testOtlp", "saveOtlp"] {
+            assert!(call(action, &draft).unwrap_err().contains("重新填写"));
+        }
+        assert_eq!(receiver.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let stored = GatewayStore::default().load().unwrap().otlp;
+        assert_eq!(stored.endpoint, endpoint);
+        assert_eq!(stored.headers[0].value, "synthetic");
     }
 
     #[test]

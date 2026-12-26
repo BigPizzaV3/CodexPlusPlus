@@ -33,7 +33,61 @@ async function panel() {
   h.status = h.nodes.find(n => n.tag === 'div' && n.attributes.role === 'status');
   return h;
 }
+
+async function stopDuring(mode) {
+  const { api, nodes } = harness();
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const turns = [{ turnId: 'target', status: 'completed', items: [] }];
+  const interrupts = [];
+  let onState;
+  const manager = {
+    getHostId: () => 'local',
+    getConversation: () => ({ historyMode: 'paginated', resumeState: 'resumed' }),
+    getCompleteConversationTurns: async () => turns,
+    addConversationStateCallback(fn) { onState = fn; return () => { onState = null; }; },
+    addTurnCompletedListener: () => () => {},
+    async sendFollowUpMessage(id, { prompt }) {
+      const own = { turnId: 'undo', params: { input: [{ type: 'text', text: prompt }] } };
+      if (mode === 'revert') {
+        const text = 'CODEX_REWIND_RESULT_test={"status":"complete","undone":[],"unresolved":[],"verification":[]}';
+        turns.push({ ...own, status: 'completed', items: [{ type: 'agentMessage', text }] });
+      } else {
+        entered.resolve(own);
+        await resume.promise;
+      }
+    },
+    async sendRequest() {
+      assert.equal(mode, 'revert');
+      entered.resolve();
+      await resume.promise;
+      return {};
+    },
+    applyRevertResponseToConversation() {},
+    async interruptConversation(id, reason, turnId) { interrupts.push(turnId); },
+  };
+  const done = api.run('chat', 'target', { manager, token: 'test', timeoutMs: 200, saveRun: async () => {} });
+  const own = await entered.promise;
+  const stop = nodes.find(n => n.textContent === '停止回退');
+  assert.equal(Boolean(stop.hidden), mode === 'revert');
+  stop.onclick();
+  resume.resolve();
+  if (mode === 'late-id') {
+    await new Promise(resolve => setImmediate(resolve));
+    onState('chat', { turns: [{ turnId: 'another', items: [] }] });
+    onState('chat', { turns: [own] });
+  }
+  const result = await done;
+  stop.onclick();
+  assert.equal(onState, null);
+  assert.deepEqual(interrupts, mode === 'late-id' ? ['undo'] : []);
+  assert.equal(result.status, mode === 'revert' ? 'complete' : 'incomplete');
+  if (mode === 'missing-id') assert.match(result.error, /无法确认.*手动停止/);
+  assert.equal(nodes.find(n => n.textContent === '关闭').hidden, false);
+  assert.equal(nodes.find(n => n.tag === 'strong').textContent, mode === 'revert' ? '回退完成' : '回退未完成');
+}
 (async () => {
+  for (const mode of ['late-id', 'missing-id', 'revert']) await stopDuring(mode);
   const record = { id: 'synthetic-id', note: '中文恢复记录', result: { status: 'partial' } };
   let h = harness(), captured;
   h.api.setSaveCopy(async request => { captured = request; return { path: '/synthetic/saved.json' }; });

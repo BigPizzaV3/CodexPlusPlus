@@ -40,5 +40,5 @@ fn save_and_partial_update_preserve_explicit_choice() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     files.sort();
-    assert_eq!(files, ["settings.json", "settings.json.lock"]);
+    assert_eq!(files, ["settings.json", "settings.json.lock", "settings.json.publish.lock"]);
 }

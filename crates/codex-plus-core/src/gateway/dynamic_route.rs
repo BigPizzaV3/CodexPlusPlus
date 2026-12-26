@@ -8,7 +8,7 @@
 //! - 防自环：目标模型与当前来源模型相同时跳过，不触发无意义改写；
 //! - WS 增量续接（带 `previous_response_id`）必须留在原连接，不改派模型。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::gateway::accounts;
 use crate::gateway::anthropic_inbound;
 use crate::gateway::compaction_model;
+use crate::gateway::key_pool;
 use crate::gateway::opencode;
 use crate::gateway::pipeline::{self, GatewayRequest};
 use crate::gateway::route::{self, GatewayCandidate};
@@ -199,11 +200,7 @@ pub struct DynamicRoutingSettings {
 impl DynamicRoutingSettings {
     /// 是否仍处于未配置的默认空状态（供序列化 `skip_serializing_if` 使用）。
     pub fn is_default(&self) -> bool {
-        !self.enabled
-            && self.rules.is_empty()
-            && !self.intent.enabled
-            && self.intent.classifier_model.is_empty()
-            && self.intent.routes.is_empty()
+        self == &Self::default()
     }
 }
 
@@ -440,7 +437,12 @@ pub async fn classify_intent(
             max_output_tokens: None,
             ..candidate
         };
-        let mut body = build_intent_classifier_body(&routing.intent, &signals.last_user_text);
+        // 先替换后截取，避免把恰好跨过截断点的敏感词前半段发给分类模型。
+        let masked = super::redaction::RedactionSession::from_settings(&gateway.redaction)
+            .map(|mut session| session.redact_str(&signals.last_user_text));
+        let mut body = build_intent_classifier_body(
+            &routing.intent, masked.as_deref().unwrap_or(&signals.last_user_text),
+        );
         body["model"] = Value::String(prepared_candidate.upstream_model.clone());
         let request = GatewayRequest {
             responses_body: body,
@@ -454,17 +456,28 @@ pub async fn classify_intent(
             client: None,
             queue_timeout: Duration::ZERO,
         };
-        let (mut response, failure_class) = pipeline::with_preview_dispatch(
+        // 分类也是真实生成请求。名额用尽时跳过，已占的并发名额持有到读完正文。
+        let slot = key_pool::try_acquire_for(
+            &prepared_candidate.key,
+            &prepared_candidate.upstream_model,
+            prepared_candidate.limits,
+            plan.dispatch_policy,
+            Instant::now(),
+        ).ok()?;
+        pipeline::with_dispatch(
             &prepared_candidate,
             plan.dispatch_policy,
-            pipeline::attempt_once(settings, &prepared_candidate, &request),
+            Some(slot),
+            async {
+                let (mut response, failure_class) =
+                    pipeline::attempt_once(settings, &prepared_candidate, &request).await.ok()?;
+                if failure_class.is_some() || !response.is_success() {
+                    return None;
+                }
+                read_classifier_reply(&mut response).await
+            },
         )
         .await
-        .ok()?;
-        if failure_class.is_some() || !response.is_success() {
-            return None;
-        }
-        read_classifier_reply(&mut response).await
     })
     .await
     .ok()??;
@@ -482,6 +495,32 @@ pub async fn classify_intent(
         rule_name: intent_name.to_string(),
         via_intent: true,
     })
+}
+
+/// 规则和意图都只在确有可派发或可等待的凭据时接管。直接复用正式计划，避免预览后再轮换一次。
+pub(super) async fn resolve_target(
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    agent: &ToolId,
+    source_model: &str,
+    path: &str,
+    conversation: Option<&str>,
+    request: &Value,
+) -> Option<(route::RoutePlan, String)> {
+    let routing = &gateway.dynamic_routing;
+    let signals = RequestSignals::extract(request, path, source_model);
+    let matched = match evaluate_rules(routing, agent.as_str(), source_model, &signals) {
+        Some(rule) => rule,
+        None => classify_intent(settings, gateway, routing, agent.as_str(), source_model, &signals).await?,
+    };
+    let mut plan = route::resolve_plan_for_request(
+        gateway, agent, &matched.target_model, conversation, request,
+    ).ok()?;
+    if plan.candidates.is_empty() && plan.waiting.is_empty() {
+        return None;
+    }
+    plan.sticky_ttl = None;
+    Some((plan, matched.reason))
 }
 
 /* —————————————— 内部辅助函数 —————————————— */

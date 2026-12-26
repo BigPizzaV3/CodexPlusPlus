@@ -25,7 +25,7 @@ export type AcceptSavedSettings = (result: SettingsResult, before: BackendSettin
 
 export type SettingsActionsDeps = Pick<AppCore, "run" | "call" | "setSettings" | "setSettingsForm" | "showNotice" | "settingsForm" | "settings" | "showResultNotice" | "route"> & {
   setLaunchForm: Dispatch<SetStateAction<{ appPath: string; debugPort: string; helperPort: string; }>>;
-  refreshOverview: (silent?: boolean) => Promise<void>;
+  refreshOverview: (silent?: boolean) => Promise<unknown>;
   settingsRef: RefObject<SettingsResult | null>;
 };
 
@@ -73,14 +73,14 @@ export function useSettingsActions({
     }
   };
 
-  const saveSettingsValue = async (next: BackendSettings, silent = true) => {
+  const saveSettingsValue = async (next: BackendSettings, silent = true, expectedRevision?: string) => {
     const normalized = normalizeSettings(next);
     const webSearchIssue = webSearchSettingsValidationMessage(webSearchSettingsIssue(normalized.webSearch));
     if (webSearchIssue) {
       showNotice(t("Web 搜索"), webSearchIssue, "failed");
       return null;
     }
-    const result = await run(() => call<SettingsResult>("save_settings", { settings: normalized }));
+    const result = await run(() => call<SettingsResult>("save_settings", { settings: normalized, expectedRevision }));
     if (result && isSuccessStatus(result.status)) {
       const saved = acceptSavedSettings(result, settingsForm);
       if (!silent) showNotice(t("设置保存"), result.message, result.status);
@@ -130,8 +130,9 @@ export function useSettingsActions({
     try {
       const result = await call<SettingsResult>("save_settings", { settings: normalized });
       if (!isSuccessStatus(result.status)) return { status: "failed", message: result.message };
-      acceptSavedSettings(result, snapshot);
-      return { status: "saved" };
+      const observed = settingsRef.current?.settings;
+      const saved = acceptSavedSettings(result, snapshot);
+      return { status: "saved", settings: saved, observed };
     } catch (error) {
       return { status: "failed", message: stringifyError(error) };
     }
@@ -151,8 +152,10 @@ export function useSettingsActions({
   const resetSettings = async () => {
     const result = await run(() => call<SettingsResult>("reset_settings"));
     if (result) {
-      setSettings(result);
-      setSettingsForm(normalizeSettings(result.settings));
+      if (isSuccessStatus(result.status)) {
+        setSettings(result);
+        setSettingsForm(normalizeSettings(result.settings));
+      }
       showNotice(t("设置重置"), result.message, result.status);
     }
   };

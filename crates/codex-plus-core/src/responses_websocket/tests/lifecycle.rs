@@ -350,6 +350,7 @@ async fn continuation_after_auth_change(
             relay: "auth-test".into(),
             model: "test".into(),
             key: None,
+            standalone_truncation: false,
         }),
     };
     let result = REQUEST

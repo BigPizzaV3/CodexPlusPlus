@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 
 // dsh 前端插件运行时（96-dsh-client.js）：用假的 React 与拓展 ctx 跑 codexPlusRunDshClient，
 // 只验证服务桥接、依赖判定、ready 与配置传递，不渲染真组件。
-async function runtime() {
+async function runtime(services = new Map()) {
   const source = await readFile(new URL("../../../assets/inject/renderer-inject/96-dsh-client.js", import.meta.url), "utf8");
   // 极简的 React：createElement 只记结构，renderTree 把函数组件 / 类组件递归展开成纯数据，测试读结果。
   const Fragment = Symbol("Fragment");
@@ -51,7 +51,7 @@ async function runtime() {
     `${source}\ncodexPlusReactModulesPromise = Promise.resolve(arguments[6]);\nreturn { run: codexPlusRunDshClient, shortcutKey: codexPlusDshShortcutKey, slotMap: codexPlusDshSlotMap, slotEntries: codexPlusDshEntriesOf };`,
   )(
     () => [],
-    new Map(),
+    services,
     () => view.sessionId,
     true,
     () => ({ current: null, apply: (id: string) => themeCalls.push(id) }),
@@ -442,6 +442,116 @@ describe("dsh 前端插件运行时", () => {
     gate.resolve();
     assert.equal((await first).done, true);
     assert.deepEqual(calls, ["rpcOpen", "rpcPull", "rpcClose"]);
+    assert.deepEqual(k.failures, []);
+  });
+
+  it("remote 上行数据或结束标志发送失败会唤醒下行、停止后续发送并关闭一次", async () => {
+    for (const failure of ["reply", "throw", "end", "afterDone"]) {
+      const k = await runtime();
+      const pushes: unknown[] = [];
+      const pull = deferred<any>();
+      let closed = 0;
+      (k.ctx as any).backend = { async call(method: string, payload: any) {
+        if (method === "rpcOpen") return { ok: true, id: "stream" };
+        assert.equal(payload.id, "stream");
+        if (method === "rpcPull") return pull.promise;
+        if (method === "rpcClose") {
+          closed++;
+          return { ok: true };
+        }
+        assert.equal(method, "rpcPush");
+        pushes.push(payload.end ? "end" : payload.items[0]);
+        if (failure === "throw") throw new Error("transport interrupted");
+        if (failure === "end" && !payload.end) return { ok: true };
+        if (failure === "afterDone") {
+          // 下行先报结束，随后已发出的上行才返回失败。
+          pull.resolve({ items: [], done: true });
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return { ok: false, error: { code: "TRANSPORT", message: "send failed", details: { retryable: true } } };
+      } };
+      let handle: any;
+      await k.run(k.ctx, modules({ async apply(ctx: any) {
+        await ctx.remote.$mount({ descriptors: [{ namespace: "demo", method: "watch", mode: "stream", uplink: true }] });
+        handle = ctx.remote.demo.watch();
+      } }));
+      handle.send("a");
+      handle.send("b");
+      handle.end();
+      await assert.rejects(handle[Symbol.asyncIterator]().next(), failure === "throw" ? /transport interrupted/ :
+        { message: "send failed", code: "TRANSPORT", details: { retryable: true } });
+      handle.dispose();
+      pull.resolve({ items: ["late"], done: true });
+      assert.deepEqual(pushes, failure === "end" ? ["a", "b", "end"] : ["a"]);
+      assert.equal(closed, 1);
+      assert.deepEqual(k.failures, []);
+    }
+  });
+
+  it("下行暂停在已交付的消息处时，上行失败不等待自定义迭代器清理", async () => {
+    const k = await runtime();
+    const send = deferred<void>();
+    const closed = deferred<void>();
+    const cleanup = deferred<void>();
+    const uplink = (async function* () {
+      try {
+        await send.promise;
+        yield "request";
+      } finally {
+        await cleanup.promise;
+      }
+    })();
+    (k.ctx as any).backend = { async call(method: string) {
+      if (method === "rpcOpen") return { ok: true, id: "stream" };
+      if (method === "rpcPull") return { items: ["first", "stale"], done: false };
+      if (method === "rpcClose") {
+        closed.resolve();
+        return { ok: true };
+      }
+      assert.equal(method, "rpcPush");
+      throw new Error("send interrupted");
+    } };
+    let stream: any;
+    await k.run(k.ctx, modules({ apply(ctx: any) {
+      stream = ctx.connection.rpc.open("/api", "watch", {}, undefined, uplink);
+    } }));
+    assert.deepEqual(await stream.next(), { value: "first", done: false });
+    send.resolve();
+    await closed.promise;
+    await assert.rejects(stream.next(), /send interrupted/);
+    cleanup.resolve();
+    assert.deepEqual(k.failures, []);
+  });
+
+  it("会话列表丢弃上轮订阅和主动刷新之前的慢查询，最后退订使在途结果失效", async () => {
+    const requests = Array.from({ length: 5 }, () => deferred<any[]>());
+    let count = 0;
+    const query = { listSessions: () => requests[count++].promise };
+    const k = await runtime(new Map([["sessionQuery", { value: query }]]));
+    let sessions: any;
+    await k.run(k.ctx, modules({ apply(ctx: any) { sessions = ctx.sessions; } }));
+    const seen: string[][] = [];
+    const subscribe = () => sessions.list.subscribe(() => seen.push(sessions.list.getSnapshot().ids));
+    const first = subscribe();
+    first();
+    const second = subscribe();
+    requests[1].resolve([{ id: "new" }]);
+    await requests[1].promise;
+    requests[0].resolve([{ id: "old" }]);
+    await requests[0].promise;
+    const older = sessions.refresh();
+    const newer = sessions.refresh();
+    requests[3].resolve([{ id: "latest" }]);
+    await newer;
+    requests[2].resolve([{ id: "earlier" }]);
+    await older;
+    k.intervals.forEach((tick) => tick());
+    second();
+    requests[4].resolve([{ id: "late" }]);
+    await requests[4].promise;
+    assert.deepEqual(seen, [["new"], ["latest"]]);
+    assert.deepEqual(sessions.list.getSnapshot().ids, ["latest"]);
+    assert.equal(k.intervals.size, 0);
     assert.deepEqual(k.failures, []);
   });
 
